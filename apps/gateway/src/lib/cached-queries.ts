@@ -15,6 +15,7 @@ import {
 	isEuResidentManagedKey,
 	isEuResidentProviderKey,
 } from "@/lib/eu-mode.js";
+import { WORKLOAD_TOKEN_PREFIX, workloadContext } from "@/workload/context.js";
 
 import { narrowManagedKeysToRegion } from "@llmgateway/actions";
 import {
@@ -284,6 +285,14 @@ export type GatewayApiKey = ApiKey & {
 export async function findApiKeyByToken(
 	token: string,
 ): Promise<GatewayApiKey | undefined> {
+	if (token.startsWith(WORKLOAD_TOKEN_PREFIX)) {
+		const principal = workloadContext.getStore();
+		return principal?.token === token &&
+			principal.key.expiresAt &&
+			principal.key.expiresAt.getTime() > Date.now()
+			? principal.key
+			: undefined;
+	}
 	const tokenHashes = getApiKeyFingerprints(token);
 	const key = await swrWrap(
 		`apiKey:token:${tokenHashes.join(":")}`,
@@ -1706,6 +1715,10 @@ export async function findProviderKeyRateLimits(
 export async function findActiveIamRules(
 	apiKeyId: string,
 ): Promise<ApiKeyIamRule[]> {
+	const principal = workloadContext.getStore();
+	if (principal && principal.key.id === apiKeyId) {
+		return principal.rules;
+	}
 	return await swrWrap(
 		`iamRules:${apiKeyId}`,
 		[apiKeyIamRuleTableName],

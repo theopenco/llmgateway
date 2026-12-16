@@ -30,6 +30,8 @@ const publicRoutes = [
 	"POST /oauth/token",
 	// Authenticated by the OAuth credential they act on.
 	"POST /oauth/revoke",
+	"POST /v1/workload/token",
+	"POST /v1/workload/revoke",
 	"DELETE /oauth/register/:client_id",
 ];
 const readRoutes = [
@@ -121,7 +123,7 @@ describe("complete gateway route inventory", () => {
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(72);
+		expect(actual).toHaveLength(74);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {

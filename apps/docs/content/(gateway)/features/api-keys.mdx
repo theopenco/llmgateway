@@ -32,6 +32,94 @@ each with its own page:
 | [Provider keys](/learn/provider-keys)                 | Bring your own upstream provider credentials so requests bill to your provider account |
 | [Platform secret keys](/features/embeddable-payments) | Mint end-user sessions from your backend when using the Payments SDK (`sk_…`)          |
 
+## Workload identity (OIDC)
+
+On a gateway you operate, a CI job or service can exchange an OIDC ID token
+for a short-lived inference credential without receiving a long-lived API key.
+This is off by default. There is no issuer discovery or remote key lookup.
+
+### Configure the gateway
+
+1. Create a dedicated regular project key for each workload. Add an active
+   **Allow Models** IAM rule with a nonempty list, set a spend limit, and keep
+   the key secret out of the workload. Use at most 100 active key rules.
+   Billing and logs use this key and project.
+2. Obtain the issuer's public signing keys through a trusted channel. Set
+   `GATEWAY_WORKLOAD_OIDC_BINDINGS` to a JSON array on every gateway replica.
+   For example, replace the angle-bracketed values below. Use IDs, not key secrets.
+
+```json
+[
+	{
+		"id": "build",
+		"projectId": "<project-id>",
+		"apiKeyId": "<key-id>",
+		"issuer": "https://issuer.example",
+		"subject": "<exact-workload-subject>",
+		"audience": "gateway-build",
+		"jwks": {
+			"keys": [
+				{
+					"kty": "RSA",
+					"kid": "<key-id-at-issuer>",
+					"alg": "RS256",
+					"use": "sig",
+					"n": "<public-modulus>",
+					"e": "AQAB"
+				}
+			]
+		}
+	}
+]
+```
+
+Use a dedicated audience. Each binding ID and each issuer/subject/audience
+combination must be unique. Pin up to 16 public RS256 keys per binding and
+update the set before issuer rotation. Configuration accepts up to 64 bindings
+and 128 KiB. Invalid configuration disables exchange. Replicas must share Redis
+and the gateway hash secret. Configure `CLIENT_IP_HEADER` to a header your
+trusted proxy overwrites.
+
+### Exchange and use a token
+
+Request an ID token with the configured audience from the workload's issuer.
+It must have a matching `kid`, exact `iss`, `sub` and sole `aud`, and integer
+`iat` and `exp` no more than an hour apart. The gateway checks `nbf` if present.
+Send uncompressed JSON to `POST /v1/workload/token` over HTTPS. Keep both
+credentials out of logs. For example, in a Node.js job:
+
+```js
+const response = await fetch(`${process.env.GATEWAY_URL}/v1/workload/token`, {
+	method: "POST",
+	headers: { "Content-Type": "application/json" },
+	body: JSON.stringify({
+		binding_id: "build",
+		subject_token: process.env.OIDC_ID_TOKEN,
+	}),
+});
+if (!response.ok) throw new Error(`Exchange failed (${response.status})`);
+const { access_token, expires_in } = await response.json();
+const headers = { Authorization: `Bearer ${access_token}` };
+```
+
+Each ID token can be exchanged once. `expires_in` is in seconds, at most 900
+and never beyond the assertion or key expiration. Obtain a fresh assertion to
+renew. Exchange allows 60 attempts per client IP per minute.
+
+Use the bearer header on `POST /v1/chat/completions`, Messages, embeddings,
+OCR, rerank, search, image generations and edits, audio speech and
+transcriptions, decisions, systemone, or AI SDK language-model calls. Normal
+IP, IAM, compliance, rate and spend limits apply. The token cannot manage
+resources, inspect keys or credits, access Responses, files, conversations,
+batches, video jobs, realtime, MCP or OAuth. Moderation is excluded because
+it does not enforce model allowlists.
+
+Send `POST /v1/workload/revoke` with that bearer header to revoke one token
+(`204`, no body). Disable the key to stop exchange and inference, or roll its
+secret to invalidate outstanding tokens. Removing or changing the binding on
+all replicas also invalidates its tokens. Redis state loss invalidates grants
+and clears the single-use assertion records.
+
 ## Enterprise compliance policies
 
 Owners and admins can open a key’s **Compliance** action to configure [provider compliance requirements](/features/compliance#api-key-policies), headquarters restrictions, and provider/model lists. Key policies can narrow access but never relax enabled organization policies or bypass IAM rules. They also work independently when organization policies are disabled.

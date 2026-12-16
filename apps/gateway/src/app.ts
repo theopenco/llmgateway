@@ -74,6 +74,7 @@ import { systemoneRoute } from "./systemone/route.js";
 import { transcriptionsRoute } from "./transcriptions/route.js";
 import { videosRoute } from "./videos/route.js";
 import { videoAssets } from "./videos/videos.js";
+import { workloadAuth, workloadRoute } from "./workload/route.js";
 
 import type { ServerTypes } from "./vars.js";
 
@@ -145,6 +146,10 @@ app.use("*", euRegionMiddleware);
 // Access-Control-* headers browser clients need to surface the 529, and
 // before the org limiter so pod protection costs no Redis/DB lookups.
 app.use("*", backpressureMiddleware);
+// Bound credential bodies before the general-purpose decompressor. Resolve
+// inference credentials before both rejection logging and org admission.
+app.route("/v1/workload", workloadRoute);
+app.use("*", workloadAuth);
 app.use("*", rejectionLogMiddleware);
 
 // Per-organization, per-path rate limiting plus the per-org in-flight

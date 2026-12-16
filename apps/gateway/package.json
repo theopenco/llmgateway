@@ -44,6 +44,7 @@
 		"hono": "^4.13.16",
 		"hono-openapi": "^1.1.1",
 		"ioredis": "5.7.0",
+		"jose": "6.2.9",
 		"posthog-node": "5.10.4",
 		"redis": "5.9.0",
 		"undici": "8.12.3",
