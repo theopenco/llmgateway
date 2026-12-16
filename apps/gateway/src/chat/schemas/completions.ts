@@ -650,17 +650,21 @@ export const completionsRequestSchema = z.object({
 	// Plugins configuration
 	plugins: z
 		.array(
-			z.object({
-				id: z.enum(["response-healing"]).openapi({
-					description: "Plugin identifier",
-					example: "response-healing",
+			z.discriminatedUnion("id", [
+				z.object({ id: z.literal("response-healing") }),
+				z.strictObject({
+					id: z.literal("context-compression"),
+					max_context_tokens: z.number().int().positive().optional().openapi({
+						description:
+							"Optional lower limit on the selected deployment's context window, including output tokens.",
+					}),
 				}),
-			}),
+			]),
 		)
 		.optional()
 		.openapi({
 			description:
-				"Plugins to enable for this request. Currently supported: response-healing (automatically repairs malformed JSON responses when using response_format)",
+				"Optional plugins. response-healing repairs malformed JSON responses. context-compression drops the oldest complete text turns to leave room for the reply, preserving instructions and the latest user turn.",
 			example: [{ id: "response-healing" }],
 		}),
 });

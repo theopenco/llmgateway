@@ -1,0 +1,41 @@
+---
+title: Context compression
+description: Drop older chat turns automatically to leave room for a reply.
+icon: Shrink
+---
+
+Add `context-compression` to `plugins` on `POST /v1/chat/completions` to fit a text conversation into the selected deployment's context window. The plugin is off by default. It works with streaming and non-streaming requests.
+
+```json
+{
+	"model": "gpt-4o-mini",
+	"plugins": [{ "id": "context-compression", "max_context_tokens": 8192 }],
+	"max_tokens": 1024,
+	"messages": [
+		{ "role": "system", "content": "Reply in French." },
+		{ "role": "user", "content": "What is a solstice?" },
+		{
+			"role": "assistant",
+			"content": "C'est le jour le plus long ou le plus court de l'année."
+		},
+		{ "role": "user", "content": "And an equinox?" }
+	]
+}
+```
+
+## What stays in the prompt
+
+The gateway keeps every system and developer message, the latest user message and everything after it. It keeps as many recent complete turns as fit, dropping older turns first. Assistant tool calls and their results stay together, including parallel calls. Nothing is summarized or rewritten by another model.
+
+The `x-llmgateway-context-dropped-messages` response header counts removed messages, or `0` when none were removed. Keep the full conversation in your client if you need to reuse it.
+
+## Budget and limits
+
+- Omit `max_context_tokens` to use the deployment's context window. Setting it can only lower that window. The limit includes input and output.
+- Set `max_tokens` to reserve reply space. If omitted, the gateway sends the smallest of 4,096 tokens, one quarter of the window and the deployment's output limit. Provider-specific minimums can raise the effective reservation.
+- The gateway budgets one token per UTF-8 byte of serialized text, including tool arguments, definitions and response schemas, plus room for formatting. This conservative ceiling can discard more history than a provider tokenizer would. It is not used for billing. The gateway checks the prepared request and effective output limit again before sending it, including on retries.
+- The validated request can be up to 8 MiB. Supply at least one user message, at most 8,192 messages and up to 128 function tools. Each group of up to 128 parallel calls needs one adjacent result per call ID. Media, native content blocks, hosted tools and web search are unsupported.
+
+If the required content and output cannot fit, the deployment has no known window or the input is unsupported, the request fails with HTTP 400 rather than silently cutting the latest turn. Reduce `max_tokens`, shorten the required content or choose a [model with a larger window](https://llmgateway.io/models).
+
+[Routing](/features/routing) and policy checks still see the original conversation. Automatic routing can reject an oversized request before compression; name a model directly to fit to its selected deployment. Requests using this plugin bypass the gateway response cache. You can combine it with [Response Healing](/features/response-healing).

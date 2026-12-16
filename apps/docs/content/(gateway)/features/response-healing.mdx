@@ -21,7 +21,7 @@ Response Healing automatically detects and fixes these issues, saving you from i
 
 ## Enabling Response Healing
 
-To enable Response Healing, add `response-healing` to the `plugins` array in your request:
+Add `response-healing` to `plugins`. You can also include [context compression](/features/context-compression) in the same array to fit long text conversations before generation.
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/chat/completions" \

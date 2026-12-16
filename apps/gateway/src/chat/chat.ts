@@ -115,6 +115,7 @@ import {
 	acquireCurrentMediaSlot,
 	renderConcurrencyLimit,
 } from "@/lib/inflight-scope.js";
+import { exceedsJsonDepth, JSON_TOO_DEEP_MESSAGE } from "@/lib/json-depth.js";
 import {
 	calculateDataStorageCost,
 	errorFinishReasonDetails,
@@ -373,6 +374,12 @@ import {
 	runContentFilterClassifier,
 	type ContentFilterCheckResult,
 } from "./tools/content-filter-classifier.js";
+import {
+	compressionInputError,
+	compressionWindow,
+	fitChatContext,
+	preparedContextFits,
+} from "./tools/context-compression.js";
 import { convertImagesToBase64 } from "./tools/convert-images-to-base64.js";
 import { countInputImages } from "./tools/count-input-images.js";
 import { createLogEntry } from "./tools/create-log-entry.js";
@@ -2190,6 +2197,28 @@ chat.openapi(completions, async (c) => {
 	// doesn't specify one.
 	let service_tier = validationResult.data.service_tier;
 
+	const contextCompression = plugins?.find(
+		(p) => p.id === "context-compression",
+	);
+	if (contextCompression && exceedsJsonDepth(validationResult.data)) {
+		await logGatewayClientError(c, {
+			apiOrigin: "chat-completions",
+			rawBody: null,
+			message: JSON_TOO_DEEP_MESSAGE,
+			cause: "invalid_parameters",
+		});
+		return c.json(
+			{
+				error: {
+					type: "invalid_request_error",
+					message: JSON_TOO_DEEP_MESSAGE,
+					code: "invalid_parameters",
+				},
+			},
+			400,
+		);
+	}
+
 	// The processing tier the gateway ends up requesting upstream (flex /
 	// priority). Null when no premium tier is in play. Stored on every log
 	// alongside the tier the provider actually served (usedServiceTier).
@@ -3224,6 +3253,25 @@ chat.openapi(completions, async (c) => {
 	const isDevPlan = Boolean(
 		organization?.kind === "devpass" && organization.devPlan !== "none",
 	);
+	const rejectCompression = async (reason: string): Promise<never> => {
+		const message = `context-compression: ${reason}`;
+		await logGatewayRejection({
+			message,
+			statusCode: 400,
+			statusText: "Bad Request",
+			cause: "context_compression_error",
+		});
+		throw new HTTPException(400, { message });
+	};
+	if (contextCompression) {
+		const error = compressionInputError(validationResult.data, rawBody);
+		if (error) {
+			await rejectCompression(error);
+		}
+		if (webSearchTool || cachedOnlyWebSearchTool) {
+			await rejectCompression("Web search is not supported.");
+		}
+	}
 
 	// Which env-var variant (`__ENTERPRISE` / `__PLANS` overrides) applies to
 	// this org's env-credential reads. Undefined = base vars only.
@@ -3624,8 +3672,9 @@ chat.openapi(completions, async (c) => {
 	// cannot be dropped — Gemini signatures — still blocks fallback.
 	// Session affinity preserves caches, but must not prevent error fallback.
 	const isProviderPinned = () =>
-		hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
-		usedProviderEncryptsReasoning();
+		hasProviderBoundReasoning(
+			stripAccountBoundReasoning(messagesBeforeCompression).messages,
+		) && usedProviderEncryptsReasoning();
 
 	const retryProjectContext = {
 		mode: project.mode,
@@ -8442,7 +8491,39 @@ chat.openapi(completions, async (c) => {
 	// byte-identical request expect a fresh sample rather than a replay, so let
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
-	const noCache = c.req.header("x-no-cache") === "true";
+	const noCache = c.req.header("x-no-cache") === "true" || !!contextCompression;
+	const contextWindow =
+		contextCompression &&
+		compressionWindow(
+			getUsedProviderMapping(),
+			contextCompression.max_context_tokens,
+		);
+	if (contextWindow !== undefined) {
+		const mapping = getUsedProviderMapping();
+		if (
+			!contextWindow ||
+			isImageGeneration ||
+			finalModelInfo?.output?.includes("image")
+		) {
+			await rejectCompression(
+				"A text deployment with a known context window is required.",
+			);
+		}
+		max_tokens ??= Math.min(
+			4096,
+			mapping?.maxOutput ?? 4096,
+			Math.floor(contextWindow / 4),
+		);
+		if (
+			!max_tokens ||
+			max_tokens >= contextWindow ||
+			(mapping?.maxOutput !== undefined && max_tokens > mapping.maxOutput)
+		) {
+			await rejectCompression(
+				"The output limit does not fit the selected deployment or context budget.",
+			);
+		}
+	}
 	// Shared sessions (enterprise): set when this request takes part. Its
 	// answer draws on one member's earlier sessions, so it is neither cached
 	// nor replayed for another caller.
@@ -9163,6 +9244,7 @@ chat.openapi(completions, async (c) => {
 
 	// Save original parameters before provider-specific stripping for retry fallback
 	const originalRequestParams: OriginalRequestParams = {
+		contextWindow,
 		temperature,
 		max_tokens,
 		top_p,
@@ -9507,6 +9589,25 @@ chat.openapi(completions, async (c) => {
 	// already rejected, cannot verify here, so it is left out up front rather
 	// than cost a rejected attempt on every turn of the conversation.
 	// Thinking blocks an upstream already rejected are left out the same way.
+	const messagesBeforeCompression = messages;
+	if (contextWindow !== undefined) {
+		if (max_tokens === undefined) {
+			return await rejectCompression(
+				"The selected deployment cannot enforce max_tokens.",
+			);
+		}
+		const fitted = fitChatContext(messages, contextWindow - max_tokens, {
+			tools,
+			tool_choice,
+			response_format,
+		});
+		if (!fitted) {
+			return await rejectCompression(
+				"The instructions, tools, latest user turn and output must fit the context window.",
+			);
+		}
+		messages = fitted;
+	}
 	const thinkingReplay = await stripRejectedAnthropicThinking(
 		project.organizationId,
 		messages,
@@ -9682,6 +9783,20 @@ chat.openapi(completions, async (c) => {
 	// prepareRequestBody returns a FormData (multipart/form-data) only for the
 	// OpenAI/Azure edits flow.
 	url = resolveImageEditUrl(url, usedProvider, requestBody, isImageGeneration);
+
+	if (contextWindow !== undefined) {
+		if (
+			!preparedContextFits(requestBody, getUsedProviderMapping(), contextWindow)
+		) {
+			await rejectCompression(
+				"The prepared request and effective output limit must fit the context window.",
+			);
+		}
+		c.header(
+			"x-llmgateway-context-dropped-messages",
+			String(messagesBeforeCompression.length - messages.length),
+		);
+	}
 
 	let perAttemptStartTime = 0;
 	const failedKeys = createFailedKeyTracker();

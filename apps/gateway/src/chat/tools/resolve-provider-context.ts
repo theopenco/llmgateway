@@ -50,6 +50,7 @@ import {
 	type ToolChoiceType,
 	type VertexTokenType,
 	type WebSearchTool,
+	expandAllProviderRegions,
 } from "@llmgateway/models";
 import {
 	DEV_PLAN_DAY_LENGTH_MS,
@@ -61,6 +62,7 @@ import {
 } from "@llmgateway/shared";
 
 import { clampTemperature } from "./clamp-temperature.js";
+import { preparedContextFits } from "./context-compression.js";
 import { assertProviderKeysNotRateLimited } from "./provider-key-rate-limit-error.js";
 import { resolveAirsideProviderBaseUrl } from "./resolve-airside-model.js";
 import { resolvePlatformCredential } from "./resolve-platform-credential.js";
@@ -147,6 +149,7 @@ export interface ProviderContext {
 export interface OriginalRequestParams {
 	temperature: number | undefined;
 	max_tokens: number | undefined;
+	contextWindow?: number;
 	top_p: number | undefined;
 	frequency_penalty: number | undefined;
 	presence_penalty: number | undefined;
@@ -1160,6 +1163,27 @@ export async function resolveProviderContext(
 		options.stop,
 		options.seed,
 	);
+
+	if (originalParams.contextWindow !== undefined) {
+		const deployment = selectProviderMapping(
+			expandAllProviderRegions(modelInfo.providers),
+			usedProvider,
+			usedRegion,
+		);
+		if (
+			max_tokens === undefined ||
+			!preparedContextFits(
+				requestBody,
+				deployment,
+				originalParams.contextWindow,
+			)
+		) {
+			throw new HTTPException(400, {
+				message:
+					"context-compression: The retry deployment cannot fit the request.",
+			});
+		}
+	}
 
 	// Post-validation of max_tokens in request body
 	if (
