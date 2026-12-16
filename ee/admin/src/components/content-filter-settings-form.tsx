@@ -759,7 +759,7 @@ export function ContentFilterSettingsForm({
 							type="number"
 							min="0.5"
 							max="1"
-							step="0.01"
+							step="any"
 							className="w-32"
 							value={imagesMinorsThreshold}
 							disabled={
