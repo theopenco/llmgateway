@@ -36,7 +36,7 @@ export function FlaggedPayloadImage({
 
 	if (image) {
 		return (
-			<div className="flex flex-col items-start gap-2">
+			<div className="flex flex-col items-start gap-2 font-sans">
 				{RENDERABLE_TYPES.has(image.mimeType) ? (
 					<img
 						src={`data:${image.mimeType};base64,${image.data}`}
@@ -61,7 +61,7 @@ export function FlaggedPayloadImage({
 		);
 	}
 	return (
-		<div className="flex flex-col items-start gap-1">
+		<div className="flex flex-col items-start gap-1 font-sans">
 			<Button
 				type="button"
 				variant="destructive"

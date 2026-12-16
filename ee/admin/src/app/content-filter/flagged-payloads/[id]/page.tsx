@@ -227,7 +227,7 @@ export default async function FlaggedPayloadPage({
 						{item.imageHashes.map((image) => (
 							<div
 								key={image.index}
-								className="flex flex-col gap-2 rounded-md border border-dashed p-2 font-mono text-xs"
+								className="flex flex-col gap-2 break-all rounded-md border border-dashed p-2 font-mono text-xs"
 							>
 								<div>
 									image {image.index}
