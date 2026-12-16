@@ -8,6 +8,7 @@ import { z } from "zod";
 import { calculateDataStorageCost } from "@/lib/logs.js";
 
 import { calculateCosts } from "@llmgateway/actions";
+import { models, type ModelDefinition } from "@llmgateway/models";
 import { getGatewayPublicBaseUrl } from "@llmgateway/shared";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
@@ -78,6 +79,20 @@ async function quoteAmount(
 	// The regular billing worker debits actual usage, not this estimate.
 	const { bytes, maxTokens } = prepared;
 	const { model, provider, region, retentionLevel } = inference;
+	const definition: ModelDefinition | undefined = models.find(
+		(m) => m.id === model,
+	);
+	if (
+		definition?.providers.some(
+			(mapping) =>
+				mapping.providerId === provider &&
+				(mapping.peakPricing || mapping.regions?.some((r) => r.peakPricing)),
+		)
+	) {
+		throw new HTTPException(400, {
+			message: "x402 does not support time-based pricing",
+		});
+	}
 	const costs = await calculateCosts(
 		model,
 		provider,
@@ -132,7 +147,6 @@ export async function payForInference(
 		payment?.accepted.extra.quoteId ?? randomBytes(16).toString("hex");
 	if (
 		(header !== null && !payment) ||
-		Number(validBefore) <= now ||
 		Number(validBefore) > now + timeoutSeconds
 	) {
 		throw new HTTPException(402, {

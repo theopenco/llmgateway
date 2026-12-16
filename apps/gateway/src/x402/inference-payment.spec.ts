@@ -129,6 +129,7 @@ describe("x402 exact chat inference", () => {
 	}[] = [];
 	let facilitatorUrl: string;
 	let scenario = "success";
+	let providerCalls = 0;
 	let transaction = txHash();
 	const facilitator = createServer(async (req, res) => {
 		let data = "";
@@ -152,6 +153,11 @@ describe("x402 exact chat inference", () => {
 		} else if (scenario === "failed") {
 			res.end(JSON.stringify({ success: false, transaction: "" }));
 		} else {
+			if (scenario === "record-interrupted") {
+				vi.spyOn(db, "update").mockImplementationOnce(() => {
+					throw new Error("Simulated confirmation write failure");
+				});
+			}
 			if (scenario === "interrupted") {
 				vi.spyOn(db, "transaction").mockRejectedValueOnce(
 					new Error("Simulated credit transaction failure"),
@@ -185,6 +191,17 @@ describe("x402 exact chat inference", () => {
 		scenario = "success";
 		transaction = txHash();
 		calls.length = 0;
+		providerCalls = 0;
+		const localFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.startsWith(harness.mockServerUrl)) {
+				providerCalls++;
+			} else if (!url.startsWith(facilitatorUrl)) {
+				throw new Error("Only local payment and provider requests are allowed");
+			}
+			return await localFetch(input, init);
+		});
 		vi.stubEnv("X402_ENABLED", "true");
 		vi.stubEnv("X402_PAY_TO", payTo);
 		vi.stubEnv("X402_FACILITATOR_URL", "https://facilitator.example/v2");
@@ -220,6 +237,64 @@ describe("x402 exact chat inference", () => {
 			.where(eq(tables.inferencePayment.organizationId, "org-id"));
 	});
 
+	test("publishes the quote, retry and receipt headers in OpenAPI", async () => {
+		const spec = await app.request("/openapi.json");
+		expect(await spec.json()).toMatchObject({
+			paths: {
+				"/v1/chat/completions": {
+					post: {
+						parameters: expect.arrayContaining([
+							expect.objectContaining({ in: "header", name: "x-payment-mode" }),
+							expect.objectContaining({
+								in: "header",
+								name: "payment-signature",
+							}),
+						]),
+						responses: {
+							200: {
+								headers: { "Payment-Response": { schema: { type: "string" } } },
+							},
+							402: {
+								headers: { "Payment-Required": { schema: { type: "string" } } },
+							},
+							409: { description: expect.stringContaining("already claimed") },
+						},
+					},
+				},
+			},
+		});
+	});
+
+	test("an unsigned quote does not consume the only provider slot", async () => {
+		await db.insert(tables.rateLimit).values({
+			id: "x402-one-slot",
+			organizationId: "org-id",
+			provider: "openai",
+			model: "gpt-4o-mini",
+			mode: "strict",
+			maxRpm: 1,
+		});
+		const signed = await quote();
+		expect(providerCalls).toBe(0);
+		expect((await request(signed)).status).toBe(200);
+		expect((await request()).status).toBe(429);
+		expect(providerCalls).toBe(1);
+		expect(calls.map((c) => c.path)).toEqual(["/v2/verify", "/v2/settle"]);
+	});
+
+	test("refuses time-based pricing before quoting", async () => {
+		vi.stubEnv("LLM_DEEPSEEK_API_KEY", "local-only");
+		vi.stubEnv("LLM_DEEPSEEK_BASE_URL", harness.mockServerUrl);
+		const result = await request(undefined, {
+			body: { ...body, model: "deepseek/deepseek-v4-pro" },
+		});
+		expect(result.status, await result.clone().text()).toBe(400);
+		expect(await result.text()).toContain("time-based pricing");
+		expect(result.headers.has("payment-required")).toBe(false);
+		expect(calls).toHaveLength(0);
+		expect(providerCalls).toBe(0);
+	});
+
 	test("requires authentication and opt-in; disabled mode never silently bills", async () => {
 		expect(
 			(
@@ -228,7 +303,11 @@ describe("x402 exact chat inference", () => {
 				})
 			).status,
 		).toBe(401);
+		const signed = await quote();
 		vi.stubEnv("X402_ENABLED", undefined);
+		expect((await request(signed)).status).toBe(403);
+		expect(await paymentRow(signed)).toBeUndefined();
+		expect(providerCalls).toBe(0);
 		expect((await request()).status).toBe(403);
 		const normal = await app.request("/v1/chat/completions", {
 			method: "POST",
@@ -387,6 +466,7 @@ describe("x402 exact chat inference", () => {
 			network: "eip155:8453",
 		});
 		expect((await request(signed)).status).toBe(409);
+		expect(providerCalls).toBe(1);
 		expect(calls[0].path).toBe("/v2/verify");
 		expect(calls.filter((c) => c.path === "/v2/settle")).toHaveLength(1);
 		for (const call of calls) {
@@ -466,7 +546,23 @@ describe("x402 exact chat inference", () => {
 		},
 	);
 
-	test("a confirmed transfer can resume a failed credit transaction without a second settlement", async () => {
+	test("retries a lost confirmation write by nonce, not the transfer", async () => {
+		const signed = await quote();
+		scenario = "record-interrupted";
+		expect((await request(signed)).status).toBe(200);
+		expect((await request(signed)).status).toBe(409);
+		expect(await paymentRow(signed)).toMatchObject({
+			status: "credited",
+			transactionHash: transaction,
+		});
+		expect((await credits()).mul(1_000_000).eq(signed.accepted.amount)).toBe(
+			true,
+		);
+		expect(calls.map((c) => c.path)).toEqual(["/v2/verify", "/v2/settle"]);
+		expect(providerCalls).toBe(1);
+	});
+
+	test("only the original proof can recover confirmed funds after expiry", async () => {
 		const signed = await quote();
 		scenario = "interrupted";
 		expect((await request(signed)).status).toBe(503);
@@ -480,7 +576,27 @@ describe("x402 exact chat inference", () => {
 				})
 			).status,
 		).toBe(409);
-		expect((await request(signed)).status).toBe(200);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime((Number(signed.accepted.extra.validBefore) + 1) * 1000);
+			expect(
+				(
+					await request(signed, {
+						headers: { authorization: "Bearer other-key" },
+					})
+				).status,
+			).toBe(402);
+			expect((await request(signed)).status).toBe(200);
+			expect((await request(signed)).status).toBe(409);
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(providerCalls).toBe(1);
+		expect(
+			await db.query.transaction.findMany({
+				where: { externalReference: transaction },
+			}),
+		).toHaveLength(1);
 		expect((await paymentRow(signed))?.status).toBe("credited");
 		expect((await credits()).mul(1_000_000).eq(signed.accepted.amount)).toBe(
 			true,

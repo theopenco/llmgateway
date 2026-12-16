@@ -78,6 +78,35 @@ async function creditConfirmedPayment(
 	return result;
 }
 
+async function recordSettlement(
+	nonce: string,
+	proofDigest: string,
+	transaction: string | null,
+) {
+	const persist = () =>
+		db
+			.update(payments)
+			.set(
+				transaction
+					? { status: "confirmed", transactionHash: transaction }
+					: { status: "failed" },
+			)
+			.where(
+				and(
+					eq(payments.nonce, nonce),
+					eq(payments.proofDigest, proofDigest),
+					eq(payments.status, "pending"),
+				),
+			);
+	try {
+		await persist();
+	} catch {
+		// A lost database acknowledgement is safe to retry; the transfer is not.
+		logger.warn("Retrying x402 settlement record", { nonce, transaction });
+		await persist();
+	}
+}
+
 export async function fundInference(
 	account: PaymentAccount,
 	logId: string,
@@ -104,6 +133,9 @@ export async function fundInference(
 			throw conflict();
 		}
 	} else {
+		if (Number(validBefore) * 1000 <= Date.now()) {
+			throw new HTTPException(402, { message: "Invalid or expired payment" });
+		}
 		let valid: boolean;
 		try {
 			valid = await verifyPayment(baseUrl, payment, signal);
@@ -135,23 +167,20 @@ export async function fundInference(
 		if (!claim) {
 			throw conflict();
 		}
-		let transaction: string | null;
+		let transaction: string | null = null;
 		try {
 			transaction =
 				signal.aborted || Number(validBefore) * 1000 <= Date.now()
 					? null
 					: await settlePayment(baseUrl, payment);
-			await db
-				.update(payments)
-				.set(
-					transaction
-						? { status: "confirmed", transactionHash: transaction }
-						: { status: "failed" },
-				)
-				.where(and(eq(payments.nonce, nonce), eq(payments.status, "pending")));
+			await recordSettlement(nonce, proofDigest, transaction);
 		} catch {
 			// Never resubmit an ambiguous transfer. The durable pending row identifies it by nonce.
-			logger.error("x402 settlement requires reconciliation", { logId });
+			logger.error("x402 settlement requires reconciliation", {
+				logId,
+				nonce,
+				transaction,
+			});
 			throw new HTTPException(503, {
 				message:
 					"Payment status unknown. Do not sign again; contact support with the quote nonce.",

@@ -1880,6 +1880,15 @@ const completions = createRoute({
 		},
 	],
 	request: {
+		headers: z.object({
+			"x-payment-mode": z.literal("x402").optional().openapi({
+				description: "Opt in to x402 v2 on both the quote and signed retry.",
+			}),
+			"payment-signature": z.string().optional().openapi({
+				description:
+					"Base64 JSON x402 payment payload for the identical retry only.",
+			}),
+		}),
 		body: {
 			content: {
 				"application/json": {
@@ -1890,7 +1899,14 @@ const completions = createRoute({
 	},
 	responses: {
 		200: {
-			headers: rateLimitHeaders,
+			headers: {
+				...rateLimitHeaders,
+				"Payment-Response": {
+					schema: { type: "string" } as const,
+					description:
+						"Base64 JSON settlement receipt for a paid x402 request.",
+				},
+			},
 			content: {
 				"application/json": {
 					schema: z.object({
@@ -2037,6 +2053,22 @@ const completions = createRoute({
 			description: "User response object or streaming response.",
 		},
 		...standardErrorResponses(),
+		402: {
+			...standardErrorResponses()[402],
+			description:
+				"Insufficient credits, plan limit, payment failure, or x402 challenge. Only a challenge includes Payment-Required.",
+			headers: {
+				"Payment-Required": {
+					schema: { type: "string" } as const,
+					description:
+						"Base64 JSON x402 v2 quote. Sign its nonce and expiry and retry with the same key and request.",
+				},
+			},
+		},
+		409: {
+			...standardErrorResponses()[402],
+			description: "Payment already claimed. Do not sign again.",
+		},
 	},
 });
 
@@ -7879,7 +7911,7 @@ chat.openapi(completions, async (c) => {
 
 	// Consume a rate-limit slot for the chosen provider (routing already filtered rate-limited ones)
 	const initialRateLimitProvider = usedProvider;
-	{
+	if (!payment || c.req.raw.headers.has("payment-signature")) {
 		const providerRateLimitResult = await consumeProviderRateLimit(
 			usedProvider,
 			false,
