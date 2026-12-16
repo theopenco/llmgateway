@@ -123,6 +123,20 @@ async function isHeldByAnotherCase(
 }
 
 /** Whether a reviewer cleared the organization (dismiss or restore) lately. */
+/**
+ * Lock the organization row: serializes an automatic suspension against a
+ * reviewer's decision, so each sees the other's committed result.
+ */
+async function lockOrganization(
+	executor: Executor,
+	organizationId: string,
+): Promise<void> {
+	await executor
+		.select({ id: organization.id })
+		.from(organization)
+		.where(eq(organization.id, organizationId))
+		.for("update");
+}
 async function wasRecentlyCleared(
 	executor: Executor,
 	organizationId: string,
@@ -233,6 +247,10 @@ export async function openChildSafetyReviewCase(
 		}
 
 		let suspended = false;
+		if (options.autoSuspend) {
+			// Locked first, so a dismiss or restore in flight is seen.
+			await lockOrganization(tx, evidence.organizationId);
+		}
 		if (
 			options.autoSuspend &&
 			!(await wasRecentlyCleared(tx, evidence.organizationId, now))
@@ -321,6 +339,7 @@ export async function decideChildSafetyReviewCase(
 				`Case is ${existing.status}, expected ${rule.from}`,
 			);
 		}
+		await lockOrganization(tx, existing.organizationId);
 		// Lift only a suspension this case set, and only when no other case
 		// holds one.
 		let organizationChanged = false;
