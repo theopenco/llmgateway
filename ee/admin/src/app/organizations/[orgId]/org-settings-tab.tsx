@@ -444,8 +444,7 @@ export function OrgSettingsTab({
 						<SettingRow label="SSO auto-join domain">
 							{org.ssoAutoJoinDomain ?? "—"}
 						</SettingRow>
-						{/* Sent to providers; searchable in the organizations list. Older
-						    reports may quote the per-key identifiers on the API Keys tab. */}
+						{/* Sent to providers; searchable in the organizations list. */}
 						<SettingRow label="Safety identifier">
 							<span className="font-mono text-xs">{org.safetyIdentifier}</span>
 						</SettingRow>
