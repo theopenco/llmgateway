@@ -201,7 +201,7 @@ describe("Batch API", () => {
 			.update(tables.organization)
 			.set({ legalHoldUntil: new Date(Date.now() + 86_400_000) })
 			.where(eq(tables.organization.id, "org-id"));
-		await clearCache();
+		// No cache clear: the guard reads the hold from the database.
 
 		const res = await app.request(`/v1/files/${file.id}`, {
 			method: "DELETE",

@@ -1,4 +1,11 @@
-import { and, db, lt, sql, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	lt,
+	organizationNotOnLegalHold,
+	sql,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import {
@@ -38,6 +45,9 @@ export async function cleanupExpiredFlaggedPayloads(
 							table.organizationId,
 							heldOrganizationIds,
 						),
+						// Rows stay locked until the delete, so this re-check covers a
+						// hold placed after the snapshot.
+						organizationNotOnLegalHold(table.organizationId, now),
 					),
 				)
 				.orderBy(table.expiresAt)

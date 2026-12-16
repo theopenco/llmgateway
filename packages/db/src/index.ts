@@ -20,6 +20,7 @@ export * from "./log-filters.js";
 export * from "./mapping-history-scope.js";
 export * from "./batch.js";
 export * from "./log-retention.js";
+export * from "./legal-hold.js";
 export * from "./types.js";
 export * from "./migrate.js";
 export * from "./relations.js";

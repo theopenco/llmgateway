@@ -11,6 +11,7 @@ import {
 } from "@/auth/password-policy.js";
 import {
 	findSoleMemberOrganizations,
+	deleteUserUnlessLegalHold,
 	hasLegalHoldMembership,
 	LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
 	tearDownSoleMemberOrganizations,
@@ -766,13 +767,6 @@ user.openapi(deleteUser, async (c) => {
 		)
 		.toString();
 
-	// Re-check after the Stripe calls: a report can place a hold meanwhile.
-	if (await hasLegalHoldMembership(authUser.id)) {
-		throw new HTTPException(409, {
-			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
-		});
-	}
-
 	// Sign out before deleting the user: the delete cascades the session rows
 	// away, after which better-auth can no longer resolve the session to revoke
 	// it or emit the cookie-clearing headers.
@@ -781,7 +775,12 @@ user.openapi(deleteUser, async (c) => {
 		returnHeaders: true,
 	});
 
-	await db.delete(tables.user).where(eq(tables.user.id, authUser.id));
+	// Re-checks the hold under a row lock: a report can place one meanwhile.
+	if (!(await deleteUserUnlessLegalHold(authUser.id))) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
+		});
+	}
 
 	// The delete cascades the user's API keys and memberships without touching
 	// the query cache; evict the gateway's copies so they stop authorizing now.

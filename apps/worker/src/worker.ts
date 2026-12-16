@@ -47,6 +47,7 @@ import {
 	ne,
 	or,
 	organization,
+	organizationNotOnLegalHold,
 	resolveVerifiedOrgRecipient,
 	sql,
 	tables,
@@ -985,13 +986,14 @@ export async function processAutoTopUp(): Promise<void> {
 // Held organizations' expired rows stay pending at the old end of
 // log_data_retention_pending_idx. Every pending row older than this cursor
 // belongs to one of `held`, so batches start from it instead of rescanning
-// them. Reset whenever the held set changes and once a day.
+// them. Reset whenever the held set changes and hourly, so a row SKIP LOCKED
+// passed over is retried within the hour.
 let logRetentionCursor: {
 	held: string;
 	createdAt: string;
 	since: number;
 } | null = null;
-const LOG_RETENTION_CURSOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
 
 export function resetLogRetentionCursor(): void {
 	logRetentionCursor = null;
@@ -1109,7 +1111,13 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					// as a distinct query, so one logical operation shows up as
 					// thousands of individual queries. The array form keeps the
 					// query text constant.
-					.where(sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`);
+					.where(
+						and(
+							sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`,
+							// A hold placed after the snapshot above still applies.
+							organizationNotOnLegalHold(log.organizationId),
+						),
+					);
 
 				return {
 					count: recordsToClean.length,

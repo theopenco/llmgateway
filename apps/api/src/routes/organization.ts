@@ -81,6 +81,7 @@ import {
 	eq,
 	gte,
 	isNull,
+	lte,
 	or,
 	sql,
 	tables,
@@ -1562,7 +1563,10 @@ organization.openapi(deleteOrganization, async (c) => {
 					eq(tables.organization.id, id),
 					sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
 					sql`CAST(${tables.organization.credits} AS NUMERIC) < ${ORGANIZATION_DELETE_MAX_CREDITS}`,
-					sql`(${tables.organization.legalHoldUntil} IS NULL OR ${tables.organization.legalHoldUntil} <= now())`,
+					or(
+						isNull(tables.organization.legalHoldUntil),
+						lte(tables.organization.legalHoldUntil, new Date()),
+					),
 				),
 			)
 			.returning({ id: tables.organization.id });

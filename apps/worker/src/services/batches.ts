@@ -12,6 +12,7 @@ import {
 	lte,
 	ne,
 	or,
+	organizationNotOnLegalHold,
 	sql,
 	deleteBatchRequests,
 	tables,
@@ -1265,6 +1266,10 @@ export async function cleanupExpiredBatchData(
 									tables.batchFile.organizationId,
 									heldOrganizationIds,
 								),
+								organizationNotOnLegalHold(
+									tables.batchFile.organizationId,
+									now,
+								),
 							),
 						)
 						.limit(CLEANUP_LIMIT),
@@ -1288,10 +1293,24 @@ export async function cleanupExpiredBatchData(
 						tables.batch.organizationId,
 						heldOrganizationIds,
 					),
+					organizationNotOnLegalHold(tables.batch.organizationId, now),
 				),
 			)
 			.limit(CLEANUP_BATCH_LIMIT);
 		for (const { id } of old) {
+			// Re-check right before the delete for a hold placed since the select.
+			const [stillUnheld] = await db
+				.select({ id: tables.batch.id })
+				.from(tables.batch)
+				.where(
+					and(
+						eq(tables.batch.id, id),
+						organizationNotOnLegalHold(tables.batch.organizationId, now),
+					),
+				);
+			if (!stillUnheld) {
+				continue;
+			}
 			await deleteBatchRequests(id);
 			await db.delete(tables.batch).where(eq(tables.batch.id, id));
 		}

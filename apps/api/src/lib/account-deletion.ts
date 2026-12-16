@@ -124,15 +124,38 @@ export const LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE =
 export async function hasLegalHoldMembership(
 	userId: string,
 	now = new Date(),
+	executor: Pick<typeof db, "select"> = db,
+	lock = false,
 ): Promise<boolean> {
-	const memberships = await db.query.userOrganization.findMany({
-		where: { userId: { eq: userId } },
-		columns: { organizationId: true },
-		with: { organization: { columns: { legalHoldUntil: true } } },
+	const query = executor
+		.select({ legalHoldUntil: tables.organization.legalHoldUntil })
+		.from(tables.organization)
+		.innerJoin(
+			tables.userOrganization,
+			eq(tables.userOrganization.organizationId, tables.organization.id),
+		)
+		.where(eq(tables.userOrganization.userId, userId));
+	const rows = lock
+		? await query.for("share", { of: tables.organization })
+		: await query;
+	return rows.some((row) => isOnLegalHold(row.legalHoldUntil, now));
+}
+
+/**
+ * Deletes the user unless one of their organizations is on legal hold.
+ * Share-locks those organization rows first, so a concurrent hold either
+ * commits before the check or waits until the delete has committed.
+ */
+export async function deleteUserUnlessLegalHold(
+	userId: string,
+): Promise<boolean> {
+	return await db.transaction(async (tx) => {
+		if (await hasLegalHoldMembership(userId, new Date(), tx, true)) {
+			return false;
+		}
+		await tx.delete(tables.user).where(eq(tables.user.id, userId));
+		return true;
 	});
-	return memberships.some((membership) =>
-		isOnLegalHold(membership.organization?.legalHoldUntil, now),
-	);
 }
 
 export interface SoleMemberOrganization {

@@ -225,7 +225,8 @@ export default async function FlaggedPayloadPage({
 						id={item.id}
 						reportReference={item.reportReference}
 					/>
-					{item.organizationLegalHoldUntil ? (
+					{item.organizationLegalHoldUntil &&
+					new Date(item.organizationLegalHoldUntil) > new Date() ? (
 						<p className="mt-3 text-sm">
 							Organization on legal hold until{" "}
 							{formatDate(item.organizationLegalHoldUntil)}.{" "}

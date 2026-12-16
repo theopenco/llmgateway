@@ -26,10 +26,20 @@ interface LegalHoldDialogProps {
 	legalHoldUntil: string | null;
 }
 
-function oneYearAfter(from: Date): string {
+// Mirrors the API's ceiling on how far ahead a hold can be set.
+const MAX_YEARS_AHEAD = 10;
+
+function yearsAfter(from: Date, years: number): Date {
 	const next = new Date(from);
-	next.setUTCFullYear(next.getUTCFullYear() + 1);
-	return next.toISOString().slice(0, 10);
+	next.setUTCFullYear(next.getUTCFullYear() + years);
+	return next;
+}
+
+/** One year past `from`, capped at the API ceiling. */
+function defaultHoldDate(from: Date, now: Date): string {
+	const proposed = yearsAfter(from, 1);
+	const max = yearsAfter(now, MAX_YEARS_AHEAD);
+	return (proposed > max ? max : proposed).toISOString().slice(0, 10);
 }
 
 /** Places or extends the organization's legal hold; never shortens it. */
@@ -64,7 +74,7 @@ export function LegalHoldDialog({
 			mutation.reset();
 			const current = legalHoldUntil ? new Date(legalHoldUntil) : null;
 			const now = new Date();
-			setUntil(oneYearAfter(current && current > now ? current : now));
+			setUntil(defaultHoldDate(current && current > now ? current : now, now));
 			setReason("");
 		}
 		setOpen(next);
