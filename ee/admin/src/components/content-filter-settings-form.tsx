@@ -501,8 +501,16 @@ export function ContentFilterSettingsForm({
 					preserveFlaggedPayloadsEnterprise:
 						preserveFlaggedPayloads && preserveEnterprise,
 					preserveFlaggedGroups: preserveGroups,
-					preserveFlaggedImages: preserveImages,
-					...(imagesThresholdEditable ? { preserveImagesMinorsThreshold } : {}),
+					// Sent only when this form changed them, so a save of unrelated
+					// settings never overwrites another admin's newer values.
+					...(preserveImages !== settings.preserveFlaggedImages
+						? { preserveFlaggedImages: preserveImages }
+						: {}),
+					...(imagesThresholdEditable &&
+					preserveImagesMinorsThreshold !==
+						settings.preserveImagesMinorsThreshold
+						? { preserveImagesMinorsThreshold }
+						: {}),
 					childSafetyReview: {
 						enabled: childSafetyEnabled,
 						autoSuspend: childSafetyAutoSuspend,
