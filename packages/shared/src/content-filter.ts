@@ -5,6 +5,10 @@ import {
 	childSafetyReviewSettingsSchema,
 	defaultChildSafetyReviewSettings,
 } from "./child-safety-review.js";
+import {
+	defaultLowTrustSexualImagesSettings,
+	lowTrustSexualImagesSettingsSchema,
+} from "./low-trust-sexual-images.js";
 
 /** `system_setting` row holding the tiered gateway content filter settings. */
 export const CONTENT_FILTER_SETTING_ID = "content_filter";
@@ -218,6 +222,10 @@ export const contentFilterSettingsSchema = z.object({
 	imageSafety: imageSafetySettingsSchema.default(() => ({
 		...DEFAULT_IMAGE_SAFETY_SETTINGS,
 	})),
+	// Low-trust organizations cannot send, generate or edit sexual images.
+	lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.default(
+		defaultLowTrustSexualImagesSettings,
+	),
 });
 
 export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;

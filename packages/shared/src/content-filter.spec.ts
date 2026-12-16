@@ -13,6 +13,7 @@ import {
 	parseEuContentFilterSettings,
 	toEuContentFilterSettings,
 } from "./content-filter.js";
+import { defaultLowTrustSexualImagesSettings } from "./low-trust-sexual-images.js";
 
 describe("parseContentFilterSettings", () => {
 	test("defaults to log-only sampling with no providers", () => {
@@ -40,6 +41,7 @@ describe("parseContentFilterSettings", () => {
 			preserveImagesMinorsThreshold: 0.9,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
 			DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -78,6 +80,7 @@ describe("parseContentFilterSettings", () => {
 			preserveImagesMinorsThreshold: 0.9,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
 

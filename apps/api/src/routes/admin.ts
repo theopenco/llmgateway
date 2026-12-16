@@ -194,6 +194,7 @@ import {
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
+	lowTrustSexualImagesSettingsSchema,
 	euContentFilterSettingsInputSchema,
 	imageSafetySettingsSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
@@ -6699,6 +6700,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveImagesMinorsThreshold: z.number(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
+		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6750,6 +6752,7 @@ const updateContentFilterSettingsRoute = createRoute({
 							.optional(),
 						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
 						imageSafety: imageSafetySettingsSchema.optional(),
+						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
 					}),
 				},
 			},
@@ -6788,6 +6791,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
+		lowTrustSexualImages: settings.lowTrustSexualImages,
 		providers: listContentFilterProviders(settings),
 	};
 }
@@ -6818,6 +6822,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			stored.preserveImagesMinorsThreshold,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
+		lowTrustSexualImages:
+			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
 	});
 	return c.json(contentFilterSettingsResponse(settings));
 });

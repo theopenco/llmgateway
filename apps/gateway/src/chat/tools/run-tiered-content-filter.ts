@@ -10,6 +10,7 @@ import {
 	withShadowVerdicts,
 } from "./content-filter-classifier.js";
 import { preserveFlaggedContentFilterPayload } from "./flagged-payload.js";
+import { applyLowTrustImageGate } from "./low-trust-sexual-images.js";
 
 import type { FlaggedPayloadOrigin } from "./flagged-payload.js";
 import type { GatewayContentFilterResponse } from "@llmgateway/db";
@@ -19,7 +20,10 @@ export type TieredContentFilterOutcome = Awaited<
 >;
 
 export interface StartedTieredContentFilter {
-	/** Deciding verdict; only set when the plan enforces (awaited inline). */
+	/**
+	 * Deciding verdict; only set when the plan enforces or carries a low-trust
+	 * image gate (awaited inline).
+	 */
 	outcome: TieredContentFilterOutcome;
 	/**
 	 * Full outcome, shadow verdicts included, when anything still runs in the
@@ -44,10 +48,14 @@ export async function startTieredContentFilter(
 ): Promise<StartedTieredContentFilter> {
 	const { plan, context } = options;
 	const run = async (signal: AbortSignal | undefined) => {
-		const outcome = await evaluateContentFilterWithClassifiers({
+		const evaluated = await evaluateContentFilterWithClassifiers({
 			...options,
 			signal,
 		});
+		const outcome =
+			evaluated && plan.lowTrustImageGate
+				? applyLowTrustImageGate(evaluated, plan.lowTrustImageGate)
+				: evaluated;
 		if (outcome?.evaluation.violation) {
 			logger.debug("gateway_content_filter_tier", {
 				requestId: context.requestId,
@@ -103,13 +111,17 @@ export async function startTieredContentFilter(
 			}),
 		);
 
-	const started: StartedTieredContentFilter = plan.enforce
-		? await run(options.signal).then((outcome) => ({
-				outcome,
-				pending:
-					outcome && shadows ? track(Promise.resolve(outcome), outcome) : null,
-			}))
-		: { outcome: null, pending: track(run(undefined)) };
+	// The low-trust image gate blocks even where the general filter only logs.
+	const started: StartedTieredContentFilter =
+		plan.enforce || plan.lowTrustImageGate
+			? await run(options.signal).then((outcome) => ({
+					outcome,
+					pending:
+						outcome && shadows
+							? track(Promise.resolve(outcome), outcome)
+							: null,
+				}))
+			: { outcome: null, pending: track(run(undefined)) };
 
 	// Shadow verdicts count too: a hit can need two classifiers to agree, and
 	// a shadow's minor signal keeps a request's images.

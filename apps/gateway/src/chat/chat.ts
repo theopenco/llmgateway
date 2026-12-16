@@ -442,6 +442,7 @@ import {
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
+import { buildOpenAIContentFilterImageInputs } from "./tools/openai-content-filter.js";
 import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -5925,8 +5926,22 @@ chat.openapi(completions, async (c) => {
 	// background and only keeps flagged images from the classifiers.
 	// Only a request with images reads the settings here, so a text-only one
 	// keeps its early exits.
-	const requestHasImages =
-		listRequestImages(messages as BaseMessage[]).length > 0;
+	// An edit's markup image goes to the provider too; screen it with them.
+	const imageSafetyMessages: BaseMessage[] = image_config?.markup
+		? [
+				...(messages as BaseMessage[]),
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: image_config.markup.image_url },
+						},
+					],
+				},
+			]
+		: (messages as BaseMessage[]);
+	const requestHasImages = listRequestImages(imageSafetyMessages).length > 0;
 	const imageSafetySettings = requestHasImages
 		? await getContentFilterSettings()
 		: null;
@@ -5936,7 +5951,7 @@ chat.openapi(completions, async (c) => {
 		webSearchLoopRound?.followUp || !imageSafetySettings
 			? null
 			: startImageSafetyScan({
-					messages: messages as BaseMessage[],
+					messages: imageSafetyMessages,
 					settings: imageSafetySettings,
 					organization,
 					context: contentFilterContext,
@@ -8031,21 +8046,47 @@ chat.openapi(completions, async (c) => {
 	if (routingMetadata && eligibleProviderKeys) {
 		routingMetadata = { ...routingMetadata, eligibleProviderKeys };
 	}
+	// An edit's markup image is sent beside the messages; screen it with them.
+	const contentFilterMessages: BaseMessage[] = image_config?.markup
+		? [
+				...(messages as BaseMessage[]),
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: image_config.markup.image_url },
+						},
+					],
+				},
+			]
+		: (messages as BaseMessage[]);
 	const tieredContentFilterPlan = await resolveTieredContentFilterPlan(
 		organization,
 		usedProvider,
 		contentFilterSettings,
+		undefined,
+		{
+			hasImageInput:
+				buildOpenAIContentFilterImageInputs(contentFilterMessages).length > 0,
+			generatesImages:
+				isImageGeneration ||
+				((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+					"image",
+				) === true,
+		},
 	);
 	// An image safety block needs no further classification.
 	if (tieredContentFilterPlan && !imageSafetyBlocked) {
 		const started = await startTieredContentFilter({
 			plan: tieredContentFilterPlan,
-			messages: messages as BaseMessage[],
+			messages: contentFilterMessages,
 			context: contentFilterContext,
 			signal: c.req.raw.signal,
 			imagesAllowed: openAiContentFilterAllowed,
 			classifierAllowed: contentFilterClassifierAllowed,
-			existing: envContentFilterResult,
+			// The env filter never saw the markup image.
+			existing: image_config?.markup ? null : envContentFilterResult,
 			imagesCleared,
 			origin: {
 				endpoint: "chat",
@@ -8157,6 +8198,7 @@ chat.openapi(completions, async (c) => {
 				? getContentFilterBlockMessage(
 						tieredContentFilterPlan,
 						tieredContentFilter.evaluation.matchedGroups,
+						tieredContentFilter.evaluation.lowTrustImageBlock,
 					)
 				: GATEWAY_CONTENT_FILTER_MESSAGE;
 		const contentFilterResponseId = `chatcmpl-${Date.now()}`;
