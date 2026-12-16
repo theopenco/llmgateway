@@ -9,6 +9,7 @@ import {
 	childSafetyReviewHit,
 	organization,
 	platformAuditLog,
+	userOrganization,
 } from "./schema.js";
 
 import type {
@@ -388,4 +389,64 @@ export async function decideChildSafetyReviewCase(
 		await invalidateOrganizationsCache([result.organizationId]);
 	}
 	return result;
+}
+
+/** What an owner or admin of a suspended organization was refused. */
+export type ChildSafetyEvasionAttempt =
+	| "create_organization"
+	| "add_owner_or_admin"
+	| "promote_to_owner_or_admin"
+	| "accept_owner_or_admin_invite";
+
+/**
+ * The organization suspended for child-safety review in which the user is an
+ * owner or admin, or null. While one exists the user may not create an
+ * organization or become an owner or admin of another; restoring or
+ * dismissing the case lifts it.
+ */
+export async function findChildSafetyRestriction(
+	userId: string,
+): Promise<string | null> {
+	const [row] = await db
+		.select({ organizationId: organization.id })
+		.from(userOrganization)
+		.innerJoin(
+			organization,
+			eq(organization.id, userOrganization.organizationId),
+		)
+		.where(
+			and(
+				eq(userOrganization.userId, userId),
+				inArray(userOrganization.role, ["owner", "admin"]),
+				eq(organization.status, "inactive"),
+				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+			),
+		)
+		.limit(1);
+	return row?.organizationId ?? null;
+}
+
+/** Audit a refused attempt; `userId` is the restricted user. */
+export async function recordChildSafetyEvasionAttempt(options: {
+	userId: string;
+	suspendedOrganizationId: string;
+	attempt: ChildSafetyEvasionAttempt;
+	targetOrganizationId?: string;
+	/** A third party who acted on the user's behalf, e.g. an inviter. */
+	actorEmail?: string;
+}): Promise<void> {
+	await db.insert(platformAuditLog).values({
+		userId: options.userId,
+		action: "child_safety_review.evasion_blocked",
+		resourceType: "organization",
+		resourceId: options.suspendedOrganizationId,
+		metadata: {
+			organizationId: options.suspendedOrganizationId,
+			attempt: options.attempt,
+			...(options.targetOrganizationId
+				? { targetOrganizationId: options.targetOrganizationId }
+				: {}),
+			...(options.actorEmail ? { actorEmail: options.actorEmail } : {}),
+		},
+	});
 }

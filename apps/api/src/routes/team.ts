@@ -3,6 +3,10 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	assertNotChildSafetyRestricted,
+	CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+} from "@/lib/child-safety-restriction.js";
+import {
 	assertEnterpriseForIpCidrRule,
 	createIamRuleSchema,
 	iamRuleStatusEnum,
@@ -677,6 +681,20 @@ team.openapi(addMember, async (c) => {
 		});
 	}
 
+	if (role === "owner" || role === "admin") {
+		const invitee = await db.query.user.findFirst({
+			where: { email: { eq: normalizedEmail } },
+			columns: { id: true },
+		});
+		if (invitee) {
+			await assertNotChildSafetyRestricted(invitee.id, "add_owner_or_admin", {
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			});
+		}
+	}
+
 	const [invite] = await db
 		.insert(tables.organizationInvite)
 		.values({
@@ -953,6 +971,18 @@ team.openapi(updateMember, async (c) => {
 		throw new HTTPException(403, {
 			message: "Only owners can grant owner role",
 		});
+	}
+
+	if ((role === "owner" || role === "admin") && role !== targetMember.role) {
+		await assertNotChildSafetyRestricted(
+			targetMember.userId,
+			"promote_to_owner_or_admin",
+			{
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			},
+		);
 	}
 
 	if (targetMember.role === "owner") {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import {
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 	INTERNAL_CLASSIFIER_MODEL,
 } from "@llmgateway/shared";
 
@@ -10,7 +10,7 @@ import { detectChildSafetyHit } from "./child-safety-review.js";
 import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { OpenAIModerationResult } from "./openai-content-filter.js";
 
-const settings = DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS;
+const settings = { ...defaultChildSafetyReviewSettings(), enabled: true };
 
 function check(
 	classifier: ContentFilterCheckResult["classifier"],

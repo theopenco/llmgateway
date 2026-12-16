@@ -10,7 +10,7 @@ import { db, eq, tables } from "@llmgateway/db";
 import {
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -123,7 +123,8 @@ describe("child-safety review cases", () => {
 			classifier: "openai",
 			shadowClassifiers: ["internal"],
 			childSafetyReview: {
-				...DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+				...defaultChildSafetyReviewSettings(),
+				enabled: true,
 				autoSuspend,
 			},
 		});
@@ -253,7 +254,7 @@ describe("child-safety review cases", () => {
 			classifier: "openai",
 			shadowClassifiers: ["internal"],
 			childSafetyReview: {
-				...DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+				...defaultChildSafetyReviewSettings(),
 				enabled: false,
 			},
 		});

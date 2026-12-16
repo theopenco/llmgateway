@@ -12,6 +12,10 @@ import {
 	MAX_API_KEY_LIFETIME_DAYS,
 	MIN_API_KEY_LIFETIME_DAYS,
 } from "@/lib/api-key-lifetime.js";
+import {
+	assertNotChildSafetyRestricted,
+	skipIfChildSafetyRestricted,
+} from "@/lib/child-safety-restriction.js";
 import { watchCreditChanges } from "@/lib/credit-changes.js";
 import {
 	getOrganizationDeletionBlockers,
@@ -455,12 +459,14 @@ organization.openapi(getOrganizations, async (c) => {
 		.filter((org) => includeChat === "true" || org.kind !== "chat");
 
 	if (organizations.length === 0) {
-		const defaultOrganization = await getOrCreateDefaultOrganization({
-			id: user.id,
-			email: user.email,
-		});
+		// An owner of an organization suspended for child-safety review gets no
+		// fresh one (the refusal is audited); the list stays empty.
+		const defaultOrganization = await skipIfChildSafetyRestricted(
+			getOrCreateDefaultOrganization({ id: user.id, email: user.email }),
+		);
 
 		if (
+			defaultOrganization &&
 			defaultOrganization.status !== "deleted" &&
 			defaultOrganization.kind !== "devpass"
 		) {
@@ -640,6 +646,10 @@ organization.openapi(createOrganization, async (c) => {
 	}
 
 	const { name } = c.req.valid("json");
+
+	// An owner or admin of an organization suspended for child-safety review
+	// cannot start over in a fresh one.
+	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
 	// Get user's existing organizations to check limits
 	const userOrganizations = await db.query.userOrganization.findMany({

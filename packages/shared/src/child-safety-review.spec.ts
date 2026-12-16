@@ -1,11 +1,11 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { accountBlockMessage } from "./account-block.js";
 import {
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
 	childSafetyReviewSettingsSchema,
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 	isChildSafetyAutoSuspendEligible,
 } from "./child-safety-review.js";
 import { parseContentFilterSettings } from "./content-filter.js";
@@ -18,8 +18,13 @@ const ago = (days: number) => {
 };
 
 describe("child-safety review settings", () => {
-	test("default on and strict, also for stored settings without the field", () => {
-		expect(DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS).toEqual({
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	test("hosted: on and strict, also for stored settings without the field", () => {
+		vi.stubEnv("HOSTED", "true");
+		expect(defaultChildSafetyReviewSettings()).toEqual({
 			enabled: true,
 			imageMinorsThreshold: 0.9,
 			openaiMinorsThreshold: 0.9,
@@ -31,7 +36,19 @@ describe("child-safety review settings", () => {
 		expect(
 			parseContentFilterSettings(JSON.stringify({ enabled: true }))
 				.childSafetyReview,
-		).toEqual(DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS);
+		).toEqual(defaultChildSafetyReviewSettings());
+	});
+
+	test("self-hosted: off until an admin enables it", () => {
+		vi.stubEnv("HOSTED", "");
+		expect(defaultChildSafetyReviewSettings()).toMatchObject({
+			enabled: false,
+			autoSuspend: false,
+		});
+		expect(
+			parseContentFilterSettings(JSON.stringify({ enabled: true }))
+				.childSafetyReview,
+		).toMatchObject({ enabled: false, autoSuspend: false });
 	});
 
 	test("refuses thresholds below the floor", () => {
@@ -42,7 +59,7 @@ describe("child-safety review settings", () => {
 	});
 
 	test("auto-suspends only young, low-spend organizations", () => {
-		const s = DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS;
+		const s = { ...defaultChildSafetyReviewSettings(), autoSuspend: true };
 		expect(isChildSafetyAutoSuspendEligible(s, ago(2), 100, now)).toBe(true);
 		expect(isChildSafetyAutoSuspendEligible(s, ago(45), 0, now)).toBe(false);
 		expect(isChildSafetyAutoSuspendEligible(s, ago(2), 1000, now)).toBe(false);

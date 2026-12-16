@@ -5,6 +5,7 @@ import {
 	CONTENT_FILTER_CSAM_CATEGORY,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
+	defaultChildSafetyReviewSettings,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
@@ -236,8 +237,7 @@ export async function resolveTieredContentFilterPlan(
 		],
 		// Optional: settings cached by the previous release lack this field.
 		childSafetyReview:
-			settings.childSafetyReview ??
-			DEFAULT_CONTENT_FILTER_SETTINGS.childSafetyReview,
+			settings.childSafetyReview ?? defaultChildSafetyReviewSettings(),
 	};
 }
 

@@ -6,7 +6,7 @@ import { db, openChildSafetyReviewCase } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
 	CONTENT_FILTER_CSAM_CATEGORY,
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 	getContentFilterRuleGroup,
 	INTERNAL_CLASSIFIER_MODEL,
 	isChildSafetyAutoSuspendEligible,
@@ -219,7 +219,7 @@ export function reviewChildSafetyHit(options: ReviewChildSafetyOptions): void {
 		return;
 	}
 	const settings =
-		options.plan.childSafetyReview ?? DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS;
+		options.plan.childSafetyReview ?? defaultChildSafetyReviewSettings();
 	if (!settings.enabled) {
 		return;
 	}
