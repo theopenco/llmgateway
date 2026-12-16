@@ -7348,6 +7348,15 @@ chat.openapi(completions, async (c) => {
 	function currentCredentialSource(): RoutingCredentialSource {
 		return providerKey ? "byok" : "platform";
 	}
+	// Whether the current attempt sent the organization's safety identifier;
+	// mirrors the prepareRequestBody argument.
+	function sentOrganizationSafetyIdentifier(): boolean {
+		return (
+			!providerKey &&
+			forwardedSafetyIdentifier(managedKey, organizationSafetyIdentifier) !==
+				undefined
+		);
+	}
 	// How the current attempt's credential is named to the organization that
 	// owns it. Reads `providerKey` only, so a platform credential contributes
 	// nothing: its name and mask are operator-only and must never reach a
@@ -11154,6 +11163,7 @@ chat.openapi(completions, async (c) => {
 								requestId,
 								usedProvider,
 								usedModel: usedInternalModel,
+								sentSafetyIdentifier: sentOrganizationSafetyIdentifier(),
 							});
 						}
 
@@ -11525,6 +11535,7 @@ chat.openapi(completions, async (c) => {
 								requestId,
 								usedProvider,
 								usedModel: usedInternalModel,
+								sentSafetyIdentifier: sentOrganizationSafetyIdentifier(),
 							});
 						}
 
@@ -12499,6 +12510,7 @@ chat.openapi(completions, async (c) => {
 											requestId,
 											usedProvider,
 											usedModel: usedInternalModel,
+											sentSafetyIdentifier: sentOrganizationSafetyIdentifier(),
 										});
 									}
 									const errorMessage = blockedSafetyIdentifier
@@ -15382,6 +15394,7 @@ chat.openapi(completions, async (c) => {
 					requestId,
 					usedProvider,
 					usedModel: usedInternalModel,
+					sentSafetyIdentifier: sentOrganizationSafetyIdentifier(),
 				});
 			}
 

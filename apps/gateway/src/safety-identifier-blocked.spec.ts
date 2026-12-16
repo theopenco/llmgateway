@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
@@ -8,7 +9,10 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { app } from "./app.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
 import { waitForPendingWork } from "./lib/pending-work.js";
-import { resetBlockedSafetyIdentifierReports } from "./lib/report-blocked-safety-identifier.js";
+import {
+	blockedSafetyIdentifierWindowKey,
+	resetBlockedSafetyIdentifierReports,
+} from "./lib/report-blocked-safety-identifier.js";
 import { SAFETY_IDENTIFIER_BLOCKED_CODE } from "./lib/safety-identifier-errors.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { overrideProviderPriorities } from "./test-utils/routing-priority.js";
@@ -51,8 +55,10 @@ describe("blocked safety identifier", () => {
 		}
 	});
 
-	async function setup() {
-		await harness.setProjectMode("credits");
+	async function setup(
+		options: { byok?: boolean; forwardSafetyIdentifier?: boolean } = {},
+	) {
+		await harness.setProjectMode(options.byok ? "api-keys" : "credits");
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
 			...hashApiKeyForStorage("test-token"),
@@ -78,6 +84,7 @@ describe("blocked safety identifier", () => {
 				),
 				allowedModels: [model],
 				sortOrder: index,
+				forwardSafetyIdentifier: options.forwardSafetyIdentifier ?? true,
 				config: {
 					baseUrl: `https://${provider}-${index}.example.com`,
 					...(provider === "azure" && {
@@ -85,6 +92,19 @@ describe("blocked safety identifier", () => {
 						useResponsesApi: "true",
 					}),
 				},
+			});
+		}
+		if (options.byok) {
+			await db.insert(tables.providerKey).values({
+				id: "byok-openai",
+				provider: "openai",
+				organizationId: "org-id",
+				...encryptProviderKeyForStorage(
+					["test", "byok"].join("-"),
+					"byok-openai",
+					"org-id",
+				),
+				baseUrl: "https://openai-byok.example.com",
 			});
 		}
 		await harness.setRoutingMetrics(model, "azure", { uptime: 100 });
@@ -222,6 +242,54 @@ describe("blocked safety identifier", () => {
 			.where(eq(tables.organization.id, "org-id"));
 		expect(org.status).toBe("active");
 	});
+
+	test("records one hit per organization per hour across instances", async () => {
+		await setup();
+		mockUpstreams("http", 403);
+
+		await (await request(false)).text();
+		await waitForPendingWork(5000);
+		// Another gateway instance has its own local window.
+		resetBlockedSafetyIdentifierReports();
+		await (await request(true)).text();
+		await waitForPendingWork(5000);
+		expect(await db.select().from(tables.childSafetyReviewHit)).toHaveLength(1);
+
+		// Once the fleet window lapses, the next block is recorded.
+		await redisClient.del(blockedSafetyIdentifierWindowKey("org-id"));
+		resetBlockedSafetyIdentifierReports();
+		await (await request(false)).text();
+		await waitForPendingWork(5000);
+		const cases = await db.select().from(tables.childSafetyReviewCase);
+		expect(cases).toHaveLength(1);
+		expect(cases[0].hitCount).toBe(2);
+	});
+
+	test.each([
+		["an organization key", { byok: true }],
+		[
+			"a managed key that forwards no identifier",
+			{ forwardSafetyIdentifier: false },
+		],
+	] as const)(
+		"opens no review case when the request used %s",
+		async (_label, options) => {
+			await setup(options);
+			const attempts = mockUpstreams("http", 403);
+			const warn = vi.spyOn(logger, "warn");
+
+			const text = await (await request(false)).text();
+			await waitForPendingWork(5000);
+
+			expect(attempts).toHaveLength(1);
+			expect(text).toContain(SAFETY_IDENTIFIER_BLOCKED_CODE);
+			expect(warn).toHaveBeenCalledWith(
+				"Upstream provider blocked the organization safety identifier",
+				expect.objectContaining({ sentSafetyIdentifier: false }),
+			);
+			expect(await db.select().from(tables.childSafetyReviewCase)).toEqual([]);
+		},
+	);
 
 	test("the Responses API returns the same error without fallback", async () => {
 		await setup();

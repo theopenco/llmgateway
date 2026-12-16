@@ -63,7 +63,11 @@ A blocked safety identifier (`hasBlockedSafetyIdentifierError`) is a
 `client_error` ahead of every status rule and never degrades key health: the
 identifier is per organization, so another key or provider would only evade the
 block. `reportBlockedSafetyIdentifier` queues a child-safety review case (review
-only, never a suspension), at most once per organization every 5 minutes.
+only, never a suspension) only when the attempt sent the organization's
+identifier (platform credential, forwarding on, `forwardsSafetyIdentifier`
+provider): a BYOK or custom endpoint can fake the error. It records at most one
+hit per organization per hour fleet-wide (Redis), so content-filter evidence
+stays in the case view.
 
 ## Content filter
 
