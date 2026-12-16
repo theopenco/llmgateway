@@ -4031,6 +4031,29 @@ export const googleModels = [
 		],
 	},
 	{
+		id: "lyria-4",
+		name: "Lyria 4",
+		description:
+			"Google's Lyria 4 music generation and editing model. Generates a full-length 48 kHz stereo song (MP3, up to 5 minutes) with vocals and lyrics from a text prompt via the /v1/audio/speech endpoint.",
+		family: "google",
+		output: ["audio"],
+		releasedAt: new Date("2026-12-15"),
+		providers: [
+			{
+				providerId: "google-ai-studio",
+				externalId: "lyria-4",
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0.1",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				musicGenerations: true,
+			},
+		],
+	},
+	{
 		id: "gemini-2.5-flash-native-audio-preview-12-2025",
 		name: "Gemini 2.5 Flash Native Audio Preview (12-2025)",
 		description:
