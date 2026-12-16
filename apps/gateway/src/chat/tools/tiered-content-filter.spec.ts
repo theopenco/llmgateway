@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import {
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+} from "@llmgateway/shared";
 
 import {
 	buildContentFilterShadowVerdict,
 	buildGatewayContentFilterEvaluation,
 	evaluateTieredContentFilter,
+	getContentFilterBlockMessage,
 	getLenientContentFilterScoreThreshold,
 	getStrictContentFilterScoreThreshold,
 	isContentFilterSampled,
@@ -684,5 +689,31 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		expect(
 			buildContentFilterShadowVerdict(plan, "openai", violation, false, 3),
 		).not.toHaveProperty("internalScope");
+	});
+});
+
+describe("getContentFilterBlockMessage", () => {
+	test("names child safety when it authorized the block", () => {
+		expect(getContentFilterBlockMessage({ blockGroups: null }, ["csam"])).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(
+			getContentFilterBlockMessage({ blockGroups: ["csam", "sexual"] }, [
+				"sexual",
+				"csam",
+			]),
+		).toBe(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE);
+	});
+
+	test("keeps the generic message when another group authorized the block", () => {
+		expect(
+			getContentFilterBlockMessage({ blockGroups: ["sexual"] }, [
+				"sexual",
+				"csam",
+			]),
+		).toBe(GATEWAY_CONTENT_FILTER_MESSAGE);
+		expect(getContentFilterBlockMessage({ blockGroups: null }, ["cyber"])).toBe(
+			GATEWAY_CONTENT_FILTER_MESSAGE,
+		);
 	});
 });

@@ -27,7 +27,10 @@ import {
 	startTieredContentFilter,
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterBlockMessage,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -110,7 +113,6 @@ import {
 	models as modelDefinitions,
 	resolveVertexTokenType,
 } from "@llmgateway/models";
-import { getGatewayContentFilterMessage } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -1340,7 +1342,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	};
 
 	if (tieredContentFilter?.evaluation.action === "blocked") {
-		const blockMessage = getGatewayContentFilterMessage(
+		const blockMessage = getContentFilterBlockMessage(
+			tieredContentFilterPlan,
 			tieredContentFilter.evaluation.matchedGroups,
 		);
 		const blocked = describeAttempt(attempt);

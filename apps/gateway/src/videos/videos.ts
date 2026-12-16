@@ -20,7 +20,10 @@ import {
 	type RoutingAttempt,
 } from "@/chat/tools/retry-with-fallback.js";
 import { startTieredContentFilter } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterBlockMessage,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { getAirsideRoutingSnapshot } from "@/lib/airside-routing-snapshot.js";
 import {
 	assertApiKeyWithinUsageLimits,
@@ -135,7 +138,6 @@ import {
 import {
 	buildVideoUsage,
 	type ContentFilterClassifier,
-	getGatewayContentFilterMessage,
 	getVideoProxyRedisKey,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
@@ -6253,7 +6255,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			}) ?? null;
 	}
 	if (contentFilterEvaluation?.action === "blocked") {
-		const blockMessage = getGatewayContentFilterMessage(
+		const blockMessage = getContentFilterBlockMessage(
+			contentFilterPlan,
 			contentFilterEvaluation.matchedGroups,
 		);
 		const endedAt = Date.now();

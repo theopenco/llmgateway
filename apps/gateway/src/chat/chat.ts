@@ -311,7 +311,7 @@ import {
 	type ContentFilterClassifier,
 	detectCodingAgentFromReferer,
 	detectCodingAgentFromTitle,
-	getGatewayContentFilterMessage,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getSupportedAgentsList,
 	isChatPlanModelAllowed,
 	isRecognizedCodingAgent,
@@ -520,7 +520,10 @@ import {
 	describeSmartRoutingSwitch,
 	selectSmartRoutingModel,
 } from "./tools/smart-routing-selection.js";
-import { resolveTieredContentFilterPlan } from "./tools/tiered-content-filter.js";
+import {
+	getContentFilterBlockMessage,
+	resolveTieredContentFilterPlan,
+} from "./tools/tiered-content-filter.js";
 import {
 	encodeChatMessages,
 	messageContentToString,
@@ -8040,11 +8043,13 @@ chat.openapi(completions, async (c) => {
 
 	if (contentFilterBlocked || tierContentFilterBlocked) {
 		// A child-safety block points to help resources; the env keyword filter has no groups.
-		const contentFilterMessage = getGatewayContentFilterMessage(
-			tierContentFilterBlocked
-				? tieredContentFilter?.evaluation.matchedGroups
-				: null,
-		);
+		const contentFilterMessage =
+			tierContentFilterBlocked && tieredContentFilter
+				? getContentFilterBlockMessage(
+						tieredContentFilterPlan,
+						tieredContentFilter.evaluation.matchedGroups,
+					)
+				: GATEWAY_CONTENT_FILTER_MESSAGE;
 		const contentFilterResponseId = `chatcmpl-${Date.now()}`;
 		const contentFilterCreated = Math.floor(Date.now() / 1000);
 

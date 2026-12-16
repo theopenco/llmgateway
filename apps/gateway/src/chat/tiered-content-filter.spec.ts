@@ -526,6 +526,26 @@ describe("tiered gateway content filter", () => {
 			},
 		);
 
+		test("keeps the generic message when another group authorized the block", async () => {
+			await harness.setContentFilterSettings({
+				providerIds: ["llmgateway"],
+				enforce: true,
+				blockGroups: ["sexual"],
+			});
+			moderation([
+				{
+					flagged: true,
+					category_scores: { sexual: 0.95, "sexual/minors": 0.02 },
+				},
+			]);
+			const res = await chat("tier-csam-other-group");
+			const json = await res.json();
+			expect(json.choices[0].finish_reason).toBe("content_filter");
+			expect(json.choices[0].message.content).toBe(
+				GATEWAY_CONTENT_FILTER_MESSAGE,
+			);
+		});
+
 		test("logs the child-safety message as the blocked content", async () => {
 			moderation(childSafety);
 			await chat("tier-csam-log");
