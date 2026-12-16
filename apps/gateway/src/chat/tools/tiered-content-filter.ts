@@ -67,6 +67,10 @@ export interface TieredContentFilterPlan {
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
+	/** Whether a request with images that fires a minor signal keeps its images. */
+	preserveFlaggedImages: boolean;
+	/** `sexual/minors` score, on any input, that counts as a minor signal. */
+	preserveImagesMinorsThreshold: number;
 	/** When a hit opens a child-safety review case; absent means the defaults. */
 	childSafetyReview?: ChildSafetyReviewSettings;
 }
@@ -234,6 +238,13 @@ export async function resolveTieredContentFilterPlan(
 		preserveFlaggedGroups: settings.preserveFlaggedGroups ?? [
 			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
 		],
+		// Optional: settings cached by the previous release lack these fields.
+		preserveFlaggedImages:
+			settings.preserveFlaggedImages ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			settings.preserveImagesMinorsThreshold ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveImagesMinorsThreshold,
 		// Optional: settings cached by the previous release lack this field.
 		childSafetyReview:
 			settings.childSafetyReview ??

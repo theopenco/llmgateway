@@ -49,6 +49,7 @@ import type {
 	EmailCategory,
 	NotificationCategory,
 } from "@llmgateway/shared/email-unsubscribe";
+import type { FlaggedPayloadImageHash } from "@llmgateway/shared/flagged-payload";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
 import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
@@ -5191,6 +5192,12 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		payloadBytes: integer().notNull(),
 		payloadTruncated: boolean().notNull().default(false),
 		imageCount: integer().notNull().default(0),
+		// SHA-256 and PDQ perceptual hash of each image, kept outside the
+		// ciphertext so hash lists can be re-matched later; never content.
+		imageHashes: jsonb().$type<FlaggedPayloadImageHash[]>(),
+		// AES-256-GCM over the FlaggedPayloadImages JSON: the image bytes,
+		// kept only when the request fired a minor signal.
+		imagesCiphertext: text(),
 		expiresAt: timestamp().notNull(),
 		reportedAt: timestamp(),
 		reportReference: text(),
@@ -5611,6 +5618,7 @@ export const platformAuditLogActions = [
 	// Trust & safety access to preserved content filter payloads.
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
+	"content_filter_flagged_payload.view_image",
 	"content_filter_flagged_payload.report",
 	// Child-safety review cases: opened by the gateway, decided by reviewers.
 	"child_safety_review.case_opened",
@@ -5648,6 +5656,8 @@ export interface FlaggedPayloadAuditMetadata {
 	reportReference?: string;
 	/** Legal hold end the report placed or kept on the organization. */
 	legalHoldUntil?: string;
+	/** Image viewed, by its position among the request's images. */
+	imageIndex?: number;
 }
 
 /** Metadata of an `organization.legal_hold.extend` entry. */

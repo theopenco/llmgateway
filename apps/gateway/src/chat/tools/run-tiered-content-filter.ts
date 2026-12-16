@@ -48,16 +48,6 @@ export async function startTieredContentFilter(
 			...options,
 			signal,
 		});
-		if (outcome) {
-			// Detached: never delays or fails the request.
-			preserveFlaggedContentFilterPayload({
-				plan,
-				evaluation: outcome.evaluation,
-				messages: options.messages,
-				context,
-				origin: options.origin,
-			});
-		}
 		if (outcome?.evaluation.violation) {
 			logger.debug("gateway_content_filter_tier", {
 				requestId: context.requestId,
@@ -121,10 +111,20 @@ export async function startTieredContentFilter(
 			}))
 		: { outcome: null, pending: track(run(undefined)) };
 
-	// Shadow verdicts count too: a hit can need two classifiers to agree.
+	// Shadow verdicts count too: a hit can need two classifiers to agree, and
+	// a shadow's minor signal keeps a request's images.
 	void (started.pending ?? Promise.resolve(started.outcome))
 		.then((outcome) => {
 			if (outcome) {
+				// Detached: never delays or fails the request.
+				preserveFlaggedContentFilterPayload({
+					plan,
+					evaluation: outcome.evaluation,
+					checks: outcome.results,
+					messages: options.messages,
+					context,
+					origin: options.origin,
+				});
 				reviewChildSafetyHit({
 					plan,
 					checks: outcome.results,
@@ -134,9 +134,13 @@ export async function startTieredContentFilter(
 			}
 		})
 		.catch((error: unknown) => {
-			logger.error("Child-safety review check failed", toError(error), {
-				requestId: context.requestId,
-			});
+			logger.error(
+				"Flagged payload or child-safety check failed",
+				toError(error),
+				{
+					requestId: context.requestId,
+				},
+			);
 		});
 	return started;
 }

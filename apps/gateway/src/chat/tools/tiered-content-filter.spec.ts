@@ -152,6 +152,8 @@ describe("resolveTieredContentFilterPlan", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: true,
+			preserveImagesMinorsThreshold: 0.9,
 			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 		});
 	});
@@ -574,6 +576,8 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		csamScoreThreshold: 0.01,
 		preserveFlaggedPayloads: true,
 		preserveFlaggedGroups: ["csam" as const, "sexual" as const],
+		preserveFlaggedImages: true,
+		preserveImagesMinorsThreshold: 0.9,
 	};
 	const violation = {
 		violation: true,

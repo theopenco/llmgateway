@@ -118,8 +118,44 @@ describe("admin content filter settings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: true,
+			preserveImagesMinorsThreshold: 0.9,
 			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 		});
+	});
+
+	test("keeps the flagged image settings when a save omits them", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+
+		expect(
+			(
+				await save({
+					preserveFlaggedImages: false,
+					preserveImagesMinorsThreshold: 0.6,
+				})
+			).status,
+		).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject({
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.6,
+		});
+		// Floored like the child-safety thresholds.
+		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
+			400,
+		);
 	});
 
 	test("keeps the DevPass providers when a save omits them", async () => {

@@ -35,6 +35,8 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: true,
+			preserveImagesMinorsThreshold: 0.9,
 			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
@@ -70,6 +72,8 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: true,
+			preserveImagesMinorsThreshold: 0.9,
 			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 		});
 	});
@@ -121,6 +125,7 @@ describe("EU content filter settings", () => {
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,
+		preserveFlaggedImages: false,
 	};
 
 	test("defaults to off with the internal classifier only", () => {

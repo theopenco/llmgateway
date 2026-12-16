@@ -326,6 +326,7 @@ export {
 } from "./content-filter.js";
 
 export {
+	CHILD_SAFETY_MIN_THRESHOLD,
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
 	childSafetyReviewSettingsSchema,
