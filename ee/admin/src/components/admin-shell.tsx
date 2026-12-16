@@ -9,6 +9,7 @@ import {
 	Building2,
 	Cpu,
 	Eye,
+	Flag,
 	FlaskConical,
 	Gauge,
 	GitMerge,
@@ -217,6 +218,12 @@ const navItems: NavItem[] = [
 		label: "Content Filter",
 		icon: ShieldCheck,
 		match: "exact",
+	},
+	{
+		href: "/abuse-reports",
+		label: "Abuse Reports",
+		icon: Flag,
+		match: "prefix",
 	},
 	{ href: "/settings", label: "Settings", icon: Settings, match: "exact" },
 ];

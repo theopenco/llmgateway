@@ -9,7 +9,7 @@ description: "How LLM Gateway collects, uses, shares, and protects your data: co
 # Privacy Policy
 
 **Effective Date:** October 21, 2025  
-**Last Updated:** December 9, 2026
+**Last Updated:** December 15, 2026
 
 LLM Gateway (“we”, “our”, or “us”) provides a unified AI gateway platform that enables users to connect, manage, and analyze AI models across multiple providers. This Privacy Policy explains how we collect, use, share, and protect personal information when you use our website, APIs, SDKs, dashboards, and related services (collectively, the “Service”).
 
@@ -225,6 +225,8 @@ We may update this Privacy Policy periodically. The latest version will always b
 ---
 
 ## 14. Contact Us
+
+To report abuse of the Service, use our [Report Abuse page](https://llmgateway.io/report-abuse). We store what you submit, any email address you choose to give, and your IP address and browser user agent, to investigate the report and prevent spam.
 
 If you have any questions about this Privacy Policy or your data, or wish to exercise your rights, contact us at:  
 📧 **[contact@llmgateway.io](mailto:contact@llmgateway.io)**  

@@ -6,6 +6,7 @@ import { db } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 
 import { activity } from "./activity.js";
+import { adminAbuseReports } from "./admin-abuse-reports.js";
 import { adminAirsideCertification } from "./admin-airside-certification.js";
 import { adminAirsidePayouts } from "./admin-airside-payouts.js";
 import { adminAirside } from "./admin-airside.js";
@@ -122,6 +123,7 @@ routes.route("/admin", adminContentFilterErrors);
 routes.route("/admin", adminContentFilterClassifiers);
 routes.route("/admin", adminContentFilterScores);
 routes.route("/admin", adminFlaggedPayloads);
+routes.route("/admin", adminAbuseReports);
 routes.route("/admin", adminInternalClassifierChecks);
 routes.route("/admin", adminLimitHits);
 routes.route("/admin", adminLoad);

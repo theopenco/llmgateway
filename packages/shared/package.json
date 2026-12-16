@@ -11,6 +11,11 @@
 			"import": "./dist/marketing.js",
 			"default": "./dist/marketing.js"
 		},
+		"./abuse-report": {
+			"types": "./dist/abuse-report.d.ts",
+			"import": "./dist/abuse-report.js",
+			"default": "./dist/abuse-report.js"
+		},
 		"./account-block": {
 			"types": "./dist/account-block.d.ts",
 			"import": "./dist/account-block.js",

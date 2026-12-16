@@ -9,7 +9,7 @@ description: "Terms of Use for LLM Gateway: account eligibility, billing and cre
 # Terms of Use
 
 **Effective Date:** June 11, 2026  
-**Last Updated:** December 9, 2026
+**Last Updated:** December 15, 2026
 
 Welcome to **LLM Gateway** (“we”, “our”, or “us”), operated by **Polar Lights LLC**, 16192 Coastal Highway, Lewes, DE 19958, United States. These Terms of Use (“Terms”) form a binding legal agreement between you (“you” or “Customer”) and LLM Gateway and govern your access to and use of the LLM Gateway platform, including our website **[llmgateway.io](https://llmgateway.io)**, APIs, SDKs, dashboards, and any related products or services (collectively, the “Service”).
 
@@ -123,6 +123,8 @@ You are solely responsible for your use of the Service and any content you submi
 - **Deletion:** we generally delete copies automatically after **90 days**. A copy we report to the National Center for Missing & Exploited Children (NCMEC) is kept for **one year after the report**, as 18 U.S.C. § 2258A requires. We may keep a copy longer where the law requires it, or where reasonably necessary to investigate abuse, to protect the Service, our AI providers, or others from harm, or to establish, exercise, or defend legal claims. This applies even if you delete your account.
 
 **Reporting.** We report apparent child sexual abuse material to NCMEC, which may make it available to law enforcement. We may report other unlawful activity, such as cyber attacks, credible threats of violence, terrorism, or fraud, to law enforcement where the law requires or permits, and we may share request identifiers and account information with the AI provider whose model served a request to investigate abuse it reports to us or we report to it. We may make these reports, and preserve related account information, without notice to you.
+
+**Reporting abuse to us.** Anyone can report abuse of the Service, such as child safety concerns, other illegal content, fraud, or cyber abuse, on our [Report Abuse page](https://llmgateway.io/report-abuse). We review every report and prioritize child safety reports.
 
 **Classifier errors.** Automated classifiers make mistakes: a flag alone is not a finding that you violated these Terms.
 

@@ -121,6 +121,15 @@ every response. A subscriber's plan margin stays visible, since it is the plan
 price minus usage support already sees. Request payloads in logs are shown
 unmodified.
 
+## Abuse reports
+
+The UI's public `/report-abuse` page stores each report and lists it under
+**Abuse Reports** in the admin dashboard, child safety reports first. Only
+full-access admins can open the queue, and every list, view, and status or notes
+change is written to the platform audit log. Set `ABUSE_REPORT_EMAIL` on the API
+service to the inbox that is emailed about every new report; without it, reports
+are still stored and the API logs an error.
+
 ## Gateway during database outages
 
 The gateway keeps a stale copy of the API keys, projects, organizations, and
