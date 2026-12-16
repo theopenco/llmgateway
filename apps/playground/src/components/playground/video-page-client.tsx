@@ -60,6 +60,8 @@ import {
 	isKling45Preview,
 	buildAnimePrompt,
 	type AnimeShot,
+	KLING_PREVIEW_FRAME_TYPES,
+	KLING_PREVIEW_FRAME_ERROR,
 } from "@/lib/video-gen";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
@@ -864,6 +866,17 @@ export default function VideoPageClient({
 				return;
 			}
 
+			if (
+				!draft &&
+				selectedModels.some(isKling45Preview) &&
+				[frameInputs.start, frameInputs.end].some(
+					(image) =>
+						image && !KLING_PREVIEW_FRAME_TYPES.includes(image.mediaType),
+				)
+			) {
+				toast.error(KLING_PREVIEW_FRAME_ERROR);
+				return;
+			}
 			if (!draft && someModelsRequireImage && !frameInputs.start) {
 				toast.error(
 					"Selected model requires an input image. Please add a start frame.",

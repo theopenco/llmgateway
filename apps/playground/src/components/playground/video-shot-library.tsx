@@ -63,13 +63,18 @@ export function VideoShotLibrary({
 	const script = buildAnimePrompt(shot, duration, audio, hasFrame);
 	const [intro, ...beats] = script.split("\n");
 	const shuffle = () => setIdeas(sampleSuggestions(videoStudioSuggestions, 6));
-	const handleUseFrame = async () => {
+	const handleUseFrame = async (event: React.MouseEvent<HTMLButtonElement>) => {
+		const button = event.currentTarget;
 		setLoading(true);
 		try {
 			const image = await loadFirstFrame(shot);
-			onUse(shot, image);
+			if (button.isConnected) {
+				onUse(shot, image);
+			}
 		} catch {
-			toast.error("Could not load this frame. Try the prompt instead.");
+			if (button.isConnected) {
+				toast.error("Could not load this frame. Try the prompt instead.");
+			}
 		} finally {
 			setLoading(false);
 		}

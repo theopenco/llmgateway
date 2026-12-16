@@ -18,6 +18,7 @@ import {
 	useState,
 	type RefObject,
 } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -47,6 +48,9 @@ import {
 	type VideoOrientation,
 	type VideoResolution,
 	type VideoSize,
+	KLING_PREVIEW_FRAME_TYPES,
+	KLING_PREVIEW_FRAME_ERROR,
+	isKling45Preview,
 } from "@/lib/video-gen";
 
 interface VideoControlsProps {
@@ -246,9 +250,15 @@ export function VideoControls({
 				? "frame-end"
 				: "frame-start";
 
+	const restrictFrameType = selectedModels.some(isKling45Preview);
 	const addImageFile = useCallback(
 		(file: File, explicitTarget?: UploadTarget) => {
 			if (!canAcceptInput || !file.type.startsWith("image/")) {
+				return;
+			}
+
+			if (restrictFrameType && !KLING_PREVIEW_FRAME_TYPES.includes(file.type)) {
+				toast.error(KLING_PREVIEW_FRAME_ERROR);
 				return;
 			}
 
@@ -318,6 +328,7 @@ export function VideoControls({
 			canUseFrameInputs,
 			canUseReferenceInputs,
 			defaultUploadTarget,
+			restrictFrameType,
 			setFrameInputs,
 			setReferenceImages,
 			setReferenceVideos,
@@ -607,7 +618,9 @@ export function VideoControls({
 				<input
 					ref={fileInputRef}
 					type="file"
-					accept={allowFrameOnly ? "image/png,image/jpeg" : "image/*"}
+					accept={
+						restrictFrameType ? KLING_PREVIEW_FRAME_TYPES.join(",") : "image/*"
+					}
 					className="hidden"
 					onChange={handleFileSelect}
 				/>
