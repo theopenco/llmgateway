@@ -169,6 +169,7 @@ interface ScanOptions {
 	images: RequestImage[];
 	/** More images than were screened. */
 	overflow: boolean;
+	direction: "input" | "output";
 	settings: ImageSafetySettings;
 	organization: TieredContentFilterOrg;
 	context: GatewayContentFilterContext;
@@ -238,7 +239,7 @@ async function scan(options: ScanOptions): Promise<ImageSafetyOutcome> {
 				requestId: context.requestId,
 				organizationId: context.organizationId,
 				region: isEuGatewayMode() ? "eu" : "us",
-				direction: "input",
+				direction: options.direction,
 				lowTrust: await Promise.race([
 					lowTrust,
 					sleep(TIER_LOOKUP_GRACE_MS, true),
@@ -300,7 +301,12 @@ export function isImageSafetyActive(settings: ContentFilterSettings): boolean {
  * `imagesCleared` gates the general classifiers.
  */
 export function startImageSafetyScan(options: {
+	/** The images to screen are read from these messages. */
 	messages: BaseMessage[];
+	/** Request images, or images a model generated. Defaults to input. */
+	direction?: "input" | "output";
+	/** What a finding preserves; defaults to `messages`. */
+	preserveMessages?: BaseMessage[];
 	settings: ContentFilterSettings;
 	organization: TieredContentFilterOrg & { plan: string | null };
 	context: GatewayContentFilterContext;
@@ -323,6 +329,7 @@ export function startImageSafetyScan(options: {
 		scan({
 			images,
 			overflow: all.length > images.length,
+			direction: options.direction ?? "input",
 			settings: imageSafety,
 			organization: options.organization,
 			context: options.context,
@@ -450,7 +457,7 @@ function recordImageSafetyFinding(
 					categoryScores,
 					matchedInputTypes: ["image"],
 				},
-				messages: options.messages,
+				messages: options.preserveMessages ?? options.messages,
 				context,
 				origin,
 				groups: ["csam"],
@@ -489,6 +496,7 @@ async function openImageSafetyCase(
 			score: findingScore(result),
 			details: {
 				action: result.action,
+				direction: options.direction ?? "input",
 				images: result.images
 					.filter((image) => image.verdict !== "clear")
 					.map((image) => ({

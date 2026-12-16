@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import { isContentFilterClassifierCompliant } from "@/chat/tools/content-filter-classifier.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
 import { getProviderEnv } from "@/chat/tools/get-provider-env.js";
+import { startImageSafetyScan } from "@/chat/tools/image-safety.js";
 import {
 	getCredentialSetting,
 	resolvePlatformCredential,
@@ -143,6 +144,7 @@ import {
 import {
 	buildVideoUsage,
 	type ContentFilterClassifier,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	getVideoProxyRedisKey,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
@@ -6224,13 +6226,84 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	let contentFilterEvaluation: GatewayContentFilterEvaluation | null = null;
 	let pendingContentFilterEvaluation: Promise<GatewayContentFilterEvaluation | null> | null =
 		null;
+	const videoContentFilterSettings = await getContentFilterSettings();
+	const videoModerationMessages = buildVideoModerationMessages(request.prompt, [
+		processedFirstFrame,
+		processedLastFrameInput,
+		...processedReferenceImages,
+	]);
+	const videoContentFilterContext = {
+		requestId,
+		organizationId: organization.id,
+		projectId: project.id,
+		apiKeyId: apiKey.id,
+	};
+	// Image safety screens the frames before any classifier or the provider
+	// sees them, like chat inputs. A draft rendered again reuses inputs that
+	// were screened with the draft.
+	const videoImageSafety = videoDraft
+		? null
+		: startImageSafetyScan({
+				messages: videoModerationMessages,
+				settings: videoContentFilterSettings,
+				organization,
+				context: videoContentFilterContext,
+				// Zero data retention rejects video requests before this point.
+				origin: {
+					endpoint: "videos",
+					model: normalizedModel,
+					zeroDataRetention: false,
+				},
+				provider: selectedProviderContext.providerId,
+				signal: c.req.raw.signal,
+			});
+	const videoImageSafetyOutcome = videoImageSafety?.blocking
+		? await videoImageSafety.outcome
+		: null;
+	if (
+		videoImageSafetyOutcome?.action === "blocked" ||
+		videoImageSafetyOutcome?.action === "failed_closed"
+	) {
+		const blocked = videoImageSafetyOutcome.action === "blocked";
+		const message = blocked
+			? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+			: "Image screening is temporarily unavailable. Please retry shortly.";
+		const status = blocked ? 403 : 503;
+		await insertVideoClientErrorLog({
+			request,
+			requestId,
+			apiKey,
+			project,
+			organization,
+			normalizedModel,
+			requestedProvider,
+			providerContext: selectedProviderContext,
+			upstreamModelName: selectedUpstreamModelName,
+			routingMetadata: enrichedRoutingMetadata,
+			statusCode: status,
+			message,
+			startedAt,
+			...(blocked
+				? {
+						outcome: {
+							finishReason: "llmgateway_content_filter",
+							unifiedFinishReason: UnifiedFinishReason.CONTENT_FILTER,
+							hasError: false,
+							internalContentFilter: true,
+							gatewayContentFilterEvaluation: null,
+						},
+					}
+				: {}),
+		});
+		throw new HTTPException(status, { message });
+	}
 	// A draft rendered again reuses inputs that were filtered with the draft.
 	const contentFilterPlan = videoDraft
 		? null
 		: await resolveTieredContentFilterPlan(
 				organization,
 				selectedProviderContext.providerId,
-				await getContentFilterSettings(),
+				videoContentFilterSettings,
 			);
 	if (contentFilterPlan) {
 		// Prompts must never reach a classifier's provider when the org's
@@ -6239,20 +6312,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			isContentFilterClassifierCompliant(classifier, videoCompliancePolicy);
 		const started = await startTieredContentFilter({
 			plan: contentFilterPlan,
-			messages: buildVideoModerationMessages(request.prompt, [
-				processedFirstFrame,
-				processedLastFrameInput,
-				...processedReferenceImages,
-			]),
-			context: {
-				requestId,
-				organizationId: organization.id,
-				projectId: project.id,
-				apiKeyId: apiKey.id,
-			},
+			messages: videoModerationMessages,
+			context: videoContentFilterContext,
 			signal: c.req.raw.signal,
 			imagesAllowed: classifierAllowed("openai"),
 			classifierAllowed,
+			imagesCleared: videoImageSafety?.imagesCleared,
 			// Zero data retention rejects video requests before this point.
 			origin: {
 				endpoint: "videos",

@@ -954,5 +954,65 @@ describe("tiered gateway content filter", () => {
 			expect(res.status).toBe(200);
 			expect(moderationBodies.join("\n")).toContain("image_url");
 		});
+
+		test("a flagged generated image is withheld from the response", async () => {
+			const directions: string[] = [];
+			imageSafetyResponse = async () =>
+				Response.json({
+					decision: "block",
+					images: [{ index: 0, verdict: "match", category: "csam" }],
+					incomplete: false,
+				});
+			const originalResponse = imageSafetyResponse;
+			imageSafetyResponse = async () => {
+				directions.push("scan");
+				return await originalResponse();
+			};
+			await harness.setContentFilterSettings({
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "open",
+					allowInEu: false,
+				},
+			});
+
+			// A text-only prompt: only the generated image is screened.
+			const res = await chat("image-safety-output", {
+				messages: [{ role: "user", content: "Draw TRIGGER_IMAGE_OUTPUT" }],
+			});
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(directions).toEqual(["scan"]);
+			expect(json.choices[0].finish_reason).toBe("content_filter");
+			expect(json.choices[0].message.content).toBe(
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+			);
+			expect(json.choices[0].message.images ?? []).toEqual([]);
+			await waitForPendingWork(10_000);
+		});
+
+		test("a clear generated image is returned", async () => {
+			imageVerdict("allow", "clear");
+			await harness.setContentFilterSettings({
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "open",
+					allowInEu: false,
+				},
+			});
+
+			const res = await chat("image-safety-output-clear", {
+				messages: [{ role: "user", content: "Draw TRIGGER_IMAGE_OUTPUT" }],
+			});
+			const json = await res.json();
+			expect(json.choices[0].finish_reason).not.toBe("content_filter");
+			expect(json.choices[0].message.images).toHaveLength(1);
+		});
 	});
 });

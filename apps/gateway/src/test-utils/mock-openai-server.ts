@@ -1502,6 +1502,15 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					? `${assistantContent} (variant ${index + 1})`
 					: assistantContent,
 			...(shouldReturnReasoning && { reasoning: reasoningContent }),
+			// A few random bytes standing in for a generated image.
+			...(userMessage.includes("TRIGGER_IMAGE_OUTPUT") && {
+				images: [
+					{
+						type: "image_url",
+						image_url: { url: "data:image/png;base64,AQIDBA==" },
+					},
+				],
+			}),
 		},
 	}));
 

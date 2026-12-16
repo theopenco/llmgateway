@@ -16496,6 +16496,42 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	// Generated images are screened like inputs before they are returned. A
+	// blocked or unscreenable image is withheld; the generation is still billed.
+	let generatedImagesWithheld = false;
+	if (convertedImages && convertedImages.length > 0) {
+		const outputScan = startImageSafetyScan({
+			messages: [{ role: "assistant", content: convertedImages }],
+			direction: "output",
+			preserveMessages: [
+				...(messages as BaseMessage[]),
+				{ role: "assistant", content: convertedImages },
+			],
+			settings: imageSafetySettings,
+			organization,
+			context: contentFilterContext,
+			origin: {
+				endpoint: "chat",
+				model: usedInternalModel,
+				zeroDataRetention: zeroDataRetentionEnabled,
+			},
+			provider: usedProvider,
+			signal: c.req.raw.signal,
+		});
+		const outputSafety = outputScan?.blocking ? await outputScan.outcome : null;
+		if (
+			outputSafety?.action === "blocked" ||
+			outputSafety?.action === "failed_closed"
+		) {
+			generatedImagesWithheld = true;
+			convertedImages = [];
+			content =
+				outputSafety.action === "blocked"
+					? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+					: "The generated image could not be screened and was withheld. Please retry shortly.";
+		}
+	}
+
 	// Estimate tokens if not provided by the API
 	const estimatedTokens = estimateTokens(
 		transportProvider,
@@ -16694,6 +16730,15 @@ chat.openapi(completions, async (c) => {
 		transportProvider,
 		searchResults,
 	);
+	if (generatedImagesWithheld && transformedResponse.choices?.[0]) {
+		// Some providers' replies pass through with their own image field.
+		const choice = transformedResponse.choices[0];
+		choice.finish_reason = "content_filter";
+		if (choice.message) {
+			delete choice.message.images;
+			choice.message.content = content;
+		}
+	}
 	// Attach opaque reasoning payloads (e.g. OpenAI encrypted reasoning) to the
 	// assistant message so clients can replay them on later turns to preserve
 	// reasoning across calls without stored responses.
