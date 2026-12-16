@@ -311,7 +311,7 @@ import {
 	type ContentFilterClassifier,
 	detectCodingAgentFromReferer,
 	detectCodingAgentFromTitle,
-	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getGatewayContentFilterMessage,
 	getSupportedAgentsList,
 	isChatPlanModelAllowed,
 	isRecognizedCodingAgent,
@@ -8039,6 +8039,12 @@ chat.openapi(completions, async (c) => {
 	};
 
 	if (contentFilterBlocked || tierContentFilterBlocked) {
+		// A child-safety block points to help resources; the env keyword filter has no groups.
+		const contentFilterMessage = getGatewayContentFilterMessage(
+			tierContentFilterBlocked
+				? tieredContentFilter?.evaluation.matchedGroups
+				: null,
+		);
 		const contentFilterResponseId = `chatcmpl-${Date.now()}`;
 		const contentFilterCreated = Math.floor(Date.now() / 1000);
 
@@ -8074,8 +8080,8 @@ chat.openapi(completions, async (c) => {
 						c.req.header("x-debug") === "true",
 						c.req.header("user-agent"),
 					),
-					content: GATEWAY_CONTENT_FILTER_MESSAGE,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					content: contentFilterMessage,
+					responseSize: contentFilterMessage.length,
 					finishReason: "llmgateway_content_filter",
 					unifiedFinishReason: "content_filter",
 					internalContentFilter: true,
@@ -8123,7 +8129,7 @@ chat.openapi(completions, async (c) => {
 							index: 0,
 							delta: {
 								role: "assistant",
-								content: GATEWAY_CONTENT_FILTER_MESSAGE,
+								content: contentFilterMessage,
 							},
 							finish_reason: "content_filter",
 						},
@@ -8147,7 +8153,7 @@ chat.openapi(completions, async (c) => {
 					index: 0,
 					message: {
 						role: "assistant",
-						content: GATEWAY_CONTENT_FILTER_MESSAGE,
+						content: contentFilterMessage,
 					},
 					finish_reason: "content_filter",
 				},

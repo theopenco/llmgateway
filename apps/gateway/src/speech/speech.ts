@@ -110,7 +110,7 @@ import {
 	models as modelDefinitions,
 	resolveVertexTokenType,
 } from "@llmgateway/models";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
+import { getGatewayContentFilterMessage } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -1340,6 +1340,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	};
 
 	if (tieredContentFilter?.evaluation.action === "blocked") {
+		const blockMessage = getGatewayContentFilterMessage(
+			tieredContentFilter.evaluation.matchedGroups,
+		);
 		const blocked = describeAttempt(attempt);
 		try {
 			await insertLog(
@@ -1354,7 +1357,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					duration: Date.now() - requestStartedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					responseSize: blockMessage.length,
 					content: null,
 					reasoningContent: null,
 					finishReason: "llmgateway_content_filter",
@@ -1371,7 +1374,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					errorDetails: {
 						statusCode: 403,
 						statusText: "Forbidden",
-						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+						responseText: blockMessage,
 					},
 					inputCost: 0,
 					outputCost: 0,
@@ -1398,7 +1401,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				error: toError(error),
 			});
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	let streamingResponse = false;

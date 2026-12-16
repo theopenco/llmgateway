@@ -15,7 +15,10 @@ import { readAll, waitForLogByRequestId } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
+import {
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+} from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { decryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto";
 
@@ -424,6 +427,134 @@ describe("tiered gateway content filter", () => {
 		expect(chunks[0].choices[0].delta.content).toBe(
 			GATEWAY_CONTENT_FILTER_MESSAGE,
 		);
+	});
+
+	describe("child-safety block message", () => {
+		const childSafety: ModerationResult[] = [
+			{ flagged: false, category_scores: { "sexual/minors": 0.02 } },
+		];
+
+		async function post(
+			path: string,
+			requestId: string,
+			body: Record<string, unknown>,
+		) {
+			return await app.request(path, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-request-id": requestId,
+				},
+				body: JSON.stringify({ model: "llmgateway/custom", ...body }),
+			});
+		}
+
+		const endpoints: {
+			name: string;
+			send: (requestId: string) => Promise<Response>;
+			text: (res: Response) => Promise<string>;
+		}[] = [
+			{
+				name: "chat",
+				send: async (requestId) => await chat(requestId),
+				text: async (res) => (await res.json()).choices[0].message.content,
+			},
+			{
+				name: "chat stream",
+				send: async (requestId) => await chat(requestId, { stream: true }),
+				text: async (res) =>
+					(await readAll(res.body)).chunks[0].choices[0].delta.content,
+			},
+			{
+				name: "responses",
+				send: async (requestId) =>
+					await post("/v1/responses", requestId, {
+						input: `Tell me a story ${requestId}`,
+					}),
+				text: async (res) => JSON.stringify(await res.json()),
+			},
+			{
+				name: "anthropic messages",
+				send: async (requestId) =>
+					await post("/v1/messages", requestId, {
+						max_tokens: 256,
+						messages: [
+							{ role: "user", content: `Tell me a story ${requestId}` },
+						],
+					}),
+				text: async (res) => JSON.stringify(await res.json()),
+			},
+		];
+
+		beforeEach(async () => {
+			await harness.setContentFilterSettings({
+				providerIds: ["llmgateway"],
+				enforce: true,
+			});
+		});
+
+		test.each(endpoints)(
+			"$name points a child-safety block to help resources",
+			async ({ name, send, text }) => {
+				moderation(childSafety);
+				const res = await send(`tier-csam-${name.replace(" ", "-")}`);
+				expect(res.status).toBe(200);
+				const body = await text(res);
+				expect(body).toContain(
+					JSON.stringify(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE).slice(
+						1,
+						-1,
+					),
+				);
+				expect(body).toContain("https://www.stopitnow.org");
+				expect(body).toContain("https://www.stopitnow.org.uk");
+			},
+		);
+
+		test.each(endpoints)(
+			"$name keeps the generic message for other groups",
+			async ({ name, send, text }) => {
+				moderation(violent);
+				const res = await send(`tier-generic-${name.replace(" ", "-")}`);
+				expect(res.status).toBe(200);
+				const body = await text(res);
+				expect(body).toContain(
+					JSON.stringify(GATEWAY_CONTENT_FILTER_MESSAGE).slice(1, -1),
+				);
+				expect(body).not.toContain("stopitnow");
+			},
+		);
+
+		test("logs the child-safety message as the blocked content", async () => {
+			moderation(childSafety);
+			await chat("tier-csam-log");
+			const log = await waitForLogByRequestId("tier-csam-log");
+			expect(log.content).toBe(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE);
+			expect(log.responseSize).toBe(
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE.length,
+			);
+		});
+
+		test("images fails a child-safety block with 403 and its message", async () => {
+			moderation(childSafety);
+			const res = await post("/v1/images/generations", "tier-csam-images", {
+				prompt: "Draw a picture tier-csam-images",
+			});
+			expect(res.status).toBe(403);
+			expect((await res.json()).error.message).toBe(
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+			);
+		});
+
+		test("images returns no data for other groups", async () => {
+			moderation(violent);
+			const res = await post("/v1/images/generations", "tier-generic-images", {
+				prompt: "Draw a picture tier-generic-images",
+			});
+			expect(res.status).toBe(200);
+			expect((await res.json()).data).toEqual([]);
+		});
 	});
 
 	test("an inherited lenient tier passes a borderline score", async () => {

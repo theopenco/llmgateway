@@ -135,7 +135,7 @@ import {
 import {
 	buildVideoUsage,
 	type ContentFilterClassifier,
-	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getGatewayContentFilterMessage,
 	getVideoProxyRedisKey,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
@@ -6253,6 +6253,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			}) ?? null;
 	}
 	if (contentFilterEvaluation?.action === "blocked") {
+		const blockMessage = getGatewayContentFilterMessage(
+			contentFilterEvaluation.matchedGroups,
+		);
 		const endedAt = Date.now();
 		const logBlocked = async (
 			evaluation: GatewayContentFilterEvaluation | null,
@@ -6269,7 +6272,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				upstreamModelName: selectedUpstreamModelName,
 				routingMetadata: enrichedRoutingMetadata,
 				statusCode: 403,
-				message: GATEWAY_CONTENT_FILTER_MESSAGE,
+				message: blockMessage,
 				startedAt,
 				endedAt,
 				outcome: {
@@ -6296,7 +6299,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		} else {
 			await logBlocked(contentFilterEvaluation);
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	const routingAttempts: RoutingAttempt[] = [];
