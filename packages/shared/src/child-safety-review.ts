@@ -11,7 +11,7 @@ export const CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE =
 	"This organization is suspended pending a review under our Terms of Use. Please contact support.";
 
 /** Hosted service only: self-hosted deployments opt in from the admin settings. */
-function isHostedService(): boolean {
+export function isHostedService(): boolean {
 	return typeof process !== "undefined" && process.env.HOSTED === "true";
 }
 
