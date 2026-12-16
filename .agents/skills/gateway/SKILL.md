@@ -62,7 +62,8 @@ raise the misclassification risk and confirm first.
 A blocked safety identifier (`hasBlockedSafetyIdentifierError`) is a
 `client_error` ahead of every status rule and never degrades key health: the
 identifier is per organization, so another key or provider would only evade the
-block.
+block. `reportBlockedSafetyIdentifier` queues a child-safety review case (review
+only, never a suspension), at most once per organization every 5 minutes.
 
 ## Content filter
 

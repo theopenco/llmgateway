@@ -91,6 +91,7 @@ import {
 	createUpstreamClientRequestId,
 	providerKeyLabel,
 	readProviderKey,
+	getDecisionWireFormat,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import {
@@ -105,7 +106,7 @@ import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
 import type { ServerTypes } from "@/vars.js";
-import type { RoutingMetadata } from "@llmgateway/actions";
+import type { DecisionWireFormat, RoutingMetadata } from "@llmgateway/actions";
 import type { ApiOrigin, InferSelectModel, tables } from "@llmgateway/db";
 import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
@@ -113,23 +114,6 @@ import type { Context } from "hono";
 
 /** Deadline for loading remote request input, such as image downloads. */
 const LOAD_BODY_TIMEOUT_MS = 30_000;
-
-/**
- * The wire format a decision mapping speaks upstream. OpenAI, Azure's OpenAI
- * models and every Airside carrier serve the OpenAI-compatible Decisions API;
- * TypeSafe and Azure's Microsoft-Decision-1 speak TypeSafe's System One.
- */
-export type DecisionWireFormat = "openai" | "system-one";
-
-function staticDecisionWireFormat(
-	providerId: string,
-	model: ModelDefinition,
-): DecisionWireFormat {
-	return providerId === "openai" ||
-		(providerId === "azure" && model.family === "openai")
-		? "openai"
-		: "system-one";
-}
 
 interface DecisionMappingMatch {
 	mapping: ProviderModelMapping;
@@ -211,7 +195,7 @@ function staticDecisionCandidates(
 				mapping: candidate,
 				modelDef: model,
 				modelDefId: model.id,
-				wireFormat: staticDecisionWireFormat(candidate.providerId, model),
+				wireFormat: getDecisionWireFormat(candidate.providerId, model.family),
 				airside: false,
 			});
 		}
@@ -319,17 +303,22 @@ const ESTIMATED_TOKENS_PER_IMAGE = 765;
  */
 export function estimateInputTokens(body: Record<string, unknown>): number {
 	let images = 0;
-	const text = JSON.stringify(body, (key, value: unknown) => {
-		// `image_url` on the OpenAI shape, `data_base64` on a System One asset.
-		if (
-			(key === "image_url" || key === "data_base64") &&
-			typeof value === "string"
-		) {
-			images++;
-			return "";
-		}
-		return value;
-	});
+	const text = JSON.stringify(
+		body,
+		function (this: Record<string, unknown>, key, value: unknown) {
+			// `image_url` on the OpenAI shape, `data_base64` on a System One asset.
+			if (
+				(key === "image_url" ||
+					key === "data_base64" ||
+					(key === "data" && typeof this.mime_type === "string")) &&
+				typeof value === "string"
+			) {
+				images++;
+				return "";
+			}
+			return value;
+		},
+	);
 	const imageTokens = images * ESTIMATED_TOKENS_PER_IMAGE;
 	return Math.ceil(text.length / 4) + imageTokens;
 }
@@ -958,6 +947,7 @@ export async function handleDecisionRequest(
 							"Content-Type": "application/json",
 							...upstreamRequest.headers,
 							...getProviderHeaders(providerId, attempt.usedToken, {
+								decisionWireFormat: wireFormat,
 								requestId,
 								clientRequestId: upstreamClientRequestId,
 							}),
@@ -1455,11 +1445,22 @@ export async function handleDecisionRequest(
 			);
 
 			return c.json(
-				withUsageCost(normalized.body, cost, {
-					input_cost: inputCost,
-					cached_input_cost: cachedInputCost,
-					request_cost: requestCostNum,
-				}),
+				withUsageCost(
+					normalized.body,
+					cost,
+					{
+						input_cost: inputCost,
+						cached_input_cost: cachedInputCost,
+						request_cost: requestCostNum,
+					},
+					wireFormat === "gemini"
+						? {
+								input_tokens: inputTokens,
+								output_tokens: 0,
+								total_tokens: inputTokens,
+							}
+						: undefined,
+				),
 			);
 		}
 	} finally {

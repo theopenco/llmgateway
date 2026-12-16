@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
+import { waitForPendingWork } from "./lib/pending-work.js";
+import { resetBlockedSafetyIdentifierReports } from "./lib/report-blocked-safety-identifier.js";
 import { SAFETY_IDENTIFIER_BLOCKED_CODE } from "./lib/safety-identifier-errors.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { overrideProviderPriorities } from "./test-utils/routing-priority.js";
@@ -30,13 +32,16 @@ describe("blocked safety identifier", () => {
 		// fallbacks that must stay untouched.
 		overrideProviderPriorities({ openai: 2 });
 		resetKeyHealth();
+		resetBlockedSafetyIdentifierReports();
 		for (const key of envKeys) {
 			previousEnv[key] = process.env[key];
 			Reflect.deleteProperty(process.env, key);
 		}
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		// Detached review writes must land before the harness reseeds.
+		expect(await waitForPendingWork(5000)).toBe(0);
 		vi.restoreAllMocks();
 		for (const key of envKeys) {
 			const value = previousEnv[key];
@@ -182,6 +187,41 @@ describe("blocked safety identifier", () => {
 			);
 		},
 	);
+
+	test("opens one review case per organization and never suspends it", async () => {
+		await setup();
+		mockUpstreams("http", 403);
+
+		for (const stream of [false, true]) {
+			await (await request(stream)).text();
+		}
+		await waitForPendingWork(5000);
+
+		const cases = await db.select().from(tables.childSafetyReviewCase);
+		expect(cases).toHaveLength(1);
+		expect(cases[0]).toMatchObject({
+			organizationId: "org-id",
+			status: "open",
+			hitCount: 1,
+			autoSuspended: false,
+			suspendedAt: null,
+		});
+		const hits = await db.select().from(tables.childSafetyReviewHit);
+		expect(hits).toEqual([
+			expect.objectContaining({
+				caseId: cases[0].id,
+				source: "provider_safety_identifier",
+				trigger: SAFETY_IDENTIFIER_BLOCKED_CODE,
+				provider: "openai",
+				model,
+			}),
+		]);
+		const [org] = await db
+			.select({ status: tables.organization.status })
+			.from(tables.organization)
+			.where(eq(tables.organization.id, "org-id"));
+		expect(org.status).toBe("active");
+	});
 
 	test("the Responses API returns the same error without fallback", async () => {
 		await setup();

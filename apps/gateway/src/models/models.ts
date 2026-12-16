@@ -370,6 +370,20 @@ const listModelsResponseSchema = z.object({
 
 export type ListModelsResponse = z.infer<typeof listModelsResponseSchema>;
 
+function inputModalitiesFor(providers: readonly ProviderModelMapping[]) {
+	const modalities: ("text" | "image" | "audio" | "video")[] = ["text"];
+	if (providers.some((p) => p.vision)) {
+		modalities.push("image");
+	}
+	if (providers.some((p) => p.audio)) {
+		modalities.push("audio");
+	}
+	if (providers.some((p) => p.videoInput)) {
+		modalities.push("video");
+	}
+	return modalities;
+}
+
 const modelsSecurity: RouteConfig["security"] = [{}, { bearerAuth: [] }];
 
 const listModels = createRoute({
@@ -621,16 +635,6 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 						const limits = getModelLevelLimits([provider], currentDate);
 						const name = `${model.name ?? model.id} (${providerDef?.name ?? provider.providerId})`;
 
-						const inputModalities: (
-							"text" | "image" | "video" | "embedding" | "audio"
-						)[] = ["text"];
-						if (provider.vision) {
-							inputModalities.push("image");
-						}
-						if (provider.audio) {
-							inputModalities.push("audio");
-						}
-
 						const outputModalities: (
 							| "text"
 							| "image"
@@ -662,7 +666,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 								`${model.id} served by ${provider.providerId}`,
 							family: model.family,
 							architecture: {
-								input_modalities: inputModalities,
+								input_modalities: inputModalitiesFor([provider]),
 								output_modalities: outputModalities,
 								tokenizer: "GPT",
 							},
@@ -700,21 +704,6 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 		}
 
 		const modelData = filteredModels.flatMap((model: ModelDefinition) => {
-			// Determine input modalities (if model supports images)
-			const inputModalities: (
-				"text" | "image" | "video" | "embedding" | "audio"
-			)[] = ["text"];
-
-			// Check if any provider has vision support
-			if (model.providers.some((p) => p.vision)) {
-				inputModalities.push("image");
-			}
-
-			// Models that accept input_audio content (including realtime models)
-			if (model.providers.some((p) => p.audio)) {
-				inputModalities.push("audio");
-			}
-
 			// Determine output modalities from the model definition or default to
 			// text only. These mirror the model catalog 1:1 (including "ocr") so
 			// third-party clients can reference the same modality taxonomy.
@@ -756,7 +745,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 					`${model.id} provided by ${model.providers.map((p) => p.providerId).join(", ")}`,
 				family: model.family,
 				architecture: {
-					input_modalities: inputModalities,
+					input_modalities: inputModalitiesFor(model.providers),
 					output_modalities: outputModalities,
 					tokenizer: "GPT", // TODO: Should come from model definitions when available
 				},
