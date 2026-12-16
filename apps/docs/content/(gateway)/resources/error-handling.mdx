@@ -141,10 +141,12 @@ By default the filter only records its findings. Blocking can be active for some
 
 - **Chat Completions** (and the Responses endpoint): HTTP `200` with `finish_reason: "content_filter"`. The assistant message content explains that the request was blocked by LLM Gateway's content filter and how to contact support. Streaming responses send one chunk carrying that content and finish reason, then `[DONE]`.
 - **Messages** (`/v1/messages`): `stop_reason: "refusal"` with the same explanation as the text content.
-- **Images**: HTTP `200` with an empty `data` array.
+- **Images**: HTTP `200` with an empty `data` array; a child-safety block returns HTTP `403` with the explanation in `error.message`.
 - **Videos**: HTTP `403` with the explanation in `error.message`; no job is created.
 - **Speech** (`/v1/audio/speech`): HTTP `403` with the explanation in `error.message`; the `input` text is screened and no audio is generated.
 - **Embeddings** (`/v1/embeddings`): screened only where LLM Gateway has turned embeddings screening on. HTTP `403` with the explanation in `error.message`; text inputs are screened (token-ID inputs are not) and no embeddings are generated.
+
+When the block falls under the child-safety policy area, the explanation says so instead and points to confidential help from [Stop It Now](https://www.stopitnow.org) ([UK and Ireland](https://www.stopitnow.org.uk)). The status code, finish reason and response shape are the same as for any other block, except on Images.
 
 A moderation outage never fails a request: if the moderation model is unavailable, the request goes through as normal.
 

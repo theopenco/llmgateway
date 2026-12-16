@@ -43,6 +43,7 @@ import {
 } from "@llmgateway/actions";
 import { logger, toError } from "@llmgateway/logger";
 import { models, providers } from "@llmgateway/models";
+import { GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
 import { isValidBase64ImageDataUrl } from "./data-url.js";
@@ -465,6 +466,16 @@ async function extractImagesFromChatResponse(
 		// is mapped to the OpenAI-canonical "content_filter" before it reaches here),
 		// so there is nothing to warn about.
 		if (chatResponse.choices?.[0]?.finish_reason === "content_filter") {
+			// A gateway child-safety block fails like videos and embeddings, so the
+			// client sees its help resources; other blocks return no images.
+			if (
+				chatResponse.choices[0].message?.content ===
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+			) {
+				throw new HTTPException(403, {
+					message: GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				});
+			}
 			return [];
 		}
 
