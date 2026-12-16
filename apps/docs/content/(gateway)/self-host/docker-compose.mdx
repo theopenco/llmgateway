@@ -124,7 +124,7 @@ It is off by default. To turn it on:
 2. Set `LLM_MODERATION_URL` (its base URL) and `LLM_MODERATION_TOKEN` (sent as a bearer token) on the gateway.
 3. In the admin dashboard, under **Content filter → Image safety**, turn on **Screen images**. **Block on the service's decision** awaits the check before the provider call; otherwise it runs in the background and only records findings. A failed check lets the request through, refuses it for strict-level organizations, or refuses every request (HTTP `503`), depending on **When screening fails**. The EU gateway calls the service only with **Allow on the EU gateway** on.
 
-A finding opens a child-safety review case and keeps the request, with its images, encrypted in the flagged payload store (see [flagged content](/features/data-retention#flagged-content)). Flagged images are never sent to OpenAI moderation.
+A finding opens a child-safety review case when **Open child-safety review cases** is on, and keeps the request with its images, encrypted in the flagged payload store (see [flagged content](/features/data-retention#flagged-content)), when **Preserve flagged payloads** and **Keep images on a minor signal** are on (Enterprise organizations only with the Enterprise option). The EU gateway records neither. Flagged images are never sent to OpenAI moderation. Use an `https://` `LLM_MODERATION_URL` unless the service runs inside your cluster: the requests carry a bearer token and, with **Send image bytes**, the images.
 
 ## Management commands
 

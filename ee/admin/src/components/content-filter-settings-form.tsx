@@ -343,15 +343,24 @@ export function ContentFilterSettingsForm({
 			setValidationError("Image minor-signal threshold must be 0.5 to 1.");
 			return;
 		}
-		if (
-			!Number.isInteger(imageSafety.timeoutMs) ||
-			imageSafety.timeoutMs < 200 ||
-			imageSafety.timeoutMs > 10_000
-		) {
+		const timeoutValid =
+			Number.isInteger(imageSafety.timeoutMs) &&
+			imageSafety.timeoutMs >= 200 &&
+			imageSafety.timeoutMs <= 10_000;
+		// A disabled field keeps the stored value instead of failing validation.
+		const timeoutEditable =
+			imageSafety.enabled && (!eu || imageSafety.allowInEu);
+		if (!timeoutValid && timeoutEditable) {
 			mutation.reset();
 			setValidationError("Image safety timeout must be 200 to 10000 ms.");
 			return;
 		}
+		const savedImageSafety = timeoutValid
+			? imageSafety
+			: {
+					...imageSafety,
+					timeoutMs: (settings.imageSafety ?? DEFAULT_IMAGE_SAFETY).timeoutMs,
+				};
 		const childSafetyNumbers = {} as Record<ChildSafetyNumberField, number>;
 		for (const field of CHILD_SAFETY_FIELDS) {
 			const raw = childSafetyValues[field.key];
@@ -382,7 +391,7 @@ export function ContentFilterSettingsForm({
 			moderateEmbeddings,
 			blockGroups: limitGroups ? blockGroups : null,
 			providerIds,
-			imageSafety,
+			imageSafety: savedImageSafety,
 		};
 		const options = {
 			onSuccess: () => {

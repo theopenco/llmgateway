@@ -395,6 +395,7 @@ import { isGoogleOutputImagePart } from "./tools/extract-images.js";
 import { extractReasoning } from "./tools/extract-reasoning.js";
 import { extractTokenUsage } from "./tools/extract-token-usage.js";
 import { extractToolCalls } from "./tools/extract-tool-calls.js";
+import { listRequestImages } from "./tools/flagged-payload.js";
 import { getFinishReasonFromError } from "./tools/get-finish-reason-from-error.js";
 import { getEnvKeyCount } from "./tools/get-provider-env.js";
 import { createGuardrailClassifier } from "./tools/guardrail-classifier.js";
@@ -5922,22 +5923,31 @@ chat.openapi(completions, async (c) => {
 	// Image safety screens the images before any classifier or the provider
 	// sees them. A blocking scan is awaited here; otherwise it runs in the
 	// background and only keeps flagged images from the classifiers.
-	const imageSafetySettings = await getContentFilterSettings();
-	const imageSafetyScan = webSearchLoopRound?.followUp
-		? null
-		: startImageSafetyScan({
-				messages: messages as BaseMessage[],
-				settings: imageSafetySettings,
-				organization,
-				context: contentFilterContext,
-				origin: {
-					endpoint: "chat",
-					model: usedInternalModel,
-					zeroDataRetention: zeroDataRetentionEnabled,
-				},
-				provider: usedProvider,
-				signal: c.req.raw.signal,
-			});
+	// Only a request with images reads the settings here, so a text-only one
+	// keeps its early exits.
+	const requestHasImages =
+		listRequestImages(messages as BaseMessage[]).length > 0;
+	const imageSafetySettings = requestHasImages
+		? await getContentFilterSettings()
+		: null;
+	const imageSafetyActive =
+		imageSafetySettings !== null && isImageSafetyActive(imageSafetySettings);
+	const imageSafetyScan =
+		webSearchLoopRound?.followUp || !imageSafetySettings
+			? null
+			: startImageSafetyScan({
+					messages: messages as BaseMessage[],
+					settings: imageSafetySettings,
+					organization,
+					context: contentFilterContext,
+					origin: {
+						endpoint: "chat",
+						model: usedInternalModel,
+						zeroDataRetention: zeroDataRetentionEnabled,
+					},
+					provider: usedProvider,
+					signal: c.req.raw.signal,
+				});
 	const imageSafety = imageSafetyScan?.blocking
 		? await imageSafetyScan.outcome
 		: null;
@@ -5957,7 +5967,7 @@ chat.openapi(completions, async (c) => {
 	// A follow-up search round repeats the images the first round screened;
 	// they do not go to OpenAI moderation a second time.
 	const imagesCleared =
-		webSearchLoopRound?.followUp && isImageSafetyActive(imageSafetySettings)
+		webSearchLoopRound?.followUp && imageSafetyActive
 			? async () => false
 			: imageSafetyScan?.imagesCleared;
 	const envFilterClassifier: ContentFilterClassifier | null =
@@ -7951,7 +7961,13 @@ chat.openapi(completions, async (c) => {
 	// A sponsored onboarding call is exempt: its storage cost is zeroed below, so
 	// there is nothing to fund. Without this, a new account that turned retention
 	// on before finishing the wizard hits the very 402 this path exists to avoid.
-	if (organization && retentionLevel === "retain" && !sponsoredOnboarding) {
+	// A request image safety blocked is answered with the block, not a 402.
+	if (
+		organization &&
+		retentionLevel === "retain" &&
+		!sponsoredOnboarding &&
+		!imageSafetyBlocked
+	) {
 		const { totalAvailableCredits } = getAvailableCredits(organization);
 
 		if (totalAvailableCredits <= 0) {
@@ -8070,11 +8086,13 @@ chat.openapi(completions, async (c) => {
 		options?: Parameters<typeof _insertLog>[1],
 	) => {
 		const contentFilter = contentFilterLogFields(tiered);
-		// Images image safety flagged never stay in the customer-visible log.
+		// Images image safety flagged never stay in the customer-visible log. A
+		// follow-up search round does not know the first round's verdict, so
+		// it keeps no images in its log at all.
 		const redactFlaggedImages =
-			imageSafetyScan !== null &&
 			Array.isArray(logData.messages) &&
-			(await imageSafetyScan.outcome).flagged;
+			((webSearchLoopRound?.followUp === true && imageSafetyActive) ||
+				(imageSafetyScan !== null && (await imageSafetyScan.outcome).flagged));
 		return await _insertLog(
 			{
 				...logData,
@@ -16507,7 +16525,7 @@ chat.openapi(completions, async (c) => {
 				...(messages as BaseMessage[]),
 				{ role: "assistant", content: convertedImages },
 			],
-			settings: imageSafetySettings,
+			settings: imageSafetySettings ?? (await getContentFilterSettings()),
 			organization,
 			context: contentFilterContext,
 			origin: {

@@ -114,7 +114,7 @@ export function ImageSafetySettingsFields({
 						type="number"
 						min={200}
 						max={10000}
-						step={100}
+						step={1}
 						className="w-32"
 						value={value.timeoutMs}
 						disabled={off}

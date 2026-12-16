@@ -321,6 +321,39 @@ describe("startImageSafetyScan", () => {
 			expect(await scan.imagesCleared()).toBe(false);
 		});
 
+		test("an incomplete or unknown answer never clears the images", async () => {
+			for (const response of [
+				{
+					decision: "allow",
+					images: [{ index: 0, verdict: "clear" }],
+					incomplete: true,
+				},
+				{
+					decision: "allow",
+					images: [{ index: 0, verdict: "unknown" }],
+					incomplete: false,
+				},
+				{ decision: "allow", images: [], incomplete: false },
+			]) {
+				vi.restoreAllMocks();
+				mockService(() => Response.json(response));
+				const scan = start(settings({ failMode: "closed" }))!;
+				expect((await scan.outcome).action).toBe("failed_closed");
+				expect(await scan.imagesCleared()).toBe(false);
+			}
+		});
+
+		test("a match still blocks when another image went unanswered", async () => {
+			mockService(() =>
+				Response.json({
+					decision: "block",
+					images: [{ index: 0, verdict: "match" }],
+					incomplete: true,
+				}),
+			);
+			expect((await start(settings())!.outcome).action).toBe("blocked");
+		});
+
 		test("a malformed response is a failure", async () => {
 			mockService(() => Response.json({ nope: true }));
 			const outcome = await start(settings())!.outcome;

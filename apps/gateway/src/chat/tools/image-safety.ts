@@ -95,13 +95,26 @@ export interface StartedImageSafetyScan {
 	imagesCleared: () => Promise<boolean>;
 }
 
+let warnedPlaintext = false;
+
 function getServiceConfig(): { url: string; token: string } | null {
 	const url = process.env.LLM_MODERATION_URL?.trim();
 	const token = process.env.LLM_MODERATION_TOKEN?.trim();
-	return url && token ? { url: url.replace(/\/+$/, ""), token } : null;
+	if (!url || !token) {
+		return null;
+	}
+	// In-cluster http is fine; anything crossing a network the operator does
+	// not control should use https.
+	if (!warnedPlaintext && url.startsWith("http://")) {
+		warnedPlaintext = true;
+		logger.warn(
+			"LLM_MODERATION_URL uses http://; use https:// unless it stays inside your cluster",
+		);
+	}
+	return { url: url.replace(/\/+$/, ""), token };
 }
 
-// How long a failed or sent scan waits for the organization's trust level.
+// Longest wait for the organization's trust level, within the deadline.
 const TIER_LOOKUP_GRACE_MS = 200;
 
 async function sleep<T>(ms: number, value: T): Promise<T> {
@@ -120,10 +133,14 @@ interface HashedImage {
 	data?: string;
 }
 
+/** Bytes a scan read for remote images, kept as evidence for a finding. */
+export type ScreenedImages = Map<string, { bytes: Buffer; mimeType?: string }>;
+
 async function hashImage(
 	image: RequestImage,
 	sendBudget: { remaining: number } | null,
 	signal: AbortSignal,
+	screened: ScreenedImages,
 ): Promise<HashedImage> {
 	const empty = {
 		index: image.index,
@@ -137,10 +154,15 @@ async function hashImage(
 	try {
 		loaded = await loadImageBytes(image, signal);
 	} catch {
-		// The service answers `unknown` for an image it gets nothing for.
 		return empty;
 	}
+	// A cancelled scan starts no more decoding, hashing or encoding.
+	signal.throwIfAborted();
 	const pdq = await computeImagePdq(loaded.bytes).catch(() => null);
+	signal.throwIfAborted();
+	if ("url" in image) {
+		screened.set(image.url, loaded);
+	}
 	const send =
 		sendBudget !== null && loaded.bytes.length <= sendBudget.remaining;
 	if (send) {
@@ -178,23 +200,37 @@ interface ScanOptions {
 	signal?: AbortSignal;
 }
 
-async function scan(options: ScanOptions): Promise<ImageSafetyOutcome> {
+type ScanResult = ImageSafetyOutcome & { screened?: ScreenedImages };
+
+async function scan(options: ScanOptions): Promise<ScanResult> {
 	const { settings, context } = options;
 	const service = getServiceConfig()!;
 	const startTime = performance.now();
+	const deadlineAt = startTime + settings.timeoutMs;
 	const deadline = AbortSignal.timeout(settings.timeoutMs);
 	const signal = options.signal
 		? AbortSignal.any([deadline, options.signal])
 		: deadline;
-	const lowTrust = resolveTier(options.organization).then(
-		(tier) => tier.level === "strict",
-	);
-	const failed = async (error: unknown): Promise<ImageSafetyOutcome> => {
-		// Unknown trust after a failed lookup counts as low trust.
+	// Unknown trust (lookup still pending, or failed) counts as low trust.
+	let resolvedLowTrust: boolean | null = null;
+	const lowTrustLookup = resolveTier(options.organization).then((tier) => {
+		resolvedLowTrust = tier.level === "strict";
+		return resolvedLowTrust;
+	});
+	const lowTrust = async (): Promise<boolean> => {
+		const remaining = Math.min(
+			TIER_LOOKUP_GRACE_MS,
+			deadlineAt - performance.now(),
+		);
+		if (resolvedLowTrust !== null || remaining <= 0) {
+			return resolvedLowTrust ?? true;
+		}
+		return await Promise.race([lowTrustLookup, sleep(remaining, true)]);
+	};
+	const failed = async (error: unknown): Promise<ScanResult> => {
 		const closed =
 			settings.failMode === "closed" ||
-			(settings.failMode === "closed_low_trust" &&
-				(await Promise.race([lowTrust, sleep(TIER_LOOKUP_GRACE_MS, true)])));
+			(settings.failMode === "closed_low_trust" && (await lowTrust()));
 		logger.warn("Image safety scan failed", {
 			requestId: context.requestId,
 			organizationId: context.organizationId,
@@ -210,43 +246,44 @@ async function scan(options: ScanOptions): Promise<ImageSafetyOutcome> {
 			durationMs: Math.round(performance.now() - startTime),
 		};
 	};
-	const run = async (): Promise<ImageSafetyOutcome> => {
+	const run = async (): Promise<ScanResult> => {
+		if (options.overflow) {
+			throw new Error("More images than one scan screens");
+		}
 		const sendBudget = settings.sendImages
 			? { remaining: MAX_SENT_IMAGE_BYTES }
 			: null;
+		const screened: ScreenedImages = new Map();
 		const images: HashedImage[] = [];
 		// One at a time: decoding is serialized anyway, and it bounds memory.
 		for (const image of options.images) {
-			images.push(await hashImage(image, sendBudget, signal));
+			signal.throwIfAborted();
+			images.push(await hashImage(image, sendBudget, signal, screened));
 		}
 		// An image that could not be read was not screened.
-		const unreadable = images.some((image) => image.sha256 === null);
-		if (options.overflow || unreadable) {
-			throw new Error(
-				options.overflow
-					? "More images than one scan screens"
-					: "An image could not be read for screening",
-			);
+		if (images.some((image) => image.sha256 === null)) {
+			throw new Error("An image could not be read for screening");
 		}
 		const response = await fetch(`${service.url}/v1/images/scan`, {
 			method: "POST",
 			headers: {
 				Authorization: `Bearer ${service.token}`,
 				"Content-Type": "application/json",
-				"x-deadline-ms": String(settings.timeoutMs),
+				"x-deadline-ms": String(
+					Math.max(0, Math.round(deadlineAt - performance.now())),
+				),
 			},
 			body: JSON.stringify({
 				requestId: context.requestId,
 				organizationId: context.organizationId,
 				region: isEuGatewayMode() ? "eu" : "us",
 				direction: options.direction,
-				lowTrust: await Promise.race([
-					lowTrust,
-					sleep(TIER_LOOKUP_GRACE_MS, true),
-				]),
+				lowTrust: await lowTrust(),
 				zeroDataRetention: options.zeroDataRetention,
 				images,
 			}),
+			// The body carries image data: never follow it elsewhere.
+			redirect: "error",
 			signal,
 		});
 		if (!response.ok) {
@@ -257,13 +294,30 @@ async function scan(options: ScanOptions): Promise<ImageSafetyOutcome> {
 			(image) => image.verdict === "match" || image.verdict === "suspected",
 		);
 		const blocked = settings.enforce && result.decision === "block";
-		return {
-			action: blocked ? "blocked" : flagged ? "logged" : "passed",
+		const outcome = {
 			flagged,
 			images: result.images,
 			incomplete: result.incomplete,
 			durationMs: Math.round(performance.now() - startTime),
+			...(flagged ? { screened } : {}),
 		};
+		if (blocked || flagged) {
+			return { ...outcome, action: blocked ? "blocked" : "logged" };
+		}
+		// Only a complete all-clear releases the images: every image answered,
+		// none unknown, nothing reported missing.
+		const answered = new Set(
+			result.images
+				.filter((image) => image.verdict === "clear")
+				.map((image) => image.index),
+		);
+		if (
+			result.incomplete ||
+			images.some((image) => !answered.has(image.index))
+		) {
+			throw new Error("The moderation service did not clear every image");
+		}
+		return { ...outcome, action: "passed" };
 	};
 	// The deadline covers everything: fetching, decoding and the tier lookup
 	// cannot all be aborted, so the scan races it.
@@ -376,7 +430,7 @@ function findingScore(result: ImageSafetyOutcome): number {
  * detached. Auto-suspension follows the existing child-safety rules.
  */
 function recordImageSafetyFinding(
-	result: ImageSafetyOutcome,
+	result: ScanResult,
 	options: Parameters<typeof startImageSafetyScan>[0],
 ): void {
 	const { context, origin, settings, organization } = options;
@@ -458,6 +512,8 @@ function recordImageSafetyFinding(
 					matchedInputTypes: ["image"],
 				},
 				messages: options.preserveMessages ?? options.messages,
+				// The bytes that were screened, not a second download.
+				preloadedImages: result.screened,
 				context,
 				origin,
 				groups: ["csam"],

@@ -438,6 +438,7 @@ export async function hashFlaggedImages(
 	messages: BaseMessage[],
 	keepBytes: boolean,
 	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
+	preloaded?: Map<string, { bytes: Buffer; mimeType?: string }>,
 ): Promise<{
 	hashes: FlaggedPayloadImageHash[];
 	images: FlaggedPayloadImages["images"];
@@ -454,6 +455,7 @@ export async function hashFlaggedImages(
 				keepBytes,
 				context,
 				AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
+				preloaded,
 			),
 	);
 	if (result) {
@@ -484,6 +486,7 @@ async function hashImages(
 	keepBytes: boolean,
 	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
 	signal: AbortSignal,
+	preloaded?: Map<string, { bytes: Buffer; mimeType?: string }>,
 ): Promise<{
 	hashes: FlaggedPayloadImageHash[];
 	images: FlaggedPayloadImages["images"];
@@ -502,7 +505,9 @@ async function hashImages(
 		hashes.push(entry);
 		let loaded: { bytes: Buffer; mimeType?: string };
 		try {
-			loaded = await loadImageBytes(image, signal);
+			loaded =
+				("url" in image ? preloaded?.get(image.url) : undefined) ??
+				(await loadImageBytes(image, signal));
 		} catch (error) {
 			entry.error = "fetch_failed";
 			logger.warn("Flagged payload image fetch failed", {
@@ -682,6 +687,8 @@ export interface StoreFlaggedPayloadOptions {
 	groups: ContentFilterBlockGroup[];
 	/** Keep the image bytes, encrypted, not only their hashes. */
 	keepImages?: boolean;
+	/** Remote images already downloaded, by URL; used instead of a refetch. */
+	preloadedImages?: Map<string, { bytes: Buffer; mimeType?: string }>;
 	now?: Date;
 }
 
@@ -698,6 +705,7 @@ export async function storeFlaggedPayload(
 					options.messages,
 					options.keepImages === true,
 					context,
+					options.preloadedImages,
 				)
 			: { hashes: [], images: [] };
 	await db.insert(tables.contentFilterFlaggedPayload).values({
