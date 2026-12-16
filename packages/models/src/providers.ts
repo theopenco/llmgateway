@@ -2105,6 +2105,41 @@ export const providers: ProviderDefinition[] = [
 			gdpr: true,
 		},
 	},
+	{
+		id: "cohere",
+		name: "Cohere",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Cohere builds enterprise embedding and reranking models for search and retrieval-augmented generation.",
+		env: {
+			required: {
+				apiKey: "LLM_COHERE_API_KEY",
+			},
+			optional: {
+				baseUrl: "LLM_COHERE_BASE_URL",
+			},
+		},
+		cancellation: true,
+		color: "#39594D",
+		website: "https://cohere.com",
+		statusPageUrl: "https://status.cohere.com",
+		announcement: null,
+		apiKeyInstructions: "Create a production API key in the Cohere dashboard.",
+		learnMore: "https://docs.cohere.com",
+		termsUrl: "https://cohere.com/terms-of-use",
+		privacyPolicyUrl: "https://cohere.com/privacy",
+		usagePolicyUrl: "https://docs.cohere.com/docs/usage-policy",
+		legalEntity: "Cohere Inc.",
+		headquarters: "CA",
+		dataPolicy: {
+			apiTraining: null,
+			promptLogging: true,
+			retentionPeriod: "30 days",
+			soc2: 2,
+			iso27001: null,
+			gdpr: true,
+		},
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	getDecisionsUpstreamPath,
+	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
 	resolveAzureBaseUrl,
@@ -1914,6 +1915,15 @@ it(
 	"preserves embedded slash runs while trimming only the Azure URL suffix",
 	azureSlashRuns,
 );
+
+describe("getOpenAiV1Prefix", () => {
+	it("returns each provider's OpenAI-compatible path prefix", () => {
+		expect(getOpenAiV1Prefix("openai")).toBe("/v1");
+		expect(getOpenAiV1Prefix("azure")).toBe("/openai/v1");
+		expect(getOpenAiV1Prefix("cohere")).toBe("/compatibility/v1");
+		expect(getProviderDefaultBaseUrl("cohere")).toBe("https://api.cohere.com");
+	});
+});
 
 describe("getDecisionsUpstreamPath", () => {
 	it("routes each decision wire format to its provider path", () => {
