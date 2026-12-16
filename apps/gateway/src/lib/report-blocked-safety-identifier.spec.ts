@@ -57,7 +57,8 @@ describe("reportBlockedSafetyIdentifier", () => {
 				provider: "openai",
 			}),
 		);
-		expect(await redisClient.ttl(windowKey)).toBeGreaterThan(0);
+		// The committed hit holds the window for the hour.
+		expect(await redisClient.ttl(windowKey)).toBeGreaterThan(60);
 	});
 
 	test.each([
@@ -87,6 +88,22 @@ describe("reportBlockedSafetyIdentifier", () => {
 		await waitForPendingWork(5000);
 		expect(openCase).toHaveBeenCalledTimes(2);
 		expect(await redisClient.exists(windowKey)).toBe(1);
+	});
+
+	test("a pending claim lapses quickly if its writer never finishes", async () => {
+		let finish = () => {};
+		openCase.mockImplementationOnce(
+			async () =>
+				await new Promise((resolve) => {
+					finish = () => resolve({ caseId: "case", created: true });
+				}),
+		);
+		report();
+		await vi.waitFor(() => expect(openCase).toHaveBeenCalled());
+		const ttl = await redisClient.ttl(windowKey);
+		expect(ttl).toBeGreaterThan(0);
+		expect(ttl).toBeLessThanOrEqual(60);
+		finish();
 	});
 
 	test("a failed write keeps a window another instance claimed", async () => {

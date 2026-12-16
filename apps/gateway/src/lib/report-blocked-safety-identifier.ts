@@ -27,11 +27,15 @@ export interface BlockedSafetyIdentifierContext {
 // A blocked organization fails every request. Each instance checks the
 // fleet-wide window at most once per local window, and the fleet records one
 // hit per organization per hour, so provider hits cannot crowd content-filter
-// evidence out of the case view.
+// evidence out of the case view. A claim holds only briefly until its write
+// commits, so a writer that dies mid-write does not hide the next block.
 const LOCAL_INTERVAL_MS = 5 * 60 * 1000;
 const FLEET_INTERVAL_SECONDS = 60 * 60;
+const PENDING_CLAIM_SECONDS = 60;
 const RELEASE_SCRIPT =
 	'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) end return 0';
+const EXTEND_SCRIPT =
+	'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("expire", KEYS[1], ARGV[2]) end return 0';
 const lastCheckedAt = new Map<string, number>();
 
 export function resetBlockedSafetyIdentifierReports(): void {
@@ -55,7 +59,7 @@ async function claimFleetWindow(
 				blockedSafetyIdentifierWindowKey(organizationId),
 				token,
 				"EX",
-				FLEET_INTERVAL_SECONDS,
+				PENDING_CLAIM_SECONDS,
 				"NX",
 			)
 			.exec();
@@ -74,19 +78,25 @@ async function claimFleetWindow(
 	}
 }
 
-/** Frees the window only while it still holds this write's claim. */
-async function releaseFleetWindow(
+/**
+ * Runs a script on the window only while it still holds this write's claim.
+ * A failure is logged: the pending claim expires on its own.
+ */
+async function updateOwnClaim(
+	script: string,
 	organizationId: string,
 	token: string,
+	...args: string[]
 ): Promise<void> {
 	try {
 		const results = await redisClient
 			.pipeline()
 			.eval(
-				RELEASE_SCRIPT,
+				script,
 				1,
 				blockedSafetyIdentifierWindowKey(organizationId),
 				token,
+				...args,
 			)
 			.exec();
 		const [error] = results?.[0] ?? [];
@@ -94,8 +104,7 @@ async function releaseFleetWindow(
 			throw error;
 		}
 	} catch (error) {
-		// The claim expires on its own; retries wait for it.
-		logger.warn("Failed to release blocked safety identifier review window", {
+		logger.warn("Failed to update blocked safety identifier review window", {
 			organizationId,
 			error: toError(error),
 		});
@@ -121,9 +130,15 @@ async function recordReviewHit(
 			model: context.usedModel,
 		});
 	} catch (error) {
-		await releaseFleetWindow(context.organizationId, token);
+		await updateOwnClaim(RELEASE_SCRIPT, context.organizationId, token);
 		throw error;
 	}
+	await updateOwnClaim(
+		EXTEND_SCRIPT,
+		context.organizationId,
+		token,
+		String(FLEET_INTERVAL_SECONDS),
+	);
 }
 
 /**
