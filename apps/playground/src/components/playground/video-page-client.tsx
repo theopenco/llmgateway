@@ -9,6 +9,7 @@ import { AuthDialog } from "@/components/playground/auth-dialog";
 import { VideoControls } from "@/components/playground/video-controls";
 import { VideoGallery } from "@/components/playground/video-gallery";
 import { VideoHeader } from "@/components/playground/video-header";
+import { VideoShotLibrary } from "@/components/playground/video-shot-library";
 import { VideoSidebar } from "@/components/playground/video-sidebar";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
@@ -57,11 +58,14 @@ import {
 	videoContentUrl,
 	VideoPollError,
 	isKling45Preview,
+	buildAnimePrompt,
+	type AnimeShot,
 } from "@/lib/video-gen";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
+import type { DraftRender } from "@/components/playground/video-draft-action";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 import type {
@@ -190,7 +194,13 @@ export default function VideoPageClient({
 	const [comparisonMode, setComparisonMode] = useState(
 		() => searchParams.get("compare") === "1",
 	);
-	const [prompt, setPrompt] = useState("");
+	const [promptText, setPromptText] = useState("");
+	const [shot, setShot] = useState<AnimeShot | null>(null);
+	const setPrompt = useCallback((text: string) => {
+		setShot(null);
+		setPromptText(text);
+	}, []);
+	const promptRef = useRef<HTMLTextAreaElement>(null);
 	const [activeItems, setActiveItems] = useState<VideoGalleryItem[]>([]);
 	const videoIdFromUrl = searchParams.get("id");
 	const [selectedItemId, setSelectedItemId] = useState<string | null>(
@@ -272,6 +282,7 @@ export default function VideoPageClient({
 					models: item.models.map((m) => ({
 						modelId: m.modelId,
 						modelName: m.modelName,
+						jobId: m.jobId,
 						job: null,
 						videoUrl: m.videoUrl,
 						expiresAt: m.expiresAt ?? null,
@@ -831,30 +842,40 @@ export default function VideoPageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
 	);
 
+	const prompt = shot
+		? buildAnimePrompt(
+				shot,
+				videoDuration,
+				effectiveAudioEnabled,
+				videoInputMode === "frames",
+			)
+		: promptText;
 	const generateVideos = useCallback(
-		async (overridePrompt?: string | unknown) => {
-			const effectivePrompt =
-				typeof overridePrompt === "string" ? overridePrompt : prompt;
+		async (draft?: DraftRender) => {
+			const effectivePrompt = draft?.prompt ?? prompt;
 			if (
-				(!effectivePrompt.trim() &&
+				(!draft &&
+					!effectivePrompt.trim() &&
 					!(allowFrameOnly && (frameInputs.start || frameInputs.end))) ||
 				selectedModels.length === 0 ||
+				pendingRef.current > 0 ||
 				isGenerating
 			) {
 				return;
 			}
 
-			if (someModelsRequireImage && !frameInputs.start) {
+			if (!draft && someModelsRequireImage && !frameInputs.start) {
 				toast.error(
 					"Selected model requires an input image. Please add a start frame.",
 				);
 				return;
 			}
-			if (frameInputs.end && !frameInputs.start && !allowFrameOnly) {
+			if (!draft && frameInputs.end && !frameInputs.start && !allowFrameOnly) {
 				toast.error("A last frame needs a first frame. Please add one.");
 				return;
 			}
 			if (
+				!draft &&
 				selectedModels.some(requiresVideoLipSyncInputs) &&
 				(referenceImages.length !== 1 || referenceAudios.length !== 1)
 			) {
@@ -868,45 +889,54 @@ export default function VideoPageClient({
 			const run = { canceled: false };
 			runsRef.current.add(run);
 			setIsGenerating(true);
-			posthog.capture("playground_video_generated", {
-				models: selectedModels,
-				model_count: selectedModels.length,
-				comparison_mode: comparisonMode,
-				video_size: videoSize,
-				video_duration: videoDuration,
-				audio_enabled: effectiveAudioEnabled,
-				has_frame_inputs: !!(frameInputs.start ?? frameInputs.end),
-				has_reference_images: referenceImages.length > 0,
-				has_reference_videos: referenceVideos.length > 0,
-				has_reference_audios: referenceAudios.length > 0,
-			});
-
 			const itemId = crypto.randomUUID();
-			const modelsToGenerate = comparisonMode
-				? selectedModels
-				: selectedModels.slice(0, 1);
+			const modelsToGenerate = draft
+				? [draft.modelId]
+				: comparisonMode
+					? selectedModels
+					: selectedModels.slice(0, 1);
+			posthog.capture("playground_video_generated", {
+				models: modelsToGenerate,
+				model_count: modelsToGenerate.length,
+				comparison_mode: modelsToGenerate.length > 1,
+				video_size: draft ? "1080p" : videoSize,
+				video_duration: draft?.seconds ?? videoDuration,
+				audio_enabled: draft ? true : effectiveAudioEnabled,
+				has_frame_inputs: !draft && !!(frameInputs.start ?? frameInputs.end),
+				has_reference_images: !draft && referenceImages.length > 0,
+				has_reference_videos: !draft && referenceVideos.length > 0,
+				has_reference_audios: !draft && referenceAudios.length > 0,
+			});
 
 			const placeholderItem: VideoGalleryItem = {
 				id: itemId,
-				prompt: currentPrompt || "Video from keyframes",
+				prompt: draft
+					? `1080p · ${currentPrompt}`
+					: currentPrompt || "Video from keyframes",
 				timestamp: Date.now(),
 				organizationId: selectedOrganization?.id,
 				frameInputs:
-					frameInputs.start || frameInputs.end ? { ...frameInputs } : undefined,
+					!draft && (frameInputs.start || frameInputs.end)
+						? { ...frameInputs }
+						: undefined,
 				referenceImages:
-					referenceImages.length > 0 ? [...referenceImages] : undefined,
-				inputPreviews: [
-					...(frameInputs.start
-						? [{ src: frameInputs.start.dataUrl, label: "First frame" }]
-						: []),
-					...(frameInputs.end
-						? [{ src: frameInputs.end.dataUrl, label: "Last frame" }]
-						: []),
-					...referenceImages.map((ref, i) => ({
-						src: ref.dataUrl,
-						label: `Reference ${i + 1}`,
-					})),
-				],
+					!draft && referenceImages.length > 0
+						? [...referenceImages]
+						: undefined,
+				inputPreviews: draft
+					? []
+					: [
+							...(frameInputs.start
+								? [{ src: frameInputs.start.dataUrl, label: "First frame" }]
+								: []),
+							...(frameInputs.end
+								? [{ src: frameInputs.end.dataUrl, label: "Last frame" }]
+								: []),
+							...referenceImages.map((ref, i) => ({
+								src: ref.dataUrl,
+								label: `Reference ${i + 1}`,
+							})),
+						],
 				models: modelsToGenerate.map((modelId) => ({
 					modelId,
 					modelName: getModelName(modelId),
@@ -919,14 +949,16 @@ export default function VideoPageClient({
 
 			setActiveItems((prev) => [placeholderItem, ...prev]);
 			setSelectedItemId(null);
-			setPrompt("");
-			setFrameInputs({
-				start: null,
-				end: null,
-			});
-			setReferenceImages([]);
-			setReferenceVideos([]);
-			setReferenceAudios([]);
+			if (!draft) {
+				setPrompt("");
+				setFrameInputs({
+					start: null,
+					end: null,
+				});
+				setReferenceImages([]);
+				setReferenceVideos([]);
+				setReferenceAudios([]);
+			}
 
 			pendingRef.current = modelsToGenerate.length;
 
@@ -1052,15 +1084,19 @@ export default function VideoPageClient({
 							"Content-Type": "application/json",
 							...(noFallback ? { "x-no-fallback": "true" } : {}),
 						},
-						body: JSON.stringify({
-							model: modelId,
-							...(currentPrompt ? { prompt: currentPrompt } : {}),
-							size: videoSize,
-							seconds: videoDuration,
-							audio: getAudioForModel(modelId),
-							...getVideoReasoningRequestFields(modelId, reasoningEffort),
-							...inputFields,
-						}),
+						body: JSON.stringify(
+							draft
+								? { model: modelId, draft_id: draft.jobId }
+								: {
+										model: modelId,
+										...(currentPrompt ? { prompt: currentPrompt } : {}),
+										size: videoSize,
+										seconds: videoDuration,
+										audio: getAudioForModel(modelId),
+										...getVideoReasoningRequestFields(modelId, reasoningEffort),
+										...inputFields,
+									},
+						),
 						signal,
 					});
 
@@ -1178,6 +1214,7 @@ export default function VideoPageClient({
 		},
 		[
 			comparisonMode,
+			setPrompt,
 			prompt,
 			selectedModels,
 			isGenerating,
@@ -1242,13 +1279,24 @@ export default function VideoPageClient({
 		[selectedModels.length, videoGenModels],
 	);
 
-	const handleSuggestionClick = useCallback(
-		(suggestion: string) => {
+	const handleApplyShot = (
+		suggestion: string | AnimeShot,
+		image?: VideoInputImage,
+	) => {
+		if (isGenerating || pendingRef.current > 0) {
+			return;
+		}
+		if (typeof suggestion === "string") {
 			setPrompt(suggestion);
-			void generateVideos(suggestion);
-		},
-		[generateVideos],
-	);
+		} else {
+			setShot(suggestion);
+		}
+		if (image && canUseFrameInputs && videoInputMode === "none") {
+			setFrameInputs({ start: image, end: null });
+		}
+		promptRef.current?.focus({ preventScroll: true });
+		promptRef.current?.scrollIntoView({ block: "nearest" });
+	};
 
 	const handleNewChat = useCallback(() => {
 		runsRef.current.forEach((run) => {
@@ -1276,7 +1324,7 @@ export default function VideoPageClient({
 		params.delete("id");
 		const qs = params.toString();
 		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router]);
+	}, [pathname, router, setPrompt]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
@@ -1375,57 +1423,71 @@ export default function VideoPageClient({
 								</Button>
 							</div>
 						)}
-					<VideoControls
-						prompt={prompt}
-						setPrompt={setPrompt}
-						selectedModels={selectedModels}
-						videoSize={videoSize}
-						setVideoSize={handleSizeChange}
-						videoDuration={videoDuration}
-						setVideoDuration={handleDurationChange}
-						audioEnabled={effectiveAudioEnabled}
-						setAudioEnabled={setAudioEnabled}
-						reasoningEffort={reasoningEffort}
-						setReasoningEffort={setReasoningEffort}
-						audioToggleDisabled={isGenerating || audioToggleLocked}
-						audioToggleDisabledReason={audioToggleLockedReason}
-						canUseFrameInputs={canUseFrameInputs}
-						canUseEndFrameInputs={canUseEndFrameInputs}
-						allowFrameOnly={allowFrameOnly}
-						canUseReferenceInputs={canUseReferenceInputs}
-						canUseReferenceVideoInputs={canUseReferenceVideoInputs}
-						canUseReferenceAudioInputs={canUseReferenceAudioInputs}
-						frameInputs={frameInputs}
-						setFrameInputs={setFrameInputs}
-						referenceImages={referenceImages}
-						setReferenceImages={setReferenceImages}
-						referenceVideos={referenceVideos}
-						setReferenceVideos={setReferenceVideos}
-						referenceAudios={referenceAudios}
-						setReferenceAudios={setReferenceAudios}
-						supportedVideoSizes={supportedVideoRequestOptions.sizes}
-						supportedVideoDurations={supportedVideoRequestOptions.durations}
-						estimatedCostUsd={estimatedCostUsd}
-						isGenerating={isGenerating}
-						onGenerate={generateVideos}
-						imageInputRequired={someModelsRequireImage}
-					/>
-					<div className="flex-1 overflow-y-auto p-4">
-						{showPlanUpsell ? (
-							<ChatPlanUpsell
-								noun="videos"
-								isAuthenticated={!!user}
-								subscribed={chatPlanSubscribed}
-							/>
-						) : (
-							<div className="max-w-6xl mx-auto">
-								<VideoGallery
-									items={displayItems}
-									comparisonMode={comparisonMode}
-									onSuggestionClick={handleSuggestionClick}
+					<div className="min-h-0 flex-1 overflow-y-auto">
+						<VideoControls
+							promptRef={promptRef}
+							prompt={prompt}
+							setPrompt={setPrompt}
+							selectedModels={selectedModels}
+							videoSize={videoSize}
+							setVideoSize={handleSizeChange}
+							videoDuration={videoDuration}
+							setVideoDuration={handleDurationChange}
+							audioEnabled={effectiveAudioEnabled}
+							setAudioEnabled={setAudioEnabled}
+							reasoningEffort={reasoningEffort}
+							setReasoningEffort={setReasoningEffort}
+							audioToggleDisabled={audioToggleLocked}
+							audioToggleDisabledReason={audioToggleLockedReason}
+							canUseFrameInputs={canUseFrameInputs}
+							canUseEndFrameInputs={canUseEndFrameInputs}
+							allowFrameOnly={allowFrameOnly}
+							canUseReferenceInputs={canUseReferenceInputs}
+							canUseReferenceVideoInputs={canUseReferenceVideoInputs}
+							canUseReferenceAudioInputs={canUseReferenceAudioInputs}
+							frameInputs={frameInputs}
+							setFrameInputs={setFrameInputs}
+							referenceImages={referenceImages}
+							setReferenceImages={setReferenceImages}
+							referenceVideos={referenceVideos}
+							setReferenceVideos={setReferenceVideos}
+							referenceAudios={referenceAudios}
+							setReferenceAudios={setReferenceAudios}
+							supportedVideoSizes={supportedVideoRequestOptions.sizes}
+							supportedVideoDurations={supportedVideoRequestOptions.durations}
+							estimatedCostUsd={estimatedCostUsd}
+							isGenerating={isGenerating}
+							onGenerate={() => void generateVideos()}
+							imageInputRequired={someModelsRequireImage}
+						/>
+						<div className="p-4">
+							{showPlanUpsell ? (
+								<ChatPlanUpsell
+									noun="videos"
+									isAuthenticated={!!user}
+									subscribed={chatPlanSubscribed}
 								/>
-							</div>
-						)}
+							) : displayItems.length === 0 ? (
+								<VideoShotLibrary
+									key={selectedModels.join(",")}
+									duration={videoDuration}
+									audio={effectiveAudioEnabled}
+									hasFrame={videoInputMode === "frames"}
+									canAddFrame={canUseFrameInputs && videoInputMode === "none"}
+									onUse={handleApplyShot}
+								/>
+							) : (
+								<div className="max-w-6xl mx-auto">
+									<VideoGallery
+										items={displayItems}
+										comparisonMode={comparisonMode}
+										projectId={selectedProject?.id}
+										busy={isGenerating}
+										onRender={generateVideos}
+									/>
+								</div>
+							)}
+						</div>
 					</div>
 				</div>
 			</div>

@@ -28,6 +28,10 @@ import {
 	supportsVideoReferenceVideoInput,
 	supportsVideoReferenceAudioInput,
 	isKling45Preview,
+	animeShots,
+	buildAnimePrompt,
+	type AnimeShot,
+	getVideoResolution,
 } from "@llmgateway/shared/video-generation-config";
 
 import type { VideoGeneration, VideoHistoryItem } from "@/api/videos";
@@ -55,7 +59,8 @@ export function VideoStudio({
 	organizationId: string;
 	projectId: string;
 }) {
-	const [prompt, setPrompt] = useState("");
+	const [customPrompt, setCustomPrompt] = useState("");
+	const [shot, setShot] = useState<AnimeShot>();
 	const [models, setModels] = useState([""]);
 	const [size, setSize] = useState<VideoSize>("1280x720");
 	const [duration, setDuration] = useState<VideoDuration>(8);
@@ -113,7 +118,7 @@ export function VideoStudio({
 	const allowFrameOnly =
 		inputMode === "frames" && models.every(isKling45Preview);
 	const promptOptional = allowFrameOnly && !!(start || endFrame);
-	const videoPrompt = prompt.trim();
+
 	const options = getSupportedVideoRequestOptions(
 		catalog.data?.models ?? [],
 		models,
@@ -126,6 +131,20 @@ export function VideoStudio({
 		size,
 		duration,
 	);
+	const prompt =
+		shot && normalized
+			? buildAnimePrompt(
+					shot,
+					normalized.duration,
+					includeAudio,
+					inputMode === "frames",
+				)
+			: customPrompt;
+	const videoPrompt = prompt.trim();
+	const isDraft =
+		models.every(isKling45Preview) &&
+		normalized &&
+		getVideoResolution(normalized.size) === "480p";
 	const save = useMutation({
 		mutationFn: async (value: VideoGeneration) => {
 			await client.POST("/playground/video-history", { body: value });
@@ -134,7 +153,31 @@ export function VideoStudio({
 		},
 	});
 	const generate = useMutation({
-		mutationFn: async () => {
+		mutationFn: async (draft?: {
+			jobId: string;
+			model: string;
+			prompt: string;
+		}) => {
+			if (draft) {
+				save.reset();
+				setSelected(undefined);
+				const result = await createVideo(projectId, {
+					model: draft.model,
+					draft_id: draft.jobId,
+				});
+				if (!result.jobId) {
+					throw new Error(result.error ?? "Could not start the 1080p render.");
+				}
+				const final = {
+					organizationId,
+					prompt: "1080p · " + draft.prompt,
+					models: [result],
+				};
+				setGeneration(final);
+				setUnsaved(true);
+				save.mutate(final);
+				return;
+			}
 			if (!normalized || models.some((model) => !model)) {
 				throw new Error("Choose models with a shared video size and duration.");
 			}
@@ -427,10 +470,29 @@ export function VideoStudio({
 					/>
 				</View>
 			)}
+			{normalized && inputMode !== "reference" && (
+				<Choice
+					label="Anime shot"
+					value={shot?.title ?? "Custom"}
+					options={["Custom", ...animeShots.map((scene) => scene.title)]}
+					onChange={(value) =>
+						setShot(animeShots.find((scene) => scene.title === value))
+					}
+					disabled={busy}
+				/>
+			)}
+			{isDraft && (
+				<Text style={styles.muted}>
+					480p draft · Finish at 1080p within 14 days.
+				</Text>
+			)}
 			<Field
 				label={promptOptional ? "Video prompt (optional)" : "Video prompt"}
 				value={prompt}
-				onChangeText={setPrompt}
+				onChangeText={(value) => {
+					setShot(undefined);
+					setCustomPrompt(value);
+				}}
 				multiline
 				editable={!busy}
 			/>
@@ -439,7 +501,7 @@ export function VideoStudio({
 				disabled={
 					busy || unsaved || (!videoPrompt && !promptOptional) || !normalized
 				}
-				onPress={() => generate.mutate()}
+				onPress={() => generate.mutate(undefined)}
 			/>
 			<ErrorNotice
 				error={generate.error ?? attach.error ?? catalog.error ?? save.error}
@@ -458,6 +520,17 @@ export function VideoStudio({
 						<VideoResult
 							key={`${result.jobId ?? result.modelId}-${index}`}
 							result={result}
+							projectId={projectId}
+							onFinishDraft={
+								busy || unsaved
+									? undefined
+									: (jobId) =>
+											generate.mutate({
+												jobId,
+												model: result.modelId,
+												prompt: generation.prompt,
+											})
+							}
 						/>
 					))}
 				</View>
@@ -490,6 +563,17 @@ export function VideoStudio({
 								<VideoResult
 									key={`${result.jobId ?? result.modelId}-${index}`}
 									result={result}
+									projectId={projectId}
+									onFinishDraft={
+										busy || unsaved
+											? undefined
+											: (jobId) =>
+													generate.mutate({
+														jobId,
+														model: result.modelId,
+														prompt: item.prompt,
+													})
+									}
 								/>
 							))}
 						<View style={styles.row}>

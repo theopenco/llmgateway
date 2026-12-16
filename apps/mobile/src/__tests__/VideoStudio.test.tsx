@@ -230,3 +230,20 @@ test("compares audio-only Kling with silent Luma at 1080p for five seconds", asy
 		});
 	}
 });
+
+test("lets the user edit an anime starter without creating a paid job", async () => {
+	const user = await renderStudio();
+	const press = (name: string) =>
+		user.press(screen.getByRole("button", { name }));
+	await press("Video model 1: Choose");
+	await press("Choose Kling 4.5 Preview");
+	await press("Anime shot: Custom");
+	await press("Rooftop signal");
+	expect(screen.getByLabelText("Video prompt").props.value).toContain(
+		"5s: Push in slowly",
+	);
+	await user.clear(screen.getByLabelText("Video prompt"));
+	await user.type(screen.getByLabelText("Video prompt"), "Red scarf");
+	expect(screen.getByLabelText("Video prompt").props.value).toBe("Red scarf");
+	expect(createVideo).not.toHaveBeenCalled();
+});

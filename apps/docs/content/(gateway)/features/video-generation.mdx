@@ -306,6 +306,8 @@ Once the job is `completed`, send its gateway video ID to `POST /v1/videos` from
 
 Each render is billed separately. A 10-second draft costs `$0.6006`, and each 1080p completion costs another `$2.2386`.
 
+In [Video Studio](https://lounge.llmgateway.io/video?model=kling-v4-5-preview), choose an anime shot to preview its timing and camera moves. **Use prompt** loads an editable shot list. **Use with first frame** also attaches the illustration. Neither starts a render. Generate a 480p draft, then open it in the same project and choose **Finish draft at 1080p** to review the extra cost before confirming.
+
 ### Draft mode (Seedance 2.5)
 
 Render a cheap 480p draft first, then render the approved one at 1080p or 4K. The final reuses the draft's prompt, inputs, duration, aspect ratio, seed and audio, so it matches the draft closely; it is a new render, billed at the final resolution.

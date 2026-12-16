@@ -19,6 +19,8 @@ import {
 	supportsVideoReferenceAudioInput,
 	videoContentUrl,
 	supportsVideoEndFrameInput,
+	animeShots,
+	buildAnimePrompt,
 } from "./video-gen";
 
 import type { ApiModel, ApiModelProviderMapping } from "./fetch-models";
@@ -702,5 +704,19 @@ test("Kling 4.5 Preview offers six ratios and 3–45 seconds with frames but no 
 				"21:9",
 			]);
 		}
+	}
+});
+
+test("anime storyboards follow the selected duration, soundtrack and frame", () => {
+	for (const shot of animeShots) {
+		const long = buildAnimePrompt(shot, 45, true, false);
+		expect(long).toContain("0–15s");
+		expect(long).toContain("30–45s");
+		expect(long).toContain(shot.sound);
+		const short = buildAnimePrompt(shot, 3, false, true);
+		expect(short).not.toContain(shot.sound);
+		expect(short).not.toContain(shot.setting);
+		expect(short).toContain("3s");
+		expect(short).toContain(shot.motion);
 	}
 });

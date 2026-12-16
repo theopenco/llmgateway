@@ -171,6 +171,7 @@ export interface VideoGalleryModelResult {
 	modelId: string;
 	modelName: string;
 	job: VideoJob | null;
+	jobId?: string | null;
 	videoUrl: string | null;
 	expiresAt: number | null;
 	error?: string;
@@ -629,6 +630,74 @@ export function isKling45Preview(modelId: string): boolean {
 }
 
 export const KLING_DRAFT_TTL_MS = 14 * 86_400_000;
+
+export const animeShots = [
+	{
+		id: "coast",
+		title: "Last train home",
+		camera: "Tracking shot",
+		setting:
+			"A vermilion train runs along a coastal viaduct under towering summer clouds.",
+		opening:
+			"Start wide over the sparkling sea. A gull crosses the foreground.",
+		motion:
+			"Track sideways with the train as sunlight flickers across its windows.",
+		ending: "Let the train slip out of frame and hold on the bright horizon.",
+		sound: "Distant surf, cicadas and rhythmic rail joints.",
+	},
+	{
+		id: "signal",
+		title: "Rooftop signal",
+		camera: "Slow push-in",
+		setting: "A courier in a red scarf looks out over a violet city at sunset.",
+		opening: "Begin behind the courier. Windows light up in the distance.",
+		motion:
+			"Push in slowly as a gust lifts the scarf and sends a ripple through the courier's hair.",
+		ending:
+			"Settle into a still silhouette as a shooting star crosses the skyline.",
+		sound: "Soft wind, rustling fabric and a distant radio chime.",
+	},
+	{
+		id: "lanterns",
+		title: "Lantern flight",
+		camera: "Rising arc",
+		setting:
+			"A white paper crane hovers above a forest shrine among amber sky lanterns.",
+		opening: "Open on the paper folds catching warm lantern light.",
+		motion:
+			"Arc upward with the paper crane as its wings unfold and lanterns drift past.",
+		ending: "Reveal the moon above the treetops. The crane glides across it.",
+		sound: "A paper flutter, a single temple bell and crickets.",
+	},
+] as const;
+
+export type AnimeShot = (typeof animeShots)[number];
+
+export function buildAnimePrompt(
+	shot: AnimeShot,
+	seconds: VideoDuration,
+	audio: boolean,
+	hasCustomFrame: boolean,
+): string {
+	const first = Math.round(seconds / 3);
+	const second = Math.round((2 * seconds) / 3);
+	const beats =
+		seconds < 6
+			? [`${seconds}s: ${shot.motion}`]
+			: [
+					`0–${first}s: ${shot.opening}`,
+					`${first}–${second}s: ${shot.motion}`,
+					`${second}–${seconds}s: ${shot.ending}`,
+				];
+	return [
+		"Hand-drawn anime, clean ink contours and cel shading. " +
+			(hasCustomFrame
+				? "Keep the supplied frame's composition and character design."
+				: shot.setting),
+		...beats,
+		...(audio ? ["Sound: " + shot.sound] : []),
+	].join("\n");
+}
 
 function isKlingOmniVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "kling-v3-0-omni";
