@@ -143,7 +143,9 @@ Use the dashboard API with a signed-in organization owner, admin or assigned pro
 
 Both observations must have served the selected prompt and their respective numeric versions. The final user text must match the reference exactly. Only a single text user turn, optionally preceded by system or developer text, is supported. Keep the model and request overrides constant if you want to isolate the prompt change. The comparison does not control them for you.
 
-The response includes per-case scores, recorded latency, total tokens and cost, plus mean scores, candidate-minus-baseline delta, overall regression and the number of regressed cases. Missing costs stay null. Post `{ "rerunOf": "<experiment-id>" }` to the same endpoint to rescore the original log IDs, independent of label moves.
+The response includes per-case scores, recorded latency, total tokens and cost, plus mean scores, candidate-minus-baseline delta, overall regression and the number of regressed cases. Missing costs stay null. Each case has equal weight.
+
+Retrying the same versions and log pairs on a dataset returns the original experiment, even if you reorder the pairs. To rescore the original log IDs after a label move, post `{ "rerunOf": "<experiment-id>" }` to the same endpoint. Each experiment has one direct rerun: retrying that request returns the same rerun. Use the latest rerun ID for another comparison.
 
 ### Monitor production
 
@@ -154,5 +156,5 @@ Poll `GET /projects/{projectId}/evaluations/datasets/{datasetId}/experiments/{ex
 ### Limits and retention
 
 - List datasets with `GET /projects/{projectId}/evaluations/datasets`. Append `/{datasetId}` for references and experiment history. `DELETE` that path to remove the dataset and all its runs and samples, not the original logs.
-- Up to 50 datasets per project, 16 cases per dataset, 20 experiments per dataset and 50 production samples per experiment. Messages are limited to 64 KiB and the answer to 32 KiB per log.
+- Up to 50 datasets per project, 16 cases per dataset, 20 experiments per dataset and 50 production samples per experiment. Expired records do not count toward these limits. Messages are limited to 64 KiB and the answer to 32 KiB per log.
 - Only retained logs from an active user key in this project qualify. EU and zero-data-retention traffic are excluded. Evaluations store references and scores, not copies of messages or answers. They expire with the earliest source log, at most 30 days after it was recorded. Loss of access, redaction or a stricter retention policy can make them unavailable sooner. Dataset deletion is still allowed with retention off.

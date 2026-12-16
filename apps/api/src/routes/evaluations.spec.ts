@@ -217,6 +217,10 @@ describe("retained trace evaluations", () => {
 			summary: result.summary,
 		});
 		expect(repeated.id).not.toBe(result.id);
+		const retry = await call("POST", `${path}/experiments`, {
+			rerunOf: result.id,
+		});
+		expect((await retry.json()).experiment).toEqual(repeated);
 		const detail = await (await call("GET", path)).json();
 		expect(detail.dataset.referenceLogIds).toEqual(["approved"]);
 		expect(detail.experiments).toHaveLength(2);
@@ -260,6 +264,18 @@ describe("retained trace evaluations", () => {
 			{ referenceLogId: "approved", delta: -1, regressed: true },
 			{ referenceLogId: "second", delta: 1, regressed: false },
 		]);
+		const reordered = await call("POST", `${paired}/experiments`, {
+			...experiment,
+			pairs: [
+				pair,
+				{
+					referenceLogId: "second",
+					baselineLogId: "old",
+					candidateLogId: "new",
+				},
+			],
+		});
+		expect((await reordered.json()).experiment).toEqual(comparison);
 		const saved = JSON.stringify([
 			await db.select().from(tables.evaluationDataset),
 			await db.select().from(tables.evaluationExperiment),
@@ -268,6 +284,67 @@ describe("retained trace evaluations", () => {
 		]);
 		expect(saved).not.toContain(question);
 		expect(saved).not.toContain(answer);
+	});
+
+	test("counts only live records before cleanup and serializes experiment retries at capacity", async () => {
+		const expiry = (index: number) =>
+			index === 0 ? new Date(0) : new Date(Date.now() + 60000);
+		await db.insert(tables.evaluationDataset).values(
+			Array.from({ length: 50 }, (_, index) => ({
+				projectId,
+				promptId,
+				reviewedBy: userId,
+				name: `set-${index}`,
+				referenceLogIds: ["approved"],
+				scorer: "exact_v1" as const,
+				maxDrop: "0",
+				expiresAt: expiry(index),
+			})),
+		);
+		const path = await createDataset();
+		expect((await call("POST", root, reviewed)).status).toBe(409);
+		const datasetId = path.split("/").at(-1)!;
+		await db.insert(tables.evaluationExperiment).values(
+			Array.from({ length: 20 }, (_, index) => ({
+				datasetId,
+				createdBy: userId,
+				baselineVersion: 2,
+				candidateVersion: 1,
+				results: [],
+				expiresAt: expiry(index),
+			})),
+		);
+		const [first, retry] = await Promise.all([
+			call("POST", `${path}/experiments`, experiment),
+			call("POST", `${path}/experiments`, experiment),
+		]);
+		expect([first.status, retry.status]).toEqual([200, 200]);
+		const result = (await first.json()).experiment;
+		expect((await retry.json()).experiment).toEqual(result);
+		expect(await db.$count(tables.evaluationExperiment)).toBe(21);
+		expect(
+			(await call("POST", `${path}/experiments`, { rerunOf: result.id }))
+				.status,
+		).toBe(409);
+		await db.insert(tables.evaluationSample).values(
+			Array.from({ length: 50 }, (_, index) => ({
+				experimentId: result.id,
+				createdBy: userId,
+				referenceLogId: "approved",
+				logId: `sample-${index}`,
+				expiresAt: expiry(index),
+			})),
+		);
+		const production = `${path}/experiments/${result.id}/production`;
+		expect((await call("POST", production, sample)).status).toBe(202);
+		await db
+			.insert(tables.log)
+			.values(
+				log("extra", { promptId, promptVersion: 2, promptLabel: "production" }),
+			);
+		expect(
+			(await call("POST", production, { ...sample, logId: "extra" })).status,
+		).toBe(409);
 	});
 
 	test("queues production explicitly, deduplicates retries and reports matched regressions exactly once", async () => {
@@ -306,6 +383,28 @@ describe("retained trace evaluations", () => {
 		const hidden = await (await call("GET", path)).json();
 		expect(hidden.production).toMatchObject({ unavailable: 1, summary: null });
 		expect(hidden.production.samples[0].result).toBeNull();
+	});
+
+	test("never persists a score if the production key switches to ZDR before pickup", async () => {
+		const path = await run();
+		expect((await call("POST", `${path}/production`, sample)).status).toBe(202);
+		await db
+			.update(tables.apiKey)
+			.set({ providerCompliancePolicy: zdr })
+			.where(eq(tables.apiKey.id, "production-key"));
+		expect(await processNextEvaluationSample()).toBe(true);
+		expect(await db.select().from(tables.evaluationSample)).toMatchObject([
+			{ status: "unavailable", observation: null },
+		]);
+		await db
+			.update(tables.apiKey)
+			.set({ providerCompliancePolicy: null })
+			.where(eq(tables.apiKey.id, "production-key"));
+		expect((await (await call("GET", path)).json()).production).toMatchObject({
+			queued: 0,
+			unavailable: 1,
+			summary: null,
+		});
 	});
 
 	test("requires explicit review, bounded unique cases and eligible retained text", async () => {
@@ -362,6 +461,13 @@ describe("retained trace evaluations", () => {
 
 	test("isolates project, prompt, version, trace and project-admin grants", async () => {
 		expect((await app.request(root)).status).toBe(401);
+		expect(
+			(
+				await app.request(root, {
+					headers: { Authorization: "Bearer test-token" },
+				})
+			).status,
+		).toBe(401);
 		const path = await run();
 		for (const other of ["sibling", "other-project"]) {
 			expect((await call("GET", path.replace(projectId, other))).status).toBe(
@@ -406,13 +512,25 @@ describe("retained trace evaluations", () => {
 
 	test("rejects mismatched, incomplete, missing or mislabeled comparisons", async () => {
 		const path = await createDataset();
+		await db.insert(tables.prompt).values({
+			id: "same-project",
+			projectId,
+			organizationId,
+			name: "Another",
+			latestVersion: 2,
+		});
+		await db.insert(tables.promptVersion).values({
+			promptId: "same-project",
+			version: 2,
+			messages: [{ role: "system", content: "Be concise" }],
+		});
 		await db.insert(tables.log).values([
 			log("wrong-input", {
 				promptId,
 				promptVersion: 2,
 				messages: [{ role: "user", content: "different" }],
 			}),
-			log("wrong-prompt", { promptId: "other-prompt", promptVersion: 2 }),
+			log("wrong-prompt", { promptId: "same-project", promptVersion: 2 }),
 			log("not-live", { promptId, promptVersion: 2 }),
 		]);
 		for (const options of [
@@ -441,6 +559,7 @@ describe("retained trace evaluations", () => {
 				})
 			).status,
 		).toBe(404);
+		expect(await db.$count(tables.evaluationExperiment)).toBe(0);
 		const runPath = await run();
 		expect(
 			(

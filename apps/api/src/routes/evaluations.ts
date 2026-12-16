@@ -174,9 +174,13 @@ async function readLogs(
 }
 
 function expiry(logs: Awaited<ReturnType<typeof readLogs>>) {
-	return new Date(
-		Math.min(...[...logs.values()].map((row) => row.expiresAt.getTime())),
+	const expiresAt = Math.min(
+		...[...logs.values()].map((row) => row.expiresAt.getTime()),
 	);
+	if (expiresAt <= Date.now()) {
+		missing();
+	}
+	return new Date(expiresAt);
 }
 
 async function audit(
@@ -299,7 +303,13 @@ evaluations.openapi(
 				missing();
 			}
 			checkCapacity(
-				await tx.$count(datasets, eq(datasets.projectId, access.projectId)),
+				await tx.$count(
+					datasets,
+					and(
+						eq(datasets.projectId, access.projectId),
+						gt(datasets.expiresAt, new Date()),
+					),
+				),
 				MAX_DATASETS,
 			);
 			const [created] = await tx
@@ -514,11 +524,32 @@ evaluations.openapi(
 			}
 			return { referenceLogId, baseline, candidate };
 		});
-		const experiment = await mutate(access, async (tx) => {
-			checkCapacity(
-				await tx.$count(experiments, eq(experiments.datasetId, datasetId)),
-				MAX_EXPERIMENTS,
+		const { experiment, inserted } = await mutate(access, async (tx) => {
+			const active = await tx
+				.select()
+				.from(experiments)
+				.where(
+					and(
+						eq(experiments.datasetId, datasetId),
+						gt(experiments.expiresAt, new Date()),
+					),
+				)
+				.limit(MAX_EXPERIMENTS);
+			const existing = active.find(
+				(run) =>
+					run.rerunOf === (previous?.id ?? null) &&
+					run.baselineVersion === baselineVersion &&
+					run.candidateVersion === candidateVersion &&
+					run.results.every(
+						(row, index) =>
+							row.baseline.logId === results[index].baseline.logId &&
+							row.candidate.logId === results[index].candidate.logId,
+					),
 			);
+			if (existing) {
+				return { experiment: existing, inserted: false };
+			}
+			checkCapacity(active.length, MAX_EXPERIMENTS);
 			const [created] = await tx
 				.insert(experiments)
 				.values({
@@ -531,9 +562,11 @@ evaluations.openapi(
 					rerunOf: previous?.id,
 				})
 				.returning();
-			return created;
+			return { experiment: created, inserted: true };
 		});
-		await audit(access, datasetId, "evaluation.run");
+		if (inserted) {
+			await audit(access, datasetId, "evaluation.run");
+		}
 		return c.json({ experiment: experimentView(experiment, dataset.maxDrop) });
 	},
 );
@@ -647,7 +680,13 @@ evaluations.openapi(
 				return existing.id;
 			}
 			checkCapacity(
-				await tx.$count(samples, eq(samples.experimentId, experimentId)),
+				await tx.$count(
+					samples,
+					and(
+						eq(samples.experimentId, experimentId),
+						gt(samples.expiresAt, new Date()),
+					),
+				),
 				MAX_PRODUCTION_SAMPLES,
 			);
 			const [created] = await tx
