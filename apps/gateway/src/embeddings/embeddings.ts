@@ -79,6 +79,8 @@ import {
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
+import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -1500,6 +1502,16 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				}
 
 				const finishReason = getFinishReasonFromError(status, upstreamText);
+				if (hasBlockedSafetyIdentifierError(upstreamText)) {
+					reportBlockedSafetyIdentifier({
+						organizationId: project.organizationId,
+						projectId: project.id,
+						apiKeyId: apiKey.id,
+						requestId,
+						usedProvider: providerId,
+						usedModel: upstreamModel,
+					});
+				}
 				const nextAttempt = shouldRetryAlternateKey(
 					finishReason,
 					status,
