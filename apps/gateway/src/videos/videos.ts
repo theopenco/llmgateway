@@ -124,6 +124,7 @@ import {
 	type GatewayContentFilterEvaluation,
 	type InferSelectModel,
 	or,
+	providerKeyAllowsModel,
 } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -2737,6 +2738,7 @@ async function resolveVideoExecution(
 	noFallback: boolean,
 	xNoFallbackHeaderSet: boolean,
 	routingCfg: ResolvedRoutingConfig,
+	draftJob?: VideoJobRecord,
 ): Promise<ResolvedVideoExecution> {
 	const providerDiscountResolver =
 		createProviderDiscountResolver(organizationId);
@@ -2919,13 +2921,15 @@ async function resolveVideoExecution(
 	};
 
 	const providerMapping = orderedMappings[0];
-	const providerContext = await resolveProviderContext(
-		providerMapping.providerId as Provider,
-		project,
-		organizationId,
-		requestId,
-		modelInfo.id,
-	);
+	const providerContext = draftJob
+		? await resolveVideoDraftProviderContext(draftJob, requestId)
+		: await resolveProviderContext(
+				providerMapping.providerId as Provider,
+				project,
+				organizationId,
+				requestId,
+				modelInfo.id,
+			);
 	return {
 		providerMapping,
 		providerContext,
@@ -3492,6 +3496,32 @@ function shouldProxyDirectUpstreamVideoContent(job: VideoJobRecord): boolean {
 	);
 }
 
+async function findManagedDraftKey(
+	job: VideoJobRecord,
+	provider: Provider,
+	pinnedKeyId: string,
+) {
+	const organization = await findOrganizationById(job.organizationId);
+	const videoFilter = getManagedVideoCredentialFilter(provider);
+	const key = await findManagedProviderKey(provider, {
+		pinnedKeyId,
+		organizationId: job.organizationId,
+		variant: getLicensedOrganizationEnvVariant(organization),
+		selectionScope: job.model,
+		model: job.model,
+		advanceRoundRobin: false,
+		filter: (key) =>
+			providerKeyAllowsModel(key.allowedModels, job.model) &&
+			(videoFilter?.(key) ?? true),
+	});
+	if (!key) {
+		throw new HTTPException(400, {
+			message: "The credential that created this draft is unavailable",
+		});
+	}
+	return key;
+}
+
 async function resolveVideoJobProviderContext(
 	job: VideoJobRecord,
 	requireCreatingKey = false,
@@ -3567,9 +3597,9 @@ async function resolveVideoJobProviderContext(
 	// with the same variant so an enterprise/plan org's job created with a
 	// variant override is also polled with it.
 	if (job.managedProviderKeyId) {
-		const managedKey = await findManagedProviderKeyById(
-			job.managedProviderKeyId,
-		);
+		const managedKey = requireCreatingKey
+			? await findManagedDraftKey(job, providerId, job.managedProviderKeyId)
+			: await findManagedProviderKeyById(job.managedProviderKeyId);
 		if (!managedKey) {
 			throw new HTTPException(500, {
 				message: `The managed credential that created this ${providerId} job no longer exists`,
@@ -3590,6 +3620,15 @@ async function resolveVideoJobProviderContext(
 		};
 	}
 
+	if (
+		requireCreatingKey &&
+		(job.providerConfigIndex === null ||
+			(await hasManagedProviderCredential(providerId, job.organizationId)))
+	) {
+		throw new HTTPException(400, {
+			message: "The credential that created this draft is unavailable",
+		});
+	}
 	const organization = await findOrganizationById(job.organizationId);
 	const envVariant = getLicensedOrganizationEnvVariant(organization);
 	const env = getProviderEnv(providerId, {
@@ -4268,17 +4307,27 @@ function getClosestVideoRatio(width: number, height: number): string {
 }
 
 function readVideoFrameInfo(frame: ProcessedVideoImageInput) {
-	return readImageInfo(
-		Buffer.from(
-			frame.bytesBase64Encoded.slice(0, IMAGE_HEADER_BASE64_CHARS),
-			"base64",
-		),
+	const data = frame.bytesBase64Encoded;
+	const header = Buffer.from(
+		data.slice(0, IMAGE_HEADER_BASE64_CHARS),
+		"base64",
 	);
+	const info = readImageInfo(header);
+	if (
+		info ||
+		data.length <= IMAGE_HEADER_BASE64_CHARS ||
+		header[0] !== 0xff ||
+		header[1] !== 0xd8
+	) {
+		return info;
+	}
+	// JPEG metadata segments may precede the frame header. The input is already size-limited.
+	return readImageInfo(Buffer.from(data, "base64"));
 }
 
 function validateKlingPreviewFrame(frame: ProcessedVideoImageInput | null) {
 	if (!frame) {
-		return;
+		return undefined;
 	}
 	const info = readVideoFrameInfo(frame);
 	if (
@@ -4293,13 +4342,14 @@ function validateKlingPreviewFrame(frame: ProcessedVideoImageInput | null) {
 				"Kling 4.5 Preview requires JPEG or PNG frames of at least 300 pixels per side and an aspect ratio between 2:5 and 5:2",
 		});
 	}
+	return getClosestVideoRatio(info.width, info.height);
 }
 
 function getVideoAspectRatio(videoSize: VideoSizeConfig): string {
 	return getClosestVideoRatio(videoSize.width, videoSize.height);
 }
 
-// Enough base64 for any image header the gateway reads (~256 KiB).
+// Decode the first 256 KiB on the common path.
 const IMAGE_HEADER_BASE64_CHARS = 349_528;
 
 /**
@@ -6325,13 +6375,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		noFallback,
 		xNoFallbackHeaderSet,
 		routingCfg,
+		videoDraft?.job,
 	);
 
 	const videoId = shortid();
 	let selectedProviderMapping = providerMapping;
-	let selectedProviderContext = videoDraft
-		? await resolveVideoDraftProviderContext(videoDraft.job, requestId)
-		: providerContext;
+	let selectedProviderContext = providerContext;
 	let selectedUpstreamModelName = upstreamModelName;
 	let enrichedRoutingMetadata = routingMetadata;
 	let processedFirstFrame: ProcessedVideoImageInput | null;
@@ -6350,8 +6399,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			frameLimitMB,
 		);
 		if (klingPreview) {
-			validateKlingPreviewFrame(processedFirstFrame);
-			validateKlingPreviewFrame(processedLastFrameInput);
+			const startRatio = validateKlingPreviewFrame(processedFirstFrame);
+			const endRatio = validateKlingPreviewFrame(processedLastFrameInput);
+			const ratio = videoDraft?.aspectRatio ?? startRatio ?? endRatio;
+			if (ratio) {
+				videoSize =
+					getVideoSizeForRatio(providerMapping, videoSize, ratio) ?? videoSize;
+			}
 		}
 		processedReferenceImages =
 			await processVideoImageInputs(referenceImageInputs);
@@ -6375,20 +6429,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		}
 		throw error;
 	}
-	if (klingPreview) {
-		const frame = processedFirstFrame ?? processedLastFrameInput;
-		if (videoDraft?.aspectRatio) {
-			videoSize =
-				getVideoSizeForRatio(
-					providerMapping,
-					videoSize,
-					videoDraft.aspectRatio,
-				) ?? videoSize;
-		} else if (frame) {
-			videoSize =
-				getFrameOutputSize(providerMapping, videoSize, frame) ?? videoSize;
-		}
-	}
+
 	// Tiered gateway content filter on the prompt and decoded image inputs,
 	// keyed on the provider the job is about to be dispatched to. Fails open.
 	// Only a verdict that can block is awaited; otherwise the classifier runs in

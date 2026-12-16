@@ -1138,6 +1138,8 @@ export interface FindManagedProviderKeyOptions {
 	region?: string;
 	selectionScope?: string;
 	excludedKeyIds?: ReadonlySet<string>;
+	/** A new billable task bound to an existing credential must recheck the live fleet. */
+	pinnedKeyId?: string;
 	filter?: (key: ProviderKey) => boolean;
 	rateLimitExemption?: ProviderKeyRateLimitExemption;
 	/** Canonical model id served; the credentials' caps for it apply too. */
@@ -1279,31 +1281,35 @@ export async function managedKeyServesOrganization(
 export async function listManagedProviderKeys(
 	provider: string,
 	organizationId: string | undefined,
+	fresh = false,
 ): Promise<ProviderKey[]> {
-	const keys = await swrWrap(
-		`providerKey:managed:${provider}`,
-		[providerKeyTableName],
-		async () =>
-			await db
-				.select()
-				.from(providerKeyTable)
-				.where(
-					and(
-						eq(providerKeyTable.status, "active"),
-						eq(providerKeyTable.managed, true),
-						eq(providerKeyTable.provider, provider),
-					),
-				)
-				.orderBy(
-					// Explicit position first (Postgres sorts ASC as NULLS LAST, so
-					// unpositioned keys keep the age order they always had), then the
-					// original createdAt/id tiebreak. Index 0 of this array is what
-					// selectProviderKeyWithFailover treats as the primary key.
-					asc(providerKeyTable.sortOrder),
-					asc(providerKeyTable.createdAt),
-					asc(providerKeyTable.id),
+	const load = async () =>
+		await (fresh ? uncachedDb : db)
+			.select()
+			.from(providerKeyTable)
+			.where(
+				and(
+					eq(providerKeyTable.status, "active"),
+					eq(providerKeyTable.managed, true),
+					eq(providerKeyTable.provider, provider),
 				),
-	);
+			)
+			.orderBy(
+				// Explicit position first (Postgres sorts ASC as NULLS LAST, so
+				// unpositioned keys keep the age order they always had), then the
+				// original createdAt/id tiebreak. Index 0 of this array is what
+				// selectProviderKeyWithFailover treats as the primary key.
+				asc(providerKeyTable.sortOrder),
+				asc(providerKeyTable.createdAt),
+				asc(providerKeyTable.id),
+			);
+	const keys = fresh
+		? await load()
+		: await swrWrap(
+				`providerKey:managed:${provider}`,
+				[providerKeyTableName],
+				load,
+			);
 	return scopeManagedKeysToOrganization(keys, organizationId);
 }
 
@@ -1427,12 +1433,13 @@ export async function listManagedProviderKeyCandidates(
 	provider: string,
 	options: Pick<
 		FindManagedProviderKeyOptions,
-		"variant" | "region" | "filter" | "organizationId"
+		"variant" | "region" | "filter" | "organizationId" | "pinnedKeyId"
 	> = {},
 ): Promise<ProviderKey[]> {
 	const results = await listManagedProviderKeys(
 		provider,
 		options.organizationId,
+		options.pinnedKeyId !== undefined,
 	);
 
 	const candidates = (
@@ -1445,7 +1452,7 @@ export async function listManagedProviderKeyCandidates(
 	// Each tier is narrowed on its own, so the dedicated credentials stay
 	// ahead of the shared fleet they fall back to.
 	const byVariant = narrowManagedKeysToVariant(candidates, options.variant);
-	return [
+	const eligible = [
 		...narrowManagedKeysToRegion(
 			byVariant.filter(isDedicatedManagedKey),
 			provider,
@@ -1457,6 +1464,9 @@ export async function listManagedProviderKeyCandidates(
 			options.region,
 		),
 	];
+	return options.pinnedKeyId === undefined
+		? eligible
+		: eligible.filter((key) => key.id === options.pinnedKeyId);
 }
 
 /**

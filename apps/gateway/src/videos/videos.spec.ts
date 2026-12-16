@@ -496,6 +496,62 @@ describe("videos", () => {
 			});
 		});
 
+		test("accepts a JPEG with metadata before the frame header larger than 256 KiB", async () => {
+			const jpeg = Buffer.from(frame.split(",")[1], "base64");
+			const comment = Buffer.alloc(65537, 0x20);
+			comment.set([0xff, 0xfe, 0xff, 0xff]);
+			const withComments = Buffer.concat([
+				jpeg.subarray(0, 2),
+				...Array<Buffer>(5).fill(comment),
+				jpeg.subarray(2),
+			]);
+			const job = await submit({
+				last_frame: "data:image/jpeg;base64," + withComments.toString("base64"),
+			});
+			expect(job.usedModel).toBe(base + "/image-to-video");
+			expect(job.upstreamCreateResponse).toMatchObject({
+				llmgateway_requested_size: "1440x1440",
+			});
+		});
+
+		test("checks the pinned managed key again before spending on a draft", async () => {
+			await harness.setProjectMode("credits");
+			const key = (id: string) => ({
+				id,
+				provider: "atlascloud",
+				...encryptProviderKeyForStorage("atlascloud-test-token", id, null),
+				managed: true,
+				organizationId: null,
+				config: { baseUrl: mockServerUrl },
+			});
+			const id = "managed-atlas-draft";
+			await cdb.insert(tables.providerKey).values(key(id));
+			const draft = await submit({ prompt, draft: true });
+			expect(draft.managedProviderKeyId).toBe(id);
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed" })
+				.where(eq(tables.videoJob.id, draft.id));
+			await cdb
+				.insert(tables.providerKey)
+				.values({ ...key("managed-atlas-other"), sortOrder: -1 });
+			const final = await submit({ draft_id: draft.id });
+			expect(final.managedProviderKeyId).toBe(id);
+			for (const change of [
+				{ status: "inactive" as const },
+				{ status: "active" as const, dedicatedOrganizationIds: ["other-org"] },
+				{ dedicatedOrganizationIds: null, allowedModels: ["kling-v3-0"] },
+			]) {
+				await cdb
+					.update(tables.providerKey)
+					.set(change)
+					.where(eq(tables.providerKey.id, id));
+				const response = await request({ draft_id: draft.id });
+				expect(response.status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+			}
+		});
+
 		test("never sends a draft to a replacement key", async () => {
 			const draft = await submit({ prompt, draft: true });
 			await db

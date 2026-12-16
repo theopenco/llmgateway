@@ -27,6 +27,7 @@ import {
 	supportsVideoReferenceInput,
 	supportsVideoReferenceVideoInput,
 	supportsVideoReferenceAudioInput,
+	isKling45Preview,
 } from "@llmgateway/shared/video-generation-config";
 
 import type { VideoGeneration, VideoHistoryItem } from "@/api/videos";
@@ -105,6 +106,10 @@ export function VideoStudio({
 		...(referencesSupported ? ["reference" as const] : []),
 	];
 	const inputMode = modes.includes(mode) ? mode : (modes[0] ?? "none");
+	const allowFrameOnly =
+		inputMode === "frames" && models.every(isKling45Preview);
+	const promptOptional = allowFrameOnly && !!(start || endFrame);
+	const videoPrompt = prompt.trim();
 	const options = getSupportedVideoRequestOptions(
 		catalog.data?.models ?? [],
 		models,
@@ -129,8 +134,12 @@ export function VideoStudio({
 			if (!normalized || models.some((model) => !model)) {
 				throw new Error("Choose models with a shared video size and duration.");
 			}
-			if (inputMode === "frames" && !start) {
-				throw new Error("Choose a starting frame.");
+			if (inputMode === "frames" && !start && !(allowFrameOnly && endFrame)) {
+				throw new Error(
+					allowFrameOnly
+						? "Choose a starting or ending frame."
+						: "Choose a starting frame.",
+				);
 			}
 			if (imageRequired && inputMode !== "frames" && !references.length) {
 				throw new Error("This model requires a reference image.");
@@ -163,7 +172,7 @@ export function VideoStudio({
 			setSelected(undefined);
 			const value: VideoGeneration = {
 				organizationId,
-				prompt: prompt.trim(),
+				prompt: videoPrompt || "Video from keyframes",
 				models: [],
 				...(inputMode === "frames" && {
 					frameInputs: { start, end: endFrame },
@@ -175,15 +184,13 @@ export function VideoStudio({
 				models.map((model) =>
 					createVideo(projectId, {
 						model,
-						prompt: value.prompt,
+						...(videoPrompt && { prompt: videoPrompt }),
 						size: normalized.size,
 						seconds: normalized.duration,
 						audio: includeAudio,
+						...(inputMode === "frames" && start && { image: start.dataUrl }),
 						...(inputMode === "frames" &&
-							start && {
-								image: start.dataUrl,
-								...(endFrame && { last_frame: endFrame.dataUrl }),
-							}),
+							endFrame && { last_frame: endFrame.dataUrl }),
 						...(inputMode === "reference" && {
 							...(references.length > 0 && {
 								reference_images: references.map((image) => image.dataUrl),
@@ -411,7 +418,7 @@ export function VideoStudio({
 				/>
 			</View>
 			<Field
-				label="Video prompt"
+				label={promptOptional ? "Video prompt (optional)" : "Video prompt"}
 				value={prompt}
 				onChangeText={setPrompt}
 				multiline
@@ -419,7 +426,9 @@ export function VideoStudio({
 			/>
 			<Button
 				title={generate.isPending ? "Starting video jobs…" : "Generate video"}
-				disabled={busy || unsaved || !prompt.trim() || !normalized}
+				disabled={
+					busy || unsaved || (!videoPrompt && !promptOptional) || !normalized
+				}
 				onPress={() => generate.mutate()}
 			/>
 			<ErrorNotice
