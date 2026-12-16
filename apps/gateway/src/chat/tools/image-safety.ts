@@ -305,6 +305,10 @@ async function scan(options: ScanOptions): Promise<ScanResult> {
 		if (blocked || flagged) {
 			return { ...outcome, action: blocked ? "blocked" : "logged" };
 		}
+		// A block with no finding is no all-clear either.
+		if (result.decision === "block") {
+			throw new Error("The moderation service blocked without a finding");
+		}
 		// Only a complete all-clear releases the images: every image answered,
 		// none unknown, nothing reported missing.
 		const answered = new Set(
@@ -492,7 +496,13 @@ function recordImageSafetyFinding(
 	};
 	// Independent: a failed case insert never loses the evidence, or the
 	// other way round.
-	if (review.enabled) {
+	// Like the other child-safety triggers, only a high-confidence finding
+	// opens a case: a hash match, or a classifier score at the image
+	// threshold. Weaker findings are still preserved for review.
+	const strong =
+		findingTrigger(result) === "image_csam_match" ||
+		findingScore(result) >= review.imageSexualThreshold;
+	if (review.enabled && strong) {
 		void trackPendingWork(
 			openImageSafetyCase(result, options, review)
 				.catch(async (error: unknown) => {
@@ -545,20 +555,21 @@ async function openImageSafetyCase(
 	review: ChildSafetyReviewSettings,
 ): Promise<void> {
 	const { context, origin } = options;
-	// Only a known match, or a classifier score at the image threshold, counts
-	// toward suspension before review, and then only on the existing pattern
-	// rules (young, low-spend organization, repeated hits).
-	const strong =
-		findingTrigger(result) === "image_csam_match" ||
-		findingScore(result) >= review.imageSexualThreshold;
-	const autoSuspend =
-		strong && (await isAutoSuspendEligible(context.organizationId, review))
-			? review
-			: false;
+	// Suspension before review follows the existing pattern rules (young,
+	// low-spend organization, repeated hits).
+	const autoSuspend = (await isAutoSuspendEligible(
+		context.organizationId,
+		review,
+	))
+		? review
+		: false;
 	const result_ = await openChildSafetyReviewCase(
 		{
 			organizationId: context.organizationId,
-			source: "image_safety",
+			// Input and output findings of one request count once toward the
+			// hit pattern: hits are merged per request across sources.
+			source:
+				options.direction === "output" ? "image_safety_output" : "image_safety",
 			trigger: findingTrigger(result),
 			requestId: context.requestId,
 			projectId: context.projectId,

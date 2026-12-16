@@ -8152,7 +8152,19 @@ chat.openapi(completions, async (c) => {
 						}
 					: {}),
 				...(redactGeneratedImages
-					? { rawResponse: null, upstreamResponse: null }
+					? {
+							rawResponse: null,
+							upstreamResponse: null,
+							// Image generations log their images as data URLs.
+							...(typeof logData.content === "string"
+								? {
+										content: logData.content.replace(
+											/data:image\/[\w.+-]+;base64,[\w+/=]+/g,
+											"[image removed]",
+										),
+									}
+								: {}),
+						}
 					: {}),
 				sessionId: logData.sessionId ?? sessionId ?? null,
 				apiOrigin: logData.apiOrigin ?? apiOrigin,
@@ -8577,14 +8589,18 @@ chat.openapi(completions, async (c) => {
 	});
 	// A cached generated image would skip the output screen, so image models
 	// are not cached while image safety is on.
+	// Read before dispatch, so the output screen never needs a second read
+	// after the provider has already generated (and billed) the image.
+	const outputImageSafetySettings =
+		isImageGeneration ||
+		((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+			"image",
+		) === true
+			? (imageSafetySettings ?? (await getContentFilterSettings()))
+			: null;
 	const screensGeneratedImages =
-		(isImageGeneration ||
-			((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
-				"image",
-			) === true) &&
-		isImageSafetyActive(
-			imageSafetySettings ?? (await getContentFilterSettings()),
-		);
+		outputImageSafetySettings !== null &&
+		isImageSafetyActive(outputImageSafetySettings);
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
@@ -16586,6 +16602,8 @@ chat.openapi(completions, async (c) => {
 	// Generated images are screened like inputs before they are returned. A
 	// blocked or unscreenable image is withheld; the generation is still billed.
 	let generatedImagesWithheld = false;
+	// Billing counts what the provider generated, withheld or not.
+	const generatedImageCount = convertedImages?.length ?? 0;
 	if (convertedImages && convertedImages.length > 0) {
 		const outputScan = startImageSafetyScan({
 			messages: [{ role: "assistant", content: convertedImages }],
@@ -16594,7 +16612,10 @@ chat.openapi(completions, async (c) => {
 				...(messages as BaseMessage[]),
 				{ role: "assistant", content: convertedImages },
 			],
-			settings: imageSafetySettings ?? (await getContentFilterSettings()),
+			settings:
+				outputImageSafetySettings ??
+				imageSafetySettings ??
+				(await getContentFilterSettings()),
 			organization,
 			context: contentFilterContext,
 			origin: {
@@ -16661,7 +16682,7 @@ chat.openapi(completions, async (c) => {
 			toolResults: toolResults,
 		},
 		reasoningTokens,
-		convertedImages?.length || 0,
+		generatedImageCount,
 		alibabaServedImageTier ?? image_config?.image_size,
 		inputImageCountFor(usedInternalModel),
 		webSearchCount,
