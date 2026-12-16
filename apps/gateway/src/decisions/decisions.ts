@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import {
 	rateLimitHeaders,
 	standardErrorResponses,
+	openAIErrorSchema,
 } from "@/lib/error-schemas.js";
 import { usageCostSchema } from "@/lib/usage-cost.js";
 
@@ -200,32 +201,46 @@ const usageSchema = z
 		input_tokens: z.number().int(),
 		output_tokens: z.number().int(),
 		total_tokens: z.number().int(),
+		estimated: z.boolean().optional(),
 		...usageCostSchema,
 	})
 	.passthrough();
+
+const attemptSchema = z.object({
+	request_id: z.string(),
+	model: z.string(),
+	status: z.number().int(),
+	answers: answersSchema,
+	usage: usageSchema,
+});
+
+const decisionErrorSchema = z
+	.object({
+		...openAIErrorSchema.shape,
+		attempts: z
+			.array(attemptSchema.partial({ answers: true, usage: true }))
+			.min(1)
+			.max(2)
+			.optional()
+			.openapi({
+				description:
+					"Attempts in order. Only validated answers and known usage are included.",
+			}),
+		usage: usageSchema.optional().openapi({
+			description: "Total known usage, including billed invalid outputs.",
+		}),
+	})
+	.openapi("DecisionError");
 
 const decisionResponseSchema = z
 	.object({
 		model: z.string(),
 		answers: answersSchema,
 		usage: usageSchema.optional(),
-		attempts: z
-			.array(
-				z.object({
-					request_id: z.string(),
-					model: z.string(),
-					status: z.number().int(),
-					answers: answersSchema,
-					usage: usageSchema,
-				}),
-			)
-			.min(1)
-			.max(2)
-			.optional()
-			.openapi({
-				description:
-					"For extraction or a conditional request, each attempt in order. Top-level answers are from the last attempt and usage is cumulative.",
-			}),
+		attempts: z.array(attemptSchema).min(1).max(2).optional().openapi({
+			description:
+				"For extraction or a conditional request, each attempt in order. Top-level answers are from the last attempt and usage is cumulative.",
+		}),
 	})
 	.passthrough()
 	.openapi({
@@ -341,7 +356,7 @@ const createDecision = createRoute({
 			},
 			description: "Typed answers for the submitted questions.",
 		},
-		...standardErrorResponses(),
+		...standardErrorResponses(decisionErrorSchema),
 	},
 });
 

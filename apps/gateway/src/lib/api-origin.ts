@@ -11,6 +11,7 @@ import type { Context } from "hono";
 export const API_ORIGIN_HEADER = "x-internal-api-origin";
 const CLIENT_CACHE_MARKERS_HEADER = "x-internal-client-cache-markers";
 const DETACHED_HEADER = "x-internal-detached";
+const DECISION_FOLLOW_UP_HEADER = "x-internal-decision-follow-up";
 
 /**
  * Proves the header was set by this process on an internal re-dispatch rather
@@ -42,6 +43,7 @@ export function internalApiOriginHeaders(
 		 * takes its own concurrency slot instead of riding on the caller's.
 		 */
 		detached?: boolean;
+		decisionFollowUp?: boolean;
 	},
 ): Record<string, string> {
 	return {
@@ -50,6 +52,7 @@ export function internalApiOriginHeaders(
 			[CLIENT_CACHE_MARKERS_HEADER]: "true",
 		}),
 		...(options?.detached && { [DETACHED_HEADER]: "true" }),
+		...(options?.decisionFollowUp && { [DECISION_FOLLOW_UP_HEADER]: "true" }),
 	};
 }
 
@@ -111,5 +114,12 @@ export function hasInternalClientCacheMarkers(
 	return (
 		isInternalApiOrigin(c) &&
 		c.req.header(CLIENT_CACHE_MARKERS_HEADER) === "true"
+	);
+}
+
+export function isInternalDecisionFollowUp(c: Context): boolean {
+	return (
+		c.req.header(DECISION_FOLLOW_UP_HEADER) === "true" &&
+		resolveChatApiOrigin(c) === "decisions"
 	);
 }

@@ -178,7 +178,7 @@ Confidence is the chat model's own estimate, not a calibrated probability.
 
 - `number` accepts finite JSON numbers, `integer` safe integers, `boolean` true or false, `date` a valid `YYYY-MM-DD` calendar date, and `text` 1 to 2,048 characters of nonblank text.
 - `list` requires `items` set to one of those scalar types and accepts up to 32 values. Lists cannot nest.
-- A missing or declined value returns a `refusal` answer. Malformed, truncated or incorrectly typed results fail with HTTP 502, not a coerced value. The model call is still billed.
+- An explicit `null` value returns a `refusal` answer. Missing fields, malformed JSON, truncated answers or incorrectly typed results fail with HTTP 502. The call is still billed and cannot trigger a follow-up.
 
 ## Conditional follow-up
 
@@ -230,13 +230,22 @@ JSON in total), all native or all extraction. Instructions are limited to
 Extraction has a 4,096-token output limit. Both attempts share a deadline of
 at most 90 seconds.
 
-Each attempted model call uses the caller's credentials and access rules and
-is billed separately. Extraction uses normal chat rates, including output.
-`attempts` lists the request ID, model, HTTP status, answers and usage of
-each call in order. Top-level `model` and `answers` describe the last result;
-`usage` totals the attempts. A failed follow-up returns an error with the
-attempts and known usage, not a successful first answer. Without either
-extension, the native response shape is unchanged.
+Each call uses the caller's credentials and access rules and is billed
+separately. Extraction uses normal chat rates, including output. A follow-up
+counts against the Decisions request rate again but shares the first call's
+concurrency slot.
+
+`attempts` lists the request ID, model and HTTP status of each attempt in
+order. Only validated results include `answers`. Billed invalid results still
+include `usage`; attempts rejected before inference do not. Top-level `usage`
+totals known usage. On success, `model` and `answers` describe the last result.
+Without either extension, the native response shape is unchanged.
+
+A failed follow-up returns an error with both attempts and the first result
+in `attempts[0]`. Errors with known usage set `x-should-retry: false`. Disable
+automatic retries: `x-request-id` is for tracing, not deduplication. Repeating
+the entire request can bill the first call again. To retry only the second
+step, send its model and questions with the original input and no `follow_up`.
 
 ## OpenAI SDK
 

@@ -179,6 +179,9 @@ describe("Decisions extraction and conditional follow-ups", () => {
 	});
 
 	test("runs a separately authorized extraction at the predicate boundary and reports both charges", async () => {
+		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_DECISIONS_RPM", "2");
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_INFLIGHT_LIMIT", "1");
 		const localFetch = globalThis.fetch;
 		const fetch = vi
 			.spyOn(globalThis, "fetch")
@@ -196,6 +199,7 @@ describe("Decisions extraction and conditional follow-ups", () => {
 		const json = await res.json();
 		expect(res.status, JSON.stringify(json)).toBe(200);
 		expect(fetch).toHaveBeenCalledTimes(2);
+		expect(res.headers.get("RateLimit-Remaining")).toBe("0");
 		expect(json.attempts).toMatchObject([
 			{
 				request_id: "decision-root",
@@ -245,20 +249,46 @@ describe("Decisions extraction and conditional follow-ups", () => {
 	});
 
 	test.each([
+		{ value: 17, confidence: 0.98 },
 		{ value: 17, confidence: 0.8 },
 		{ value: null, confidence: 0 },
-	])("does not follow up on equality or refusal: $value", async (field) => {
+	])(
+		"does not follow up on high confidence, equality or refusal: $confidence",
+		async (field) => {
+			const fetch = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(chat({ q0: field }));
+			const res = await post({ follow_up: { model, when: confidence } });
+			const json = await res.json();
+			expect(res.status, JSON.stringify(json)).toBe(200);
+			expect(json.answers[0].type).toBe(
+				field.value === null ? "refusal" : "integer",
+			);
+			expect(fetch).toHaveBeenCalledTimes(1);
+			expect(json.attempts).toHaveLength(1);
+		},
+	);
+
+	test("charges a second Decisions RPM for a chat follow-up and preserves the first charge on rejection", async () => {
+		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_DECISIONS_RPM", "1");
 		const fetch = vi
 			.spyOn(globalThis, "fetch")
-			.mockResolvedValueOnce(chat({ q0: field }));
+			.mockResolvedValueOnce(chat({ q0: { value: 17, confidence: 0.1 } }));
 		const res = await post({ follow_up: { model, when: confidence } });
 		const json = await res.json();
-		expect(res.status, JSON.stringify(json)).toBe(200);
-		expect(json.answers[0].type).toBe(
-			field.value === null ? "refusal" : "integer",
-		);
+		expect(res.status, JSON.stringify(json)).toBe(429);
+		expect(res.headers.get("RateLimit-Limit")).toBe("1");
+		expect(res.headers.get("Retry-After")).toBeTruthy();
+		expect(res.headers.get("x-should-retry")).toBe("false");
+		expect(json.attempts).toMatchObject([
+			{ status: 200, answers: [{ value: 17 }] },
+			{ status: 429 },
+		]);
+		expect(json.attempts[1]).not.toHaveProperty("answers");
+		expect(json.attempts[1]).not.toHaveProperty("usage");
+		expect(json.usage).toEqual(json.attempts[0].usage);
 		expect(fetch).toHaveBeenCalledTimes(1);
-		expect(json.attempts).toHaveLength(1);
 	});
 
 	test("denied follow-up keeps first usage without sending the second request", async () => {
@@ -357,6 +387,23 @@ describe("Decisions extraction and conditional follow-ups", () => {
 		},
 	);
 
+	test("a missing answer is malformed output, not a refusal or a reason to follow up", async () => {
+		const fetch = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(chat({ q0: { value: 17, confidence: 0.1 } }));
+		const res = await post({
+			questions: [quantity, { type: "date", instructions: "When?" }],
+			follow_up: { model, when: confidence },
+		});
+		expect(res.status).toBe(502);
+		expect(res.headers.get("x-should-retry")).toBe("false");
+		expect(await res.json()).toMatchObject({
+			error: { code: "invalid_decision_output" },
+			usage: { total_tokens: 99 },
+		});
+		expect(fetch).toHaveBeenCalledTimes(1);
+	});
+
 	test("rejects an invalid second result without dropping either charge or exposing unvalidated content", async () => {
 		vi.spyOn(globalThis, "fetch")
 			.mockResolvedValueOnce(chat({ q0: { value: 17, confidence: 0.1 } }))
@@ -375,8 +422,9 @@ describe("Decisions extraction and conditional follow-ups", () => {
 	test("an invalid native probability cannot trigger a follow-up", async () => {
 		const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
 			Response.json({
+				model: decisionModel,
 				answers: [{ type: "predicate", name: "order", probability: 1.1 }],
-				usage: { input_tokens: 38, output_tokens: 0 },
+				usage: { input_tokens: 38, output_tokens: 0, total_tokens: 38 },
 			}),
 		);
 		const res = await post({
@@ -385,7 +433,13 @@ describe("Decisions extraction and conditional follow-ups", () => {
 			follow_up: followUp,
 		});
 		expect(res.status).toBe(502);
-		expect((await res.json()).usage.input_tokens).toBe(38);
+		const json = await res.json();
+		expect(json.error.code).toBe("invalid_decision_output");
+		expect(json.usage.input_tokens).toBe(38);
+		expect(json.attempts).toMatchObject([
+			{ status: 502, usage: { total_tokens: 38 } },
+		]);
+		expect(json.attempts[0]).not.toHaveProperty("answers");
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 });

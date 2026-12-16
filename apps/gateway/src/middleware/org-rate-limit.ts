@@ -2,6 +2,7 @@ import { countActiveVideoJobs } from "@/lib/active-video-jobs.js";
 import {
 	isDetachedInternalRequest,
 	isInternalApiOrigin,
+	isInternalDecisionFollowUp,
 } from "@/lib/api-origin.js";
 import { findOrganizationCachedById } from "@/lib/cached-queries.js";
 import {
@@ -78,11 +79,13 @@ export async function orgRateLimitMiddleware(
 	// detached hop (a background response) outlives its caller's in-flight slot,
 	// so it still takes one below.
 	const detached = isDetachedInternalRequest(c);
-	if (isInternalApiOrigin(c) && !detached) {
+	const followUp = isInternalDecisionFollowUp(c);
+	if (isInternalApiOrigin(c) && !detached && !followUp) {
 		return await next();
 	}
 
-	const config = resolvePathRateLimit(c.req.path, c.req.method);
+	const path = followUp ? "/v1/decisions" : c.req.path;
+	const config = resolvePathRateLimit(path, c.req.method);
 	if (!config) {
 		return await next();
 	}
@@ -131,7 +134,7 @@ export async function orgRateLimitMiddleware(
 
 		if (!result.allowed) {
 			const retryAfter = result.retryAfter ?? 60;
-			const message = `Rate limit exceeded for ${c.req.path}. Please retry after ${retryAfter} seconds.`;
+			const message = `Rate limit exceeded for ${path}. Please retry after ${retryAfter} seconds.`;
 			const headers: Record<string, string> = {
 				"Retry-After": String(retryAfter),
 				...getRateLimitHeaders({
@@ -171,6 +174,11 @@ export async function orgRateLimitMiddleware(
 				c.header(header, value);
 			}
 		}
+	}
+
+	// A sequential follow-up consumes another Decisions RPM but shares the outer slot.
+	if (followUp) {
+		return await next();
 	}
 
 	// Per-org fleet-wide in-flight concurrency limit: one budget across all

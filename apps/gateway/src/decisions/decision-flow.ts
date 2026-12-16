@@ -306,7 +306,6 @@ export async function runDecisionFlow(
 		"Content-Type": "application/json",
 		"x-no-cache": "true",
 		"x-no-fallback": "true",
-		...internalApiOriginHeaders("decisions"),
 		...internalPrincipalHeaders(c.req.raw.headers),
 		...forwardedCustomHeaders(c.req.raw.headers),
 	};
@@ -327,8 +326,9 @@ export async function runDecisionFlow(
 	const run = async (
 		model: string,
 		questions: StepQuestions,
-		id: string,
+		step: "initial" | "follow_up",
 	): Promise<Attempt> => {
+		const id = step === "initial" ? requestId : shortid(40);
 		const attempt = { request_id: id, model };
 		const native = isNativeQuestions(questions);
 		const plan = native
@@ -341,7 +341,13 @@ export async function runDecisionFlow(
 			native ? "/v1/decisions" : "/v1/chat/completions",
 			{
 				method: "POST",
-				headers: { ...headers, "x-request-id": id },
+				headers: {
+					...headers,
+					...internalApiOriginHeaders("decisions", {
+						decisionFollowUp: step === "follow_up",
+					}),
+					"x-request-id": id,
+				},
 				body: JSON.stringify({ model, safety_identifier, ...plan.body }),
 				signal,
 			},
@@ -367,14 +373,17 @@ export async function runDecisionFlow(
 		};
 	};
 
-	const initial = await run(request.model, first, requestId);
+	const initial = await run(request.model, first, "initial");
 	const attempts = [initial];
 	if (followUp && initial.answers && matches(initial.answers, followUp.when)) {
-		attempts.push(await run(followUp.model, next, shortid(40)));
+		attempts.push(await run(followUp.model, next, "follow_up"));
 	}
 	const last = attempts[attempts.length - 1];
 	const usage = totalUsage(attempts);
 	if (!last.answers) {
+		if (usage) {
+			c.header("x-should-retry", "false");
+		}
 		const invalid = last.usage !== undefined;
 		return c.json(
 			{
