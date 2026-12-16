@@ -7,6 +7,7 @@ import { isInternalApiOrigin } from "@/lib/api-origin.js";
 import { withCreditsMode } from "@/lib/end-user-session.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 
+import { redisClient } from "@llmgateway/cache";
 import {
 	APP_OAUTH_OUTPUT_LIMIT,
 	APP_OAUTH_PREFIX,
@@ -14,6 +15,7 @@ import {
 	claimAppOauthRequest,
 	findAppOauthGrant,
 } from "@llmgateway/db";
+import { getClientIpFromContext } from "@llmgateway/shared/client-ip";
 
 import type { ServerTypes } from "@/vars.js";
 import type { MiddlewareHandler } from "hono";
@@ -80,6 +82,23 @@ export const appOauthMiddleware: MiddlewareHandler<ServerTypes> = async (
 			message: "Invalid or exhausted app token.",
 		});
 	}
+	const ip = getClientIpFromContext(c) ?? "unknown";
+	const bucket = `app_oauth:gateway:${ip}`;
+	const result = await redisClient
+		.multi()
+		.incr(bucket)
+		.expire(bucket, 60, "NX")
+		.exec();
+	if (
+		!result ||
+		result.some(([error]) => error) ||
+		typeof result[0][1] !== "number"
+	) {
+		throw new HTTPException(503, { message: "App token check unavailable." });
+	}
+	if (result[0][1] > 120) {
+		throw new HTTPException(429, { message: "Too many app token requests." });
+	}
 	return await requestLimit(c, async () => {
 		let body: unknown;
 		try {
@@ -115,7 +134,6 @@ export const appOauthMiddleware: MiddlewareHandler<ServerTypes> = async (
 			project: {
 				...withCreditsMode(access.project),
 				sharedSessions: null,
-				cachingEnabled: false,
 			},
 		});
 		await next();

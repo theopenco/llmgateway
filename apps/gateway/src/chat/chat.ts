@@ -8442,7 +8442,8 @@ chat.openapi(completions, async (c) => {
 	// byte-identical request expect a fresh sample rather than a replay, so let
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
-	const noCache = c.req.header("x-no-cache") === "true";
+	const noCache =
+		Boolean(c.get("appGrant")) || c.req.header("x-no-cache") === "true";
 	// Shared sessions (enterprise): set when this request takes part. Its
 	// answer draws on one member's earlier sessions, so it is neither cached
 	// nor replayed for another caller.

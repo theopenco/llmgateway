@@ -2,7 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { app } from "../apps/api/src/index.js";
+import { redisClient as authRedis } from "../apps/api/src/auth/config.js";
+import { app, config } from "../apps/api/src/index.js";
 import {
 	createTestUser,
 	deleteAll,
@@ -12,8 +13,12 @@ import { app as gateway } from "../apps/gateway/src/app.js";
 import { createGatewayApiTestHarness } from "../apps/gateway/src/test-utils/gateway-api-test-harness.js";
 import { inferencePaths } from "../apps/gateway/src/test-utils/gateway-security-paths.js";
 import { waitForLogs } from "../apps/gateway/src/test-utils/test-helpers.js";
+import { redisClient } from "../packages/cache/src/index.js";
 import { db, eq, tables } from "../packages/db/src/index.js";
-import { getApiKeyFingerprint } from "../packages/shared/src/api-key-hash.js";
+import {
+	getApiKeyFingerprint,
+	hashApiKeyForStorage,
+} from "../packages/shared/src/api-key-hash.js";
 import { getClientIpHeaderName } from "../packages/shared/src/client-ip.js";
 
 const origin = "https://auth.example.com";
@@ -77,6 +82,34 @@ function inference(
 		body: JSON.stringify(body),
 	});
 }
+
+test("publishes app authorization, form exchange and revocation on the platform API", () => {
+	const { paths } = app.getOpenAPIDocument(config);
+	expect(paths["/app-oauth/authorize"]?.get?.parameters).toContainEqual(
+		expect.objectContaining({ name: "code_challenge_method", required: true }),
+	);
+	for (const path of ["authorize", "token", "revoke"]) {
+		expect(paths[`/app-oauth/${path}`]?.post?.requestBody).toMatchObject({
+			content: {
+				"application/x-www-form-urlencoded": { schema: { type: "object" } },
+			},
+		});
+	}
+	expect(paths["/app-oauth/token"]?.post?.responses[200]).toMatchObject({
+		content: {
+			"application/json": {
+				schema: {
+					required: expect.arrayContaining([
+						"access_token",
+						"scope",
+						"expires_in",
+						"token_type",
+					]),
+				},
+			},
+		},
+	});
+});
 
 describe("third-party project authorization", () => {
 	const harness = createGatewayApiTestHarness();
@@ -161,6 +194,67 @@ describe("third-party project authorization", () => {
 		}
 		return { csrf, verifier, state: query.get("state") };
 	}
+	test("allows the 51st project only on the page that showed it", async () => {
+		await db.insert(tables.project).values(
+			Array.from({ length: 50 }, (_, i) => ({
+				id: `project-${i}`,
+				name: `Project ${String(i).padStart(2, "0")}`,
+				organizationId: "org-id",
+			})),
+		);
+		const { query, verifier } = authorization();
+		const first = await (
+			await app.request(`/app-oauth/authorize?${query}`, {
+				headers: { cookie },
+			})
+		).text();
+		const next = first
+			.match(/href="([^"]+)">Next<\/a>/)?.[1]
+			?.replaceAll("&amp;", "&");
+		if (!next) {
+			throw new Error("Missing next page");
+		}
+		const fields = { decision: "allow", project_id: "project-49" };
+		const csrf = (page: string) =>
+			page.match(/name="csrf" value="([\w-]+)"/)?.[1] ?? "";
+		expect(first.includes(fields.project_id)).toBe(false);
+		expect(
+			(
+				await post(
+					"authorize",
+					{ ...fields, csrf: csrf(first) },
+					{ cookie, origin },
+				)
+			).status,
+		).toBe(403);
+		const second = await (
+			await app.request(next, { headers: { cookie } })
+		).text();
+		expect(second.includes(fields.project_id)).toBe(true);
+		expect(second.includes("Previous")).toBe(true);
+		const response = await post(
+			"authorize",
+			{ ...fields, csrf: csrf(second) },
+			{ cookie, origin },
+		);
+		expect(response.status).toBe(303);
+		const callback = new URL(response.headers.get("location")!);
+		expect(callback.searchParams.get("state") === query.get("state")).toBe(
+			true,
+		);
+		const result = await post("token", {
+			grant_type: "authorization_code",
+			client_id: client.id,
+			redirect_uri: redirect,
+			code: callback.searchParams.get("code")!,
+			code_verifier: verifier,
+		});
+		expect(result.status).toBe(200);
+		expect((await db.query.appOauthGrant.findFirst())?.projectId).toBe(
+			fields.project_id,
+		);
+	});
+
 	test("binds consent to one login and rechecks the project before approval", async () => {
 		const { csrf } = await consent();
 		const fields = { csrf, project_id: projectId, decision: "allow" };
@@ -237,6 +331,17 @@ describe("third-party project authorization", () => {
 			});
 			expect(response.status, key).toBe(400);
 			expect(response.headers.has("location")).toBe(false);
+		}
+		for (const key of ["code_challenge", "code_challenge_method"]) {
+			const params = new URLSearchParams(query);
+			params.delete(key);
+			expect(
+				(
+					await app.request(`/app-oauth/authorize?${params}`, {
+						headers: { cookie },
+					})
+				).status,
+			).toBe(400);
 		}
 		expect(
 			(
@@ -315,6 +420,31 @@ describe("third-party project authorization", () => {
 		expect((await post("token", fields)).status).toBe(400);
 		expect(await db.query.apiKey.findFirst()).toBeUndefined();
 	});
+	test("rejects expired codes and never widens the scope at exchange", async () => {
+		const fields = await issue();
+		const key = `app_oauth:code:${getApiKeyFingerprint(`app-oauth:code::${fields.code}`)}`;
+		expect(await authRedis.ttl(key)).toBeGreaterThan(0);
+		await authRedis.expire(key, 0);
+		expect(await (await post("token", fields)).json()).toEqual({
+			error: "invalid_grant",
+		});
+		const current = await issue();
+		expect((await post("token", { ...current, scope: "admin" })).status).toBe(
+			400,
+		);
+		expect(await db.query.apiKey.findFirst()).toBeUndefined();
+		expect((await post("token", current)).status).toBe(200);
+	});
+	test("requires new consent when the member's key cap blocks issuance", async () => {
+		const fields = await issue();
+		await db.update(tables.userOrganization).set({ maxApiKeys: 0 });
+		expect((await post("token", fields)).status).toBe(400);
+		await db.update(tables.userOrganization).set({ maxApiKeys: null });
+		expect((await post("token", fields)).status).toBe(400);
+		expect(await db.query.apiKey.findFirst()).toBeUndefined();
+		expect(await db.query.appOauthGrant.findFirst()).toBeUndefined();
+		expect((await post("token", await issue())).status).toBe(200);
+	});
 	test("consumes a code only once across concurrent exchanges and never through CLI", async () => {
 		const fields = await issue();
 		const cli = await app.request("/public/cli-auth/token", {
@@ -334,6 +464,73 @@ describe("third-party project authorization", () => {
 		expect(
 			await db.query.apiKey.findMany({ columns: { id: true } }),
 		).toHaveLength(1);
+	});
+	test("limits pre-authentication checks per configured client IP before consuming grant attempts", async () => {
+		const token = await grant();
+		const ip = "192.0.2.23";
+		const headers = { [getClientIpHeaderName()]: ip };
+		await redisClient.set(`app_oauth:gateway:${ip}`, "119", "EX", 60);
+		expect(
+			(await inference(`llmgoa_${random()}`, completion, headers)).status,
+		).toBe(401);
+		expect((await inference(token, completion, headers)).status).toBe(429);
+		expect((await db.query.appOauthGrant.findFirst())?.requestsRemaining).toBe(
+			10,
+		);
+		expect(
+			(
+				await inference(token, completion, {
+					[getClientIpHeaderName()]: "192.0.2.24",
+				})
+			).status,
+		).toBe(200);
+	});
+	test("neither reads nor populates the project's shared response cache", async () => {
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "retain" })
+			.where(eq(tables.organization.id, "org-id"));
+		await db
+			.update(tables.project)
+			.set({ cachingEnabled: true })
+			.where(eq(tables.project.id, projectId));
+		const token = await grant();
+		const ordinary = random();
+		await db
+			.insert(tables.apiKey)
+			.values({
+				...hashApiKeyForStorage(ordinary),
+				projectId,
+				description: "Cache control",
+				createdBy: "test-user-id",
+			});
+		const payload = {
+			...completion,
+			messages: [{ role: "user", content: `Cache control ${random()}` }],
+		};
+		const request = async (credential: string) => {
+			const response = await inference(credential, payload);
+			expect(response.status).toBe(200);
+			await response.text();
+			return response.headers.get("x-llmgateway-cache");
+		};
+		vi.stubEnv("NODE_ENV", "development");
+		expect(await request(token)).not.toBe("HIT");
+		expect(await request(ordinary)).not.toBe("HIT");
+		expect(await request(ordinary)).toBe("HIT");
+		expect(await request(token)).not.toBe("HIT");
+	});
+	test("keeps billing metadata but drops chat payloads for a non-retaining organization", async () => {
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, "org-id"));
+		expect((await inference(await grant())).status).toBe(200);
+		const [log] = await waitForLogs(1);
+		expect(log.projectId).toBe(projectId);
+		expect(log.usedMode).toBe("credits");
+		expect(log.messages).toBeNull();
+		expect(log.content).toBeNull();
 	});
 	test("uses the project's actual credits path and per-key logs, then revokes immediately", async () => {
 		const token = await grant();

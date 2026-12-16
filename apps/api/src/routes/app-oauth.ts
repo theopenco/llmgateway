@@ -15,6 +15,7 @@ import {
 	appAccessTokenHashes,
 	appOauthProjects,
 	APP_OAUTH_OUTPUT_LIMIT,
+	APP_OAUTH_PAGE_SIZE,
 	APP_OAUTH_PREFIX,
 	APP_OAUTH_REQUESTS,
 	APP_OAUTH_SCOPE,
@@ -50,6 +51,10 @@ const authorize = z.strictObject({
 	scope: z.literal(APP_OAUTH_SCOPE),
 	code_challenge_method: z.literal("S256"),
 	code_challenge: opaque,
+	page: z
+		.string()
+		.regex(/^[1-9]\d{0,5}$/)
+		.optional(),
 });
 const decision = z.strictObject({
 	csrf: opaque,
@@ -78,7 +83,9 @@ const binding = z.object({
 	clientName: z.string(),
 	userId: z.string(),
 });
-const pending = binding.extend({ projects: z.array(selection).max(50) });
+const pending = binding.extend({
+	projects: z.array(selection).max(APP_OAUTH_PAGE_SIZE),
+});
 const approved = binding.extend({ project: selection });
 
 function uniqueFields(params: URLSearchParams) {
@@ -193,7 +200,14 @@ appOauth.get("/authorize", async (c) => {
 		return c.json({ error: "invalid_request" }, 400);
 	}
 	const user = c.get("user")!;
-	const projects = await appOauthProjects(user.id);
+	const page = Number(request.page ?? 1);
+	const rows = await appOauthProjects(user.id, undefined, page);
+	const projects = rows.slice(0, APP_OAUTH_PAGE_SIZE);
+	const pageLink = (target: number) => {
+		const params = new URLSearchParams(new URL(c.req.url).search);
+		params.set("page", String(target));
+		return `/app-oauth/authorize?${params}`;
+	};
 	const csrf = randomValue();
 	const consent = pending.parse({
 		request,
@@ -348,6 +362,15 @@ appOauth.get("/authorize", async (c) => {
 											organization you own with credits or hybrid mode.
 										</p>`
 							}
+							${
+								page > 1 || rows.length > projects.length
+									? html`<nav aria-label="Project pages">
+											${page > 1 ? html`<a href="${pageLink(page - 1)}">Previous</a>` : ""}
+											Page ${page}
+											${rows.length > projects.length ? html`<a href="${pageLink(page + 1)}">Next</a>` : ""}
+										</nav>`
+									: ""
+							}
 							<footer>
 								<button
 									type="submit"
@@ -500,4 +523,75 @@ appOauth.post("/revoke", async (c) => {
 		}
 	});
 	return c.body(null, 200);
+});
+
+const errors = {
+	400: { description: "Invalid request or grant." },
+	413: { description: "Request body too large." },
+	429: { description: "Too many requests." },
+};
+const consentPage = {
+	description: "Browser consent page.",
+	content: { "text/html": { schema: z.string() } },
+};
+const form = (schema: typeof decision | typeof exchange | typeof revoke) => ({
+	body: {
+		required: true,
+		content: { "application/x-www-form-urlencoded": { schema } },
+	},
+});
+
+appOauth.openAPIRegistry.registerPath({
+	method: "get",
+	path: "/authorize",
+	summary: "Review a registered app's chat access in a signed-in browser",
+	request: { query: authorize },
+	responses: {
+		...errors,
+		200: consentPage,
+		401: { description: "Sign in required." },
+	},
+});
+appOauth.openAPIRegistry.registerPath({
+	method: "post",
+	path: "/authorize",
+	summary: "Submit the same-origin browser consent form",
+	request: form(decision),
+	responses: {
+		...errors,
+		303: {
+			description: "Registered callback with state and code or access_denied.",
+		},
+		401: { description: "Sign in required." },
+		403: { description: "Invalid origin, consent or project." },
+	},
+});
+appOauth.openAPIRegistry.registerPath({
+	method: "post",
+	path: "/token",
+	summary: "Exchange a single-use app code with S256 PKCE",
+	request: form(exchange),
+	responses: {
+		...errors,
+		200: {
+			description: "Short-lived chat credential.",
+			content: {
+				"application/json": {
+					schema: z.object({
+						access_token: z.string(),
+						token_type: z.literal("Bearer"),
+						expires_in: z.number().int(),
+						scope: z.literal(APP_OAUTH_SCOPE),
+					}),
+				},
+			},
+		},
+	},
+});
+appOauth.openAPIRegistry.registerPath({
+	method: "post",
+	path: "/revoke",
+	summary: "Revoke an app token",
+	request: form(revoke),
+	responses: { ...errors, 200: { description: "Revoked or unknown token." } },
 });

@@ -20,6 +20,7 @@ export const APP_OAUTH_TTL = 15 * 60;
 export const APP_OAUTH_REQUESTS = 10;
 export const APP_OAUTH_USAGE_LIMIT = "1";
 export const APP_OAUTH_OUTPUT_LIMIT = 1024;
+export const APP_OAUTH_PAGE_SIZE = 50;
 
 const redirectUri = z
 	.string()
@@ -112,6 +113,7 @@ export function appOauthProjects(
 		organizationId: string;
 		membershipId: string;
 	},
+	page = 1,
 ) {
 	return db
 		.select({
@@ -138,7 +140,8 @@ export function appOauthProjects(
 			),
 		)
 		.orderBy(organization.name, project.name, project.id)
-		.limit(selection ? 1 : 50);
+		.limit(selection ? 1 : APP_OAUTH_PAGE_SIZE + 1)
+		.offset((page - 1) * APP_OAUTH_PAGE_SIZE);
 }
 
 export async function findAppOauthGrant(token: string) {
