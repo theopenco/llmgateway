@@ -1,3 +1,5 @@
+import { aborted } from "node:util";
+
 import { WebSocket, WebSocketServer } from "ws";
 
 import { findApiKeyByToken } from "@/lib/cached-queries.js";
@@ -21,6 +23,8 @@ import type { Duplex } from "node:stream";
 const MAX_SOCKETS = 128;
 const MAX_PROJECT_SOCKETS = 8;
 const MAX_INFLIGHT = 4;
+const MAX_DISPATCHES = MAX_SOCKETS * MAX_INFLIGHT;
+let outstandingDispatches = 0;
 const MAX_FRAMES = 128;
 const MAX_BUFFERED_BYTES = 2 * MAX_MESSAGE_BYTES;
 const IDLE_MS = 60_000;
@@ -120,9 +124,18 @@ export class InferenceSocketServer {
 		}
 
 		this.pending++;
-		const timeout = setTimeout(() => socket.destroy(), AUTH_MS);
+		const controller = new AbortController();
+		const timeout = setTimeout(() => {
+			controller.abort();
+			socket.destroy();
+		}, AUTH_MS);
 		try {
-			const key = await trackPendingWork(findApiKeyByToken(token));
+			const lookup = findApiKeyByToken(token).finally(() => {
+				this.pending--;
+			});
+			const key = await trackPendingWork(
+				Promise.race([lookup, aborted(controller.signal, controller)]),
+			);
 			if (socket.destroyed || !socket.writable) {
 				return;
 			}
@@ -130,7 +143,8 @@ export class InferenceSocketServer {
 				return reject(socket, 503, "unavailable", "Server shutting down");
 			}
 			if (
-				key?.status !== "active" ||
+				!key ||
+				key.status !== "active" ||
 				(key.expiresAt && key.expiresAt <= new Date())
 			) {
 				return reject(socket, 401, "unauthorized", "Invalid API key");
@@ -154,7 +168,6 @@ export class InferenceSocketServer {
 			});
 		} finally {
 			clearTimeout(timeout);
-			this.pending--;
 		}
 	}
 
@@ -282,7 +295,11 @@ class InferenceSession {
 			return;
 		}
 		this.seen.add(id);
-		if (this.draining || this.requests.size >= MAX_INFLIGHT) {
+		if (
+			this.draining ||
+			this.requests.size >= MAX_INFLIGHT ||
+			outstandingDispatches >= MAX_DISPATCHES
+		) {
 			void this.send({
 				type: "error",
 				id,
@@ -296,19 +313,24 @@ class InferenceSession {
 		const request = { controller, terminal: false };
 		this.requests.set(id, request);
 		const timeout = setTimeout(() => this.cancel(id, "timeout"), REQUEST_MS);
+		outstandingDispatches++;
+		const dispatch = dispatchInference(
+			frame,
+			this.headers,
+			controller.signal,
+			async (message) => {
+				if (!controller.signal.aborted) {
+					request.terminal =
+						message.type !== "event" && message.type !== "start";
+					await this.send({ id, ...message });
+				}
+			},
+		).finally(() => {
+			outstandingDispatches--;
+		});
+		// Bound the socket wait, not the HTTP handler's own billing and logging tail.
 		void trackPendingWork(
-			dispatchInference(
-				frame,
-				this.headers,
-				controller.signal,
-				async (message) => {
-					if (!controller.signal.aborted) {
-						request.terminal =
-							message.type !== "event" && message.type !== "start";
-						await this.send({ id, ...message });
-					}
-				},
-			),
+			Promise.race([dispatch, aborted(controller.signal, controller)]),
 		)
 			.catch((error: unknown) => {
 				if (!controller.signal.aborted) {

@@ -170,6 +170,10 @@ export async function dispatchInference(
 ) {
 	// Keep the same pod and organization slots as HTTP until the body settles.
 	const inferenceResponse = new EventEmitter();
+	const close = () => {
+		inferenceResponse.emit("close");
+	};
+	signal.addEventListener("abort", close, { once: true });
 	try {
 		const response = await app.request(
 			frame.path,
@@ -178,6 +182,8 @@ export async function dispatchInference(
 		);
 		await forwardResponse(response, signal, send);
 	} finally {
-		inferenceResponse.emit("close");
+		signal.removeEventListener("abort", close);
+		// A late middleware may have registered its own one-shot cleanup after abort.
+		close();
 	}
 }

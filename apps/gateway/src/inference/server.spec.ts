@@ -1,11 +1,13 @@
 import { on, once } from "node:events";
-import { createServer } from "node:http";
 
+import { createAdaptorServer } from "@hono/node-server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 
 import { app } from "@/app.js";
+import * as cachedQueries from "@/lib/cached-queries.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
+import * as realtimeUpstream from "@/realtime/connect-upstream.js";
 import { attachGatewayWebSockets } from "@/realtime/server.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
@@ -18,6 +20,7 @@ import {
 	waitForMockCheckpoint,
 } from "@/test-utils/mock-openai-server.js";
 import { waitForLogs } from "@/test-utils/test-helpers.js";
+import { attachInlineWebSockets } from "@/websockets.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { waitForSwrMirrorWrites } from "@llmgateway/cache";
@@ -26,6 +29,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { InferenceSocketServer } from "./server.js";
 
+import type { EventEmitter } from "node:events";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -85,7 +89,7 @@ describe("ordinary inference over WebSocket", () => {
 				baseUrl: harness.mockServerUrl,
 			});
 		}
-		server = createServer();
+		server = createAdaptorServer({ fetch: app.fetch }) as Server;
 		inference = new InferenceSocketServer();
 		server.listen(0, "127.0.0.1");
 		await once(server, "listening");
@@ -147,9 +151,162 @@ describe("ordinary inference over WebSocket", () => {
 		await expect(connect(auth, "/v1/unknown")).rejects.toThrow("404");
 	});
 
-	test("keeps inference disabled on a realtime-only listener", async () => {
-		attachGatewayWebSockets(server, { realtime: true });
+	test("keeps inline sockets opt-in and out of EU mode", async () => {
+		vi.stubEnv("REALTIME_INLINE", undefined);
+		vi.stubEnv("INFERENCE_WEBSOCKET", undefined);
+		attachInlineWebSockets(server);
+		expect(server.listenerCount("upgrade")).toBe(0);
+		vi.stubEnv("REALTIME_INLINE", "true");
+		vi.stubEnv("INFERENCE_WEBSOCKET", "true");
+		vi.stubEnv("GATEWAY_REGION", "eu");
+		attachInlineWebSockets(server);
+		expect(server.listenerCount("upgrade")).toBe(0);
+		vi.stubEnv("GATEWAY_REGION", undefined);
+		vi.stubEnv("INFERENCE_WEBSOCKET", "false");
+		attachInlineWebSockets(server);
 		await expect(connect()).rejects.toThrow("404");
+	});
+
+	test("serves realtime control events alongside streamed chat on one inline listener", async () => {
+		vi.stubEnv("GATEWAY_REGION", undefined);
+		vi.stubEnv("REALTIME_INLINE", "true");
+		vi.stubEnv("INFERENCE_WEBSOCKET", "true");
+		const inline = attachInlineWebSockets(server);
+		expect(server.listenerCount("upgrade")).toBe(1);
+		inference = inline.inference!;
+		const provider = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+		await once(provider, "listening");
+		try {
+			const port = (provider.address() as AddressInfo).port;
+			vi.spyOn(realtimeUpstream, "connectUpstream").mockImplementation(
+				async () => {
+					const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+					await once(ws, "open");
+					ws.pause();
+					return ws;
+				},
+			);
+			await db
+				.update(tables.providerKey)
+				.set({ baseUrl: null })
+				.where(eq(tables.providerKey.id, "provider-openai"));
+			const realtime = await connect(
+				auth,
+				"/v1/realtime?model=gpt-realtime-2.1-mini",
+			);
+			const [peer] = provider.clients;
+			peer.send(
+				JSON.stringify({ type: "session.created", session: { id: "local" } }),
+			);
+			expect(await realtime.receive()).toMatchObject({
+				type: "session.created",
+			});
+			const socket = await connect();
+			const frame = chat("stream", "Stream me", true);
+			frame.body.model = "llmgateway/custom";
+			socket.send(frame);
+			expect(await socket.receive()).toMatchObject({
+				type: "start",
+				status: 200,
+			});
+			let reply = await socket.receive();
+			while (reply.type === "event" && reply.data !== "[DONE]") {
+				reply = await socket.receive();
+			}
+			expect(reply).toMatchObject({ id: "stream", data: "[DONE]" });
+			expect(await socket.receive()).toEqual({ type: "end", id: "stream" });
+			expect(await waitForLogs()).toHaveLength(1);
+			const message = once(peer, "message");
+			realtime.send({ type: "input_audio_buffer.clear" });
+			expect(JSON.parse(String((await message)[0]))).toMatchObject({
+				type: "input_audio_buffer.clear",
+			});
+			peer.send(JSON.stringify({ type: "input_audio_buffer.cleared" }));
+			expect(await realtime.receive()).toMatchObject({
+				type: "input_audio_buffer.cleared",
+			});
+		} finally {
+			inline.realtime?.closeAll(1001, "test_teardown");
+			for (const peer of provider.clients) {
+				peer.terminate();
+			}
+			await new Promise<void>((resolve) => provider.close(() => resolve()));
+		}
+	});
+
+	test("bounds upgrade tracking when the credential lookup stalls", async () => {
+		attachGatewayWebSockets(server, { realtime: false, inference });
+		let finish!: () => void;
+		const lookup = vi
+			.spyOn(cachedQueries, "findApiKeyByToken")
+			.mockImplementationOnce(
+				() =>
+					new Promise<undefined>((resolve) => {
+						finish = () => resolve(undefined);
+					}),
+			);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const rejected = expect(connect()).rejects.toThrow();
+			await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+			await vi.advanceTimersByTimeAsync(5000);
+			await rejected;
+			expect(await waitForPendingWork(0)).toBe(0);
+		} finally {
+			vi.useRealTimers();
+			finish();
+		}
+	});
+
+	test("expires stalled dispatches, frees all four slots and discards late responses", async () => {
+		attachGatewayWebSockets(server, { realtime: false, inference });
+		const socket = await connect();
+		const signals: AbortSignal[] = [];
+		const cleanup = vi.fn();
+		const canceled = vi.fn();
+		const replies: ((response: Response) => void)[] = [];
+		const dispatch = vi.spyOn(app, "request").mockImplementation(
+			(_path, init, env) =>
+				new Promise<Response>((resolve) => {
+					signals.push(init!.signal!);
+					(env as { inferenceResponse: EventEmitter }).inferenceResponse.once(
+						"close",
+						cleanup,
+					);
+					replies.push(resolve);
+				}),
+		);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			for (const id of ["a", "b", "c", "d"]) {
+				socket.send(chat(id));
+			}
+			await vi.waitFor(() => expect(replies).toHaveLength(4));
+			await vi.advanceTimersByTimeAsync(120_000);
+			for (const id of ["a", "b", "c", "d"]) {
+				expect(await socket.receive()).toEqual({
+					type: "error",
+					id,
+					code: "timeout",
+				});
+			}
+			expect(signals.every((signal) => signal.aborted)).toBe(true);
+			expect(cleanup).toHaveBeenCalledTimes(4);
+			expect(await waitForPendingWork(0)).toBe(0);
+			dispatch.mockResolvedValueOnce(Response.json({ ok: true }));
+			socket.send(chat("next"));
+			expect(await socket.receive()).toMatchObject({ id: "next", status: 200 });
+		} finally {
+			vi.useRealTimers();
+			dispatch.mockRestore();
+			for (const resolve of replies) {
+				resolve(new Response(new ReadableStream({ cancel: canceled })));
+			}
+		}
+		socket.send(chat("real"));
+		expect(await socket.receive()).toMatchObject({ id: "real", status: 200 });
+		expect(canceled).toHaveBeenCalledTimes(4);
+		expect(cleanup).toHaveBeenCalledTimes(4);
 	});
 
 	test("reuses the connection for chat and embeddings with distinct request ids, usage and logs", async () => {

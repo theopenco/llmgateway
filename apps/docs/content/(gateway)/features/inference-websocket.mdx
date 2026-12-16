@@ -20,7 +20,8 @@ Use a server-side client with `Authorization: Bearer <key>` or `x-api-key` on
 the upgrade. Use `wss://` outside local development. No cookies, URL parameters
 or subprotocols are used for authentication. If present, `Origin` must match
 `GATEWAY_CORS_ORIGINS` and is preserved for project checks. Don't put a key in
-browser code.
+browser code. A successful upgrade doesn't grant inference access. The gateway
+checks IP rules and project permissions on each request.
 
 ```js
 import WebSocket from "ws";
@@ -95,8 +96,11 @@ connection doesn't imply a request is safe to repeat.
 
 Each socket accepts four concurrent requests and 128 client messages, including
 cancellations. Idle sockets close after 60 seconds; the socket lifetime is 10
-minutes and each request has a 2-minute deadline. Each gateway process accepts
+minutes and each request has a 2-minute deadline. A timeout frees the socket
+slot and discards late output. Work that hasn't stopped still counts toward the
+process limit of 512 outstanding socket requests. Each gateway process accepts
 up to 128 connections including pending upgrades, with eight open per project.
+An upgrade waiting on authentication disconnects after five seconds.
 
 Messages, ordinary replies and individual SSE events are limited to 1 MiB each;
 streams are limited to 16 MiB. Read replies promptly: a write stalled for 10
