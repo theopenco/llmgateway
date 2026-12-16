@@ -14,6 +14,15 @@ import {
 } from "@llmgateway/shared";
 import { randomFloat } from "@llmgateway/shared/random";
 
+import {
+	NO_IMAGE_REQUEST,
+	resolveLowTrustImageGate,
+} from "./low-trust-sexual-images.js";
+
+import type {
+	ImageRequestKind,
+	LowTrustImageGate,
+} from "./low-trust-sexual-images.js";
 import type { OpenAIModerationResult } from "./openai-content-filter.js";
 import type {
 	ContentFilterShadowVerdict,
@@ -70,6 +79,8 @@ export interface TieredContentFilterPlan {
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
 	/** When a hit opens a child-safety review case; absent means the defaults. */
 	childSafetyReview?: ChildSafetyReviewSettings;
+	/** Set for a low-trust organization's image request: awaited and gated. */
+	lowTrustImageGate?: LowTrustImageGate;
 }
 
 export interface TieredContentFilterEvaluation {
@@ -156,21 +167,34 @@ export async function resolveTieredContentFilterPlan(
 	providerId: string,
 	storedSettings: ContentFilterSettings,
 	random: () => number = randomFloat,
+	imageRequest: ImageRequestKind = NO_IMAGE_REQUEST,
 ): Promise<TieredContentFilterPlan | null> {
 	// EU mode runs only the internal classifier in the EU cluster, whatever
 	// settings the caller passed.
 	const settings = isEuGatewayMode()
 		? toEuContentFilterSettings(storedSettings)
 		: storedSettings;
+	if (!settings.enabled) {
+		return null;
+	}
+	let spend: Promise<number> | undefined;
+	const loadLifetimeSpend = () =>
+		(spend ??= getOrganizationLifetimeSpend(organization.id));
+	// Low-trust image requests are always moderated, on every provider, and
+	// awaited so the gate can block.
+	const lowTrustImageGate = await resolveLowTrustImageGate(
+		organization,
+		settings,
+		imageRequest,
+		loadLifetimeSpend,
+	);
 	// Optional: settings cached by an older release lack these fields.
 	const providerEnforced =
 		(settings.enforceProviderIds?.includes(providerId) ?? false) ||
 		(organization.kind === "devpass" &&
 			(settings.devPassEnforceProviderIds?.includes(providerId) ?? false));
-	if (
-		!settings.enabled ||
-		(!providerEnforced && !settings.providerIds.includes(providerId))
-	) {
+	const listed = providerEnforced || settings.providerIds.includes(providerId);
+	if (!listed && !lowTrustImageGate) {
 		return null;
 	}
 	// A blocking provider blocks at its own rate; requests that miss it fall
@@ -179,21 +203,22 @@ export async function resolveTieredContentFilterPlan(
 		providerEnforced &&
 		!settings.enforce &&
 		isSampled(settings.enforceSampleRatePercent ?? 100, random);
-	if (!blockingSampled && !isContentFilterSampled(settings, random)) {
+	const sampled =
+		listed && (blockingSampled || isContentFilterSampled(settings, random));
+	if (!sampled && !lowTrustImageGate) {
 		return null;
 	}
 
 	const pinned = organization.contentFilterTierOverride !== null;
-	const lifetimeSpend = pinned
-		? 0
-		: await getOrganizationLifetimeSpend(organization.id);
+	const lifetimeSpend = pinned ? 0 : await loadLifetimeSpend();
 	const { tier, overridden, level } = getOrgContentFilterTier(
 		organization,
 		lifetimeSpend,
 	);
 
 	let exemptReason: TieredContentFilterPlan["exemptReason"];
-	if (!settings.enforce && !blockingSampled) {
+	// Moderated only for the low-trust gate: the general filter stays log-only.
+	if (!sampled || (!settings.enforce && !blockingSampled)) {
 		exemptReason = "global_log_only";
 	} else if (
 		organization.plan === "enterprise" &&
@@ -239,6 +264,7 @@ export async function resolveTieredContentFilterPlan(
 		childSafetyReview: normalizeChildSafetyReviewSettings(
 			settings.childSafetyReview,
 		),
+		...(lowTrustImageGate ? { lowTrustImageGate } : {}),
 	};
 }
 
@@ -437,17 +463,23 @@ export function buildGatewayContentFilterEvaluation(
 
 /**
  * Message for a block, from the groups that authorized it: a match outside the
- * plan's block groups does not name the policy.
+ * plan's block groups does not name the policy. A low-trust image block names
+ * the child-safety policy only when its minors signal fired.
  */
 export function getContentFilterBlockMessage(
 	plan: Pick<TieredContentFilterPlan, "blockGroups"> | null,
 	matchedGroups: readonly string[] | undefined,
+	lowTrustImageBlock?: GatewayContentFilterEvaluation["lowTrustImageBlock"],
 ): string {
 	const blockGroups: readonly string[] | null = plan?.blockGroups ?? null;
 	const groups = matchedGroups ?? [];
-	return getGatewayContentFilterMessage(
+	const authorized =
 		blockGroups === null
 			? groups
-			: groups.filter((group) => blockGroups.includes(group)),
+			: groups.filter((group) => blockGroups.includes(group));
+	return getGatewayContentFilterMessage(
+		lowTrustImageBlock?.trigger === "image_prompt_minors"
+			? [...authorized, "csam"]
+			: authorized,
 	);
 }

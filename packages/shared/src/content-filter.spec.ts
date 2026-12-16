@@ -12,6 +12,7 @@ import {
 	parseEuContentFilterSettings,
 	toEuContentFilterSettings,
 } from "./content-filter.js";
+import { defaultLowTrustSexualImagesSettings } from "./low-trust-sexual-images.js";
 
 describe("parseContentFilterSettings", () => {
 	test("defaults to log-only sampling with no providers", () => {
@@ -36,6 +37,7 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
 			DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -71,6 +73,7 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
 

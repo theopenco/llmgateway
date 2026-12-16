@@ -6224,6 +6224,11 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	let contentFilterEvaluation: GatewayContentFilterEvaluation | null = null;
 	let pendingContentFilterEvaluation: Promise<GatewayContentFilterEvaluation | null> | null =
 		null;
+	const moderationImages = [
+		processedFirstFrame,
+		processedLastFrameInput,
+		...processedReferenceImages,
+	];
 	// A draft rendered again reuses inputs that were filtered with the draft.
 	const contentFilterPlan = videoDraft
 		? null
@@ -6231,6 +6236,11 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				organization,
 				selectedProviderContext.providerId,
 				await getContentFilterSettings(),
+				undefined,
+				{
+					hasImageInput: moderationImages.some((image) => image !== null),
+					generatesImages: false,
+				},
 			);
 	if (contentFilterPlan) {
 		// Prompts must never reach a classifier's provider when the org's
@@ -6239,11 +6249,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			isContentFilterClassifierCompliant(classifier, videoCompliancePolicy);
 		const started = await startTieredContentFilter({
 			plan: contentFilterPlan,
-			messages: buildVideoModerationMessages(request.prompt, [
-				processedFirstFrame,
-				processedLastFrameInput,
-				...processedReferenceImages,
-			]),
+			messages: buildVideoModerationMessages(request.prompt, moderationImages),
 			context: {
 				requestId,
 				organizationId: organization.id,
@@ -6272,6 +6278,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		const blockMessage = getContentFilterBlockMessage(
 			contentFilterPlan,
 			contentFilterEvaluation.matchedGroups,
+			contentFilterEvaluation.lowTrustImageBlock,
 		);
 		const endedAt = Date.now();
 		const logBlocked = async (

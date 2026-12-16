@@ -110,6 +110,12 @@ open case per organization and may suspend young, low-spend organizations
 (`status: "inactive"`, `blockReason: "child_safety_review"`, rejected by
 `getOrganizationBlockReason`). Other detectors call the same helper.
 
+`chat/tools/low-trust-sexual-images.ts` (`lowTrustSexualImages` setting) gates
+low-trust organizations' image requests: `resolveTieredContentFilterPlan` gets
+the request's image input/output, moderates them on every provider and awaits
+the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
+(`lowTrustImageBlock`). Callers with image inputs pass the `imageRequest` argument.
+
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists, logging retried attempts
 at `warn`. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx

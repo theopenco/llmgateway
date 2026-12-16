@@ -435,6 +435,7 @@ import {
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
+import { buildOpenAIContentFilterImageInputs } from "./tools/openai-content-filter.js";
 import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -7967,6 +7968,17 @@ chat.openapi(completions, async (c) => {
 		organization,
 		usedProvider,
 		contentFilterSettings,
+		undefined,
+		{
+			hasImageInput:
+				buildOpenAIContentFilterImageInputs(messages as BaseMessage[]).length >
+				0,
+			generatesImages:
+				isImageGeneration ||
+				((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+					"image",
+				) === true,
+		},
 	);
 	if (tieredContentFilterPlan) {
 		const started = await startTieredContentFilter({
@@ -8068,6 +8080,7 @@ chat.openapi(completions, async (c) => {
 				? getContentFilterBlockMessage(
 						tieredContentFilterPlan,
 						tieredContentFilter.evaluation.matchedGroups,
+						tieredContentFilter.evaluation.lowTrustImageBlock,
 					)
 				: GATEWAY_CONTENT_FILTER_MESSAGE;
 		const contentFilterResponseId = `chatcmpl-${Date.now()}`;

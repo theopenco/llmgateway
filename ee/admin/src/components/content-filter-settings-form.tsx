@@ -143,6 +143,48 @@ const CHILD_SAFETY_FIELDS: {
 	},
 ];
 
+interface LowTrustSexualImagesSettings {
+	enabled: boolean;
+	maxOrgAgeDays: number;
+	minLifetimeSpend: number;
+	sexualThreshold: number;
+}
+
+type LowTrustNumberField = Exclude<
+	keyof LowTrustSexualImagesSettings,
+	"enabled"
+>;
+
+const LOW_TRUST_FIELDS: {
+	key: LowTrustNumberField;
+	label: string;
+	min: number;
+	max: number;
+	step: string;
+}[] = [
+	{
+		key: "maxOrgAgeDays",
+		label: "Low-trust: org younger than (days)",
+		min: 0,
+		max: 3650,
+		step: "1",
+	},
+	{
+		key: "minLifetimeSpend",
+		label: "or lifetime spend below ($)",
+		min: 0,
+		max: Number.MAX_SAFE_INTEGER,
+		step: "1",
+	},
+	{
+		key: "sexualThreshold",
+		label: "Block at OpenAI sexual ≥",
+		min: 0.1,
+		max: 1,
+		step: "0.01",
+	},
+];
+
 const SCOPE_LABELS: Record<Scope, string> = {
 	full: "Whole conversation",
 	latest_turn: "Latest turn only",
@@ -167,6 +209,7 @@ interface ContentFilterSettingsFormProps {
 		preserveFlaggedPayloadsEnterprise: boolean;
 		preserveFlaggedGroups: BlockGroup[];
 		childSafetyReview: ChildSafetyReviewSettings;
+		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
 	};
 	/**
@@ -254,6 +297,19 @@ export function ContentFilterSettingsForm({
 			autoSuspendMaxLifetimeSpend: String(review.autoSuspendMaxLifetimeSpend),
 			autoSuspendMinHits: String(review.autoSuspendMinHits),
 			autoSuspendMinHitRatePercent: String(review.autoSuspendMinHitRatePercent),
+		};
+	});
+	const [lowTrustEnabled, setLowTrustEnabled] = useState(
+		settings.lowTrustSexualImages.enabled,
+	);
+	const [lowTrustValues, setLowTrustValues] = useState<
+		Record<LowTrustNumberField, string>
+	>(() => {
+		const policy = settings.lowTrustSexualImages;
+		return {
+			maxOrgAgeDays: String(policy.maxOrgAgeDays),
+			minLifetimeSpend: String(policy.minLifetimeSpend),
+			sexualThreshold: String(policy.sexualThreshold),
 		};
 	});
 	const [providerIds, setProviderIds] = useState<string[]>(() =>
@@ -355,6 +411,23 @@ export function ContentFilterSettingsForm({
 			}
 			childSafetyNumbers[field.key] = value;
 		}
+		const lowTrustNumbers = {} as Record<LowTrustNumberField, number>;
+		for (const field of LOW_TRUST_FIELDS) {
+			const raw = lowTrustValues[field.key];
+			const value = Number(raw);
+			if (
+				raw.trim() === "" ||
+				!Number.isFinite(value) ||
+				value < field.min ||
+				value > field.max ||
+				(field.step === "1" && !Number.isInteger(value))
+			) {
+				mutation.reset();
+				setValidationError(`Invalid low-trust image value: ${field.label}`);
+				return;
+			}
+			lowTrustNumbers[field.key] = value;
+		}
 		const savedEnforceEnterprise = anyEnforced && enforceEnterprise;
 		const shared = {
 			enabled,
@@ -397,6 +470,10 @@ export function ContentFilterSettingsForm({
 						enabled: childSafetyEnabled,
 						autoSuspend: childSafetyAutoSuspend,
 						...childSafetyNumbers,
+					},
+					lowTrustSexualImages: {
+						enabled: lowTrustEnabled,
+						...lowTrustNumbers,
 					},
 				},
 			},
@@ -710,6 +787,57 @@ export function ContentFilterSettingsForm({
 									onChange={(event) => {
 										setSaved(false);
 										setChildSafetyValues((current) => ({
+											...current,
+											[field.key]: event.target.value,
+										}));
+									}}
+								/>
+							</div>
+						))}
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-low-trust-sexual-images"
+							checked={lowTrustEnabled}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setLowTrustEnabled(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-low-trust-sexual-images">
+								Block sexual images for low-trust organizations
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Organizations younger than the age limit or below the spend
+								limit cannot send images OpenAI scores sexual at the threshold,
+								or generate or edit images from such a prompt (or one scored
+								sexual/minors at the CSAM threshold). Their image requests are
+								moderated and awaited on every provider. Enterprise
+								organizations, ones with a trust tier override and log-only ones
+								are exempt.
+							</p>
+						</div>
+					</div>
+
+					<div className="grid gap-3 pl-12 sm:grid-cols-2 lg:grid-cols-3">
+						{LOW_TRUST_FIELDS.map((field) => (
+							<div key={field.key} className="space-y-1">
+								<Label htmlFor={`content-filter-low-trust-${field.key}`}>
+									{field.label}
+								</Label>
+								<Input
+									id={`content-filter-low-trust-${field.key}`}
+									type="number"
+									min={field.min}
+									step={field.step}
+									value={lowTrustValues[field.key]}
+									disabled={pending || readOnly || !lowTrustEnabled}
+									onChange={(event) => {
+										setSaved(false);
+										setLowTrustValues((current) => ({
 											...current,
 											[field.key]: event.target.value,
 										}));

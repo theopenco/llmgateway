@@ -193,6 +193,7 @@ import {
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
+	lowTrustSexualImagesSettingsSchema,
 	euContentFilterSettingsInputSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
@@ -6694,6 +6695,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		childSafetyReview: childSafetyReviewSettingsSchema,
+		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6738,6 +6740,7 @@ const updateContentFilterSettingsRoute = createRoute({
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
 						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
+						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
 					}),
 				},
 			},
@@ -6773,6 +6776,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		childSafetyReview: settings.childSafetyReview,
+		lowTrustSexualImages: settings.lowTrustSexualImages,
 		providers: listContentFilterProviders(settings),
 	};
 }
@@ -6797,6 +6801,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
+		lowTrustSexualImages:
+			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
 	});
 	return c.json(contentFilterSettingsResponse(settings));
 });
