@@ -103,7 +103,8 @@ read the table, through `/admin/content-filter/flagged-payloads`, and each
 access writes `platform_audit_log`.
 
 `chat/tools/child-safety-review.ts` checks the full outcome (shadows included) for a
-high-confidence child-safety hit (`childSafetyReview` setting) and, detached,
+high-confidence child-safety hit (`childSafetyReview` setting, on by default
+only with `HOSTED=true`) and, detached,
 calls `openChildSafetyReviewCase` (`packages/db`), which groups hits into one
 open case per organization and may suspend young, low-spend organizations
 (`status: "inactive"`, `blockReason: "child_safety_review"`, rejected by

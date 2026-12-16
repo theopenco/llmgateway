@@ -61,7 +61,7 @@ describe("processChildSafetyReviewEmails", () => {
 	const evidence = {
 		organizationId: ORG_ID,
 		source: "content_filter",
-		trigger: "image_minors",
+		trigger: "image_sexual_and_minors",
 		requestId: "req-email",
 		score: 0.95,
 	};

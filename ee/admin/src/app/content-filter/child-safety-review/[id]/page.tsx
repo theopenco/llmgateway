@@ -41,6 +41,7 @@ const STATUS_VARIANT = {
 
 const TRIGGER_LABELS: Record<string, string> = {
 	image_minors: "Image: OpenAI sexual/minors",
+	image_sexual_and_minors: "Image: OpenAI sexual + text sexual/minors",
 	minors_and_csam: "OpenAI sexual/minors + internal csam",
 };
 

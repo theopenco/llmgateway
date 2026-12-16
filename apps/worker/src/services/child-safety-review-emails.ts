@@ -174,7 +174,7 @@ async function notifyOwners(
 						"",
 						`API access for your organization "${item.organizationName}" is suspended while our team reviews recent activity under our Terms of Use. API requests are rejected until the review is complete.`,
 						"",
-						"If you believe this is a mistake, reply to this email or contact contact@llmgateway.io.",
+						"If you believe this is a mistake, reply to this email.",
 						"",
 						"LLM Gateway",
 					].join("\n"),

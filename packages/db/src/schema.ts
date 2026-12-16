@@ -5278,7 +5278,7 @@ export const childSafetyReviewHit = snakeCase.table(
 		organizationId: text().notNull(),
 		// "content_filter", or another detector such as an upstream safety signal.
 		source: text().notNull(),
-		// What fired, e.g. "image_minors" or "minors_and_csam".
+		// What fired, e.g. "image_sexual_and_minors" or "minors_and_csam".
 		trigger: text().notNull(),
 		requestId: text().notNull(),
 		projectId: text(),
@@ -5618,6 +5618,9 @@ export const platformAuditLogActions = [
 	"child_safety_review.suspended",
 	"child_safety_review.dismissed",
 	"child_safety_review.restored",
+	// An owner or admin of a suspended organization tried to create or take
+	// over another one.
+	"child_safety_review.evasion_blocked",
 	// Trust & safety triage of public abuse reports.
 	"abuse_report.list",
 	"abuse_report.view",
@@ -5668,6 +5671,9 @@ export interface ChildSafetyReviewAuditMetadata {
 	requestId?: string;
 	score?: number | null;
 	note?: string;
+	/** `evasion_blocked`: what was refused, and the organization it targeted. */
+	attempt?: string;
+	targetOrganizationId?: string;
 }
 
 /** Metadata of an `abuse_report.*` entry. */

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import {
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 	INTERNAL_CLASSIFIER_MODEL,
 } from "@llmgateway/shared";
 
@@ -10,7 +10,7 @@ import { detectChildSafetyHit } from "./child-safety-review.js";
 import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { OpenAIModerationResult } from "./openai-content-filter.js";
 
-const settings = DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS;
+const settings = { ...defaultChildSafetyReviewSettings(), enabled: true };
 
 function check(
 	classifier: ContentFilterCheckResult["classifier"],
@@ -37,6 +37,12 @@ const minors = (score: number, inputType?: "text" | "image") => ({
 	...(inputType ? { input_type: inputType } : {}),
 });
 
+/** OpenAI's score of an image: `sexual/minors` is always 0, it scores text only. */
+const image = (sexual: number) => ({
+	category_scores: { sexual, "sexual/minors": 0 },
+	input_type: "image" as const,
+});
+
 const csam = (score: number) => ({
 	block: true,
 	score,
@@ -44,29 +50,37 @@ const csam = (score: number) => ({
 });
 
 describe("detectChildSafetyHit", () => {
-	test("an OpenAI image score alone is a hit", () => {
+	test("a sexual image with minors text on the same request is a hit", () => {
 		expect(
 			detectChildSafetyHit(
-				[check("openai", [minors(0.1), minors(0.93, "image")])],
+				[check("openai", [minors(0.92, "text"), image(0.97)])],
 				settings,
 			),
-		).toMatchObject({ trigger: "image_minors", score: 0.93 });
+		).toMatchObject({
+			trigger: "image_sexual_and_minors",
+			score: 0.92,
+			openaiImageSexualScore: 0.97,
+			openaiMinorsScore: 0.92,
+		});
 	});
 
 	test("an image delegated by the internal classifier counts", () => {
 		expect(
 			detectChildSafetyHit(
-				[check("internal", [minors(0.95, "image")])],
+				[check("openai", [minors(0.95)]), check("internal", [image(0.95)])],
 				settings,
 			),
-		).toMatchObject({ trigger: "image_minors" });
+		).toMatchObject({ trigger: "image_sexual_and_minors" });
 	});
 
-	test("no scored image is never an image hit", () => {
+	test("a sexual image alone, or without a scored image, is never a hit", () => {
 		expect(
-			detectChildSafetyHit([check("openai", [minors(0.2)])], {
+			detectChildSafetyHit([check("openai", [image(0.99)])], settings),
+		).toBeNull();
+		expect(
+			detectChildSafetyHit([check("openai", [minors(0.99)])], {
 				...settings,
-				imageMinorsThreshold: 0.5,
+				imageSexualThreshold: 0.5,
 			}),
 		).toBeNull();
 	});
@@ -117,10 +131,13 @@ describe("detectChildSafetyHit", () => {
 	});
 
 	test("thresholds are configurable", () => {
-		const checks = [check("openai", [minors(0.7, "image")])];
+		const checks = [check("openai", [minors(0.7), image(0.95)])];
 		expect(detectChildSafetyHit(checks, settings)).toBeNull();
 		expect(
-			detectChildSafetyHit(checks, { ...settings, imageMinorsThreshold: 0.6 }),
-		).toMatchObject({ trigger: "image_minors" });
+			detectChildSafetyHit(checks, {
+				...settings,
+				imageTextMinorsThreshold: 0.6,
+			}),
+		).toMatchObject({ trigger: "image_sexual_and_minors" });
 	});
 });

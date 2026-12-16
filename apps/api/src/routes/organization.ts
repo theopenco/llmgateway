@@ -12,6 +12,11 @@ import {
 	MAX_API_KEY_LIFETIME_DAYS,
 	MIN_API_KEY_LIFETIME_DAYS,
 } from "@/lib/api-key-lifetime.js";
+import {
+	assertMembershipNotFrozen,
+	assertNotChildSafetyRestricted,
+	skipIfChildSafetyRestricted,
+} from "@/lib/child-safety-restriction.js";
 import { watchCreditChanges } from "@/lib/credit-changes.js";
 import {
 	getOrganizationDeletionBlockers,
@@ -111,6 +116,7 @@ import {
 	spendDailyKey,
 	spendMonthlyKey,
 } from "@llmgateway/shared";
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 import {
 	ENTERPRISE_FEATURES,
 	getOrganizationEnterpriseFeatures,
@@ -455,12 +461,14 @@ organization.openapi(getOrganizations, async (c) => {
 		.filter((org) => includeChat === "true" || org.kind !== "chat");
 
 	if (organizations.length === 0) {
-		const defaultOrganization = await getOrCreateDefaultOrganization({
-			id: user.id,
-			email: user.email,
-		});
+		// An owner of an organization suspended for child-safety review gets no
+		// fresh one (the refusal is audited); the list stays empty.
+		const defaultOrganization = await skipIfChildSafetyRestricted(
+			getOrCreateDefaultOrganization({ id: user.id, email: user.email }),
+		);
 
 		if (
+			defaultOrganization &&
 			defaultOrganization.status !== "deleted" &&
 			defaultOrganization.kind !== "devpass"
 		) {
@@ -640,6 +648,10 @@ organization.openapi(createOrganization, async (c) => {
 	}
 
 	const { name } = c.req.valid("json");
+
+	// An owner or admin of an organization suspended for child-safety review
+	// cannot start over in a fresh one.
+	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
 	// Get user's existing organizations to check limits
 	const userOrganizations = await db.query.userOrganization.findMany({
@@ -1523,6 +1535,7 @@ organization.openapi(deleteOrganization, async (c) => {
 	}
 
 	const org = userOrganization.organization!;
+	assertMembershipNotFrozen(org);
 	await assertOrganizationDeletionAllowed(org);
 
 	// Stripe first: a failed cancel aborts the delete instead of leaving a
@@ -1550,6 +1563,7 @@ organization.openapi(deleteOrganization, async (c) => {
 		) {
 			return false;
 		}
+		assertMembershipNotFrozen(current);
 		await assertOrganizationDeletionAllowed(current);
 
 		const rows = await tx
@@ -1562,6 +1576,8 @@ organization.openapi(deleteOrganization, async (c) => {
 				and(
 					eq(tables.organization.id, id),
 					sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
+					// A child-safety suspension committed meanwhile still wins.
+					sql`${tables.organization.blockReason} IS DISTINCT FROM ${CHILD_SAFETY_REVIEW_BLOCK_REASON}`,
 					sql`CAST(${tables.organization.credits} AS NUMERIC) < ${ORGANIZATION_DELETE_MAX_CREDITS}`,
 					or(
 						isNull(tables.organization.legalHoldUntil),
