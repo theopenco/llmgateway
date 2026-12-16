@@ -22,6 +22,7 @@ jest.mock("@/api/client", () => ({
 					...[
 						["kling-v4-5-preview", "Kling 4.5 Preview"],
 						["kling-v3-0", "Kling 3.0"],
+						["luma-ray-3-2", "Luma Ray 3.2"],
 					].map(([id, name]) => ({
 						id,
 						name,
@@ -36,6 +37,8 @@ jest.mock("@/api/client", () => ({
 								deactivatedAt: null,
 								supportedVideoSizes: ["1920x1080"],
 								supportedVideoDurationsSeconds: [5],
+								supportsVideoAudio: id !== "luma-ray-3-2",
+								supportsVideoWithoutAudio: id !== "kling-v4-5-preview",
 							},
 						],
 					})),
@@ -193,4 +196,37 @@ test("requires a prompt and start frame when comparing Kling with an older model
 		"Choose a starting frame.",
 	);
 	expect(createVideo).not.toHaveBeenCalled();
+});
+
+test("compares audio-only Kling with silent Luma at 1080p for five seconds", async () => {
+	jest.mocked(createVideo).mockImplementation(async (_, { model }) => ({
+		modelId: model,
+		modelName: model,
+		jobId: "job",
+		videoUrl: null,
+	}));
+	const user = await renderStudio();
+	const press = (name: string) =>
+		user.press(screen.getByRole("button", { name }));
+	await press("Video model 1: Choose");
+	await press("Choose Kling 4.5 Preview");
+	await press("Compare another video model");
+	await press("Video model 2: Choose");
+	await press("Choose Luma Ray 3.2");
+	expect(screen.getByText("Audio varies by model")).toBeTruthy();
+	await user.type(screen.getByLabelText("Video prompt"), "Slow pan");
+	await press("Generate video");
+	await waitFor(() => expect(createVideo).toHaveBeenCalledTimes(2));
+	for (const [model, audio] of [
+		["kling-v4-5-preview", true],
+		["luma-ray-3-2", false],
+	] as const) {
+		expect(createVideo).toHaveBeenCalledWith("project", {
+			model,
+			audio,
+			prompt: "Slow pan",
+			size: "1920x1080",
+			seconds: 5,
+		});
+	}
 });

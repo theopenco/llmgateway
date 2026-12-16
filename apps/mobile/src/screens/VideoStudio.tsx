@@ -89,16 +89,20 @@ export function VideoStudio({
 		return catalog.data?.models.find((model) => model.id === id)
 			?.imageInputRequired;
 	});
-	const canDisableAudio = models.every((selection) =>
-		getSelectedVideoMappings(catalog.data?.models ?? [], selection).some(
-			(mapping) => mapping.supportsVideoWithoutAudio === true,
-		),
-	);
-	const canEnableAudio = models.every((selection) =>
-		getSelectedVideoMappings(catalog.data?.models ?? [], selection).some(
-			(mapping) => mapping.supportsVideoAudio !== false,
-		),
-	);
+	const audioModes = models.map((model) => {
+		const mappings = getSelectedVideoMappings(
+			catalog.data?.models ?? [],
+			model,
+		);
+		return {
+			audio: mappings.some((mapping) => mapping.supportsVideoAudio !== false),
+			silent: mappings.some(
+				(mapping) => mapping.supportsVideoWithoutAudio === true,
+			),
+		};
+	});
+	const canDisableAudio = audioModes.every((mode) => mode.silent);
+	const canEnableAudio = audioModes.every((mode) => mode.audio);
 	const includeAudio = canEnableAudio && (!canDisableAudio || audio);
 	const modes: VideoInputMode[] = [
 		...(!imageRequired ? ["none" as const] : []),
@@ -181,13 +185,15 @@ export function VideoStudio({
 			};
 			setGeneration(value);
 			const results = await Promise.all(
-				models.map((model) =>
+				models.map((model, index) =>
 					createVideo(projectId, {
 						model,
 						...(videoPrompt && { prompt: videoPrompt }),
 						size: normalized.size,
 						seconds: normalized.duration,
-						audio: includeAudio,
+						audio:
+							audioModes[index].audio &&
+							(!audioModes[index].silent || includeAudio),
 						...(inputMode === "frames" && start && { image: start.dataUrl }),
 						...(inputMode === "frames" &&
 							endFrame && { last_frame: endFrame.dataUrl }),
@@ -407,16 +413,20 @@ export function VideoStudio({
 					These models have no shared size and duration for the selected inputs.
 				</Text>
 			)}
-			<View style={styles.row}>
-				<Text style={styles.muted}>Generate audio</Text>
-				<Switch
-					trackColor={{ false: colors.subtle, true: colors.accent }}
-					accessibilityLabel="Generate audio"
-					value={includeAudio}
-					onValueChange={setAudio}
-					disabled={busy || !canEnableAudio || !canDisableAudio}
-				/>
-			</View>
+			{normalized && !canEnableAudio && !canDisableAudio ? (
+				<Text style={styles.muted}>Audio varies by model</Text>
+			) : (
+				<View style={styles.row}>
+					<Text style={styles.muted}>Generate audio</Text>
+					<Switch
+						trackColor={{ false: colors.subtle, true: colors.accent }}
+						accessibilityLabel="Generate audio"
+						value={includeAudio}
+						onValueChange={setAudio}
+						disabled={busy || !canEnableAudio || !canDisableAudio}
+					/>
+				</View>
+			)}
 			<Field
 				label={promptOptional ? "Video prompt (optional)" : "Video prompt"}
 				value={prompt}
