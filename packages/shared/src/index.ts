@@ -323,6 +323,11 @@ export {
 	type ContentFilterInternalScope,
 	type ContentFilterSettings,
 	type EuContentFilterSettingsInput,
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
+	IMAGE_SAFETY_FAIL_MODES,
+	imageSafetySettingsSchema,
+	type ImageSafetyFailMode,
+	type ImageSafetySettings,
 } from "./content-filter.js";
 
 export {

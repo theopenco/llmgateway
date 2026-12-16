@@ -318,6 +318,7 @@ import {
 	type ContentFilterClassifier,
 	detectCodingAgentFromReferer,
 	detectCodingAgentFromTitle,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getSupportedAgentsList,
 	isChatPlanModelAllowed,
@@ -406,6 +407,7 @@ import {
 	platformCredentialCoversRegion,
 	preferProvidersWithKeys,
 } from "./tools/hybrid-provider-routing.js";
+import { redactImages, startImageSafetyScan } from "./tools/image-safety.js";
 import {
 	addInternalWebSearchCost,
 	buildWebSearchQuery,
@@ -5913,9 +5915,45 @@ chat.openapi(completions, async (c) => {
 		projectId: project.id,
 		apiKeyId: apiKey.id,
 	};
+	// Image safety screens the images before any classifier or the provider
+	// sees them. A blocking scan is awaited here; otherwise it runs in the
+	// background and only keeps flagged images from the classifiers.
+	const imageSafetyScan = webSearchLoopRound?.followUp
+		? null
+		: startImageSafetyScan({
+				messages: messages as BaseMessage[],
+				settings: await getContentFilterSettings(),
+				organization,
+				context: contentFilterContext,
+				origin: {
+					endpoint: "chat",
+					model: usedInternalModel,
+					zeroDataRetention: zeroDataRetentionEnabled,
+				},
+				provider: usedProvider,
+				signal: c.req.raw.signal,
+			});
+	const imageSafety = imageSafetyScan?.blocking
+		? await imageSafetyScan.outcome
+		: null;
+	if (imageSafety?.action === "failed_closed") {
+		const message =
+			"Image screening is temporarily unavailable. Please retry shortly.";
+		await logGatewayRejection({
+			message,
+			statusCode: 503,
+			statusText: "Service Unavailable",
+			cause: "image_safety_unavailable",
+			responseText: JSON.stringify({ message }),
+		});
+		throw new HTTPException(503, { message });
+	}
+	const imageSafetyBlocked = imageSafety?.action === "blocked";
+	const imagesCleared = imageSafetyScan?.imagesCleared;
 	const envFilterClassifier: ContentFilterClassifier | null =
 		contentFilterMethod === "keywords" ? null : contentFilterMethod;
 	const envContentFilterResult: ContentFilterCheckResult | null =
+		!imageSafetyBlocked &&
 		shouldApplyGatewayContentFilter &&
 		envFilterClassifier !== null &&
 		contentFilterClassifierAllowed(envFilterClassifier)
@@ -5925,7 +5963,11 @@ chat.openapi(completions, async (c) => {
 					contentFilterContext,
 					c.req.raw.signal,
 					// The env filter has always read the whole conversation.
-					{ imagesAllowed: openAiContentFilterAllowed, openaiScope: "full" },
+					{
+						imagesAllowed: openAiContentFilterAllowed,
+						openaiScope: "full",
+						imagesCleared,
+					},
 				)
 			: null;
 	const contentFilterMatched =
@@ -7968,7 +8010,8 @@ chat.openapi(completions, async (c) => {
 		usedProvider,
 		contentFilterSettings,
 	);
-	if (tieredContentFilterPlan) {
+	// An image safety block needs no further classification.
+	if (tieredContentFilterPlan && !imageSafetyBlocked) {
 		const started = await startTieredContentFilter({
 			plan: tieredContentFilterPlan,
 			messages: messages as BaseMessage[],
@@ -7977,6 +8020,7 @@ chat.openapi(completions, async (c) => {
 			imagesAllowed: openAiContentFilterAllowed,
 			classifierAllowed: contentFilterClassifierAllowed,
 			existing: envContentFilterResult,
+			imagesCleared,
 			origin: {
 				endpoint: "chat",
 				model: usedInternalModel,
@@ -8061,10 +8105,11 @@ chat.openapi(completions, async (c) => {
 		void trackPendingWork(deferredWrite);
 	};
 
-	if (contentFilterBlocked || tierContentFilterBlocked) {
+	if (contentFilterBlocked || tierContentFilterBlocked || imageSafetyBlocked) {
 		// A child-safety block points to help resources; the env keyword filter has no groups.
-		const contentFilterMessage =
-			tierContentFilterBlocked && tieredContentFilter
+		const contentFilterMessage = imageSafetyBlocked
+			? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+			: tierContentFilterBlocked && tieredContentFilter
 				? getContentFilterBlockMessage(
 						tieredContentFilterPlan,
 						tieredContentFilter.evaluation.matchedGroups,
@@ -8088,7 +8133,11 @@ chat.openapi(completions, async (c) => {
 						usedProvider,
 						requestedModel,
 						requestedProvider,
-						messages as any[],
+						// Flagged images never reach the customer-visible log; the
+						// preserved payload keeps them, encrypted.
+						(imageSafetyBlocked
+							? redactImages(messages as BaseMessage[])
+							: messages) as any[],
 						temperature,
 						max_tokens,
 						top_p,

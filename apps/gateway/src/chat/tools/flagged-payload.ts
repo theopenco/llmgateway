@@ -344,12 +344,12 @@ function countImages(messages: BaseMessage[]): number {
 // Remote images of a preserved request are fetched again, detached from it.
 const IMAGE_FETCH_TIMEOUT_MS = 15_000;
 
-type RequestImage =
+export type RequestImage =
 	| { index: number; url: string }
 	| { index: number; base64: string; mimeType: string };
 
 /** Top-level image parts of the request, in message order. */
-function listRequestImages(messages: BaseMessage[]): RequestImage[] {
+export function listRequestImages(messages: BaseMessage[]): RequestImage[] {
 	const images: RequestImage[] = [];
 	for (const message of messages) {
 		if (!Array.isArray(message.content)) {
@@ -370,7 +370,7 @@ function listRequestImages(messages: BaseMessage[]): RequestImage[] {
 	return images;
 }
 
-async function loadImageBytes(
+export async function loadImageBytes(
 	image: RequestImage,
 	signal: AbortSignal,
 ): Promise<{ bytes: Buffer; mimeType?: string }> {
@@ -664,8 +664,18 @@ export function buildFlaggedPayload(
 }
 
 export interface StoreFlaggedPayloadOptions {
-	plan: TieredContentFilterPlan;
-	evaluation: GatewayContentFilterEvaluation;
+	/** What flagged it: a tiered plan, or another detector in its shape. */
+	plan: Pick<TieredContentFilterPlan, "provider" | "tier" | "level"> & {
+		classifier: string;
+	};
+	evaluation: Pick<
+		GatewayContentFilterEvaluation,
+		| "action"
+		| "matchedCategories"
+		| "categoryScores"
+		| "matchedInputTypes"
+		| "categoryInputTypes"
+	>;
 	messages: BaseMessage[];
 	context: GatewayContentFilterContext;
 	origin: FlaggedPayloadOrigin;
@@ -741,7 +751,12 @@ export async function storeFlaggedPayload(
  * shutdown); a failure is logged and never affects the response.
  */
 export function preserveFlaggedContentFilterPayload(
-	options: Omit<StoreFlaggedPayloadOptions, "groups" | "keepImages"> & {
+	options: Omit<
+		StoreFlaggedPayloadOptions,
+		"plan" | "evaluation" | "groups" | "keepImages"
+	> & {
+		plan: TieredContentFilterPlan;
+		evaluation: GatewayContentFilterEvaluation;
 		/** Every classifier result of the request, shadows included. */
 		checks: readonly ContentFilterCheckResult[];
 	},

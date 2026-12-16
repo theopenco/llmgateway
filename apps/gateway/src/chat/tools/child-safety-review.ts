@@ -116,7 +116,7 @@ export function detectChildSafetyHit(
 	return null;
 }
 
-async function isAutoSuspendEligible(
+export async function isAutoSuspendEligible(
 	organizationId: string,
 	settings: ChildSafetyReviewSettings,
 ): Promise<boolean> {

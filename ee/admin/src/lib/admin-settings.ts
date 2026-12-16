@@ -65,6 +65,14 @@ export interface ContentFilterSettingsInput {
 	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];
 	preserveFlaggedImages: boolean;
 	preserveImagesMinorsThreshold: number;
+	imageSafety: {
+		enabled: boolean;
+		enforce: boolean;
+		sendImages: boolean;
+		timeoutMs: number;
+		failMode: "open" | "closed_low_trust" | "closed";
+		allowInEu: boolean;
+	};
 }
 
 export async function getContentFilterSettings() {

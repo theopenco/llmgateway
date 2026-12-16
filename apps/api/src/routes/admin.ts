@@ -195,6 +195,7 @@ import {
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	euContentFilterSettingsInputSchema,
+	imageSafetySettingsSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
@@ -6697,6 +6698,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedImages: z.boolean(),
 		preserveImagesMinorsThreshold: z.number(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
+		imageSafety: imageSafetySettingsSchema,
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6747,6 +6749,7 @@ const updateContentFilterSettingsRoute = createRoute({
 							.max(1)
 							.optional(),
 						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
+						imageSafety: imageSafetySettingsSchema.optional(),
 					}),
 				},
 			},
@@ -6784,6 +6787,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveFlaggedImages: settings.preserveFlaggedImages,
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		childSafetyReview: settings.childSafetyReview,
+		imageSafety: settings.imageSafety,
 		providers: listContentFilterProviders(settings),
 	};
 }
@@ -6813,6 +6817,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			input.preserveImagesMinorsThreshold ??
 			stored.preserveImagesMinorsThreshold,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
+		imageSafety: input.imageSafety ?? stored.imageSafety,
 	});
 	return c.json(contentFilterSettingsResponse(settings));
 });

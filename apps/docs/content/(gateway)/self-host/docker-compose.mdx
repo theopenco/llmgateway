@@ -114,6 +114,18 @@ installation, verification, expiry behavior, and key rotation.
 The admin organization page prefetches its tabs in the background for faster
 switching, preserving pagination and filters.
 
+## Image safety
+
+The gateway can screen image inputs for known and suspected child sexual abuse material (CSAM) before any other classifier or the provider sees them. It hashes each image (SHA-256 and [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq)) and sends the hashes, and optionally the image, to a moderation service you run, which answers `allow` or `block` per request. The gateway holds no vendor credentials. Hash lists and image classifiers for this purpose are only available to approved organizations; configure them in that service.
+
+It is off by default. To turn it on:
+
+1. Run a moderation service that implements `POST /v1/images/scan` (request: `requestId`, `organizationId`, `region`, `direction`, `lowTrust`, `zeroDataRetention`, and `images[]` with `index`, `sha256`, `pdq`, `pdqQuality`, `mimeType`, `bytes` and optional base64 `data`; response: `decision` of `allow` or `block`, `images[]` with `index` and a `verdict` of `match`, `suspected`, `clear` or `unknown`, and `incomplete`). Keep it internal to your cluster.
+2. Set `LLM_MODERATION_URL` (its base URL) and `LLM_MODERATION_TOKEN` (sent as a bearer token) on the gateway.
+3. In the admin dashboard, under **Content filter → Image safety**, turn on **Screen images**. **Block on the service's decision** awaits the check before the provider call; otherwise it runs in the background and only records findings. A failed check lets the request through, refuses it for strict-level organizations, or refuses every request (HTTP `503`), depending on **When screening fails**. The EU gateway calls the service only with **Allow on the EU gateway** on.
+
+A finding opens a child-safety review case and keeps the request, with its images, encrypted in the flagged payload store (see [flagged content](/features/data-retention#flagged-content)). Flagged images are never sent to OpenAI moderation.
+
 ## Management commands
 
 ```bash

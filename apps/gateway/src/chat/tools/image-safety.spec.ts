@@ -1,0 +1,329 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { waitForPendingWork } from "@/lib/pending-work.js";
+
+import { db, eq, tables } from "@llmgateway/db";
+import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import { decryptFlaggedPayloadImages } from "@llmgateway/shared/flagged-payload-crypto";
+
+import { redactImages, startImageSafetyScan } from "./image-safety.js";
+
+import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
+import type { BaseMessage } from "@llmgateway/models";
+import type { ContentFilterSettings } from "@llmgateway/shared";
+
+// Mock service responses only: no image content is classified here. The
+// "image" is a few random bytes in a data URL.
+const ORG_ID = "image-safety-org";
+const SERVICE_URL = "http://moderation.test";
+const IMAGE_BYTES = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+const MESSAGES: BaseMessage[] = [
+	{
+		role: "user",
+		content: [
+			{ type: "text", text: "describe this" },
+			{
+				type: "image_url",
+				image_url: {
+					url: `data:image/png;base64,${IMAGE_BYTES.toString("base64")}`,
+				},
+			},
+		],
+	},
+];
+
+const CONTEXT = {
+	requestId: "req-image-safety",
+	organizationId: ORG_ID,
+	projectId: "project-image-safety",
+	apiKeyId: "key-image-safety",
+};
+
+const ORGANIZATION: TieredContentFilterOrg = {
+	id: ORG_ID,
+	plan: "pro",
+	kind: "default",
+	createdAt: new Date(),
+	trustTierOverride: null,
+	contentFilterTierOverride: null,
+	contentFilterLogOnly: false,
+};
+
+function settings(
+	imageSafety: Partial<ContentFilterSettings["imageSafety"]> = {},
+): ContentFilterSettings {
+	return {
+		...DEFAULT_CONTENT_FILTER_SETTINGS,
+		imageSafety: {
+			...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
+			enabled: true,
+			enforce: true,
+			...imageSafety,
+		},
+	};
+}
+
+function start(
+	contentFilterSettings: ContentFilterSettings,
+	organization: Partial<TieredContentFilterOrg> = {},
+	messages: BaseMessage[] = MESSAGES,
+) {
+	return startImageSafetyScan({
+		messages,
+		settings: contentFilterSettings,
+		organization: { ...ORGANIZATION, ...organization },
+		context: CONTEXT,
+		origin: { endpoint: "chat", model: "test-model", zeroDataRetention: false },
+		provider: "test-provider",
+		signal: new AbortController().signal,
+	});
+}
+
+type FetchHandler = (
+	body: Record<string, unknown>,
+	signal: AbortSignal | undefined,
+) => Response | Promise<Response>;
+
+function mockService(handler: FetchHandler) {
+	const calls: Record<string, unknown>[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+		const url = String(input instanceof Request ? input.url : input);
+		if (!url.startsWith(SERVICE_URL)) {
+			throw new Error(`unexpected fetch ${url}`);
+		}
+		const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		calls.push(body);
+		return await handler(body, init?.signal ?? undefined);
+	});
+	return calls;
+}
+
+function verdict(
+	decision: "allow" | "block",
+	image: Record<string, unknown>,
+): Response {
+	return Response.json({
+		decision,
+		images: [{ index: 0, ...image }],
+		incomplete: false,
+	});
+}
+
+async function rows() {
+	await waitForPendingWork(10_000);
+	const [cases, payloads] = await Promise.all([
+		db.query.childSafetyReviewCase.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		}),
+		db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		}),
+	]);
+	return { cases, payloads };
+}
+
+describe("startImageSafetyScan", () => {
+	beforeEach(() => {
+		vi.stubEnv("LLM_MODERATION_URL", SERVICE_URL);
+		vi.stubEnv(
+			"LLM_MODERATION_TOKEN",
+			["test", "moderation", "token"].join("-"),
+		);
+		vi.stubEnv("GATEWAY_REGION", "");
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		await waitForPendingWork(10_000);
+		await db
+			.delete(tables.childSafetyReviewHit)
+			.where(eq(tables.childSafetyReviewHit.organizationId, ORG_ID));
+		await db
+			.delete(tables.childSafetyReviewCase)
+			.where(eq(tables.childSafetyReviewCase.organizationId, ORG_ID));
+		await db
+			.delete(tables.contentFilterFlaggedPayload)
+			.where(eq(tables.contentFilterFlaggedPayload.organizationId, ORG_ID));
+	});
+
+	test("is off by default, without the service, or without images", () => {
+		expect(start(DEFAULT_CONTENT_FILTER_SETTINGS)).toBeNull();
+		expect(
+			start(settings(), {}, [{ role: "user", content: "text only" }]),
+		).toBeNull();
+		vi.stubEnv("LLM_MODERATION_URL", "");
+		expect(start(settings())).toBeNull();
+	});
+
+	test("a hash match blocks, opens a case and keeps the image", async () => {
+		const calls = mockService(() =>
+			verdict("block", {
+				verdict: "match",
+				category: "csam",
+				matchType: "near",
+				signals: [{ source: "hash:test", verdict: "match" }],
+			}),
+		);
+		const scan = start(settings())!;
+		expect(scan.blocking).toBe(true);
+		const outcome = await scan.outcome;
+		expect(outcome).toMatchObject({ action: "blocked", flagged: true });
+		expect(await scan.imagesCleared()).toBe(false);
+
+		const [request] = calls as [
+			{ images: { sha256: string; data?: string }[]; region: string },
+		];
+		expect(request.region).toBe("us");
+		expect(request.images[0]?.data).toBe(IMAGE_BYTES.toString("base64"));
+		expect(request.images[0]?.sha256).toHaveLength(64);
+
+		const { cases, payloads } = await rows();
+		expect(cases).toHaveLength(1);
+		const hits = await db.query.childSafetyReviewHit.findMany({
+			where: { caseId: { eq: cases[0]!.id } },
+		});
+		expect(hits[0]).toMatchObject({
+			trigger: "image_csam_match",
+			source: "image_safety",
+			score: 1,
+		});
+		expect(payloads).toHaveLength(1);
+		expect(payloads[0]).toMatchObject({
+			classifier: "image_safety",
+			action: "blocked",
+			matchedGroups: ["csam"],
+		});
+		const kept = JSON.parse(
+			decryptFlaggedPayloadImages(
+				payloads[0]!.imagesCiphertext!,
+				payloads[0]!.id,
+				ORG_ID,
+			),
+		) as { images: { data: string }[] };
+		expect(kept.images[0]?.data).toBe(IMAGE_BYTES.toString("base64"));
+	});
+
+	test("a clear image passes and records nothing", async () => {
+		mockService(() => verdict("allow", { verdict: "clear" }));
+		const scan = start(settings())!;
+		expect(await scan.outcome).toMatchObject({
+			action: "passed",
+			flagged: false,
+		});
+		expect(await scan.imagesCleared()).toBe(true);
+		expect(await rows()).toEqual({ cases: [], payloads: [] });
+	});
+
+	test("scan-only mode records a classifier hit without blocking", async () => {
+		mockService(() =>
+			verdict("block", {
+				verdict: "suspected",
+				category: "csam",
+				score: 0.93,
+			}),
+		);
+		const scan = start(settings({ enforce: false }))!;
+		expect(scan.blocking).toBe(false);
+		expect(await scan.outcome).toMatchObject({
+			action: "logged",
+			flagged: true,
+		});
+		// Still never handed to the general classifiers.
+		expect(await scan.imagesCleared()).toBe(false);
+		const { cases } = await rows();
+		const hits = await db.query.childSafetyReviewHit.findMany({
+			where: { caseId: { eq: cases[0]!.id } },
+		});
+		expect(hits[0]).toMatchObject({
+			trigger: "image_csam_classifier",
+			score: 0.93,
+		});
+	});
+
+	test("sends only hashes when image bytes are off", async () => {
+		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
+		await start(settings({ sendImages: false }))!.outcome;
+		const [request] = calls as [{ images: Record<string, unknown>[] }];
+		expect(request.images[0]).not.toHaveProperty("data");
+	});
+
+	describe("failures", () => {
+		// Never answers; the scan's deadline aborts it, like a real fetch.
+		const hang: FetchHandler = async (_body, signal) =>
+			await new Promise<Response>((_resolve, reject) => {
+				signal?.addEventListener("abort", () => reject(new Error("aborted")));
+			});
+
+		test("a timeout fails open by default", async () => {
+			mockService(hang);
+			const outcome = await start(settings({ timeoutMs: 200 }))!.outcome;
+			expect(outcome).toMatchObject({
+				action: "failed_open",
+				flagged: false,
+			});
+		});
+
+		test("an error response fails closed when configured", async () => {
+			mockService(() => new Response("boom", { status: 500 }));
+			const outcome = await start(settings({ failMode: "closed" }))!.outcome;
+			expect(outcome.action).toBe("failed_closed");
+		});
+
+		test("closed_low_trust fails closed only for strict-level orgs", async () => {
+			mockService(hang);
+			const lowTrust = await start(
+				settings({ timeoutMs: 200, failMode: "closed_low_trust" }),
+				{ contentFilterTierOverride: 0 },
+			)!.outcome;
+			expect(lowTrust.action).toBe("failed_closed");
+			const trusted = await start(
+				settings({ timeoutMs: 200, failMode: "closed_low_trust" }),
+				{ contentFilterTierOverride: 4 },
+			)!.outcome;
+			expect(trusted.action).toBe("failed_open");
+		});
+
+		test("a malformed response is a failure", async () => {
+			mockService(() => Response.json({ nope: true }));
+			const outcome = await start(settings())!.outcome;
+			expect(outcome.action).toBe("failed_open");
+		});
+	});
+
+	describe("EU gateway", () => {
+		test("never calls the service unless allowed", () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			expect(start(settings())).toBeNull();
+		});
+
+		test("tells the service the region when allowed", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			const calls = mockService(() => verdict("allow", { verdict: "clear" }));
+			await start(settings({ allowInEu: true }))!.outcome;
+			expect((calls[0] as { region: string }).region).toBe("eu");
+		});
+
+		test("a match blocks but stores nothing in EU mode", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			mockService(() => verdict("block", { verdict: "match" }));
+			const outcome = await start(settings({ allowInEu: true }))!.outcome;
+			expect(outcome.action).toBe("blocked");
+			expect(await rows()).toEqual({ cases: [], payloads: [] });
+		});
+	});
+});
+
+describe("redactImages", () => {
+	test("replaces image parts and keeps text", () => {
+		expect(redactImages(MESSAGES)).toEqual([
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "describe this" },
+					{ type: "text", text: "[image removed]" },
+				],
+			},
+		]);
+	});
+});
