@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import {
+	DEFAULT_IMAGE_SAFETY,
 	ImageSafetySettingsFields,
 	type ImageSafetySettings,
 } from "@/components/image-safety-settings-fields";
@@ -223,7 +224,7 @@ export function ContentFilterSettingsForm({
 		String(settings.preserveImagesMinorsThreshold),
 	);
 	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
-		settings.imageSafety,
+		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
 	);
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,

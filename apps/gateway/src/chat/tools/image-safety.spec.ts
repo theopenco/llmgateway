@@ -284,6 +284,43 @@ describe("startImageSafetyScan", () => {
 			expect(trusted.action).toBe("failed_open");
 		});
 
+		test("more images than one scan screens is unchecked, never sent on", async () => {
+			const calls = mockService(() => verdict("allow", { verdict: "clear" }));
+			const many: BaseMessage[] = [
+				{
+					role: "user",
+					content: Array.from({ length: 17 }, () => ({
+						type: "image_url" as const,
+						image_url: {
+							url: `data:image/png;base64,${IMAGE_BYTES.toString("base64")}`,
+						},
+					})),
+				},
+			];
+			const scan = start(settings({ failMode: "closed" }), {}, many)!;
+			expect((await scan.outcome).action).toBe("failed_closed");
+			expect(await scan.imagesCleared()).toBe(false);
+			expect(calls).toHaveLength(0);
+		});
+
+		test("an image that cannot be fetched is unchecked", async () => {
+			mockService(() => verdict("allow", { verdict: "clear" }));
+			const scan = start(settings(), {}, [
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: "https://unreachable.invalid/a.png" },
+						},
+					],
+				},
+			])!;
+			expect((await scan.outcome).action).toBe("failed_open");
+			// Not cleared: OpenAI moderation never gets an unscreened image.
+			expect(await scan.imagesCleared()).toBe(false);
+		});
+
 		test("a malformed response is a failure", async () => {
 			mockService(() => Response.json({ nope: true }));
 			const outcome = await start(settings())!.outcome;

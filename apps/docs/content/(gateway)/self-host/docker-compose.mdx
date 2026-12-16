@@ -116,7 +116,7 @@ switching, preserving pagination and filters.
 
 ## Image safety
 
-The gateway can screen image inputs for known and suspected child sexual abuse material (CSAM) before any other classifier or the provider sees them. It hashes each image (SHA-256 and [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq)) and sends the hashes, and optionally the image, to a moderation service you run, which answers `allow` or `block` per request. The gateway holds no vendor credentials. Hash lists and image classifiers for this purpose are only available to approved organizations; configure them in that service.
+The gateway can screen image inputs to chat-based endpoints (Chat Completions, Messages, Responses and Images) for known and suspected child sexual abuse material (CSAM) before any other classifier or the provider sees them. It hashes each image (SHA-256 and [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq)) and sends the hashes, and optionally the image, to a moderation service you run, which answers `allow` or `block` per request. The gateway holds no vendor credentials. Hash lists and image classifiers for this purpose are only available to approved organizations; configure them in that service.
 
 It is off by default. To turn it on:
 

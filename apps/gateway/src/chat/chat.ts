@@ -407,7 +407,11 @@ import {
 	platformCredentialCoversRegion,
 	preferProvidersWithKeys,
 } from "./tools/hybrid-provider-routing.js";
-import { redactImages, startImageSafetyScan } from "./tools/image-safety.js";
+import {
+	isImageSafetyActive,
+	redactImages,
+	startImageSafetyScan,
+} from "./tools/image-safety.js";
 import {
 	addInternalWebSearchCost,
 	buildWebSearchQuery,
@@ -5918,11 +5922,12 @@ chat.openapi(completions, async (c) => {
 	// Image safety screens the images before any classifier or the provider
 	// sees them. A blocking scan is awaited here; otherwise it runs in the
 	// background and only keeps flagged images from the classifiers.
+	const imageSafetySettings = await getContentFilterSettings();
 	const imageSafetyScan = webSearchLoopRound?.followUp
 		? null
 		: startImageSafetyScan({
 				messages: messages as BaseMessage[],
-				settings: await getContentFilterSettings(),
+				settings: imageSafetySettings,
 				organization,
 				context: contentFilterContext,
 				origin: {
@@ -5949,7 +5954,12 @@ chat.openapi(completions, async (c) => {
 		throw new HTTPException(503, { message });
 	}
 	const imageSafetyBlocked = imageSafety?.action === "blocked";
-	const imagesCleared = imageSafetyScan?.imagesCleared;
+	// A follow-up search round repeats the images the first round screened;
+	// they do not go to OpenAI moderation a second time.
+	const imagesCleared =
+		webSearchLoopRound?.followUp && isImageSafetyActive(imageSafetySettings)
+			? async () => false
+			: imageSafetyScan?.imagesCleared;
 	const envFilterClassifier: ContentFilterClassifier | null =
 		contentFilterMethod === "keywords" ? null : contentFilterMethod;
 	const envContentFilterResult: ContentFilterCheckResult | null =
@@ -8054,15 +8064,23 @@ chat.openapi(completions, async (c) => {
 			evaluation,
 		};
 	};
-	const publishLog = (
+	const publishLog = async (
 		tiered: TieredContentFilterOutcome,
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	) => {
 		const contentFilter = contentFilterLogFields(tiered);
-		return _insertLog(
+		// Images image safety flagged never stay in the customer-visible log.
+		const redactFlaggedImages =
+			imageSafetyScan !== null &&
+			Array.isArray(logData.messages) &&
+			(await imageSafetyScan.outcome).flagged;
+		return await _insertLog(
 			{
 				...logData,
+				...(redactFlaggedImages
+					? { messages: redactImages(logData.messages as BaseMessage[]) }
+					: {}),
 				sessionId: logData.sessionId ?? sessionId ?? null,
 				apiOrigin: logData.apiOrigin ?? apiOrigin,
 				promptId: promptExpansion.applied?.promptId ?? null,
@@ -8086,14 +8104,22 @@ chat.openapi(completions, async (c) => {
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	): Promise<void> => {
-		if (!pendingTieredContentFilter) {
+		// A background image scan also decides what the row may keep.
+		const backgroundImageScan =
+			imageSafetyScan && !imageSafetyScan.blocking
+				? imageSafetyScan.outcome
+				: null;
+		if (!pendingTieredContentFilter && !backgroundImageScan) {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
-		const deferredWrite = pendingTieredContentFilter
-			.then((tiered) => publishLog(tiered, logData, options))
+		const deferredWrite = Promise.all([
+			pendingTieredContentFilter ?? tieredContentFilter,
+			backgroundImageScan,
+		])
+			.then(async ([tiered]) => await publishLog(tiered, logData, options))
 			.catch((error: unknown) => {
 				logger.error("Failed to insert log after content filter", {
 					requestId,

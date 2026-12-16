@@ -15,8 +15,8 @@ const MAX_INPUT_PIXELS = 50_000_000;
 // float buffers at most.
 const MAX_HASHED_PIXELS = 4 * MAX_SIDE * MAX_SIDE;
 
-// The gateway decodes only flagged images; one libuv thread is enough and
-// leaves the pool to DNS and file I/O.
+// The gateway decodes flagged images and, with image safety on, screened
+// ones; one libuv thread keeps the rest of the pool for DNS and file I/O.
 sharp.concurrency(1);
 
 /**

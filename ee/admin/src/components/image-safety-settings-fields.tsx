@@ -20,6 +20,16 @@ export interface ImageSafetySettings {
 	allowInEu: boolean;
 }
 
+/** For an API that predates the setting during a rolling deploy. */
+export const DEFAULT_IMAGE_SAFETY: ImageSafetySettings = {
+	enabled: false,
+	enforce: false,
+	sendImages: true,
+	timeoutMs: 1500,
+	failMode: "open",
+	allowInEu: false,
+};
+
 const FAIL_MODE_LABELS: Record<ImageSafetySettings["failMode"], string> = {
 	open: "Let the request through",
 	closed_low_trust: "Refuse for strict-level organizations",
