@@ -204,8 +204,11 @@ describe("video job polling credential", () => {
 			await processPendingVideoJobs();
 			expect(fetchMock).toHaveBeenCalled();
 			expect(
-				fetchMock.mock.calls.every(([url]) =>
-					String(url).startsWith("https://original.test/"),
+				fetchMock.mock.calls.every(
+					([url, init]) =>
+						String(url).startsWith("https://original.test/") &&
+						new Headers(init?.headers).get("authorization") ===
+							"Bearer original-fixture",
 				),
 			).toBe(true);
 		} finally {

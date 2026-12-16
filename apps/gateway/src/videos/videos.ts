@@ -76,6 +76,7 @@ import { trackPendingWork } from "@/lib/pending-work.js";
 import {
 	getRateLimitedProviderKeys,
 	ProviderKeyRateLimitError,
+	prepareProviderKeyReservation,
 } from "@/lib/provider-key-rate-limit.js";
 import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing.js";
 import { markRequestLogged } from "@/lib/request-log-context.js";
@@ -123,6 +124,8 @@ import {
 	matchesVideoCredential,
 	videoEnvSources,
 	storedVideoEnvSources,
+	markOrgRequestActivity,
+	recordVideoJobSpend,
 } from "@llmgateway/actions";
 import { redisClient, swrWrap } from "@llmgateway/cache";
 import {
@@ -1063,6 +1066,7 @@ interface ProviderContext {
 	usedMode: "api-keys" | "credits";
 	configIndex: number | null;
 	envSources?: ReturnType<typeof videoEnvSources>;
+	reserveKeyRequest?: ReturnType<typeof prepareProviderKeyReservation>;
 	/**
 	 * Managed credential serving this job, when one did. Persisted on the job
 	 * so polling and content retrieval re-use the exact same credential.
@@ -2390,10 +2394,23 @@ function getVertexInlineVideoRetentionMessage(
 		: "Google Vertex video generation requires either GCS output storage or data retention to be enabled.";
 }
 
+function prepareVideoKeyReservation(
+	key: InferSelectModel<typeof tables.providerKey>,
+	selection: VideoKeySelection,
+) {
+	return isKling45Preview(selection.model)
+		? prepareProviderKeyReservation(
+				key,
+				selection.model,
+				selection.rateLimitExemption,
+			)
+		: undefined;
+}
 function resolveByokVideoProviderContext(
 	providerId: Provider,
 	providerKey: InferSelectModel<typeof tables.providerKey>,
 	requestId: string,
+	selection: VideoKeySelection,
 ): ProviderContext {
 	const settings = resolveByokVideoProviderSettings(providerId, providerKey);
 	if (!settings.baseUrl) {
@@ -2415,6 +2432,7 @@ function resolveByokVideoProviderContext(
 		usedMode: "api-keys",
 		configIndex: null,
 		providerKeyId: providerKey.id,
+		reserveKeyRequest: prepareVideoKeyReservation(providerKey, selection),
 		providerKeyLabel: providerKeyLabel(providerKey),
 		vertexProjectId: settings.vertexProjectId,
 		vertexRegion: settings.vertexRegion,
@@ -2459,6 +2477,7 @@ async function resolveProviderContext(
 				providerId,
 				providerKey,
 				requestId,
+				selection,
 			);
 		}
 		if (project.mode === "api-keys") {
@@ -2552,6 +2571,8 @@ async function resolvePlatformVideoProviderContext(
 		usedMode: "credits",
 		configIndex,
 		managedProviderKeyId: managedKey?.id,
+		reserveKeyRequest:
+			managedKey && prepareVideoKeyReservation(managedKey, selection),
 		envSources: managedKey
 			? undefined
 			: videoEnvSources(providerId, envVariant),
@@ -3548,6 +3569,7 @@ async function resolveVideoJobProviderContext(
 	requestId: string;
 	configIndex?: number;
 	envSources?: ReturnType<typeof videoEnvSources>;
+	reserveKeyRequest?: ProviderContext["reserveKeyRequest"];
 	/** Set when the base URL may be tenant-supplied (BYOK). */
 	tenantBaseUrl: string | null;
 }> {
@@ -3610,6 +3632,9 @@ async function resolveVideoJobProviderContext(
 			token,
 			requestId: job.requestId,
 			tenantBaseUrl: baseUrl,
+			reserveKeyRequest:
+				draftSelection &&
+				prepareVideoKeyReservation(providerKey, draftSelection),
 		};
 	}
 
@@ -3662,6 +3687,9 @@ async function resolveVideoJobProviderContext(
 			token,
 			requestId: job.requestId,
 			tenantBaseUrl: null,
+			reserveKeyRequest:
+				draftSelection &&
+				prepareVideoKeyReservation(managedKey, draftSelection),
 		};
 	}
 
@@ -4834,6 +4862,7 @@ async function createAtlasCloudVideoJob(
 		providerContext.baseUrl,
 		"/api/v1/model/generateVideo",
 	);
+	const release = await providerContext.reserveKeyRequest?.();
 	const rawResponse = await fetchUpstreamJson(
 		upstreamUrl,
 		{
@@ -4847,7 +4876,16 @@ async function createAtlasCloudVideoJob(
 			body: JSON.stringify(upstreamRequest),
 		},
 		providerContext,
-	);
+	).catch(async (error: unknown) => {
+		if (
+			release &&
+			error instanceof HTTPException &&
+			[400, 401, 402, 403, 404, 413, 415, 422, 429].includes(error.status)
+		) {
+			await release();
+		}
+		throw error;
+	});
 
 	const upstreamResponse = addRequestedVideoMetadata(
 		{
@@ -6975,13 +7013,15 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					throw error;
 				}
 				// Another key of the same provider first: a revoked or misconfigured
-				// credential fails on its own. A fal-ai submission that was not
+				// credential fails on its own. A Kling preview or fal-ai submission that was not
 				// rejected outright may already have been charged. A blocked safety
 				// identifier is never rotated: another key would evade the block.
 				const rotateKey =
-					selectedProviderContext.providerId === "fal-ai"
+					klingPreview || selectedProviderContext.providerId === "fal-ai"
 						? !blockedSafetyIdentifier &&
-							(statusCode === 401 || statusCode === 403)
+							(statusCode === 401 ||
+								statusCode === 403 ||
+								error instanceof ProviderKeyRateLimitError)
 						: shouldRetryAlternateKey(
 								retryErrorType,
 								statusCode,
@@ -7025,6 +7065,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					.filter((providerId) => !failedProviders.has(providerId)).length;
 				if (
 					// A failed/ambiguous submission may already have been charged.
+					klingPreview ||
 					selectedProviderContext.providerId === "fal-ai" ||
 					!shouldRetryRequest({
 						requestedProvider,
@@ -7209,7 +7250,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 							...(klingPreview
 								? {
 										llmgateway_verified_draft_policy:
-											storedContentFilterEvaluation?.action === "passed" &&
+											(storedContentFilterEvaluation?.action === "passed" ||
+												storedContentFilterEvaluation?.action === "logged") &&
 											!storedContentFilterEvaluation.moderationFailed
 												? draftPolicy
 												: null,
@@ -7221,6 +7263,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					: {}),
 				...(videoDraft ? { llmgateway_draft_id: videoDraft.job.id } : {}),
 				llmgateway_reserved_spend_usd: reservedSpendUsd,
+				llmgateway_video_spend_tracking: klingPreview && reservedSpendUsd > 0,
 				// Carried onto the job's log row (params) by the worker.
 				...(clientSafetyParams.safety_identifier !== undefined
 					? {
@@ -7249,11 +7292,18 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		// exists to reconcile. A zero reservation (BYOK, wallet) records no spend
 		// but still stamps org activity. recordSpend is fail-open, matching the
 		// counters' overall best-effort semantics.
-		await recordSpend(organization.id, reservedSpendUsd);
+		if (klingPreview && reservedSpendUsd > 0) {
+			await Promise.all([
+				markOrgRequestActivity(organization.id),
+				recordVideoJobSpend(created, reservedSpendUsd),
+			]);
+		} else {
+			await recordSpend(organization.id, reservedSpendUsd);
+		}
 		// The worker writes the final log directly, outside gateway rate-limit accounting.
 		const submittedKeyId =
 			created.providerKeyId ?? created.managedProviderKeyId;
-		if (submittedKeyId) {
+		if (submittedKeyId && !klingPreview) {
 			await recordProviderKeyUsageById(submittedKeyId, 0, normalizedModel);
 		}
 

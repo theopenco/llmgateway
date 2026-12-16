@@ -13,6 +13,7 @@ import {
 	matchesVideoCredential,
 	videoEnvSources,
 	storedVideoEnvSources,
+	recordVideoJobSpend,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
@@ -1906,11 +1907,26 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				!claimedJob.endCustomerWalletId
 			) {
 				const billedVideoCost = getVideoBilledCost(claimedJob);
-				const reservedSpendUsd = getVideoReservedSpendUsd(claimedJob);
-				await adjustOrgSpend(
-					claimedJob.organizationId,
-					Number((billedVideoCost - reservedSpendUsd).toFixed(6)),
-				);
+				const metadata = claimedJob.upstreamCreateResponse as Record<
+					string,
+					unknown
+				> | null;
+				if (
+					metadata?.llmgateway_video_spend_tracking === true &&
+					typeof metadata.llmgateway_reserved_spend_usd === "number"
+				) {
+					await recordVideoJobSpend(
+						claimedJob,
+						metadata.llmgateway_reserved_spend_usd,
+						billedVideoCost,
+					);
+				} else {
+					const reservedSpendUsd = getVideoReservedSpendUsd(claimedJob);
+					await adjustOrgSpend(
+						claimedJob.organizationId,
+						Number((billedVideoCost - reservedSpendUsd).toFixed(6)),
+					);
+				}
 			}
 		}
 	}
