@@ -17,6 +17,7 @@ import { CostByModelCard } from "@/components/analytics/cost-by-model-card";
 import { CostByModelOverTimeCard } from "@/components/analytics/cost-by-model-over-time-card";
 import { DimensionUsageCard } from "@/components/analytics/dimension-usage-card";
 import { DimensionUsageOverTimeCard } from "@/components/analytics/dimension-usage-over-time-card";
+import { ModelFitCard } from "@/components/analytics/model-fit-card";
 import { RoutingSavingsCard } from "@/components/analytics/routing-savings-card";
 import { TokenUsageCard } from "@/components/analytics/token-usage-card";
 import { MetricCard } from "@/components/dashboard/metric-card";
@@ -40,12 +41,16 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
+import { useAppConfig } from "@/lib/config";
 import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
 import { useApi } from "@/lib/fetch-client";
 import { applyUsageModeToDaily } from "@/lib/usage-mode";
 
 import { formatCompactNumber } from "@llmgateway/shared/number-format";
-import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import {
+	isOrganizationAdmin,
+	canManageProject,
+} from "@llmgateway/shared/organization-roles";
 
 import type { DailyActivity } from "@/types/activity";
 
@@ -92,6 +97,15 @@ export function AnalyticsClient({ projectId }: AnalyticsClientProps) {
 	} = useZonedRangeDefaults();
 	const { user } = useUser();
 	const isEnterprise = hasEnterpriseFeature(selectedOrganization, "analytics");
+	const { hosted } = useAppConfig();
+	const policy = selectedOrganization?.providerCompliancePolicy;
+	const canAnalyze =
+		selectedOrganization?.id === orgId &&
+		selectedOrganization?.kind === "default" &&
+		canManageProject(selectedOrganization.role) &&
+		selectedOrganization.retentionLevel === "retain" &&
+		!(policy?.enabled && policy.zeroDataRetention) &&
+		(!hosted || hasEnterpriseFeature(selectedOrganization, "data_retention"));
 
 	// The per-member breakdown exposes every member's spend, so it carries the
 	// same entitlement as the API gate: enterprise, and an org owner/admin. This
@@ -316,6 +330,9 @@ export function AnalyticsClient({ projectId }: AnalyticsClientProps) {
 						data={routingSavings.data}
 						loading={routingSavings.isLoading}
 					/>
+				)}
+				{canAnalyze && projectId && user && (
+					<ModelFitCard key={`${user.id}:${projectId}`} projectId={projectId} />
 				)}
 			</div>
 		</div>

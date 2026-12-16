@@ -998,6 +998,21 @@ Cache hits, retried attempts and requests without token usage are excluded. Each
 	launch.
 </Callout>
 
+## Model fit
+
+**Project → Analytics → Model fit** lets an organization owner, admin or assigned project admin check whether the models serving recent requests match the work. Choose **Analyze retained messages** to run it once. Unlike routing savings, this includes calls that specified a model, even without a routing baseline.
+
+The report samples the latest 50 log entries in the past 24 hours across billing modes, independent of the page filters. It shows the number scored and skipped, the fit counts and logged inference cost by model and task. **Clear report** removes the results from view. Nothing runs on page load, changes routing, sends prompts to another service or saves a copy of the report.
+
+- **Task:** A tool call counts as agentic. Otherwise, local English keyword rules examine the first 4,096 characters of the last user message. Unrecognized tasks are skipped.
+- **Difficulty:** Proofs, multi-step or multi-file work, architecture, race conditions, distributed systems, root cause and time complexity count as high. Translation, summarization, extraction and greetings below 2,048 input tokens count as low. Other matches count as medium.
+- **Model band:** Rank distinct positive prices from the current text [catalogue](https://llmgateway.io/models) in thirds, using smart routing's blended price for each model's cheapest live mapping. Compare the model that served the call, not the one requested.
+- **Fit:** A band above the task difficulty is **overpowered**, a match is **appropriate**, and a lower band is **underpowered**. Price is only a proxy for capability. These labels suggest calls to review, not measured answer quality or guaranteed savings.
+
+The project must have [Retain All Data](/features/data-retention) in effect. The sample is capped **before** exclusions. Only successful, uncached chat requests with retained messages up to 32 KiB, recorded usage and a known price qualify. Retries, estimates, EU traffic, expired or cleared payloads, and keys without active retention are excluded. The report never reads stored Responses API objects as a fallback.
+
+The dashboard API accepts `POST /projects/{id}/model-fit` with a signed-in session and JSON body `{"analyzeRetainedMessages":true,"hours":24,"limit":50}`. Consent is required for every request. `hours` (1–168) and `limit` (1–100) are optional. `sample` reports coverage, `criteria` explains the rules, and `totals` and `byModelAndTask` summarize scored `requests`. Each scored entry includes the log ID, explicit or routed selection, served model, task, difficulty, band, fit and logged cost in USD, never message text.
+
 ## Best Practices
 
 ### For Development

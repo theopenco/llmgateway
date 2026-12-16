@@ -57,6 +57,7 @@ import { logs } from "./logs.js";
 import { loungeChat } from "./lounge-chat.js";
 import { lounge } from "./lounge.js";
 import masterKeys from "./master-keys.js";
+import { modelFit } from "./model-fit.js";
 import { modelRatings } from "./model-ratings.js";
 import { modelSurvey } from "./model-survey.js";
 import { notifications } from "./notifications.js";
@@ -148,6 +149,7 @@ routes.route("/keys", keysApi);
 routes.route("/keys", keysProvider);
 routes.route("/master-keys", masterKeys);
 routes.route("/projects", projects);
+routes.route("/projects", modelFit);
 routes.route("/projects", sharedSessions);
 routes.route("/playground", playground);
 
