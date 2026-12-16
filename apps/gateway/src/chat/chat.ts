@@ -154,6 +154,7 @@ import {
 	pickNonRateLimitedCandidates,
 } from "@/lib/provider-rate-limit.js";
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
+import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import {
@@ -164,7 +165,6 @@ import {
 import {
 	blockedSafetyIdentifierErrorBody,
 	hasBlockedSafetyIdentifierError,
-	reportBlockedSafetyIdentifier,
 	SAFETY_IDENTIFIER_BLOCKED_CODE,
 	SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
 } from "@/lib/safety-identifier-errors.js";

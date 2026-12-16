@@ -1,5 +1,3 @@
-import { logger } from "@llmgateway/logger";
-
 // OpenAI blocks a safety identifier after a high-confidence policy violation
 // and answers every later request carrying it with an "identifier blocked"
 // error. LLM Gateway sends one identifier per organization, so the block
@@ -73,24 +71,6 @@ export function hasBlockedSafetyIdentifierError(errorText?: string): boolean {
 			// A validation error can echo the rejected value in its message.
 			(error.code !== "invalid_value" && isBlockedMessage(error.message)),
 	);
-}
-
-export interface BlockedSafetyIdentifierContext {
-	organizationId: string;
-	projectId: string;
-	apiKeyId: string;
-	requestId: string;
-	usedProvider: string;
-	usedModel: string;
-}
-
-/** Surfaces the block for human review; the request itself is already failed. */
-export function reportBlockedSafetyIdentifier(
-	context: BlockedSafetyIdentifierContext,
-): void {
-	logger.warn("Upstream provider blocked the organization safety identifier", {
-		...context,
-	});
 }
 
 export function blockedSafetyIdentifierErrorBody(context: {
