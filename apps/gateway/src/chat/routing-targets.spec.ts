@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { setTimeout as delay } from "node:timers/promises";
+
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -7,6 +9,7 @@ import { readAll, waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables, eq } from "@llmgateway/db";
+import { models } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import {
@@ -74,6 +77,7 @@ describe("chat routing targets", () => {
 		{ max_price: { prompt: 1 } },
 		{ max_price: { input: -1 } },
 		{ max_price: { output: "0" } },
+		{ max_price: { input: null } },
 		{ preferred_max_latency: {} },
 		{ preferred_max_latency: { p90: -1 } },
 		{ preferred_min_throughput: { p91: 50 } },
@@ -240,6 +244,51 @@ describe("chat routing targets", () => {
 		},
 	);
 
+	test.each([false, true])(
+		"links a terminal rejection when fallback pricing changes (stream=%s)",
+		async (stream) => {
+			const fallback = models
+				.find((m) => m.id === model)!
+				.providers.find((p) => p.providerId === "novita")!;
+			const original = fallback.outputPrice;
+			const fetch = globalThis.fetch;
+			let attempts = 0;
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (url, init) => {
+					if (String(url).startsWith(harness.mockServerUrl)) {
+						attempts++;
+						Object.assign(fallback, { outputPrice: "3e-6" });
+					}
+					return await fetch(url, init);
+				});
+			try {
+				const response = await chat(
+					{ stream, routing: "price", max_price: { output: 2.2e-6 } },
+					"TRIGGER_FAIL_ONCE repriced",
+				);
+				const body = await response.text();
+				expect(attempts).toBe(1);
+				expect(response.status).toBe(stream ? 200 : 400);
+				expect(body).toContain("max_price");
+				if (stream) {
+					expect(body).toContain("[DONE]");
+				}
+				const logs = await waitForLogs(2);
+				expect(logs).toHaveLength(2);
+				const terminal = logs.find((log) => !log.retried);
+				expect(terminal?.unifiedFinishReason).toBe("client_error");
+				expect(terminal?.cost).toBe(0);
+				expect(logs.find((log) => log.retried)?.retriedByLogId).toBe(
+					terminal?.id,
+				);
+			} finally {
+				spy.mockRestore();
+				Object.assign(fallback, { outputPrice: original });
+			}
+		},
+	);
+
 	test("uses observed p90 rather than means, requires every target, and falls back when none match", async () => {
 		for (let i = 0; i < 10; i++) {
 			await recordRoutePerformance(
@@ -301,6 +350,60 @@ describe("chat routing targets", () => {
 		const logs = await waitForLogs(2);
 		expect(logs.find((log) => log.retried)?.usedProvider).toBe("novita");
 	});
+
+	test("managed streams change the HTTP route only after enough measured p90 samples", async () => {
+		await harness.setProjectMode("credits");
+		const providers = ["together-ai", "novita"];
+		await db.insert(tables.providerKey).values(
+			providers.map((provider) => ({
+				id: `managed-${provider}`,
+				provider,
+				managed: true,
+				organizationId: null,
+				baseUrl: harness.mockServerUrl,
+				config: { baseUrl: harness.mockServerUrl },
+				...encryptProviderKeyForStorage(
+					"test-token",
+					`managed-${provider}`,
+					null,
+				),
+			})),
+		);
+		const target = { routing: "price", preferred_max_latency: { p90: 0.25 } };
+		expect(await served(target)).toBe("together-ai");
+		const fetch = globalThis.fetch;
+		const spy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (url, init) => {
+				if (
+					String(url).startsWith(harness.mockServerUrl) &&
+					String(init?.body).includes("slow sample")
+				) {
+					await delay(350);
+				}
+				return await fetch(url, init);
+			});
+		try {
+			for (const provider of providers) {
+				const speed = provider === "together-ai" ? "slow" : "fast";
+				for (let i = 0; i < 10; i++) {
+					const response = await chat(
+						{ model: `${provider}/${model}`, stream: true },
+						`${speed} sample ${i}`,
+					);
+					expect(response.status).toBe(200);
+					expect((await readAll(response.body)).hasError).toBe(false);
+				}
+			}
+		} finally {
+			spy.mockRestore();
+		}
+		await waitForLogs(21);
+		expect(await served({ routing: "price" })).toBe("together-ai");
+		expect(await served(target)).toBe("novita");
+		const logs = await waitForLogs(23);
+		expect(logs.some((log) => log.retried)).toBe(false);
+	}, 30000);
 
 	test("samples successful platform attempts only and isolates service tiers", async () => {
 		await harness.setProjectMode("credits");

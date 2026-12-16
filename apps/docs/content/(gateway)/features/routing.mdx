@@ -424,12 +424,12 @@ On `POST /v1/chat/completions`, set any of these optional fields alongside `mode
 
 The gateway checks published or configured rates before discounts, including regional overrides, cache and modality token rates, and the higher of standard and requested service-tier pricing. Both base token rates must be known, even if only one is capped. The gateway excludes context tiers, peak schedules, and non-token media pricing rather than estimating. The ceiling does not cover separate fees such as web searches or storage, or guarantee what a provider bills directly on your own key.
 
-Price limits can only narrow the routes allowed by IAM, compliance, and your plan. They apply to `auto`, `smart`, dynamic routes, provider and region pins, session reuse, and every retry. An over-budget explicit pin or no eligible route returns `400` before inference. Capped requests bypass the gateway response cache.
+Price limits can only narrow the routes allowed by IAM, compliance, and your plan. They apply to `auto`, `smart`, dynamic routes, provider and region pins, session reuse, and every retry. An over-budget explicit pin or a ceiling that excludes every candidate returns `400` before inference. If a price recheck blocks the last fallback, the gateway returns `400` or an error event on an open stream. Capped requests bypass the gateway response cache.
 
 Performance targets are **preferences**, not deadlines or guarantees:
 
 - `preferred_max_latency` measures seconds to the first content or reasoning token, whichever arrives first, using streamed attempts.
-- `preferred_min_throughput` measures provider-reported output tokens per second over the successful attempt, including initial latency.
+- `preferred_min_throughput` measures output tokens per second over the successful attempt, including initial latency. The gateway can estimate the output token count when a provider omits usage.
 
 A positive number targets the median. An object can set one or more of `p10`, `p25`, `p50`, `p75`, `p90`, `p95`, and `p99`. Each is the nearest rank in ascending order. For example, latency `p90: 2` means at least 90% of measurements took at most two seconds. Throughput `p90` measures the fast end, not a minimum met 90% of the time; use `p10` to target the slow end.
 

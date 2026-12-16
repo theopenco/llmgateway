@@ -3178,7 +3178,7 @@ chat.openapi(completions, async (c) => {
 						userAgent,
 						image_config,
 					),
-					...(logIdOverride ? { id: logIdOverride } : {}),
+					id: finalLogId,
 					apiOrigin,
 					sessionId: sessionId ?? null,
 					content: null,
@@ -4767,16 +4767,23 @@ chat.openapi(completions, async (c) => {
 		]);
 		return { metricsMap, preferredRoutes };
 	};
-	const rejectMaxPrice = async (): Promise<never> => {
-		const message =
-			"No eligible provider has known, fixed token rates within max_price.";
-		await logGatewayRejection({
-			message,
-			statusCode: 400,
-			statusText: "Bad Request",
-			cause: "max_price_exceeded",
+	const maxPriceRejection = {
+		message:
+			"No eligible provider has known, fixed token rates within max_price.",
+		statusCode: 400,
+		statusText: "Bad Request",
+		cause: "max_price_exceeded",
+	} as const;
+	const rejectMaxPrice = async (
+		rejection: Parameters<typeof logGatewayRejection>[0] & {
+			statusCode: 400 | 403;
+		} = maxPriceRejection,
+	): Promise<never> => {
+		await logGatewayRejection(rejection);
+		throw new HTTPException(rejection.statusCode, {
+			message: rejection.message,
+			cause: rejection.cause,
 		});
-		throw new HTTPException(400, { message, cause: "max_price_exceeded" });
 	};
 	// Auto and smart share the candidate loop; smart uses the organization's model list.
 	const isSmartRoutingModel = usedInternalModel === "smart";
@@ -7279,13 +7286,13 @@ chat.openapi(completions, async (c) => {
 	}
 
 	const initialPriceRegion = usedRegion;
-	const checkRoutePrice = async (
+	const getRoutePriceRejection = async (
 		provider: string,
 		region: string | undefined,
 		override: ProviderModelMapping | undefined,
 	) => {
 		if (!max_price) {
-			return;
+			return undefined;
 		}
 		const matches = iamFilteredModelProviders.filter(
 			(mapping) => mapping.providerId === provider,
@@ -7304,7 +7311,7 @@ chat.openapi(completions, async (c) => {
 				requestedServiceTier,
 			);
 		if (!admitted || !priced || priced.providerId !== provider) {
-			return await rejectMaxPrice();
+			return maxPriceRejection;
 		}
 		const access = await validateRequestModelAccess({
 			apiKey,
@@ -7324,7 +7331,21 @@ chat.openapi(completions, async (c) => {
 				!!dynamicRouteSelection,
 		});
 		if (!access.allowed) {
-			throwIamException(access.reason ?? "Model access denied");
+			return {
+				message: `Access denied: ${access.reason ?? "Model access denied"}`,
+				statusCode: 403,
+				statusText: "Forbidden",
+				cause: "access_denied",
+			} as const;
+		}
+		return undefined;
+	};
+	const checkRoutePrice = async (
+		...args: Parameters<typeof getRoutePriceRejection>
+	) => {
+		const rejection = await getRoutePriceRejection(...args);
+		if (rejection) {
+			await rejectMaxPrice(rejection);
 		}
 	};
 	if (max_price) {
@@ -9962,9 +9983,11 @@ chat.openapi(completions, async (c) => {
 		).set(usedProvider, usedRegion);
 	}
 
+	// A rejected candidate is not a terminal attempt while another route can still serve.
+	let retryRejection: Awaited<ReturnType<typeof getRoutePriceRejection>>;
 	async function applyResolvedProviderContext(
 		ctx: Awaited<ReturnType<typeof resolveProviderContext>>,
-	): Promise<void> {
+	): Promise<boolean> {
 		const retryPrice =
 			ctx.usedProvider === "custom"
 				? customProviderKey && ctx.providerKey?.id === customProviderKey.id
@@ -9972,7 +9995,14 @@ chat.openapi(completions, async (c) => {
 					: undefined
 				: await resolveAirsidePricingMapping(ctx.usedProvider, ctx.usedRegion);
 		if (max_price) {
-			await checkRoutePrice(ctx.usedProvider, ctx.usedRegion, retryPrice);
+			retryRejection = await getRoutePriceRejection(
+				ctx.usedProvider,
+				ctx.usedRegion,
+				retryPrice,
+			);
+			if (retryRejection) {
+				return false;
+			}
 		}
 		if (contextsWithoutEncryptedReasoning.has(ctx) && routingMetadata) {
 			routingMetadata.encryptedReasoningDropped = true;
@@ -10055,6 +10085,18 @@ chat.openapi(completions, async (c) => {
 					...ctx.strippedParameters,
 				]),
 			];
+		}
+		return true;
+	}
+
+	async function tryApplyFallback(
+		...args: Parameters<typeof resolveProviderContextForRetry>
+	) {
+		try {
+			const ctx = await resolveProviderContextForRetry(...args);
+			return await applyResolvedProviderContext(ctx);
+		} catch {
+			return false;
 		}
 	}
 
@@ -10724,13 +10766,7 @@ chat.openapi(completions, async (c) => {
 							continue;
 						}
 
-						try {
-							const ctx = await resolveProviderContextForRetry(
-								nextProvider,
-								true,
-							);
-							await applyResolvedProviderContext(ctx);
-						} catch {
+						if (!(await tryApplyFallback(nextProvider, true))) {
 							failedProviderIds.add(
 								providerRetryKey(nextProvider.providerId, nextProvider.region),
 							);
@@ -11038,7 +11074,13 @@ chat.openapi(completions, async (c) => {
 							});
 
 							if (willRetrySameProvider && sameProviderRetryContext) {
-								await applyResolvedProviderContext(sameProviderRetryContext);
+								if (
+									!(await applyResolvedProviderContext(
+										sameProviderRetryContext,
+									))
+								) {
+									break;
+								}
 								retryAttempt--;
 								continue;
 							}
@@ -11255,7 +11297,13 @@ chat.openapi(completions, async (c) => {
 							}
 
 							if (willRetrySameProvider && sameProviderRetryContext) {
-								await applyResolvedProviderContext(sameProviderRetryContext);
+								if (
+									!(await applyResolvedProviderContext(
+										sameProviderRetryContext,
+									))
+								) {
+									break;
+								}
 								retryAttempt--;
 								continue;
 							}
@@ -11596,7 +11644,11 @@ chat.openapi(completions, async (c) => {
 						}
 
 						if (willRetrySameProvider && sameProviderRetryContext) {
-							await applyResolvedProviderContext(sameProviderRetryContext);
+							if (
+								!(await applyResolvedProviderContext(sameProviderRetryContext))
+							) {
+								break;
+							}
 							retryAttempt--;
 							continue;
 						}
@@ -11913,7 +11965,11 @@ chat.openapi(completions, async (c) => {
 						}
 
 						if (willRetrySameProvider && sameProviderRetryContext) {
-							await applyResolvedProviderContext(sameProviderRetryContext);
+							if (
+								!(await applyResolvedProviderContext(sameProviderRetryContext))
+							) {
+								break;
+							}
 							retryAttempt--;
 							continue;
 						}
@@ -11975,7 +12031,10 @@ chat.openapi(completions, async (c) => {
 				} // End of retry for loop
 
 				// Add the final attempt (successful or last failed) to routing
-				if (res && res.ok && usedProvider) {
+				if (retryRejection) {
+					await logGatewayRejection(retryRejection);
+					res = undefined;
+				} else if (res && res.ok && usedProvider) {
 					routingAttempts.push(
 						buildRoutingAttempt(
 							usedProvider,
@@ -12007,11 +12066,17 @@ chat.openapi(completions, async (c) => {
 					await writeSSEAndCache({
 						event: "error",
 						data: JSON.stringify({
-							error: {
-								message: "All provider attempts failed",
-								type: "upstream_error",
-								code: "all_providers_failed",
-							},
+							error: retryRejection
+								? {
+										message: retryRejection.message,
+										type: "client_error",
+										code: retryRejection.cause,
+									}
+								: {
+										message: "All provider attempts failed",
+										type: "upstream_error",
+										code: "all_providers_failed",
+									},
 						}),
 						id: String(eventId++),
 					});
@@ -15171,10 +15236,7 @@ chat.openapi(completions, async (c) => {
 				continue;
 			}
 
-			try {
-				const ctx = await resolveProviderContextForRetry(nextProvider, stream);
-				await applyResolvedProviderContext(ctx);
-			} catch {
+			if (!(await tryApplyFallback(nextProvider, stream))) {
 				failedProviderIds.add(
 					providerRetryKey(nextProvider.providerId, nextProvider.region),
 				);
@@ -15510,7 +15572,9 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if (willRetrySameProvider && sameProviderRetryContext) {
-				await applyResolvedProviderContext(sameProviderRetryContext);
+				if (!(await applyResolvedProviderContext(sameProviderRetryContext))) {
+					break;
+				}
 				retryAttempt--;
 				continue;
 			}
@@ -15866,7 +15930,9 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if (willRetrySameProvider && sameProviderRetryContext) {
-				await applyResolvedProviderContext(sameProviderRetryContext);
+				if (!(await applyResolvedProviderContext(sameProviderRetryContext))) {
+					break;
+				}
 				retryAttempt--;
 				continue;
 			}
@@ -15993,6 +16059,10 @@ chat.openapi(completions, async (c) => {
 
 		break; // Fetch succeeded, exit retry loop
 	} // End of retry for loop
+
+	if (retryRejection) {
+		await rejectMaxPrice(retryRejection);
+	}
 
 	// Add the final attempt (successful or last failed) to routing
 	if (res && res.ok && usedProvider) {
