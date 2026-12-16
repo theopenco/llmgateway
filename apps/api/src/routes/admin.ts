@@ -626,6 +626,8 @@ const organizationSchema = z.object({
 	// verification: no credit purchases and no inference until an admin
 	// activates the account under "Flagged Accounts".
 	riskFlagged: z.boolean().optional(),
+	// Legal hold end after a child-safety report; past or null = no hold.
+	legalHoldUntil: z.string().nullable().optional(),
 	referralBonusEnabled: z.boolean().optional(),
 	referralBonusPercent: z.number().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
@@ -3732,6 +3734,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
 			riskFlagged: org.riskFlagged,
+			legalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
 			referralBonusEnabled: org.referralBonusEnabled,
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
 			dataStreamsEnabled: org.dataStreamsEnabled,

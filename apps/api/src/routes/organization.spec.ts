@@ -64,6 +64,7 @@ const internalOrganizationFields = [
 	"stripeConnectOnboarded",
 	"safetyIdentifier",
 	"riskFlagged",
+	"legalHoldUntil",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",
 	// GET /orgs returns the effective list instead.

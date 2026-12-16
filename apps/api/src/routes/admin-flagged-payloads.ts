@@ -12,14 +12,20 @@ import {
 	db,
 	desc,
 	eq,
+	invalidateOrganizationsCache,
 	isNotNull,
 	isNull,
+	lt,
+	or,
 	sql,
 	tables,
 	type SQL,
 } from "@llmgateway/db";
 import { CONTENT_FILTER_BLOCK_GROUPS } from "@llmgateway/shared";
-import { getReportedFlaggedPayloadExpiry } from "@llmgateway/shared/flagged-payload";
+import {
+	getReportedFlaggedPayloadExpiry,
+	getReportedLegalHoldUntil,
+} from "@llmgateway/shared/flagged-payload";
 import { decryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto";
 
 import type { ServerTypes } from "@/vars.js";
@@ -80,6 +86,8 @@ const flaggedPayloadSchema = z.object({
 	reportedAt: z.string().nullable(),
 	reportReference: z.string().nullable(),
 	reportedByUserId: z.string().nullable(),
+	// End of the organization's legal hold; null when none was ever placed.
+	organizationLegalHoldUntil: z.string().nullable(),
 });
 
 const payloadPartSchema = z.object({
@@ -141,6 +149,7 @@ const metadataColumns = {
 	reportedAt: payload.reportedAt,
 	reportReference: payload.reportReference,
 	reportedByUserId: payload.reportedByUserId,
+	organizationLegalHoldUntil: tables.organization.legalHoldUntil,
 };
 
 type MetadataRow = Awaited<ReturnType<typeof findMetadata>>;
@@ -151,6 +160,8 @@ function serialize(row: MetadataRow): z.infer<typeof flaggedPayloadSchema> {
 		createdAt: row.createdAt.toISOString(),
 		expiresAt: row.expiresAt.toISOString(),
 		reportedAt: row.reportedAt?.toISOString() ?? null,
+		organizationLegalHoldUntil:
+			row.organizationLegalHoldUntil?.toISOString() ?? null,
 	};
 }
 
@@ -355,6 +366,15 @@ adminFlaggedPayloads.openapi(reportFlaggedPayload, async (c) => {
 	const { reportReference } = c.req.valid("json");
 	const existing = await findMetadata(id);
 
+	// The first report date anchors the one-year hold on the payload and the
+	// organization; a later call only updates the reference and never shortens
+	// either.
+	const reportedAt = existing.reportedAt ?? new Date();
+	const legalHoldUntil = getReportedLegalHoldUntil(
+		reportedAt,
+		existing.organizationLegalHoldUntil,
+	);
+
 	await logPlatformAuditEvent({
 		userId: user.id,
 		action: "content_filter_flagged_payload.report",
@@ -364,24 +384,141 @@ adminFlaggedPayloads.openapi(reportFlaggedPayload, async (c) => {
 			actorEmail: user.email,
 			organizationId: existing.organizationId,
 			reportReference,
+			legalHoldUntil: legalHoldUntil.toISOString(),
 		},
 	});
 
-	// The first report date anchors the one-year hold; a later call only
-	// updates the reference and never shortens the expiry.
-	const reportedAt = existing.reportedAt ?? new Date();
-	await db
-		.update(payload)
-		.set({
-			reportedAt,
-			reportReference,
-			reportedByUserId: existing.reportedByUserId ?? user.id,
-			expiresAt: getReportedFlaggedPayloadExpiry(
+	await db.transaction(async (tx) => {
+		await tx
+			.update(payload)
+			.set({
 				reportedAt,
-				existing.expiresAt,
-			),
-		})
-		.where(eq(payload.id, id));
+				reportReference,
+				reportedByUserId: existing.reportedByUserId ?? user.id,
+				expiresAt: getReportedFlaggedPayloadExpiry(
+					reportedAt,
+					existing.expiresAt,
+				),
+			})
+			.where(eq(payload.id, id));
+		await tx
+			.update(tables.organization)
+			.set({ legalHoldUntil })
+			.where(
+				and(
+					eq(tables.organization.id, existing.organizationId),
+					or(
+						isNull(tables.organization.legalHoldUntil),
+						lt(tables.organization.legalHoldUntil, legalHoldUntil),
+					),
+				),
+			);
+	});
+	await invalidateOrganizationsCache([existing.organizationId]);
 
 	return c.json({ item: serialize(await findMetadata(id)) });
+});
+
+const LEGAL_HOLD_MAX_YEARS = 10;
+
+const extendLegalHold = createRoute({
+	method: "post",
+	path: "/organizations/{orgId}/legal-hold",
+	request: {
+		params: z.object({ orgId: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						until: z.string().datetime({ offset: true }),
+						reason: z.string().trim().min(1).max(500),
+					}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ legalHoldUntil: z.string() }),
+				},
+			},
+			description: "Legal hold placed or extended.",
+		},
+		400: { description: "The date does not extend the current hold." },
+		404: { description: "Organization not found." },
+	},
+});
+
+/**
+ * Places or extends an organization's legal hold. Extension only: a hold is
+ * never shortened or lifted early, it lapses at `legalHoldUntil`.
+ */
+adminFlaggedPayloads.openapi(extendLegalHold, async (c) => {
+	const user = requireFullAccessAdmin(c);
+	const { orgId } = c.req.valid("param");
+	const { until, reason } = c.req.valid("json");
+	const legalHoldUntil = new Date(until);
+
+	const org = await db.query.organization.findFirst({
+		where: { id: { eq: orgId } },
+		columns: { id: true, legalHoldUntil: true },
+	});
+	if (!org) {
+		throw new HTTPException(404, { message: "Organization not found" });
+	}
+
+	const now = new Date();
+	const floor =
+		org.legalHoldUntil && org.legalHoldUntil > now ? org.legalHoldUntil : now;
+	if (legalHoldUntil <= floor) {
+		throw new HTTPException(400, {
+			message: "The new date must be later than the current hold and today",
+		});
+	}
+	const max = new Date(now);
+	max.setUTCFullYear(max.getUTCFullYear() + LEGAL_HOLD_MAX_YEARS);
+	if (legalHoldUntil > max) {
+		throw new HTTPException(400, {
+			message: `A legal hold can be set at most ${LEGAL_HOLD_MAX_YEARS} years ahead`,
+		});
+	}
+
+	await logPlatformAuditEvent({
+		userId: user.id,
+		action: "organization.legal_hold.extend",
+		resourceType: "organization",
+		resourceId: orgId,
+		metadata: {
+			actorEmail: user.email,
+			organizationId: orgId,
+			previousLegalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
+			legalHoldUntil: legalHoldUntil.toISOString(),
+			reason,
+		},
+	});
+
+	// Conditional so a concurrent report or extension is never shortened.
+	await db
+		.update(tables.organization)
+		.set({ legalHoldUntil })
+		.where(
+			and(
+				eq(tables.organization.id, orgId),
+				or(
+					isNull(tables.organization.legalHoldUntil),
+					lt(tables.organization.legalHoldUntil, legalHoldUntil),
+				),
+			),
+		);
+	await invalidateOrganizationsCache([orgId]);
+
+	const updated = await db.query.organization.findFirst({
+		where: { id: { eq: orgId } },
+		columns: { legalHoldUntil: true },
+	});
+	return c.json({
+		legalHoldUntil: (updated?.legalHoldUntil ?? legalHoldUntil).toISOString(),
+	});
 });

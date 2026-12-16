@@ -178,6 +178,16 @@ Self-hosted deployments choose the preserved categories in the admin content fil
 
 Anyone can report child safety concerns, other illegal content, fraud, or cyber abuse involving LLM Gateway on the [Report Abuse page](https://llmgateway.io/report-abuse), anonymously or with an email address for follow-up. Include the request's `x-request-id` header, the first characters of the API key, or the URL where the abuse appears if you have them, but never a full API key or the abusive material itself. Our trust and safety team reviews every report, child safety reports first.
 
+## Legal Holds
+
+When flagged content from an organization is reported to NCMEC, the organization is placed on a legal hold for one year from the report. LLM Gateway staff can extend a hold, but never shorten it. While a hold is in effect:
+
+- Retention cleanup skips the organization's request logs, flagged content, and Batch API files, so they are kept past their usual retention period.
+- The organization cannot be deleted, no member can delete their account, and Batch API files cannot be deleted. These requests are refused with a message to contact support.
+- Billing and transaction records are kept, as they always are.
+
+Once the hold ends, normal retention resumes and the held data is cleaned up on the next run.
+
 ## Accessing Stored Data
 
 When **Retain All Data** is enabled (Enterprise), you can access your stored requests through the dashboard:

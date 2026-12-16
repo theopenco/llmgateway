@@ -378,6 +378,12 @@ export const organization = snakeCase.table(
 		// already loads the organization on every request, so inference can be
 		// rejected without a second lookup. Credit purchases are blocked too.
 		riskFlagged: boolean().notNull().default(false),
+		// Legal hold: set for one year when a flagged payload of this organization
+		// is reported (18 U.S.C. 2258A(h)), extendable by a platform admin. While it
+		// is in the future, retention cleanup skips the organization's logs,
+		// flagged payloads and batch files, and the organization and its members'
+		// accounts cannot be deleted.
+		legalHoldUntil: timestamp(),
 		referralEarnings: decimal().notNull().default("0"),
 		// When enabled, organizations referred by this org receive a bonus on
 		// their first credit top-up. Configurable only via the admin dashboard.
@@ -5616,6 +5622,8 @@ export const platformAuditLogActions = [
 	"abuse_report.list",
 	"abuse_report.view",
 	"abuse_report.update",
+	// Legal hold placed or extended on an organization by a platform admin.
+	"organization.legal_hold.extend",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5638,6 +5646,17 @@ export interface FlaggedPayloadAuditMetadata {
 	organizationId?: string;
 	filters?: Record<string, string | number | boolean>;
 	reportReference?: string;
+	/** Legal hold end the report placed or kept on the organization. */
+	legalHoldUntil?: string;
+}
+
+/** Metadata of an `organization.legal_hold.extend` entry. */
+export interface LegalHoldAuditMetadata {
+	actorEmail: string;
+	organizationId: string;
+	previousLegalHoldUntil: string | null;
+	legalHoldUntil: string;
+	reason: string;
 }
 
 /** Metadata of a `child_safety_review.*` entry. */
@@ -5676,6 +5695,7 @@ export const platformAuditLog = snakeCase.table(
 		metadata: jsonb().$type<
 			| ProviderKeyModelSyncMetadata
 			| FlaggedPayloadAuditMetadata
+			| LegalHoldAuditMetadata
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
 		>(),
