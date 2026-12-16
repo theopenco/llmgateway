@@ -34,6 +34,7 @@ import {
 	resolveMcpBearerToken,
 	resolveRequestBaseUrl,
 } from "@/mcp/oauth.js";
+import { withRegisteredTools } from "@/mcp/registry.js";
 import { getMcpGatewayUrl } from "@/mcp/request-url.js";
 import { registerSharedSessionTools } from "@/mcp/shared-session-tools.js";
 import { registerUsageTools } from "@/mcp/usage-tools.js";
@@ -903,7 +904,7 @@ const jsonRpcRequestSchema = z.object({
 	params: z.unknown().optional(),
 });
 
-const jsonRpcBatchRequestSchema = z.array(jsonRpcRequestSchema).min(1);
+const jsonRpcBatchRequestSchema = z.array(jsonRpcRequestSchema).min(1).max(8);
 
 const jsonRpcPayloadSchema = z.union([
 	jsonRpcRequestSchema,
@@ -1247,6 +1248,7 @@ export async function mcpHandler(c: Context): Promise<Response> {
 	}
 
 	let zeroDataRetentionEnabled = false;
+	let registryOrganizationId: string | undefined;
 	try {
 		if (apiKeyRecord.keyType === "user" && !apiKeyRecord.endUserSession) {
 			await getAuthenticatedReadAccess(c, apiKey);
@@ -1261,6 +1263,14 @@ export async function mcpHandler(c: Context): Promise<Response> {
 				apiKeyRecord,
 			);
 			await assertMemberProjectAccess(apiKeyRecord, mcpProject.organizationId);
+			if (
+				mcpOrganization?.kind === "default" &&
+				apiKeyRecord.keyType === "user" &&
+				!apiKeyRecord.endUserSession &&
+				!zeroDataRetentionEnabled
+			) {
+				registryOrganizationId = mcpProject.organizationId;
+			}
 		}
 	} catch (error) {
 		// Preserve project-access denials as 403 rather than invalid-key errors.
@@ -1280,6 +1290,40 @@ export async function mcpHandler(c: Context): Promise<Response> {
 			status,
 		);
 	}
+
+	const createServer = (body: unknown, signal: AbortSignal) => {
+		const clientHeaders = internalPrincipalHeaders(c.req.raw.headers);
+		for (const header of [
+			"x-source",
+			"user-agent",
+			"http-referer",
+			"x-title",
+			"x-openrouter-title",
+		]) {
+			const value = c.req.header(header);
+			if (value) {
+				clientHeaders[header] = value;
+			}
+		}
+		const server = createMcpServer(
+			apiKey,
+			apiKeyRecord,
+			clientHeaders,
+			zeroDataRetentionEnabled,
+		);
+		return registryOrganizationId
+			? withRegisteredTools(server, body, {
+					organizationId: registryOrganizationId,
+					key: apiKeyRecord,
+					apiKey,
+					bearer: bearerToken,
+					headers: c.req.raw.headers,
+					signal,
+				})
+			: server;
+	};
+	const registryDeadline = () =>
+		AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(8_000)]);
 
 	// Keep the legacy bridge for clients using the original HTTP+SSE protocol.
 	const streamableHttp =
@@ -1301,60 +1345,42 @@ export async function mcpHandler(c: Context): Promise<Response> {
 				405,
 			);
 		}
-		const clientHeaders = internalPrincipalHeaders(c.req.raw.headers);
-		for (const header of [
-			"x-source",
-			"user-agent",
-			"http-referer",
-			"x-title",
-			"x-openrouter-title",
-		]) {
-			const value = c.req.header(header);
-			if (value) {
-				clientHeaders[header] = value;
+		let parsedBody: unknown;
+		try {
+			parsedBody = await c.req.json();
+		} catch (error) {
+			if (!(error instanceof SyntaxError)) {
+				throw error;
 			}
+			return c.json(
+				{
+					jsonrpc: "2.0",
+					id: null,
+					error: { code: -32700, message: "Invalid JSON" },
+				},
+				400,
+			);
 		}
-		const server = createMcpServer(
-			apiKey,
-			apiKeyRecord,
-			clientHeaders,
-			zeroDataRetentionEnabled,
-		);
+		if (Array.isArray(parsedBody)) {
+			return c.json(
+				{
+					jsonrpc: "2.0",
+					id: null,
+					error: {
+						code: -32600,
+						message: "Send one JSON-RPC message per request.",
+					},
+				},
+				400,
+			);
+		}
+		const server = createServer(parsedBody, registryDeadline());
 		const transport = new WebStandardStreamableHTTPServerTransport({
 			sessionIdGenerator: undefined,
 			enableJsonResponse: true,
 		});
 		await server.connect(transport);
 		try {
-			let parsedBody: unknown;
-			try {
-				parsedBody = await c.req.json();
-			} catch (error) {
-				if (!(error instanceof SyntaxError)) {
-					throw error;
-				}
-				return c.json(
-					{
-						jsonrpc: "2.0",
-						id: null,
-						error: { code: -32700, message: "Invalid JSON" },
-					},
-					400,
-				);
-			}
-			if (Array.isArray(parsedBody)) {
-				return c.json(
-					{
-						jsonrpc: "2.0",
-						id: null,
-						error: {
-							code: -32600,
-							message: "Send one JSON-RPC message per request.",
-						},
-					},
-					400,
-				);
-			}
 			return await transport.handleRequest(c.req.raw, { parsedBody });
 		} finally {
 			await server.close();
@@ -1430,25 +1456,6 @@ export async function mcpHandler(c: Context): Promise<Response> {
 	}
 
 	if (method === "POST") {
-		const clientHeaders = internalPrincipalHeaders(c.req.raw.headers);
-		for (const header of [
-			"x-source",
-			"user-agent",
-			"http-referer",
-			"x-title",
-			"x-openrouter-title",
-		]) {
-			const value = c.req.header(header);
-			if (value) {
-				clientHeaders[header] = value;
-			}
-		}
-		const server = createMcpServer(
-			apiKey,
-			apiKeyRecord,
-			clientHeaders,
-			zeroDataRetentionEnabled,
-		);
 		try {
 			const rawBody = await c.req.json();
 
@@ -1494,12 +1501,22 @@ export async function mcpHandler(c: Context): Promise<Response> {
 				);
 			}
 
+			const deadline = registryDeadline();
+			const processMessage = async (request: JsonRpcRequest) => {
+				const server = createServer(request, deadline);
+				try {
+					return await processMcpRequest(server, request);
+				} finally {
+					await server.close();
+				}
+			};
+
 			// Handle batch requests
 			if (Array.isArray(body)) {
 				const responses: JsonRpcResponse[] = [];
 
 				for (const request of body) {
-					const response = await processMcpRequest(server, request);
+					const response = await processMessage(request);
 					responses.push(response);
 
 					// If valid SSE connection exists (same apiKey), also send via SSE
@@ -1514,7 +1531,7 @@ export async function mcpHandler(c: Context): Promise<Response> {
 			}
 
 			// Handle single request
-			const response = await processMcpRequest(server, body);
+			const response = await processMessage(body);
 
 			// If valid SSE connection exists (same apiKey), also send via SSE
 			if (validSseConnection) {
@@ -1560,8 +1577,6 @@ export async function mcpHandler(c: Context): Promise<Response> {
 				},
 				500,
 			);
-		} finally {
-			await server.close();
 		}
 	}
 

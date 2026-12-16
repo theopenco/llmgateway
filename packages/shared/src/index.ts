@@ -584,3 +584,12 @@ export {
 } from "./system-banner.js";
 
 export { buildVideoUsage, type VideoUsage } from "./video-usage.js";
+export {
+	MAX_MCP_SERVERS,
+	mcpCredentialScope,
+	mcpRemoteToolName,
+	mcpServerAlias,
+	mcpServerUrl,
+	mcpToolGrants,
+	type McpToolGrants,
+} from "./mcp-registry.js";

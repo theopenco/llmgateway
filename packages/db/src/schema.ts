@@ -34,6 +34,7 @@ import type {
 	ProviderComplianceAttestation,
 	ProviderCompliancePolicy,
 } from "@llmgateway/models";
+import type { McpToolGrants } from "@llmgateway/shared";
 import type {
 	AbuseReportCategory,
 	AbuseReportStatus,
@@ -2236,6 +2237,29 @@ export const apiKey = snakeCase.table(
 			"api_key_token_hash_required",
 			sql`${table.keyType} = 'platform_publishable' OR ${table.tokenHash} IS NOT NULL`,
 		),
+	],
+);
+
+export const mcpServer = snakeCase.table(
+	"mcp_server",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		alias: text().notNull(),
+		url: text().notNull(),
+		enabled: boolean().notNull().default(false),
+		grants: jsonb().$type<McpToolGrants>().notNull(),
+		bearerCiphertext: text(),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+	},
+	(table) => [
+		unique("mcp_server_org_alias_unique").on(table.organizationId, table.alias),
 	],
 );
 
