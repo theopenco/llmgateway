@@ -1,0 +1,518 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { app } from "@/app.js";
+import { waitForPendingWork } from "@/lib/pending-work.js";
+import { setResponsesStorageForTesting } from "@/responses/tools/response-storage.js";
+import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
+import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
+import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
+import { mockOpenAIServer } from "@/test-utils/mock-openai-server.js";
+import { clearCache, waitForLogs } from "@/test-utils/test-helpers.js";
+
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { storageRedisClient } from "@llmgateway/cache";
+import { db, eq, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
+
+vi.mock("@llmgateway/shared/url-safety-node", async (original) => ({
+	...(await original<Record<string, unknown>>()),
+	fetchSafeUserUrl: vi.fn(),
+}));
+
+const hook = vi.mocked(fetchSafeUserUrl);
+const webhookUrl = "https://policy.example.com/verdict";
+const model = "openai/gpt-4o-mini";
+const marker = "orchid@example.com";
+const headers = {
+	Authorization: "Bearer test-token",
+	"Content-Type": "application/json",
+	"x-debug": "true",
+	"x-forwarded-for": "192.0.2.5",
+};
+const usage = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
+
+function request(stream = false, options: Record<string, unknown> = {}) {
+	return app.request("/v1/chat/completions", {
+		method: "POST",
+		headers,
+		body: JSON.stringify({
+			model,
+			stream,
+			messages: [
+				{ role: "system", content: "private instructions" },
+				{ role: "user", content: "say hello" },
+			],
+			...options,
+		}),
+	});
+}
+
+function completion(content: string, extra = {}) {
+	return Response.json({
+		id: "chatcmpl-test",
+		object: "chat.completion",
+		model,
+		usage,
+		choices: [
+			{
+				index: 0,
+				message: { role: "assistant", content, ...extra },
+				finish_reason: "stop",
+			},
+		],
+	});
+}
+
+function chunks(...parts: string[]) {
+	const events = [
+		...parts.map((content) => ({
+			choices: [{ index: 0, delta: { content }, finish_reason: null }],
+		})),
+		{ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
+	];
+	return new Response(
+		events
+			.map(
+				(event) =>
+					`data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", model, ...event })}\n\n`,
+			)
+			.join("") + "data: [DONE]\n\n",
+		{ headers: { "Content-Type": "text/event-stream" } },
+	);
+}
+
+describe("enterprise output screening", () => {
+	const harness = createGatewayApiTestHarness();
+	beforeEach(async () => {
+		await harness.setOrganizationPlan("enterprise");
+		await db.insert(tables.apiKey).values({
+			id: "key-id",
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+			...hashApiKeyForStorage("test-token"),
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-id",
+			provider: "openai",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+			...encryptProviderKeyForStorage(
+				"test-provider-token",
+				"provider-id",
+				"org-id",
+			),
+		});
+	});
+	afterEach(async () => {
+		await waitForPendingWork(5000);
+		setResponsesStorageForTesting(undefined);
+		hook.mockReset();
+		vi.restoreAllMocks();
+	});
+	async function enable(url?: string) {
+		await db.insert(tables.guardrailConfig).values({
+			organizationId: "org-id",
+			outputScreening: { enabled: true, webhookUrl: url },
+		});
+	}
+	async function blockTerm(term: string) {
+		await db.insert(tables.guardrailRule).values({
+			organizationId: "org-id",
+			type: "blocked_terms",
+			name: "Restricted output",
+			config: {
+				type: "blocked_terms",
+				terms: [term],
+				caseSensitive: false,
+				matchType: "contains",
+			},
+			action: "block",
+		});
+	}
+	test("keeps the provider reply untouched by default", async () => {
+		await db
+			.insert(tables.guardrailConfig)
+			.values({ organizationId: "org-id" });
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+			completion(marker),
+		);
+		expect((await (await request()).json()).choices[0].message.content).toBe(
+			marker,
+		);
+	});
+	test("ignores a dormant webhook without the entitlement", async () => {
+		await harness.setOrganizationPlan("pro");
+		await enable(webhookUrl);
+		const res = await request();
+		expect(res.status).toBe(200);
+		expect(hook).not.toHaveBeenCalled();
+	});
+	test("allows safe text, redacts all choices and never retains raw copies", async () => {
+		await enable();
+		const provider = vi.spyOn(mockOpenAIServer, "fetch");
+		provider.mockImplementationOnce(() =>
+			Response.json({
+				id: marker,
+				model,
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: "clean", reasoning: marker },
+						finish_reason: "stop",
+						logprobs: { text: marker },
+					},
+					{
+						index: 1,
+						message: {
+							role: "assistant",
+							content: `Mail ${marker}`,
+							annotations: [{ text: marker }],
+						},
+						finish_reason: "stop",
+					},
+				],
+				usage: { ...usage, auxiliary: marker },
+				debug: marker,
+			}),
+		);
+		const res = await request(false, { n: 2 });
+		expect(res.status).toBe(200);
+		const reply = await res.json();
+		expect(reply.choices[0].message.content).toBe("clean");
+		expect(reply.choices[1].message.content).toBe("Mail [EMAIL_REDACTED]");
+		expect(JSON.stringify(reply)).not.toContain(marker);
+		expect(reply.usage).toMatchObject(usage);
+		const [log] = await waitForLogs();
+		expect(Number(log.completionTokens)).toBe(20);
+		expect(Number(log.cost)).toBeGreaterThan(0);
+		expect(JSON.stringify(log)).not.toContain(marker);
+		await waitForPendingWork(5000);
+		const event = await db.query.guardrailViolation.findFirst();
+		expect(event).toMatchObject({
+			actionTaken: "redacted",
+			matchedContent: null,
+			matchedPattern: null,
+			logId: log.id,
+		});
+	});
+	test.each([false, true])(
+		"blocks a term split across events, keeps usage (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			await blockTerm("violet-flag");
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(() =>
+				stream
+					? chunks("prefix violet-", "flag suffix")
+					: completion("prefix violet-flag suffix"),
+			);
+			const res = await request(stream);
+			expect(res.status).toBe(stream ? 200 : 400);
+			const raw = await res.text();
+			expect(raw).toContain("content_policy_violation");
+			expect(raw).not.toMatch(/prefix|violet|suffix/);
+			if (stream) {
+				expect(raw.match(/\[DONE\]/g)).toHaveLength(1);
+			}
+			expect(hook).not.toHaveBeenCalled();
+			const [log] = await waitForLogs();
+			expect(Number(log.completionTokens)).toBe(20);
+			expect(Number(log.cost)).toBeGreaterThan(0);
+			expect(JSON.stringify(log)).not.toContain("violet");
+		},
+	);
+	test("screens the joined SSE before any delivery and sends only redacted choices to the webhook", async () => {
+		await enable(webhookUrl);
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(() =>
+			chunks("Mail orchid@", "example.com"),
+		);
+		let release!: (response: Response) => void;
+		const verdict = new Promise<Response>((resolve) => {
+			release = resolve;
+		});
+		hook.mockReturnValueOnce(verdict);
+		const res = await request(true);
+		let received = false;
+		const reader = res.body!.getReader();
+		const first = reader.read().then((result) => {
+			received = true;
+			return result;
+		});
+		await vi.waitFor(() => expect(hook).toHaveBeenCalledOnce(), {
+			timeout: 3000,
+		});
+		expect(received).toBe(false);
+		const [, init] = hook.mock.calls[0];
+		expect(init?.headers).toEqual({
+			"Content-Type": "application/json",
+			Accept: "application/json",
+		});
+		expect(JSON.parse(String(init?.body))).toEqual({
+			stage: "output",
+			choices: ["Mail [EMAIL_REDACTED]"],
+		});
+		expect(init?.redirect).toBe("error");
+		release(Response.json({ verdict: "allow" }));
+		const decoder = new TextDecoder();
+		let raw = "";
+		let chunk = await first;
+		while (!chunk.done) {
+			raw += decoder.decode(chunk.value, { stream: true });
+			chunk = await reader.read();
+		}
+		raw += decoder.decode();
+		reader.releaseLock();
+		expect(raw).toContain("[EMAIL_REDACTED]");
+		expect(raw).not.toMatch(/orchid|example\.com/);
+		expect(raw).toContain('"completion_tokens":20');
+		expect(raw.match(/\[DONE\]/g)).toHaveLength(1);
+	});
+	test("stops tools rather than leaking arguments", async () => {
+		await enable(webhookUrl);
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(() =>
+			completion("ok", {
+				tool_calls: [
+					{
+						id: "call-1",
+						type: "function",
+						function: {
+							name: "send",
+							arguments: JSON.stringify({ email: marker }),
+						},
+					},
+				],
+			}),
+		);
+		const res = await request();
+		expect(res.status).toBe(400);
+		expect(await res.text()).not.toContain(marker);
+		expect(hook).not.toHaveBeenCalled();
+		expect((await waitForLogs())[0].toolResults).toBeNull();
+	});
+	test.each([false, true])(
+		"fails closed above the text cap (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			const content = "secret-prefix" + "x".repeat(65536);
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(() =>
+				stream ? chunks(content) : completion(content),
+			);
+			const raw = await (await request(stream)).text();
+			expect(raw).toContain("content_policy_violation");
+			expect(raw).not.toContain("secret-prefix");
+			expect(hook).not.toHaveBeenCalled();
+		},
+	);
+	test("rejects a veto and checks again instead of serving a cached allow", async () => {
+		await db
+			.update(tables.project)
+			.set({ cachingEnabled: true })
+			.where(eq(tables.project.id, "project-id"));
+		const reads = vi.spyOn(storageRedisClient, "get");
+		const first = await request();
+		expect(first.status).toBe(200);
+		const raw = await first.text();
+		expect(raw).toContain("Hello!");
+		const key = reads.mock.calls.find(([name]) =>
+			String(name).startsWith("project-id:"),
+		)?.[0];
+		if (!key) {
+			throw new Error("Missing response cache lookup");
+		}
+		// Cache writes are disabled under NODE_ENV=test. Prime the actual lookup key.
+		await storageRedisClient.set(key, raw, "EX", 60);
+		try {
+			const replay = await request();
+			expect(replay.headers.get("x-llmgateway-cache")).toBe("HIT");
+			await enable(webhookUrl);
+			await clearCache();
+			await storageRedisClient.set(key, raw, "EX", 60);
+			hook.mockResolvedValueOnce(Response.json({ verdict: "block" }));
+			const guarded = await request();
+			expect(guarded.status).toBe(400);
+			expect(guarded.headers.get("x-llmgateway-cache")).toBeNull();
+			expect(await guarded.text()).not.toContain("Hello!");
+			expect(hook).toHaveBeenCalledOnce();
+		} finally {
+			await storageRedisClient.del(key);
+		}
+	});
+	test("refuses an unsafe stored endpoint before dispatch", async () => {
+		await enable("https://127.0.0.1/verdict");
+		expect((await request()).status).toBe(400);
+		expect(hook).not.toHaveBeenCalled();
+	});
+	test("does not export text or call the provider for an incompatible retention setting", async () => {
+		await enable(webhookUrl);
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, "org-id"));
+		const upstream = vi.spyOn(mockOpenAIServer, "fetch");
+		expect((await request()).status).toBe(400);
+		expect(upstream).not.toHaveBeenCalled();
+		expect(hook).not.toHaveBeenCalled();
+	});
+	test("applies local rules without retention", async () => {
+		await enable();
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, "org-id"));
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(() =>
+			completion(marker),
+		);
+		const res = await request();
+		expect((await res.json()).choices[0].message.content).toBe(
+			"[EMAIL_REDACTED]",
+		);
+		expect((await waitForLogs())[0].content).toBeNull();
+	});
+	test.each(["invalid", "large", "http", "error"])(
+		"fails closed on %s verdict without echoing details",
+		async (kind) => {
+			await enable(webhookUrl);
+			if (kind === "error") {
+				hook.mockRejectedValueOnce(new Error(marker));
+			} else {
+				hook.mockResolvedValueOnce(
+					Response.json(
+						kind === "large"
+							? { verdict: "allow", unsafe: "x".repeat(1024) }
+							: { verdict: "allow", unsafe: marker },
+						{ status: kind === "http" ? 503 : 200 },
+					),
+				);
+			}
+			const res = await request();
+			expect(res.status).toBe(400);
+			expect(await res.text()).not.toMatch(/Hello|orchid|policy\.example/);
+		},
+	);
+	test("bounds verdict headers and cancels a stalled HTTP body", async () => {
+		await enable(webhookUrl);
+		const forward = mockOpenAIServer.fetch.bind(mockOpenAIServer);
+		const cancel = vi.fn();
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementation((req, ...rest) => {
+			if (new URL(req.url).pathname !== "/verdict") {
+				return forward(req, ...rest);
+			}
+			return new Response(
+				new ReadableStream({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode("{"));
+					},
+					cancel,
+				}),
+				{ headers: { "Content-Type": "application/json" } },
+			);
+		});
+		hook
+			.mockImplementationOnce(() => new Promise(() => {}))
+			.mockImplementationOnce(async (_, init) => {
+				const response = await fetch(`${harness.mockServerUrl}/verdict`, init);
+				global.gc?.();
+				return response;
+			});
+		expect((await request()).status).toBe(400);
+		expect(hook.mock.calls[0][1]?.signal?.aborted).toBe(true);
+		expect((await request()).status).toBe(400);
+		await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+	}, 15_000);
+	test("rechecks effective retention immediately before sending to a webhook", async () => {
+		await enable(webhookUrl);
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(async () => {
+			await db
+				.update(tables.apiKey)
+				.set({
+					providerCompliancePolicy: { enabled: true, zeroDataRetention: true },
+				})
+				.where(eq(tables.apiKey.id, "key-id"));
+			return completion("withheld");
+		});
+		expect((await request()).status).toBe(400);
+		expect(hook).not.toHaveBeenCalled();
+	});
+	test("supports a whole-reply redaction verdict", async () => {
+		await enable(webhookUrl);
+		hook.mockResolvedValueOnce(Response.json({ verdict: "redact" }));
+		const body = await (await request(true)).text();
+		expect(body).toContain("[REDACTED]");
+		expect(body).not.toContain("Hello!");
+	});
+	test.each(
+		inferencePaths.filter(
+			({ path }) =>
+				path.includes("/ai/language-model") || path === "/v1/responses/compact",
+		),
+	)("withholds blocked text on $path", async ({ path, body }) => {
+		await enable();
+		await blockTerm("violet-flag");
+		const provider = vi
+			.spyOn(mockOpenAIServer, "fetch")
+			.mockImplementation(() => completion("violet-flag"));
+		const res = await app.request(path, {
+			method: "POST",
+			headers: { ...headers, "ai-language-model-id": model },
+			body: JSON.stringify({ ...body, model }),
+		});
+		expect(provider).toHaveBeenCalled();
+		expect(res.status).toBe(400);
+		expect(await res.text()).not.toContain("violet-flag");
+	});
+	test("stores only screened Responses output and never stores a vetoed completion", async () => {
+		await enable(webhookUrl);
+		const storage = new MemoryResponsesStorage();
+		setResponsesStorageForTesting(storage);
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+			completion(marker, { reasoning: marker }),
+		);
+		hook
+			.mockResolvedValueOnce(Response.json({ verdict: "block" }))
+			.mockResolvedValueOnce(Response.json({ verdict: "allow" }));
+		const respond = () =>
+			app.request("/v1/responses", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ model, input: "say hello", store: true }),
+			});
+		expect((await respond()).status).toBe(400);
+		expect(storage.writes).toBe(0);
+		const allowed = await respond();
+		expect(allowed.status).toBe(200);
+		const result = await allowed.json();
+		expect(JSON.stringify(result)).not.toContain(marker);
+		const stored = await app.request(`/v1/responses/${result.id}`, { headers });
+		expect(stored.status).toBe(200);
+		const body = await stored.text();
+		expect(body).toContain("[EMAIL_REDACTED]");
+		expect(body).not.toContain(marker);
+	});
+	test("applies the project override to the Messages adapter", async () => {
+		await enable(webhookUrl);
+		await db.insert(tables.guardrailConfig).values({
+			organizationId: "org-id",
+			projectId: "project-id",
+			inheritOrganization: false,
+			outputScreening: { enabled: true },
+		});
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(() =>
+			completion(marker),
+		);
+		const res = await app.request("/v1/messages", {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				model,
+				messages: [{ role: "user", content: "hello" }],
+				max_tokens: 128,
+			}),
+		});
+		expect(res.status).toBe(200);
+		const raw = await res.text();
+		expect(raw).toContain("[EMAIL_REDACTED]");
+		expect(raw).not.toContain(marker);
+		expect(hook).not.toHaveBeenCalled();
+	});
+});

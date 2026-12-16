@@ -1,0 +1,1 @@
+ALTER TABLE "guardrail_config" ADD COLUMN "output_screening" jsonb;

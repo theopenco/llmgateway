@@ -32,7 +32,7 @@ import {
 	jailbreakQuestion,
 	topicLabel,
 } from "./rules/index.js";
-import { escapeRegex } from "./rules/safe-regex.js";
+import { compileUserRegex, escapeRegex } from "./rules/safe-regex.js";
 
 import type {
 	ClassifierOutcome,
@@ -64,7 +64,7 @@ async function getOrganizationGuardrailConfig(
 	organizationId: string,
 ): Promise<GuardrailConfigData | null> {
 	return await swrWrap(
-		`guardrailConfig:org:${organizationId}`,
+		`guardrailConfig:v2:org:${organizationId}`,
 		[guardrailConfigTableName],
 		async () => {
 			const configs = await cdb
@@ -84,16 +84,22 @@ async function getOrganizationGuardrailConfig(
 }
 
 async function getProjectGuardrailConfig(
+	organizationId: string,
 	projectId: string,
 ): Promise<GuardrailConfigData | null> {
 	return await swrWrap(
-		`guardrailConfig:project:${projectId}`,
+		`guardrailConfig:project:${organizationId}:${projectId}`,
 		[guardrailConfigTableName],
 		async () => {
 			const configs = await cdb
 				.select()
 				.from(guardrailConfig)
-				.where(eq(guardrailConfig.projectId, projectId))
+				.where(
+					and(
+						eq(guardrailConfig.organizationId, organizationId),
+						eq(guardrailConfig.projectId, projectId),
+					),
+				)
 				.limit(1);
 
 			const config = configs[0];
@@ -113,6 +119,7 @@ function toConfigData(
 	config:
 		| {
 				enabled: boolean;
+				outputScreening: GuardrailConfigData["outputScreening"];
 				systemRules: SystemRulesConfig | null;
 				maxFileSizeMb: number;
 				allowedFileTypes: string[] | null;
@@ -126,6 +133,7 @@ function toConfigData(
 
 	return {
 		enabled: config.enabled,
+		outputScreening: config.outputScreening,
 		systemRules: withDefaultSystemRules(config.systemRules),
 		maxFileSizeMb: config.maxFileSizeMb,
 		allowedFileTypes: config.allowedFileTypes ?? defaultAllowedFileTypes,
@@ -143,7 +151,10 @@ export async function resolveGuardrailScope(
 	projectId?: string,
 ): Promise<GuardrailScope | null> {
 	if (projectId) {
-		const projectConfig = await getProjectGuardrailConfig(projectId);
+		const projectConfig = await getProjectGuardrailConfig(
+			organizationId,
+			projectId,
+		);
 		if (projectConfig) {
 			return { config: projectConfig, projectId };
 		}
@@ -165,13 +176,18 @@ function getGuardrailRules(organizationId: string, scope: GuardrailScope) {
 	if (scope.projectId) {
 		const { projectId } = scope;
 		return swrWrap(
-			`guardrailRules:project:${projectId}`,
+			`guardrailRules:project:${organizationId}:${projectId}`,
 			[guardrailRuleTableName],
 			async () =>
 				await cdb
 					.select()
 					.from(guardrailRule)
-					.where(eq(guardrailRule.projectId, projectId))
+					.where(
+						and(
+							eq(guardrailRule.organizationId, organizationId),
+							eq(guardrailRule.projectId, projectId),
+						),
+					)
 					.orderBy(desc(guardrailRule.priority)),
 		);
 	}
@@ -573,14 +589,118 @@ async function runClassifier(
 export async function checkGuardrails(
 	input: GuardrailInput,
 ): Promise<GuardrailResult> {
-	const scope = await resolveGuardrailScope(
-		input.organizationId,
-		input.projectId,
-	);
-	const config = scope?.config;
+	const policy = await prepareGuardrails(input.organizationId, input.projectId);
+	return await policy.check(input);
+}
 
-	// If no config exists or guardrails are disabled, allow everything
-	if (!scope || !config || !config.enabled) {
+export async function prepareGuardrails(
+	organizationId: string,
+	projectId?: string,
+) {
+	const scope = await resolveGuardrailScope(organizationId, projectId);
+	const config = scope?.config;
+	const rules =
+		scope && config?.enabled
+			? await getGuardrailRules(organizationId, scope)
+			: [];
+	const check = (input: Pick<GuardrailInput, "messages" | "classify">) =>
+		evaluateGuardrails({ ...input, organizationId, projectId }, config, rules);
+	if (
+		!config?.enabled ||
+		config.outputScreening === null ||
+		config.outputScreening === undefined
+	) {
+		return { check, outputScreening: null };
+	}
+	return {
+		check,
+		outputScreening: {
+			...config.outputScreening,
+			screen: (text: string[]) =>
+				screenOutput(text, config, rules, organizationId, projectId),
+		},
+	};
+}
+
+async function screenOutput(
+	text: string[],
+	config: GuardrailConfigData,
+	rules: CustomRuleRow[],
+	organizationId: string,
+	projectId?: string,
+) {
+	const patterns = rules.filter(
+		(rule) =>
+			rule.enabled &&
+			rule.type !== "classifier" &&
+			!(
+				rule.type === "topic_restriction" &&
+				(rule.config as TopicRestrictionRuleConfig).classifier
+			),
+	);
+	if (patterns.length > 64) {
+		throw new Error("Too many output rules");
+	}
+	let terms = 0;
+	for (const rule of patterns) {
+		if (rule.type === "blocked_terms") {
+			const settings = rule.config as BlockedTermsRuleConfig;
+			terms += settings.terms.length;
+			if (
+				terms > 256 ||
+				(settings.matchType === "regex" &&
+					settings.terms.some(
+						(term) =>
+							!compileUserRegex(term, settings.caseSensitive ? "g" : "gi"),
+					))
+			) {
+				throw new Error("Invalid output terms");
+			}
+		} else if (
+			rule.type === "custom_regex" &&
+			!compileUserRegex((rule.config as CustomRegexRuleConfig).pattern, "gi")
+		) {
+			throw new Error("Invalid output rule");
+		}
+	}
+	const messages = text.map((content) => ({ role: "assistant", content }));
+	const check = (output: Message[]) =>
+		evaluateGuardrails(
+			{ organizationId, projectId, messages: output },
+			config,
+			patterns,
+			true,
+		);
+	const result = await check(messages);
+	const violations = result.violations.map(
+		({ ruleId, ruleName, category, action }) => ({
+			ruleId,
+			ruleName,
+			category: `output:${category}`,
+			action,
+		}),
+	);
+	if (result.blocked || !result.redactions.length) {
+		return { violations, text: result.blocked ? null : text };
+	}
+	const redacted = applyRedactions(messages, result.redactions);
+	const remaining = await check(redacted);
+	if (remaining.blocked || remaining.redactions.length) {
+		throw new Error("Incomplete output redaction");
+	}
+	return {
+		violations,
+		text: redacted.map((message) => message.content as string),
+	};
+}
+
+async function evaluateGuardrails(
+	input: GuardrailInput,
+	config: GuardrailConfigData | undefined,
+	customRules: CustomRuleRow[],
+	output = false,
+): Promise<GuardrailResult> {
+	if (!config?.enabled) {
 		return {
 			passed: true,
 			blocked: false,
@@ -626,7 +746,7 @@ export async function checkGuardrails(
 	}
 
 	const filesConfig = config.systemRules.file_types;
-	if (filesConfig.enabled) {
+	if (!output && filesConfig.enabled) {
 		rulesChecked++;
 		const matches = checkMessageFiles(input.messages, config);
 		if (matches.length > 0) {
@@ -641,7 +761,7 @@ export async function checkGuardrails(
 	}
 
 	const harmfulConfig = config.systemRules.harmful_content;
-	if (harmfulConfig.enabled) {
+	if (!output && harmfulConfig.enabled) {
 		rulesChecked++;
 		const threshold = resolveThreshold(harmfulConfig.threshold);
 		for (const [category, instructions] of Object.entries(
@@ -659,7 +779,6 @@ export async function checkGuardrails(
 		}
 	}
 
-	const customRules = await getGuardrailRules(input.organizationId, scope);
 	for (const rule of customRules) {
 		if (!rule.enabled) {
 			continue;
@@ -670,15 +789,22 @@ export async function checkGuardrails(
 
 	// A pattern block already decides the request; skip the paid check.
 	const alreadyBlocked = violations.some((v) => v.action === "block");
-	const classifier = alreadyBlocked
-		? undefined
-		: await runClassifier(
-				input,
-				config.classifierModel,
-				applyRedactions(input.messages, redactions),
-				questions,
-				violations,
-			);
+	if (
+		output &&
+		redactions.reduce((n, redaction) => n + redaction.matches.length, 0) > 256
+	) {
+		throw new Error("Too many output redactions");
+	}
+	const classifier =
+		output || alreadyBlocked
+			? undefined
+			: await runClassifier(
+					input,
+					config.classifierModel,
+					applyRedactions(input.messages, redactions),
+					questions,
+					violations,
+				);
 
 	return {
 		passed: violations.length === 0,

@@ -219,3 +219,17 @@ export async function assertSafeUserContentUrl(rawUrl: string): Promise<void> {
 
 	await assertResolvedHostSafe(url.hostname, "Content URL");
 }
+
+export function parseGuardrailWebhookUrl(rawUrl: string): URL {
+	const url = assertSafeUserUrl(rawUrl);
+	if (
+		url.username ||
+		url.password ||
+		url.port ||
+		url.href.length > 2048 ||
+		/[?#]/.test(url.href)
+	) {
+		throw new Error("Invalid guardrail webhook URL");
+	}
+	return url;
+}

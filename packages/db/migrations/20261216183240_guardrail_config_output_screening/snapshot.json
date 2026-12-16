@@ -1,0 +1,49 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "54445acb-5774-4b3d-8e16-606935eef788",
+  "prevIds": [
+    "bf0d6a4b-e262-4c35-816e-6a13f7ceb373",
+    "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
+    "c6fa83d6-55cd-4d14-ade4-cde8b2e85301"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "guardrail_config",
+        "output_screening"
+      ],
+      "writes": [
+        "s|col|public.guardrail_config.output_screening",
+        "n|col|public.guardrail_config.output_screening",
+        "e|col|public.guardrail_config.output_screening"
+      ],
+      "reads": [
+        "n|tbl|public.guardrail_config",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "guardrail_config",
+        "name": "output_screening",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

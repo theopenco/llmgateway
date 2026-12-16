@@ -36,6 +36,7 @@ import {
 	canManageProject,
 	isOrganizationAdmin,
 } from "@llmgateway/shared/organization-roles";
+import { parseGuardrailWebhookUrl } from "@llmgateway/shared/url-safety-node";
 
 import type { ServerTypes } from "@/vars.js";
 import type {
@@ -54,6 +55,7 @@ export const guardrails = new OpenAPIHono<ServerTypes>();
 interface GuardrailScopeContext {
 	organizationId: string;
 	projectId: string | null;
+	canSetWebhook?: boolean;
 }
 
 // Helper to check enterprise access
@@ -105,7 +107,7 @@ async function requireOrgScope(
 	organizationId: string,
 ): Promise<GuardrailScopeContext> {
 	await checkEnterpriseAccess(userId, organizationId);
-	return { organizationId, projectId: null };
+	return { organizationId, projectId: null, canSetWebhook: true };
 }
 
 async function requireProjectScope(
@@ -120,9 +122,17 @@ async function requireProjectScope(
 		throw new HTTPException(404, { message: "Project not found" });
 	}
 
-	await checkEnterpriseAccess(userId, project.organizationId, projectId);
+	const { userOrg } = await checkEnterpriseAccess(
+		userId,
+		project.organizationId,
+		projectId,
+	);
 
-	return { organizationId: project.organizationId, projectId };
+	return {
+		organizationId: project.organizationId,
+		projectId,
+		canSetWebhook: isOrganizationAdmin(userOrg.role),
+	};
 }
 
 /** Stored configs predate later rules; fill them with defaults on read. */
@@ -135,7 +145,10 @@ function normalizeConfig<T extends { systemRules: SystemRulesConfig | null }>(
 async function findScopedConfig(scope: GuardrailScopeContext) {
 	const config = await db.query.guardrailConfig.findFirst({
 		where: scope.projectId
-			? { projectId: { eq: scope.projectId } }
+			? {
+					organizationId: { eq: scope.organizationId },
+					projectId: { eq: scope.projectId },
+				}
 			: {
 					organizationId: { eq: scope.organizationId },
 					projectId: { isNull: true },
@@ -272,7 +285,28 @@ const systemRulesConfigSchema = z.object({
 	harmful_content: systemRuleConfigSchema,
 });
 
+const outputScreeningSchema = z
+	.strictObject({
+		enabled: z.literal(true),
+		webhookUrl: z
+			.string()
+			.trim()
+			.min(1)
+			.max(2048)
+			.refine((value) => {
+				try {
+					parseGuardrailWebhookUrl(value);
+					return true;
+				} catch {
+					return false;
+				}
+			}, "Use a public HTTPS URL without credentials, custom port, query or fragment")
+			.optional(),
+	})
+	.nullable();
+
 const guardrailConfigSchema = z.object({
+	outputScreening: outputScreeningSchema.optional(),
 	id: z.string(),
 	organizationId: z.string(),
 	projectId: z.string().nullable(),
@@ -481,6 +515,11 @@ guardrails.openapi(
 
 const updateConfigBodySchema = z.object({
 	enabled: z.boolean().optional(),
+	outputScreening: outputScreeningSchema
+		.optional()
+		.describe(
+			"Screen chat replies before delivery. Null disables it. Only organization admins may configure an external verdict webhook.",
+		),
 	systemRules: systemRulesConfigSchema
 		.partial()
 		.optional()
@@ -520,6 +559,11 @@ async function upsertScopedConfig(
 	scope: GuardrailScopeContext,
 	body: z.infer<typeof updateProjectConfigBodySchema>,
 ) {
+	if (body.outputScreening?.webhookUrl && !scope.canSetWebhook) {
+		throw new HTTPException(403, {
+			message: "Only organization admins can set a verdict webhook",
+		});
+	}
 	// Partial updates merge into the stored rules, so lock the row to keep
 	// concurrent edits of different rules from overwriting each other.
 	return await db.transaction(async (tx) => {
@@ -528,7 +572,10 @@ async function upsertScopedConfig(
 			.from(tables.guardrailConfig)
 			.where(
 				scope.projectId
-					? eq(tables.guardrailConfig.projectId, scope.projectId)
+					? and(
+							eq(tables.guardrailConfig.organizationId, scope.organizationId),
+							eq(tables.guardrailConfig.projectId, scope.projectId),
+						)
 					: and(
 							eq(tables.guardrailConfig.organizationId, scope.organizationId),
 							isNull(tables.guardrailConfig.projectId),
@@ -563,6 +610,7 @@ async function upsertScopedConfig(
 					inheritOrganization:
 						body.inheritOrganization ?? existing.inheritOrganization,
 					enabled: body.enabled ?? existing.enabled,
+					outputScreening: body.outputScreening,
 					systemRules,
 					maxFileSizeMb: body.maxFileSizeMb ?? existing.maxFileSizeMb,
 					allowedFileTypes: body.allowedFileTypes ?? existing.allowedFileTypes,
@@ -581,6 +629,7 @@ async function upsertScopedConfig(
 				projectId: scope.projectId,
 				inheritOrganization: body.inheritOrganization ?? true,
 				enabled: body.enabled ?? true,
+				outputScreening: body.outputScreening,
 				systemRules,
 				maxFileSizeMb: body.maxFileSizeMb ?? 10,
 				allowedFileTypes: body.allowedFileTypes ?? defaultAllowedFileTypes,
@@ -597,6 +646,7 @@ async function upsertScopedConfig(
 const guardrailConfigDefaults = {
 	inheritOrganization: true,
 	enabled: true,
+	outputScreening: null,
 	systemRules: defaultSystemRulesConfig,
 	maxFileSizeMb: 10,
 	allowedFileTypes: defaultAllowedFileTypes,

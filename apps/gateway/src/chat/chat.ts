@@ -274,7 +274,7 @@ import {
 } from "@llmgateway/db";
 import {
 	applyRedactions,
-	checkGuardrails,
+	prepareGuardrails,
 	logViolation,
 	type RuleViolation,
 } from "@llmgateway/guardrails";
@@ -436,6 +436,12 @@ import {
 } from "./tools/normalize-streaming-error.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
 import { buildOpenAIContentFilterImageInputs } from "./tools/openai-content-filter.js";
+import {
+	blockedOutput,
+	createOutputGuardrail,
+	readScreenedError,
+	readScreenedResponse,
+} from "./tools/output-guardrail.js";
 import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -2574,7 +2580,7 @@ chat.openapi(completions, async (c) => {
 	}
 
 	// Check if debug mode is enabled via x-debug header
-	const debugMode =
+	let debugMode =
 		c.req.header("x-debug") === "true" ||
 		process.env.FORCE_DEBUG_MODE === "true" ||
 		process.env.NODE_ENV !== "production";
@@ -3120,7 +3126,7 @@ chat.openapi(completions, async (c) => {
 		organization,
 		apiKey,
 	);
-	const retentionLevel =
+	let retentionLevel: ReturnType<typeof getEffectiveRetentionLevel> =
 		sponsoredOnboarding || zeroDataRetentionEnabled
 			? "none"
 			: getEffectiveRetentionLevel(organization, apiKey);
@@ -3652,13 +3658,12 @@ chat.openapi(completions, async (c) => {
 		chatPlanExpiresAt: organization.chatPlanExpiresAt,
 	};
 
-	// Run guardrails check for enterprise organizations
-	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
-	if (hasOrganizationEnterpriseFeature(organization, "guardrails")) {
-		guardrailResult = await checkGuardrails({
-			organizationId: project.organizationId,
-			projectId: project.id,
-			messages: messages as Parameters<typeof checkGuardrails>[0]["messages"],
+	const policy = hasOrganizationEnterpriseFeature(organization, "guardrails")
+		? await prepareGuardrails(project.organizationId, project.id)
+		: null;
+	if (policy) {
+		const guardrailResult = await policy.check({
+			messages: messages as Parameters<typeof policy.check>[0]["messages"],
 			classify: createGuardrailClassifier(c),
 		});
 
@@ -3766,6 +3771,42 @@ chat.openapi(completions, async (c) => {
 	const modelEmitsImages =
 		modelInfo.output?.includes("image") === true ||
 		modelInfo.providers.some((p) => p.imageGenerations === true);
+	const screening = policy?.outputScreening;
+	const outputGuard = screening
+		? createOutputGuardrail(screening, {
+				organizationId: project.organizationId,
+				projectId: project.id,
+				apiKeyId: apiKey.id,
+				logId: finalLogId,
+				model: initialRequestedModel,
+				signal: c.req.raw.signal,
+				metadata: () => ({
+					request_id: requestId,
+					...buildRoutingIdentityMetadata(),
+					...buildFinalResponseMetadata(),
+				}),
+			})
+		: null;
+	if (screening) {
+		if (
+			screening.enabled !== true ||
+			modelEmitsImages ||
+			webSearchTool ||
+			(screening.webhookUrl !== undefined &&
+				(retentionLevel !== "retain" || isEuGatewayMode()))
+		) {
+			await logGatewayRejection({
+				message: blockedOutput.error.message,
+				statusCode: 400,
+				statusText: "Bad Request",
+				cause: "guardrail_violation",
+			});
+			return c.json(blockedOutput, 400);
+		}
+		// Neither the provider payload nor partial stream data may reach logs.
+		retentionLevel = "none";
+		debugMode = false;
+	}
 	if (isDevPlan && modelEmitsImages) {
 		throw new HTTPException(403, {
 			message: `Image generation is not available for coding plans. Coding plans only include text-based inference.`,
@@ -8046,6 +8087,14 @@ chat.openapi(completions, async (c) => {
 		return _insertLog(
 			{
 				...logData,
+				...(outputGuard &&
+					logData.errorDetails && {
+						errorDetails: {
+							statusCode: logData.errorDetails.statusCode,
+							statusText: "Screened response",
+							responseText: "Response withheld",
+						},
+					}),
 				sessionId: logData.sessionId ?? sessionId ?? null,
 				apiOrigin: logData.apiOrigin ?? apiOrigin,
 				promptId: promptExpansion.applied?.promptId ?? null,
@@ -8453,13 +8502,15 @@ chat.openapi(completions, async (c) => {
 		source,
 		sessionId,
 		hasFunctionTools: tools?.some((tool) => tool.type === "function") === true,
-		zeroDataRetentionEnabled: zeroDataRetentionEnabled || sponsoredOnboarding,
+		zeroDataRetentionEnabled:
+			zeroDataRetentionEnabled || sponsoredOnboarding || !!outputGuard,
 	});
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
 		noCache ||
 		zeroDataRetentionEnabled ||
+		outputGuard ||
 		sharedSessionsConfig !== null ||
 		isEuGatewayMode()
 			? false
@@ -9093,6 +9144,15 @@ chat.openapi(completions, async (c) => {
 
 	// Check if streaming is requested and if the model/provider combination supports it
 	// For image generation models, we'll fake streaming by converting the response
+	if (outputGuard && isImageGeneration) {
+		await logGatewayRejection({
+			message: blockedOutput.error.message,
+			statusCode: 400,
+			statusText: "Bad Request",
+			cause: "guardrail_violation",
+		});
+		return c.json(blockedOutput, 400);
+	}
 	const fakeStreamingForImageGen = stream && isImageGeneration;
 	const streamingSupport =
 		getUsedProviderMapping()?.streaming ??
@@ -10080,9 +10140,11 @@ chat.openapi(completions, async (c) => {
 	// For stream-only models where the client didn't request streaming, use the non-streaming path
 	// (effectiveStream forces streaming upstream, but the client gets a regular JSON response)
 	if (effectiveStream && !forceStream) {
-		return streamSSE(
+		const streamChat = outputGuard?.stream ?? streamSSE;
+		return streamChat(
 			c,
-			async (stream) => {
+			async (writer) => {
+				const stream = outputGuard ? { writeSSE: outputGuard.collect } : writer;
 				let eventId = 0;
 				let canceled = false;
 				let streamingError: unknown = null;
@@ -10107,7 +10169,7 @@ chat.openapi(completions, async (c) => {
 				// last_event_id is already set.
 				const KEEPALIVE_INTERVAL_MS = 15000;
 				const keepaliveInterval = setInterval(() => {
-					stream.write(": ping\n").catch(() => {
+					writer.write(": ping\n").catch(() => {
 						// Stream likely closed, cleanup will happen via abort handler or finally
 					});
 				}, KEEPALIVE_INTERVAL_MS);
@@ -11154,7 +11216,9 @@ chat.openapi(completions, async (c) => {
 					}
 
 					if (!res.ok) {
-						const rawErrorResponseText = await readErrorBody(
+						const rawErrorResponseText = await (
+							outputGuard ? readScreenedError : readErrorBody
+						)(
 							res,
 							c.req.raw.signal,
 							requestCanBeCanceled ? controller : undefined,
@@ -11170,12 +11234,13 @@ chat.openapi(completions, async (c) => {
 						// If the upstream Google provider rejected the document MIME,
 						// surface a typed error event so streaming clients see the same
 						// clean shape as the non-streaming path does (via app.onError).
-						const documentErr = hasDocuments
-							? parseGoogleUpstreamDocumentError(
-									errorResponseText,
-									usedProvider,
-								)
-							: null;
+						const documentErr =
+							hasDocuments && !outputGuard
+								? parseGoogleUpstreamDocumentError(
+										errorResponseText,
+										usedProvider,
+									)
+								: null;
 
 						// Determine the finish reason for error handling
 						const finishReason = getFinishReasonFromError(
@@ -12049,6 +12114,11 @@ chat.openapi(completions, async (c) => {
 							}
 						}
 
+						if (outputGuard && !outputGuard.withinLimit(chunk)) {
+							finishReason = "length";
+							break;
+						}
+
 						// Log error on large chunks (1MB+) - should almost never happen
 						if (chunk.length > 1024 * 1024) {
 							logger.error(
@@ -12717,7 +12787,8 @@ chat.openapi(completions, async (c) => {
 									toolSearchState,
 									toolCallChoiceIndices,
 									{
-										cacheThoughtSignatures: !zeroDataRetentionEnabled,
+										cacheThoughtSignatures:
+											!zeroDataRetentionEnabled && !outputGuard,
 										googleThoughtSignatureState,
 										googleToolCallIndices,
 										anthropicThinkingText,
@@ -12779,7 +12850,7 @@ chat.openapi(completions, async (c) => {
 									}
 								}
 
-								if (usedProviderEncryptsReasoning()) {
+								if (!outputGuard && usedProviderEncryptsReasoning()) {
 									await rememberReasoningCredential(
 										project.organizationId,
 										transformedData.choices?.[0]?.delta,
@@ -13562,7 +13633,8 @@ chat.openapi(completions, async (c) => {
 							error,
 							provider: usedProvider,
 							model: usedInternalModel,
-							bufferSnapshot: buffer ? buffer.substring(0, 5000) : undefined,
+							bufferSnapshot:
+								buffer && !outputGuard ? buffer.substring(0, 5000) : undefined,
 							phase: "upstream_read",
 							// Stealth providers must not leak their identity through a
 							// mid-stream read fault: the raw message, undici cause chain
@@ -14343,6 +14415,17 @@ chat.openapi(completions, async (c) => {
 					// Clean up keepalive before any potentially-throwing operations (insertLog, etc.)
 					// clearInterval is idempotent so calling it multiple times is safe
 					clearKeepalive();
+					if (
+						outputGuard &&
+						(streamingError ||
+							canceled ||
+							failedChoice ||
+							streamingToolCalls?.length ||
+							imageByteSize ||
+							outputImageCount)
+					) {
+						outputGuard.reject();
+					}
 
 					if (splitTaggedReasoning && !fullReasoningContent) {
 						const splitContent = splitReasoningFromTaggedContent(fullContent);
@@ -15382,11 +15465,9 @@ chat.openapi(completions, async (c) => {
 		}
 
 		if (res && !res.ok) {
-			const rawErrorResponseText = await readErrorBody(
-				res,
-				c.req.raw.signal,
-				requestCanBeCanceled ? controller : undefined,
-			);
+			const rawErrorResponseText = await (
+				outputGuard ? readScreenedError : readErrorBody
+			)(res, c.req.raw.signal, requestCanBeCanceled ? controller : undefined);
 			if (rawErrorResponseText === null) {
 				return await respondCanceled();
 			}
@@ -15398,7 +15479,7 @@ chat.openapi(completions, async (c) => {
 			// If the upstream Google provider rejected the request because the
 			// document MIME isn't supported by that specific model, re-emit as a
 			// typed error so app.ts:onError returns a clean 400.
-			if (hasDocuments) {
+			if (hasDocuments && !outputGuard) {
 				const documentErr = parseGoogleUpstreamDocumentError(
 					errorResponseText,
 					usedProvider,
@@ -15771,6 +15852,9 @@ chat.openapi(completions, async (c) => {
 				});
 			}
 
+			if (outputGuard) {
+				return c.json(blockedOutput, 400);
+			}
 			// For client errors, return the provider error in the OpenAI
 			// `{ error }` envelope (passing OpenAI-shaped bodies through unchanged,
 			// wrapping bare shapes like Bedrock's `{ message }`).
@@ -15880,18 +15964,24 @@ chat.openapi(completions, async (c) => {
 	if (c.req.raw.signal.aborted) {
 		onAbort();
 	}
+	const responseText = (response: Response) =>
+		readBodyWithClientAbort(
+			outputGuard
+				? readScreenedResponse(response, controller.signal)
+				: response.text(),
+		);
 	try {
 		if (forceStream && res.body) {
 			// Stream-only model: upstream returned SSE but client expects JSON.
 			// Read the full stream and assemble a non-streaming response.
-			const text = await readBodyWithClientAbort(res.text());
+			const text = await responseText(res);
 			upstreamBodyLength = text.length;
 			json = collapseChatSse(text);
 		} else if (forceImageStreamUpstream && res.body) {
 			// Upstream is openai/azure gpt-image-* and we forced stream=true
 			// to dodge the 122s sync wall. Collapse the SSE back into the
 			// normal { data: [{ b64_json }], usage } shape.
-			const text = await readBodyWithClientAbort(res.text());
+			const text = await responseText(res);
 			const collapsed = collapseImageGenSse(text);
 			if ("error" in collapsed) {
 				const sseErrorText = JSON.stringify(collapsed.error);
@@ -16042,12 +16132,12 @@ chat.openapi(completions, async (c) => {
 			json = collapsed.json;
 			upstreamBodyLength = collapsed.size;
 		} else if (isImageGeneration && usedProvider === "tencent") {
-			const text = await readBodyWithClientAbort(res.text());
+			const text = await responseText(res);
 			upstreamBodyLength = text.length;
 			json = readTencentImageBody(text);
 		} else {
 			// res.text() + JSON.parse is what res.json() does, plus the length.
-			const text = await readBodyWithClientAbort(res.text());
+			const text = await responseText(res);
 			upstreamBodyLength = text.length;
 			json = JSON.parse(text);
 		}
@@ -16128,7 +16218,9 @@ chat.openapi(completions, async (c) => {
 		{
 			const isTimeoutBody = isTimeoutError(bodyError);
 			const failureReason = envelopeFailure?.type ?? "upstream_error";
-			const errorMessage = bodyError.message;
+			const errorMessage = outputGuard
+				? "Invalid screened provider response"
+				: bodyError.message;
 			const bodyReadCause = extractErrorCause(bodyError);
 			logger.warn(
 				isTimeoutBody
@@ -16311,7 +16403,7 @@ chat.openapi(completions, async (c) => {
 		!!webSearchTool && !usedWebSearchFormat(),
 		!!webSearchTool?.forced && !usedWebSearchFormat(),
 		{
-			cacheThoughtSignatures: !zeroDataRetentionEnabled,
+			cacheThoughtSignatures: !zeroDataRetentionEnabled && !outputGuard,
 			// DeepSeek omits server_tool_use when nothing billable ran.
 			serverToolUseAlwaysReported: usedProvider === "deepseek",
 			thinkingProvider: thinkingProvider(),
@@ -16422,7 +16514,7 @@ chat.openapi(completions, async (c) => {
 			...(retentionLevel === "retain" && {
 				rawCandidates: json.candidates,
 			}),
-			rawUsageMetadata: json.usageMetadata,
+			...(!outputGuard && { rawUsageMetadata: json.usageMetadata }),
 		});
 	}
 
@@ -16440,7 +16532,7 @@ chat.openapi(completions, async (c) => {
 	// This ensures consistent response format across all providers
 	// The conversion function checks if already in data: format and skips if so
 	let convertedImages = images;
-	if (images && images.length > 0) {
+	if (!outputGuard && images && images.length > 0) {
 		convertedImages = await convertImagesToBase64(images);
 		logger.debug("Gateway - Converted images to base64", {
 			provider: usedProvider,
@@ -16643,7 +16735,7 @@ chat.openapi(completions, async (c) => {
 		cacheCreation1hTokens,
 		audioInputTokens,
 		echoedServiceTier,
-		{ cacheThoughtSignatures: !zeroDataRetentionEnabled },
+		{ cacheThoughtSignatures: !zeroDataRetentionEnabled && !outputGuard },
 		transportProvider,
 		searchResults,
 	);
@@ -16658,7 +16750,7 @@ chat.openapi(completions, async (c) => {
 		transformedResponse.choices[0].message.reasoning_details =
 			parsedResponse.reasoningDetails;
 	}
-	if (usedProviderEncryptsReasoning()) {
+	if (!outputGuard && usedProviderEncryptsReasoning()) {
 		await rememberReasoningCredential(
 			project.organizationId,
 			transformedResponse.choices?.[0]?.message,
@@ -16894,6 +16986,17 @@ chat.openapi(completions, async (c) => {
 		if (trackedKeyHealthId) {
 			reportTrackedKeySuccess(trackedKeyHealthId, usedInternalModel);
 		}
+	}
+
+	if (outputGuard) {
+		const reply = await outputGuard.screen(
+			transformedResponse,
+			failedResponse || !!toolResults?.length || !!images?.length,
+		);
+		if (!reply) {
+			return c.json(blockedOutput, 400);
+		}
+		return captureInProcessJson(c, reply) ?? c.json(reply);
 	}
 
 	if (cachingEnabled && cacheKey && !stream && !failedResponse) {

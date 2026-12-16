@@ -6,7 +6,7 @@ icon: Shield
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Guardrails protect your organization by automatically detecting and blocking harmful content in LLM requests before they reach the model.
+Guardrails check requests before they reach a model. Optionally, check text replies before they reach the caller.
 
 <Callout type="info">
 	Guardrails are available on the [**Enterprise
@@ -15,7 +15,7 @@ Guardrails protect your organization by automatically detecting and blocking har
 
 ## Overview
 
-Guardrails run on every API request, scanning message content for:
+Guardrails scan chat messages for:
 
 - Security threats (prompt injection, jailbreak attempts)
 - Sensitive data (PII, secrets, credentials)
@@ -47,6 +47,53 @@ Organization owners and admins manage the organization guardrails; project owner
 Guardrails run on `/v1/chat/completions` and on `/v1/messages` and `/v1/responses`, which use the same pipeline. They scan the request's messages before routing: text parts, tool results, and attached images, audio and files.
 
 Rules that look for instructions (prompt injection, jailbreak, topic restrictions and classifier rules) skip `system` and `developer` messages, because the system prompt is yours. Rules that look for data (PII, secrets, blocked terms, regex, sensitive data, document leakage) scan every message, including the system prompt.
+
+## Output screening
+
+Output screening is off by default. In the dashboard API, send a `PUT` to `/guardrails/config/{organizationId}` or `/guardrails/projects/{projectId}/config` with:
+
+```json
+{
+	"outputScreening": { "enabled": true }
+}
+```
+
+Guardrails must be enabled. Set `inheritOrganization` to `false` for a project override. A project override replaces the whole organization policy: explicitly configure output screening there too. Omitting `outputScreening` leaves it unchanged. Sending `null` or resetting the configuration turns it off.
+
+The gateway checks every assistant text choice against the active scope's local pattern rules. Classifiers and file checks remain request-only. A block rejects the whole response. Redactions are checked again before release. Warnings allow the reply. Only text is returned: auxiliary provider fields, logprobs, citations and reasoning are omitted. Use this mode for text chat, not tool calls, web search or image generation. Unsupported outputs fail closed.
+
+For `/v1/chat/completions` and adapters that use it (including `/v1/messages` and `/v1/responses`), streaming waits for the full reply and sends screened text followed by the finish and usage chunk. A match split across events is checked as one string. A blocked chat completion returns HTTP 400 with `content_policy_violation`; an already-open chat stream sends an error event and `[DONE]` without assistant text.
+
+The gateway blocks rather than truncates for inspection. Limits are 16 choices, 64 KiB of combined text, 4 MiB each for upstream and normalized stream data, 16,384 buffered events, 64 active custom pattern rules, 256 blocked terms and 256 literal masks per reply.
+
+Provider usage remains billable even when delivery is blocked. Screened requests bypass response caching and shared sessions. Their activity logs contain no request or response payloads, even with debug headers. Output security events keep rule and action metadata, not samples or matches. Responses API storage, when requested and permitted, receives only the screened reply. Screening does not reprocess previously stored data or other endpoints such as Realtime, speech or video.
+
+### Synchronous verdict webhook
+
+An organization owner or admin can also send the locally screened text to a customer endpoint. This is an explicit export: choose a trusted endpoint and manage retention there. Replace the `outputScreening` object in the same `PUT`:
+
+```json
+{
+	"outputScreening": {
+		"enabled": true,
+		"webhookUrl": "https://policy.example.com/verdict"
+	}
+}
+```
+
+Only public HTTPS on the default port is supported. No credentials, query, fragment or redirects. The gateway sends one JSON `POST` after local redaction, never on a local block. No prompt messages, client headers or keys are forwarded. Local screening works without retention. A configured webhook requires effective content retention and is incompatible with zero data retention and the EU endpoint; those requests are rejected before generation.
+
+```json
+{ "stage": "output", "choices": ["Contact [EMAIL_REDACTED]"] }
+```
+
+Return HTTP 200 with `Content-Type: application/json` and exactly one field:
+
+```json
+{ "verdict": "allow" }
+```
+
+`block` rejects the whole reply; `redact` replaces every choice with `[REDACTED]`. No retries. The deadline is two seconds including policy revalidation, DNS, connection and body. A timeout, malformed reply, unsafe destination, non-200 status, request over 64 KiB or reply over 1 KiB blocks delivery. No webhook response text is passed to callers.
 
 ## Detection Methods
 
@@ -181,7 +228,7 @@ Monitor all guardrail violations with a dedicated dashboard:
 - **By category** — Which rules are being triggered
 - **Detailed logs** — Individual violations with timestamps and matched patterns
 
-Each rule records at most one violation per request. Matched values from PII, secrets and sensitive-data rules are stored redacted, and matched content is stored only when your organization retains request data.
+Each rule records at most one violation per stage. Matched values from PII, secrets and sensitive-data rules are stored redacted. Only request checks can store matched content, and only when your organization retains request data.
 
 ## How It Works
 
@@ -191,6 +238,7 @@ Each rule records at most one violation per request. Matched values from PII, se
 4. **Action taken** — Any blocking violation rejects the request; otherwise redactions are applied
 5. **Violations logged** — Every violation is recorded for the Security Events dashboard
 6. **Request proceeds** — The (possibly redacted) request is routed to the model
+7. **Optional output check** — Local rules and any configured verdict webhook run before the reply is released
 
 ## Best Practices
 

@@ -1,5 +1,6 @@
 import type {
 	GuardrailAction,
+	guardrailConfig,
 	PiiEntity,
 	SystemRuleConfig,
 	SystemRulesConfig,
@@ -16,6 +17,7 @@ export type SystemRuleId =
 
 export interface GuardrailConfigData {
 	enabled: boolean;
+	outputScreening?: typeof guardrailConfig.$inferSelect.outputScreening;
 	systemRules: SystemRulesConfig;
 	maxFileSizeMb: number;
 	allowedFileTypes: string[];

@@ -96,6 +96,79 @@ describe("project guardrails API", () => {
 		expect(res.status).toBe(403);
 	});
 
+	test("output screening is opt-in, survives partial updates and resets to off", async () => {
+		const path = "/guardrails/config/test-org-id";
+		const update = (body: unknown) =>
+			authed(path, { method: "PUT", body: JSON.stringify(body) });
+		const outputScreening = {
+			enabled: true,
+			webhookUrl: "https://policy.example.com/verdict",
+		};
+		expect(
+			(await (await update({ enabled: true })).json()).outputScreening,
+		).toBeNull();
+		expect(
+			(await (await update({ outputScreening })).json()).outputScreening,
+		).toEqual(outputScreening);
+		expect(
+			(await (await update({ maxFileSizeMb: 7 })).json()).outputScreening,
+		).toEqual(outputScreening);
+		expect(
+			(await (await update({ outputScreening: null })).json()).outputScreening,
+		).toBeNull();
+		await update({ outputScreening });
+		expect(
+			(await (await authed(`${path}/reset`, { method: "POST" })).json())
+				.outputScreening,
+		).toBeNull();
+	});
+
+	test("rejects unsafe webhook targets without saving them", async () => {
+		const path = "/guardrails/projects/test-project-id/config";
+		for (const webhookUrl of [
+			"http://policy.example.com",
+			"https://127.0.0.1",
+			"https://[::1]",
+			"https://metadata.google.internal",
+			"https://user@policy.example.com",
+			"https://policy.example.com/?token=bad",
+			"https://policy.example.com:8080",
+			`https://policy.example.com/${"x".repeat(2048)}`,
+		]) {
+			const result = await authed(path, {
+				method: "PUT",
+				body: JSON.stringify({
+					outputScreening: { enabled: true, webhookUrl },
+				}),
+			});
+			expect(result.status).toBe(400);
+		}
+		expect(await (await authed(path)).json()).toBeNull();
+	});
+
+	test("project admins can opt into local screening but not export responses", async () => {
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "project_admin" })
+			.where(eq(tables.userOrganization.id, "test-user-org-id"));
+		await db.insert(tables.userProject).values({
+			userOrganizationId: "test-user-org-id",
+			projectId: "test-project-id",
+		});
+		const update = (webhookUrl?: string) =>
+			authed("/guardrails/projects/test-project-id/config", {
+				method: "PUT",
+				body: JSON.stringify({
+					inheritOrganization: false,
+					outputScreening: { enabled: true, webhookUrl },
+				}),
+			});
+		expect((await update("https://policy.example.com/verdict")).status).toBe(
+			403,
+		);
+		expect((await update()).status).toBe(200);
+	});
+
 	test("project config starts empty and defaults to inheriting", async () => {
 		const res = await authed("/guardrails/projects/test-project-id/config");
 		expect(res.status).toBe(200);

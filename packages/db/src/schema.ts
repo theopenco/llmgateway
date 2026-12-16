@@ -5878,6 +5878,10 @@ export const guardrailConfig = snakeCase.table(
 			.default(true)
 			.notNull(),
 		enabled: boolean().default(true).notNull(),
+		outputScreening: jsonb("output_screening").$type<{
+			enabled: true;
+			webhookUrl?: string;
+		}>(),
 		systemRules: jsonb("system_rules")
 			.$type<SystemRulesConfig>()
 			.default(defaultSystemRulesConfig),

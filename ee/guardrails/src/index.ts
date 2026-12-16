@@ -1,5 +1,6 @@
 export {
 	checkGuardrails,
+	prepareGuardrails,
 	getGuardrailConfig,
 	resolveGuardrailScope,
 	logViolation,
