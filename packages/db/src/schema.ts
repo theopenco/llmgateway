@@ -5372,6 +5372,10 @@ export const auditLogActions = [
 	"prompt.version_create",
 	"prompt.deploy",
 	"prompt.label_delete",
+	"evaluation.create",
+	"evaluation.delete",
+	"evaluation.run",
+	"evaluation.enqueue",
 	// Compliance alerts
 	"notification_channel.update",
 	"notification_channel.delete",
@@ -5478,6 +5482,7 @@ export const auditLogResourceTypes = [
 	"provider_key",
 	"custom_model",
 	"prompt",
+	"evaluation_dataset",
 	"organization_skill",
 	"shared_session",
 	"notification_channel",
@@ -8964,6 +8969,98 @@ export const promptLabel = snakeCase.table(
 		version: integer().notNull(),
 	},
 	(table) => [unique().on(table.promptId, table.label)],
+);
+
+export const evaluationDataset = snakeCase.table(
+	"evaluation_dataset",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		projectId: text()
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		promptId: text()
+			.notNull()
+			.references(() => prompt.id, { onDelete: "cascade" }),
+		name: text().notNull(),
+		reviewedBy: text().notNull(),
+		createdAt: timestamp().notNull().defaultNow(),
+		expiresAt: timestamp().notNull(),
+		referenceLogIds: jsonb().$type<string[]>().notNull(),
+		scorer: text({ enum: ["exact_v1", "token_f1_v1"] }).notNull(),
+		maxDrop: decimal().notNull(),
+	},
+	(table) => [
+		index("evaluation_dataset_project_idx").on(
+			table.projectId,
+			table.createdAt,
+		),
+		index("evaluation_dataset_prompt_idx").on(table.promptId),
+		index("evaluation_dataset_expiry_idx").on(table.expiresAt),
+	],
+);
+
+export interface EvaluationObservation {
+	logId: string;
+	score: number;
+	durationMs: number;
+	cost: string | null;
+	estimatedCost: boolean | null;
+	totalTokens: string | null;
+}
+
+export interface EvaluationResult {
+	referenceLogId: string;
+	baseline: EvaluationObservation;
+	candidate: EvaluationObservation;
+}
+
+export const evaluationExperiment = snakeCase.table(
+	"evaluation_experiment",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		datasetId: text()
+			.notNull()
+			.references(() => evaluationDataset.id, { onDelete: "cascade" }),
+		createdAt: timestamp().notNull().defaultNow(),
+		expiresAt: timestamp().notNull(),
+		createdBy: text().notNull(),
+		baselineVersion: integer().notNull(),
+		candidateVersion: integer().notNull(),
+		rerunOf: text(),
+		results: jsonb().$type<EvaluationResult[]>().notNull(),
+	},
+	(table) => [
+		index("evaluation_experiment_dataset_idx").on(
+			table.datasetId,
+			table.createdAt,
+		),
+		index("evaluation_experiment_expiry_idx").on(table.expiresAt),
+	],
+);
+
+export const evaluationSample = snakeCase.table(
+	"evaluation_sample",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		experimentId: text()
+			.notNull()
+			.references(() => evaluationExperiment.id, { onDelete: "cascade" }),
+		createdAt: timestamp().notNull().defaultNow(),
+		expiresAt: timestamp().notNull(),
+		createdBy: text().notNull(),
+		referenceLogId: text().notNull(),
+		logId: text().notNull(),
+		status: text({ enum: ["queued", "scored", "unavailable"] })
+			.notNull()
+			.default("queued"),
+		observation: jsonb().$type<EvaluationObservation>(),
+		finishedAt: timestamp(),
+	},
+	(table) => [
+		unique().on(table.experimentId, table.logId),
+		index("evaluation_sample_queue_idx").on(table.status, table.createdAt),
+		index("evaluation_sample_expiry_idx").on(table.expiresAt),
+	],
 );
 
 export const globalHourlyModelStats = snakeCase.table(

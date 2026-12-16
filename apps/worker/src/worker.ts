@@ -11,6 +11,8 @@ import {
 	loadActiveDataStream,
 	releaseTopUpReservation,
 	runDataStream,
+	deleteExpiredEvaluations,
+	processNextEvaluationSample,
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
@@ -3143,6 +3145,45 @@ async function runModelVerificationLoop() {
 	}
 }
 
+async function runEvaluationLoop() {
+	activeLoops++;
+	const lock = "trace_evaluations";
+	let nextCleanup = 0;
+	try {
+		while (!isStopRequested()) {
+			try {
+				if (await acquireLock(lock)) {
+					try {
+						if (Date.now() >= nextCleanup) {
+							await deleteExpiredEvaluations();
+							nextCleanup = Date.now() + 60_000;
+						}
+						const deadline = Date.now() + 30_000;
+						for (let i = 0; i < 10 && !isStopRequested(); i++) {
+							if (
+								Date.now() >= deadline ||
+								!(await processNextEvaluationSample())
+							) {
+								break;
+							}
+						}
+					} finally {
+						await releaseLock(lock);
+					}
+				}
+			} catch (error) {
+				logger.error(
+					"Error processing trace evaluations",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+			}
+			await interruptibleSleep(5000);
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
 async function runBenchmarkRunLoop() {
 	activeLoops++;
 	const interval = BENCHMARK_RUN_POLL_INTERVAL_SECONDS * 1000;
@@ -4527,6 +4568,7 @@ export async function startWorker() {
 	}
 	void runDailyModelVerificationLoop();
 	void runBenchmarkRunLoop();
+	void runEvaluationLoop();
 	void runAggregatedStatsLoop();
 	void runProjectStatsLoop();
 	void runGlobalStatsLoop();

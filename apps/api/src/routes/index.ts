@@ -49,6 +49,7 @@ import { devPlanCancellationFeedback } from "./dev-plan-cancellation-feedback.js
 import { devPlans } from "./dev-plans.js";
 import { dynamicRoutes } from "./dynamic-routes.js";
 import { escape } from "./escape.js";
+import { evaluations } from "./evaluations.js";
 import { guardrails } from "./guardrails.js";
 import { installation } from "./installation.js";
 import keysApi from "./keys-api.js";
@@ -182,4 +183,5 @@ routes.route("/custom-models", customModels);
 routes.route("/prompts", prompts);
 routes.route("/video", video);
 routes.route("/sso", sso);
+routes.route("/projects", evaluations);
 routes.route("/admin", adminSdkAccess);

@@ -104,3 +104,55 @@ The dashboard uses these endpoints on the LLM Gateway API:
 | `DELETE` | `/prompts/{id}`                | Delete a prompt, its versions and labels                   |
 
 Project admins create and change prompts; every project member can read them. Changes are recorded in [audit logs](/features/audit-logs).
+
+## Evaluate retained traces
+
+Use the dashboard API with a signed-in organization owner, admin or assigned project admin. Evaluations compare **recorded outputs**, not freshly generated responses. They never call a provider, export a prompt or change a deployment. Nothing is sampled automatically.
+
+1. Review successful completions in Logs. Pick one accepted answer per distinct user input. Copy the log `id`, not `traceId` or `requestId`: retries can share those identifiers.
+2. Create an immutable dataset with `POST /projects/{projectId}/evaluations/datasets`:
+
+```json
+{
+	"name": "support-check",
+	"promptId": "<prompt-id>",
+	"reviewed": true,
+	"referenceLogIds": ["<accepted-log-id>"],
+	"scorer": "exact_v1",
+	"maxDrop": 0
+}
+```
+
+`reviewed: true` records your approval of the retained completions as reference answers. `exact_v1` (default) scores an identical answer 1 and anything else 0. `token_f1_v1` compares lowercased whitespace-separated words, counting repeats: twice the number of matched words divided by the total words in both answers. `maxDrop` is the allowed score decrease from 0 to 1, default 0. A larger drop is a regression.
+
+3. Find a logged response for each version and input. Use `GET /logs` with `projectId`, `promptId` and `promptVersion`. Send exactly one pair per reference to `POST /projects/{projectId}/evaluations/datasets/{datasetId}/experiments`:
+
+```json
+{
+	"baselineVersion": 1,
+	"candidateVersion": 2,
+	"pairs": [
+		{
+			"referenceLogId": "<accepted-log-id>",
+			"baselineLogId": "<version-1-log-id>",
+			"candidateLogId": "<version-2-log-id>"
+		}
+	]
+}
+```
+
+Both observations must have served the selected prompt and their respective numeric versions. The final user text must match the reference exactly. Only a single text user turn, optionally preceded by system or developer text, is supported. Keep the model and request overrides constant if you want to isolate the prompt change. The comparison does not control them for you.
+
+The response includes per-case scores, recorded latency, total tokens and cost, plus mean scores, candidate-minus-baseline delta, overall regression and the number of regressed cases. Missing costs stay null. Post `{ "rerunOf": "<experiment-id>" }` to the same endpoint to rescore the original log IDs, independent of label moves.
+
+### Monitor production
+
+After deploying the candidate, post `{ "referenceLogId": "<accepted-log-id>", "logId": "<production-log-id>" }` to `/projects/{projectId}/evaluations/datasets/{datasetId}/experiments/{experimentId}/production`. Use a new retained log that followed the `production` label to the candidate version. A `202` response returns a sample ID. Retrying the same assignment returns the same ID.
+
+Poll `GET /projects/{projectId}/evaluations/datasets/{datasetId}/experiments/{experimentId}`. The worker scores each selected production response against the reference. `production.summary` compares only scored samples to their matching offline baselines. It stays null until a score is available. Queued and unavailable samples, including mismatched inputs, are counted separately, not as failures or zero scores.
+
+### Limits and retention
+
+- List datasets with `GET /projects/{projectId}/evaluations/datasets`. Append `/{datasetId}` for references and experiment history. `DELETE` that path to remove the dataset and all its runs and samples, not the original logs.
+- Up to 50 datasets per project, 16 cases per dataset, 20 experiments per dataset and 50 production samples per experiment. Messages are limited to 64 KiB and the answer to 32 KiB per log.
+- Only retained logs from an active user key in this project qualify. EU and zero-data-retention traffic are excluded. Evaluations store references and scores, not copies of messages or answers. They expire with the earliest source log, at most 30 days after it was recorded. Loss of access, redaction or a stricter retention policy can make them unavailable sooner. Dataset deletion is still allowed with retention off.

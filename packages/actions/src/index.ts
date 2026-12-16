@@ -50,3 +50,5 @@ export * from "./provider-key/region.js";
 export * from "./airside-verification-credential.js";
 
 export * from "./airside-inference-pricing.js";
+export * from "./trace-evaluations.js";
+export * from "./evaluation-runner.js";

@@ -14,3 +14,18 @@ export function isRoutingMetadataExpired(
 		new Date(log.createdAt) < getLogRetentionCutoff(now)
 	);
 }
+
+export interface ZdrCompliancePolicy {
+	enabled?: boolean;
+	zeroDataRetention?: boolean;
+}
+
+export function isZeroDataRetentionEnabled(
+	source:
+		| { providerCompliancePolicy?: ZdrCompliancePolicy | null }
+		| null
+		| undefined,
+) {
+	const policy = source?.providerCompliancePolicy;
+	return policy?.enabled === true && policy.zeroDataRetention === true;
+}
