@@ -68,3 +68,29 @@ test("the cover and main actions remain usable without WebGL", async ({
 	await hero.getByRole("link", { name: /Get your DevPass/ }).click();
 	await expect(page).toHaveURL(/\/signup$/);
 });
+
+test("an idle passport recovers from WebGL context loss", async ({ page }) => {
+	await page.emulateMedia({ reducedMotion: "reduce" });
+	await page.goto("/");
+	const hero = page.getByRole("region", { name: /Your passport/ });
+	const canvas = hero.locator("canvas");
+	const toggle = hero.getByRole("button");
+	await toggle.press("Enter");
+	await toggle.blur();
+	await expect(toggle).toHaveAttribute("aria-expanded", "true");
+	const extension = await canvas.evaluateHandle((surface: HTMLCanvasElement) =>
+		surface.getContext("webgl2")?.getExtension("WEBGL_lose_context"),
+	);
+	const opened = await canvas.screenshot();
+	await extension.evaluate((gl) => gl!.loseContext());
+	await expect(hero.getByRole("img", { name: /DevPass passport/ })).toHaveCSS(
+		"opacity",
+		"1",
+	);
+	await expect(toggle).toHaveCount(0);
+	await extension.evaluate((gl) => gl!.restoreContext());
+	await expect(toggle).toHaveAttribute("aria-expanded", "true");
+	await expect
+		.poll(async () => (await canvas.screenshot()).equals(opened))
+		.toBe(true);
+});

@@ -72,6 +72,7 @@ export function createPassport(
 	cover: HTMLImageElement,
 	agents: readonly string[],
 	models: readonly string[],
+	onReadyChange: (ready: boolean) => void,
 ) {
 	const context = canvas.getContext("webgl2", {
 		alpha: true,
@@ -180,10 +181,14 @@ export function createPassport(
 	let x = 0;
 	let y = 0;
 	let frame = 0;
+	let painted = false;
 	let last = 0;
 	const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
 	function render(time: number) {
 		frame = 0;
+		if (renderer.getContext().isContextLost()) {
+			return;
+		}
 		const dt = Math.min((time - last) / 1000, 0.05);
 		last = time;
 		angle = reduce.matches
@@ -207,6 +212,10 @@ export function createPassport(
 			: THREE.MathUtils.damp(book.rotation.y, yaw, 8, dt);
 		book.rotation.z = rollInput - THREE.MathUtils.lerp(0, 0.17, tilt);
 		renderer.render(scene, camera);
+		if (!painted) {
+			painted = true;
+			onReadyChange(true);
+		}
 		if (
 			Math.abs(angle - target) > 0.001 ||
 			Math.abs(book.rotation.x - pitch) > 0.001 ||
@@ -220,6 +229,12 @@ export function createPassport(
 			frame = requestAnimationFrame(render);
 		}
 	}
+	function onContextLost() {
+		painted = false;
+		onReadyChange(false);
+	}
+	canvas.addEventListener("webglcontextlost", onContextLost);
+	canvas.addEventListener("webglcontextrestored", request);
 	const resize = new ResizeObserver(() => {
 		const ratio = Math.min(window.devicePixelRatio, 2);
 		renderer.setSize(
@@ -243,6 +258,8 @@ export function createPassport(
 			request();
 		},
 		dispose() {
+			canvas.removeEventListener("webglcontextlost", onContextLost);
+			canvas.removeEventListener("webglcontextrestored", request);
 			resize.disconnect();
 			cancelAnimationFrame(frame);
 			for (const resource of [

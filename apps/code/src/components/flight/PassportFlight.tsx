@@ -52,11 +52,13 @@ export function PassportFlight() {
 					cover,
 					agents.map((agent) => agent.name),
 					models.map((model) => model.name),
+					setReady,
 				);
-				setReady(Boolean(passport.current));
 			})
-			.catch((error: unknown) => {
-				console.warn("Using the static DevPass cover", error);
+			.catch(() => {
+				if (!disposed) {
+					setReady(false);
+				}
 			});
 		return () => {
 			disposed = true;
@@ -68,7 +70,7 @@ export function PassportFlight() {
 	return (
 		<div
 			className={styles.flight}
-			data-open={open}
+			data-open={ready && open}
 			data-ready={ready}
 			onPointerMove={(event) => {
 				if (event.pointerType !== "mouse") {
