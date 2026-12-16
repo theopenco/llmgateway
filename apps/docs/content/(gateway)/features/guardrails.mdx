@@ -36,7 +36,7 @@ Exactly one scope is ever in force for a request:
 | **Use organization guardrails** on  | The organization configuration and its custom rules       |
 | **Use organization guardrails** off | The project's own configuration and its custom rules only |
 
-Opting out never inherits partially: the organization's custom rules stop applying to that project too, and the project starts with a copy of the organization's current settings so nothing is silently dropped at the moment you opt out. Other projects are unaffected either way.
+Opting out replaces the organization's settings and custom rules for that project. The dashboard copies the current request settings, not custom rules. If either scope has output screening configured, use the dashboard API to choose the project's output policy explicitly when opting out. Other projects are unaffected.
 
 Both pages state which scope wins. A project page names itself and, while it inherits, shows the organization settings read-only; the organization page lists any projects that override it, so it is clear those settings apply everywhere else.
 
@@ -58,7 +58,9 @@ Output screening is off by default. In the dashboard API, send a `PUT` to `/guar
 }
 ```
 
-Guardrails must be enabled. Set `inheritOrganization` to `false` for a project override. A project override replaces the whole organization policy: explicitly configure output screening there too. Omitting `outputScreening` leaves it unchanged. Sending `null` or resetting the configuration turns it off.
+Guardrails must be enabled. When switching to `inheritOrganization: false`, include `outputScreening` if either scope has it configured. Choose local screening, configure a webhook, or send `null` to disable screening for that override. Otherwise the switch is rejected. Subsequent edits can omit `outputScreening` to keep it unchanged.
+
+Resetting the organization configuration turns output screening off there. Resetting a project restores inheritance, so the organization's screening may still apply.
 
 The gateway checks every assistant text choice against the active scope's local pattern rules. Classifiers and file checks remain request-only. A block rejects the whole response. Redactions are checked again before release. Warnings allow the reply. Only text is returned: auxiliary provider fields, logprobs, citations and reasoning are omitted. Use this mode for text chat, not tool calls, web search or image generation. Unsupported outputs fail closed.
 
@@ -66,11 +68,11 @@ For `/v1/chat/completions` and adapters that use it (including `/v1/messages` an
 
 The gateway blocks rather than truncates for inspection. Limits are 16 choices, 64 KiB of combined text, 4 MiB each for upstream and normalized stream data, 16,384 buffered events, 64 active custom pattern rules, 256 blocked terms and 256 literal masks per reply.
 
-Provider usage remains billable even when delivery is blocked. Screened requests bypass response caching and shared sessions. Their activity logs contain no request or response payloads, even with debug headers. Output security events keep rule and action metadata, not samples or matches. Responses API storage, when requested and permitted, receives only the screened reply. Screening does not reprocess previously stored data or other endpoints such as Realtime, speech or video.
+A screening block is logged as a guardrail error. Provider usage remains billable even when delivery is blocked. Screened requests bypass response caching and shared sessions. Their activity logs contain no request or response payloads, even with debug headers. Output security events keep rule and action metadata, not samples or matches. Responses API storage, when requested and permitted, receives only the screened reply. Screening does not reprocess previously stored data or other endpoints such as Realtime, speech or video.
 
 ### Synchronous verdict webhook
 
-An organization owner or admin can also send the locally screened text to a customer endpoint. This is an explicit export: choose a trusted endpoint and manage retention there. Replace the `outputScreening` object in the same `PUT`:
+Only organization owners and admins can set or view the verdict URL. Project admins see the screening status without the URL. The webhook receives locally screened text. This is an explicit export: choose a trusted endpoint and manage retention there. Replace the `outputScreening` object in the same `PUT`:
 
 ```json
 {
@@ -228,7 +230,7 @@ Monitor all guardrail violations with a dedicated dashboard:
 - **By category** — Which rules are being triggered
 - **Detailed logs** — Individual violations with timestamps and matched patterns
 
-Each rule records at most one violation per stage. Matched values from PII, secrets and sensitive-data rules are stored redacted. Only request checks can store matched content, and only when your organization retains request data.
+Each rule records at most one violation per stage. Output screening records up to 16 local rule violations per reply. Matched values from PII, secrets and sensitive-data rules are stored redacted. Only request checks can store matched content, and only when your organization retains request data.
 
 ## How It Works
 

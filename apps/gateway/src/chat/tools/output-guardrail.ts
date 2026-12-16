@@ -46,6 +46,19 @@ export const blockedOutput = {
 	},
 };
 
+export const blockedOutputLog = {
+	hasError: true,
+	finishReason: "client_error",
+	unifiedFinishReason: "client_error",
+	errorCategory: "guardrail",
+	errorDetails: {
+		statusCode: 400,
+		statusText: "Bad Request",
+		responseText: blockedOutput.error.message,
+		cause: blockedOutput.error.type,
+	},
+} as const;
+
 async function readLimitedText(
 	response: Response,
 	signal: AbortSignal,
@@ -364,24 +377,33 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 		}
 	}
 
+	let reply: Awaited<ReturnType<typeof screen>> | undefined;
+	async function screenStream(unsupported: boolean) {
+		if (
+			!unsupported &&
+			done &&
+			!failed &&
+			frameBytes <= MAX_BODY_BYTES &&
+			rawBytes <= MAX_BODY_BYTES
+		) {
+			try {
+				reply = await screen(collapseChatSse(frames.join("")));
+				return reply !== null;
+			} catch {
+				failed = true;
+			}
+		}
+		policyEvent("block", false);
+		reply = null;
+		return false;
+	}
+
 	const stream: typeof streamSSE = (c, run, onError) =>
 		streamSSE(
 			c,
 			async (writer) => {
 				await run(writer);
-				let reply = null;
-				if (
-					done &&
-					!failed &&
-					frameBytes <= MAX_BODY_BYTES &&
-					rawBytes <= MAX_BODY_BYTES
-				) {
-					try {
-						reply = await screen(collapseChatSse(frames.join("")));
-					} catch {
-						policyEvent("block", false);
-					}
-				} else {
+				if (reply === undefined) {
 					policyEvent("block", false);
 				}
 				if (reply) {
@@ -423,9 +445,7 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 		screen,
 		stream,
 		collect,
-		reject() {
-			failed = true;
-		},
+		screenStream,
 		withinLimit(chunk: string) {
 			rawBytes += Buffer.byteLength(chunk);
 			return rawBytes <= MAX_BODY_BYTES;

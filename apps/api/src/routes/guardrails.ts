@@ -135,11 +135,18 @@ async function requireProjectScope(
 	};
 }
 
-/** Stored configs predate later rules; fill them with defaults on read. */
-function normalizeConfig<T extends { systemRules: SystemRulesConfig | null }>(
-	config: T,
-): T & { systemRules: SystemRulesConfig } {
-	return { ...config, systemRules: withDefaultSystemRules(config.systemRules) };
+function configResponse(
+	config: typeof tables.guardrailConfig.$inferSelect,
+	scope: GuardrailScopeContext,
+) {
+	return {
+		...config,
+		systemRules: withDefaultSystemRules(config.systemRules),
+		outputScreening:
+			config.outputScreening && !scope.canSetWebhook
+				? { enabled: config.outputScreening.enabled }
+				: config.outputScreening,
+	};
 }
 
 async function findScopedConfig(scope: GuardrailScopeContext) {
@@ -154,7 +161,7 @@ async function findScopedConfig(scope: GuardrailScopeContext) {
 					projectId: { isNull: true },
 				},
 	});
-	return config ? normalizeConfig(config) : undefined;
+	return config ? configResponse(config, scope) : undefined;
 }
 
 const REDACTABLE_SYSTEM_RULES = new Set(
@@ -567,7 +574,7 @@ async function upsertScopedConfig(
 	// Partial updates merge into the stored rules, so lock the row to keep
 	// concurrent edits of different rules from overwriting each other.
 	return await db.transaction(async (tx) => {
-		const [locked] = await tx
+		const [existing] = await tx
 			.select()
 			.from(tables.guardrailConfig)
 			.where(
@@ -583,7 +590,30 @@ async function upsertScopedConfig(
 			)
 			.for("update")
 			.limit(1);
-		const existing = locked ? normalizeConfig(locked) : undefined;
+		if (
+			scope.projectId &&
+			body.inheritOrganization === false &&
+			existing?.inheritOrganization !== false &&
+			body.outputScreening === undefined
+		) {
+			const [organization] = await tx
+				.select({ outputScreening: tables.guardrailConfig.outputScreening })
+				.from(tables.guardrailConfig)
+				.where(
+					and(
+						eq(tables.guardrailConfig.organizationId, scope.organizationId),
+						isNull(tables.guardrailConfig.projectId),
+					),
+				)
+				.for("share")
+				.limit(1);
+			if (organization?.outputScreening || existing?.outputScreening) {
+				throw new HTTPException(400, {
+					message:
+						"Set outputScreening explicitly when switching to project guardrails. Use null to disable it.",
+				});
+			}
+		}
 
 		const systemRules = withDefaultSystemRules({
 			...(existing?.systemRules ?? defaultSystemRulesConfig),
@@ -619,7 +649,7 @@ async function upsertScopedConfig(
 				})
 				.where(eq(tables.guardrailConfig.id, existing.id))
 				.returning();
-			return normalizeConfig(updated);
+			return configResponse(updated, scope);
 		}
 
 		const [created] = await tx
@@ -639,7 +669,7 @@ async function upsertScopedConfig(
 			})
 			.returning();
 
-		return normalizeConfig(created);
+		return configResponse(created, scope);
 	});
 }
 
@@ -667,7 +697,7 @@ async function resetScopedConfig(scope: GuardrailScopeContext) {
 			.set(guardrailConfigDefaults)
 			.where(eq(tables.guardrailConfig.id, existing.id))
 			.returning();
-		return normalizeConfig(updated);
+		return configResponse(updated, scope);
 	}
 
 	const [created] = await db
@@ -679,7 +709,7 @@ async function resetScopedConfig(scope: GuardrailScopeContext) {
 		})
 		.returning();
 
-	return normalizeConfig(created);
+	return configResponse(created, scope);
 }
 
 // PUT /guardrails/config/:organizationId - Update or create config

@@ -146,7 +146,61 @@ describe("project guardrails API", () => {
 		expect(await (await authed(path)).json()).toBeNull();
 	});
 
+	test("requires a screening choice when overriding a screened organization", async () => {
+		const path = "/guardrails/projects/test-project-id/config";
+		const update = (body: unknown) =>
+			authed(path, { method: "PUT", body: JSON.stringify(body) });
+		const outputScreening = {
+			enabled: true,
+			webhookUrl: "https://policy.example.com/verdict",
+		};
+		await authed("/guardrails/config/test-org-id", {
+			method: "PUT",
+			body: JSON.stringify({ outputScreening }),
+		});
+		expect((await update({ inheritOrganization: false })).status).toBe(400);
+		expect(await (await authed(path)).json()).toBeNull();
+		await update({ enabled: true });
+		expect((await update({ inheritOrganization: false })).status).toBe(400);
+		expect((await (await authed(path)).json()).inheritOrganization).toBe(true);
+		const explicit = await update({
+			inheritOrganization: false,
+			outputScreening: { enabled: true },
+		});
+		expect((await explicit.json()).outputScreening).toEqual({ enabled: true });
+		const reset = await authed(`${path}/reset`, { method: "POST" });
+		expect(await reset.json()).toMatchObject({
+			inheritOrganization: true,
+			outputScreening: null,
+		});
+		const inherited = await authed(
+			"/guardrails/projects/test-project-id/inherited",
+		);
+		expect((await inherited.json()).config.outputScreening).toEqual(
+			outputScreening,
+		);
+		expect(
+			(await update({ inheritOrganization: false, outputScreening: null }))
+				.status,
+		).toBe(200);
+	});
+
 	test("project admins can opt into local screening but not export responses", async () => {
+		const path = "/guardrails/projects/test-project-id";
+		const outputScreening = {
+			enabled: true,
+			webhookUrl: "https://policy.example.com/verdict",
+		};
+		for (const endpoint of [
+			"/guardrails/config/test-org-id",
+			`${path}/config`,
+		]) {
+			const saved = await authed(endpoint, {
+				method: "PUT",
+				body: JSON.stringify({ outputScreening }),
+			});
+			expect((await saved.json()).outputScreening).toEqual(outputScreening);
+		}
 		await db
 			.update(tables.userOrganization)
 			.set({ role: "project_admin" })
@@ -155,6 +209,21 @@ describe("project guardrails API", () => {
 			userOrganizationId: "test-user-org-id",
 			projectId: "test-project-id",
 		});
+		const inherited = await authed(`${path}/inherited`);
+		expect((await inherited.json()).config.outputScreening).toEqual({
+			enabled: true,
+		});
+		const project = await authed(`${path}/config`);
+		expect((await project.json()).outputScreening).toEqual({ enabled: true });
+		const partial = await authed(`${path}/config`, {
+			method: "PUT",
+			body: JSON.stringify({ maxFileSizeMb: 7 }),
+		});
+		expect((await partial.json()).outputScreening).toEqual({ enabled: true });
+		const stored = await db.query.guardrailConfig.findFirst({
+			where: { projectId: { eq: "test-project-id" } },
+		});
+		expect(stored?.outputScreening).toEqual(outputScreening);
 		const update = (webhookUrl?: string) =>
 			authed("/guardrails/projects/test-project-id/config", {
 				method: "PUT",

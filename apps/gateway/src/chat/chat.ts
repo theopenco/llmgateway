@@ -438,6 +438,7 @@ import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
 import { buildOpenAIContentFilterImageInputs } from "./tools/openai-content-filter.js";
 import {
 	blockedOutput,
+	blockedOutputLog,
 	createOutputGuardrail,
 	readScreenedError,
 	readScreenedResponse,
@@ -10169,6 +10170,9 @@ chat.openapi(completions, async (c) => {
 				// last_event_id is already set.
 				const KEEPALIVE_INTERVAL_MS = 15000;
 				const keepaliveInterval = setInterval(() => {
+					if (outputGuard) {
+						return;
+					}
 					writer.write(": ping\n").catch(() => {
 						// Stream likely closed, cleanup will happen via abort handler or finally
 					});
@@ -14415,17 +14419,6 @@ chat.openapi(completions, async (c) => {
 					// Clean up keepalive before any potentially-throwing operations (insertLog, etc.)
 					// clearInterval is idempotent so calling it multiple times is safe
 					clearKeepalive();
-					if (
-						outputGuard &&
-						(streamingError ||
-							canceled ||
-							failedChoice ||
-							streamingToolCalls?.length ||
-							imageByteSize ||
-							outputImageCount)
-					) {
-						outputGuard.reject();
-					}
 
 					if (splitTaggedReasoning && !fullReasoningContent) {
 						const splitContent = splitReasoningFromTaggedContent(fullContent);
@@ -14647,6 +14640,16 @@ chat.openapi(completions, async (c) => {
 						canceled,
 					});
 
+					const streamAllowed = await outputGuard?.screenStream(
+						Boolean(
+							streamingError ||
+							canceled ||
+							failedChoice ||
+							streamingToolCalls?.length ||
+							imageByteSize ||
+							outputImageCount,
+						),
+					);
 					await insertLogEntry({
 						...baseLogEntry,
 						providerKeyId: trackedKeyHealthId ?? null,
@@ -14752,6 +14755,11 @@ chat.openapi(completions, async (c) => {
 						tools,
 						toolResults: streamingToolCalls,
 						toolChoice: tool_choice,
+						...(streamAllowed === false &&
+							!canceled &&
+							!streamingError &&
+							!failedChoice &&
+							blockedOutputLog),
 					});
 
 					// Report key health for the selected token source
@@ -16908,6 +16916,10 @@ chat.openapi(completions, async (c) => {
 		hasError: failedResponse,
 	});
 
+	const screenedReply = await outputGuard?.screen(
+		transformedResponse,
+		failedResponse || !!toolResults?.length || !!images?.length,
+	);
 	await insertLogEntry({
 		...baseLogEntry,
 		providerKeyId: trackedKeyHealthId ?? null,
@@ -16977,6 +16989,7 @@ chat.openapi(completions, async (c) => {
 		tools,
 		toolResults,
 		toolChoice: tool_choice,
+		...(screenedReply === null && !failedResponse && blockedOutputLog),
 	});
 
 	if (!failedResponse) {
@@ -16989,14 +17002,10 @@ chat.openapi(completions, async (c) => {
 	}
 
 	if (outputGuard) {
-		const reply = await outputGuard.screen(
-			transformedResponse,
-			failedResponse || !!toolResults?.length || !!images?.length,
-		);
-		if (!reply) {
+		if (!screenedReply) {
 			return c.json(blockedOutput, 400);
 		}
-		return captureInProcessJson(c, reply) ?? c.json(reply);
+		return captureInProcessJson(c, screenedReply) ?? c.json(screenedReply);
 	}
 
 	if (cachingEnabled && cacheKey && !stream && !failedResponse) {

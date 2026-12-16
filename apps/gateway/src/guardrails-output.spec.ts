@@ -185,6 +185,7 @@ describe("enterprise output screening", () => {
 		expect(JSON.stringify(reply)).not.toContain(marker);
 		expect(reply.usage).toMatchObject(usage);
 		const [log] = await waitForLogs();
+		expect(log.hasError).toBe(false);
 		expect(Number(log.completionTokens)).toBe(20);
 		expect(Number(log.cost)).toBeGreaterThan(0);
 		expect(JSON.stringify(log)).not.toContain(marker);
@@ -217,9 +218,50 @@ describe("enterprise output screening", () => {
 			}
 			expect(hook).not.toHaveBeenCalled();
 			const [log] = await waitForLogs();
+			expect(log).toMatchObject({
+				hasError: true,
+				errorCategory: "guardrail",
+				unifiedFinishReason: "client_error",
+				errorDetails: { statusCode: 400 },
+			});
 			expect(Number(log.completionTokens)).toBe(20);
 			expect(Number(log.cost)).toBeGreaterThan(0);
 			expect(JSON.stringify(log)).not.toContain("violet");
+		},
+	);
+	test.each([false, true])(
+		"records a webhook veto once without losing provider usage (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			const provider = vi
+				.spyOn(mockOpenAIServer, "fetch")
+				.mockImplementation(() =>
+					stream
+						? chunks("Mail orchid@", "example.com")
+						: completion(`Mail ${marker}`),
+				);
+			hook.mockResolvedValueOnce(Response.json({ verdict: "block" }));
+			const response = await request(stream);
+			const body = await response.text();
+			expect(body).toContain("content_policy_violation");
+			expect(body).not.toMatch(/Mail|orchid|example\.com/);
+			expect(provider).toHaveBeenCalledOnce();
+			expect(hook).toHaveBeenCalledOnce();
+			expect(JSON.parse(String(hook.mock.calls[0][1]?.body))).toEqual({
+				stage: "output",
+				choices: ["Mail [EMAIL_REDACTED]"],
+			});
+			const logs = await waitForLogs();
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				hasError: true,
+				errorCategory: "guardrail",
+				unifiedFinishReason: "client_error",
+				errorDetails: { statusCode: 400 },
+			});
+			expect(Number(logs[0].completionTokens)).toBe(20);
+			expect(Number(logs[0].cost)).toBeGreaterThan(0);
+			expect(JSON.stringify(logs)).not.toContain(marker);
 		},
 	);
 	test("screens the joined SSE before any delivery and sends only redacted choices to the webhook", async () => {
@@ -267,6 +309,7 @@ describe("enterprise output screening", () => {
 		expect(raw).not.toMatch(/orchid|example\.com/);
 		expect(raw).toContain('"completion_tokens":20');
 		expect(raw.match(/\[DONE\]/g)).toHaveLength(1);
+		expect((await waitForLogs())[0].hasError).toBe(false);
 	});
 	test("stops tools rather than leaking arguments", async () => {
 		await enable(webhookUrl);
@@ -415,7 +458,13 @@ describe("enterprise output screening", () => {
 				global.gc?.();
 				return response;
 			});
-		expect((await request()).status).toBe(400);
+		const stream = await (await request(true)).text();
+		expect(stream).toContain("content_policy_violation");
+		expect(stream).not.toContain("Hello!");
+		expect((await waitForLogs())[0]).toMatchObject({
+			hasError: true,
+			errorCategory: "guardrail",
+		});
 		expect(hook.mock.calls[0][1]?.signal?.aborted).toBe(true);
 		expect((await request()).status).toBe(400);
 		await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
