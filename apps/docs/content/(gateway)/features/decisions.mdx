@@ -1,6 +1,6 @@
 ---
 title: Decisions
-description: Get typed, probabilistic decisions instead of generated text with the OpenAI-compatible /v1/decisions endpoint
+description: Classify inputs, extract typed values and run one conditional follow-up with /v1/decisions
 icon: SlidersHorizontal
 ---
 
@@ -8,8 +8,9 @@ import { Callout } from "fumadocs-ui/components/callout";
 
 LLMGateway exposes an OpenAI-compatible `/v1/decisions` endpoint for decision
 models: models that read text or media, answer questions you define, and
-return typed answers with calibrated probabilities. There is no free-form text
-in the response — every answer is a value your code can branch on directly.
+return typed answers with calibrated probabilities. For text input, you can
+also [extract values](#typed-extraction) with a chat model or
+[ask a second question](#conditional-follow-up) based on the first answer.
 
 Use it when a model call exists only to make a decision: routing a support
 ticket, scoring a retrieved passage, checking a product photo for damage, or
@@ -142,6 +143,101 @@ curl -X POST "https://api.llmgateway.io/v1/decisions" \
 
 `usage.cost` is what the request was billed in USD (see [Cost Breakdown](/features/cost-breakdown)).
 
+## Typed extraction
+
+To extract values from text, set `model` to a **chat model with JSON Schema
+output**, not a decision model. This gateway extension uses one non-streaming
+chat completion for all the extraction questions. Send a JSON request directly
+to `/v1/decisions` if your SDK only supports native question types.
+
+```json
+{
+	"model": "openai/gpt-4o-mini",
+	"input": "Send 17 red and blue boxes by February 29, 2028.",
+	"questions": [
+		{
+			"type": "integer",
+			"name": "quantity",
+			"instructions": "How many boxes?"
+		},
+		{ "type": "date", "name": "due", "instructions": "When are they due?" },
+		{
+			"type": "list",
+			"items": "text",
+			"name": "colors",
+			"instructions": "Which colors?"
+		}
+	]
+}
+```
+
+Each answer has the requested `type`, `name`, `value` and a `confidence`
+from 0 to 1. For example, the second answer could be
+`{"type":"date","name":"due","value":"2028-02-29","confidence":0.95}`.
+Confidence is the chat model's own estimate, not a calibrated probability.
+
+- `number` accepts finite JSON numbers, `integer` safe integers, `boolean` true or false, `date` a valid `YYYY-MM-DD` calendar date, and `text` 1 to 2,048 characters of nonblank text.
+- `list` requires `items` set to one of those scalar types and accepts up to 32 values. Lists cannot nest.
+- A missing or declined value returns a `refusal` answer. Malformed, truncated or incorrectly typed results fail with HTTP 502, not a coerced value. The model call is still billed.
+
+## Conditional follow-up
+
+Set `follow_up` to run **at most one more decision**. This request first
+checks whether the text describes an order. It extracts the quantity only
+when the probability is at least 0.9.
+
+```json
+{
+	"model": "gpt-6-luna-decisions",
+	"input": "Send 17 red and blue boxes by February 29, 2028.",
+	"questions": [
+		{
+			"type": "predicate",
+			"name": "order",
+			"instructions": "Is this an order?"
+		}
+	],
+	"follow_up": {
+		"when": {
+			"question_index": 0,
+			"metric": "probability",
+			"operator": "gte",
+			"threshold": 0.9
+		},
+		"model": "openai/gpt-4o-mini",
+		"questions": [
+			{
+				"type": "integer",
+				"name": "quantity",
+				"instructions": "How many boxes?"
+			}
+		]
+	}
+}
+```
+
+`question_index` starts at zero. Compare a predicate's `probability` or an
+answer's `confidence` with a `threshold` from 0 to 1 using `lt`, `lte`, `gt`
+or `gte`. A refusal or missing metric does not trigger the second call.
+Omit `follow_up.questions` to repeat the original questions, for example on
+low confidence. The second model sees the original input, not the first
+model's answers. You cannot nest `follow_up`.
+
+Both extensions require a single nonblank input string (up to 65,536
+characters). Each attempt accepts 1 to 16 questions (32,768 characters of
+JSON in total), all native or all extraction. Instructions are limited to
+2,048 characters. Optional names must be unique and at most 128 characters.
+Extraction has a 4,096-token output limit. Both attempts share a deadline of
+at most 90 seconds.
+
+Each attempted model call uses the caller's credentials and access rules and
+is billed separately. Extraction uses normal chat rates, including output.
+`attempts` lists the request ID, model, HTTP status, answers and usage of
+each call in order. Top-level `model` and `answers` describe the last result;
+`usage` totals the attempts. A failed follow-up returns an error with the
+attempts and known usage, not a successful first answer. Without either
+extension, the native response shape is unchanged.
+
 ## OpenAI SDK
 
 Point the client at LLMGateway and call `decisions.create` (OpenAI JavaScript
@@ -240,8 +336,8 @@ The gateway accepts up to 16 images (16 MiB each) and 50 MB of media in total.
 ```
 
 <Callout type="info">
-	Decision models are billed on input tokens only — the input plus every
-	question. There is no output, cache-read or cache-write charge.
+	Native decision models bill for input, including each question. Extraction
+	uses chat pricing instead.
 </Callout>
 
 <Callout type="warn">

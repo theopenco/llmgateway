@@ -25,6 +25,7 @@ const PROXIED_API_ORIGINS: readonly ApiOrigin[] = [
 	"messages",
 	"responses",
 	"images",
+	"decisions",
 	"ai-sdk",
 ];
 

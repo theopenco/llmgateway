@@ -15,6 +15,15 @@ import {
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
+import {
+	decisionConditionSchema,
+	isNativeQuestions,
+	runDecisionFlow,
+} from "./decision-flow.js";
+import {
+	extractionQuestionSchema,
+	extractionAnswerSchema,
+} from "./extraction.js";
 import { toGeminiDecisionRequest } from "./gemini-translation.js";
 import { handleDecisionRequest } from "./handle-decision-request.js";
 import { loadDecisionImage } from "./load-decision-image.js";
@@ -114,16 +123,17 @@ const questionSchema = z
 		predicateQuestionSchema,
 		choiceQuestionSchema,
 		scoreQuestionSchema,
+		...extractionQuestionSchema.options,
 	])
 	.openapi({
 		description:
-			"A typed question: `predicate` (probability a condition is true), `choice` (one option from a set) or `score` (rating across ordered levels).",
+			"Use native predicate, choice and score questions, or extract typed values with a JSON Schema chat model. Do not mix the two groups in one attempt.",
 	});
 
 const decisionRequestSchema = z.object({
 	model: z.string().openapi({
 		description:
-			"ID of the decision model to use, optionally prefixed with a provider (`openai/gpt-6-luna-decisions`, `azure/microsoft-decision-1`, `typesafe/jev-1.14.0`).",
+			"ID of the decision model, optionally prefixed with a provider. For extraction questions, specify a chat model with JSON Schema output instead.",
 		example: "gpt-6-luna-decisions",
 	}),
 	input: z.union([z.string(), z.array(inputMessageSchema)]).openapi({
@@ -135,6 +145,17 @@ const decisionRequestSchema = z.object({
 		description:
 			"Questions to evaluate against the input. Answers come back in the same order, echoing each question's `name`.",
 	}),
+	follow_up: z
+		.strictObject({
+			model: z.string().trim().min(1).max(256),
+			when: decisionConditionSchema,
+			questions: z.array(questionSchema).min(1).max(16).optional(),
+		})
+		.optional()
+		.openapi({
+			description:
+				"Run one separately billed decision on the same text when the condition matches. Omit questions to repeat the original set.",
+		}),
 	safety_identifier: z.string().max(128).nullable().optional().openapi({
 		description:
 			"Opaque end-user identifier stored in log params.safety_identifier. Credits requests use LLM Gateway's fixed per-organization identifier upstream; BYOK requests omit it.",
@@ -169,19 +190,42 @@ const decisionAnswerSchema = z
 	})
 	.passthrough();
 
+export type DecisionFlowRequest = z.infer<typeof decisionRequestSchema>;
+
+const answersSchema = z.array(
+	z.union([decisionAnswerSchema, extractionAnswerSchema]),
+);
+const usageSchema = z
+	.object({
+		input_tokens: z.number().int(),
+		output_tokens: z.number().int(),
+		total_tokens: z.number().int(),
+		...usageCostSchema,
+	})
+	.passthrough();
+
 const decisionResponseSchema = z
 	.object({
 		model: z.string(),
-		answers: z.array(decisionAnswerSchema),
-		usage: z
-			.object({
-				input_tokens: z.number().int(),
-				output_tokens: z.number().int(),
-				total_tokens: z.number().int(),
-				...usageCostSchema,
-			})
-			.passthrough()
-			.optional(),
+		answers: answersSchema,
+		usage: usageSchema.optional(),
+		attempts: z
+			.array(
+				z.object({
+					request_id: z.string(),
+					model: z.string(),
+					status: z.number().int(),
+					answers: answersSchema,
+					usage: usageSchema,
+				}),
+			)
+			.min(1)
+			.max(2)
+			.optional()
+			.openapi({
+				description:
+					"For extraction or a conditional request, each attempt in order. Top-level answers are from the last attempt and usage is cumulative.",
+			}),
 	})
 	.passthrough()
 	.openapi({
@@ -270,7 +314,7 @@ const createDecision = createRoute({
 	operationId: "v1_decisions",
 	summary: "Decisions",
 	description:
-		"Evaluate shared text or media against typed questions and get calibrated predicate, choice and score answers back. OpenAI-compatible API.",
+		"Evaluate shared text or media with a decision model. For text input, optionally extract typed values or run one conditional follow-up.",
 	method: "post",
 	path: "/",
 	security: [
@@ -338,7 +382,11 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 		);
 	}
 
-	const request: DecisionRequestBody = validationResult.data;
+	const { questions } = validationResult.data;
+	if (validationResult.data.follow_up || !isNativeQuestions(questions)) {
+		return await runDecisionFlow(c, requestId, validationResult.data);
+	}
+	const request: DecisionRequestBody = { ...validationResult.data, questions };
 
 	return await handleDecisionRequest(c, {
 		apiOrigin: "decisions",

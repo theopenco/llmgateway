@@ -83,6 +83,17 @@ export async function runDecision(
 		if (!data?.answers) {
 			throw new Error("The model returned no answers. Please try again.");
 		}
+		if (
+			!data.answers.every(
+				(
+					answer,
+					index,
+				): answer is Extract<typeof answer, { type: DecisionAnswer["type"] }> =>
+					answer.type === "refusal" || answer.type === questions[index]?.type,
+			)
+		) {
+			throw new Error("The model returned an unexpected answer type.");
+		}
 		return {
 			modelId,
 			modelName: modelId,
