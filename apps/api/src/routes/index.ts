@@ -35,6 +35,7 @@ import { adminSdk } from "./admin-sdk.js";
 import admin from "./admin.js";
 import { airside } from "./airside.js";
 import { analytics } from "./analytics.js";
+import { appOauth } from "./app-oauth.js";
 import { assistant } from "./assistant.js";
 import { auditLogs } from "./audit-logs.js";
 import { chatPlans } from "./chat-plans.js";
@@ -81,6 +82,9 @@ import { video } from "./video.js";
 import type { ServerTypes } from "@/vars.js";
 
 export const routes = new OpenAPIHono<ServerTypes>();
+
+// Only the consent page requires a browser session. Token exchange uses PKCE.
+routes.route("/app-oauth", appOauth);
 
 // Middleware to verify authentication
 routes.use("/*", async (c, next) => {

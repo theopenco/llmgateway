@@ -32,6 +32,29 @@ each with its own page:
 | [Provider keys](/learn/provider-keys)                 | Bring your own upstream provider credentials so requests bill to your provider account |
 | [Platform secret keys](/features/embeddable-payments) | Mint end-user sessions from your backend when using the Payments SDK (`sk_…`)          |
 
+## Authorize a third-party app
+
+An operator can register a server-side web app to use **one model** without asking a user to paste an API key. This is a separate authorization server from MCP and the CLI. It is off by default.
+
+### Register an app
+
+Set `APP_OAUTH_CLIENTS` on both the management API and gateway to the same JSON array. Each entry has a unique `id` (letters, digits, `_` or `-`), a display `name`, `redirectUris` (one to eight exact HTTPS callback URLs) and a `model` (a concrete `provider/model` with text output from the [catalogue](https://llmgateway.io/models)). Use canonical URLs without credentials, wildcards, queries or fragments. Only register callbacks you have verified the app controls; never register an open redirect. Set `API_URL` to the public management API origin and `UI_URL` to the dashboard origin.
+
+### Request access
+
+1. On your server, generate independent random 32-byte values for `state` and `code_verifier`, encoded as unpadded base64url. Bind both to this browser session. Compute `code_challenge` as the unpadded base64url SHA-256 digest of the verifier's ASCII bytes.
+2. Navigate the browser to `GET /app-oauth/authorize` on the management API (hosted: `https://internal.llmgateway.io`). URL-encode `response_type=code`, `client_id`, `redirect_uri`, `scope=inference:chat`, `state`, `code_challenge` and `code_challenge_method=S256`. Do not send a project ID or the verifier.
+3. A signed-in, email-verified organization owner chooses an active credits or hybrid project and allows or denies the request. The consent form expires after five minutes. Your callback receives `state` and either `code` or `error=access_denied`. Verify and consume the stored state before proceeding. Keep callback parameters out of logs and redirect to a clean URL.
+4. Within two minutes, `POST /app-oauth/token` from your server as `application/x-www-form-urlencoded` with `grant_type=authorization_code`, the same `client_id` and `redirect_uri`, `code` and `code_verifier`. A code is single-use, including on a failed verifier check. The JSON response contains `access_token`, `token_type=Bearer`, `scope` and `expires_in` in seconds. There is no refresh token.
+
+### Use or revoke access
+
+Send `Authorization: Bearer <access_token>` from your server directly to `POST /v1/chat/completions` on the gateway. Use uncompressed JSON up to 16 KiB with the registered `model`, 1–32 plain-text `messages` (`system`, `user` or `assistant` with string `content`) and `max_tokens` from 1 to 1024. Only `stream` and `temperature` are optional. Browser origins, session headers, tools, stored prompts, other endpoints and `x-api-key` are not supported.
+
+Each approval issues a dedicated key on exchange and counts toward normal key limits. The app can submit at most 10 requests in 15 minutes. Failed attempts after scope validation count. Actual usage bills the selected project's organization credits, never its provider keys. The key stops accepting requests at USD 1 in recorded spend; settlement can lag and in-flight requests may exceed this threshold. Project, member, IAM and organization policies still apply.
+
+To disconnect, delete the corresponding **OAuth:** key under **API Keys**, or have the app send a form-encoded `POST /app-oauth/revoke` with `client_id` and `token` on the management API. Removing a registration from the gateway also stops new requests. Access requires fresh consent after expiry.
+
 ## Enterprise compliance policies
 
 Owners and admins can open a key’s **Compliance** action to configure [provider compliance requirements](/features/compliance#api-key-policies), headquarters restrictions, and provider/model lists. Key policies can narrow access but never relax enabled organization policies or bypass IAM rules. They also work independently when organization policies are disabled.

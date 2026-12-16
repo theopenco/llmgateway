@@ -92,7 +92,9 @@ export async function orgRateLimitMiddleware(
 		return await next();
 	}
 
-	const organizationId = await resolveOrganizationIdForToken(token);
+	const organizationId =
+		c.get("appGrant")?.project.organizationId ??
+		(await resolveOrganizationIdForToken(token));
 	if (!organizationId) {
 		return await next();
 	}

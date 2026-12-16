@@ -1258,7 +1258,13 @@ export async function createApiKeyForProject(
 	projectId: string,
 	userId: string,
 	input: CreateApiKeyInput,
-	options: { skipAccessCheck?: boolean } = {},
+	options: {
+		skipAccessCheck?: boolean;
+		appGrant?: Omit<
+			typeof tables.appOauthGrant.$inferInsert,
+			"apiKeyId" | "keyHash" | "projectId" | "userId"
+		>;
+	} = {},
 ) {
 	const {
 		description,
@@ -1410,21 +1416,35 @@ export async function createApiKeyForProject(
 
 	const token = generateApiKeyToken();
 
-	const [apiKey] = await cdb
-		.insert(tables.apiKey)
-		.values({
-			...hashApiKeyForStorage(token),
-			projectId,
-			description,
-			usageLimit,
-			periodUsageLimit,
-			periodUsageDurationValue,
-			periodUsageDurationUnit,
-			expiresAt,
-			createdBy: userId,
-			providerCompliancePolicy: input.providerCompliancePolicy ?? null,
-		})
-		.returning();
+	const keyValues = {
+		...hashApiKeyForStorage(token),
+		projectId,
+		description,
+		usageLimit,
+		periodUsageLimit,
+		periodUsageDurationValue,
+		periodUsageDurationUnit,
+		expiresAt,
+		createdBy: userId,
+		providerCompliancePolicy: input.providerCompliancePolicy ?? null,
+	};
+	const grant = options.appGrant;
+	const [apiKey] = grant
+		? await cdb.transaction(async (tx) => {
+				const keys = await tx
+					.insert(tables.apiKey)
+					.values(keyValues)
+					.returning();
+				await tx.insert(tables.appOauthGrant).values({
+					...grant,
+					apiKeyId: keys[0].id,
+					keyHash: keyValues.tokenHash,
+					projectId,
+					userId,
+				});
+				return keys;
+			})
+		: await cdb.insert(tables.apiKey).values(keyValues).returning();
 
 	await logAuditEvent({
 		organizationId: project.organization.id,

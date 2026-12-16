@@ -2239,6 +2239,24 @@ export const apiKey = snakeCase.table(
 	],
 );
 
+export const appOauthGrant = snakeCase.table("app_oauth_grant", {
+	apiKeyId: text()
+		.primaryKey()
+		.references(() => apiKey.id, { onDelete: "cascade" }),
+	keyHash: text().notNull(),
+	accessTokenHash: text().notNull().unique(),
+	clientId: text().notNull(),
+	redirectUri: text().notNull(),
+	scope: text().notNull(),
+	model: text().notNull(),
+	projectId: text().notNull(),
+	organizationId: text().notNull(),
+	userId: text().notNull(),
+	membershipId: text().notNull(),
+	expiresAt: timestamp().notNull(),
+	requestsRemaining: integer().notNull(),
+});
+
 export const IAM_RULE_TYPES = [
 	"allow_models",
 	"deny_models",

@@ -55,6 +55,7 @@ import { withManagedKeySelection } from "./lib/managed-key-selection.js";
 import { ProviderKeyRateLimitError } from "./lib/provider-key-rate-limit.js";
 import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
+import { appOauthMiddleware } from "./middleware/app-oauth.js";
 import { corsMiddleware } from "./middleware/cors.js";
 import { euRegionMiddleware } from "./middleware/eu-region.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
@@ -145,6 +146,7 @@ app.use("*", euRegionMiddleware);
 // Access-Control-* headers browser clients need to surface the 529, and
 // before the org limiter so pod protection costs no Redis/DB lookups.
 app.use("*", backpressureMiddleware);
+app.use("*", appOauthMiddleware);
 app.use("*", rejectionLogMiddleware);
 
 // Per-organization, per-path rate limiting plus the per-org in-flight

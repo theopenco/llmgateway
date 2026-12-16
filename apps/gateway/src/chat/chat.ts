@@ -2722,7 +2722,7 @@ chat.openapi(completions, async (c) => {
 	// We need to fetch these early to check coding model restrictions before capability checks
 	const token = extractApiToken(c);
 
-	const apiKey = await findApiKeyByToken(token);
+	const apiKey = c.get("appGrant")?.apiKey ?? (await findApiKeyByToken(token));
 
 	if (!apiKey) {
 		throw new HTTPException(401, {
@@ -2914,7 +2914,7 @@ chat.openapi(completions, async (c) => {
 		free_models_only || endUserWallet?.mode === "test";
 
 	// Get the project to determine mode for routing decisions
-	let project = initialProject;
+	let project = c.get("appGrant")?.project ?? initialProject;
 
 	if (!project) {
 		throw new HTTPException(500, {

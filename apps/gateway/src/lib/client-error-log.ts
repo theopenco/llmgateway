@@ -15,6 +15,7 @@ import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 
+import type { ServerTypes } from "@/vars.js";
 import type { ApiOrigin, LogErrorCategory } from "@llmgateway/db";
 import type { Context } from "hono";
 
@@ -87,17 +88,19 @@ interface ClientErrorRequest {
 
 async function resolveLogContext(
 	token: string | null | undefined,
+	appGrant?: ServerTypes["Variables"]["appGrant"],
 ): Promise<ClientErrorLogContext | null> {
 	if (!token) {
 		return null;
 	}
 
-	const apiKey = await findApiKeyByToken(token);
+	const apiKey = appGrant?.apiKey ?? (await findApiKeyByToken(token));
 	if (!apiKey) {
 		return null;
 	}
 
-	const project = await findProjectById(apiKey.projectId);
+	const project =
+		appGrant?.project ?? (await findProjectById(apiKey.projectId));
 	if (!project) {
 		return null;
 	}
@@ -249,11 +252,14 @@ async function writeClientErrorLog(
  * normal logging flow. Logging failures never mask the original rejection.
  */
 export async function logGatewayClientError(
-	c: Context,
+	c: Context<ServerTypes>,
 	options: LogGatewayClientErrorOptions,
 ): Promise<void> {
 	try {
-		const logContext = await resolveLogContext(parseApiToken(c));
+		const logContext = await resolveLogContext(
+			parseApiToken(c),
+			c.get("appGrant"),
+		);
 		if (!logContext) {
 			return;
 		}
