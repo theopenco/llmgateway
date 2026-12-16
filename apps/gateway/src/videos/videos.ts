@@ -6577,16 +6577,19 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						startedAt,
 					});
 				}
+				const blockedSafetyIdentifier =
+					error instanceof HTTPException &&
+					error.cause === SAFETY_IDENTIFIER_BLOCKED_CODE;
 				const retryErrorType =
 					statusCode === 0
 						? "network_error"
 						: getFinishReasonFromError(
 								statusCode,
-								error instanceof HTTPException
-									? error.cause === SAFETY_IDENTIFIER_BLOCKED_CODE
-										? SAFETY_IDENTIFIER_BLOCKED_CODE
-										: error.message
-									: undefined,
+								blockedSafetyIdentifier
+									? SAFETY_IDENTIFIER_BLOCKED_CODE
+									: error instanceof HTTPException
+										? error.message
+										: undefined,
 							);
 				routingAttempts.push({
 					provider: selectedProviderContext.providerId,
@@ -6603,10 +6606,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				}
 				// Another key of the same provider first: a revoked or misconfigured
 				// credential fails on its own. A fal-ai submission that was not
-				// rejected outright may already have been charged.
+				// rejected outright may already have been charged. A blocked safety
+				// identifier is never rotated: another key would evade the block.
 				const rotateKey =
 					selectedProviderContext.providerId === "fal-ai"
-						? statusCode === 401 || statusCode === 403
+						? !blockedSafetyIdentifier &&
+							(statusCode === 401 || statusCode === 403)
 						: shouldRetryAlternateKey(
 								retryErrorType,
 								statusCode,

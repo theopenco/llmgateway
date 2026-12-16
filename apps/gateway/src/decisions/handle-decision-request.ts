@@ -68,6 +68,10 @@ import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
+import {
+	hasBlockedSafetyIdentifierError,
+	reportBlockedSafetyIdentifier,
+} from "@/lib/safety-identifier-errors.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -1174,6 +1178,16 @@ export async function handleDecisionRequest(
 				}
 
 				const finishReason = getFinishReasonFromError(status, upstreamText);
+				if (hasBlockedSafetyIdentifierError(upstreamText)) {
+					reportBlockedSafetyIdentifier({
+						organizationId: project.organizationId,
+						projectId: project.id,
+						apiKeyId: apiKey.id,
+						requestId,
+						usedProvider: providerId,
+						usedModel: upstreamModel,
+					});
+				}
 				const nextAttempt = shouldRetryAlternateKey(
 					finishReason,
 					status,
