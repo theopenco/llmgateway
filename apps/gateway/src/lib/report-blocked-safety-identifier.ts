@@ -55,8 +55,11 @@ export function reportBlockedSafetyIdentifier(
 			provider: context.usedProvider,
 			model: context.usedModel,
 		}).catch((error: unknown) => {
-			// Let the next blocked request try again.
-			lastReviewCaseAt.delete(context.organizationId);
+			// Let the next blocked request try again, unless a newer write
+			// already opened another window.
+			if (lastReviewCaseAt.get(context.organizationId) === now) {
+				lastReviewCaseAt.delete(context.organizationId);
+			}
 			logger.error("Failed to open a blocked safety identifier review case", {
 				organizationId: context.organizationId,
 				requestId: context.requestId,

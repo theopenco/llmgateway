@@ -39,7 +39,9 @@ describe("blocked safety identifier", () => {
 		}
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		// Detached review writes must land before the harness reseeds.
+		expect(await waitForPendingWork(5000)).toBe(0);
 		vi.restoreAllMocks();
 		for (const key of envKeys) {
 			const value = previousEnv[key];
