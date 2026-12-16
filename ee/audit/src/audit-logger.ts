@@ -1,5 +1,6 @@
 import {
 	auditLog,
+	type AbuseReportAuditMetadata,
 	db,
 	platformAuditLog,
 	type AuditLogAction,
@@ -48,7 +49,10 @@ export interface LogPlatformAuditEventParams {
 	action: PlatformAuditLogAction;
 	resourceType: string;
 	resourceId?: string;
-	metadata: FlaggedPayloadAuditMetadata | LegalHoldAuditMetadata;
+	metadata:
+		| FlaggedPayloadAuditMetadata
+		| LegalHoldAuditMetadata
+		| AbuseReportAuditMetadata;
 }
 
 /**

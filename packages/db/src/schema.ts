@@ -35,6 +35,10 @@ import type {
 	ProviderCompliancePolicy,
 } from "@llmgateway/models";
 import type {
+	AbuseReportCategory,
+	AbuseReportStatus,
+} from "@llmgateway/shared/abuse-report";
+import type {
 	DecisionAnswer,
 	DecisionInputImage,
 	DecisionQuestion,
@@ -1160,6 +1164,40 @@ export const enterpriseContactSubmission = snakeCase.table(
 		check(
 			"enterprise_contact_submission_deployment_check",
 			sql`${table.deployment} IS NULL OR ${table.deployment} IN ('self_host', 'cloud', 'not_sure')`,
+		),
+	],
+);
+
+/** Public abuse reports from `/report-abuse`, triaged in the admin queue. */
+export const abuseReport = snakeCase.table(
+	"abuse_report",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		category: text().$type<AbuseReportCategory>().notNull(),
+		description: text().notNull(),
+		requestId: text(),
+		apiKeyPrefix: text(),
+		url: text(),
+		reporterEmail: text(),
+		ipAddress: text(),
+		userAgent: text(),
+		// When the abuse inbox was emailed; NULL if the notification failed.
+		notifiedAt: timestamp(),
+		status: text().$type<AbuseReportStatus>().notNull().default("new"),
+		notes: text(),
+		updatedByUserId: text().references(() => user.id, {
+			onDelete: "set null",
+		}),
+	},
+	(table) => [
+		index("abuse_report_status_created_at_idx").on(
+			table.status,
+			table.createdAt,
 		),
 	],
 );
@@ -5483,6 +5521,10 @@ export const platformAuditLogActions = [
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
 	"content_filter_flagged_payload.report",
+	// Trust & safety triage of public abuse reports.
+	"abuse_report.list",
+	"abuse_report.view",
+	"abuse_report.update",
 	// Legal hold placed or extended on an organization by a platform admin.
 	"organization.legal_hold.extend",
 ] as const;
@@ -5520,6 +5562,14 @@ export interface LegalHoldAuditMetadata {
 	reason: string;
 }
 
+/** Metadata of an `abuse_report.*` entry. */
+export interface AbuseReportAuditMetadata {
+	actorEmail: string;
+	filters?: Record<string, string | number | boolean>;
+	status?: AbuseReportStatus;
+	notesChanged?: boolean;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -5538,6 +5588,7 @@ export const platformAuditLog = snakeCase.table(
 			| ProviderKeyModelSyncMetadata
 			| FlaggedPayloadAuditMetadata
 			| LegalHoldAuditMetadata
+			| AbuseReportAuditMetadata
 		>(),
 	},
 	(table) => [

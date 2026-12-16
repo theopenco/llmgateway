@@ -3190,6 +3190,17 @@ describe("videos", () => {
 							authorization: req.headers.authorization,
 							body: JSON.parse(body),
 						});
+						if (req.headers.authorization?.includes("blocked")) {
+							res.statusCode = 403;
+							res.end(
+								JSON.stringify({
+									code: "identifier_blocked",
+									message: "Request rejected",
+									request_id: "mock-request",
+								}),
+							);
+							return;
+						}
 						if (req.headers.authorization?.includes("revoked")) {
 							res.statusCode = 401;
 							res.end(
@@ -3435,6 +3446,40 @@ describe("videos", () => {
 					[401, false],
 					[200, true],
 				]);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("does not retry a blocked safety identifier on the next key", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				await harness.setProjectMode("credits");
+				await cdb.insert(tables.providerKey).values(
+					["blocked", "live"].map((name, sortOrder) => ({
+						id: `managed-alibaba-${name}`,
+						provider: "alibaba",
+						...encryptProviderKeyForStorage(
+							`alibaba-${name}-token`,
+							`managed-alibaba-${name}`,
+							null,
+						),
+						managed: true,
+						organizationId: null,
+						region: "singapore",
+						sortOrder,
+						config: { baseUrl: mock.url },
+					})),
+				);
+
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 2,
+				});
+				expect(res.status).toBe(403);
+				expect(await res.text()).toContain("safety identifier");
+				expect(mock.requests).toHaveLength(1);
 			} finally {
 				await mock.close();
 			}
