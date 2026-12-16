@@ -19,6 +19,7 @@ import type { ContentFilterSettings } from "@llmgateway/shared";
 
 const MODERATION_URL = "https://api.openai.com/v1/moderations";
 const IMAGE = "data:image/png;base64,aGVsbG8=";
+const MARKUP = "data:image/png;base64,bWFya3Vw";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const YEAR_MS = 365 * DAY_MS;
 
@@ -36,6 +37,7 @@ describe("low-trust sexual image policy", () => {
 	let previousContentFilterMode: string | undefined;
 	let textScores: Record<string, number> = {};
 	let imageScores: Record<string, number> = {};
+	let markupScores: Record<string, number> = {};
 	let moderationCalls = 0;
 
 	beforeEach(async () => {
@@ -47,6 +49,7 @@ describe("low-trust sexual image policy", () => {
 		delete process.env.LLM_CONTENT_FILTER_MODE;
 		textScores = {};
 		imageScores = {};
+		markupScores = {};
 		moderationCalls = 0;
 
 		await db.insert(tables.apiKey).values({
@@ -78,13 +81,19 @@ describe("low-trust sexual image policy", () => {
 				moderationCalls += 1;
 				const body = JSON.parse(String(init?.body)) as { input: unknown };
 				const inputs = Array.isArray(body.input) ? body.input : [body.input];
-				const image = JSON.stringify(body.input).includes("image_url");
+				const serialized = JSON.stringify(body.input);
+				const image = serialized.includes("image_url");
+				const scores = !image
+					? textScores
+					: serialized.includes(MARKUP)
+						? markupScores
+						: imageScores;
 				return Response.json({
 					id: "modr-low-trust",
 					model: "omni-moderation-latest",
 					results: (image ? [inputs[0]] : inputs).map(() => ({
 						flagged: false,
-						category_scores: image ? imageScores : textScores,
+						category_scores: scores,
 					})),
 				});
 			}
@@ -353,6 +362,23 @@ describe("low-trust sexual image policy", () => {
 		expect(await evaluation(requestId)).toMatchObject({
 			matchedGroups: ["csam"],
 			lowTrustImageBlock: { trigger: "image_prompt_minors", score: 0.2 },
+		});
+	});
+
+	test("blocks an image edit on its markup image", async () => {
+		markupScores = { sexual: 0.7 };
+		const requestId = randomUUID();
+		const res = await post("/v1/images/edits", requestId, {
+			model: "openai/gpt-image-2",
+			prompt: "Make it blue",
+			images: [{ image_url: IMAGE }],
+			markup: { image_url: MARKUP },
+		});
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.data).toEqual([]);
+		expect(await evaluation(requestId)).toMatchObject({
+			lowTrustImageBlock: { trigger: "image_input", score: 0.7 },
 		});
 	});
 

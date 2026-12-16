@@ -7964,6 +7964,21 @@ chat.openapi(completions, async (c) => {
 	if (routingMetadata && eligibleProviderKeys) {
 		routingMetadata = { ...routingMetadata, eligibleProviderKeys };
 	}
+	// An edit's markup image is sent beside the messages; screen it with them.
+	const contentFilterMessages: BaseMessage[] = image_config?.markup
+		? [
+				...(messages as BaseMessage[]),
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: image_config.markup.image_url },
+						},
+					],
+				},
+			]
+		: (messages as BaseMessage[]);
 	const tieredContentFilterPlan = await resolveTieredContentFilterPlan(
 		organization,
 		usedProvider,
@@ -7971,8 +7986,7 @@ chat.openapi(completions, async (c) => {
 		undefined,
 		{
 			hasImageInput:
-				buildOpenAIContentFilterImageInputs(messages as BaseMessage[]).length >
-				0,
+				buildOpenAIContentFilterImageInputs(contentFilterMessages).length > 0,
 			generatesImages:
 				isImageGeneration ||
 				((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
@@ -7983,7 +7997,7 @@ chat.openapi(completions, async (c) => {
 	if (tieredContentFilterPlan) {
 		const started = await startTieredContentFilter({
 			plan: tieredContentFilterPlan,
-			messages: messages as BaseMessage[],
+			messages: contentFilterMessages,
 			context: contentFilterContext,
 			signal: c.req.raw.signal,
 			imagesAllowed: openAiContentFilterAllowed,

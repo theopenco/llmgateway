@@ -174,14 +174,14 @@ const LOW_TRUST_FIELDS: {
 		label: "or lifetime spend below ($)",
 		min: 0,
 		max: Number.MAX_SAFE_INTEGER,
-		step: "0.01",
+		step: "any",
 	},
 	{
 		key: "sexualThreshold",
 		label: "Block at OpenAI sexual ≥",
 		min: 0.1,
 		max: 1,
-		step: "0.01",
+		step: "any",
 	},
 ];
 
@@ -302,6 +302,11 @@ export function ContentFilterSettingsForm({
 	const [lowTrustEnabled, setLowTrustEnabled] = useState(
 		settings.lowTrustSexualImages.enabled,
 	);
+	// Last saved policy, so a save with the policy off keeps its numbers even
+	// before the page refreshes.
+	const [savedLowTrust, setSavedLowTrust] = useState(
+		settings.lowTrustSexualImages,
+	);
 	const [lowTrustValues, setLowTrustValues] = useState<
 		Record<LowTrustNumberField, string>
 	>(() => {
@@ -415,7 +420,7 @@ export function ContentFilterSettingsForm({
 		for (const field of LOW_TRUST_FIELDS) {
 			// Disabled fields keep their stored values.
 			if (!lowTrustEnabled) {
-				lowTrustNumbers[field.key] = settings.lowTrustSexualImages[field.key];
+				lowTrustNumbers[field.key] = savedLowTrust[field.key];
 				continue;
 			}
 			const raw = lowTrustValues[field.key];
@@ -450,6 +455,7 @@ export function ContentFilterSettingsForm({
 		const options = {
 			onSuccess: () => {
 				setEnforceEnterprise(savedEnforceEnterprise);
+				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
 				router.refresh();
 			},
