@@ -1,6 +1,8 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { waitForPendingWork } from "@/lib/pending-work.js";
+import { resetBlockedSafetyIdentifierReports } from "@/lib/report-blocked-safety-identifier.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
 	getOrganizationSafetyIdentifier,
@@ -200,6 +202,59 @@ describe("decisions", () => {
 		expect(log?.upstreamRequest).toBeDefined();
 		expect(log?.upstreamRequest).not.toHaveProperty("safety_identifier");
 	});
+
+	// The Azure decisions body carries no identifier, so its block is not one.
+	test.each([
+		["openai", 1],
+		["azure", 0],
+	] as const)(
+		"a blocked identifier on a %s platform credential opens %i review cases",
+		async (provider, expected) => {
+			resetBlockedSafetyIdentifierReports();
+			await seedApiKey(`decisions-blocked-${provider}`);
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				id: `managed-decisions-blocked-${provider}`,
+				provider,
+				...encryptProviderKeyForStorage(
+					`${provider}-token`,
+					`managed-decisions-blocked-${provider}`,
+					null,
+				),
+				managed: true,
+				organizationId: null,
+				config: { baseUrl: harness.mockServerUrl },
+			});
+			const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
+				async () =>
+					new Response(
+						JSON.stringify({
+							error: {
+								message: "Identifier blocked",
+								type: "invalid_request_error",
+								code: "identifier_blocked",
+							},
+						}),
+						{ status: 403, headers: { "Content-Type": "application/json" } },
+					),
+			);
+			try {
+				const res = await postDecision(`decisions-blocked-${provider}`, {
+					model: `${provider}/gpt-6-luna-decisions`,
+					input: "Billing question.",
+					questions: QUESTIONS,
+				});
+				expect(res.status).toBe(403);
+				expect(fetch).toHaveBeenCalledTimes(1);
+			} finally {
+				fetch.mockRestore();
+			}
+			await waitForPendingWork(5000);
+			expect(await db.select().from(tables.childSafetyReviewCase)).toHaveLength(
+				expected,
+			);
+		},
+	);
 
 	test("Gemini Decision keeps boolean and string choices distinct in both directions", async () => {
 		await seedApiKey("mixed-values");

@@ -1174,6 +1174,10 @@ export async function handleDecisionRequest(
 						requestId,
 						usedProvider: providerId,
 						usedModel: upstreamModel,
+						// Only some carriers get the identifier in the body.
+						sentSafetyIdentifier:
+							!attempt.providerKey &&
+							attempt.requestBody.safety_identifier !== undefined,
 					});
 				}
 				const nextAttempt = shouldRetryAlternateKey(

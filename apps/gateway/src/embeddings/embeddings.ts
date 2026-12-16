@@ -1510,6 +1510,12 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 						requestId,
 						usedProvider: providerId,
 						usedModel: upstreamModel,
+						sentSafetyIdentifier:
+							!attempt.providerKey &&
+							forwardedSafetyIdentifier(
+								attempt.managedKey,
+								safetyIdentifier,
+							) !== undefined,
 					});
 				}
 				const nextAttempt = shouldRetryAlternateKey(
