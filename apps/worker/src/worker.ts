@@ -1400,6 +1400,7 @@ export async function batchProcessLogs(): Promise<number> {
 			const orgCosts = new Map<string, OrgCostBuckets>();
 			const apiKeyEvents = new Map<string, ApiKeyUsageEvent[]>();
 			const keyUsageLogIds: string[] = [];
+			const keyUsageLogTimes: string[] = [];
 			const endUserSessionEvents = new Map<string, ApiKeyUsageEvent[]>();
 			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
@@ -1570,6 +1571,7 @@ export async function batchProcessLogs(): Promise<number> {
 						existingEvents.push(usageEvent);
 						apiKeyEvents.set(row.api_key_id, existingEvents);
 						keyUsageLogIds.push(row.id);
+						keyUsageLogTimes.push(row.created_at.toISOString());
 					}
 
 					// LLM SDK: end-user session traffic debits the wallet, not
@@ -2128,6 +2130,21 @@ export async function batchProcessLogs(): Promise<number> {
 
 				// Transfer pending chat spend to key usage in the same commit.
 				const hold = tables.chatBudgetHold;
+				// Attribute recurring spend to the same hour as the hourly rollup,
+				// not when a long stream started or the queue accepted the log.
+				await tx
+					.update(hold)
+					.set({ settledAt: sql`billed.logged_at` })
+					.from(
+						sql`unnest(${sql.param(keyUsageLogIds)}::text[], ${sql.param(keyUsageLogTimes)}::timestamp[]) as billed(id, logged_at)`,
+					)
+					.where(
+						and(
+							eq(hold.scope, "period"),
+							sql`${hold.logId} = billed.id`,
+							sql`${hold.apiKeyId} = ANY(${sql.param(apiKeyIds)}::text[])`,
+						),
+					);
 				await tx
 					.delete(hold)
 					.where(

@@ -3172,7 +3172,7 @@ chat.openapi(completions, async (c) => {
 						userAgent,
 						image_config,
 					),
-					...(logIdOverride ? { id: logIdOverride } : {}),
+					id: finalLogId,
 					apiOrigin,
 					sessionId: sessionId ?? null,
 					content: null,
@@ -10750,6 +10750,7 @@ chat.openapi(completions, async (c) => {
 							routingCfg,
 						);
 
+						streamBudget?.markDispatched();
 						res = await fetchProvider(
 							url,
 							{
@@ -15181,6 +15182,7 @@ chat.openapi(completions, async (c) => {
 				forwardedServiceTier,
 			);
 
+			requestBudget?.markDispatched();
 			res = await fetchProvider(
 				url,
 				{

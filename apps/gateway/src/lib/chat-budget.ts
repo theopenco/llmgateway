@@ -137,8 +137,13 @@ async function checkSpend(
 		from ${apiKeyHourlyStats} where ${apiKeyHourlyStats.apiKeyId} = ${apiKey.id}
 		and ${apiKeyHourlyStats.hourTimestamp} >= ${start}), 0)`
 		: sql`${apiKey.usage}`;
+	// Only the worker knows the log hour. In-flight and queued costs can still
+	// land in this window even when the reservation started in an earlier one.
+	const window = start
+		? sql`and (${chatBudgetHold.settledAt} is null or ${chatBudgetHold.settledAt} >= ${start})`
+		: sql``;
 	const pending = sql`coalesce((select sum(${chatBudgetHold.amount}) from ${chatBudgetHold}
-		where ${chatBudgetHold.apiKeyId} = ${apiKey.id} and ${chatBudgetHold.scope} = ${start ? "period" : "lifetime"}), 0)`;
+		where ${chatBudgetHold.apiKeyId} = ${apiKey.id} and ${chatBudgetHold.scope} = ${start ? "period" : "lifetime"} ${window}), 0)`;
 	const [row] = await tx
 		.select({ spend: sql<string>`sum(${usage} + ${pending})` })
 		.from(apiKey)
@@ -180,6 +185,7 @@ async function reserve(
 	attempt: ChatBudgetAttempt | null,
 ) {
 	return await db.transaction(async (tx) => {
+		await tx.execute(sql`set local statement_timeout = '2s'`);
 		// Always lock in member, project order. A caller can use different keys
 		// or projects and two members can spend from the same project.
 		await tx.execute(
@@ -188,7 +194,6 @@ async function reserve(
 		await tx.execute(
 			sql`select pg_advisory_xact_lock(hashtext('chat-project'), hashtext(${principal.projectId}))`,
 		);
-		await tx.execute(sql`set local statement_timeout = '2s'`);
 		const limits = await policies(tx, principal);
 		if (!limits.length) {
 			return false;
@@ -273,28 +278,32 @@ export function createChatBudget(
 		eq(chatBudgetHold.apiKeyId, key.id),
 		isNull(chatBudgetHold.settledAt),
 	);
-	let held = false;
+	let state: "idle" | "reserved" | "dispatched" | "releasing" = "idle";
 	async function release() {
-		if (!held) {
-			return;
-		}
-		held = false;
-		try {
-			await db.delete(chatBudgetHold).where(active);
-		} catch (error) {
-			logger.error("Failed to release chat budget hold", toError(error), {
-				organizationId,
-				logId,
-			});
+		state = "releasing";
+		for (let attempt = 1; attempt <= 2; attempt++) {
+			try {
+				await db.delete(chatBudgetHold).where(active);
+				state = "idle";
+				return;
+			} catch (error) {
+				logger.error("Failed to release chat budget hold", toError(error), {
+					organizationId,
+					logId,
+					attempt,
+				});
+			}
 		}
 	}
 	return {
 		async reserve(attempt: ChatBudgetAttempt | null) {
-			if (held) {
-				return;
-			}
 			try {
-				held = await reserve(principal, logId, attempt);
+				if (state !== "idle") {
+					throw new Error("Previous chat budget hold unresolved");
+				}
+				if (await reserve(principal, logId, attempt)) {
+					state = "reserved";
+				}
 			} catch (error) {
 				if (!(error instanceof CodedHTTPException)) {
 					logger.error("Strict chat budget unavailable", toError(error), {
@@ -318,10 +327,16 @@ export function createChatBudget(
 				throw rejection;
 			}
 		},
+		markDispatched() {
+			if (state === "reserved") {
+				state = "dispatched";
+			}
+		},
 		async settle(log: LogInsertData) {
-			if (!held) {
+			if (state !== "reserved" && state !== "dispatched") {
 				return;
 			}
+			state = "idle";
 			const cost = log.billingCost ?? log.cost ?? null;
 			if (
 				log.cached ||
@@ -337,21 +352,20 @@ export function createChatBudget(
 			}
 			// Never release a possibly billed attempt, even if publishing the log
 			// fails or a client disconnects while its billing tail runs.
-			held = false;
 			try {
 				const amount = cost === null ? null : new Decimal(cost);
 				if (!amount || !amount.isFinite() || amount.isNegative() || !log.id) {
 					throw new Error("Missing or invalid chat cost");
 				}
 				if (amount.isZero()) {
-					await db.delete(chatBudgetHold).where(active);
+					await release();
 				} else {
 					await db
 						.update(chatBudgetHold)
 						.set({
 							logId: log.id,
 							amount: amount.toString(),
-							settledAt: new Date(),
+							settledAt: sql`case when ${chatBudgetHold.scope} = 'lifetime' then now() end`,
 						})
 						.where(active);
 				}
@@ -363,6 +377,10 @@ export function createChatBudget(
 				);
 			}
 		},
-		[Symbol.asyncDispose]: release,
+		async [Symbol.asyncDispose]() {
+			if (state === "reserved" || state === "releasing") {
+				await release();
+			}
+		},
 	};
 }
