@@ -8002,7 +8002,8 @@ chat.openapi(completions, async (c) => {
 			signal: c.req.raw.signal,
 			imagesAllowed: openAiContentFilterAllowed,
 			classifierAllowed: contentFilterClassifierAllowed,
-			existing: envContentFilterResult,
+			// The env filter never saw the markup image.
+			existing: image_config?.markup ? null : envContentFilterResult,
 			origin: {
 				endpoint: "chat",
 				model: usedInternalModel,
