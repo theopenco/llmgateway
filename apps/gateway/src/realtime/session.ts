@@ -4,7 +4,7 @@ import { WebSocket } from "ws";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 
-import { isVaultProviderKey, redactToken } from "@llmgateway/actions";
+import { isVaultProviderKey, redactVaultText } from "@llmgateway/actions";
 import { getEffectiveDiscount } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
@@ -321,7 +321,9 @@ export class RealtimeProxySession {
 		this.upstream.on("error", (error) => {
 			logger.warn("Realtime upstream socket error", {
 				sessionId: this.sessionRecordId,
-				error: error.message,
+				error: isVaultProviderKey(this.preflight.providerKey)
+					? undefined
+					: error.message,
 			});
 		});
 
@@ -1165,7 +1167,7 @@ export class RealtimeProxySession {
 
 	private async handleUpstreamMessage(data: RawData): Promise<void> {
 		const text = isVaultProviderKey(this.preflight.providerKey)
-			? redactToken(data.toString(), this.preflight.upstreamToken)
+			? redactVaultText(data.toString(), this.preflight.upstreamToken)
 			: data.toString();
 		this.bytesOut += text.length;
 

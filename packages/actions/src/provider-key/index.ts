@@ -43,6 +43,7 @@ export {
 	encryptVaultReferenceForStorage,
 	isVaultProviderKey,
 	protectVaultResponse,
+	redactVaultText,
 	resolveVaultReference,
 	resolveProviderKey,
 	VAULT_REFERENCE_PATTERN,

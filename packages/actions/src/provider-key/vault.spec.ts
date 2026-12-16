@@ -96,6 +96,38 @@ test("rejects cross-scope replays even if both scopes are enabled and keeps inli
 	expect(vault.mock.calls.length).toBe(0);
 });
 
+test("scrubs JSON escapes across SSE chunks without changing surrounding bytes", async () => {
+	const token = `${randomUUID()}/Z`;
+	const escaped = token.replaceAll("-", "\\u002D").replace("/Z", "\\/\\u005a");
+	const data = `data: {"text":"日 ${escaped} 🌐","path":"a\\/b"}\n\ndata: [DONE]\n\n`;
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const byte of Buffer.from(data)) {
+				controller.enqueue(Uint8Array.of(byte));
+			}
+			controller.close();
+		},
+	});
+	const response = protectVaultResponse(
+		new Response(stream, {
+			headers: { "Content-Type": "text/event-stream", "x-request-id": escaped },
+		}),
+		token,
+	);
+	expect(response.headers.has("x-request-id")).toBe(false);
+	const text = await response.text();
+	expect(text === data.replace(escaped, "*".repeat(escaped.length))).toBe(true);
+	expect(JSON.parse(text.slice(6).split("\n")[0]).text.includes(token)).toBe(
+		false,
+	);
+	const binary = Uint8Array.of(0, 255, 92, 117, 48, 48, 54, 49, 92);
+	expect(
+		new Uint8Array(
+			await protectVaultResponse(new Response(binary), token).arrayBuffer(),
+		),
+	).toEqual(binary);
+});
+
 test("scrubs credential echoes across stream boundaries before logging or forwarding", async () => {
 	const secret = randomUUID();
 	const stream = new ReadableStream<Uint8Array>({

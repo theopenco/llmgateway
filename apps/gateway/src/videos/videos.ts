@@ -3506,6 +3506,13 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 					(key) => key.id === job.providerKeyId && (keyFilter?.(key) ?? true),
 				)
 			: undefined;
+		if (
+			(job.upstreamCreateResponse as Record<string, unknown> | null)
+				?.llmgateway_vault === true &&
+			!isVaultProviderKey(creatingKey)
+		) {
+			throw new ProviderVaultError();
+		}
 		const providerKey =
 			creatingKey ??
 			(await findProviderKey(
@@ -6865,6 +6872,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				routingMetadata: enrichedRoutingMetadata ?? null,
 				upstreamCreateResponse: {
 					...upstreamResponse,
+					llmgateway_vault: selectedProviderContext.vault === true,
 					llmgateway_requested_size: outputVideoSize.size,
 					llmgateway_requested_resolution: videoSize.resolution,
 					llmgateway_requested_duration_seconds: videoDurationSeconds,

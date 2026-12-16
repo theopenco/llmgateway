@@ -5,7 +5,10 @@ import {
 	getCredentialSetting,
 } from "@/chat/tools/resolve-platform-credential.js";
 
-import { getUpstreamClientRequestIdHeader } from "@llmgateway/actions";
+import {
+	getUpstreamClientRequestIdHeader,
+	isVaultProviderKey,
+} from "@llmgateway/actions";
 import {
 	assertSafeUserUrl,
 	isProviderUrlGuardEnabled,
@@ -224,6 +227,14 @@ export async function connectUpstream(
 				error.message === "Opening handshake has timed out"
 			) {
 				reject(timeoutError());
+			} else if (isVaultProviderKey(preflight.providerKey)) {
+				reject(
+					new RealtimeConnectError(
+						502,
+						"upstream_connect_failed",
+						"Upstream provider connection failed.",
+					),
+				);
 			} else {
 				reject(error);
 			}

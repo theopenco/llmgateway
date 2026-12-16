@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 import { Decimal } from "decimal.js";
@@ -14,6 +15,8 @@ import {
 import { assertProviderCompliant } from "@/lib/compliance.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
+
+import { logger } from "@llmgateway/logger";
 
 import {
 	closeRealtimeSessionRecord,
@@ -235,6 +238,38 @@ async function openSession(harness: ReturnType<typeof createSession>) {
 	harness.client.sent.length = 0;
 	return harness;
 }
+
+it("suppresses Vault socket errors and escaped credential echoes", async ({
+	onTestFinished,
+}) => {
+	const upstreamToken = randomUUID();
+	const { client, upstream, session } = await openSession(
+		createSession({
+			upstreamToken,
+			providerKey: { tokenCiphertext: "llmgw:vault:v1:fixture" },
+		}),
+	);
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	onTestFinished(() => {
+		warn.mockRestore();
+		session.shutdown(1000, "test_done");
+	});
+	upstream.emit("error", new Error(upstreamToken));
+	upstream.emit(
+		"message",
+		Buffer.from(
+			JSON.stringify({ type: "test.event", text: upstreamToken }).replaceAll(
+				"-",
+				"\\u002d",
+			),
+		),
+	);
+	await flush();
+	expect(warn).toHaveBeenCalled();
+	expect(JSON.stringify(warn.mock.calls).includes(upstreamToken)).toBe(false);
+	expect(client.sent.length).toBe(1);
+	expect(JSON.parse(client.sent[0]).text.includes(upstreamToken)).toBe(false);
+});
 
 beforeEach(() => {
 	vi.clearAllMocks();

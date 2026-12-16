@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 import { Decimal } from "decimal.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
+
+import { logger } from "@llmgateway/logger";
 
 import { authorizeAccount, availableCredits } from "./account-gate.js";
 import {
@@ -111,6 +114,7 @@ async function flush(): Promise<void> {
 
 function createSession(
 	connectImpl?: (query: URLSearchParams) => Promise<WebSocket>,
+	sessionPreflight = preflight,
 ) {
 	const client = new FakeSocket();
 	const upstreams: FakeSocket[] = [];
@@ -129,7 +133,7 @@ function createSession(
 		clientSocket: client as unknown as WebSocket,
 		connectUpstream,
 		extensionQuery: new URLSearchParams(),
-		preflight,
+		preflight: sessionPreflight,
 		gatewayToken: "llmgtwy_test",
 		requestedModel: "scribe-v3-live",
 		sessionRecordId: "rts_e1",
@@ -661,6 +665,32 @@ describe("ElevenLabsRealtimeProxySession", () => {
 			await flush();
 		}
 		expect(client.closed[0]?.code).toBe(1011);
+	});
+
+	it("omits Vault diagnostics from socket errors and close reasons", async ({
+		onTestFinished,
+	}) => {
+		const upstreamToken = randomUUID();
+		const { append, upstream, client } = createSession(undefined, {
+			...preflight,
+			upstreamToken,
+			providerKey: { tokenCiphertext: "llmgw:vault:v1:fixture" },
+		} as RealtimePreflightResult);
+		append(SECOND);
+		await flush();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		onTestFinished(() => {
+			warn.mockRestore();
+		});
+		upstream().emit("error", new Error(upstreamToken));
+		upstream().emit("close", 1008, Buffer.from(upstreamToken));
+		await flush();
+		expect(warn).toHaveBeenCalled();
+		expect(
+			JSON.stringify([warn.mock.calls, client.sent, client.closed]).includes(
+				upstreamToken,
+			),
+		).toBe(false);
 	});
 
 	it("closes the session after a fatal upstream error", async () => {

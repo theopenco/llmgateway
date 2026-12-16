@@ -49,6 +49,82 @@ export function encryptVaultReferenceForStorage(
 	};
 }
 
+function scrubMatches(
+	bytes: Buffer,
+	needle: Buffer,
+	view = bytes,
+	offsets?: Uint32Array,
+) {
+	let match = view.indexOf(needle);
+	while (match !== -1) {
+		const end = match + needle.length;
+		bytes.fill(42, offsets?.[match] ?? match, offsets?.[end] ?? end);
+		match = view.indexOf(needle, end);
+	}
+	for (
+		let i = Math.max(0, view.length - needle.length + 1);
+		i < view.length;
+		i++
+	) {
+		if (
+			view[i] === needle[0] &&
+			view.subarray(i).equals(needle.subarray(0, view.length - i))
+		) {
+			return offsets?.[i] ?? i;
+		}
+	}
+	return offsets?.[view.length] ?? view.length;
+}
+
+// Match ASCII credentials through JSON escapes without reserializing JSON,
+// SSE or binary data. Offsets map the decoded view back to the wire bytes.
+function scrubVaultBytes(bytes: Buffer, needle: Buffer) {
+	if (!bytes.includes(92)) {
+		return scrubMatches(bytes, needle);
+	}
+	const decoded = Buffer.allocUnsafe(bytes.length);
+	const offsets = new Uint32Array(bytes.length + 1);
+	let size = 0;
+	let i = 0;
+	while (i < bytes.length) {
+		offsets[size] = i;
+		if (bytes[i] === 92) {
+			if (
+				i + 1 === bytes.length ||
+				(bytes[i + 1] === 117 && i + 6 > bytes.length)
+			) {
+				break;
+			}
+			if (bytes[i + 1] === 47 || bytes[i + 1] === 92) {
+				decoded[size++] = bytes[i + 1];
+				i += 2;
+				continue;
+			}
+			if (bytes[i + 1] === 117) {
+				const hex = bytes.toString("latin1", i + 2, i + 6);
+				if (/^00[\da-f]{2}$/i.test(hex)) {
+					decoded[size++] = Number.parseInt(hex, 16);
+					i += 6;
+					continue;
+				}
+			}
+		}
+		decoded[size++] = bytes[i++];
+	}
+	offsets[size] = i;
+	const split = scrubMatches(bytes, needle, decoded.subarray(0, size), offsets);
+	return Math.min(split, scrubMatches(bytes, needle));
+}
+
+export function redactVaultText(text: string, token: string): string {
+	if (!token) {
+		throw new ProviderVaultError();
+	}
+	const bytes = Buffer.from(text);
+	scrubVaultBytes(bytes, Buffer.from(token));
+	return bytes.toString();
+}
+
 // Scrub before parsing, streaming, tracing or retaining upstream responses.
 // A credential can straddle chunks; keep only a possible unfinished match.
 export function protectVaultResponse(
@@ -69,7 +145,7 @@ export function protectVaultResponse(
 	}
 	const headers = new Headers(response.headers);
 	for (const [key, value] of Array.from(headers.entries())) {
-		if (value.includes(token)) {
+		if (redactVaultText(value, token) !== value) {
 			headers.delete(key);
 		}
 	}
@@ -79,25 +155,7 @@ export function protectVaultResponse(
 		new TransformStream<Uint8Array, Uint8Array>({
 			transform(chunk, controller) {
 				const bytes = Buffer.concat([pending, chunk]);
-				let match = bytes.indexOf(needle);
-				while (match !== -1) {
-					bytes.fill(42, match, match + needle.length);
-					match = bytes.indexOf(needle, match + needle.length);
-				}
-				let split = bytes.length;
-				for (
-					let i = Math.max(0, bytes.length - needle.length + 1);
-					i < bytes.length;
-					i++
-				) {
-					if (
-						bytes[i] === needle[0] &&
-						bytes.subarray(i).equals(needle.subarray(0, bytes.length - i))
-					) {
-						split = i;
-						break;
-					}
-				}
+				const split = scrubVaultBytes(bytes, needle);
 				pending = Buffer.from(bytes.subarray(split));
 				if (split) {
 					controller.enqueue(bytes.subarray(0, split));

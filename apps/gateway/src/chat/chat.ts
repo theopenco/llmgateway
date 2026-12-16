@@ -9933,6 +9933,48 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
+	async function tryFallbackProvider(
+		candidate: NonNullable<ReturnType<typeof selectNextProvider>>,
+		streamValue: boolean,
+	): Promise<boolean> {
+		let ctx: Awaited<ReturnType<typeof resolveProviderContext>>;
+		try {
+			ctx = await resolveProviderContextForRetry(candidate, streamValue);
+		} catch (error) {
+			if (error instanceof ProviderVaultError) {
+				throw error;
+			}
+			return false;
+		}
+
+		// Only reserve RPM/RPD after the credential resolves, before switching attempts.
+		const limit = await consumeProviderRateLimit(
+			candidate.providerId,
+			candidate.providerId !== usedProvider,
+		);
+		if (limit.rateLimited) {
+			const score = routingMetadata?.providerScores.find(
+				(s) => s.providerId === candidate.providerId,
+			);
+			if (score) {
+				score.rate_limited = true;
+			}
+			return false;
+		}
+		try {
+			await applyResolvedProviderContext(ctx);
+			return true;
+		} catch (error) {
+			if (
+				error instanceof ProviderVaultError ||
+				isVaultProviderKey(ctx.providerKey)
+			) {
+				throw error;
+			}
+			return false;
+		}
+	}
+
 	async function tryResolveAlternateKeyForCurrentProvider(
 		streamValue: boolean,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
@@ -10595,43 +10637,11 @@ chat.openapi(completions, async (c) => {
 							break;
 						}
 
-						// Check and consume a rate-limit slot for the fallback candidate.
-						// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
-						// requests routed to a provider via fallback, not just the initial pick.
-						const retryRateLimitResult = await consumeProviderRateLimit(
-							nextProvider.providerId,
-							nextProvider.providerId !== usedProvider,
-						);
-						if (retryRateLimitResult.rateLimited) {
+						if (!(await tryFallbackProvider(nextProvider, true))) {
 							failedProviderIds.add(
 								providerRetryKey(nextProvider.providerId, nextProvider.region),
 							);
-							// Mark as rate-limited in routing metadata
-							const scoreEntry = routingMetadata?.providerScores.find(
-								(s) => s.providerId === nextProvider.providerId,
-							);
-							if (scoreEntry) {
-								scoreEntry.rate_limited = true;
-							}
-							// Don't consume a retry slot for rate-limit skips
-							retryAttempt--;
-							continue;
-						}
-
-						try {
-							const ctx = await resolveProviderContextForRetry(
-								nextProvider,
-								true,
-							);
-							await applyResolvedProviderContext(ctx);
-						} catch (error) {
-							if (error instanceof ProviderVaultError) {
-								throw error;
-							}
-							failedProviderIds.add(
-								providerRetryKey(nextProvider.providerId, nextProvider.region),
-							);
-							// Don't consume a retry slot for context-resolution failures
+							// No upstream attempt was made.
 							retryAttempt--;
 							continue;
 						}
@@ -15022,38 +15032,11 @@ chat.openapi(completions, async (c) => {
 				break;
 			}
 
-			// Check and consume a rate-limit slot for the fallback candidate.
-			// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
-			// requests routed to a provider via fallback, not just the initial pick.
-			const retryRateLimitResult = await consumeProviderRateLimit(
-				nextProvider.providerId,
-				nextProvider.providerId !== usedProvider,
-			);
-			if (retryRateLimitResult.rateLimited) {
+			if (!(await tryFallbackProvider(nextProvider, stream))) {
 				failedProviderIds.add(
 					providerRetryKey(nextProvider.providerId, nextProvider.region),
 				);
-				const scoreEntry = routingMetadata?.providerScores.find(
-					(s) => s.providerId === nextProvider.providerId,
-				);
-				if (scoreEntry) {
-					scoreEntry.rate_limited = true;
-				}
-				retryAttempt--;
-				continue;
-			}
-
-			try {
-				const ctx = await resolveProviderContextForRetry(nextProvider, stream);
-				await applyResolvedProviderContext(ctx);
-			} catch (error) {
-				if (error instanceof ProviderVaultError) {
-					throw error;
-				}
-				failedProviderIds.add(
-					providerRetryKey(nextProvider.providerId, nextProvider.region),
-				);
-				// Don't consume a retry slot for context-resolution failures
+				// No upstream attempt was made.
 				retryAttempt--;
 				continue;
 			}

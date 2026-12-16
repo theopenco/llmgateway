@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import * as context from "@/chat/tools/resolve-provider-context.js";
+import * as limits from "@/lib/provider-rate-limit.js";
 import { runRealtimePreflight } from "@/realtime/preflight.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
@@ -11,6 +13,7 @@ import { waitForLogs } from "@/test-utils/test-helpers.js";
 import {
 	encryptProviderKeyForStorage,
 	encryptVaultReferenceForStorage,
+	ProviderVaultError,
 } from "@llmgateway/actions";
 import { cdb, db, tables } from "@llmgateway/db";
 import {
@@ -119,7 +122,12 @@ describe("runtime provider vault", () => {
 		const stored = await db.query.providerKey.findFirst();
 		for (const [i, token] of versions.entries()) {
 			vault.mockResolvedValueOnce(Response.json({ data: { data: { token } } }));
-			upstream.mockResolvedValueOnce(completion(`ok ${token}`));
+			const raw = await completion(`ok ${token}`).text();
+			upstream.mockResolvedValueOnce(
+				new Response(i ? raw.replaceAll("-", "\\u002d") : raw, {
+					headers: { "content-type": "application/json" },
+				}),
+			);
 			const response = await chat(`version ${i}`);
 			expect(response.status).toBe(200);
 			expect(leaked(await response.text())).toBe(false);
@@ -178,6 +186,63 @@ describe("runtime provider vault", () => {
 		expect(upstream.mock.calls.length).toBe(1);
 		expect(leaked(await waitForLogs(1))).toBe(false);
 	});
+
+	test.each([false, true])(
+		"denied fallback resolution spends no provider quota (stream=%s)",
+		async (stream) => {
+			await harness.setProjectMode("api-keys");
+			for (const provider of ["together-ai", "novita"]) {
+				await cdb.insert(tables.providerKey).values({
+					id: provider,
+					organizationId: org,
+					provider,
+					...encryptProviderKeyForStorage(randomUUID(), provider, org),
+				});
+			}
+			const reserve = vi.spyOn(limits, "checkProviderRateLimit");
+			const original = context.resolveProviderContext;
+			const resolve = vi
+				.spyOn(context, "resolveProviderContext")
+				.mockImplementation(async (...args) => {
+					if (args[0].providerId !== reserve.mock.calls[0]?.[1]) {
+						throw new ProviderVaultError();
+					}
+					return await original(...args);
+				});
+			upstream.mockResolvedValueOnce(
+				Response.json(
+					{ error: { message: "temporarily unavailable" } },
+					{ status: 500 },
+				),
+			);
+			try {
+				const response = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers,
+					body: JSON.stringify({
+						model: "glm-4.7",
+						stream,
+						messages: [{ role: "user", content: "fallback quota" }],
+					}),
+				});
+				await response.text();
+				if (!stream) {
+					expect(response.status).toBe(503);
+				}
+				expect(
+					resolve.mock.calls.filter(
+						([candidate]) =>
+							candidate.providerId !== reserve.mock.calls[0]?.[1],
+					).length,
+				).toBe(1);
+				expect(reserve.mock.calls.length).toBe(1);
+				expect(upstream.mock.calls.length).toBe(1);
+			} finally {
+				reserve.mockRestore();
+				resolve.mockRestore();
+			}
+		},
+	);
 
 	test.each([true, false])(
 		"a retry after an inline key uses its selected vault key or stops (available=%s)",

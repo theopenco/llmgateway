@@ -1,11 +1,17 @@
+import { randomUUID } from "node:crypto";
+
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import {
+	encryptProviderKeyForStorage,
+	encryptVaultReferenceForStorage,
+} from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { models } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import * as safety from "@llmgateway/shared/url-safety-node";
 import {
 	estimateVideoCostUsd,
 	estimateVideoInputDurationSeconds,
@@ -70,6 +76,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	vi.unstubAllGlobals();
+	vi.unstubAllEnvs();
 	await cleanup();
 });
 
@@ -179,6 +186,86 @@ describe("video job token billing", () => {
 });
 
 describe("video job polling credential", () => {
+	test("defers Vault outages without spending poll attempts or changing credentials, but keeps the job deadline", async ({
+		onTestFinished,
+	}) => {
+		const provider = "openai";
+		await createJob({ provider, model: "sora-2" });
+		await db
+			.update(tables.providerKey)
+			.set({
+				...encryptVaultReferenceForStorage(
+					"polling",
+					providerKeyId,
+					organizationId,
+					provider,
+				),
+				status: "inactive",
+			})
+			.where(eq(tables.providerKey.id, providerKeyId));
+		await db.insert(tables.providerKey).values({
+			id: "other",
+			organizationId,
+			provider,
+			...encryptProviderKeyForStorage(randomUUID(), "other", organizationId),
+		});
+		await db
+			.update(tables.videoJob)
+			.set({
+				upstreamCreateResponse: { llmgateway_vault: true },
+				upstreamStatusResponse: { llmgateway_poll_error_count: 4 },
+			})
+			.where(eq(tables.videoJob.id, jobId));
+		vi.stubEnv("PROVIDER_KEY_VAULT_ADDR", "https://vault.example.com");
+		vi.stubEnv("PROVIDER_KEY_VAULT_TOKEN", randomUUID());
+		vi.stubEnv(
+			"PROVIDER_KEY_VAULT_SCOPES",
+			`${organizationId}/${provider}/polling`,
+		);
+		const vault = vi
+			.spyOn(safety, "fetchSafeUserUrl")
+			.mockImplementation(async () => new Response(null, { status: 403 }));
+		onTestFinished(() => vault.mockRestore());
+		const due = async () =>
+			await db
+				.update(tables.videoJob)
+				.set({ nextPollAt: new Date(0) })
+				.where(eq(tables.videoJob.id, jobId));
+		await processPendingVideoJobs();
+		expect(fetchMock.mock.calls.length + vault.mock.calls.length).toBe(0);
+		await db
+			.update(tables.providerKey)
+			.set({ status: "active" })
+			.where(eq(tables.providerKey.id, providerKeyId));
+		for (let i = 0; i < 6; i++) {
+			await due();
+			const { job, logs } = await pollAndRead();
+			expect(job?.nextPollAt.getTime()).toBeGreaterThan(Date.now());
+			expect(job?.pollAttemptCount).toBe(0);
+			expect(job?.upstreamStatusResponse).toEqual({
+				llmgateway_poll_error_count: 4,
+			});
+			expect(logs).toHaveLength(0);
+		}
+		expect(vault.mock.calls.length).toBe(6);
+		expect(fetchMock.mock.calls.length).toBe(0);
+		const token = randomUUID();
+		vault.mockResolvedValueOnce(Response.json({ data: { data: { token } } }));
+		respond({ status: "in_progress", detail: token });
+		await due();
+		const recovered = await pollAndRead();
+		expect(recovered.job?.status).toBe("in_progress");
+		expect(JSON.stringify(recovered).includes(token)).toBe(false);
+		expect(
+			new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get(
+				"authorization",
+			) === `Bearer ${token}`,
+		).toBe(true);
+		await makeDue();
+		expect((await pollAndRead()).job?.status).toBe("failed");
+		expect(fetchMock.mock.calls.length).toBe(1);
+	});
+
 	test("polls a BYOK job with the key that created it", async () => {
 		await createJob();
 		for (const id of [

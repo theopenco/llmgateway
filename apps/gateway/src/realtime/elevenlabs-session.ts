@@ -4,7 +4,7 @@ import { WebSocket } from "ws";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 
-import { isVaultProviderKey, redactToken } from "@llmgateway/actions";
+import { isVaultProviderKey, redactVaultText } from "@llmgateway/actions";
 import { getEffectiveDiscount } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
@@ -887,7 +887,7 @@ export class ElevenLabsRealtimeProxySession {
 					upstream,
 					code,
 					isVaultProviderKey(this.preflight.providerKey)
-						? redactToken(reason.toString(), this.preflight.upstreamToken)
+						? ""
 						: reason.toString(),
 				),
 			);
@@ -895,7 +895,9 @@ export class ElevenLabsRealtimeProxySession {
 		upstream.on("error", (error) => {
 			logger.warn("ElevenLabs realtime upstream socket error", {
 				sessionId: this.sessionRecordId,
-				error: error.message,
+				error: isVaultProviderKey(this.preflight.providerKey)
+					? undefined
+					: error.message,
 			});
 		});
 		upstream.on("pong", () => {
@@ -1007,7 +1009,7 @@ export class ElevenLabsRealtimeProxySession {
 			return;
 		}
 		const text = isVaultProviderKey(this.preflight.providerKey)
-			? redactToken(data.toString(), this.preflight.upstreamToken)
+			? redactVaultText(data.toString(), this.preflight.upstreamToken)
 			: data.toString();
 		this.bytesOut += text.length;
 

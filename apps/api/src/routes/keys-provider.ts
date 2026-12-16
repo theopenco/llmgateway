@@ -821,13 +821,19 @@ keysProvider.openapi(create, async (c) => {
 	// because the upstream account only has some models, so probing the default
 	// would reject exactly the keys the restriction exists for. When no allowed
 	// model can answer a chat completion (image/embedding-only lists) there is
-	// nothing to probe with, so the live check is skipped.
+	// nothing to probe with. Only inline keys may skip the live check.
 	const pinnedValidationModel = pickAllowedValidationModel(
 		provider,
 		allowedModels,
 		options,
 	);
 	const skipLiveValidation = !!allowedModels && !pinnedValidationModel;
+	if (vaultRef && skipLiveValidation) {
+		throw new HTTPException(400, {
+			message:
+				"Vault keys require an allowed model that supports live validation.",
+		});
+	}
 
 	const providerKeyId = shortid();
 	const userToken = vaultRef
@@ -874,7 +880,7 @@ keysProvider.openapi(create, async (c) => {
 				provider as ProviderId,
 				userToken,
 				baseUrl,
-				isTestEnv,
+				isTestEnv && !vault,
 				options,
 				pinnedValidationModel,
 				validationSignal,
@@ -895,7 +901,10 @@ keysProvider.openapi(create, async (c) => {
 		});
 	}
 
-	if (validationResult.error) {
+	if (
+		validationResult.error ||
+		(vault && (!validationResult.valid || !validationResult.model))
+	) {
 		if (vault) {
 			throw new HTTPException(400, {
 				message: "Could not validate the vault credential.",

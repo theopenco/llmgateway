@@ -9,6 +9,7 @@ import {
 	managedCredentialOptions,
 	readProviderKey,
 	isVaultProviderKey,
+	ProviderVaultError,
 	resolveProviderKey,
 	protectVaultResponse,
 } from "@llmgateway/actions";
@@ -377,6 +378,13 @@ async function resolveVideoProviderContext(
 						(key) => key.id === job.providerKeyId && (keyFilter?.(key) ?? true),
 					)
 				: undefined;
+			if (
+				(job.upstreamCreateResponse as Record<string, unknown> | null)
+					?.llmgateway_vault === true &&
+				!isVaultProviderKey(creatingKey)
+			) {
+				throw new ProviderVaultError();
+			}
 			providerKey =
 				creatingKey ??
 				(await findActiveProviderKey(
@@ -2796,8 +2804,14 @@ export async function processPendingVideoJobs(): Promise<void> {
 				continue;
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			const nextErrorCount = getVideoJobPollErrorCount(job) + 1;
-			if (isUpstreamPollFailure) {
+			const vaultUnavailable = error instanceof ProviderVaultError;
+			const nextErrorCount =
+				getVideoJobPollErrorCount(job) + (vaultUnavailable ? 0 : 1);
+			if (vaultUnavailable) {
+				logger.warn("Video job waiting for provider credential", {
+					videoJobId: job.id,
+				});
+			} else if (isUpstreamPollFailure) {
 				logger.warn("Video job upstream status poll failed", {
 					videoJobId: job.id,
 					upstreamId: job.upstreamId,
@@ -2825,7 +2839,7 @@ export async function processPendingVideoJobs(): Promise<void> {
 
 			if (
 				hasVideoJobTimedOut(job, now) ||
-				nextErrorCount >= VIDEO_JOB_MAX_POLL_ERROR_COUNT
+				(!vaultUnavailable && nextErrorCount >= VIDEO_JOB_MAX_POLL_ERROR_COUNT)
 			) {
 				const failedResponse = hasVideoJobTimedOut(job, now)
 					? buildVideoJobTimeoutResponse(job, now, currentStatusResponse)
@@ -2889,16 +2903,21 @@ export async function processPendingVideoJobs(): Promise<void> {
 				await db
 					.update(tables.videoJob)
 					.set({
-						lastPolledAt: now,
 						nextPollAt: new Date(
-							Date.now() + calculateNextVideoPollErrorDelayMs(nextErrorCount),
+							Date.now() +
+								(vaultUnavailable
+									? 30_000
+									: calculateNextVideoPollErrorDelayMs(nextErrorCount)),
 						),
-						pollAttemptCount: job.pollAttemptCount + 1,
-						upstreamStatusResponse: {
-							...currentStatusResponse,
-							llmgateway_poll_error_count: nextErrorCount,
-							llmgateway_last_poll_error: message,
-						},
+						...(!vaultUnavailable && {
+							lastPolledAt: now,
+							pollAttemptCount: job.pollAttemptCount + 1,
+							upstreamStatusResponse: {
+								...currentStatusResponse,
+								llmgateway_poll_error_count: nextErrorCount,
+								llmgateway_last_poll_error: message,
+							},
+						}),
 					})
 					.where(
 						and(

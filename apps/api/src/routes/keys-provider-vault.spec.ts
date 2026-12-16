@@ -71,7 +71,9 @@ describe("organization vault keys", () => {
 			.mockImplementation(async () =>
 				Response.json({ data: { data: { token: credential } } }),
 			);
-		validate.mockReset().mockResolvedValue({ valid: true });
+		validate
+			.mockReset()
+			.mockResolvedValue({ valid: true, model: "gpt-4o-mini" });
 	});
 	afterEach(async () => {
 		vi.unstubAllEnvs();
@@ -103,6 +105,7 @@ describe("organization vault keys", () => {
 		expect(init?.signal).toBeDefined();
 		expect(new Headers(init?.headers).get("X-Vault-Token") === auth).toBe(true);
 		expect(validate.mock.calls[0]?.[1] === credential).toBe(true);
+		expect(validate.mock.calls[0]?.[3]).toBe(false);
 		const [row] = await db.query.providerKey.findMany({
 			where: { organizationId: { eq: organizationId } },
 		});
@@ -200,6 +203,23 @@ describe("organization vault keys", () => {
 			expect((await create()).status).toBe(400);
 		}
 		expect(vault.mock.calls.length).toBe(0);
+	});
+
+	test("requires a live probe within the requested model scope before registration", async () => {
+		const restricted = await create({
+			allowedModels: ["text-embedding-3-small"],
+		});
+		expect(restricted.status).toBe(400);
+		expect((await restricted.text()).includes("supports live validation")).toBe(
+			true,
+		);
+		expect(vault.mock.calls.length + validate.mock.calls.length).toBe(0);
+		validate.mockResolvedValueOnce({ valid: true });
+		expect((await create()).status).toBe(400);
+		expect(await db.query.providerKey.findFirst()).toBeUndefined();
+		const accepted = await create({ allowedModels: ["gpt-4o-mini"] });
+		expect(accepted.status).toBe(200);
+		expect(validate.mock.calls.at(-1)?.[5]).toBe("gpt-4o-mini");
 	});
 
 	test("denied reads, invalid values and rejected provider probes never expose secrets or write rows", async () => {

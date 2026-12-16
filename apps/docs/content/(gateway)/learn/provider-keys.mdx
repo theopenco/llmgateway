@@ -65,9 +65,9 @@ Self-hosted operators can opt in to HashiCorp Vault KV v2. An organization owner
 }
 ```
 
-Supply either `vaultRef` or `token`, never both. Only supported built-in providers with fixed endpoints and header credentials qualify. Custom providers, `baseUrl`, `options`, service-account files and query-string credentials are not supported. The API checks the scope, reads the value and applies normal provider validation before saving. It returns `credentialSource: "vault"` and `maskedToken: "Vault"`, not the reference or token.
+Supply either `vaultRef` or `token`, never both. Only supported built-in providers with fixed endpoints and header credentials qualify. Custom providers, `baseUrl`, `options`, service-account files and query-string credentials are not supported. Registration requires a successful live provider probe. If you supply `allowedModels`, include an eligible chat or decision model. An embedding-only or image-only list is rejected rather than probing outside the list. It returns `credentialSource: "vault"` and `maskedToken: "Vault"`, not the reference or token.
 
-The gateway stores an encrypted reference and a keyed reference fingerprint. It reads the latest Vault version for each selected credential, including retries onto that key and video polling. Rotate the value in Vault without editing the key. Existing realtime connections keep the credential used at connection time. A new alias needs a new provider key.
+The gateway stores an encrypted reference and a keyed reference fingerprint. It reads the latest Vault version for each selected credential, including retries onto that key and video polling. Rotate the value in Vault without editing the key. Existing realtime sessions keep the credential resolved at preflight. Video jobs stay pinned to the creating Vault key. If the key or Vault is unavailable, the worker defers the poll for 30 seconds without spending an upstream error attempt. The job deadline still applies. A new alias needs a new provider key.
 
 A missing scope, denied read, invalid value, response over 16 KiB or lookup taking more than three seconds fails closed. There is no cached secret or fallback to another key or credits on that failure. To revoke access immediately for new lookups, revoke the Vault grant. Disable or replace Vault keys before rolling back to a release without Vault support.
 
