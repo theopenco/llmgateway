@@ -70,7 +70,8 @@ const submitAbuseReport = createRoute({
 	responses: {
 		200: {
 			content: { "application/json": { schema: responseSchema } },
-			description: "Report stored and sent to the trust & safety team.",
+			description:
+				"Report stored for trust & safety review. The abuse inbox email is best-effort.",
 		},
 		400: {
 			content: { "application/json": { schema: responseSchema } },
@@ -122,7 +123,7 @@ async function notifyAbuseInbox(report: AbuseReport): Promise<void> {
 	// The report is stored and shows in the admin queue either way, so a
 	// failure here is logged and never fails the submission.
 	try {
-		await sendTransactionalEmail({
+		const sent = await sendTransactionalEmail({
 			to,
 			subject: `[Abuse report] ${ABUSE_REPORT_CATEGORY_LABELS[report.category]} (${report.id})`,
 			html: buildAbuseReportEmailHtml(report),
@@ -130,8 +131,7 @@ async function notifyAbuseInbox(report: AbuseReport): Promise<void> {
 			logSafe: true,
 			timeoutMs: SEND_TIMEOUT_MS,
 		});
-		// Outside production the helper only logs the email.
-		if (process.env.NODE_ENV !== "production") {
+		if (!sent) {
 			return;
 		}
 		await db

@@ -107,6 +107,10 @@ export function isReservedEmailAddress(email: string): boolean {
 	);
 }
 
+/**
+ * Resolves true once the provider accepted the email, false when it was not
+ * sent: outside production, to a reserved domain, or skipped by policy.
+ */
 export async function sendTransactionalEmail({
 	to,
 	subject: rawSubject,
@@ -118,14 +122,14 @@ export async function sendTransactionalEmail({
 	organizationId,
 	timeoutMs,
 	category = "transactional",
-}: TransactionalEmailOptions): Promise<void> {
+}: TransactionalEmailOptions): Promise<boolean> {
 	const subject = sanitizeEmailSubject(rawSubject);
 	if (process.env.NODE_ENV === "production" && isReservedEmailAddress(to)) {
 		logger.info("Skipping transactional email to reserved domain", {
 			to,
 			subject,
 		});
-		return;
+		return false;
 	}
 
 	// Policy gate: never send org-scoped transactional emails to an
@@ -135,7 +139,7 @@ export async function sendTransactionalEmail({
 			"Skipping transactional email: organization owner email not verified",
 			{ to, subject, organizationId },
 		);
-		return;
+		return false;
 	}
 
 	// Optional mail is gated on the recipient's suppression list. Transactional
@@ -150,7 +154,7 @@ export async function sendTransactionalEmail({
 			subject,
 			category,
 		});
-		return;
+		return false;
 	}
 
 	// In non-production environments, just log the email content
@@ -166,7 +170,7 @@ export async function sendTransactionalEmail({
 			from: fromEmail,
 			replyTo: replyToEmail,
 		});
-		return;
+		return false;
 	}
 
 	const client = getResendClient();
@@ -181,7 +185,7 @@ export async function sendTransactionalEmail({
 		if (strict) {
 			throw err;
 		}
-		return;
+		return false;
 	}
 
 	try {
@@ -221,6 +225,7 @@ export async function sendTransactionalEmail({
 			hasAttachments: !!attachments?.length,
 			messageId: data?.id,
 		});
+		return true;
 	} catch (error) {
 		logger.error(
 			"Failed to send transactional email",
@@ -229,6 +234,7 @@ export async function sendTransactionalEmail({
 		if (strict) {
 			throw error instanceof Error ? error : new Error(String(error));
 		}
+		return false;
 	}
 }
 
