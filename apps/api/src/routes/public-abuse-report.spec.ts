@@ -48,7 +48,7 @@ describe("public abuse reports", () => {
 			.mockResolvedValue(true);
 		sendTransactionalEmail = vi
 			.spyOn(emailUtils, "sendTransactionalEmail")
-			.mockResolvedValue();
+			.mockResolvedValue(true);
 	});
 
 	afterEach(async () => {
@@ -58,7 +58,6 @@ describe("public abuse reports", () => {
 	});
 
 	test("stores the report and emails the abuse inbox", async () => {
-		vi.stubEnv("NODE_ENV", "production");
 		const res = await submit(report);
 
 		expect(res.status).toBe(200);
@@ -111,7 +110,10 @@ describe("public abuse reports", () => {
 		expect(await storedReports()).toHaveLength(0);
 	});
 
-	test("outside production the report is not marked emailed", async () => {
+	// Outside production, or to a reserved domain, the helper skips the send.
+	test("a skipped send is not marked emailed", async () => {
+		sendTransactionalEmail.mockResolvedValueOnce(false);
+
 		expect((await submit(report)).status).toBe(200);
 		const [row] = await storedReports();
 		expect(row?.notifiedAt).toBeNull();
@@ -128,7 +130,6 @@ describe("public abuse reports", () => {
 	});
 
 	test("keeps the report when the email fails", async () => {
-		vi.stubEnv("NODE_ENV", "production");
 		sendTransactionalEmail.mockRejectedValueOnce(new Error("down"));
 
 		expect((await submit(report)).status).toBe(200);
