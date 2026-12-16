@@ -138,3 +138,9 @@ export function getUpstreamModelId(
 	}
 	return `${getBedrockProfilePrefix(mapping, region) ?? ""}${externalId}`;
 }
+
+export function getBedrockMantleRegion(region?: string): string {
+	return region === "global" || region === "us"
+		? "us-west-2"
+		: (region ?? "us-west-2");
+}

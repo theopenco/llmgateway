@@ -178,6 +178,73 @@ describe("US-only inference", () => {
 		});
 	}
 
+	test("does not publish unrestricted API discovery on a US-only gateway", async () => {
+		for (const path of ["/json", "/openapi.json", "/docs"]) {
+			const res = await app.request(path);
+			expect(res.status, path).toBe(404);
+			expect(await res.json()).toMatchObject({
+				error: { code: "endpoint_not_available_in_region" },
+			});
+		}
+	});
+
+	test("routes a profile-less Bedrock US alias to the concrete Mantle deployment", async () => {
+		await customerKey("aws-bedrock", { aws_bedrock_region: "us" });
+		const res = await chat("aws-bedrock/grok-4-3:us");
+		expect(res.status, await res.text()).toBe(200);
+		expect(attempts).toEqual([
+			{
+				url: "https://bedrock-mantle.us-west-2.api.aws/openai/v1/chat/completions",
+				model: "xai.grok-4.3",
+			},
+		]);
+		await expect(
+			fetchProvider(
+				"https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/chat/completions",
+				{ method: "POST", body: JSON.stringify({ model: "us.xai.grok-4.3" }) },
+			),
+		).rejects.toBeInstanceOf(UsResidencyError);
+		expect(attempts).toHaveLength(1);
+	});
+
+	test("AI SDK v4 sends one request to the pinned US deployment", async () => {
+		await customerKey("aws-bedrock", { aws_bedrock_region: "us" });
+		const res = await app.request("/v4/ai/language-model", {
+			method: "POST",
+			headers: {
+				...headers,
+				"ai-language-model-id": pinned,
+				"ai-language-model-specification-version": "4",
+			},
+			body: JSON.stringify({
+				prompt: [
+					{ role: "user", content: [{ type: "text", text: "Say hello" }] },
+				],
+			}),
+		});
+		expect(res.status, await res.text()).toBe(200);
+		expect(res.headers.get(regionHeader)).toBe("us");
+		expect(attempts).toEqual([{ url: usUrl, model: usModel }]);
+	});
+
+	test("BYOK with retention configured needs no storage credit in US-only mode", async () => {
+		await customerKey("aws-bedrock", { aws_bedrock_region: "us" });
+		await cdb
+			.update(tables.organization)
+			.set({ credits: "0", retentionLevel: "retain" })
+			.where(eq(tables.organization.id, "org-id"));
+		const res = await chat(pinned);
+		const body = await res.json();
+		expect(res.status, JSON.stringify(body)).toBe(200);
+		expect(body).toHaveProperty("usage.cost_details");
+		expect(body).not.toHaveProperty("usage.cost_details.data_storage_cost");
+		expect((await waitForLogs())[0]).toMatchObject({
+			dataStorageCost: "0",
+			messages: null,
+			content: null,
+		});
+	});
+
 	test.each([undefined, "us"])(
 		"legacy %s remains unrestricted on the very same host",
 		async (region) => {

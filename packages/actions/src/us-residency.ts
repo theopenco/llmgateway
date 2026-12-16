@@ -5,6 +5,11 @@ import {
 	models,
 } from "@llmgateway/models";
 
+import {
+	getBedrockMantleRegion,
+	getBedrockProfilePrefix,
+} from "./provider-api-format.js";
+
 /** A US address alone is not proof: the same host also serves global profiles. */
 export function isUsInferenceDeployment(
 	provider: string,
@@ -64,11 +69,12 @@ export function assertUsEndpoint(
 	const origin = new URL(url).origin;
 	if (
 		!region ||
+		!isUsInferenceDeployment(provider, region) ||
 		(usEndpoint(provider, region) !== origin &&
 			!(
 				provider === "aws-bedrock" &&
 				url.endsWith("/openai/v1/chat/completions") &&
-				usEndpoint("aws-mantle", region) === origin
+				usEndpoint("aws-mantle", getBedrockMantleRegion(region)) === origin
 			))
 	) {
 		throw new UsResidencyError();
@@ -107,12 +113,14 @@ function buildUsTargets(): Set<string> {
 				} else if (mapping.apiFormat === "anthropic-messages") {
 					targets.add(`${origin}/anthropic/v1/messages#${id}`);
 				} else if (mapping.apiFormat === "openai-chat-completions") {
-					const host =
-						mapping.region === "us"
-							? origin
-							: usEndpoint("aws-mantle", mapping.region);
-					if (host) {
-						targets.add(`${host}/openai/v1/chat/completions#${id}`);
+					const prefix = getBedrockProfilePrefix(mapping, mapping.region);
+					const host = prefix
+						? origin
+						: usEndpoint("aws-mantle", getBedrockMantleRegion(mapping.region));
+					if (host && (!prefix || prefix === "us.")) {
+						targets.add(
+							`${host}/openai/v1/chat/completions#${prefix ?? ""}${mapping.externalId}`,
+						);
 					}
 				} else {
 					targets.add(`${origin}/model/${id}/converse`);

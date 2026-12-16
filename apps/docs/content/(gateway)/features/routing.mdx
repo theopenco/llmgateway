@@ -597,7 +597,7 @@ Set `GATEWAY_REGION=us-only` on a dedicated self-hosted gateway and restart it. 
 
 Automatic routing, session pins and retries can use only eligible US deployments. The gateway checks the final endpoint and model profile on every attempt. A model or pin without an eligible deployment returns `400 model_not_available_in_region`; it never falls back to global inference. Organization and key restrictions still apply. The external smart-routing classifier is skipped. The platform content filter uses only the internal classifier, without external moderation or shadow calls.
 
-Custom providers, remote media, web search, shared sessions, response caching, stored history and background work are unavailable. Other inference APIs, files, batches, video jobs and downloads, realtime and MCP are disabled (`404 endpoint_not_available_in_region`). Guardrail pattern rules still apply; classifier rules cannot run through the disabled decision API.
+Custom providers, remote media, web search, shared sessions, response caching, stored history and background work are unavailable. Other inference APIs, files, batches, video jobs and downloads, realtime and MCP are disabled (`404 endpoint_not_available_in_region`). Guardrail pattern rules still apply; classifier rules cannot run through the disabled decision API. The general OpenAPI document and Swagger UI (`/openapi.json`, `/json`, `/docs`) are disabled because they describe unrestricted routing and point to the default gateway.
 
 This restricts **model inference**, not the location of every service or account record. Gateway logs keep usage and billing metadata, not prompts or responses. Operators must verify where their own infrastructure runs and review the provider's retention terms separately.
 
