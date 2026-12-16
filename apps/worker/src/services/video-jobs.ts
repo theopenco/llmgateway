@@ -473,14 +473,14 @@ async function resolveVideoProviderContext(
 		};
 	}
 
-	// Env credentials are re-resolved with the org's variant so an
-	// enterprise/plan org's job created with a variant override is polled with it.
-	const organization = await db.query.organization.findFirst({
-		where: {
-			id: { eq: job.organizationId },
-		},
-	});
-	const envVariant = getLicensedOrganizationEnvVariant(organization);
+	const variant =
+		binding?.envVariant ??
+		getLicensedOrganizationEnvVariant(
+			await db.query.organization.findFirst({
+				where: { id: { eq: job.organizationId } },
+			}),
+		);
+	const envVariant = variant === "default" ? undefined : variant;
 
 	if (binding) {
 		const pinned = resolvePinnedVideoEnvCredential(

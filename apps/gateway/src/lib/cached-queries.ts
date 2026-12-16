@@ -1442,9 +1442,12 @@ export async function listManagedProviderKeyCandidates(
 		options.pinnedKeyId !== undefined,
 	);
 
-	const candidates = (
-		options.filter ? results.filter(options.filter) : results
-	).filter(isEuResidentManagedKey);
+	const candidates = results.filter(
+		(key) =>
+			(options.pinnedKeyId === undefined || key.id === options.pinnedKeyId) &&
+			(options.filter?.(key) ?? true) &&
+			isEuResidentManagedKey(key),
+	);
 	if (candidates.length === 0) {
 		return [];
 	}
@@ -1452,7 +1455,7 @@ export async function listManagedProviderKeyCandidates(
 	// Each tier is narrowed on its own, so the dedicated credentials stay
 	// ahead of the shared fleet they fall back to.
 	const byVariant = narrowManagedKeysToVariant(candidates, options.variant);
-	const eligible = [
+	return [
 		...narrowManagedKeysToRegion(
 			byVariant.filter(isDedicatedManagedKey),
 			provider,
@@ -1464,9 +1467,6 @@ export async function listManagedProviderKeyCandidates(
 			options.region,
 		),
 	];
-	return options.pinnedKeyId === undefined
-		? eligible
-		: eligible.filter((key) => key.id === options.pinnedKeyId);
 }
 
 /**

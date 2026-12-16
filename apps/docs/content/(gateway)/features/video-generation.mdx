@@ -304,7 +304,9 @@ Once the job is `completed`, send its gateway video ID to `POST /v1/videos` from
 }
 ```
 
-Each render is billed separately. A 10-second draft costs `$0.6006`, and each 1080p completion costs another `$2.2386`.
+Each render is billed separately. A 10-second draft costs `$0.6006`, and each 1080p completion costs another `$2.2386`. If a request ends without a job ID, check the provider's job history before retrying. Repeating the request can start another paid render.
+
+The gateway checks the current content policy before completing a draft. If the original inputs are unavailable for a new check and the draft has no passing check under that policy, a blocking policy requires a new draft.
 
 In [Video Studio](https://lounge.llmgateway.io/video?model=kling-v4-5-preview), choose an anime shot to preview its timing and camera moves. **Use prompt** loads an editable shot list. **Use with first frame** also attaches the illustration. Neither starts a render. Generate a 480p draft, then open it in the same project and choose **Finish draft at 1080p** to review the extra cost before confirming.
 
@@ -541,6 +543,8 @@ With your own `google-vertex` provider key, the job runs in the GCP project set 
 `bytedance` uses the ModelArk `/contents/generations/tasks` endpoint. The gateway submits the job, polls the upstream task status, and exposes the final video bytes through the gateway content endpoint once the task succeeds.
 
 `atlascloud` uses `/api/v1/model/generateVideo` and polls `/api/v1/model/prediction/{id}` for status. The gateway selects the upstream model and task from the request and streams the result through the content endpoint.
+
+**Self-hosted credential rotation:** The gateway and worker use `GATEWAY_API_KEY_HASH_SECRET` to verify the credential that created a Kling 4.5 Preview job or a video draft. When rotating the comma-separated keyring, prepend the new secret and keep the previous one on both services for at least 14 days after the last draft signed with it, and until all jobs using it have finished, whichever is later. Other uses of the same keyring may require longer retention. Keep the original provider key and endpoint available throughout that period.
 
 ## Download the Video
 

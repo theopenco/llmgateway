@@ -73,7 +73,12 @@ export function videoCredentialBinding(job: {
 	) {
 		return undefined;
 	}
-	return { pin };
+	const variant = metadata?.llmgateway_video_env_variant;
+	const envVariant: EnvVarVariant | "default" | undefined =
+		variant === "default" || variant === "enterprise" || variant === "plans"
+			? variant
+			: undefined;
+	return { pin, envVariant };
 }
 
 // An env index can change owners. Match the key and endpoint in the current

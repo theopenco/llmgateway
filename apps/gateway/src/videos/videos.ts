@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
@@ -24,6 +26,7 @@ import { startTieredContentFilter } from "@/chat/tools/run-tiered-content-filter
 import {
 	getContentFilterBlockMessage,
 	resolveTieredContentFilterPlan,
+	getContentFilterScoreThresholds,
 } from "@/chat/tools/tiered-content-filter.js";
 import { getAirsideRoutingSnapshot } from "@/lib/airside-routing-snapshot.js";
 import {
@@ -143,7 +146,6 @@ import {
 	type EnvVarVariant,
 	getProviderEnvValue,
 	getProviderEnvVar,
-	hasProviderEnvironmentToken,
 	isProviderMappingAllowedByRestriction,
 	models,
 	type ModelDefinition,
@@ -151,6 +153,7 @@ import {
 	type ProviderModelMapping,
 	resolveVertexTokenType,
 	type VertexTokenType,
+	getVariantEnvVarName,
 } from "@llmgateway/models";
 import {
 	buildVideoUsage,
@@ -1161,6 +1164,8 @@ const VIDEO_DRAFT_FINAL_RESOLUTIONS: ReadonlySet<string> = new Set([
 
 interface VideoDraft {
 	job: VideoJobRecord;
+	hasImageInput: boolean;
+	verifiedPolicy: unknown;
 	aspectRatio?: string;
 	durationSeconds: number;
 	includeAudio: boolean;
@@ -2250,11 +2255,13 @@ async function listManagedVideoKeys(
 
 function getVideoExcludedConfigIndices(
 	providerId: Provider,
+	variant: EnvVarVariant | undefined,
 ): ReadonlySet<number> | undefined {
 	if (!isGoogleVertexVideoProvider(providerId)) {
 		return undefined;
 	}
-	const apiKeyEnvVar = getProviderEnvVar(providerId);
+	const apiKeyEnvVar =
+		getVariantEnvVarName(providerId, variant) ?? getProviderEnvVar(providerId);
 	if (!apiKeyEnvVar) {
 		return undefined;
 	}
@@ -2273,13 +2280,25 @@ function getVideoExcludedConfigIndices(
 	const storageProjectId = process.env.GOOGLE_CLOUD_PROJECT?.trim();
 	const excluded = new Set<number>();
 	for (let index = 0; index < valueCount; index += 1) {
-		const baseUrl = getProviderEnvValue(providerId, "baseUrl", index);
+		const baseUrl = getProviderEnvValue(
+			providerId,
+			"baseUrl",
+			index,
+			undefined,
+			variant,
+		);
 		if (baseUrl && baseUrl !== defaultBaseUrl) {
 			excluded.add(index);
 			continue;
 		}
 		if (storageProjectId) {
-			const indexProjectId = getProviderEnvValue(providerId, "project", index);
+			const indexProjectId = getProviderEnvValue(
+				providerId,
+				"project",
+				index,
+				undefined,
+				variant,
+			);
 			if (indexProjectId && indexProjectId !== storageProjectId) {
 				excluded.add(index);
 			}
@@ -2473,7 +2492,10 @@ async function resolvePlatformVideoProviderContext(
 ): Promise<ProviderContext> {
 	const envVariant = selection.variant;
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
-	const videoExcludedEnvIndices = getVideoExcludedConfigIndices(providerId);
+	const videoExcludedEnvIndices = getVideoExcludedConfigIndices(
+		providerId,
+		envVariant,
+	);
 	const platformCredential = await resolvePlatformCredential(providerId, {
 		...selection,
 		selectionScope: selection.model,
@@ -2621,39 +2643,45 @@ async function getVideoProviderAvailability(
 		available =
 			(await hasCapacity(keys)) ||
 			(!(await hasManagedProviderCredential(providerId, organizationId)) &&
-				hasVideoEnvConfiguration(
-					providerId,
-					getDefaultVideoProviderBaseUrl(providerId),
-				));
+				hasVideoEnvConfiguration(providerId, selection.variant));
 	}
 	return { providerId, available, limited };
 }
 
 function hasVideoEnvConfiguration(
 	providerId: Provider,
-	defaultBaseUrl: string | null,
+	variant: EnvVarVariant | undefined,
 ): boolean {
-	if (!hasProviderEnvironmentToken(providerId)) {
-		return false;
-	}
 	let env;
 	try {
 		env = getProviderEnv(providerId, {
 			advanceRoundRobin: false,
-			excludedIndices: getVideoExcludedConfigIndices(providerId),
+			variant,
+			excludedIndices: getVideoExcludedConfigIndices(providerId, variant),
 		});
 	} catch {
 		return false;
 	}
 	const baseUrl =
-		getProviderEnvValue(providerId, "baseUrl", env.configIndex) ??
-		defaultBaseUrl;
+		getProviderEnvValue(
+			providerId,
+			"baseUrl",
+			env.configIndex,
+			undefined,
+			variant,
+		) ?? getDefaultVideoProviderBaseUrl(providerId);
 	if (!baseUrl) {
 		return false;
 	}
 	if (
 		isGoogleVertexVideoProvider(providerId) &&
-		!getProviderEnvValue(providerId, "project", env.configIndex)
+		!getProviderEnvValue(
+			providerId,
+			"project",
+			env.configIndex,
+			undefined,
+			variant,
+		)
 	) {
 		return false;
 	}
@@ -3604,8 +3632,13 @@ async function resolveVideoJobProviderContext(
 			message: "The credential that created this draft is unavailable",
 		});
 	}
-	const organization = await findOrganizationById(job.organizationId);
-	const envVariant = getLicensedOrganizationEnvVariant(organization);
+	const variant = draftSelection
+		? draftSelection.variant
+		: (binding?.envVariant ??
+			getLicensedOrganizationEnvVariant(
+				await findOrganizationById(job.organizationId),
+			));
+	const envVariant = variant === "default" ? undefined : variant;
 	if (binding) {
 		const pinned = resolvePinnedVideoEnvCredential(
 			providerId,
@@ -3627,7 +3660,7 @@ async function resolveVideoJobProviderContext(
 	}
 	const env = getProviderEnv(providerId, {
 		configIndex: job.providerConfigIndex ?? undefined,
-		excludedIndices: getVideoExcludedConfigIndices(providerId),
+		excludedIndices: getVideoExcludedConfigIndices(providerId, envVariant),
 		selectionScope: job.usedModel,
 		variant: envVariant,
 	});
@@ -3719,6 +3752,8 @@ async function requireVideoDraft(
 	const referenceVideoCount = createResponse.llmgateway_reference_video_count;
 	return {
 		job,
+		hasImageInput: createResponse.llmgateway_input_image_count !== 0,
+		verifiedPolicy: createResponse.llmgateway_verified_draft_policy,
 		aspectRatio:
 			klingPreview && typeof size === "string" && isSupportedVideoSize(size)
 				? getVideoAspectRatio(getVideoSizeConfig(size))
@@ -4504,7 +4539,6 @@ function extractAtlasCloudUploadedMediaUrl(
 async function getAtlasCloudImageUrl(
 	providerContext: ProviderContext,
 	videoImage: VideoImageInput,
-	maxSizeMB?: number,
 ): Promise<string> {
 	const imageUrl = getVideoImageUrl(videoImage);
 	if (/^https:\/\//i.test(imageUrl)) {
@@ -4519,7 +4553,7 @@ async function getAtlasCloudImageUrl(
 		return imageUrl;
 	}
 
-	const processedImage = await processVideoImageInput(videoImage, maxSizeMB);
+	const processedImage = await processVideoImageInput(videoImage);
 	if (!processedImage) {
 		throw new HTTPException(400, {
 			message: "image must include a non-empty image URL",
@@ -4541,16 +4575,12 @@ async function buildAtlasCloudKlingVideoRequest(
 	referenceImageInputs: VideoImageInput[],
 	referenceVideoUrls: string[],
 ): Promise<Record<string, unknown>> {
-	const klingPreview = upstreamModelName.startsWith(
-		"kwaivgi/kling-v4.5-preview/",
-	);
-	const maxSizeMB = klingPreview ? KLING_PREVIEW_FRAME_LIMIT_MB : undefined;
 	const [imageUrl, endImageUrl, referenceImageUrls] = await Promise.all([
 		firstFrameInput
-			? getAtlasCloudImageUrl(providerContext, firstFrameInput, maxSizeMB)
+			? getAtlasCloudImageUrl(providerContext, firstFrameInput)
 			: null,
 		lastFrameInput
-			? getAtlasCloudImageUrl(providerContext, lastFrameInput, maxSizeMB)
+			? getAtlasCloudImageUrl(providerContext, lastFrameInput)
 			: null,
 		Promise.all(
 			referenceImageInputs.map((imageInput) =>
@@ -4558,19 +4588,6 @@ async function buildAtlasCloudKlingVideoRequest(
 			),
 		),
 	]);
-	if (klingPreview) {
-		return {
-			model: upstreamModelName,
-			...(prompt ? { prompt } : {}),
-			duration: durationSeconds,
-			resolution: videoSize.resolution,
-			...(imageUrl ? { image: imageUrl } : {}),
-			...(endImageUrl ? { last_image: endImageUrl } : {}),
-			...(!imageUrl && !endImageUrl
-				? { aspect_ratio: getVideoAspectRatio(videoSize) }
-				: {}),
-		};
-	}
 	if (upstreamModelName.endsWith("/reference-to-video")) {
 		const [referenceVideoUrl] = referenceVideoUrls;
 		if (referenceVideoUrl) {
@@ -4696,6 +4713,8 @@ async function createAtlasCloudVideoJob(
 	referenceAudioUrls: string[],
 	inputMode: VideoInputMode,
 	draft: VideoDraftOptions | null,
+	processedFirstFrame: ProcessedVideoImageInput | null,
+	processedLastFrame: ProcessedVideoImageInput | null,
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
@@ -4713,6 +4732,24 @@ async function createAtlasCloudVideoJob(
 			model: upstreamModelName,
 			draft_id: draft.upstreamId,
 			resolution: videoSize.resolution,
+		};
+	} else if (providerMapping.externalId === "kwaivgi/kling-v4.5-preview") {
+		const [imageUrl, endImageUrl] = await Promise.all([
+			processedFirstFrame &&
+				uploadAtlasCloudMedia(providerContext, processedFirstFrame),
+			processedLastFrame &&
+				uploadAtlasCloudMedia(providerContext, processedLastFrame),
+		]);
+		upstreamRequest = {
+			model: upstreamModelName,
+			...(prompt ? { prompt } : {}),
+			duration: durationSeconds,
+			resolution: videoSize.resolution,
+			...(imageUrl ? { image: imageUrl } : {}),
+			...(endImageUrl ? { last_image: endImageUrl } : {}),
+			...(!imageUrl && !endImageUrl
+				? { aspect_ratio: getVideoAspectRatio(videoSize) }
+				: {}),
 		};
 	} else if (isAtlasCloudFabricModel(providerMapping.externalId)) {
 		upstreamRequest = await buildAtlasCloudFabricVideoRequest(
@@ -5562,6 +5599,8 @@ async function createUpstreamVideoJob(
 				referenceAudioUrls,
 				inputMode,
 				draft,
+				processedFirstFrame,
+				processedLastFrame,
 			);
 		case "xai":
 			return await createXaiVideoJob(
@@ -6448,20 +6487,49 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		processedLastFrameInput,
 		...processedReferenceImages,
 	];
-	// A draft rendered again reuses inputs that were filtered with the draft.
-	const contentFilterPlan = videoDraft
-		? null
-		: await resolveTieredContentFilterPlan(
-				organization,
-				selectedProviderContext.providerId,
-				await getContentFilterSettings(),
-				undefined,
-				{
-					hasImageInput: moderationImages.some((image) => image !== null),
-					generatesImages: false,
-				},
-			);
-	if (contentFilterPlan) {
+	const contentFilterPlan =
+		videoDraft && !klingPreview
+			? null
+			: await resolveTieredContentFilterPlan(
+					organization,
+					selectedProviderContext.providerId,
+					await getContentFilterSettings(),
+					undefined,
+					{
+						hasImageInput:
+							videoDraft?.hasImageInput ??
+							moderationImages.some((image) => image !== null),
+						generatesImages: false,
+					},
+				);
+	const draftPolicy =
+		klingPreview &&
+		draftOptions &&
+		contentFilterPlan &&
+		(contentFilterPlan.enforce || contentFilterPlan.lowTrustImageGate)
+			? createHash("sha256")
+					.update(
+						JSON.stringify([
+							contentFilterPlan,
+							getContentFilterScoreThresholds(),
+						]),
+					)
+					.digest("hex")
+			: null;
+	const canRecheckInputs =
+		!videoDraft || (!videoDraft.hasImageInput && !!request.prompt);
+	if (
+		videoDraft &&
+		!canRecheckInputs &&
+		draftPolicy &&
+		draftPolicy !== videoDraft.verifiedPolicy
+	) {
+		throw new HTTPException(403, {
+			message:
+				"The original inputs cannot be checked under the current content policy. Create a new draft.",
+		});
+	}
+	if (contentFilterPlan && canRecheckInputs) {
 		// Prompts must never reach a classifier's provider when the org's
 		// compliance policy excludes it.
 		const classifierAllowed = (classifier: ContentFilterClassifier) =>
@@ -7052,6 +7120,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 								llmgateway_video_credential_pin: videoCredentialPin(
 									selectedProviderContext,
 								),
+								...(!selectedProviderContext.providerKeyId &&
+								!selectedProviderContext.managedProviderKeyId
+									? {
+											llmgateway_video_env_variant:
+												keySelection.variant ?? "default",
+										}
+									: {}),
 							}
 						: {}),
 					llmgateway_requested_resolution: videoSize.resolution,
@@ -7061,6 +7136,15 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					...(draftOptions?.mode === "draft"
 						? {
 								llmgateway_video_draft: true,
+								...(klingPreview
+									? {
+											llmgateway_verified_draft_policy:
+												storedContentFilterEvaluation?.action === "passed" &&
+												!storedContentFilterEvaluation.moderationFailed
+													? draftPolicy
+													: null,
+										}
+									: {}),
 								llmgateway_draft_managed_key:
 									!!selectedProviderContext.managedProviderKeyId,
 							}
