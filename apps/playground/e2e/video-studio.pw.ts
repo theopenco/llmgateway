@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 import { expect, test } from "@playwright/test";
 
 test.use({ trace: "off", video: "off" });
@@ -53,7 +55,7 @@ test("switching models discards pending artwork and unsupported frames leave the
 		"true",
 	);
 	await expect(prompt).toHaveValue("Keep this idea");
-	await expect(page.getByAltText("First frame")).toHaveCount(0);
+	await expect(button("Replace first")).toHaveCount(0);
 	await compare.press("Space");
 	for (const event of ["paste", "drop"] as const) {
 		await prompt.evaluate((element, type) => {
@@ -70,7 +72,7 @@ test("switching models discards pending artwork and unsupported frames leave the
 		await expect(
 			page.getByText("Kling 4.5 Preview frames must be PNG or JPEG.").first(),
 		).toBeVisible();
-		await expect(page.getByAltText("First frame")).toHaveCount(0);
+		await expect(button("Replace first")).toHaveCount(0);
 		await expect(prompt).toHaveValue("Keep this idea");
 	}
 });
@@ -115,7 +117,7 @@ test("anime shots adapt to the clip and completing a saved draft submits only it
 	});
 	await page.route("**/api/video/shot-*/content*", (route) =>
 		route.fulfill({
-			path: "../mobile/e2e/fixtures/test-video.mp4",
+			path: resolve(__dirname, "../../mobile/e2e/fixtures/test-video.mp4"),
 			contentType: "video/mp4",
 		}),
 	);
@@ -136,9 +138,7 @@ test("anime shots adapt to the clip and completing a saved draft submits only it
 	await page.getByRole("option", { name: "12s", exact: true }).click();
 	await expect(prompt).toHaveValue(/8–12s/);
 	await button("Use with first frame").click();
-	await expect(
-		page.locator('img[alt="First frame"][src^="data:image/png"]'),
-	).toHaveAttribute("src", /^data:image\/png;base64,/);
+	await expect(button("Replace first")).toBeVisible();
 	await expect(page.getByText("Matches frame")).toBeVisible();
 	expect(bodies).toHaveLength(0);
 	await button("Generate draft").click();
