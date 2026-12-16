@@ -646,7 +646,9 @@ curl https://api.llmgateway.io/v1/chat/completions \
 
 The gateway tries eligible providers of the current model before moving on.
 Only transient connection failures, timeouts and upstream outages before output
-qualify. An invalid request, access denial, content block, rate limit (including
+qualify. An empty SSE stream, including one with only keepalive comments or a
+`[DONE]` marker, counts as an outage. An invalid request, access denial, content
+block, rate limit (including
 `429`), exhausted budget or client disconnect stops the chain. `X-No-Fallback:
 true` disables switching. Once streaming output starts, a failure ends that
 stream. The gateway never restarts it on another model.

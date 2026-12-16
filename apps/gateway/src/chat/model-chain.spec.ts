@@ -156,6 +156,11 @@ describe("ordered chat model fallback", () => {
 		const res = await request({ models: [backup, primary] });
 		expect(res.status).toBe(500);
 		expect(calls).toEqual(["gpt-4o", "gpt-4o-mini"]);
+		const logs = await waitForLogs(2);
+		const terminal = logs.find((log) => !log.retried);
+		expect(terminal).toMatchObject({ usedModel: primary, hasError: true });
+		expect(logs.find((log) => log.retried)?.retriedByLogId).toBe(terminal?.id);
+		expect(logs.map((log) => Number(log.cost))).toEqual([0, 0]);
 	});
 
 	test("x-no-fallback still disables switching", async () => {
@@ -267,7 +272,27 @@ describe("ordered chat model fallback", () => {
 		expect(calls).toHaveLength(1);
 	});
 
+	test("links a backup content block without sending it or trying a third model", async () => {
+		vi.stubEnv("LLM_CONTENT_FILTER_MODE", "enabled");
+		vi.stubEnv("LLM_CONTENT_FILTER_METHOD", "keywords");
+		vi.stubEnv("LLM_CONTENT_FILTER_MODELS", "gpt-4o");
+		vi.stubEnv("LLM_CONTENT_FILTER_KEYWORDS", "hello");
+		const res = await request({ models: [primary, backup, "glm-4.7"] });
+		expect(await res.json()).toMatchObject({
+			choices: [{ finish_reason: "content_filter" }],
+		});
+		expect(calls).toEqual(["gpt-4o-mini"]);
+		const logs = await waitForLogs(2);
+		const blocked = logs.find((log) => !log.retried);
+		expect(blocked?.finishReason).toBe("llmgateway_content_filter");
+		expect(logs.find((log) => log.retried)?.retriedByLogId).toBe(blocked?.id);
+	});
+
 	test("rechecks spend before attempting a backup", async () => {
+		await db
+			.update(tables.organization)
+			.set({ retentionLevel: "none" })
+			.where(eq(tables.organization.id, "org-id"));
 		reply = async () => {
 			await db
 				.update(tables.apiKey)
@@ -278,7 +303,22 @@ describe("ordered chat model fallback", () => {
 		};
 		const res = await request({ models: [primary, backup] });
 		expect(res.status).toBe(401);
-		expect(calls).toHaveLength(1);
+		expect(calls).toEqual(["gpt-4o-mini"]);
+		const logs = await waitForLogs(2);
+		expect(logs).toHaveLength(2);
+		const rejected = logs.find((log) => !log.retried);
+		expect(rejected).toMatchObject({
+			requestedModel: backup,
+			usedProvider: "llmgateway",
+			finishReason: "client_error",
+			errorDetails: { statusCode: 401 },
+			messages: null,
+			rawRequest: null,
+			usedModel: "",
+			totalTokens: null,
+		});
+		expect(logs.find((log) => log.retried)?.retriedByLogId).toBe(rejected?.id);
+		expect(logs.map((log) => Number(log.cost))).toEqual([0, 0]);
 	});
 
 	test("a fallback cannot claim a lax cap exemption with a provider prefix", async () => {
@@ -331,30 +371,61 @@ describe("ordered chat model fallback", () => {
 		expect(calls).toHaveLength(1);
 	});
 
-	test("a transient error before output switches streams without emitting a failed frame", async () => {
-		reply = (model) =>
-			calls.length === 1
-				? events({ error: { type: "server_error", message: "unavailable" } })
-				: events({
-						id: "chatcmpl-test",
-						model,
-						choices: [
-							{ index: 0, delta: { content: "hello" }, finish_reason: "stop" },
-						],
-						usage: {
-							prompt_tokens: 13,
-							completion_tokens: 7,
-							total_tokens: 20,
-						},
-					});
-		const res = await request({ models: [primary, backup], stream: true });
-		const text = await res.text();
-		expect(calls).toEqual(["gpt-4o-mini", "gpt-4o"]);
-		expect(text).toContain("hello");
-		expect(text).toContain('"used_model":"gpt-4o"');
-		expect(text).not.toContain("event: error");
-		expect(text.match(/\[DONE\]/g)).toHaveLength(1);
-	});
+	test.each([
+		{
+			name: "server error",
+			first: () =>
+				events({ error: { type: "server_error", message: "unavailable" } }),
+		},
+		{
+			name: "empty HTTP 200",
+			first: () =>
+				new Response("", { headers: { "Content-Type": "text/event-stream" } }),
+		},
+		{
+			name: "done without data",
+			first: () => events(),
+		},
+		{
+			name: "keepalive then EOF",
+			first: () =>
+				new Response(": ping\n\n", {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+		},
+	])(
+		"switches streams on $name before output without emitting a failed frame",
+		async ({ first }) => {
+			reply = (model) =>
+				calls.length === 1
+					? first()
+					: events({
+							id: "chatcmpl-test",
+							model,
+							choices: [
+								{
+									index: 0,
+									delta: { content: "hello" },
+									finish_reason: "stop",
+								},
+							],
+							usage: {
+								prompt_tokens: 13,
+								completion_tokens: 7,
+								total_tokens: 20,
+							},
+						});
+			const res = await request({ models: [primary, backup], stream: true });
+			const text = await res.text();
+			expect(calls).toEqual(["gpt-4o-mini", "gpt-4o"]);
+			expect(text.match(/"content":"hello"/g)).toHaveLength(1);
+			expect(text).toContain('"used_model":"gpt-4o"');
+			expect(text).not.toContain('"used_model":"gpt-4o-mini"');
+			expect(text).not.toContain(": ping");
+			expect(text).not.toContain("event: error");
+			expect(text.match(/\[DONE\]/g)).toHaveLength(1);
+		},
+	);
 
 	test("never replays a stream after a delta", async () => {
 		reply = (model) =>

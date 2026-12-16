@@ -59,6 +59,7 @@ interface ClientErrorLogOptions {
 	cause: string;
 	statusCode?: number;
 	errorCategory?: LogErrorCategory;
+	modelChain?: { finalLogId: string; model: string };
 }
 
 interface LogGatewayClientErrorOptions extends ClientErrorLogOptions {
@@ -181,9 +182,9 @@ async function writeClientErrorLog(
 				requestId: request.requestId,
 				project: logContext.project,
 				apiKey: logContext.apiKey,
-				usedModel: request.requestedModel,
+				usedModel: options.modelChain ? "" : request.requestedModel,
 				usedProvider: "llmgateway",
-				requestedModel: request.requestedModel,
+				requestedModel: options.modelChain?.model ?? request.requestedModel,
 				messages: request.messages,
 				source: request.source,
 				apiOrigin: options.apiOrigin,
@@ -192,6 +193,7 @@ async function writeClientErrorLog(
 				rawRequest: request.clientSafetyParams,
 				userAgent: request.userAgent,
 			}),
+			...(options.modelChain && { id: options.modelChain.finalLogId }),
 			duration: 0,
 			timeToFirstToken: null,
 			timeToFirstReasoningToken: null,

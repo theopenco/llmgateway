@@ -155,6 +155,7 @@ import {
 } from "@/lib/provider-rate-limit.js";
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
 import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
+import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import {
@@ -1627,6 +1628,7 @@ export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
 	timing?: ProviderStreamTiming,
+	rejectEmptyStream = false,
 ): Promise<
 	| {
 			response: Response;
@@ -1644,18 +1646,19 @@ export async function inspectImmediateStreamingProviderError(
 			};
 	  }
 > {
+	const missingBody = () => ({
+		response,
+		immediateError: {
+			errorCode: "missing_response_body",
+			errorMessage: "No response body from provider",
+			errorResponseText: "",
+			errorType: "upstream_error",
+			inferredStatusCode: 502,
+			statusText: "missing_response_body",
+		},
+	});
 	if (!response.body) {
-		return {
-			response,
-			immediateError: {
-				errorCode: "missing_response_body",
-				errorMessage: "No response body from provider",
-				errorResponseText: "",
-				errorType: "upstream_error",
-				inferredStatusCode: 502,
-				statusText: "missing_response_body",
-			},
-		};
+		return missingBody();
 	}
 	if (provider === "aws-bedrock") {
 		return {
@@ -1668,11 +1671,24 @@ export async function inspectImmediateStreamingProviderError(
 	const decoder = new TextDecoder();
 	const replayChunks: Uint8Array[] = [];
 	let peekBuffer = "";
+	const emptyStream = () =>
+		peekBuffer
+			.split(/[\r\n]/)
+			.every(
+				(line) =>
+					!line.trim() ||
+					line.startsWith(":") ||
+					/^data:\s*\[DONE\]\s*$/.test(line),
+			);
 
 	try {
 		peek: while (peekBuffer.length < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
 			const { done, value } = await reader.read();
 			if (done) {
+				peekBuffer += decoder.decode();
+				if (rejectEmptyStream && emptyStream()) {
+					return missingBody();
+				}
 				break;
 			}
 
@@ -1683,6 +1699,10 @@ export async function inspectImmediateStreamingProviderError(
 			let parsedEvent: unknown = null;
 			let openAiCompatibleStreamError: Record<string, unknown> | null = null;
 			for (const eventData of extractSseEventData(peekBuffer)) {
+				if (rejectEmptyStream && eventData === "[DONE]" && emptyStream()) {
+					await reader.cancel();
+					return missingBody();
+				}
 				try {
 					parsedEvent = JSON.parse(eventData);
 				} catch {
@@ -8137,6 +8157,9 @@ chat.openapi(completions, async (c) => {
 					error: toError(error),
 				});
 			});
+		if (modelChain && !logData.retried) {
+			markRequestLogged(logData.id);
+		}
 		// A background response waits for this row to learn what it billed.
 		trackHopLogWrite(logData.id, deferredWrite);
 		void trackPendingWork(deferredWrite);
@@ -8187,6 +8210,7 @@ chat.openapi(completions, async (c) => {
 						c.req.header("x-debug") === "true",
 						c.req.header("user-agent"),
 					),
+					...(modelChain && { id: finalLogId }),
 					content: contentFilterMessage,
 					responseSize: contentFilterMessage.length,
 					finishReason: "llmgateway_content_filter",
@@ -10906,6 +10930,7 @@ chat.openapi(completions, async (c) => {
 									res,
 									transportProvider,
 									streamTiming,
+									!!modelChain,
 								),
 							);
 							res = inspected.response;
