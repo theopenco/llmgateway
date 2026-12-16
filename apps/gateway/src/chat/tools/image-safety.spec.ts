@@ -6,6 +6,7 @@ import { db, eq, tables } from "@llmgateway/db";
 import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
 import { decryptFlaggedPayloadImages } from "@llmgateway/shared/flagged-payload-crypto";
 
+import { listRequestImages } from "./flagged-payload.js";
 import { redactImages, startImageSafetyScan } from "./image-safety.js";
 
 import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
@@ -385,6 +386,59 @@ describe("startImageSafetyScan", () => {
 			const outcome = await start(settings({ allowInEu: true }))!.outcome;
 			expect(outcome.action).toBe("blocked");
 			expect(await rows()).toEqual({ cases: [], payloads: [] });
+		});
+	});
+});
+
+describe("native image blocks", () => {
+	const nativeMessages: BaseMessage[] = [
+		{
+			role: "tool",
+			content: "tool output",
+			tool_call_id: "t1",
+			anthropic_native_blocks: [
+				{ type: "text", text: "screenshot" },
+				{
+					type: "image",
+					source: {
+						type: "base64",
+						media_type: "image/png",
+						data: IMAGE_BYTES.toString("base64"),
+					},
+				},
+				{
+					type: "tool_result",
+					content: [
+						{
+							type: "image",
+							source: { type: "url", url: "https://example.com/a.png" },
+						},
+					],
+				},
+			],
+		},
+	];
+
+	test("are screened like image parts", () => {
+		expect(listRequestImages(nativeMessages)).toEqual([
+			{
+				index: 0,
+				base64: IMAGE_BYTES.toString("base64"),
+				mimeType: "image/png",
+			},
+			{ index: 1, url: "https://example.com/a.png" },
+		]);
+	});
+
+	test("are redacted from logs", () => {
+		const [message] = redactImages(nativeMessages);
+		expect(JSON.stringify(message)).not.toContain(
+			IMAGE_BYTES.toString("base64"),
+		);
+		expect(JSON.stringify(message)).not.toContain("example.com/a.png");
+		expect(message?.anthropic_native_blocks?.[0]).toEqual({
+			type: "text",
+			text: "screenshot",
 		});
 	});
 });

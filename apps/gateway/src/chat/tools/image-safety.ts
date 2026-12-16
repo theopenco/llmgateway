@@ -15,6 +15,7 @@ import { isAutoSuspendEligible } from "./child-safety-review.js";
 import {
 	listRequestImages,
 	loadImageBytes,
+	nativeImageSource,
 	storeFlaggedPayload,
 	type FlaggedPayloadOrigin,
 	type RequestImage,
@@ -594,17 +595,48 @@ async function openImageSafetyCase(
 }
 
 /** Replace image parts so a blocked request's log row never holds them. */
+const IMAGE_REMOVED = { type: "text" as const, text: "[image removed]" };
+
+/** Native blocks with every image block replaced, at any depth. */
+function redactNativeBlocks(value: unknown, depth = 0): unknown {
+	if (depth > 8) {
+		return value;
+	}
+	if (Array.isArray(value)) {
+		return value.map((entry) => redactNativeBlocks(entry, depth + 1));
+	}
+	if (nativeImageSource(value)) {
+		return IMAGE_REMOVED;
+	}
+	if (value !== null && typeof value === "object") {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, entry]) => [
+				key,
+				redactNativeBlocks(entry, depth + 1),
+			]),
+		);
+	}
+	return value;
+}
+
 export function redactImages(messages: BaseMessage[]): BaseMessage[] {
-	return messages.map((message) =>
-		Array.isArray(message.content)
+	return messages.map((message) => ({
+		...message,
+		...(Array.isArray(message.content)
 			? {
-					...message,
 					content: message.content.map((part) =>
 						part.type === "image_url" || part.type === "image"
-							? { type: "text" as const, text: "[image removed]" }
+							? IMAGE_REMOVED
 							: part,
 					),
 				}
-			: message,
-	);
+			: {}),
+		...(message.anthropic_native_blocks?.length
+			? {
+					anthropic_native_blocks: redactNativeBlocks(
+						message.anthropic_native_blocks,
+					) as BaseMessage["anthropic_native_blocks"],
+				}
+			: {}),
+	}));
 }

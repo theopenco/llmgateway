@@ -412,6 +412,7 @@ import {
 	isImageSafetyActive,
 	redactImages,
 	startImageSafetyScan,
+	type StartedImageSafetyScan,
 } from "./tools/image-safety.js";
 import {
 	addInternalWebSearchCost,
@@ -8121,6 +8122,8 @@ chat.openapi(completions, async (c) => {
 			evaluation,
 		};
 	};
+	// Screen of the images the model returns; set once the response is in.
+	let outputImageScan: StartedImageSafetyScan | null = null;
 	const publishLog = async (
 		tiered: TieredContentFilterOutcome,
 		logData: Parameters<typeof _insertLog>[0],
@@ -8134,6 +8137,9 @@ chat.openapi(completions, async (c) => {
 			Array.isArray(logData.messages) &&
 			((webSearchLoopRound?.followUp === true && imageSafetyActive) ||
 				(imageSafetyScan !== null && (await imageSafetyScan.outcome).flagged));
+		// A flagged generated image lives in the raw provider response.
+		const redactGeneratedImages =
+			outputImageScan !== null && (await outputImageScan.outcome).flagged;
 		return await _insertLog(
 			{
 				...logData,
@@ -8144,6 +8150,9 @@ chat.openapi(completions, async (c) => {
 							rawRequest: null,
 							upstreamRequest: null,
 						}
+					: {}),
+				...(redactGeneratedImages
+					? { rawResponse: null, upstreamResponse: null }
 					: {}),
 				sessionId: logData.sessionId ?? sessionId ?? null,
 				apiOrigin: logData.apiOrigin ?? apiOrigin,
@@ -8169,11 +8178,10 @@ chat.openapi(completions, async (c) => {
 		options?: Parameters<typeof _insertLog>[1],
 	): Promise<void> => {
 		// A background image scan also decides what the row may keep.
-		const backgroundImageScan =
-			imageSafetyScan && !imageSafetyScan.blocking
-				? imageSafetyScan.outcome
-				: null;
-		if (!pendingTieredContentFilter && !backgroundImageScan) {
+		const backgroundImageScans = [imageSafetyScan, outputImageScan]
+			.filter((scan) => scan !== null && !scan.blocking)
+			.map((scan) => scan!.outcome);
+		if (!pendingTieredContentFilter && backgroundImageScans.length === 0) {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
 		}
@@ -8181,7 +8189,7 @@ chat.openapi(completions, async (c) => {
 		// once it settles.
 		const deferredWrite = Promise.all([
 			pendingTieredContentFilter ?? tieredContentFilter,
-			backgroundImageScan,
+			...backgroundImageScans,
 		])
 			.then(async ([tiered]) => await publishLog(tiered, logData, options))
 			.catch((error: unknown) => {
@@ -16597,6 +16605,7 @@ chat.openapi(completions, async (c) => {
 			provider: usedProvider,
 			signal: c.req.raw.signal,
 		});
+		outputImageScan = outputScan;
 		const outputSafety = outputScan?.blocking ? await outputScan.outcome : null;
 		if (
 			outputSafety?.action === "blocked" ||

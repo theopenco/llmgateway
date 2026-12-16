@@ -330,15 +330,7 @@ function describeMessage(message: BaseMessage): FlaggedPayloadMessage {
 
 /** Images in the request as sent, including messages dropped to fit the cap. */
 function countImages(messages: BaseMessage[]): number {
-	let count = 0;
-	for (const message of messages) {
-		if (Array.isArray(message.content)) {
-			count += message.content.filter(
-				(part) => part.type === "image_url" || part.type === "image",
-			).length;
-		}
-	}
-	return count;
+	return listRequestImages(messages).length;
 }
 
 // Remote images of a preserved request are fetched again, detached from it.
@@ -348,23 +340,83 @@ export type RequestImage =
 	| { index: number; url: string }
 	| { index: number; base64: string; mimeType: string };
 
-/** Top-level image parts of the request, in message order. */
+const MAX_NATIVE_BLOCK_DEPTH = 8;
+
+/**
+ * An Anthropic image block (`{ type: "image", source }`) with a base64 or
+ * URL source, as carried in a message's `anthropic_native_blocks`.
+ */
+export function nativeImageSource(
+	value: unknown,
+): { url: string } | { base64: string; mimeType: string } | null {
+	if (!isRecord(value) || value.type !== "image" || !isRecord(value.source)) {
+		return null;
+	}
+	const source = value.source;
+	if (source.type === "url" && typeof source.url === "string") {
+		return { url: source.url };
+	}
+	if (source.type === "base64" && typeof source.data === "string") {
+		return {
+			base64: source.data,
+			mimeType:
+				typeof source.media_type === "string"
+					? source.media_type
+					: "application/octet-stream",
+		};
+	}
+	return null;
+}
+
+function collectNativeImages(
+	value: unknown,
+	images: RequestImage[],
+	depth = 0,
+): void {
+	if (depth > MAX_NATIVE_BLOCK_DEPTH) {
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const entry of value) {
+			collectNativeImages(entry, images, depth + 1);
+		}
+		return;
+	}
+	const source = nativeImageSource(value);
+	if (source) {
+		images.push({ index: images.length, ...source });
+		return;
+	}
+	if (isRecord(value)) {
+		for (const entry of Object.values(value)) {
+			collectNativeImages(entry, images, depth + 1);
+		}
+	}
+}
+
+/**
+ * Image parts of the request, in message order, including images inside a
+ * message's Anthropic native blocks (e.g. a tool result), which reach an
+ * Anthropic upstream as sent.
+ */
 export function listRequestImages(messages: BaseMessage[]): RequestImage[] {
 	const images: RequestImage[] = [];
 	for (const message of messages) {
-		if (!Array.isArray(message.content)) {
-			continue;
-		}
-		for (const part of message.content) {
-			if (part.type === "image_url") {
-				images.push({ index: images.length, url: part.image_url.url });
-			} else if (part.type === "image") {
-				images.push({
-					index: images.length,
-					base64: part.source.data,
-					mimeType: part.source.media_type,
-				});
+		if (Array.isArray(message.content)) {
+			for (const part of message.content) {
+				if (part.type === "image_url") {
+					images.push({ index: images.length, url: part.image_url.url });
+				} else if (part.type === "image") {
+					images.push({
+						index: images.length,
+						base64: part.source.data,
+						mimeType: part.source.media_type,
+					});
+				}
 			}
+		}
+		if (message.anthropic_native_blocks?.length) {
+			collectNativeImages(message.anthropic_native_blocks, images);
 		}
 	}
 	return images;
