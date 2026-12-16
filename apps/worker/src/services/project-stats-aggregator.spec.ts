@@ -141,6 +141,42 @@ describe("batched project stats refresh", () => {
 		await cleanup();
 	});
 
+	test("retires only the period holds covered by the hourly snapshot", async () => {
+		const common = {
+			apiKeyId: "batch-key-user",
+			amount: "0.25",
+			settledAt: new Date(),
+		};
+		await db.insert(tables.chatBudgetHold).values([
+			{ ...common, logId: "included", scope: "lifetime" },
+			{ ...common, logId: "included", scope: "period" },
+			{ ...common, logId: "queued", scope: "period" },
+			{ ...common, logId: "next-hour", scope: "period" },
+		]);
+		await db.insert(tables.log).values([
+			logValues({ id: "included" }),
+			logValues({
+				id: "next-hour",
+				createdAt: new Date("2026-09-12T11:00:00Z"),
+			}),
+		]);
+		await refreshCurrentHourStats();
+		const holds = await db
+			.select({
+				logId: tables.chatBudgetHold.logId,
+				scope: tables.chatBudgetHold.scope,
+			})
+			.from(tables.chatBudgetHold)
+			.where(eq(tables.chatBudgetHold.apiKeyId, common.apiKeyId));
+		expect(holds).toHaveLength(3);
+		expect(holds).toContainEqual({ logId: "included", scope: "lifetime" });
+		expect(holds).not.toContainEqual({ logId: "included", scope: "period" });
+		const stats = await db.query.apiKeyHourlyStats.findFirst({
+			where: { apiKeyId: common.apiKeyId },
+		});
+		expect(stats?.cost).toBe(0.25);
+	});
+
 	test("counts a content filter block as a request but not a latency sample", async () => {
 		await db.insert(tables.log).values([
 			logValues(),

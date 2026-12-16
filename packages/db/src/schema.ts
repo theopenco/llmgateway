@@ -14,6 +14,7 @@ import {
 	timestamp,
 	unique,
 	uniqueIndex,
+	primaryKey,
 } from "drizzle-orm/pg-core";
 import { customAlphabet } from "nanoid";
 
@@ -2236,6 +2237,24 @@ export const apiKey = snakeCase.table(
 			"api_key_token_hash_required",
 			sql`${table.keyType} = 'platform_publishable' OR ${table.tokenHash} IS NOT NULL`,
 		),
+	],
+);
+
+export const chatBudgetHold = snakeCase.table(
+	"chat_budget_hold",
+	{
+		logId: text().notNull(),
+		scope: text({ enum: ["lifetime", "period"] }).notNull(),
+		apiKeyId: text()
+			.notNull()
+			.references(() => apiKey.id, { onDelete: "cascade" }),
+		amount: decimal().notNull(),
+		createdAt: timestamp().notNull().defaultNow(),
+		settledAt: timestamp(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.logId, table.scope] }),
+		index("chat_budget_hold_key_idx").on(table.apiKeyId, table.scope),
 	],
 );
 

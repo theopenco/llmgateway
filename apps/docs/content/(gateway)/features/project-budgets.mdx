@@ -25,7 +25,18 @@ With a [master key](/features/master-keys#update-a-project), pass `usageLimit`, 
 - [Embeddable payments](/features/embeddable-payments) end-user sessions are funded by end-user wallets and limited per session, so they neither count toward nor are blocked by the project budget.
 - Retrieving finished videos stays available when the budget is exhausted.
 
-Spend is read from usage aggregates that refresh about once a minute, so requests already in flight, or sent within that minute, can overshoot a limit slightly. If spend cannot be read at all, for example during a database outage, the check fails open and lets requests through rather than blocking all traffic.
+By default, usage aggregates refresh about once a minute. Concurrent requests and requests sent before the next refresh can overshoot a limit. If spend cannot be read, the check fails open to keep traffic flowing.
+
+## Strict chat budgets
+
+Self-hosted operators can set `STRICT_CHAT_BUDGETS=true` on every gateway replica after migrating the database and updating all workers. Leave it unset for the default behavior. No client header is needed.
+
+For developer keys, chat completions check the project's lifetime and recurring limits together with the key creator's limits across the organization, including developer defaults and team ceilings. Before each provider attempt, the gateway reserves the estimated cost against all applicable limits in one transaction. Two simultaneous requests cannot both reserve the same remaining budget.
+
+- The estimate counts the outgoing text request at one input token per UTF-8 byte, including tools and added context. It uses the effective output limit per choice, or the model's maximum when omitted, and the highest applicable catalog rates before discounts. Set `max_tokens` to limit the reservation.
+- Each billed attempt replaces its estimate with the logged inference cost, including on streams and cancellations. Unbilled failures release their holds. Pending spend still counts until the corresponding worker updates key usage or hourly statistics. Actual usage can exceed an estimate; billing is never clipped to a budget.
+- For capped traffic, unpriced requests or requests without a verifiable output bound return `400 chat_budget_unpriceable`. This includes multimodal input, image generation, smart and dynamic routes, web search, and custom models without catalog pricing. Unavailable budget data returns `503 chat_budget_unavailable` rather than allowing an unchecked request.
+- This covers chat completions and calls forwarded through them. Other inference paths, per-key limits and wallet-funded sessions do not acquire these holds. Their usage can still lag. Cache hits and known zero-cost text routes need no reservation.
 
 ## When the budget is reached
 

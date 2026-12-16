@@ -24,6 +24,8 @@ import {
 	gt,
 	inArray,
 	or,
+	chatBudgetHold,
+	exists,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
@@ -786,44 +788,80 @@ async function recalculateApiKeyHourlyStats(
 	hourTimestamp: string,
 	window: LogWindow = {},
 ) {
-	const database = db;
+	// Only retire holds for logs visible in the exact snapshot used for the rollup.
+	await db.transaction(
+		async (database) => {
+			const rows = await database
+				.select({
+					projectId: log.projectId,
+					apiKeyId: log.apiKeyId,
+					...getTenantAggregationFields(),
+				})
+				.from(log)
+				.innerJoin(apiKey, eq(apiKey.id, log.apiKeyId))
+				.where(
+					and(
+						inArray(log.projectId, projectIds),
+						hourLogWindow(hourTimestamp, window),
+						inArray(apiKey.keyType, ["user", "end_user_customer"]),
+					),
+				)
+				.groupBy(log.projectId, log.apiKeyId);
 
-	const rows = await database
-		.select({
-			projectId: log.projectId,
-			apiKeyId: log.apiKeyId,
-			...getTenantAggregationFields(),
-		})
-		.from(log)
-		.innerJoin(apiKey, eq(apiKey.id, log.apiKeyId))
-		.where(
-			and(
-				inArray(log.projectId, projectIds),
-				hourLogWindow(hourTimestamp, window),
-				inArray(apiKey.keyType, ["user", "end_user_customer"]),
-			),
-		)
-		.groupBy(log.projectId, log.apiKeyId);
+			for (
+				let offset = 0;
+				offset < rows.length;
+				offset += STATS_WRITE_BATCH_SIZE
+			) {
+				const batch = rows.slice(offset, offset + STATS_WRITE_BATCH_SIZE);
+				await database
+					.insert(apiKeyHourlyStats)
+					.values(
+						batch.map((stat) => ({
+							...stat,
+							hourTimestamp: sql`${hourTimestamp}::timestamp`,
+						})),
+					)
+					.onConflictDoUpdate({
+						target: [
+							apiKeyHourlyStats.apiKeyId,
+							apiKeyHourlyStats.hourTimestamp,
+						],
+						...statsUpdate(
+							getTableColumns(apiKeyHourlyStats),
+							getTenantAggregationFields(),
+							true,
+							window.accumulate,
+						),
+					});
+				await database.delete(chatBudgetHold).where(
+					and(
+						eq(chatBudgetHold.scope, "period"),
 
-	for (let offset = 0; offset < rows.length; offset += STATS_WRITE_BATCH_SIZE) {
-		await database
-			.insert(apiKeyHourlyStats)
-			.values(
-				rows.slice(offset, offset + STATS_WRITE_BATCH_SIZE).map((stat) => ({
-					...stat,
-					hourTimestamp: sql`${hourTimestamp}::timestamp`,
-				})),
-			)
-			.onConflictDoUpdate({
-				target: [apiKeyHourlyStats.apiKeyId, apiKeyHourlyStats.hourTimestamp],
-				...statsUpdate(
-					getTableColumns(apiKeyHourlyStats),
-					getTenantAggregationFields(),
-					true,
-					window.accumulate,
-				),
-			});
-	}
+						inArray(
+							chatBudgetHold.apiKeyId,
+							batch.map(({ apiKeyId }) => apiKeyId),
+						),
+						exists(
+							database
+								.select({ id: log.id })
+								.from(log)
+								.where(
+									and(
+										eq(log.id, chatBudgetHold.logId),
+										gt(log.cost, 0),
+										eq(log.apiKeyId, chatBudgetHold.apiKeyId),
+										inArray(log.projectId, projectIds),
+										hourLogWindow(hourTimestamp, window),
+									),
+								),
+						),
+					),
+				);
+			}
+		},
+		{ isolationLevel: "repeatable read" },
+	);
 }
 
 /**

@@ -1399,6 +1399,7 @@ export async function batchProcessLogs(): Promise<number> {
 			}
 			const orgCosts = new Map<string, OrgCostBuckets>();
 			const apiKeyEvents = new Map<string, ApiKeyUsageEvent[]>();
+			const keyUsageLogIds: string[] = [];
 			const endUserSessionEvents = new Map<string, ApiKeyUsageEvent[]>();
 			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
@@ -1568,6 +1569,7 @@ export async function batchProcessLogs(): Promise<number> {
 						const existingEvents = apiKeyEvents.get(row.api_key_id) ?? [];
 						existingEvents.push(usageEvent);
 						apiKeyEvents.set(row.api_key_id, existingEvents);
+						keyUsageLogIds.push(row.id);
 					}
 
 					// LLM SDK: end-user session traffic debits the wallet, not
@@ -2123,6 +2125,18 @@ export async function batchProcessLogs(): Promise<number> {
 
 					logger.debug(`Added ${costStr} usage to API key ${apiKeyId}`);
 				}
+
+				// Transfer pending chat spend to key usage in the same commit.
+				const hold = tables.chatBudgetHold;
+				await tx
+					.delete(hold)
+					.where(
+						and(
+							eq(hold.scope, "lifetime"),
+							sql`${hold.logId} = ANY(${sql.param(keyUsageLogIds)}::text[])`,
+							sql`${hold.apiKeyId} = ANY(${sql.param(apiKeyIds)}::text[])`,
+						),
+					);
 			}
 
 			// Batch update end-user session usage separately from the hidden

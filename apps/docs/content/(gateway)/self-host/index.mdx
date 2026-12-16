@@ -102,6 +102,12 @@ incident neither restarts healthy pods nor removes them from the load balancer.
 For external monitoring, `/health/deep` checks Postgres and Redis and returns
 503 when either is unreachable.
 
+## Strict chat budgets
+
+After deploying the migration and updated workers, set `STRICT_CHAT_BUDGETS=true` on all gateway replicas to [reserve estimated project and member spend](/features/project-budgets#strict-chat-budgets). The default is off. Enabling it adds a database transaction before dispatch. Allow outstanding billing and hourly updates to finish before switching modes.
+
+Monitor `chat_budget_hold` for old rows. A missing billing or hourly update, a queue failure or a crashed gateway can leave spend reserved. Check the matching log ID, key and worker progress before reconciling an orphan. Holds do not expire on a timer that could reopen the budget during a long stream or worker outage.
+
 ## Admin dashboard access
 
 Grant admin dashboard access with comma-separated email lists on the API service.

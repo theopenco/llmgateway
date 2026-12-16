@@ -51,6 +51,7 @@ import {
 	type CustomModel,
 	type ManagedProviderAvailability,
 } from "@/lib/cached-queries.js";
+import { createChatBudget } from "@/lib/chat-budget.js";
 import { raceClientAbort, readErrorBody } from "@/lib/client-abort.js";
 import { logGatewayClientError } from "@/lib/client-error-log.js";
 import {
@@ -86,6 +87,10 @@ import {
 	getLicensedOrganizationPlan,
 	hasOrganizationEnterpriseFeature,
 } from "@/lib/enterprise.js";
+import {
+	buildOpenAIErrorBody,
+	CodedHTTPException,
+} from "@/lib/error-response.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import {
@@ -2606,7 +2611,6 @@ chat.openapi(completions, async (c) => {
 		: undefined;
 	const logIdOverride = responsesContext?.logId;
 	const finalLogId = logIdOverride ?? shortid();
-
 	// Priciest models the router could have picked for an auto / smart /
 	// dynamic route request; filled while routing, priced per log row below.
 	const routingBaselineCandidates: RoutingBaselineCandidate[] = [];
@@ -3651,6 +3655,30 @@ chat.openapi(completions, async (c) => {
 		chatPlanCreditsUsed: organization.chatPlanCreditsUsed,
 		chatPlanExpiresAt: organization.chatPlanExpiresAt,
 	};
+
+	const chatBudget = sponsoredOnboarding
+		? undefined
+		: createChatBudget(
+				apiKey,
+				project.organizationId,
+				finalLogId,
+				logGatewayRejection,
+			);
+	// These paths can incur charges before a bounded text attempt exists.
+	const unpricedChat = !!(
+		parseResult.dynamicRouteName ||
+		requestedModel === "smart" ||
+		webSearchTool ||
+		internalWebSearch ||
+		hasImages ||
+		hasAudio ||
+		hasDocuments ||
+		image_config ||
+		modelInfo.output?.includes("image")
+	);
+	if (chatBudget && unpricedChat) {
+		await chatBudget.reserve(null);
+	}
 
 	// Run guardrails check for enterprise organizations
 	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
@@ -8069,6 +8097,9 @@ chat.openapi(completions, async (c) => {
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	): Promise<void> => {
+		if (chatBudget) {
+			await chatBudget.settle(logData);
+		}
 		if (!pendingTieredContentFilter) {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
@@ -10075,14 +10106,31 @@ chat.openapi(completions, async (c) => {
 		return null;
 	}
 
+	const budgetAttempt = () =>
+		unpricedChat ||
+		isImageGeneration ||
+		(usedProvider === "custom" && !customPricingMapping)
+			? null
+			: {
+					model: usedInternalModel,
+					mapping: customPricingMapping ?? getUsedProviderMapping(),
+					body: requestBody,
+					choices: n ?? 1,
+				};
+
 	// Handle streaming response if requested
 	// For image generation models, we skip real streaming and use fake streaming later
 	// For stream-only models where the client didn't request streaming, use the non-streaming path
 	// (effectiveStream forces streaming upstream, but the client gets a regular JSON response)
 	if (effectiveStream && !forceStream) {
+		// Reject before SSE headers; the callback owns cleanup through the billing tail.
+		if (chatBudget) {
+			await chatBudget.reserve(budgetAttempt());
+		}
 		return streamSSE(
 			c,
 			async (stream) => {
+				await using streamBudget = chatBudget;
 				let eventId = 0;
 				let canceled = false;
 				let streamingError: unknown = null;
@@ -10612,6 +10660,28 @@ chat.openapi(completions, async (c) => {
 						region: usedRegion,
 					});
 
+					if (streamBudget && routingAttempts.length > 0) {
+						try {
+							await streamBudget.reserve(budgetAttempt());
+						} catch (error) {
+							clearKeepalive();
+							c.req.raw.signal.removeEventListener("abort", onAbort);
+							if (!(error instanceof CodedHTTPException)) {
+								throw error;
+							}
+							await stream.writeSSE({
+								data: JSON.stringify(
+									buildOpenAIErrorBody({
+										message: error.message,
+										status: error.status,
+										code: error.code,
+									}),
+								),
+							});
+							await stream.writeSSE({ data: "[DONE]" });
+							return;
+						}
+					}
 					let immediateError: Awaited<
 						ReturnType<typeof inspectImmediateStreamingProviderError>
 					>["immediateError"] = null;
@@ -14758,6 +14828,7 @@ chat.openapi(completions, async (c) => {
 	}
 
 	// Handle non-streaming response
+	await using requestBudget = chatBudget;
 	const controller = new AbortController();
 	// Set up a listener for the request being aborted
 	const onAbort = () => {
@@ -15042,6 +15113,9 @@ chat.openapi(completions, async (c) => {
 			region: usedRegion,
 		});
 
+		if (requestBudget) {
+			await requestBudget.reserve(budgetAttempt());
+		}
 		perAttemptStartTime = Date.now();
 		try {
 			const headers = getProviderHeaders(transportProvider, usedToken, {
