@@ -133,6 +133,128 @@ describe("decision listing verification", () => {
 		});
 	});
 
+	const gemini = {
+		...target,
+		providerId: "google-ai-studio",
+		modelName: "gemini-decision-2",
+		externalId: "gemini-decision-2",
+		vision: true,
+	};
+
+	it("verifies Gemini Decision text, image and smoke probes on Google's native endpoint", async () => {
+		const token = crypto.randomUUID();
+		const fetchImplementation = vi.fn(
+			async (_url: string | URL | Request, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body));
+				const q = body.questions.q0;
+				const answer =
+					q?.type === "choice"
+						? {
+								type: "choice",
+								choice: "engineering",
+								probabilities: { billing: 0.1, engineering: 0.9 },
+							}
+						: q?.type === "score"
+							? {
+									type: "score",
+									score: 1.7,
+									probabilities: { 0: 0.1, 1: 0.1, 2: 0.8 },
+								}
+							: { type: "noul", noul: 0.95 };
+				return Response.json({
+					answers: { q0: answer },
+					usage: { total_input_tokens: 70, total_output_tokens: 0 },
+				});
+			},
+		);
+		const options = { target: gemini, token, fetchImplementation };
+		const result = await runProviderModelVerification(options);
+		expect(result.checks.map((check) => check.status)).toEqual([
+			"passed",
+			"passed",
+		]);
+		await expect(runProviderKeySmokeTest(options)).resolves.toBeNull();
+		expect(fetchImplementation).toHaveBeenCalledTimes(5);
+		for (const [url, init] of fetchImplementation.mock.calls) {
+			expect(url).toBe(
+				"https://generativelanguage.googleapis.com/v1beta/decisions",
+			);
+			expect(new Headers(init?.headers).get("x-goog-api-key") === token).toBe(
+				true,
+			);
+			expect(init?.redirect).toBe("error");
+		}
+		const sent = fetchImplementation.mock.calls.map(([, init]) =>
+			JSON.parse(String(init?.body)),
+		);
+		expect(sent[0]).toMatchObject({
+			model: gemini.externalId,
+			input: expect.any(String),
+			questions: { q0: { type: "noul" } },
+		});
+		expect(sent[1].questions.q0).toMatchObject({
+			type: "choice",
+			criteria: {
+				billing: "Charges and refunds",
+				engineering: "Bugs and outages",
+			},
+		});
+		expect(sent[2].questions.q0).toMatchObject({
+			type: "score",
+			criteria: ["Cosmetic", "Minor", "Critical"],
+		});
+		expect(sent[3].input).toEqual([
+			{ type: "text", text: expect.any(String) },
+			{
+				type: "image",
+				mime_type: "image/png",
+				data: expect.stringMatching(/^iVBOR/),
+			},
+		]);
+		expect(sent[4]).toEqual(sent[0]);
+	});
+
+	it("does not manufacture missing Gemini Decision probabilities during verification", async () => {
+		const result = await runProviderModelVerification({
+			target: gemini,
+			token: crypto.randomUUID(),
+			fetchImplementation: async (_url, init) => {
+				const { type } = JSON.parse(String(init?.body)).questions.q0;
+				return Response.json({
+					answers: { q0: { type, noul: 0.9, choice: "engineering", score: 1 } },
+					usage: { total_input_tokens: 30 },
+				});
+			},
+		});
+		expect(result.checks[0].probes?.map((probe) => probe.status)).toEqual([
+			"passed",
+			"failed",
+			"failed",
+		]);
+		expect(result.checks[1].status).toBe("skipped");
+	});
+
+	it("rejects Gemini Decision probes with invalid native answers or missing usage", async () => {
+		for (const body of [
+			{ answers: { q0: { type: "noul", noul: 0.8 } } },
+			{
+				answers: { wrong: { type: "noul", noul: 0.8 } },
+				usage: { total_input_tokens: 10 },
+			},
+			{
+				answers: { q0: { type: "noul", noul: 4 } },
+				usage: { total_input_tokens: 10 },
+			},
+		]) {
+			const error = await runProviderKeySmokeTest({
+				target: gemini,
+				token: crypto.randomUUID(),
+				fetchImplementation: async () => Response.json(body),
+			});
+			expect(error).not.toBeNull();
+		}
+	});
+
 	it("fails image input when the model ignores the image", async () => {
 		const result = await runProviderModelVerification({
 			target: { ...target, vision: true },

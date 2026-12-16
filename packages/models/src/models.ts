@@ -559,6 +559,7 @@ export interface ProviderModelMapping {
 	 * audio content.
 	 */
 	audio?: boolean;
+	videoInput?: boolean;
 	/**
 	 * Whether this specific model accepts document inputs (`file` content
 	 * blocks carrying PDF or text-family MIME types) for this provider. Used by

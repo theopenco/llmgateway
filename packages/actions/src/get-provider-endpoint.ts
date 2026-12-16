@@ -290,6 +290,20 @@ export function getGoogleVertexPublisherModelPath(
 		: `/v1/${modelPath}`;
 }
 
+export type DecisionWireFormat = "openai" | "system-one" | "gemini";
+
+export function getDecisionWireFormat(
+	provider: string,
+	family?: string,
+): DecisionWireFormat {
+	if (provider === "google-ai-studio") {
+		return "gemini";
+	}
+	return provider === "openai" || (provider === "azure" && family === "openai")
+		? "openai"
+		: "system-one";
+}
+
 /**
  * Path of a provider's typed-decision API, relative to its base URL. The
  * OpenAI-compatible Decisions API is `/v1/decisions`, which Azure serves for
@@ -299,10 +313,11 @@ export function getGoogleVertexPublisherModelPath(
  */
 export function getDecisionsUpstreamPath(
 	provider: string,
-	wireFormat: "openai" | "system-one" = provider === "openai"
-		? "openai"
-		: "system-one",
+	wireFormat: DecisionWireFormat = getDecisionWireFormat(provider),
 ): string {
+	if (wireFormat === "gemini") {
+		return "/v1beta/decisions";
+	}
 	if (wireFormat === "openai") {
 		return provider === "azure" ? "/openai/v1/decisions" : "/v1/decisions";
 	}
