@@ -8,6 +8,7 @@ import {
 } from "@/lib/log-query-guard.js";
 import { analyzeModelFit, modelFitReportSchema } from "@/lib/model-fit.js";
 import { createRoute } from "@/utils/create-route.js";
+import { tryConsumeRateLimit } from "@/utils/public-rate-limit.js";
 import { isZeroDataRetentionEnabled } from "@/utils/zdr-settings.js";
 
 import { isEuGatewayMode } from "@llmgateway/actions";
@@ -116,7 +117,28 @@ async function retainingKeys(projectId: string, ids: string[]) {
 		.map((key) => key.id);
 }
 
+async function checkReportQuota(scope: string, max: number) {
+	const state = await tryConsumeRateLimit(`model-fit:${scope}`, max, 60);
+	if (state === "unavailable") {
+		throw new HTTPException(503, {
+			message: "Model fit is temporarily unavailable.",
+		});
+	}
+	if (state === "limited") {
+		throw new HTTPException(429, {
+			message: "Too many model fit requests. Try again in a minute.",
+		});
+	}
+}
+
+function checkCanceled(signal: AbortSignal) {
+	if (signal.aborted) {
+		throw new HTTPException(408, { message: "Model fit request canceled." });
+	}
+}
+
 async function sampleTraffic(
+	signal: AbortSignal,
 	userId: string,
 	projectId: string,
 	organizationId: string,
@@ -136,66 +158,70 @@ async function sampleTraffic(
 	);
 	// Hourly rollups have no task evidence. Cap the index walk before filtering
 	// or touching payloads, and check only the keys in that sample.
-	const recent = await withLogQueryLimits(
-		async (tx) =>
-			await tx
-				.select({ id: log.id, apiKeyId: log.apiKeyId })
-				.from(log)
-				.where(scope)
-				.orderBy(desc(log.createdAt))
-				.limit(limit + 1),
-	);
+	checkCanceled(signal);
+	const recent = await withLogQueryLimits(async (tx) => {
+		checkCanceled(signal);
+		return await tx
+			.select({ id: log.id, apiKeyId: log.apiKeyId })
+			.from(log)
+			.where(scope)
+			.orderBy(desc(log.createdAt))
+			.limit(limit + 1);
+	});
+	checkCanceled(signal);
 	const sample = recent.slice(0, limit);
 	const keys = await retainingKeys(projectId, [
 		...new Set(sample.map((row) => row.apiKeyId)),
 	]);
+	checkCanceled(signal);
 	const rows = keys.length
-		? await withLogQueryLimits(
-				async (tx) =>
-					await tx
-						.select({
-							id: log.id,
-							apiKeyId: log.apiKeyId,
-							usedModel: log.usedModel,
-							usedProvider: log.usedProvider,
-							requestedModel: log.requestedModel,
-							messages: log.messages,
-							promptTokens: log.promptTokens,
-							unifiedFinishReason: log.unifiedFinishReason,
-							cost: log.cost,
-							billingCost: log.billingCost,
-						})
-						.from(log)
-						.where(
-							and(
-								scope,
-								inArray(
-									log.id,
-									sample.map((row) => row.id),
-								),
-								inArray(log.apiKeyId, keys),
-								isNull(log.gatewayRegion),
-								eq(log.dataRetentionCleanedUp, false),
-								sql`octet_length(${log.messages}::text) <= ${maxMessageBytes}`,
-								sql`octet_length(${log.requestedModel}) <= 512 AND octet_length(${log.usedModel}) <= 512 AND octet_length(${log.usedProvider}) <= 256`,
-								inArray(log.apiOrigin, [
-									"chat-completions",
-									"messages",
-									"responses",
-									"ai-sdk",
-								]),
-								inArray(log.unifiedFinishReason, ["completed", "tool_calls"]),
-								eq(log.hasError, false),
-								eq(log.retried, false),
-								eq(log.canceled, false),
-								eq(log.cached, false),
-								eq(log.estimatedCost, false),
-								gt(log.promptTokens, "0"),
+		? await withLogQueryLimits(async (tx) => {
+				checkCanceled(signal);
+				return await tx
+					.select({
+						id: log.id,
+						apiKeyId: log.apiKeyId,
+						usedModel: log.usedModel,
+						usedProvider: log.usedProvider,
+						requestedModel: log.requestedModel,
+						messages: log.messages,
+						promptTokens: log.promptTokens,
+						unifiedFinishReason: log.unifiedFinishReason,
+						cost: log.cost,
+						billingCost: log.billingCost,
+					})
+					.from(log)
+					.where(
+						and(
+							scope,
+							inArray(
+								log.id,
+								sample.map((row) => row.id),
 							),
-						)
-						.limit(limit),
-			)
+							inArray(log.apiKeyId, keys),
+							isNull(log.gatewayRegion),
+							eq(log.dataRetentionCleanedUp, false),
+							sql`octet_length(${log.messages}::text) <= ${maxMessageBytes}`,
+							sql`octet_length(${log.requestedModel}) <= 512 AND octet_length(${log.usedModel}) <= 512 AND octet_length(${log.usedProvider}) <= 256`,
+							inArray(log.apiOrigin, [
+								"chat-completions",
+								"messages",
+								"responses",
+								"ai-sdk",
+							]),
+							inArray(log.unifiedFinishReason, ["completed", "tool_calls"]),
+							eq(log.hasError, false),
+							eq(log.retried, false),
+							eq(log.canceled, false),
+							eq(log.cached, false),
+							eq(log.estimatedCost, false),
+							gt(log.promptTokens, "0"),
+						),
+					)
+					.limit(limit);
+			})
 		: [];
+	checkCanceled(signal);
 	const [currentOrg, currentKeys] = await Promise.all([
 		requireRetentionAccess(userId, projectId),
 		retainingKeys(projectId, keys),
@@ -203,6 +229,7 @@ async function sampleTraffic(
 	if (currentOrg !== organizationId) {
 		throw new HTTPException(404, { message: "Project not found" });
 	}
+	checkCanceled(signal);
 	const report = analyzeModelFit(
 		rows.filter((row) => currentKeys.includes(row.apiKeyId)),
 	);
@@ -246,6 +273,10 @@ modelFit.openapi(
 		}
 		const projectId = c.req.valid("param").id;
 		const organizationId = await requireRetentionAccess(user.id, projectId);
+		const signal = c.req.raw.signal;
+		checkCanceled(signal);
+		await checkReportQuota(`user:${user.id}`, 5);
+		await checkReportQuota(`org:${organizationId}`, 20);
 		const release = await acquireLogQuerySlot({
 			userId: user.id,
 			organizationIds: [organizationId],
@@ -253,6 +284,7 @@ modelFit.openapi(
 		try {
 			return c.json(
 				await sampleTraffic(
+					signal,
 					user.id,
 					projectId,
 					organizationId,

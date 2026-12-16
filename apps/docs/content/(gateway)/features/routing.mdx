@@ -1011,7 +1011,7 @@ The report samples the latest 50 log entries in the past 24 hours across billing
 
 The project must have [Retain All Data](/features/data-retention) in effect. The sample is capped **before** exclusions. Only successful, uncached chat requests with retained messages up to 32 KiB, recorded usage and a known price qualify. Retries, estimates, EU traffic, expired or cleared payloads, and keys without active retention are excluded. The report never reads stored Responses API objects as a fallback.
 
-The dashboard API accepts `POST /projects/{id}/model-fit` with a signed-in session and JSON body `{"analyzeRetainedMessages":true,"hours":24,"limit":50}`. Consent is required for every request. `hours` (1–168) and `limit` (1–100) are optional. `sample` reports coverage, `criteria` explains the rules, and `totals` and `byModelAndTask` summarize scored `requests`. Each scored entry includes the log ID, explicit or routed selection, served model, task, difficulty, band, fit and logged cost in USD, never message text.
+The dashboard API accepts `POST /projects/{id}/model-fit` with a signed-in session and JSON body `{"analyzeRetainedMessages":true,"hours":24,"limit":50}`. Consent is required for every request. The API limits runs to five per user and twenty per organization per minute, across projects. `hours` (1–168) and `limit` (1–100) are optional. `sample` reports coverage, `criteria` explains the rules, and `totals` and `byModelAndTask` summarize scored `requests`. Each scored entry includes the log ID, explicit or routed selection, served model, task, difficulty, band, fit and logged cost in USD, never message text.
 
 ## Best Practices
 

@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { redisClient } from "@/auth/config.js";
 import { app } from "@/index.js";
+import * as logGuard from "@/lib/log-query-guard.js";
 import { modelFitReportSchema } from "@/lib/model-fit.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -13,6 +16,8 @@ const userId = "test-user-id";
 const consent = { analyzeRetainedMessages: true };
 const zdr = { enabled: true, zeroDataRetention: true };
 const hour = 3_600_000;
+const userQuota = `model-fit:user:${userId}`;
+const orgQuota = `model-fit:org:${organizationId}`;
 
 function log(
 	id: string,
@@ -100,7 +105,9 @@ describe("POST /projects/{id}/model-fit", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
+		await redisClient.del(userQuota, orgQuota);
 		await deleteAll();
 	});
 
@@ -108,8 +115,10 @@ describe("POST /projects/{id}/model-fit", () => {
 		body: unknown = consent,
 		project = projectId,
 		session = cookie,
+		signal?: AbortSignal,
 	) {
 		return app.request(`/projects/${project}/model-fit`, {
+			signal,
 			method: "POST",
 			headers: { Cookie: session, "Content-Type": "application/json" },
 			body: JSON.stringify(body),
@@ -124,6 +133,44 @@ describe("POST /projects/{id}/model-fit", () => {
 		expect(text).not.toContain("private-");
 		return modelFitReportSchema.parse(JSON.parse(text));
 	}
+
+	test("limits sequential runs by user and organization before reading logs", async () => {
+		const reads = vi.spyOn(logGuard, "withLogQueryLimits");
+		await redisClient.set(userQuota, "4", "EX", 60);
+		await redisClient.set(orgQuota, "19", "EX", 60);
+		expect((await request()).status).toBe(200);
+		expect((await request(consent, "sibling")).status).toBe(429);
+		expect(await redisClient.get(orgQuota)).toBe("20");
+		await redisClient.del(userQuota);
+		expect((await request()).status).toBe(429);
+		expect(reads).toHaveBeenCalledTimes(1);
+	});
+
+	test("stops before the payload query on disconnect and releases both slots", async () => {
+		await db.insert(tables.log).values(log("eligible"));
+		const controller = new AbortController();
+		const read = logGuard.withLogQueryLimits;
+		const reads = vi
+			.spyOn(logGuard, "withLogQueryLimits")
+			.mockImplementationOnce(async (run) => {
+				const result = await read(run);
+				controller.abort();
+				return result;
+			});
+		const response = await request(
+			consent,
+			projectId,
+			cookie,
+			controller.signal,
+		);
+		expect(response.status).toBe(408);
+		expect(reads).toHaveBeenCalledTimes(1);
+		expect(await redisClient.zcard(`log-query-slots:user:${userId}`)).toBe(0);
+		expect(
+			await redisClient.zcard(`log-query-slots:org:${organizationId}`),
+		).toBe(0);
+		expect((await report()).totals.requestCount).toBe(1);
+	});
 
 	test("requires a session, explicit opt-in on each run and bounded inputs", async () => {
 		expect((await request(consent, projectId, "")).status).toBe(401);
@@ -144,6 +191,81 @@ describe("POST /projects/{id}/model-fit", () => {
 		).toBe(413);
 		expect((await report()).totals.requestCount).toBe(0);
 		expect((await request({})).status).toBe(400);
+	});
+
+	test("scores a retained explicit Responses call through the gateway without replaying it", async () => {
+		const { app: gateway } = await vi.importActual<{
+			app: Pick<typeof app, "request">;
+		}>("../../../gateway/src/app.ts");
+		const { startMockServer, stopMockServer } = await vi.importActual<{
+			startMockServer: () => Promise<string>;
+			stopMockServer: () => void;
+		}>("../../../gateway/src/test-utils/mock-openai-server.ts");
+		const { waitForLogs, clearCache } = await vi.importActual<{
+			waitForLogs: () => Promise<(typeof tables.log.$inferSelect)[]>;
+			clearCache: () => Promise<void>;
+		}>("../../../gateway/src/test-utils/test-helpers.ts");
+		await clearCache();
+		const baseUrl = await startMockServer();
+		try {
+			await db
+				.update(tables.project)
+				.set({ mode: "api-keys" })
+				.where(eq(tables.project.id, projectId));
+			await db
+				.update(tables.organization)
+				.set({ credits: "100.00" })
+				.where(eq(tables.organization.id, organizationId));
+			await db.insert(tables.providerKey).values({
+				id: "fit-provider",
+				...encryptProviderKeyForStorage(
+					"test-token",
+					"fit-provider",
+					organizationId,
+				),
+				provider: "openai",
+				organizationId,
+				baseUrl,
+			});
+			const response = await gateway.request("/v1/responses", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer test-token",
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "openai/gpt-5.5",
+					input: "Summarize private-notes",
+					store: false,
+				}),
+			});
+			expect(response.status).toBe(200);
+			await response.json();
+			const [retained] = await waitForLogs();
+			expect(retained.apiOrigin).toBe("responses");
+			const outbound = vi.fn(() => {
+				throw new Error("unexpected egress");
+			});
+			vi.stubGlobal("fetch", outbound);
+			const result = await report();
+			expect(outbound).not.toHaveBeenCalled();
+			expect(result.totals).toMatchObject({
+				requestCount: 1,
+				explicitCount: 1,
+			});
+			expect(result.requests).toMatchObject([
+				{
+					logId: retained.id,
+					selection: "explicit",
+					task: "summarization",
+					model: "gpt-5.5",
+				},
+			]);
+		} finally {
+			stopMockServer();
+			await clearCache();
+		}
 	});
 
 	test("analyzes direct and routed calls locally and aggregates logged costs only", async () => {
