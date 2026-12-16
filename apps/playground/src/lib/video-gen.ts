@@ -132,7 +132,9 @@ export async function* pollVideoJob(
 			return;
 		}
 
-		let result: Awaited<ReturnType<Client<paths>["GET"]>>;
+		// Structural, not `ReturnType<Client<paths>["GET"]>`: instantiating
+		// that over every API path exceeds tsc's depth limit.
+		let result: { data?: unknown; response: Response };
 		try {
 			result = await fetchClient.GET("/video/{videoId}", {
 				params: { path: { videoId } },
