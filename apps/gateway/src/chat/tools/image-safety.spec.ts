@@ -88,7 +88,7 @@ function mockService(handler: FetchHandler) {
 	const calls: Record<string, unknown>[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 		const url = String(input instanceof Request ? input.url : input);
-		if (!url.startsWith(SERVICE_URL)) {
+		if (new URL(url).origin !== SERVICE_URL) {
 			throw new Error(`unexpected fetch ${url}`);
 		}
 		const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
