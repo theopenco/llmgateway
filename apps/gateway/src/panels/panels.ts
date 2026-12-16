@@ -10,6 +10,7 @@ import { buildOpenAIErrorBody } from "@/lib/error-response.js";
 import {
 	rateLimitHeaders,
 	standardErrorResponses,
+	openAIErrorSchema,
 } from "@/lib/error-schemas.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
@@ -56,7 +57,17 @@ const requestSchema = z
 		}),
 	})
 	.strict();
-const errors = standardErrorResponses();
+const panelErrorSchema = z
+	.object({
+		...openAIErrorSchema.shape,
+		calls: z.array(callSchema).optional(),
+		usage: usageSchema.nullable().optional(),
+	})
+	.openapi("PanelError", {
+		description:
+			"After dispatch, errors include calls and aggregate usage. Usage is null if any call's usage is unknown.",
+	});
+const errors = standardErrorResponses(panelErrorSchema);
 const createPanel = createRoute({
 	method: "post",
 	path: "/",
@@ -242,7 +253,7 @@ panels.openapi(createPanel, async (c) => {
 		);
 		calls.push(result.call);
 	}
-	if (result?.response) {
+	if (result?.response && !result.response.ok) {
 		forwardRateLimitHeaders(c, result.response);
 	}
 	const usage = totalUsage(calls);

@@ -46,6 +46,15 @@ export const PATH_RATE_LIMITS: readonly PathRateLimitConfig[] = [
 		chatDefaultRpm: 60,
 	},
 	{
+		key: "panels",
+		prefix: "/v1/panels",
+		method: "POST",
+		exact: true,
+		defaultRpm: 120,
+		devDefaultRpm: 24,
+		chatDefaultRpm: 12,
+	},
+	{
 		key: "messages",
 		prefix: "/v1/messages",
 		defaultRpm: 600,
@@ -762,6 +771,7 @@ export type OrgLimitType =
  */
 export const INFLIGHT_LIMITED_KEYS: ReadonlySet<string> = new Set([
 	"chat_completions",
+	"panels",
 	"messages",
 	"responses",
 	"embeddings",

@@ -49,6 +49,21 @@ describe("openapi document", () => {
 			},
 		});
 		expect(spec.components?.schemas?.AnthropicError).toBeTruthy();
+		expect(spec.components?.schemas?.PanelError).toMatchObject({
+			required: ["error"],
+			properties: {
+				error: { type: "object" },
+				calls: {
+					type: "array",
+					items: { properties: { usage: { nullable: true } } },
+				},
+				usage: { nullable: true, properties: { cost: { nullable: true } } },
+			},
+		});
+		const errorSchemas: Record<string, string> = {
+			"/v1/messages": "AnthropicError",
+			"/v1/panels": "PanelError",
+		};
 		for (const [path, methods] of Object.entries(spec.paths)) {
 			if (!path.startsWith("/v1/")) {
 				continue;
@@ -73,7 +88,7 @@ describe("openapi document", () => {
 						content: {
 							"application/json": {
 								schema: {
-									$ref: `#/components/schemas/${path === "/v1/messages" ? "AnthropicError" : "OpenAIError"}`,
+									$ref: `#/components/schemas/${errorSchemas[path] ?? "OpenAIError"}`,
 								},
 							},
 						},

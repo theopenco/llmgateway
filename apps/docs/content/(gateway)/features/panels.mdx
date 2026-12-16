@@ -40,6 +40,8 @@ console.log(result.answer);
 
 ## Usage and failures
 
+The panel request has its own rate limit and holds one concurrency slot in addition to the active chat calls. A four-member panel can use five slots at once. Success headers report the panel limit when enabled. If a chat call is rate limited, the error forwards that call's gateway limit headers.
+
 Each call goes through chat authentication, policy, rate limits, retention and billing with the original credential. Panels disable response caching and provider fallback. `calls` lists members in request order, then the analyst if attempted. Each entry has `role`, `model`, `request_id`, `status` and `usage` with `prompt_tokens`, `completion_tokens`, `total_tokens` and `cost` in USD. Top-level `usage` sums the calls; the panel adds no separate charge. Drafts are not returned as separate answers. They may appear in chat logs according to your retention policy.
 
 Access checks can reject a request before any generation. If a member fails, is interrupted or produces an incomplete or tool response, the analyst is skipped. An analyst failure never falls back to a draft. Errors after dispatch include `calls`; a missing `usage` or `cost` is reported as `null`, including in the aggregate, not zero. A deadline returns HTTP 504. Work already done can still be billed, including canceled requests under normal chat billing rules. Retrying starts a new panel.

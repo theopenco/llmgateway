@@ -288,6 +288,89 @@ describe("POST /v1/panels", () => {
 		expect(calls).toHaveLength(2);
 	});
 
+	test("denies the analyst when the client's IP loses access after member dispatch", async () => {
+		await db.insert(tables.apiKeyIamRule).values({
+			id: "panel-ip",
+			apiKeyId: "panel-key",
+			ruleType: "allow_ip_cidrs",
+			ruleValue: { ipCidrs: ["198.51.100.0/24"] },
+		});
+		respond = async (body) => {
+			if (calls.length === 2) {
+				await db
+					.update(tables.apiKeyIamRule)
+					.set({ ruleValue: { ipCidrs: ["192.0.2.0/24"] } })
+					.where(eq(tables.apiKeyIamRule.id, "panel-ip"));
+				await clearCache();
+			}
+			return complete(body);
+		};
+		const response = await post();
+		const raw = await response.text();
+		expect(response.status, raw).toBe(403);
+		expect(JSON.parse(raw)).toMatchObject({
+			calls: [
+				{ status: 200, usage: { total_tokens: 13, cost: expect.any(Number) } },
+				{ status: 200, usage: { total_tokens: 15, cost: expect.any(Number) } },
+				{ role: "analyst", status: 403, usage: null },
+			],
+			usage: null,
+		});
+		expect(raw).not.toContain("draft");
+		expect(calls).toHaveLength(2);
+	});
+
+	test("admits one panel separately from its three chat requests", async () => {
+		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_PANELS_RPM", "1");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM", "3");
+		const first = await post();
+		expect(first.status, await first.text()).toBe(200);
+		expect(first.headers.get("RateLimit-Limit")).toBe("1");
+		const second = await post();
+		expect(second.status).toBe(429);
+		expect(second.headers.get("Retry-After")).toBeTruthy();
+		expect(await second.json()).not.toHaveProperty("calls");
+		expect(calls).toHaveLength(3);
+	});
+
+	test.each(["pod", "org"])(
+		"holds and releases one outer %s slot alongside the two parallel hops",
+		async (scope) => {
+			vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+			vi.stubEnv(
+				scope === "pod"
+					? "GATEWAY_MAX_INFLIGHT_REQUESTS"
+					: "GATEWAY_SPEND_TIER_0_INFLIGHT_LIMIT",
+				"3",
+			);
+			let release!: () => void;
+			const barrier = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			respond = async (body) => {
+				await barrier;
+				return complete(body);
+			};
+			const first = post();
+			try {
+				await vi.waitFor(() => expect(calls).toHaveLength(2), {
+					timeout: 3000,
+				});
+				const denied = await post({});
+				expect(denied.status).toBe(scope === "pod" ? 529 : 429);
+				expect(denied.headers.get("Retry-After")).toBeTruthy();
+				expect(await denied.json()).not.toHaveProperty("calls");
+			} finally {
+				release();
+				await first;
+			}
+			expect((await first).status).toBe(200);
+			expect((await post()).status).toBe(200);
+			expect(calls).toHaveLength(6);
+		},
+	);
+
 	test("charges each chat quota slot and forwards the analyst's rate limit", async () => {
 		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
 		vi.stubEnv("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM", "2");
@@ -328,13 +411,17 @@ describe("POST /v1/panels", () => {
 		expect(calls).toHaveLength(3);
 	});
 
-	test.each(["timeout", "disconnect"])(
-		"cancels a stalled member on %s, keeps sibling usage and skips the analyst",
+	test.each(["timeout", "disconnect", "analyst timeout"])(
+		"cancels stalled work on %s and keeps completed usage",
 		async (mode) => {
 			const client = new AbortController();
 			let canceled = false;
 			respond = async (body, signal) => {
-				if (body.model === "gpt-4o-mini") {
+				if (
+					mode === "analyst timeout"
+						? calls.length < 3
+						: body.model === "gpt-4o-mini"
+				) {
 					return complete(body);
 				}
 				return await new Promise<Response>((_, reject) => {
@@ -349,7 +436,7 @@ describe("POST /v1/panels", () => {
 				});
 			};
 			const pending = post(
-				{ ...request, timeout_ms: mode === "timeout" ? 1500 : 5000 },
+				{ ...request, timeout_ms: mode === "disconnect" ? 5000 : 1500 },
 				client.signal,
 			);
 			if (mode === "disconnect") {
@@ -358,13 +445,21 @@ describe("POST /v1/panels", () => {
 			}
 			const response = await pending;
 			const raw = await response.text();
-			expect(response.status, raw).toBe(mode === "timeout" ? 504 : 408);
+			expect(response.status, raw).toBe(mode === "disconnect" ? 408 : 504);
+			expect(raw).not.toMatch(/draft|private|"answer"/);
 			expect(canceled).toBe(true);
-			expect(calls).toHaveLength(2);
+			expect(calls).toHaveLength(mode === "analyst timeout" ? 3 : 2);
 			expect(JSON.parse(raw)).toMatchObject({
 				calls: [
 					{ status: 200, usage: { total_tokens: 13 } },
-					{ status: response.status, usage: null },
+					...(mode === "analyst timeout"
+						? [{ status: 200, usage: { total_tokens: 15 } }]
+						: []),
+					{
+						role: mode === "analyst timeout" ? "analyst" : "member",
+						status: response.status,
+						usage: null,
+					},
 				],
 				usage: null,
 			});
