@@ -96,6 +96,7 @@ export const metaModels = [
 				supportsResponsesApi: true,
 				vision: true,
 				requiresBase64Images: true,
+				audio: true,
 				tools: true,
 				supportedToolChoices: ["auto"],
 				jsonOutput: true,
