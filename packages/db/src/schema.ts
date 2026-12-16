@@ -658,6 +658,36 @@ export const transactionPaymentMethods = [
 export type TransactionPaymentMethod =
 	(typeof transactionPaymentMethods)[number];
 
+// Keep the replay barrier and settlement evidence even if a key or project is deleted.
+export const inferencePayment = snakeCase.table(
+	"inference_payment",
+	{
+		nonce: text().primaryKey(),
+		proofDigest: text().notNull(),
+		createdAt: timestamp().notNull().defaultNow(),
+		organizationId: text().notNull(),
+		projectId: text().notNull(),
+		apiKeyId: text().notNull(),
+		logId: text().notNull(),
+		payer: text().notNull(),
+		payTo: text().notNull(),
+		network: text().notNull(),
+		asset: text().notNull(),
+		amount: decimal().notNull(),
+		expiresAt: timestamp().notNull(),
+		status: text({ enum: ["pending", "failed", "confirmed", "credited"] })
+			.notNull()
+			.default("pending"),
+		transactionHash: text().unique(),
+	},
+	(table) => [
+		index("inference_payment_status_created_at_idx").on(
+			table.status,
+			table.createdAt,
+		),
+	],
+);
+
 export const transaction = snakeCase.table(
 	"transaction",
 	{

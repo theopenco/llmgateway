@@ -162,7 +162,8 @@ describe("corsMiddleware", () => {
 			headers: {
 				Origin: "https://www.typingmind.com",
 				"Access-Control-Request-Method": "POST",
-				"Access-Control-Request-Headers": "x-no-cache,x-session-id",
+				"Access-Control-Request-Headers":
+					"x-no-cache,x-session-id,x-payment-mode,payment-signature",
 			},
 		});
 
@@ -173,6 +174,8 @@ describe("corsMiddleware", () => {
 			.map((header) => header.trim().toLowerCase());
 		for (const header of [
 			"x-no-cache",
+			"x-payment-mode",
+			"payment-signature",
 			"x-no-fallback",
 			"x-session-id",
 			"x-session-affinity",
@@ -192,6 +195,8 @@ describe("corsMiddleware", () => {
 			.split(",")
 			.map((header) => header.trim().toLowerCase());
 		expect(exposeHeaders).toContain("x-llmgateway-cache");
+		expect(exposeHeaders).toContain("payment-required");
+		expect(exposeHeaders).toContain("payment-response");
 	});
 
 	it("allows documented request headers and X-LLMGateway-* metadata", async () => {

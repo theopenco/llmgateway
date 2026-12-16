@@ -200,6 +200,10 @@ import {
 } from "@/lib/upstream-finish-reason.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
+import {
+	payForInference,
+	prepareInferencePayment,
+} from "@/x402/inference-payment.js";
 
 import {
 	applyGoogleServiceTier,
@@ -1866,7 +1870,8 @@ const completionsRouteBodySchema = completionsRequestSchema
 const completions = createRoute({
 	operationId: "v1_chat_completions",
 	summary: "Chat Completions",
-	description: "Create a completion for the chat conversation",
+	description:
+		"Create a completion for the chat conversation. On enabled deployments, X-Payment-Mode: x402 requests a Payment-Required quote for a direct text completion. Retry with Payment-Signature and the same API key and body. See /features/x402.",
 	method: "post",
 	path: "/completions",
 	security: [
@@ -2708,10 +2713,13 @@ chat.openapi(completions, async (c) => {
 	};
 
 	// Check for X-No-Fallback header to disable provider fallback on low uptime
+	const paymentRequested = c.req.header("x-payment-mode") === "x402";
 	const xNoFallbackHeaderSet =
+		paymentRequested ||
 		c.req.raw.headers.has("x-no-fallback") ||
 		c.req.raw.headers.has("X-No-Fallback");
 	const noFallback =
+		paymentRequested ||
 		c.req.raw.headers.get("x-no-fallback") === "true" ||
 		c.req.raw.headers.get("X-No-Fallback") === "true";
 
@@ -3216,6 +3224,44 @@ chat.openapi(completions, async (c) => {
 			});
 		}
 	};
+
+	const logPaymentRejection = async (error: unknown): Promise<never> => {
+		if (error instanceof HTTPException) {
+			await logGatewayRejection({
+				message: error.message,
+				statusCode: error.status,
+				statusText: "Payment rejected",
+				cause: "x402_payment_rejected",
+			});
+		}
+		throw error;
+	};
+	let payment: ReturnType<typeof prepareInferencePayment> | undefined;
+	if (paymentRequested) {
+		c.header("Cache-Control", "no-store");
+		try {
+			payment = prepareInferencePayment(
+				rawBody,
+				project.mode === "credits" &&
+					organization.kind === "default" &&
+					organization.devPlan === "none" &&
+					organization.chatPlan === "none" &&
+					!endUserWallet &&
+					!sponsoredOnboarding &&
+					!isInternalApiOrigin(c) &&
+					!isEuGatewayMode() &&
+					!promptExpansion.applied &&
+					!parseResult.dynamicRouteName &&
+					!isRoutedRequestedModel(requestedModel) &&
+					!!requestedProvider &&
+					!customProviderName &&
+					!airsideResolution &&
+					!webSearchTool,
+			);
+		} catch (error) {
+			return await logPaymentRejection(error);
+		}
+	}
 
 	// Note: the end-user-wallet credits substitution (withWalletCredits) happens
 	// further below — orgs backing end-user wallets are always regular
@@ -7550,6 +7596,7 @@ chat.openapi(completions, async (c) => {
 		// to be usable without credits. Do not switch this to isModelTrulyFree.
 		if (
 			totalAvailableCredits <= 0 &&
+			!(payment && totalAvailableCredits === 0) &&
 			!((finalModelInfo ?? modelInfo) as ModelDefinition).free
 		) {
 			if (
@@ -7895,13 +7942,70 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
+	if (!usedToken) {
+		throw new HTTPException(500, {
+			message: `No token`,
+		});
+	}
+
+	// Only the empty PAYG balance check can be deferred. All access, budget,
+	// spend and provider limits have run on this request before any transfer.
+	let billingOrganization = organization;
+	if (payment) {
+		if (
+			usedProvider !== requestedProvider ||
+			!usedProvider ||
+			isImageGeneration ||
+			((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+				"image",
+			)
+		) {
+			return await logPaymentRejection(
+				new HTTPException(400, {
+					message: "x402 requires a direct text model",
+				}),
+			);
+		}
+		const result = await payForInference(
+			payment,
+			{
+				organizationId: project.organizationId,
+				projectId: project.id,
+				apiKeyId: apiKey.id,
+			},
+			{
+				model: usedInternalModel,
+				provider: usedProvider,
+				region: usedRegion ?? null,
+				retentionLevel,
+			},
+			finalLogId,
+			c.req.raw,
+		).catch(logPaymentRejection);
+		if (result.required !== undefined) {
+			c.header("Payment-Required", result.required);
+			throw new HTTPException(402, {
+				message: "Sign the x402 payment and retry this request",
+			});
+		}
+		c.header("Payment-Response", result.receipt);
+		billingOrganization = { ...organization, credits: result.credits };
+		if (getAvailableCredits(billingOrganization).totalAvailableCredits <= 0) {
+			return await logPaymentRejection(
+				new HTTPException(402, {
+					message: "Payment credited but organization has insufficient credits",
+				}),
+			);
+		}
+	}
+
 	// Check if organization has credits for data retention costs
 	// Data storage is billed at $0.01 per 1M tokens, so we need credits when retention is enabled.
 	// A sponsored onboarding call is exempt: its storage cost is zeroed below, so
 	// there is nothing to fund. Without this, a new account that turned retention
 	// on before finishing the wizard hits the very 402 this path exists to avoid.
-	if (organization && retentionLevel === "retain" && !sponsoredOnboarding) {
-		const { totalAvailableCredits } = getAvailableCredits(organization);
+	if (retentionLevel === "retain" && !sponsoredOnboarding) {
+		const { totalAvailableCredits } = getAvailableCredits(billingOrganization);
 
 		if (totalAvailableCredits <= 0) {
 			throw new HTTPException(402, {
@@ -7909,12 +8013,6 @@ chat.openapi(completions, async (c) => {
 					"Organization has insufficient credits for data retention. Data retention requires credits for storage costs ($0.01 per 1M tokens). Please add credits or disable data retention in organization settings.",
 			});
 		}
-	}
-
-	if (!usedToken) {
-		throw new HTTPException(500, {
-			message: `No token`,
-		});
 	}
 
 	usedApiKeyHash = getApiKeyFingerprint(usedToken);
@@ -8442,7 +8540,7 @@ chat.openapi(completions, async (c) => {
 	// byte-identical request expect a fresh sample rather than a replay, so let
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
-	const noCache = c.req.header("x-no-cache") === "true";
+	const noCache = paymentRequested || c.req.header("x-no-cache") === "true";
 	// Shared sessions (enterprise): set when this request takes part. Its
 	// answer draws on one member's earlier sessions, so it is neither cached
 	// nor replayed for another caller.

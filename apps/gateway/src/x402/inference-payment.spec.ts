@@ -1,0 +1,517 @@
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+
+import { Decimal } from "decimal.js";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	test,
+	vi,
+} from "vitest";
+import { batchProcessLogs } from "worker";
+
+import { app } from "@/app.js";
+import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
+import {
+	clearCache,
+	waitForLogByRequestId,
+} from "@/test-utils/test-helpers.js";
+
+import { db, eq, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import * as urls from "@llmgateway/shared/url-safety-node";
+
+import type { PaymentPayload, Requirements } from "./facilitator.js";
+
+const body = {
+	model: "openai/gpt-4o-mini",
+	messages: [{ role: "user", content: "test" }],
+	max_tokens: 128,
+};
+const payTo = `0x${"11".repeat(20)}`;
+const payer = `0x${"22".repeat(20)}`;
+const txHash = () => `0x${randomBytes(32).toString("hex")}`;
+const fakeSignature = `0x${"33".repeat(65)}`;
+const encode = (data: unknown) =>
+	Buffer.from(JSON.stringify(data)).toString("base64");
+function decode(response: Response, header: string) {
+	const encoded = response.headers.get(header);
+	expect(encoded).toBeTruthy();
+	return JSON.parse(Buffer.from(encoded!, "base64").toString("utf8"));
+}
+
+function request(
+	payload?: PaymentPayload,
+	options: {
+		body?: object;
+		headers?: Record<string, string>;
+		path?: string;
+	} = {},
+) {
+	return app.request(options.path ?? "/v1/chat/completions", {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			authorization: "Bearer test-token",
+			"x-payment-mode": "x402",
+			...(payload && { "payment-signature": encode(payload) }),
+			...options.headers,
+		},
+		body: JSON.stringify(options.body ?? body),
+	});
+}
+
+async function quote(input: object = body) {
+	const res = await request(undefined, { body: input });
+	expect(res.status, await res.clone().text()).toBe(402);
+	const required = decode(res, "payment-required") as {
+		x402Version: number;
+		resource: PaymentPayload["resource"];
+		accepts: Requirements[];
+	};
+	expect(required.x402Version).toBe(2);
+	expect(required.resource.url).toBe(
+		"https://gateway.example/v1/chat/completions",
+	);
+	expect(required.accepts).toHaveLength(1);
+	const [accepted] = required.accepts;
+	expect(accepted).toMatchObject({
+		scheme: "exact",
+		network: "eip155:8453",
+		payTo,
+	});
+	expect(new Decimal(accepted.amount).isPositive()).toBe(true);
+	return {
+		x402Version: 2,
+		resource: required.resource,
+		accepted,
+		payload: {
+			signature: fakeSignature,
+			authorization: {
+				from: payer,
+				to: payTo,
+				value: accepted.amount,
+				nonce: accepted.extra.nonce,
+				validAfter: "0",
+				validBefore: accepted.extra.validBefore,
+			},
+		},
+	} satisfies PaymentPayload;
+}
+
+async function credits() {
+	const org = await db.query.organization.findFirst({
+		where: { id: "org-id" },
+		columns: { credits: true },
+	});
+	return new Decimal(org!.credits);
+}
+
+async function paymentRow(payment: PaymentPayload) {
+	return await db.query.inferencePayment.findFirst({
+		where: { nonce: payment.payload.authorization.nonce },
+	});
+}
+
+describe("x402 exact chat inference", () => {
+	const harness = createGatewayApiTestHarness();
+	const calls: {
+		path: string;
+		body: {
+			x402Version: number;
+			paymentRequirements: Requirements;
+			paymentPayload: PaymentPayload;
+		};
+	}[] = [];
+	let facilitatorUrl: string;
+	let scenario = "success";
+	let transaction = txHash();
+	const facilitator = createServer(async (req, res) => {
+		let data = "";
+		for await (const chunk of req) {
+			data += chunk.toString();
+		}
+		const path = req.url!;
+		calls.push({ path, body: JSON.parse(data) });
+		res.setHeader("content-type", "application/json");
+		if (scenario === "stalled-headers") {
+			return;
+		}
+		if (scenario === "redirect") {
+			res.writeHead(302, { location: "/not-allowed" }).end();
+		} else if (scenario === "stalled-body") {
+			res.write("{");
+		} else if (scenario === "oversize") {
+			res.end("a".repeat(18000));
+		} else if (path === "/v2/verify") {
+			res.end(JSON.stringify({ isValid: scenario !== "invalid", payer }));
+		} else if (scenario === "failed") {
+			res.end(JSON.stringify({ success: false, transaction: "" }));
+		} else {
+			if (scenario === "interrupted") {
+				vi.spyOn(db, "transaction").mockRejectedValueOnce(
+					new Error("Simulated credit transaction failure"),
+				);
+			}
+			res.end(
+				JSON.stringify({
+					success: true,
+					network: "eip155:8453",
+					payer: scenario === "mismatch" ? payTo : payer,
+					transaction,
+				}),
+			);
+		}
+	});
+	beforeAll(async () => {
+		await new Promise<void>((resolve) =>
+			facilitator.listen(0, "127.0.0.1", resolve),
+		);
+		const address = facilitator.address();
+		if (!address || typeof address === "string") {
+			throw new Error("Missing local facilitator port");
+		}
+		facilitatorUrl = `http://127.0.0.1:${address.port}`;
+	});
+	afterAll(() => {
+		facilitator.closeAllConnections();
+		facilitator.close();
+	});
+	beforeEach(async () => {
+		scenario = "success";
+		transaction = txHash();
+		calls.length = 0;
+		vi.stubEnv("X402_ENABLED", "true");
+		vi.stubEnv("X402_PAY_TO", payTo);
+		vi.stubEnv("X402_FACILITATOR_URL", "https://facilitator.example/v2");
+		vi.stubEnv("GATEWAY_URL", "https://gateway.example");
+		vi.stubEnv("LLM_OPENAI_API_KEY", "local-only");
+		vi.stubEnv("LLM_OPENAI_BASE_URL", harness.mockServerUrl);
+		vi.spyOn(urls, "fetchSafeUserUrl").mockImplementation(
+			async (input, init) => {
+				const url = new URL(input);
+				expect(url.origin).toBe("https://facilitator.example");
+				expect(init?.redirect).toBe("error");
+				expect(init?.method).toBe("POST");
+				return await fetch(`${facilitatorUrl}${url.pathname}`, init);
+			},
+		);
+		await harness.setProjectMode("credits");
+		await harness.setOrganizationCredits("0");
+		await db.insert(tables.apiKey).values(
+			["test-token", "other-key"].map((token, i) => ({
+				id: `payment-key-${i}`,
+				...hashApiKeyForStorage(token),
+				projectId: "project-id",
+				description: "Payment test",
+				createdBy: "user-id",
+			})),
+		);
+	});
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		await db
+			.delete(tables.inferencePayment)
+			.where(eq(tables.inferencePayment.organizationId, "org-id"));
+	});
+
+	test("requires authentication and opt-in; disabled mode never silently bills", async () => {
+		expect(
+			(
+				await request(undefined, {
+					headers: { authorization: "Bearer invalid" },
+				})
+			).status,
+		).toBe(401);
+		vi.stubEnv("X402_ENABLED", undefined);
+		expect((await request()).status).toBe(403);
+		const normal = await app.request("/v1/chat/completions", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				authorization: "Bearer test-token",
+			},
+			body: JSON.stringify(body),
+		});
+		expect(normal.status).toBe(402);
+		expect(normal.headers.has("payment-required")).toBe(false);
+		expect(calls).toHaveLength(0);
+	});
+
+	test("refuses alternate routes, missing opt-in, streaming, unsafe configuration and BYOK", async () => {
+		for (const path of [
+			"/v1/messages",
+			"/v1/responses",
+			"/v1/embeddings",
+			"/v4/ai/language-model",
+			"/mcp",
+		]) {
+			expect((await request(undefined, { path })).status).toBe(400);
+		}
+		expect(
+			(
+				await request(undefined, {
+					headers: { "x-payment-mode": "", "payment-signature": "bad" },
+				})
+			).status,
+		).toBe(400);
+		expect(
+			(await request(undefined, { body: { ...body, stream: true } })).status,
+		).toBe(400);
+		await harness.setProjectMode("api-keys");
+		await clearCache();
+		expect((await request()).status).toBe(400);
+		vi.stubEnv("X402_FACILITATOR_URL", "https://127.0.0.1");
+		expect((await request()).status).toBe(403);
+		expect(calls).toHaveLength(0);
+	});
+
+	test("rechecks the configured IP rule and key budget before payment", async () => {
+		const signed = await quote();
+		vi.stubEnv("CLIENT_IP_HEADER", "X-Client-Ip");
+		await db.insert(tables.apiKeyIamRule).values({
+			apiKeyId: "payment-key-0",
+			ruleType: "allow_ip_cidrs",
+			ruleValue: { ipCidrs: ["192.0.2.0/24"] },
+			status: "active",
+		});
+		await clearCache();
+		expect(
+			(
+				await request(signed, {
+					headers: {
+						"x-forwarded-for": "192.0.2.1",
+						"x-client-ip": "198.51.100.1",
+					},
+				})
+			).status,
+		).toBe(403);
+		await db
+			.update(tables.apiKey)
+			.set({ usageLimit: "1", usage: "1" })
+			.where(eq(tables.apiKey.id, "payment-key-0"));
+		await clearCache();
+		expect(
+			(await request(signed, { headers: { "x-client-ip": "192.0.2.1" } }))
+				.status,
+		).toBe(401);
+		expect(calls).toHaveLength(0);
+	});
+
+	test("binds the signed nonce to terms, inference and API key", async () => {
+		const signed = await quote();
+		const otherBody = {
+			...body,
+			messages: [{ role: "user", content: "same" }],
+		};
+		const other = await quote(otherBody);
+		const auth = signed.payload.authorization;
+		for (const authorization of [
+			{ ...auth, to: payer },
+			{ ...auth, value: "1" },
+			{ ...auth, validBefore: "1" },
+			{ ...auth, nonce: txHash() },
+		]) {
+			expect(
+				(
+					await request({
+						...signed,
+						payload: { ...signed.payload, authorization },
+					})
+				).status,
+			).toBe(402);
+		}
+		expect(
+			(
+				await request(signed, {
+					headers: {
+						"payment-signature": encode({
+							...signed,
+							accepted: { ...signed.accepted, network: "eip155:1" },
+						}),
+					},
+				})
+			).status,
+		).toBe(402);
+		expect(
+			(await request(signed, { headers: { "payment-signature": "invalid" } }))
+				.status,
+		).toBe(402);
+		expect((await request(signed, { body: otherBody })).status).toBe(402);
+		expect(
+			(
+				await request(
+					{ ...other, payload: signed.payload },
+					{ body: otherBody },
+				)
+			).status,
+		).toBe(402);
+		expect(
+			(
+				await request(signed, {
+					headers: { authorization: "Bearer other-key" },
+				})
+			).status,
+		).toBe(402);
+		expect(
+			(await request(signed, { headers: { "x-session-id": "different" } }))
+				.status,
+		).toBe(402);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(new Date(Number(auth.validBefore) * 1000));
+			expect((await request(signed)).status).toBe(402);
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(calls).toHaveLength(0);
+		expect(await paymentRow(signed)).toBeUndefined();
+	});
+
+	test("verifies, settles and funds once under parallel retries, then bills actual usage", async () => {
+		const signed = await quote();
+		expect(calls).toHaveLength(0);
+		expect((await credits()).isZero()).toBe(true);
+		const replies = await Promise.all([request(signed), request(signed)]);
+		expect(replies.map((r) => r.status).sort()).toEqual([200, 409]);
+		const paid = replies.find((r) => r.ok)!;
+		expect(decode(paid, "payment-response")).toMatchObject({
+			success: true,
+			transaction,
+			payer,
+			network: "eip155:8453",
+		});
+		expect((await request(signed)).status).toBe(409);
+		expect(calls[0].path).toBe("/v2/verify");
+		expect(calls.filter((c) => c.path === "/v2/settle")).toHaveLength(1);
+		for (const call of calls) {
+			expect(call.body).toEqual({
+				x402Version: 2,
+				paymentPayload: signed,
+				paymentRequirements: signed.accepted,
+			});
+		}
+		const log = await waitForLogByRequestId(paid.headers.get("x-request-id")!);
+		const row = await paymentRow(signed);
+		expect(row).toMatchObject({
+			status: "credited",
+			logId: log.id,
+			transactionHash: transaction,
+			apiKeyId: "payment-key-0",
+			organizationId: "org-id",
+			projectId: "project-id",
+		});
+		expect(JSON.stringify(row).includes(fakeSignature)).toBe(false);
+		const funding = new Decimal(signed.accepted.amount).div(1_000_000);
+		expect((await credits()).eq(funding)).toBe(true);
+		const events = await db.query.transaction.findMany({
+			where: { externalReference: transaction },
+		});
+		expect(events).toHaveLength(1);
+		expect(new Decimal(events[0].creditAmount!).eq(funding)).toBe(true);
+		expect(log.cost).toBeGreaterThan(0);
+		await batchProcessLogs();
+		await batchProcessLogs();
+		expect((await credits()).toNumber()).toBeCloseTo(
+			funding
+				.minus(log.cost!)
+				.minus(log.dataStorageCost ?? 0)
+				.toNumber(),
+			9,
+		);
+		const key = await db.query.apiKey.findFirst({
+			where: { id: "payment-key-0" },
+		});
+		expect(new Decimal(key!.usage).toNumber()).toBeCloseTo(log.cost!, 9);
+	});
+
+	test.each([
+		"invalid",
+		"stalled-headers",
+		"stalled-body",
+		"oversize",
+		"redirect",
+	])("verification fails closed: %s", async (mode) => {
+		const signed = await quote();
+		scenario = mode;
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+			timeout(ms === 5000 ? 150 : ms),
+		);
+		expect((await request(signed)).status).toBe(mode === "invalid" ? 402 : 503);
+		expect(calls.map((c) => c.path)).toEqual(["/v2/verify"]);
+		expect(await paymentRow(signed)).toBeUndefined();
+		expect((await credits()).isZero()).toBe(true);
+	});
+
+	test.each(["failed", "mismatch"])(
+		"unsettled funds cannot be used or replayed: %s",
+		async (mode) => {
+			const signed = await quote();
+			scenario = mode;
+			expect((await request(signed)).status).toBe(
+				mode === "failed" ? 402 : 503,
+			);
+			expect((await request(signed)).status).toBe(409);
+			expect(calls.map((c) => c.path)).toEqual(["/v2/verify", "/v2/settle"]);
+			expect((await paymentRow(signed))?.status).toBe(
+				mode === "failed" ? "failed" : "pending",
+			);
+			expect((await credits()).isZero()).toBe(true);
+		},
+	);
+
+	test("a confirmed transfer can resume a failed credit transaction without a second settlement", async () => {
+		const signed = await quote();
+		scenario = "interrupted";
+		expect((await request(signed)).status).toBe(503);
+		expect((await paymentRow(signed))?.status).toBe("confirmed");
+		expect((await credits()).isZero()).toBe(true);
+		expect(
+			(
+				await request({
+					...signed,
+					payload: { ...signed.payload, signature: `0x${"44".repeat(65)}` },
+				})
+			).status,
+		).toBe(409);
+		expect((await request(signed)).status).toBe(200);
+		expect((await paymentRow(signed))?.status).toBe("credited");
+		expect((await credits()).mul(1_000_000).eq(signed.accepted.amount)).toBe(
+			true,
+		);
+		expect(calls.map((c) => c.path)).toEqual(["/v2/verify", "/v2/settle"]);
+	});
+
+	test("a duplicate transaction cannot fund a second quote", async () => {
+		expect((await request(await quote())).status).toBe(200);
+		const balance = await credits();
+		const other = await quote();
+		expect((await request(other)).status).toBe(503);
+		expect((await paymentRow(other))?.status).toBe("pending");
+		expect((await credits()).eq(balance)).toBe(true);
+	});
+
+	test("provider failure leaves the payment credited and the proof spent", async () => {
+		const input = {
+			...body,
+			messages: [{ role: "user", content: "TRIGGER_ERROR" }],
+		};
+		const signed = await quote(input);
+		const response = await request(signed, { body: input });
+		expect(response.ok).toBe(false);
+		expect(decode(response, "payment-response").transaction).toBe(transaction);
+		await waitForLogByRequestId(response.headers.get("x-request-id")!);
+		await batchProcessLogs();
+		expect((await credits()).mul(1_000_000).eq(signed.accepted.amount)).toBe(
+			true,
+		);
+		expect((await request(signed, { body: input })).status).toBe(409);
+		expect(calls.filter((c) => c.path === "/v2/settle")).toHaveLength(1);
+	});
+});

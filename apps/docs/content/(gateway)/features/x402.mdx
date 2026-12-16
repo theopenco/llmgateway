@@ -1,0 +1,75 @@
+---
+title: x402 inference payments
+description: Request a quote for one chat completion and retry with a signed USDC payment.
+icon: Wallet
+---
+
+On an enabled deployment, send `X-Payment-Mode: x402` to `POST /v1/chat/completions`. **Keep your gateway API key on both requests.** The payment funds this request, not access to the gateway. Key, IP, model, budget, spend and rate limits still apply.
+
+This option is for credits-mode projects in regular pay-as-you-go organizations, including those with a zero balance. Use a paid `provider/model` from the [model catalogue](https://llmgateway.io/models). Send only `model`, `messages` (1–128 plain `role` and `content` pairs), `max_tokens` (1–8192), and optionally `temperature`, `top_p` or `stream: false`. The normalized body must fit in 64 KiB. No streaming, response cache, provider fallback, tools, media, prompt references, dynamic routing, end-user wallets, sponsored requests or EU gateway.
+
+## Quote and retry
+
+1. POST the JSON body with your API key and `X-Payment-Mode: x402`. A `402` with **`Payment-Required`** is a quote, not a charge. Decode that header as base64 JSON. A `402` without it is an error.
+2. Check the resource URL, recipient, amount, asset and network against your own policy. `accepts[0]` specifies x402 v2 `exact` USDC on Base (`eip155:8453`). Amounts are integer millionths of USDC. Quotes expire in 120 seconds.
+3. Sign the EIP-3009 authorization with your wallet. **Use the supplied `extra.nonce` and `extra.validBefore`**, not a library-generated nonce or expiry. The nonce binds the account, API key, request, route, price and expiry. A client that always generates its own nonce needs a custom signer.
+4. Retry the same POST with both original headers and `Payment-Signature` set to base64 JSON of the payment payload below. A settled payment returns a base64 JSON `Payment-Response` with the transaction hash. Never log the signature.
+
+Example payload construction after checking the quote, using a viem wallet client connected to Base:
+
+```ts
+const {
+	resource,
+	accepts: [accepted],
+} = quote;
+const { name, version, nonce, validBefore } = accepted.extra;
+const authorization = {
+	from: account.address,
+	to: accepted.payTo,
+	value: accepted.amount,
+	validAfter: "0",
+	validBefore,
+	nonce,
+};
+const signature = await wallet.signTypedData({
+	account,
+	domain: { name, version, chainId: 8453, verifyingContract: accepted.asset },
+	types: {
+		TransferWithAuthorization: [
+			{ name: "from", type: "address" },
+			{ name: "to", type: "address" },
+			{ name: "value", type: "uint256" },
+			{ name: "validAfter", type: "uint256" },
+			{ name: "validBefore", type: "uint256" },
+			{ name: "nonce", type: "bytes32" },
+		],
+	},
+	primaryType: "TransferWithAuthorization",
+	message: {
+		...authorization,
+		value: BigInt(accepted.amount),
+		validAfter: 0n,
+		validBefore: BigInt(validBefore),
+	},
+});
+const paymentSignature = Buffer.from(
+	JSON.stringify({
+		x402Version: 2,
+		resource,
+		accepted,
+		payload: { authorization, signature },
+	}),
+).toString("base64");
+```
+
+## Accounting and retries
+
+The exact transfer prepays an estimate based on the serialized prompt size (one input token per request byte), output ceiling, current prices, discounts and retention. Quotes above 10 USDC are refused. The gateway credits the organization once **before** inference. The usual billing worker deducts actual billable usage, including storage, once. Unused funds, including a prepayment for a failed call with no billable usage, remain organization credits, not an on-chain refund. The estimate is not a hard usage cap: overages debit regular credits.
+
+Verification failures do not fund or run inference. On a timeout, retry only the identical signed request. `409` means the payment is already claimed; do not sign again. For an uncertain settlement or a missing result, give the operator the nonce. A retry cannot replay a completion.
+
+## Deployment
+
+Disabled by default. Set `X402_ENABLED=true`, `X402_PAY_TO` to the receiving address, `GATEWAY_URL` to the public gateway origin and `X402_FACILITATOR_URL` to the HTTPS base of a trusted x402 v2 facilitator. It must support Base USDC EIP-3009, accept `POST /verify` and `POST /settle` without additional authentication, return the payer on both and confirm the transaction on settlement. The facilitator is trusted to verify signatures and on-chain finality. The gateway sends it payment data, not the API key or prompt.
+
+Monitor `inference_payment` for old `pending` or `confirmed` rows. Compare the nonce, payer, recipient, network, asset and amount with the facilitator and chain before resolving an ambiguous transfer. Never resubmit it. A confirmed but uncredited payment can resume the credit transaction on an identical, still-valid retry. For manual recovery, stop retries first, check the ledger and crypto transaction reference, and credit only confirmed, uncredited transfers once. Retain the replay record.

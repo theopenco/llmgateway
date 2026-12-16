@@ -168,6 +168,21 @@ app.use("*", requestDecompressionMiddleware);
 // Excludes /v1/files (multipart uploads), batch and response cancellation
 // (no body) and conversation creation (optional body)
 app.use("*", async (c, next) => {
+	const mode = c.req.header("x-payment-mode");
+	if (
+		(mode !== undefined ||
+			c.req.raw.headers.has("payment-signature") ||
+			c.req.raw.headers.has("x-payment")) &&
+		(mode !== "x402" ||
+			c.req.method !== "POST" ||
+			c.req.path !== "/v1/chat/completions" ||
+			c.req.raw.headers.has("x-payment"))
+	) {
+		throw new HTTPException(400, {
+			message:
+				"Use X-Payment-Mode: x402 on POST /v1/chat/completions for x402 v2 payments",
+		});
+	}
 	if (
 		c.req.method === "POST" &&
 		!c.req.path.startsWith("/mcp") &&
