@@ -3240,6 +3240,40 @@ async function getPublicVideoContentUrl(
 	return await getExternalVideoContentUrl(job);
 }
 
+async function storeAcceptedVideoJob(
+	job: typeof tables.videoJob.$inferInsert & { id: string },
+): Promise<VideoJobRecord> {
+	const insert = () => db.insert(tables.videoJob).values(job);
+	try {
+		const [created] = await insert().returning();
+		return created;
+	} catch (error) {
+		if (job.usedProvider !== "atlascloud" || !isKling45Preview(job.model)) {
+			throw error;
+		}
+		const [retried] = await insert()
+			.onConflictDoNothing({ target: tables.videoJob.id })
+			.returning();
+		if (retried) {
+			return retried;
+		}
+		const committed = await db.query.videoJob.findFirst({
+			where: {
+				id: job.id,
+				projectId: job.projectId,
+				organizationId: job.organizationId,
+				apiKeyId: job.apiKeyId,
+				requestId: job.requestId,
+				usedProvider: job.usedProvider,
+				upstreamId: job.upstreamId,
+			},
+		});
+		if (!committed) {
+			throw error;
+		}
+		return committed;
+	}
+}
 async function serializeVideoJob(job: VideoJobRecord, logId?: string | null) {
 	const contentUrl = await getPublicVideoContentUrl(job, logId);
 
@@ -7109,111 +7143,107 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		);
 		const storedContentFilterEvaluation = contentFilterEvaluation;
 		const clientSafetyParams = getClientSafetyIdentifierParams(request);
-		const created = await db
-			.insert(tables.videoJob)
-			.values({
-				id: videoId,
-				requestId,
-				organizationId: organization.id,
-				projectId: project.id,
-				apiKeyId: apiKey.id,
-				// Owner for per-end-user logging/isolation; null for normal developer
-				// keys.
-				endUserSessionId: apiKey.endUserSession?.id ?? null,
-				endCustomerWalletId: apiKey.endCustomerWalletId ?? null,
-				mode: project.mode,
-				usedMode: selectedProviderContext.usedMode,
-				model: normalizedModel,
-				requestedProvider: requestedProvider ?? null,
-				usedProvider: selectedProviderContext.providerId,
-				usedModel: selectedUpstreamModelName,
-				...airsideRoutingSnapshot,
-				providerConfigIndex: selectedProviderContext.configIndex,
-				managedProviderKeyId:
-					selectedProviderContext.managedProviderKeyId ?? null,
-				providerKeyId: selectedProviderContext.providerKeyId ?? null,
-				upstreamId,
-				prompt: retainVideoPayloads ? request.prompt : "",
-				status: initialStatus,
-				progress: extractProgress(upstreamResponse),
-				error: extractError(upstreamResponse),
-				contentUrl: extractContentUrl(upstreamResponse),
-				storageProvider: parsedStorageUri ? "gcs" : null,
-				storageBucket: parsedStorageUri?.bucket ?? null,
-				storageObjectPath: parsedStorageUri?.objectPath ?? null,
-				storageUri,
-				storageExpiresAt: null,
-				contentType:
-					typeof upstreamResponse.mime_type === "string"
-						? upstreamResponse.mime_type
-						: "video/mp4",
-				completedAt: parseTimestamp(upstreamResponse.completed_at),
-				expiresAt: parseTimestamp(upstreamResponse.expires_at),
-				lastPolledAt: null,
-				nextPollAt: new Date(),
-				pollAttemptCount: 0,
-				callbackUrl: request.callback_url ?? null,
-				callbackSecret: request.callback_secret ?? null,
-				callbackStatus: request.callback_url ? "pending" : "none",
-				routingMetadata: enrichedRoutingMetadata ?? null,
-				upstreamCreateResponse: {
-					...upstreamResponse,
-					llmgateway_video_env_sources: selectedProviderContext.envSources,
-					llmgateway_requested_size: outputVideoSize.size,
-					...(draftOptions || klingPreview
-						? {
-								llmgateway_video_credential_pin: videoCredentialPin(
-									selectedProviderContext,
-								),
-							}
-						: {}),
-					llmgateway_requested_resolution: videoSize.resolution,
-					llmgateway_requested_duration_seconds: videoDurationSeconds,
-					llmgateway_input_image_count: inputImageCount,
-					llmgateway_reference_video_count: billedReferenceVideoCount,
-					...(draftOptions?.mode === "draft"
-						? {
-								llmgateway_video_draft: true,
-								...(klingPreview
-									? {
-											llmgateway_verified_draft_policy:
-												storedContentFilterEvaluation?.action === "passed" &&
-												!storedContentFilterEvaluation.moderationFailed
-													? draftPolicy
-													: null,
-										}
-									: {}),
-								llmgateway_draft_managed_key:
-									!!selectedProviderContext.managedProviderKeyId,
-							}
-						: {}),
-					...(videoDraft ? { llmgateway_draft_id: videoDraft.job.id } : {}),
-					llmgateway_reserved_spend_usd: reservedSpendUsd,
-					// Carried onto the job's log row (params) by the worker.
-					...(clientSafetyParams.safety_identifier !== undefined
-						? {
-								llmgateway_safety_identifier:
-									clientSafetyParams.safety_identifier,
-							}
-						: {}),
-					// Carried onto the job's log row by the worker at finalization.
-					...(storedContentFilterEvaluation
-						? {
-								llmgateway_content_filter_evaluation:
-									storedContentFilterEvaluation,
-							}
-						: {}),
-					...(debugMode && retainVideoPayloads
-						? {
-								llmgateway_raw_request: rawBody,
-								llmgateway_upstream_request: upstreamRequest,
-							}
-						: {}),
-				},
-				upstreamStatusResponse: upstreamResponse,
-			})
-			.returning()
-			.then((rows) => rows[0]);
+		const created = await storeAcceptedVideoJob({
+			id: videoId,
+			requestId,
+			organizationId: organization.id,
+			projectId: project.id,
+			apiKeyId: apiKey.id,
+			// Owner for per-end-user logging/isolation; null for normal developer
+			// keys.
+			endUserSessionId: apiKey.endUserSession?.id ?? null,
+			endCustomerWalletId: apiKey.endCustomerWalletId ?? null,
+			mode: project.mode,
+			usedMode: selectedProviderContext.usedMode,
+			model: normalizedModel,
+			requestedProvider: requestedProvider ?? null,
+			usedProvider: selectedProviderContext.providerId,
+			usedModel: selectedUpstreamModelName,
+			...airsideRoutingSnapshot,
+			providerConfigIndex: selectedProviderContext.configIndex,
+			managedProviderKeyId:
+				selectedProviderContext.managedProviderKeyId ?? null,
+			providerKeyId: selectedProviderContext.providerKeyId ?? null,
+			upstreamId,
+			prompt: retainVideoPayloads ? request.prompt : "",
+			status: initialStatus,
+			progress: extractProgress(upstreamResponse),
+			error: extractError(upstreamResponse),
+			contentUrl: extractContentUrl(upstreamResponse),
+			storageProvider: parsedStorageUri ? "gcs" : null,
+			storageBucket: parsedStorageUri?.bucket ?? null,
+			storageObjectPath: parsedStorageUri?.objectPath ?? null,
+			storageUri,
+			storageExpiresAt: null,
+			contentType:
+				typeof upstreamResponse.mime_type === "string"
+					? upstreamResponse.mime_type
+					: "video/mp4",
+			completedAt: parseTimestamp(upstreamResponse.completed_at),
+			expiresAt: parseTimestamp(upstreamResponse.expires_at),
+			lastPolledAt: null,
+			nextPollAt: new Date(),
+			pollAttemptCount: 0,
+			callbackUrl: request.callback_url ?? null,
+			callbackSecret: request.callback_secret ?? null,
+			callbackStatus: request.callback_url ? "pending" : "none",
+			routingMetadata: enrichedRoutingMetadata ?? null,
+			upstreamCreateResponse: {
+				...upstreamResponse,
+				llmgateway_video_env_sources: selectedProviderContext.envSources,
+				llmgateway_requested_size: outputVideoSize.size,
+				...(draftOptions || klingPreview
+					? {
+							llmgateway_video_credential_pin: videoCredentialPin(
+								selectedProviderContext,
+							),
+						}
+					: {}),
+				llmgateway_requested_resolution: videoSize.resolution,
+				llmgateway_requested_duration_seconds: videoDurationSeconds,
+				llmgateway_input_image_count: inputImageCount,
+				llmgateway_reference_video_count: billedReferenceVideoCount,
+				...(draftOptions?.mode === "draft"
+					? {
+							llmgateway_video_draft: true,
+							...(klingPreview
+								? {
+										llmgateway_verified_draft_policy:
+											storedContentFilterEvaluation?.action === "passed" &&
+											!storedContentFilterEvaluation.moderationFailed
+												? draftPolicy
+												: null,
+									}
+								: {}),
+							llmgateway_draft_managed_key:
+								!!selectedProviderContext.managedProviderKeyId,
+						}
+					: {}),
+				...(videoDraft ? { llmgateway_draft_id: videoDraft.job.id } : {}),
+				llmgateway_reserved_spend_usd: reservedSpendUsd,
+				// Carried onto the job's log row (params) by the worker.
+				...(clientSafetyParams.safety_identifier !== undefined
+					? {
+							llmgateway_safety_identifier:
+								clientSafetyParams.safety_identifier,
+						}
+					: {}),
+				// Carried onto the job's log row by the worker at finalization.
+				...(storedContentFilterEvaluation
+					? {
+							llmgateway_content_filter_evaluation:
+								storedContentFilterEvaluation,
+						}
+					: {}),
+				...(debugMode && retainVideoPayloads
+					? {
+							llmgateway_raw_request: rawBody,
+							llmgateway_upstream_request: upstreamRequest,
+						}
+					: {}),
+			},
+			upstreamStatusResponse: upstreamResponse,
+		});
 
 		// After the insert: the job row is what tells the worker a reservation
 		// exists to reconcile. A zero reservation (BYOK, wallet) records no spend

@@ -31,7 +31,7 @@ import { clearCache } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { cdb, db, eq, tables } from "@llmgateway/db";
+import { cdb, db, eq, tables, pool } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
 import {
 	buildGatewayVideoLogContentUrl,
@@ -588,6 +588,52 @@ describe("videos", () => {
 				vi.unstubAllEnvs();
 			}
 		});
+
+		test.each(["before", "after"])(
+			"recovers a lost job write %s commit without submitting the paid render twice",
+			async (failure) => {
+				const draft = await submit({ prompt, draft: true });
+				setMockVideoStatus(draft.upstreamId, "completed");
+				await processPendingVideoJobs();
+				const query = pool.query.bind(pool);
+				let interrupted = false;
+				const spy = vi.spyOn(pool, "query").mockImplementation(((
+					...args: Parameters<typeof query>
+				) => {
+					const statement: unknown = args[0];
+					const text =
+						typeof statement === "string"
+							? statement
+							: (statement as { text?: string }).text;
+					if (interrupted || !text?.startsWith('insert into "video_job"')) {
+						return query(...args);
+					}
+					interrupted = true;
+					const disconnect = () => {
+						throw new Error("Lost database connection");
+					};
+					if (failure === "before") {
+						return disconnect();
+					}
+					return Promise.resolve(query(...args)).then(disconnect);
+				}) as typeof pool.query);
+				try {
+					const job = await submit({ draft_id: draft.id });
+					expect(interrupted).toBe(true);
+					expect(getMockVideos()).toHaveLength(2);
+					expect(getMockVideo(job.upstreamId)?.requestBody).toMatchObject({
+						draft_id: draft.upstreamId,
+					});
+					expect(
+						await db.query.videoJob.findMany({
+							where: { projectId: { eq: draft.projectId } },
+						}),
+					).toHaveLength(2);
+				} finally {
+					spy.mockRestore();
+				}
+			},
+		);
 
 		test("defaults to ten seconds of 1080p with audio and accepts all six text ratios", async () => {
 			for (const [size, ratio] of [
