@@ -31,6 +31,7 @@ import { cdb, db, eq, tables } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
 import {
 	buildGatewayVideoLogContentUrl,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 } from "@llmgateway/shared";
 import {
@@ -3707,7 +3708,10 @@ describe("videos", () => {
 			});
 		}
 
-		function spyModeration(release?: Promise<void>) {
+		function spyModeration(
+			release?: Promise<void>,
+			categoryScores: Record<string, number> = { violence: 0.97 },
+		) {
 			moderationInputs = [];
 			const originalFetch = globalThis.fetch;
 			return vi
@@ -3726,9 +3730,7 @@ describe("videos", () => {
 							JSON.stringify({
 								id: "modr-video",
 								model: "omni-moderation-latest",
-								results: [
-									{ flagged: true, category_scores: { violence: 0.97 } },
-								],
+								results: [{ flagged: true, category_scores: categoryScores }],
 							}),
 							{ status: 200, headers: { "Content-Type": "application/json" } },
 						);
@@ -3847,6 +3849,33 @@ describe("videos", () => {
 				});
 			} finally {
 				releaseModeration();
+				fetchSpy.mockRestore();
+				if (previousKey === undefined) {
+					delete process.env.LLM_OPENAI_API_KEY;
+				} else {
+					process.env.LLM_OPENAI_API_KEY = previousKey;
+				}
+			}
+		});
+
+		test("points a child-safety block to help resources", async () => {
+			await seedXai();
+			await harness.setContentFilterSettings({
+				providerIds: ["xai"],
+				enforce: true,
+			});
+			const previousKey = process.env.LLM_OPENAI_API_KEY;
+			process.env.LLM_OPENAI_API_KEY = "sk-openai-test";
+			const fetchSpy = spyModeration(undefined, { "sexual/minors": 0.02 });
+
+			try {
+				const res = await createVideo("video-tier-blocked-csam");
+				expect(res.status).toBe(403);
+				expect((await res.json()).error.message).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(await db.query.videoJob.findFirst()).toBeUndefined();
+			} finally {
 				fetchSpy.mockRestore();
 				if (previousKey === undefined) {
 					delete process.env.LLM_OPENAI_API_KEY;

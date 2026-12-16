@@ -7,6 +7,7 @@ import {
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
+	getGatewayContentFilterMessage,
 	getOrgContentFilterTier,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
@@ -431,4 +432,21 @@ export function buildGatewayContentFilterEvaluation(
 			? { internalScope: plan.internalScope }
 			: {}),
 	};
+}
+
+/**
+ * Message for a block, from the groups that authorized it: a match outside the
+ * plan's block groups does not name the policy.
+ */
+export function getContentFilterBlockMessage(
+	plan: Pick<TieredContentFilterPlan, "blockGroups"> | null,
+	matchedGroups: readonly string[] | undefined,
+): string {
+	const blockGroups: readonly string[] | null = plan?.blockGroups ?? null;
+	const groups = matchedGroups ?? [];
+	return getGatewayContentFilterMessage(
+		blockGroups === null
+			? groups
+			: groups.filter((group) => blockGroups.includes(group)),
+	);
 }

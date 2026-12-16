@@ -27,7 +27,10 @@ import {
 	startTieredContentFilter,
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterBlockMessage,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -105,7 +108,6 @@ import {
 	resolveVertexTokenType,
 	type VertexTokenType,
 } from "@llmgateway/models";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -1174,6 +1176,10 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	};
 
 	if (tieredContentFilter?.evaluation.action === "blocked") {
+		const blockMessage = getContentFilterBlockMessage(
+			tieredContentFilterPlan,
+			tieredContentFilter.evaluation.matchedGroups,
+		);
 		const blocked = describeAttempt(attempt);
 		try {
 			await insertLog(
@@ -1188,7 +1194,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					duration: Date.now() - startedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					responseSize: blockMessage.length,
 					content: null,
 					reasoningContent: null,
 					finishReason: "llmgateway_content_filter",
@@ -1205,7 +1211,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					errorDetails: {
 						statusCode: 403,
 						statusText: "Forbidden",
-						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+						responseText: blockMessage,
 					},
 					inputCost: 0,
 					outputCost: 0,
@@ -1232,7 +1238,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				error: toError(error),
 			});
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	const controller = new AbortController();

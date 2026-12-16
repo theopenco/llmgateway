@@ -4,6 +4,9 @@ import { DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS } from "./child-safety-review.js";
 import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getGatewayContentFilterMessage,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
@@ -289,4 +292,30 @@ describe("structured guardrail types", () => {
 	])("ignores a token outside a parsed error type: %s", (text) => {
 		expect(isContentFilterErrorText(text)).toBe(false);
 	});
+});
+
+describe("getGatewayContentFilterMessage", () => {
+	test("points a child-safety block to help resources", () => {
+		expect(getGatewayContentFilterMessage(["csam"])).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(getGatewayContentFilterMessage(["sexual", "csam"])).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE).toContain(
+			"https://www.stopitnow.org (",
+		);
+		expect(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE).toContain(
+			"https://www.stopitnow.org.uk",
+		);
+	});
+
+	test.each([[[]], [["sexual"]], [["cyber"]], [null], [undefined]])(
+		"keeps the generic message for %j",
+		(groups) => {
+			expect(getGatewayContentFilterMessage(groups)).toBe(
+				GATEWAY_CONTENT_FILTER_MESSAGE,
+			);
+		},
+	);
 });

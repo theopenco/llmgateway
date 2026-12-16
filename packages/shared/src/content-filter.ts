@@ -259,6 +259,19 @@ export type EuContentFilterSettingsInput = z.infer<
 export const GATEWAY_CONTENT_FILTER_MESSAGE =
 	"This request was blocked by LLM Gateway's content filter. This is the gateway's own filter, not the model provider's. Please contact LLM Gateway support at contact@llmgateway.io to make sure your requests do not violate the Terms of Use; support can review your use case and help you get unblocked.";
 
+/** Block message when the child-safety (`csam`) group matched; links to help resources. */
+export const GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE =
+	"This request was blocked by LLM Gateway's content filter under our child-safety policy. This is the gateway's own filter, not the model provider's. If you are worried about sexual thoughts or behaviour involving children, whether your own or someone else's, Stop It Now offers free, confidential support: https://www.stopitnow.org (UK and Ireland: https://www.stopitnow.org.uk). If you believe this block is a mistake, contact LLM Gateway support at contact@llmgateway.io.";
+
+/** Message for a gateway content filter block, given the verdict's matched groups. */
+export function getGatewayContentFilterMessage(
+	matchedGroups: readonly string[] | null | undefined,
+): string {
+	return matchedGroups?.includes("csam")
+		? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+		: GATEWAY_CONTENT_FILTER_MESSAGE;
+}
+
 /**
  * Text fragments that uniquely identify a provider content-moderation / safety
  * block in an upstream error payload. Used to classify a request's finish reason
