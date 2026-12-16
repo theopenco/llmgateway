@@ -2207,6 +2207,7 @@ export const apiKey = snakeCase.table(
 		// end_user_session.expires_at.
 		expiresAt: timestamp(),
 		providerCompliancePolicy: json().$type<ProviderCompliancePolicy>(),
+		budgetScopes: json().$type<{ tag: string | null; models: string[] }>(),
 		usageLimit: decimal(),
 		usage: decimal().notNull().default("0"),
 		periodUsageLimit: decimal(),
@@ -2287,6 +2288,35 @@ export const apiKeyIamRule = snakeCase.table(
 		index("api_key_iam_rule_api_key_id_status_idx").on(
 			table.apiKeyId,
 			table.status,
+		),
+	],
+);
+
+export const scopedBudget = snakeCase.table(
+	"scoped_budget",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		apiKeyId: text().references(() => apiKey.id, { onDelete: "cascade" }),
+		name: text().notNull(),
+		usageLimit: decimal().notNull(),
+		usage: decimal().notNull().default("0"),
+		period: text({ enum: ["hour", "day", "week", "month"] }),
+		periodStartedAt: timestamp(),
+		backupModel: text(),
+		reservationId: text(),
+		reservedAt: timestamp(),
+	},
+	(table) => [
+		uniqueIndex("scoped_budget_tag_idx")
+			.on(table.organizationId, table.name)
+			.where(sql`${table.apiKeyId} IS NULL`),
+		uniqueIndex("scoped_budget_model_idx").on(table.apiKeyId, table.name),
+		check(
+			"scoped_budget_amounts",
+			sql`${table.usageLimit} >= 0 AND ${table.usage} >= 0`,
 		),
 	],
 );

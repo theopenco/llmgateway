@@ -255,6 +255,38 @@ For the dashboard walkthrough and field-by-field details, see [API Keys in
 Learn](/learn/api-keys). To cap the combined spend of all keys in a project,
 set a [project budget](/features/project-budgets).
 
+### Shared tag and model budgets
+
+Owners and admins of standard organizations can add `scopedBudgets` when creating a regular key with `POST /keys/api` or the [master key API](/features/master-keys). Existing keys are unchanged. To opt in, issue a new key, move traffic, then revoke the old key. Rolling the secret preserves every budget.
+
+For example, add this object to the creation body. Replace the model names with canonical IDs from the [catalogue](https://llmgateway.io/models).
+
+```json
+{
+	"scopedBudgets": {
+		"tag": { "name": "support", "usageLimit": "10", "period": "month" },
+		"models": [
+			{
+				"model": "primary-model-id",
+				"usageLimit": "3",
+				"period": "day",
+				"backupModel": "backup-model-id"
+			},
+			{ "model": "backup-model-id", "usageLimit": "2", "period": "day" }
+		]
+	}
+}
+```
+
+- Supply a tag, model budgets, or both. Every key issued with the same tag in an organization draws from **one counter**, even across projects. Request headers and metadata cannot select, remove or override the tag. Use 1–63 lowercase letters, digits, `_` or `-`, starting with a letter or digit. Reuse the existing limit and period when joining a tag; a conflict returns `409`.
+- A `models` list restricts this key to those models (up to 16). Each model has its own counter on the key. Provider prefixes, regions and virtual aliases resolve to the canonical model. IAM, compliance, key, project, team and member restrictions still apply.
+- Limits are nonnegative USD strings. Omit `period` for a lifetime limit, or set `hour`, `day`, `week` or `month`. Each window begins with its first admitted request. Changing the amount does not reset usage.
+- `GET /keys/api/{id}/budgets` returns limits, usage, reset times, backups and outstanding reservations. `PATCH` the same path with `{"scope":"tag","name":"support","usageLimit":"12"}` to change the shared limit, or use `"scope":"model"` and a model ID for a key-local limit. Assignments, periods and backups are fixed at creation.
+
+These keys support fixed-model chat, including streaming and adapters that run through chat. Automatic, smart and dynamic routing, custom model requests, web search, batch submission and non-chat inference are rejected. The optional [budget backup](/features/routing#model-budget-backup) applies only to direct chat completions.
+
+Each applicable budget admits **one in-flight request**. A concurrent request gets `429 scoped_budget_busy`. The gateway charges the actual uncached inference cost, including BYOK, not an estimate of the maximum. The final request can cross the limit. The next request gets `401 tag_budget_exceeded` or `401 model_budget_exceeded`. A missing counter fails closed. If a request ends without a billing record, the reservation stays closed pending reconciliation; contact the operator rather than retrying indefinitely.
+
 ## IAM Rules
 
 IAM (Identity Access Management) rules provide fine-grained access control over what models, providers, and pricing tiers an API key can access.

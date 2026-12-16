@@ -91,6 +91,7 @@ function makeSessionApiKey(models?: string[]): GatewayApiKey {
 		kind: "regular",
 		endCustomerWalletId: "wallet-1",
 		expiresAt: new Date("2026-03-29T00:15:00.000Z"),
+		budgetScopes: null,
 		usageLimit: null,
 		usage: "0",
 		periodUsageLimit: null,

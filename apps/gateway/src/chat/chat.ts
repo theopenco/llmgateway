@@ -173,6 +173,11 @@ import {
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
 import {
+	checkScopedBudget,
+	prepareScopedBudget,
+	scopedBudgetUnsupported,
+} from "@/lib/scoped-budgets.js";
+import {
 	captureSharedSession,
 	prepareSharedSession,
 	resolveSharedSessionParticipation,
@@ -2162,7 +2167,7 @@ chat.openapi(completions, async (c) => {
 	}
 
 	const {
-		model: modelInput,
+		model: initialRequestedModel,
 		response_format,
 		stream,
 		prompt_cache_key,
@@ -2661,6 +2666,7 @@ chat.openapi(completions, async (c) => {
 	// Filled once the request is known to belong to a shared coding-agent
 	// session, so its final log entry also records the session's turn.
 	const sharedSession: { prepared?: PreparedSharedSession } = {};
+	let recordBudgetCost: ((entry: LogInsertData) => Promise<void>) | undefined;
 	const insertLogEntry = async (logData: LogInsertData) => {
 		if (sharedSession.prepared && !logData.retried) {
 			captureSharedSession(sharedSession.prepared, logData);
@@ -2683,7 +2689,7 @@ chat.openapi(completions, async (c) => {
 				}),
 			);
 		}
-		return await insertLog({
+		await insertLog({
 			// Service tiers default from the request-level requested tier and the
 			// served tier resolved so far, so every log path (guardrail/validation
 			// rejections, cache hits, streaming/upstream errors, fetch errors)
@@ -2705,6 +2711,9 @@ chat.openapi(completions, async (c) => {
 			}),
 			...(logIdOverride && !logData.retried ? { id: logIdOverride } : {}),
 		});
+		if (recordBudgetCost) {
+			await recordBudgetCost(logData);
+		}
 	};
 
 	// Check for X-No-Fallback header to disable provider fallback on low uptime
@@ -2714,9 +2723,6 @@ chat.openapi(completions, async (c) => {
 	const noFallback =
 		c.req.raw.headers.get("x-no-fallback") === "true" ||
 		c.req.raw.headers.get("X-No-Fallback") === "true";
-
-	// Store the original llmgateway model ID for logging purposes
-	const initialRequestedModel = modelInput;
 
 	// === Early API key and organization validation for coding model restriction ===
 	// We need to fetch these early to check coding model restrictions before capability checks
@@ -2737,6 +2743,29 @@ chat.openapi(completions, async (c) => {
 				"Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted). Go to the LLMGateway 'API Keys' page to generate a new token.",
 		});
 	}
+
+	const budgetProject = apiKey.budgetScopes
+		? await findProjectById(apiKey.projectId)
+		: undefined;
+	if (apiKey.budgetScopes && !budgetProject) {
+		throw new HTTPException(503, {
+			message: "Could not confirm budget ownership.",
+		});
+	}
+	const scopedBudget = budgetProject
+		? await prepareScopedBudget(
+				budgetProject.organizationId,
+				apiKey,
+				initialRequestedModel,
+				noFallback ||
+					free_models_only ||
+					isInternalApiOrigin(c) ||
+					initialRequestedModel.includes("/")
+					? undefined
+					: c.req.header("x-budget-backup"),
+			)
+		: undefined;
+	const modelInput = scopedBudget?.backupModel ?? initialRequestedModel;
 
 	// Airside carrier listings: a "provider/model" id that misses the static
 	// catalogue may be an approved Airside listing — resolve it from the DB
@@ -2903,7 +2932,7 @@ chat.openapi(completions, async (c) => {
 	// Both lookups depend only on the api key, so they run concurrently.
 	const [endUserWalletOrNull, initialProject] = await Promise.all([
 		loadEndUserWallet(apiKey),
-		findProjectById(apiKey.projectId),
+		budgetProject ?? findProjectById(apiKey.projectId),
 	]);
 	const endUserWallet = endUserWalletOrNull ?? undefined;
 
@@ -2938,6 +2967,7 @@ chat.openapi(completions, async (c) => {
 	// gateway search is billed on top of the route). User-level limits take
 	// priority over the key's own.
 	const spendLimitsDeferred =
+		!scopedBudget?.backupModel &&
 		!webSearchTool &&
 		!parseResult.dynamicRouteName &&
 		(requestedProvider === "custom" || isZeroCostModel(modelInfo));
@@ -2945,7 +2975,7 @@ chat.openapi(completions, async (c) => {
 		assertApiKeyNotExpired(apiKey);
 	} else {
 		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
-		assertApiKeyWithinUsageLimits(apiKey);
+		assertApiKeyWithinUsageLimits(apiKey, { chat: true });
 		await assertProjectWithinBudget(project, apiKey);
 	}
 
@@ -3216,6 +3246,20 @@ chat.openapi(completions, async (c) => {
 			});
 		}
 	};
+
+	if (scopedBudget) {
+		await checkScopedBudget(() => {
+			if (
+				webSearchTool ||
+				parseResult.dynamicRouteName ||
+				requestedProvider === "custom" ||
+				["auto", "smart", "custom"].includes(modelInfo.id)
+			) {
+				scopedBudgetUnsupported();
+			}
+			scopedBudget.check(modelInfo.id);
+		}, logGatewayRejection);
+	}
 
 	// Note: the end-user-wallet credits substitution (withWalletCredits) happens
 	// further below — orgs backing end-user wallets are always regular
@@ -4125,6 +4169,31 @@ chat.openapi(completions, async (c) => {
 		? undefined
 		: getRequestedModelAlias(modelInput, modelInfo.id);
 	const iamRules = await findRequestIamRules(apiKey, project.organizationId);
+	if (scopedBudget?.backupModel) {
+		const primary = parseModelInput(initialRequestedModel);
+		const { modelInfo: original } = resolveModelInfo(
+			primary.requestedModel,
+			primary.requestedProvider,
+		);
+		const access = await validateRequestModelAccess({
+			apiKey,
+			organizationId: project.organizationId,
+			providerAccessRestriction: organization.providerAccessRestriction,
+			requestedModel: original.id,
+			activeModelInfo: original,
+			clientIp,
+			iamRules,
+		});
+		if (!access.allowed) {
+			await logGatewayRejection({
+				statusCode: 403,
+				statusText: "Forbidden",
+				message: "Model access denied",
+				cause: "budget_primary_denied",
+			});
+			throwIamException(access.reason ?? "Model access denied");
+		}
+	}
 	const iamValidation = await validateRequestModelAccess({
 		apiKey,
 		organizationId: project.organizationId,
@@ -7206,7 +7275,7 @@ chat.openapi(completions, async (c) => {
 		await assertMemberWithinBudget(apiKey.createdBy, project.organizationId, {
 			free: zeroCostRoute,
 		});
-		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute });
+		assertApiKeyWithinUsageLimits(apiKey, { free: zeroCostRoute, chat: true });
 		await assertProjectWithinBudget(project, apiKey, { free: zeroCostRoute });
 	}
 
@@ -9825,6 +9894,9 @@ chat.openapi(completions, async (c) => {
 	async function applyResolvedProviderContext(
 		ctx: Awaited<ReturnType<typeof resolveProviderContext>>,
 	): Promise<void> {
+		if (scopedBudget && ctx.usedInternalModel !== usedInternalModel) {
+			scopedBudgetUnsupported();
+		}
 		if (contextsWithoutEncryptedReasoning.has(ctx) && routingMetadata) {
 			routingMetadata.encryptedReasoningDropped = true;
 		}
@@ -10073,6 +10145,13 @@ chat.openapi(completions, async (c) => {
 		}
 		service_tier = "flex";
 		return null;
+	}
+
+	if (scopedBudget) {
+		recordBudgetCost = await checkScopedBudget(
+			() => scopedBudget.reserve(usedInternalModel, finalLogId),
+			logGatewayRejection,
+		);
 	}
 
 	// Handle streaming response if requested
@@ -16612,7 +16691,7 @@ chat.openapi(completions, async (c) => {
 		cachedTokens,
 		toolResults,
 		convertedImages,
-		modelInput,
+		initialRequestedModel,
 		requestedProvider ?? null,
 		usedInternalModel,
 		shouldIncludeCosts

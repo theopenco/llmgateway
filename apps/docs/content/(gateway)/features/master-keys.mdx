@@ -294,15 +294,16 @@ curl -X POST https://internal.llmgateway.io/v1/master/keys \
 
 Body parameters:
 
-| Field                      | Type                                              | Description                                  |
-| -------------------------- | ------------------------------------------------- | -------------------------------------------- |
-| `projectId`                | string                                            | Must belong to the master key's organization |
-| `description`              | string                                            | API key description (1–255 chars)            |
-| `usageLimit`               | string (optional)                                 | Lifetime usage limit                         |
-| `periodUsageLimit`         | string (optional)                                 | Recurring period usage limit                 |
-| `periodUsageDurationValue` | number (optional)                                 | Required if `periodUsageLimit` is set        |
-| `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` (optional) | Required if `periodUsageLimit` is set        |
-| `expiresAt`                | ISO 8601 datetime \| null (optional)              | When the key expires; omit for no expiry     |
+| Field                      | Type                                              | Description                                                                                                                                                        |
+| -------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                | string                                            | Must belong to the master key's organization                                                                                                                       |
+| `description`              | string                                            | API key description (1–255 chars)                                                                                                                                  |
+| `usageLimit`               | string (optional)                                 | Lifetime usage limit                                                                                                                                               |
+| `scopedBudgets`            | object (optional)                                 | [Shared tag and per-model limits](/features/api-keys#shared-tag-and-model-budgets). Read or change the amounts with `GET` or `PATCH /v1/master/keys/{id}/budgets`. |
+| `periodUsageLimit`         | string (optional)                                 | Recurring period usage limit                                                                                                                                       |
+| `periodUsageDurationValue` | number (optional)                                 | Required if `periodUsageLimit` is set                                                                                                                              |
+| `periodUsageDurationUnit`  | `"hour" \| "day" \| "week" \| "month"` (optional) | Required if `periodUsageLimit` is set                                                                                                                              |
+| `expiresAt`                | ISO 8601 datetime \| null (optional)              | When the key expires; omit for no expiry                                                                                                                           |
 
 <Callout type="warning">
 	The created gateway API key's plain token is returned in the response **only

@@ -108,6 +108,12 @@ function assertCanQueueBatchWork({
 	project,
 	organization,
 }: BatchAccess) {
+	if (apiKey.budgetScopes) {
+		throw new CodedHTTPException(403, {
+			code: "scoped_budget_unsupported",
+			message: "Keys with scoped budgets cannot queue batch work.",
+		});
+	}
 	// Batch files store prompts and completions for up to 30 days.
 	if (isZeroDataRetentionEnabled(organization, apiKey)) {
 		throw new CodedHTTPException(400, {

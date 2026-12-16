@@ -599,6 +599,12 @@ An explicitly requested provider that has exhausted a [global provider rate limi
 	requested provider.
 </Callout>
 
+#### Model budget backup
+
+A [scoped key](/features/api-keys#shared-tag-and-model-budgets) can switch models once when the requested model's allowance runs out. Choose a lower-cost model in the key's `backupModel` field and give it a separate allowance with no further backup. On a direct `POST /v1/chat/completions` request, send the bare canonical primary ID and `X-Budget-Backup: backup-model-id`, matching the configured backup exactly. Without both opt-ins, the gateway rejects the exhausted model.
+
+The backup goes through normal routing and policy checks and spends its own allowance plus the shared tag budget. Check `metadata.requested_model` and `metadata.used_model` for the switch. A provider or region pin, `free_models_only`, or `X-No-Fallback: true` disables the switch. An upstream error, a busy budget, or a spent tag or key never triggers it. This is separate from provider retries and does not change DevPass routing.
+
 #### Disabling Fallback with X-No-Fallback Header
 
 If you need to bypass this protection and always use the exact provider you specified regardless of its current uptime, you can use the `X-No-Fallback` header:

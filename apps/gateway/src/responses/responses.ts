@@ -323,7 +323,7 @@ async function authenticateRequest(
 		await assertMemberProjectAccess(apiKey, project.organizationId);
 		if (enforceSpendLimits) {
 			await assertMemberWithinBudget(apiKey.createdBy, project.organizationId);
-			assertApiKeyWithinUsageLimits(apiKey);
+			assertApiKeyWithinUsageLimits(apiKey, { chat: true });
 			await assertProjectWithinBudget(project, apiKey);
 		}
 	} catch (e) {

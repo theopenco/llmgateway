@@ -4,6 +4,7 @@ export * from "./db.js";
 export * from "./cdb.js";
 export * from "./api-key-period-limit.js";
 export * from "./member-budget.js";
+export * from "./scoped-budget.js";
 export * from "./cache-helpers.js";
 export * from "./cache-reset.js";
 export * from "./child-safety-review.js";

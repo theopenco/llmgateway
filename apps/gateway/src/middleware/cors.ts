@@ -12,6 +12,7 @@ const ALLOWED_REQUEST_HEADERS = [
 	"MCP-Protocol-Version",
 	"x-no-cache",
 	"x-no-fallback",
+	"x-budget-backup",
 	"x-session-id",
 	"x-session-affinity",
 	"session_id",

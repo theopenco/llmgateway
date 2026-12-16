@@ -1122,6 +1122,7 @@ function makeApiKey(overrides: Partial<GatewayApiKey> = {}): GatewayApiKey {
 		kind: "regular",
 		endCustomerWalletId: null,
 		expiresAt: null,
+		budgetScopes: null,
 		usageLimit: null,
 		usage: "0",
 		periodUsageLimit: null,

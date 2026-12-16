@@ -117,6 +117,47 @@ describe("keys route", () => {
 		expect(res.status).toBe(401);
 	});
 
+	test("only organization admins assign, inspect and change shared limits", async () => {
+		const headers = { "Content-Type": "application/json", Cookie: token };
+		const create = () =>
+			app.request("/keys/api", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					projectId: "test-project-id",
+					description: "Budgeted",
+					scopedBudgets: { tag: { name: "ops", usageLimit: "2.50" } },
+				}),
+			});
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "owner" })
+			.where(eq(tables.userOrganization.id, "test-user-org-id"));
+		const created = await create();
+		expect(created.status).toBe(200);
+		const path = `/keys/api/${(await created.json()).apiKey.id}/budgets`;
+		expect((await app.request(path, { headers })).status).toBe(200);
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "developer" })
+			.where(eq(tables.userOrganization.id, "test-user-org-id"));
+		await db.insert(tables.userProject).values({
+			userOrganizationId: "test-user-org-id",
+			projectId: "test-project-id",
+		});
+		expect((await create()).status).toBe(403);
+		expect((await app.request(path, { headers })).status).toBe(404);
+		expect(
+			(
+				await app.request(path, {
+					method: "PATCH",
+					headers,
+					body: JSON.stringify({ scope: "tag", name: "ops", usageLimit: "3" }),
+				})
+			).status,
+		).toBe(404);
+	});
+
 	test("POST /keys/api treats the playground description as a regular key", async () => {
 		const res = await app.request("/keys/api", {
 			method: "POST",

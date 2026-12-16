@@ -31,6 +31,7 @@ const baseApiKey = {
 	kind: "regular" as const,
 	endCustomerWalletId: null,
 	expiresAt: null,
+	budgetScopes: null,
 	usageLimit: null,
 	usage: "0",
 	periodUsageLimit: null,

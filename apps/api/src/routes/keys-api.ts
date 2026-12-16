@@ -37,6 +37,12 @@ import {
 	assertApiKeyComplianceWritesEnabled,
 } from "@/lib/provider-compliance-policy.js";
 import {
+	insertBudgetedKey,
+	scopedBudgetsSchema,
+	scopedBudgetRoutes,
+	type ScopedBudgetInput,
+} from "@/lib/scoped-budgets.js";
+import {
 	getUserProjectIds,
 	userHasProjectAccess,
 } from "@/utils/authorization.js";
@@ -352,7 +358,12 @@ function validateApiKeyPeriodConfig(
 }
 
 function serializeApiKey<T extends ApiKeyResponseRecord>(apiKey: T) {
-	const { token: _token, tokenHash: _tokenHash, ...publicApiKey } = apiKey;
+	const {
+		token: _token,
+		tokenHash: _tokenHash,
+		budgetScopes: _budgetScopes,
+		...publicApiKey
+	} = apiKey;
 	const currentPeriod = getApiKeyCurrentPeriodState(apiKey);
 
 	return {
@@ -522,6 +533,7 @@ const createApiKeyFieldsSchema = z.object({
 	description: z.string().trim().min(1).max(255),
 	projectId: z.string().trim().min(1),
 	usageLimit: createNullableLimitSchema("Usage limit").optional().default(null),
+	scopedBudgets: scopedBudgetsSchema.optional(),
 	expiresAt: z.string().datetime().nullable().optional().default(null).openapi({
 		description:
 			"ISO 8601 timestamp when the key expires (TTL). The worker disables the key once this time passes; the gateway also rejects it immediately. Omit or null for a key that never expires; when the organization sets a maximum key lifetime, omitting it defaults to that maximum and a later date is rejected.",
@@ -1065,6 +1077,7 @@ export interface CreateApiKeyInput {
 	description: string;
 	providerCompliancePolicy?: ProviderCompliancePolicy | null;
 	usageLimit?: string | null;
+	scopedBudgets?: ScopedBudgetInput;
 	periodUsageLimit?: string | null;
 	periodUsageDurationValue?: number | null;
 	periodUsageDurationUnit?: ApiKeyPeriodDurationUnit | null;
@@ -1410,9 +1423,8 @@ export async function createApiKeyForProject(
 
 	const token = generateApiKeyToken();
 
-	const [apiKey] = await cdb
-		.insert(tables.apiKey)
-		.values({
+	const [apiKey] = await insertBudgetedKey(
+		{
 			...hashApiKeyForStorage(token),
 			projectId,
 			description,
@@ -1423,8 +1435,11 @@ export async function createApiKeyForProject(
 			expiresAt,
 			createdBy: userId,
 			providerCompliancePolicy: input.providerCompliancePolicy ?? null,
-		})
-		.returning();
+		},
+		project.organization,
+		creatorMembership?.role,
+		input.scopedBudgets,
+	);
 
 	await logAuditEvent({
 		organizationId: project.organization.id,
@@ -1436,6 +1451,7 @@ export async function createApiKeyForProject(
 			resourceName: description,
 			projectId,
 			usageLimit,
+			scopedBudgets: input.scopedBudgets,
 			periodUsageLimit,
 			periodUsageDurationValue,
 			periodUsageDurationUnit,
@@ -1826,6 +1842,30 @@ async function loadMutableApiKeys(
 
 	return access;
 }
+
+keysApi.route(
+	"/api",
+	scopedBudgetRoutes(async (c, id) => {
+		const user = c.get("user");
+		if (!user) {
+			throw new HTTPException(401, { message: "Unauthorized" });
+		}
+		const access = (await loadMutableApiKeys(user.id, [id])).get(id);
+		if (
+			!access ||
+			access.apiKey.keyType !== "user" ||
+			!isOrganizationAdmin(access.organizationRole)
+		) {
+			throw new HTTPException(404, { message: "API key not found" });
+		}
+		assertApiKeyIsUserManaged(access.apiKey);
+		return {
+			key: access.apiKey,
+			organizationId: access.organizationId,
+			userId: user.id,
+		};
+	}),
+);
 
 const bulkApiKeyActions = ["deactivate", "reactivate", "delete"] as const;
 type BulkApiKeyAction = (typeof bulkApiKeyActions)[number];

@@ -124,6 +124,111 @@ describe("v1/master key expiry and rotation", () => {
 		).toBeLessThan(60_000);
 	}
 
+	test("shares a tag within the issuer's organization without resetting its spend", async () => {
+		const create = (usageLimit: string) =>
+			masterRequest("/v1/master/keys", "POST", {
+				projectId: "test-project-id",
+				description: "Scoped",
+				scopedBudgets: {
+					tag: { name: "support", usageLimit, period: "month" },
+					models: [
+						{
+							model: "gpt-4o",
+							usageLimit: "1",
+							period: "day",
+							backupModel: "gpt-4o-mini",
+						},
+						{ model: "gpt-4o-mini", usageLimit: "2" },
+					],
+				},
+			});
+		const first = await create("5");
+		expect(first.status).toBe(201);
+		const id = (await first.json()).apiKey.id;
+		await db
+			.update(tables.scopedBudget)
+			.set({ usage: "0.123456789", periodStartedAt: new Date() })
+			.where(eq(tables.scopedBudget.name, "support"));
+		const second = await create("5.00");
+		expect(second.status).toBe(201);
+		expect((await create("6")).status).toBe(409);
+		const path = `/v1/master/keys/${id}/budgets`;
+		const patch = await masterRequest(path, "PATCH", {
+			scope: "tag",
+			name: "support",
+			usageLimit: "4",
+		});
+		expect(patch.status).toBe(200);
+		const same = await masterRequest(
+			`/v1/master/keys/${(await second.json()).apiKey.id}/budgets`,
+			"GET",
+		);
+		expect((await same.json()).budgets).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					scope: "tag",
+					name: "support",
+					usageLimit: "4",
+					usage: "0.123456789",
+				}),
+				expect.objectContaining({
+					scope: "model",
+					name: "gpt-4o",
+					usage: "0",
+					backupModel: "gpt-4o-mini",
+				}),
+			]),
+		);
+		expect(
+			(
+				await masterRequest(path, "PATCH", {
+					scope: "tag",
+					name: "other",
+					usageLimit: "1",
+				})
+			).status,
+		).toBe(404);
+		expect(
+			(await masterRequest("/v1/master/keys/other-api-key-id/budgets", "GET"))
+				.status,
+		).toBe(404);
+		expect(
+			(
+				await masterRequest(
+					"/v1/master/keys/other-api-key-id/budgets",
+					"PATCH",
+					{ scope: "tag", name: "support", usageLimit: "0" },
+				)
+			).status,
+		).toBe(404);
+		expect(
+			(await masterRequest(`/v1/master/keys/${id}/roll`, "POST")).status,
+		).toBe(200);
+		expect((await readKey(id))?.budgetScopes?.tag).toBe("support");
+	});
+
+	test("rejects invalid scopes, ambiguous amounts, aliases and missing or cyclic backup budgets", async () => {
+		const model = { model: "gpt-4o", usageLimit: "1" };
+		for (const scopedBudgets of [
+			{},
+			{ tag: { name: "Support ", usageLimit: "3" } },
+			{ tag: { name: "ops", usageLimit: "-1" } },
+			{ models: [{ ...model, usageLimit: "1e9" }] },
+			{ models: [model, model] },
+			{ models: [{ ...model, model: "openai/gpt-4o" }] },
+			{ models: [{ ...model, backupModel: model.model }] },
+			{ models: [{ ...model, backupModel: "gpt-4o-mini" }] },
+		]) {
+			const response = await masterRequest("/v1/master/keys", "POST", {
+				projectId: "test-project-id",
+				description: "Scoped",
+				scopedBudgets,
+			});
+			expect(response.status).toBe(400);
+		}
+		expect(await db.query.scopedBudget.findMany()).toHaveLength(0);
+	});
+
 	test("POST /keys accepts expiresAt and returns it", async () => {
 		const expiresAt = inDays(5).toISOString();
 		const res = await masterRequest("/v1/master/keys", "POST", {

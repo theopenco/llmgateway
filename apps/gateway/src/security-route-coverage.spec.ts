@@ -190,6 +190,22 @@ describe("all inference path security boundaries", () => {
 		},
 	);
 
+	test.each(inferencePaths)(
+		"$path enforces the assigned tag or rejects unsupported inference",
+		async (endpoint) => {
+			await db
+				.update(tables.apiKey)
+				.set({ budgetScopes: { tag: "support", models: [] } })
+				.where(eq(tables.apiKey.id, "security-coverage-key"));
+			await db
+				.insert(tables.scopedBudget)
+				.values({ organizationId: "org-id", name: "support", usageLimit: "0" });
+			const response = await request(endpoint);
+			expect([401, 403], await response.text()).toContain(response.status);
+			expect(upstreamCalls).toBe(0);
+		},
+	);
+
 	describe.each(["organization", "key", "intersection"] as const)(
 		"%s compliance",
 		(scope) => {

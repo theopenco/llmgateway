@@ -56,6 +56,10 @@ import {
 	assertApiKeyComplianceWritesEnabled,
 } from "@/lib/provider-compliance-policy.js";
 import {
+	scopedBudgetRoutes,
+	scopedBudgetsSchema,
+} from "@/lib/scoped-budgets.js";
+import {
 	getUsageReport,
 	USAGE_DIMENSIONS,
 	USAGE_GRANULARITIES,
@@ -435,6 +439,7 @@ const createApiKeyBody = z.object({
 	projectId: z.string().min(1),
 	description: z.string().min(1).max(255),
 	usageLimit: nonNegativeDecimal.nullable().optional(),
+	scopedBudgets: scopedBudgetsSchema.optional(),
 	periodUsageLimit: nonNegativeDecimal.nullable().optional(),
 	providerCompliancePolicy: providerCompliancePolicySchema
 		.nullable()
@@ -1103,6 +1108,23 @@ v1Master.openapi(listApiKeys, async (c) => {
 
 	return c.json({ apiKeys: apiKeys.map(serializeApiKeyForMaster) });
 });
+
+v1Master.route(
+	"/keys",
+	scopedBudgetRoutes(async (c, id) => {
+		const masterKey = c.get("masterKey");
+		if (!masterKey) {
+			throw new HTTPException(401, { message: "Unauthorized" });
+		}
+		const key = await loadApiKeyForOrg(id, masterKey.organizationId);
+		assertApiKeyIsUserManaged(key);
+		return {
+			key,
+			organizationId: masterKey.organizationId,
+			userId: masterKey.createdBy,
+		};
+	}),
+);
 
 const getApiKey = createRoute({
 	method: "get",

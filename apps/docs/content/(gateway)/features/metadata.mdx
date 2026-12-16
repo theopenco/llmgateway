@@ -87,16 +87,17 @@ Filtering Activity by `tenant-id` = `acme-corp` then lists that tenant's request
 
 Request headers the gateway reads:
 
-| Header                                                  | Purpose                                                                                              |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `Authorization: Bearer <key>` or `x-api-key: <key>`     | Your [API key](/features/api-keys)                                                                   |
-| `X-LLMGateway-*`                                        | Custom metadata (above)                                                                              |
-| `x-request-id`                                          | Your own request ID (above)                                                                          |
-| `x-source`, with `HTTP-Referer` and `X-Title` fallbacks | [Source attribution](/features/source)                                                               |
-| `x-session-id`, `x-session-affinity`, `session-id`      | [Sticky sessions](/features/sessions)                                                                |
-| `x-no-fallback: true`                                   | [Disable provider fallback](/features/routing#disabling-fallback-with-x-no-fallback-header)          |
-| `x-no-cache: true`                                      | [Skip the gateway cache](/features/caching/gateway-caching#bypassing-the-cache-for-a-single-request) |
-| `Content-Encoding`                                      | [Compressed request bodies](/resources/error-handling#compressed-request-bodies)                     |
+| Header                                                  | Purpose                                                                                                      |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `Authorization: Bearer <key>` or `x-api-key: <key>`     | Your [API key](/features/api-keys)                                                                           |
+| `X-LLMGateway-*`                                        | Custom metadata (above)                                                                                      |
+| `x-request-id`                                          | Your own request ID (above)                                                                                  |
+| `x-source`, with `HTTP-Referer` and `X-Title` fallbacks | [Source attribution](/features/source)                                                                       |
+| `x-session-id`, `x-session-affinity`, `session-id`      | [Sticky sessions](/features/sessions)                                                                        |
+| `x-no-fallback: true`                                   | [Disable provider fallback](/features/routing#disabling-fallback-with-x-no-fallback-header)                  |
+| `x-budget-backup: backup-model-id`                      | Opt into the [configured model budget backup](/features/routing#model-budget-backup) on direct chat requests |
+| `x-no-cache: true`                                      | [Skip the gateway cache](/features/caching/gateway-caching#bypassing-the-cache-for-a-single-request)         |
+| `Content-Encoding`                                      | [Compressed request bodies](/resources/error-handling#compressed-request-bodies)                             |
 
 Response headers the gateway sets:
 

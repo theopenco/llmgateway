@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import {
@@ -23,6 +24,7 @@ import {
 	memberHasEffectiveProjectAccess,
 } from "./cached-queries.js";
 import { CodedHTTPException } from "./error-response.js";
+import { scopedBudgetUnsupported } from "./scoped-budgets.js";
 
 import type { InferSelectModel, project as projectTable } from "@llmgateway/db";
 
@@ -70,13 +72,16 @@ export function assertApiKeyNotExpired(
 
 export function assertApiKeyWithinUsageLimits(
 	apiKey: ApiKey,
-	optionsOrNow: UsageLimitExemption | Date = {},
+	optionsOrNow: (UsageLimitExemption & { chat?: boolean }) | Date = {},
 	now: Date = new Date(),
 ): void {
 	// Callers that predate the exemption pass the clock as the second argument.
 	const options = optionsOrNow instanceof Date ? {} : optionsOrNow;
 	const at = optionsOrNow instanceof Date ? optionsOrNow : now;
 	assertApiKeyNotExpired(apiKey, at);
+	if (apiKey.budgetScopes && !options.chat) {
+		scopedBudgetUnsupported();
+	}
 
 	// A zero-cost request never counts against the limit, so reaching it must not
 	// block the request that would not move it.
@@ -84,7 +89,7 @@ export function assertApiKeyWithinUsageLimits(
 		return;
 	}
 
-	if (apiKey.usageLimit && Number(apiKey.usage) >= Number(apiKey.usageLimit)) {
+	if (apiKey.usageLimit && new Decimal(apiKey.usage).gte(apiKey.usageLimit)) {
 		throw new CodedHTTPException(401, {
 			message: "Unauthorized: LLMGateway API key reached its usage limit.",
 			code: API_KEY_USAGE_LIMIT_ERROR_CODE,
@@ -95,7 +100,7 @@ export function assertApiKeyWithinUsageLimits(
 
 	if (
 		apiKey.periodUsageLimit &&
-		Number(currentPeriod.usage) >= Number(apiKey.periodUsageLimit)
+		new Decimal(currentPeriod.usage).gte(apiKey.periodUsageLimit)
 	) {
 		throw new CodedHTTPException(401, {
 			message:

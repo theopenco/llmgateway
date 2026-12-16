@@ -193,7 +193,7 @@ function createMcpServer(
 				project.organizationId,
 			);
 		}
-		assertApiKeyWithinUsageLimits(apiKeyRecord);
+		assertApiKeyWithinUsageLimits(apiKeyRecord, { chat: true });
 		if (project) {
 			await assertProjectWithinBudget(project, apiKeyRecord);
 		}

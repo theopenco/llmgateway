@@ -1,0 +1,466 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "153da781-c3c1-403f-a5cf-f76ed072fa12",
+  "prevIds": [
+    "bf0d6a4b-e262-4c35-816e-6a13f7ceb373",
+    "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
+    "c6fa83d6-55cd-4d14-ade4-cde8b2e85301"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "scoped_budget"
+      ],
+      "writes": [
+        "s|tbl|public.scoped_budget",
+        "n|tbl|public.scoped_budget",
+        "e|tbl|public.scoped_budget",
+        "n|rel|public.scoped_budget",
+        "n|type|public.scoped_budget",
+        "n|rel|public.scoped_budget_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "api_key",
+        "budget_scopes"
+      ],
+      "writes": [
+        "s|col|public.api_key.budget_scopes",
+        "n|col|public.api_key.budget_scopes",
+        "e|col|public.api_key.budget_scopes"
+      ],
+      "reads": [
+        "n|tbl|public.api_key",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "scoped_budget",
+        "scoped_budget_tag_idx"
+      ],
+      "writes": [
+        "s|idx|public.scoped_budget_tag_idx",
+        "n|idx|public.scoped_budget_tag_idx",
+        "e|idx|public.scoped_budget_tag_idx",
+        "n|rel|public.scoped_budget_tag_idx"
+      ],
+      "reads": [
+        "n|tbl|public.scoped_budget",
+        "n|sch|public",
+        "n|col|public.scoped_budget.organization_id",
+        "n|col|public.scoped_budget.name"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "scoped_budget",
+        "scoped_budget_model_idx"
+      ],
+      "writes": [
+        "s|idx|public.scoped_budget_model_idx",
+        "n|idx|public.scoped_budget_model_idx",
+        "e|idx|public.scoped_budget_model_idx",
+        "n|rel|public.scoped_budget_model_idx"
+      ],
+      "reads": [
+        "n|tbl|public.scoped_budget",
+        "n|sch|public",
+        "n|col|public.scoped_budget.api_key_id",
+        "n|col|public.scoped_budget.name"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "scoped_budget"
+      ],
+      "writes": [
+        "s|fk|public.scoped_budget.scoped_budget_organization_id_organization_id_fkey",
+        "n|fk|public.scoped_budget.scoped_budget_organization_id_organization_id_fkey",
+        "e|fk|public.scoped_budget.scoped_budget_organization_id_organization_id_fkey",
+        "n|con|public.scoped_budget.scoped_budget_organization_id_organization_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.scoped_budget",
+        "n|sch|public",
+        "n|tbl|public.organization",
+        "n|sch|public",
+        "n|col|public.scoped_budget.organization_id",
+        "n|col|public.organization.id",
+        "e|uniqueness|public.organization.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "scoped_budget"
+      ],
+      "writes": [
+        "s|fk|public.scoped_budget.scoped_budget_api_key_id_api_key_id_fkey",
+        "n|fk|public.scoped_budget.scoped_budget_api_key_id_api_key_id_fkey",
+        "e|fk|public.scoped_budget.scoped_budget_api_key_id_api_key_id_fkey",
+        "n|con|public.scoped_budget.scoped_budget_api_key_id_api_key_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.scoped_budget",
+        "n|sch|public",
+        "n|tbl|public.api_key",
+        "n|sch|public",
+        "n|col|public.scoped_budget.api_key_id",
+        "n|col|public.api_key.id",
+        "e|uniqueness|public.api_key.id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "scoped_budget",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "api_key",
+        "name": "budget_scopes",
+        "type": "json",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "organization_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "api_key_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "usage_limit",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "usage",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'0'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "period",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "period_started_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "backup_model",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "reservation_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "reserved_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "scoped_budget_tag_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "organization_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "name",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"api_key_id\" IS NULL",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "scoped_budget_model_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "api_key_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "name",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "scoped_budget_organization_id_organization_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "organization_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "organization",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "scoped_budget_api_key_id_api_key_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "api_key_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "api_key",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "scoped_budget_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "scoped_budget",
+        "name": "scoped_budget_amounts",
+        "value": "\"usage_limit\" >= 0 AND \"usage\" >= 0",
+        "entityType": "checks"
+      }
+    }
+  ]
+}
