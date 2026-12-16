@@ -22,7 +22,20 @@ import {
 	type WorkloadBinding,
 } from "./identity.js";
 
-const MAX_TTL = 15 * 60;
+export const MAX_TTL = 15 * 60;
+
+// Redis scripts serialize exchanges but don't roll back failed commands.
+const ISSUE_GRANT = `
+if not redis.call('SET', KEYS[1], '1', 'EX', ARGV[1], 'NX') then
+  return 0
+end
+local saved = redis.pcall('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+if saved.err then
+  redis.call('DEL', KEYS[1])
+  return saved
+end
+return 1
+`;
 const MAX_RULES = 100;
 const grantSchema = z.strictObject({
 	bindingId: z.string(),
@@ -158,28 +171,24 @@ export async function exchangeAssertion(
 	// The signed input identifies the assertion even if its signature is
 	// re-encoded. Only one concurrent exchange can claim it.
 	const signedInput = assertion.slice(0, assertion.lastIndexOf("."));
-	const claimed = await redisClient.set(
-		`workload:used:${getApiKeyFingerprint(`workload:used:${signedInput}`)}`,
-		"1",
-		"EX",
-		exp - now,
-		"NX",
-	);
-	if (!claimed) {
-		return undefined;
-	}
 	const token = WORKLOAD_TOKEN_PREFIX + randomBytes(32).toString("base64url");
 	const grant = {
 		bindingId,
 		expiresAt,
 		proof: grantProof(binding, principal, token, expiresAt),
 	};
-	await redisClient.set(
+	const issued = await redisClient.eval(
+		ISSUE_GRANT,
+		2,
+		`workload:used:${getApiKeyFingerprint(`workload:used:${signedInput}`)}`,
 		redisKey(token),
+		exp - now,
 		JSON.stringify(grant),
-		"EX",
 		expiresAt - now,
 	);
+	if (issued !== 1) {
+		return undefined;
+	}
 	return {
 		access_token: token,
 		token_type: "Bearer",

@@ -12,12 +12,14 @@ import {
 } from "vitest";
 
 import { app } from "@/app.js";
+import { openAIErrorSchema } from "@/lib/error-schemas.js";
 import { runRealtimePreflight } from "@/realtime/preflight.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -110,6 +112,87 @@ function chat(token: string, ip = trustedIp, model = "openai/gpt-4o-mini") {
 
 describe("workload identity exchange", () => {
 	const harness = createGatewayApiTestHarness();
+
+	test("publishes the exchange and revocation contracts", async () => {
+		const response = await app.request("/openapi.json");
+		expect(response.status).toBe(200);
+		const { paths } = (await response.json()) as {
+			paths: Record<string, { post: Record<string, unknown> }>;
+		};
+		const exchangeRoute = paths["/v1/workload/token"].post;
+		expect(exchangeRoute.security).toEqual([]);
+		expect(exchangeRoute.requestBody).toMatchObject({
+			required: true,
+			content: {
+				"application/json": {
+					schema: {
+						required: ["binding_id", "subject_token"],
+						additionalProperties: false,
+					},
+				},
+			},
+		});
+		expect(exchangeRoute.responses).toMatchObject({
+			200: {
+				content: {
+					"application/json": {
+						schema: {
+							required: ["access_token", "token_type", "expires_in"],
+							properties: { expires_in: { maximum: 900 } },
+						},
+					},
+				},
+			},
+			401: expect.anything(),
+		});
+		expect(paths["/v1/workload/revoke"].post).toMatchObject({
+			security: [{ bearerAuth: [] }],
+			responses: { 204: expect.anything(), 401: expect.anything() },
+		});
+	});
+
+	test("leaves the same assertion usable if Redis rejects the grant write", async () => {
+		const jwt = await assertion();
+		const evaluate = redisClient.eval.bind(redisClient);
+		const fault = vi
+			.spyOn(redisClient, "eval")
+			.mockImplementation((...args) => {
+				// Force the second SET to fail in Redis with an invalid grant TTL.
+				if (String(args[2]).startsWith("workload:used:")) {
+					args[args.length - 1] = "0";
+				}
+				return evaluate(...args);
+			});
+		expect((await exchange(jwt)).status).toBe(500);
+		fault.mockRestore();
+		const retry = await exchange(jwt);
+		expect(retry.status).toBe(200);
+		const { access_token } = (await retry.json()) as { access_token: string };
+		expect((await chat(access_token)).status).toBe(200);
+		expect((await exchange(jwt)).status).toBe(401);
+	});
+
+	test("accepts an assertion only from nbf and requires a fresh one after 15 minutes", async () => {
+		const now = Math.floor(Date.now() / 1000);
+		vi.useFakeTimers({ toFake: ["Date"], now: now * 1000 });
+		try {
+			const jwt = await assertion({ nbf: now + 1 });
+			expect((await exchange(jwt)).status).toBe(401);
+			vi.setSystemTime((now + 1) * 1000);
+			const response = await exchange(jwt);
+			expect(response.status).toBe(200);
+			const { access_token } = (await response.json()) as {
+				access_token: string;
+			};
+			vi.setSystemTime((now + 901) * 1000);
+			expect((await chat(access_token)).status).toBe(401);
+			expect((await exchange(jwt)).status).toBe(401);
+			const fresh = await mint();
+			expect((await chat(fresh.access_token)).status).toBe(200);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 	beforeAll(async () => {
 		const pair = await generateKeyPair("RS256");
 		signingKey = pair.privateKey;
@@ -191,7 +274,7 @@ describe("workload identity exchange", () => {
 			await assertion({ iat: now + 30 }),
 			await assertion({ nbf: now + 30 }),
 			await assertion({}, other.privateKey),
-			await assertion({ exp: now + 3601 }),
+			await assertion({ iat: now, exp: now + 3601 }),
 			await assertion(
 				{},
 				signingKey,
@@ -209,7 +292,9 @@ describe("workload identity exchange", () => {
 		]) {
 			const result = await exchange(jwt);
 			expect(result.status).toBe(401);
-			expect((await result.text()).includes(jwt)).toBe(false);
+			const body = await result.text();
+			expect(body.includes(jwt)).toBe(false);
+			expect(openAIErrorSchema.safeParse(JSON.parse(body)).success).toBe(true);
 		}
 		expect(network).not.toHaveBeenCalled();
 	});
@@ -223,7 +308,14 @@ describe("workload identity exchange", () => {
 			(await exchange(jwt, { projectId: "other", apiKeyId: "other" })).status,
 		).toBe(400);
 		expect((await exchange(jwt, { expires_in: 901 })).status).toBe(400);
-		expect((await exchange("x".repeat(30_000))).status).toBe(413);
+		const oversized = await exchange("x".repeat(30_000));
+		expect(oversized.status).toBe(413);
+		expect(openAIErrorSchema.safeParse(await oversized.json()).success).toBe(
+			true,
+		);
+		const revoke = await app.request("/v1/workload/revoke", { method: "POST" });
+		expect(revoke.status).toBe(401);
+		expect(openAIErrorSchema.safeParse(await revoke.json()).success).toBe(true);
 		for (const config of [
 			undefined,
 			"{",
