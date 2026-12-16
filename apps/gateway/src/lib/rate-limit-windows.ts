@@ -116,13 +116,14 @@ export async function readRequestWindow(
 	]);
 
 	if (currentCount >= limit) {
-		const oldestEntry = await redisClient.zrange(key, 0, 0, "WITHSCORES");
+		const rank = currentCount - limit;
+		const expiring = await redisClient.zrange(key, rank, rank, "WITHSCORES");
 		const retryAfter =
-			oldestEntry.length > 1
+			expiring.length > 1
 				? Math.max(
 						1,
 						Math.ceil(
-							(parseInt(oldestEntry[1], 10) + windowDurationMs - now) / 1000,
+							(parseInt(expiring[1], 10) + windowDurationMs - now) / 1000,
 						),
 					)
 				: windowSeconds;

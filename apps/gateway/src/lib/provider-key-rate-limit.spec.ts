@@ -86,6 +86,18 @@ describe("provider key rate limits", () => {
 		expect([...limited].sort()).toEqual(["key-rpm", "key-tpd"]);
 	});
 
+	it("waits for all excess lax requests to age out before retrying", async () => {
+		vi.mocked(redis.zcard).mockResolvedValue(3);
+		vi.mocked(redis.zrange).mockImplementation(async (_key, rank) => [
+			"member",
+			String(now - (rank === 1 ? 10_000 : 50_000)),
+		]);
+		const limited = await getRateLimitedProviderKeys([
+			{ ...uncapped, id: "key-lax", maxRpm: 2, rateLimitMode: "lax" },
+		]);
+		expect(limited.get("key-lax")).toBe(50);
+	});
+
 	it("reports when each capped key frees up and the earliest across keys", async () => {
 		vi.mocked(redis.zcard).mockResolvedValue(1);
 		vi.mocked(redis.zrange).mockImplementation(async (key) => [
