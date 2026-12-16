@@ -5,6 +5,7 @@ import { models } from "@llmgateway/models";
 import {
 	hashPromptCacheKey,
 	hashSessionCacheKey,
+	mapFalImageResolution,
 	prepareRequestBody,
 	RequestError,
 } from "./prepare-request-body.js";
@@ -11405,6 +11406,7 @@ describe("prepareRequestBody - fal image generation", () => {
 		externalId: string,
 		imageConfig?: {
 			image_size?: string;
+			aspect_ratio?: string;
 			n?: number;
 			seed?: number;
 			output_format?: string;
@@ -11497,6 +11499,69 @@ describe("prepareRequestBody - fal image generation", () => {
 				},
 			),
 		).rejects.toBeInstanceOf(RequestError);
+	});
+
+	test("sends FLUX 3.1 Image a resolution tier and aspect ratio", async () => {
+		const externalId = "blackforestlabs/flux-3.1/text-to-image";
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "2K",
+				aspect_ratio: "16:9",
+				n: 2,
+				seed: 7,
+				output_format: "png",
+			}),
+		).toEqual({
+			prompt: "A lighthouse at dusk",
+			resolution: "2k",
+			aspect_ratio: "16:9",
+			output_format: "png",
+		});
+		expect(await prepareFalImageRequest("flux-3.1-image", externalId)).toEqual({
+			prompt: "A lighthouse at dusk",
+			resolution: "1k",
+		});
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "auto",
+			}),
+		).toEqual({ prompt: "A lighthouse at dusk", resolution: "1k" });
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "4096x4096",
+				output_format: "webp",
+			}),
+		).toEqual({ prompt: "A lighthouse at dusk", resolution: "4k" });
+	});
+
+	test("rejects FLUX 3.1 Image sizes and ratios it does not accept", async () => {
+		const externalId = "blackforestlabs/flux-3.1/text-to-image";
+		await expect(
+			prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "8K",
+			}),
+		).rejects.toBeInstanceOf(RequestError);
+		await expect(
+			prepareFalImageRequest("flux-3.1-image", externalId, {
+				aspect_ratio: "1:4",
+			}),
+		).rejects.toBeInstanceOf(RequestError);
+	});
+});
+
+describe("mapFalImageResolution", () => {
+	test.each([
+		["1k", "1K"],
+		["4K", "4K"],
+		["1024x1024", "1K"],
+		["1536x1024", "1K"],
+		["2048x2048", "2K"],
+		["3840x2160", "2K"],
+		["4096x4096", "4K"],
+		["8K", undefined],
+		["auto", undefined],
+	])("maps %s to %s", (size, tier) => {
+		expect(mapFalImageResolution(size)).toBe(tier);
 	});
 });
 

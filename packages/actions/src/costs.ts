@@ -21,6 +21,7 @@ import {
 } from "@llmgateway/shared";
 
 import {
+	mapFalImageResolution,
 	mapXaiImageQuality,
 	mapXaiImageResolution,
 } from "./prepare-request-body.js";
@@ -866,12 +867,19 @@ export async function calculateCosts(
 		// Both knobs go through the same mappers the request body used, so a value
 		// the gateway dropped as unsupported (e.g. quality "auto") bills at the
 		// tier xAI actually served rather than missing the map entirely.
+		// fal models sized by resolution tier bill a WIDTHxHEIGHT size at the tier
+		// the request body mapped it to.
 		const perImageTier =
 			provider === "xai"
 				? `${(imageQuality ? mapXaiImageQuality(imageQuality) : undefined) ?? "medium"}/${
 						(imageSize ? mapXaiImageResolution(imageSize) : undefined) ?? "1k"
 					}`
-				: imageSize;
+				: provider === "fal-ai" &&
+					  providerInfo.supportedImageResolutions?.length
+					? imageSize
+						? mapFalImageResolution(imageSize)
+						: undefined
+					: imageSize;
 		// A map without a "default" key falls back to its most expensive tier so
 		// a lookup miss can only overcharge, never bill a generated image at $0
 		// (same stance as the unknown-size → "default" fallback).
