@@ -229,7 +229,7 @@ LLM Gateway generates an opaque, random identifier once per organization. It is 
 - **Bring your own key (BYOK):** neither the gateway identifier nor your client identifier is sent as a provider safety identifier.
 - **Hybrid:** the credential used on each attempt determines the behavior, including retries and fallback. An attempt using your provider key follows BYOK behavior; one using LLM Gateway’s credentials follows credits behavior.
 
-If a provider blocks this identifier after a usage policy violation, requests fail with `code` `safety_identifier_blocked` and are never retried on another provider; see [Error Handling](/resources/error-handling#upstream-provider-errors).
+If a provider blocks this identifier after a usage policy violation, requests fail and are never retried on another key or provider; see [Error Handling](/resources/error-handling#upstream-provider-errors) for the error each endpoint returns.
 
 ### Upstream request IDs
 

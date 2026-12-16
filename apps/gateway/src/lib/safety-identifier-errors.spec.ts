@@ -45,6 +45,7 @@ describe("hasBlockedSafetyIdentifierError", () => {
 		'{"error":{"message":"Your request was blocked by our safety system.","code":"content_policy_violation"}}',
 		'{"error":{"message":"Invalid tool call identifier","code":"invalid_request_error"}}',
 		"Request blocked by guardrail policy",
+		'{"error":{"message":"Invalid value: \'identifier blocked\'.","type":"invalid_request_error","param":"metadata","code":"invalid_value"}}',
 		// A long message that echoes request content is not a block.
 		JSON.stringify({
 			error: {

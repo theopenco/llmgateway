@@ -69,7 +69,9 @@ export function hasBlockedSafetyIdentifierError(errorText?: string): boolean {
 			[error.code, error.type].some(
 				(value) =>
 					typeof value === "string" && BLOCKED_CODES.has(value.toLowerCase()),
-			) || isBlockedMessage(error.message),
+			) ||
+			// A validation error can echo the rejected value in its message.
+			(error.code !== "invalid_value" && isBlockedMessage(error.message)),
 	);
 }
 

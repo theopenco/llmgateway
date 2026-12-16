@@ -153,6 +153,7 @@ describe("blocked safety identifier", () => {
 
 			expect(attempts).toEqual(["openai-0.example.com"]);
 			expect(text).toContain(SAFETY_IDENTIFIER_BLOCKED_CODE);
+			expect(text).toContain('"type":"invalid_request_error"');
 			expect(text).not.toContain("Hello");
 			if (!stream) {
 				expect(res.status).toBe(status);
