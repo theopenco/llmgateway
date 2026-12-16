@@ -392,10 +392,11 @@ async function loadImageBytes(
 }
 
 // Hashing runs detached but shares the gateway's CPU and libuv thread pool:
-// a few payloads at a time, one image each. Hash-only work is dropped on a
-// backlog; payloads that keep images always wait their turn.
+// a few payloads at a time, one image each. A backlog drops hash-only work
+// first; payloads that keep images get a longer, still bounded, queue.
 const MAX_IMAGE_HASHING = 2;
 const MAX_IMAGE_HASHING_BACKLOG = 16;
+const MAX_IMAGE_KEEPING_BACKLOG = 64;
 let activeImageHashing = 0;
 const imageHashingQueue: (() => void)[] = [];
 
@@ -404,7 +405,10 @@ async function withImageHashingSlot<T>(
 	work: () => Promise<T>,
 ): Promise<T | null> {
 	if (activeImageHashing >= MAX_IMAGE_HASHING) {
-		if (!required && imageHashingQueue.length >= MAX_IMAGE_HASHING_BACKLOG) {
+		const backlog = required
+			? MAX_IMAGE_KEEPING_BACKLOG
+			: MAX_IMAGE_HASHING_BACKLOG;
+		if (imageHashingQueue.length >= backlog) {
 			return null;
 		}
 		// The releasing run hands its slot over without decrementing.
@@ -455,11 +459,16 @@ export async function hashFlaggedImages(
 	if (result) {
 		return result;
 	}
-	logger.warn("Flagged payload image hashing skipped: busy", {
-		requestId: context.requestId,
-		organizationId: context.organizationId,
-		images: requestImages.length,
-	});
+	// The payload is still stored, with image hashes marked skipped.
+	logger[keepBytes ? "error" : "warn"](
+		"Flagged payload image hashing skipped: busy",
+		{
+			requestId: context.requestId,
+			organizationId: context.organizationId,
+			images: requestImages.length,
+			keepBytes,
+		},
+	);
 	return {
 		hashes: requestImages.map((image) => ({
 			index: image.index,

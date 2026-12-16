@@ -317,9 +317,14 @@ export function ContentFilterSettingsForm({
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
-		const preserveImagesMinorsThreshold = Number(imagesMinorsThreshold);
+		// A disabled field keeps the stored value instead of failing validation.
+		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
+		const preserveImagesMinorsThreshold = imagesThresholdEditable
+			? Number(imagesMinorsThreshold)
+			: settings.preserveImagesMinorsThreshold;
 		if (
 			!eu &&
+			imagesThresholdEditable &&
 			(imagesMinorsThreshold.trim() === "" ||
 				!Number.isFinite(preserveImagesMinorsThreshold) ||
 				preserveImagesMinorsThreshold < 0.5 ||

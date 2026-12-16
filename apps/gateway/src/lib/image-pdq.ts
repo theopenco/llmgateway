@@ -11,6 +11,9 @@ import {
 const MAX_SIDE = 512;
 // Refuse decompression bombs before decoding.
 const MAX_INPUT_PIXELS = 50_000_000;
+// Pixels actually hashed (the hash runs on the event loop): about 4 MiB of
+// float buffers at most.
+const MAX_HASHED_PIXELS = 4 * MAX_SIDE * MAX_SIDE;
 
 // The gateway decodes only flagged images; one libuv thread is enough and
 // leaves the pool to DNS and file I/O.
@@ -24,13 +27,25 @@ sharp.concurrency(1);
 export async function computeImagePdq(bytes: Buffer): Promise<PdqHash> {
 	const options = { limitInputPixels: MAX_INPUT_PIXELS, animated: false };
 	const { width, height } = await sharp(bytes, options).metadata();
-	const scale = Math.min(1, MAX_SIDE / Math.max(width, height, 1));
-	// Never shrink a thin image below the size PDQ can hash.
-	const resize =
-		scale < 1 && Math.min(width, height) * scale >= PDQ_MIN_DIMENSION;
+	const shortSide = Math.min(width, height);
+	// Fit the long side into MAX_SIDE, but never shrink the short side below
+	// what PDQ can hash; a very thin image then keeps a long side over
+	// MAX_SIDE, bounded by MAX_HASHED_PIXELS.
+	const scale = Math.min(
+		1,
+		Math.max(
+			MAX_SIDE / Math.max(width, height, 1),
+			PDQ_MIN_DIMENSION / Math.max(shortSide, 1),
+		),
+	);
+	const targetWidth = Math.max(1, Math.round(width * scale));
+	const targetHeight = Math.max(1, Math.round(height * scale));
+	if (targetWidth * targetHeight > MAX_HASHED_PIXELS) {
+		throw new Error("Image aspect ratio too extreme to hash");
+	}
 	let image = sharp(bytes, options);
-	if (resize) {
-		image = image.resize(MAX_SIDE, MAX_SIDE, { fit: "inside" });
+	if (scale < 1) {
+		image = image.resize(targetWidth, targetHeight, { fit: "fill" });
 	}
 	const { data, info } = await image
 		.toColourspace("srgb")
