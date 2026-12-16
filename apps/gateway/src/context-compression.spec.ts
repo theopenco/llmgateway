@@ -5,8 +5,8 @@ import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { compressionWindow } from "./chat/tools/context-compression.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
-import { resetFailOnceCounter } from "./test-utils/mock-openai-server.js";
 
 const plugin = { id: "context-compression" };
 const instructions = { role: "system", content: "Answer concisely." };
@@ -49,6 +49,8 @@ function chat(body: Record<string, unknown>) {
 describe("chat context-compression plugin", () => {
 	const harness = createGatewayApiTestHarness();
 	const attempts: Array<{ messages: unknown[]; max_tokens?: number }> = [];
+	const authorizations: Array<string | null> = [];
+	let failFirstCredential = false;
 
 	test("does not restore discarded history when retrying another key", async () => {
 		await db.insert(tables.providerKey).values({
@@ -58,23 +60,28 @@ describe("chat context-compression plugin", () => {
 			organizationId: "org-id",
 			baseUrl: harness.mockServerUrl,
 		});
-		resetFailOnceCounter();
-		const last = { role: "user", content: "TRIGGER_FAIL_ONCE hello" };
+		failFirstCredential = true;
 		const res = await chat({
 			model: "gpt-4o-mini",
-			messages: [{ role: "user", content: "old ".repeat(4096) }, last],
+			messages: [{ role: "user", content: "old ".repeat(4096) }, latest],
 			plugins: [{ ...plugin, max_context_tokens: 8192 }],
 		});
 		expect(res.status).toBe(200);
 		expect(res.headers.get(droppedHeader)).toBe("1");
 		expect(attempts).toHaveLength(2);
+		expect(authorizations.every((value) => value?.startsWith("Bearer "))).toBe(
+			true,
+		);
+		expect(new Set(authorizations).size).toBe(2);
 		for (const attempt of attempts) {
-			expect(attempt).toMatchObject({ messages: [last], max_tokens: 2048 });
+			expect(attempt).toMatchObject({ messages: [latest], max_tokens: 2048 });
 		}
 	});
 
 	beforeEach(async () => {
 		attempts.length = 0;
+		authorizations.length = 0;
+		failFirstCredential = false;
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
 			...hashApiKeyForStorage("test-token"),
@@ -96,6 +103,16 @@ describe("chat context-compression plugin", () => {
 				throw new Error("Unexpected outbound request");
 			}
 			attempts.push(JSON.parse(String(init?.body)));
+			const authorization = new Headers(init?.headers).get("authorization");
+			authorizations.push(authorization);
+			if (failFirstCredential && authorization === authorizations[0]) {
+				return Response.json(
+					{
+						error: { type: "server_error", message: "Temporary server error" },
+					},
+					{ status: 500 },
+				);
+			}
 			return await originalFetch(input, init);
 		});
 	});
@@ -170,10 +187,21 @@ describe("chat context-compression plugin", () => {
 		expect(attempts[0].max_tokens).toBeUndefined();
 	});
 
+	test("cannot use a client limit in place of a known deployment window", () => {
+		expect(compressionWindow(undefined, 8192)).toBe(0);
+	});
+
 	test("rejects unfit instructions, latest turns, tools and structured output without provider calls", async () => {
 		const large = "x".repeat(4096);
 		for (const extra of [
 			{ messages: [{ ...instructions, content: large }, latest] },
+			{
+				messages: [
+					{ ...instructions, content: large.slice(0, 2048) },
+					{ role: "developer", content: large.slice(0, 2048) },
+					latest,
+				],
+			},
 			{ messages: [{ ...latest, content: large }] },
 			{
 				messages: [

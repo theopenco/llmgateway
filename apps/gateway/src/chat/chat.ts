@@ -3672,9 +3672,8 @@ chat.openapi(completions, async (c) => {
 	// cannot be dropped — Gemini signatures — still blocks fallback.
 	// Session affinity preserves caches, but must not prevent error fallback.
 	const isProviderPinned = () =>
-		hasProviderBoundReasoning(
-			stripAccountBoundReasoning(messagesBeforeCompression).messages,
-		) && usedProviderEncryptsReasoning();
+		hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
+		usedProviderEncryptsReasoning();
 
 	const retryProjectContext = {
 		mode: project.mode,
@@ -9585,11 +9584,7 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
-	// Encrypted reasoning another credential produced, or that an account
-	// already rejected, cannot verify here, so it is left out up front rather
-	// than cost a rejected attempt on every turn of the conversation.
-	// Thinking blocks an upstream already rejected are left out the same way.
-	const messagesBeforeCompression = messages;
+	const originalMessageCount = messages.length;
 	if (contextWindow !== undefined) {
 		if (max_tokens === undefined) {
 			return await rejectCompression(
@@ -9608,6 +9603,11 @@ chat.openapi(completions, async (c) => {
 		}
 		messages = fitted;
 	}
+
+	// Encrypted reasoning another credential produced, or that an account
+	// already rejected, cannot verify here, so it is left out up front rather
+	// than cost a rejected attempt on every turn of the conversation.
+	// Thinking blocks an upstream already rejected are left out the same way.
 	const thinkingReplay = await stripRejectedAnthropicThinking(
 		project.organizationId,
 		messages,
@@ -9794,7 +9794,7 @@ chat.openapi(completions, async (c) => {
 		}
 		c.header(
 			"x-llmgateway-context-dropped-messages",
-			String(messagesBeforeCompression.length - messages.length),
+			String(originalMessageCount - messages.length),
 		);
 	}
 

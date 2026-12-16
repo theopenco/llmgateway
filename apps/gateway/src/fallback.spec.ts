@@ -1961,7 +1961,9 @@ describe("fallback and error status code handling", () => {
 				["google-ai-studio", "google-vertex"].map((provider) => ({
 					id: `provider-key-${provider}`,
 					...encryptProviderKeyForStorage(
-						`${provider}-key`,
+						provider === "google-vertex"
+							? "vertex-test-token"
+							: `${provider}-key`,
 						`provider-key-${provider}`,
 						"org-id",
 					),
@@ -1998,6 +2000,51 @@ describe("fallback and error status code handling", () => {
 				"low-uptime-fallback",
 			);
 		});
+
+		test.each([false, true])(
+			"only retained Gemini signatures prevent cross-provider fallback after compression (dropped=%s)",
+			async (dropped) => {
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+					},
+					body: JSON.stringify({
+						model: "gemini-3.1-flash-lite",
+						plugins: [{ id: "context-compression", max_context_tokens: 8192 }],
+						messages: [
+							{ role: "user", content: dropped ? "old ".repeat(4096) : "old" },
+							{
+								role: "assistant",
+								content: "Earlier answer",
+								reasoning_details: [
+									{
+										type: "reasoning.text",
+										format: "google-gemini-v1",
+										signature: "signed-reasoning",
+									},
+								],
+							},
+							{ role: "user", content: "TRIGGER_FAIL_ONCE hello" },
+						],
+					}),
+				});
+				expect(res.status).toBe(dropped ? 200 : 500);
+				const logs = await waitForLogs(dropped ? 2 : 1);
+				expect(logs).toHaveLength(dropped ? 2 : 1);
+				expect(logs.find((log) => log.hasError)?.retried).toBe(dropped);
+				if (dropped) {
+					expect(res.headers.get("x-llmgateway-context-dropped-messages")).toBe(
+						"2",
+					);
+					expect(logs.map((log) => log.usedProvider).sort()).toEqual([
+						"google-ai-studio",
+						"google-vertex",
+					]);
+				}
+			},
+		);
 
 		test.each([false, true])(
 			"does not retry replayed reasoning on another provider (cached=%s)",
