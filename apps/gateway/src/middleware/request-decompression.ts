@@ -112,6 +112,12 @@ export const requestDecompressionMiddleware: MiddlewareHandler<
 		return await next();
 	}
 
+	if (c.req.path === "/v1/vector-search") {
+		throw new HTTPException(415, {
+			message: "Vector search requires uncompressed JSON",
+		});
+	}
+
 	const unsupported = codings.filter((coding) => !decoders.has(coding));
 	if (unsupported.length > 0) {
 		throw new HTTPException(415, {

@@ -1,0 +1,64 @@
+---
+title: Private vector search
+description: Find nearest neighbors in a project’s private Milvus collection using a precomputed vector.
+icon: Database
+---
+
+`POST /v1/vector-search` is off by default. A gateway operator must bind a collection to your organization, project and API key ID. The gateway searches an existing index; it does not create collections, ingest documents or generate embeddings.
+
+## Search a collection
+
+Use the same embedding model, dimensions and preprocessing as the indexed documents. Send one vector to the **alias**, not the database collection name. For a three-dimensional example:
+
+```bash
+curl "$GATEWAY_URL/v1/vector-search" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"collection":"guides","vector":[0.8,0.6,0],"top_k":1}'
+```
+
+```json
+{
+	"collection": "guides",
+	"results": [{ "id": "42", "distance": 0.98, "text": "Quick start" }]
+}
+```
+
+`results` follows the index’s rank order and can be empty. IDs are strings, including integer primary keys. `distance` is the raw Milvus value: higher is better for cosine or inner product, lower for L2. Only a configured `textField` can supply `text`. Treat retrieved documents as untrusted input.
+
+- Send uncompressed JSON up to 128 KiB. The vector must match the configured dimension (2 to 4,096), with finite coordinates between -1,000,000 and 1,000,000. `top_k` is an integer from 1 to 20, default 5.
+- Extra parameters, including filters, expressions, URLs and field selectors, are rejected. A missing, disabled or ungranted alias returns the same `404`.
+- Search makes one read, with no gateway model charge or inference log. Your database may charge for searches. [Embeddings](/features/embeddings) and [reranking](/features/rerank) are separate, independently billed requests.
+
+## Configure the gateway
+
+Provision a loaded, indexed Milvus collection dedicated to one project with a read-only credential limited to that collection. Do not use aliases or alternate hostnames to share an index across tenants. The backend receives the query vector and the configured client IP header, not the caller’s gateway credentials. Review its retention policy before enabling access.
+
+Set `VECTOR_SEARCH_BINDINGS` on the gateway to a JSON array (up to 64 entries and 64 KiB). Replace the example IDs with the actual organization, project and regular API key **IDs**, not API key values.
+
+```json
+[
+	{
+		"name": "guides",
+		"organizationId": "org-id",
+		"projectId": "project-id",
+		"apiKeyIds": ["reader"],
+		"endpoint": "https://vectors.example.com",
+		"tokenEnv": "VECTOR_SEARCH_TOKEN_GUIDES",
+		"database": "docs",
+		"collection": "guides_index",
+		"dimensions": 3,
+		"vectorField": "embedding",
+		"idField": "document_id",
+		"textField": "excerpt"
+	}
+]
+```
+
+Set `VECTOR_SEARCH_TOKEN_GUIDES` separately through your secret manager to the Milvus bearer credential without the `Bearer ` prefix. Each `tokenEnv` must start with `VECTOR_SEARCH_TOKEN_`. Restart the gateway after changes. Unset `VECTOR_SEARCH_BINDINGS` and restart to disable all searches.
+
+- Use a canonical public HTTPS origin without a trailing slash, path, credentials or query. The gateway calls only `/v2/vectordb/entities/search`, checks addresses at connection time and refuses redirects. Private networks are blocked even with `ALLOW_INSECURE_PROVIDER_URLS` enabled.
+- Alias names start with a letter and use up to 64 letters, digits, underscores or hyphens. Each alias is unique within its project; each physical endpoint/database/collection can be bound only once. Grant 1 to 64 key IDs per binding.
+- `database`, `vectorField` and `idField` default to `default`, `vector` and `id`. Omit `textField` for IDs and distances only. Use distinct field names other than `distance`. The response must fit in 512 KiB, with IDs up to 256 characters and text up to 4,096 characters per hit.
+- Use active regular keys in a standard organization with retention enabled. Membership, project access and key, member and team IP rules apply. The gateway refuses EU mode, enabled compliance policies, provider restrictions and non-IP IAM rules because a private backend has no model or provider attestation.
+- Invalid configuration or missing credentials return `503`. A backend failure or invalid result returns `502`; a search taking more than five seconds returns `504`.

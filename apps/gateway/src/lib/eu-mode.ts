@@ -28,8 +28,9 @@ const EU_UNAVAILABLE_ROUTE_PREFIXES = [
 	"/v1/video-assets",
 	"/v1/batches",
 	"/v1/files",
-	// Gateway-run web search calls search engines outside the EU.
+	// Neither external search engines nor private indexes guarantee EU residency.
 	"/v1/search",
+	"/v1/vector-search",
 ];
 
 export function isEuUnavailableRoute(path: string): boolean {

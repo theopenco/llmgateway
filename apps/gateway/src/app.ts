@@ -72,6 +72,7 @@ import { searchRoute } from "./search/route.js";
 import { speechRoute } from "./speech/route.js";
 import { systemoneRoute } from "./systemone/route.js";
 import { transcriptionsRoute } from "./transcriptions/route.js";
+import { vectorSearchRoute } from "./vector-search/route.js";
 import { videosRoute } from "./videos/route.js";
 import { videoAssets } from "./videos/videos.js";
 
@@ -90,7 +91,7 @@ export const config = {
 	info: {
 		version: "1.0.0",
 		title: "LLM Gateway API",
-		description: `OpenAI-compatible LLM gateway: chat completions, embeddings, images, audio, video, moderation, OCR, rerank, web search and typed decisions across providers with one API key.
+		description: `OpenAI-compatible LLM gateway: chat completions, embeddings, images, audio, video, moderation, OCR, rerank, private vector search, web search and typed decisions across providers with one API key.
 
 **Authentication**: create an API key at https://llmgateway.io/dashboard and send it as \`Authorization: Bearer <key>\` (or \`x-api-key\`).
 
@@ -414,6 +415,8 @@ app.openapi(root, (c) => {
 });
 
 const v1 = new OpenAPIHono<ServerTypes>();
+
+v1.route("/vector-search", vectorSearchRoute);
 
 v1.route("/video-assets", videoAssets);
 

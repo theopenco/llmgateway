@@ -103,6 +103,13 @@ export const PATH_RATE_LIMITS: readonly PathRateLimitConfig[] = [
 		chatDefaultRpm: 120,
 	},
 	{
+		key: "vector_search",
+		prefix: "/v1/vector-search",
+		defaultRpm: 120,
+		devDefaultRpm: 60,
+		chatDefaultRpm: 60,
+	},
+	{
 		key: "rerank",
 		prefix: "/v1/rerank",
 		defaultRpm: 1200,
@@ -767,6 +774,7 @@ export const INFLIGHT_LIMITED_KEYS: ReadonlySet<string> = new Set([
 	"embeddings",
 	"moderations",
 	"rerank",
+	"vector_search",
 	"systemone",
 	"decisions",
 	"search",

@@ -78,6 +78,7 @@ const conversationRoutes = [
 	"DELETE /v1/conversations/:conversation_id/items/:item_id",
 ];
 const keyScopedRoutes = [
+	"POST /v1/vector-search",
 	...batchRoutes,
 	...storedResponseRoutes,
 	...conversationRoutes,
@@ -121,7 +122,7 @@ describe("complete gateway route inventory", () => {
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(72);
+		expect(actual).toHaveLength(73);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {
@@ -297,6 +298,13 @@ describe("all inference path security boundaries", () => {
 			.replace(":conversation_id", "conv_missing")
 			.replace(":item_id", "msg_missing");
 		const auth = authenticated ? headers : {};
+		if (route === "POST /v1/vector-search") {
+			return app.request(path, {
+				method,
+				headers: { ...auth, "Content-Type": "application/json" },
+				body: JSON.stringify({ collection: "docs", vector: [1, 0] }),
+			});
+		}
 		if (method === "POST" && template.startsWith("/v1/conversations")) {
 			return app.request(path, {
 				method,
@@ -356,7 +364,7 @@ describe("all inference path security boundaries", () => {
 	});
 
 	describe.each(["key", "member", "team"] as const)(
-		"%s trusted-IP boundary for batch and stored-response management",
+		"%s trusted-IP boundary for key-scoped routes",
 		(scope) => {
 			test.each(keyScopedRoutes)(
 				"%s denies a caller outside the configured CIDRs",

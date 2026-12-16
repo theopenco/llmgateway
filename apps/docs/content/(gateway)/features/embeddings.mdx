@@ -56,6 +56,8 @@ console.log(response.data[0].embedding);
 
 ## Improving retrieval quality
 
+If your operator has configured [private vector search](/features/vector-search), pass `response.data[0].embedding` as the `vector` to search a named collection.
+
 Vector similarity is fast but approximate. For RAG, pair embeddings with
 [rerank](/features/rerank): use embeddings to pull a broad candidate set, then
 rerank those candidates to pick the few documents that actually go in the
