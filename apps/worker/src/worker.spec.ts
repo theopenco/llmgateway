@@ -864,8 +864,22 @@ describe("worker", () => {
 				createdAt: new Date(),
 			});
 
+			await db.insert(tables.logFeedback).values(
+				[expiredLog.id, "retention-recent-log"].map((logId) => ({
+					projectId: testProject.id,
+					logId,
+					userId: testUser.id,
+					value: 1,
+					metadata: { source: "review" },
+				})),
+			);
 			await cleanupExpiredLogData();
 
+			expect(
+				await db
+					.select({ logId: tables.logFeedback.logId })
+					.from(tables.logFeedback),
+			).toEqual([{ logId: "retention-recent-log" }]);
 			const cleanedLog = await db.query.log.findFirst({
 				where: {
 					id: {

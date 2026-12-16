@@ -1087,8 +1087,7 @@ export async function cleanupExpiredLogData(): Promise<void> {
 
 				const idsToClean = recordsToClean.map((r) => r.id);
 
-				// Clean up the batch
-				await tx
+				const clearPayloads = tx
 					.update(log)
 					.set({
 						messages: null,
@@ -1120,6 +1119,17 @@ export async function cleanupExpiredLogData(): Promise<void> {
 							sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`,
 							// A hold placed after the snapshot above still applies.
 							organizationNotOnLegalHold(log.organizationId),
+						),
+					)
+					.returning({ id: log.id });
+				const cleaned = tx.$with("cleaned").as(clearPayloads);
+				await tx
+					.with(cleaned)
+					.delete(tables.logFeedback)
+					.where(
+						inArray(
+							tables.logFeedback.logId,
+							tx.select({ id: cleaned.id }).from(cleaned),
 						),
 					);
 

@@ -163,6 +163,10 @@ Full request and response payloads in activity logs are cleared after **30 days*
 	EU endpoint never stores sessions.
 </Callout>
 
+## Request Feedback
+
+[Feedback](/features/metadata#request-feedback) is available only while the organization has **Retain All Data** enabled. Neither EU requests nor requests subject to an active organization or API key zero-data-retention policy are eligible. Feedback closes 30 days after the original request, even if you update your vote. The retention worker deletes votes and tags when it clears the log's payloads, subject to [legal holds](#legal-holds). Self-hosted deployments must enable `ENABLE_DATA_RETENTION_CLEANUP=true` for physical deletion.
+
 ## Flagged Content
 
 The [gateway content filter](/resources/error-handling#gateway-content-filter) keeps an encrypted copy of requests its deciding classifier flags for abuse categories LLM Gateway chooses to review (for example child safety, sexual content, or cyber abuse), whether or not the request was blocked. This happens on every plan except Enterprise (unless the Enterprise agreement provides for it) and independently of the retention level, so it also applies to Metadata Only, DevPass, and chat organizations.

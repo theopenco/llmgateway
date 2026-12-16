@@ -1,0 +1,489 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "159094bf-be25-47dd-9faa-d82dce4aad18",
+  "prevIds": [
+    "bf0d6a4b-e262-4c35-816e-6a13f7ceb373",
+    "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
+    "c6fa83d6-55cd-4d14-ade4-cde8b2e85301"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "log_feedback"
+      ],
+      "writes": [
+        "s|tbl|public.log_feedback",
+        "n|tbl|public.log_feedback",
+        "e|tbl|public.log_feedback",
+        "n|rel|public.log_feedback",
+        "n|type|public.log_feedback",
+        "n|rel|public.log_feedback_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "log_feedback",
+        "log_feedback_log_user_unique"
+      ],
+      "writes": [
+        "s|idx|public.log_feedback_log_user_unique",
+        "n|idx|public.log_feedback_log_user_unique",
+        "e|idx|public.log_feedback_log_user_unique",
+        "n|rel|public.log_feedback_log_user_unique"
+      ],
+      "reads": [
+        "n|tbl|public.log_feedback",
+        "n|sch|public",
+        "n|col|public.log_feedback.log_id",
+        "n|col|public.log_feedback.user_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "log_feedback",
+        "log_feedback_project_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.log_feedback_project_id_idx",
+        "n|idx|public.log_feedback_project_id_idx",
+        "e|idx|public.log_feedback_project_id_idx",
+        "n|rel|public.log_feedback_project_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.log_feedback",
+        "n|sch|public",
+        "n|col|public.log_feedback.project_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "log_feedback",
+        "log_feedback_user_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.log_feedback_user_id_idx",
+        "n|idx|public.log_feedback_user_id_idx",
+        "e|idx|public.log_feedback_user_id_idx",
+        "n|rel|public.log_feedback_user_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.log_feedback",
+        "n|sch|public",
+        "n|col|public.log_feedback.user_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "log_feedback"
+      ],
+      "writes": [
+        "s|fk|public.log_feedback.log_feedback_project_id_project_id_fkey",
+        "n|fk|public.log_feedback.log_feedback_project_id_project_id_fkey",
+        "e|fk|public.log_feedback.log_feedback_project_id_project_id_fkey",
+        "n|con|public.log_feedback.log_feedback_project_id_project_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.log_feedback",
+        "n|sch|public",
+        "n|tbl|public.project",
+        "n|sch|public",
+        "n|col|public.log_feedback.project_id",
+        "n|col|public.project.id",
+        "e|uniqueness|public.project.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "log_feedback"
+      ],
+      "writes": [
+        "s|fk|public.log_feedback.log_feedback_log_id_log_id_fkey",
+        "n|fk|public.log_feedback.log_feedback_log_id_log_id_fkey",
+        "e|fk|public.log_feedback.log_feedback_log_id_log_id_fkey",
+        "n|con|public.log_feedback.log_feedback_log_id_log_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.log_feedback",
+        "n|sch|public",
+        "n|tbl|public.log",
+        "n|sch|public",
+        "n|col|public.log_feedback.log_id",
+        "n|col|public.log.id",
+        "e|uniqueness|public.log.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "log_feedback"
+      ],
+      "writes": [
+        "s|fk|public.log_feedback.log_feedback_user_id_user_id_fkey",
+        "n|fk|public.log_feedback.log_feedback_user_id_user_id_fkey",
+        "e|fk|public.log_feedback.log_feedback_user_id_user_id_fkey",
+        "n|con|public.log_feedback.log_feedback_user_id_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.log_feedback",
+        "n|sch|public",
+        "n|tbl|public.user",
+        "n|sch|public",
+        "n|col|public.log_feedback.user_id",
+        "n|col|public.user.id",
+        "e|uniqueness|public.user.id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "log_feedback",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "created_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "updated_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "project_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "user_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "value",
+        "type": "double precision",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "weight",
+        "type": "double precision",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "1",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "metadata",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'{}'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_log_user_unique",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "log_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "user_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_project_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "project_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_user_id_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "user_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_project_id_project_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "project_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "project",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_log_id_log_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "log_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "log",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_user_id_user_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "user_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "user",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_value_check",
+        "value": "\"value\" between -1 and 1",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "log_feedback",
+        "name": "log_feedback_weight_check",
+        "value": "\"weight\" > 0 and \"weight\" <= 1",
+        "entityType": "checks"
+      }
+    }
+  ]
+}

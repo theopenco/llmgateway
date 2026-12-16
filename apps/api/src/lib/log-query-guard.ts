@@ -47,15 +47,12 @@ function pgErrorCode(error: unknown): string | undefined {
 	return undefined;
 }
 
-type LogQueryTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type LogQueryTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-/**
- * Runs `run` in a read-only transaction with a statement timeout and a short
- * lock timeout. Postgres cancels the query when either is hit, which releases
- * its locks; the caller gets a 504 asking for narrower filters.
- */
+/** Bounds statement and lock waits, returning 504 on cancellation. Only log feedback needs a writable transaction to serialize with retention cleanup. */
 export async function withLogQueryLimits<T>(
 	run: (tx: LogQueryTx) => Promise<T>,
+	accessMode: "read only" | "read write" = "read only",
 ): Promise<T> {
 	const timeoutMs = logQueryTimeoutMs();
 	try {
@@ -66,7 +63,7 @@ export async function withLogQueryLimits<T>(
 				);
 				return await run(tx);
 			},
-			{ accessMode: "read only" },
+			{ accessMode },
 		);
 	} catch (error) {
 		const code = pgErrorCode(error);

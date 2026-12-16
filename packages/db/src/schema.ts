@@ -14,6 +14,7 @@ import {
 	timestamp,
 	unique,
 	uniqueIndex,
+	doublePrecision,
 } from "drizzle-orm/pg-core";
 import { customAlphabet } from "nanoid";
 
@@ -3202,6 +3203,43 @@ export const log = snakeCase.table(
 		index("log_realtime_unsettled_organization_id_idx")
 			.on(table.organizationId)
 			.where(sql`realtime_session_id IS NOT NULL AND processed_at IS NULL`),
+	],
+);
+
+export const logFeedback = snakeCase.table(
+	"log_feedback",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		projectId: text()
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		logId: text()
+			.notNull()
+			.references(() => log.id, { onDelete: "cascade" }),
+		userId: text()
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		value: doublePrecision().notNull(),
+		weight: doublePrecision().notNull().default(1),
+		metadata: jsonb()
+			.$type<Record<string, string | number | boolean>>()
+			.notNull()
+			.default({}),
+	},
+	(table) => [
+		uniqueIndex("log_feedback_log_user_unique").on(table.logId, table.userId),
+		index("log_feedback_project_id_idx").on(table.projectId),
+		index("log_feedback_user_id_idx").on(table.userId),
+		check("log_feedback_value_check", sql`${table.value} between -1 and 1`),
+		check(
+			"log_feedback_weight_check",
+			sql`${table.weight} > 0 and ${table.weight} <= 1`,
+		),
 	],
 );
 
