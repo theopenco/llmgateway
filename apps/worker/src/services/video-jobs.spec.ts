@@ -179,6 +179,40 @@ describe("video job token billing", () => {
 });
 
 describe("video job polling credential", () => {
+	test("keeps the original plan-based lookup for a legacy unpinned job", async () => {
+		await createJob({ provider: "atlascloud", model: "kling-v3-0" });
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, organizationId));
+		await db
+			.update(tables.videoJob)
+			.set({
+				mode: "credits",
+				usedMode: "credits",
+				providerConfigIndex: 0,
+				providerKeyId: null,
+			})
+			.where(eq(tables.videoJob.id, jobId));
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "base-fixture");
+		vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "original-fixture");
+		vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", "https://base.test");
+		vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", "https://original.test");
+		try {
+			respond({ data: { status: "running" } });
+			await processPendingVideoJobs();
+			expect(fetchMock).toHaveBeenCalled();
+			expect(
+				fetchMock.mock.calls.every(([url]) =>
+					String(url).startsWith("https://original.test/"),
+				),
+			).toBe(true);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	test("polls a BYOK job with the key that created it", async () => {
 		await createJob();
 		for (const id of [

@@ -4,6 +4,8 @@ import {
 	getVariantEnvVarName,
 	type EnvVarVariant,
 	type Provider,
+	getProviderEnvVarNameFor,
+	getVariantEnvVarNameFor,
 } from "@llmgateway/models";
 import {
 	getApiKeyFingerprint,
@@ -73,19 +75,56 @@ export function videoCredentialBinding(job: {
 	) {
 		return undefined;
 	}
-	const variant = metadata?.llmgateway_video_env_variant;
-	const envVariant: EnvVarVariant | "default" | undefined =
-		variant === "default" || variant === "enterprise" || variant === "plans"
-			? variant
-			: undefined;
-	return { pin, envVariant };
+	return { pin };
 }
 
-// An env index can change owners. Match the key and endpoint in the current
-// organization's variant before sending a provider-scoped prediction ID.
-export function resolvePinnedVideoEnvCredential(
+interface VideoEnvSources {
+	apiKey?: EnvVarVariant;
+	baseUrl?: EnvVarVariant;
+	tokenType?: EnvVarVariant;
+}
+
+export function videoEnvSources(
 	provider: Provider,
 	variant: EnvVarVariant | undefined,
+): VideoEnvSources {
+	const source = (key: string) => {
+		const name = getProviderEnvVarNameFor(provider, key);
+		return name && getVariantEnvVarNameFor(name, variant) ? variant : undefined;
+	};
+	return {
+		apiKey: source("apiKey"),
+		baseUrl: source("baseUrl"),
+		tokenType: source("tokenType"),
+	};
+}
+
+export function storedVideoEnvSources(job: {
+	upstreamCreateResponse: unknown;
+}): VideoEnvSources | undefined {
+	const metadata = job.upstreamCreateResponse as Record<string, unknown> | null;
+	const sources = metadata?.llmgateway_video_env_sources;
+	const read = (value: unknown): EnvVarVariant | undefined =>
+		value === "enterprise" || value === "plans" ? value : undefined;
+	if (sources && typeof sources === "object" && !Array.isArray(sources)) {
+		const fields = sources as Record<string, unknown>;
+		return {
+			apiKey: read(fields.apiKey),
+			baseUrl: read(fields.baseUrl),
+			tokenType: read(fields.tokenType),
+		};
+	}
+	const previous = metadata?.llmgateway_video_env_variant;
+	if (previous === "default" || read(previous)) {
+		const variant = read(previous);
+		return { apiKey: variant, baseUrl: variant, tokenType: variant };
+	}
+	return undefined;
+}
+
+export function resolvePinnedVideoEnvCredential(
+	provider: Provider,
+	sources: VideoEnvSources,
 	defaultBaseUrl: string | null,
 	pin: unknown,
 ) {
@@ -93,7 +132,8 @@ export function resolvePinnedVideoEnvCredential(
 		return undefined;
 	}
 	const name =
-		getVariantEnvVarName(provider, variant) ?? getProviderEnvVar(provider);
+		getVariantEnvVarName(provider, sources.apiKey) ??
+		getProviderEnvVar(provider);
 	const tokens =
 		(name ? process.env[name] : undefined)
 			?.split(",")
@@ -106,7 +146,7 @@ export function resolvePinnedVideoEnvCredential(
 				"baseUrl",
 				configIndex,
 				undefined,
-				variant,
+				sources.baseUrl,
 			) ?? defaultBaseUrl;
 		if (baseUrl && matchesVideoCredential(pin, provider, baseUrl, token)) {
 			return { token, baseUrl, configIndex };

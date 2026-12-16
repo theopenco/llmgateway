@@ -11,6 +11,8 @@ import {
 	resolvePinnedVideoEnvCredential,
 	videoCredentialBinding,
 	matchesVideoCredential,
+	videoEnvSources,
+	storedVideoEnvSources,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
@@ -49,6 +51,7 @@ import {
 	resolveVertexTokenType,
 	type VertexTokenType,
 	type ModelDefinition,
+	getOrganizationEnvVariant,
 } from "@llmgateway/models";
 import {
 	buildGatewayVideoLogContentUrl,
@@ -473,19 +476,25 @@ async function resolveVideoProviderContext(
 		};
 	}
 
-	const variant =
-		binding?.envVariant ??
-		getLicensedOrganizationEnvVariant(
-			await db.query.organization.findFirst({
-				where: { id: { eq: job.organizationId } },
-			}),
+	const savedSources = storedVideoEnvSources(job);
+	const organizationVariant = binding
+		? getLicensedOrganizationEnvVariant
+		: getOrganizationEnvVariant;
+	const sources =
+		savedSources ??
+		videoEnvSources(
+			providerId,
+			organizationVariant(
+				await db.query.organization.findFirst({
+					where: { id: { eq: job.organizationId } },
+				}),
+			),
 		);
-	const envVariant = variant === "default" ? undefined : variant;
 
 	if (binding) {
 		const pinned = resolvePinnedVideoEnvCredential(
 			providerId,
-			envVariant,
+			sources,
 			defaultBaseUrl,
 			binding.pin,
 		);
@@ -501,7 +510,7 @@ async function resolveVideoProviderContext(
 	const token = resolveProviderEnvToken(
 		providerId,
 		job.providerConfigIndex,
-		envVariant,
+		sources.apiKey,
 	);
 	const baseUrl =
 		getProviderEnvValue(
@@ -509,7 +518,7 @@ async function resolveVideoProviderContext(
 			"baseUrl",
 			job.providerConfigIndex ?? undefined,
 			undefined,
-			envVariant,
+			sources.baseUrl,
 		) ?? defaultBaseUrl;
 	if (!baseUrl) {
 		throw new Error(`No base URL set for provider: ${job.usedProvider}`);
@@ -525,7 +534,7 @@ async function resolveVideoProviderContext(
 					undefined,
 					job.providerConfigIndex ?? undefined,
 					false,
-					envVariant,
+					sources.tokenType,
 				)
 			: undefined,
 	};

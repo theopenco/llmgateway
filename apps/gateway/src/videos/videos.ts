@@ -27,6 +27,7 @@ import {
 	getContentFilterBlockMessage,
 	resolveTieredContentFilterPlan,
 	getContentFilterScoreThresholds,
+	type TieredContentFilterPlan,
 } from "@/chat/tools/tiered-content-filter.js";
 import { getAirsideRoutingSnapshot } from "@/lib/airside-routing-snapshot.js";
 import {
@@ -120,6 +121,8 @@ import {
 	videoCredentialPin,
 	videoCredentialBinding,
 	matchesVideoCredential,
+	videoEnvSources,
+	storedVideoEnvSources,
 } from "@llmgateway/actions";
 import { redisClient, swrWrap } from "@llmgateway/cache";
 import {
@@ -1059,6 +1062,7 @@ interface ProviderContext {
 	requestId: string;
 	usedMode: "api-keys" | "credits";
 	configIndex: number | null;
+	envSources?: ReturnType<typeof videoEnvSources>;
 	/**
 	 * Managed credential serving this job, when one did. Persisted on the job
 	 * so polling and content retrieval re-use the exact same credential.
@@ -2548,6 +2552,9 @@ async function resolvePlatformVideoProviderContext(
 		usedMode: "credits",
 		configIndex,
 		managedProviderKeyId: managedKey?.id,
+		envSources: managedKey
+			? undefined
+			: videoEnvSources(providerId, envVariant),
 		vertexProjectId,
 		vertexRegion,
 		vertexTokenType: resolveVideoVertexTokenType(
@@ -3506,6 +3513,7 @@ async function resolveVideoJobProviderContext(
 	token: string;
 	requestId: string;
 	configIndex?: number;
+	envSources?: ReturnType<typeof videoEnvSources>;
 	/** Set when the base URL may be tenant-supplied (BYOK). */
 	tenantBaseUrl: string | null;
 }> {
@@ -3632,17 +3640,19 @@ async function resolveVideoJobProviderContext(
 			message: "The credential that created this draft is unavailable",
 		});
 	}
-	const variant = draftSelection
-		? draftSelection.variant
-		: (binding?.envVariant ??
-			getLicensedOrganizationEnvVariant(
-				await findOrganizationById(job.organizationId),
+	const sources = draftSelection
+		? videoEnvSources(providerId, draftSelection.variant)
+		: (storedVideoEnvSources(job) ??
+			videoEnvSources(
+				providerId,
+				getLicensedOrganizationEnvVariant(
+					await findOrganizationById(job.organizationId),
+				),
 			));
-	const envVariant = variant === "default" ? undefined : variant;
 	if (binding) {
 		const pinned = resolvePinnedVideoEnvCredential(
 			providerId,
-			envVariant,
+			sources,
 			defaultBaseUrl,
 			binding.pin,
 		);
@@ -3654,15 +3664,16 @@ async function resolveVideoJobProviderContext(
 		return {
 			providerId,
 			...pinned,
+			envSources: sources,
 			requestId: job.requestId,
 			tenantBaseUrl: null,
 		};
 	}
 	const env = getProviderEnv(providerId, {
 		configIndex: job.providerConfigIndex ?? undefined,
-		excludedIndices: getVideoExcludedConfigIndices(providerId, envVariant),
+		excludedIndices: getVideoExcludedConfigIndices(providerId, sources.apiKey),
 		selectionScope: job.usedModel,
-		variant: envVariant,
+		variant: sources.apiKey,
 	});
 	const baseUrl =
 		getProviderEnvValue(
@@ -3670,7 +3681,7 @@ async function resolveVideoJobProviderContext(
 			"baseUrl",
 			env.configIndex,
 			undefined,
-			envVariant,
+			sources.baseUrl,
 		) ?? defaultBaseUrl;
 	if (!baseUrl) {
 		throw new HTTPException(500, {
@@ -3682,6 +3693,7 @@ async function resolveVideoJobProviderContext(
 		providerId,
 		baseUrl,
 		token: env.token,
+		envSources: sources,
 		requestId: job.requestId,
 		tenantBaseUrl: null,
 	};
@@ -5846,6 +5858,33 @@ async function processVideoImageInputs(
 	).filter((image): image is ProcessedVideoImageInput => image !== null);
 }
 
+function videoDraftPolicyFingerprint(
+	plan: TieredContentFilterPlan | null,
+	imagesAllowed: boolean,
+): string | null {
+	if (!plan || (!plan.enforce && !plan.lowTrustImageGate)) {
+		return null;
+	}
+	const thresholds = getContentFilterScoreThresholds();
+	const policy = {
+		provider: plan.provider,
+		classifier: plan.classifier,
+		internalScope: plan.internalScope,
+		openaiScope: plan.openaiScope,
+		moderateImages: plan.moderateImages && imagesAllowed,
+		lowTrustImageGate: plan.lowTrustImageGate,
+		blocking: plan.enforce
+			? {
+					level: plan.level,
+					scoreThreshold:
+						plan.level === "strict" ? thresholds.strict : thresholds.lenient,
+					csamScoreThreshold: plan.csamScoreThreshold,
+					groups: plan.blockGroups ? [...plan.blockGroups].sort() : null,
+				}
+			: null,
+	};
+	return createHash("sha256").update(JSON.stringify(policy)).digest("hex");
+}
 function buildVideoModerationMessages(
 	prompt: string,
 	images: Array<ProcessedVideoImageInput | null>,
@@ -6503,18 +6542,11 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					},
 				);
 	const draftPolicy =
-		klingPreview &&
-		draftOptions &&
-		contentFilterPlan &&
-		(contentFilterPlan.enforce || contentFilterPlan.lowTrustImageGate)
-			? createHash("sha256")
-					.update(
-						JSON.stringify([
-							contentFilterPlan,
-							getContentFilterScoreThresholds(),
-						]),
-					)
-					.digest("hex")
+		klingPreview && draftOptions
+			? videoDraftPolicyFingerprint(
+					contentFilterPlan,
+					isContentFilterClassifierCompliant("openai", videoCompliancePolicy),
+				)
 			: null;
 	const canRecheckInputs =
 		!videoDraft || (!videoDraft.hasImageInput && !!request.prompt);
@@ -6611,6 +6643,18 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			await logBlocked(contentFilterEvaluation);
 		}
 		throw new HTTPException(403, { message: blockMessage });
+	}
+
+	if (
+		videoDraft &&
+		draftPolicy &&
+		canRecheckInputs &&
+		(!contentFilterEvaluation || contentFilterEvaluation.moderationFailed)
+	) {
+		throw new HTTPException(503, {
+			message:
+				"The draft could not be checked under the current content policy. Please try again later.",
+		});
 	}
 
 	const routingAttempts: RoutingAttempt[] = [];
@@ -7114,19 +7158,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				routingMetadata: enrichedRoutingMetadata ?? null,
 				upstreamCreateResponse: {
 					...upstreamResponse,
+					llmgateway_video_env_sources: selectedProviderContext.envSources,
 					llmgateway_requested_size: outputVideoSize.size,
 					...(draftOptions || klingPreview
 						? {
 								llmgateway_video_credential_pin: videoCredentialPin(
 									selectedProviderContext,
 								),
-								...(!selectedProviderContext.providerKeyId &&
-								!selectedProviderContext.managedProviderKeyId
-									? {
-											llmgateway_video_env_variant:
-												keySelection.variant ?? "default",
-										}
-									: {}),
 							}
 						: {}),
 					llmgateway_requested_resolution: videoSize.resolution,

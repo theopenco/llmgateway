@@ -418,6 +418,67 @@ describe("videos", () => {
 			}
 		});
 
+		test.each(["neither", "key", "endpoint"])(
+			"keeps polling the original environment sources when only %s was overridden",
+			async (override) => {
+				await harness.setProjectMode("credits");
+				await harness.setOrganizationPlan("enterprise");
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "base-fixture");
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_BASE_URL",
+					override === "endpoint" ? mockServerUrl + "/base" : mockServerUrl,
+				);
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_API_KEY__ENTERPRISE",
+					override === "key" ? "original-override" : undefined,
+				);
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+					override === "endpoint" ? mockServerUrl : undefined,
+				);
+				try {
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					if (override !== "key") {
+						vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "new-override");
+					}
+					if (override !== "endpoint") {
+						vi.stubEnv(
+							"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+							mockServerUrl + "/new",
+						);
+					}
+					await processPendingVideoJobs();
+					const job = await db.query.videoJob.findFirst({
+						where: { id: { eq: draft.id } },
+					});
+					expect(job?.status).toBe("completed");
+					expect((await request({ draft_id: draft.id })).status).toBe(400);
+					expect(getMockVideos()).toHaveLength(1);
+				} finally {
+					vi.unstubAllEnvs();
+				}
+			},
+		);
+
+		test("does not charge for a text draft when a required recheck is unavailable", async () => {
+			const draft = await submit({ prompt, draft: true });
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			vi.stubEnv("LLM_OPENAI_API_KEY", undefined);
+			try {
+				await harness.setContentFilterSettings({
+					providerIds: ["atlascloud"],
+					enforce: true,
+					sampleRatePercent: 100,
+				});
+				expect((await request({ draft_id: draft.id })).status).toBe(503);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
 		test("accepts enterprise-only video credentials without a base token", async () => {
 			await harness.setProjectMode("credits");
 			await harness.setOrganizationPlan("enterprise");
@@ -511,6 +572,10 @@ describe("videos", () => {
 				await harness.setContentFilterSettings(settings);
 				expect((await request({ draft_id: unverified })).status).toBe(403);
 				const approved = await makeDraft();
+				await harness.setContentFilterSettings({
+					...settings,
+					shadowClassifiers: ["internal"],
+				});
 				await submit({ draft_id: approved });
 				await harness.setContentFilterSettings({
 					...settings,
