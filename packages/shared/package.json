@@ -249,6 +249,11 @@
 			"import": "./dist/routing-telemetry.js",
 			"default": "./dist/routing-telemetry.js"
 		},
+		"./a2a-node": {
+			"types": "./dist/a2a-node.d.ts",
+			"import": "./dist/a2a-node.js",
+			"default": "./dist/a2a-node.js"
+		},
 		"./url-safety-node": {
 			"types": "./dist/url-safety-node.d.ts",
 			"import": "./dist/url-safety-node.js",

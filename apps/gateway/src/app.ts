@@ -6,6 +6,8 @@ import { createRoute, OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { a2a } from "@/a2a/a2a.js";
+
 import {
 	EuResidencyError,
 	InvalidFileContentError,
@@ -415,6 +417,7 @@ app.openapi(root, (c) => {
 
 const v1 = new OpenAPIHono<ServerTypes>();
 
+v1.route("/a2a", a2a);
 v1.route("/video-assets", videoAssets);
 
 v1.route("/chat", chat);

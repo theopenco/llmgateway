@@ -151,6 +151,12 @@ describe("resolvePathRateLimit", () => {
 		expect(INFLIGHT_LIMITED_KEYS.has("batches")).toBe(false);
 	});
 
+	it("shares one A2A bucket across all agent IDs and counts invocations in flight", () => {
+		expect(resolvePathRateLimit("/v1/a2a", "GET")?.key).toBe("a2a");
+		expect(resolvePathRateLimit("/v1/a2a/translator", "POST")?.key).toBe("a2a");
+		expect(INFLIGHT_LIMITED_KEYS.has("a2a")).toBe(true);
+	});
+
 	it("gives the Conversations API its own bucket outside in-flight limits", () => {
 		expect(resolvePathRateLimit("/v1/conversations", "POST")?.key).toBe(
 			"conversations",

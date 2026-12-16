@@ -2717,6 +2717,42 @@ export const customModel = snakeCase.table(
 	],
 );
 
+export const MAX_A2A_AGENTS_PER_PROJECT = 32;
+
+export const a2aAgent = snakeCase.table(
+	"a2a_agent",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		projectId: text()
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		agentId: text().notNull(),
+		card: json()
+			.$type<{
+				name: string;
+				description: string;
+				version: string;
+				skills: {
+					id: string;
+					name: string;
+					description: string;
+					tags: string[];
+				}[];
+			}>()
+			.notNull(),
+		endpoint: text().notNull(),
+		enabled: boolean().notNull().default(false),
+		allowedKeyIds: text().array().notNull().default([]),
+		allowedTeamIds: text().array().notNull().default([]),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+	},
+	(table) => [unique().on(table.projectId, table.agentId)],
+);
+
 /**
  * The gateway API surface a request came in through. `/v1/messages` and
  * `/v1/responses` re-dispatch internally through `/v1/chat/completions`, so the
@@ -5365,6 +5401,9 @@ export const auditLogActions = [
 	// Shared coding-agent sessions
 	"shared_sessions.update",
 	"shared_sessions.delete",
+	"a2a_agent.create",
+	"a2a_agent.update",
+	"a2a_agent.delete",
 	// Prompt management
 	"prompt.create",
 	"prompt.update",
@@ -5477,6 +5516,7 @@ export const auditLogResourceTypes = [
 	"iam_rule",
 	"provider_key",
 	"custom_model",
+	"a2a_agent",
 	"prompt",
 	"organization_skill",
 	"shared_session",

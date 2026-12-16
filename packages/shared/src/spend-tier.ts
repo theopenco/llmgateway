@@ -202,6 +202,13 @@ export const PATH_RATE_LIMITS: readonly PathRateLimitConfig[] = [
 		devDefaultRpm: 120,
 		chatDefaultRpm: 30,
 	},
+	{
+		key: "a2a",
+		prefix: "/v1/a2a",
+		defaultRpm: 60,
+		devDefaultRpm: 10,
+		chatDefaultRpm: 5,
+	},
 	// Batch API. Uploads buffer up to 50 MB each and batch creation queues up to
 	// 50,000 requests, so both stay tight; reads, polls and downloads are cheap
 	// per call and get a looser bucket.
@@ -776,6 +783,7 @@ export const INFLIGHT_LIMITED_KEYS: ReadonlySet<string> = new Set([
 	"audio_transcriptions",
 	"videos",
 	"ai_sdk",
+	"a2a",
 	// Multipart uploads hold up to 50 MB in memory until they are stored.
 	"files_upload",
 ]);

@@ -81,6 +81,9 @@ const keyScopedRoutes = [
 	...batchRoutes,
 	...storedResponseRoutes,
 	...conversationRoutes,
+	"GET /v1/a2a",
+	"GET /v1/a2a/:agentId/.well-known/agent-card.json",
+	"POST /v1/a2a/:agentId",
 ];
 const headers = {
 	Authorization: "Bearer security-coverage-token",
@@ -121,7 +124,7 @@ describe("complete gateway route inventory", () => {
 			"ALL /mcp",
 		].sort();
 		expect(actual).toEqual(classified);
-		expect(actual).toHaveLength(72);
+		expect(actual).toHaveLength(75);
 	});
 
 	test("tracks the separate realtime upgrade and internal-only metrics router", () => {
@@ -291,12 +294,20 @@ describe("all inference path security boundaries", () => {
 	function keyScopedRequest(route: string, authenticated = true) {
 		const [method, template] = route.split(" ");
 		const path = template
+			.replace(":agentId", "agent-missing")
 			.replace(":file_id", "file-missing")
 			.replace(":batch_id", "batch_missing")
 			.replace(":response_id", "resp_missing")
 			.replace(":conversation_id", "conv_missing")
 			.replace(":item_id", "msg_missing");
 		const auth = authenticated ? headers : {};
+		if (route === "POST /v1/a2a/:agentId") {
+			return app.request(path, {
+				method,
+				headers: { ...auth, "Content-Type": "application/json" },
+				body: "{}",
+			});
+		}
 		if (method === "POST" && template.startsWith("/v1/conversations")) {
 			return app.request(path, {
 				method,
@@ -356,7 +367,7 @@ describe("all inference path security boundaries", () => {
 	});
 
 	describe.each(["key", "member", "team"] as const)(
-		"%s trusted-IP boundary for batch and stored-response management",
+		"%s trusted-IP boundary for key-scoped routes",
 		(scope) => {
 			test.each(keyScopedRoutes)(
 				"%s denies a caller outside the configured CIDRs",

@@ -5,6 +5,7 @@ import { apiAuth as auth } from "@/auth/config.js";
 import { db } from "@llmgateway/db";
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
 
+import { a2aAgents } from "./a2a-agents.js";
 import { activity } from "./activity.js";
 import { adminAbuseReports } from "./admin-abuse-reports.js";
 import { adminAirsideCertification } from "./admin-airside-certification.js";
@@ -149,6 +150,7 @@ routes.route("/keys", keysProvider);
 routes.route("/master-keys", masterKeys);
 routes.route("/projects", projects);
 routes.route("/projects", sharedSessions);
+routes.route("/projects", a2aAgents);
 routes.route("/playground", playground);
 
 routes.route("/orgs", organization);

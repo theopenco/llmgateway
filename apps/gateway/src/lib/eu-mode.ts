@@ -23,6 +23,7 @@ export const EU_DATA_REGION_HEADER = "x-llmgateway-data-region";
 
 /** Routes that store content or job state in the US and are off in EU mode. */
 const EU_UNAVAILABLE_ROUTE_PREFIXES = [
+	"/v1/a2a",
 	"/v1/realtime",
 	"/v1/videos",
 	"/v1/video-assets",

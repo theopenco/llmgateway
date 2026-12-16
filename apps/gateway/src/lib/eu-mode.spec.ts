@@ -313,6 +313,8 @@ describe("Vertex candidate lists", () => {
 
 describe("isEuUnavailableRoute", () => {
 	it.each([
+		["/v1/a2a", true],
+		["/v1/a2a/translator", true],
 		["/v1/videos", true],
 		["/v1/videos/abc", true],
 		["/v1/video-assets/x", true],
