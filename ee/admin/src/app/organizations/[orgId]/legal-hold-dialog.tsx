@@ -70,6 +70,10 @@ export function LegalHoldDialog({
 		: null;
 
 	const handleOpenChange = (next: boolean) => {
+		// A pending request must not close a later editing session.
+		if (mutation.isPending) {
+			return;
+		}
 		if (next) {
 			mutation.reset();
 			const current = legalHoldUntil ? new Date(legalHoldUntil) : null;

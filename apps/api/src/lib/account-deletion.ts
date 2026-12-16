@@ -146,10 +146,22 @@ export async function hasLegalHoldMembership(
  * Share-locks those organization rows first, so a concurrent hold either
  * commits before the check or waits until the delete has committed.
  */
+/**
+ * Deletes the user unless one of their organizations is on legal hold.
+ * Locks the user row first, so a membership insert (its foreign key check
+ * takes a key-share lock on that row) either commits before the check or waits
+ * until the delete, then share-locks the organization rows so a concurrent
+ * hold either commits before the check or waits until the delete.
+ */
 export async function deleteUserUnlessLegalHold(
 	userId: string,
 ): Promise<boolean> {
 	return await db.transaction(async (tx) => {
+		await tx
+			.select({ id: tables.user.id })
+			.from(tables.user)
+			.where(eq(tables.user.id, userId))
+			.for("update");
 		if (await hasLegalHoldMembership(userId, new Date(), tx, true)) {
 			return false;
 		}

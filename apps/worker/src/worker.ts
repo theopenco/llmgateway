@@ -1072,6 +1072,9 @@ export async function cleanupExpiredLogData(): Promise<void> {
 								log.organizationId,
 								heldOrganizationIds,
 							),
+							// Skips holds placed after the snapshot, so their rows cannot
+							// fill every batch and keep the loop from progressing.
+							organizationNotOnLegalHold(log.organizationId),
 						),
 					)
 					.orderBy(log.createdAt)
