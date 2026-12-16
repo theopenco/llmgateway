@@ -162,6 +162,12 @@ import {
 	withRoutingAttempts,
 } from "@/lib/routing-metadata.js";
 import {
+	hasBlockedSafetyIdentifierError,
+	reportBlockedSafetyIdentifier,
+	SAFETY_IDENTIFIER_BLOCKED_CODE,
+	SAFETY_IDENTIFIER_BLOCKED_MESSAGE,
+} from "@/lib/safety-identifier-errors.js";
+import {
 	forwardedSafetyIdentifier,
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
@@ -1691,12 +1697,16 @@ export async function inspectImmediateStreamingProviderError(
 				inferredStatusCode,
 				errorResponseText,
 			);
-			const errorMessage =
-				typeof openAiCompatibleStreamError.message === "string"
+			const blockedSafetyIdentifier =
+				hasBlockedSafetyIdentifierError(errorResponseText);
+			const errorMessage = blockedSafetyIdentifier
+				? SAFETY_IDENTIFIER_BLOCKED_MESSAGE
+				: typeof openAiCompatibleStreamError.message === "string"
 					? openAiCompatibleStreamError.message
 					: "Upstream provider returned a streaming error";
-			const errorCode =
-				typeof openAiCompatibleStreamError.code === "string"
+			const errorCode = blockedSafetyIdentifier
+				? SAFETY_IDENTIFIER_BLOCKED_CODE
+				: typeof openAiCompatibleStreamError.code === "string"
 					? openAiCompatibleStreamError.code
 					: typeof openAiCompatibleStreamError.type === "string"
 						? openAiCompatibleStreamError.type
@@ -11124,6 +11134,17 @@ chat.openapi(completions, async (c) => {
 							errorResponseText,
 						);
 
+						if (hasBlockedSafetyIdentifierError(errorResponseText)) {
+							reportBlockedSafetyIdentifier({
+								organizationId: project.organizationId,
+								projectId: apiKey.projectId,
+								apiKeyId: apiKey.id,
+								requestId,
+								usedProvider,
+								usedModel: usedInternalModel,
+							});
+						}
+
 						if (
 							finishReason !== "client_error" &&
 							finishReason !== "content_filter"
@@ -11483,6 +11504,17 @@ chat.openapi(completions, async (c) => {
 							inferredStatusCode,
 							statusText,
 						} = immediateError;
+
+						if (hasBlockedSafetyIdentifierError(errorResponseText)) {
+							reportBlockedSafetyIdentifier({
+								organizationId: project.organizationId,
+								projectId: apiKey.projectId,
+								apiKeyId: apiKey.id,
+								requestId,
+								usedProvider,
+								usedModel: usedInternalModel,
+							});
+						}
 
 						logger.warn("Immediate streaming provider error", {
 							status: inferredStatusCode,
@@ -15299,6 +15331,17 @@ chat.openapi(completions, async (c) => {
 				res.status,
 				errorResponseText,
 			);
+
+			if (hasBlockedSafetyIdentifierError(errorResponseText)) {
+				reportBlockedSafetyIdentifier({
+					organizationId: project.organizationId,
+					projectId: apiKey.projectId,
+					apiKeyId: apiKey.id,
+					requestId,
+					usedProvider,
+					usedModel: usedInternalModel,
+				});
+			}
 
 			if (
 				finishReason !== "client_error" &&
