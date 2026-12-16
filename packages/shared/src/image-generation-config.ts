@@ -62,6 +62,7 @@ const FAL_IMAGE_MODELS = [
 	"flux-3-klein",
 	"z-image-turbo",
 	"recraft-v4.1-flash",
+	"recraft-v4.1-flash-v2",
 ];
 
 export function isFalImageModel(model: string): boolean {

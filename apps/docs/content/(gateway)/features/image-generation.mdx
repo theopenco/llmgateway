@@ -822,12 +822,13 @@ portrait, or landscape output.
 
 fal serves fast text-to-image models. They do not accept input images.
 
-| Model                       | Description                                   |
-| --------------------------- | --------------------------------------------- |
-| `fal-ai/flux-2-klein-4b`    | FLUX.2 Klein 4B, Black Forest Labs' fastest.  |
-| `fal-ai/flux-3-klein`       | FLUX 3 Klein with built-in prompt expansion.  |
-| `fal-ai/z-image-turbo`      | Z-Image Turbo, photorealistic with text.      |
-| `fal-ai/recraft-v4.1-flash` | Recraft V4.1 Flash for photo and illustration |
+| Model                          | Description                                         |
+| ------------------------------ | --------------------------------------------------- |
+| `fal-ai/flux-2-klein-4b`       | FLUX.2 Klein 4B, Black Forest Labs' fastest.        |
+| `fal-ai/flux-3-klein`          | FLUX 3 Klein with built-in prompt expansion.        |
+| `fal-ai/z-image-turbo`         | Z-Image Turbo, photorealistic with text.            |
+| `fal-ai/recraft-v4.1-flash`    | Recraft V4.1 Flash for photo and illustration       |
+| `fal-ai/recraft-v4.1-flash-v2` | Recraft V4.1 Flash V2, sharper text and fine detail |
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
@@ -840,12 +841,12 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-| Parameter       | Type    | Description                                                                                                                       |
-| --------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `image_size`    | string  | One of `"1024x1024"` (default), `"1536x1024"`, `"1024x1536"`, `"1344x768"`, `"768x1344"`, or `"2048x2048"`. Price varies by size. |
-| `n`             | integer | Number of images. Not supported by Recraft.                                                                                       |
-| `seed`          | integer | Random seed. Not supported by Recraft.                                                                                            |
-| `output_format` | string  | `png`, `jpeg`, or `webp`. Not supported by Recraft.                                                                               |
+| Parameter       | Type    | Description                                                                                                                                                                           |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image_size`    | string  | One of `"1024x1024"` (default), `"1536x1024"`, `"1024x1536"`, `"1344x768"`, `"768x1344"`, or `"2048x2048"`. Price varies by size, except Recraft, which has one flat price per image. |
+| `n`             | integer | Number of images. Not supported by Recraft.                                                                                                                                           |
+| `seed`          | integer | Random seed. Not supported by Recraft.                                                                                                                                                |
+| `output_format` | string  | `png`, `jpeg`, or `webp`. Not supported by Recraft.                                                                                                                                   |
 
 Images flagged by fal's safety checker are removed; if none remain, the response
 returns `finish_reason: "content_filter"`.
