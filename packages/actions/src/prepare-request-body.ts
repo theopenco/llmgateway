@@ -1263,6 +1263,34 @@ export function mapXaiImageResolution(imageSize: string): string | undefined {
 	return undefined;
 }
 
+const MEGAPIXEL = 1024 * 1024;
+const FAL_1K_MAX_PIXELS = 2 * MEGAPIXEL;
+const FAL_2K_MAX_PIXELS = 8 * MEGAPIXEL;
+
+/**
+ * Maps `image_config.image_size` to the `1K`/`2K`/`4K` tier of fal models
+ * sized by resolution (FLUX 3.1 Image). Tiers are ~1, 4 and 16 MP, so a
+ * `WIDTHxHEIGHT` size picks the nearest tier by area. Undefined for other
+ * values.
+ */
+export function mapFalImageResolution(imageSize: string): string | undefined {
+	const normalized = imageSize.trim().toUpperCase();
+	if (normalized === "1K" || normalized === "2K" || normalized === "4K") {
+		return normalized;
+	}
+
+	const dimensions = normalized.match(/^(\d+)\s*[X*]\s*(\d+)$/);
+	if (dimensions) {
+		const pixels = Number(dimensions[1]) * Number(dimensions[2]);
+		if (pixels <= FAL_1K_MAX_PIXELS) {
+			return "1K";
+		}
+		return pixels <= FAL_2K_MAX_PIXELS ? "2K" : "4K";
+	}
+
+	return undefined;
+}
+
 /**
  * xAI's image models accept `quality` as a strict enum and 422 on anything
  * outside it, so the unified `auto` (meaning "let the provider decide") is
@@ -2664,6 +2692,41 @@ export async function prepareRequestBody(
 	// Handle fal text-to-image models (synchronous fal.run API)
 	if (imageGenerations && usedProvider === "fal-ai") {
 		const { prompt } = extractLastUserPromptAndImages(messages);
+		// FLUX 3.1 Image takes a resolution tier and an aspect ratio instead of
+		// pixel dimensions, and ignores num_images and seed.
+		const resolutions = providerMappingForOptions?.supportedImageResolutions;
+		if (resolutions?.length) {
+			const requestedSize =
+				image_config?.image_size && image_config.image_size !== "auto"
+					? image_config.image_size
+					: "1K";
+			const resolution = mapFalImageResolution(requestedSize);
+			if (!resolution || !resolutions.includes(resolution)) {
+				throw new RequestError(
+					`Unsupported image_size "${requestedSize}". Supported sizes: ${resolutions.join(", ")}, or WIDTHxHEIGHT`,
+				);
+			}
+			const aspectRatio = image_config?.aspect_ratio;
+			const aspectRatios = providerMappingForOptions?.supportedAspectRatios;
+			if (
+				aspectRatio !== undefined &&
+				aspectRatios?.length &&
+				!aspectRatios.includes(aspectRatio)
+			) {
+				throw new RequestError(
+					`Unsupported aspect_ratio "${aspectRatio}". Supported aspect ratios: ${aspectRatios.join(", ")}`,
+				);
+			}
+			const format = image_config?.output_format;
+			return {
+				prompt,
+				resolution: resolution.toLowerCase(),
+				...(aspectRatio !== undefined && { aspect_ratio: aspectRatio }),
+				...((format === "png" || format === "jpeg") && {
+					output_format: format,
+				}),
+			} as unknown as ProviderRequestBody;
+		}
 		// Always send a size: fal's defaults differ per model, and billing keys
 		// on the requested size, so only priced presets are accepted.
 		const imageSize = image_config?.image_size ?? "1024x1024";
