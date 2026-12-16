@@ -2703,6 +2703,7 @@ export const PROVIDER_COUNTRY_NAMES: Record<string, string> = {
 	FR: "France",
 	DE: "Germany",
 	JP: "Japan",
+	CA: "Canada",
 };
 
 /** Convert an ISO 3166-1 alpha-2 country code to its Unicode flag emoji. */
