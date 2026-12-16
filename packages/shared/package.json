@@ -11,6 +11,11 @@
 			"import": "./dist/marketing.js",
 			"default": "./dist/marketing.js"
 		},
+		"./child-safety-review": {
+			"types": "./dist/child-safety-review.d.ts",
+			"import": "./dist/child-safety-review.js",
+			"default": "./dist/child-safety-review.js"
+		},
 		"./account-block": {
 			"types": "./dist/account-block.d.ts",
 			"import": "./dist/account-block.js",

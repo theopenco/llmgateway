@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import {
+	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+} from "@llmgateway/shared";
 
 import {
 	buildContentFilterShadowVerdict,
@@ -146,6 +149,7 @@ describe("resolveTieredContentFilterPlan", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 		});
 	});
 

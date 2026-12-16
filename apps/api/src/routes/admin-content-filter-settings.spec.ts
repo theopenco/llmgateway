@@ -9,7 +9,10 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
-import { EU_CONTENT_FILTER_SETTING_ID } from "@llmgateway/shared";
+import {
+	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	EU_CONTENT_FILTER_SETTING_ID,
+} from "@llmgateway/shared";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 
@@ -115,6 +118,7 @@ describe("admin content filter settings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 		});
 	});
 

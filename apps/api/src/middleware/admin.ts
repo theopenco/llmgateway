@@ -95,6 +95,7 @@ function isStaffRedactedKey(key: string): boolean {
 // by the content filter.
 const ADMIN_ONLY_ROUTES: RegExp[] = [
 	/^\/content-filter\/flagged-payloads(\/.*)?$/,
+	/^\/content-filter\/child-safety-review(\/.*)?$/,
 ];
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);

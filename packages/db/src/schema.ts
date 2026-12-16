@@ -5163,6 +5163,97 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 	],
 );
 
+export const childSafetyReviewCaseStatuses = [
+	// Awaiting a reviewer; the organization may be suspended already.
+	"open",
+	// A reviewer confirmed it; the organization stays suspended.
+	"suspended",
+	"dismissed",
+	// Suspended, then restored by a reviewer.
+	"restored",
+] as const;
+
+export type ChildSafetyReviewCaseStatus =
+	(typeof childSafetyReviewCaseStatuses)[number];
+
+// Trust & safety review case for an organization with high-confidence
+// child-safety hits. At most one open case per organization collects every new
+// hit; a reviewer confirms (suspends) or dismisses it in the admin dashboard.
+// Ids are soft references so the record survives organization deletion.
+export const childSafetyReviewCase = snakeCase.table(
+	"child_safety_review_case",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text().notNull(),
+		status: text({ enum: childSafetyReviewCaseStatuses })
+			.notNull()
+			.default("open"),
+		hitCount: integer().notNull().default(0),
+		firstSeenAt: timestamp().notNull(),
+		lastSeenAt: timestamp().notNull(),
+		// Highest hit score and the request it came from.
+		maxScore: real(),
+		topRequestId: text(),
+		// Suspended by the gateway before review (young, low-spend orgs).
+		autoSuspended: boolean().notNull().default(false),
+		suspendedAt: timestamp(),
+		// Set by the worker once reviewers are alerted and, after a
+		// suspension, once the owners are notified.
+		reviewersAlertedAt: timestamp(),
+		ownersNotifiedAt: timestamp(),
+		resolvedAt: timestamp(),
+		resolvedByUserId: text(),
+		resolutionNote: text(),
+	},
+	(table) => [
+		uniqueIndex("child_safety_review_case_open_org_idx")
+			.on(table.organizationId)
+			.where(sql`status = 'open'`),
+		index("child_safety_review_case_status_last_seen_idx").on(
+			table.status,
+			table.lastSeenAt,
+		),
+	],
+);
+
+// One hit grouped into a review case. Ids are soft references, like the
+// preserved payload (`content_filter_flagged_payload.request_id`) it points to.
+export const childSafetyReviewHit = snakeCase.table(
+	"child_safety_review_hit",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		caseId: text()
+			.notNull()
+			.references(() => childSafetyReviewCase.id, { onDelete: "cascade" }),
+		organizationId: text().notNull(),
+		// "content_filter", or another detector such as an upstream safety signal.
+		source: text().notNull(),
+		// What fired, e.g. "image_minors" or "minors_and_csam".
+		trigger: text().notNull(),
+		requestId: text().notNull(),
+		projectId: text(),
+		apiKeyId: text(),
+		endpoint: text(),
+		provider: text(),
+		model: text(),
+		score: real(),
+		// Scores and inputs behind the hit; never content.
+		details: jsonb().$type<Record<string, unknown>>(),
+	},
+	(table) => [
+		index("child_safety_review_hit_case_created_at_idx").on(
+			table.caseId,
+			table.createdAt,
+		),
+	],
+);
+
 // Audit Log - Enterprise feature for tracking all API actions
 export const auditLogActions = [
 	// Organization
@@ -5477,6 +5568,12 @@ export const platformAuditLogActions = [
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
 	"content_filter_flagged_payload.report",
+	// Child-safety review cases: opened by the gateway, decided by reviewers.
+	"child_safety_review.case_opened",
+	"child_safety_review.auto_suspended",
+	"child_safety_review.suspended",
+	"child_safety_review.dismissed",
+	"child_safety_review.restored",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5501,6 +5598,17 @@ export interface FlaggedPayloadAuditMetadata {
 	reportReference?: string;
 }
 
+/** Metadata of a `child_safety_review.*` entry. */
+export interface ChildSafetyReviewAuditMetadata {
+	organizationId: string;
+	/** Absent when the gateway acted. */
+	actorEmail?: string;
+	trigger?: string;
+	requestId?: string;
+	score?: number | null;
+	note?: string;
+}
+
 /**
  * Platform-wide counterpart of `audit_log` for resources no organization owns,
  * such as managed provider credentials.
@@ -5516,7 +5624,9 @@ export const platformAuditLog = snakeCase.table(
 		resourceType: text().notNull(),
 		resourceId: text(),
 		metadata: jsonb().$type<
-			ProviderKeyModelSyncMetadata | FlaggedPayloadAuditMetadata
+			| ProviderKeyModelSyncMetadata
+			| FlaggedPayloadAuditMetadata
+			| ChildSafetyReviewAuditMetadata
 		>(),
 	},
 	(table) => [

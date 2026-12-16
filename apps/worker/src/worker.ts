@@ -85,6 +85,7 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
@@ -4043,6 +4044,7 @@ async function runNotificationsLoop() {
 				if (await acquireLock("notifications")) {
 					try {
 						await processNotifications();
+						await processChildSafetyReviewEmails();
 					} finally {
 						await releaseLock("notifications");
 					}

@@ -91,6 +91,13 @@ dropped first) in `content_filter_flagged_payload`, never in
 read the table, through `/admin/content-filter/flagged-payloads`, and each
 access writes `platform_audit_log`.
 
+`chat/tools/child-safety-review.ts` checks the full outcome (shadows included) for a
+high-confidence child-safety hit (`childSafetyReview` setting) and, detached,
+calls `openChildSafetyReviewCase` (`packages/db`), which groups hits into one
+open case per organization and may suspend young, low-spend organizations
+(`status: "inactive"`, `blockReason: "child_safety_review"`, rejected by
+`getOrganizationBlockReason`). Other detectors call the same helper.
+
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists, logging retried attempts
 at `warn`. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx

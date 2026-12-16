@@ -323,6 +323,15 @@ export {
 	type EuContentFilterSettingsInput,
 } from "./content-filter.js";
 
+export {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+	childSafetyReviewSettingsSchema,
+	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	isChildSafetyAutoSuspendEligible,
+	type ChildSafetyReviewSettings,
+} from "./child-safety-review.js";
+
 export { FAILURE_LABELS, failureLabel } from "./compliance-failure-labels.js";
 export {
 	ERROR_CLASSIFICATIONS,

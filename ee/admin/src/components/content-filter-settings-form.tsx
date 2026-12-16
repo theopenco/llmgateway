@@ -55,6 +55,68 @@ const BLOCK_GROUP_LABELS: Record<BlockGroup, string> = {
 
 type Scope = ContentFilterSettingsInput["internalScope"];
 
+interface ChildSafetyReviewSettings {
+	enabled: boolean;
+	imageMinorsThreshold: number;
+	openaiMinorsThreshold: number;
+	internalCsamThreshold: number;
+	autoSuspend: boolean;
+	autoSuspendMaxOrgAgeDays: number;
+	autoSuspendMaxLifetimeSpend: number;
+}
+
+type ChildSafetyNumberField = Exclude<
+	keyof ChildSafetyReviewSettings,
+	"enabled" | "autoSuspend"
+>;
+
+const CHILD_SAFETY_FIELDS: {
+	key: ChildSafetyNumberField;
+	label: string;
+	min: number;
+	max: number;
+	step: string;
+	autoSuspend?: true;
+}[] = [
+	{
+		key: "imageMinorsThreshold",
+		label: "Image: OpenAI sexual/minors ≥",
+		min: 0,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "openaiMinorsThreshold",
+		label: "OpenAI sexual/minors ≥ (with internal)",
+		min: 0,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "internalCsamThreshold",
+		label: "and internal csam ≥",
+		min: 0,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "autoSuspendMaxOrgAgeDays",
+		label: "Auto-suspend: org younger than (days)",
+		min: 0,
+		max: 3650,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMaxLifetimeSpend",
+		label: "and lifetime spend below ($)",
+		min: 0,
+		max: Number.MAX_SAFE_INTEGER,
+		step: "1",
+		autoSuspend: true,
+	},
+];
+
 const SCOPE_LABELS: Record<Scope, string> = {
 	full: "Whole conversation",
 	latest_turn: "Latest turn only",
@@ -78,6 +140,7 @@ interface ContentFilterSettingsFormProps {
 		preserveFlaggedPayloads: boolean;
 		preserveFlaggedPayloadsEnterprise: boolean;
 		preserveFlaggedGroups: BlockGroup[];
+		childSafetyReview: ChildSafetyReviewSettings;
 		providers: ContentFilterProvider[];
 	};
 	/**
@@ -146,6 +209,24 @@ export function ContentFilterSettingsForm({
 	const [preserveGroups, setPreserveGroups] = useState<BlockGroup[]>(
 		settings.preserveFlaggedGroups,
 	);
+	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
+		settings.childSafetyReview.enabled,
+	);
+	const [childSafetyAutoSuspend, setChildSafetyAutoSuspend] = useState(
+		settings.childSafetyReview.autoSuspend,
+	);
+	const [childSafetyValues, setChildSafetyValues] = useState<
+		Record<ChildSafetyNumberField, string>
+	>(() => {
+		const review = settings.childSafetyReview;
+		return {
+			imageMinorsThreshold: String(review.imageMinorsThreshold),
+			openaiMinorsThreshold: String(review.openaiMinorsThreshold),
+			internalCsamThreshold: String(review.internalCsamThreshold),
+			autoSuspendMaxOrgAgeDays: String(review.autoSuspendMaxOrgAgeDays),
+			autoSuspendMaxLifetimeSpend: String(review.autoSuspendMaxLifetimeSpend),
+		};
+	});
 	const [providerIds, setProviderIds] = useState<string[]>(() =>
 		settings.providers.filter((p) => p.enabled).map((p) => p.id),
 	);
@@ -228,6 +309,23 @@ export function ContentFilterSettingsForm({
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
+		const childSafetyNumbers = {} as Record<ChildSafetyNumberField, number>;
+		for (const field of CHILD_SAFETY_FIELDS) {
+			const raw = childSafetyValues[field.key];
+			const value = Number(raw);
+			if (
+				raw.trim() === "" ||
+				!Number.isFinite(value) ||
+				value < field.min ||
+				value > field.max ||
+				(field.step === "1" && !Number.isInteger(value))
+			) {
+				mutation.reset();
+				setValidationError(`Invalid child-safety review value: ${field.label}`);
+				return;
+			}
+			childSafetyNumbers[field.key] = value;
+		}
 		const savedEnforceEnterprise = anyEnforced && enforceEnterprise;
 		const shared = {
 			enabled,
@@ -266,6 +364,11 @@ export function ContentFilterSettingsForm({
 					preserveFlaggedPayloadsEnterprise:
 						preserveFlaggedPayloads && preserveEnterprise,
 					preserveFlaggedGroups: preserveGroups,
+					childSafetyReview: {
+						enabled: childSafetyEnabled,
+						autoSuspend: childSafetyAutoSuspend,
+						...childSafetyNumbers,
+					},
 				},
 			},
 			options,
@@ -500,6 +603,91 @@ export function ContentFilterSettingsForm({
 								Turn it on only where their agreement permits it.
 							</p>
 						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-child-safety-review"
+							checked={childSafetyEnabled}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setChildSafetyEnabled(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-child-safety-review">
+								Open child-safety review cases
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								A high-confidence hit opens a priority case for the organization
+								and alerts reviewers: an image OpenAI scores sexual/minors at
+								the image threshold, or OpenAI sexual/minors and the internal
+								classifier&apos;s csam both at theirs on the same request (needs
+								both classifiers, one as a shadow). Text flagged by one
+								classifier alone never qualifies.{" "}
+								<Link
+									href="/content-filter/child-safety-review"
+									className="underline"
+								>
+									Review queue
+								</Link>
+								.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3 pl-12">
+						<Switch
+							id="content-filter-child-safety-auto-suspend"
+							checked={childSafetyAutoSuspend}
+							disabled={pending || readOnly || !childSafetyEnabled}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setChildSafetyAutoSuspend(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-child-safety-auto-suspend">
+								Suspend new organizations pending review
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Suspends young, low-spend organizations at once (below both
+								limits). Older or higher-spend and enterprise organizations are
+								only queued, so one request cannot take down an established
+								account.
+							</p>
+						</div>
+					</div>
+
+					<div className="grid gap-3 pl-12 sm:grid-cols-2 lg:grid-cols-3">
+						{CHILD_SAFETY_FIELDS.map((field) => (
+							<div key={field.key} className="space-y-1">
+								<Label htmlFor={`content-filter-child-safety-${field.key}`}>
+									{field.label}
+								</Label>
+								<Input
+									id={`content-filter-child-safety-${field.key}`}
+									type="number"
+									min={field.min}
+									step={field.step}
+									value={childSafetyValues[field.key]}
+									disabled={
+										pending ||
+										readOnly ||
+										!childSafetyEnabled ||
+										(field.autoSuspend === true && !childSafetyAutoSuspend)
+									}
+									onChange={(event) => {
+										setSaved(false);
+										setChildSafetyValues((current) => ({
+											...current,
+											[field.key]: event.target.value,
+										}));
+									}}
+								/>
+							</div>
+						))}
 					</div>
 
 					<div className="space-y-2">

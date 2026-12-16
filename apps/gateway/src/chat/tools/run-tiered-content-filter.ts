@@ -2,6 +2,7 @@ import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
+import { reviewChildSafetyHit } from "./child-safety-review.js";
 import {
 	evaluateContentFilterWithClassifiers,
 	isDecidingClassifierAvailable,
@@ -112,15 +113,27 @@ export async function startTieredContentFilter(
 			}),
 		);
 
-	if (plan.enforce) {
-		const outcome = await run(options.signal);
-		return {
-			outcome,
-			pending:
-				outcome && shadows ? track(Promise.resolve(outcome), outcome) : null,
-		};
-	}
-	return { outcome: null, pending: track(run(undefined)) };
+	const started: StartedTieredContentFilter = plan.enforce
+		? await run(options.signal).then((outcome) => ({
+				outcome,
+				pending:
+					outcome && shadows ? track(Promise.resolve(outcome), outcome) : null,
+			}))
+		: { outcome: null, pending: track(run(undefined)) };
+
+	// Shadow verdicts count too: a hit can need two classifiers to agree.
+	// `pending` never rejects.
+	void (started.pending ?? Promise.resolve(started.outcome)).then((outcome) => {
+		if (outcome) {
+			reviewChildSafetyHit({
+				plan,
+				checks: outcome.results,
+				context,
+				origin: options.origin,
+			});
+		}
+	});
+	return started;
 }
 
 /** Raw moderation responses to store on the log, or null when there are none. */
