@@ -8,6 +8,12 @@ import {
 	adjustOrgSpend,
 	managedCredentialOptions,
 	readProviderKey,
+	resolvePinnedVideoEnvCredential,
+	videoCredentialBinding,
+	matchesVideoCredential,
+	videoEnvSources,
+	storedVideoEnvSources,
+	recordVideoJobSpend,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
@@ -34,7 +40,6 @@ import {
 import { logger } from "@llmgateway/logger";
 import {
 	type EnvVarVariant,
-	getOrganizationEnvVariant,
 	getProviderEnvConfig,
 	getProviderEnvValue,
 	getProviderEnvVar,
@@ -47,6 +52,7 @@ import {
 	resolveVertexTokenType,
 	type VertexTokenType,
 	type ModelDefinition,
+	getOrganizationEnvVariant,
 } from "@llmgateway/models";
 import {
 	buildGatewayVideoLogContentUrl,
@@ -56,6 +62,7 @@ import {
 	isProviderUrlGuardEnabled,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
+import { getLicensedOrganizationEnvVariant } from "@llmgateway/shared/enterprise-license";
 import {
 	createSignedGcsReadUrl,
 	getVideoStorageExpiryDate,
@@ -346,16 +353,20 @@ async function resolveVideoProviderContext(
 ): Promise<ResolvedVideoProviderContext> {
 	const providerId = job.usedProvider as Provider;
 	const defaultBaseUrl = getDefaultVideoProviderBaseUrl(providerId);
+	const binding = videoCredentialBinding(job);
 
 	if (job.usedMode === "api-keys") {
 		let providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
-		if (providerId === "fal-ai") {
+		if (providerId === "fal-ai" || binding) {
 			if (!job.providerKeyId) {
-				throw new Error("The creating fal credential is missing from this job");
+				throw new Error(
+					`The creating ${providerId} credential is missing from this job`,
+				);
 			}
 			providerKey = await db.query.providerKey.findFirst({
 				where: {
 					id: { eq: job.providerKeyId },
+					managed: { eq: false },
 					organizationId: { eq: job.organizationId },
 					provider: { eq: job.usedProvider },
 					status: { in: ["active", "pending_deletion"] },
@@ -393,10 +404,23 @@ async function resolveVideoProviderContext(
 			throw new Error(`No base URL set for provider: ${job.usedProvider}`);
 		}
 
+		const token = readProviderKey(providerKey);
+		if (
+			binding &&
+			!matchesVideoCredential(
+				binding.pin,
+				providerId,
+				baseUrl,
+				token,
+				providerKey.id,
+			)
+		) {
+			throw new Error("The credential that created this video is unavailable");
+		}
 		return {
 			baseUrl,
 			tenantControlled: Boolean(providerKey.baseUrl),
-			token: readProviderKey(providerKey),
+			token,
 			vertexTokenType: isGoogleVertexVideoProvider(providerId)
 				? resolveVertexTokenType(
 						"google-vertex",
@@ -424,10 +448,24 @@ async function resolveVideoProviderContext(
 		if (!baseUrl) {
 			throw new Error(`No base URL set for provider: ${job.usedProvider}`);
 		}
+		const token = readProviderKey(managedKey);
+		if (
+			binding &&
+			(managedKey.provider !== providerId ||
+				!matchesVideoCredential(
+					binding.pin,
+					providerId,
+					baseUrl,
+					token,
+					managedKey.id,
+				))
+		) {
+			throw new Error("The credential that created this video is unavailable");
+		}
 		return {
 			baseUrl,
 			tenantControlled: false,
-			token: readProviderKey(managedKey),
+			token,
 			vertexTokenType: isGoogleVertexVideoProvider(providerId)
 				? resolveVertexTokenType(
 						"google-vertex",
@@ -439,19 +477,41 @@ async function resolveVideoProviderContext(
 		};
 	}
 
-	// Env credentials are re-resolved with the org's variant so an
-	// enterprise/plan org's job created with a variant override is polled with it.
-	const organization = await db.query.organization.findFirst({
-		where: {
-			id: { eq: job.organizationId },
-		},
-	});
-	const envVariant = getOrganizationEnvVariant(organization);
+	const savedSources = storedVideoEnvSources(job);
+	const organizationVariant = binding
+		? getLicensedOrganizationEnvVariant
+		: getOrganizationEnvVariant;
+	const sources =
+		savedSources ??
+		videoEnvSources(
+			providerId,
+			organizationVariant(
+				await db.query.organization.findFirst({
+					where: { id: { eq: job.organizationId } },
+				}),
+			),
+		);
 
+	if (binding) {
+		const pinned = resolvePinnedVideoEnvCredential(
+			providerId,
+			sources,
+			defaultBaseUrl,
+			binding.pin,
+		);
+		if (!pinned) {
+			throw new Error("The credential that created this video is unavailable");
+		}
+		return {
+			token: pinned.token,
+			baseUrl: pinned.baseUrl,
+			tenantControlled: false,
+		};
+	}
 	const token = resolveProviderEnvToken(
 		providerId,
 		job.providerConfigIndex,
-		envVariant,
+		sources.apiKey,
 	);
 	const baseUrl =
 		getProviderEnvValue(
@@ -459,7 +519,7 @@ async function resolveVideoProviderContext(
 			"baseUrl",
 			job.providerConfigIndex ?? undefined,
 			undefined,
-			envVariant,
+			sources.baseUrl,
 		) ?? defaultBaseUrl;
 	if (!baseUrl) {
 		throw new Error(`No base URL set for provider: ${job.usedProvider}`);
@@ -475,7 +535,7 @@ async function resolveVideoProviderContext(
 					undefined,
 					job.providerConfigIndex ?? undefined,
 					false,
-					envVariant,
+					sources.tokenType,
 				)
 			: undefined,
 	};
@@ -1847,11 +1907,26 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 				!claimedJob.endCustomerWalletId
 			) {
 				const billedVideoCost = getVideoBilledCost(claimedJob);
-				const reservedSpendUsd = getVideoReservedSpendUsd(claimedJob);
-				await adjustOrgSpend(
-					claimedJob.organizationId,
-					Number((billedVideoCost - reservedSpendUsd).toFixed(6)),
-				);
+				const metadata = claimedJob.upstreamCreateResponse as Record<
+					string,
+					unknown
+				> | null;
+				if (
+					metadata?.llmgateway_video_spend_tracking === true &&
+					typeof metadata.llmgateway_reserved_spend_usd === "number"
+				) {
+					await recordVideoJobSpend(
+						claimedJob,
+						metadata.llmgateway_reserved_spend_usd,
+						billedVideoCost,
+					);
+				} else {
+					const reservedSpendUsd = getVideoReservedSpendUsd(claimedJob);
+					await adjustOrgSpend(
+						claimedJob.organizationId,
+						Number((billedVideoCost - reservedSpendUsd).toFixed(6)),
+					);
+				}
 			}
 		}
 	}

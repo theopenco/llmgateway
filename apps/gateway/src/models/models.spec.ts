@@ -1022,6 +1022,32 @@ describe("Models API", () => {
 		}
 	});
 
+	test("GET /v1/models exposes Kling 4.5 Preview frame, draft and audio constraints", async () => {
+		const res = await app.request("/v1/models");
+		expect(res.status).toBe(200);
+		const { data } = (await res.json()) as ListModelsResponse;
+		expect(
+			data.find((model) => model.id === "kling-v4-5-preview"),
+		).toMatchObject({
+			architecture: {
+				input_modalities: ["text", "image"],
+				output_modalities: ["video"],
+			},
+			per_request_limits: { max_video_duration_seconds: "45" },
+			providers: [
+				{
+					providerId: "atlascloud",
+					supports_video_start_frame: true,
+					supports_video_end_frame: true,
+					supports_video_draft: true,
+					supportsVideoAudio: true,
+					supportsVideoWithoutAudio: false,
+					max_input_images: 0,
+				},
+			],
+		});
+	});
+
 	test("GET /v1/models should include proper output modalities for Veo 3.1 preview models", async () => {
 		const res = await app.request("/v1/models?include_deactivated=true");
 		expect(res.status).toBe(200);

@@ -1,18 +1,17 @@
 "use client";
 
 import { AlertCircle, Download, Film } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
 import { memo, useEffect, useState, useCallback, useRef } from "react";
 
+import {
+	VideoDraftAction,
+	type DraftRender,
+} from "@/components/playground/video-draft-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-	videoStudioSuggestions,
-	sampleSuggestions,
-} from "@/lib/hero-suggestions";
-import { downloadVideo } from "@/lib/video-gen";
+import { downloadVideo, isKling45Preview } from "@/lib/video-gen";
 
 import type { VideoGalleryItem } from "@/lib/video-gen";
 
@@ -48,7 +47,9 @@ function formatTimeUntilExpiry(expiresAt: number): string {
 interface VideoGalleryProps {
 	items: VideoGalleryItem[];
 	comparisonMode: boolean;
-	onSuggestionClick?: (prompt: string) => void;
+	projectId?: string;
+	busy: boolean;
+	onRender: (draft: DraftRender) => void;
 }
 
 // A job that just finished in this session can take a moment to become
@@ -204,60 +205,6 @@ function VideoProgress({
 					</p>
 				</div>
 			</div>
-		</div>
-	);
-}
-
-function EmptyState({
-	onSuggestionClick,
-}: {
-	onSuggestionClick?: (prompt: string) => void;
-}) {
-	const [suggestions, setSuggestions] = useState<readonly string[] | null>(
-		null,
-	);
-	useEffect(
-		() => setSuggestions(sampleSuggestions(videoStudioSuggestions, 6)),
-		[],
-	);
-
-	return (
-		<div className="flex flex-col items-center justify-center py-20 text-center">
-			<Film className="h-16 w-16 text-muted-foreground/30 mb-6" />
-			<h3 className="text-lg font-medium mb-2">No videos yet</h3>
-			<p className="text-sm text-muted-foreground mb-8 max-w-md">
-				Describe the video you want to create and click Generate to get started.
-			</p>
-			<AnimatePresence>
-				{suggestions ? (
-					<motion.div
-						key="suggestions"
-						initial={{ opacity: 0 }}
-						animate={{ opacity: 1 }}
-						exit={{ opacity: 0 }}
-						transition={{ duration: 0.07, ease: "easeOut" }}
-						className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-2xl w-full"
-					>
-						{suggestions.map((s, index) => (
-							<motion.button
-								key={s}
-								type="button"
-								initial={{ opacity: 0, y: -6 }}
-								animate={{ opacity: 1, y: 0 }}
-								transition={{
-									duration: 0.12,
-									delay: index * 0.025,
-									ease: "easeOut",
-								}}
-								onClick={() => onSuggestionClick?.(s)}
-								className="rounded-md border px-4 py-3 text-left text-sm hover:bg-muted/60 transition-colors"
-							>
-								{s}
-							</motion.button>
-						))}
-					</motion.div>
-				) : null}
-			</AnimatePresence>
 		</div>
 	);
 }
@@ -437,12 +384,10 @@ function ComparisonModeItem({ item }: { item: VideoGalleryItem }) {
 export function VideoGallery({
 	items,
 	comparisonMode,
-	onSuggestionClick,
+	projectId,
+	busy,
+	onRender,
 }: VideoGalleryProps) {
-	if (items.length === 0) {
-		return <EmptyState onSuggestionClick={onSuggestionClick} />;
-	}
-
 	return (
 		<div className="space-y-8">
 			{items.map((item) => (
@@ -452,6 +397,26 @@ export function VideoGallery({
 					) : (
 						<SingleModeItem item={item} />
 					)}
+					{projectId &&
+						item.models.map((model) => {
+							const jobId = model.job?.id ?? model.jobId;
+							return jobId &&
+								model.videoUrl &&
+								!model.isLoading &&
+								!model.error &&
+								isKling45Preview(model.modelId) ? (
+								<div key={jobId} className="mt-3">
+									<VideoDraftAction
+										modelId={model.modelId}
+										jobId={jobId}
+										prompt={item.prompt}
+										projectId={projectId}
+										disabled={busy}
+										onRender={onRender}
+									/>
+								</div>
+							) : null;
+						})}
 				</div>
 			))}
 		</div>
