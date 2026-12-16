@@ -64,7 +64,7 @@ export function ChildSafetyReviewDecisionForm({
 	return (
 		<div className="flex flex-col gap-3">
 			<Label htmlFor="child-safety-review-note">
-				Reviewer note{status === "open" ? " (required to dismiss)" : ""}
+				Reviewer note (required to {status === "open" ? "dismiss" : "restore"})
 			</Label>
 			<Textarea
 				id="child-safety-review-note"
@@ -101,13 +101,8 @@ export function ChildSafetyReviewDecisionForm({
 				) : (
 					<Button
 						variant="outline"
-						disabled={pending}
-						onClick={() =>
-							restore.mutate({
-								params,
-								body: trimmed ? { note: trimmed } : {},
-							})
-						}
+						disabled={pending || trimmed === ""}
+						onClick={() => restore.mutate({ params, body: { note: trimmed } })}
 					>
 						Restore organization
 					</Button>

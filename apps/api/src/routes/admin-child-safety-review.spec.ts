@@ -125,6 +125,9 @@ describe("admin child-safety review", () => {
 			(await request(`${BASE}/${caseId}/suspend`, "POST", {})).status,
 		).toBe(409);
 
+		expect(
+			(await request(`${BASE}/${caseId}/restore`, "POST", {})).status,
+		).toBe(400);
 		const restored = await request(`${BASE}/${caseId}/restore`, "POST", {
 			note: "Appeal accepted",
 		});
@@ -193,6 +196,19 @@ describe("admin child-safety review", () => {
 			{ autoSuspend: true },
 		);
 		await request(`${BASE}/${caseId}/dismiss`, "POST", { note: "Benign" });
+		const next = await openChildSafetyReviewCase(evidence("req-2", 0.95), {
+			autoSuspend: true,
+		});
+		expect(next.suspended).toBe(false);
+		expect((await organization())?.status).toBe("active");
+	});
+
+	test("a recent restore stops later hits from auto-suspending", async () => {
+		const { caseId } = await openChildSafetyReviewCase(evidence("req-1", 0.95));
+		await request(`${BASE}/${caseId}/suspend`, "POST", {});
+		await request(`${BASE}/${caseId}/restore`, "POST", {
+			note: "Appeal accepted",
+		});
 		const next = await openChildSafetyReviewCase(evidence("req-2", 0.95), {
 			autoSuspend: true,
 		});

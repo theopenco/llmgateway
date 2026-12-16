@@ -19,8 +19,9 @@ import type {
 
 const RESOURCE_TYPE = "child_safety_review_case";
 
-// A reviewer's dismissal stands this long: later hits queue, never suspend.
-const DISMISSAL_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+// A reviewer's dismissal or restore stands this long: later hits queue,
+// never suspend.
+const REVIEW_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 
 type Executor = Pick<typeof db, "insert" | "update" | "select">;
 
@@ -121,7 +122,22 @@ async function isHeldByAnotherCase(
 	return rows.length > 0;
 }
 
-async function wasRecentlyDismissed(
+/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
+/**
+ * Lock the organization row: serializes an automatic suspension against a
+ * reviewer's decision, so each sees the other's committed result.
+ */
+async function lockOrganization(
+	executor: Executor,
+	organizationId: string,
+): Promise<void> {
+	await executor
+		.select({ id: organization.id })
+		.from(organization)
+		.where(eq(organization.id, organizationId))
+		.for("update");
+}
+async function wasRecentlyCleared(
 	executor: Executor,
 	organizationId: string,
 	now: Date,
@@ -133,8 +149,8 @@ async function wasRecentlyDismissed(
 		.where(
 			and(
 				eq(c.organizationId, organizationId),
-				eq(c.status, "dismissed"),
-				gt(c.resolvedAt, new Date(now.getTime() - DISMISSAL_GRACE_MS)),
+				inArray(c.status, ["dismissed", "restored"]),
+				gt(c.resolvedAt, new Date(now.getTime() - REVIEW_GRACE_MS)),
 			),
 		)
 		.limit(1);
@@ -231,9 +247,13 @@ export async function openChildSafetyReviewCase(
 		}
 
 		let suspended = false;
+		if (options.autoSuspend) {
+			// Locked first, so a dismiss or restore in flight is seen.
+			await lockOrganization(tx, evidence.organizationId);
+		}
 		if (
 			options.autoSuspend &&
-			!(await wasRecentlyDismissed(tx, evidence.organizationId, now))
+			!(await wasRecentlyCleared(tx, evidence.organizationId, now))
 		) {
 			suspended = await suspendOrganization(tx, evidence.organizationId);
 			if (suspended) {
@@ -319,6 +339,7 @@ export async function decideChildSafetyReviewCase(
 				`Case is ${existing.status}, expected ${rule.from}`,
 			);
 		}
+		await lockOrganization(tx, existing.organizationId);
 		// Lift only a suspension this case set, and only when no other case
 		// holds one.
 		let organizationChanged = false;

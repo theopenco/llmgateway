@@ -286,7 +286,8 @@ const decisions = {
 		description: "Dismissed; an automatic suspension is lifted.",
 	},
 	restore: {
-		note: z.string().trim().max(2000).optional(),
+		// Lifting a confirmed suspension is audited with its reason.
+		note: z.string().trim().min(1).max(2000),
 		description: "Suspension lifted.",
 	},
 } as const;
