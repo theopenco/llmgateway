@@ -8137,8 +8137,13 @@ chat.openapi(completions, async (c) => {
 		return await _insertLog(
 			{
 				...logData,
+				// Debug payloads carry the same images; they are dropped.
 				...(redactFlaggedImages
-					? { messages: redactImages(logData.messages as BaseMessage[]) }
+					? {
+							messages: redactImages(logData.messages as BaseMessage[]),
+							rawRequest: null,
+							upstreamRequest: null,
+						}
 					: {}),
 				sessionId: logData.sessionId ?? sessionId ?? null,
 				apiOrigin: logData.apiOrigin ?? apiOrigin,
@@ -8562,12 +8567,23 @@ chat.openapi(completions, async (c) => {
 		hasFunctionTools: tools?.some((tool) => tool.type === "function") === true,
 		zeroDataRetentionEnabled: zeroDataRetentionEnabled || sponsoredOnboarding,
 	});
+	// A cached generated image would skip the output screen, so image models
+	// are not cached while image safety is on.
+	const screensGeneratedImages =
+		(isImageGeneration ||
+			((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+				"image",
+			) === true) &&
+		isImageSafetyActive(
+			imageSafetySettings ?? (await getContentFilterSettings()),
+		);
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
 		noCache ||
 		zeroDataRetentionEnabled ||
 		sharedSessionsConfig !== null ||
+		screensGeneratedImages ||
 		isEuGatewayMode()
 			? false
 			: projectCachingEnabled;
@@ -9200,7 +9216,10 @@ chat.openapi(completions, async (c) => {
 
 	// Check if streaming is requested and if the model/provider combination supports it
 	// For image generation models, we'll fake streaming by converting the response
-	const fakeStreamingForImageGen = stream && isImageGeneration;
+	// While image safety is on, any model that can return images answers in
+	// one piece, so its images are screened before the client sees them.
+	const fakeStreamingForImageGen =
+		stream && (isImageGeneration || screensGeneratedImages);
 	const streamingSupport =
 		getUsedProviderMapping()?.streaming ??
 		getModelStreamingSupport(usedInternalModel, usedProvider, usedRegion);
@@ -17048,7 +17067,13 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	if (cachingEnabled && cacheKey && !stream && !failedResponse) {
+	if (
+		cachingEnabled &&
+		cacheKey &&
+		!stream &&
+		!failedResponse &&
+		!generatedImagesWithheld
+	) {
 		await setCache(
 			cacheKey,
 			stripRequestScopedMetadataFromOpenAiResponse(transformedResponse),

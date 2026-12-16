@@ -430,10 +430,23 @@ function findingScore(result: ImageSafetyOutcome): number {
  * detached. Auto-suspension follows the existing child-safety rules.
  */
 function recordImageSafetyFinding(
-	result: ScanResult,
+	scanned: ScanResult,
 	options: Parameters<typeof startImageSafetyScan>[0],
 ): void {
 	const { context, origin, settings, organization } = options;
+	// Verdict indices follow the preserved messages, where screened images
+	// (e.g. generated ones) come after the request's own.
+	const offset = options.preserveMessages
+		? listRequestImages(options.preserveMessages).length -
+			listRequestImages(options.messages).length
+		: 0;
+	const result: ScanResult = {
+		...scanned,
+		images: scanned.images.map((image) => ({
+			...image,
+			index: image.index + offset,
+		})),
+	};
 	logger.warn("image_safety_finding", {
 		requestId: context.requestId,
 		organizationId: context.organizationId,

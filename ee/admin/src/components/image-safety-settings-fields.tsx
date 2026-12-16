@@ -85,7 +85,7 @@ export function ImageSafetySettingsFields({
 				disabled={disabled}
 				onChange={(enabled) => set({ enabled })}
 				label="Screen images"
-				description="Every request with images is screened, not a sample. A finding opens a child-safety review case and keeps the request with its images, encrypted."
+				description="Every request with images is screened, not a sample, and so are generated images. A finding opens a child-safety review case if review cases are on, and keeps the request with its images, encrypted, if flagged payloads and image keeping are on. The EU gateway records neither."
 			/>
 
 			<SwitchRow

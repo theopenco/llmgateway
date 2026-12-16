@@ -295,6 +295,11 @@ export function ContentFilterSettingsForm({
 	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
 		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
 	);
+	// Last saved threshold, kept by a save while the field is disabled even
+	// before the page refreshes.
+	const [savedImagesMinorsThreshold, setSavedImagesMinorsThreshold] = useState(
+		settings.preserveImagesMinorsThreshold,
+	);
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,
 	);
@@ -420,7 +425,7 @@ export function ContentFilterSettingsForm({
 		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
 		const preserveImagesMinorsThreshold = imagesThresholdEditable
 			? Number(imagesMinorsThreshold)
-			: settings.preserveImagesMinorsThreshold;
+			: savedImagesMinorsThreshold;
 		if (
 			!eu &&
 			imagesThresholdEditable &&
@@ -509,6 +514,7 @@ export function ContentFilterSettingsForm({
 			onSuccess: () => {
 				setEnforceEnterprise(savedEnforceEnterprise);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
+				setSavedImagesMinorsThreshold(preserveImagesMinorsThreshold);
 				setSaved(true);
 				router.refresh();
 			},
