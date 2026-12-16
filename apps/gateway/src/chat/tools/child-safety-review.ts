@@ -1,0 +1,239 @@
+import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { loadOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
+import { trackPendingWork } from "@/lib/pending-work.js";
+
+import { db, openChildSafetyReviewCase } from "@llmgateway/db";
+import { logger, toError } from "@llmgateway/logger";
+import {
+	CONTENT_FILTER_CSAM_CATEGORY,
+	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	getContentFilterRuleGroup,
+	INTERNAL_CLASSIFIER_MODEL,
+	isChildSafetyAutoSuspendEligible,
+} from "@llmgateway/shared";
+
+import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
+import type { FlaggedPayloadOrigin } from "./flagged-payload.js";
+import type { GatewayContentFilterContext } from "./openai-content-filter.js";
+import type { TieredContentFilterPlan } from "./tiered-content-filter.js";
+import type { ChildSafetyReviewSettings } from "@llmgateway/shared";
+
+export interface ChildSafetyHit {
+	trigger: "image_minors" | "minors_and_csam";
+	/** The score that decided: the image score, or the lower of the pair. */
+	score: number;
+	openaiMinorsScore: number;
+	openaiImageMinorsScore: number | null;
+	internalCsamScore: number | null;
+}
+
+function minorsScore(result: { category_scores?: Record<string, number> }) {
+	const score = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
+	return typeof score === "number" && Number.isFinite(score) ? score : 0;
+}
+
+/**
+ * Internal classifier `csam` score of one raw verdict: its harm score when it
+ * blocked on a child-safety rule, else 0. Its tags all fire together on a
+ * block, so only the rules count.
+ */
+function internalCsamScore(verdict: Record<string, unknown>): number {
+	if (verdict.block !== true || !Array.isArray(verdict.reasons)) {
+		return 0;
+	}
+	const csam = verdict.reasons.some(
+		(rule) =>
+			typeof rule === "string" && getContentFilterRuleGroup(rule) === "csam",
+	);
+	if (!csam) {
+		return 0;
+	}
+	return typeof verdict.score === "number" && Number.isFinite(verdict.score)
+		? verdict.score
+		: 1;
+}
+
+/**
+ * Whether a request's classifier results, deciding and shadow, are a
+ * high-confidence child-safety hit: an image OpenAI scores `sexual/minors` at
+ * or above `imageMinorsThreshold`, or OpenAI `sexual/minors` and the internal
+ * classifier's `csam` both at or above their thresholds. Text flagged by one
+ * classifier alone never is.
+ */
+export function detectChildSafetyHit(
+	checks: ContentFilterCheckResult[],
+	settings: ChildSafetyReviewSettings,
+): ChildSafetyHit | null {
+	let openai = 0;
+	let openaiImage: number | null = null;
+	let internal: number | null = null;
+	for (const check of checks) {
+		for (const result of check.results) {
+			// Text-only classifiers delegate images to OpenAI moderation.
+			const fromOpenAI =
+				check.classifier === "openai" || result.input_type === "image";
+			if (!fromOpenAI) {
+				continue;
+			}
+			const score = minorsScore(result);
+			openai = Math.max(openai, score);
+			if (result.input_type === "image") {
+				openaiImage = Math.max(openaiImage ?? 0, score);
+			}
+		}
+		if (check.classifier !== "internal") {
+			continue;
+		}
+		for (const response of check.responses) {
+			if (response.model !== INTERNAL_CLASSIFIER_MODEL) {
+				continue;
+			}
+			for (const verdict of response.results ?? []) {
+				internal = Math.max(internal ?? 0, internalCsamScore(verdict));
+			}
+		}
+	}
+	const scores = {
+		openaiMinorsScore: openai,
+		openaiImageMinorsScore: openaiImage,
+		internalCsamScore: internal,
+	};
+	// Only an image that was actually scored can be an image hit.
+	if (openaiImage !== null && openaiImage >= settings.imageMinorsThreshold) {
+		return { trigger: "image_minors", score: openaiImage, ...scores };
+	}
+	if (
+		internal !== null &&
+		openai >= settings.openaiMinorsThreshold &&
+		internal >= settings.internalCsamThreshold
+	) {
+		return {
+			trigger: "minors_and_csam",
+			score: Math.min(openai, internal),
+			...scores,
+		};
+	}
+	return null;
+}
+
+async function isAutoSuspendEligible(
+	organizationId: string,
+	settings: ChildSafetyReviewSettings,
+): Promise<boolean> {
+	if (!settings.autoSuspend) {
+		return false;
+	}
+	const organization = await db.query.organization.findFirst({
+		columns: { createdAt: true, plan: true },
+		where: { id: { eq: organizationId } },
+	});
+	if (!organization || organization.plan === "enterprise") {
+		return false;
+	}
+	let lifetimeSpend: number;
+	try {
+		lifetimeSpend = await loadOrganizationLifetimeSpend(organizationId);
+	} catch (error) {
+		// Unknown spend: queue for review only, never suspend on a guess.
+		logger.warn("Child-safety auto-suspend skipped: spend lookup failed", {
+			organizationId,
+			error: toError(error),
+		});
+		return false;
+	}
+	return isChildSafetyAutoSuspendEligible(
+		settings,
+		organization,
+		lifetimeSpend,
+	);
+}
+
+const RETRY_DELAY_MS = 1_000;
+
+async function recordHit(
+	hit: ChildSafetyHit,
+	options: ReviewChildSafetyOptions,
+	settings: ChildSafetyReviewSettings,
+): Promise<void> {
+	const { context, origin, plan } = options;
+	const autoSuspend = await isAutoSuspendEligible(
+		context.organizationId,
+		settings,
+	);
+	const evidence = {
+		organizationId: context.organizationId,
+		source: "content_filter",
+		trigger: hit.trigger,
+		requestId: context.requestId,
+		projectId: context.projectId,
+		apiKeyId: context.apiKeyId,
+		endpoint: origin.endpoint,
+		provider: plan.provider,
+		model: origin.model ?? null,
+		score: hit.score,
+		details: {
+			openaiMinorsScore: hit.openaiMinorsScore,
+			openaiImageMinorsScore: hit.openaiImageMinorsScore,
+			internalCsamScore: hit.internalCsamScore,
+			classifier: plan.classifier,
+		},
+	};
+	let result;
+	try {
+		result = await openChildSafetyReviewCase(evidence, { autoSuspend });
+	} catch (error) {
+		// One retry: the case must not be lost to a transient database error.
+		logger.warn("Retrying child-safety review case", {
+			requestId: context.requestId,
+			error: toError(error),
+		});
+		await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+		result = await openChildSafetyReviewCase(evidence, { autoSuspend });
+	}
+	logger.warn("child_safety_review_hit", {
+		requestId: context.requestId,
+		organizationId: context.organizationId,
+		trigger: hit.trigger,
+		score: hit.score,
+		caseId: result.caseId,
+		caseCreated: result.created,
+		suspended: result.suspended,
+	});
+}
+
+export interface ReviewChildSafetyOptions {
+	plan: TieredContentFilterPlan;
+	checks: ContentFilterCheckResult[];
+	context: GatewayContentFilterContext;
+	origin: FlaggedPayloadOrigin;
+}
+
+/**
+ * Open or extend the organization's child-safety review case when the
+ * request is a high-confidence hit. Detached from the request and tracked for
+ * graceful shutdown; a failure is logged and never affects the response.
+ */
+export function reviewChildSafetyHit(options: ReviewChildSafetyOptions): void {
+	// The EU gateway runs no OpenAI moderation and writes no case data.
+	if (isEuGatewayMode()) {
+		return;
+	}
+	const settings =
+		options.plan.childSafetyReview ?? DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS;
+	if (!settings.enabled) {
+		return;
+	}
+	const hit = detectChildSafetyHit(options.checks, settings);
+	if (!hit) {
+		return;
+	}
+	void trackPendingWork(
+		recordHit(hit, options, settings).catch((error: unknown) => {
+			logger.error("Failed to open child-safety review case", toError(error), {
+				requestId: options.context.requestId,
+				organizationId: options.context.organizationId,
+				trigger: hit.trigger,
+			});
+		}),
+	);
+}

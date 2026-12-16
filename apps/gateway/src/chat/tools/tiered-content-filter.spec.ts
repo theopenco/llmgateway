@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
+	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
@@ -151,6 +152,7 @@ describe("resolveTieredContentFilterPlan", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
 		});
 	});
 

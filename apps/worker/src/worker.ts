@@ -86,6 +86,7 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
@@ -4105,6 +4106,13 @@ async function runNotificationsLoop() {
 			try {
 				if (await acquireLock("notifications")) {
 					try {
+						// Priority alerts must not wait on a failing notifications pass.
+						await processChildSafetyReviewEmails().catch((error: unknown) => {
+							logger.error(
+								"Error sending child-safety review emails",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						});
 						await processNotifications();
 					} finally {
 						await releaseLock("notifications");
