@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
@@ -23,9 +25,20 @@ const JOB_TTL = 30 * DAY_SECONDS;
 const MAX_PAGE = 20;
 const endpoint = "fine_tuning/jobs";
 const jobId = z.string().regex(/^ftjob-[a-zA-Z0-9_-]{1,128}$/);
+const cursor = z.union([jobId, z.string().regex(/^ftcursor-[a-f0-9-]{36}$/)]);
+const MAX_SCAN_PAGES = 4;
+const providerPage = z.object({
+	object: z.literal("list"),
+	data: z.array(z.looseObject({ id: jobId })).max(MAX_PAGE + 1),
+	has_more: z.boolean().optional(),
+});
+const submission = z.object({
+	llmgateway_scope: z.string(),
+	llmgateway_submission: z.uuid(),
+});
 export const jobParams = z.object({ fine_tuning_job_id: jobId });
 export const listParams = z.strictObject({
-	after: jobId.optional(),
+	after: cursor.optional(),
 	limit: z.coerce.number().int().min(1).max(MAX_PAGE).default(10),
 });
 export const createParams = z.strictObject({
@@ -84,13 +97,38 @@ export const listSchema = z.object({
 	data: z.array(jobSchema),
 	has_more: z.boolean(),
 	first_id: jobId.nullable(),
-	last_id: jobId.nullable(),
+	last_id: cursor.nullable(),
 });
 
 type Job = z.infer<typeof upstreamJob>;
 
 function inputPin(job: Pick<Job, "training_file" | "validation_file">) {
 	return JSON.stringify([job.training_file, job.validation_file]);
+}
+
+function reservationKey(access: TrainingAccess, trainingFile: string) {
+	return resourceKey(access, `used:${publicFileId(trainingFile)}`);
+}
+
+// Consume the reservation once, preserving its original expiry even on late recovery.
+async function pinSubmission(access: TrainingAccess, job: Job, nonce: string) {
+	const pin = inputPin(job);
+	const result = await storageRedisClient.eval(
+		`local existing = redis.call('GET', KEYS[2])
+		if existing then return existing == ARGV[2] and 1 or 0 end
+		if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+		local ttl = redis.call('PTTL', KEYS[1])
+		if ttl <= 0 then return 0 end
+		redis.call('SET', KEYS[2], ARGV[2], 'PX', ttl)
+		redis.call('SET', KEYS[1], '1', 'KEEPTTL')
+		return 1`,
+		2,
+		reservationKey(access, job.training_file),
+		resourceKey(access, job.id),
+		`${nonce}:${pin}`,
+		pin,
+	);
+	return result === 1;
 }
 
 function publicJob(
@@ -144,11 +182,13 @@ export async function createJob(
 	};
 	await reserveSubmission(access, "create");
 	// Never retry an ambiguous POST: the provider may already be training.
+	const nonce = randomUUID();
+	const pin = inputPin(files);
 	const claimed = await storageRedisClient.set(
-		resourceKey(access, `used:${body.training_file}`),
-		"1",
+		reservationKey(access, files.training_file),
+		`${nonce}:${pin}`,
 		"EX",
-		DAY_SECONDS,
+		JOB_TTL,
 		"NX",
 	);
 	if (!claimed) {
@@ -170,13 +210,54 @@ export async function createJob(
 				type: "supervised",
 				supervised: { hyperparameters: { n_epochs: 1 } },
 			},
-			metadata: { llmgateway_scope: access.scope },
+			metadata: {
+				llmgateway_scope: access.scope,
+				llmgateway_submission: nonce,
+			},
 		}),
 	);
-	const pin = inputPin(files);
 	const result = publicJob(access, job, pin);
-	await storageRedisClient.set(resourceKey(access, job.id), pin, "EX", JOB_TTL);
+	if (!(await pinSubmission(access, job, nonce))) {
+		invalidResponse();
+	}
 	return result;
+}
+
+async function visibleJobs(
+	access: TrainingAccess,
+	page: z.infer<typeof providerPage>,
+) {
+	const pins = page.data.length
+		? await storageRedisClient.mget(
+				...page.data.map(({ id }) => resourceKey(access, id)),
+			)
+		: [];
+	const visible: z.infer<typeof jobSchema>[] = [];
+	for (const [index, item] of page.data.entries()) {
+		const pin = pins[index];
+		const parsed = upstreamJob.safeParse(item);
+		if (pin) {
+			if (!parsed.success) {
+				invalidResponse();
+			}
+			visible.push(publicJob(access, parsed.data, pin));
+			continue;
+		}
+		const metadata = submission.safeParse(item.metadata);
+		if (
+			!parsed.success ||
+			parsed.data.model !== access.model ||
+			!metadata.success ||
+			metadata.data.llmgateway_scope !== access.scope
+		) {
+			continue;
+		}
+		const job = parsed.data;
+		if (await pinSubmission(access, job, metadata.data.llmgateway_submission)) {
+			visible.push(publicJob(access, job, inputPin(job)));
+		}
+	}
+	return visible;
 }
 
 export async function listJobs(
@@ -184,38 +265,56 @@ export async function listJobs(
 	{ limit, after }: z.infer<typeof listParams>,
 ): Promise<z.infer<typeof listSchema>> {
 	const params = new URLSearchParams({
-		limit: String(limit + 1),
+		limit: String(MAX_PAGE + 1),
 		"metadata[llmgateway_scope]": access.scope,
 	});
 	if (after) {
-		await requireOwned(access, after);
-		params.set("after", after);
+		const owned = await requireOwned(access, after);
+		params.set(
+			"after",
+			after.startsWith("ftcursor-") ? jobId.parse(owned) : after,
+		);
 	}
-	const page = await openAI(
-		access,
-		`${endpoint}?${params}`,
-		z.object({
-			object: z.literal("list"),
-			data: z.array(upstreamJob).max(limit + 1),
-		}),
-	);
-	// Provider metadata narrows the query but is not an ownership grant.
-	const pins = page.data.length
-		? await storageRedisClient.mget(
-				...page.data.map((job) => resourceKey(access, job.id)),
-			)
-		: [];
-	const visible = page.data.flatMap((job, index) => {
-		const pin = pins[index];
-		return pin ? [publicJob(access, job, pin)] : [];
-	});
+	const visible: z.infer<typeof jobSchema>[] = [];
+	const seen = new Set([params.get("after")]);
+	let continuation: string | undefined;
+	for (let i = 0; i < MAX_SCAN_PAGES; i++) {
+		const page = await openAI(access, `${endpoint}?${params}`, providerPage);
+		for (const { id } of page.data) {
+			if (seen.has(id)) {
+				invalidResponse();
+			}
+			seen.add(id);
+		}
+		visible.push(...(await visibleJobs(access, page)));
+		if (
+			visible.length > limit ||
+			!(page.has_more ?? page.data.length === MAX_PAGE + 1)
+		) {
+			break;
+		}
+		const last = page.data.at(-1)?.id;
+		if (!last) {
+			invalidResponse();
+		}
+		params.set("after", last);
+		if (i === MAX_SCAN_PAGES - 1) {
+			continuation = `ftcursor-${randomUUID()}`;
+			await storageRedisClient.set(
+				resourceKey(access, continuation),
+				last,
+				"EX",
+				300,
+			);
+		}
+	}
 	const data = visible.slice(0, limit);
 	return {
 		object: "list",
 		data,
 		first_id: data[0]?.id ?? null,
-		last_id: data.at(-1)?.id ?? null,
-		has_more: visible.length > limit,
+		last_id: continuation ?? data.at(-1)?.id ?? null,
+		has_more: Boolean(continuation) || visible.length > limit,
 	};
 }
 

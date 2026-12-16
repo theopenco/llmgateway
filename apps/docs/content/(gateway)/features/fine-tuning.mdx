@@ -26,6 +26,7 @@ Choose a supported OpenAI snapshot for a live [model](https://llmgateway.io/mode
 - Use an active **API keys** project in a regular organization. Hybrid, credits, managed credentials, custom base URLs and wallet sessions are not supported.
 - Training requires retention. The [EU endpoint](/features/eu-endpoint), zero retention and policies blocking training or prompt logging are incompatible. Project access, IP rules, provider and model restrictions apply to every operation.
 - New submissions are blocked for accounts with inference spend limits on the key, project, member, team or provider credential, IAM pricing rules or provider-key rate caps. Training is not metered as gateway inference. A binding allows up to 20 uploads and 5 job submissions per UTC day, including failed upstream attempts.
+- On every plan, each binding allows four simultaneous provider reads and 60 read attempts per rolling minute. This includes file metadata, each list page fetched from OpenAI and the status check before cancellation. Slow down polling if you receive `429`.
 
 ## Upload the examples
 
@@ -58,9 +59,9 @@ curl -fsS "$BASE/fine_tuning/jobs?limit=10" -H "$AUTH"
 
 For a validation set, upload another file with the same purpose and pass its ID as `validation_file`. An optional `suffix` may contain up to 40 letters, digits, hyphens or underscores. Training defaults to one epoch. To request two or three, include `"method":{"type":"supervised","supervised":{"hyperparameters":{"n_epochs":2}}}`.
 
-`status` comes from the provider. `trained_tokens` and `fine_tuned_model` stay null until reported. Pages are newest first. Use `last_id` as `after` when `has_more` is true (`limit` is 1–20). Gateway access is restricted to the creating key, project, configured model and original provider credential, even when other projects use the same provider account.
+`status` comes from the provider. `trained_tokens` and `fine_tuned_model` stay null until reported. Pages are newest first. Use `last_id` as `after` when `has_more` is true (`limit` is 1–20). The gateway scans up to four provider pages per request. When more scanning is needed, even an empty page can return a `ftcursor-` continuation valid for five minutes. Pass it back unchanged. Gateway access is restricted to the creating key, project, configured model and original provider credential, even when other projects use the same provider account.
 
-Each training file can be submitted **once**. The gateway does not retry job creation. If the request times out or fails ambiguously, check the provider account before uploading again: training may have started.
+Each training file can be submitted **once**. The gateway does not retry job creation. If the request times out or fails ambiguously, list jobs with the same key. Listing can recover a submission when the provider returns matching submission metadata and the gateway still has the reservation. Check the original provider account before uploading again: training may have started even if the list is empty.
 
 ## Cancel and delete
 
@@ -74,6 +75,6 @@ Cancel only unfinished jobs. A finished job returns `409`. Deleting a file does 
 
 ## Retention
 
-The gateway keeps ownership records in storage Redis, not the examples. File handles expire within 24 hours, and the gateway requests the same expiry on OpenAI. Job handles last 30 days. Fine-tuning files cannot be downloaded or listed through the [Batch API](/features/batch).
+The gateway keeps ownership records in storage Redis, not the examples. File handles expire within 24 hours, and the gateway requests the same expiry on OpenAI. Job ownership and pending submission records expire 30 days after submission. Recovery does not restart that period. Fine-tuning files cannot be downloaded or listed through the [Batch API](/features/batch).
 
 Revoking a binding, rotating a credential or losing Redis state can end gateway access earlier. It does **not** cancel a job or delete provider-side artifacts. Use the original provider account to manage remaining jobs, result files and trained models under its retention policy.

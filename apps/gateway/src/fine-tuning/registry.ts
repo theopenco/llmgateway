@@ -1,6 +1,11 @@
+import { randomUUID } from "node:crypto";
+
 import { HTTPException } from "hono/http-exception";
 
-import { storageRedisClient } from "@llmgateway/cache";
+import { checkAndAddSlidingWindow } from "@/lib/rate-limit-windows.js";
+
+import { storageRedisClient, redisClient } from "@llmgateway/cache";
+import { logger } from "@llmgateway/logger";
 
 import type { TrainingAccess } from "./access.js";
 
@@ -45,4 +50,25 @@ export async function reserveSubmission(
 			message: "Daily fine-tuning limit reached",
 		});
 	}
+}
+
+export async function acquirePoll(access: TrainingAccess) {
+	const now = Date.now();
+	const member = randomUUID();
+	const inflight = resourceKey(access, "inflight");
+	const minute = resourceKey(access, "polls");
+	if (
+		!(await checkAndAddSlidingWindow(minute, 60, 60, now, member)).allowed ||
+		!(await checkAndAddSlidingWindow(inflight, 60, 4, now, member)).allowed
+	) {
+		throw new HTTPException(429, {
+			message: "Fine-tuning polling limit reached",
+		});
+	}
+	return async () => {
+		const result = await redisClient.pipeline().zrem(inflight, member).exec();
+		if (!result || result[0][0]) {
+			logger.warn("Fine-tuning polling slot will expire automatically");
+		}
+	};
 }

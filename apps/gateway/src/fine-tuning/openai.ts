@@ -7,6 +7,8 @@ import { fetchProvider } from "@/lib/fetch-provider.js";
 import { getProviderDefaultBaseUrl } from "@llmgateway/actions";
 import { logger } from "@llmgateway/logger";
 
+import { acquirePoll } from "./registry.js";
+
 import type { TrainingAccess } from "./access.js";
 import type { z } from "zod";
 
@@ -27,6 +29,7 @@ export async function openAI<T>(
 	body?: FormData | string,
 ): Promise<T> {
 	const { signal, headers } = access;
+	const release = method === "GET" ? await acquirePoll(access) : undefined;
 	const controller = new AbortController();
 	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 	try {
@@ -106,5 +109,6 @@ export async function openAI<T>(
 		void reader
 			?.cancel()
 			.catch(() => logger.warn("Could not cancel fine-tuning response stream"));
+		await release?.();
 	}
 }
