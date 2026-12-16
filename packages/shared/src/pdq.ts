@@ -18,6 +18,9 @@ const JAROSZ_PASSES = 2;
 /** Hamming distance at or below which two PDQ hashes are the same image. */
 export const PDQ_MATCH_DISTANCE = 31;
 
+/** Images narrower or shorter than this hash to all zeros, as in the reference. */
+export const PDQ_MIN_DIMENSION = 5;
+
 /** Hashes below this quality (0-100) are too featureless to match on. */
 export const PDQ_MIN_QUALITY = 50;
 
@@ -210,8 +213,12 @@ export function pdqHashFromLuma(
 	rows: number,
 	cols: number,
 ): PdqHash {
-	if (rows < 1 || cols < 1 || luma.length < rows * cols) {
-		throw new Error("PDQ needs a non-empty image");
+	if (luma.length < rows * cols) {
+		throw new Error("PDQ luma buffer is smaller than the image");
+	}
+	// Like the reference: too small to hash yields all zeros at quality 0.
+	if (rows < PDQ_MIN_DIMENSION || cols < PDQ_MIN_DIMENSION) {
+		return { hash: "0".repeat(64), quality: 0 };
 	}
 	const buffer1 = Float32Array.from(luma.subarray(0, rows * cols));
 	const buffer2 = new Float32Array(rows * cols);

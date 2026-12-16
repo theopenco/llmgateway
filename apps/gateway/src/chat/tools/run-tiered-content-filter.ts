@@ -116,15 +116,24 @@ export async function startTieredContentFilter(
 	void (started.pending ?? Promise.resolve(started.outcome))
 		.then((outcome) => {
 			if (outcome) {
-				// Detached: never delays or fails the request.
-				preserveFlaggedContentFilterPayload({
-					plan,
-					evaluation: outcome.evaluation,
-					checks: outcome.results,
-					messages: options.messages,
-					context,
-					origin: options.origin,
-				});
+				// Detached: never delays or fails the request, and a failure here
+				// never skips the review check below.
+				try {
+					preserveFlaggedContentFilterPayload({
+						plan,
+						evaluation: outcome.evaluation,
+						checks: outcome.results,
+						messages: options.messages,
+						context,
+						origin: options.origin,
+					});
+				} catch (error) {
+					logger.error(
+						"Failed to preserve flagged content filter payload",
+						toError(error),
+						{ requestId: context.requestId },
+					);
+				}
 				reviewChildSafetyHit({
 					plan,
 					checks: outcome.results,
@@ -134,13 +143,9 @@ export async function startTieredContentFilter(
 			}
 		})
 		.catch((error: unknown) => {
-			logger.error(
-				"Flagged payload or child-safety check failed",
-				toError(error),
-				{
-					requestId: context.requestId,
-				},
-			);
+			logger.error("Child-safety review check failed", toError(error), {
+				requestId: context.requestId,
+			});
 		});
 	return started;
 }

@@ -90,15 +90,15 @@ export interface FlaggedPayloadMessage {
 	toolCalls?: { name: string; arguments: string }[];
 }
 
-/** Images whose hashes one flagged payload records; later ones are only counted. */
+/** Newest images whose hashes one flagged payload records; older ones are only counted. */
 export const MAX_FLAGGED_PAYLOAD_IMAGES = 8;
 
-/** Cap on the image bytes one flagged payload keeps; later images keep only hashes. */
+/** Cap on the image bytes one flagged payload keeps; older images keep only hashes. */
 export const MAX_FLAGGED_PAYLOAD_IMAGE_BYTES = 10 * 1024 * 1024;
 
 /** Why a flagged image has no PDQ hash or kept bytes. */
 export type FlaggedPayloadImageError =
-	"fetch_failed" | "decode_failed" | "over_size_cap";
+	"fetch_failed" | "decode_failed" | "over_size_cap" | "skipped_busy";
 
 /** One entry of `content_filter_flagged_payload.image_hashes`; never content. */
 export interface FlaggedPayloadImageHash {

@@ -134,6 +134,14 @@ describe("pdqHashFromRgb", () => {
 		expect(distance).toBeLessThanOrEqual(PDQ_MATCH_DISTANCE);
 	});
 
+	test("an image under 5 px on a side hashes to zeros, like the reference", () => {
+		const thin = new Uint8Array(1000 * 3 * 3).fill(90);
+		expect(pdqHashFromRgb(thin, 1000, 3, 3)).toEqual({
+			hash: "0".repeat(64),
+			quality: 0,
+		});
+	});
+
 	test("a flat image has zero quality", () => {
 		const flat = new Uint8Array(64 * 64 * 3).fill(200);
 		expect(pdqHashFromRgb(flat, 64, 64, 3).quality).toBe(0);

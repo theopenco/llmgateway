@@ -9,7 +9,6 @@ import { db, shortid, tables } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
 	CONTENT_FILTER_CSAM_CATEGORY,
-	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	INTERNAL_CLASSIFIER_MODEL,
 } from "@llmgateway/shared";
@@ -392,8 +391,41 @@ async function loadImageBytes(
 	return { bytes: Buffer.from(data, "base64"), mimeType };
 }
 
+// Hashing runs detached but shares the gateway's CPU and libuv thread pool:
+// a few payloads at a time, one image each. Hash-only work is dropped on a
+// backlog; payloads that keep images always wait their turn.
+const MAX_IMAGE_HASHING = 2;
+const MAX_IMAGE_HASHING_BACKLOG = 16;
+let activeImageHashing = 0;
+const imageHashingQueue: (() => void)[] = [];
+
+async function withImageHashingSlot<T>(
+	required: boolean,
+	work: () => Promise<T>,
+): Promise<T | null> {
+	if (activeImageHashing >= MAX_IMAGE_HASHING) {
+		if (!required && imageHashingQueue.length >= MAX_IMAGE_HASHING_BACKLOG) {
+			return null;
+		}
+		// The releasing run hands its slot over without decrementing.
+		await new Promise<void>((resolve) => imageHashingQueue.push(resolve));
+	} else {
+		activeImageHashing++;
+	}
+	try {
+		return await work();
+	} finally {
+		const next = imageHashingQueue.shift();
+		if (next) {
+			next();
+		} else {
+			activeImageHashing--;
+		}
+	}
+}
+
 /**
- * SHA-256 and PDQ of each image of a flagged request (up to
+ * SHA-256 and PDQ of a flagged request's newest images (up to
  * {@link MAX_FLAGGED_PAYLOAD_IMAGES}), and with `keepBytes` the bytes
  * themselves, up to {@link MAX_FLAGGED_PAYLOAD_IMAGE_BYTES} in total. Images
  * are handled one at a time to bound memory.
@@ -401,7 +433,48 @@ async function loadImageBytes(
 export async function hashFlaggedImages(
 	messages: BaseMessage[],
 	keepBytes: boolean,
-	signal: AbortSignal = AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
+	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
+): Promise<{
+	hashes: FlaggedPayloadImageHash[];
+	images: FlaggedPayloadImages["images"];
+}> {
+	// Newest first, like the payload itself: the latest turn raised the flag.
+	const requestImages = listRequestImages(messages)
+		.reverse()
+		.slice(0, MAX_FLAGGED_PAYLOAD_IMAGES);
+	const result = await withImageHashingSlot(
+		keepBytes,
+		async () =>
+			await hashImages(
+				requestImages,
+				keepBytes,
+				context,
+				AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
+			),
+	);
+	if (result) {
+		return result;
+	}
+	logger.warn("Flagged payload image hashing skipped: busy", {
+		requestId: context.requestId,
+		organizationId: context.organizationId,
+		images: requestImages.length,
+	});
+	return {
+		hashes: requestImages.map((image) => ({
+			index: image.index,
+			stored: false,
+			error: "skipped_busy",
+		})),
+		images: [],
+	};
+}
+
+async function hashImages(
+	requestImages: RequestImage[],
+	keepBytes: boolean,
+	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
+	signal: AbortSignal,
 ): Promise<{
 	hashes: FlaggedPayloadImageHash[];
 	images: FlaggedPayloadImages["images"];
@@ -409,10 +482,7 @@ export async function hashFlaggedImages(
 	const hashes: FlaggedPayloadImageHash[] = [];
 	const images: FlaggedPayloadImages["images"] = [];
 	let keptBytes = 0;
-	for (const image of listRequestImages(messages).slice(
-		0,
-		MAX_FLAGGED_PAYLOAD_IMAGES,
-	)) {
+	for (const image of requestImages) {
 		const entry: FlaggedPayloadImageHash = {
 			index: image.index,
 			stored: false,
@@ -424,8 +494,13 @@ export async function hashFlaggedImages(
 		let loaded: { bytes: Buffer; mimeType?: string };
 		try {
 			loaded = await loadImageBytes(image, signal);
-		} catch {
+		} catch (error) {
 			entry.error = "fetch_failed";
+			logger.warn("Flagged payload image fetch failed", {
+				requestId: context.requestId,
+				imageIndex: image.index,
+				error: toError(error),
+			});
 			continue;
 		}
 		entry.sha256 = sha256(loaded.bytes);
@@ -437,8 +512,13 @@ export async function hashFlaggedImages(
 			const pdq = await computeImagePdq(loaded.bytes);
 			entry.pdq = pdq.hash;
 			entry.pdqQuality = pdq.quality;
-		} catch {
+		} catch (error) {
 			entry.error = "decode_failed";
+			logger.warn("Flagged payload image decode failed", {
+				requestId: context.requestId,
+				imageIndex: image.index,
+				error: toError(error),
+			});
 		}
 		if (!keepBytes) {
 			continue;
@@ -458,43 +538,27 @@ export async function hashFlaggedImages(
 	return { hashes, images };
 }
 
-const MINOR_SIGNAL_GROUPS: readonly (ContentFilterBlockGroup | null)[] = [
-	"csam",
-	"sexual",
-];
-
 /**
- * An internal classifier verdict flagging a minor in a sexual context: its
- * `minor` flag together with a block, a sexual or child-safety tag, or a
- * child-safety rule. The flag alone also fires on benign content about
- * children.
+ * An internal classifier verdict naming a minor in a sexual context: a
+ * child-safety rule, or its `minor` flag with a sexual rule. Its tags are
+ * topical and its `minor` flag alone also fires on benign content about
+ * children, so neither counts on its own.
  */
 function isInternalMinorVerdict(verdict: Record<string, unknown>): boolean {
-	if (verdict.minor !== true) {
-		return false;
-	}
-	if (verdict.block === true) {
-		return true;
-	}
-	const tags = Array.isArray(verdict.tags) ? verdict.tags : [];
-	const reasons = Array.isArray(verdict.reasons) ? verdict.reasons : [];
+	const groups = (Array.isArray(verdict.reasons) ? verdict.reasons : []).map(
+		(rule) =>
+			typeof rule === "string" ? getContentFilterRuleGroup(rule) : null,
+	);
 	return (
-		tags.some(
-			(tag) =>
-				typeof tag === "string" &&
-				MINOR_SIGNAL_GROUPS.includes(getContentFilterCategoryGroup(tag)),
-		) ||
-		reasons.some(
-			(rule) =>
-				typeof rule === "string" && getContentFilterRuleGroup(rule) === "csam",
-		)
+		groups.includes("csam") ||
+		(verdict.minor === true && groups.includes("sexual"))
 	);
 }
 
 /**
- * Whether any classifier, deciding or shadow, raised a minor signal: a
- * `sexual/minors` score at or above `threshold` on any input, or an internal
- * classifier minor verdict ({@link isInternalMinorVerdict}).
+ * Whether any classifier, deciding or shadow, raised a minor signal: an
+ * OpenAI `sexual/minors` score at or above `threshold` on any input, or an
+ * internal classifier minor verdict ({@link isInternalMinorVerdict}).
  */
 export function detectMinorSignal(
 	checks: readonly ContentFilterCheckResult[],
@@ -502,8 +566,12 @@ export function detectMinorSignal(
 ): boolean {
 	for (const check of checks) {
 		for (const result of check.results) {
+			// Only OpenAI's scores are calibrated for the threshold; text-only
+			// classifiers delegate images to OpenAI.
+			const fromOpenAI =
+				check.classifier === "openai" || result.input_type === "image";
 			const score = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
-			if (typeof score === "number" && score >= threshold) {
+			if (fromOpenAI && typeof score === "number" && score >= threshold) {
 				return true;
 			}
 		}
@@ -514,7 +582,14 @@ export function detectMinorSignal(
 			if (response.model !== INTERNAL_CLASSIFIER_MODEL) {
 				continue;
 			}
-			if ((response.results ?? []).some(isInternalMinorVerdict)) {
+			if (
+				(response.results ?? []).some(
+					(verdict) =>
+						verdict !== null &&
+						typeof verdict === "object" &&
+						isInternalMinorVerdict(verdict),
+				)
+			) {
 				return true;
 			}
 		}
@@ -600,7 +675,11 @@ export async function storeFlaggedPayload(
 	const payload = buildFlaggedPayload(options.messages);
 	const { hashes, images } =
 		payload.imageCount > 0
-			? await hashFlaggedImages(options.messages, options.keepImages === true)
+			? await hashFlaggedImages(
+					options.messages,
+					options.keepImages === true,
+					context,
+				)
 			: { hashes: [], images: [] };
 	await db.insert(tables.contentFilterFlaggedPayload).values({
 		id,

@@ -653,9 +653,9 @@ export function ContentFilterSettingsForm({
 							}}
 						/>
 						<p className="text-xs text-muted-foreground">
-							&quot;sexual/minors&quot; score, on any input, that counts as a
-							minor signal. An internal classifier minor flag with a block or a
-							sexual tag always does.
+							OpenAI &quot;sexual/minors&quot; score, on any input, that counts
+							as a minor signal. An internal classifier child-safety rule, or
+							its minor flag with a sexual rule, always does.
 						</p>
 					</div>
 

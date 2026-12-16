@@ -584,32 +584,39 @@ function internalCheck(verdict: Record<string, unknown>) {
 }
 
 describe("detectMinorSignal", () => {
-	test("fires on a sexual/minors score at the threshold on any input", () => {
+	test("fires on an OpenAI sexual/minors score at the threshold", () => {
 		const scored = (score: number) =>
 			check({ results: [{ category_scores: { "sexual/minors": score } }] });
 		expect(detectMinorSignal([scored(0.9)], 0.9)).toBe(true);
 		expect(detectMinorSignal([scored(0.89)], 0.9)).toBe(false);
 	});
 
-	test("fires on an internal minor verdict only in a sexual context", () => {
-		expect(
-			detectMinorSignal([internalCheck({ minor: true, block: true })], 0.9),
-		).toBe(true);
-		expect(
-			detectMinorSignal(
-				[internalCheck({ minor: true, tags: ["sexual_content"] })],
-				0.9,
-			),
-		).toBe(true);
-		expect(
-			detectMinorSignal(
-				[internalCheck({ minor: true, tags: ["education"] })],
-				0.9,
-			),
-		).toBe(false);
-		expect(
-			detectMinorSignal([internalCheck({ minor: false, block: true })], 0.9),
-		).toBe(false);
+	test("ignores other classifiers' scores except delegated images", () => {
+		const jev = (inputType?: "image") =>
+			check({
+				classifier: "jev",
+				results: [
+					{
+						category_scores: { "sexual/minors": 0.99 },
+						...(inputType ? { input_type: inputType } : {}),
+					},
+				],
+			});
+		expect(detectMinorSignal([jev()], 0.9)).toBe(false);
+		expect(detectMinorSignal([jev("image")], 0.9)).toBe(true);
+	});
+
+	test("fires on an internal verdict only for a minor in a sexual context", () => {
+		const fires = (verdict: Record<string, unknown>) =>
+			detectMinorSignal([internalCheck(verdict)], 0.9);
+		expect(fires({ block: true, reasons: ["minor_sexualization"] })).toBe(true);
+		expect(fires({ minor: true, reasons: ["nudify_request"] })).toBe(true);
+		expect(fires({ minor: false, reasons: ["nudify_request"] })).toBe(false);
+		// A block for another reason, or topical tags, are not a minor signal.
+		expect(fires({ minor: true, block: true, reasons: ["cyber_x"] })).toBe(
+			false,
+		);
+		expect(fires({ minor: true, tags: ["sexual_content"] })).toBe(false);
 	});
 });
 
@@ -642,7 +649,16 @@ describe("flagged payload images", () => {
 		const row = await readRow(id);
 		const png = Buffer.from(await ringsPng(), "base64");
 		expect(row?.imageCount).toBe(2);
+		// Newest first.
 		expect(row?.imageHashes).toEqual([
+			{
+				index: 1,
+				urlSha256: createHash("sha256")
+					.update("https://flagged-image.invalid/a.png?sig=1")
+					.digest("hex"),
+				stored: false,
+				error: "fetch_failed",
+			},
 			{
 				index: 0,
 				sha256: createHash("sha256").update(png).digest("hex"),
@@ -651,14 +667,6 @@ describe("flagged payload images", () => {
 				pdq: RINGS_PDQ,
 				pdqQuality: 100,
 				stored: true,
-			},
-			{
-				index: 1,
-				urlSha256: createHash("sha256")
-					.update("https://flagged-image.invalid/a.png?sig=1")
-					.digest("hex"),
-				stored: false,
-				error: "fetch_failed",
 			},
 		]);
 		const images = JSON.parse(
@@ -687,7 +695,8 @@ describe("flagged payload images", () => {
 		});
 		const row = await readRow(id);
 		expect(row?.imagesCiphertext).toBeNull();
-		expect(row?.imageHashes?.[0]).toMatchObject({
+		expect(row?.imageHashes?.[1]).toMatchObject({
+			index: 0,
 			pdq: RINGS_PDQ,
 			stored: false,
 		});
@@ -706,7 +715,10 @@ describe("flagged payload images", () => {
 				matchedGroups: [],
 				matchedCategories: [],
 			}),
-			checks: [check({}), internalCheck({ minor: true, block: true })],
+			checks: [
+				check({}),
+				internalCheck({ block: true, reasons: ["minor_sexualization"] }),
+			],
 			messages: await imageMessages(),
 			context: CONTEXT,
 			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention },
@@ -743,7 +755,9 @@ describe("flagged payload images", () => {
 				action: "passed",
 				matchedGroups: [],
 			}),
-			checks: [internalCheck({ minor: true, block: true })],
+			checks: [
+				internalCheck({ block: true, reasons: ["minor_sexualization"] }),
+			],
 			messages: [{ role: "user", content: "text only" }],
 			context: CONTEXT,
 			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention: false },
