@@ -222,6 +222,30 @@ describe("admin flagged payloads", () => {
 		);
 	});
 
+	test("places no hold when expiry deleted the payload mid-report", async () => {
+		const transaction = db.transaction.bind(db);
+		const spy = vi
+			.spyOn(db, "transaction")
+			.mockImplementationOnce(async (run, config) => {
+				await db
+					.delete(tables.contentFilterFlaggedPayload)
+					.where(eq(tables.contentFilterFlaggedPayload.id, ROW_ID));
+				return await transaction(run, config);
+			});
+		try {
+			const res = await request(`${BASE}/${ROW_ID}/report`, "POST", {
+				reportReference: "CT-1",
+			});
+			expect(res.status).toBe(404);
+		} finally {
+			spy.mockRestore();
+		}
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.legalHoldUntil).toBeNull();
+	});
+
 	describe("legal hold extension", () => {
 		const HOLD = `/admin/organizations/${ORG_ID}/legal-hold`;
 		const holdAudit = async () =>
