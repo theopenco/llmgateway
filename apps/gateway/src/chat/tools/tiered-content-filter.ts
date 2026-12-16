@@ -5,11 +5,11 @@ import {
 	CONTENT_FILTER_CSAM_CATEGORY,
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
-	defaultChildSafetyReviewSettings,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
 	getGatewayContentFilterMessage,
 	getOrgContentFilterTier,
+	normalizeChildSafetyReviewSettings,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { randomFloat } from "@llmgateway/shared/random";
@@ -236,8 +236,9 @@ export async function resolveTieredContentFilterPlan(
 			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
 		],
 		// Optional: settings cached by the previous release lack this field.
-		childSafetyReview:
-			settings.childSafetyReview ?? defaultChildSafetyReviewSettings(),
+		childSafetyReview: normalizeChildSafetyReviewSettings(
+			settings.childSafetyReview,
+		),
 	};
 }
 

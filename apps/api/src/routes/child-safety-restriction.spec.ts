@@ -194,6 +194,71 @@ describe("child-safety suspension restricts owners and admins", () => {
 		);
 	});
 
+	test("memberships of a suspended organization are frozen", async () => {
+		await db.insert(tables.userOrganization).values({
+			userId: "test-user-id",
+			organizationId: SUSPENDED_ORG,
+			role: "owner",
+		});
+		const [admin] = await db
+			.insert(tables.userOrganization)
+			.values({
+				userId: RESTRICTED.id,
+				organizationId: SUSPENDED_ORG,
+				role: "admin",
+			})
+			.returning();
+		await suspend(SUSPENDED_ORG);
+
+		const remove = await app.request(
+			`/team/${SUSPENDED_ORG}/members/${admin.id}`,
+			{ method: "DELETE", headers: { Cookie: cookie } },
+		);
+		expect(remove.status).toBe(403);
+		expect(
+			(
+				await request(`/team/${SUSPENDED_ORG}/members/${admin.id}`, "PATCH", {
+					role: "developer",
+				})
+			).status,
+		).toBe(403);
+		const deleteOrg = await app.request(`/orgs/${SUSPENDED_ORG}`, {
+			method: "DELETE",
+			headers: { Cookie: cookie },
+		});
+		expect(deleteOrg.status).toBe(403);
+		expect(
+			await db.query.userOrganization.findFirst({
+				where: { id: { eq: admin.id } },
+			}),
+		).toMatchObject({ role: "admin" });
+	});
+
+	test("a restricted owner can still be demoted elsewhere", async () => {
+		await joinTeamOrgAsOwner();
+		await db.insert(tables.userOrganization).values({
+			userId: RESTRICTED.id,
+			organizationId: SUSPENDED_ORG,
+			role: "owner",
+		});
+		const [member] = await db
+			.insert(tables.userOrganization)
+			.values({
+				userId: RESTRICTED.id,
+				organizationId: TEAM_ORG,
+				role: "owner",
+			})
+			.returning();
+		await suspend(SUSPENDED_ORG);
+
+		const demote = await request(
+			`/team/${TEAM_ORG}/members/${member.id}`,
+			"PATCH",
+			{ role: "admin" },
+		);
+		expect(demote.status).toBe(200);
+	});
+
 	test("an admin invite stays pending until the suspension is lifted", async () => {
 		await db.insert(tables.userOrganization).values({
 			userId: RESTRICTED.id,

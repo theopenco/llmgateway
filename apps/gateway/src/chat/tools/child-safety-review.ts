@@ -2,30 +2,20 @@ import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { loadOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
-import {
-	and,
-	db,
-	eq,
-	gte,
-	openChildSafetyReviewCase,
-	sql,
-	tables,
-} from "@llmgateway/db";
+import { db, openChildSafetyReviewCase } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
 	CONTENT_FILTER_CSAM_CATEGORY,
-	defaultChildSafetyReviewSettings,
 	getContentFilterRuleGroup,
 	INTERNAL_CLASSIFIER_MODEL,
 	isChildSafetyAutoSuspendEligible,
-	isChildSafetyHitPattern,
+	normalizeChildSafetyReviewSettings,
 } from "@llmgateway/shared";
 
 import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { FlaggedPayloadOrigin } from "./flagged-payload.js";
 import type { GatewayContentFilterContext } from "./openai-content-filter.js";
 import type { TieredContentFilterPlan } from "./tiered-content-filter.js";
-import type { OpenChildSafetyReviewCase } from "@llmgateway/db";
 import type { ChildSafetyReviewSettings } from "@llmgateway/shared";
 
 export interface ChildSafetyHit {
@@ -178,72 +168,18 @@ async function isAutoSuspendEligible(
 
 const RETRY_DELAY_MS = 1_000;
 
-/** Requests of the organization since the hour `since` falls in. */
-async function countOrganizationRequests(
-	organizationId: string,
-	since: Date,
-): Promise<number> {
-	const hour = new Date(since);
-	hour.setUTCMinutes(0, 0, 0);
-	const [row] = await db
-		.select({
-			total: sql<string>`coalesce(sum(${tables.projectHourlyStats.requestCount}), 0)`,
-		})
-		.from(tables.projectHourlyStats)
-		.innerJoin(
-			tables.project,
-			eq(tables.project.id, tables.projectHourlyStats.projectId),
-		)
-		.where(
-			and(
-				eq(tables.project.organizationId, organizationId),
-				gte(tables.projectHourlyStats.hourTimestamp, hour),
-			),
-		);
-	return Number(row?.total ?? 0);
-}
-
-/** Whether the open case shows a pattern; unknown request volume never suspends. */
-async function isHitPattern(
-	organizationId: string,
-	settings: ChildSafetyReviewSettings,
-	openCase: OpenChildSafetyReviewCase,
-): Promise<boolean> {
-	if (openCase.hitCount >= settings.autoSuspendMinHits) {
-		return true;
-	}
-	if (openCase.hitCount < 2) {
-		return false;
-	}
-	let requests: number;
-	try {
-		requests = await countOrganizationRequests(
-			organizationId,
-			openCase.firstSeenAt,
-		);
-	} catch (error) {
-		logger.warn("Child-safety auto-suspend skipped: request count failed", {
-			organizationId,
-			error: toError(error),
-		});
-		return false;
-	}
-	return isChildSafetyHitPattern(settings, openCase.hitCount, requests);
-}
-
 async function recordHit(
 	hit: ChildSafetyHit,
 	options: ReviewChildSafetyOptions,
 	settings: ChildSafetyReviewSettings,
 ): Promise<void> {
 	const { context, origin, plan } = options;
-	// Young and low-spend, then a pattern of hits in the open case.
+	// Young and low-spend, then only once the open case shows a pattern.
 	const autoSuspend = (await isAutoSuspendEligible(
 		context.organizationId,
 		settings,
 	))
-		? (openCase: OpenChildSafetyReviewCase) =>
-				isHitPattern(context.organizationId, settings, openCase)
+		? settings
 		: false;
 	const evidence = {
 		organizationId: context.organizationId,
@@ -303,8 +239,9 @@ export function reviewChildSafetyHit(options: ReviewChildSafetyOptions): void {
 	if (isEuGatewayMode()) {
 		return;
 	}
-	const settings =
-		options.plan.childSafetyReview ?? defaultChildSafetyReviewSettings();
+	const settings = normalizeChildSafetyReviewSettings(
+		options.plan.childSafetyReview,
+	);
 	if (!settings.enabled) {
 		return;
 	}

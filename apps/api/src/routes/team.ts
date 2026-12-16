@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	assertMembershipNotFrozen,
 	assertNotChildSafetyRestricted,
 	CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
 } from "@/lib/child-safety-restriction.js";
@@ -973,7 +974,15 @@ team.openapi(updateMember, async (c) => {
 		});
 	}
 
-	if ((role === "owner" || role === "admin") && role !== targetMember.role) {
+	assertMembershipNotFrozen(userOrganization.organization);
+
+	// Only a raise to admin or owner; demotions stay allowed.
+	const isRaise =
+		(role === "owner" && targetMember.role !== "owner") ||
+		(role === "admin" &&
+			targetMember.role !== "owner" &&
+			targetMember.role !== "admin");
+	if (isRaise) {
 		await assertNotChildSafetyRestricted(
 			targetMember.userId,
 			"promote_to_owner_or_admin",
@@ -1406,6 +1415,8 @@ team.openapi(removeMember, async (c) => {
 			message: "Admins cannot remove owners",
 		});
 	}
+
+	assertMembershipNotFrozen(userOrganization.organization);
 
 	if (targetMember.role === "owner") {
 		const ownerCount = await db.query.userOrganization.findMany({

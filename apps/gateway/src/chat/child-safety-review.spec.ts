@@ -235,7 +235,7 @@ describe("child-safety review cases", () => {
 		expect((await organization())?.status).toBe("active");
 	});
 
-	test("suspends a new, low-spend org after enough hits", async () => {
+	test("suspends a new, low-spend org after enough hits and rejects its next request", async () => {
 		await useBothClassifiers(true);
 		await seedRequests(40_000);
 		minorsScore = 0.95;
@@ -248,22 +248,6 @@ describe("child-safety review cases", () => {
 
 		expect(await cases()).toMatchObject([
 			{ status: "open", autoSuspended: true, hitCount: 3 },
-		]);
-		expect((await organization())?.status).toBe("inactive");
-	});
-
-	test("suspends on a high hit rate and rejects the next request", async () => {
-		await useBothClassifiers(true);
-		await seedRequests(20);
-		minorsScore = 0.95;
-		internalVerdict = csamVerdict;
-
-		await hit("cs-rate-1");
-		expect((await organization())?.status).toBe("active");
-		await hit("cs-rate-2");
-
-		expect(await cases()).toMatchObject([
-			{ status: "open", autoSuspended: true, hitCount: 2 },
 		]);
 		expect(await organization()).toMatchObject({
 			status: "inactive",

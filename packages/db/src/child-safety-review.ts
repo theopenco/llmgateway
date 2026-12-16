@@ -1,6 +1,10 @@
-import { and, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
 
-import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
+import { logger } from "@llmgateway/logger";
+import {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	isChildSafetyHitPattern,
+} from "@llmgateway/shared/child-safety-review";
 
 import { invalidateOrganizationsCache } from "./cache-helpers.js";
 import { db } from "./db.js";
@@ -9,6 +13,8 @@ import {
 	childSafetyReviewHit,
 	organization,
 	platformAuditLog,
+	project,
+	projectHourlyStats,
 	userOrganization,
 } from "./schema.js";
 
@@ -17,12 +23,17 @@ import type {
 	ChildSafetyReviewCaseStatus,
 	PlatformAuditLogAction,
 } from "./schema.js";
+import type { ChildSafetyHitPatternRule } from "@llmgateway/shared/child-safety-review";
 
 const RESOURCE_TYPE = "child_safety_review_case";
 
 // A reviewer's dismissal or restore stands this long: later hits queue,
 // never suspend.
 const REVIEW_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Hourly request stats trail live traffic; an hour counts once it ended this
+// long ago.
+const STATS_SETTLE_MS = 5 * 60 * 1000;
 
 type Executor = Pick<typeof db, "insert" | "update" | "select">;
 
@@ -42,12 +53,6 @@ export interface ChildSafetyReviewEvidence {
 	score?: number | null;
 	/** Small, content-free JSON: scores, input types. */
 	details?: Record<string, unknown>;
-}
-
-/** The organization's open case, this hit included. */
-export interface OpenChildSafetyReviewCase {
-	hitCount: number;
-	firstSeenAt: Date;
 }
 
 export interface OpenChildSafetyReviewCaseResult {
@@ -183,19 +188,106 @@ async function restoreOrganization(
 	return rows.length > 0;
 }
 
+function startOfHour(date: Date): Date {
+	const hour = new Date(date);
+	hour.setUTCMinutes(0, 0, 0);
+	return hour;
+}
+
+/** Distinct requests behind the case's hits, optionally only before `before`. */
+async function countCaseRequests(
+	executor: Executor,
+	caseId: string,
+	before?: Date,
+): Promise<number> {
+	const h = childSafetyReviewHit;
+	const [row] = await executor
+		.select({ n: sql<number>`count(distinct ${h.requestId})::int` })
+		.from(h)
+		.where(
+			before
+				? and(eq(h.caseId, caseId), lt(h.createdAt, before))
+				: eq(h.caseId, caseId),
+		);
+	return row?.n ?? 0;
+}
+
+/** Requests of the organization in hourly buckets in [from, to). */
+async function countOrganizationRequests(
+	organizationId: string,
+	from: Date,
+	to: Date,
+): Promise<number> {
+	const [row] = await db
+		.select({
+			total: sql<string>`coalesce(sum(${projectHourlyStats.requestCount}), 0)`,
+		})
+		.from(projectHourlyStats)
+		.innerJoin(project, eq(project.id, projectHourlyStats.projectId))
+		.where(
+			and(
+				eq(project.organizationId, organizationId),
+				gte(projectHourlyStats.hourTimestamp, from),
+				lt(projectHourlyStats.hourTimestamp, to),
+			),
+		);
+	return Number(row?.total ?? 0);
+}
+
+/**
+ * Whether the open case shows a pattern (see `isChildSafetyHitPattern`).
+ * The rate only covers hours the request stats already settled, and an
+ * unreadable request count never suspends.
+ */
+async function isHitPattern(
+	executor: Executor,
+	organizationId: string,
+	openCase: { id: string; firstSeenAt: Date },
+	rule: ChildSafetyHitPatternRule,
+	now: Date,
+): Promise<boolean> {
+	const settledUntil = startOfHour(new Date(now.getTime() - STATS_SETTLE_MS));
+	const [hitRequests, settledHitRequests] = await Promise.all([
+		countCaseRequests(executor, openCase.id),
+		countCaseRequests(executor, openCase.id, settledUntil),
+	]);
+	let settledRequests = 0;
+	if (settledHitRequests >= 2) {
+		try {
+			// Stats are committed data: read outside the transaction, so a
+			// failure cannot abort it.
+			settledRequests = await countOrganizationRequests(
+				organizationId,
+				startOfHour(openCase.firstSeenAt),
+				settledUntil,
+			);
+		} catch (error) {
+			logger.warn("Child-safety hit rate skipped: request count failed", {
+				organizationId,
+				error: error instanceof Error ? error : new Error(String(error)),
+			});
+		}
+	}
+	return isChildSafetyHitPattern(rule, {
+		hitRequests,
+		settledHitRequests,
+		settledRequests,
+	});
+}
+
 /**
  * Record a high-confidence child-safety hit: opens the organization's review
  * case, or adds the hit to its open one, and writes a platform audit entry for
- * a new case. With `autoSuspend` (true, or a check of the open case after
- * this hit) the organization is also suspended pending review. The worker alerts reviewers and, after a suspension, the owners.
+ * a new case. With `autoSuspend` the organization is also suspended pending
+ * review: `true` at once, or a rule only once the case shows a pattern of
+ * hits. The worker alerts reviewers and, after a suspension, the owners.
  * Durable (one transaction) and throws on failure: call it detached from the
  * request and log the error.
  */
 export async function openChildSafetyReviewCase(
 	evidence: ChildSafetyReviewEvidence,
 	options: {
-		autoSuspend?:
-			boolean | ((openCase: OpenChildSafetyReviewCase) => Promise<boolean>);
+		autoSuspend?: boolean | ChildSafetyHitPatternRule;
 		now?: Date;
 	} = {},
 ): Promise<OpenChildSafetyReviewCaseResult> {
@@ -229,7 +321,6 @@ export async function openChildSafetyReviewCase(
 			.returning({
 				id: c.id,
 				created: sql<boolean>`xmax = 0`,
-				hitCount: c.hitCount,
 				firstSeenAt: c.firstSeenAt,
 			});
 		if (!row) {
@@ -271,10 +362,13 @@ export async function openChildSafetyReviewCase(
 			options.autoSuspend &&
 			!(await wasRecentlyCleared(tx, evidence.organizationId, now)) &&
 			(options.autoSuspend === true ||
-				(await options.autoSuspend({
-					hitCount: row.hitCount,
-					firstSeenAt: row.firstSeenAt,
-				})))
+				(await isHitPattern(
+					tx,
+					evidence.organizationId,
+					row,
+					options.autoSuspend,
+					now,
+				)))
 		) {
 			suspended = await suspendOrganization(tx, evidence.organizationId);
 			if (suspended) {

@@ -332,6 +332,8 @@ export {
 	defaultChildSafetyReviewSettings,
 	isChildSafetyAutoSuspendEligible,
 	isChildSafetyHitPattern,
+	normalizeChildSafetyReviewSettings,
+	type ChildSafetyHitPatternRule,
 	type ChildSafetyReviewSettings,
 } from "./child-safety-review.js";
 

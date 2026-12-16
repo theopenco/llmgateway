@@ -203,6 +203,63 @@ describe("admin child-safety review", () => {
 		expect((await organization())?.status).toBe("active");
 	});
 
+	test("one request reported twice is not a pattern", async () => {
+		const rule = { autoSuspendMinHits: 2, autoSuspendMinHitRatePercent: 1 };
+		await openChildSafetyReviewCase(evidence("req-1", 0.95), {
+			autoSuspend: rule,
+		});
+		const again = await openChildSafetyReviewCase(evidence("req-1", 0.95), {
+			autoSuspend: rule,
+		});
+		expect(again.suspended).toBe(false);
+		const next = await openChildSafetyReviewCase(evidence("req-2", 0.95), {
+			autoSuspend: rule,
+		});
+		expect(next.suspended).toBe(true);
+	});
+
+	test("the hit rate only counts hours the request stats settled", async () => {
+		// The rate path alone: far more hits than this are needed by count.
+		const rule = { autoSuspendMinHits: 10, autoSuspendMinHitRatePercent: 1 };
+		const twoHoursMs = 2 * 3_600_000;
+		const twoHoursAgo = new Date(Date.now() - twoHoursMs);
+		const hour = new Date(twoHoursAgo);
+		hour.setUTCMinutes(0, 0, 0);
+		await db.insert(tables.project).values({
+			id: "project-cs",
+			name: "Child Safety Project",
+			organizationId: ORG_ID,
+		});
+		const [stats] = await db
+			.insert(tables.projectHourlyStats)
+			.values({
+				projectId: "project-cs",
+				hourTimestamp: hour,
+				requestCount: 40_000,
+			})
+			.returning();
+		const past = (requestId: string) =>
+			openChildSafetyReviewCase(evidence(requestId, 0.95), {
+				now: twoHoursAgo,
+			});
+		const live = (requestId: string) =>
+			openChildSafetyReviewCase(evidence(requestId, 0.95), {
+				autoSuspend: rule,
+			});
+
+		// Two settled requests among 40,000: review only.
+		await past("req-1");
+		await past("req-2");
+		expect((await live("req-3")).suspended).toBe(false);
+
+		// The same two among 100 settled requests: 2%.
+		await db
+			.update(tables.projectHourlyStats)
+			.set({ requestCount: 100 })
+			.where(eq(tables.projectHourlyStats.id, stats.id));
+		expect((await live("req-4")).suspended).toBe(true);
+	});
+
 	test("a recent restore stops later hits from auto-suspending", async () => {
 		const { caseId } = await openChildSafetyReviewCase(evidence("req-1", 0.95));
 		await request(`${BASE}/${caseId}/suspend`, "POST", {});

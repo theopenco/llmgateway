@@ -60,6 +60,17 @@ export function defaultChildSafetyReviewSettings(): ChildSafetyReviewSettings {
 	return childSafetyReviewSettingsSchema.parse({});
 }
 
+/**
+ * Stored or cached settings with this release's defaults filled in; explicit
+ * values are kept, and an invalid object falls back to the defaults.
+ */
+export function normalizeChildSafetyReviewSettings(
+	value: unknown,
+): ChildSafetyReviewSettings {
+	const parsed = childSafetyReviewSettingsSchema.safeParse(value ?? {});
+	return parsed.success ? parsed.data : defaultChildSafetyReviewSettings();
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Whether an organization may be suspended before review: young and low-spend. */
@@ -79,24 +90,37 @@ export function isChildSafetyAutoSuspendEligible(
 	);
 }
 
+/** The settings that decide whether hits are a pattern. */
+export type ChildSafetyHitPatternRule = Pick<
+	ChildSafetyReviewSettings,
+	"autoSuspendMinHits" | "autoSuspendMinHitRatePercent"
+>;
+
 /**
- * Whether the open case's hits are a pattern rather than a one-off: at least
- * `autoSuspendMinHits`, or (from two hits) at least
- * `autoSuspendMinHitRatePercent` of the requests since the case opened.
- * Request counts lag behind live traffic, so they never go below the hits.
+ * Whether the open case's hits, counted as distinct requests, are a pattern
+ * rather than a one-off: at least `autoSuspendMinHits`, or at least two that
+ * make up `autoSuspendMinHitRatePercent` of the organization's requests. The
+ * rate only uses hours the request stats have settled; with no settled
+ * requests it is unknown and never suspends. A single request never is a
+ * pattern.
  */
 export function isChildSafetyHitPattern(
-	settings: ChildSafetyReviewSettings,
-	hitCount: number,
-	requestCount: number,
+	rule: ChildSafetyHitPatternRule,
+	counts: {
+		hitRequests: number;
+		settledHitRequests: number;
+		settledRequests: number;
+	},
 ): boolean {
-	if (hitCount < 2) {
-		return false;
-	}
-	if (hitCount >= settings.autoSuspendMinHits) {
+	if (counts.hitRequests >= Math.max(2, rule.autoSuspendMinHits)) {
 		return true;
 	}
-	const share = hitCount / Math.max(requestCount, hitCount);
+	if (counts.settledHitRequests < 2 || counts.settledRequests <= 0) {
+		return false;
+	}
+	const share =
+		counts.settledHitRequests /
+		Math.max(counts.settledRequests, counts.settledHitRequests);
 	const ratePercent = share * 100;
-	return ratePercent >= settings.autoSuspendMinHitRatePercent;
+	return ratePercent >= rule.autoSuspendMinHitRatePercent;
 }

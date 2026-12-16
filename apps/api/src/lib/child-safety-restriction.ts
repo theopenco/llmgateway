@@ -4,7 +4,10 @@ import {
 	findChildSafetyRestriction,
 	recordChildSafetyEvasionAttempt,
 } from "@llmgateway/db";
-import { CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE } from "@llmgateway/shared/child-safety-review";
+import {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+} from "@llmgateway/shared/child-safety-review";
 
 import type { ChildSafetyEvasionAttempt } from "@llmgateway/db";
 
@@ -45,6 +48,22 @@ export async function assertNotChildSafetyRestricted(
 		actorEmail: options.actorEmail,
 	});
 	throw new ChildSafetyRestrictionError(options.message);
+}
+
+/**
+ * Memberships of an organization suspended for child-safety review are frozen
+ * until the review ends: leaving it, being removed, demoted or deleting it
+ * would otherwise lift the restriction above.
+ */
+export function assertMembershipNotFrozen(
+	organization: { status: string | null; blockReason: string | null } | null,
+): void {
+	if (
+		organization?.status === "inactive" &&
+		organization.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		throw new ChildSafetyRestrictionError();
+	}
 }
 
 /**

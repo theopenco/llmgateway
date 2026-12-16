@@ -79,17 +79,34 @@ describe("child-safety review settings", () => {
 
 	test("auto-suspends only on a pattern of hits, never on one", () => {
 		const s = defaultChildSafetyReviewSettings();
-		// One hit: never, even at 100% of requests.
-		expect(isChildSafetyHitPattern(s, 1, 0)).toBe(false);
-		expect(isChildSafetyHitPattern(s, 1, 1)).toBe(false);
+		const pattern = (
+			hitRequests: number,
+			settledHitRequests: number,
+			settledRequests: number,
+		) =>
+			isChildSafetyHitPattern(s, {
+				hitRequests,
+				settledHitRequests,
+				settledRequests,
+			});
+		// One request: never, even at 100% of requests.
+		expect(pattern(1, 1, 1)).toBe(false);
 		// One strong hit in a large volume: review only.
-		expect(isChildSafetyHitPattern(s, 2, 40_000)).toBe(false);
-		// Enough hits, or a high share of requests.
-		expect(isChildSafetyHitPattern(s, 3, 150_000)).toBe(true);
-		expect(isChildSafetyHitPattern(s, 2, 100)).toBe(true);
-		expect(isChildSafetyHitPattern(s, 2, 201)).toBe(false);
-		// Lagging request counts never push the rate above 100%.
-		expect(isChildSafetyHitPattern(s, 2, 0)).toBe(true);
+		expect(pattern(2, 2, 40_000)).toBe(false);
+		// Enough hits, or a high share of settled requests.
+		expect(pattern(3, 0, 0)).toBe(true);
+		expect(pattern(2, 2, 100)).toBe(true);
+		expect(pattern(2, 2, 201)).toBe(false);
+		// No settled requests yet: the rate is unknown, never 100%.
+		expect(pattern(2, 2, 0)).toBe(false);
+		expect(pattern(2, 0, 0)).toBe(false);
+		// Even a rule of one hit needs two requests.
+		expect(
+			isChildSafetyHitPattern(
+				{ ...s, autoSuspendMinHits: 1 },
+				{ hitRequests: 1, settledHitRequests: 0, settledRequests: 0 },
+			),
+		).toBe(false);
 	});
 
 	test("never shows the internal reason code to customers", () => {

@@ -13,6 +13,7 @@ import {
 	MIN_API_KEY_LIFETIME_DAYS,
 } from "@/lib/api-key-lifetime.js";
 import {
+	assertMembershipNotFrozen,
 	assertNotChildSafetyRestricted,
 	skipIfChildSafetyRestricted,
 } from "@/lib/child-safety-restriction.js";
@@ -1533,6 +1534,7 @@ organization.openapi(deleteOrganization, async (c) => {
 	}
 
 	const org = userOrganization.organization!;
+	assertMembershipNotFrozen(org);
 	await assertOrganizationDeletionAllowed(org);
 
 	// Stripe first: a failed cancel aborts the delete instead of leaving a
