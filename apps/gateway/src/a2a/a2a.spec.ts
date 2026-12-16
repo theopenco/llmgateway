@@ -22,6 +22,12 @@ import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import type { IncomingHttpHeaders, ServerResponse } from "node:http";
 
+const connectLookup = vi.hoisted(() => vi.fn());
+vi.mock("node:dns", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	lookup: connectLookup,
+}));
+
 const { lookup } = vi.hoisted(() => ({ lookup: vi.fn() }));
 vi.mock("node:dns/promises", async (importOriginal) => ({
 	...(await importOriginal<Record<string, unknown>>()),
@@ -271,6 +277,38 @@ describe("A2A gateway", () => {
 		}
 	});
 
+	test("correlates concurrent replies delivered in reverse order", async () => {
+		const first = new Promise<ServerResponse>((resolve) => {
+			respond = (res) => resolve(res);
+		});
+		const pending = request(path, { ...send, id: 1 });
+		const held = await first;
+		respond = (res, body) => {
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: body.id,
+					result: { ...answer, messageId: "second" },
+				}),
+			);
+		};
+		const second = await request(path, {
+			...send,
+			id: 2,
+			params: { message: { ...message, messageId: "m3" } },
+		});
+		held.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: answer }));
+		expect(await second.json()).toMatchObject({
+			id: 2,
+			result: { messageId: "second" },
+		});
+		expect(await (await pending).json()).toMatchObject({
+			id: 1,
+			result: answer,
+		});
+		expect(calls).toHaveLength(2);
+	});
+
 	test("rejects unsupported methods, notification configs, state injection, batches and oversized requests before egress", async () => {
 		for (const [input, code] of [
 			[{ ...send, method: "tasks/cancel" }, -32601],
@@ -293,6 +331,7 @@ describe("A2A gateway", () => {
 			[[send], -32600],
 		] as const) {
 			expect(await (await request(path, input)).json()).toMatchObject({
+				id: Array.isArray(input) ? null : send.id,
 				error: { code },
 			});
 		}
@@ -354,6 +393,27 @@ describe("A2A gateway", () => {
 		expect(calls).toHaveLength(3);
 	});
 
+	test("does not poll a handle that expires during DNS validation", async () => {
+		respond = (res, body) =>
+			res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: task }));
+		const { result } = await (await request(path, send)).json();
+		lookup.mockImplementationOnce(async () => {
+			vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3601_000);
+			return [{ address: "1.1.1.1", family: 4 }];
+		});
+		const response = await request(path, {
+			...send,
+			method: "tasks/get",
+			params: { id: result.id },
+		});
+		expect(await response.json()).toMatchObject({
+			id: send.id,
+			error: { code: -32001 },
+		});
+		expect(lookup).toHaveBeenCalledTimes(2);
+		expect(calls).toHaveLength(1);
+	});
+
 	test("refuses invalid responses, redacts upstream errors, caps decoded replies and does not follow redirects", async () => {
 		respond = (res) =>
 			res.end(JSON.stringify({ jsonrpc: "2.0", id: 43, result: answer }));
@@ -412,6 +472,88 @@ describe("A2A gateway", () => {
 		await db.update(tables.apiKey).set({ status: "inactive" });
 		expect((await request(path, send)).status).toBe(401);
 		expect(fetchSafeUserUrl).not.toHaveBeenCalled();
+	});
+
+	test.each(["grant", "registration", "key"])(
+		"denies a changed %s after DNS validation before dispatch",
+		async (change) => {
+			lookup.mockImplementationOnce(async () => {
+				if (change === "grant") {
+					await db.update(tables.a2aAgent).set({ allowedKeyIds: ["revoked"] });
+				} else if (change === "registration") {
+					await db
+						.delete(tables.a2aAgent)
+						.where(eq(tables.a2aAgent.projectId, agent.projectId));
+					await db.insert(tables.a2aAgent).values(agent);
+				} else {
+					await db
+						.update(tables.apiKey)
+						.set({ status: "inactive" })
+						.where(eq(tables.apiKey.id, "key"));
+				}
+				return [{ address: "1.1.1.1", family: 4 }];
+			});
+			expect((await request(path, send)).status).toBe(
+				change === "key" ? 401 : 404,
+			);
+			expect(lookup).toHaveBeenCalledOnce();
+			expect(fetchSafeUserUrl).not.toHaveBeenCalled();
+		},
+	);
+
+	test("rejects private DNS at socket creation after public validation", async () => {
+		const transport = await vi.importActual<{
+			fetchSafeUserUrl: typeof fetchSafeUserUrl;
+		}>("@llmgateway/shared/url-safety-node");
+		vi.mocked(fetchSafeUserUrl).mockImplementationOnce(
+			transport.fetchSafeUserUrl,
+		);
+		connectLookup.mockImplementationOnce((_host, _options, callback) => {
+			callback(null, [{ address: "127.0.0.1", family: 4 }]);
+		});
+		expect((await request(path, send)).status).toBe(502);
+		expect(lookup).toHaveBeenCalledWith("agent.example", { all: true });
+		expect(connectLookup).toHaveBeenCalledWith(
+			"agent.example",
+			expect.objectContaining({ all: true }),
+			expect.any(Function),
+		);
+		await expect(
+			vi.mocked(fetchSafeUserUrl).mock.results[0].value,
+		).rejects.toMatchObject({ cause: { code: "EACCES" } });
+		expect(calls).toHaveLength(0);
+	});
+
+	test("bounds enterprise invocations across agents in one project without charging discovery", async () => {
+		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_A2A_RPM", "1");
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, "org-id"));
+		await db.insert(tables.a2aAgent).values({ ...agent, agentId: "another" });
+		expect((await request(root)).status).toBe(200);
+		expect((await request(path, send)).status).toBe(200);
+		const denied = await request(`${root}/another`, send);
+		expect(denied.status).toBe(429);
+		expect(Number(denied.headers.get("retry-after"))).toBeGreaterThan(0);
+		expect(calls).toHaveLength(1);
+	});
+
+	test("publishes authenticated discovery, card and RPC operations in the live specification", async () => {
+		const spec = await (await app.request("/openapi.json")).json();
+		const security = [{ bearerAuth: [] }];
+		const content = { "application/json": { schema: expect.any(Object) } };
+		const responses = { 200: { content } };
+		expect(spec.paths).toMatchObject({
+			[root]: { get: { security, responses } },
+			[`${root}/{agentId}/.well-known/agent-card.json`]: {
+				get: { security, responses },
+			},
+			[`${root}/{agentId}`]: {
+				post: { security, requestBody: { required: true, content }, responses },
+			},
+		});
 	});
 
 	test("a client disconnect cancels a live response reader after a full GC", async () => {

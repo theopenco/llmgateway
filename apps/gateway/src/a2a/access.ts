@@ -1,8 +1,17 @@
+import { randomUUID } from "node:crypto";
+
 import { HTTPException } from "hono/http-exception";
 
 import { getActiveCompliancePolicy } from "@/lib/compliance.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
+import {
+	getBaseLimit,
+	getWindowSeconds,
+	isOrgRateLimitEnabled,
+	resolvePathRateLimit,
+} from "@/lib/org-rate-limit.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { checkAndAddSlidingWindow } from "@/lib/rate-limit-windows.js";
 
 import { db, MAX_A2A_AGENTS_PER_PROJECT } from "@llmgateway/db";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
@@ -142,6 +151,7 @@ export async function accessibleAgents(c: Context, agentId?: string) {
 	});
 	return {
 		keyId: key.id,
+		enterprise: org.plan === "enterprise",
 		agents: agents.filter(
 			({ allowedKeyIds: keys, allowedTeamIds: teams }) =>
 				(keys.length > 0 || teams.length > 0) &&
@@ -152,13 +162,40 @@ export async function accessibleAgents(c: Context, agentId?: string) {
 	};
 }
 
+// Enterprise skips organization RPM limits. Bound outbound work per project instead.
+export async function reserveAgentDispatch(
+	access: Awaited<ReturnType<typeof requireAgent>>,
+) {
+	if (!access.enterprise || !isOrgRateLimitEnabled()) {
+		return;
+	}
+	const config = resolvePathRateLimit("/v1/a2a", "POST");
+	if (!config) {
+		throw new Error("Missing A2A rate limit");
+	}
+	const limit = getBaseLimit(config, "regular");
+	if (limit <= 0) {
+		return;
+	}
+	const window = getWindowSeconds();
+	const result = await checkAndAddSlidingWindow(
+		`rate_limit:a2a_project:${access.agent.projectId}`,
+		window,
+		limit,
+		Date.now(),
+		randomUUID(),
+	);
+	return result.allowed ? undefined : (result.retryAfter ?? window);
+}
+
 export async function requireAgent(c: Context, agentId: string) {
 	const {
 		keyId,
+		enterprise,
 		agents: [agent],
 	} = await accessibleAgents(c, agentId);
 	if (!agent) {
 		throw new HTTPException(404, { message: "Agent not found" });
 	}
-	return { keyId, agent };
+	return { keyId, agent, enterprise };
 }

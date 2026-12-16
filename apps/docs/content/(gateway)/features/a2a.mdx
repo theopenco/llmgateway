@@ -40,7 +40,7 @@ A project can have 32 registrations. IDs are unique within a project (duplicate:
 
 ## Grant access
 
-Registrations start disabled. Replace the complete access policy with `PUT /projects/{projectId}/a2a-agents/translator`:
+Registrations default to disabled. Replace the complete access policy with `PUT /projects/{projectId}/a2a-agents/translator`:
 
 ```json
 {
@@ -78,8 +78,10 @@ A successful response has the same JSON-RPC `id` and a `result` of kind `message
 
 Requests are limited to 64 KiB and replies to 1 MiB. The ten-second deadline includes DNS and response reading. An invalid upstream reply returns `502`; a slow upstream returns `504`. The gateway never retries. Batches, streaming, push notifications, attachments, arbitrary metadata, history and resuming contexts are not supported.
 
+When gateway rate limits are enabled, discovery and invocation share the organization's A2A request limit. Enterprise organizations are exempt from that limit; their invocations instead share a per-project limit across agents (60 per minute by default). Too many requests return `429` with `Retry-After`.
+
 ## Data and policy
 
 The external agent receives the text, a scoped message ID, the JSON-RPC correlation ID and the configured client IP header, not gateway credentials or cookies. Only register an agent you trust with this data. The gateway does not store messages, perform model inference or bill model usage for this proxy. The agent's own retention, charges and side effects are independent.
 
-Organization, member, team and key permissions apply to discovery and invocation. IP restrictions are enforced. External agents cannot attest to model, provider or price constraints, so non-IP IAM rules, provider restrictions or active compliance policies block access. A2A is unavailable on the EU gateway, DevPass and Chat workspaces.
+Organization, member, team and key permissions apply to discovery and invocation. The gateway checks these permissions and IP restrictions again after DNS validation, before sending the request. External agents cannot attest to model, provider or price constraints, so non-IP IAM rules, provider restrictions or active compliance policies block access. A2A is unavailable on the EU gateway, DevPass and Chat workspaces.

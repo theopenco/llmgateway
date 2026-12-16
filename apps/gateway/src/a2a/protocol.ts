@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 
+import { z } from "@hono/zod-openapi";
 import { sign, verify } from "hono/jwt";
-import { z } from "zod";
 
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
@@ -201,3 +201,28 @@ export async function parseAgentReply(
 	}
 	return { jsonrpc: "2.0", id, result };
 }
+
+export const rpcRequestSchema = z.discriminatedUnion("method", [
+	envelope.extend({ method: z.literal("message/send"), params: send }),
+	envelope.extend({ method: z.literal("tasks/get"), params: poll }),
+]);
+
+export const rpcFailure = z
+	.object({
+		jsonrpc: envelope.shape.jsonrpc,
+		id: envelope.shape.id.nullable(),
+		error: response.shape.error.unwrap(),
+	})
+	.openapi("A2ARpcError");
+
+export const rpcReplySchema = z.union([
+	z.object({
+		jsonrpc: envelope.shape.jsonrpc,
+		id: envelope.shape.id,
+		result: z.discriminatedUnion("kind", [
+			message,
+			task.extend({ id: poll.shape.id }),
+		]),
+	}),
+	rpcFailure,
+]);

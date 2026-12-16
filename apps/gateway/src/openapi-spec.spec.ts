@@ -69,11 +69,20 @@ describe("openapi document", () => {
 						expect(response.headers).toHaveProperty("Content-Range");
 						continue;
 					}
+					const isRpcError =
+						path === "/v1/a2a/{agentId}" &&
+						method === "post" &&
+						["400", "408", "502", "504"].includes(status);
+					const schema = isRpcError
+						? "A2ARpcError"
+						: path === "/v1/messages"
+							? "AnthropicError"
+							: "OpenAIError";
 					expect(response, `${method} ${path} ${status}`).toMatchObject({
 						content: {
 							"application/json": {
 								schema: {
-									$ref: `#/components/schemas/${path === "/v1/messages" ? "AnthropicError" : "OpenAIError"}`,
+									$ref: `#/components/schemas/${schema}`,
 								},
 							},
 						},
