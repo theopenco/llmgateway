@@ -4,6 +4,8 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { decryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
 const ORG_ID = "data-streams-org";
 const SIGNING_SECRET = ["whsec", "spec", "0123456789abcdef"].join("_");
@@ -138,7 +140,7 @@ describe("data streams", () => {
 		]);
 	});
 
-	test("only accepts the webhook destination and never a payload opt-in", async () => {
+	test("rejects unsupported destinations and payload opt-ins", async () => {
 		const splunk = await call("POST", "/data-streams", {
 			organizationId: ORG_ID,
 			name: "Splunk",
@@ -196,6 +198,125 @@ describe("data streams", () => {
 			enabled: false,
 		});
 		expect(paused.status).toBe(200);
+	});
+
+	test("scopes OTLP to authorized request logs and keeps credentials write-only", async () => {
+		const projectId = "stream-project";
+		const apiKeyId = "stream-key";
+		const bearer = ["stream", "bearer", "fixture"].join("-");
+		const config = {
+			url: "https://collector.example.com/v1/traces",
+			apiKeyId,
+			sampleRate: 0.25,
+		};
+		const body = {
+			organizationId: ORG_ID,
+			name: "Request traces",
+			source: "request_logs",
+			destination: "otlp",
+			projectId,
+			config,
+			secret: { token: bearer },
+		};
+		const create = (overrides: object = {}) =>
+			call("POST", "/data-streams", { ...body, ...overrides });
+		expect((await create()).status).toBe(403);
+		await setOrg({ requestLogExportEnabled: true });
+		await db.insert(tables.organization).values({
+			id: "other-org",
+			name: "Other",
+			billingEmail: "other@example.com",
+		});
+		await db.insert(tables.project).values([
+			{ id: projectId, organizationId: ORG_ID, name: "Selected" },
+			{ id: "another-project", organizationId: ORG_ID, name: "Another" },
+			{ id: "other-project", organizationId: "other-org", name: "Other" },
+		]);
+		await db.insert(tables.apiKey).values(
+			[apiKeyId, "other-key", "deleted-key"].map((id) => ({
+				id,
+				...hashApiKeyForStorage(`stream-spec-${id}`),
+				projectId: id === "other-key" ? "other-project" : projectId,
+				description: "Streams",
+				createdBy: "test-user-id",
+				status:
+					id === "deleted-key" ? ("deleted" as const) : ("active" as const),
+			})),
+		);
+		for (const change of [
+			{ projectId: "other-project" },
+			{ projectId: "another-project" },
+			{ config: { ...config, apiKeyId: "other-key" } },
+			{ config: { ...config, apiKeyId: "deleted-key" } },
+			{ config: { ...config, apiKeyId: "missing-key" } },
+		]) {
+			expect((await create(change)).status).toBe(404);
+		}
+		for (const change of [
+			{ projectId: null },
+			{ source: "audit_logs", projectId: null, config: { url: config.url } },
+			{
+				source: "audit_logs",
+				projectId: null,
+				destination: "webhook",
+				secret: { signingSecret: SIGNING_SECRET },
+			},
+			{ secret: { signingSecret: SIGNING_SECRET } },
+			{ secret: { token: "invalid\r\nheader" } },
+			{ config: { ...config, sampleRate: -0.01 } },
+			{ config: { ...config, sampleRate: 1.01 } },
+			{ config: { ...config, includePayloads: true } },
+			{ config: { ...config, url: "https://127.0.0.1/v1/traces" } },
+			{ config: { ...config, url: "http://collector.example.com/v1/traces" } },
+			{ config: { ...config, url: `${config.url}?token=invalid` } },
+			{
+				config: {
+					...config,
+					url: "https://name:password@collector.example.com/v1/traces",
+				},
+			},
+		]) {
+			expect((await create(change)).status).toBe(400);
+		}
+		const created = await create();
+		expect(created.status).toBe(200);
+		const text = await created.text();
+		expect(text.includes(bearer)).toBe(false);
+		const { stream } = JSON.parse(text);
+		expect(stream).toMatchObject({
+			config,
+			projectId,
+			destination: "otlp",
+			secretFields: ["token"],
+		});
+		const saved = await db.query.dataStream.findFirst({
+			where: { id: { eq: stream.id } },
+		});
+		expect(saved?.secret?.includes(bearer)).toBe(false);
+		expect(() => decryptProviderKey(saved!.secret!, stream.id, ORG_ID)).toThrow(
+			"unknown ciphertext version",
+		);
+		const path = `/data-streams/${stream.id}`;
+		expect(
+			(
+				await call("PATCH", path, {
+					config: { url: "https://elsewhere.example.com/v1/traces" },
+				})
+			).status,
+		).toBe(400);
+		expect(
+			(await call("PATCH", path, { config: { apiKeyId: "other-key" } })).ok,
+		).toBe(false);
+		const rotated = await call("PATCH", path, {
+			secret: { token: `${bearer}-rotated` },
+		});
+		expect(rotated.status).toBe(200);
+		expect((await rotated.text()).includes(bearer)).toBe(false);
+		const list = await call("GET", `/data-streams?organizationId=${ORG_ID}`);
+		expect((await list.text()).includes(bearer)).toBe(false);
+		await setOrg({ requestLogExportEnabled: false });
+		expect((await call("POST", `${path}/test`)).status).toBe(403);
+		expect((await call("PATCH", path, { enabled: false })).status).toBe(200);
 	});
 
 	test("data streams require enterprise and a platform admin switch", async () => {

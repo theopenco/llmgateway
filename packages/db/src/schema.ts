@@ -5544,13 +5544,14 @@ export const auditLog = snakeCase.table(
 export const dataStreamSources = ["audit_logs", "request_logs"] as const;
 export type DataStreamSource = (typeof dataStreamSources)[number];
 
-// Only HTTPS webhooks for now; further exporters are added one at a time.
-export const dataStreamDestinations = ["webhook"] as const;
+export const dataStreamDestinations = ["webhook", "otlp"] as const;
 export type DataStreamDestination = (typeof dataStreamDestinations)[number];
 
 /** Non-secret destination settings; secrets live encrypted in `secret`. */
 export interface DataStreamConfig {
 	url?: string;
+	apiKeyId?: string;
+	sampleRate?: number;
 }
 
 // Continuous delivery of audit or request log metadata to an external HTTPS

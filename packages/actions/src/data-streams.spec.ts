@@ -9,10 +9,12 @@ import {
 	describe,
 	expect,
 	test,
+	vi,
 } from "vitest";
 
-import { db, eq, sql, tables } from "@llmgateway/db";
+import { db, eq, inArray, sql, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import {
 	DATA_STREAM_BATCH_SIZE,
@@ -24,12 +26,22 @@ import {
 	runDataStream,
 } from "./data-stream-runner.js";
 import {
+	buildDataStreamTestEvent,
+	deliverDataStreamBatch,
 	encryptDataStreamSecret,
 	formatRequestLogEvent,
 	signDataStreamPayload,
 	validateDataStreamConfig,
 	type RequestLogRow,
 } from "./data-streams.js";
+import { fetchNoRedirect } from "./fetch-no-redirect.js";
+
+import type * as UrlSafety from "@llmgateway/shared/url-safety-node";
+
+vi.mock("@llmgateway/shared/url-safety-node", async (importOriginal) => ({
+	...(await importOriginal<typeof UrlSafety>()),
+	fetchSafeUserUrl: vi.fn(),
+}));
 
 const ORG_ID = "data-stream-spec-org";
 const USER_ID = "data-stream-spec-user";
@@ -46,7 +58,13 @@ const ids = (prefix: string, count: number) =>
 		(_, i) => `${prefix}${String(i).padStart(4, "0")}`,
 	);
 
+const collector = "https://collector.example.com/v1/traces";
+const collectorToken = ["collector", "spec", "bearer"].join("-");
+
 interface Received {
+	method: string | undefined;
+	path: string | undefined;
+	contentType: string | undefined;
 	body: { events: Record<string, unknown>[] };
 	signature: string;
 	authorization: string | undefined;
@@ -57,6 +75,7 @@ describe("data streams", () => {
 	let server: Server;
 	let url = "";
 	let status = 200;
+	let acknowledgement = "{}";
 	const received: Received[] = [];
 	const previousGuard = process.env.ALLOW_INSECURE_PROVIDER_URLS;
 
@@ -67,13 +86,21 @@ describe("data streams", () => {
 			req.on("data", (chunk) => (raw += chunk));
 			req.on("end", () => {
 				received.push({
+					method: req.method,
+					path: req.url,
+					contentType: req.headers["content-type"],
 					raw,
 					body: JSON.parse(raw),
 					signature: String(req.headers["x-llmgateway-signature"]),
 					authorization: req.headers.authorization,
 				});
 				res.statusCode = status;
-				res.end(status === 200 ? "ok" : "boom");
+				if (req.url === "/v1/traces") {
+					res.setHeader("Content-Type", "application/json");
+					res.end(status === 200 ? acknowledgement : req.headers.authorization);
+				} else {
+					res.end(status === 200 ? "ok" : "boom");
+				}
 			});
 		});
 		await new Promise<void>((resolve) =>
@@ -94,6 +121,7 @@ describe("data streams", () => {
 
 	beforeEach(async () => {
 		status = 200;
+		acknowledgement = "{}";
 		received.length = 0;
 		await db.insert(tables.user).values({
 			id: USER_ID,
@@ -129,7 +157,13 @@ describe("data streams", () => {
 		});
 	});
 
+	const seededLogs: string[] = [];
 	afterEach(async () => {
+		vi.mocked(fetchSafeUserUrl).mockReset();
+		await db
+			.delete(tables.log)
+			.where(inArray(tables.log.id, ["log-spec-1", ...seededLogs]));
+		seededLogs.length = 0;
 		await db
 			.delete(tables.organization)
 			.where(eq(tables.organization.id, ORG_ID));
@@ -271,6 +305,222 @@ describe("data streams", () => {
 		expect(event).not.toHaveProperty("messages");
 		expect(event).not.toHaveProperty("content");
 	});
+
+	function seedRequests(logIds: string[], createdAt: Date) {
+		seededLogs.push(...logIds);
+		return db.insert(tables.log).values(
+			logIds.map((id) => ({
+				id,
+				requestId: `req-${id}`,
+				createdAt,
+				organizationId: id === "foreign" ? "other-org" : ORG_ID,
+				projectId: id === "different-project" ? "other-project" : PROJECT_ID,
+				apiKeyId: id === "different-key" ? "other-key" : API_KEY_ID,
+				duration: 120,
+				requestedModel: "test-model",
+				usedModel: "provider/test-model",
+				usedProvider: "provider",
+				responseSize: 10,
+				messages: [{ role: "user" as const, content: "private prompt" }],
+				content: "private completion",
+				reasoningContent: "private reasoning",
+				sessionId: "private session",
+				promptTokens: "10",
+				completionTokens: "5",
+				totalTokens: "15",
+				reasoningTokens: "2",
+				cachedTokens: "4",
+				cost: 0.125,
+				hasError: id === "failed",
+				mode: "api-keys" as const,
+				usedMode: "api-keys" as const,
+			})),
+		);
+	}
+
+	async function seedCollector(old: Date) {
+		vi.mocked(fetchSafeUserUrl).mockImplementation(async (input, init) => {
+			expect(input.toString()).toBe(collector);
+			expect(init?.signal).toBeInstanceOf(AbortSignal);
+			return await fetchNoRedirect(new URL(new URL(input).pathname, url), init);
+		});
+		return await seedStream(new Date(old.getTime() - 1000), {
+			source: "request_logs",
+			projectId: PROJECT_ID,
+			destination: "otlp",
+			config: { url: collector, apiKeyId: API_KEY_ID },
+			secret: encryptDataStreamSecret(
+				{ token: collectorToken },
+				STREAM_ID,
+				ORG_ID,
+				{ destination: "otlp", config: { url: collector } },
+			),
+		});
+	}
+
+	test("cancels a stalled OTLP acknowledgement at the delivery deadline", async () => {
+		const stream = await seedCollector(new Date());
+		const deadline = new AbortController();
+		const cancel = vi.fn();
+		vi.mocked(fetchSafeUserUrl).mockResolvedValueOnce(
+			new Response(
+				new ReadableStream({
+					pull() {
+						deadline.abort();
+					},
+					cancel,
+				}),
+			),
+		);
+		const timeout = vi
+			.spyOn(AbortSignal, "timeout")
+			.mockReturnValueOnce(deadline.signal);
+		try {
+			await expect(
+				deliverDataStreamBatch(stream, {}, [buildDataStreamTestEvent(stream)]),
+			).rejects.toThrow("timed out");
+			expect(cancel).toHaveBeenCalledOnce();
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+
+	test("posts native OTLP/HTTP JSON with stable IDs and no payloads on retry and replay", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedRequests(
+			["success", "failed", "different-key", "different-project", "foreign"],
+			old,
+		);
+		const stream = await seedCollector(old);
+		status = 503;
+		const failed = await runDataStream(stream);
+		expect(failed.error).toBe("Destination responded 503");
+		expect((await reload()).cursorId).toBe("");
+		status = 200;
+		expect(await runDataStream(await reload())).toEqual({ delivered: 2 });
+		const post = received[1];
+		expect(post.path).toBe("/v1/traces");
+		expect(post.method).toBe("POST");
+		expect(post.contentType).toBe("application/json");
+		expect(post.authorization === `Bearer ${collectorToken}`).toBe(true);
+		expect(post.signature).toBe("undefined");
+		expect(post.raw.includes(collectorToken)).toBe(false);
+		expect(post.raw).not.toContain("private");
+		expect(post.raw).toBe(received[0].raw);
+		const { resourceSpans } = JSON.parse(post.raw);
+		const spans = resourceSpans[0].scopeSpans[0].spans;
+		expect(spans).toHaveLength(2);
+		expect(spans[0].status.code).toBe(2);
+		expect(spans[1].status.code).toBe(1);
+		expect(spans[1].traceId).toMatch(/^[a-f0-9]{32}$/);
+		expect(spans[1].spanId).toMatch(/^[a-f0-9]{16}$/);
+		expect(spans[0].traceId).not.toBe(spans[1].traceId);
+		expect(spans[1].endTimeUnixNano).toBe(`${old.getTime()}000000`);
+		expect(spans[1].startTimeUnixNano).toBe(`${old.getTime() - 120}000000`);
+		expect(spans[1].attributes).toEqual(
+			expect.arrayContaining([
+				{ key: "llmgateway.api_key.id", value: { stringValue: API_KEY_ID } },
+				{
+					key: "gen_ai.response.model",
+					value: { stringValue: "provider/test-model" },
+				},
+				{ key: "gen_ai.usage.input_tokens", value: { intValue: "10" } },
+				{ key: "gen_ai.usage.output_tokens", value: { intValue: "5" } },
+				{ key: "llmgateway.cost", value: { doubleValue: 0.125 } },
+			]),
+		);
+		await db
+			.update(tables.dataStream)
+			.set({ replayFrom: old, replayTo: new Date(old.getTime() + 1) })
+			.where(eq(tables.dataStream.id, STREAM_ID));
+		expect(await runDataStream(await reload())).toEqual({ delivered: 2 });
+		expect(received[2].raw).toBe(post.raw);
+		expect(await reload()).toMatchObject({
+			cursorId: "success",
+			deliveredCount: 4,
+			replayFrom: null,
+		});
+		await deliverDataStreamBatch(stream, {}, [
+			buildDataStreamTestEvent(stream),
+		]);
+		expect(received[3].raw).toContain("llmgateway.test");
+	});
+
+	test("does not advance or echo collector details on a partial OTLP rejection", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedRequests(["a", "b"], old);
+		const stream = await seedCollector(old);
+		acknowledgement = JSON.stringify({
+			partialSuccess: { rejectedSpans: "1", errorMessage: collectorToken },
+		});
+		expect(await runDataStream(stream)).toMatchObject({
+			delivered: 0,
+			paused: true,
+		});
+		const saved = await reload();
+		expect(saved).toMatchObject({
+			cursorId: "",
+			deliveredCount: 0,
+			enabled: false,
+		});
+		expect(saved.lastError?.includes(collectorToken)).toBe(false);
+	});
+
+	test("rejects invalid and oversized OTLP acknowledgements without losing events", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedRequests(["a"], old);
+		await seedCollector(old);
+		for (const invalid of [
+			"not JSON",
+			" ".repeat(65_537) + "{}",
+			'{"partialSuccess":{"rejectedSpans":false}}',
+		]) {
+			acknowledgement = invalid;
+			expect((await runDataStream(await reload())).error).toBeTruthy();
+			expect((await reload()).cursorId).toBe("");
+		}
+		acknowledgement = '{"partialSuccess":{"rejectedSpans":"0"}}';
+		expect(await runDataStream(await reload())).toEqual({ delivered: 1 });
+	});
+
+	test.each([0, 0.5])(
+		"samples at %s by scanned row across full live and replay pages",
+		async (sampleRate) => {
+			const old = new Date(Date.now() - TEN_MINUTES_MS);
+			const logs = ids("sample", DATA_STREAM_BATCH_SIZE + 20);
+			await seedRequests([...logs, "different-key"], old);
+			const stream = await seedStream(new Date(old.getTime() - 1000), {
+				source: "request_logs",
+				projectId: PROJECT_ID,
+				config: { url, apiKeyId: API_KEY_ID, sampleRate },
+			});
+			const deliveredIds = () =>
+				received.flatMap((post) => post.body.events.map((event) => event.id));
+			const first = await runDataStream(stream);
+			const selected = deliveredIds();
+			expect(first).toEqual({ delivered: selected.length });
+			expect(selected.length).toBeLessThan(logs.length);
+			expect(selected).not.toContain("different-key");
+			if (sampleRate === 0) {
+				expect(received).toHaveLength(0);
+				expect((await reload()).lastDeliveredAt).toBeNull();
+			} else {
+				expect(selected.length).toBeGreaterThan(0);
+			}
+			expect((await reload()).cursorId).toBe(logs.at(-1));
+			received.length = 0;
+			await db
+				.update(tables.dataStream)
+				.set({ replayFrom: old, replayTo: new Date(old.getTime() + 1) })
+				.where(eq(tables.dataStream.id, STREAM_ID));
+			expect(await runDataStream(await reload())).toEqual(first);
+			expect(deliveredIds()).toEqual(selected);
+			expect(await reload()).toMatchObject({
+				replayFrom: null,
+				deliveredCount: selected.length * 2,
+			});
+		},
+	);
 
 	test("keeps the cursor and backs off when delivery fails", async () => {
 		const old = new Date(Date.now() - TEN_MINUTES_MS);

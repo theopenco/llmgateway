@@ -15,11 +15,13 @@ import {
 } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
 import {
+	and,
 	dataStreamDestinations,
 	dataStreamSources,
 	db,
 	desc,
 	eq,
+	isNull,
 	shortid,
 	tables,
 	type InferSelectModel,
@@ -39,14 +41,15 @@ const DAY_MS = 86_400_000;
 const configSchema = z
 	.object({
 		url: z.string().url().max(2048).optional(),
+		apiKeyId: z.string().min(1).max(128).optional(),
+		sampleRate: z.number().min(0).max(1).optional(),
 	})
 	.strict();
 
 const secretSchema = z
 	.object({
 		signingSecret: z.string().min(16).max(4096).optional(),
-		// null removes the token; the signing secret is required and can only
-		// be replaced.
+		// null removes the token; webhook signing secrets can only be replaced.
 		token: z.string().min(1).max(4096).nullable().optional(),
 	})
 	.strict();
@@ -77,19 +80,19 @@ const streamSchema = z.object({
 type StreamRow = InferSelectModel<typeof tables.dataStream>;
 type OrganizationRow = InferSelectModel<typeof tables.organization>;
 
-function readSecret(row: StreamRow): DataStreamSecret {
+function readSecret(row: StreamRow): DataStreamSecret | null {
 	try {
 		return decryptDataStreamSecret(row.secret, row.id, row.organizationId);
 	} catch {
 		// A secret that no longer decrypts (keyring rotation) must not take the
 		// whole list down; the stream shows no secret fields and fails to deliver
 		// with a clear error until it is rotated.
-		return {};
+		return null;
 	}
 }
 
 function serialize(row: StreamRow) {
-	const secret = readSecret(row);
+	const secret = readSecret(row) ?? {};
 	return {
 		id: row.id,
 		createdAt: row.createdAt,
@@ -189,12 +192,13 @@ async function loadStream(userId: string | undefined, id: string) {
 }
 
 function assertValid(
-	destination: StreamRow["destination"],
-	config: StreamRow["config"],
+	stream: Pick<StreamRow, "source" | "destination" | "config"> & {
+		projectId?: string | null;
+	},
 	secret: DataStreamSecret,
 ) {
 	try {
-		validateDataStreamConfig(destination, config, secret);
+		validateDataStreamConfig(stream.destination, stream.config, secret, stream);
 	} catch (error) {
 		if (error instanceof DataStreamConfigError) {
 			throw new HTTPException(400, { message: error.message });
@@ -255,15 +259,17 @@ const createStreamRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						organizationId: z.string(),
-						projectId: z.string().nullable().optional(),
-						name: z.string().trim().min(1).max(100),
-						source: z.enum(dataStreamSources),
-						destination: z.enum(dataStreamDestinations),
-						config: configSchema,
-						secret: secretSchema,
-					}),
+					schema: z
+						.object({
+							organizationId: z.string(),
+							projectId: z.string().min(1).nullable().optional(),
+							name: z.string().trim().min(1).max(100),
+							source: z.enum(dataStreamSources),
+							destination: z.enum(dataStreamDestinations),
+							config: configSchema,
+							secret: secretSchema,
+						})
+						.strict(),
 				},
 			},
 		},
@@ -276,6 +282,11 @@ dataStreams.openapi(createStreamRoute, async (c) => {
 	const body = c.req.valid("json");
 	const organization = await requireStreamAdmin(user?.id, body.organizationId);
 	requireSourceAllowed(organization, body.source);
+	const secret: DataStreamSecret = {
+		signingSecret: body.secret.signingSecret,
+		...(body.secret.token ? { token: body.secret.token } : {}),
+	};
+	assertValid(body, secret);
 	if (body.projectId) {
 		if (body.source !== "request_logs") {
 			throw new HTTPException(400, {
@@ -291,6 +302,18 @@ dataStreams.openapi(createStreamRoute, async (c) => {
 		if (!project || project.status === "deleted") {
 			throw new HTTPException(404, { message: "Project not found" });
 		}
+		if (body.config.apiKeyId) {
+			const key = await db.query.apiKey.findFirst({
+				columns: { status: true },
+				where: {
+					id: { eq: body.config.apiKeyId },
+					projectId: { eq: project.id },
+				},
+			});
+			if (!key || key.status === "deleted") {
+				throw new HTTPException(404, { message: "API key not found" });
+			}
+		}
 	}
 	const existing = await db
 		.select({ id: tables.dataStream.id })
@@ -301,11 +324,6 @@ dataStreams.openapi(createStreamRoute, async (c) => {
 			message: `Organizations can have at most ${MAX_STREAMS_PER_ORG} data streams`,
 		});
 	}
-	const secret: DataStreamSecret = {
-		signingSecret: body.secret.signingSecret,
-		...(body.secret.token ? { token: body.secret.token } : {}),
-	};
-	assertValid(body.destination, body.config, secret);
 	const id = shortid();
 	const [row] = await db
 		.insert(tables.dataStream)
@@ -317,7 +335,7 @@ dataStreams.openapi(createStreamRoute, async (c) => {
 			source: body.source,
 			destination: body.destination,
 			config: body.config,
-			secret: encryptDataStreamSecret(secret, id, body.organizationId),
+			secret: encryptDataStreamSecret(secret, id, body.organizationId, body),
 		})
 		.returning();
 	await logAuditEvent({
@@ -343,12 +361,14 @@ const updateStreamRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						name: z.string().trim().min(1).max(100).optional(),
-						enabled: z.boolean().optional(),
-						config: configSchema.optional(),
-						secret: secretSchema.optional(),
-					}),
+					schema: z
+						.object({
+							name: z.string().trim().min(1).max(100).optional(),
+							enabled: z.boolean().optional(),
+							config: configSchema.pick({ url: true }).strict().optional(),
+							secret: secretSchema.optional(),
+						})
+						.strict(),
 				},
 			},
 		},
@@ -366,7 +386,28 @@ dataStreams.openapi(updateStreamRoute, async (c) => {
 	if (body.enabled) {
 		requireSourceAllowed(organization, existing.source);
 	}
-	const secret: DataStreamSecret = { ...readSecret(existing) };
+	const stored = readSecret(existing);
+	if (
+		!stored &&
+		(body.secret || body.config || body.enabled) &&
+		body.secret?.token === undefined
+	) {
+		throw new HTTPException(400, {
+			message:
+				"Stream secret could not be decrypted. Replace the credentials or explicitly remove the bearer token.",
+		});
+	}
+	const secret = stored ?? {};
+	if (
+		body.config?.url !== undefined &&
+		body.config.url !== existing.config.url &&
+		secret.token &&
+		body.secret?.token === undefined
+	) {
+		throw new HTTPException(400, {
+			message: "Replace or remove the bearer token when changing the endpoint",
+		});
+	}
 	if (body.secret?.signingSecret !== undefined) {
 		secret.signingSecret = body.secret.signingSecret;
 	}
@@ -378,7 +419,9 @@ dataStreams.openapi(updateStreamRoute, async (c) => {
 	// Fields left out keep their value, so a partial config cannot silently
 	// drop one.
 	const config = { ...existing.config, ...body.config };
-	assertValid(existing.destination, config, secret);
+	if (body.enabled || body.config || body.secret) {
+		assertValid({ ...existing, config }, secret);
+	}
 	const [row] = await db
 		.update(tables.dataStream)
 		.set({
@@ -394,15 +437,31 @@ dataStreams.openapi(updateStreamRoute, async (c) => {
 						rejectionCount: 0,
 					}
 				: {}),
-			config,
-			secret: encryptDataStreamSecret(
-				secret,
-				existing.id,
-				existing.organizationId,
-			),
+			...(body.config && { config }),
+			...(body.secret && {
+				secret: encryptDataStreamSecret(
+					secret,
+					existing.id,
+					existing.organizationId,
+					existing,
+				),
+			}),
 		})
-		.where(eq(tables.dataStream.id, existing.id))
+		.where(
+			and(
+				eq(tables.dataStream.id, existing.id),
+				eq(tables.dataStream.config, existing.config),
+				existing.secret === null
+					? isNull(tables.dataStream.secret)
+					: eq(tables.dataStream.secret, existing.secret),
+			),
+		)
 		.returning();
+	if (!row) {
+		throw new HTTPException(409, {
+			message: "Stream changed; reload before updating it",
+		});
+	}
 	await logAuditEvent({
 		organizationId: existing.organizationId,
 		userId: user!.id,
@@ -471,10 +530,11 @@ const testStreamRoute = createRoute({
 });
 
 dataStreams.openapi(testStreamRoute, async (c) => {
-	const { row: existing } = await loadStream(
+	const { row: existing, organization } = await loadStream(
 		c.get("user")?.id,
 		c.req.valid("param").id,
 	);
+	requireSourceAllowed(organization, existing.source);
 	let secret: DataStreamSecret;
 	try {
 		secret = decryptDataStreamSecret(

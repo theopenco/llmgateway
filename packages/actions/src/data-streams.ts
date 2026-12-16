@@ -1,12 +1,16 @@
 import { createHmac } from "node:crypto";
 
-import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
+import {
+	assertSafeUserUrl,
+	isProviderUrlGuardEnabled,
+} from "@llmgateway/shared";
 import {
 	decryptProviderKey,
 	encryptProviderKey,
 } from "@llmgateway/shared/provider-key-crypto";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
+import { allSpansAccepted, otlpTraceRequest } from "./data-stream-otlp.js";
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
 
 import type {
@@ -28,6 +32,7 @@ export interface DataStreamSecret {
 export interface DataStreamTarget {
 	id: string;
 	organizationId: string;
+	projectId?: string | null;
 	source: DataStreamSource;
 	destination: DataStreamDestination;
 	config: DataStreamConfig;
@@ -39,12 +44,25 @@ export type DataStreamEvent = Record<string, unknown> & {
 	timestamp: string;
 };
 
+// A webhook-only worker must fail closed rather than send an unfiltered batch during rollout.
+const SCOPED_STREAM_PREFIX = "stream:v2:";
+
 export function encryptDataStreamSecret(
 	secret: DataStreamSecret,
 	streamId: string,
 	organizationId: string,
+	target?: Pick<DataStreamTarget, "destination" | "config">,
 ): string {
-	return encryptProviderKey(JSON.stringify(secret), streamId, organizationId);
+	const encrypted = encryptProviderKey(
+		JSON.stringify(secret),
+		streamId,
+		organizationId,
+	);
+	return target?.destination === "otlp" ||
+		target?.config.apiKeyId !== undefined ||
+		target?.config.sampleRate !== undefined
+		? SCOPED_STREAM_PREFIX + encrypted
+		: encrypted;
 }
 
 export function decryptDataStreamSecret(
@@ -52,11 +70,15 @@ export function decryptDataStreamSecret(
 	streamId: string,
 	organizationId: string,
 ): DataStreamSecret {
-	return ciphertext
-		? (JSON.parse(
-				decryptProviderKey(ciphertext, streamId, organizationId),
-			) as DataStreamSecret)
-		: {};
+	if (!ciphertext) {
+		return {};
+	}
+	const encrypted = ciphertext.startsWith(SCOPED_STREAM_PREFIX)
+		? ciphertext.slice(SCOPED_STREAM_PREFIX.length)
+		: ciphertext;
+	return JSON.parse(
+		decryptProviderKey(encrypted, streamId, organizationId),
+	) as DataStreamSecret;
 }
 
 export interface AuditLogRow {
@@ -157,20 +179,70 @@ export function formatRequestLogEvent(row: RequestLogRow): DataStreamEvent {
 
 export class DataStreamConfigError extends Error {}
 
-/** Validates destination settings before a stream is saved. */
+function guardedDestination(destination: DataStreamDestination): boolean {
+	return destination === "otlp" || isProviderUrlGuardEnabled();
+}
 export function validateDataStreamConfig(
 	destination: DataStreamDestination,
 	config: DataStreamConfig,
 	secret: DataStreamSecret,
+	scope?: Pick<DataStreamTarget, "source" | "projectId">,
 ): void {
-	if (destination !== "webhook") {
+	if (destination !== "webhook" && destination !== "otlp") {
 		throw new DataStreamConfigError("Unsupported destination");
 	}
-	if (!config.url) {
-		throw new DataStreamConfigError("Webhook URL is required");
+	const { apiKeyId, sampleRate } = config;
+	if (
+		scope?.source !== "request_logs" &&
+		(destination === "otlp" ||
+			apiKeyId !== undefined ||
+			sampleRate !== undefined)
+	) {
+		throw new DataStreamConfigError(
+			"Tracing, key filters and sampling require request logs",
+		);
 	}
-	if (isProviderUrlGuardEnabled() && !config.url.startsWith("https://")) {
-		throw new DataStreamConfigError("Webhook URL must use https");
+	if (apiKeyId !== undefined && (!scope?.projectId || !apiKeyId)) {
+		throw new DataStreamConfigError(
+			"An API key filter requires a project and key",
+		);
+	}
+	if (
+		sampleRate !== undefined &&
+		(!Number.isFinite(sampleRate) || sampleRate < 0 || sampleRate > 1)
+	) {
+		throw new DataStreamConfigError("Sample rate must be between 0 and 1");
+	}
+	if (!config.url) {
+		throw new DataStreamConfigError("Destination URL is required");
+	}
+	let url: URL;
+	try {
+		url = guardedDestination(destination)
+			? assertSafeUserUrl(config.url)
+			: new URL(config.url);
+	} catch {
+		throw new DataStreamConfigError("Destination must use a public https URL");
+	}
+	if (
+		url.username ||
+		url.password ||
+		(destination === "otlp" && (url.search || url.hash))
+	) {
+		throw new DataStreamConfigError(
+			"Use a credential-free endpoint and put credentials in the bearer token field",
+		);
+	}
+	if (secret.token && /[^\x21-\x7e]/.test(secret.token)) {
+		throw new DataStreamConfigError("Invalid bearer token");
+	}
+	if (destination === "otlp") {
+		if (secret.signingSecret !== undefined) {
+			throw new DataStreamConfigError(
+				"Signing secrets are only supported for webhooks",
+			);
+		}
+		return;
 	}
 	if (!secret.signingSecret || secret.signingSecret.length < 16) {
 		throw new DataStreamConfigError(
@@ -209,6 +281,7 @@ export class DataStreamDeliveryError extends Error {
 	public constructor(
 		message: string,
 		public readonly status: number | null,
+		public readonly partialSuccess = false,
 	) {
 		super(message);
 	}
@@ -218,10 +291,7 @@ export class DataStreamDeliveryError extends Error {
 	}
 }
 
-/**
- * Delivers one batch as a single signed POST. Throws on any failure so the
- * caller keeps its cursor.
- */
+/** Only an accepted batch lets the caller advance its cursor. */
 export async function deliverDataStreamBatch(
 	stream: DataStreamTarget,
 	secret: DataStreamSecret,
@@ -231,34 +301,59 @@ export async function deliverDataStreamBatch(
 	if (events.length === 0) {
 		return;
 	}
-	const body = JSON.stringify({
-		stream: stream.id,
-		source: stream.source,
-		events,
-	});
+	validateDataStreamConfig(stream.destination, stream.config, secret, stream);
+	const otlp = stream.destination === "otlp";
+	const body = JSON.stringify(
+		otlp
+			? otlpTraceRequest(stream, events)
+			: { stream: stream.id, source: stream.source, events },
+	);
+	const signal = AbortSignal.timeout(DELIVERY_TIMEOUT_MS);
 	const init: RequestInit = {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"X-LLMGateway-Signature": signDataStreamPayload(
-				body,
-				secret.signingSecret ?? "",
-				Math.floor(now.getTime() / 1000),
-			),
-			...(secret.token ? { Authorization: `Bearer ${secret.token}` } : {}),
+			...(!otlp && {
+				"X-LLMGateway-Signature": signDataStreamPayload(
+					body,
+					secret.signingSecret!,
+					Math.floor(now.getTime() / 1000),
+				),
+			}),
+			...(secret.token && { Authorization: `Bearer ${secret.token}` }),
 		},
 		body,
-		signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
+		signal,
 	};
 	const url = stream.config.url!;
-	const res = isProviderUrlGuardEnabled()
-		? await fetchSafeUserUrl(url, init)
-		: await fetchNoRedirect(url, init);
-	if (!res.ok) {
-		const text = (await res.text()).slice(0, 300);
+	try {
+		const res = guardedDestination(stream.destination)
+			? await fetchSafeUserUrl(url, init)
+			: await fetchNoRedirect(url, init);
+		if (!otlp || res.status !== 200) {
+			await res.body?.cancel();
+			if (otlp || !res.ok) {
+				throw new DataStreamDeliveryError(
+					`Destination responded ${res.status}`,
+					res.status,
+				);
+			}
+		} else if (!(await allSpansAccepted(res, signal))) {
+			throw new DataStreamDeliveryError(
+				"OTLP receiver rejected spans",
+				res.status,
+				true,
+			);
+		}
+	} catch (error) {
+		if (error instanceof DataStreamDeliveryError) {
+			throw error;
+		}
 		throw new DataStreamDeliveryError(
-			`Destination responded ${res.status}: ${text}`,
-			res.status,
+			signal.aborted
+				? "Destination timed out"
+				: "Destination failed or returned an invalid response",
+			null,
 		);
 	}
 }

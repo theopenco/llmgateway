@@ -1,15 +1,15 @@
 ---
 title: Data Streams
-description: Forward audit logs to your SIEM and export request log metadata to your own HTTPS endpoint
+description: Forward audit logs to your SIEM and export request metadata to signed webhooks or OpenTelemetry collectors
 icon: Radio
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Data streams deliver your organization's logs to the tools your security and data teams already use, as signed HTTPS requests to an endpoint you run:
+Data streams deliver your organization's logs in batches over HTTPS:
 
-- **SIEM forwarding** sends [audit logs](/features/audit-logs): every admin action in the organization.
-- **Log export** sends request log metadata: one event per gateway request with model, provider, tokens, cost, latency, and finish reason.
+- **SIEM forwarding** sends [audit logs](/features/audit-logs) to a signed webhook for every admin action in the organization.
+- **Log export** sends request metadata to a signed webhook or an OpenTelemetry collector. Each selected request produces one event or span.
 
 <Callout type="info">
 	Data streams are an [**Enterprise**](https://llmgateway.io/enterprise) feature
@@ -27,7 +27,19 @@ Events only ever carry metadata. Prompts, completions, tool calls, and tool resu
 | **Audit logs**   | `id`, `timestamp`, `organizationId`, `userId`, `action`, `resourceType`, `resourceId`, `metadata` (the same change summary shown on the audit log page)               |
 | **Request logs** | `id`, `timestamp`, `requestId`, `organizationId`, `projectId`, `apiKeyId`, models and providers, token counts, `cost`, latency, finish reasons, error and cache flags |
 
-## Delivery
+## Request filters and sampling
+
+By default, a request stream includes all projects, all keys and 100% of requests. Choose a project to narrow it to one API key. The filter uses the key ID, never the secret. A sample rate of 10% selects roughly one in ten matching log entries by a stable hash of the log ID. Retries and replays select the same entries, even after a token rotation. To change scope or sample rate, create another stream.
+
+## OpenTelemetry traces
+
+Choose **OpenTelemetry (OTLP)** and enter the full public HTTPS traces endpoint, usually `https://collector.example.com/v1/traces`. Enable the collector's [OTLP/HTTP JSON receiver](https://opentelemetry.io/docs/specs/otlp/#otlphttp). Use the optional bearer token field for authentication. Do not put credentials, query strings or fragments in the URL. The gateway does not follow redirects.
+
+Each `POST` is an OTLP `ExportTraceServiceRequest` with `resourceSpans`, service name `llmgateway`, and one independent `llmgateway.request` span per selected log. Span end time is the log timestamp; start time subtracts the recorded duration. Attributes include the log, request, project and API key IDs, `gen_ai.*` model, provider and token usage, recorded cost, latency and outcome. Trace and span IDs stay the same on retry and replay. OTLP requests do not carry webhook signatures.
+
+Return HTTP `200` with a JSON acknowledgement (`{}` for full success). A partial success with rejected spans pauses the stream without advancing the cursor. Fix the receiver before resuming: the whole batch is sent again, including any spans already accepted.
+
+## Signed webhooks
 
 Each batch is a `POST` with a JSON body of `{ stream, source, events }` and these headers:
 
@@ -35,10 +47,12 @@ Each batch is a `POST` with a JSON body of `{ stream, source, events }` and thes
 - `X-LLMGateway-Signature: t=<unix>,v1=<hex>`, where `v1` is the HMAC-SHA256 of `<t>.<body>` with your signing secret, the same scheme as [platform webhooks](/features/embeddable-payments).
 - `Authorization: Bearer <token>` when you set an optional bearer token.
 
-Respond with any `2xx` status to accept the batch.
+Respond with any `2xx` status to accept a webhook batch.
+
+## Delivery and retries
 
 - Events are delivered in order, in batches of up to 500.
-- A stream keeps a cursor and advances it only after your endpoint accepts a batch. A failed batch is retried, so delivery is at least once; deduplicate on the event `id`.
+- A stream advances past sampled-out entries without sending or counting them. Selected entries advance only after acceptance. Delivery is at least once; deduplicate on the webhook event `id` or the OTLP trace and span IDs.
 - Events are usually sent within 30 seconds. Delivery waits for database writes still in progress, so late writes are never skipped; while a long write runs, events can arrive a few minutes later.
 - New streams start with events created after they were added. Use replay to backfill.
 - Failed deliveries are retried with backoff, from 1 minute up to 1 hour. A stream pauses itself after 20 failed deliveries in a row, or after 3 deliveries your endpoint rejected with a `4xx` status since the last one it accepted. Owners and admins are notified; resume the stream once the endpoint is fixed and delivery continues from where it stopped.
@@ -46,10 +60,10 @@ Respond with any `2xx` status to accept the batch.
 
 ## Replay
 
-**Replay** re-sends every event in a window of up to 30 days. It runs alongside live delivery and does not move the live cursor.
+**Replay** re-sends matching events in a window of up to 30 days. It runs alongside live delivery and does not move the live cursor.
 
 ## Test
 
-**Send test event** delivers one synthetic event (`"test": true`) and reports the endpoint's response.
+**Send test event** sends one synthetic webhook event (`"test": true`) or one `llmgateway.test` span, outside sampling, and reports whether the endpoint accepted it.
 
 All stream changes are recorded in audit logs as `data_stream.*` actions.

@@ -61,6 +61,7 @@ type Stream =
 	paths["/data-streams"]["get"]["responses"][200]["content"]["application/json"]["streams"][number];
 
 const ALL_PROJECTS = "__all__";
+const ALL_KEYS = "__all_keys__";
 
 function errorMessage(error: unknown): string {
 	if (error && typeof error === "object" && "message" in error) {
@@ -112,10 +113,31 @@ function CreateStreamDialog({
 	const [open, setOpen] = useState(false);
 	const [name, setName] = useState("");
 	const [projectId, setProjectId] = useState(ALL_PROJECTS);
+	const [destination, setDestination] =
+		useState<Stream["destination"]>("webhook");
+	const [apiKeyId, setApiKeyId] = useState(ALL_KEYS);
+	const [samplePercent, setSamplePercent] = useState("100");
 	const [url, setUrl] = useState("");
 	const [signingSecret, setSigningSecret] = useState("");
 	const [token, setToken] = useState("");
 	const create = api.useMutation("post", "/data-streams");
+	const oneProject = source === "request_logs" && projectId !== ALL_PROJECTS;
+	const keys = api.useQuery(
+		"get",
+		"/keys/api",
+		{
+			params: { query: { projectId } },
+		},
+		{ enabled: open && oneProject },
+	);
+	const otlp = destination === "otlp";
+
+	const changeDestination = (value: string) => {
+		setDestination(value === "otlp" ? "otlp" : "webhook");
+		setUrl("");
+		setSigningSecret("");
+		setToken("");
+	};
 
 	const submit = async () => {
 		try {
@@ -124,13 +146,21 @@ function CreateStreamDialog({
 					organizationId,
 					name,
 					source,
-					destination: "webhook",
-					projectId:
-						source === "request_logs" && projectId !== ALL_PROJECTS
-							? projectId
-							: null,
-					config: { url },
-					secret: { signingSecret, token: token || undefined },
+					destination,
+					projectId: oneProject ? projectId : null,
+					config: {
+						url,
+						apiKeyId:
+							oneProject && apiKeyId !== ALL_KEYS ? apiKeyId : undefined,
+						sampleRate:
+							source === "request_logs" && samplePercent !== "100"
+								? Number(samplePercent) / 100
+								: undefined,
+					},
+					secret: {
+						signingSecret: otlp ? undefined : signingSecret,
+						token: token || undefined,
+					},
 				},
 			});
 			await queryClient.invalidateQueries({
@@ -138,9 +168,10 @@ function CreateStreamDialog({
 			});
 			setOpen(false);
 			setName("");
-			setUrl("");
-			setSigningSecret("");
-			setToken("");
+			changeDestination("webhook");
+			setProjectId(ALL_PROJECTS);
+			setApiKeyId(ALL_KEYS);
+			setSamplePercent("100");
 			toast({
 				title: "Stream created",
 				description: "New events are delivered within a few minutes.",
@@ -155,7 +186,16 @@ function CreateStreamDialog({
 	};
 
 	return (
-		<Dialog open={open} onOpenChange={setOpen}>
+		<Dialog
+			open={open}
+			onOpenChange={(next) => {
+				setOpen(next);
+				if (!next) {
+					setSigningSecret("");
+					setToken("");
+				}
+			}}
+		>
 			<DialogTrigger asChild>
 				<Button size="sm">
 					<Radio className="mr-2 h-4 w-4" />
@@ -187,37 +227,116 @@ function CreateStreamDialog({
 						}
 					/>
 					{source === "request_logs" ? (
-						<div className="space-y-2">
-							<Label>Projects</Label>
-							<Select value={projectId} onValueChange={setProjectId}>
-								<SelectTrigger aria-label="Project">
-									<SelectValue />
-								</SelectTrigger>
-								<SelectContent>
-									<SelectItem value={ALL_PROJECTS}>All projects</SelectItem>
-									{projects.map((project) => (
-										<SelectItem key={project.id} value={project.id}>
-											{project.name}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
+						<>
+							<div className="grid gap-4 sm:grid-cols-2">
+								<div className="space-y-2">
+									<Label>Destination</Label>
+									<Select value={destination} onValueChange={changeDestination}>
+										<SelectTrigger aria-label="Destination">
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											<SelectItem value="webhook">Signed webhook</SelectItem>
+											<SelectItem value="otlp">OpenTelemetry (OTLP)</SelectItem>
+										</SelectContent>
+									</Select>
+								</div>
+								<div className="space-y-2">
+									<Label>Sample rate</Label>
+									<Select
+										value={samplePercent}
+										onValueChange={setSamplePercent}
+									>
+										<SelectTrigger aria-label="Sample rate">
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											{[100, 50, 25, 10, 5, 1].map((rate) => (
+												<SelectItem key={rate} value={String(rate)}>
+													{rate}%
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
+								</div>
+							</div>
+							<div className="space-y-2">
+								<Label>Projects</Label>
+								<Select
+									value={projectId}
+									onValueChange={(id) => {
+										setProjectId(id);
+										setApiKeyId(ALL_KEYS);
+									}}
+								>
+									<SelectTrigger aria-label="Project">
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value={ALL_PROJECTS}>All projects</SelectItem>
+										{projects.map((project) => (
+											<SelectItem key={project.id} value={project.id}>
+												{project.name}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
+							</div>
+							{oneProject ? (
+								<div className="space-y-2">
+									<Label>API key</Label>
+									<Select
+										value={apiKeyId}
+										onValueChange={setApiKeyId}
+										disabled={keys.isLoading || keys.isError}
+									>
+										<SelectTrigger aria-label="API key">
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											<SelectItem value={ALL_KEYS}>All keys</SelectItem>
+											{keys.data?.apiKeys
+												.filter((key) => key.status !== "deleted")
+												.map((key) => (
+													<SelectItem key={key.id} value={key.id}>
+														{key.description} ({key.id})
+													</SelectItem>
+												))}
+										</SelectContent>
+									</Select>
+									{keys.isError ? (
+										<p role="alert" className="text-sm text-destructive">
+											Could not load project keys.
+										</p>
+									) : null}
+								</div>
+							) : (
+								<p className="text-sm text-muted-foreground">
+									Choose a project to filter by API key.
+								</p>
+							)}
+						</>
 					) : null}
 					<Field
 						id="hook-url"
-						label="HTTPS endpoint"
+						label={otlp ? "OTLP/HTTP JSON traces endpoint" : "HTTPS endpoint"}
 						value={url}
 						onChange={setUrl}
-						placeholder="https://logs.example.com/llmgateway"
+						placeholder={
+							otlp
+								? "https://collector.example.com/v1/traces"
+								: "https://logs.example.com/llmgateway"
+						}
 					/>
-					<Field
-						id="hook-secret"
-						label="Signing secret (16+ characters)"
-						type="password"
-						value={signingSecret}
-						onChange={setSigningSecret}
-					/>
+					{!otlp ? (
+						<Field
+							id="hook-secret"
+							label="Signing secret (16+ characters)"
+							type="password"
+							value={signingSecret}
+							onChange={setSigningSecret}
+						/>
+					) : null}
 					<Field
 						id="hook-token"
 						label="Bearer token (optional)"
@@ -229,7 +348,13 @@ function CreateStreamDialog({
 				<DialogFooter>
 					<Button
 						onClick={submit}
-						disabled={!name || !url || !signingSecret || create.isPending}
+						disabled={
+							!name.trim() ||
+							!url ||
+							(!otlp && signingSecret.length < 16) ||
+							(oneProject && (keys.isLoading || keys.isError)) ||
+							create.isPending
+						}
 					>
 						{create.isPending ? "Creating..." : "Create stream"}
 					</Button>
@@ -358,11 +483,28 @@ function StreamCard({
 					<StatusBadge stream={stream} />
 				</div>
 				<CardDescription className="break-all">
+					{stream.destination === "otlp" ? "OTLP/HTTP" : "Signed webhook"} ·{" "}
 					{stream.config.url}
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-3">
 				<dl className="grid grid-cols-2 gap-2 text-sm">
+					{stream.source === "request_logs" ? (
+						<>
+							<dt className="text-muted-foreground">Project</dt>
+							<dd className="break-all text-right">
+								{stream.projectId ?? "All projects"}
+							</dd>
+							<dt className="text-muted-foreground">API key</dt>
+							<dd className="break-all text-right">
+								{stream.config.apiKeyId ?? "All keys"}
+							</dd>
+							<dt className="text-muted-foreground">Sample rate</dt>
+							<dd className="text-right">
+								{formatNumber((stream.config.sampleRate ?? 1) * 100)}%
+							</dd>
+						</>
+					) : null}
 					<dt className="text-muted-foreground">Delivered</dt>
 					<dd className="text-right font-medium">
 						{formatNumber(stream.deliveredCount)} events
@@ -406,7 +548,7 @@ function StreamCard({
 					<Button
 						variant="outline"
 						size="sm"
-						disabled={test.isPending}
+						disabled={test.isPending || !canResume}
 						onClick={async () => {
 							try {
 								const result = await test.mutateAsync({
@@ -636,7 +778,7 @@ export function DataStreamsClient() {
 						/>
 						<Section
 							title="Log export"
-							description="Request logs: one event per gateway request with model, tokens, cost, and latency. Metadata only, never prompts or completions."
+							description="Send request metadata to a signed webhook or an OpenTelemetry collector. Filter by project and API key, or sample requests. Never includes prompts or completions."
 							action={
 								requestLogExportEnabled ? (
 									<CreateStreamDialog

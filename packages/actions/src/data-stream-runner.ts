@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import {
 	and,
 	asc,
@@ -21,6 +23,7 @@ import {
 	deliverDataStreamBatch,
 	formatAuditEvent,
 	formatRequestLogEvent,
+	validateDataStreamConfig,
 	type DataStreamEvent,
 } from "./data-streams.js";
 
@@ -110,23 +113,22 @@ async function exportCutoff(): Promise<Date> {
 	return cutoff;
 }
 
-async function projectIdsFor(stream: DataStreamRow): Promise<string[]> {
-	if (stream.projectId) {
-		return [stream.projectId];
+function sampled(id: string, rate = 1): boolean {
+	if (rate === 1 || rate === 0) {
+		return rate === 1;
 	}
-	const rows = await db
-		.select({ id: tables.project.id })
-		.from(tables.project)
-		.where(eq(tables.project.organizationId, stream.organizationId));
-	return rows.map((row) => row.id);
+	const hash = createHash("sha256")
+		.update(`llmgateway:sample:v1:${id}`)
+		.digest();
+	const buckets = 2 ** 32;
+	return hash.readUInt32BE(0) < rate * buckets;
 }
 
 async function fetchBatch(
 	stream: DataStreamRow,
 	cursor: Cursor,
 	until: Date,
-	projectIds: string[],
-): Promise<{ events: DataStreamEvent[]; last?: Cursor }> {
+): Promise<{ events: DataStreamEvent[]; full: boolean; last?: Cursor }> {
 	if (stream.source === "audit_logs") {
 		const t = tables.auditLog;
 		const rows = await db
@@ -143,13 +145,15 @@ async function fetchBatch(
 			.limit(DATA_STREAM_BATCH_SIZE);
 		const last = rows.at(-1);
 		return {
+			full: rows.length === DATA_STREAM_BATCH_SIZE,
 			events: rows.map(({ row }) => formatAuditEvent(row)),
 			last: last ? { createdAt: last.cursorAt, id: last.row.id } : undefined,
 		};
 	}
-	if (projectIds.length === 0) {
-		return { events: [] };
-	}
+	const projects = db
+		.select({ id: tables.project.id })
+		.from(tables.project)
+		.where(eq(tables.project.organizationId, stream.organizationId));
 	// Metadata columns only: prompts, completions, and tool payloads are never
 	// selected, so they cannot leave the platform.
 	const t = tables.log;
@@ -187,7 +191,12 @@ async function fetchBatch(
 		.from(t)
 		.where(
 			and(
-				inArray(t.projectId, projectIds),
+				eq(t.organizationId, stream.organizationId),
+				inArray(t.projectId, projects),
+				stream.projectId ? eq(t.projectId, stream.projectId) : undefined,
+				stream.config.apiKeyId
+					? eq(t.apiKeyId, stream.config.apiKeyId)
+					: undefined,
 				afterCursor(t.createdAt, t.id, cursor),
 				lte(t.createdAt, until),
 			),
@@ -196,7 +205,11 @@ async function fetchBatch(
 		.limit(DATA_STREAM_BATCH_SIZE);
 	const last = rows.at(-1);
 	return {
-		events: rows.map((row) => formatRequestLogEvent(row)),
+		// Page and checkpoint scanned rows, even when the sample is empty.
+		full: rows.length === DATA_STREAM_BATCH_SIZE,
+		events: rows
+			.filter((row) => sampled(row.id, stream.config.sampleRate))
+			.map(formatRequestLogEvent),
 		last: last ? { createdAt: last.cursorAt, id: last.id } : undefined,
 	};
 }
@@ -244,8 +257,24 @@ export async function runDataStream(
 					.for("key share"),
 			)
 		: undefined;
-	const stillActive = async () =>
-		(await loadActiveDataStream(stream.id)) !== null;
+	const stillActive = async () => {
+		const current = await loadActiveDataStream(stream.id);
+		return (
+			current !== null &&
+			current.secret === stream.secret &&
+			current.config.url === stream.config.url
+		);
+	};
+	const accepted = (count: number) =>
+		count === 0
+			? {}
+			: {
+					deliveredCount: sql`${tables.dataStream.deliveredCount} + ${count}`,
+					lastDeliveredAt: now,
+					lastError: null,
+					failureCount: 0,
+					rejectionCount: 0,
+				};
 	const progress = async () => {
 		try {
 			await options.onProgress?.();
@@ -261,8 +290,10 @@ export async function runDataStream(
 			stream.id,
 			stream.organizationId,
 		);
-		const projectIds =
-			stream.source === "request_logs" ? await projectIdsFor(stream) : [];
+		validateDataStreamConfig(stream.destination, stream.config, secret, stream);
+		if (stream.source === "request_logs" && !(await stillActive())) {
+			return { delivered };
+		}
 		const cutoff = await exportCutoff();
 		if (stream.replayFrom && stream.replayTo) {
 			// An empty id sorts before every row, so the window starts inclusive.
@@ -274,11 +305,10 @@ export async function runDataStream(
 			const reachesEnd = stream.replayTo <= cutoff;
 			const until = reachesEnd ? stream.replayTo : cutoff;
 			for (let i = 0; i < MAX_BATCHES_PER_RUN; i++) {
-				const batch = await fetchBatch(stream, cursor, until, projectIds);
+				const batch = await fetchBatch(stream, cursor, until);
 				await deliverDataStreamBatch(stream, secret, batch.events, now);
 				delivered += batch.events.length;
-				const exhausted =
-					batch.events.length < DATA_STREAM_BATCH_SIZE || !batch.last;
+				const exhausted = !batch.full;
 				const done = exhausted && reachesEnd;
 				if (batch.last) {
 					cursor = batch.last;
@@ -297,15 +327,7 @@ export async function runDataStream(
 									replayCursorCreatedAt: cursor.createdAt,
 									replayCursorId: cursor.id,
 								}),
-						...(batch.events.length > 0
-							? {
-									deliveredCount: sql`${tables.dataStream.deliveredCount} + ${batch.events.length}`,
-									lastDeliveredAt: now,
-									lastError: null,
-									failureCount: 0,
-									rejectionCount: 0,
-								}
-							: {}),
+						...accepted(batch.events.length),
 					})
 					// A replay scheduled mid-run replaces this window; leave it alone.
 					.where(
@@ -331,7 +353,7 @@ export async function runDataStream(
 			id: stream.cursorId,
 		};
 		for (let i = 0; i < MAX_BATCHES_PER_RUN && !outOfTime(); i++) {
-			const batch = await fetchBatch(stream, cursor, cutoff, projectIds);
+			const batch = await fetchBatch(stream, cursor, cutoff);
 			if (!batch.last) {
 				break;
 			}
@@ -345,11 +367,7 @@ export async function runDataStream(
 				.set({
 					cursorCreatedAt: cursor.createdAt,
 					cursorId: cursor.id,
-					deliveredCount: sql`${tables.dataStream.deliveredCount} + ${batch.events.length}`,
-					lastDeliveredAt: now,
-					lastError: null,
-					failureCount: 0,
-					rejectionCount: 0,
+					...accepted(batch.events.length),
 				})
 				.where(and(eq(tables.dataStream.id, stream.id), owned))
 				.returning({ id: tables.dataStream.id });
@@ -357,7 +375,7 @@ export async function runDataStream(
 			if (!updated || !(await stillActive())) {
 				throw new StreamStopped();
 			}
-			if (batch.events.length < DATA_STREAM_BATCH_SIZE || outOfTime()) {
+			if (!batch.full || outOfTime()) {
 				break;
 			}
 		}
@@ -370,6 +388,8 @@ export async function runDataStream(
 			throw error.cause;
 		}
 		const message = error instanceof Error ? error.message : String(error);
+		const partial =
+			error instanceof DataStreamDeliveryError && error.partialSuccess;
 		const rejected =
 			error instanceof DataStreamDeliveryError && error.permanent;
 		// Counted in SQL: a batch accepted earlier in this run already reset
@@ -386,8 +406,9 @@ export async function runDataStream(
 				lastErrorAt: now,
 				failureCount,
 				rejectionCount,
-				enabled: sql`not (${rejectedOut} or ${failedOut})`,
+				enabled: sql`not (${partial} or ${rejectedOut} or ${failedOut})`,
 				pausedReason: sql`case
+					when ${partial} then 'OTLP receiver rejected spans; check the collector before resuming'
 					when ${rejectedOut} then format('Paused after %s rejected deliveries', ${rejectionCount})
 					when ${failedOut} then format('Paused after %s failed deliveries', ${failureCount})
 					else ${t.pausedReason} end`,
