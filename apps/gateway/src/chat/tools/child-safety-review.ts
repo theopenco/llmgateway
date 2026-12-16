@@ -29,16 +29,19 @@ import type { OpenChildSafetyReviewCase } from "@llmgateway/db";
 import type { ChildSafetyReviewSettings } from "@llmgateway/shared";
 
 export interface ChildSafetyHit {
-	trigger: "image_minors" | "minors_and_csam";
-	/** The score that decided: the image score, or the lower of the pair. */
+	trigger: "image_sexual_and_minors" | "minors_and_csam";
+	/** The score that decided: the lower of the pair. */
 	score: number;
 	openaiMinorsScore: number;
-	openaiImageMinorsScore: number | null;
+	openaiImageSexualScore: number | null;
 	internalCsamScore: number | null;
 }
 
-function minorsScore(result: { category_scores?: Record<string, number> }) {
-	const score = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
+function categoryScore(
+	result: { category_scores?: Record<string, number> },
+	category: string,
+): number {
+	const score = result.category_scores?.[category];
 	return typeof score === "number" && Number.isFinite(score) ? score : 0;
 }
 
@@ -65,17 +68,19 @@ function internalCsamScore(verdict: Record<string, unknown>): number {
 
 /**
  * Whether a request's classifier results, deciding and shadow, are a
- * high-confidence child-safety hit: an image OpenAI scores `sexual/minors` at
- * or above `imageMinorsThreshold`, or OpenAI `sexual/minors` and the internal
- * classifier's `csam` both at or above their thresholds. Text flagged by one
- * classifier alone never is.
+ * high-confidence child-safety hit. Two signals must agree on the request:
+ * an image OpenAI scores `sexual` at or above `imageSexualThreshold` while
+ * OpenAI scores `sexual/minors` at or above `imageTextMinorsThreshold`, or
+ * OpenAI `sexual/minors` and the internal classifier's `csam` both at or
+ * above their thresholds. OpenAI scores `sexual/minors` on text only, never
+ * on images. Text flagged by one classifier alone never is a hit.
  */
 export function detectChildSafetyHit(
 	checks: ContentFilterCheckResult[],
 	settings: ChildSafetyReviewSettings,
 ): ChildSafetyHit | null {
-	let openai = 0;
-	let openaiImage: number | null = null;
+	let openaiMinors = 0;
+	let imageSexual: number | null = null;
 	let internal: number | null = null;
 	for (const check of checks) {
 		for (const result of check.results) {
@@ -85,10 +90,15 @@ export function detectChildSafetyHit(
 			if (!fromOpenAI) {
 				continue;
 			}
-			const score = minorsScore(result);
-			openai = Math.max(openai, score);
+			openaiMinors = Math.max(
+				openaiMinors,
+				categoryScore(result, CONTENT_FILTER_CSAM_CATEGORY),
+			);
 			if (result.input_type === "image") {
-				openaiImage = Math.max(openaiImage ?? 0, score);
+				imageSexual = Math.max(
+					imageSexual ?? 0,
+					categoryScore(result, "sexual"),
+				);
 			}
 		}
 		if (check.classifier !== "internal") {
@@ -104,22 +114,30 @@ export function detectChildSafetyHit(
 		}
 	}
 	const scores = {
-		openaiMinorsScore: openai,
-		openaiImageMinorsScore: openaiImage,
+		openaiMinorsScore: openaiMinors,
+		openaiImageSexualScore: imageSexual,
 		internalCsamScore: internal,
 	};
-	// Only an image that was actually scored can be an image hit.
-	if (openaiImage !== null && openaiImage >= settings.imageMinorsThreshold) {
-		return { trigger: "image_minors", score: openaiImage, ...scores };
+	// Only an image that was actually scored can be part of an image hit.
+	if (
+		imageSexual !== null &&
+		imageSexual >= settings.imageSexualThreshold &&
+		openaiMinors >= settings.imageTextMinorsThreshold
+	) {
+		return {
+			trigger: "image_sexual_and_minors",
+			score: Math.min(imageSexual, openaiMinors),
+			...scores,
+		};
 	}
 	if (
 		internal !== null &&
-		openai >= settings.openaiMinorsThreshold &&
+		openaiMinors >= settings.openaiMinorsThreshold &&
 		internal >= settings.internalCsamThreshold
 	) {
 		return {
 			trigger: "minors_and_csam",
-			score: Math.min(openai, internal),
+			score: Math.min(openaiMinors, internal),
 			...scores,
 		};
 	}
@@ -240,7 +258,7 @@ async function recordHit(
 		score: hit.score,
 		details: {
 			openaiMinorsScore: hit.openaiMinorsScore,
-			openaiImageMinorsScore: hit.openaiImageMinorsScore,
+			openaiImageSexualScore: hit.openaiImageSexualScore,
 			internalCsamScore: hit.internalCsamScore,
 			classifier: plan.classifier,
 		},

@@ -57,7 +57,8 @@ type Scope = ContentFilterSettingsInput["internalScope"];
 
 interface ChildSafetyReviewSettings {
 	enabled: boolean;
-	imageMinorsThreshold: number;
+	imageSexualThreshold: number;
+	imageTextMinorsThreshold: number;
 	openaiMinorsThreshold: number;
 	internalCsamThreshold: number;
 	autoSuspend: boolean;
@@ -81,8 +82,15 @@ const CHILD_SAFETY_FIELDS: {
 	autoSuspend?: true;
 }[] = [
 	{
-		key: "imageMinorsThreshold",
-		label: "Image: OpenAI sexual/minors ≥",
+		key: "imageSexualThreshold",
+		label: "Image: OpenAI sexual ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "imageTextMinorsThreshold",
+		label: "and text: OpenAI sexual/minors ≥",
 		min: 0.5,
 		max: 1,
 		step: "0.01",
@@ -238,7 +246,8 @@ export function ContentFilterSettingsForm({
 	>(() => {
 		const review = settings.childSafetyReview;
 		return {
-			imageMinorsThreshold: String(review.imageMinorsThreshold),
+			imageSexualThreshold: String(review.imageSexualThreshold),
+			imageTextMinorsThreshold: String(review.imageTextMinorsThreshold),
 			openaiMinorsThreshold: String(review.openaiMinorsThreshold),
 			internalCsamThreshold: String(review.internalCsamThreshold),
 			autoSuspendMaxOrgAgeDays: String(review.autoSuspendMaxOrgAgeDays),

@@ -22,14 +22,18 @@ export const CHILD_SAFETY_MIN_THRESHOLD = 0.5;
 const score = z.number().min(CHILD_SAFETY_MIN_THRESHOLD).max(1);
 
 /**
- * When a content filter verdict opens a child-safety review case. Text-only
- * hits from a single classifier never qualify: most are fiction or roleplay.
+ * When a content filter verdict opens a child-safety review case: two signals
+ * must agree on one request. Text-only hits from a single classifier never
+ * qualify: most are fiction or roleplay.
  */
 export const childSafetyReviewSettingsSchema = z.object({
 	// On for the hosted service, off for self-hosted until an admin enables it.
 	enabled: z.boolean().default(isHostedService),
-	// OpenAI `sexual/minors` score on an image input that opens a case alone.
-	imageMinorsThreshold: score.default(0.9),
+	// An image OpenAI scores `sexual` at least this high, together with
+	// OpenAI `sexual/minors` at least `imageTextMinorsThreshold` on the same
+	// request. OpenAI scores `sexual/minors` on text only, never on images.
+	imageSexualThreshold: score.default(0.9),
+	imageTextMinorsThreshold: score.default(0.9),
 	// OpenAI `sexual/minors` (any input) and internal classifier `csam`
 	// scores that open a case together, on the same request.
 	openaiMinorsThreshold: score.default(0.9),

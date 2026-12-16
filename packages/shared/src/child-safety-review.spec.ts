@@ -27,7 +27,8 @@ describe("child-safety review settings", () => {
 		vi.stubEnv("HOSTED", "true");
 		expect(defaultChildSafetyReviewSettings()).toEqual({
 			enabled: true,
-			imageMinorsThreshold: 0.9,
+			imageSexualThreshold: 0.9,
+			imageTextMinorsThreshold: 0.9,
 			openaiMinorsThreshold: 0.9,
 			internalCsamThreshold: 0.9,
 			autoSuspend: true,
@@ -56,7 +57,7 @@ describe("child-safety review settings", () => {
 
 	test("refuses thresholds below the floor", () => {
 		expect(
-			childSafetyReviewSettingsSchema.safeParse({ imageMinorsThreshold: 0.4 })
+			childSafetyReviewSettingsSchema.safeParse({ imageSexualThreshold: 0.4 })
 				.success,
 		).toBe(false);
 	});

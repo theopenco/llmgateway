@@ -12,7 +12,7 @@ const BASE = "/admin/content-filter/child-safety-review";
 const evidence = (requestId: string, score: number) => ({
 	organizationId: ORG_ID,
 	source: "content_filter",
-	trigger: "image_minors",
+	trigger: "image_sexual_and_minors",
 	requestId,
 	projectId: "project-cs",
 	apiKeyId: "key-cs",

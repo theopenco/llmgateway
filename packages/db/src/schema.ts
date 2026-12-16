@@ -5278,7 +5278,7 @@ export const childSafetyReviewHit = snakeCase.table(
 		organizationId: text().notNull(),
 		// "content_filter", or another detector such as an upstream safety signal.
 		source: text().notNull(),
-		// What fired, e.g. "image_minors" or "minors_and_csam".
+		// What fired, e.g. "image_sexual_and_minors" or "minors_and_csam".
 		trigger: text().notNull(),
 		requestId: text().notNull(),
 		projectId: text(),

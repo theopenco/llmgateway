@@ -30,7 +30,7 @@ export interface ChildSafetyReviewEvidence {
 	organizationId: string;
 	/** Detector: "content_filter", or e.g. "provider_safety_identifier". */
 	source: string;
-	/** What fired, e.g. "image_minors" or "minors_and_csam". */
+	/** What fired, e.g. "image_sexual_and_minors" or "minors_and_csam". */
 	trigger: string;
 	requestId: string;
 	projectId?: string | null;
