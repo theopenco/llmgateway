@@ -11,6 +11,7 @@ import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
 	defaultChildSafetyReviewSettings,
+	defaultLowTrustSexualImagesSettings,
 	EU_CONTENT_FILTER_SETTING_ID,
 } from "@llmgateway/shared";
 
@@ -121,6 +122,7 @@ describe("admin content filter settings", () => {
 			preserveFlaggedImages: true,
 			preserveImagesMinorsThreshold: 0.9,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
 
@@ -156,6 +158,43 @@ describe("admin content filter settings", () => {
 		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
 			400,
 		);
+	});
+
+	test("stores the low-trust sexual image policy and keeps it when a save omits it", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceProviderIds: [],
+					enforceSampleRatePercent: 100,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+		const policy = {
+			enabled: true,
+			maxOrgAgeDays: 14,
+			minLifetimeSpend: 250,
+			sexualThreshold: 0.7,
+		};
+		const res = await save({ lowTrustSexualImages: policy });
+		expect(res.status).toBe(200);
+		expect((await res.json()).lowTrustSexualImages).toEqual(policy);
+
+		expect((await save({})).status).toBe(200);
+		expect((await getContentFilterSettings()).lowTrustSexualImages).toEqual(
+			policy,
+		);
+
+		const invalid = await save({
+			lowTrustSexualImages: { ...policy, sexualThreshold: 0.05 },
+		});
+		expect(invalid.status).toBe(400);
 	});
 
 	test("keeps the DevPass providers when a save omits them", async () => {

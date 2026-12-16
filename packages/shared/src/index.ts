@@ -338,6 +338,15 @@ export {
 	type ChildSafetyReviewSettings,
 } from "./child-safety-review.js";
 
+export {
+	defaultLowTrustSexualImagesSettings,
+	isLowTrustOrganization,
+	lowTrustSexualImagesSettingsSchema,
+	normalizeLowTrustSexualImagesSettings,
+	type LowTrustOrganization,
+	type LowTrustSexualImagesSettings,
+} from "./low-trust-sexual-images.js";
+
 export { FAILURE_LABELS, failureLabel } from "./compliance-failure-labels.js";
 export {
 	ERROR_CLASSIFICATIONS,

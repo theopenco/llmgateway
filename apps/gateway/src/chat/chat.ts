@@ -435,6 +435,7 @@ import {
 	normalizeStreamingError,
 } from "./tools/normalize-streaming-error.js";
 import { toOpenAiAnnotations } from "./tools/openai-annotations.js";
+import { buildOpenAIContentFilterImageInputs } from "./tools/openai-content-filter.js";
 import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
@@ -7963,20 +7964,46 @@ chat.openapi(completions, async (c) => {
 	if (routingMetadata && eligibleProviderKeys) {
 		routingMetadata = { ...routingMetadata, eligibleProviderKeys };
 	}
+	// An edit's markup image is sent beside the messages; screen it with them.
+	const contentFilterMessages: BaseMessage[] = image_config?.markup
+		? [
+				...(messages as BaseMessage[]),
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: image_config.markup.image_url },
+						},
+					],
+				},
+			]
+		: (messages as BaseMessage[]);
 	const tieredContentFilterPlan = await resolveTieredContentFilterPlan(
 		organization,
 		usedProvider,
 		contentFilterSettings,
+		undefined,
+		{
+			hasImageInput:
+				buildOpenAIContentFilterImageInputs(contentFilterMessages).length > 0,
+			generatesImages:
+				isImageGeneration ||
+				((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+					"image",
+				) === true,
+		},
 	);
 	if (tieredContentFilterPlan) {
 		const started = await startTieredContentFilter({
 			plan: tieredContentFilterPlan,
-			messages: messages as BaseMessage[],
+			messages: contentFilterMessages,
 			context: contentFilterContext,
 			signal: c.req.raw.signal,
 			imagesAllowed: openAiContentFilterAllowed,
 			classifierAllowed: contentFilterClassifierAllowed,
-			existing: envContentFilterResult,
+			// The env filter never saw the markup image.
+			existing: image_config?.markup ? null : envContentFilterResult,
 			origin: {
 				endpoint: "chat",
 				model: usedInternalModel,
@@ -8068,6 +8095,7 @@ chat.openapi(completions, async (c) => {
 				? getContentFilterBlockMessage(
 						tieredContentFilterPlan,
 						tieredContentFilter.evaluation.matchedGroups,
+						tieredContentFilter.evaluation.lowTrustImageBlock,
 					)
 				: GATEWAY_CONTENT_FILTER_MESSAGE;
 		const contentFilterResponseId = `chatcmpl-${Date.now()}`;
