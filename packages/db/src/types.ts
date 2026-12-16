@@ -316,6 +316,7 @@ export type SerializedApiKey = Omit<
 	| "expiresAt"
 	| "tokenHash"
 	| "tokenMasked"
+	| "budgetScopes"
 	// LLM SDK internals — hidden aggregate keys aren't surfaced here.
 	| "keyType"
 	| "endCustomerWalletId"
