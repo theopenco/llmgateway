@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS } from "./child-safety-review.js";
+import { defaultChildSafetyReviewSettings } from "./child-safety-review.js";
 import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
@@ -37,7 +37,7 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedGroups: ["csam", "sexual"],
 			preserveFlaggedImages: true,
 			preserveImagesMinorsThreshold: 0.9,
-			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
 			DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -74,7 +74,7 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedGroups: ["csam", "sexual"],
 			preserveFlaggedImages: true,
 			preserveImagesMinorsThreshold: 0.9,
-			childSafetyReview: DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
 		});
 	});
 

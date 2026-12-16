@@ -330,8 +330,11 @@ export {
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
 	childSafetyReviewSettingsSchema,
-	DEFAULT_CHILD_SAFETY_REVIEW_SETTINGS,
+	defaultChildSafetyReviewSettings,
 	isChildSafetyAutoSuspendEligible,
+	isChildSafetyHitPattern,
+	normalizeChildSafetyReviewSettings,
+	type ChildSafetyHitPatternRule,
 	type ChildSafetyReviewSettings,
 } from "./child-safety-review.js";
 
