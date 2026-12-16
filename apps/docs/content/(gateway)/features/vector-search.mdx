@@ -28,6 +28,7 @@ curl "$GATEWAY_URL/v1/vector-search" \
 
 - Send uncompressed JSON up to 128 KiB. The vector must match the configured dimension (2 to 4,096), with finite coordinates between -1,000,000 and 1,000,000. `top_k` is an integer from 1 to 20, default 5.
 - Extra parameters, including filters, expressions, URLs and field selectors, are rejected. A missing, disabled or ungranted alias returns the same `404`.
+- Each collection binding allows 120 authorized search attempts per rolling minute across all its keys, including on Enterprise. This limit is independent of [organization limits](/resources/rate-limits). On `429`, wait for the `Retry-After` interval before retrying.
 - Search makes one read, with no gateway model charge or inference log. Your database may charge for searches. [Embeddings](/features/embeddings) and [reranking](/features/rerank) are separate, independently billed requests.
 
 ## Configure the gateway
@@ -61,4 +62,4 @@ Set `VECTOR_SEARCH_TOKEN_GUIDES` separately through your secret manager to the M
 - Alias names start with a letter and use up to 64 letters, digits, underscores or hyphens. Each alias is unique within its project; each physical endpoint/database/collection can be bound only once. Grant 1 to 64 key IDs per binding.
 - `database`, `vectorField` and `idField` default to `default`, `vector` and `id`. Omit `textField` for IDs and distances only. Use distinct field names other than `distance`. The response must fit in 512 KiB, with IDs up to 256 characters and text up to 4,096 characters per hit.
 - Use active regular keys in a standard organization with retention enabled. Membership, project access and key, member and team IP rules apply. The gateway refuses EU mode, enabled compliance policies, provider restrictions and non-IP IAM rules because a private backend has no model or provider attestation.
-- Invalid configuration or missing credentials return `503`. A backend failure or invalid result returns `502`; a search taking more than five seconds returns `504`.
+- Redis stores only the binding scope, timestamps and random request IDs for the collection limit, with a two-minute expiry. If the gateway cannot check that limit, the configuration is invalid or credentials are missing, it returns `503` without contacting the index. A backend failure or invalid result returns `502`; a search taking more than five seconds returns `504`.

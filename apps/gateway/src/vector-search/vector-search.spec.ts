@@ -1,11 +1,15 @@
+import dns from "node:dns";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import { createServer as createTcpServer } from "node:net";
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
 import {
 	INFLIGHT_LIMITED_KEYS,
@@ -84,6 +88,74 @@ describe("private vector search", () => {
 		outbound.mockReset();
 		vi.unstubAllEnvs();
 		vi.restoreAllMocks();
+	});
+
+	test("bounds authorized searches per collection even for RPM-exempt enterprise organizations", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, binding.organizationId));
+		await db.insert(tables.apiKey).values({
+			id: "second-reader",
+			...hashApiKeyForStorage("second-vector-fixture"),
+			projectId: binding.projectId,
+			createdBy: "user-id",
+			description: "Second reader",
+		});
+		configure({ ...binding, apiKeyIds: ["reader", "second-reader"] });
+		const key = "rate_limit:vector_collection:org-id:project-id:guides";
+		const now = Date.now();
+		await redisClient.zadd(
+			key,
+			...Array.from({ length: 119 }, (_, i) => [now, `request-${i}`]).flat(),
+		);
+		try {
+			outbound.mockResolvedValueOnce(Response.json({ code: 0, data: [] }));
+			expect((await request()).status).toBe(200);
+			const denied = await request(query, {
+				Authorization: "Bearer second-vector-fixture",
+			});
+			expect(denied.status).toBe(429);
+			expect(denied.headers.get("RateLimit-Limit")).toBe("120");
+			expect(Number(denied.headers.get("Retry-After"))).toBeGreaterThan(0);
+			expect(await redisClient.zcard(key)).toBe(120);
+			expect(await redisClient.ttl(key)).toBeGreaterThan(0);
+			expect(outbound).toHaveBeenCalledTimes(1);
+		} finally {
+			await redisClient.del(key);
+		}
+	});
+
+	test("fails closed before egress when collection quota cannot be checked", async () => {
+		const key = "rate_limit:vector_collection:org-id:project-id:guides";
+		await redisClient.set(key, "invalid", "EX", 60);
+		try {
+			expect((await request()).status).toBe(503);
+			expect(outbound).not.toHaveBeenCalled();
+		} finally {
+			await redisClient.del(key);
+		}
+	});
+
+	test("projects only permitted fields at the maximum result count", async () => {
+		const data = Array.from({ length: 20 }, (_, i) => ({
+			...hit,
+			document_id: i,
+			embedding: Array(4096).fill(1),
+			metadata: "x".repeat(12000),
+		}));
+		outbound.mockResolvedValueOnce(Response.json({ code: 0, data }));
+		const response = await request({ ...query, top_k: 20 });
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			collection: query.collection,
+			results: data.map((row) => ({
+				id: String(row.document_id),
+				distance: row.distance,
+				text: row.excerpt,
+			})),
+		});
+		expect(outbound).toHaveBeenCalledTimes(1);
 	});
 
 	test("disables the route in EU mode", async () => {
@@ -336,9 +408,56 @@ describe("private vector search", () => {
 		expect(outbound).not.toHaveBeenCalled();
 	});
 
+	test("rejects a private socket DNS answer before connecting to the configured backend", async () => {
+		const transport = await vi.importActual<{
+			fetchSafeUserUrl: typeof fetchSafeUserUrl;
+		}>("@llmgateway/shared/url-safety-node");
+		outbound.mockImplementationOnce(transport.fetchSafeUserUrl);
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		const connected = vi.fn();
+		const server = createTcpServer((socket) => {
+			connected();
+			socket.destroy();
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const original = dns.lookup;
+		const lookup = vi
+			.spyOn(dns, "lookup")
+			.mockImplementation(((hostname: string, ...args: unknown[]) =>
+				Reflect.apply(original, dns, [
+					hostname === "vectors.example.com" ? "127.0.0.1" : hostname,
+					...args,
+				])) as typeof dns.lookup);
+		syncBuiltinESMExports();
+		try {
+			const address = server.address();
+			if (!address || typeof address === "string") {
+				throw new Error("Missing test server address");
+			}
+			configure({
+				...binding,
+				endpoint: `${binding.endpoint}:${address.port}`,
+			});
+			const response = await request();
+			expect(response.status).toBe(502);
+			expect(lookup).toHaveBeenCalledWith(
+				"vectors.example.com",
+				expect.objectContaining({ all: true }),
+				expect.any(Function),
+			);
+			expect(connected).not.toHaveBeenCalled();
+		} finally {
+			lookup.mockRestore();
+			syncBuiltinESMExports();
+			server.close();
+		}
+	});
+
 	test("never passes through backend errors, excessive hits, unsafe IDs or oversized responses", async () => {
 		for (const upstream of [
 			new Response(backendToken, { status: 401 }),
+			new Response(backendToken, { status: 503 }),
 			Response.json({ code: 100, message: backendToken, data: [] }),
 			new Response("not JSON"),
 			Response.json({ code: 0, data: [hit, hit] }),

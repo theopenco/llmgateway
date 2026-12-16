@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
@@ -6,12 +8,15 @@ import {
 	getActiveCompliancePolicy,
 	getEffectiveRetentionLevel,
 } from "@/lib/compliance.js";
+import { buildOpenAIErrorBody } from "@/lib/error-response.js";
 import {
 	rateLimitHeaders,
 	standardErrorResponses,
 } from "@/lib/error-schemas.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { getRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { checkAndAddSlidingWindow } from "@/lib/rate-limit-windows.js";
 
 import { db } from "@llmgateway/db";
 
@@ -26,6 +31,9 @@ import {
 } from "./milvus.js";
 
 import type { ServerTypes } from "@/vars.js";
+
+const COLLECTION_LIMIT = 120;
+const COLLECTION_WINDOW_SECONDS = 60;
 
 const requestSchema = z
 	.object({
@@ -208,6 +216,36 @@ vectorSearchRoute.post("/", async (c) => {
 		throw new HTTPException(400, {
 			message: "Vector dimension does not match the collection",
 		});
+	}
+	const budget = await checkAndAddSlidingWindow(
+		`rate_limit:vector_collection:${binding.organizationId}:${binding.projectId}:${binding.name}`,
+		COLLECTION_WINDOW_SECONDS,
+		COLLECTION_LIMIT,
+		Date.now(),
+		randomUUID(),
+	).catch(() => {
+		throw new HTTPException(503, {
+			message: "Vector search quota unavailable",
+		});
+	});
+	if (!budget.allowed) {
+		const reset = budget.retryAfter ?? COLLECTION_WINDOW_SECONDS;
+		return c.json(
+			buildOpenAIErrorBody({
+				message: "Vector collection rate limit exceeded",
+				status: 429,
+			}),
+			429,
+			{
+				"Retry-After": String(reset),
+				...getRateLimitHeaders({
+					limit: COLLECTION_LIMIT,
+					remaining: 0,
+					reset,
+					window: COLLECTION_WINDOW_SECONDS,
+				}),
+			},
+		);
 	}
 	const results = await searchMilvus(
 		binding,

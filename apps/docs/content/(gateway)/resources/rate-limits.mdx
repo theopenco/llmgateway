@@ -28,6 +28,7 @@ The default limits (requests per minute, per organization) are:
 | Embeddings                                           | `/v1/embeddings`           | 1200           |
 | Moderations                                          | `/v1/moderations`          | 1200           |
 | Rerank                                               | `/v1/rerank`               | 1200           |
+| [Private vector search](/features/vector-search)     | `/v1/vector-search`        | 120            |
 | Decisions                                            | `/v1/decisions`            | 600            |
 | System One                                           | `/v1/systemone`            | 600            |
 | Search                                               | `/v1/search`               | 600            |
@@ -48,8 +49,10 @@ The default limits (requests per minute, per organization) are:
 
 <Callout type="info">
 	**[Enterprise](https://llmgateway.io/enterprise) organizations are exempt**
-	from these per-organization endpoint limits. [Contact
-	us](mailto:contact@llmgateway.io) about enterprise plans.
+	from these per-organization endpoint limits. The separate [vector
+	search](/features/vector-search) limit of 120 attempts per collection per
+	minute applies on every plan. [Contact us](mailto:contact@llmgateway.io) about
+	enterprise plans.
 </Callout>
 
 ### Trust Tiers (account age or spend)
