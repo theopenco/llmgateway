@@ -119,6 +119,8 @@ async function notifyAbuseInbox(report: AbuseReport): Promise<void> {
 		);
 		return;
 	}
+	// The report is stored and shows in the admin queue either way, so a
+	// failure here is logged and never fails the submission.
 	try {
 		await sendTransactionalEmail({
 			to,
@@ -128,15 +130,17 @@ async function notifyAbuseInbox(report: AbuseReport): Promise<void> {
 			logSafe: true,
 			timeoutMs: SEND_TIMEOUT_MS,
 		});
+		// Outside production the helper only logs the email.
+		if (process.env.NODE_ENV !== "production") {
+			return;
+		}
+		await db
+			.update(tables.abuseReport)
+			.set({ notifiedAt: new Date() })
+			.where(eq(tables.abuseReport.id, report.id));
 	} catch (error) {
-		// The report is stored and shows in the admin queue either way.
 		logger.error("Failed to email abuse report", toError(error));
-		return;
 	}
-	await db
-		.update(tables.abuseReport)
-		.set({ notifiedAt: new Date() })
-		.where(eq(tables.abuseReport.id, report.id));
 }
 
 publicAbuseReport.openapi(submitAbuseReport, async (c) => {

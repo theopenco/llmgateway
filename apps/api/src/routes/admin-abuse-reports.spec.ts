@@ -81,7 +81,8 @@ describe("admin abuse reports", () => {
 			"report-fraud-new",
 		]);
 		expect(body.items[1]).toMatchObject({ hasUrl: true });
-		expect(JSON.stringify(body).includes("https://abuse.example")).toBe(false);
+		expect(body.items[1]).not.toHaveProperty("url");
+		expect(body.items[1]).not.toHaveProperty("description");
 
 		const audit = await platformAudit();
 		expect(audit).toHaveLength(1);

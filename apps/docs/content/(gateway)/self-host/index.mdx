@@ -124,7 +124,9 @@ unmodified.
 ## Abuse reports
 
 The UI's public `/report-abuse` page stores each report and lists it under
-**Abuse Reports** in the admin dashboard, child safety reports first. Only
+**Abuse Reports** in the admin dashboard (which needs an
+[Enterprise license](/self-host/enterprise-license)), child safety reports
+first. Only
 full-access admins can open the queue, and every list, view, and status or notes
 change is written to the platform audit log. Set `ABUSE_REPORT_EMAIL` on the API
 service to the inbox that is emailed about every new report; without it, reports

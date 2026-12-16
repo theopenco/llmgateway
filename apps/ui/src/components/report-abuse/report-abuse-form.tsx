@@ -181,7 +181,11 @@ export function ReportAbuseForm() {
 							</FormLabel>
 							<Select onValueChange={field.onChange} value={field.value ?? ""}>
 								<FormControl>
-									<SelectTrigger className="h-11 w-full bg-background">
+									<SelectTrigger
+										ref={field.ref}
+										aria-required="true"
+										className="h-11 w-full bg-background"
+									>
 										<SelectValue placeholder="Select a category" />
 									</SelectTrigger>
 								</FormControl>
@@ -209,6 +213,7 @@ export function ReportAbuseForm() {
 							<FormControl>
 								<Textarea
 									{...field}
+									aria-required="true"
 									maxLength={ABUSE_REPORT_DESCRIPTION_MAX}
 									className="min-h-32 resize-y bg-background"
 								/>

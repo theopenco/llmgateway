@@ -58,6 +58,7 @@ describe("public abuse reports", () => {
 	});
 
 	test("stores the report and emails the abuse inbox", async () => {
+		vi.stubEnv("NODE_ENV", "production");
 		const res = await submit(report);
 
 		expect(res.status).toBe(200);
@@ -110,6 +111,13 @@ describe("public abuse reports", () => {
 		expect(await storedReports()).toHaveLength(0);
 	});
 
+	test("outside production the report is not marked emailed", async () => {
+		expect((await submit(report)).status).toBe(200);
+		const [row] = await storedReports();
+		expect(row?.notifiedAt).toBeNull();
+		expect(sendTransactionalEmail).toHaveBeenCalledTimes(1);
+	});
+
 	test("keeps the report when the abuse inbox is not configured", async () => {
 		vi.stubEnv("ABUSE_REPORT_EMAIL", "");
 
@@ -120,6 +128,7 @@ describe("public abuse reports", () => {
 	});
 
 	test("keeps the report when the email fails", async () => {
+		vi.stubEnv("NODE_ENV", "production");
 		sendTransactionalEmail.mockRejectedValueOnce(new Error("down"));
 
 		expect((await submit(report)).status).toBe(200);

@@ -50,9 +50,13 @@ export function AbuseReportTriageForm({
 			className="flex flex-col gap-4"
 			onSubmit={(event) => {
 				event.preventDefault();
+				// Only changed fields, so a stale tab cannot revert another admin's edit.
 				mutation.mutate({
 					params: { path: { id } },
-					body: { status, notes },
+					body: {
+						...(status !== initialStatus ? { status } : {}),
+						...(notes !== (initialNotes ?? "") ? { notes } : {}),
+					},
 				});
 			}}
 		>

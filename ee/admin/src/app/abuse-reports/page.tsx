@@ -243,7 +243,7 @@ export default async function AbuseReportsPage({
 									</TableBody>
 								</Table>
 							)}
-							{lastPage > 1 ? (
+							{lastPage > 1 || page > 1 ? (
 								<div className="mt-4 flex items-center justify-between text-sm">
 									<span className="text-muted-foreground">
 										Page {page} of {lastPage}
@@ -251,7 +251,11 @@ export default async function AbuseReportsPage({
 									<div className="flex gap-2">
 										{page > 1 ? (
 											<Button asChild size="sm" variant="outline">
-												<Link href={pageHref(filters, page - 1)}>Previous</Link>
+												<Link
+													href={pageHref(filters, Math.min(page - 1, lastPage))}
+												>
+													Previous
+												</Link>
 											</Button>
 										) : null}
 										{page < lastPage ? (
