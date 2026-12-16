@@ -490,10 +490,7 @@ export const responsesRequestSchema = z
 			.nullable()
 			.optional()
 			.transform((val) => (val === null ? undefined : val)),
-		// Additional output data to include. Only "reasoning.encrypted_content" has
-		// gateway-level behavior (returns encrypted reasoning payloads on reasoning
-		// output items so they can be replayed statelessly); other values are
-		// accepted and ignored.
+		// Code Interpreter validates its own include list before mounting files.
 		include: z
 			.array(z.string())
 			.nullable()

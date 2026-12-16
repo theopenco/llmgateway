@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { reportTrackedKeyError, resetKeyHealth } from "@/lib/api-key-health.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
 	clearCache,
@@ -13,6 +14,8 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 const DATA = "name,count\npear,7\nplum,2\n";
 const providerToken = ["sk", "sandbox", "test"].join("-");
+const code = "print(sum(row['count'] for row in rows))";
+const logs = [{ type: "logs", logs: "9\n" }];
 
 function auth(key = "owner", ip = "192.0.2.2") {
 	return {
@@ -77,7 +80,9 @@ describe("project sandbox files", () => {
 	const credentialMatches: boolean[] = [];
 	const mounts: File[] = [];
 	const bodies: unknown[] = [];
-	let failure: "upload" | "timeout" | "inference" | "cleanup" | undefined;
+	const setupDeadline = new AbortController();
+	let failure:
+		"upload" | "timeout" | "inference" | "network" | "cleanup" | undefined;
 	let cancelled: boolean;
 	let container: string;
 
@@ -104,6 +109,7 @@ describe("project sandbox files", () => {
 							`Bearer ${providerToken}`,
 				);
 				if (url.pathname === "/v1/containers") {
+					resetKeyHealth();
 					container = `cntr_${requests.length}`;
 					bodies.push(JSON.parse(String(init.body)));
 					return Response.json({ id: container });
@@ -132,7 +138,14 @@ describe("project sandbox files", () => {
 					}
 				}
 				if (url.pathname === "/v1/responses") {
-					bodies.push(JSON.parse(String(init.body)));
+					const request = JSON.parse(String(init.body));
+					bodies.push(request);
+					if (failure === "network") {
+						setupDeadline.abort(
+							new DOMException("Setup timeout", "TimeoutError"),
+						);
+						throw new Error("sensitive provider detail");
+					}
 					if (failure === "inference") {
 						return Response.json(
 							{ error: { message: "sensitive provider detail" } },
@@ -150,8 +163,18 @@ describe("project sandbox files", () => {
 								id: "ci_test",
 								status: "completed",
 								container_id: container,
-								code: null,
-								outputs: null,
+								code,
+								outputs: request.include?.includes(
+									"code_interpreter_call.outputs",
+								)
+									? [
+											...logs,
+											{ type: "image", url: "https://example.com" },
+											{ type: "logs", logs: "a".repeat(65537) },
+											...Array(13).fill(null),
+											{ type: "logs", logs: "outside limit" },
+										]
+									: null,
 							},
 							{
 								type: "message",
@@ -194,19 +217,35 @@ describe("project sandbox files", () => {
 				createdBy: "user-id",
 			})),
 		);
-		await db.insert(tables.providerKey).values({
-			id: "sandbox-provider",
-			organizationId: "org-id",
-			provider: "openai",
-			...encryptProviderKeyForStorage(
-				providerToken,
-				"sandbox-provider",
-				"org-id",
-			),
-		});
+		await db.insert(tables.providerKey).values([
+			{
+				id: "alternate-provider",
+				organizationId: "org-id",
+				provider: "openai",
+				sortOrder: 0,
+				...encryptProviderKeyForStorage(
+					["sk", "alternate", "test"].join("-"),
+					"alternate-provider",
+					"org-id",
+				),
+			},
+			{
+				sortOrder: 1,
+				id: "sandbox-provider",
+				organizationId: "org-id",
+				provider: "openai",
+				...encryptProviderKeyForStorage(
+					providerToken,
+					"sandbox-provider",
+					"org-id",
+				),
+			},
+		]);
 	});
 
 	afterEach(() => {
+		resetKeyHealth();
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		vi.unstubAllEnvs();
 	});
@@ -273,13 +312,20 @@ describe("project sandbox files", () => {
 			if (index) {
 				failure = "cleanup";
 			}
-			const response = await run(ids, {}, auth("peer"));
+			reportTrackedKeyError("alternate-provider", 401);
+			const response = await run(
+				ids,
+				index ? {} : { include: ["code_interpreter_call.outputs"] },
+				auth("peer"),
+			);
 			expect(response.status, await response.clone().text()).toBe(200);
 			const result = await response.json();
 			expect(result.output[0]).toEqual({
 				id: "ci_test",
 				type: "code_interpreter_call",
 				status: "completed",
+				code,
+				outputs: index ? null : logs,
 			});
 			expect(result.output.at(-1).content[0].text).toBe("9");
 			expect(result.usage).toMatchObject({
@@ -294,6 +340,7 @@ describe("project sandbox files", () => {
 			expect(Number(log.completionTokens)).toBe(25);
 			expect(log.apiKeyId).toBe("peer");
 			expect(JSON.stringify(log)).not.toContain("pear,7");
+			expect(JSON.stringify(log)).not.toContain(code);
 			const id = index ? "cntr_6" : "cntr_1";
 			expect(requests.slice(index * 5)).toEqual([
 				"POST /v1/containers",
@@ -305,6 +352,11 @@ describe("project sandbox files", () => {
 			expect(bodies[index * 2]).toMatchObject({
 				expires_after: { anchor: "last_active_at", minutes: 20 },
 			});
+			if (!index) {
+				expect(bodies.at(-1)).toMatchObject({
+					include: ["code_interpreter_call.outputs"],
+				});
+			}
 			expect(bodies.at(-1)).toMatchObject({
 				model: "gpt-5.4",
 				store: false,
@@ -323,6 +375,9 @@ describe("project sandbox files", () => {
 		for (const file of mounts) {
 			expect(await file.text()).toBe(DATA);
 		}
+		expect((await files(`/${ids[0]}`, "peer", "DELETE")).status).toBe(200);
+		expect((await run(ids, {}, auth("peer"))).status).toBe(404);
+		expect(requests).toHaveLength(10);
 	});
 
 	test("rejects malformed, expired, non-project and duplicate mounts before egress", async () => {
@@ -346,6 +401,8 @@ describe("project sandbox files", () => {
 			{ stream: true },
 			{ background: true },
 			{ model: "gpt-5.4" },
+			{ model: "other/gpt-5.4" },
+			{ include: ["reasoning.encrypted_content"] },
 			{ tools: [{ type: "code_interpreter", container: "cntr_foreign" }] },
 		]) {
 			expect((await run([id], option)).status).toBe(400);
@@ -364,8 +421,9 @@ describe("project sandbox files", () => {
 		expect((await upload("\u0000")).status).toBe(400);
 		expect((await upload(DATA, "fruit.html")).status).toBe(400);
 		expect((await upload("a".repeat(1_048_577))).status).toBe(413);
+		expect((await upload("a".repeat(1_048_576))).status).toBe(200);
 		await db.insert(tables.batchFile).values(
-			Array.from({ length: 31 }, (_, i) => ({
+			Array.from({ length: 30 }, (_, i) => ({
 				id: `existing-${i}`,
 				organizationId: "org-id",
 				projectId: "project-id",
@@ -410,11 +468,12 @@ describe("project sandbox files", () => {
 			.update(tables.providerKey)
 			.set({ baseUrl: "https://proxy.example.com" })
 			.where(eq(tables.providerKey.id, "sandbox-provider"));
+		reportTrackedKeyError("alternate-provider", 401);
 		expect((await run([await fileId()])).status).toBe(400);
 		expect(requests).toEqual([]);
 	});
 
-	test.each(["upload", "timeout", "inference"] as const)(
+	test.each(["upload", "timeout", "inference", "network"] as const)(
 		"cleans up after %s failure without retrying",
 		async (kind) => {
 			const id = await fileId();
@@ -422,7 +481,18 @@ describe("project sandbox files", () => {
 			if (kind === "timeout") {
 				vi.stubEnv("AI_TIMEOUT_MS", "100");
 			}
+			if (kind === "network") {
+				const timeout = AbortSignal.timeout.bind(AbortSignal);
+				vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+					ms === 20000 ? setupDeadline.signal : timeout(ms),
+				);
+			}
+			reportTrackedKeyError("alternate-provider", 401);
 			const response = await run([id]);
+			if (kind === "network") {
+				expect(response.status).toBe(502);
+			}
+			expect(credentialMatches.every(Boolean)).toBe(true);
 			expect(response.status).toBeGreaterThanOrEqual(500);
 			expect(await response.text()).not.toContain("sensitive provider detail");
 			if (kind === "timeout") {
@@ -431,7 +501,9 @@ describe("project sandbox files", () => {
 			expect(requests).toEqual([
 				"POST /v1/containers",
 				"POST /v1/containers/cntr_1/files",
-				...(kind === "inference" ? ["POST /v1/responses"] : []),
+				...(kind === "inference" || kind === "network"
+					? ["POST /v1/responses"]
+					: []),
 				"DELETE /v1/containers/cntr_1",
 			]);
 		},

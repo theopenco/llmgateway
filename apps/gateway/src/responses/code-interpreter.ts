@@ -24,6 +24,7 @@ const sandboxRequest = z.strictObject({
 	safety_identifier: z.string().max(128).optional(),
 	max_output_tokens: z.number().int().min(16).max(8192).optional(),
 	tool_choice: z.enum(["auto", "required"]).optional(),
+	include: z.tuple([z.literal("code_interpreter_call.outputs")]).optional(),
 	tools: z.tuple([
 		z.strictObject({
 			type: z.literal("code_interpreter"),
@@ -38,6 +39,8 @@ const sandboxRequest = z.strictObject({
 	]),
 });
 
+const toolText = z.string().max(65536);
+const logOutput = z.object({ type: z.literal("logs"), logs: toolText });
 const interpreterCall = z.object({
 	type: z.literal("code_interpreter_call"),
 	id: z.string().max(128),
@@ -48,6 +51,16 @@ const interpreterCall = z.object({
 		"interpreting",
 		"failed",
 	]),
+	code: toolText.nullable().catch(null),
+	outputs: z.unknown().transform((outputs) => {
+		if (!Array.isArray(outputs)) {
+			return null;
+		}
+		return outputs.slice(0, 16).flatMap((item) => {
+			const output = logOutput.safeParse(item);
+			return output.success ? [output.data] : [];
+		});
+	}),
 });
 
 export interface SandboxRequest {
@@ -57,6 +70,7 @@ export interface SandboxRequest {
 	fileIds: string[];
 	toolChoice: "auto" | "required";
 	calls: z.infer<typeof interpreterCall>[];
+	include?: ["code_interpreter_call.outputs"];
 }
 
 export function parseSandboxRequest(
@@ -76,6 +90,7 @@ export function parseSandboxRequest(
 		apiKeyId: access.apiKey.id,
 		fileIds: result.data.tools[0].container.file_ids,
 		toolChoice: result.data.tool_choice ?? "auto",
+		include: result.data.include,
 		calls: [],
 	};
 }
@@ -168,6 +183,7 @@ export async function fetchSandboxResponse(
 		return JSON.parse(text);
 	};
 	let containerId: string | undefined;
+	let setupComplete = false;
 	try {
 		const created = await upload(
 			"",
@@ -187,7 +203,8 @@ export async function fetchSandboxResponse(
 				throw new Error("Unconfirmed sandbox file");
 			}
 		}
-		signal.throwIfAborted();
+		setupSignal.throwIfAborted();
+		setupComplete = true;
 		const response = await fetchProvider(`${OPENAI}/responses`, {
 			method: "POST",
 			headers,
@@ -196,6 +213,7 @@ export async function fetchSandboxResponse(
 				store: false,
 				tools: [{ type: "code_interpreter", container: containerId }],
 				tool_choice: sandbox.toolChoice,
+				include: sandbox.include,
 				max_tool_calls: MAX_CALLS,
 			}),
 			redirect: "error",
@@ -215,17 +233,30 @@ export async function fetchSandboxResponse(
 			"output" in result &&
 			Array.isArray(result.output)
 		) {
-			for (const item of result.output) {
-				const call = interpreterCall.safeParse(item);
-				if (call.success && sandbox.calls.length < MAX_CALLS) {
-					sandbox.calls.push(call.data);
+			result.output = result.output.filter((item: unknown) => {
+				if (
+					!item ||
+					typeof item !== "object" ||
+					!("type" in item) ||
+					item.type !== "code_interpreter_call"
+				) {
+					return true;
 				}
-			}
+				if (sandbox.calls.length < MAX_CALLS) {
+					const call = interpreterCall.safeParse(item);
+					if (call.success) {
+						sandbox.calls.push(call.data);
+					}
+				}
+				return false;
+			});
 		}
-		return new Response(text, { headers: response.headers });
+		return Response.json(result, { headers: response.headers });
 	} catch {
+		if (!setupComplete) {
+			setupSignal.throwIfAborted();
+		}
 		signal.throwIfAborted();
-		setupSignal.throwIfAborted();
 		throw new Error("OpenAI sandbox request failed");
 	} finally {
 		if (containerId) {
