@@ -1,7 +1,7 @@
 ---
 id: "2"
 slug: "privacy"
-date: "2026-12-09"
+date: "2026-12-16"
 title: "Privacy Policy"
 description: "How LLM Gateway collects, uses, shares, and protects your data: controller and processor roles, AI provider routing, GDPR and CCPA rights, and retention."
 ---
@@ -9,7 +9,7 @@ description: "How LLM Gateway collects, uses, shares, and protects your data: co
 # Privacy Policy
 
 **Effective Date:** October 21, 2025  
-**Last Updated:** December 9, 2026
+**Last Updated:** December 16, 2026
 
 LLM Gateway (“we”, “our”, or “us”) provides a unified AI gateway platform that enables users to connect, manage, and analyze AI models across multiple providers. This Privacy Policy explains how we collect, use, share, and protect personal information when you use our website, APIs, SDKs, dashboards, and related services (collectively, the “Service”).
 
@@ -192,7 +192,7 @@ Enterprise organizations can restrict routing using the complete provider compli
 
 ### Abuse-attribution identifiers
 
-When a request is served with LLM Gateway's own provider credentials, providers that support abuse attribution may receive an opaque, random identifier that we generate once per API key. It contains no personal data or API key secret; it lets a provider's abuse report be traced back to the API key so we can investigate. It is not sent when you use your own provider key. An identifier you send in `safety_identifier` or a similar request field is stored with request metadata but is not forwarded as the provider's safety identifier.
+When a request is served with LLM Gateway's own provider credentials, providers that support abuse attribution may receive an opaque, random identifier that we generate once per organization. It is not your organization ID and contains no personal data or API key secret; it lets a provider's abuse report be traced back to your organization so we can investigate. It is not sent when you use your own provider key. An identifier you send in `safety_identifier` or a similar request field is stored with request metadata but is not forwarded as the provider's safety identifier.
 
 ### Stealth and Undisclosed Providers
 
