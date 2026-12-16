@@ -240,31 +240,51 @@ const entrySchema = z.object({
 	response: completion,
 });
 
+const REDIS_DEADLINE_MS = 100;
+let semanticRedis: typeof storageRedisClient | undefined;
 let inFlight = 0;
+
+export function closeSemanticCache() {
+	semanticRedis?.disconnect();
+	semanticRedis = undefined;
+}
+
 async function cacheOperation<T>(
-	operation: () => Promise<T>,
+	operation: (client: typeof storageRedisClient) => Promise<T>,
 ): Promise<T | null> {
 	if (inFlight >= 64) {
 		return null;
 	}
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	inFlight++;
 	try {
-		inFlight++;
-		const pending = Promise.resolve()
-			.then(operation)
-			.finally(() => {
-				inFlight--;
+		if (!semanticRedis || semanticRedis.status === "end") {
+			semanticRedis = storageRedisClient.duplicate({
+				enableAutoPipelining: false,
+				connectTimeout: REDIS_DEADLINE_MS,
+				retryStrategy: () => null,
 			});
+			semanticRedis.on("error", () =>
+				logger.warn("Semantic cache connection failed"),
+			);
+		}
+		const client = semanticRedis;
 		return await Promise.race([
-			pending,
+			operation(client),
 			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new Error("timeout")), 100);
+				timer = setTimeout(() => {
+					if (client === semanticRedis) {
+						closeSemanticCache();
+					}
+					reject(new Error("timeout"));
+				}, REDIS_DEADLINE_MS);
 			}),
 		]);
 	} catch {
 		logger.warn("Semantic cache unavailable; continuing without it");
 		return null;
 	} finally {
+		inFlight--;
 		clearTimeout(timer);
 	}
 }
@@ -318,6 +338,9 @@ export async function lookupSemanticCache(
 		receipt.space,
 		receipt.vector.length,
 		options.namespace,
+		question
+			.toLowerCase()
+			.match(/\b(enable|disable|allow|deny|approve|reject|grant|revoke)\b/g),
 		model,
 		max_tokens,
 		messages.length === 2 ? messages[0].content : null,
@@ -329,7 +352,7 @@ export async function lookupSemanticCache(
 		{ length: SLOTS },
 		(_, i) => `${PREFIX}${scope.key}:${i}`,
 	);
-	const rows = await cacheOperation(() => storageRedisClient.mget(...keys));
+	const rows = await cacheOperation((client) => client.mget(...keys));
 	if (!rows) {
 		return null;
 	}
@@ -407,8 +430,6 @@ export async function storeSemanticResponse(
 		response: parsed.data,
 	});
 	if (Buffer.byteLength(value) <= MAX_ENTRY_BYTES) {
-		await cacheOperation(() =>
-			storageRedisClient.set(key, value, "PXAT", expiresAt),
-		);
+		await cacheOperation((client) => client.set(key, value, "PXAT", expiresAt));
 	}
 }

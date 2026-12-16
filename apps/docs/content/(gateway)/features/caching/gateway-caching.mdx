@@ -117,9 +117,10 @@ Set `EMBEDDING_MODEL` and `CHAT_MODEL` to [models](https://llmgateway.io/models)
 <Callout type="warning">
 	Similar wording does not guarantee the same answer. The gateway skips
 	questions containing digits, many special characters and common English
-	negations, but cannot detect every change of intent. Never reuse personalized,
-	sensitive, time-dependent or high-stakes answers, or let an untrusted caller
-	choose the namespace or mode.
+	negations. It separates some opposite actions such as “enable” and “disable”
+	but cannot detect every change of intent. Never reuse personalized, sensitive,
+	time-dependent or high-stakes answers, or let an untrusted caller choose the
+	namespace or mode.
 </Callout>
 
 ## Cache Key Generation

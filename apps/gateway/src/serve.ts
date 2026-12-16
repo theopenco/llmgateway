@@ -19,6 +19,7 @@ import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-licens
 import { app, healthChecker } from "./app.js";
 import { assertEuGatewayInfraConfig } from "./lib/eu-mode.js";
 import { drainPendingWork, pendingWorkCount } from "./lib/pending-work.js";
+import { closeSemanticCache } from "./lib/semantic-cache.js";
 import {
 	closeUpstreamDispatcher,
 	installUpstreamDispatcher,
@@ -348,6 +349,7 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 		logger.info("Database connection closed");
 
 		logger.info("Closing Redis connections");
+		closeSemanticCache();
 		await Promise.all([redisClient.quit(), storageRedisClient.quit()]);
 		logger.info("Redis connections closed");
 

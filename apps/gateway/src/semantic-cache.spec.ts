@@ -8,6 +8,7 @@ import { cdb, db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import * as semanticCache from "./lib/semantic-cache.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
@@ -26,12 +27,18 @@ describe("opt-in semantic response caching", () => {
 	let upstream: Record<string, unknown>[];
 	let finishReason: string;
 	let includeUsage: boolean;
+	let client: typeof storageRedisClient;
 
 	beforeEach(async () => {
 		namespace = randomUUID();
 		upstream = [];
 		finishReason = "stop";
 		includeUsage = true;
+		const duplicate = storageRedisClient.duplicate.bind(storageRedisClient);
+		vi.spyOn(storageRedisClient, "duplicate").mockImplementation((options) => {
+			client = duplicate(options);
+			return client;
+		});
 		await db
 			.update(tables.project)
 			.set({ cachingEnabled: true, cacheDurationSeconds: 30 })
@@ -110,6 +117,7 @@ describe("opt-in semantic response caching", () => {
 		});
 	});
 	afterEach(() => {
+		semanticCache.closeSemanticCache();
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 	});
@@ -271,6 +279,44 @@ describe("opt-in semantic response caching", () => {
 			messages: messages(paraphrase, "Use French."),
 		});
 		expect(changed.headers.get(statusHeader)).toBe("MISS");
+	});
+
+	test.each([
+		["Can I enable access?", "Can I disable access?"],
+		["Should I approve the transaction?", "Should I reject the transaction?"],
+	])(
+		"separates opposite actions even with identical vectors: %s",
+		async (original, opposite) => {
+			const token = await receipt(original);
+			const first = await chat(original, token);
+			expect(first.headers.get(statusHeader)).toBe("MISS");
+			const fresh = await chat(opposite, await receipt(opposite));
+			expect(fresh.headers.get(statusHeader)).toBe("MISS");
+			expect(fresh.headers.get(matchHeader)).toBeNull();
+			expect((await fresh.json()).choices).not.toEqual(
+				(await first.json()).choices,
+			);
+			expect((await chat(original, token)).headers.get(statusHeader)).toBe(
+				"HIT",
+			);
+			expect(upstream.filter((body) => body.messages)).toHaveLength(2);
+		},
+	);
+
+	test("replays a paraphrase exactly at the inclusive threshold", async () => {
+		await chat(question, await receipt(question));
+		const embedding_token = await receipt(paraphrase);
+		const observed = await chat(paraphrase, embedding_token, {
+			semantic_cache: { namespace, embedding_token },
+		});
+		expect(observed.headers.get(statusHeader)).toBe("WOULD_HIT");
+		const threshold = Number(observed.headers.get(scoreHeader));
+		expect(threshold).toBeCloseTo(0.995, 5);
+		const replay = await chat(paraphrase, embedding_token, {
+			semantic_cache: { namespace, embedding_token, threshold, mode: "reuse" },
+		});
+		expect(replay.headers.get(statusHeader)).toBe("HIT");
+		expect(upstream).toHaveLength(4);
 	});
 
 	test("validates thresholds and never treats raw vectors as signed provider receipts", async () => {
@@ -549,12 +595,35 @@ describe("opt-in semantic response caching", () => {
 		expect(
 			(await chat(question, other, {}, "other")).headers.get(statusHeader),
 		).toBe("MISS");
-		vi.spyOn(storageRedisClient, "mget").mockRejectedValueOnce(
+		vi.spyOn(client, "mget").mockRejectedValueOnce(
 			new Error("Storage unavailable"),
 		);
 		const fresh = await chat(question, token);
 		expect(fresh.headers.get(statusHeader)).toBe("BYPASS");
 		expect((await fresh.json()).usage.cost).toBeGreaterThan(0);
+	});
+
+	test("discards a stalled connection and releases all 64 slots without disconnecting shared storage", async () => {
+		const lookup = vi.spyOn(semanticCache, "lookupSemanticCache");
+		const token = await receipt(question);
+		expect((await chat(question, token)).headers.get(statusHeader)).toBe(
+			"MISS",
+		);
+		const stalled = client;
+		const disconnect = vi.spyOn(stalled, "disconnect");
+		const reads = vi
+			.spyOn(stalled, "mget")
+			.mockImplementation(() => new Promise<never>(() => undefined));
+		const attempts = Array.from({ length: 65 }, () =>
+			semanticCache.lookupSemanticCache(...lookup.mock.calls[0]),
+		);
+		expect(await Promise.all(attempts)).toEqual(Array(65).fill(null));
+		expect(reads).toHaveBeenCalledTimes(64);
+		expect(disconnect).toHaveBeenCalledTimes(1);
+		expect(await storageRedisClient.ping()).toBe("PONG");
+		expect((await chat(question, token)).headers.get(statusHeader)).toBe("HIT");
+		expect(client).not.toBe(stalled);
+		expect(upstream).toHaveLength(2);
 	});
 
 	test("requires explicit embeddings opt-in and reported usage, and expires slots and receipts without sliding TTL", async () => {
@@ -565,19 +634,17 @@ describe("opt-in semantic response caching", () => {
 		includeUsage = false;
 		expect((await embed(question)).semantic_cache_token).toBeUndefined();
 		includeUsage = true;
-		const writes = vi.spyOn(storageRedisClient, "set");
+		const store = vi.spyOn(semanticCache, "storeSemanticResponse");
 		const token = await receipt(question);
 		await chat(question, token);
-		const keys = writes.mock.calls
-			.map((call) => String(call[0]))
-			.filter((key) => key.startsWith("semantic-cache:"));
-		expect(keys).toHaveLength(1);
-		const ttl = await storageRedisClient.pttl(keys[0]);
+		expect(store).toHaveBeenCalledTimes(1);
+		const { key } = store.mock.calls[0][0];
+		const ttl = await storageRedisClient.pttl(key);
 		expect(ttl).toBeGreaterThan(0);
 		expect(ttl).toBeLessThanOrEqual(30000);
 		expect((await chat(question, token)).headers.get(statusHeader)).toBe("HIT");
-		expect(await storageRedisClient.pttl(keys[0])).toBeLessThanOrEqual(ttl);
-		await storageRedisClient.pexpire(keys[0], 0);
+		expect(await storageRedisClient.pttl(key)).toBeLessThanOrEqual(ttl);
+		await storageRedisClient.pexpire(key, 0);
 		expect((await chat(question, token)).headers.get(statusHeader)).toBe(
 			"MISS",
 		);
