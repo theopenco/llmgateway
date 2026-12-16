@@ -8,6 +8,7 @@ import {
 	adjustOrgSpend,
 	managedCredentialOptions,
 	readProviderKey,
+	resolvePinnedVideoEnvCredential,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
@@ -448,6 +449,24 @@ async function resolveVideoProviderContext(
 	});
 	const envVariant = getOrganizationEnvVariant(organization);
 
+	const pin = (job.upstreamCreateResponse as Record<string, unknown> | null)
+		?.llmgateway_video_env_pin;
+	if (pin !== undefined) {
+		const pinned = resolvePinnedVideoEnvCredential(
+			providerId,
+			envVariant,
+			defaultBaseUrl,
+			pin,
+		);
+		if (!pinned) {
+			throw new Error("The credential that created this video is unavailable");
+		}
+		return {
+			token: pinned.token,
+			baseUrl: pinned.baseUrl,
+			tenantControlled: false,
+		};
+	}
 	const token = resolveProviderEnvToken(
 		providerId,
 		job.providerConfigIndex,

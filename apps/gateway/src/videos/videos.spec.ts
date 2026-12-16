@@ -30,6 +30,7 @@ import {
 import { clearCache } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { cdb, db, eq, tables } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
 import {
@@ -514,18 +515,136 @@ describe("videos", () => {
 			});
 		});
 
-		test("checks the pinned managed key again before spending on a draft", async () => {
-			await harness.setProjectMode("credits");
-			const key = (id: string) => ({
+		function managedAtlasKey(
+			id: string,
+			sortOrder: number,
+			baseUrl = mockServerUrl,
+		) {
+			return {
 				id,
+				sortOrder,
 				provider: "atlascloud",
-				...encryptProviderKeyForStorage("atlascloud-test-token", id, null),
 				managed: true,
 				organizationId: null,
-				config: { baseUrl: mockServerUrl },
+				...encryptProviderKeyForStorage("test-" + id, id, null),
+				config: { baseUrl },
+			};
+		}
+
+		test("checks model restrictions again when retrying a rejected managed key", async () => {
+			const revoked = createServer((req, res) => {
+				req.resume();
+				res.writeHead(401, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
 			});
+			await new Promise<void>((resolve) =>
+				revoked.listen(0, "127.0.0.1", resolve),
+			);
+			try {
+				await harness.setProjectMode("credits");
+				const url =
+					"http://127.0.0.1:" + (revoked.address() as AddressInfo).port;
+				await cdb.insert(tables.providerKey).values([
+					managedAtlasKey("atlas-revoked", 0, url),
+					{
+						...managedAtlasKey("atlas-excluded", 1),
+						allowedModels: ["kling-v3-0"],
+					},
+					managedAtlasKey("atlas-fallback", 2),
+				]);
+				const job = await submit({ prompt, draft: true });
+				expect(job.managedProviderKeyId).toBe("atlas-fallback");
+				expect(
+					job.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+				).toEqual([401, 200]);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				await new Promise<void>((resolve) => revoked.close(() => resolve()));
+			}
+		});
+
+		test("skips disallowed and model-capped managed keys on submission", async () => {
+			await harness.setProjectMode("credits");
+			const modelId = "kling-v4-5-preview";
+			const capped = "atlas-model-capped";
+			await cdb.insert(tables.providerKey).values([
+				{
+					...managedAtlasKey("atlas-restricted", 0),
+					allowedModels: ["kling-v3-0"],
+				},
+				{
+					...managedAtlasKey(capped, 1),
+					modelRateLimits: { [modelId]: { maxRpm: 1 } },
+				},
+				{
+					...managedAtlasKey("atlas-eligible", 2),
+					allowedModels: [modelId],
+					modelRateLimits: { [modelId]: { maxRpm: 1 } },
+				},
+				managedAtlasKey("atlas-alternate", 3),
+			]);
+			await redisClient.zadd(
+				"rate_limit:provider_key_model:rpm:" + capped + ":" + modelId,
+				Date.now(),
+				"seed",
+			);
+			const job = await submit({ prompt, draft: true });
+			expect(job.managedProviderKeyId).toBe("atlas-eligible");
+			const next = await submit({ prompt, seconds: 5 });
+			expect(next.managedProviderKeyId).toBe("atlas-alternate");
+		});
+
+		test("does not submit a render when no managed credential allows Kling", async () => {
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				...managedAtlasKey("atlas-restricted", 0),
+				allowedModels: ["kling-v3-0"],
+			});
+			expect((await request({ prompt, draft: true })).status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+		});
+
+		test("binds environment drafts to the creating account and endpoint across key rotation", async () => {
+			await harness.setProjectMode("credits");
+			const first = "atlas-first-fixture";
+			const second = "atlas-second-fixture";
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", first);
+			try {
+				const draft = await submit({ prompt, draft: true });
+				expect(draft.providerConfigIndex).toBe(0);
+				expect(
+					JSON.stringify(draft.upstreamCreateResponse).includes(first),
+				).toBe(false);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", [second, first].join(","));
+				setMockVideoStatus(draft.upstreamId, "completed");
+				await processPendingVideoJobs();
+				const final = await submit({ draft_id: draft.id });
+				expect(final.providerConfigIndex).toBe(1);
+				expect(getMockVideo(final.upstreamId)?.requestBody).toMatchObject({
+					draft_id: draft.upstreamId,
+				});
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", second);
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", first);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl + "/other");
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", second);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", mockServerUrl);
+				await harness.setOrganizationPlan("enterprise");
+				await clearCache();
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("checks the pinned managed key again before spending on a draft", async () => {
+			await harness.setProjectMode("credits");
 			const id = "managed-atlas-draft";
-			await cdb.insert(tables.providerKey).values(key(id));
+			await cdb.insert(tables.providerKey).values(managedAtlasKey(id, 1));
 			const draft = await submit({ prompt, draft: true });
 			expect(draft.managedProviderKeyId).toBe(id);
 			await db
@@ -534,7 +653,7 @@ describe("videos", () => {
 				.where(eq(tables.videoJob.id, draft.id));
 			await cdb
 				.insert(tables.providerKey)
-				.values({ ...key("managed-atlas-other"), sortOrder: -1 });
+				.values(managedAtlasKey("managed-atlas-other", 0));
 			const final = await submit({ draft_id: draft.id });
 			expect(final.managedProviderKeyId).toBe(id);
 			for (const change of [

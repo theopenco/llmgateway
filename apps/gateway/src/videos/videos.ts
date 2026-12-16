@@ -64,6 +64,7 @@ import { standardErrorResponses } from "@/lib/error-schemas.js";
 import { fetchProvider, fetchProviderIssuedUrl } from "@/lib/fetch-provider.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
+import { recordProviderKeyUsageById } from "@/lib/logs.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing.js";
@@ -106,6 +107,8 @@ import {
 	readProviderKey,
 	type RoutingMetadata,
 	type VideoPricingContext,
+	resolvePinnedVideoEnvCredential,
+	videoEnvCredentialPin,
 } from "@llmgateway/actions";
 import { redisClient, swrWrap } from "@llmgateway/cache";
 import {
@@ -2210,6 +2213,27 @@ function getManagedVideoCredentialFilter(
 	};
 }
 
+async function findManagedVideoKey(
+	providerId: Provider,
+	organizationId: string,
+	model: string,
+	variant?: EnvVarVariant,
+	pinnedKeyId?: string,
+) {
+	const videoFilter = getManagedVideoCredentialFilter(providerId);
+	return await findManagedProviderKey(providerId, {
+		model,
+		selectionScope: model,
+		organizationId,
+		variant,
+		pinnedKeyId,
+		filter: (key) =>
+			providerKeyAllowsModel(key.allowedModels, model) &&
+			(videoFilter?.(key) ?? true),
+		advanceRoundRobin: false,
+	});
+}
+
 /**
  * Whether a managed credential exists that can serve video generation for the
  * provider, i.e. one that is video-eligible and carries every setting video
@@ -2220,14 +2244,15 @@ async function hasManagedVideoCredential(
 	providerId: Provider,
 	defaultBaseUrl: string | null,
 	organizationId: string,
+	model: string,
 	variant?: EnvVarVariant,
 ): Promise<boolean> {
-	const managedKey = await findManagedProviderKey(providerId, {
+	const managedKey = await findManagedVideoKey(
+		providerId,
 		organizationId,
+		model,
 		variant,
-		filter: getManagedVideoCredentialFilter(providerId),
-		advanceRoundRobin: false,
-	});
+	);
 	if (!managedKey) {
 		return false;
 	}
@@ -2421,6 +2446,8 @@ async function resolveProviderContext(
 			selectionScope,
 			exclusions.providerKeyIds,
 			buildByokKeyFilter(selectionScope, getVideoProviderKeyFilter(providerId)),
+			undefined,
+			selectionScope,
 		);
 		if (!providerKey) {
 			throw new HTTPException(400, {
@@ -2449,6 +2476,8 @@ async function resolveProviderContext(
 		selectionScope,
 		exclusions.providerKeyIds,
 		buildByokKeyFilter(selectionScope, getVideoProviderKeyFilter(providerId)),
+		undefined,
+		selectionScope,
 	);
 	if (providerKey) {
 		return resolveByokVideoProviderContext(providerId, providerKey, requestId);
@@ -2463,6 +2492,7 @@ async function resolveProviderContext(
 			providerId,
 			defaultBaseUrl,
 			organizationId,
+			selectionScope,
 			envVariant,
 		)) ||
 		(!(await hasManagedProviderCredential(providerId, organizationId)) &&
@@ -2502,6 +2532,7 @@ async function resolvePlatformVideoProviderContext(
 	const videoExcludedEnvIndices = getVideoExcludedConfigIndices(providerId);
 	const platformCredential = await resolvePlatformCredential(providerId, {
 		selectionScope,
+		model: selectionScope,
 		organizationId,
 		variant: envVariant,
 		region: undefined,
@@ -2629,6 +2660,8 @@ async function hasVideoProviderConfiguration(
 			modelId,
 			undefined,
 			buildByokKeyFilter(modelId, getVideoProviderKeyFilter(providerId)),
+			undefined,
+			modelId,
 		);
 		return Boolean(
 			providerKey && hasByokVideoConfiguration(providerId, providerKey),
@@ -2640,6 +2673,7 @@ async function hasVideoProviderConfiguration(
 			providerId,
 			defaultBaseUrl,
 			organizationId,
+			modelId,
 		);
 	}
 
@@ -2649,6 +2683,8 @@ async function hasVideoProviderConfiguration(
 		modelId,
 		undefined,
 		buildByokKeyFilter(modelId, getVideoProviderKeyFilter(providerId)),
+		undefined,
+		modelId,
 	);
 	if (providerKey) {
 		return hasByokVideoConfiguration(providerId, providerKey);
@@ -2658,6 +2694,7 @@ async function hasVideoProviderConfiguration(
 		providerId,
 		defaultBaseUrl,
 		organizationId,
+		modelId,
 	);
 }
 
@@ -2670,6 +2707,7 @@ async function hasPlatformVideoConfiguration(
 	providerId: Provider,
 	defaultBaseUrl: string | null,
 	organizationId: string,
+	modelId: string,
 ): Promise<boolean> {
 	const organization = await findOrganizationById(organizationId);
 	const variant = getLicensedOrganizationEnvVariant(organization);
@@ -2678,6 +2716,7 @@ async function hasPlatformVideoConfiguration(
 			providerId,
 			defaultBaseUrl,
 			organizationId,
+			modelId,
 			variant,
 		)
 	) {
@@ -3502,18 +3541,13 @@ async function findManagedDraftKey(
 	pinnedKeyId: string,
 ) {
 	const organization = await findOrganizationById(job.organizationId);
-	const videoFilter = getManagedVideoCredentialFilter(provider);
-	const key = await findManagedProviderKey(provider, {
+	const key = await findManagedVideoKey(
+		provider,
+		job.organizationId,
+		job.model,
+		getLicensedOrganizationEnvVariant(organization),
 		pinnedKeyId,
-		organizationId: job.organizationId,
-		variant: getLicensedOrganizationEnvVariant(organization),
-		selectionScope: job.model,
-		model: job.model,
-		advanceRoundRobin: false,
-		filter: (key) =>
-			providerKeyAllowsModel(key.allowedModels, job.model) &&
-			(videoFilter?.(key) ?? true),
-	});
+	);
 	if (!key) {
 		throw new HTTPException(400, {
 			message: "The credential that created this draft is unavailable",
@@ -3530,6 +3564,7 @@ async function resolveVideoJobProviderContext(
 	baseUrl: string;
 	token: string;
 	requestId: string;
+	configIndex?: number;
 	/** Set when the base URL may be tenant-supplied (BYOK). */
 	tenantBaseUrl: string | null;
 }> {
@@ -3550,6 +3585,8 @@ async function resolveVideoJobProviderContext(
 					job.usedModel,
 					undefined,
 					(key) => key.id === job.providerKeyId && (keyFilter?.(key) ?? true),
+					undefined,
+					requireCreatingKey ? job.model : undefined,
 				)
 			: undefined;
 		if (requireCreatingKey && !creatingKey) {
@@ -3631,6 +3668,27 @@ async function resolveVideoJobProviderContext(
 	}
 	const organization = await findOrganizationById(job.organizationId);
 	const envVariant = getLicensedOrganizationEnvVariant(organization);
+	if (requireCreatingKey) {
+		const pin = (job.upstreamCreateResponse as Record<string, unknown> | null)
+			?.llmgateway_video_env_pin;
+		const pinned = resolvePinnedVideoEnvCredential(
+			providerId,
+			envVariant,
+			defaultBaseUrl,
+			pin,
+		);
+		if (!pinned) {
+			throw new HTTPException(400, {
+				message: "The credential that created this draft is unavailable",
+			});
+		}
+		return {
+			providerId,
+			...pinned,
+			requestId: job.requestId,
+			tenantBaseUrl: null,
+		};
+	}
 	const env = getProviderEnv(providerId, {
 		configIndex: job.providerConfigIndex ?? undefined,
 		excludedIndices: getVideoExcludedConfigIndices(providerId),
@@ -3747,7 +3805,7 @@ async function resolveVideoDraftProviderContext(
 		...context,
 		requestId,
 		usedMode: job.usedMode,
-		configIndex: job.providerConfigIndex,
+		configIndex: context.configIndex ?? job.providerConfigIndex,
 		managedProviderKeyId: job.managedProviderKeyId ?? undefined,
 		providerKeyId: job.providerKeyId ?? undefined,
 	};
@@ -7045,6 +7103,17 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				upstreamCreateResponse: {
 					...upstreamResponse,
 					llmgateway_requested_size: outputVideoSize.size,
+					...((draftOptions || klingPreview) &&
+					selectedProviderContext.usedMode === "credits" &&
+					!selectedProviderContext.managedProviderKeyId
+						? {
+								llmgateway_video_env_pin: videoEnvCredentialPin(
+									selectedProviderContext.providerId,
+									selectedProviderContext.baseUrl,
+									selectedProviderContext.token,
+								),
+							}
+						: {}),
 					llmgateway_requested_resolution: videoSize.resolution,
 					llmgateway_requested_duration_seconds: videoDurationSeconds,
 					llmgateway_input_image_count: inputImageCount,
@@ -7089,6 +7158,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		// but still stamps org activity. recordSpend is fail-open, matching the
 		// counters' overall best-effort semantics.
 		await recordSpend(organization.id, reservedSpendUsd);
+		// The worker writes the final log directly, outside gateway rate-limit accounting.
+		const submittedKeyId =
+			created.providerKeyId ?? created.managedProviderKeyId;
+		if (submittedKeyId) {
+			await recordProviderKeyUsageById(submittedKeyId, 0, normalizedModel);
+		}
 
 		// A background evaluation (or shadow verdicts behind an inline one) that
 		// settled after the insert is merged into the job row, where the worker
