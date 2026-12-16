@@ -200,38 +200,47 @@ describe("child-safety suspension restricts owners and admins", () => {
 			organizationId: SUSPENDED_ORG,
 			role: "owner",
 		});
-		const [admin] = await db
+		const [coOwner] = await db
 			.insert(tables.userOrganization)
 			.values({
 				userId: RESTRICTED.id,
 				organizationId: SUSPENDED_ORG,
-				role: "admin",
+				role: "owner",
 			})
 			.returning();
 		await suspend(SUSPENDED_ORG);
 
 		const remove = await app.request(
-			`/team/${SUSPENDED_ORG}/members/${admin.id}`,
+			`/team/${SUSPENDED_ORG}/members/${coOwner.id}`,
 			{ method: "DELETE", headers: { Cookie: cookie } },
 		);
 		expect(remove.status).toBe(403);
-		expect(
-			(
-				await request(`/team/${SUSPENDED_ORG}/members/${admin.id}`, "PATCH", {
-					role: "developer",
-				})
-			).status,
-		).toBe(403);
+		expect((await remove.json()).message).toBe(
+			CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+		);
+		// Two owners: only the freeze stops this demotion.
+		const demote = await request(
+			`/team/${SUSPENDED_ORG}/members/${coOwner.id}`,
+			"PATCH",
+			{ role: "admin" },
+		);
+		expect(demote.status).toBe(403);
+		expect((await demote.json()).message).toBe(
+			CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+		);
 		const deleteOrg = await app.request(`/orgs/${SUSPENDED_ORG}`, {
 			method: "DELETE",
 			headers: { Cookie: cookie },
 		});
 		expect(deleteOrg.status).toBe(403);
+		expect((await deleteOrg.json()).message).toBe(
+			CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+		);
 		expect(
 			await db.query.userOrganization.findFirst({
-				where: { id: { eq: admin.id } },
+				where: { id: { eq: coOwner.id } },
 			}),
-		).toMatchObject({ role: "admin" });
+		).toMatchObject({ role: "owner" });
 	});
 
 	test("a restricted owner can still be demoted elsewhere", async () => {

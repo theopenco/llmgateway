@@ -203,19 +203,31 @@ describe("admin child-safety review", () => {
 		expect((await organization())?.status).toBe("active");
 	});
 
-	test("one request reported twice is not a pattern", async () => {
+	test("one request reported by two detectors is not a pattern", async () => {
 		const rule = { autoSuspendMinHits: 2, autoSuspendMinHitRatePercent: 1 };
 		await openChildSafetyReviewCase(evidence("req-1", 0.95), {
 			autoSuspend: rule,
 		});
-		const again = await openChildSafetyReviewCase(evidence("req-1", 0.95), {
-			autoSuspend: rule,
-		});
+		const again = await openChildSafetyReviewCase(
+			{ ...evidence("req-1", 0.95), source: "provider_safety_identifier" },
+			{ autoSuspend: rule },
+		);
 		expect(again.suspended).toBe(false);
 		const next = await openChildSafetyReviewCase(evidence("req-2", 0.95), {
 			autoSuspend: rule,
 		});
 		expect(next.suspended).toBe(true);
+	});
+
+	test("a reused request id cannot hide repeated hits", async () => {
+		const rule = { autoSuspendMinHits: 2, autoSuspendMinHitRatePercent: 1 };
+		await openChildSafetyReviewCase(evidence("req-1", 0.95), {
+			autoSuspend: rule,
+		});
+		const repeat = await openChildSafetyReviewCase(evidence("req-1", 0.95), {
+			autoSuspend: rule,
+		});
+		expect(repeat.suspended).toBe(true);
 	});
 
 	test("the hit rate only counts hours the request stats settled", async () => {

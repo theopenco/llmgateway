@@ -116,6 +116,7 @@ import {
 	spendDailyKey,
 	spendMonthlyKey,
 } from "@llmgateway/shared";
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 import {
 	ENTERPRISE_FEATURES,
 	getOrganizationEnterpriseFeatures,
@@ -1562,6 +1563,7 @@ organization.openapi(deleteOrganization, async (c) => {
 		) {
 			return false;
 		}
+		assertMembershipNotFrozen(current);
 		await assertOrganizationDeletionAllowed(current);
 
 		const rows = await tx
@@ -1574,6 +1576,8 @@ organization.openapi(deleteOrganization, async (c) => {
 				and(
 					eq(tables.organization.id, id),
 					sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
+					// A child-safety suspension committed meanwhile still wins.
+					sql`${tables.organization.blockReason} IS DISTINCT FROM ${CHILD_SAFETY_REVIEW_BLOCK_REASON}`,
 					sql`CAST(${tables.organization.credits} AS NUMERIC) < ${ORGANIZATION_DELETE_MAX_CREDITS}`,
 					or(
 						isNull(tables.organization.legalHoldUntil),

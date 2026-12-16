@@ -194,21 +194,39 @@ function startOfHour(date: Date): Date {
 	return hour;
 }
 
-/** Distinct requests behind the case's hits, optionally only before `before`. */
+/**
+ * Requests behind the case's hits, optionally only before `before`. Request
+ * ids come from the caller, so they only merge records of different detectors
+ * (one request reported twice); repeats from one detector stay separate, and
+ * a reused id cannot hide repeated hits.
+ */
 async function countCaseRequests(
 	executor: Executor,
 	caseId: string,
 	before?: Date,
 ): Promise<number> {
 	const h = childSafetyReviewHit;
-	const [row] = await executor
-		.select({ n: sql<number>`count(distinct ${h.requestId})::int` })
+	const perSource = executor
+		.select({
+			requestId: h.requestId,
+			hits: sql<number>`count(*)`.as("hits"),
+		})
 		.from(h)
 		.where(
 			before
 				? and(eq(h.caseId, caseId), lt(h.createdAt, before))
 				: eq(h.caseId, caseId),
-		);
+		)
+		.groupBy(h.requestId, h.source)
+		.as("per_source");
+	const perRequest = executor
+		.select({ hits: sql<number>`max(${perSource.hits})`.as("hits") })
+		.from(perSource)
+		.groupBy(perSource.requestId)
+		.as("per_request");
+	const [row] = await executor
+		.select({ n: sql<number>`coalesce(sum(${perRequest.hits}), 0)::int` })
+		.from(perRequest);
 	return row?.n ?? 0;
 }
 
