@@ -56,6 +56,7 @@ import {
 	supportsVideoReferenceAudioInput,
 	videoContentUrl,
 	VideoPollError,
+	isKling45Preview,
 } from "@/lib/video-gen";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
@@ -310,6 +311,8 @@ export default function VideoPageClient({
 			selectedModels.every((modelId) => supportsVideoEndFrameInput(modelId)),
 		[selectedModels],
 	);
+	const allowFrameOnly =
+		selectedModels.length > 0 && selectedModels.every(isKling45Preview);
 	const canUseReferenceInputs = useMemo(
 		() =>
 			selectedModels.length > 0 &&
@@ -833,7 +836,8 @@ export default function VideoPageClient({
 			const effectivePrompt =
 				typeof overridePrompt === "string" ? overridePrompt : prompt;
 			if (
-				!effectivePrompt.trim() ||
+				(!effectivePrompt.trim() &&
+					!(allowFrameOnly && (frameInputs.start || frameInputs.end))) ||
 				selectedModels.length === 0 ||
 				isGenerating
 			) {
@@ -846,7 +850,7 @@ export default function VideoPageClient({
 				);
 				return;
 			}
-			if (frameInputs.end && !frameInputs.start) {
+			if (frameInputs.end && !frameInputs.start && !allowFrameOnly) {
 				toast.error("A last frame needs a first frame. Please add one.");
 				return;
 			}
@@ -884,7 +888,7 @@ export default function VideoPageClient({
 
 			const placeholderItem: VideoGalleryItem = {
 				id: itemId,
-				prompt: currentPrompt,
+				prompt: currentPrompt || "Video from keyframes",
 				timestamp: Date.now(),
 				organizationId: selectedOrganization?.id,
 				frameInputs:
@@ -999,7 +1003,7 @@ export default function VideoPageClient({
 						}
 						const saved = await saveVideoHistory({
 							body: {
-								prompt: currentPrompt,
+								prompt: placeholderItem.prompt,
 								organizationId: selectedOrganization?.id,
 								frameInputs: placeholderItem.frameInputs,
 								referenceImages: placeholderItem.referenceImages,
@@ -1050,7 +1054,7 @@ export default function VideoPageClient({
 						},
 						body: JSON.stringify({
 							model: modelId,
-							prompt: currentPrompt,
+							...(currentPrompt ? { prompt: currentPrompt } : {}),
 							size: videoSize,
 							seconds: videoDuration,
 							audio: getAudioForModel(modelId),
@@ -1185,6 +1189,7 @@ export default function VideoPageClient({
 			effectiveAudioEnabled,
 			getAudioForModel,
 			frameInputs,
+			allowFrameOnly,
 			posthog,
 			referenceImages,
 			referenceVideos,
@@ -1386,6 +1391,7 @@ export default function VideoPageClient({
 						audioToggleDisabledReason={audioToggleLockedReason}
 						canUseFrameInputs={canUseFrameInputs}
 						canUseEndFrameInputs={canUseEndFrameInputs}
+						allowFrameOnly={allowFrameOnly}
 						canUseReferenceInputs={canUseReferenceInputs}
 						canUseReferenceVideoInputs={canUseReferenceVideoInputs}
 						canUseReferenceAudioInputs={canUseReferenceAudioInputs}

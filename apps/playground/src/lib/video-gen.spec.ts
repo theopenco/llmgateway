@@ -1,5 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 
+import { models } from "@llmgateway/models";
+
 import {
 	pollVideoJob,
 	getSupportedVideoDurationsForSelection,
@@ -16,6 +18,7 @@ import {
 	supportsVideoReferenceVideoInput,
 	supportsVideoReferenceAudioInput,
 	videoContentUrl,
+	supportsVideoEndFrameInput,
 } from "./video-gen";
 
 import type { ApiModel, ApiModelProviderMapping } from "./fetch-models";
@@ -657,4 +660,47 @@ describe("pollVideoJob", () => {
 			vi.unstubAllGlobals();
 		}
 	});
+});
+
+test("Kling 4.5 Preview offers six ratios and 3–45 seconds with frames but no references", () => {
+	const modelId = "kling-v4-5-preview";
+	const selection = "atlascloud/kling-v4-5-preview";
+	const mapping = models.find((item) => item.id === modelId)!.providers[0];
+	const model = makeModel(
+		[
+			makeMapping({
+				modelId,
+				providerId: mapping.providerId,
+				externalId: mapping.externalId,
+				supportedVideoSizes: [...mapping.supportedVideoSizes],
+				supportedVideoDurationsSeconds: [
+					...mapping.supportedVideoDurationsSeconds,
+				],
+				supportedVideoDurationsSecondsImageToVideo: null,
+				supportsVideoWithoutAudio: mapping.supportsVideoWithoutAudio,
+			}),
+		],
+		modelId,
+	);
+	expect(supportsVideoFrameInput(modelId)).toBe(true);
+	expect(supportsVideoEndFrameInput(selection)).toBe(true);
+	expect(supportsVideoFrameInput("openai/kling-v4-5-preview")).toBe(false);
+	expect(supportsVideoReferenceInput(selection)).toBe(false);
+	for (const mode of ["none", "frames"] as const) {
+		const options = getSupportedVideoRequestOptions([model], [selection], mode);
+		expect(options.durations).toEqual(
+			Array.from({ length: 43 }, (_, index) => index + 3),
+		);
+		expect(getVideoResolutions(options.sizes)).toEqual(["480p", "1080p"]);
+		for (const resolution of ["480p", "1080p"] as const) {
+			expect(getVideoOrientations(options.sizes, resolution)).toEqual([
+				"landscape",
+				"portrait",
+				"4:3",
+				"1:1",
+				"3:4",
+				"21:9",
+			]);
+		}
+	}
 });

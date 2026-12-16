@@ -166,6 +166,7 @@ import {
 	isMinimaxV2VideoModel,
 	getGoogleAiStudioVideoFileName,
 	estimateVideoInputDurationSeconds,
+	isKling45Preview,
 } from "@llmgateway/shared/video-generation-config";
 
 import type { ServerTypes } from "@/vars.js";
@@ -570,13 +571,13 @@ const createVideoRequestSchema = z
 		}),
 		prompt: z.string().min(1).optional().openapi({
 			description:
-				"Text prompt describing the video to generate. Required unless draft_id is set.",
+				"Text prompt. Optional with Kling 4.5 Preview frame inputs. Omit with draft_id.",
 			example:
 				"A cinematic drone shot flying through a neon-lit futuristic city at night",
 		}),
 		size: z.string().optional().openapi({
 			description:
-				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720, or to the model's closest supported landscape size when it does not offer 1280x720.",
+				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720 or the closest supported landscape size. Kling 4.5 Preview defaults to 1920x1080, or 848x480 for a draft.",
 			example: "1280x720",
 		}),
 		callback_url: z.string().url().optional().openapi({
@@ -598,24 +599,24 @@ const createVideoRequestSchema = z
 			}),
 		last_frame: videoImageInputSchema.optional().openapi({
 			description:
-				"Optional ending frame for frame-to-video generation. Requires image and is routed to providers that support first/last-frame generation.",
+				"Optional ending frame for frame-to-video generation. Requires image except on Kling 4.5 Preview.",
 			example: {
 				image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
 			},
 		}),
 		seconds: z.number().int().min(1).optional().openapi({
 			description:
-				"Output duration in seconds. Supported values depend on the selected model. Required unless draft_id is set.",
+				"Output duration in seconds. Required unless draft_id is set or the model is Kling 4.5 Preview (default 10).",
 			example: 8,
 		}),
 		draft: z.boolean().optional().openapi({
 			description:
-				"LLMGateway extension. Renders a cheaper 480p draft that draft_id can later render at 1080p or 4K with the same seed and inputs. Seedance 2.5 only.",
+				"LLMGateway extension. Render a 480p draft for later completion at 1080p (Kling 4.5 Preview) or 1080p or 4K (Seedance 2.5).",
 			example: true,
 		}),
 		draft_id: z.string().min(1).optional().openapi({
 			description:
-				"LLMGateway extension. ID of a completed draft video from this project to render at size (1080p or 4K). The draft's prompt, inputs, duration, aspect ratio, seed and audio are reused, so prompt and seconds are ignored and inputs, seed and audio must be omitted.",
+				"LLMGateway extension. ID of a completed draft video from this project to render at size (1080p or 4K). The draft supplies all inputs and duration. Kling 4.5 Preview completes at 1080p only; omit prompt and seconds.",
 			example: "video_draft_id",
 		}),
 		audio: z.boolean().optional().openapi({
@@ -708,8 +709,12 @@ const createVideoRequestSchema = z
 			value.reference_videos !== undefined ||
 			value.reference_audios !== undefined;
 
+		const klingPreview = isKling45Preview(value.model);
 		if (value.draft_id === undefined) {
 			for (const field of ["prompt", "seconds"] as const) {
+				if (klingPreview && (field === "seconds" || hasFrameInput)) {
+					continue;
+				}
 				if (value[field] === undefined) {
 					ctx.addIssue({
 						code: z.ZodIssueCode.custom,
@@ -719,6 +724,17 @@ const createVideoRequestSchema = z
 				}
 			}
 		} else {
+			if (
+				klingPreview &&
+				(value.prompt !== undefined || value.seconds !== undefined)
+			) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					message:
+						"Kling 4.5 Preview reuses the draft's prompt and duration; omit prompt and seconds",
+					path: ["draft_id"],
+				});
+			}
 			if (value.draft === true) {
 				ctx.addIssue({
 					code: z.ZodIssueCode.custom,
@@ -742,7 +758,11 @@ const createVideoRequestSchema = z
 			}
 		}
 
-		if (value.last_frame !== undefined && value.image === undefined) {
+		if (
+			!klingPreview &&
+			value.last_frame !== undefined &&
+			value.image === undefined
+		) {
 			ctx.addIssue({
 				code: z.ZodIssueCode.custom,
 				message: "last_frame requires image to also be provided",
@@ -1101,7 +1121,7 @@ type CreateVideoRequest = z.infer<typeof createVideoRequestSchema> & {
 	seconds: number;
 };
 
-/** Draft mode for ByteDance: render a 480p draft, or render a draft again. */
+/** Render a 480p draft or complete it at a higher resolution. */
 type VideoDraftOptions =
 	| { mode: "draft" }
 	| {
@@ -1120,6 +1140,7 @@ const VIDEO_DRAFT_FINAL_RESOLUTIONS: ReadonlySet<string> = new Set([
 
 interface VideoDraft {
 	job: VideoJobRecord;
+	aspectRatio?: string;
 	durationSeconds: number;
 	includeAudio: boolean;
 	hasVideoInput: boolean;
@@ -1132,7 +1153,7 @@ interface ProcessedVideoImageInput {
 	mimeType: string;
 }
 
-type VideoInputMode = "none" | "frames" | "reference" | "source";
+type VideoInputMode = "none" | "frames" | "reference" | "source" | "draft";
 
 function getFormattedRequestedVideoModel(
 	normalizedModel: string,
@@ -1531,6 +1552,8 @@ function isAtlasCloudLumaRayModel(externalId: string): boolean {
 	return externalId === "luma/ray-3.2";
 }
 
+const KLING_PREVIEW_FRAME_LIMIT_MB = 30;
+
 // AtlasCloud Kling 3.0 Omni reference-to-video image limits.
 const KLING_OMNI_MAX_REFERENCE_IMAGES = 7;
 const KLING_OMNI_MAX_REFERENCE_IMAGES_WITH_VIDEO = 4;
@@ -1724,10 +1747,11 @@ function getVideoProviderConstraintReasons(
 				);
 			}
 		} else if (isAtlasCloudVideoProvider(provider.providerId)) {
-			// Kling 3.0 Omni takes every catalogued duration with frames.
 			const isLumaRay = isAtlasCloudLumaRayModel(provider.externalId);
 			const framesFollowCatalog =
-				isAtlasCloudKlingOmniModel(provider.externalId) || isLumaRay;
+				isKling45Preview(modelId) ||
+				isAtlasCloudKlingOmniModel(provider.externalId) ||
+				isLumaRay;
 			if (isLumaRay && videoDurationSeconds !== 5) {
 				reasons.push("Luma Ray only supports 5s outputs with frame inputs");
 			}
@@ -2006,6 +2030,9 @@ function getEligibleVideoProviderMappings(
 }
 
 function getAtlasCloudTaskName(inputMode: VideoInputMode): string {
+	if (inputMode === "draft") {
+		return "draft-complete";
+	}
 	if (inputMode === "frames") {
 		return "image-to-video";
 	}
@@ -2023,7 +2050,10 @@ function getAtlasCloudVideoModelName(
 	}
 
 	const taskName = getAtlasCloudTaskName(inputMode);
-	if (isAtlasCloudLumaRayModel(baseModelName)) {
+	if (
+		isAtlasCloudLumaRayModel(baseModelName) ||
+		baseModelName === "kwaivgi/kling-v4.5-preview"
+	) {
 		return `${baseModelName}/${taskName}`;
 	}
 
@@ -3462,7 +3492,10 @@ function shouldProxyDirectUpstreamVideoContent(job: VideoJobRecord): boolean {
 	);
 }
 
-async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
+async function resolveVideoJobProviderContext(
+	job: VideoJobRecord,
+	requireCreatingKey = false,
+): Promise<{
 	providerId: Provider;
 	baseUrl: string;
 	token: string;
@@ -3476,7 +3509,10 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 	if (job.usedMode === "api-keys") {
 		// Prefer the key that created the job: some providers (Gemini Files API
 		// outputs) scope job content to the creating key.
-		const keyFilter = getVideoProviderKeyFilter(providerId);
+		const providerFilter = getVideoProviderKeyFilter(providerId);
+		const keyFilter = requireCreatingKey
+			? buildByokKeyFilter(job.model, providerFilter)
+			: providerFilter;
 		const creatingKey = job.providerKeyId
 			? await findProviderKey(
 					job.organizationId,
@@ -3486,6 +3522,11 @@ async function resolveVideoJobProviderContext(job: VideoJobRecord): Promise<{
 					(key) => key.id === job.providerKeyId && (keyFilter?.(key) ?? true),
 				)
 			: undefined;
+		if (requireCreatingKey && !creatingKey) {
+			throw new HTTPException(400, {
+				message: "The API key that created this draft is unavailable",
+			});
+		}
 		const providerKey =
 			creatingKey ??
 			(await findProviderKey(
@@ -3605,10 +3646,31 @@ async function requireVideoDraft(
 			message: `Draft ${draftId} is ${job.status}; only a completed draft can be rendered again`,
 		});
 	}
-	const pricing = createResponse.llmgateway_video_token_pricing as
-		Record<string, unknown> | undefined;
+	if (
+		(context.project.mode !== "hybrid" &&
+			context.project.mode !== job.usedMode) ||
+		(createResponse.llmgateway_draft_managed_key === true &&
+			!job.managedProviderKeyId)
+	) {
+		throw new HTTPException(400, {
+			message: "The credential that created this draft is unavailable",
+		});
+	}
+	const klingPreview =
+		isKling45Preview(job.model) && job.usedProvider === "atlascloud";
+	if (klingPreview && Date.now() - job.createdAt.getTime() >= 14 * 86_400_000) {
+		throw new HTTPException(400, {
+			message: "Kling 4.5 Preview drafts expire after 14 days",
+		});
+	}
+	const pricing = klingPreview
+		? { includeAudio: true, hasVideoInput: false }
+		: (createResponse.llmgateway_video_token_pricing as
+				Record<string, unknown> | undefined);
 	const durationSeconds = createResponse.llmgateway_requested_duration_seconds;
 	if (
+		(klingPreview &&
+			createResponse.llmgateway_requested_resolution !== "480p") ||
 		typeof durationSeconds !== "number" ||
 		typeof pricing?.includeAudio !== "boolean" ||
 		typeof pricing.hasVideoInput !== "boolean"
@@ -3617,9 +3679,14 @@ async function requireVideoDraft(
 			message: `Draft ${draftId} is missing its render settings`,
 		});
 	}
+	const size = createResponse.llmgateway_requested_size;
 	const referenceVideoCount = createResponse.llmgateway_reference_video_count;
 	return {
 		job,
+		aspectRatio:
+			klingPreview && typeof size === "string" && isSupportedVideoSize(size)
+				? getVideoAspectRatio(getVideoSizeConfig(size))
+				: undefined,
 		durationSeconds,
 		includeAudio: pricing.includeAudio,
 		hasVideoInput: pricing.hasVideoInput,
@@ -3636,7 +3703,7 @@ async function resolveVideoDraftProviderContext(
 	job: VideoJobRecord,
 	requestId: string,
 ): Promise<ProviderContext> {
-	const context = await resolveVideoJobProviderContext(job);
+	const context = await resolveVideoJobProviderContext(job, true);
 	return {
 		...context,
 		requestId,
@@ -4182,7 +4249,7 @@ async function createGoogleVertexVideoJob(
 	};
 }
 
-const BYTEDANCE_VIDEO_RATIOS = [
+const VIDEO_ASPECT_RATIOS = [
 	{ ratio: "21:9", value: 21 / 9 },
 	{ ratio: "16:9", value: 16 / 9 },
 	{ ratio: "4:3", value: 4 / 3 },
@@ -4191,43 +4258,77 @@ const BYTEDANCE_VIDEO_RATIOS = [
 	{ ratio: "9:16", value: 9 / 16 },
 ] as const;
 
-// The ModelArk ratio closest to width:height (854x480 is 16:9).
-function getBytedanceVideoRatio(width: number, height: number): string {
+// The supported ratio closest to width:height (854x480 is 16:9).
+function getClosestVideoRatio(width: number, height: number): string {
 	const target = Math.log(width / height);
 	const distance = (value: number) => Math.abs(Math.log(value) - target);
-	return BYTEDANCE_VIDEO_RATIOS.reduce((best, candidate) =>
+	return VIDEO_ASPECT_RATIOS.reduce((best, candidate) =>
 		distance(candidate.value) < distance(best.value) ? candidate : best,
 	).ratio;
 }
 
-function getBytedanceVideoAspectRatio(videoSize: VideoSizeConfig): string {
-	return getBytedanceVideoRatio(videoSize.width, videoSize.height);
+function readVideoFrameInfo(frame: ProcessedVideoImageInput) {
+	return readImageInfo(
+		Buffer.from(
+			frame.bytesBase64Encoded.slice(0, IMAGE_HEADER_BASE64_CHARS),
+			"base64",
+		),
+	);
+}
+
+function validateKlingPreviewFrame(frame: ProcessedVideoImageInput | null) {
+	if (!frame) {
+		return;
+	}
+	const info = readVideoFrameInfo(frame);
+	if (
+		!info ||
+		(info.mediaType !== "image/png" && info.mediaType !== "image/jpeg") ||
+		Math.min(info.width, info.height) < 300 ||
+		info.width / info.height < 2 / 5 ||
+		info.width / info.height > 5 / 2
+	) {
+		throw new HTTPException(400, {
+			message:
+				"Kling 4.5 Preview requires JPEG or PNG frames of at least 300 pixels per side and an aspect ratio between 2:5 and 5:2",
+		});
+	}
+}
+
+function getVideoAspectRatio(videoSize: VideoSizeConfig): string {
+	return getClosestVideoRatio(videoSize.width, videoSize.height);
 }
 
 // Enough base64 for any image header the gateway reads (~256 KiB).
 const IMAGE_HEADER_BASE64_CHARS = 349_528;
 
 /**
- * The size a Seedance 2.5 first-frame task delivers: the requested
+ * The size of a video that follows a keyframe: the requested
  * resolution at the ratio closest to the frame's. Null when the frame's
  * dimensions are unreadable or the mapping lists no such size.
  */
-function getBytedanceFirstFrameOutputSize(
+function getFrameOutputSize(
 	providerMapping: ProviderModelMapping,
 	videoSize: VideoSizeConfig,
 	firstFrame: ProcessedVideoImageInput,
 ): VideoSizeConfig | null {
-	const image = readImageInfo(
-		Buffer.from(
-			firstFrame.bytesBase64Encoded.slice(0, IMAGE_HEADER_BASE64_CHARS),
-			"base64",
-		),
-	);
+	const image = readVideoFrameInfo(firstFrame);
 	if (!image) {
 		return null;
 	}
-	const ratio = getBytedanceVideoRatio(image.width, image.height);
-	if (getBytedanceVideoAspectRatio(videoSize) === ratio) {
+	return getVideoSizeForRatio(
+		providerMapping,
+		videoSize,
+		getClosestVideoRatio(image.width, image.height),
+	);
+}
+
+function getVideoSizeForRatio(
+	providerMapping: ProviderModelMapping,
+	videoSize: VideoSizeConfig,
+	ratio: string,
+): VideoSizeConfig | null {
+	if (getVideoAspectRatio(videoSize) === ratio) {
 		return videoSize;
 	}
 	const area = videoSize.width * videoSize.height;
@@ -4238,7 +4339,7 @@ function getBytedanceFirstFrameOutputSize(
 	const candidates = Object.values(SUPPORTED_VIDEO_SIZES).filter(
 		(candidate) =>
 			candidate.resolution === videoSize.resolution &&
-			getBytedanceVideoAspectRatio(candidate) === ratio &&
+			getVideoAspectRatio(candidate) === ratio &&
 			(providerMapping.supportedVideoSizes?.includes(candidate.size) ?? true),
 	);
 	// 854x480 over 848x480: the same pixel count as the requested 480x854.
@@ -4355,6 +4456,7 @@ function extractAtlasCloudUploadedMediaUrl(
 async function getAtlasCloudImageUrl(
 	providerContext: ProviderContext,
 	videoImage: VideoImageInput,
+	maxSizeMB?: number,
 ): Promise<string> {
 	const imageUrl = getVideoImageUrl(videoImage);
 	if (/^https:\/\//i.test(imageUrl)) {
@@ -4369,7 +4471,7 @@ async function getAtlasCloudImageUrl(
 		return imageUrl;
 	}
 
-	const processedImage = await processVideoImageInput(videoImage);
+	const processedImage = await processVideoImageInput(videoImage, maxSizeMB);
 	if (!processedImage) {
 		throw new HTTPException(400, {
 			message: "image must include a non-empty image URL",
@@ -4391,12 +4493,16 @@ async function buildAtlasCloudKlingVideoRequest(
 	referenceImageInputs: VideoImageInput[],
 	referenceVideoUrls: string[],
 ): Promise<Record<string, unknown>> {
+	const klingPreview = upstreamModelName.startsWith(
+		"kwaivgi/kling-v4.5-preview/",
+	);
+	const maxSizeMB = klingPreview ? KLING_PREVIEW_FRAME_LIMIT_MB : undefined;
 	const [imageUrl, endImageUrl, referenceImageUrls] = await Promise.all([
 		firstFrameInput
-			? getAtlasCloudImageUrl(providerContext, firstFrameInput)
+			? getAtlasCloudImageUrl(providerContext, firstFrameInput, maxSizeMB)
 			: null,
 		lastFrameInput
-			? getAtlasCloudImageUrl(providerContext, lastFrameInput)
+			? getAtlasCloudImageUrl(providerContext, lastFrameInput, maxSizeMB)
 			: null,
 		Promise.all(
 			referenceImageInputs.map((imageInput) =>
@@ -4404,6 +4510,19 @@ async function buildAtlasCloudKlingVideoRequest(
 			),
 		),
 	]);
+	if (klingPreview) {
+		return {
+			model: upstreamModelName,
+			...(prompt ? { prompt } : {}),
+			duration: durationSeconds,
+			resolution: videoSize.resolution,
+			...(imageUrl ? { image: imageUrl } : {}),
+			...(endImageUrl ? { last_image: endImageUrl } : {}),
+			...(!imageUrl && !endImageUrl
+				? { aspect_ratio: getVideoAspectRatio(videoSize) }
+				: {}),
+		};
+	}
 	if (upstreamModelName.endsWith("/reference-to-video")) {
 		const [referenceVideoUrl] = referenceVideoUrls;
 		if (referenceVideoUrl) {
@@ -4527,6 +4646,8 @@ async function createAtlasCloudVideoJob(
 	referenceImageInputs: VideoImageInput[],
 	referenceVideoUrls: string[],
 	referenceAudioUrls: string[],
+	inputMode: VideoInputMode,
+	draft: VideoDraftOptions | null,
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
@@ -4536,42 +4657,47 @@ async function createAtlasCloudVideoJob(
 		"atlascloud",
 		providerMapping.externalId,
 		videoSize,
-		referenceImageInputs.length > 0 || referenceVideoUrls.length > 0
-			? "reference"
-			: firstFrameInput || lastFrameInput
-				? "frames"
-				: "none",
+		inputMode,
 	);
-	const upstreamRequest = isAtlasCloudFabricModel(providerMapping.externalId)
-		? await buildAtlasCloudFabricVideoRequest(
-				providerContext,
-				upstreamModelName,
-				videoSize,
-				referenceImageInputs,
-				referenceAudioUrls,
-			)
-		: isAtlasCloudLumaRayModel(providerMapping.externalId)
-			? await buildAtlasCloudLumaVideoRequest(
-					providerContext,
-					upstreamModelName,
-					videoSize,
-					prompt,
-					durationSeconds,
-					firstFrameInput,
-					lastFrameInput,
-				)
-			: await buildAtlasCloudKlingVideoRequest(
-					providerContext,
-					upstreamModelName,
-					videoSize,
-					prompt,
-					durationSeconds,
-					includeAudio,
-					firstFrameInput,
-					lastFrameInput,
-					referenceImageInputs,
-					referenceVideoUrls,
-				);
+	let upstreamRequest: Record<string, unknown>;
+	if (draft?.mode === "finalize") {
+		upstreamRequest = {
+			model: upstreamModelName,
+			draft_id: draft.upstreamId,
+			resolution: videoSize.resolution,
+		};
+	} else if (isAtlasCloudFabricModel(providerMapping.externalId)) {
+		upstreamRequest = await buildAtlasCloudFabricVideoRequest(
+			providerContext,
+			upstreamModelName,
+			videoSize,
+			referenceImageInputs,
+			referenceAudioUrls,
+		);
+	} else if (isAtlasCloudLumaRayModel(providerMapping.externalId)) {
+		upstreamRequest = await buildAtlasCloudLumaVideoRequest(
+			providerContext,
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			firstFrameInput,
+			lastFrameInput,
+		);
+	} else {
+		upstreamRequest = await buildAtlasCloudKlingVideoRequest(
+			providerContext,
+			upstreamModelName,
+			videoSize,
+			prompt,
+			durationSeconds,
+			includeAudio,
+			firstFrameInput,
+			lastFrameInput,
+			referenceImageInputs,
+			referenceVideoUrls,
+		);
+	}
 
 	const upstreamUrl = joinUrl(
 		providerContext.baseUrl,
@@ -4711,16 +4837,12 @@ async function createBytedanceVideoJob(
 		isBytedanceSeedance25Model(upstreamModelName);
 	const firstFrameOutputSize =
 		followsFirstFrame && processedFirstFrame
-			? getBytedanceFirstFrameOutputSize(
-					providerMapping,
-					videoSize,
-					processedFirstFrame,
-				)
+			? getFrameOutputSize(providerMapping, videoSize, processedFirstFrame)
 			: null;
 	const outputVideoSize = firstFrameOutputSize ?? videoSize;
 	const videoRatio = followsFirstFrame
 		? "adaptive"
-		: getBytedanceVideoAspectRatio(videoSize);
+		: getVideoAspectRatio(videoSize);
 	const upstreamRequest: Record<string, unknown> = {
 		model: upstreamModelName,
 		content,
@@ -4757,7 +4879,7 @@ async function createBytedanceVideoJob(
 			status: rawResponse.status ?? "queued",
 			duration: durationSeconds,
 			aspect_ratio: firstFrameOutputSize
-				? getBytedanceVideoAspectRatio(firstFrameOutputSize)
+				? getVideoAspectRatio(firstFrameOutputSize)
 				: videoRatio,
 			llmgateway_video_token_pricing: {
 				resolution: upstreamRequest.resolution,
@@ -5390,6 +5512,8 @@ async function createUpstreamVideoJob(
 				referenceImageInputs,
 				referenceVideoUrls,
 				referenceAudioUrls,
+				inputMode,
+				draft,
 			);
 		case "xai":
 			return await createXaiVideoJob(
@@ -5516,6 +5640,10 @@ function getVideoReferenceImageInputs(
 function getVideoInputMode(
 	request: z.infer<typeof createVideoRequestSchema>,
 ): VideoInputMode {
+	if (request.draft_id !== undefined) {
+		return "draft";
+	}
+
 	if (request.video !== undefined) {
 		return "source";
 	}
@@ -5587,8 +5715,9 @@ function getVideoImageUrl(videoImage: VideoImageInput): string {
 
 async function processVideoImageInput(
 	videoImage: VideoImageInput | undefined,
+	maxSizeMB = 20,
 ): Promise<ProcessedVideoImageInput | null> {
-	if (!videoImage) {
+	if (videoImage === undefined) {
 		return null;
 	}
 
@@ -5603,7 +5732,7 @@ async function processVideoImageInput(
 		const { data, mimeType } = await processImageUrl(
 			imageUrl,
 			process.env.NODE_ENV === "production",
-			20,
+			maxSizeMB,
 			null,
 		);
 		return {
@@ -5902,6 +6031,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		});
 	}
 
+	const klingPreview = isKling45Preview(parsedRequest.model);
 	const videoDraft =
 		parsedRequest.draft_id === undefined
 			? null
@@ -5915,7 +6045,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		: {
 				...parsedRequest,
 				prompt: parsedRequest.prompt ?? "",
-				seconds: parsedRequest.seconds ?? 0,
+				seconds: parsedRequest.seconds ?? (klingPreview ? 10 : 0),
 			};
 
 	const { normalizedModel, requestedProvider } = getVideoModel(request.model);
@@ -5970,8 +6100,23 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		});
 	}
 
+	const requestedSize =
+		request.size ??
+		(klingPreview ? (request.draft ? "848x480" : "1920x1080") : undefined);
 	const requestedVideoSize =
-		request.size === undefined ? undefined : getVideoSizeConfig(request.size);
+		requestedSize === undefined ? undefined : getVideoSizeConfig(requestedSize);
+	const renderDraft =
+		request.draft === true ||
+		(klingPreview && !videoDraft && requestedVideoSize?.resolution === "480p");
+	if (
+		videoDraft &&
+		klingPreview &&
+		requestedVideoSize?.resolution !== "1080p"
+	) {
+		throw new HTTPException(400, {
+			message: "Kling 4.5 Preview drafts can only be completed at 1080p",
+		});
+	}
 	if (
 		videoDraft &&
 		!(
@@ -6114,7 +6259,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		complianceModelInfo = { ...complianceModelInfo, providers };
 	}
 
-	if (request.draft === true || videoDraft) {
+	if (renderDraft || videoDraft) {
 		const providers = complianceModelInfo.providers.filter(
 			(provider) =>
 				(provider as ProviderModelMapping).supportsVideoDraft === true &&
@@ -6135,7 +6280,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		complianceModelInfo,
 		requestedProvider,
 	);
-	const videoSize =
+	let videoSize =
 		requestedVideoSize ??
 		getVideoSizeConfig(
 			request.draft === true
@@ -6154,7 +6299,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				includeAudio: videoDraft.includeAudio,
 				hasVideoInput: videoDraft.hasVideoInput,
 			}
-		: request.draft === true
+		: renderDraft
 			? { mode: "draft" }
 			: null;
 
@@ -6193,8 +6338,21 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	let processedLastFrameInput: ProcessedVideoImageInput | null;
 	let processedReferenceImages: ProcessedVideoImageInput[];
 	try {
-		processedFirstFrame = await processVideoImageInput(firstFrameInput);
-		processedLastFrameInput = await processVideoImageInput(lastFrameInput);
+		const frameLimitMB = klingPreview
+			? KLING_PREVIEW_FRAME_LIMIT_MB
+			: undefined;
+		processedFirstFrame = await processVideoImageInput(
+			firstFrameInput,
+			frameLimitMB,
+		);
+		processedLastFrameInput = await processVideoImageInput(
+			lastFrameInput,
+			frameLimitMB,
+		);
+		if (klingPreview) {
+			validateKlingPreviewFrame(processedFirstFrame);
+			validateKlingPreviewFrame(processedLastFrameInput);
+		}
 		processedReferenceImages =
 			await processVideoImageInputs(referenceImageInputs);
 	} catch (error) {
@@ -6216,6 +6374,20 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			});
 		}
 		throw error;
+	}
+	if (klingPreview) {
+		const frame = processedFirstFrame ?? processedLastFrameInput;
+		if (videoDraft?.aspectRatio) {
+			videoSize =
+				getVideoSizeForRatio(
+					providerMapping,
+					videoSize,
+					videoDraft.aspectRatio,
+				) ?? videoSize;
+		} else if (frame) {
+			videoSize =
+				getFrameOutputSize(providerMapping, videoSize, frame) ?? videoSize;
+		}
 	}
 	// Tiered gateway content filter on the prompt and decoded image inputs,
 	// keyed on the provider the job is about to be dispatched to. Fails open.
@@ -6837,7 +7009,11 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					llmgateway_input_image_count: inputImageCount,
 					llmgateway_reference_video_count: billedReferenceVideoCount,
 					...(draftOptions?.mode === "draft"
-						? { llmgateway_video_draft: true }
+						? {
+								llmgateway_video_draft: true,
+								llmgateway_draft_managed_key:
+									!!selectedProviderContext.managedProviderKeyId,
+							}
 						: {}),
 					...(videoDraft ? { llmgateway_draft_id: videoDraft.job.id } : {}),
 					llmgateway_reserved_spend_usd: reservedSpendUsd,

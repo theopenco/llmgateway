@@ -16,7 +16,10 @@ import { processPendingVideoJobs } from "worker";
 import { app } from "@/app.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
-import { readFixtureImageDataUrl } from "@/test-utils/image-fixture.js";
+import {
+	readFixtureImageDataUrl,
+	readLargeFixtureImageDataUrl,
+} from "@/test-utils/image-fixture.js";
 import {
 	getMockVideo,
 	setMockVideoStatus,
@@ -322,6 +325,215 @@ describe("videos", () => {
 		expect(res.status).toBe(400);
 		const json = await res.json();
 		expect(JSON.stringify(json)).toContain("reference_audios");
+	});
+
+	describe("AtlasCloud Kling 4.5 Preview", () => {
+		const model = "atlascloud/kling-v4-5-preview";
+		const base = "kwaivgi/kling-v4.5-preview";
+		const prompt = "A paper sailboat drifts across a pond";
+		const frame = readLargeFixtureImageDataUrl();
+
+		beforeEach(async () => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-atlascloud",
+				...encryptProviderKeyForStorage(
+					"atlascloud-test-token",
+					"provider-key-atlascloud",
+					"org-id",
+				),
+				provider: "atlascloud",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+		});
+
+		function request(body: Record<string, unknown>) {
+			return app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({ model, ...body }),
+			});
+		}
+
+		async function submit(body: Record<string, unknown>) {
+			const response = await request(body);
+			expect(response.status).toBe(200);
+			const { id } = await response.json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: id } },
+			});
+			expect(job?.usedProvider).toBe("atlascloud");
+			return job!;
+		}
+
+		test("defaults to ten seconds of 1080p with audio and accepts all six text ratios", async () => {
+			for (const [size, ratio] of [
+				[undefined, "16:9"],
+				["1080x1920", "9:16"],
+				["1440x1440", "1:1"],
+				["1664x1248", "4:3"],
+				["1248x1664", "3:4"],
+				["2206x946", "21:9"],
+			]) {
+				const job = await submit({ model: "kling-v4-5-preview", prompt, size });
+				expect(job.usedModel).toBe(`${base}/text-to-video`);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toEqual({
+					model: job.usedModel,
+					prompt,
+					resolution: "1080p",
+					duration: 10,
+					aspect_ratio: ratio,
+				});
+			}
+		});
+
+		test("routes either frame or both without overriding the image ratio or audio", async () => {
+			for (const inputs of [
+				{ image: frame },
+				{ last_frame: frame },
+				{ image: frame, last_frame: frame, prompt },
+			]) {
+				const job = await submit({ ...inputs, seconds: 45, size: "848x480" });
+				expect(job.usedModel).toBe(`${base}/image-to-video`);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toEqual({
+					model: job.usedModel,
+					resolution: "480p",
+					duration: 45,
+					...(inputs.image
+						? { image: expect.stringContaining("/uploads/") }
+						: {}),
+					...(inputs.last_frame
+						? { last_image: expect.stringContaining("/uploads/") }
+						: {}),
+					...(inputs.prompt ? { prompt } : {}),
+				});
+				expect(job.upstreamCreateResponse).toMatchObject({
+					llmgateway_video_draft: true,
+				});
+			}
+		});
+
+		test("charges the original duration separately for a draft and its pinned 1080p completion", async () => {
+			const draft = await submit({ prompt, seconds: 10, draft: true });
+			expect(getMockVideo(draft.upstreamId)?.requestBody).toEqual({
+				model: `${base}/text-to-video`,
+				prompt,
+				duration: 10,
+				resolution: "480p",
+				aspect_ratio: "16:9",
+			});
+			expect((await request({ draft_id: draft.id })).status).toBe(400);
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			for (const overrides of [
+				{ size: "3840x2160" },
+				{ size: "854x480" },
+				{ image: frame },
+				{ seconds: 3 },
+				{ prompt },
+				{ model: "seedance-2-5", size: "1920x1080" },
+			]) {
+				expect(
+					(await request({ draft_id: draft.id, ...overrides })).status,
+				).toBe(400);
+			}
+			const final = await submit({ draft_id: draft.id });
+			expect(final.providerKeyId).toBe(draft.providerKeyId);
+			expect(final.usedModel).toBe(`${base}/draft-complete`);
+			expect(getMockVideo(final.upstreamId)?.requestBody).toEqual({
+				model: final.usedModel,
+				draft_id: draft.upstreamId,
+				resolution: "1080p",
+			});
+			expect(final.upstreamCreateResponse).toMatchObject({
+				llmgateway_draft_id: draft.id,
+				llmgateway_requested_duration_seconds: 10,
+				llmgateway_requested_resolution: "1080p",
+			});
+			setMockVideoStatus(final.upstreamId, "completed");
+			await processPendingVideoJobs();
+			const logs = await db.query.log.findMany({
+				where: { usedModel: { eq: model } },
+			});
+			expect(logs.map((log) => log.videoOutputCost).sort()).toEqual([
+				0.6006, 2.2386,
+			]);
+			expect((await request({ draft_id: final.id })).status).toBe(400);
+			await db
+				.update(tables.videoJob)
+				.set({ createdAt: new Date(0) })
+				.where(eq(tables.videoJob.id, draft.id));
+			expect((await request({ draft_id: draft.id })).status).toBe(400);
+		});
+
+		test("completes a three-second image draft using its prediction id and original framing", async () => {
+			const draft = await submit({
+				last_frame: frame,
+				seconds: 3,
+				size: "854x480",
+			});
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			const final = await submit({ draft_id: draft.id, size: "1920x1080" });
+			expect(getMockVideo(final.upstreamId)?.requestBody).toEqual({
+				model: `${base}/draft-complete`,
+				draft_id: draft.upstreamId,
+				resolution: "1080p",
+			});
+			expect(final.upstreamCreateResponse).toMatchObject({
+				llmgateway_requested_duration_seconds: 3,
+				llmgateway_requested_size: "1440x1440",
+			});
+		});
+
+		test("never sends a draft to a replacement key", async () => {
+			const draft = await submit({ prompt, draft: true });
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed", providerKeyId: null })
+				.where(eq(tables.videoJob.id, draft.id));
+			const response = await request({ draft_id: draft.id });
+			expect(response.status).toBe(400);
+			expect(await response.text()).toContain(
+				"key that created this draft is unavailable",
+			);
+			expect(getMockVideos()).toHaveLength(1);
+		});
+
+		test("rejects unsupported inputs without relaxing earlier Kling models", async () => {
+			for (const body of [
+				{},
+				{ image: "" },
+				{ image: pngHeaderDataUrl(299, 500) },
+				{ last_frame: pngHeaderDataUrl(1280, 320) },
+				{ prompt, audio: false },
+				{ prompt, seconds: 2 },
+				{ prompt, seconds: 46 },
+				{ prompt, seconds: 4.5 },
+				{ prompt, size: "1280x720" },
+				{ prompt, draft: true, size: "1920x1080" },
+				{ prompt, reference_images: [frame] },
+				{ prompt, seed: 1 },
+				{ model: "kling-v3-0", prompt, seconds: 5, last_frame: frame },
+				{ model: "kling-v3-0", image: frame, seconds: 5 },
+			]) {
+				expect((await request(body)).status).toBe(400);
+			}
+			expect((await request({ draft_id: "not-a-gateway-job" })).status).toBe(
+				404,
+			);
+			expect(getMockVideos()).toHaveLength(0);
+		});
 	});
 
 	test("/v1/videos forwards AtlasCloud text-to-video requests", async () => {

@@ -64,6 +64,7 @@ interface VideoControlsProps {
 	audioToggleDisabledReason?: string;
 	canUseFrameInputs: boolean;
 	canUseEndFrameInputs: boolean;
+	allowFrameOnly: boolean;
 	canUseReferenceInputs: boolean;
 	canUseReferenceVideoInputs: boolean;
 	canUseReferenceAudioInputs: boolean;
@@ -107,6 +108,7 @@ export function VideoControls({
 	audioToggleDisabledReason,
 	canUseFrameInputs,
 	canUseEndFrameInputs,
+	allowFrameOnly,
 	canUseReferenceInputs,
 	canUseReferenceVideoInputs,
 	canUseReferenceAudioInputs,
@@ -209,20 +211,22 @@ export function VideoControls({
 		[setReferenceAudios],
 	);
 
+	const followsFrame =
+		allowFrameOnly && !!(frameInputs.start || frameInputs.end);
 	const hasImageInput = !!frameInputs.start;
 	const missingRequiredImage = imageInputRequired && !hasImageInput;
 	const canGenerate =
-		prompt.trim().length > 0 &&
+		(prompt.trim().length > 0 || followsFrame) &&
 		selectedModels.length > 0 &&
 		!missingRequiredImage;
 	const canAcceptInput = canUseFrameInputs || canUseReferenceInputs;
-	// A last frame is only accepted alongside a first frame.
-	const canAddEndFrame = canUseEndFrameInputs && !!frameInputs.start;
+	const canAddEndFrame =
+		canUseEndFrameInputs && (allowFrameOnly || !!frameInputs.start);
 	const endFrameDisabledReason = !canUseFrameInputs
 		? "Frame input not supported by selected model"
 		: !canUseEndFrameInputs
 			? "The selected model only accepts a first frame"
-			: !frameInputs.start
+			: !canAddEndFrame
 				? "Add a first frame before a last frame"
 				: undefined;
 	const defaultUploadTarget: UploadTarget = !canUseReferenceInputs
@@ -571,7 +575,13 @@ export function VideoControls({
 						value={prompt}
 						onChange={(e) => setPrompt(e.target.value)}
 						onKeyDown={handleKeyDown}
-						placeholder="Describe the video you want to generate... (optionally paste or drop a first/last frame or reference image)"
+						placeholder={
+							followsFrame
+								? "Describe the motion (optional)"
+								: allowFrameOnly
+									? "Describe a video or add a first or last frame"
+									: "Describe the video you want to generate... (optionally paste or drop a first/last frame or reference image)"
+						}
 						className="min-h-[80px] max-h-[200px] resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
 						disabled={isGenerating}
 					/>
@@ -719,31 +729,35 @@ export function VideoControls({
 							))}
 						</SelectContent>
 					</Select>
-					<Select
-						value={orientation}
-						onValueChange={(val) => selectOrientation(val as VideoOrientation)}
-						disabled={isGenerating || orientations.length < 2}
-					>
-						<SelectTrigger
-							size="sm"
-							className="min-w-[120px]"
-							aria-label="Aspect ratio"
-							title={
-								orientations.length < 2
-									? `Only ${getVideoOrientationLabel(orientation).toLowerCase()} is available at ${getVideoResolutionLabel(resolution)} for the selected model`
-									: "Aspect ratio"
+					{!followsFrame && (
+						<Select
+							value={orientation}
+							onValueChange={(val) =>
+								selectOrientation(val as VideoOrientation)
 							}
+							disabled={isGenerating || orientations.length < 2}
 						>
-							<SelectValue placeholder="Aspect ratio" />
-						</SelectTrigger>
-						<SelectContent>
-							{orientations.map((option) => (
-								<SelectItem key={option} value={option}>
-									{getVideoOrientationLabel(option)}
-								</SelectItem>
-							))}
-						</SelectContent>
-					</Select>
+							<SelectTrigger
+								size="sm"
+								className="min-w-[120px]"
+								aria-label="Aspect ratio"
+								title={
+									orientations.length < 2
+										? `Only ${getVideoOrientationLabel(orientation).toLowerCase()} is available at ${getVideoResolutionLabel(resolution)} for the selected model`
+										: "Aspect ratio"
+								}
+							>
+								<SelectValue placeholder="Aspect ratio" />
+							</SelectTrigger>
+							<SelectContent>
+								{orientations.map((option) => (
+									<SelectItem key={option} value={option}>
+										{getVideoOrientationLabel(option)}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+					)}
 					{selectedModels.some(supportsVideoReasoningEffort) && (
 						<Select
 							value={reasoningEffort}
@@ -770,7 +784,7 @@ export function VideoControls({
 						className="text-xs text-muted-foreground tabular-nums"
 						title="Output size"
 					>
-						{getVideoSizeDimensions(videoSize)}
+						{followsFrame ? "Matches frame" : getVideoSizeDimensions(videoSize)}
 					</span>
 					<Select
 						value={String(videoDuration)}

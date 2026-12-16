@@ -16,6 +16,7 @@ Currently available models:
 - **Seedance 2.5** through `bytedance` (480p, 720p, 1080p, 4k; clips up to 30 seconds; draft mode)
 - **Seedance 2.5 Flash** through `bytedance` (480p, 720p; clips up to 30 seconds)
 - **Seedance 2.0** through `bytedance` (480p, 720p, 1080p, 4k), **Seedance 2.0 Fast** and **Seedance 2.0 Mini** through `bytedance` (480p, 720p)
+- **Kling 4.5 Preview** through `atlascloud` (480p drafts, 1080p finals, 3–45 seconds with audio, first and/or last frames)
 - **KLING v3.0** and **KLING v3.0 Turbo** through `atlascloud` (720p, 1080p; KLING v3.0 also 4k), **KLING v3.0 Pro** through `atlascloud` (1080p only)
 - **KLING 3.0 Omni** through `atlascloud` (720p, 1080p, 4k; 3–15 seconds; optional audio; first/last frames, reference images, and a reference video)
 - **Luma Ray 3.2** through `atlascloud` (540p, 720p, 1080p; 5 or 10 seconds, 5 with frames; silent video; first/last frames)
@@ -50,27 +51,27 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 
 ### Supported fields
 
-| Field              | Type             | Required                | Description                                                                                                                                                      |
-| ------------------ | ---------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`            | string           | Only with `draft_id`    | Defaults to `veo-3.1-generate-preview` for a new video. To render a draft, send the same [video model](https://llmgateway.io/models/video) that created it.      |
-| `prompt`           | string           | Unless using `draft_id` | Text prompt for a new video. Ignored for a draft render.                                                                                                         |
-| `seconds`          | number           | Unless using `draft_id` | Duration in seconds. Supported values depend on the model. Ignored for a draft render.                                                                           |
-| `size`             | string           | no                      | `widthxheight`, limited to the sizes supported by the selected model. Defaults to `1280x720`, or to the model's closest landscape size when it has no `1280x720` |
-| `audio`            | boolean          | no                      | Whether to include audio in the output. Defaults to `true`, or `false` on models that only generate silent video                                                 |
-| `reasoning_effort` | string           | no                      | FLUX 3 Max only: prompt reasoning effort, `low` or `high` (default `high`); not a visual-quality or resolution setting                                           |
-| `seed`             | integer          | no                      | Seedance 2.x only: `-1` (random) to `2147483647`, for reproducible output                                                                                        |
-| `image`            | object           | no                      | Optional first frame for image-to-video generation (see first/last frame inputs below)                                                                           |
-| `last_frame`       | object           | no                      | Optional ending frame when `image` is provided (see first/last frame inputs below)                                                                               |
-| `reference_images` | array            | no                      | Provider-specific image inputs; the limit depends on the model (see below)                                                                                       |
-| `input_reference`  | object           | no                      | Alias for one or more `reference_images`                                                                                                                         |
-| `reference_videos` | array            | no                      | Reference video HTTPS URLs (Seedance 2.x, Gemini Omni and KLING 3.0 Omni, see below)                                                                             |
-| `reference_audios` | array            | no                      | Reference audio HTTPS URLs (Seedance 2.x and VEED Fabric, see below)                                                                                             |
-| `video`            | string or object | no                      | LLMGateway extension: source video HTTPS URL to edit or extend (Gemini Omni only, see below)                                                                     |
-| `video_task`       | string           | no                      | LLMGateway extension: `edit` (default) or `extend` for `video`                                                                                                   |
-| `draft`            | boolean          | no                      | LLMGateway extension: render a 480p draft (Seedance 2.5, see draft mode below)                                                                                   |
-| `draft_id`         | string           | no                      | LLMGateway extension: render a completed draft again at 1080p or 4K (see draft mode below)                                                                       |
-| `callback_url`     | string           | no                      | LLMGateway extension for completion webhooks                                                                                                                     |
-| `callback_secret`  | string           | no                      | LLMGateway extension used to sign webhook deliveries                                                                                                             |
+| Field              | Type             | Required             | Description                                                                                                                                                 |
+| ------------------ | ---------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`            | string           | Only with `draft_id` | Defaults to `veo-3.1-generate-preview` for a new video. To render a draft, send the same [video model](https://llmgateway.io/models/video) that created it. |
+| `prompt`           | string           | varies               | Required except for Kling 4.5 Preview frame inputs and draft completion.                                                                                    |
+| `seconds`          | number           | varies               | Required for new videos except Kling 4.5 Preview (default 10). Omit for draft completion.                                                                   |
+| `size`             | string           | no                   | `widthxheight`, limited to the sizes supported by the model. See defaults below.                                                                            |
+| `audio`            | boolean          | no                   | Whether to include audio in the output. Defaults to `true`, or `false` on models that only generate silent video                                            |
+| `reasoning_effort` | string           | no                   | FLUX 3 Max only: prompt reasoning effort, `low` or `high` (default `high`); not a visual-quality or resolution setting                                      |
+| `seed`             | integer          | no                   | Seedance 2.x only: `-1` (random) to `2147483647`, for reproducible output                                                                                   |
+| `image`            | object           | no                   | Optional first frame for image-to-video generation (see first/last frame inputs below)                                                                      |
+| `last_frame`       | object           | no                   | Optional ending frame. Requires `image` except on Kling 4.5 Preview                                                                                         |
+| `reference_images` | array            | no                   | Provider-specific image inputs; the limit depends on the model (see below)                                                                                  |
+| `input_reference`  | object           | no                   | Alias for one or more `reference_images`                                                                                                                    |
+| `reference_videos` | array            | no                   | Reference video HTTPS URLs (Seedance 2.x, Gemini Omni and KLING 3.0 Omni, see below)                                                                        |
+| `reference_audios` | array            | no                   | Reference audio HTTPS URLs (Seedance 2.x and VEED Fabric, see below)                                                                                        |
+| `video`            | string or object | no                   | LLMGateway extension: source video HTTPS URL to edit or extend (Gemini Omni only, see below)                                                                |
+| `video_task`       | string           | no                   | LLMGateway extension: `edit` (default) or `extend` for `video`                                                                                              |
+| `draft`            | boolean          | no                   | Render a 480p draft (Kling 4.5 Preview and Seedance 2.5)                                                                                                    |
+| `draft_id`         | string           | no                   | Complete a draft at 1080p (Kling 4.5 Preview) or 1080p or 4K (Seedance 2.5)                                                                                 |
+| `callback_url`     | string           | no                   | LLMGateway extension for completion webhooks                                                                                                                |
+| `callback_secret`  | string           | no                   | LLMGateway extension used to sign webhook deliveries                                                                                                        |
 
 ### Sizes and durations by model
 
@@ -85,6 +86,7 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | Seedance 2.0          | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p, 1080p, 4k                                              | `4`–`15`            |
 | Seedance 2.0 Fast     | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p                                                         | `4`–`15`            |
 | Seedance 2.0 Mini     | `bytedance`        | Seedance 2.x sizes (below) at 480p, 720p                                                         | `4`–`15`            |
+| Kling 4.5 Preview     | `atlascloud`       | 480p and 1080p only (see ratios below)                                                           | `3`–`45`            |
 | KLING v3.0            | `atlascloud`       | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`, `3840x2160`, `2160x3840`                       | `5`, `10`           |
 | KLING v3.0 Turbo      | `atlascloud`       | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `5`, `10`           |
 | KLING v3.0 Pro        | `atlascloud`       | `1920x1080`, `1080x1920`                                                                         | `5`, `10`           |
@@ -100,7 +102,7 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | HappyHorse 1.0        | `alibaba`          | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `3`–`15`            |
 | VEED Fabric 1.0, Fast | `atlascloud`       | `854x480`, `480x854`, `1280x720`, `720x1280`                                                     | audio length, ≤ 300 |
 
-Seedance 2.x sizes, by aspect ratio:
+Seedance 2.x sizes by aspect ratio. Kling 4.5 Preview uses the **480p and 1080p rows only**. These sizes select a resolution and ratio, not an exact output pixel count.
 
 | Resolution | 16:9                 | 9:16        | 4:3         | 1:1         | 3:4         | 21:9        |
 | ---------- | -------------------- | ----------- | ----------- | ----------- | ----------- | ----------- |
@@ -109,11 +111,11 @@ Seedance 2.x sizes, by aspect ratio:
 | 1080p      | `1920x1080`          | `1080x1920` | `1664x1248` | `1440x1440` | `1248x1664` | `2206x946`  |
 | 4k         | `3840x2160`          | `2160x3840` | `3326x2494` | `2880x2880` | `2494x3326` | `4398x1886` |
 
-Requests return `400` when the selected provider cannot serve the requested `size` or `seconds`. Gemini Omni 1.2 Flash accepts `3`–`10` seconds with first/last frames. Seedance sends the requested `size`'s aspect ratio and resolution; the exact pixel size is the provider's (Seedance 2.0 renders 480p 16:9 as 864×496). KLING, Luma Ray, MiniMax H3, Wan 3.0, HappyWan, and HappyHorse derive the aspect ratio from the requested `size` (16:9 for landscape, 9:16 for portrait); Luma Ray, Seedance 2.5, Seedance 2.5 Flash, and HappyHorse frame requests instead follow the first frame's aspect ratio. MiniMax Hailuo 2.3 generates 10-second clips only below 1080p.
+Requests return `400` when the selected provider cannot serve the requested `size` or `seconds`. Gemini Omni 1.2 Flash accepts `3`–`10` seconds with first/last frames. Seedance sends the requested `size`'s aspect ratio and resolution; the exact pixel size is the provider's (Seedance 2.0 renders 480p 16:9 as 864×496). KLING v3.0, Luma Ray, MiniMax H3, Wan 3.0, HappyWan, and HappyHorse derive the aspect ratio from the requested `size` (16:9 for landscape, 9:16 for portrait); Luma Ray, Seedance 2.5, Seedance 2.5 Flash, and HappyHorse frame requests instead follow the first frame's aspect ratio. MiniMax Hailuo 2.3 generates 10-second clips only below 1080p.
 
-On text-to-video models the smallest request is `model`, `prompt`, and a supported `seconds` (models that need an input image, and VEED Fabric, which also needs a reference audio clip, take those inputs as well): without `size` the gateway picks `1280x720`, or the model's closest landscape size when it has none (`1366x768` on MiniMax H3 and H3 Max, `1920x1080` on KLING v3.0 Pro), and without `audio` it generates audio wherever the model can.
+On most text-to-video models the smallest request is `model`, `prompt`, and a supported `seconds` (models that need an input image, and VEED Fabric, which also needs a reference audio clip, take those inputs as well): without `size` the gateway picks `1280x720`, or the model's closest landscape size when it has none (`1366x768` on MiniMax H3 and H3 Max, `1920x1080` on KLING v3.0 Pro), and without `audio` it generates audio wherever the model can.
 
-**KLING v3.0 Turbo**, **MiniMax H3**, **MiniMax H3 Max**, **Wan 2.6 Text-to-Video**, **HappyHorse**, and **Gemini Omni** always generate audio and do not support `audio: false`; silent requests return a `400`. Use **KLING v3.0** (`kling-v3-0`) when you need silent output. **MiniMax Hailuo 2.3** and **Luma Ray 3.2** generate silent video only, so `audio: true` returns a `400` on them.
+**Kling 4.5 Preview**, **KLING v3.0 Turbo**, **MiniMax H3**, **MiniMax H3 Max**, **Wan 2.6 Text-to-Video**, **HappyHorse**, and **Gemini Omni** always generate audio and do not support `audio: false`; silent requests return a `400`. Use **KLING v3.0** (`kling-v3-0`) when you need silent output. **MiniMax Hailuo 2.3** and **Luma Ray 3.2** generate silent video only, so `audio: true` returns a `400` on them.
 
 ### FLUX 3 Max options
 
@@ -139,12 +141,12 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
 
 ### First/last frame inputs
 
-Frame inputs interpolate a video between a starting frame and an optional ending frame. You provide the first frame as `image` and, optionally, the ending frame as `last_frame`. The gateway tags each one with the correct role for the provider, so you don't set roles yourself.
+Use `image` for the starting frame and `last_frame` for the ending frame. The gateway tags each frame with the correct role for the provider.
 
-| Field        | Required           | Accepted input                   | Available on                                                                                                                                                                                                                                                        |
-| ------------ | ------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `image`      | for frame mode     | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0, HappyWan, HappyHorse (`alibaba`), `minimax`, `xai`        |
-| `last_frame` | no (needs `image`) | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0, HappyWan (`alibaba`), **MiniMax H3 / H3 Max** (`minimax`) |
+| Field        | Required        | Accepted input                   | Available on                                                                                                                                                                                                                                                                               |
+| ------------ | --------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `image`      | see rules below | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **Kling 4.5 Preview**, **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0, HappyWan, HappyHorse (`alibaba`), `minimax`, `xai`        |
+| `last_frame` | no              | HTTPS URL **or** base64 data URL | **FLUX 3 Max** (`fal-ai`), **Seedance 2.x** (`bytedance`), **Kling 4.5 Preview**, **KLING v3.0 / Pro / Turbo / Omni** and **Luma Ray 3.2** (`atlascloud`), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0, HappyWan (`alibaba`), **MiniMax H3 / H3 Max** (`minimax`) |
 
 #### Rules and limits
 
@@ -154,7 +156,7 @@ Frame inputs interpolate a video between a starting frame and an optional ending
 - **Wan scope.** Frame inputs are supported on **Wan 3.0 Video**, **Wan 3.0 Video Prime**, **HappyWan**, and **HappyWan Prime** (`wan-3-0-video`, `wan-3-0-video-prime`, `happywan`, `happywan-prime`). Wan 2.6 Text-to-Video accepts text only. Frames must be at least 240 pixels per side.
 - **HappyHorse scope.** HappyHorse 1.1 and 1.0 (`happyhorse-1-1`, `happyhorse-1-0`) take a first frame only, at least 300 pixels per side.
 - **FLUX scope.** FLUX 3 Max (`fal-ai`) accepts first and last frames as HTTPS URLs or base64 data URLs; use `image` for the start and `last_frame` for the optional end.
-- **`last_frame` requires `image`.** Providing `last_frame` without `image` returns a `400`.
+- **Last frame alone.** Only Kling 4.5 Preview accepts `last_frame` without `image`. Other models return `400`.
 - **`last_frame` needs end-frame support.** Grok Imagine Video (`xai`), MiniMax Hailuo 2.3, and HappyHorse take a start frame only; sending `last_frame` to them returns a `400`.
 - **Discover support per mapping.** Each active video provider entry in [`GET /v1/models`](/v1_models) has `supports_video_start_frame`, `supports_video_end_frame`, and `max_input_images` (the most `reference_images` it accepts, 0 when none). Retired mappings returned with `include_deactivated=true` may omit them.
 - **Not combinable with references.** First/last frame inputs (`image`, `last_frame`) cannot be combined with reference inputs (`reference_images`, `input_reference`, `reference_videos`, `reference_audios`).
@@ -278,6 +280,32 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
   }'
 ```
 
+### Kling 4.5 Preview: generate and finish a draft
+
+Use `atlascloud/kling-v4-5-preview` for a 3–45 second clip with audio. Without `seconds` or `size`, you get 10 seconds at 1080p. For text-to-video, choose one of the six aspect ratios in the sizes table. With `image`, `last_frame`, or both, the image sets the shape and `prompt` is optional. Use JPEG or PNG frames up to 30 MB each and at least 300 pixels on each side, with a width-to-height ratio between 2:5 and 5:2.
+
+Every 480p clip is a draft. To try a shot at 480p, set `draft: true` or choose a 480p `size`:
+
+```json
+{
+	"model": "atlascloud/kling-v4-5-preview",
+	"prompt": "A paper sailboat drifts across a pond. Follow it from water level.",
+	"draft": true,
+	"seconds": 10
+}
+```
+
+Once the job is `completed`, send its gateway video ID to `POST /v1/videos` from the same project within 14 days of creation. Send only the model and `draft_id`. The gateway uses the original credential. The 1080p render keeps the draft's frames, prompt, duration, aspect ratio and soundtrack.
+
+```json
+{
+	"model": "atlascloud/kling-v4-5-preview",
+	"draft_id": "<draft video id>"
+}
+```
+
+Each render is billed separately. A 10-second draft costs `$0.6006`, and each 1080p completion costs another `$2.2386`.
+
 ### Draft mode (Seedance 2.5)
 
 Render a cheap 480p draft first, then render the approved one at 1080p or 4K. The final reuses the draft's prompt, inputs, duration, aspect ratio, seed and audio, so it matches the draft closely; it is a new render, billed at the final resolution.
@@ -400,14 +428,16 @@ A successful provider response without valid billing usage is retried up to 12 t
 
 KLING (AtlasCloud):
 
-| Model              | Provider     | Resolution | With audio        | Video only        |
-| ------------------ | ------------ | ---------- | ----------------- | ----------------- |
-| `kling-v3-0`       | `atlascloud` | 720p       | `$0.126 / second` | `$0.084 / second` |
-| `kling-v3-0`       | `atlascloud` | 1080p      | `$0.168 / second` | `$0.112 / second` |
-| `kling-v3-0`       | `atlascloud` | 4k         | `$0.42 / second`  | `$0.42 / second`  |
-| `kling-v3-0-pro`   | `atlascloud` | 1080p      | `$0.168 / second` | `$0.112 / second` |
-| `kling-v3-0-turbo` | `atlascloud` | 720p       | `$0.168 / second` | n/a (audio only)  |
-| `kling-v3-0-turbo` | `atlascloud` | 1080p      | `$0.21 / second`  | n/a (audio only)  |
+| Model                | Provider     | Resolution                        | With audio          | Video only        |
+| -------------------- | ------------ | --------------------------------- | ------------------- | ----------------- |
+| `kling-v4-5-preview` | `atlascloud` | 480p draft                        | `$0.06006 / second` | n/a (audio only)  |
+| `kling-v4-5-preview` | `atlascloud` | 1080p, including draft completion | `$0.22386 / second` | n/a (audio only)  |
+| `kling-v3-0`         | `atlascloud` | 720p                              | `$0.126 / second`   | `$0.084 / second` |
+| `kling-v3-0`         | `atlascloud` | 1080p                             | `$0.168 / second`   | `$0.112 / second` |
+| `kling-v3-0`         | `atlascloud` | 4k                                | `$0.42 / second`    | `$0.42 / second`  |
+| `kling-v3-0-pro`     | `atlascloud` | 1080p                             | `$0.168 / second`   | `$0.112 / second` |
+| `kling-v3-0-turbo`   | `atlascloud` | 720p                              | `$0.168 / second`   | n/a (audio only)  |
+| `kling-v3-0-turbo`   | `atlascloud` | 1080p                             | `$0.21 / second`    | n/a (audio only)  |
 
 Wan and HappyHorse (Alibaba), billed per second of generated video at the requested resolution; audio does not change the price:
 
@@ -508,7 +538,7 @@ With your own `google-vertex` provider key, the job runs in the GCP project set 
 
 `bytedance` uses the ModelArk `/contents/generations/tasks` endpoint. The gateway submits the job, polls the upstream task status, and exposes the final video bytes through the gateway content endpoint once the task succeeds.
 
-`atlascloud` uses the AtlasCloud `/api/v1/model/generateVideo` endpoint and polls `/api/v1/model/prediction/{id}` for status. The gateway resolves the upstream KLING variant (standard, pro, turbo, or 4k) and task type (text-to-video or image-to-video) from your request, then streams the final video bytes through the gateway content endpoint once the prediction completes.
+`atlascloud` uses `/api/v1/model/generateVideo` and polls `/api/v1/model/prediction/{id}` for status. The gateway selects the upstream model and task from the request and streams the result through the content endpoint.
 
 ## Download the Video
 

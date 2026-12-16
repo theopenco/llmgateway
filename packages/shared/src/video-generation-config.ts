@@ -116,7 +116,15 @@ export type VideoSize =
 	| "2560x1440"
 	| "1440x2560"
 	| "3840x2160"
-	| "2160x3840";
+	| "2160x3840"
+	| "752x560"
+	| "640x640"
+	| "560x752"
+	| "992x432"
+	| "1664x1248"
+	| "1440x1440"
+	| "1248x1664"
+	| "2206x946";
 
 export type VideoResolution =
 	| "360p"
@@ -130,37 +138,10 @@ export type VideoResolution =
 	| "2k"
 	| "4k";
 
-export type VideoOrientation = "landscape" | "portrait";
+export type VideoOrientation =
+	"landscape" | "portrait" | "4:3" | "1:1" | "3:4" | "21:9";
 
-export type VideoDuration =
-	| 3
-	| 4
-	| 5
-	| 6
-	| 7
-	| 8
-	| 9
-	| 10
-	| 11
-	| 12
-	| 13
-	| 14
-	| 15
-	| 16
-	| 17
-	| 18
-	| 19
-	| 20
-	| 21
-	| 22
-	| 23
-	| 24
-	| 25
-	| 26
-	| 27
-	| 28
-	| 29
-	| 30;
+export type VideoDuration = (typeof VIDEO_DURATIONS)[number];
 
 export interface VideoInputImage {
 	dataUrl: string;
@@ -215,10 +196,11 @@ export interface VideoGalleryItem {
 
 export type VideoInputMode = "none" | "frames" | "reference";
 
-const VIDEO_DURATIONS: VideoDuration[] = [
+const VIDEO_DURATIONS = [
 	3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-	24, 25, 26, 27, 28, 29, 30,
-];
+	24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+	43, 44, 45,
+] as const;
 
 interface VideoSizeSpec {
 	resolution: VideoResolution;
@@ -350,6 +332,54 @@ const VIDEO_SIZE_SPECS: Record<VideoSize, VideoSizeSpec> = {
 		width: 2160,
 		height: 3840,
 	},
+	"752x560": {
+		resolution: "480p",
+		orientation: "4:3",
+		width: 752,
+		height: 560,
+	},
+	"640x640": {
+		resolution: "480p",
+		orientation: "1:1",
+		width: 640,
+		height: 640,
+	},
+	"560x752": {
+		resolution: "480p",
+		orientation: "3:4",
+		width: 560,
+		height: 752,
+	},
+	"992x432": {
+		resolution: "480p",
+		orientation: "21:9",
+		width: 992,
+		height: 432,
+	},
+	"1664x1248": {
+		resolution: "1080p",
+		orientation: "4:3",
+		width: 1664,
+		height: 1248,
+	},
+	"1440x1440": {
+		resolution: "1080p",
+		orientation: "1:1",
+		width: 1440,
+		height: 1440,
+	},
+	"1248x1664": {
+		resolution: "1080p",
+		orientation: "3:4",
+		width: 1248,
+		height: 1664,
+	},
+	"2206x946": {
+		resolution: "1080p",
+		orientation: "21:9",
+		width: 2206,
+		height: 946,
+	},
 };
 
 const VIDEO_RESOLUTIONS: VideoResolution[] = [
@@ -378,11 +408,22 @@ const VIDEO_RESOLUTION_LABELS: Record<VideoResolution, string> = {
 	"4k": "4K",
 };
 
-const VIDEO_ORIENTATIONS: VideoOrientation[] = ["landscape", "portrait"];
+const VIDEO_ORIENTATIONS: VideoOrientation[] = [
+	"landscape",
+	"portrait",
+	"4:3",
+	"1:1",
+	"3:4",
+	"21:9",
+];
 
 const VIDEO_ORIENTATION_LABELS: Record<VideoOrientation, string> = {
 	landscape: "Landscape",
 	portrait: "Portrait",
+	"4:3": "4:3",
+	"1:1": "1:1",
+	"3:4": "3:4",
+	"21:9": "21:9",
 };
 
 export function getVideoSizeLabel(size: VideoSize): string {
@@ -455,7 +496,7 @@ export function findVideoSize(
 }
 
 export function getVideoDurations(): VideoDuration[] {
-	return VIDEO_DURATIONS;
+	return [...VIDEO_DURATIONS];
 }
 
 function isGeminiOmniVideoModel(canonicalModelId: string): boolean {
@@ -575,7 +616,15 @@ function isAtlasCloudKlingVideoModel(canonicalModelId: string): boolean {
 		canonicalModelId === "kling-v3-0" ||
 		canonicalModelId === "kling-v3-0-pro" ||
 		canonicalModelId === "kling-v3-0-turbo" ||
+		isKling45Preview(canonicalModelId) ||
 		isKlingOmniVideoModel(canonicalModelId)
+	);
+}
+
+export function isKling45Preview(modelId: string): boolean {
+	return (
+		modelId === "kling-v4-5-preview" ||
+		modelId === "atlascloud/kling-v4-5-preview"
 	);
 }
 
