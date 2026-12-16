@@ -286,11 +286,6 @@ export function ContentFilterSettingsForm({
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
-	// Last saved threshold, kept by a save while the field is disabled even
-	// before the page refreshes.
-	const [savedImagesMinorsThreshold, setSavedImagesMinorsThreshold] = useState(
-		settings.preserveImagesMinorsThreshold,
-	);
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,
 	);
@@ -412,11 +407,10 @@ export function ContentFilterSettingsForm({
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
-		// A disabled field keeps the stored value instead of failing validation.
+		// A disabled field is left out of the save, so the API keeps the stored
+		// value instead of failing validation or overwriting it.
 		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
-		const preserveImagesMinorsThreshold = imagesThresholdEditable
-			? Number(imagesMinorsThreshold)
-			: savedImagesMinorsThreshold;
+		const preserveImagesMinorsThreshold = Number(imagesMinorsThreshold);
 		if (
 			!eu &&
 			imagesThresholdEditable &&
@@ -486,7 +480,6 @@ export function ContentFilterSettingsForm({
 			onSuccess: () => {
 				setEnforceEnterprise(savedEnforceEnterprise);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
-				setSavedImagesMinorsThreshold(preserveImagesMinorsThreshold);
 				setSaved(true);
 				router.refresh();
 			},
@@ -509,7 +502,7 @@ export function ContentFilterSettingsForm({
 						preserveFlaggedPayloads && preserveEnterprise,
 					preserveFlaggedGroups: preserveGroups,
 					preserveFlaggedImages: preserveImages,
-					preserveImagesMinorsThreshold,
+					...(imagesThresholdEditable ? { preserveImagesMinorsThreshold } : {}),
 					childSafetyReview: {
 						enabled: childSafetyEnabled,
 						autoSuspend: childSafetyAutoSuspend,
