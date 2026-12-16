@@ -9065,7 +9065,9 @@ export const batchFile = snakeCase.table(
 			.notNull()
 			.references(() => project.id, { onDelete: "cascade" }),
 		apiKeyId: text().references(() => apiKey.id, { onDelete: "set null" }),
-		purpose: text({ enum: ["batch", "batch_output", "batch_error"] }).notNull(),
+		purpose: text({
+			enum: ["batch", "batch_output", "batch_error", "user_data"],
+		}).notNull(),
 		filename: text().notNull(),
 		bytes: integer().notNull(),
 		content: text(),

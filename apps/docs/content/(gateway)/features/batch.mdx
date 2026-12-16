@@ -138,7 +138,7 @@ A batch that would push the organization past the running-request limit fails wi
 | `GET /v1/batches/{batch_id}`         | Retrieve a batch                   |
 | `POST /v1/batches/{batch_id}/cancel` | Cancel a batch                     |
 
-Files and batches belong to the API key's project: any key in the same project can read and cancel them.
+Batch files and batches belong to the API key's project. Filter the file list by `purpose=batch` for inputs, `batch_output` for results or `batch_error` for errors. [Code Interpreter files](/features/documents#reusable-files-for-code-interpreter) use `user_data`, have a separate quota and cannot be used as batch inputs.
 
 <Callout type="warning">
 	Batch input and output files hold your prompts and completions. They are kept

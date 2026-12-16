@@ -1,5 +1,8 @@
+import type { SandboxRequest } from "@/responses/code-interpreter.js";
+
 export interface ResponsesContext {
 	logId: string;
+	sandbox?: SandboxRequest;
 }
 
 const contextMap = new Map<string, ResponsesContext>();

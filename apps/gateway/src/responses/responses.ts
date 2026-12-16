@@ -43,6 +43,7 @@ import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { BATCH_SOURCE } from "@llmgateway/shared/batch";
 import { SHARED_SESSIONS_RESPONSE_HEADER } from "@llmgateway/shared/shared-sessions";
 
 import {
@@ -50,6 +51,10 @@ import {
 	cancelBackgroundResponse,
 	startBackgroundResponse,
 } from "./background.js";
+import {
+	parseSandboxRequest,
+	type SandboxRequest,
+} from "./code-interpreter.js";
 import {
 	includesEncryptedReasoning,
 	pageItems,
@@ -152,10 +157,14 @@ async function requestChatCompletion(
 	headers: Record<string, string>,
 	chatRequest: Record<string, unknown>,
 	logId: string,
-	options: { contextKey?: string; signal?: AbortSignal } = {},
+	options: {
+		contextKey?: string;
+		signal?: AbortSignal;
+		sandbox?: SandboxRequest;
+	} = {},
 ): Promise<Response> {
 	const contextKey = options.contextKey ?? logId;
-	setResponsesContext(contextKey, { logId });
+	setResponsesContext(contextKey, { logId, sandbox: options.sandbox });
 	try {
 		return await app.request("/v1/chat/completions", {
 			method: "POST",
@@ -440,6 +449,18 @@ responses.post("/", async (c) => {
 	}
 
 	const { project, organization } = authResult;
+	const sandbox = req.tools?.some((tool) => tool.type === "code_interpreter")
+		? parseSandboxRequest(rawBody, await getAuthenticatedReadAccess(c))
+		: undefined;
+	if (sandbox) {
+		if (c.req.header("x-source") === BATCH_SOURCE) {
+			return invalidQuery(
+				c,
+				"Code Interpreter requires a live Responses request.",
+			);
+		}
+		req.max_output_tokens ??= 4096;
+	}
 
 	const zeroDataRetentionEnabled = isZeroDataRetentionEnabled(
 		organization,
@@ -637,9 +658,7 @@ responses.post("/", async (c) => {
 	// chat completions nests under function.
 	// web_search passes through unchanged — the chat completions layer resolves
 	// it to the provider's native web search / grounding.
-	// Other built-in tool types (computer_use, code_interpreter, shell, etc.)
-	// are OpenAI-native capabilities that cannot be proxied through the gateway's
-	// provider routing, so they are dropped here.
+	// The interpreter travels in the private context until the final BYOK attempt.
 	const tools = req.tools
 		?.map((tool: Record<string, unknown>) => {
 			if (tool.type === "function") {
@@ -739,7 +758,7 @@ responses.post("/", async (c) => {
 			image_size: imageGenerationTool.size,
 		};
 	}
-	if (req.tool_choice) {
+	if (req.tool_choice && !sandbox) {
 		// The chat handler speaks Chat Completions, so a Responses-shaped named
 		// function choice (`{type:"function",name}`) has to be nested back under
 		// `function` here; prepare-request-body flattens it again for upstreams
@@ -805,6 +824,11 @@ responses.post("/", async (c) => {
 
 	// Make internal request to the existing chat completions endpoint
 	const internalHeaders: Record<string, string> = forwardedHeaders(c);
+	if (sandbox) {
+		internalHeaders["x-no-cache"] = "true";
+		internalHeaders["x-no-fallback"] = "true";
+		internalHeaders["x-debug"] = "false";
+	}
 
 	// Reserve the turn's room in its conversation before it is billed, so the
 	// finished turn is never refused for size: its input items and at least
@@ -901,7 +925,12 @@ responses.post("/", async (c) => {
 	// storeResponse(), not the log entry.
 	let response: Response;
 	try {
-		response = await requestChatCompletion(internalHeaders, chatRequest, logId);
+		response = await requestChatCompletion(
+			internalHeaders,
+			chatRequest,
+			logId,
+			sandbox ? { sandbox, signal: c.req.raw.signal } : undefined,
+		);
 	} catch (error) {
 		await settleConversationTurn(null);
 		throw error;
@@ -1194,6 +1223,10 @@ responses.post("/", async (c) => {
 		req,
 		toolRegistry,
 	);
+
+	if (sandbox) {
+		responsesResponse.output.unshift(...sandbox.calls);
+	}
 
 	// Store for previous_response_id (unless store: false). Storage always
 	// keeps encrypted reasoning payloads (even when the wire response strips

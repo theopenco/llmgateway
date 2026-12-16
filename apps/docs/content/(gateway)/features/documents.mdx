@@ -129,6 +129,34 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
+## Reusable files for Code Interpreter
+
+On a gateway with `GATEWAY_SANDBOX_FILES_ENABLED=true` (off by default), use a **BYOK-only project** with an active OpenAI key, the default OpenAI endpoint and [data retention](/features/data-retention) enabled. Use a regular project API key. Key or organization zero data retention policies rule out uploads and mounts.
+
+Upload the file once. Any regular key with access to the project and an eligible retention policy can use the returned gateway file ID until it expires.
+
+```bash
+printf 'name,count\npear,7\nplum,2\n' > fruit.csv
+file_id=$(curl -fsS https://api.llmgateway.io/v1/files \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -F purpose=user_data -F file=@fruit.csv | jq -r .id)
+
+curl -fsS https://api.llmgateway.io/v1/responses \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "$(jq -n --arg id "$file_id" '{
+    model: "openai/gpt-5.4", store: false,
+    input: "Use Python to sum the counts in fruit.csv.",
+    tools: [{type: "code_interpreter", container: {type: "auto", file_ids: [$id]}}],
+    tool_choice: "required"
+  }')"
+```
+
+- Use the exact model and tool shape above, plain text input and `store: false`. `tool_choice` defaults to `auto`; use `required` to request execution. The gateway allows up to four tool calls and 8,192 output tokens (default 4,096). Streaming, background runs, history, other tools and existing provider containers are not supported.
+- Upload non-empty UTF-8 `.csv`, `.txt` or `.json` files up to 1 MiB each. Use letters, digits, hyphens and underscores in the basename, starting with a letter or digit. Store up to 32 files per project and mount up to four with distinct names. [Batch files](/features/batch) are separate.
+- Each request copies the selected files into a fresh OpenAI container. The same provider key handles setup, inference and deletion, without gateway response caching or retries. Code runs only at OpenAI. The response includes the assistant's answer, usage and `code_interpreter_call` IDs and statuses when the tool ran. Generated files are not saved. OpenAI bills container use directly, even if inference later fails. Container fees are not part of gateway token costs.
+- `GET /v1/files?purpose=user_data` lists files. Use `GET /v1/files/{file_id}` for metadata, append `/content` to download, or `DELETE /v1/files/{file_id}` to remove the file. Files expire 24 hours after upload. Deletion does not cancel a running request.
+
 ## Error Handling
 
 The gateway returns `400` for the following document-related errors:

@@ -1,6 +1,7 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
+import { loadProjectFiles } from "@/batches/project-files.js";
 import { detectCodingAgentFromUserAgent } from "@/chat/tools/detect-coding-agent.js";
 import {
 	extractSseEventData,
@@ -200,6 +201,10 @@ import {
 } from "@/lib/upstream-finish-reason.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
+import {
+	fetchSandboxResponse,
+	supportsSandbox,
+} from "@/responses/code-interpreter.js";
 
 import {
 	applyGoogleServiceTier,
@@ -2604,6 +2609,7 @@ chat.openapi(completions, async (c) => {
 	const responsesContext = responsesContextKey
 		? getResponsesContext(responsesContextKey)
 		: undefined;
+	const sandbox = responsesContext?.sandbox;
 	const logIdOverride = responsesContext?.logId;
 	const finalLogId = logIdOverride ?? shortid();
 
@@ -10075,6 +10081,47 @@ chat.openapi(completions, async (c) => {
 		return null;
 	}
 
+	let sandboxFiles: File[] | undefined;
+	if (sandbox) {
+		try {
+			if (
+				sandbox.apiKeyId !== apiKey.id ||
+				sandbox.projectId !== project.id ||
+				sandbox.organizationId !== project.organizationId ||
+				project.mode !== "api-keys" ||
+				retentionLevel !== "retain" ||
+				!providerKey ||
+				providerKey.managed ||
+				providerKey.status !== "active" ||
+				providerKey.organizationId !== project.organizationId ||
+				providerKey.provider !== "openai" ||
+				providerKey.id !== trackedKeyHealthId ||
+				usedProvider !== "openai" ||
+				usedInternalModel !== upstreamModelName ||
+				!supportsSandbox(transportProvider, upstreamModelName, url) ||
+				effectiveStream ||
+				!noFallback ||
+				!noCache
+			) {
+				throw new HTTPException(400, {
+					message:
+						"Code Interpreter requires a direct OpenAI Responses deployment with your own active provider key.",
+				});
+			}
+			sandboxFiles = await loadProjectFiles(sandbox, sandbox.fileIds);
+		} catch (error) {
+			if (error instanceof HTTPException) {
+				await logGatewayRejection({
+					message: error.message,
+					statusCode: error.status,
+					statusText: "Invalid sandbox request",
+					cause: "invalid_sandbox_request",
+				});
+			}
+			throw error;
+		}
+	}
+
 	// Handle streaming response if requested
 	// For image generation models, we skip real streaming and use fake streaming later
 	// For stream-only models where the client didn't request streaming, use the non-streaming path
@@ -15107,22 +15154,31 @@ chat.openapi(completions, async (c) => {
 				forwardedServiceTier,
 			);
 
-			res = await fetchProvider(
-				url,
-				{
-					method: "POST",
-					// SSRF: never follow redirects on an authenticated provider request
-					// (see streaming path above).
-					redirect: "error",
-					headers,
-					body:
-						requestBody instanceof FormData
-							? requestBody
-							: JSON.stringify(requestBody),
-					signal: fetchSignal,
-				},
-				providerKey?.baseUrl ?? airsideCustomBaseUrl,
-			);
+			res =
+				sandbox && sandboxFiles
+					? await fetchSandboxResponse(
+							sandbox,
+							sandboxFiles,
+							headers,
+							requestBody,
+							fetchSignal,
+						)
+					: await fetchProvider(
+							url,
+							{
+								method: "POST",
+								// SSRF: never follow redirects on an authenticated provider request
+								// (see streaming path above).
+								redirect: "error",
+								headers,
+								body:
+									requestBody instanceof FormData
+										? requestBody
+										: JSON.stringify(requestBody),
+								signal: fetchSignal,
+							},
+							providerKey?.baseUrl ?? airsideCustomBaseUrl,
+						);
 			upstreamRequestId = getUpstreamRequestId(transportProvider, res?.headers);
 
 			logServiceTierRequest(usedProvider, forwardedServiceTier, res);
@@ -15184,7 +15240,7 @@ chat.openapi(completions, async (c) => {
 			let sameProviderRetryContext: Awaited<
 				ReturnType<typeof resolveProviderContext>
 			> | null = null;
-			if (isRetryableErrorType("network_error")) {
+			if (!sandbox && isRetryableErrorType("network_error")) {
 				rememberFailedKey(usedProvider, usedRegion, {
 					envVarName,
 					configIndex,
@@ -15194,21 +15250,24 @@ chat.openapi(completions, async (c) => {
 					await tryResolveAlternateKeyForCurrentProvider(stream);
 			}
 
-			const willRetryFetchNonStreaming = shouldRetryRequest({
-				requestedProvider,
-				noFallback,
-				providerPinned: isProviderPinned(),
-				errorType: "network_error",
-				retryCount: retryAttempt,
-				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
-				usedProvider,
-				maxRetries: routingCfg.retry.maxRetries,
-			});
+			const willRetryFetchNonStreaming =
+				!sandbox &&
+				shouldRetryRequest({
+					requestedProvider,
+					noFallback,
+					providerPinned: isProviderPinned(),
+					errorType: "network_error",
+					retryCount: retryAttempt,
+					remainingProviders:
+						(routingMetadata?.providerScores.length ?? 0) -
+						failedProviderIds.size -
+						1,
+					usedProvider,
+					maxRetries: routingCfg.retry.maxRetries,
+				});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
+				!sandbox &&
 				!willRetrySameProvider &&
 				!willRetryFetchNonStreaming &&
 				shouldRetrySameKey({
@@ -15455,49 +15514,55 @@ chat.openapi(completions, async (c) => {
 
 			let sameProviderRetryContext: Awaited<
 				ReturnType<typeof resolveProviderContext>
-			> | null = await tryResolveStandardTierRetryContext(
-				errorResponseText,
-				stream,
-			);
-			if (
-				!sameProviderRetryContext &&
-				shouldRetryAlternateKey(finishReason, res.status, errorResponseText)
-			) {
-				rememberFailedKey(usedProvider, usedRegion, {
-					envVarName,
-					configIndex,
-					providerKeyId: providerKey?.id ?? managedKey?.id,
-				});
-				sameProviderRetryContext =
-					await tryResolveAlternateKeyForCurrentProvider(stream);
+			> | null = null;
+			if (!sandbox) {
+				sameProviderRetryContext = await tryResolveStandardTierRetryContext(
+					errorResponseText,
+					stream,
+				);
+				if (
+					!sameProviderRetryContext &&
+					shouldRetryAlternateKey(finishReason, res.status, errorResponseText)
+				) {
+					rememberFailedKey(usedProvider, usedRegion, {
+						envVarName,
+						configIndex,
+						providerKeyId: providerKey?.id ?? managedKey?.id,
+					});
+					sameProviderRetryContext =
+						await tryResolveAlternateKeyForCurrentProvider(stream);
+				}
+				sameProviderRetryContext ??=
+					await tryResolveRetryWithoutEncryptedReasoning(
+						stream,
+						errorResponseText,
+					);
+				sameProviderRetryContext ??=
+					await tryResolveRetryWithoutAnthropicThinking(
+						stream,
+						errorResponseText,
+					);
 			}
-			sameProviderRetryContext ??=
-				await tryResolveRetryWithoutEncryptedReasoning(
-					stream,
-					errorResponseText,
-				);
-			sameProviderRetryContext ??=
-				await tryResolveRetryWithoutAnthropicThinking(
-					stream,
-					errorResponseText,
-				);
 
 			// Check if we should retry before logging so we can mark the log as retried
-			const willRetryHttpNonStreaming = shouldRetryRequest({
-				requestedProvider,
-				noFallback,
-				providerPinned: isProviderPinned(),
-				errorType: finishReason,
-				retryCount: retryAttempt,
-				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
-				usedProvider,
-				maxRetries: routingCfg.retry.maxRetries,
-			});
+			const willRetryHttpNonStreaming =
+				!sandbox &&
+				shouldRetryRequest({
+					requestedProvider,
+					noFallback,
+					providerPinned: isProviderPinned(),
+					errorType: finishReason,
+					retryCount: retryAttempt,
+					remainingProviders:
+						(routingMetadata?.providerScores.length ?? 0) -
+						failedProviderIds.size -
+						1,
+					usedProvider,
+					maxRetries: routingCfg.retry.maxRetries,
+				});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
+				!sandbox &&
 				!willRetrySameProvider &&
 				!willRetryHttpNonStreaming &&
 				shouldRetrySameKey({

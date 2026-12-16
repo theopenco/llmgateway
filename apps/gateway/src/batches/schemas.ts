@@ -12,7 +12,7 @@ export const fileObjectSchema = z
 		created_at: z.number(),
 		expires_at: z.number().nullable(),
 		filename: z.string(),
-		purpose: z.enum(["batch", "batch_output", "batch_error"]),
+		purpose: z.enum(["batch", "batch_output", "batch_error", "user_data"]),
 		status: z.literal("processed"),
 		status_details: z.null(),
 	})

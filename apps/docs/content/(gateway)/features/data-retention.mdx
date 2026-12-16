@@ -83,6 +83,8 @@ Only organization **owners** can change the retention level — admins and proje
 
 Full request and response payloads in activity logs are cleared after **30 days**. This includes prompts, completions, tool payloads, and raw request and response bodies. Request metadata used for analytics is kept. The same period applies to payloads stored before switching to Metadata Only.
 
+[Code Interpreter files](/features/documents#reusable-files-for-code-interpreter) require full retention and expire after **24 hours**. The gateway encrypts file contents and deletes expired rows during hourly cleanup, subject to legal holds. Each run requests deletion of its temporary OpenAI container on completion or failure and sets a 20-minute inactivity expiry as a backstop. `store: false` prevents Responses history, not activity logs: prompts and generated answers can contain file data and follow normal log retention.
+
 <Callout type="info">
 	The Responses API does not require data retention. Stored responses (used for
 	`previous_response_id` chaining, `GET /v1/responses/:id` and `GET

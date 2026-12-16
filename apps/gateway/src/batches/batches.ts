@@ -17,6 +17,7 @@ import {
 	eq,
 	gt,
 	inArray,
+	ne,
 	organizationNotOnLegalHold,
 	sql,
 	tables,
@@ -35,6 +36,11 @@ import {
 } from "@llmgateway/shared/batch";
 import { encryptProviderKey } from "@llmgateway/shared/provider-key-crypto";
 
+import {
+	canReadProjectFiles,
+	loadProjectFiles,
+	uploadProjectFile,
+} from "./project-files.js";
 import {
 	batchObjectSchema,
 	fileObjectSchema,
@@ -157,6 +163,7 @@ async function insertFileWithinQuota(values: BatchFileInsert) {
 			.where(
 				and(
 					eq(tables.batchFile.projectId, values.projectId),
+					ne(tables.batchFile.purpose, "user_data"),
 					gt(tables.batchFile.expiresAt, new Date()),
 				),
 			);
@@ -220,7 +227,7 @@ const uploadFile = createRoute({
 	operationId: "v1_files_create",
 	summary: "Upload file",
 	description:
-		"Uploads a JSONL file of requests for the Batch API. Use `purpose=batch`. Files are limited to 50 MB and expire after 30 days.",
+		"Use `purpose=batch` for JSONL requests (50 MB, 30 days) or `purpose=user_data` for reusable sandbox text files (1 MiB, 24 hours) on enabled BYOK projects.",
 	method: "post",
 	path: "/",
 	middleware: [
@@ -241,7 +248,9 @@ const uploadFile = createRoute({
 				"multipart/form-data": {
 					schema: z.object({
 						file: z.any().openapi({ type: "string", format: "binary" }),
-						purpose: z.string().openapi({ example: "batch" }),
+						purpose: z
+							.enum(["batch", "user_data"])
+							.openapi({ example: "batch" }),
 					}),
 				},
 			},
@@ -259,20 +268,23 @@ const uploadFile = createRoute({
 files.openapi(uploadFile, async (c): Promise<any> => {
 	const access = await requireBatchAccess(c);
 	const { apiKey, project } = access;
-	assertCanQueueBatchWork(access);
 	let form: Record<string, string | File>;
 	try {
 		form = await c.req.parseBody();
 	} catch {
 		invalidRequest("Invalid multipart form data");
 	}
-	if (form.purpose !== "batch") {
-		invalidRequest("Only purpose=batch is supported");
+	if (form.purpose !== "batch" && form.purpose !== "user_data") {
+		invalidRequest("Use purpose=batch or purpose=user_data");
 	}
 	const upload = form.file;
 	if (!(upload instanceof File)) {
 		invalidRequest("Missing file");
 	}
+	if (form.purpose === "user_data") {
+		return c.json(toFileObject(await uploadProjectFile(access, upload)));
+	}
+	assertCanQueueBatchWork(access);
 	if (upload.size > BATCH_MAX_FILE_BYTES) {
 		throw new HTTPException(413, { message: "Files are limited to 50 MB" });
 	}
@@ -307,6 +319,17 @@ files.openapi(uploadFile, async (c): Promise<any> => {
 	return c.json(toFileObject(file));
 });
 
+function visibleFiles(access: BatchAccess, deleting = false) {
+	return and(
+		eq(tables.batchFile.projectId, access.project.id),
+		eq(tables.batchFile.organizationId, access.project.organizationId),
+		gt(tables.batchFile.expiresAt, new Date()),
+		deleting || canReadProjectFiles(access)
+			? undefined
+			: ne(tables.batchFile.purpose, "user_data"),
+	);
+}
+
 const listFiles = createRoute({
 	operationId: "v1_files_list",
 	summary: "List files",
@@ -315,7 +338,7 @@ const listFiles = createRoute({
 	security: [{ bearerAuth: [] }],
 	request: {
 		query: z.object({
-			purpose: z.enum(["batch", "batch_output", "batch_error"]).optional(),
+			purpose: fileObjectSchema.shape.purpose.optional(),
 			limit: z.string().optional(),
 			after: z.string().optional(),
 		}),
@@ -332,7 +355,8 @@ const listFiles = createRoute({
 });
 
 files.openapi(listFiles, async (c): Promise<any> => {
-	const { project } = await requireBatchAccess(c);
+	const access = await requireBatchAccess(c);
+	c.header("Cache-Control", "private, no-store");
 	const { purpose, after, limit: rawLimit } = c.req.valid("query");
 	const limit = clampLimit(rawLimit, 100, 1000);
 	const cursor = after
@@ -342,12 +366,7 @@ files.openapi(listFiles, async (c): Promise<any> => {
 					createdAt: sql<string>`${tables.batchFile.createdAt}::text`,
 				})
 				.from(tables.batchFile)
-				.where(
-					and(
-						eq(tables.batchFile.id, after),
-						eq(tables.batchFile.projectId, project.id),
-					),
-				)
+				.where(and(eq(tables.batchFile.id, after), visibleFiles(access)))
 				.then((rows) => rows[0] ?? invalidRequest(`No object with id ${after}`))
 		: undefined;
 	const rows = await db
@@ -355,8 +374,7 @@ files.openapi(listFiles, async (c): Promise<any> => {
 		.from(tables.batchFile)
 		.where(
 			and(
-				eq(tables.batchFile.projectId, project.id),
-				gt(tables.batchFile.expiresAt, new Date()),
+				visibleFiles(access),
 				purpose ? eq(tables.batchFile.purpose, purpose) : undefined,
 				afterCursor(tables.batchFile, cursor),
 			),
@@ -366,17 +384,12 @@ files.openapi(listFiles, async (c): Promise<any> => {
 	return c.json(toList(rows.map(toFileObject), limit));
 });
 
-async function findFile(projectId: string, fileId: string) {
+async function findFile(access: BatchAccess, fileId: string, deleting = false) {
 	const [file] = await db
 		.select(fileColumns)
 		.from(tables.batchFile)
 		.where(
-			and(
-				eq(tables.batchFile.id, fileId),
-				eq(tables.batchFile.projectId, projectId),
-				// Expired files wait for the hourly cleanup but are already gone.
-				gt(tables.batchFile.expiresAt, new Date()),
-			),
+			and(eq(tables.batchFile.id, fileId), visibleFiles(access, deleting)),
 		);
 	return file ?? notFound("File", fileId);
 }
@@ -400,9 +413,10 @@ const retrieveFile = createRoute({
 });
 
 files.openapi(retrieveFile, async (c): Promise<any> => {
-	const { project } = await requireBatchAccess(c);
+	const access = await requireBatchAccess(c);
+	c.header("Cache-Control", "private, no-store");
 	const { file_id: fileId } = c.req.valid("param");
-	return c.json(toFileObject(await findFile(project.id, fileId)));
+	return c.json(toFileObject(await findFile(access, fileId)));
 });
 
 const deleteFile = createRoute({
@@ -430,9 +444,9 @@ const deleteFile = createRoute({
 });
 
 files.openapi(deleteFile, async (c): Promise<any> => {
-	const { project } = await requireBatchAccess(c);
+	const access = await requireBatchAccess(c);
 	const { file_id: fileId } = c.req.valid("param");
-	const file = await findFile(project.id, fileId);
+	const file = await findFile(access, fileId, true);
 	// Batch files are preserved with the organization's other data while it is
 	// on legal hold. The guard runs in the delete itself, against the database
 	// rather than the cached organization, so a hold placed moments ago applies.
@@ -441,6 +455,7 @@ files.openapi(deleteFile, async (c): Promise<any> => {
 		.where(
 			and(
 				eq(tables.batchFile.id, file.id),
+				visibleFiles(access, true),
 				organizationNotOnLegalHold(tables.batchFile.organizationId),
 			),
 		)
@@ -467,14 +482,19 @@ const fileContent = createRoute({
 	operationId: "v1_files_content",
 	summary: "Retrieve file content",
 	description:
-		"Returns the JSONL content of an uploaded file, or the output or error file of a finished batch.",
+		"Downloads an uploaded project file, or the JSONL input, output or error file of a batch.",
 	method: "get",
 	path: "/{file_id}/content",
 	security: [{ bearerAuth: [] }],
 	request: { params: fileIdParams },
 	responses: {
 		200: {
-			content: { "application/jsonl": { schema: z.string() } },
+			content: {
+				"application/jsonl": { schema: z.string() },
+				"application/octet-stream": {
+					schema: z.string().openapi({ format: "binary" }),
+				},
+			},
 			description: "File content.",
 		},
 		...errorResponses,
@@ -533,11 +553,18 @@ async function* outputLines(
 }
 
 files.openapi(fileContent, async (c): Promise<any> => {
-	const { project } = await requireBatchAccess(c);
+	const access = await requireBatchAccess(c);
 	const { file_id: fileId } = c.req.valid("param");
-	const file = await findFile(project.id, fileId);
-	c.header("Content-Type", "application/jsonl");
+	const file = await findFile(access, fileId);
+	c.header("Cache-Control", "private, no-store");
 	c.header("X-Content-Type-Options", "nosniff");
+	if (file.purpose === "user_data") {
+		const [upload] = await loadProjectFiles(file, [file.id]);
+		c.header("Content-Type", "application/octet-stream");
+		c.header("Content-Disposition", `attachment; filename="${upload.name}"`);
+		return c.body(await upload.arrayBuffer());
+	}
+	c.header("Content-Type", "application/jsonl");
 	c.header("Content-Disposition", `attachment; filename="${file.id}.jsonl"`);
 	if (file.purpose === "batch") {
 		const [row] = await db
@@ -628,7 +655,7 @@ batches.openapi(createBatch, async (c): Promise<any> => {
 	const token = extractApiToken(c);
 	const body = c.req.valid("json");
 	const metadata = validateMetadata(body.metadata);
-	const inputFile = await findFile(project.id, body.input_file_id);
+	const inputFile = await findFile(access, body.input_file_id);
 	if (inputFile.purpose !== "batch") {
 		invalidRequest("The input file must have purpose=batch");
 	}
