@@ -1,6 +1,6 @@
 import { raceClientAbort } from "@/lib/client-abort.js";
 
-import { isUsOnlyGatewayMode } from "@llmgateway/actions";
+import { isUsOnlyGatewayMode } from "@llmgateway/actions/residency";
 import { logger } from "@llmgateway/logger";
 import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
 import {

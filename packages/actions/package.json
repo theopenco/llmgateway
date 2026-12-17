@@ -9,6 +9,11 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
+		},
+		"./residency": {
+			"types": "./dist/eu-residency.d.ts",
+			"import": "./dist/eu-residency.js",
+			"default": "./dist/eu-residency.js"
 		}
 	},
 	"module": "./dist/index.js",

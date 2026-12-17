@@ -36,6 +36,18 @@ describe("convertImagesToBase64 URL safety", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
+	it("skips remote provider images in US-only mode", async () => {
+		vi.stubEnv("GATEWAY_REGION", "us-only");
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValue(new Response());
+		const input = image("https://cdn.example.com/image.png");
+
+		await expect(convertImagesToBase64([input])).resolves.toEqual([input]);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
 	it("refuses redirects when fetching a provider image", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
