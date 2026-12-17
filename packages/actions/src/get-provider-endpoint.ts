@@ -355,10 +355,14 @@ export function getAzureOpenAiBaseUrl(resource: string): string {
 
 /**
  * Path prefix of the OpenAI v1 API on a provider's base URL, for endpoints
- * that build their own URL. Azure serves it under /openai/v1.
+ * that build their own URL. Azure serves it under /openai/v1, Cohere under
+ * /compatibility/v1 (its native /v1 is a different API).
  */
 export function getOpenAiV1Prefix(provider: ProviderId): string {
-	return provider === "azure" ? "/openai/v1" : "/v1";
+	if (provider === "azure") {
+		return "/openai/v1";
+	}
+	return provider === "cohere" ? "/compatibility/v1" : "/v1";
 }
 
 /**

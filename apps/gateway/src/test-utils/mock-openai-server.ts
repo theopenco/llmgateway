@@ -2286,6 +2286,31 @@ mockOpenAIServer.post("/v1/inference/:owner/:model", async (c) => {
 	});
 });
 
+// Cohere rerank: POST /v1/rerank returns ranked results and, for token-billed
+// models, the billed input tokens in meta.billed_units.
+mockOpenAIServer.post("/v1/rerank", async (c) => {
+	const body = await c.req.json();
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const combinedInput = [body.query, ...documents].join(" ");
+	return c.json({
+		id: "mock-cohere-rerank",
+		results: documents.map((text, index) => {
+			const penalty = index * 0.1;
+			return {
+				index,
+				relevance_score: 1 - penalty,
+				...(body.return_documents ? { document: { text } } : {}),
+			};
+		}),
+		meta: {
+			api_version: { version: "1" },
+			billed_units: { input_tokens: combinedInput.length },
+		},
+	});
+});
+
 mockOpenAIServer.post("/v1/embeddings", async (c) => {
 	const body = await c.req.json();
 	const inputs = Array.isArray(body.input) ? body.input : [body.input];
