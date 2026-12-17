@@ -1399,6 +1399,28 @@ export async function handleDecisionRequest(
 				),
 			);
 
+			const internal = isInternalApiOrigin(c);
+			const reply = withUsageCost(
+				normalized.body,
+				cost,
+				{
+					input_cost: inputCost,
+					cached_input_cost: cachedInputCost,
+					request_cost: requestCostNum,
+				},
+				wireFormat === "gemini" || internal
+					? {
+							input_tokens: inputTokens,
+							output_tokens: outputTokens ?? 0,
+							total_tokens: inputTokens + (outputTokens ?? 0),
+							...(internal && { estimated: estimatedInput }),
+						}
+					: undefined,
+			);
+			if (internal) {
+				c.env?.onDecisionUsage?.(responseModel, reply.usage);
+			}
+
 			await insertLog(
 				{
 					...baseLogEntry,
@@ -1452,25 +1474,7 @@ export async function handleDecisionRequest(
 				{ retentionLevel },
 			);
 
-			return c.json(
-				withUsageCost(
-					normalized.body,
-					cost,
-					{
-						input_cost: inputCost,
-						cached_input_cost: cachedInputCost,
-						request_cost: requestCostNum,
-					},
-					wireFormat === "gemini" || isInternalApiOrigin(c)
-						? {
-								input_tokens: inputTokens,
-								output_tokens: outputTokens ?? 0,
-								total_tokens: inputTokens + (outputTokens ?? 0),
-								...(isInternalApiOrigin(c) && { estimated: estimatedInput }),
-							}
-						: undefined,
-				),
-			);
+			return c.json(reply);
 		}
 	} finally {
 		c.req.raw.signal.removeEventListener("abort", onAbort);

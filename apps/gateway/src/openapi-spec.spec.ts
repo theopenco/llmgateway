@@ -10,6 +10,7 @@ interface SpecOperation {
 	responses: Record<
 		string,
 		{
+			description?: string;
 			headers?: Record<string, unknown>;
 			content?: Record<string, { schema?: Record<string, unknown> }>;
 		}
@@ -212,4 +213,26 @@ describe("oauth discovery metadata", () => {
 		const junkBody = (await junk.json()) as { issuer: string };
 		expect(junkBody.issuer.startsWith("http://")).toBe(true);
 	});
+});
+
+it("documents billed Decisions errors and retry precedence", async () => {
+	const spec = await fetchSpec("/openapi.json");
+	const { responses } = spec.paths["/v1/decisions"].post;
+	expect(responses[200].description).toContain("attempts");
+	expect(responses[429].description).toContain(
+		"x-should-retry: false takes precedence over Retry-After",
+	);
+	expect(responses[429].headers).toHaveProperty("Retry-After");
+	expect(responses[502].description).toContain("invalid_decision_output");
+	expect(responses[502].description).toContain("billed");
+	for (const [status, response] of Object.entries(responses)) {
+		if (Number(status) >= 400) {
+			expect(response.headers, status).toMatchObject({
+				"x-should-retry": {
+					schema: { type: "string" },
+					description: expect.stringContaining("Retry-After"),
+				},
+			});
+		}
+	}
 });

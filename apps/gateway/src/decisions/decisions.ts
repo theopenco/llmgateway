@@ -325,6 +325,28 @@ export const decisions = new OpenAPIHono<ServerTypes>({
 	},
 });
 
+function decisionErrorResponses() {
+	const responses = standardErrorResponses(decisionErrorSchema);
+	const retryRule =
+		"x-should-retry: false takes precedence over Retry-After. Do not retry automatically: replaying a billed attempt can charge you again.";
+	responses[429].description = `Rate limited. A follow-up may be rejected after a billed first attempt. ${retryRule} Otherwise honor Retry-After when present. Rate limit headers cover gateway limits only.`;
+	responses[502].description = `Upstream connection failure or invalid model answers (invalid_decision_output). Invalid output can still be billed. ${retryRule}`;
+	responses[504].description =
+		"Upstream timeout or shared decision deadline exceeded. Usage includes only known charges.";
+	for (const response of Object.values(responses)) {
+		Object.assign(response, {
+			headers: {
+				...("headers" in response ? response.headers : {}),
+				"x-should-retry": {
+					schema: { type: "string", enum: ["false"] },
+					description: retryRule,
+				},
+			},
+		});
+	}
+	return responses;
+}
+
 const createDecision = createRoute({
 	operationId: "v1_decisions",
 	summary: "Decisions",
@@ -354,9 +376,10 @@ const createDecision = createRoute({
 					schema: decisionResponseSchema,
 				},
 			},
-			description: "Typed answers for the submitted questions.",
+			description:
+				"Typed answers for the submitted questions. Require attempts for extraction or follow_up, even if the condition did not match. Older gateways may ignore follow_up and bill only the first call.",
 		},
-		...standardErrorResponses(decisionErrorSchema),
+		...decisionErrorResponses(),
 	},
 });
 

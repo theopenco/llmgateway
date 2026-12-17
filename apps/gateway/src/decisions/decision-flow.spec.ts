@@ -2,6 +2,8 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import * as logs from "@/lib/logs.js";
+import { pendingWorkCount, waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
@@ -73,6 +75,7 @@ function chat(content: unknown, finish = "stop") {
 
 describe("Decisions extraction and conditional follow-ups", () => {
 	const harness = createGatewayApiTestHarness();
+	registerDecisionValidationTests();
 	beforeEach(async () => {
 		vi.stubEnv("CLIENT_IP_HEADER", "x-client-ip");
 		await db.insert(tables.apiKey).values({
@@ -443,3 +446,116 @@ describe("Decisions extraction and conditional follow-ups", () => {
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 });
+
+function registerDecisionValidationTests() {
+	test.each([
+		{ finalModel: decisionModel, questions: [predicate], tokens: 300 },
+		{ finalModel: model, questions: [quantity], tokens: 99 },
+	])(
+		"times out during final logging for $finalModel without losing either charge",
+		async ({ finalModel, questions, tokens }) => {
+			const deadline = new AbortController();
+			vi.stubEnv("GATEWAY_TIMEOUT_MS", "87654");
+			const timeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+				ms === 87654 ? deadline.signal : timeout(ms),
+			);
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const insertLog = logs.insertLog;
+			vi.spyOn(logs, "insertLog").mockImplementation(async (...args) => {
+				if (args[0].requestId !== "decision-root") {
+					deadline.abort();
+					await gate;
+				}
+				return await insertLog(...args);
+			});
+			const fetch = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(chat({ q0: { value: 17, confidence: 0.1 } }));
+			if (finalModel === model) {
+				fetch.mockResolvedValueOnce(chat({ q0: { value: 17, confidence: 1 } }));
+			}
+			try {
+				const res = await post({
+					follow_up: { model: finalModel, when: confidence, questions },
+				});
+				expect(res.status).toBe(504);
+				expect(res.headers.get("x-should-retry")).toBe("false");
+				const json = await res.json();
+				expect(json.error.code).toBe("decision_attempt_failed");
+				expect(json.attempts).toMatchObject([
+					{ status: 200, usage: { total_tokens: 99 } },
+					{ status: 504, usage: { total_tokens: tokens } },
+				]);
+				expect(json.attempts[1]).not.toHaveProperty("answers");
+				expect(json.usage.total_tokens).toBe(99 + tokens);
+				expect(json.usage.cost).toBe(
+					new Decimal(json.attempts[0].usage.cost)
+						.plus(json.attempts[1].usage.cost)
+						.toNumber(),
+				);
+				expect(fetch).toHaveBeenCalledTimes(2);
+				expect(pendingWorkCount()).toBeGreaterThan(0);
+			} finally {
+				release();
+				await waitForPendingWork(5000);
+			}
+			expect(await waitForLogs(2)).toHaveLength(2);
+		},
+	);
+
+	test.each([
+		{ type: "choice", probabilities: [0.1, 0.9], status: 502 },
+		{ type: "choice", probabilities: [0.8, 0.8], status: 502 },
+		{ type: "score", probabilities: [0, 1], status: 502 },
+		{ type: "score", probabilities: [0.5, 0], status: 502 },
+		{ type: "choice", probabilities: [0.5, 0.5], status: 200 },
+		{ type: "score", probabilities: [0.9999999, 0.0000001], status: 200 },
+	])(
+		"validates native $type distribution $probabilities before branching",
+		async ({ type, probabilities, status }) => {
+			const question =
+				type === "choice"
+					? { choices: [{ value: "A" }, { value: "B" }] }
+					: { levels: [{ label: "low" }, { label: "high" }] };
+			const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					model: decisionModel,
+					answers: [
+						{
+							type,
+							confidence: status === 200 ? 0.9 : 0.1,
+							...(type === "choice" ? { choice: "A" } : { score: 0 }),
+							probabilities: probabilities.map((probability, index) => ({
+								probability,
+								value: type === "choice" ? ["A", "B"][index] : index,
+							})),
+						},
+					],
+					usage: { input_tokens: 38, output_tokens: 0, total_tokens: 38 },
+				}),
+			);
+			const res = await post({
+				model: decisionModel,
+				questions: [{ type, instructions: "Rate this order", ...question }],
+				follow_up: { ...followUp, when: confidence },
+			});
+			const json = await res.json();
+			expect(res.status, JSON.stringify(json)).toBe(status);
+			expect(json.usage.total_tokens).toBe(38);
+			expect(json.usage.cost).toBeGreaterThan(0);
+			expect(json.attempts).toMatchObject([
+				{ status, usage: { total_tokens: 38 } },
+			]);
+			if (status === 502) {
+				expect(json.error.code).toBe("invalid_decision_output");
+				expect(res.headers.get("x-should-retry")).toBe("false");
+				expect(json.attempts[0]).not.toHaveProperty("answers");
+			}
+			expect(fetch).toHaveBeenCalledTimes(1);
+		},
+	);
+}

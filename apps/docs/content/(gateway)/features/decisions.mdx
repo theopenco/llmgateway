@@ -219,6 +219,10 @@ when the probability is at least 0.9.
 `question_index` starts at zero. Compare a predicate's `probability` or an
 answer's `confidence` with a `threshold` from 0 to 1 using `lt`, `lte`, `gt`
 or `gte`. A refusal or missing metric does not trigger the second call.
+For conditional requests, choice and score probabilities must sum to 1.
+A choice must have the highest probability (ties are allowed), and a score
+must match the probability-weighted average of the level indices, allowing
+for rounding. Inconsistent results return HTTP 502 and are still billed.
 Omit `follow_up.questions` to repeat the original questions, for example on
 low confidence. The second model sees the original input, not the first
 model's answers. You cannot nest `follow_up`.
@@ -228,7 +232,8 @@ characters). Each attempt accepts 1 to 16 questions (32,768 characters of
 JSON in total), all native or all extraction. Instructions are limited to
 2,048 characters. Optional names must be unique and at most 128 characters.
 Extraction has a 4,096-token output limit. Both attempts share a deadline of
-at most 90 seconds.
+at most 90 seconds, including finalization. A timeout returns HTTP 504 with
+known usage. A call may still be billed if it finishes after the deadline.
 
 Each call uses the caller's credentials and access rules and is billed
 separately. Extraction uses normal chat rates, including output. A follow-up
@@ -242,10 +247,23 @@ totals known usage. On success, `model` and `answers` describe the last result.
 Without either extension, the native response shape is unchanged.
 
 A failed follow-up returns an error with both attempts and the first result
-in `attempts[0]`. Errors with known usage set `x-should-retry: false`. Disable
-automatic retries: `x-request-id` is for tracing, not deduplication. Repeating
+in `attempts[0]`. Errors with known usage set `x-should-retry: false`, which
+takes precedence over `Retry-After`, even on HTTP 429. Disable automatic
+retries: `x-request-id` is for tracing, not deduplication. Repeating
 the entire request can bill the first call again. To retry only the second
 step, send its model and questions with the original input and no `follow_up`.
+
+### Rollout and rollback
+
+Enable extraction and follow-ups only after all gateway replicas support them.
+Require `attempts` on every successful extension response, even when the
+condition did not match. An older replica can ignore `follow_up`, bill the
+first native call and return HTTP 200 without evaluating the condition. Treat a
+missing `attempts` array as an unsupported response, not a decision to act on
+or automatically retry.
+
+A plain revert is unsafe while clients use either extension. Disable both
+extensions in clients and drain in-flight requests before reverting the gateway.
 
 ## OpenAI SDK
 

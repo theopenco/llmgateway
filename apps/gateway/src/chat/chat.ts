@@ -16810,6 +16810,8 @@ chat.openapi(completions, async (c) => {
 			? base64Images.map((img) => img.image_url.url).join("\n")
 			: content;
 
+	c.env?.onDecisionUsage?.(usedModelFormatted, transformedResponse.usage);
+
 	await pinSuccessfulFallback({
 		failedProviders: failedProviderIds,
 		finishReason: loggedFinishReason,

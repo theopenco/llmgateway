@@ -7,7 +7,9 @@ import {
 	internalApiOriginHeaders,
 	isInternalApiOrigin,
 } from "@/lib/api-origin.js";
+import { raceClientAbort } from "@/lib/client-abort.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
+import { trackPendingWork } from "@/lib/pending-work.js";
 import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
 import { getGatewayTimeoutMs } from "@/lib/timeout-config.js";
 
@@ -26,6 +28,7 @@ import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 const probability = z.number().min(0).max(1);
+const roundingTolerance = 1e-5;
 export const decisionConditionSchema = z.strictObject({
 	question_index: z.number().int().min(0).max(15).openapi({
 		description: "Zero-based index of the first attempt's answer.",
@@ -138,16 +141,36 @@ function nativePlan(input: string, questions: DecisionQuestion[]) {
 				if ((answer.name ?? null) !== (q.name ?? null)) {
 					return false;
 				}
+				if (answer.type === "choice" || answer.type === "score") {
+					const mass = answer.probabilities.reduce(
+						(sum, entry) => sum + entry.probability,
+						0,
+					);
+					if (Math.abs(mass - 1) > roundingTolerance) {
+						return false;
+					}
+				}
 				if (answer.type === "choice" && q.type === "choice") {
+					const selected = answer.probabilities.find(
+						({ value }) => value === answer.choice,
+					);
 					const options = new Set(q.choices.map((option) => option.value));
 					return (
-						options.has(answer.choice) &&
+						selected !== undefined &&
+						answer.probabilities.every(
+							(entry) => entry.probability <= selected.probability,
+						) &&
 						answer.probabilities.every(({ value }) => options.delete(value)) &&
 						!options.size
 					);
 				}
 				if (answer.type === "score" && q.type === "score") {
+					const expected = answer.probabilities.reduce((sum, entry) => {
+						const weighted = entry.value * entry.probability;
+						return sum + weighted;
+					}, 0);
 					return (
+						Math.abs(answer.score - expected) <= roundingTolerance &&
 						answer.score <= q.levels.length - 1 &&
 						answer.probabilities.length === q.levels.length &&
 						answer.probabilities.every(
@@ -298,10 +321,13 @@ export async function runDecisionFlow(
 			400,
 		);
 	}
+	const timeout = Math.min(90000, getGatewayTimeoutMs());
+	const deadline = Date.now() + timeout;
 	const signal = AbortSignal.any([
 		c.req.raw.signal,
-		AbortSignal.timeout(Math.min(90000, getGatewayTimeoutMs())),
+		AbortSignal.timeout(timeout),
 	]);
+	const expired = () => signal.aborted || Date.now() >= deadline;
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
 		"x-no-cache": "true",
@@ -334,43 +360,70 @@ export async function runDecisionFlow(
 		const plan = native
 			? nativePlan(input, questions)
 			: extractionPlan(input, questions);
-		if (signal.aborted) {
-			return { ...attempt, status: 504 };
+		const usageSchema = native ? nativeUsage : chatUsage;
+		const timedOut: Attempt = { ...attempt, status: 504 };
+		if (expired()) {
+			return timedOut;
 		}
-		const response = await app.request(
-			native ? "/v1/decisions" : "/v1/chat/completions",
-			{
-				method: "POST",
-				headers: {
-					...headers,
-					...internalApiOriginHeaders("decisions", {
-						decisionFollowUp: step === "follow_up",
-					}),
-					"x-request-id": id,
+		const controller = new AbortController();
+		const dispatch = async (): Promise<Attempt> => {
+			const dispatchRequest = app.request(
+				native ? "/v1/decisions" : "/v1/chat/completions",
+				{
+					method: "POST",
+					headers: {
+						...headers,
+						...internalApiOriginHeaders("decisions", {
+							decisionFollowUp: step === "follow_up",
+						}),
+						"x-request-id": id,
+					},
+					body: JSON.stringify({ model, safety_identifier, ...plan.body }),
+					signal: controller.signal,
 				},
-				body: JSON.stringify({ model, safety_identifier, ...plan.body }),
-				signal,
-			},
-		);
-		forwardRateLimitHeaders(c, response);
-		if (!response.ok) {
-			await response.body?.cancel();
-			return { ...attempt, status: signal.aborted ? 504 : response.status };
-		}
-		const body: unknown = await response.json();
-		const result = z
-			.object({ model: z.string(), usage: native ? nativeUsage : chatUsage })
-			.safeParse(body);
-		if (!result.success) {
-			return { ...attempt, status: 502 };
-		}
-		const answers = plan.answers(body);
-		return {
-			...attempt,
-			...result.data,
-			status: answers ? 200 : 502,
-			answers: answers ?? undefined,
+				{
+					onDecisionUsage(resolvedModel: string, usage: unknown) {
+						timedOut.model = resolvedModel;
+						timedOut.usage = usageSchema.safeParse(usage).data;
+					},
+				},
+			);
+			const response = await trackPendingWork(Promise.resolve(dispatchRequest));
+			if (expired()) {
+				await response.body?.cancel();
+				return timedOut;
+			}
+			forwardRateLimitHeaders(c, response);
+			if (!response.ok) {
+				await response.body?.cancel();
+				return { ...attempt, status: response.status };
+			}
+			const body: unknown = await response.json();
+			const result = z
+				.object({ model: z.string(), usage: usageSchema })
+				.safeParse(body);
+			if (!result.success) {
+				return { ...attempt, status: 502 };
+			}
+			const answers = plan.answers(body);
+			return {
+				...attempt,
+				...result.data,
+				status: answers ? 200 : 502,
+				answers: answers ?? undefined,
+			};
 		};
+		try {
+			const result = await raceClientAbort(dispatch(), signal, controller);
+			return expired()
+				? { ...timedOut, usage: result.usage ?? timedOut.usage }
+				: result;
+		} catch (error) {
+			if (signal.aborted) {
+				return timedOut;
+			}
+			throw error;
+		}
 	};
 
 	const initial = await run(request.model, first, "initial");
@@ -384,7 +437,7 @@ export async function runDecisionFlow(
 		if (usage) {
 			c.header("x-should-retry", "false");
 		}
-		const invalid = last.usage !== undefined;
+		const invalid = last.status === 502 && last.usage !== undefined;
 		return c.json(
 			{
 				error: {
