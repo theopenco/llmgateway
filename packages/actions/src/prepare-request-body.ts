@@ -2565,7 +2565,7 @@ export async function prepareRequestBody(
 		);
 		const outputFormat = image_config?.output_format;
 		// The gateway accepts 1024X1024 and 1024*1024; Meta takes only WxH.
-		const size = image_config?.image_size?.toLowerCase().replace("*", "x");
+		const size = image_config?.image_size?.toLowerCase().replaceAll("*", "x");
 
 		return {
 			model: usedExternalId,
