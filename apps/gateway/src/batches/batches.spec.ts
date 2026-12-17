@@ -148,6 +148,26 @@ describe("Batch API", () => {
 		});
 	});
 
+	test("uses the last file part for a batch upload", async () => {
+		const form = new FormData();
+		form.append("purpose", "batch");
+		form.append("file", new File([chatLine("first")], "first.jsonl"));
+		const corrected = chatLine("corrected");
+		form.append("file", new File([corrected], "corrected.jsonl"));
+		const response = await app.request("/v1/files", {
+			method: "POST",
+			headers: auth(),
+			body: form,
+		});
+		expect(response.status).toBe(200);
+		const file = await response.json();
+		expect(file.filename).toBe("corrected.jsonl");
+		const download = await app.request(`/v1/files/${file.id}/content`, {
+			headers: auth(),
+		});
+		expect(await download.text()).toBe(corrected);
+	});
+
 	test("uploads, lists, retrieves, downloads and deletes a file", async () => {
 		const content = `${chatLine("a")}\n${chatLine("b")}\n`;
 		const upload = await uploadFile(content);

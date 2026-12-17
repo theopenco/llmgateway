@@ -284,7 +284,7 @@ files.openapi(uploadFile, async (c): Promise<any> => {
 		invalidRequest("Use purpose=batch or purpose=fine-tune");
 	}
 	assertCanQueueBatchWork(access);
-	const upload = form.get("file");
+	const upload = form.getAll("file").at(-1);
 	if (!(upload instanceof File)) {
 		invalidRequest("Missing file");
 	}
