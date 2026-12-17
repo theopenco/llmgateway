@@ -3,6 +3,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import {
+	createSessionProviderStore,
+	setPreferredProvider,
+} from "@/lib/preferred-provider.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { resetFailOnceCounter } from "@/test-utils/mock-openai-server.js";
 import { readAll, waitForLogs } from "@/test-utils/test-helpers.js";
@@ -35,13 +39,15 @@ describe("chat routing targets", () => {
 			description: "Routing test",
 		});
 		await db.insert(tables.providerKey).values(
-			["together-ai", "novita", "openai", "alibaba"].map((provider) => ({
-				id: provider,
-				provider,
-				organizationId: "org-id",
-				baseUrl: harness.mockServerUrl,
-				...encryptProviderKeyForStorage("test-token", provider, "org-id"),
-			})),
+			["together-ai", "novita", "openai", "alibaba", "anthropic"].map(
+				(provider) => ({
+					id: provider,
+					provider,
+					organizationId: "org-id",
+					baseUrl: harness.mockServerUrl,
+					...encryptProviderKeyForStorage("test-token", provider, "org-id"),
+				}),
+			),
 		);
 	});
 
@@ -205,6 +211,55 @@ describe("chat routing targets", () => {
 		expect(await response.text()).toContain("coding plans");
 	});
 
+	test("an output ceiling leaves IAM base input pricing intact", async () => {
+		await db
+			.insert(tables.apiKeyIamRule)
+			.values({
+				apiKeyId: "routing-key",
+				ruleType: "allow_pricing",
+				ruleValue: { maxInputPrice: 5e-6 },
+			});
+		const pinned = "anthropic/claude-opus-4-7";
+		expect(await served({ model: pinned, max_price: { output: 25e-6 } })).toBe(
+			"anthropic",
+		);
+		expect(
+			(await chat({ model: pinned, max_price: { input: 5e-6 } })).status,
+		).toBe(400);
+	});
+
+	test("a nonbinding ceiling preserves the streaming choice error", async () => {
+		const mapping = models
+			.find((m) => m.id === model)!
+			.providers.find((p) => p.providerId === "novita")!;
+		const original = { ...mapping };
+		Object.assign(mapping, { supportsN: true, supportsNStreaming: false });
+		try {
+			const response = await chat({
+				n: 2,
+				stream: true,
+				max_price: { output: 1 },
+			});
+			expect(response.status).toBe(400);
+			expect(await response.text()).toContain(
+				"multiple choices with streaming",
+			);
+		} finally {
+			Reflect.deleteProperty(mapping, "supportsN");
+			Reflect.deleteProperty(mapping, "supportsNStreaming");
+			Object.assign(mapping, original);
+		}
+	});
+
+	test("an unaffordable route without credentials does not mask missing keys", async () => {
+		await db
+			.delete(tables.providerKey)
+			.where(eq(tables.providerKey.organizationId, "org-id"));
+		const response = await chat({ max_price: ceiling });
+		expect(response.status).toBe(400);
+		expect(await response.text()).toContain("No provider key set");
+	});
+
 	test("caller ceilings never widen IAM pricing permissions", async () => {
 		await db.insert(tables.apiKeyIamRule).values({
 			apiKeyId: "routing-key",
@@ -289,6 +344,91 @@ describe("chat routing targets", () => {
 		},
 	);
 
+	test.each([false, true])(
+		"a rejected alternate key still permits affordable provider fallback (stream=%s)",
+		async (stream) => {
+			await db
+				.insert(tables.providerKey)
+				.values({
+					id: "other-key",
+					provider: "together-ai",
+					organizationId: "org-id",
+					baseUrl: harness.mockServerUrl,
+					...encryptProviderKeyForStorage("other-token", "other-key", "org-id"),
+				});
+			const first = models
+				.find((m) => m.id === model)!
+				.providers.find((p) => p.providerId === "together-ai")!;
+			const original = first.outputPrice;
+			const fetch = globalThis.fetch;
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (url, init) => {
+					if (String(url).startsWith(harness.mockServerUrl)) {
+						Object.assign(first, { outputPrice: "3e-6" });
+					}
+					return await fetch(url, init);
+				});
+			try {
+				const response = await chat(
+					{ stream, routing: "price", max_price: { output: 2.2e-6 } },
+					"TRIGGER_FAIL_ONCE alternate",
+				);
+				const body = await response.text();
+				expect(response.status).toBe(200);
+				expect(body).not.toContain("max_price");
+				const logs = await waitForLogs(2);
+				expect(logs.find((log) => log.retried)?.usedProvider).toBe(
+					"together-ai",
+				);
+				expect(logs.find((log) => !log.retried)?.usedProvider).toBe("novita");
+			} finally {
+				spy.mockRestore();
+				Object.assign(first, { outputPrice: original });
+			}
+		},
+	);
+
+	test.each([false, true])(
+		"same-key retries recheck the ceiling after backoff (stream=%s)",
+		async (stream) => {
+			await harness.setProjectMode("credits");
+			vi.stubEnv("LLM_TOGETHER_AI_API_KEY", "test-token");
+
+			const first = models
+				.find((m) => m.id === model)!
+				.providers.find((p) => p.providerId === "together-ai")!;
+			const original = first.outputPrice;
+			let attempts = 0;
+			const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+				attempts++;
+				Object.assign(first, { outputPrice: "3e-6" });
+				return Response.json(
+					{
+						error: {
+							message: "Temporary upstream failure",
+							type: "server_error",
+						},
+					},
+					{ status: 500 },
+				);
+			});
+			try {
+				const response = await chat(
+					{ model: `together-ai/${model}`, stream, max_price: ceiling },
+					"TRIGGER_FAIL_ONCE backoff",
+				);
+				expect(await response.text()).toContain("max_price");
+				expect(response.status).toBe(stream ? 200 : 400);
+				expect(attempts).toBe(1);
+			} finally {
+				spy.mockRestore();
+				Object.assign(first, { outputPrice: original });
+				vi.unstubAllEnvs();
+			}
+		},
+	);
+
 	test("uses observed p90 rather than means, requires every target, and falls back when none match", async () => {
 		for (let i = 0; i < 10; i++) {
 			await recordRoutePerformance(
@@ -335,6 +475,70 @@ describe("chat routing targets", () => {
 		expect(await served({ ...targets, max_price: ceiling })).toBe(
 			"together-ai",
 		);
+	});
+
+	test.each(["qwen3.8-27b", "smart"])(
+		"regional targets preserve a healthy %s session pin",
+		async (requested) => {
+			const modelId = "qwen3.8-27b";
+			await db
+				.update(tables.project)
+				.set({ smartRoutingConfig: { classifier: "none", models: [modelId] } })
+				.where(eq(tables.project.id, "project-id"));
+			const session = "regional-session";
+			await createSessionProviderStore("org-id", modelId, session, 60).set(
+				"alibaba",
+				"cn-beijing",
+			);
+			for (let i = 0; i < 10; i++) {
+				await recordRoutePerformance(
+					{ modelId, providerId: "alibaba", region: "singapore" },
+					null,
+					1000,
+					80,
+				);
+			}
+			const params = { model: requested, preferred_min_throughput: 40 };
+			const natural = await chat(params);
+			expect((await natural.json()).metadata.used_region).toBe("singapore");
+			const pinned = await chat(params, "Hello", session);
+			expect((await pinned.json()).metadata.used_region).toBe("cn-beijing");
+		},
+	);
+
+	test("low-uptime-only matches preserve normal sticky selection", async () => {
+		await db.insert(tables.modelProviderMappingHistory).values({
+			modelId: model,
+			providerId: "novita",
+			modelProviderMappingId: `${model}::novita`,
+			usedMode: "credits",
+			minuteTimestamp: new Date(Math.floor(Date.now() / 60000) * 60000),
+			logsCount: 100,
+			errorsCount: 99,
+			clientErrorsCount: 0,
+			gatewayErrorsCount: 0,
+			upstreamErrorsCount: 99,
+			cachedCount: 0,
+			totalOutputTokens: 80,
+			totalDuration: 1000,
+			totalTimeToFirstToken: 100,
+			totalTimeToFirstReasoningToken: 0,
+			timeToFirstTokenCount: 1,
+			timeToFirstReasoningTokenCount: 0,
+		});
+		for (let i = 0; i < 10; i++) {
+			await recordRoutePerformance(route("novita"), null, 1000, 80);
+		}
+		await setPreferredProvider("org-id", model, "together-ai");
+		const normal = await served({ routing: "price" });
+		expect(
+			await served({ routing: "price", preferred_min_throughput: 40 }),
+		).toBe(normal);
+		const logs = await waitForLogs(2);
+		expect(logs.map((log) => log.routingMetadata?.selectionReason)).toEqual([
+			"stable-preferred",
+			"stable-preferred",
+		]);
 	});
 
 	test("missed targets remain available for provider fallback", async () => {
@@ -405,7 +609,90 @@ describe("chat routing targets", () => {
 		expect(logs.some((log) => log.retried)).toBe(false);
 	}, 30000);
 
-	test("samples successful platform attempts only and isolates service tiers", async () => {
+	test("a BYOK reply cannot complete nine platform samples", async () => {
+		for (let i = 0; i < 9; i++) {
+			await recordRoutePerformance(route("novita"), null, 1000, 80);
+		}
+		expect(await served({ model: `novita/${model}` })).toBe("novita");
+		await waitForLogs(1);
+		const matches = () =>
+			preferredPerformanceRoutes([route("novita")], null, undefined, 0.01);
+		expect(await matches()).toBeUndefined();
+		await recordRoutePerformance(route("novita"), null, 1000, 80);
+		expect((await matches())?.size).toBe(1);
+	});
+
+	test.each([false, true])(
+		"estimates throughput for ten usage-free platform replies (stream=%s)",
+		async (stream) => {
+			const params = { model: `novita/${model}`, stream };
+			const fetch = globalThis.fetch;
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (url, init) => {
+					if (!String(url).startsWith(harness.mockServerUrl)) {
+						return await fetch(url, init);
+					}
+					await delay(5);
+					const message = {
+						role: "assistant",
+						content: "A reply without token counts.",
+					};
+					const reply = {
+						id: "sample",
+						model,
+						choices: [
+							{
+								index: 0,
+								finish_reason: "stop",
+								...(stream ? { delta: message } : { message }),
+							},
+						],
+					};
+					return stream
+						? new Response(
+								`data: ${JSON.stringify(reply)}\n\ndata: [DONE]\n\n`,
+								{ headers: { "Content-Type": "text/event-stream" } },
+							)
+						: Response.json(reply);
+				});
+			const sample = async () => {
+				const response = await chat(params);
+				expect(response.status).toBe(200);
+				expect(await response.text()).toContain(
+					"A reply without token counts.",
+				);
+			};
+			const matches = () =>
+				preferredPerformanceRoutes([route("novita")], null, undefined, 0.01);
+			try {
+				await harness.setProjectMode("credits");
+				await db
+					.insert(tables.providerKey)
+					.values({
+						id: "managed",
+						provider: "novita",
+						managed: true,
+						organizationId: null,
+						baseUrl: harness.mockServerUrl,
+						config: { baseUrl: harness.mockServerUrl },
+						...encryptProviderKeyForStorage("test-token", "managed", null),
+					});
+				for (let i = 0; i < 9; i++) {
+					await sample();
+				}
+				await waitForLogs(9);
+				expect(await matches()).toBeUndefined();
+				await sample();
+				await waitForLogs(10);
+				await vi.waitFor(async () => expect((await matches())?.size).toBe(1));
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test("isolates successful platform measurements by service tier", async () => {
 		await harness.setProjectMode("credits");
 		await db.insert(tables.providerKey).values({
 			id: "managed",

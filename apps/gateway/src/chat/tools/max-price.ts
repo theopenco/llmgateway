@@ -41,7 +41,7 @@ export function priceWithinCeiling(
 	model: string,
 	ceiling: z.infer<typeof maxPriceSchema>,
 	tier: string | null,
-): ProviderModelMapping | undefined {
+): boolean {
 	if (
 		mapping.providerId === "llmgateway" ||
 		mapping.pricingTiers?.length ||
@@ -56,7 +56,7 @@ export function priceWithinCeiling(
 		mapping.inputTextItemPrice ||
 		mapping.ocrPagePrice
 	) {
-		return undefined;
+		return false;
 	}
 	const multiplier = tier
 		? getSupportedServiceTiers(model, mapping.providerId, mapping.region).find(
@@ -68,7 +68,7 @@ export function priceWithinCeiling(
 		!Number.isFinite(multiplier) ||
 		multiplier <= 0
 	) {
-		return undefined;
+		return false;
 	}
 	const input = highestRate(
 		mapping.inputPrice,
@@ -89,17 +89,10 @@ export function priceWithinCeiling(
 		[mapping.imageOutputPrice, mapping.outputAudioPrice],
 		multiplier,
 	);
-	if (
-		!input ||
-		!output ||
-		(ceiling.input !== undefined && input.gt(ceiling.input)) ||
-		(ceiling.output !== undefined && output.gt(ceiling.output))
-	) {
-		return undefined;
-	}
-	return {
-		...mapping,
-		inputPrice: input.toString(),
-		outputPrice: output.toString(),
-	};
+	return (
+		input !== undefined &&
+		output !== undefined &&
+		(ceiling.input === undefined || input.lte(ceiling.input)) &&
+		(ceiling.output === undefined || output.lte(ceiling.output))
+	);
 }

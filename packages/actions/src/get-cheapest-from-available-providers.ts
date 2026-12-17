@@ -932,7 +932,7 @@ export async function getCheapestFromAvailableProviders<
 	if (
 		!sessionSticky &&
 		!providerOrder?.length &&
-		!options?.preferredRoutes?.size &&
+		!stableProviders.some(isPreferred) &&
 		!encryptedReasoning &&
 		!isTestProcess() &&
 		randomFloat() < getExplorationRate(cfg)

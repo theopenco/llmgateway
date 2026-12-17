@@ -842,6 +842,7 @@ async function collapseProvidersToBestRegionPerProvider(
 		isStreaming: boolean;
 		promptTokens?: number;
 		session?: boolean;
+		sessionProviderStore?: ReturnType<typeof createSessionProviderStore>;
 		routingConfig?: ResolvedRoutingConfig;
 		organizationId: string;
 	},
@@ -854,6 +855,7 @@ async function collapseProvidersToBestRegionPerProvider(
 		providersById.set(candidate.providerId, providerCandidates);
 	}
 
+	const pin = await options.sessionProviderStore?.get();
 	const collapsedProviders = await Promise.all(
 		Array.from(providersById.values()).map(async (providerCandidates) => {
 			if (providerCandidates.length === 1) {
@@ -865,6 +867,10 @@ async function collapseProvidersToBestRegionPerProvider(
 				model,
 				{
 					...options,
+					sessionProviderStore:
+						pin?.region && pin.providerId === providerCandidates[0].providerId
+							? { get: async () => pin, set: async () => {} }
+							: undefined,
 					providerDiscountResolver: createProviderDiscountResolver(
 						options.organizationId,
 					),
@@ -4746,6 +4752,7 @@ chat.openapi(completions, async (c) => {
 
 	const getSelectionMetrics = async (
 		candidates: Parameters<typeof getProviderMetricsForRouting>[0],
+		includeTargets = true,
 	) => {
 		const [metricsMap, preferredRoutes] = await Promise.all([
 			getProviderMetricsForRouting(
@@ -4758,12 +4765,14 @@ chat.openapi(completions, async (c) => {
 				},
 				service_tier,
 			),
-			preferredPerformanceRoutes(
-				candidates,
-				requestedServiceTier,
-				preferred_max_latency,
-				preferred_min_throughput,
-			),
+			includeTargets
+				? preferredPerformanceRoutes(
+						candidates,
+						requestedServiceTier,
+						preferred_max_latency,
+						preferred_min_throughput,
+					)
+				: undefined,
 		]);
 		return { metricsMap, preferredRoutes };
 	};
@@ -4774,10 +4783,17 @@ chat.openapi(completions, async (c) => {
 		statusText: "Bad Request",
 		cause: "max_price_exceeded",
 	} as const;
-	const rejectMaxPrice = async (
+	const unavailableRoute = (message: string) =>
+		({
+			message,
+			statusCode: 400,
+			statusText: "Bad Request",
+			cause: "no_available_provider",
+		}) as const;
+	const rejectRoute = async (
 		rejection: Parameters<typeof logGatewayRejection>[0] & {
 			statusCode: 400 | 403;
-		} = maxPriceRejection,
+		},
 	): Promise<never> => {
 		await logGatewayRejection(rejection);
 		throw new HTTPException(rejection.statusCode, {
@@ -4954,6 +4970,7 @@ chat.openapi(completions, async (c) => {
 		// instead of the generic errors / hardcoded fallback below.
 		let anyPreComplianceCandidate = false;
 		let anyPostComplianceCandidate = false;
+		let excludedByPrice = false;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
 
 		for (const staticModelDef of models) {
@@ -5265,20 +5282,6 @@ chat.openapi(completions, async (c) => {
 			}
 			const suitableProviders = complianceFilteredProviders.filter(
 				(provider) => {
-					if (
-						max_price &&
-						!priceWithinCeiling(
-							provider,
-							modelDef.id,
-							max_price,
-							requestedServiceTier,
-						)
-					) {
-						recordFilteredProvider(filteredOutForModel, provider.providerId, [
-							exclusionReason("max_price"),
-						]);
-						return false;
-					}
 					// Skip deprecated provider mappings
 					if (provider.deprecatedAt && now > provider.deprecatedAt!) {
 						recordFilteredProvider(filteredOutForModel, provider.providerId, [
@@ -5306,6 +5309,21 @@ chat.openapi(completions, async (c) => {
 						return false;
 					}
 
+					if (
+						max_price &&
+						!priceWithinCeiling(
+							provider,
+							modelDef.id,
+							max_price,
+							requestedServiceTier,
+						)
+					) {
+						excludedByPrice = true;
+						recordFilteredProvider(filteredOutForModel, provider.providerId, [
+							exclusionReason("max_price"),
+						]);
+						return false;
+					}
 					return true;
 				},
 			);
@@ -5529,6 +5547,7 @@ chat.openapi(completions, async (c) => {
 					selectedModel,
 					{
 						...selectionMetrics,
+						sessionProviderStore: createSessionStore(selectedModel.id),
 						providerOrder: dynamicRouteSelection?.providers,
 						isStreaming: stream,
 						promptTokens: routingPromptTokens,
@@ -5619,8 +5638,8 @@ chat.openapi(completions, async (c) => {
 			if (anthropicSafeguards) {
 				await rejectUnsupportedSafeguards();
 			}
-			if (max_price) {
-				await rejectMaxPrice();
+			if (excludedByPrice) {
+				await rejectRoute(maxPriceRejection);
 			}
 			// A dynamic route must never silently fall back to the hardcoded
 			// default model — fail with the route's resolved target instead.
@@ -5653,6 +5672,13 @@ chat.openapi(completions, async (c) => {
 					message:
 						"No non-reasoning models are available for auto routing. Remove no_reasoning parameter or use a specific model.",
 				});
+			}
+			if (max_price) {
+				await rejectRoute(
+					unavailableRoute(
+						"No available provider could be found for auto routing.",
+					),
+				);
 			}
 			// Default fallback if no suitable model is found - use cheapest allowed model
 			usedInternalModel = "claude-haiku-4-5";
@@ -5777,7 +5803,21 @@ chat.openapi(completions, async (c) => {
 				)
 			: concrete;
 	};
-	if (max_price) {
+	const admitPricedProviders = (candidates: ProviderModelMapping[]) => {
+		const affordable = pricedRegionalMappings(candidates);
+		if (max_price) {
+			recordPreRoutingDrops(
+				candidates,
+				affordable,
+				"token price unknown, variable or above max_price",
+				"max_price",
+			);
+			iamFilteredModelProviders = affordable;
+			allModelProviders = affordable;
+		}
+		return affordable;
+	};
+	if (max_price && usedProvider) {
 		const candidates =
 			requestedProvider === "custom"
 				? customPricingMapping
@@ -5786,27 +5826,16 @@ chat.openapi(completions, async (c) => {
 				: expandedIamFilteredModelProviders.filter(
 						(p) => !requestedRegion || p.region === requestedRegion,
 					);
-		const affordable = pricedRegionalMappings(candidates);
+		const affordable = admitPricedProviders(candidates);
 		if (
-			!affordable.length ||
-			(usedProvider &&
-				!affordable.some(
-					(p) =>
-						p.providerId === usedProvider &&
-						(!usedRegion || p.region === usedRegion),
-				))
+			!affordable.some(
+				(p) =>
+					p.providerId === usedProvider &&
+					(!usedRegion || p.region === usedRegion),
+			)
 		) {
-			await rejectMaxPrice();
+			await rejectRoute(maxPriceRejection);
 		}
-		recordPreRoutingDrops(
-			candidates,
-			affordable,
-			"token price unknown, variable or above max_price",
-			"max_price",
-		);
-		// Keep concrete mappings for retries: a region-less root would re-expand excluded regions.
-		iamFilteredModelProviders = affordable;
-		allModelProviders = affordable;
 	}
 
 	// Peek before region selection pins the session, or a new session could bypass a soft limit.
@@ -5911,29 +5940,40 @@ chat.openapi(completions, async (c) => {
 					message: `Region '${lockedRegion}' for provider ${usedProvider} does not offer cached input pricing for model ${modelInfo.id}. Coding plans require providers with prompt caching support; choose another region.`,
 				});
 			}
+			const regionEligibility = {
+				allProviderVariants: modelInfo.providers,
+				providerLockedRegions,
+				webSearchTool,
+				responseFormatType: response_format?.type,
+				hasImages,
+				hasAudio,
+				audioFormats,
+				hasDocuments,
+				hasAssistantPrefill,
+				toolChoice: tool_choice,
+				maxTokens: max_tokens,
+				reasoningEffort: reasoning_effort,
+				reasoningPinnedProvider: reasoningPin?.provider,
+				n,
+				stream,
+			};
 			const eligibleMappings = filterEligibleModelProviders(
 				sameProviderRoutingMappings,
-				{
-					allProviderVariants: modelInfo.providers,
-					providerLockedRegions,
-					webSearchTool,
-					responseFormatType: response_format?.type,
-					hasImages,
-					hasAudio,
-					audioFormats,
-					hasDocuments,
-					hasAssistantPrefill,
-					toolChoice: tool_choice,
-					maxTokens: max_tokens,
-					reasoningEffort: reasoning_effort,
-					reasoningPinnedProvider: reasoningPin?.provider,
-					n,
-					stream,
-				},
+				regionEligibility,
 			);
-
 			if (max_price && !eligibleMappings.length) {
-				await rejectMaxPrice();
+				const uncapped = preferConcreteRegionalMappings(
+					expandedIamFilteredModelProviders.filter(
+						(p) => p.providerId === usedProvider,
+					),
+				);
+				await rejectRoute(
+					filterEligibleModelProviders(uncapped, regionEligibility).length
+						? maxPriceRejection
+						: unavailableRoute(
+								`No eligible region for provider ${usedProvider} supports this request for model ${modelInfo.id}.`,
+							),
+				);
 			}
 			if (eligibleMappings.length > 0) {
 				let selectedMapping = eligibleMappings[0];
@@ -6409,6 +6449,7 @@ chat.openapi(completions, async (c) => {
 								modelWithPricing,
 								{
 									...selectionMetrics,
+									sessionProviderStore: createSessionStore(modelWithPricing.id),
 									isStreaming: stream,
 									promptTokens: routingPromptTokens,
 									session: sessionStickyEnabled,
@@ -6610,12 +6651,14 @@ chat.openapi(completions, async (c) => {
 			const providerLockedRegions = buildProviderLockedRegions(providerKeys);
 
 			// Filter model providers to only those eligible for this request
-			const preparedModelProviders = pricedRegionalMappings(
-				applyPinnedDefaultRegions(expandedIamFilteredModelProviders, {
+			const regionalProviders = applyPinnedDefaultRegions(
+				expandedIamFilteredModelProviders,
+				{
 					explicitLocks: providerLockedRegions,
 					requestedRegion,
-				}),
+				},
 			);
+			const pricedProviders = admitPricedProviders(regionalProviders);
 			const eligibilityOptions = {
 				allProviderVariants: modelInfo.providers,
 				availableProviders,
@@ -6639,7 +6682,7 @@ chat.openapi(completions, async (c) => {
 			const filteredOutProvidersDirect: FilteredProvider[] = [];
 			const effortDemotedProviders: ProviderModelMapping[] = [];
 			const eligibleModelProviders = filterEligibleModelProviders(
-				preparedModelProviders,
+				pricedProviders,
 				{ ...eligibilityOptions, n, stream },
 				filteredOutProvidersDirect,
 				effortDemotedProviders,
@@ -6657,8 +6700,18 @@ chat.openapi(completions, async (c) => {
 			);
 
 			if (availableModelProviders.length === 0) {
-				if (max_price) {
-					await rejectMaxPrice();
+				const preparedModelProviders = max_price
+					? preferConcreteRegionalMappings(regionalProviders)
+					: pricedProviders;
+				if (
+					pricedProviders.length < preparedModelProviders.length &&
+					filterEligibleModelProviders(preparedModelProviders, {
+						...eligibilityOptions,
+						n,
+						stream,
+					}).length > 0
+				) {
+					await rejectRoute(maxPriceRejection);
 				}
 				const audience =
 					project.mode === "api-keys" ? "configured" : "available";
@@ -6836,6 +6889,7 @@ chat.openapi(completions, async (c) => {
 						modelWithPricing,
 						{
 							...selectionMetrics,
+							sessionProviderStore: createSessionStore(modelWithPricing.id),
 							isStreaming: stream,
 							promptTokens: routingPromptTokens,
 							session: sessionStickyEnabled,
@@ -6876,7 +6930,9 @@ chat.openapi(completions, async (c) => {
 						hysteresisSelectionReason !== "random-exploration" &&
 						routingCfg.sticky.enabled &&
 						!max_price &&
-						!selectionMetrics.preferredRoutes?.size &&
+						!cheapestResult.metadata.providerScores.some(
+							(score) => score.meetsPerformanceTargets,
+						) &&
 						!sessionStickyEnabled &&
 						!reasoningPinApplied
 					) {
@@ -7121,7 +7177,10 @@ chat.openapi(completions, async (c) => {
 				providerId: provider.providerId,
 				region: provider.region,
 			}));
-			selectionMetrics = await getSelectionMetrics(metricsCombinations);
+			selectionMetrics = await getSelectionMetrics(
+				metricsCombinations,
+				!directProviderRegionWasExplicit,
+			);
 		}
 
 		const weightedScores =
@@ -7302,15 +7361,17 @@ chat.openapi(completions, async (c) => {
 			(matches.every((mapping) => !mapping.region) ? matches[0] : undefined);
 		const billable =
 			override ?? getProviderMappingForModel(modelInfo.id, provider, region);
-		const priced =
-			billable &&
-			priceWithinCeiling(
+		if (
+			!admitted ||
+			!billable ||
+			billable.providerId !== provider ||
+			!priceWithinCeiling(
 				billable,
 				modelInfo.id,
 				max_price,
 				requestedServiceTier,
-			);
-		if (!admitted || !priced || priced.providerId !== provider) {
+			)
+		) {
 			return maxPriceRejection;
 		}
 		const access = await validateRequestModelAccess({
@@ -7322,7 +7383,7 @@ chat.openapi(completions, async (c) => {
 			requestedModelAlias,
 			customProviderName:
 				provider === "custom" ? customProviderName : undefined,
-			activeModelInfo: { ...modelInfo, providers: [priced] },
+			activeModelInfo: { ...modelInfo, providers: [billable] },
 			clientIp,
 			iamRules,
 			smartRouting:
@@ -7345,7 +7406,7 @@ chat.openapi(completions, async (c) => {
 	) => {
 		const rejection = await getRoutePriceRejection(...args);
 		if (rejection) {
-			await rejectMaxPrice(rejection);
+			await rejectRoute(rejection);
 		}
 	};
 	if (max_price) {
@@ -10089,6 +10150,23 @@ chat.openapi(completions, async (c) => {
 		return true;
 	}
 
+	let sameKeyRetryCount = 0;
+	async function retryCurrentProvider(
+		ctx: Awaited<ReturnType<typeof resolveProviderContext>> | null,
+		provider: string,
+	) {
+		if (ctx) {
+			return await applyResolvedProviderContext(ctx);
+		}
+		await sameKeyRetryDelay(++sameKeyRetryCount);
+		retryRejection = await getRoutePriceRejection(
+			provider,
+			usedRegion,
+			customPricingMapping,
+		);
+		return !retryRejection;
+	}
+
 	async function tryApplyFallback(
 		...args: Parameters<typeof resolveProviderContextForRetry>
 	) {
@@ -10707,7 +10785,6 @@ chat.openapi(completions, async (c) => {
 					...buildFinalResponseMetadata(discount),
 				});
 				const failedProviderIds = new Set<string>();
-				let sameKeyRetryCount = 0;
 				let res: Response | undefined;
 				for (
 					let retryAttempt = 0;
@@ -11073,23 +11150,19 @@ chat.openapi(completions, async (c) => {
 								retriedByLogId: willRetryRequest ? finalLogId : null,
 							});
 
-							if (willRetrySameProvider && sameProviderRetryContext) {
+							if (willRetrySameProvider || willRetrySameKey) {
 								if (
-									!(await applyResolvedProviderContext(
+									await retryCurrentProvider(
 										sameProviderRetryContext,
-									))
+										usedProvider,
+									)
 								) {
+									retryAttempt--;
+									continue;
+								}
+								if (!willRetryTimeout) {
 									break;
 								}
-								retryAttempt--;
-								continue;
-							}
-
-							if (willRetrySameKey) {
-								sameKeyRetryCount++;
-								await sameKeyRetryDelay(sameKeyRetryCount);
-								retryAttempt--;
-								continue;
 							}
 
 							if (willRetryTimeout) {
@@ -11296,23 +11369,19 @@ chat.openapi(completions, async (c) => {
 								);
 							}
 
-							if (willRetrySameProvider && sameProviderRetryContext) {
+							if (willRetrySameProvider || willRetrySameKey) {
 								if (
-									!(await applyResolvedProviderContext(
+									await retryCurrentProvider(
 										sameProviderRetryContext,
-									))
+										usedProvider,
+									)
 								) {
+									retryAttempt--;
+									continue;
+								}
+								if (!willRetryFetch) {
 									break;
 								}
-								retryAttempt--;
-								continue;
-							}
-
-							if (willRetrySameKey) {
-								sameKeyRetryCount++;
-								await sameKeyRetryDelay(sameKeyRetryCount);
-								retryAttempt--;
-								continue;
 							}
 
 							if (willRetryFetch) {
@@ -11643,21 +11712,19 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
-						if (willRetrySameProvider && sameProviderRetryContext) {
+						if (willRetrySameProvider || willRetrySameKey) {
 							if (
-								!(await applyResolvedProviderContext(sameProviderRetryContext))
+								await retryCurrentProvider(
+									sameProviderRetryContext,
+									usedProvider,
+								)
 							) {
+								retryAttempt--;
+								continue;
+							}
+							if (!willRetryHttpError) {
 								break;
 							}
-							retryAttempt--;
-							continue;
-						}
-
-						if (willRetrySameKey) {
-							sameKeyRetryCount++;
-							await sameKeyRetryDelay(sameKeyRetryCount);
-							retryAttempt--;
-							continue;
 						}
 
 						if (willRetryHttpError) {
@@ -11964,21 +12031,19 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
-						if (willRetrySameProvider && sameProviderRetryContext) {
+						if (willRetrySameProvider || willRetrySameKey) {
 							if (
-								!(await applyResolvedProviderContext(sameProviderRetryContext))
+								await retryCurrentProvider(
+									sameProviderRetryContext,
+									usedProvider,
+								)
 							) {
+								retryAttempt--;
+								continue;
+							}
+							if (!willRetryStreamingError) {
 								break;
 							}
-							retryAttempt--;
-							continue;
-						}
-
-						if (willRetrySameKey) {
-							sameKeyRetryCount++;
-							await sameKeyRetryDelay(sameKeyRetryCount);
-							retryAttempt--;
-							continue;
 						}
 
 						if (willRetryStreamingError) {
@@ -14791,7 +14856,7 @@ chat.openapi(completions, async (c) => {
 								},
 								requestedServiceTier,
 								duration,
-								completionTokens,
+								completionTokens ?? calculatedCompletionTokens,
 								timeToFirstToken,
 								timeToFirstReasoningToken,
 							),
@@ -15176,7 +15241,6 @@ chat.openapi(completions, async (c) => {
 	// --- Retry loop for provider fallback ---
 	const routingAttempts: RoutingAttempt[] = [];
 	const failedProviderIds = new Set<string>();
-	let sameKeyRetryCount = 0;
 	let canceled = false;
 	let fetchError: Error | null = null;
 	let isTimeoutFetchError = false;
@@ -15571,19 +15635,16 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 
-			if (willRetrySameProvider && sameProviderRetryContext) {
-				if (!(await applyResolvedProviderContext(sameProviderRetryContext))) {
+			if (willRetrySameProvider || willRetrySameKey) {
+				if (
+					await retryCurrentProvider(sameProviderRetryContext, usedProvider)
+				) {
+					retryAttempt--;
+					continue;
+				}
+				if (!willRetryFetchNonStreaming) {
 					break;
 				}
-				retryAttempt--;
-				continue;
-			}
-
-			if (willRetrySameKey) {
-				sameKeyRetryCount++;
-				await sameKeyRetryDelay(sameKeyRetryCount);
-				retryAttempt--;
-				continue;
 			}
 
 			if (willRetryFetchNonStreaming) {
@@ -15929,19 +15990,16 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 
-			if (willRetrySameProvider && sameProviderRetryContext) {
-				if (!(await applyResolvedProviderContext(sameProviderRetryContext))) {
+			if (willRetrySameProvider || willRetrySameKey) {
+				if (
+					await retryCurrentProvider(sameProviderRetryContext, usedProvider)
+				) {
+					retryAttempt--;
+					continue;
+				}
+				if (!willRetryHttpNonStreaming) {
 					break;
 				}
-				retryAttempt--;
-				continue;
-			}
-
-			if (willRetrySameKey) {
-				sameKeyRetryCount++;
-				await sameKeyRetryDelay(sameKeyRetryCount);
-				retryAttempt--;
-				continue;
 			}
 
 			if (willRetryHttpNonStreaming) {
@@ -16061,7 +16119,7 @@ chat.openapi(completions, async (c) => {
 	} // End of retry for loop
 
 	if (retryRejection) {
-		await rejectMaxPrice(retryRejection);
+		await rejectRoute(retryRejection);
 	}
 
 	// Add the final attempt (successful or last failed) to routing
@@ -17072,7 +17130,7 @@ chat.openapi(completions, async (c) => {
 				},
 				requestedServiceTier,
 				duration,
-				completionTokens,
+				completionTokens ?? calculatedCompletionTokens,
 			),
 		);
 	}
