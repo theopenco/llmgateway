@@ -247,6 +247,8 @@ function getDefaultVideoProviderBaseUrl(providerId: Provider): string | null {
 			return "https://api.minimax.io";
 		case "alibaba":
 			return "https://dashscope-intl.aliyuncs.com";
+		case "meta":
+			return "https://api.meta.ai";
 		default:
 			return null;
 	}

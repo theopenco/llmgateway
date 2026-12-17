@@ -291,6 +291,34 @@ const SUPPORTED_VIDEO_SIZES = {
 		resolution: "720p",
 		orientation: "portrait",
 	},
+	"960x720": {
+		size: "960x720",
+		width: 960,
+		height: 720,
+		resolution: "720p",
+		orientation: "landscape",
+	},
+	"720x720": {
+		size: "720x720",
+		width: 720,
+		height: 720,
+		resolution: "720p",
+		orientation: "square",
+	},
+	"720x960": {
+		size: "720x960",
+		width: 720,
+		height: 960,
+		resolution: "720p",
+		orientation: "portrait",
+	},
+	"1680x720": {
+		size: "1680x720",
+		width: 1680,
+		height: 720,
+		resolution: "720p",
+		orientation: "landscape",
+	},
 	"1366x768": {
 		size: "1366x768",
 		width: 1366,
@@ -497,6 +525,7 @@ const videoImageInputSchema = z
 const SEEDANCE_2_MAX_REFERENCE_IMAGES = 9;
 const DEFAULT_MAX_REFERENCE_IMAGES = 3;
 const ALIBABA_WAN3_MAX_REFERENCE_IMAGES = 10;
+const META_MAX_REFERENCE_IMAGES = 20;
 // Seedance 2.5 takes 30 reference images and 10 videos and 10 audio clips.
 // Per-provider checks enforce lower limits.
 const MAX_REFERENCE_IMAGES = 30;
@@ -659,7 +688,7 @@ const createVideoRequestSchema = z
 		image: videoImageInputSchema.optional(),
 		reference_images: videoReferenceImagesSchema.optional().openapi({
 			description:
-				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 accepts up to 30, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
+				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 accepts up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
 			example: [
 				{
 					image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
@@ -1748,6 +1777,25 @@ function getVideoProviderConstraintReasons(
 		return reasons;
 	}
 
+	if (provider.providerId === "meta") {
+		if (inputMode === "frames") {
+			reasons.push(
+				"frame inputs are unsupported on meta; pass images as reference_images",
+			);
+		}
+		if (referenceVideoCount > 0 || referenceAudioCount > 0) {
+			reasons.push("reference videos and audio are unsupported on meta");
+		}
+		const maxReferenceImages =
+			provider.maxInputImages ?? META_MAX_REFERENCE_IMAGES;
+		if (inputMode === "reference" && inputImageCount > maxReferenceImages) {
+			reasons.push(
+				`${modelId} supports at most ${maxReferenceImages} reference images`,
+			);
+		}
+		return reasons;
+	}
+
 	if (isGoogleAiStudioVideoProvider(provider.providerId)) {
 		if (referenceAudioCount > 0) {
 			reasons.push("reference audio is unsupported on google-ai-studio");
@@ -2177,6 +2225,8 @@ function getDefaultVideoProviderBaseUrl(providerId: Provider): string | null {
 			return "https://api.minimax.io";
 		case "alibaba":
 			return "https://dashscope-intl.aliyuncs.com";
+		case "meta":
+			return "https://api.meta.ai";
 		default:
 			return null;
 	}
@@ -3520,6 +3570,7 @@ function shouldProxyDirectUpstreamVideoContent(job: VideoJobRecord): boolean {
 		job.usedProvider === "openai" ||
 		job.usedProvider === "minimax" ||
 		job.usedProvider === "xai" ||
+		job.usedProvider === "meta" ||
 		getGoogleAiStudioVideoFileNameFromJob(job) !== null
 	);
 }
@@ -5370,6 +5421,68 @@ function toDataUrl(image: ProcessedVideoImageInput): string {
 	return `data:${image.mimeType};base64,${image.bytesBase64Encoded}`;
 }
 
+// Muse Video takes duration/ratio (it 400s on seconds/size) and always renders audio.
+async function createMetaVideoJob(
+	providerContext: ProviderContext,
+	providerMapping: ProviderModelMapping,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	processedReferenceImages: ProcessedVideoImageInput[],
+): Promise<{
+	upstreamId: string;
+	upstreamRequest: Record<string, unknown>;
+	upstreamResponse: Record<string, unknown>;
+}> {
+	const upstreamModelName = providerMapping.externalId;
+	const upstreamRequest: Record<string, unknown> = {
+		model: upstreamModelName,
+		prompt,
+		duration: durationSeconds,
+		ratio: getClosestVideoRatio(videoSize.width, videoSize.height),
+		resolution: videoSize.resolution,
+	};
+	if (processedReferenceImages.length > 0) {
+		upstreamRequest.reference_images = processedReferenceImages.map(
+			(image) => ({ image_url: toDataUrl(image) }),
+		);
+	}
+
+	const rawResponse = await fetchUpstreamJson(
+		joinUrl(providerContext.baseUrl, "/v1/videos"),
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				...getProviderHeaders("meta", providerContext.token, {
+					requestId: providerContext.requestId,
+				}),
+			},
+			body: JSON.stringify(upstreamRequest),
+		},
+		providerContext,
+	);
+	const upstreamResponse = addRequestedVideoMetadata(
+		{
+			...rawResponse,
+			model: upstreamModelName,
+			seconds:
+				typeof rawResponse.seconds === "string"
+					? rawResponse.seconds
+					: String(durationSeconds),
+		},
+		videoSize,
+	);
+	const upstreamId = extractUpstreamVideoId(upstreamResponse);
+	if (!upstreamId) {
+		throw new HTTPException(502, {
+			message: "Meta video response did not include an id",
+		});
+	}
+
+	return { upstreamId, upstreamRequest, upstreamResponse };
+}
+
 function buildAlibabaWan3VideoRequest(
 	upstreamModelName: string,
 	videoSize: VideoSizeConfig,
@@ -5756,6 +5869,15 @@ async function createUpstreamVideoJob(
 				includeAudio,
 				processedFirstFrame,
 				processedLastFrame,
+				processedReferenceImages,
+			);
+		case "meta":
+			return await createMetaVideoJob(
+				providerContext,
+				providerMapping,
+				videoSize,
+				prompt,
+				durationSeconds,
 				processedReferenceImages,
 			);
 		case "google-ai-studio":
