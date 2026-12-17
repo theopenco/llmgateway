@@ -48,6 +48,8 @@ export const metaModels = [
 			{
 				providerId: "meta",
 				externalId: "muse-video-2.0",
+				supportsVideoStartFrame: false,
+				supportsVideoEndFrame: false,
 				maxInputImages: 20,
 				inputPrice: "0",
 				outputPrice: "0",
