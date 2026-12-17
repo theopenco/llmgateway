@@ -38,6 +38,7 @@ const EXPOSED_RESPONSE_HEADERS = [
 	"X-RateLimit-Reset",
 	"x-request-id",
 	"x-llmgateway-cache",
+	"x-llmgateway-context-dropped-messages",
 	"x-llmgateway-prompt-id",
 	"x-llmgateway-prompt-version",
 	"x-llmgateway-prompt-label",

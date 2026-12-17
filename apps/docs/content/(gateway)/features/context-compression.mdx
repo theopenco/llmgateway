@@ -32,9 +32,9 @@ The `x-llmgateway-context-dropped-messages` response header counts removed messa
 ## Budget and limits
 
 - Omit `max_context_tokens` to use the deployment's context window. Setting it can only lower that window. The limit includes input and output.
-- Set `max_tokens` to reserve reply space. If omitted, the gateway sends the smallest of 4,096 tokens, one quarter of the window and the deployment's output limit. Provider-specific minimums can raise the effective reservation.
-- The gateway budgets one token per UTF-8 byte of serialized text, including tool arguments, definitions and response schemas, plus room for formatting. This conservative ceiling can discard more history than a provider tokenizer would. It is not used for billing. The gateway checks the prepared request and effective output limit again before sending it, including on retries.
-- The validated request can be up to 8 MiB. Supply at least one user message, at most 8,192 messages and up to 128 function tools. Each group of up to 128 parallel calls needs one adjacent result per call ID. Media, native content blocks, hosted tools and web search are unsupported.
+- Only `max_tokens` can reserve reply space. The plugin rejects `max_completion_tokens` and `max_output_tokens`. If omitted, the gateway sends the smallest of 4,096 tokens, one quarter of the window and the deployment's output limit. Provider-specific minimums can raise the effective reservation.
+- The gateway budgets one token per UTF-8 byte of serialized text, including tool arguments, definitions and response schemas, plus room for formatting. This conservative ceiling can discard more history than a provider tokenizer would. It is not used for billing. The gateway drops additional complete turns if provider formatting or a higher output minimum needs more space. It checks the prepared request and effective output limit on every retry.
+- The validated request can be up to 8 MiB with at most 128 levels of nested JSON objects and arrays. Supply at least one user message, at most 8,192 messages and up to 128 function tools. Each group of up to 128 parallel calls needs one adjacent result per call ID. Media, native content blocks, hosted tools and web search are unsupported.
 
 If the required content and output cannot fit, the deployment has no known window or the input is unsupported, the request fails with HTTP 400 rather than silently cutting the latest turn. Reduce `max_tokens`, shorten the required content or choose a [model with a larger window](https://llmgateway.io/models).
 

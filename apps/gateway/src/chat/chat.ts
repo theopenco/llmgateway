@@ -379,6 +379,7 @@ import {
 	compressionWindow,
 	fitChatContext,
 	preparedContextFits,
+	refitPreparedContext,
 } from "./tools/context-compression.js";
 import { convertImagesToBase64 } from "./tools/convert-images-to-base64.js";
 import { countInputImages } from "./tools/count-input-images.js";
@@ -2369,20 +2370,25 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	// Detect whether the caller marked any content with `cache_control` for an
-	// explicit-cache flow. Providers with a split read rate (e.g., Alibaba: 10%
-	// explicit vs. 20% implicit) consume this flag in calculateCosts to bill
-	// cached read tokens at the right rate.
-	const explicitCacheUsed = messages.some(
-		(m) =>
-			Array.isArray(m.content) &&
-			m.content.some(
-				(part) =>
-					part &&
-					typeof part === "object" &&
-					(part as { cache_control?: unknown }).cache_control !== undefined,
-			),
-	);
+	function hasExplicitCacheMarker(
+		body: ProviderRequestBody | FormData | { messages: typeof messages },
+	) {
+		return (
+			"messages" in body &&
+			body.messages.some(
+				(m) =>
+					Array.isArray(m.content) &&
+					m.content.some(
+						(part: unknown) =>
+							part !== null &&
+							typeof part === "object" &&
+							"cache_control" in part &&
+							part.cache_control !== undefined,
+					),
+			)
+		);
+	}
+	let explicitCacheUsed = hasExplicitCacheMarker({ messages });
 
 	// Extract reasoning.effort and reasoning.max_tokens for unified reasoning configuration
 	const reasoning_object_effort = validationResult.data.reasoning?.effort;
@@ -9625,54 +9631,76 @@ chat.openapi(completions, async (c) => {
 
 	let requestBody: ProviderRequestBody | FormData;
 	try {
-		requestBody = await prepareRequestBody(
-			transportProvider,
-			usedInternalModel,
-			usedRegion ?? null,
-			upstreamModelName,
-			initialReplay.messages as BaseMessage[],
-			effectiveStream,
-			temperature,
-			max_tokens,
-			top_p,
-			frequency_penalty,
-			presence_penalty,
-			response_format,
-			tools,
-			tool_choice,
-			reasoning_effort,
-			supportsReasoning,
-			process.env.NODE_ENV === "production",
-			maxImageSizeMB,
-			userPlan,
-			sensitive_word_check,
-			image_config,
-			effort,
-			isImageGeneration,
-			webSearchTool ?? cachedOnlyWebSearchTool,
-			reasoning_max_tokens,
-			useResponsesApi,
-			prompt_cache_key,
-			prompt_cache_retention,
-			providerCacheControlMode,
-			n,
-			initialForwardedServiceTier,
-			verbosity,
-			prompt_cache_options,
-			sessionId,
-			reasoning_context,
-			providerKey
-				? undefined
-				: forwardedSafetyIdentifier(managedKey, organizationSafetyIdentifier),
-			getUsedProviderMapping(),
-			reasoning_mode,
-			providerCacheAutoTtl,
-			parallel_tool_calls,
-			usedWebSearchFormat(),
-			providerKey?.forwardCacheControl,
-			stop,
-			seed,
-		);
+		const prepare = (candidate: typeof messages) =>
+			prepareRequestBody(
+				transportProvider,
+				usedInternalModel,
+				usedRegion ?? null,
+				upstreamModelName,
+				candidate as BaseMessage[],
+				effectiveStream,
+				temperature,
+				max_tokens,
+				top_p,
+				frequency_penalty,
+				presence_penalty,
+				response_format,
+				tools,
+				tool_choice,
+				reasoning_effort,
+				supportsReasoning,
+				process.env.NODE_ENV === "production",
+				maxImageSizeMB,
+				userPlan,
+				sensitive_word_check,
+				image_config,
+				effort,
+				isImageGeneration,
+				webSearchTool ?? cachedOnlyWebSearchTool,
+				reasoning_max_tokens,
+				useResponsesApi,
+				prompt_cache_key,
+				prompt_cache_retention,
+				providerCacheControlMode,
+				n,
+				initialForwardedServiceTier,
+				verbosity,
+				prompt_cache_options,
+				sessionId,
+				reasoning_context,
+				providerKey
+					? undefined
+					: forwardedSafetyIdentifier(managedKey, organizationSafetyIdentifier),
+				getUsedProviderMapping(),
+				reasoning_mode,
+				providerCacheAutoTtl,
+				parallel_tool_calls,
+				usedWebSearchFormat(),
+				providerKey?.forwardCacheControl,
+				stop,
+				seed,
+			);
+		requestBody = await prepare(initialReplay.messages);
+		if (
+			contextWindow !== undefined &&
+			!preparedContextFits(requestBody, getUsedProviderMapping(), contextWindow)
+		) {
+			const fitted = await refitPreparedContext(
+				initialReplay.messages,
+				prepare,
+				getUsedProviderMapping(),
+				contextWindow,
+			);
+			if (!fitted) {
+				return await rejectCompression(
+					"The prepared request and effective output limit must fit the context window.",
+				);
+			}
+			messages = fitted.retain(messages);
+			thinkingReplay.messages = fitted.retain(thinkingReplay.messages);
+			initialReplay.messages = fitted.retain(initialReplay.messages);
+			requestBody = fitted.body;
+		}
 	} catch (e) {
 		// Surface typed pre-upstream input errors in the activity feed as a
 		// client_error. Without this, app.onError returns a 400 but no log row
@@ -9784,14 +9812,8 @@ chat.openapi(completions, async (c) => {
 	// OpenAI/Azure edits flow.
 	url = resolveImageEditUrl(url, usedProvider, requestBody, isImageGeneration);
 
+	explicitCacheUsed = hasExplicitCacheMarker(requestBody);
 	if (contextWindow !== undefined) {
-		if (
-			!preparedContextFits(requestBody, getUsedProviderMapping(), contextWindow)
-		) {
-			await rejectCompression(
-				"The prepared request and effective output limit must fit the context window.",
-			);
-		}
 		c.header(
 			"x-llmgateway-context-dropped-messages",
 			String(originalMessageCount - messages.length),
@@ -9967,6 +9989,7 @@ chat.openapi(completions, async (c) => {
 		envVarName = ctx.envVarName;
 		url = ctx.url;
 		requestBody = ctx.requestBody;
+		explicitCacheUsed = hasExplicitCacheMarker(requestBody);
 		useResponsesApi = ctx.useResponsesApi;
 		requestCanBeCanceled = ctx.requestCanBeCanceled;
 		isImageGeneration = ctx.isImageGeneration;

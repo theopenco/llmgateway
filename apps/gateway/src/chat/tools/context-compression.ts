@@ -150,6 +150,38 @@ export function fitChatContext(
 		: messages.filter((message, i) => i >= start || instruction(message));
 }
 
+export async function refitPreparedContext(
+	messages: Message[],
+	prepare: (candidate: Message[]) => Promise<ProviderRequestBody | FormData>,
+	mapping: ProviderModelMapping | undefined,
+	limit: number,
+) {
+	let low =
+		messages.find((message) => !instruction(message))?.role === "user" ? 2 : 1;
+	let high = messages.filter((message) => message.role === "user").length;
+	let best;
+	while (low <= high) {
+		const firstTurn = Math.floor((low + high) / 2);
+		const retain = (history: Message[]) => {
+			let turn = 0;
+			return history.filter((message) => {
+				if (message.role === "user") {
+					turn++;
+				}
+				return turn >= firstTurn || instruction(message);
+			});
+		};
+		const body = await prepare(retain(messages));
+		if (preparedContextFits(body, mapping, limit)) {
+			best = { body, retain };
+			high = firstTurn - 1;
+		} else {
+			low = firstTurn + 1;
+		}
+	}
+	return best;
+}
+
 interface OutputLimits {
 	max_tokens?: number;
 	max_completion_tokens?: number;

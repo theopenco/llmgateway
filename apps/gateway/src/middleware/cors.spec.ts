@@ -268,6 +268,7 @@ describe("corsMiddleware", () => {
 			.map((header) => header.trim().toLowerCase());
 		for (const header of [
 			"x-request-id",
+			"x-llmgateway-context-dropped-messages",
 			"x-llmgateway-prompt-id",
 			"x-llmgateway-prompt-version",
 			"x-llmgateway-prompt-label",

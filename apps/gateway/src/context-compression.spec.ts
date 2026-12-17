@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import * as actions from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -52,14 +52,24 @@ describe("chat context-compression plugin", () => {
 	const authorizations: Array<string | null> = [];
 	let failFirstCredential = false;
 
-	test("does not restore discarded history when retrying another key", async () => {
+	async function addProvider(provider: "openai" | "anthropic" | "alibaba") {
 		await db.insert(tables.providerKey).values({
 			id: "retry-key",
-			...encryptProviderKeyForStorage("test-retry", "retry-key", "org-id"),
-			provider: "openai",
+			...actions.encryptProviderKeyForStorage(
+				"test-retry",
+				"retry-key",
+				"org-id",
+			),
+			provider,
+			options:
+				provider === "alibaba" ? { alibaba_region: "singapore" } : undefined,
 			organizationId: "org-id",
 			baseUrl: harness.mockServerUrl,
 		});
+	}
+
+	test("does not restore discarded history when retrying another key", async () => {
+		await addProvider("openai");
 		failFirstCredential = true;
 		const res = await chat({
 			model: "gpt-4o-mini",
@@ -91,7 +101,11 @@ describe("chat context-compression plugin", () => {
 		});
 		await db.insert(tables.providerKey).values({
 			id: "provider-key-id",
-			...encryptProviderKeyForStorage("test-key", "provider-key-id", "org-id"),
+			...actions.encryptProviderKeyForStorage(
+				"test-key",
+				"provider-key-id",
+				"org-id",
+			),
 			provider: "openai",
 			organizationId: "org-id",
 			baseUrl: harness.mockServerUrl,
@@ -102,7 +116,10 @@ describe("chat context-compression plugin", () => {
 			if (!url.startsWith(`${harness.mockServerUrl}/`)) {
 				throw new Error("Unexpected outbound request");
 			}
-			attempts.push(JSON.parse(String(init?.body)));
+			const attempt: (typeof attempts)[number] & { model: string } = JSON.parse(
+				String(init?.body),
+			);
+			attempts.push(attempt);
 			const authorization = new Headers(init?.headers).get("authorization");
 			authorizations.push(authorization);
 			if (failFirstCredential && authorization === authorizations[0]) {
@@ -113,11 +130,160 @@ describe("chat context-compression plugin", () => {
 					{ status: 500 },
 				);
 			}
+			if (attempt.model === "qwen-plus") {
+				return Response.json({
+					id: "chatcmpl-cache",
+					model: "qwen-plus",
+					choices: [
+						{
+							index: 0,
+							message: { role: "assistant", content: "Hi" },
+							finish_reason: "stop",
+						},
+					],
+					usage: {
+						prompt_tokens: 1200,
+						completion_tokens: 1,
+						total_tokens: 1201,
+						prompt_tokens_details: { cached_tokens: 1000 },
+					},
+				});
+			}
 			return await originalFetch(input, init);
 		});
 	});
 
 	afterEach(() => vi.restoreAllMocks());
+
+	test.each([false, true])(
+		"fits complete Anthropic turns after framing (thinking=%s)",
+		async (thinking) => {
+			await addProvider("anthropic");
+			const messages = Array.from({ length: 61 }, (_, i) => ({
+				role: i % 2 ? "assistant" : "user",
+				content: String(i).padStart(100, "x"),
+			}));
+			const res = await chat({
+				model: "anthropic/claude-sonnet-4-6",
+				messages,
+				plugins: [{ ...plugin, max_context_tokens: 8192 }],
+				max_tokens: 1024,
+				reasoning_effort: thinking ? "high" : undefined,
+			});
+			expect(res.status).toBe(200);
+			expect(attempts).toHaveLength(1);
+			const attempt = attempts[0];
+			const dropped = Number(res.headers.get(droppedHeader));
+			expect(dropped).toBeGreaterThan(0);
+			expect(dropped % 2).toBe(0);
+			expect(attempt.messages.length).toBeGreaterThan(1);
+			expect(attempt.messages).toMatchObject(
+				messages
+					.slice(dropped)
+					.map(({ role, content }) => ({
+						role,
+						content: [{ type: "text", text: content }],
+					})),
+			);
+			expect(attempt.max_tokens).toBe(thinking ? 5000 : 1024);
+			const used =
+				Buffer.byteLength(JSON.stringify(attempt)) + 512 + attempt.max_tokens!;
+			expect(used).toBeLessThanOrEqual(8192);
+			expect(
+				used +
+					Buffer.byteLength(JSON.stringify(attempt.messages.slice(0, 2))) -
+					1,
+			).toBeGreaterThan(8192);
+		},
+	);
+
+	test("rejects when the raised thinking floor leaves no room for the latest turn", async () => {
+		await addProvider("anthropic");
+		const res = await chat({
+			model: "anthropic/claude-sonnet-4-6",
+			messages: [{ ...latest, content: "x".repeat(3000) }],
+			plugins: [{ ...plugin, max_context_tokens: 8192 }],
+			max_tokens: 1024,
+			reasoning_effort: "high",
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain(
+			"prepared request and effective output limit",
+		);
+		expect(attempts).toHaveLength(0);
+	});
+
+	test("does not send an oversized prepared retry", async () => {
+		await addProvider("openai");
+		failFirstCredential = true;
+		const prepare = actions.prepareRequestBody;
+		let oversized = false;
+		vi.spyOn(actions, "prepareRequestBody").mockImplementation(
+			async (...args) => {
+				const body = await prepare(...args);
+				if (!attempts.length || body instanceof FormData) {
+					return body;
+				}
+				oversized = true;
+				return { ...body, model: "x".repeat(8192) };
+			},
+		);
+		const res = await chat({
+			model: "gpt-4o-mini",
+			plugins: [{ ...plugin, max_context_tokens: 8192 }],
+		});
+		expect(oversized).toBe(true);
+		expect(res.status).toBe(500);
+		expect(attempts).toHaveLength(1);
+	});
+
+	test.each([false, true])(
+		"prices cached reads using only forwarded markers (dropped=%s)",
+		async (dropped) => {
+			await addProvider("alibaba");
+			await db
+				.update(tables.project)
+				.set({ providerCacheControlMode: "passthrough" })
+				.where(eq(tables.project.id, "project-id"));
+			const marked = {
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: "x".repeat(dropped ? 8192 : 4096),
+						cache_control: { type: "ephemeral" },
+					},
+				],
+			};
+			const res = await chat({
+				model: "alibaba/qwen-plus",
+				messages: [marked, latest],
+				plugins: [{ ...plugin, max_context_tokens: 8192 }],
+			});
+			expect(res.status).toBe(200);
+			expect(res.headers.get(droppedHeader)).toBe(dropped ? "1" : "0");
+			expect(attempts[0].messages).toMatchObject(
+				dropped ? [latest] : [marked, latest],
+			);
+			expect(
+				(await res.json()).usage.cost_details.cached_input_cost,
+			).toBeCloseTo(dropped ? 0.00008 : 0.00004, 10);
+		},
+	);
+
+	test("bypasses the project response cache on repeated requests", async () => {
+		await db
+			.update(tables.project)
+			.set({ cachingEnabled: true })
+			.where(eq(tables.project.id, "project-id"));
+		for (let i = 0; i < 2; i++) {
+			const res = await chat({});
+			expect(res.status).toBe(200);
+			expect(res.headers.get("x-llmgateway-cache")).not.toBe("HIT");
+			expect(res.headers.get(droppedHeader)).toBe("0");
+		}
+		expect(attempts).toHaveLength(2);
+	});
 
 	test("uses the deployment window, preserves recent turns and leaves reported usage alone", async () => {
 		const old = { role: "user", content: "old ".repeat(33_000) };
@@ -239,31 +405,57 @@ describe("chat context-compression plugin", () => {
 	});
 
 	test("fails closed on unsupported inputs, invalid limits and broken tool groups", async () => {
-		for (const extra of [
-			{ max_tokens: -1 },
-			{ max_tokens: 0.5 },
-			{ plugins: [plugin, plugin] },
-			{ plugins: [{ ...plugin, max_context_tokens: 0 }] },
-			{ messages: [latest, results[0]] },
-			{ messages: [latest, calls, results[0], latest] },
-			{ messages: [latest, calls, results[0], results[0]] },
-			{ web_search: true },
-			{
-				messages: [
-					{
-						role: "user",
-						content: [
-							{
-								type: "image_url",
-								image_url: { url: "https://example.com/image.jpg" },
-							},
-						],
-					},
-				],
-			},
-		]) {
+		const invalidTools =
+			"Every assistant tool call needs exactly one adjacent result";
+		const nested = Array.from({ length: 128 }).reduce<object>(
+			(items) => ({ items }),
+			{},
+		);
+		for (const [extra, expected] of [
+			[{ max_tokens: -1 }, "max_tokens must be a positive integer"],
+			[{ max_tokens: 0.5 }, "max_tokens must be a positive integer"],
+			[{ max_completion_tokens: 42 }, "Use max_tokens"],
+			[{ max_output_tokens: 42 }, "Use max_tokens"],
+			[
+				{
+					tools: [
+						{
+							...weather,
+							function: { ...weather.function, parameters: nested },
+						},
+					],
+				},
+				"deeper than 128 levels",
+			],
+			[{ plugins: [plugin, plugin] }, "Specify the plugin only once"],
+			[
+				{ plugins: [{ ...plugin, max_context_tokens: 0 }] },
+				"Invalid request parameters",
+			],
+			[{ messages: [latest, results[0]] }, invalidTools],
+			[{ messages: [latest, calls, results[0], latest] }, invalidTools],
+			[{ messages: [latest, calls, results[0], results[0]] }, invalidTools],
+			[{ web_search: true }, "Web search is not supported"],
+			[
+				{
+					messages: [
+						{
+							role: "user",
+							content: [
+								{
+									type: "image_url",
+									image_url: { url: "https://example.com/image.jpg" },
+								},
+							],
+						},
+					],
+				},
+				"Only text messages",
+			],
+		] as const) {
 			const res = await chat(extra);
 			expect(res.status).toBe(400);
+			expect((await res.json()).error.message).toContain(expected);
 		}
 		expect(attempts).toHaveLength(0);
 	});
