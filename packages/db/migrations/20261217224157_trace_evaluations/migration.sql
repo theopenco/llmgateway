@@ -27,6 +27,7 @@ CREATE TABLE "evaluation_sample" (
 	"id" text PRIMARY KEY,
 	"experiment_id" text NOT NULL,
 	"created_at" timestamp DEFAULT now() NOT NULL,
+	"next_attempt_at" timestamp DEFAULT now() NOT NULL,
 	"expires_at" timestamp NOT NULL,
 	"created_by" text NOT NULL,
 	"reference_log_id" text NOT NULL,
@@ -42,7 +43,7 @@ CREATE INDEX IF NOT EXISTS "evaluation_dataset_prompt_idx" ON "evaluation_datase
 CREATE INDEX IF NOT EXISTS "evaluation_dataset_expiry_idx" ON "evaluation_dataset" ("expires_at");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "evaluation_experiment_dataset_idx" ON "evaluation_experiment" ("dataset_id","created_at");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "evaluation_experiment_expiry_idx" ON "evaluation_experiment" ("expires_at");--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "evaluation_sample_queue_idx" ON "evaluation_sample" ("status","created_at");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "evaluation_sample_queue_idx" ON "evaluation_sample" ("status","next_attempt_at");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "evaluation_sample_expiry_idx" ON "evaluation_sample" ("expires_at");--> statement-breakpoint
 ALTER TABLE "evaluation_dataset" ADD CONSTRAINT "evaluation_dataset_project_id_project_id_fkey" FOREIGN KEY ("project_id") REFERENCES "project"("id") ON DELETE CASCADE;--> statement-breakpoint
 ALTER TABLE "evaluation_dataset" ADD CONSTRAINT "evaluation_dataset_prompt_id_prompt_id_fkey" FOREIGN KEY ("prompt_id") REFERENCES "prompt"("id") ON DELETE CASCADE;--> statement-breakpoint

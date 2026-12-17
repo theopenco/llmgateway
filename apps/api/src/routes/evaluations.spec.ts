@@ -4,10 +4,11 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import {
+	createEvaluationBatch,
 	deleteExpiredEvaluations,
 	processNextEvaluationSample,
 } from "@llmgateway/actions";
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { getLogRetentionCutoff } from "@llmgateway/shared/log-retention";
 
@@ -40,6 +41,7 @@ function log(
 	return {
 		id,
 		projectId,
+		createdAt: new Date(Date.now() - 1000),
 		organizationId,
 		apiKeyId: "test-key",
 		requestId: `request-${id}`,
@@ -179,6 +181,114 @@ describe("retained trace evaluations", () => {
 		const body = await response.json();
 		return `${path}/experiments/${body.experiment.id}`;
 	}
+
+	test.each([
+		[0.6666666666666667, false],
+		[0.6666666666666665, true],
+	] as const)(
+		"compares repeating F1 drops before rounding at maxDrop %s",
+		async (maxDrop, regressed) => {
+			await db
+				.update(tables.log)
+				.set({ content: "Unique approved other" })
+				.where(eq(tables.log.id, "before"));
+			await db
+				.update(tables.log)
+				.set({ content: "different" })
+				.where(eq(tables.log.id, "after"));
+			const path = await createDataset({ scorer: "token_f1_v1", maxDrop });
+			const result = await (
+				await call("POST", `${path}/experiments`, experiment)
+			).json();
+			const change = { delta: -0.666666666667, regressed };
+			expect(result.experiment.results[0]).toMatchObject(change);
+			expect(result.experiment.summary).toMatchObject({
+				...change,
+				regressions: Number(regressed),
+			});
+		},
+	);
+
+	test("defers a failed settlement and scores the next sample in the same batch", async () => {
+		const path = `${await run()}/production`;
+		await db
+			.insert(tables.log)
+			.values(
+				log("healthy", {
+					promptId,
+					promptVersion: 2,
+					promptLabel: "production",
+				}),
+			);
+		for (const logId of ["live", "healthy"]) {
+			expect((await call("POST", path, { ...sample, logId })).status).toBe(202);
+		}
+		await db.execute(
+			sql`alter table evaluation_sample add constraint fail_settlement check (log_id <> 'live' or status = 'queued')`,
+		);
+		try {
+			const batch = createEvaluationBatch(() => false);
+			await batch();
+			const rows = await db
+				.select()
+				.from(tables.evaluationSample)
+				.orderBy(tables.evaluationSample.createdAt);
+			expect(rows).toMatchObject([
+				{
+					logId: "live",
+					status: "queued",
+					observation: null,
+					finishedAt: null,
+				},
+				{ logId: "healthy", status: "scored" },
+			]);
+			expect(await processNextEvaluationSample()).toBe(false);
+		} finally {
+			await db.execute(
+				sql`alter table evaluation_sample drop constraint fail_settlement`,
+			);
+		}
+		await db
+			.update(tables.evaluationSample)
+			.set({ nextAttemptAt: new Date(0) })
+			.where(eq(tables.evaluationSample.logId, "live"));
+		expect(await processNextEvaluationSample()).toBe(true);
+		expect(
+			await db.$count(
+				tables.evaluationSample,
+				eq(tables.evaluationSample.status, "scored"),
+			),
+		).toBe(2);
+	});
+
+	test("scores live samples despite a cleanup lock timeout and backs off cleanup", async () => {
+		const path = await run();
+		expect((await call("POST", `${path}/production`, sample)).status).toBe(202);
+		const samples = tables.evaluationSample;
+		await db
+			.insert(samples)
+			.values({
+				...sample,
+				logId: "expired",
+				experimentId: path.split("/").at(-1)!,
+				createdBy: userId,
+				expiresAt: new Date(0),
+			});
+		const batch = createEvaluationBatch(() => false);
+		await db.transaction(async (tx) => {
+			await tx
+				.select()
+				.from(samples)
+				.where(eq(samples.logId, "expired"))
+				.for("update");
+			await batch();
+		});
+		expect(await db.$count(samples, eq(samples.status, "scored"))).toBe(1);
+		await batch();
+		expect(await db.$count(samples)).toBe(2);
+		await deleteExpiredEvaluations();
+		expect(await db.$count(samples)).toBe(1);
+	});
 
 	test("persists paired observations, not payloads; reruns exactly after deployment changes", async () => {
 		const path = await createDataset({ scorer: "token_f1_v1", maxDrop: 0.2 });
@@ -356,6 +466,12 @@ describe("retained trace evaluations", () => {
 		]);
 		expect(queued.map((res) => res.status)).toEqual([202, 202]);
 		expect(await queued[0].json()).toEqual(await queued[1].json());
+		expect(
+			await db.$count(
+				tables.auditLog,
+				eq(tables.auditLog.action, "evaluation.enqueue"),
+			),
+		).toBe(1);
 		const pending = await (await call("GET", path)).json();
 		expect(pending.production).toMatchObject({ queued: 1, summary: null });
 		expect(pending.experiment.summary).toMatchObject({

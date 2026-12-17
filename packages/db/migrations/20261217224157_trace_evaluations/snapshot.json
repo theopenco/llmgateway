@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "5c10890c-6466-4b2b-adc7-b8d10840191d",
+  "id": "843d3cea-93c9-45a5-9998-47b3df368380",
   "prevIds": [
     "bf0d6a4b-e262-4c35-816e-6a13f7ceb373",
     "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
@@ -187,7 +187,7 @@
         "n|tbl|public.evaluation_sample",
         "n|sch|public",
         "n|col|public.evaluation_sample.status",
-        "n|col|public.evaluation_sample.created_at"
+        "n|col|public.evaluation_sample.next_attempt_at"
       ]
     },
     {
@@ -688,6 +688,22 @@
       "row": {
         "schema": "public",
         "table": "evaluation_sample",
+        "name": "next_attempt_at",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "now()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "evaluation_sample",
         "name": "expires_at",
         "type": "timestamp",
         "typeSchema": null,
@@ -945,7 +961,7 @@
             "opclass": null
           },
           {
-            "value": "created_at",
+            "value": "next_attempt_at",
             "isExpression": false,
             "asc": true,
             "nullsFirst": false,

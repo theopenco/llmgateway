@@ -663,7 +663,7 @@ evaluations.openapi(
 				"The production log must have served the candidate version via the production label",
 			);
 		}
-		const sampleId = await mutate(access, async (tx) => {
+		const { sampleId, inserted } = await mutate(access, async (tx) => {
 			const [existing] = await tx
 				.select()
 				.from(samples)
@@ -677,7 +677,7 @@ evaluations.openapi(
 						message: "Sample already assigned to another reference",
 					});
 				}
-				return existing.id;
+				return { sampleId: existing.id, inserted: false };
 			}
 			checkCapacity(
 				await tx.$count(
@@ -699,9 +699,11 @@ evaluations.openapi(
 					expiresAt: expiry(logs),
 				})
 				.returning({ id: samples.id });
-			return created.id;
+			return { sampleId: created.id, inserted: true };
 		});
-		await audit(access, datasetId, "evaluation.enqueue");
+		if (inserted) {
+			await audit(access, datasetId, "evaluation.enqueue");
+		}
 		return c.json({ sampleId }, 202);
 	},
 );

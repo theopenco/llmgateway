@@ -9,6 +9,7 @@ import {
 	sql,
 	tables,
 } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { PROMPT_PRODUCTION_LABEL } from "@llmgateway/shared/prompt-template";
 
 import {
@@ -17,17 +18,33 @@ import {
 	scoreEvaluationLog,
 } from "./trace-evaluations.js";
 
-const workerLimits = sql`select set_config('statement_timeout', '5000', true), set_config('lock_timeout', '1000', true)`;
+function workerLimits() {
+	return sql`select set_config('statement_timeout', '5000', true), set_config('lock_timeout', '1000', true)`;
+}
 
-const { evaluationDataset, evaluationExperiment, evaluationSample, prompt } =
-	tables;
+function logEvaluationError(message: string, error: unknown) {
+	const cause = error instanceof Error ? error.cause : undefined;
+	const code =
+		cause instanceof Error && "code" in cause ? cause.code : undefined;
+	logger.error(
+		message,
+		new Error(
+			typeof code === "string"
+				? code
+				: error instanceof Error
+					? error.name
+					: "Unknown error",
+		),
+	);
+}
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 async function evaluateSample(
 	tx: Tx,
-	sample: typeof evaluationSample.$inferSelect,
+	sample: typeof tables.evaluationSample.$inferSelect,
 ) {
+	const { evaluationDataset, evaluationExperiment, prompt } = tables;
 	const [run] = await tx
 		.select({
 			dataset: evaluationDataset,
@@ -88,35 +105,65 @@ async function evaluateSample(
 	);
 }
 
-// Claim and settle in one short transaction. A crashed worker releases the row
-// without publishing a score or stranding a running job.
+export function createEvaluationBatch(isStopRequested: () => boolean) {
+	let nextCleanup = 0;
+	return async () => {
+		if (Date.now() >= nextCleanup) {
+			nextCleanup = Date.now() + 60_000;
+			try {
+				await deleteExpiredEvaluations();
+			} catch (error) {
+				logEvaluationError("Failed to clean up expired evaluations", error);
+			}
+		}
+		const deadline = Date.now() + 30_000;
+		for (let i = 0; i < 10 && !isStopRequested(); i++) {
+			if (Date.now() >= deadline || !(await processNextEvaluationSample())) {
+				break;
+			}
+		}
+	};
+}
+
 export async function processNextEvaluationSample(): Promise<boolean> {
 	return await db.transaction(async (tx) => {
-		await tx.execute(workerLimits);
+		const { evaluationSample } = tables;
+		await tx.execute(workerLimits());
 		const [sample] = await tx
 			.select()
 			.from(evaluationSample)
 			.where(
 				and(
 					eq(evaluationSample.status, "queued"),
+					lte(evaluationSample.nextAttemptAt, sql`now()`),
 					gt(evaluationSample.expiresAt, new Date()),
 				),
 			)
-			.orderBy(asc(evaluationSample.createdAt))
+			.orderBy(asc(evaluationSample.nextAttemptAt))
 			.limit(1)
 			.for("update", { skipLocked: true });
 		if (!sample) {
 			return false;
 		}
-		const observation = await evaluateSample(tx, sample);
-		await tx
-			.update(evaluationSample)
-			.set({
-				status: observation ? "scored" : "unavailable",
-				observation,
-				finishedAt: new Date(),
-			})
-			.where(eq(evaluationSample.id, sample.id));
+		try {
+			await tx.transaction(async (attempt) => {
+				const observation = await evaluateSample(attempt, sample);
+				await attempt
+					.update(evaluationSample)
+					.set({
+						status: observation ? "scored" : "unavailable",
+						observation,
+						finishedAt: new Date(),
+					})
+					.where(eq(evaluationSample.id, sample.id));
+			});
+		} catch (error) {
+			logEvaluationError("Failed to score evaluation sample", error);
+			await tx
+				.update(evaluationSample)
+				.set({ nextAttemptAt: sql`clock_timestamp() + interval '1 minute'` })
+				.where(eq(evaluationSample.id, sample.id));
+		}
 		return true;
 	});
 }
@@ -124,7 +171,9 @@ export async function processNextEvaluationSample(): Promise<boolean> {
 export async function deleteExpiredEvaluations(): Promise<void> {
 	const now = new Date();
 	await db.transaction(async (tx) => {
-		await tx.execute(workerLimits);
+		const { evaluationSample, evaluationExperiment, evaluationDataset } =
+			tables;
+		await tx.execute(workerLimits());
 		for (const [table, limit] of [
 			[evaluationSample, 200],
 			[evaluationExperiment, 20],

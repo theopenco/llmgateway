@@ -123,7 +123,7 @@ Use the dashboard API with a signed-in organization owner, admin or assigned pro
 }
 ```
 
-`reviewed: true` records your approval of the retained completions as reference answers. `exact_v1` (default) scores an identical answer 1 and anything else 0. `token_f1_v1` compares lowercased whitespace-separated words, counting repeats: twice the number of matched words divided by the total words in both answers. `maxDrop` is the allowed score decrease from 0 to 1, default 0. A larger drop is a regression.
+`reviewed: true` records your approval of the retained completions as reference answers. `exact_v1` (default) scores an identical answer 1 and anything else 0. `token_f1_v1` compares lowercased whitespace-separated words, counting repeats: twice the number of matched words divided by the total words in both answers. `maxDrop` is the allowed score decrease from 0 to 1, default 0. A drop is a regression only if it exceeds `maxDrop` before the delta is rounded to 12 decimal places.
 
 3. Find a logged response for each version and input. Use `GET /logs` with `projectId`, `promptId` and `promptVersion`. Send exactly one pair per reference to `POST /projects/{projectId}/evaluations/datasets/{datasetId}/experiments`:
 
@@ -149,12 +149,16 @@ Retrying the same versions and log pairs on a dataset returns the original exper
 
 ### Monitor production
 
-After deploying the candidate, post `{ "referenceLogId": "<accepted-log-id>", "logId": "<production-log-id>" }` to `/projects/{projectId}/evaluations/datasets/{datasetId}/experiments/{experimentId}/production`. Use a new retained log that followed the `production` label to the candidate version. A `202` response returns a sample ID. Retrying the same assignment returns the same ID.
+After deploying the candidate, post `{ "referenceLogId": "<accepted-log-id>", "logId": "<production-log-id>" }` to `/projects/{projectId}/evaluations/datasets/{datasetId}/experiments/{experimentId}/production`. Use a new retained log that followed the `production` label to the candidate version. A `202` response returns a sample ID. Retrying the same assignment returns the same ID without creating a second audit event.
 
-Poll `GET /projects/{projectId}/evaluations/datasets/{datasetId}/experiments/{experimentId}`. The worker scores each selected production response against the reference. `production.summary` compares only scored samples to their matching offline baselines. It stays null until a score is available. Queued and unavailable samples, including mismatched inputs, are counted separately, not as failures or zero scores.
+Poll `GET /projects/{projectId}/evaluations/datasets/{datasetId}/experiments/{experimentId}`. The worker scores each selected production response against the reference. If scoring fails, the sample stays queued for retry after one minute while other samples continue. `production.summary` compares only scored samples to their matching offline baselines. It stays null until a score is available. Queued and unavailable samples, including mismatched inputs, are counted separately, not as failures or zero scores.
 
 ### Limits and retention
 
 - List datasets with `GET /projects/{projectId}/evaluations/datasets`. Append `/{datasetId}` for references and experiment history. `DELETE` that path to remove the dataset and all its runs and samples, not the original logs.
 - Up to 50 datasets per project, 16 cases per dataset, 20 experiments per dataset and 50 production samples per experiment. Expired records do not count toward these limits. Messages are limited to 64 KiB and the answer to 32 KiB per log.
 - Only retained logs from an active user key in this project qualify. EU and zero-data-retention traffic are excluded. Evaluations store references and scores, not copies of messages or answers. They expire with the earliest source log, at most 30 days after it was recorded. Loss of access, redaction or a stricter retention policy can make them unavailable sooner. Dataset deletion is still allowed with retention off.
+
+### Roll back a self-hosted deployment
+
+Once evaluations have been accepted, reverting both the API and worker stops expiry cleanup. Disable new submissions and scoring, leave the tables in place and keep a cleanup-only job running `deleteExpiredEvaluations()` from `@llmgateway/actions` every minute. Monitor failures and retry failed batches. Stop the job only after `evaluation_sample`, `evaluation_experiment` and `evaluation_dataset` are all empty.

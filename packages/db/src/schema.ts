@@ -9046,6 +9046,7 @@ export const evaluationSample = snakeCase.table(
 			.notNull()
 			.references(() => evaluationExperiment.id, { onDelete: "cascade" }),
 		createdAt: timestamp().notNull().defaultNow(),
+		nextAttemptAt: timestamp().notNull().defaultNow(),
 		expiresAt: timestamp().notNull(),
 		createdBy: text().notNull(),
 		referenceLogId: text().notNull(),
@@ -9058,7 +9059,7 @@ export const evaluationSample = snakeCase.table(
 	},
 	(table) => [
 		unique().on(table.experimentId, table.logId),
-		index("evaluation_sample_queue_idx").on(table.status, table.createdAt),
+		index("evaluation_sample_queue_idx").on(table.status, table.nextAttemptAt),
 		index("evaluation_sample_expiry_idx").on(table.expiresAt),
 	],
 );

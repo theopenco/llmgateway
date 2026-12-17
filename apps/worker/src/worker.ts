@@ -11,8 +11,7 @@ import {
 	loadActiveDataStream,
 	releaseTopUpReservation,
 	runDataStream,
-	deleteExpiredEvaluations,
-	processNextEvaluationSample,
+	createEvaluationBatch,
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
@@ -3148,25 +3147,13 @@ async function runModelVerificationLoop() {
 async function runEvaluationLoop() {
 	activeLoops++;
 	const lock = "trace_evaluations";
-	let nextCleanup = 0;
+	const processBatch = createEvaluationBatch(isStopRequested);
 	try {
 		while (!isStopRequested()) {
 			try {
 				if (await acquireLock(lock)) {
 					try {
-						if (Date.now() >= nextCleanup) {
-							await deleteExpiredEvaluations();
-							nextCleanup = Date.now() + 60_000;
-						}
-						const deadline = Date.now() + 30_000;
-						for (let i = 0; i < 10 && !isStopRequested(); i++) {
-							if (
-								Date.now() >= deadline ||
-								!(await processNextEvaluationSample())
-							) {
-								break;
-							}
-						}
+						await processBatch();
 					} finally {
 						await releaseLock(lock);
 					}

@@ -68,8 +68,11 @@ export const productionSchema = z.object({
 });
 
 function scoreChange(baseline: number, candidate: number, maxDrop: string) {
-	const delta = new Decimal(candidate).minus(baseline).toDecimalPlaces(12);
-	return { delta: delta.toNumber(), regressed: delta.negated().gt(maxDrop) };
+	const delta = new Decimal(candidate).minus(baseline);
+	return {
+		delta: delta.toDecimalPlaces(12).toNumber(),
+		regressed: delta.negated().gt(maxDrop),
+	};
 }
 
 function compare(row: EvaluationResult, maxDrop: string) {
@@ -81,7 +84,10 @@ function compare(row: EvaluationResult, maxDrop: string) {
 
 function aggregate(rows: EvaluationObservation[]) {
 	const mean = (field: "score" | "durationMs") =>
-		rows.reduce((sum, row) => sum + row[field], 0) / rows.length;
+		rows
+			.reduce((sum, row) => sum.plus(row[field]), new Decimal(0))
+			.div(rows.length)
+			.toNumber();
 	const totalCost = rows.every((row) => row.cost !== null)
 		? rows
 				.reduce((total, row) => total.plus(row.cost!), new Decimal(0))
