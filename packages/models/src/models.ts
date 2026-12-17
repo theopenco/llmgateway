@@ -9,6 +9,7 @@ import { baiduModels } from "./models/baidu.js";
 import { blackForestLabsModels } from "./models/black-forest-labs.js";
 import { bytedanceModels } from "./models/bytedance.js";
 import { canopylabsModels } from "./models/canopylabs.js";
+import { cohereModels } from "./models/cohere.js";
 import { deepseekModels } from "./models/deepseek.js";
 import { elevenlabsModels } from "./models/elevenlabs.js";
 import { googleModels } from "./models/google.js";
@@ -372,6 +373,11 @@ export interface ProviderModelMapping {
 	 * (seconds) reported by the upstream transcription response.
 	 */
 	inputAudioHourPrice?: Price;
+	/**
+	 * Minimum audio duration in seconds a duration-billed transcription request
+	 * is charged for (e.g. Groq bills every request as at least 10 seconds).
+	 */
+	minBilledAudioSeconds?: number;
 	/**
 	 * Price per user text input item in USD. Used by realtime speech-to-speech
 	 * models that bill session time plus a flat fee for each text
@@ -1225,4 +1231,5 @@ export const models = [
 	...ibmModels,
 	...reflectionModels,
 	...amazonModels,
+	...cohereModels,
 ] as const satisfies ModelDefinition[];

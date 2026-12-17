@@ -189,8 +189,8 @@ function findTranscriptionMapping(modelId: string): {
 	explicitProvider: boolean;
 } | null {
 	// Split an optional "<provider>/<model>" prefix so callers can pin a
-	// provider explicitly. Transcription currently resolves to a single
-	// provider, but the shape mirrors the ocr/speech endpoints for consistency.
+	// provider explicitly. Unprefixed, the first transcription mapping in
+	// catalogue order wins; there is no price routing or fallback.
 	let requestedProvider: string | undefined;
 	let modelKey = modelId;
 	const slashIdx = modelId.indexOf("/");
@@ -1260,10 +1260,17 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 			} else {
 				// Billed on audio duration: inputAudioHourPrice is USD per hour of
 				// input audio, the upstream reports duration in seconds.
-				const hourPrice = Number(mapping.inputAudioHourPrice ?? "0");
 				inputCost =
 					audioDurationSeconds !== null
-						? (audioDurationSeconds / 3600) * hourPrice
+						? new Decimal(
+								Math.max(
+									audioDurationSeconds,
+									mapping.minBilledAudioSeconds ?? 0,
+								),
+							)
+								.div(3600)
+								.times(mapping.inputAudioHourPrice ?? "0")
+								.toNumber()
 						: 0;
 			}
 			const cost = new Decimal(inputCost)

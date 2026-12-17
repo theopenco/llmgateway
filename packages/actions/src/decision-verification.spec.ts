@@ -214,6 +214,89 @@ describe("decision listing verification", () => {
 		expect(sent[4]).toEqual(sent[0]);
 	});
 
+	it("verifies Perplexity decisions with the System One body on /v1/decisions", async () => {
+		const token = crypto.randomUUID();
+		const fetchImplementation = vi.fn(
+			async (_url: string | URL | Request, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body));
+				const [[name, question]] = Object.entries(
+					body.questions as Record<string, { type: string }>,
+				);
+				const answer =
+					question.type === "choice"
+						? {
+								type: "choice",
+								choice: "engineering",
+								confidence: 0.8,
+								probabilities: { billing: 0.1, engineering: 0.9 },
+							}
+						: question.type === "score"
+							? {
+									type: "score",
+									score: 1.7,
+									confidence: 0.7,
+									probabilities: { 0: 0.1, 1: 0.1, 2: 0.8 },
+								}
+							: { type: "noul", noul: 0.95 };
+				return Response.json({
+					model: body.model,
+					answers: { [name]: answer },
+					usage: { input_tokens: 70, output_tokens: 1 },
+				});
+			},
+		);
+		const options = {
+			target: {
+				...target,
+				providerId: "perplexity",
+				modelName: "guardian-1-decider",
+				externalId: "guardian-1-decider",
+				vision: true,
+			},
+			token,
+			fetchImplementation,
+		};
+		const result = await runProviderModelVerification(options);
+		expect(result.checks.map((check) => check.status)).toEqual([
+			"passed",
+			"passed",
+		]);
+		await expect(runProviderKeySmokeTest(options)).resolves.toBeNull();
+		for (const [url, init] of fetchImplementation.mock.calls) {
+			expect(url).toBe("https://api.perplexity.ai/v1/decisions");
+			expect(
+				new Headers(init?.headers).get("authorization") === `Bearer ${token}`,
+			).toBe(true);
+		}
+		const sent = fetchImplementation.mock.calls.map(([, init]) =>
+			JSON.parse(String(init?.body)),
+		);
+		expect(sent[0]).toEqual({
+			model: "guardian-1-decider",
+			state: expect.any(String),
+			questions: {
+				is_outage: {
+					type: "noul",
+					instructions: "Does this describe a production outage?",
+				},
+			},
+		});
+		expect(sent[1].questions.team).toMatchObject({
+			type: "choice",
+			criteria: {
+				billing: "Charges and refunds",
+				engineering: "Bugs and outages",
+			},
+		});
+		expect(sent[3].state).toEqual([
+			expect.any(String),
+			{
+				type: "image_url",
+				image_url: { url: expect.stringMatching(/^data:image\/png;base64,/) },
+			},
+		]);
+	});
+
 	it("does not manufacture missing Gemini Decision probabilities during verification", async () => {
 		const result = await runProviderModelVerification({
 			target: gemini,
