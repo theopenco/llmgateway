@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import * as retry from "@/chat/tools/retry-with-fallback.js";
 import * as classifier from "@/chat/tools/run-tiered-content-filter.js";
 import * as filters from "@/chat/tools/tiered-content-filter.js";
 import * as logs from "@/lib/logs.js";
@@ -160,44 +161,93 @@ describe("scoped API key budgets", () => {
 		expect(upstream).toEqual([primary]);
 	});
 
+	function suspendFilter() {
+		let finishFilter!: (value: null) => void;
+		const pending = new Promise<null>((resolve) => {
+			finishFilter = resolve;
+		});
+		vi.spyOn(filters, "resolveTieredContentFilterPlan").mockResolvedValueOnce({
+			provider: "openai",
+			tier: 1,
+			overridden: false,
+			level: "strict",
+			enforce: false,
+			classifier: "jev",
+			shadowClassifiers: [],
+			internalScope: "full",
+			openaiScope: "latest_turn",
+			moderateImages: false,
+			blockGroups: null,
+			csamScoreThreshold: 0.01,
+			preserveFlaggedPayloads: false,
+			preserveFlaggedGroups: [],
+		});
+		vi.spyOn(classifier, "startTieredContentFilter").mockResolvedValueOnce({
+			outcome: null,
+			pending,
+		});
+		return () => finishFilter(null);
+	}
+
+	test("retries before a shadow verdict and publishes the retry before settlement", async () => {
+		await key("one");
+		const resume = suspendFilter();
+		let releaseRetry!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			releaseRetry = resolve;
+		});
+		const insert = logs.insertLog;
+		const publish = vi
+			.spyOn(logs, "insertLog")
+			.mockImplementationOnce(async (...args) => {
+				await blocked;
+				return await insert(...args);
+			});
+		vi.spyOn(retry, "shouldRetryRequest").mockReturnValue(false);
+		vi.spyOn(retry, "shouldRetrySameKey").mockReturnValueOnce(true);
+		vi.mocked(globalThis.fetch).mockResolvedValueOnce(
+			Response.json({ error: { message: "Unavailable" } }, { status: 503 }),
+		);
+		const completed = vi.fn();
+		const response = Promise.resolve(chat("one")).then((res) => {
+			completed(res.status);
+			return res;
+		});
+		try {
+			await vi.waitFor(() => expect(completed).toHaveBeenCalledWith(200), {
+				timeout: 5000,
+			});
+			expect(upstream).toEqual([primary]);
+			expect(publish).not.toHaveBeenCalled();
+			resume();
+			await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+			expect((await budget("team")).reservationId).toBeTruthy();
+		} finally {
+			resume();
+			releaseRetry();
+			expect((await response).status).toBe(200);
+			await waitForPendingWork(5000);
+		}
+		expect(publish).toHaveBeenCalledTimes(2);
+		const [[attempt], [terminal, options]] = publish.mock.calls;
+		expect(attempt.retried).toBe(true);
+		expect(attempt.retriedByLogId).toBe(terminal.id);
+		expect((await budget("team")).usage).toBe(options?.scopedBudget?.amount);
+	});
+
 	test.each([false, true])(
 		"settles only after deferred log publication (failure: %s)",
 		async (fail) => {
 			await key("one");
 			await key("two");
-			let finishFilter!: (value: null) => void;
-			const pending = new Promise<null>((resolve) => {
-				finishFilter = resolve;
-			});
-			vi.spyOn(filters, "resolveTieredContentFilterPlan").mockResolvedValueOnce(
-				{
-					provider: "openai",
-					tier: 1,
-					overridden: false,
-					level: "strict",
-					enforce: false,
-					classifier: "jev",
-					shadowClassifiers: [],
-					internalScope: "full",
-					openaiScope: "latest_turn",
-					moderateImages: false,
-					blockGroups: null,
-					csamScoreThreshold: 0.01,
-					preserveFlaggedPayloads: false,
-					preserveFlaggedGroups: [],
-				},
-			);
-			vi.spyOn(classifier, "startTieredContentFilter").mockResolvedValueOnce({
-				outcome: null,
-				pending,
-			});
+			const finishFilter = suspendFilter();
 			const publish = vi.spyOn(logs, "insertLog");
 			if (fail) {
 				publish.mockRejectedValueOnce(new Error("Queue unavailable"));
 			}
 			const response = await chat("one");
 			const held = await budget("team");
-			finishFilter(null);
+			finishFilter();
 			expect(await waitForPendingWork(5000)).toBe(0);
 			expect(response.status).toBe(200);
 			expect(held.reservationId).toBeTruthy();
@@ -376,40 +426,127 @@ describe("scoped API key budgets", () => {
 		);
 	});
 
-	test("keeps the primary in metadata and does not charge cached backup replays", async () => {
-		await key("one", { modelLimit: "0", withBackup: true });
+	test.each([false, true])(
+		"keeps the primary in metadata and does not charge cached backup replays (cache-only search: %s)",
+		async (cachedSearch) => {
+			await key("one", { modelLimit: "0", withBackup: true });
+			await db
+				.update(tables.project)
+				.set({ cachingEnabled: true, cacheDurationSeconds: 120 })
+				.where(eq(tables.project.id, "project-id"));
+			const headers = { ...optIn, "x-no-cache": "false" };
+			const lookup = vi.spyOn(storageRedisClient, "get");
+			const extra = {
+				messages: [{ role: "user", content: crypto.randomUUID() }],
+				...(cachedSearch
+					? { tools: [{ type: "web_search", external_web_access: false }] }
+					: {}),
+			};
+			const first = await chat("one", primary, headers, extra);
+			expect(first.status).toBe(200);
+			const body = await first.json();
+			expect(body.metadata).toMatchObject({
+				requested_model: primary,
+				used_model: backup,
+			});
+			const { usage } = await budget("one-backup");
+			expect(new Decimal(usage).gt(0)).toBe(true);
+			// setCache skips writes in test mode. Seed the real lookup key with the
+			// actual first response and exercise the normal Redis read path.
+			const cacheKey = lookup.mock.calls.find(([name]) =>
+				String(name).startsWith("project-id:"),
+			)?.[0];
+			if (!cacheKey) {
+				throw new Error("No project response-cache lookup");
+			}
+			await storageRedisClient.set(cacheKey, JSON.stringify(body), "EX", 120);
+			const second = await chat("one", primary, headers, extra);
+			await storageRedisClient.del(cacheKey);
+			expect(second.status).toBe(200);
+			expect((await budget("one-backup")).usage).toBe(usage);
+			expect((await budget("team")).usage).toBe(usage);
+			expect(upstream).toHaveLength(1);
+			const direct = await chat("one", backup, headers, extra);
+			expect((await direct.json()).metadata.requested_model).toBe(backup);
+			expect(upstream).toHaveLength(2);
+		},
+	);
+
+	test.each([false, true])(
+		"settles when no fallback candidate remains (stream: %s)",
+		async (stream) => {
+			await key("one");
+			await key("two");
+			vi.spyOn(retry, "shouldRetryRequest").mockReturnValueOnce(true);
+			vi.spyOn(retry, "selectNextProvider").mockReturnValue(null);
+			vi.mocked(globalThis.fetch).mockResolvedValueOnce(
+				Response.json({ error: { message: "Unavailable" } }, { status: 503 }),
+			);
+			const response = await chat("one", primary, {}, { stream });
+			expect(await response.text()).toContain("all_providers_failed");
+			expect((await chat("two")).status).toBe(200);
+			const rows = (await waitForLogs(3)).filter(
+				(row) => row.apiKeyId === "one",
+			);
+			expect(rows).toHaveLength(2);
+			const terminal = rows.find((row) => !row.retried);
+			expect(terminal?.id).toBe(
+				rows.find((row) => row.retried)?.retriedByLogId,
+			);
+			expect(terminal?.finishReason).toBe("upstream_error");
+		},
+	);
+
+	test("settles a typed document rejection before admitting another key", async () => {
+		await key("one", { tagOnly: true });
+		await key("two");
 		await db
-			.update(tables.project)
-			.set({ cachingEnabled: true, cacheDurationSeconds: 120 })
-			.where(eq(tables.project.id, "project-id"));
-		const headers = { ...optIn, "x-no-cache": "false" };
-		const lookup = vi.spyOn(storageRedisClient, "get");
-		const first = await chat("one", primary, headers);
-		expect(first.status).toBe(200);
-		const body = await first.json();
-		expect(body.metadata).toMatchObject({
-			requested_model: primary,
-			used_model: backup,
-		});
-		const { usage } = await budget("one-backup");
-		expect(new Decimal(usage).gt(0)).toBe(true);
-		// setCache skips writes in test mode. Seed the real lookup key with the
-		// actual first response and exercise the normal Redis read path.
-		const cacheKey = lookup.mock.calls.find(([name]) =>
-			String(name).startsWith("project-id:"),
-		)?.[0];
-		if (!cacheKey) {
-			throw new Error("No project response-cache lookup");
-		}
-		await storageRedisClient.set(cacheKey, JSON.stringify(body), "EX", 120);
-		const second = await chat("one", primary, headers);
-		expect(second.status).toBe(200);
-		expect((await budget("one-backup")).usage).toBe(usage);
-		expect((await budget("team")).usage).toBe(usage);
-		expect(upstream).toHaveLength(1);
-		const direct = await chat("one", backup, headers);
-		expect((await direct.json()).metadata.requested_model).toBe(backup);
-		expect(upstream).toHaveLength(2);
+			.insert(tables.providerKey)
+			.values({
+				id: "local-google",
+				...encryptProviderKeyForStorage(
+					"test-google",
+					"local-google",
+					organizationId,
+				),
+				provider: "google-ai-studio",
+				organizationId,
+				baseUrl: harness.mockServerUrl,
+			});
+		vi.mocked(globalThis.fetch).mockResolvedValueOnce(
+			Response.json(
+				{ error: { message: "Unsupported MIME type: application/pdf" } },
+				{ status: 400 },
+			),
+		);
+		const response = await chat(
+			"one",
+			"google-ai-studio/gemini-3.8-flash",
+			{ "x-no-fallback": "true" },
+			{
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "file",
+								file: {
+									filename: "report.pdf",
+									file_data: "data:application/pdf;base64,JVBERi0xLjQK",
+								},
+							},
+							{ type: "text", text: "Read this" },
+						],
+					},
+				],
+			},
+		);
+		expect(response.status).toBe(400);
+		expect(await response.text()).toContain("application/pdf");
+		expect((await chat("two")).status).toBe(200);
+		const rows = (await waitForLogs(2)).filter((row) => row.apiKeyId === "one");
+		expect(rows).toHaveLength(1);
+		expect(rows[0].finishReason).toBe("client_error");
 	});
 
 	test("releases both reservations for an unbilled provider rejection", async () => {
@@ -488,6 +625,14 @@ describe("scoped API key budgets", () => {
 			.delete(tables.scopedBudget)
 			.where(eq(tables.scopedBudget.id, "team"));
 		await denied(await chat("one"), 503, "scoped_budget_unavailable");
+		const rejections = (await waitForLogs(3)).filter(
+			(row) => row.errorDetails?.cause === "scoped_budget_unavailable",
+		);
+		expect(rejections).toHaveLength(1);
+		expect(rejections[0]).toMatchObject({
+			apiKeyId: "one",
+			errorDetails: { statusCode: 503 },
+		});
 		expect(upstream).toHaveLength(0);
 	});
 });

@@ -38,6 +38,7 @@ import {
 } from "@/lib/provider-compliance-policy.js";
 import {
 	insertBudgetedKey,
+	rejectMisplacedBudgets,
 	scopedBudgetsSchema,
 	scopedBudgetRoutes,
 	type ScopedBudgetInput,
@@ -87,6 +88,7 @@ import {
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
+import type { Context } from "hono";
 
 /**
  * Error for a status-guarded key write that matched no row: 409 when the key
@@ -533,7 +535,7 @@ const createApiKeyFieldsSchema = z.object({
 	description: z.string().trim().min(1).max(255),
 	projectId: z.string().trim().min(1),
 	usageLimit: createNullableLimitSchema("Usage limit").optional().default(null),
-	scopedBudgets: scopedBudgetsSchema.optional(),
+
 	expiresAt: z.string().datetime().nullable().optional().default(null).openapi({
 		description:
 			"ISO 8601 timestamp when the key expires (TTL). The worker disables the key once this time passes; the gateway also rejects it immediately. Omit or null for a key that never expires; when the organization sets a maximum key lifetime, omitting it defaults to that maximum and a later date is rejected.",
@@ -1463,7 +1465,13 @@ export async function createApiKeyForProject(
 	return { apiKey, token };
 }
 
-keysApi.openapi(create, async (c) => {
+async function issueKey(
+	c: Context<ServerTypes>,
+	{
+		projectId,
+		...rest
+	}: z.infer<typeof createApiKeySchema> & { scopedBudgets?: ScopedBudgetInput },
+) {
 	const user = c.get("user");
 	if (!user) {
 		throw new HTTPException(401, {
@@ -1471,21 +1479,46 @@ keysApi.openapi(create, async (c) => {
 		});
 	}
 
-	const { projectId, ...rest } = c.req.valid("json");
-
 	const { apiKey, token } = await createApiKeyForProject(
 		projectId,
 		user.id,
 		rest,
 	);
 
-	return c.json({
-		apiKey: {
-			...serializeApiKey(apiKey),
-			token,
+	return c.json(
+		{
+			apiKey: {
+				...serializeApiKey(apiKey),
+				token,
+			},
 		},
-	});
+		200,
+	);
+}
+
+keysApi.openapi(create, async (c) => {
+	await rejectMisplacedBudgets(c);
+	return await issueKey(c, c.req.valid("json"));
 });
+
+const createScoped = createRoute({
+	method: "post",
+	path: "/api/scoped",
+	request: {
+		body: {
+			content: {
+				"application/json": {
+					schema: createApiKeyFieldsSchema
+						.extend({ scopedBudgets: scopedBudgetsSchema })
+						.superRefine(validateApiKeyPeriodConfig),
+				},
+			},
+		},
+	},
+	responses: create.responses,
+});
+
+keysApi.openapi(createScoped, (c) => issueKey(c, c.req.valid("json")));
 
 // Create an API key for a coding CLI's browser login. The response carries a
 // one-time code, not the key; the CLI redeems it at /public/cli-auth/token.
@@ -1528,6 +1561,7 @@ keysApi.openapi(createCliCode, async (c) => {
 		});
 	}
 
+	await rejectMisplacedBudgets(c);
 	const { projectId, codeChallenge, ...rest } = c.req.valid("json");
 
 	const { apiKey, token } = await createApiKeyForProject(

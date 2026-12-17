@@ -2758,16 +2758,20 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 	const scopedBudget = budgetProject
-		? await prepareScopedBudget(
-				budgetProject.organizationId,
-				apiKey,
-				initialRequestedModel,
-				noFallback ||
-					free_models_only ||
-					isInternalApiOrigin(c) ||
-					initialRequestedModel.includes("/")
-					? undefined
-					: c.req.header("x-budget-backup"),
+		? await checkScopedBudget(
+				() =>
+					prepareScopedBudget(
+						budgetProject.organizationId,
+						apiKey,
+						initialRequestedModel,
+						noFallback ||
+							free_models_only ||
+							isInternalApiOrigin(c) ||
+							initialRequestedModel.includes("/")
+							? undefined
+							: c.req.header("x-budget-backup"),
+					),
+				(rejection) => logGatewayRejection(rejection, budgetProject),
 			)
 		: undefined;
 	const modelInput = scopedBudget?.backupModel ?? initialRequestedModel;
@@ -3160,32 +3164,39 @@ chat.openapi(completions, async (c) => {
 			? "none"
 			: getEffectiveRetentionLevel(organization, apiKey);
 
-	// Surface gateway-side rejections (guardrails, unsupported parameters,
-	// rate limits) in the activity feed as a client_error so users can see why
-	// the request never reached a provider. Uses _insertLog directly: the local
-	// insertLog wrapper is declared further down and would be in its temporal
-	// dead zone here.
-	const logGatewayRejection = async (rejection: {
-		message: string;
-		statusCode: number;
-		statusText: string;
-		cause: string;
-		responseText?: string;
-	}) => {
+	async function logGatewayRejection(
+		rejection: {
+			message: string;
+			statusCode: number;
+			statusText: string;
+			cause: string;
+			responseText?: string;
+		},
+		earlyProject?: NonNullable<typeof budgetProject>,
+	) {
 		try {
-			await _insertLog(
+			const level = earlyProject
+				? sponsoredOnboarding
+					? "none"
+					: getEffectiveRetentionLevel(
+							await findOrganizationById(earlyProject.organizationId),
+							apiKey,
+						)
+				: retentionLevel;
+			const write = recordBudgetCost ? insertLog : _insertLog;
+			await write(
 				{
 					...createLogEntry(
 						requestId,
-						project,
-						apiKey,
+						earlyProject ?? project!,
+						apiKey!,
 						undefined,
 						"",
 						undefined,
 						"llmgateway",
-						requestedModel,
-						requestedProvider,
-						messages as any[],
+						earlyProject ? initialRequestedModel : requestedModel,
+						earlyProject ? undefined : requestedProvider,
+						messages,
 						temperature,
 						max_tokens,
 						top_p,
@@ -3203,12 +3214,16 @@ chat.openapi(completions, async (c) => {
 						userAgent,
 						image_config,
 					),
-					...(logIdOverride ? { id: logIdOverride } : {}),
+					id: finalLogId,
+					...(recordBudgetCost && { routingMetadata }),
 					apiOrigin,
 					sessionId: sessionId ?? null,
 					content: null,
 					responseSize: 0,
-					finishReason: "client_error",
+					finishReason:
+						rejection.cause === "all_providers_failed"
+							? "upstream_error"
+							: "client_error",
 					promptTokens: null,
 					completionTokens: null,
 					totalTokens: null,
@@ -3242,7 +3257,7 @@ chat.openapi(completions, async (c) => {
 					usedServiceTier: null,
 					dataStorageCost: "0",
 				},
-				{ retentionLevel },
+				{ retentionLevel: level },
 			);
 		} catch (error) {
 			logger.error("Failed to log gateway rejection", {
@@ -3250,7 +3265,18 @@ chat.openapi(completions, async (c) => {
 				cause: rejection.cause,
 			});
 		}
-	};
+	}
+
+	async function logExhaustedScopedBudget() {
+		if (recordBudgetCost) {
+			await logGatewayRejection({
+				message: "All provider attempts failed",
+				statusCode: 502,
+				statusText: "Bad Gateway",
+				cause: "all_providers_failed",
+			});
+		}
+	}
 
 	if (scopedBudget) {
 		await checkScopedBudget(() => {
@@ -8143,36 +8169,38 @@ chat.openapi(completions, async (c) => {
 			},
 		);
 	};
+	let pendingRetry: Promise<void> | undefined;
 	const insertLog = async (
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	): Promise<void> => {
-		// Confirm each retry before including its cost in the final settlement.
-		if (recordBudgetCost && logData.retried) {
-			await publishLog(
-				pendingTieredContentFilter
-					? await pendingTieredContentFilter
-					: tieredContentFilter,
-				logData,
-				options,
-			);
-			recordBudgetCost(logData);
-			return;
-		}
+		const publish = async (tiered: TieredContentFilterOutcome) => {
+			await publishLog(tiered, logData, options);
+			if (logData.retried) {
+				recordBudgetCost?.(logData);
+			}
+		};
 		if (!pendingTieredContentFilter) {
-			await publishLog(tieredContentFilter, logData, options);
+			await publish(tieredContentFilter);
 			return;
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
+		const prior = pendingRetry;
 		const deferredWrite = pendingTieredContentFilter
-			.then((tiered) => publishLog(tiered, logData, options))
+			.then(async (tiered) => {
+				await prior;
+				await publish(tiered);
+			})
 			.catch((error: unknown) => {
 				logger.error("Failed to insert log after content filter", {
 					requestId,
 					error: toError(error),
 				});
 			});
+		if (recordBudgetCost && logData.retried) {
+			pendingRetry = deferredWrite;
+		}
 		// A background response waits for this row to learn what it billed.
 		trackHopLogWrite(logData.id, deferredWrite);
 		void trackPendingWork(deferredWrite);
@@ -11958,6 +11986,7 @@ chat.openapi(completions, async (c) => {
 
 				// If all retries exhausted without a successful response
 				if (!res?.body || !res.ok) {
+					await logExhaustedScopedBudget();
 					await writeSSEAndCache({
 						event: "error",
 						data: JSON.stringify({
@@ -15501,21 +15530,12 @@ chat.openapi(completions, async (c) => {
 			// If the upstream Google provider rejected the request because the
 			// document MIME isn't supported by that specific model, re-emit as a
 			// typed error so app.ts:onError returns a clean 400.
-			if (hasDocuments) {
-				const documentErr = parseGoogleUpstreamDocumentError(
-					errorResponseText,
-					usedProvider,
-				);
-				if (documentErr) {
-					throw documentErr;
-				}
-			}
-
-			// Determine the finish reason first
-			const finishReason = getFinishReasonFromError(
-				res.status,
-				errorResponseText,
-			);
+			const documentErr = hasDocuments
+				? parseGoogleUpstreamDocumentError(errorResponseText, usedProvider)
+				: null;
+			const finishReason = documentErr
+				? "client_error"
+				: getFinishReasonFromError(res.status, errorResponseText);
 
 			if (hasBlockedSafetyIdentifierError(errorResponseText)) {
 				reportBlockedSafetyIdentifier({
@@ -15620,7 +15640,10 @@ chat.openapi(completions, async (c) => {
 				// slot like fallback retries do and skip the retry when limited.
 				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
 			const willRetryRequest =
-				willRetrySameProvider || willRetryHttpNonStreaming || willRetrySameKey;
+				!documentErr &&
+				(willRetrySameProvider ||
+					willRetryHttpNonStreaming ||
+					willRetrySameKey);
 
 			const attemptLogId = recordFailedAttempt(
 				routingAttempts,
@@ -15772,6 +15795,10 @@ chat.openapi(completions, async (c) => {
 				retried: willRetryRequest,
 				retriedByLogId: willRetryRequest ? finalLogId : null,
 			});
+
+			if (documentErr) {
+				throw documentErr;
+			}
 
 			// Report key health for the selected token source
 			// Don't report content_filter as a key error - it's intentional provider behavior
@@ -15948,7 +15975,7 @@ chat.openapi(completions, async (c) => {
 	}
 
 	if (!res || !res.ok) {
-		// All retries exhausted
+		await logExhaustedScopedBudget();
 		return c.json(
 			{
 				error: {

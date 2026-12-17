@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
@@ -124,9 +124,15 @@ describe("v1/master key expiry and rotation", () => {
 		).toBeLessThan(60_000);
 	}
 
-	test("shares a tag within the issuer's organization without resetting its spend", async () => {
-		const create = (usageLimit: string) =>
-			masterRequest("/v1/master/keys", "POST", {
+	test("shares a tag within the issuer's organization without resetting its spend", async ({
+		onTestFinished,
+	}) => {
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		vi.stubEnv("API_KEY_SCOPED_BUDGETS_ENABLED", undefined);
+		const create = (usageLimit: string, path = "/v1/master/keys/scoped") =>
+			masterRequest(path, "POST", {
 				projectId: "test-project-id",
 				description: "Scoped",
 				scopedBudgets: {
@@ -142,6 +148,14 @@ describe("v1/master key expiry and rotation", () => {
 					],
 				},
 			});
+		expect((await create("5")).status).toBe(503);
+		expect((await create("5", "/v1/master/keys")).status).toBe(400);
+		expect(
+			await db.query.apiKey.findMany({
+				where: { description: { eq: "Scoped" } },
+			}),
+		).toHaveLength(0);
+		vi.stubEnv("API_KEY_SCOPED_BUDGETS_ENABLED", "true");
 		const first = await create("5");
 		expect(first.status).toBe(201);
 		const id = (await first.json()).apiKey.id;
@@ -207,7 +221,13 @@ describe("v1/master key expiry and rotation", () => {
 		expect((await readKey(id))?.budgetScopes?.tag).toBe("support");
 	});
 
-	test("rejects invalid scopes, ambiguous amounts, aliases and missing or cyclic backup budgets", async () => {
+	test("rejects invalid scopes, ambiguous amounts, aliases and missing or cyclic backup budgets", async ({
+		onTestFinished,
+	}) => {
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		vi.stubEnv("API_KEY_SCOPED_BUDGETS_ENABLED", "true");
 		const model = { model: "gpt-4o", usageLimit: "1" };
 		for (const scopedBudgets of [
 			{},
@@ -219,7 +239,7 @@ describe("v1/master key expiry and rotation", () => {
 			{ models: [{ ...model, backupModel: model.model }] },
 			{ models: [{ ...model, backupModel: "gpt-4o-mini" }] },
 		]) {
-			const response = await masterRequest("/v1/master/keys", "POST", {
+			const response = await masterRequest("/v1/master/keys/scoped", "POST", {
 				projectId: "test-project-id",
 				description: "Scoped",
 				scopedBudgets,

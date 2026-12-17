@@ -27,6 +27,8 @@ import {
 	batchProcessLogs,
 	logInsertCircuit,
 	processLogQueue,
+	processScopedBudgetRetries,
+	SCOPED_BUDGET_QUEUE,
 	recoverAbandonedLogBatches,
 } from "./worker.js";
 
@@ -154,6 +156,52 @@ describe("log ingestion idempotency", () => {
 			where: { requestId: { eq: requestId } },
 		});
 	}
+
+	it("retries only the scoped settlement after persisting a mixed batch", async () => {
+		const logId = randomUUID();
+		const id = randomUUID();
+		await db
+			.insert(tables.scopedBudget)
+			.values({
+				id,
+				organizationId: ids.orgId,
+				name: "support",
+				usageLimit: "1",
+				reservationId: logId,
+				reservedAt: new Date(),
+			});
+		const ordinary = queuedLog({ id: randomUUID() });
+		const scoped = queuedLog({
+			id: logId,
+			scopedBudget: { ids: [id], amount: "0.01" },
+		});
+		await publishToQueue(LOG_QUEUE, ordinary);
+		await publishToQueue(LOG_QUEUE, scoped);
+		const fail = () => {
+			throw new Error("Counter unavailable");
+		};
+		const update = vi
+			.spyOn(db, "update")
+			.mockImplementationOnce(fail)
+			.mockImplementationOnce(fail);
+		const insert = vi.spyOn(db, "insert");
+		expect(await processLogQueue()).toBe(2);
+		expect(update).toHaveBeenCalledTimes(1);
+		expect(insert).toHaveBeenCalledTimes(1);
+		expect(logInsertCircuit.consecutiveFailures).toBe(0);
+		expect(await logsFor(ordinary.requestId)).toHaveLength(1);
+		expect(await logsFor(scoped.requestId)).toHaveLength(1);
+		expect(await processLogQueue()).toBe(0);
+		expect(await redisClient.llen(SCOPED_BUDGET_QUEUE)).toBe(1);
+		await processScopedBudgetRetries();
+		expect(await redisClient.llen(SCOPED_BUDGET_QUEUE)).toBe(1);
+		await processScopedBudgetRetries();
+		expect(await redisClient.llen(SCOPED_BUDGET_QUEUE)).toBe(0);
+		expect(
+			await db.query.scopedBudget.findFirst({ where: { id: { eq: id } } }),
+		).toMatchObject({ usage: "0.01", reservationId: null });
+		expect(insert).toHaveBeenCalledTimes(1);
+	});
 
 	it("recovers a published scoped charge after a lost commit acknowledgement and fences late deliveries", async () => {
 		const logId = randomUUID();

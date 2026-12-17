@@ -56,6 +56,8 @@ import {
 	assertApiKeyComplianceWritesEnabled,
 } from "@/lib/provider-compliance-policy.js";
 import {
+	rejectMisplacedBudgets,
+	type ScopedBudgetInput,
 	scopedBudgetRoutes,
 	scopedBudgetsSchema,
 } from "@/lib/scoped-budgets.js";
@@ -135,6 +137,7 @@ import { maskToken } from "@llmgateway/shared/mask-token";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ProviderCompliancePolicy } from "@llmgateway/models";
+import type { Context } from "hono";
 
 export const v1Master = new OpenAPIHono<ServerTypes>();
 
@@ -439,7 +442,7 @@ const createApiKeyBody = z.object({
 	projectId: z.string().min(1),
 	description: z.string().min(1).max(255),
 	usageLimit: nonNegativeDecimal.nullable().optional(),
-	scopedBudgets: scopedBudgetsSchema.optional(),
+
 	periodUsageLimit: nonNegativeDecimal.nullable().optional(),
 	providerCompliancePolicy: providerCompliancePolicySchema
 		.nullable()
@@ -492,13 +495,17 @@ const createApiKey = createRoute({
 	},
 });
 
-v1Master.openapi(createApiKey, async (c) => {
+async function issueKey(
+	c: Context<ServerTypes>,
+	{
+		projectId,
+		...rest
+	}: z.infer<typeof createApiKeyBody> & { scopedBudgets?: ScopedBudgetInput },
+) {
 	const masterKey = c.get("masterKey");
 	if (!masterKey) {
 		throw new HTTPException(401, { message: "Unauthorized" });
 	}
-
-	const { projectId, ...rest } = c.req.valid("json");
 
 	const project = await db.query.project.findFirst({
 		where: { id: { eq: projectId } },
@@ -538,7 +545,31 @@ v1Master.openapi(createApiKey, async (c) => {
 		},
 		201,
 	);
+}
+
+v1Master.openapi(createApiKey, async (c) => {
+	await rejectMisplacedBudgets(c);
+	return await issueKey(c, c.req.valid("json"));
 });
+
+const createScopedApiKey = createRoute({
+	method: "post",
+	path: "/keys/scoped",
+	request: {
+		body: {
+			content: {
+				"application/json": {
+					schema: createApiKeyBody.extend({
+						scopedBudgets: scopedBudgetsSchema,
+					}),
+				},
+			},
+		},
+	},
+	responses: createApiKey.responses,
+});
+
+v1Master.openapi(createScopedApiKey, (c) => issueKey(c, c.req.valid("json")));
 
 const updateProjectBody = z
 	.object({

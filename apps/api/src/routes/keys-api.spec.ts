@@ -1,4 +1,4 @@
-import { expect, test, beforeEach, describe, afterEach } from "vitest";
+import { expect, test, beforeEach, describe, afterEach, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
@@ -117,10 +117,16 @@ describe("keys route", () => {
 		expect(res.status).toBe(401);
 	});
 
-	test("only organization admins assign, inspect and change shared limits", async () => {
+	test("only organization admins assign, inspect and change shared limits", async ({
+		onTestFinished,
+	}) => {
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		vi.stubEnv("API_KEY_SCOPED_BUDGETS_ENABLED", undefined);
 		const headers = { "Content-Type": "application/json", Cookie: token };
-		const create = () =>
-			app.request("/keys/api", {
+		const create = (path = "/keys/api/scoped") =>
+			app.request(path, {
 				method: "POST",
 				headers,
 				body: JSON.stringify({
@@ -133,6 +139,14 @@ describe("keys route", () => {
 			.update(tables.userOrganization)
 			.set({ role: "owner" })
 			.where(eq(tables.userOrganization.id, "test-user-org-id"));
+		expect((await create()).status).toBe(503);
+		expect((await create("/keys/api")).status).toBe(400);
+		expect(
+			await db.query.apiKey.findMany({
+				where: { description: { eq: "Budgeted" } },
+			}),
+		).toHaveLength(0);
+		vi.stubEnv("API_KEY_SCOPED_BUDGETS_ENABLED", "true");
 		const created = await create();
 		expect(created.status).toBe(200);
 		const path = `/keys/api/${(await created.json()).apiKey.id}/budgets`;

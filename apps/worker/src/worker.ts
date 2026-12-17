@@ -25,6 +25,7 @@ import {
 	replaceClaimed,
 	requeueClaimed,
 	publishCreditChanges,
+	redisClient,
 } from "@llmgateway/cache";
 import {
 	addApiKeyPeriodDuration,
@@ -2694,14 +2695,18 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 				}
 				// Replay even on duplicate inserts: a gateway or consumer may have
 				// stopped after publishing or persisting the log but before settlement.
-				for (const row of queued) {
-					if (row.id && row.scopedBudget) {
-						await settleScopedBudget(
-							row.organizationId,
-							row.id,
-							row.scopedBudget,
-						);
+				try {
+					for (const { id, organizationId, scopedBudget } of queued) {
+						if (id && scopedBudget) {
+							await settleOrDefer({ id, organizationId, scopedBudget });
+						}
 					}
+				} catch (error) {
+					logger.error(
+						"Could not queue scoped settlement; leaving log batch unacknowledged",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+					return 0;
 				}
 				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
@@ -2809,7 +2814,59 @@ async function runLogQueueLoop(loopIndex = 0) {
 	}
 }
 
+export const SCOPED_BUDGET_QUEUE = `${LOG_QUEUE}:scoped-budget`;
+
+interface SettlementJob {
+	id: string;
+	organizationId: string;
+	scopedBudget: NonNullable<QueuedLogData["scopedBudget"]>;
+}
+
+async function settleOrDefer(job: SettlementJob) {
+	try {
+		await settleScopedBudget(job.organizationId, job.id, job.scopedBudget);
+	} catch (error) {
+		logger.error("Deferring scoped budget settlement", {
+			logId: job.id,
+			error,
+		});
+		await redisClient.rpush(SCOPED_BUDGET_QUEUE, JSON.stringify(job));
+	}
+}
+
+export async function processScopedBudgetRetries() {
+	const consumer = queueConsumerId(0);
+	await recoverAbandonedClaims(SCOPED_BUDGET_QUEUE);
+	const batch = await claimFromQueue(SCOPED_BUDGET_QUEUE, consumer, 100);
+	for (const item of batch) {
+		await settleOrDefer(JSON.parse(item) as SettlementJob);
+	}
+	if (batch.length) {
+		await ackClaimed(SCOPED_BUDGET_QUEUE, consumer);
+	}
+}
+
+async function runScopedBudgetRetryLoop() {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				await processScopedBudgetRetries();
+			} catch (error) {
+				logger.error(
+					"Failed to process scoped budget retries",
+					error instanceof Error ? error : new Error(String(error)),
+				);
+			}
+			await interruptibleSleep(5000);
+		}
+	} finally {
+		activeLoops--;
+	}
+}
+
 function startLogQueueLoops(): void {
+	void runScopedBudgetRetryLoop();
 	for (let i = 0; i < LOG_QUEUE_CONCURRENCY; i++) {
 		void runLogQueueLoop(i);
 	}

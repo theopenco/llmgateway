@@ -28,6 +28,22 @@ import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
 
+function assertScopedWritesEnabled() {
+	if (process.env.API_KEY_SCOPED_BUDGETS_ENABLED !== "true") {
+		throw new HTTPException(503, {
+			message: "Scoped budget writes are not enabled for this deployment",
+		});
+	}
+}
+
+export async function rejectMisplacedBudgets(c: Context<ServerTypes>) {
+	if ("scopedBudgets" in (await c.req.json<Record<string, unknown>>())) {
+		throw new HTTPException(400, {
+			message: "Use the scoped key creation endpoint for scoped budgets",
+		});
+	}
+}
+
 const amount = z
 	.string()
 	.max(25)
@@ -106,6 +122,7 @@ export async function insertBudgetedKey(
 				"Only organization owners and admins can assign scoped budgets in a standard organization",
 		});
 	}
+	assertScopedWritesEnabled();
 	const { tag, models: entries = [] } = budgets;
 	validateModels(entries);
 	const organizationId = organization.id;
@@ -240,6 +257,7 @@ export function scopedBudgetRoutes(
 		}),
 		async (c) => {
 			const access = await authorize(c, c.req.param("id"));
+			assertScopedWritesEnabled();
 			const { organizationId, userId, key } = access;
 			const { scope, name, usageLimit } = c.req.valid("json");
 			const previous = await withScopedBudgetLock(
