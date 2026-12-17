@@ -109,7 +109,14 @@ const errors = {
 	504: { description: "Log lookup timed out" },
 };
 const pageSize = 50;
-const { log, apiKey, logFeedback: feedback } = tables;
+const { log, apiKey, organization, logFeedback: feedback } = tables;
+const cursor = z
+	.base64url()
+	.max(4096)
+	.transform((value) =>
+		Buffer.from(value, "base64url").toString("utf8").split("\0"),
+	)
+	.pipe(z.tuple([identifier, identifier]));
 const feedbackColumns = {
 	id: feedback.id,
 	userId: feedback.userId,
@@ -213,6 +220,7 @@ async function withFeedbackLog<T>(
 						},
 					})
 					.from(log)
+					.innerJoin(organization, eq(organization.id, log.organizationId))
 					.innerJoin(
 						apiKey,
 						and(eq(apiKey.id, log.apiKeyId), eq(apiKey.projectId, projectId)),
@@ -220,6 +228,8 @@ async function withFeedbackLog<T>(
 					.where(
 						and(
 							eq(log.organizationId, organizationId),
+							eq(organization.status, "active"),
+							eq(organization.retentionLevel, "retain"),
 							eq(log.projectId, projectId),
 							role === "developer" ? eq(apiKey.createdBy, user.id) : undefined,
 							logId ? eq(log.id, logId) : undefined,
@@ -234,7 +244,10 @@ async function withFeedbackLog<T>(
 									isNotNull(log[field]),
 								),
 							),
-							sql`(${apiKey.providerCompliancePolicy}::jsonb @> '{"enabled":true,"zeroDataRetention":true}') is not true`,
+							...[organization, apiKey].map(
+								({ providerCompliancePolicy }) =>
+									sql`(${providerCompliancePolicy}::jsonb @> '{"enabled":true,"zeroDataRetention":true}') is not true`,
+							),
 						),
 					)
 					.limit(2);
@@ -310,7 +323,7 @@ logFeedback.openapi(
 		summary: "Read feedback and metrics for one request in this project",
 		request: {
 			params,
-			query: target.extend({ cursor: identifier.optional() }),
+			query: target.extend({ cursor: cursor.optional() }),
 		},
 		responses: {
 			...errors,
@@ -336,6 +349,9 @@ logFeedback.openapi(
 			projectId,
 			query,
 			async (tx, logId) => {
+				if (query.cursor && query.cursor[0] !== logId) {
+					throw notFound();
+				}
 				const rows = await tx
 					.select(feedbackColumns)
 					.from(feedback)
@@ -343,14 +359,19 @@ logFeedback.openapi(
 						and(
 							eq(feedback.projectId, projectId),
 							eq(feedback.logId, logId),
-							query.cursor ? gt(feedback.userId, query.cursor) : undefined,
+							query.cursor ? gt(feedback.userId, query.cursor[1]) : undefined,
 						),
 					)
 					.orderBy(feedback.userId)
 					.limit(pageSize + 1);
 				return {
 					feedback: rows.slice(0, pageSize),
-					nextCursor: rows.length > pageSize ? rows[pageSize - 1].userId : null,
+					nextCursor:
+						rows.length > pageSize
+							? Buffer.from(`${logId}\0${rows[pageSize - 1].userId}`).toString(
+									"base64url",
+								)
+							: null,
 				};
 			},
 		);

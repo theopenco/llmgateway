@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 
 import { hashPassword } from "better-auth/crypto";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
+import * as logQueryGuard from "@/lib/log-query-guard.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
@@ -159,14 +160,46 @@ describe("project log feedback", () => {
 			})),
 		);
 		expect((await put(byRequest)).status).toBe(200);
-		const first = await (await get(byLog)).json();
+		const first = await (await get(byTrace)).json();
 		expect(first.feedback).toHaveLength(50);
-		expect(first.nextCursor).toBe(first.feedback[49].userId);
-		const last = await get(`${byLog}&cursor=${first.nextCursor}`);
+		expect(first.nextCursor).toEqual(expect.any(String));
+		const last = await get(`${byTrace}&cursor=${first.nextCursor}`);
 		expect(await last.json()).toMatchObject({
 			feedback: [{ userId, value: 1 }],
 			nextCursor: null,
 		});
+
+		await db
+			.update(tables.log)
+			.set({ dataRetentionCleanedUp: true })
+			.where(eq(tables.log.id, log.id));
+		await db.insert(tables.log).values({ ...log, id: "replacement" });
+		expect((await put(byRequest)).status).toBe(200);
+		for (const selector of [byTrace, byRequest]) {
+			expect((await get(`${selector}&cursor=${first.nextCursor}`)).status).toBe(
+				404,
+			);
+		}
+	});
+
+	test("rechecks retention after project access and before saving a vote", async () => {
+		const acquire = logQueryGuard.acquireLogQuerySlot;
+		const slot = vi
+			.spyOn(logQueryGuard, "acquireLogQuerySlot")
+			.mockImplementationOnce(async (scope) => {
+				await db
+					.update(tables.organization)
+					.set({ retentionLevel: "none" })
+					.where(eq(tables.organization.id, organizationId));
+				return await acquire(scope);
+			});
+		try {
+			expect((await put(byLog)).status).toBe(404);
+			expect(slot).toHaveBeenCalledOnce();
+			expect(await db.select().from(tables.logFeedback)).toEqual([]);
+		} finally {
+			slot.mockRestore();
+		}
 	});
 
 	test("requires a session for reads and writes", async () => {
