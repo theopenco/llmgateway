@@ -78,6 +78,19 @@ export function fingerprint(value) {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+export function suiteResults(dir, digest) {
+	const results = [];
+	for (const name of readdirSync(dir)) {
+		const path = join(dir, name, "result.json");
+		if (!existsSync(path)) continue;
+		const result = JSON.parse(readFileSync(path, "utf8"));
+		if (result.fingerprint !== digest)
+			throw new Error(`Incompatible result in ${name}; choose a new --suite`);
+		results.push({ name, result });
+	}
+	return results;
+}
+
 export function prepareSuite(dir, config) {
 	const digest = fingerprint(config);
 	const file = join(dir, "suite.json");
@@ -90,6 +103,7 @@ export function prepareSuite(dir, config) {
 	) {
 		throw new Error("Incompatible or unknown inputs; choose a new --suite");
 	}
+	suiteResults(dir, digest);
 	return digest;
 }
 

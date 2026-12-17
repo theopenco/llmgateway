@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -7,6 +8,7 @@ import {
 	readFileSync,
 	rmSync,
 	writeFileSync,
+	readdirSync,
 } from "node:fs";
 import { createServer, get } from "node:http";
 import { join, resolve } from "node:path";
@@ -306,16 +308,22 @@ function fixture(
 function report(root: string, selection = agents) {
 	const suite = join(root, "results/fixture");
 	mkdirSync(suite, { recursive: true });
-	for (const name of ["report.mjs", "models.json"]) {
+	for (const name of ["report.mjs", "harness.mjs", "redact.mjs"]) {
 		writeFileSync(join(root, name), readFileSync(join(here, name)));
 	}
-	writeFileSync(
-		join(suite, "suite.json"),
-		JSON.stringify({
-			agents: selection,
-			pricing: JSON.parse(readFileSync(join(here, "models.json"), "utf8")),
-		}),
-	);
+	const manifest = JSON.stringify({
+		agents: selection,
+		pricing: JSON.parse(readFileSync(join(here, "models.json"), "utf8")),
+	});
+	writeFileSync(join(suite, "suite.json"), manifest);
+	const fingerprint = createHash("sha256").update(manifest).digest("hex");
+	for (const entry of readdirSync(suite)) {
+		const path = join(suite, entry, "result.json");
+		if (existsSync(path)) {
+			const row = JSON.parse(readFileSync(path, "utf8"));
+			writeFileSync(path, JSON.stringify({ fingerprint, ...row }));
+		}
+	}
 	execFileSync(process.execPath, [join(root, "report.mjs"), "fixture"], {
 		stdio: "pipe",
 	});
@@ -436,3 +444,27 @@ it("releases the local proxy port when command launch fails", async () => {
 	server.close();
 });
 const monthMs = 31 * 86400000;
+
+it("preserves a measured summary if a retained log disappears", () => {
+	const suite = join(dir, "results/fixture");
+	fixture(suite, "a", agents[0], [call]);
+	const saved = report(dir, [agents[0]]);
+	rmSync(join(suite, "a/requests.jsonl"));
+	expect(() => report(dir, [agents[0]])).toThrow(/Missing retained/);
+	expect(JSON.parse(readFileSync(join(suite, "summary.json"), "utf8"))).toEqual(
+		saved,
+	);
+});
+
+it("rejects foreign results before dispatch and reporting even outside the selected jobs", async () => {
+	const { prepareSuite } = await load("harness");
+	const suite = join(dir, "results/fixture");
+	fixture(suite, "a", agents[0], [call]);
+	report(dir, [agents[0]]);
+	const config = JSON.parse(readFileSync(join(suite, "suite.json"), "utf8"));
+	const path = join(suite, "a/result.json");
+	const row = JSON.parse(readFileSync(path, "utf8"));
+	writeFileSync(path, JSON.stringify({ ...row, fingerprint: "different" }));
+	expect(() => prepareSuite(suite, config)).toThrow(/Incompatible result/);
+	expect(() => report(dir, [agents[0]])).toThrow(/Incompatible result/);
+});

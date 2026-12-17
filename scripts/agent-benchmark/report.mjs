@@ -1,6 +1,7 @@
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Decimal } from "decimal.js";
+import { fingerprint, suiteResults } from "./harness.mjs";
 
 const suite = process.argv[2] ?? new Date().toISOString().slice(0, 10);
 if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(suite))
@@ -10,8 +11,9 @@ const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const manifest = join(suiteDir, "suite.json");
 const config = existsSync(manifest) ? readJson(manifest) : null;
 const agents = config?.agents ?? ["empryo", "claude-code", "opencode"];
-const entries = readdirSync(suiteDir).filter((name) =>
-	existsSync(join(suiteDir, name, "result.json")),
+const entries = suiteResults(
+	suiteDir,
+	config ? fingerprint(config) : undefined,
 );
 if (!entries.length)
 	throw new Error("No raw results; keeping existing summaries");
@@ -45,9 +47,9 @@ function requestCost(model, record) {
 }
 const dollars = (rows, pick) =>
 	rows.reduce((total, row) => total.plus(pick(row)), new Decimal(0)).toNumber();
-function summarize(name) {
+function summarize(entry) {
+	const { name, result } = entry;
 	const dir = join(suiteDir, name);
-	const result = readJson(join(dir, "result.json"));
 	const file = join(dir, "requests.jsonl");
 	const requests = existsSync(file)
 		? readFileSync(file, "utf8")
@@ -203,7 +205,15 @@ const summary = {
 };
 const json = join(suiteDir, "summary.json");
 if (existsSync(json)) {
-	const ids = new Set(runs.map((r) => r.runId));
+	const ids = new Map(
+		runs.map((r) => [r.runId, r.requests - r.failedRequests]),
+	);
+	for (const saved of readJson(json).runs) {
+		if (ids.get(saved.runId) < saved.requests - saved.failedRequests)
+			throw new Error(
+				"Missing retained measurements; keeping existing summaries",
+			);
+	}
 	if (readJson(json).runs.some((r) => !ids.has(r.runId)))
 		throw new Error("Missing retained runs; keeping existing summaries");
 }
