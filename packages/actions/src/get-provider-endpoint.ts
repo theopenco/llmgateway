@@ -309,7 +309,8 @@ export function getDecisionWireFormat(
  * OpenAI-compatible Decisions API is `/v1/decisions`, which Azure serves for
  * its OpenAI models under `/openai`. System One: Azure serves
  * Microsoft-Decision-1 on the Foundry resource behind a TypeSafe-compatible
- * route; TypeSafe serves it at the root.
+ * route; TypeSafe serves it at the root; Perplexity takes the System One body
+ * on `/v1/decisions`.
  */
 export function getDecisionsUpstreamPath(
 	provider: string,
@@ -320,6 +321,9 @@ export function getDecisionsUpstreamPath(
 	}
 	if (wireFormat === "openai") {
 		return provider === "azure" ? "/openai/v1/decisions" : "/v1/decisions";
+	}
+	if (provider === "perplexity") {
+		return "/v1/decisions";
 	}
 	return provider === "azure"
 		? "/providers/microsoft/v1/systemone"
