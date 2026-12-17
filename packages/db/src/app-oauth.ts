@@ -1,7 +1,12 @@
 import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 
-import { models, type ModelDefinition } from "@llmgateway/models";
+import { logger } from "@llmgateway/logger";
+import {
+	isLiveMapping,
+	models,
+	type ModelDefinition,
+} from "@llmgateway/models";
 import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 
 import { db } from "./db.js";
@@ -60,12 +65,16 @@ export function registeredOauthApp(clientId: string, redirect: string) {
 		value = JSON.parse(raw);
 	} catch (error) {
 		if (error instanceof SyntaxError) {
+			logger.error("APP_OAUTH_CLIENTS is not valid JSON");
 			return null;
 		}
 		throw error;
 	}
 	const result = registrations.safeParse(value);
 	if (!result.success) {
+		logger.error(
+			"APP_OAUTH_CLIENTS must be an array of valid app registrations",
+		);
 		return null;
 	}
 	const matches = result.data.filter((client) => client.id === clientId);
@@ -79,9 +88,11 @@ export function registeredOauthApp(clientId: string, redirect: string) {
 	);
 	if (
 		!model ||
-		model.id === "auto" ||
+		model.family === "llmgateway" ||
 		model.output?.some((output) => output !== "text") ||
-		!model.providers.some((mapping) => mapping.providerId === provider)
+		!model.providers.some(
+			(mapping) => mapping.providerId === provider && isLiveMapping(mapping),
+		)
 	) {
 		return null;
 	}

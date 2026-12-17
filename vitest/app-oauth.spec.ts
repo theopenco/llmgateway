@@ -14,7 +14,12 @@ import { createGatewayApiTestHarness } from "../apps/gateway/src/test-utils/gate
 import { inferencePaths } from "../apps/gateway/src/test-utils/gateway-security-paths.js";
 import { waitForLogs } from "../apps/gateway/src/test-utils/test-helpers.js";
 import { redisClient } from "../packages/cache/src/index.js";
-import { db, eq, tables } from "../packages/db/src/index.js";
+import {
+	db,
+	eq,
+	tables,
+	withDefaultSystemRules,
+} from "../packages/db/src/index.js";
 import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
@@ -307,6 +312,37 @@ describe("third-party project authorization", () => {
 		return token;
 	}
 
+	test("refuses consent for virtual and retired model mappings", async () => {
+		const { query } = authorization();
+		for (const model of [
+			"llmgateway/auto",
+			"llmgateway/custom",
+			"llmgateway/smart",
+			"openai/gpt-4o-search-preview",
+		]) {
+			vi.stubEnv("APP_OAUTH_CLIENTS", JSON.stringify([{ ...client, model }]));
+			const response = await app.request(`/app-oauth/authorize?${query}`, {
+				headers: { cookie },
+			});
+			expect(response.status, model).toBe(400);
+		}
+	});
+
+	test("fails closed on malformed registration without returning configuration details", async () => {
+		const { query } = authorization();
+		for (const value of [
+			"invalid JSON",
+			JSON.stringify([client, { id: "invalid" }]),
+		]) {
+			vi.stubEnv("APP_OAUTH_CLIENTS", value);
+			const response = await app.request(`/app-oauth/authorize?${query}`, {
+				headers: { cookie },
+			});
+			expect(response.status).toBe(400);
+			expect(await response.json()).toEqual({ error: "invalid_request" });
+		}
+	});
+
 	test("rejects unauthenticated requests, unregistered redirects, duplicate parameters and scope or PKCE downgrade", async () => {
 		const { query } = authorization();
 		expect((await app.request(`/app-oauth/authorize?${query}`)).status).toBe(
@@ -496,14 +532,12 @@ describe("third-party project authorization", () => {
 			.where(eq(tables.project.id, projectId));
 		const token = await grant();
 		const ordinary = random();
-		await db
-			.insert(tables.apiKey)
-			.values({
-				...hashApiKeyForStorage(ordinary),
-				projectId,
-				description: "Cache control",
-				createdBy: "test-user-id",
-			});
+		await db.insert(tables.apiKey).values({
+			...hashApiKeyForStorage(ordinary),
+			projectId,
+			description: "Cache control",
+			createdBy: "test-user-id",
+		});
 		const payload = {
 			...completion,
 			messages: [{ role: "user", content: `Cache control ${random()}` }],
@@ -556,6 +590,42 @@ describe("third-party project authorization", () => {
 		);
 		expect((await inference(token)).status).toBe(401);
 	});
+	test("revokes the grant and key despite an unknown token type hint", async () => {
+		const token = await grant();
+		const response = await post("revoke", {
+			client_id: client.id,
+			token,
+			token_type_hint: "unknown",
+		});
+		expect(response.status).toBe(200);
+		expect(await db.query.appOauthGrant.findFirst()).toBeUndefined();
+		expect((await db.query.apiKey.findFirst())?.status).toBe("deleted");
+		expect((await inference(token)).status).toBe(401);
+	});
+
+	test("rejects delegated chat before inference when a classifier decision is required", async () => {
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, "org-id"));
+		await db.insert(tables.guardrailConfig).values({
+			organizationId: "org-id",
+			systemRules: withDefaultSystemRules({
+				harmful_content: { enabled: true, action: "block" },
+			}),
+		});
+		const token = await grant();
+		for (const stream of [false, true]) {
+			const response = await inference(token, { ...completion, stream });
+			expect(response.status).toBe(403);
+		}
+		const logs = await waitForLogs(2);
+		expect(logs.map((log) => log.errorDetails?.cause)).toEqual([
+			"app_guardrail_unsupported",
+			"app_guardrail_unsupported",
+		]);
+	});
+
 	test("denies non-chat surfaces, internal adapters and escapes from text-only scope", async () => {
 		const token = await grant();
 		for (const path of [
@@ -565,6 +635,7 @@ describe("third-party project authorization", () => {
 			"/v1/messages",
 			"/v1/responses",
 			"/v1/conversations",
+			"/v1/decisions",
 			"/v1/embeddings",
 			"/v1/audio/transcriptions",
 			"/v1/files",
@@ -598,10 +669,12 @@ describe("third-party project authorization", () => {
 				403,
 			);
 		}
-		expect(
-			(await inference(token, completion, { "x-session-id": "private" }))
-				.status,
-		).toBe(403);
+		for (const header of ["x-session-id", "x-debug", "x-request-id"]) {
+			expect(
+				(await inference(token, completion, { [header]: "private" })).status,
+				header,
+			).toBe(403);
+		}
 		expect(
 			(await inference(token, completion, { "x-api-key": token })).status,
 		).toBe(403);

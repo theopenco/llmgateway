@@ -38,7 +38,7 @@ An operator can register a server-side web app to use **one model** without aski
 
 ### Register an app
 
-Set `APP_OAUTH_CLIENTS` on both the management API and gateway to the same JSON array. Each entry has a unique `id` (letters, digits, `_` or `-`), a display `name`, `redirectUris` (one to eight exact HTTPS callback URLs) and a `model` (a concrete `provider/model` with text output from the [catalogue](https://llmgateway.io/models)). Use canonical URLs without credentials, wildcards, queries or fragments. Only register callbacks you have verified the app controls; never register an open redirect. Set `API_URL` to the public management API origin and `UI_URL` to the dashboard origin.
+Set `APP_OAUTH_CLIENTS` on both the management API and gateway to the same JSON array. Each entry has a unique `id` (letters, digits, `_` or `-`), a display `name`, `redirectUris` (one to eight exact HTTPS callback URLs) and a `model` (a concrete, active `provider/model` with text output from the [catalogue](https://llmgateway.io/models)). Use canonical URLs without credentials, wildcards, queries or fragments. Only register callbacks you have verified the app controls; never register an open redirect. Set `API_URL` to the public management API origin and `UI_URL` to the dashboard origin.
 
 ### Request access
 
@@ -49,13 +49,13 @@ Set `APP_OAUTH_CLIENTS` on both the management API and gateway to the same JSON 
 
 ### Use or revoke access
 
-Send `Authorization: Bearer <access_token>` from your server directly to `POST /v1/chat/completions` on the gateway. Use uncompressed JSON up to 16 KiB with the registered `model`, 1–32 plain-text `messages` (`system`, `user` or `assistant` with string `content`) and `max_tokens` from 1 to 1024. Only `stream` and `temperature` are optional. Browser origins, session headers, tools, stored prompts, other endpoints and `x-api-key` are not supported.
+Send `Authorization: Bearer <access_token>` from your server directly to `POST /v1/chat/completions` on the gateway. Use uncompressed JSON up to 16 KiB with the registered `model`, 1–32 plain-text `messages` (`system`, `user` or `assistant` with string `content`) and `max_tokens` from 1 to 1024. Only `stream` and `temperature` are optional. Browser origins, session headers, tools, stored prompts and other endpoints are not supported. Omit `x-api-key`, `x-debug` and `x-request-id`; the gateway rejects requests that include them.
 
 App requests bypass the project's response cache. The gateway checks at most 120 app tokens per client IP per minute, including invalid attempts. Requests without a client IP share a bucket.
 
-Each approval issues a dedicated key on exchange and counts toward normal key limits. The app can submit at most 10 requests in 15 minutes. Failed attempts after scope validation count. Actual usage bills the selected project's organization credits, never its provider keys. The key stops accepting requests at USD 1 in recorded spend; settlement can lag and in-flight requests may exceed this threshold. Project, member, IAM and organization policies still apply.
+Each approval issues a dedicated key on exchange and counts toward normal key limits. The app can submit at most 10 requests in 15 minutes. Failed attempts after scope validation count. Actual usage bills the selected project's organization credits, never its provider keys. The key stops accepting requests at USD 1 in recorded spend; settlement can lag and in-flight requests may exceed this threshold. Project, member, IAM and organization policies still apply. If a guardrail requires a classifier decision, the gateway returns `403` before inference because the app token cannot call `/v1/decisions`.
 
-To disconnect, delete the corresponding **OAuth:** key under **API Keys**, or have the app send a form-encoded `POST /app-oauth/revoke` with `client_id` and `token` on the management API. Removing a registration from the gateway also stops new requests. Access requires fresh consent after expiry.
+To disconnect, delete the corresponding **OAuth:** key under **API Keys**, or have the app send a form-encoded `POST /app-oauth/revoke` with `client_id` and `token` on the management API. The server ignores `token_type_hint` if supplied. Removing a registration from the gateway or retiring its model mapping also stops new requests. Access requires fresh consent after expiry.
 
 ## Enterprise compliance policies
 

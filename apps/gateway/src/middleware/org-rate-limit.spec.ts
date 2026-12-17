@@ -69,6 +69,7 @@ function makeContext(
 ) {
 	return {
 		req: { path, method, header: (name: string) => headers[name] },
+		get: vi.fn(),
 		json: vi.fn(),
 		header: vi.fn(),
 		env: {},
@@ -147,6 +148,27 @@ describe("orgRateLimitMiddleware", () => {
 
 		expect(lib.checkOrgRateLimit).not.toHaveBeenCalled();
 		expect(next).toHaveBeenCalledOnce();
+	});
+
+	it("limits the app grant's organization without resolving the bearer as a key", async () => {
+		vi.mocked(findOrganizationCachedById).mockResolvedValue(
+			orgWith("pro", { id: "grant-org" }),
+		);
+		const c = makeContext();
+		vi.mocked(c.get).mockReturnValue({
+			project: { organizationId: "grant-org" },
+		});
+		await orgRateLimitMiddleware(
+			c,
+			vi.fn(async () => undefined),
+		);
+
+		expect(c.get).toHaveBeenCalledWith("appGrant");
+		expect(lib.resolveOrganizationIdForToken).not.toHaveBeenCalled();
+		expect(findOrganizationCachedById).toHaveBeenCalledWith("grant-org");
+		expect(vi.mocked(lib.checkOrgRateLimit).mock.calls[0]?.[0]).toBe(
+			"grant-org",
+		);
 	});
 
 	it("rate limits non-enterprise (pro) orgs", async () => {

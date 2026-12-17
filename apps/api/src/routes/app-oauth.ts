@@ -70,7 +70,7 @@ const exchange = z.strictObject({
 const revoke = z.strictObject({
 	client_id: clientFields.client_id,
 	token: z.string().min(1).max(128),
-	token_type_hint: z.literal("access_token").optional(),
+	token_type_hint: z.string().optional(),
 });
 const selection = z.object({
 	projectId: z.string(),

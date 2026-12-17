@@ -3659,8 +3659,20 @@ chat.openapi(completions, async (c) => {
 			organizationId: project.organizationId,
 			projectId: project.id,
 			messages: messages as Parameters<typeof checkGuardrails>[0]["messages"],
-			classify: createGuardrailClassifier(c),
+			classify: c.get("appGrant") ? undefined : createGuardrailClassifier(c),
 		});
+
+		if (guardrailResult.classifier?.skipped) {
+			const message =
+				"App tokens cannot run the required guardrail classifier.";
+			await logGatewayRejection({
+				message,
+				statusCode: 403,
+				statusText: "Forbidden",
+				cause: "app_guardrail_unsupported",
+			});
+			throw new HTTPException(403, { message });
+		}
 
 		if (guardrailResult.classifier?.error) {
 			// Classifier rules fail open; pattern rules still applied.
