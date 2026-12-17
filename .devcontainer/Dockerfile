@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:26.15.1-alpine AS node-tools
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS node-tools
 FROM docker:28-dind
 
 ARG USERNAME=node
