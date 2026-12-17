@@ -32,13 +32,15 @@ Most transcription models are billed per hour of input audio, against the
 duration reported by the provider. Google AI Studio models are billed per token
 instead (input audio and text, plus output text); their `usage` reports
 `type: "tokens"` with the token counts, and `duration` is derived from the
-metered audio tokens. See the [models page](https://llmgateway.io/models) for
-available models and their rates.
+metered audio tokens. Groq bills every request as at least 10 seconds of audio.
+See the [models page](https://llmgateway.io/models) for available models and
+their rates.
 
 ## Parameters
 
 The request body is `multipart/form-data`. Either `file` or `url` must be
-provided.
+provided. Whisper models reject `diarize`, `filler_words` and `keyterm` with
+`unsupported_parameter`, and accept `url` only on Groq.
 
 | Parameter      | Type   | Default  | Description                                                                                                                                 |
 | -------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------- |

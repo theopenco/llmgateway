@@ -1249,10 +1249,12 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				// Billed on audio duration: inputAudioHourPrice is USD per hour of
 				// input audio, the upstream reports duration in seconds.
 				const hourPrice = Number(mapping.inputAudioHourPrice ?? "0");
-				inputCost =
+				const billedSeconds =
 					audioDurationSeconds !== null
-						? (audioDurationSeconds / 3600) * hourPrice
-						: 0;
+						? Math.max(audioDurationSeconds, mapping.minBilledAudioSeconds ?? 0)
+						: null;
+				inputCost =
+					billedSeconds !== null ? (billedSeconds / 3600) * hourPrice : 0;
 			}
 			const cost = new Decimal(inputCost)
 				.plus(outputCost)
