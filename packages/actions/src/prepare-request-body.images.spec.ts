@@ -436,11 +436,10 @@ describe("prepareRequestBody - Muse Image 2", () => {
 		},
 	);
 
-	test("inlines remote reference images and keeps data URLs", async () => {
-		processImageUrl.mockResolvedValue({
-			data: "aGVsbG8=",
-			mimeType: "image/png",
-		});
+	test("inlines remote and data URL reference images through the guarded fetch", async () => {
+		processImageUrl
+			.mockResolvedValueOnce({ data: "aGVsbG8=", mimeType: "image/png" })
+			.mockResolvedValueOnce({ data: "d29ybGQ=", mimeType: "image/webp" });
 
 		const requestBody = await prepareMuseImage2(
 			[
@@ -451,12 +450,10 @@ describe("prepareRequestBody - Muse Image 2", () => {
 			{ image_size: "1536x1024" },
 		);
 
-		expect(processImageUrl).toHaveBeenCalledWith(
-			"https://example.com/cat.png",
-			false,
-			20,
-			null,
-		);
+		expect(processImageUrl.mock.calls).toEqual([
+			["https://example.com/cat.png", false, 20, null],
+			["data:image/webp;base64,d29ybGQ=", false, 20, null],
+		]);
 		expect(requestBody).toEqual({
 			model: "muse-image-2.0",
 			prompt: "The cat from @Image1 in the room from @Image2",
@@ -465,6 +462,28 @@ describe("prepareRequestBody - Muse Image 2", () => {
 				{ image_url: "data:image/webp;base64,d29ybGQ=" },
 			],
 			size: "1536x1024",
+		});
+	});
+
+	test("rejects more reference images than the mapping accepts before fetching any", async () => {
+		const images = (count: number) => [
+			{ type: "text", text: "Combine them" },
+			...Array.from({ length: count }, (_, index) =>
+				imagePart(`https://example.com/${index}.png`),
+			),
+		];
+		processImageUrl.mockResolvedValue({
+			data: "aGVsbG8=",
+			mimeType: "image/png",
+		});
+
+		await expect(prepareMuseImage2(images(11), {})).rejects.toThrow(
+			"muse-image-2.0 accepts at most 10 input images",
+		);
+		expect(processImageUrl).not.toHaveBeenCalled();
+
+		await expect(prepareMuseImage2(images(10), {})).resolves.toMatchObject({
+			images: Array(10).fill({ image_url: "data:image/png;base64,aGVsbG8=" }),
 		});
 	});
 });

@@ -2547,13 +2547,17 @@ export async function prepareRequestBody(
 		providerMappingForOptions?.supportsResponsesApi !== true
 	) {
 		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+		const maxInputImages = providerMappingForOptions?.maxInputImages;
+		if (maxInputImages !== undefined && imageUrls.length > maxInputImages) {
+			throw new RequestError(
+				`${usedInternalModel} accepts at most ${maxInputImages} input images`,
+			);
+		}
 		// Meta downloads remote URLs itself and some hosts refuse it, so inline
-		// them through the SSRF-guarded fetch.
+		// them through the SSRF-guarded fetch. Data URLs take the same path for
+		// its size limit.
 		const images = await Promise.all(
 			imageUrls.map(async (url) => {
-				if (url.startsWith("data:")) {
-					return { image_url: url };
-				}
 				const { data, mimeType } = await processImageUrl(
 					url,
 					isProd,

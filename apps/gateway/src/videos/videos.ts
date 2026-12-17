@@ -79,6 +79,7 @@ import {
 	prepareProviderKeyReservation,
 } from "@/lib/provider-key-rate-limit.js";
 import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing.js";
+import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
 import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import { getNoFallbackRoutingMetadata } from "@/lib/routing-metadata.js";
@@ -89,6 +90,7 @@ import {
 } from "@/lib/safety-identifier-errors.js";
 import {
 	clientSafetyIdentifierFields,
+	forwardedSafetyIdentifier,
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
 import { assertSpendLimit, recordSpend } from "@/lib/spend-limit.js";
@@ -165,6 +167,7 @@ import {
 	buildVideoUsage,
 	type ContentFilterClassifier,
 	getVideoProxyRedisKey,
+	isContentFilterErrorText,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -1111,6 +1114,12 @@ interface ProviderContext {
 	 * providerKeyLabel() returns undefined for a platform credential.
 	 */
 	providerKeyLabel?: string;
+	/**
+	 * Whether this credential forwards LLM Gateway's organization identifier
+	 * upstream: platform credentials do unless the managed key opts out, BYOK
+	 * never does.
+	 */
+	forwardsSafetyIdentifier?: boolean;
 	vertexProjectId?: string;
 	vertexRegion?: string;
 	vertexTokenType?: VertexTokenType;
@@ -2621,6 +2630,8 @@ async function resolvePlatformVideoProviderContext(
 		usedMode: "credits",
 		configIndex,
 		managedProviderKeyId: managedKey?.id,
+		forwardsSafetyIdentifier:
+			forwardedSafetyIdentifier(managedKey, "forwarded") !== undefined,
 		reserveKeyRequest:
 			managedKey && prepareVideoKeyReservation(managedKey, selection),
 		envSources: managedKey
@@ -4054,6 +4065,10 @@ function isDebugMode(c: Context): boolean {
 	);
 }
 
+// Tags a submission the provider's own moderation rejected. The client-facing
+// message can lose the error code that identifies the block.
+const PROVIDER_CONTENT_FILTER_CAUSE = "provider_content_filter";
+
 async function fetchUpstreamJson(
 	url: string,
 	init: RequestInit,
@@ -4126,6 +4141,9 @@ async function fetchUpstreamJson(
 		const blockedSafetyIdentifier = hasBlockedSafetyIdentifierError(
 			JSON.stringify(body),
 		);
+		const providerContentFilter = isContentFilterErrorText(
+			JSON.stringify(body),
+		);
 		logger.warn("Upstream video request failed", {
 			url: upstreamUrlForLog(url),
 			status: response.status,
@@ -4145,6 +4163,9 @@ async function fetchUpstreamJson(
 							response.status,
 							rawMessage,
 						),
+						...(providerContentFilter && {
+							cause: PROVIDER_CONTENT_FILTER_CAUSE,
+						}),
 					},
 		);
 	}
@@ -5421,6 +5442,17 @@ function toDataUrl(image: ProcessedVideoImageInput): string {
 	return `data:${image.mimeType};base64,${image.bytesBase64Encoded}`;
 }
 
+// Muse Video is the only video submission that carries the organization's
+// identifier upstream.
+function sendsOrganizationSafetyIdentifier(
+	providerContext: ProviderContext,
+): boolean {
+	return (
+		providerContext.providerId === "meta" &&
+		providerContext.forwardsSafetyIdentifier === true
+	);
+}
+
 // Muse Video takes duration/ratio (it 400s on seconds/size) and always renders audio.
 async function createMetaVideoJob(
 	providerContext: ProviderContext,
@@ -5429,6 +5461,7 @@ async function createMetaVideoJob(
 	prompt: string,
 	durationSeconds: number,
 	processedReferenceImages: ProcessedVideoImageInput[],
+	organizationSafetyIdentifier: string,
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
@@ -5441,6 +5474,9 @@ async function createMetaVideoJob(
 		duration: durationSeconds,
 		ratio: getClosestVideoRatio(videoSize.width, videoSize.height),
 		resolution: videoSize.resolution,
+		...(sendsOrganizationSafetyIdentifier(providerContext) && {
+			safety_identifier: organizationSafetyIdentifier,
+		}),
 	};
 	if (processedReferenceImages.length > 0) {
 		upstreamRequest.reference_images = processedReferenceImages.map(
@@ -5759,6 +5795,7 @@ async function createUpstreamVideoJob(
 	organizationId: string,
 	projectId: string,
 	sourceVideo: VideoSourceInput | null,
+	organizationSafetyIdentifier: string,
 	reasoningEffort?: "low" | "high",
 	draft: VideoDraftOptions | null = null,
 	seed?: number,
@@ -5879,6 +5916,7 @@ async function createUpstreamVideoJob(
 				prompt,
 				durationSeconds,
 				processedReferenceImages,
+				organizationSafetyIdentifier,
 			);
 		case "google-ai-studio":
 			return await createGoogleAiStudioVideoJob(
@@ -6199,6 +6237,9 @@ async function insertVideoClientErrorLog(options: {
 	// When the client got its response; defaults to now. Set it when the log is
 	// written after background work, so that work stays out of the duration.
 	endedAt?: number;
+	// The provider's own moderation rejected the submission: a content filter
+	// on a failed attempt, not a client error.
+	providerContentFilter?: boolean;
 	// A gateway decision made before any provider attempt, e.g. a content
 	// filter block: overrides the client_error classification and keeps the
 	// routing metadata as routed instead of recording a failed attempt.
@@ -6241,9 +6282,14 @@ async function insertVideoClientErrorLog(options: {
 		responseSize: responseText.length,
 		content: null,
 		reasoningContent: null,
-		finishReason: options.outcome?.finishReason ?? "client_error",
+		finishReason:
+			options.outcome?.finishReason ??
+			(options.providerContentFilter ? "content_filter" : "client_error"),
 		unifiedFinishReason:
-			options.outcome?.unifiedFinishReason ?? UnifiedFinishReason.CLIENT_ERROR,
+			options.outcome?.unifiedFinishReason ??
+			(options.providerContentFilter
+				? UnifiedFinishReason.CONTENT_FILTER
+				: UnifiedFinishReason.CLIENT_ERROR),
 		internalContentFilter: options.outcome?.internalContentFilter ?? null,
 		gatewayContentFilterEvaluation:
 			options.outcome?.gatewayContentFilterEvaluation ?? null,
@@ -6263,7 +6309,7 @@ async function insertVideoClientErrorLog(options: {
 						},
 					]
 				: null,
-		hasError: options.outcome?.hasError ?? true,
+		hasError: options.outcome?.hasError ?? !options.providerContentFilter,
 		errorDetails: {
 			statusCode: options.statusCode,
 			statusText: "Bad Request",
@@ -7070,6 +7116,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					organization.id,
 					project.id,
 					sourceVideoInput,
+					organization.safetyIdentifier,
 					request.reasoning_effort,
 					draftOptions,
 					request.seed,
@@ -7105,11 +7152,26 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						statusCode,
 						message: error.message,
 						startedAt,
+						providerContentFilter:
+							error.cause === PROVIDER_CONTENT_FILTER_CAUSE,
 					});
 				}
 				const blockedSafetyIdentifier =
 					error instanceof HTTPException &&
 					error.cause === SAFETY_IDENTIFIER_BLOCKED_CODE;
+				if (blockedSafetyIdentifier) {
+					reportBlockedSafetyIdentifier({
+						organizationId: organization.id,
+						projectId: project.id,
+						apiKeyId: apiKey.id,
+						requestId,
+						usedProvider: selectedProviderContext.providerId,
+						usedModel: selectedUpstreamModelName,
+						sentSafetyIdentifier: sendsOrganizationSafetyIdentifier(
+							selectedProviderContext,
+						),
+					});
+				}
 				const retryErrorType =
 					statusCode === 0
 						? "network_error"
