@@ -1218,6 +1218,7 @@ async function fetchJsonResponse(
 	body: Record<string, unknown>;
 	response: Response;
 	responseText: string;
+	vaultModeration: boolean;
 }> {
 	const upstream = await fetchWithSignals(
 		url,
@@ -1225,6 +1226,10 @@ async function fetchJsonResponse(
 		UPSTREAM_FETCH_TIMEOUT_MS,
 		tenantControlled,
 	);
+	const vaultModeration =
+		Boolean(vaultToken) &&
+		!upstream.ok &&
+		(await isVaultModerationRefusal(upstream));
 	const response = vaultToken
 		? protectVaultResponse(upstream, vaultToken)
 		: upstream;
@@ -1241,7 +1246,7 @@ async function fetchJsonResponse(
 		}
 	}
 
-	return { body, response, responseText };
+	return { body, response, responseText, vaultModeration };
 }
 
 function getGoogleVertexOperationMetadata(job: VideoJobRecord): {
@@ -2571,27 +2576,32 @@ async function fetchGenericVideoStatus(
 	providerContext: ResolvedVideoProviderContext,
 ): Promise<Record<string, unknown>> {
 	const url = joinUrl(providerContext.baseUrl, `/v1/videos/${job.upstreamId}`);
-	const { body, response, responseText } = await fetchJsonResponse(
-		url,
-		{
-			method: "GET",
-			headers: getVideoProviderHeaders(job, providerContext),
-		},
-		providerContext.tenantControlled,
-		providerContext.vault ? providerContext.token : undefined,
-	);
+	const { body, response, responseText, vaultModeration } =
+		await fetchJsonResponse(
+			url,
+			{
+				method: "GET",
+				headers: getVideoProviderHeaders(job, providerContext),
+			},
+			providerContext.tenantControlled,
+			providerContext.vault ? providerContext.token : undefined,
+		);
 
 	if (!response.ok) {
 		const upstreamContents = responseText
 			.trim()
 			.slice(0, VIDEO_JOB_UPSTREAM_ERROR_TEXT_LIMIT);
-		if (isContentFilterErrorText(upstreamContents)) {
+		if (vaultModeration || isContentFilterErrorText(upstreamContents)) {
 			return addRequestedVideoMetadata(job, {
 				...body,
 				status: "failed",
 				progress: 100,
 				error: {
-					code: typeof body.code === "string" ? body.code : undefined,
+					code: vaultModeration
+						? "content_policy_violation"
+						: typeof body.code === "string"
+							? body.code
+							: undefined,
 					message:
 						typeof body.error === "string"
 							? body.error
@@ -3951,4 +3961,28 @@ function withoutInlineVideoBytes(status: unknown): unknown {
 			}),
 		},
 	};
+}
+async function isVaultModerationRefusal(response: Response): Promise<boolean> {
+	const reader = response.body?.getReader();
+	if (!reader) {
+		return false;
+	}
+	const bytes = Buffer.alloc(VIDEO_JOB_UPSTREAM_ERROR_TEXT_LIMIT);
+	let size = 0;
+	try {
+		while (size < bytes.length) {
+			const { done, value } = await reader.read();
+			if (done) {
+				break;
+			}
+			const chunk = value.subarray(0, bytes.length - size);
+			bytes.set(chunk, size);
+			size += chunk.length;
+		}
+		return isContentFilterErrorText(bytes.toString("utf8", 0, size));
+	} catch {
+		throw new Error("Could not read provider error response");
+	} finally {
+		reader.releaseLock();
+	}
 }

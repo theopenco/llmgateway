@@ -222,11 +222,36 @@ describe("organization vault keys", () => {
 		expect(validate.mock.calls.at(-1)?.[5]).toBe("gpt-4o-mini");
 	});
 
+	test.each([16_384, 16_385])(
+		"enforces the Vault response limit across chunks at %i bytes",
+		async (size) => {
+			const json = JSON.stringify({ data: { data: { token: credential } } });
+			const bytes = Buffer.from(json.padEnd(size));
+			vault.mockResolvedValueOnce(
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(bytes.subarray(0, -1));
+							controller.enqueue(bytes.subarray(-1));
+							controller.close();
+						},
+					}),
+				),
+			);
+			const result = await create();
+			const accepted = size === 16_384;
+			expect(result.status).toBe(accepted ? 200 : 400);
+			expect(containsSecret(await result.text())).toBe(false);
+			expect(validate.mock.calls.length).toBe(accepted ? 1 : 0);
+			expect(Boolean(await db.query.providerKey.findFirst())).toBe(accepted);
+		},
+	);
+
 	test("denied reads, invalid values and rejected provider probes never expose secrets or write rows", async () => {
 		for (const response of [
 			new Response(auth, { status: 403 }),
 			new Response(credential, { status: 302 }),
-			new Response("x".repeat(16385)),
+
 			Response.json({ data: { token: credential } }),
 			Response.json({ data: { data: { token: "unsafe\nheader" } } }),
 		]) {

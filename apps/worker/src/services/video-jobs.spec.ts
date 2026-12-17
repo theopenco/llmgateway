@@ -186,6 +186,58 @@ describe("video job token billing", () => {
 });
 
 describe("video job polling credential", () => {
+	test("ends a Vault job on the first moderation refusal without retaining provider diagnostics", async ({
+		onTestFinished,
+	}) => {
+		const provider = "openai";
+		await createJob({ provider, model: "sora-2" });
+		await db
+			.update(tables.providerKey)
+			.set(
+				encryptVaultReferenceForStorage(
+					"polling",
+					providerKeyId,
+					organizationId,
+					provider,
+				),
+			)
+			.where(eq(tables.providerKey.id, providerKeyId));
+		await db
+			.update(tables.videoJob)
+			.set({ upstreamCreateResponse: { llmgateway_vault: true } })
+			.where(eq(tables.videoJob.id, jobId));
+		vi.stubEnv("PROVIDER_KEY_VAULT_ADDR", "https://vault.example.com");
+		vi.stubEnv("PROVIDER_KEY_VAULT_TOKEN", randomUUID());
+		vi.stubEnv(
+			"PROVIDER_KEY_VAULT_SCOPES",
+			`${organizationId}/${provider}/polling`,
+		);
+		const token = randomUUID();
+		const detail = randomUUID();
+		const vault = vi
+			.spyOn(safety, "fetchSafeUserUrl")
+			.mockResolvedValueOnce(Response.json({ data: { data: { token } } }));
+		onTestFinished(() => vault.mockRestore());
+		fetchMock.mockResolvedValueOnce(
+			Response.json(
+				{
+					error: {
+						code: "content_policy_violation",
+						message: `${token} ${detail}`,
+					},
+				},
+				{ status: 400 },
+			),
+		);
+		const { job, logs } = await pollAndRead();
+		expect(fetchMock.mock.calls.length).toBe(1);
+		expect(job?.status).toBe("failed");
+		expect(job?.pollAttemptCount).toBe(1);
+		expect(logs.map((log) => log.finishReason)).toEqual(["content_filter"]);
+		const retained = JSON.stringify({ job, logs });
+		expect(retained.includes(token) || retained.includes(detail)).toBe(false);
+	});
+
 	test("defers Vault outages without spending poll attempts or changing credentials, but keeps the job deadline", async ({
 		onTestFinished,
 	}) => {

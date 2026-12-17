@@ -3571,17 +3571,19 @@ chat.openapi(completions, async (c) => {
 	// Only valid once routing reads the session pin (existingSessionProvider).
 	const providerKeyRateLimitExemption = (providerId: string) =>
 		providerRateLimitExemption(providerId, initialProviderFallback);
+	const attemptRateLimitExemption = (providerId: string, fallback: boolean) =>
+		providerRateLimitExemption(
+			providerId,
+			fallback ||
+				initialProviderFallback ||
+				providerId !== initialRateLimitProvider,
+		);
 	const consumeProviderRateLimit = (providerId: string, fallback: boolean) =>
 		checkProviderRateLimit(
 			project.organizationId,
 			providerId,
 			modelInfo.id,
-			providerRateLimitExemption(
-				providerId,
-				fallback ||
-					initialProviderFallback ||
-					providerId !== initialRateLimitProvider,
-			),
+			attemptRateLimitExemption(providerId, fallback),
 		);
 	const rejectProviderRateLimit = async (
 		result: ProviderRateLimitResult,
@@ -3625,7 +3627,9 @@ chat.openapi(completions, async (c) => {
 	// credential (see resolveProviderContextForRetry), so only reasoning that
 	// cannot be dropped — Gemini signatures — still blocks fallback.
 	// Session affinity preserves caches, but must not prevent error fallback.
+	let retryVaultError: ProviderVaultError | undefined;
 	const isProviderPinned = () =>
+		retryVaultError !== undefined ||
 		isVaultProviderKey(providerKey) ||
 		(hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
 			usedProviderEncryptsReasoning());
@@ -9937,6 +9941,32 @@ chat.openapi(completions, async (c) => {
 		candidate: NonNullable<ReturnType<typeof selectNextProvider>>,
 		streamValue: boolean,
 	): Promise<boolean> {
+		const { providerId } = candidate;
+		const fallback = providerId !== usedProvider;
+		const skipLimitedProvider = () => {
+			const score = routingMetadata?.providerScores.find(
+				(s) => s.providerId === providerId,
+			);
+			if (score) {
+				score.rate_limited = true;
+			}
+			return false;
+		};
+		const capacity = await peekProviderRateLimit(
+			retryProjectContext.organizationId,
+			providerId,
+			modelInfo.id,
+		);
+		if (
+			capacity.rateLimited &&
+			!getProviderRateLimitBypassReason(
+				capacity,
+				attemptRateLimitExemption(providerId, fallback),
+			)
+		) {
+			return skipLimitedProvider();
+		}
+
 		let ctx: Awaited<ReturnType<typeof resolveProviderContext>>;
 		try {
 			ctx = await resolveProviderContextForRetry(candidate, streamValue);
@@ -9948,18 +9978,9 @@ chat.openapi(completions, async (c) => {
 		}
 
 		// Only reserve RPM/RPD after the credential resolves, before switching attempts.
-		const limit = await consumeProviderRateLimit(
-			candidate.providerId,
-			candidate.providerId !== usedProvider,
-		);
+		const limit = await consumeProviderRateLimit(providerId, fallback);
 		if (limit.rateLimited) {
-			const score = routingMetadata?.providerScores.find(
-				(s) => s.providerId === candidate.providerId,
-			);
-			if (score) {
-				score.rate_limited = true;
-			}
-			return false;
+			return skipLimitedProvider();
 		}
 		try {
 			await applyResolvedProviderContext(ctx);
@@ -9979,6 +10000,7 @@ chat.openapi(completions, async (c) => {
 		streamValue: boolean,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
 		if (
+			retryVaultError ||
 			isVaultProviderKey(providerKey) ||
 			!usedProvider ||
 			!usedInternalModel
@@ -10020,7 +10042,7 @@ chat.openapi(completions, async (c) => {
 			return nextContext;
 		} catch (error) {
 			if (error instanceof ProviderVaultError) {
-				throw error;
+				retryVaultError = error;
 			}
 			return null;
 		}
@@ -10035,6 +10057,7 @@ chat.openapi(completions, async (c) => {
 		errorText: string | undefined,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
 		if (
+			retryVaultError ||
 			isVaultProviderKey(providerKey) ||
 			retriedWithoutEncryptedReasoning ||
 			!usedProvider ||
@@ -10065,7 +10088,7 @@ chat.openapi(completions, async (c) => {
 			return nextContext;
 		} catch (error) {
 			if (error instanceof ProviderVaultError) {
-				throw error;
+				retryVaultError = error;
 			}
 			return null;
 		}
@@ -10079,6 +10102,7 @@ chat.openapi(completions, async (c) => {
 		errorText: string | undefined,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
 		if (
+			retryVaultError ||
 			isVaultProviderKey(providerKey) ||
 			retriedWithoutAnthropicThinking ||
 			!usedProvider ||
@@ -10107,7 +10131,7 @@ chat.openapi(completions, async (c) => {
 			return nextContext;
 		} catch (error) {
 			if (error instanceof ProviderVaultError) {
-				throw error;
+				retryVaultError = error;
 			}
 			return null;
 		}
@@ -10145,7 +10169,9 @@ chat.openapi(completions, async (c) => {
 			}
 		} catch (error) {
 			if (error instanceof ProviderVaultError) {
-				throw error;
+				retryVaultError = error;
+				service_tier = "flex";
+				return null;
 			}
 			logger.warn(
 				"Failed to resolve standard-tier retry after flex_unavailable",
@@ -10839,6 +10865,7 @@ chat.openapi(completions, async (c) => {
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
+								!retryVaultError &&
 								!willRetrySameProvider &&
 								!willRetryTimeout &&
 								shouldRetrySameKey({
@@ -10945,6 +10972,17 @@ chat.openapi(completions, async (c) => {
 								retriedByLogId: willRetryRequest ? finalLogId : null,
 							});
 
+							if (retryVaultError) {
+								if (trackedKeyHealthId) {
+									reportTrackedKeyError(
+										trackedKeyHealthId,
+										0,
+										undefined,
+										usedInternalModel,
+									);
+								}
+								throw retryVaultError;
+							}
 							if (willRetrySameProvider && sameProviderRetryContext) {
 								await applyResolvedProviderContext(sameProviderRetryContext);
 								retryAttempt--;
@@ -11037,6 +11075,7 @@ chat.openapi(completions, async (c) => {
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
+								!retryVaultError &&
 								!willRetrySameProvider &&
 								!willRetryFetch &&
 								shouldRetrySameKey({
@@ -11162,6 +11201,9 @@ chat.openapi(completions, async (c) => {
 								);
 							}
 
+							if (retryVaultError) {
+								throw retryVaultError;
+							}
 							if (willRetrySameProvider && sameProviderRetryContext) {
 								await applyResolvedProviderContext(sameProviderRetryContext);
 								retryAttempt--;
@@ -11328,6 +11370,7 @@ chat.openapi(completions, async (c) => {
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
+							!retryVaultError &&
 							!willRetrySameProvider &&
 							!willRetryHttpError &&
 							shouldRetrySameKey({
@@ -11503,6 +11546,9 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
+						if (retryVaultError) {
+							throw retryVaultError;
+						}
 						if (willRetrySameProvider && sameProviderRetryContext) {
 							await applyResolvedProviderContext(sameProviderRetryContext);
 							retryAttempt--;
@@ -11692,6 +11738,7 @@ chat.openapi(completions, async (c) => {
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
+							!retryVaultError &&
 							!willRetrySameProvider &&
 							!willRetryStreamingError &&
 							shouldRetrySameKey({
@@ -11820,6 +11867,9 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
+						if (retryVaultError) {
+							throw retryVaultError;
+						}
 						if (willRetrySameProvider && sameProviderRetryContext) {
 							await applyResolvedProviderContext(sameProviderRetryContext);
 							retryAttempt--;
@@ -15243,6 +15293,7 @@ chat.openapi(completions, async (c) => {
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
+				!retryVaultError &&
 				!willRetrySameProvider &&
 				!willRetryFetchNonStreaming &&
 				shouldRetrySameKey({
@@ -15368,6 +15419,9 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 
+			if (retryVaultError) {
+				throw retryVaultError;
+			}
 			if (willRetrySameProvider && sameProviderRetryContext) {
 				await applyResolvedProviderContext(sameProviderRetryContext);
 				retryAttempt--;
@@ -15532,6 +15586,7 @@ chat.openapi(completions, async (c) => {
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
+				!retryVaultError &&
 				!willRetrySameProvider &&
 				!willRetryHttpNonStreaming &&
 				shouldRetrySameKey({
@@ -15724,6 +15779,9 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 
+			if (retryVaultError) {
+				throw retryVaultError;
+			}
 			if (willRetrySameProvider && sameProviderRetryContext) {
 				await applyResolvedProviderContext(sameProviderRetryContext);
 				retryAttempt--;

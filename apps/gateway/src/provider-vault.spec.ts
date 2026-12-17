@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import * as context from "@/chat/tools/resolve-provider-context.js";
+import * as health from "@/lib/api-key-health.js";
 import * as limits from "@/lib/provider-rate-limit.js";
 import { runRealtimePreflight } from "@/realtime/preflight.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -187,6 +188,113 @@ describe("runtime provider vault", () => {
 		expect(leaked(await waitForLogs(1))).toBe(false);
 	});
 
+	test.for([false, true])(
+		"skips a newly capped fallback before Vault lookup and reaches a healthy provider (stream=%s)",
+		async (stream, { onTestFinished }) => {
+			await harness.setProjectMode("api-keys");
+			for (const provider of ["together-ai", "novita", "zai"]) {
+				await cdb.insert(tables.providerKey).values({
+					id: provider,
+					organizationId: org,
+					provider,
+					...encryptProviderKeyForStorage(randomUUID(), provider, org),
+				});
+			}
+			const reserve = vi.spyOn(limits, "checkProviderRateLimit");
+			const originalPeek = limits.peekProviderRateLimit;
+			const originalResolve = context.resolveProviderContext;
+			let capped: string | undefined;
+			const peek = vi
+				.spyOn(limits, "peekProviderRateLimit")
+				.mockImplementation(async (...args) => {
+					const result = await originalPeek(...args);
+					if (
+						upstream.mock.calls.length &&
+						args[1] !== reserve.mock.calls[0]?.[1]
+					) {
+						capped ??= args[1];
+						if (args[1] === capped) {
+							return {
+								...result,
+								allowed: false,
+								rateLimited: true,
+								blockedBy: ["rpm"],
+								limits: {
+									...result.limits,
+									rpm: { ...result.limits.rpm, mode: "strict" },
+								},
+							};
+						}
+					}
+					return result;
+				});
+			const resolve = vi
+				.spyOn(context, "resolveProviderContext")
+				.mockImplementation(async (...args) => {
+					const provider = args[0].providerId;
+					if (
+						provider !== reserve.mock.calls[0]?.[1] &&
+						(!capped || provider === capped)
+					) {
+						throw new ProviderVaultError();
+					}
+					return await originalResolve(...args);
+				});
+			onTestFinished(() => {
+				reserve.mockRestore();
+				peek.mockRestore();
+				resolve.mockRestore();
+			});
+			upstream.mockResolvedValueOnce(
+				Response.json(
+					{ error: { message: "temporarily unavailable" } },
+					{ status: 500 },
+				),
+			);
+			if (stream) {
+				const chunk = {
+					id: randomUUID(),
+					object: "chat.completion.chunk",
+					model: "glm-4.7",
+					created: 1,
+					choices: [
+						{ index: 0, delta: { content: "healthy" }, finish_reason: "stop" },
+					],
+				};
+				upstream.mockResolvedValueOnce(
+					new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+						headers: { "content-type": "text/event-stream" },
+					}),
+				);
+			} else {
+				upstream.mockResolvedValueOnce(completion("healthy"));
+			}
+			const response = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					model: "glm-4.7",
+					stream,
+					messages: [{ role: "user", content: "capped fallback" }],
+				}),
+			});
+			const text = await response.text();
+			expect(response.status).toBe(200);
+			expect(text.includes("healthy")).toBe(true);
+			expect(capped).toBeDefined();
+			expect(
+				resolve.mock.calls.some(
+					([candidate]) => candidate.providerId === capped,
+				),
+			).toBe(false);
+			expect(
+				reserve.mock.calls.some(([, provider]) => provider === capped),
+			).toBe(false);
+			expect(reserve.mock.calls.length).toBe(2);
+			expect(upstream.mock.calls.length).toBe(2);
+		},
+	);
+
 	test.each([false, true])(
 		"denied fallback resolution spends no provider quota (stream=%s)",
 		async (stream) => {
@@ -241,6 +349,47 @@ describe("runtime provider vault", () => {
 				reserve.mockRestore();
 				resolve.mockRestore();
 			}
+		},
+	);
+
+	test.for([false, true])(
+		"records an inline network failure before denying a Vault alternate (stream=%s)",
+		async (stream, { onTestFinished }) => {
+			await cdb
+				.insert(tables.providerKey)
+				.values({
+					id: "inline",
+					organizationId: org,
+					provider: "openai",
+					sortOrder: 0,
+					...encryptProviderKeyForStorage(randomUUID(), "inline", org),
+				});
+			await addVault("openai", 1);
+			const report = vi.spyOn(health, "reportTrackedKeyError");
+			onTestFinished(() => report.mockRestore());
+			upstream.mockRejectedValueOnce(new TypeError("fetch failed"));
+			vault.mockResolvedValueOnce(new Response(auth, { status: 403 }));
+			const response = await chat("denied alternate", stream);
+			expect(leaked(await response.text())).toBe(false);
+			if (!stream) {
+				expect(response.status).toBe(503);
+			}
+			expect(vault.mock.calls.length).toBe(1);
+			expect(upstream.mock.calls.length).toBe(1);
+			expect(report.mock.calls.map(([id, status]) => [id, status])).toEqual([
+				["inline", 0],
+			]);
+			const logs = await waitForLogs(1);
+			expect(
+				logs.some(
+					(log) =>
+						log.providerKeyId === "inline" &&
+						log.finishReason === "upstream_error" &&
+						!log.retried &&
+						!log.retriedByLogId,
+				),
+			).toBe(true);
+			expect(leaked(logs)).toBe(false);
 		},
 	);
 
