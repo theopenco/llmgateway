@@ -826,10 +826,6 @@ describe("tiered gateway content filter", () => {
 	describe("image safety", () => {
 		beforeEach(() => {
 			vi.stubEnv("LLM_MODERATION_URL", IMAGE_SAFETY_URL);
-			vi.stubEnv(
-				"LLM_MODERATION_TOKEN",
-				["test", "moderation", "token"].join("-"),
-			);
 		});
 
 		afterEach(() => {

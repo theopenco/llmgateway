@@ -98,10 +98,11 @@ export interface StartedImageSafetyScan {
 
 let warnedPlaintext = false;
 
-function getServiceConfig(): { url: string; token: string } | null {
+// No token: the service must be reachable only from the gateway (in-cluster,
+// behind a network policy).
+function getServiceConfig(): { url: string } | null {
 	const url = process.env.LLM_MODERATION_URL?.trim();
-	const token = process.env.LLM_MODERATION_TOKEN?.trim();
-	if (!url || !token) {
+	if (!url) {
 		return null;
 	}
 	// In-cluster http is fine; anything crossing a network the operator does
@@ -112,7 +113,7 @@ function getServiceConfig(): { url: string; token: string } | null {
 			"LLM_MODERATION_URL uses http://; use https:// unless it stays inside your cluster",
 		);
 	}
-	return { url: url.replace(/\/+$/, ""), token };
+	return { url: url.replace(/\/+$/, "") };
 }
 
 // Longest wait for the organization's trust level, within the deadline.
@@ -268,7 +269,6 @@ async function scan(options: ScanOptions): Promise<ScanResult> {
 		const response = await fetch(`${service.url}/v1/images/scan`, {
 			method: "POST",
 			headers: {
-				Authorization: `Bearer ${service.token}`,
 				"Content-Type": "application/json",
 				"x-deadline-ms": String(
 					Math.max(0, Math.round(deadlineAt - performance.now())),

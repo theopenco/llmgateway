@@ -64,8 +64,7 @@ export function ImageSafetySettingsFields({
 				Images are hashed in the gateway and screened by the internal moderation
 				service before any other classifier or the provider sees them. Which
 				hash lists and classifiers it consults is configured in the service.
-				Needs <code>LLM_MODERATION_URL</code> and{" "}
-				<code>LLM_MODERATION_TOKEN</code> on the gateway; off otherwise.
+				Needs <code>LLM_MODERATION_URL</code> on the gateway; off otherwise.
 			</p>
 
 			{eu && (

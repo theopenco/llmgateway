@@ -131,10 +131,6 @@ async function rows() {
 describe("startImageSafetyScan", () => {
 	beforeEach(() => {
 		vi.stubEnv("LLM_MODERATION_URL", SERVICE_URL);
-		vi.stubEnv(
-			"LLM_MODERATION_TOKEN",
-			["test", "moderation", "token"].join("-"),
-		);
 		vi.stubEnv("GATEWAY_REGION", "");
 	});
 
