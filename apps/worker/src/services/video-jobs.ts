@@ -247,6 +247,8 @@ function getDefaultVideoProviderBaseUrl(providerId: Provider): string | null {
 			return "https://api.minimax.io";
 		case "alibaba":
 			return "https://dashscope-intl.aliyuncs.com";
+		case "meta":
+			return "https://api.meta.ai";
 		default:
 			return null;
 	}
@@ -2588,6 +2590,7 @@ async function fetchUpstreamContentMetadata(
 ): Promise<Record<string, unknown> | null> {
 	if (
 		job.usedProvider === "xai" ||
+		job.usedProvider === "meta" ||
 		isBytedanceVideoProvider(job.usedProvider) ||
 		job.usedProvider === "fal-ai" ||
 		isGoogleVertexVideoProvider(job.usedProvider) ||

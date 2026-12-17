@@ -2605,6 +2605,26 @@ describe("calculateCosts", () => {
 		expect(result.totalCost).toBeCloseTo(0.01);
 	});
 
+	it("bills Muse Image 2 per returned image", async () => {
+		const result = await calculateCosts(
+			"muse-image-2.0",
+			"meta",
+			null,
+			null,
+			null,
+			null,
+			undefined,
+			null,
+			3,
+			"1280x720",
+			0,
+		);
+
+		expect(result.inputCost).toBe(0);
+		expect(result.imageOutputCost).toBeCloseTo(0.03);
+		expect(result.totalCost).toBeCloseTo(0.03);
+	});
+
 	it("bills perImagePrice even when prompt usage is absent or zero", async () => {
 		// An upstream response that omits prompt usage must still charge for the
 		// generated images instead of bailing out of cost calculation entirely.

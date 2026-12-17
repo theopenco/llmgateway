@@ -255,6 +255,37 @@ describe("Alibaba Wan 3.0", () => {
 		expect(supportsVideoReferenceVideoInput("happyhorse-1-0")).toBe(false);
 	});
 
+	test.each(["meta/muse-video-2.0", "muse-video-2.0"])(
+		"offers Muse Video reference images and audio but no frames for %s",
+		(modelId) => {
+			expect(supportsVideoFrameInput(modelId)).toBe(false);
+			expect(supportsVideoReferenceInput(modelId)).toBe(true);
+			expect(supportsVideoReferenceAudioInput(modelId)).toBe(true);
+			expect(supportsVideoReferenceVideoInput(modelId)).toBe(false);
+
+			const model: VideoCatalogModel = {
+				id: "muse-video-2.0",
+				mappings: [
+					{
+						...mapping,
+						modelId: "muse-video-2.0",
+						providerId: "meta",
+						supportedVideoSizes: ["1280x720", "720x1280"],
+						supportedVideoDurationsSeconds: [4, 10, 30],
+						supportedVideoDurationsSecondsImageToVideo: null,
+					},
+				],
+			};
+			const options = (mode: "none" | "frames" | "reference") =>
+				getSupportedVideoRequestOptions([model], [modelId], mode);
+			for (const mode of ["none", "reference"] as const) {
+				expect(options(mode).sizes).toEqual(["1280x720", "720x1280"]);
+				expect(options(mode).durations).toEqual([4, 10, 30]);
+			}
+			expect(options("frames").sizes).toEqual([]);
+		},
+	);
+
 	test("keeps Wan 2.6 text-only", () => {
 		expect(supportsVideoFrameInput("alibaba/wan-2-6-t2v")).toBe(false);
 		expect(supportsVideoReferenceInput("alibaba/wan-2-6-t2v")).toBe(false);

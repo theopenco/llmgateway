@@ -2117,6 +2117,76 @@ describe("prepareRequestBody - Meta image generation", () => {
 	});
 });
 
+describe("prepareRequestBody - Meta Muse Image 2", () => {
+	async function prepareMuseImage2Request(
+		messages: BaseMessage[],
+		imageConfig?: { image_size?: string; n?: number; output_format?: string },
+	) {
+		return (await prepareRequestBody(
+			"meta",
+			"muse-image-2.0",
+			null,
+			"muse-image-2.0",
+			messages,
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			imageConfig,
+			undefined,
+			true,
+		)) as any;
+	}
+
+	test("builds an Images API body instead of a Responses API body", async () => {
+		const requestBody = await prepareMuseImage2Request(
+			[{ role: "user", content: "A retro travel poster of Lisbon" }],
+			{ image_size: "1280x720", n: 2, output_format: "jpeg" },
+		);
+
+		expect(requestBody).toEqual({
+			model: "muse-image-2.0",
+			prompt: "A retro travel poster of Lisbon",
+			size: "1280x720",
+			n: 2,
+			output_format: "jpeg",
+		});
+	});
+
+	test("sends input images as images[].image_url and drops other formats", async () => {
+		const image = "data:image/png;base64,aGVsbG8=";
+		const requestBody = await prepareMuseImage2Request(
+			[
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "Make it night" },
+						{ type: "image_url", image_url: { url: image } },
+					],
+				},
+			],
+			{ output_format: "svg" },
+		);
+
+		expect(requestBody).toEqual({
+			model: "muse-image-2.0",
+			prompt: "Make it night",
+			images: [{ image_url: image }],
+		});
+	});
+});
+
 describe("prepareRequestBody - Tencent Hy Image generation", () => {
 	async function prepareTencentImageRequest(
 		messages: BaseMessage[],

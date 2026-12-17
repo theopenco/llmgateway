@@ -1105,6 +1105,28 @@ describe("getProviderEndpoint", () => {
 			expect(endpoint).toBe("https://meta-proxy.example/v1/chat/completions");
 		});
 
+		it.each([
+			["muse-image-2.0", "https://meta-proxy.example/v1/images/generations"],
+			["muse-image-1.0", "https://meta-proxy.example/v1/responses"],
+		])("routes Meta image model %s to %s", (model, expected) => {
+			const endpoint = getProviderEndpoint(
+				"meta",
+				undefined,
+				model,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				{ env_config: { baseUrl: "https://meta-proxy.example/" } },
+				undefined,
+				true, // imageGenerations
+				undefined,
+				true, // skipEnvVars
+			);
+
+			expect(endpoint).toBe(expected);
+		});
+
 		it("falls back to the anthropic default when no base URL is configured", () => {
 			const endpoint = getProviderEndpoint(
 				"anthropic",

@@ -699,6 +699,10 @@ export function buildAnimePrompt(
 	].join("\n");
 }
 
+function isMuseVideoModel(canonicalModelId: string): boolean {
+	return canonicalModelId === "muse-video-2.0";
+}
+
 function isKlingOmniVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "kling-v3-0-omni";
 }
@@ -735,6 +739,10 @@ export function supportsVideoReferenceInput(modelId: string): boolean {
 
 	if (isAlibabaImageInputVideoModel(canonicalModelId)) {
 		return providerId === undefined || providerId === "alibaba";
+	}
+
+	if (isMuseVideoModel(canonicalModelId)) {
+		return providerId === undefined || providerId === "meta";
 	}
 
 	if (providerId === "bytedance") {
@@ -774,6 +782,10 @@ export function supportsVideoReferenceAudioInput(modelId: string): boolean {
 
 	if (isVeedFabricVideoModel(canonicalModelId)) {
 		return providerId === undefined || providerId === "atlascloud";
+	}
+
+	if (isMuseVideoModel(canonicalModelId)) {
+		return providerId === undefined || providerId === "meta";
 	}
 
 	if (providerId !== undefined && providerId !== "bytedance") {
@@ -881,6 +893,10 @@ function mappingSupportsVideoRequest(
 
 		if (mapping.providerId === "alibaba") {
 			return isAlibabaImageInputVideoModel(mapping.modelId);
+		}
+
+		if (mapping.providerId === "meta") {
+			return isMuseVideoModel(mapping.modelId);
 		}
 
 		// Veo reference images are only supported on the veo-3.1 family.

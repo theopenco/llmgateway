@@ -497,6 +497,8 @@ const videoImageInputSchema = z
 const SEEDANCE_2_MAX_REFERENCE_IMAGES = 9;
 const DEFAULT_MAX_REFERENCE_IMAGES = 3;
 const ALIBABA_WAN3_MAX_REFERENCE_IMAGES = 10;
+const META_MAX_REFERENCE_IMAGES = 20;
+const META_MAX_REFERENCE_AUDIOS = 5;
 // Seedance 2.5 takes 30 reference images and 10 videos and 10 audio clips.
 // Per-provider checks enforce lower limits.
 const MAX_REFERENCE_IMAGES = 30;
@@ -1748,6 +1750,31 @@ function getVideoProviderConstraintReasons(
 		return reasons;
 	}
 
+	if (provider.providerId === "meta") {
+		if (inputMode === "frames") {
+			reasons.push(
+				`${modelId} takes no image or last_frame input; pass the frame in reference_images and name it in the prompt (e.g. @Image1)`,
+			);
+		}
+		// Meta bills each second of input video, which the gateway cannot meter.
+		if (referenceVideoCount > 0) {
+			reasons.push(`reference videos are unsupported on ${modelId}`);
+		}
+		const maxReferenceImages =
+			provider.maxInputImages ?? META_MAX_REFERENCE_IMAGES;
+		if (inputMode === "reference" && inputImageCount > maxReferenceImages) {
+			reasons.push(
+				`${modelId} supports at most ${maxReferenceImages} reference images`,
+			);
+		}
+		if (referenceAudioCount > META_MAX_REFERENCE_AUDIOS) {
+			reasons.push(
+				`${modelId} supports at most ${META_MAX_REFERENCE_AUDIOS} reference audio clips`,
+			);
+		}
+		return reasons;
+	}
+
 	if (isGoogleAiStudioVideoProvider(provider.providerId)) {
 		if (referenceAudioCount > 0) {
 			reasons.push("reference audio is unsupported on google-ai-studio");
@@ -2177,6 +2204,8 @@ function getDefaultVideoProviderBaseUrl(providerId: Provider): string | null {
 			return "https://api.minimax.io";
 		case "alibaba":
 			return "https://dashscope-intl.aliyuncs.com";
+		case "meta":
+			return "https://api.meta.ai";
 		default:
 			return null;
 	}
@@ -3520,6 +3549,7 @@ function shouldProxyDirectUpstreamVideoContent(job: VideoJobRecord): boolean {
 		job.usedProvider === "openai" ||
 		job.usedProvider === "minimax" ||
 		job.usedProvider === "xai" ||
+		job.usedProvider === "meta" ||
 		getGoogleAiStudioVideoFileNameFromJob(job) !== null
 	);
 }
@@ -5370,6 +5400,76 @@ function toDataUrl(image: ProcessedVideoImageInput): string {
 	return `data:${image.mimeType};base64,${image.bytesBase64Encoded}`;
 }
 
+// Muse Video takes `duration` and `ratio` in a JSON body; it rejects the
+// multipart form and the `seconds` and `size` fields OpenAI's /v1/videos uses.
+async function createMetaVideoJob(
+	providerContext: ProviderContext,
+	providerMapping: ProviderModelMapping,
+	videoSize: VideoSizeConfig,
+	prompt: string,
+	durationSeconds: number,
+	processedReferenceImages: ProcessedVideoImageInput[],
+	referenceAudioUrls: string[],
+): Promise<{
+	upstreamId: string;
+	upstreamRequest: Record<string, unknown>;
+	upstreamResponse: Record<string, unknown>;
+}> {
+	const upstreamModelName = providerMapping.externalId;
+	const upstreamRequest: Record<string, unknown> = {
+		model: upstreamModelName,
+		prompt,
+		duration: durationSeconds,
+		ratio: videoSize.orientation === "portrait" ? "9:16" : "16:9",
+		resolution: videoSize.resolution,
+		...(processedReferenceImages.length > 0 && {
+			reference_images: processedReferenceImages.map((image) => ({
+				image_url: toDataUrl(image),
+			})),
+		}),
+		...(referenceAudioUrls.length > 0 && {
+			reference_audios: referenceAudioUrls.map((url) => ({
+				audio_url: url,
+			})),
+		}),
+	};
+
+	const rawResponse = await fetchUpstreamJson(
+		joinUrl(providerContext.baseUrl, "/v1/videos"),
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				...getProviderHeaders("meta", providerContext.token, {
+					requestId: providerContext.requestId,
+				}),
+			},
+			body: JSON.stringify(upstreamRequest),
+		},
+		providerContext,
+	);
+
+	const upstreamResponse = addRequestedVideoMetadata(
+		{
+			...rawResponse,
+			model: upstreamModelName,
+			seconds:
+				typeof rawResponse.seconds === "string"
+					? rawResponse.seconds
+					: String(durationSeconds),
+		},
+		videoSize,
+	);
+	const upstreamId = extractUpstreamVideoId(upstreamResponse);
+	if (!upstreamId) {
+		throw new HTTPException(502, {
+			message: "Meta video response did not include an id",
+		});
+	}
+
+	return { upstreamId, upstreamRequest, upstreamResponse };
+}
+
 function buildAlibabaWan3VideoRequest(
 	upstreamModelName: string,
 	videoSize: VideoSizeConfig,
@@ -5770,6 +5870,16 @@ async function createUpstreamVideoJob(
 				processedReferenceImages,
 				referenceVideoUrls,
 				sourceVideo,
+			);
+		case "meta":
+			return await createMetaVideoJob(
+				providerContext,
+				providerMapping,
+				videoSize,
+				prompt,
+				durationSeconds,
+				processedReferenceImages,
+				referenceAudioUrls,
 			);
 		default:
 			throw new HTTPException(500, {

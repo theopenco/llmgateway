@@ -790,8 +790,34 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Meta Models
 
-Muse Image uses Meta's Responses API for generation and editing. It reasons
-before rendering and can use reference images across refinement turns.
+Muse Image 2 (`meta/muse-image-2.0`) generates, edits, and combines images on
+Meta's Images API.
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/images/generations" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "meta/muse-image-2.0",
+    "prompt": "A retro travel poster of Lisbon at dusk, with the word \"Lisboa\" in bold serif type",
+    "size": "1024x1536"
+  }'
+```
+
+| Parameter       | Type    | Description                                                                                                                                              |
+| --------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `size`          | string  | `WIDTHxHEIGHT` in pixels, any aspect ratio from 1:4 to 4:1 and 262,144 to 4,608,000 pixels in total. When omitted, Meta picks the shape from the prompt. |
+| `n`             | integer | Images to return, `1`–`10`. Each returned image is billed.                                                                                               |
+| `output_format` | string  | `webp` (default), `png`, or `jpeg`.                                                                                                                      |
+
+To edit an image or combine several, send up to 10 input images to
+`/v1/images/edits` and name them `@Image1`, `@Image2`, and so on in the
+prompt, in the order sent. Muse Image 2 has no quality setting and does not
+take resolution tiers such as `1K`.
+
+Muse Image 1 (`meta/muse-image-1.0`) uses Meta's Responses API for generation
+and editing. It reasons before rendering and can use reference images across
+refinement turns.
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
@@ -815,8 +841,8 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 | ------------ | ------ | -------------------------------------------------------------------------- |
 | `image_size` | string | One of `"1024x1024"`, `"1024x1536"`, or `"1536x1024"`. Defaults to square. |
 
-Muse Image does not expose a quality setting. Use `image_size` to choose square,
-portrait, or landscape output.
+Muse Image 1 does not expose a quality setting. Use `image_size` to choose
+square, portrait, or landscape output.
 
 ### fal Models
 

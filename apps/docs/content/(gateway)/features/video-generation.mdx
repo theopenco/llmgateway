@@ -101,6 +101,7 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | HappyHorse 1.1        | `alibaba`          | `854x480`, `480x854`, `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                           | `3`–`15`            |
 | HappyHorse 1.0        | `alibaba`          | `1280x720`, `720x1280`, `1920x1080`, `1080x1920`                                                 | `3`–`15`            |
 | VEED Fabric 1.0, Fast | `atlascloud`       | `854x480`, `480x854`, `1280x720`, `720x1280`                                                     | audio length, ≤ 300 |
+| Muse Video 2.0        | `meta`             | `1280x720`, `720x1280`                                                                           | `4`–`30`            |
 
 Seedance 2.x sizes by aspect ratio. Kling 4.5 Preview uses the **480p and 1080p rows only**. These sizes select a resolution and ratio, not an exact output pixel count.
 
@@ -115,7 +116,7 @@ Requests return `400` when the selected provider cannot serve the requested `siz
 
 On most text-to-video models the smallest request is `model`, `prompt`, and a supported `seconds` (models that need an input image, and VEED Fabric, which also needs a reference audio clip, take those inputs as well): without `size` the gateway picks `1280x720`, or the model's closest landscape size when it has none (`1366x768` on MiniMax H3 and H3 Max, `1920x1080` on KLING v3.0 Pro), and without `audio` it generates audio wherever the model can.
 
-**Kling 4.5 Preview**, **KLING v3.0 Turbo**, **MiniMax H3**, **MiniMax H3 Max**, **Wan 2.6 Text-to-Video**, **HappyHorse**, and **Gemini Omni** always generate audio and do not support `audio: false`; silent requests return a `400`. Use **KLING v3.0** (`kling-v3-0`) when you need silent output. **MiniMax Hailuo 2.3** and **Luma Ray 3.2** generate silent video only, so `audio: true` returns a `400` on them.
+**Kling 4.5 Preview**, **KLING v3.0 Turbo**, **MiniMax H3**, **MiniMax H3 Max**, **Wan 2.6 Text-to-Video**, **HappyHorse**, **Muse Video 2.0**, and **Gemini Omni** always generate audio and do not support `audio: false`; silent requests return a `400`. Use **KLING v3.0** (`kling-v3-0`) when you need silent output. **MiniMax Hailuo 2.3** and **Luma Ray 3.2** generate silent video only, so `audio: true` returns a `400` on them.
 
 ### FLUX 3 Max options
 
@@ -196,11 +197,11 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
 
 Seedance 2.x (`seedance-2-5`, `seedance-2-5-flash`, `seedance-2-0`, `seedance-2-0-fast`, `seedance-2-0-mini`) can generate a video that is guided by reference **images**, **videos**, and **audio** — sometimes called omni-reference. You attach references as top-level fields in the same `POST /v1/videos` payload; the gateway forwards each one to the provider tagged with the correct role, so you don't set roles yourself.
 
-| Reference type | Payload field                                | Count | Accepted input                   | Available on                                                                                                                                                                                       |
-| -------------- | -------------------------------------------- | ----- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Image          | `reference_images` (`input_reference` alias) | 1–3   | HTTPS URL **or** base64 data URL | Seedance 2.x (see limits below), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0 and HappyWan (`alibaba`, up to 10), HappyHorse (`alibaba`, up to 9), VEED Fabric (exactly 1) |
-| Video          | `reference_videos`                           | 1–3   | HTTPS URL only                   | Seedance 2.x (see limits below), Gemini Omni (`google-ai-studio`)                                                                                                                                  |
-| Audio          | `reference_audios`                           | 1–3   | HTTPS URL only                   | Seedance 2.x (see limits below), VEED Fabric (exactly 1)                                                                                                                                           |
+| Reference type | Payload field                                | Count | Accepted input                   | Available on                                                                                                                                                                                                                          |
+| -------------- | -------------------------------------------- | ----- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Image          | `reference_images` (`input_reference` alias) | 1–3   | HTTPS URL **or** base64 data URL | Seedance 2.x (see limits below), Veo 3.1 (`google-vertex`), Gemini Omni (`google-ai-studio`), Wan 3.0 and HappyWan (`alibaba`, up to 10), HappyHorse (`alibaba`, up to 9), Muse Video 2.0 (`meta`, up to 20), VEED Fabric (exactly 1) |
+| Video          | `reference_videos`                           | 1–3   | HTTPS URL only                   | Seedance 2.x (see limits below), Gemini Omni (`google-ai-studio`)                                                                                                                                                                     |
+| Audio          | `reference_audios`                           | 1–3   | HTTPS URL only                   | Seedance 2.x (see limits below), Muse Video 2.0 (`meta`, up to 5), VEED Fabric (exactly 1)                                                                                                                                            |
 
 Each list item accepts either a bare URL string or an object form:
 
@@ -216,9 +217,10 @@ You can mix all three reference types in one request. The `prompt` can be a ligh
 - **Reference video resolution.** Seedance requires reference video frames to be at least ~409,600 pixels (roughly 480p or larger). Low-resolution clips such as 360p are rejected with a `400`.
 - **Seedance limits.** Seedance 2.5 takes up to 30 reference images, 10 videos and 10 audio clips; Seedance 2.5 Flash up to 10 images, 5 videos and 5 audio clips; the 2.0 series up to 9 images, 3 videos and 3 audio clips. The 2.0 series needs a reference image or video alongside reference audio.
 - **Not combinable with frames.** Reference inputs (`reference_images`, `reference_videos`, `reference_audios`) cannot be combined with the first/last frame inputs (`image`, `last_frame`).
-- **Provider scope.** Reference videos are only supported on Seedance 2.x, Gemini Omni, and KLING 3.0 Omni (one video), and reference audio only on Seedance 2.x and VEED Fabric; sending them to other models returns a `400`. **KLING v3.0**, **Pro**, and **Turbo** and **Luma Ray 3.2** do not support any reference inputs; use first/last frame inputs instead.
+- **Provider scope.** Reference videos are only supported on Seedance 2.x, Gemini Omni, and KLING 3.0 Omni (one video), and reference audio only on Seedance 2.x, Muse Video 2.0, and VEED Fabric; sending them to other models returns a `400`. **KLING v3.0**, **Pro**, and **Turbo** and **Luma Ray 3.2** do not support any reference inputs; use first/last frame inputs instead.
 - **KLING 3.0 Omni references.** Up to 7 reference images, or one reference video plus up to 4 images; no reference audio and no references at 4k. Omni generates no audio with a reference video, so send `audio: false`.
 - **Wan 3.0, HappyWan, and HappyHorse references.** Wan 3.0 and HappyWan accept up to 10 reference images, HappyHorse up to 9 with a short side of at least 400 pixels; none take reference video or audio. Refer to them in the prompt as "Image 1", "Image 2", and so on, in the order sent.
+- **Muse Video 2.0 references.** Up to 20 reference images and 5 voice or music clips. Name them in the prompt as `@Image1`, `@Audio1`, and so on, in the order sent. Muse Video takes no `image` or `last_frame`; pass a first frame as a reference image and say so in the prompt. Reference videos, clip continuation, and the 4:3, 3:4, 1:1 and 21:9 ratios are not available through the gateway yet.
 - **Gemini Omni references.** Use up to 3 reference video clips of about 3 seconds each; their audio is ignored. Refer to references in the prompt as `<IMAGE_REF_0>` or `<VIDEO_REF_0>` to say how each one is used.
 - **Moderation still applies.** The output is subject to the provider's content moderation. Blocked generations finish as `failed` and are logged with a `content_filter` finish reason. The [gateway content filter](/resources/error-handling#gateway-content-filter) may also reject the request with a `403` before a job is created.
 
@@ -469,6 +471,8 @@ KLING 3.0 Omni and Luma Ray 3.2 (AtlasCloud), billed per second of generated vid
 KLING 3.0 Omni requests with a reference video cost `$0.126 / second` at 720p and `$0.168 / second` at 1080p.
 
 MiniMax H3 (`minimax`) costs `$0.08 / second` at 768p and `$0.13 / second` at 2K, always with audio.
+
+Muse Video 2.0 (`meta`) costs `$0.08 / second` at 720p, always with audio; reference images and audio clips are included.
 
 VEED Fabric (AtlasCloud), billed per second of generated video; the reservation assumes the 300-second maximum:
 

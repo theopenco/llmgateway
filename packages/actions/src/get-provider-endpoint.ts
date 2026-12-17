@@ -1229,6 +1229,15 @@ function resolveProviderEndpoint(
 		case "cerebras":
 		case "meta-contributor":
 		case "meta": {
+			// Muse Image 2 is served only by the Images API; Muse Image 1 declares
+			// the Responses API and stays on it.
+			if (
+				provider === "meta" &&
+				imageGenerations &&
+				providerMapping?.supportsResponsesApi !== true
+			) {
+				return `${url}/v1/images/generations`;
+			}
 			// Muse Spark only exposes reasoning (as summaries) through the
 			// Responses API — Chat Completions redacts reasoning_content entirely.
 			if (model && providerMapping?.supportsResponsesApi === true) {
