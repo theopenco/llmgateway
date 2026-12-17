@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { queryObjects } from "node:v8";
@@ -13,11 +14,15 @@ import {
 	vi,
 } from "vitest";
 
+import * as access from "@/a2a/access.js";
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 
 import { db, eq, tables } from "@llmgateway/db";
-import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import {
+	getApiKeyHashSecret,
+	hashApiKeyForStorage,
+} from "@llmgateway/shared/api-key-hash";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import type { IncomingHttpHeaders, ServerResponse } from "node:http";
@@ -104,7 +109,9 @@ function request(
 			"x-client-ip": "198.51.100.10",
 			"x-provider-key": "private",
 		},
-		body: JSON.stringify(input),
+		body: Buffer.isBuffer(input)
+			? new Uint8Array(input)
+			: JSON.stringify(input),
 	});
 }
 
@@ -188,6 +195,8 @@ describe("A2A gateway", () => {
 			...agent.card,
 			url: `https://gateway.example${path}`,
 			protocolVersion: "0.3.0",
+			defaultInputModes: ["text/plain"],
+			defaultOutputModes: ["text/plain"],
 			securitySchemes: { bearer: { scheme: "bearer" } },
 		});
 		expect(JSON.stringify(card)).not.toContain("allowedKeyIds");
@@ -263,7 +272,13 @@ describe("A2A gateway", () => {
 			jsonrpc: "2.0",
 			id: send.id,
 			method: "message/send",
-			params: { message: { role: "user", parts: message.parts } },
+			params: {
+				message: {
+					role: "user",
+					parts: message.parts,
+					messageId: expect.stringMatching(/^[a-f0-9]{64}$/),
+				},
+			},
 		});
 		expect(calls[0].headers["x-client-ip"]).toBe("198.51.100.10");
 		for (const header of [
@@ -274,6 +289,42 @@ describe("A2A gateway", () => {
 			"x-forwarded-for",
 		]) {
 			expect(header in calls[0].headers).toBe(false);
+		}
+	});
+
+	test("scopes stable message IDs to the key and immutable registration", async () => {
+		await key("second", "second-token");
+		await db.update(tables.a2aAgent).set({ allowedKeyIds: ["key", "second"] });
+		async function relay(token?: string) {
+			expect((await request(path, send, token)).status).toBe(200);
+			const sent = calls.at(-1)?.body.params.message as typeof message;
+			expect(sent.messageId).not.toBe(message.messageId);
+			return sent.messageId;
+		}
+		const first = await relay();
+		expect(await relay()).toBe(first);
+		expect(await relay("second-token")).not.toBe(first);
+		await db
+			.delete(tables.a2aAgent)
+			.where(eq(tables.a2aAgent.projectId, agent.projectId));
+		await db.insert(tables.a2aAgent).values(agent);
+		expect(await relay()).not.toBe(first);
+	});
+
+	test("forwards only the advertised text/plain output mode", async () => {
+		for (const acceptedOutputModes of [["text"], ["text", "text/plain"]]) {
+			const response = await request(path, {
+				...send,
+				params: {
+					message,
+					configuration: { acceptedOutputModes, blocking: true },
+				},
+			});
+			expect(response.status).toBe(200);
+			expect(calls.at(-1)?.body.params.configuration).toEqual({
+				acceptedOutputModes: ["text/plain"],
+				blocking: true,
+			});
 		}
 	});
 
@@ -393,6 +444,37 @@ describe("A2A gateway", () => {
 		expect(calls).toHaveLength(3);
 	});
 
+	test("keeps task handles valid only while their signing secret is retained", async () => {
+		respond = (res, body) =>
+			res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: task }));
+		const issue = async () => {
+			const { result } = await (await request(path, send)).json();
+			return { ...send, method: "tasks/get", params: { id: result.id } };
+		};
+		const old = await issue();
+		const next = randomUUID();
+		vi.stubEnv(
+			"GATEWAY_API_KEY_HASH_SECRET",
+			`${next},${getApiKeyHashSecret()}`,
+		);
+		expect(await (await request(path, old)).json()).toMatchObject({
+			result: { id: old.params.id },
+		});
+		const current = await issue();
+		await db
+			.update(tables.apiKey)
+			.set(hashApiKeyForStorage("agent-token"))
+			.where(eq(tables.apiKey.id, "key"));
+		vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", next);
+		expect(await (await request(path, old)).json()).toMatchObject({
+			error: { code: -32001 },
+		});
+		expect(await (await request(path, current)).json()).toMatchObject({
+			result: { id: current.params.id },
+		});
+		expect(calls).toHaveLength(4);
+	});
+
 	test("does not poll a handle that expires during DNS validation", async () => {
 		respond = (res, body) =>
 			res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: task }));
@@ -412,6 +494,23 @@ describe("A2A gateway", () => {
 		});
 		expect(lookup).toHaveBeenCalledTimes(2);
 		expect(calls).toHaveLength(1);
+	});
+
+	test("rejects malformed UTF-8 inside request and reply text", async () => {
+		function malformed(value: unknown, text: string) {
+			const bytes = Buffer.from(JSON.stringify(value));
+			bytes[bytes.indexOf(text)] = 0xff;
+			return bytes;
+		}
+		const invalid = await request(path, malformed(send, "Hello"));
+		expect(invalid.status).toBe(400);
+		expect(await invalid.json()).toMatchObject({ error: { code: -32700 } });
+		expect(fetchSafeUserUrl).not.toHaveBeenCalled();
+		respond = (res) =>
+			res.end(
+				malformed({ jsonrpc: "2.0", id: send.id, result: answer }, "Bonjour"),
+			);
+		expect((await request(path, send)).status).toBe(502);
 	});
 
 	test("refuses invalid responses, redacts upstream errors, caps decoded replies and does not follow redirects", async () => {
@@ -576,6 +675,45 @@ describe("A2A gateway", () => {
 		await closed;
 		expect((await pending).status).toBe(504);
 	});
+
+	test.each(["timeout", "disconnect"])(
+		"stops waiting for initial authorization on %s",
+		async (reason) => {
+			const client = new AbortController();
+			const deadline = new AbortController();
+			const timeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+				ms === 10_000 ? deadline.signal : timeout(ms),
+			);
+			let release: () => void;
+			const stalled = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const original = access.requireAgent;
+			vi.spyOn(access, "requireAgent").mockImplementationOnce(
+				async (...args) => {
+					const result = await original(...args);
+					(reason === "timeout" ? deadline : client).abort();
+					await stalled;
+					return result;
+				},
+			);
+			try {
+				const response = await request(
+					path,
+					send,
+					"agent-token",
+					client.signal,
+				);
+				expect(response.status).toBe(504);
+			} finally {
+				release!();
+			}
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(lookup).not.toHaveBeenCalled();
+			expect(fetchSafeUserUrl).not.toHaveBeenCalled();
+		},
+	);
 
 	test.each(["DNS", "headers", "body"])(
 		"times out during %s with no late dispatch or open upstream socket",

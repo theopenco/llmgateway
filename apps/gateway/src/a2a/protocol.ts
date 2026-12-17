@@ -3,7 +3,10 @@ import { createHmac } from "node:crypto";
 import { z } from "@hono/zod-openapi";
 import { sign, verify } from "hono/jwt";
 
-import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+import {
+	getApiKeyHashSecret,
+	getApiKeyHashSecrets,
+} from "@llmgateway/shared/api-key-hash";
 
 import type { requireAgent } from "./access.js";
 
@@ -97,8 +100,13 @@ export function rpcError(id: Id | null, code: number, message: string) {
 	return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
-function scopedHash({ keyId, agent }: Access, purpose: string, value?: string) {
-	return createHmac("sha256", getApiKeyHashSecret())
+function scopedHash(
+	{ keyId, agent }: Access,
+	purpose: string,
+	secret: string,
+	value?: string,
+) {
+	return createHmac("sha256", secret)
 		.update(
 			JSON.stringify([
 				"a2a:v1",
@@ -113,11 +121,17 @@ function scopedHash({ keyId, agent }: Access, purpose: string, value?: string) {
 }
 
 async function readTask(handle: string, access: Access) {
+	const signatures = getApiKeyHashSecrets().map((secret) =>
+		verify(handle, scopedHash(access, "task", secret), "HS256"),
+	);
 	try {
-		const payload = await verify(handle, scopedHash(access, "task"), "HS256");
-		return taskBinding.parse(payload);
-	} catch {
-		return null;
+		const binding = taskBinding.safeParse(await Promise.any(signatures));
+		return binding.success ? binding.data : null;
+	} catch (error) {
+		if (error instanceof AggregateError) {
+			return null;
+		}
+		throw error;
 	}
 }
 
@@ -133,8 +147,16 @@ export async function prepareRpc(input: unknown, access: Access) {
 			return rpcError(id, -32602, "Invalid message parameters");
 		}
 		// A remote deduplication cache must not hand another project the first sender's task.
-		const { message } = request.data;
-		message.messageId = scopedHash(access, "message", message.messageId);
+		const { message, configuration } = request.data;
+		message.messageId = scopedHash(
+			access,
+			"message",
+			getApiKeyHashSecret(),
+			message.messageId,
+		);
+		if (configuration?.acceptedOutputModes) {
+			configuration.acceptedOutputModes = ["text/plain"];
+		}
 		return {
 			body: { jsonrpc: "2.0", id, method, params: request.data },
 			binding: null,
@@ -195,7 +217,7 @@ export async function parseAgentReply(
 					context: result.contextId,
 					exp: Math.floor(Date.now() / 1000) + 3600,
 				},
-				scopedHash(access, "task"),
+				scopedHash(access, "task", getApiKeyHashSecret()),
 				"HS256",
 			));
 	}

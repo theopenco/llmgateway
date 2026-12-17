@@ -41,6 +41,7 @@ The default limits (requests per minute, per organization) are:
 | [Key and DevPass usage](/developers/devpass-usage)   | `/v1/key`                  | 1200           |
 | Credits                                              | `/v1/credits`              | 300            |
 | AI SDK protocol                                      | `/v*/ai`                   | 600            |
+| [A2A](/features/a2a) discovery, sends and polls      | `/v1/a2a` and subpaths     | 60             |
 | [Batch](/features/batch) file uploads                | `POST /v1/files`           | 30             |
 | Batch files (list, read, download, delete)           | `/v1/files`                | 300            |
 | Batch creation and cancellation                      | `POST /v1/batches`         | 60             |
@@ -119,6 +120,7 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 | Key                  | 120            | 120             |
 | Credits              | 120            | 30              |
 | AI SDK protocol      | 120            | 60              |
+| A2A                  | —              | —               |
 | Batch file uploads   | 10             | 5               |
 | Batch files          | 60             | 30              |
 | Batch creation       | 20             | 10              |
@@ -126,16 +128,18 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 
 ### Enterprise
 
-Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, spend, or top-up limits**. Your request rate is limited only by your credit balance and any upstream provider limits. The only gateway limit that still applies is a greatly elevated [concurrent-request ceiling](#concurrent-request-limits).
+Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, spend, or top-up limits**. Credit balances, upstream provider limits and an elevated [concurrent-request ceiling](#concurrent-request-limits) still apply.
+
+When gateway rate limits are enabled, Enterprise [A2A](/features/a2a) sends and task polls share a **per-project** limit across all agents (60 requests per minute by default). Discovery does not count toward this quota. Exceeding it returns `429` with `Retry-After`.
 
 <Callout type="info">
-	Need unlimited gateway throughput? [Contact us](mailto:contact@llmgateway.io)
+	Need higher gateway throughput? [Contact us](mailto:contact@llmgateway.io)
 	about an enterprise plan.
 </Callout>
 
 ## Concurrent Request Limits
 
-Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, creating or compacting a response, embeddings, moderations, rerank, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface) and batch file uploads. A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes. A [background response](/features/data-retention) holds its own slot until it finishes, after its request has returned. Reading, deleting, or cancelling a stored response never takes a slot, so you can still cancel a background response while your organization is at its limit.
+Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, creating or compacting a response, embeddings, moderations, rerank, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface), A2A requests and batch file uploads. A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes. A [background response](/features/data-retention) holds its own slot until it finishes, after its request has returned. Reading, deleting, or cancelling a stored response never takes a slot, so you can still cancel a background response while your organization is at its limit.
 
 This bounds what a per-minute limit cannot: long-running requests. Six hundred requests per minute that each stream for two minutes hold 1,200 connections open; the concurrency budget is what keeps that pile-up from exhausting shared gateway capacity.
 

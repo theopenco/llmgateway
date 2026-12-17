@@ -10,9 +10,19 @@ vi.mock("node:dns/promises", async (importOriginal) => {
 	const dns = await importOriginal<Record<string, unknown>>();
 	return {
 		...dns,
-		lookup: async (host: string) => [
-			{ address: host === "agent.example" ? "1.1.1.1" : "10.0.0.1", family: 4 },
-		],
+		lookup: async (host: string) => {
+			if (host === "retry.example" || host === "missing.example") {
+				throw Object.assign(new Error("DNS failure"), {
+					code: host === "retry.example" ? "EAI_AGAIN" : "ENOTFOUND",
+				});
+			}
+			return [
+				{
+					address: host === "agent.example" ? "1.1.1.1" : "10.0.0.1",
+					family: 4,
+				},
+			];
+		},
 	};
 });
 
@@ -91,22 +101,30 @@ describe("project A2A registry", () => {
 		await deleteAll();
 	});
 
-	test("registers disabled, scopes duplicate IDs to the project and replaces grants atomically", async () => {
-		const created = await call("POST", path, registration);
-		expect(created.status, await created.clone().text()).toBe(201);
-		expect(await created.json()).toMatchObject({
-			agent: {
-				id: "translator",
-				enabled: false,
-				allowedKeyIds: [],
-				allowedTeamIds: [],
-			},
+	async function register(url = card.url) {
+		const created = await call("POST", path, {
+			...registration,
+			card: { ...card, url },
 		});
+		expect(created.status, await created.clone().text()).toBe(201);
+		const { agent } = await created.json();
+		expect(agent).toMatchObject({
+			id: "translator",
+			registrationId: expect.any(String),
+			enabled: false,
+			allowedKeyIds: [],
+			allowedTeamIds: [],
+		});
+		return `${path}/translator?registrationId=${encodeURIComponent(agent.registrationId)}`;
+	}
+
+	test("registers disabled, scopes duplicate IDs to the project and replaces grants atomically", async () => {
+		const item = await register();
 		expect((await call("POST", path, registration)).status).toBe(409);
 		expect(
 			(await call("POST", "/projects/sibling/a2a-agents", registration)).status,
 		).toBe(201);
-		const updated = await call("PUT", `${path}/translator`, policy);
+		const updated = await call("PUT", item, policy);
 		expect(updated.status).toBe(200);
 		const listed = await call("GET", path);
 		expect(await listed.json()).toMatchObject({
@@ -118,9 +136,29 @@ describe("project A2A registry", () => {
 				},
 			],
 		});
-		expect((await call("DELETE", `${path}/translator`)).status).toBe(200);
+		expect((await call("DELETE", item)).status).toBe(200);
 		expect(await (await call("GET", path)).json()).toEqual({ agents: [] });
-		expect((await call("PUT", `${path}/translator`, policy)).status).toBe(404);
+		expect((await call("PUT", item, policy)).status).toBe(404);
+	});
+
+	test("stale grants and deletes cannot target a replacement registration", async () => {
+		const original = await register();
+		expect((await call("DELETE", original)).status).toBe(200);
+		const url = "https://agent.example/replacement";
+		const replacement = await register(url);
+		expect(replacement).not.toBe(original);
+		for (const method of ["PUT", "DELETE"]) {
+			const body = method === "PUT" ? policy : undefined;
+			expect((await call(method, `${path}/translator`, body)).status).toBe(400);
+			expect((await call(method, original, body)).status).toBe(404);
+		}
+		const { agents } = await (await call("GET", path)).json();
+		expect(agents).toMatchObject([
+			{ enabled: false, allowedKeyIds: [], allowedTeamIds: [], card: { url } },
+		]);
+		expect(replacement).toBe(
+			`${path}/translator?registrationId=${encodeURIComponent(agents[0].registrationId)}`,
+		);
 	});
 
 	test("denies foreign projects and non-admin members, including registry reads", async () => {
@@ -128,6 +166,8 @@ describe("project A2A registry", () => {
 		expect(
 			(await call("POST", "/projects/foreign/a2a-agents", registration)).status,
 		).toBe(404);
+		const item = await register();
+		const before = await db.query.a2aAgent.findMany();
 		await db
 			.update(tables.userOrganization)
 			.set({ role: "developer" })
@@ -136,7 +176,7 @@ describe("project A2A registry", () => {
 			const single = method === "PUT" || method === "DELETE";
 			const response = await call(
 				method,
-				single ? `${path}/translator` : path,
+				single ? item : path,
 				method === "POST"
 					? registration
 					: method === "PUT"
@@ -145,6 +185,7 @@ describe("project A2A registry", () => {
 			);
 			expect(response.status).toBe(404);
 		}
+		expect(await db.query.a2aAgent.findMany()).toEqual(before);
 	});
 
 	test("rejects broad, unassigned, sibling and cross-tenant grants", async () => {
@@ -159,6 +200,30 @@ describe("project A2A registry", () => {
 				(await call("POST", path, { ...registration, ...invalid })).status,
 			).toBe(400);
 		}
+	});
+
+	test("requires text/plain in both default modes", async () => {
+		for (const field of ["defaultInputModes", "defaultOutputModes"]) {
+			const response = await call("POST", path, {
+				...registration,
+				card: { ...card, [field]: ["text"] },
+			});
+			expect(response.status).toBe(400);
+		}
+	});
+
+	test("distinguishes transient DNS failures from missing records", async () => {
+		for (const [url, status] of [
+			["https://retry.example", 503],
+			["https://missing.example", 400],
+		] as const) {
+			const response = await call("POST", path, {
+				...registration,
+				card: { ...card, url },
+			});
+			expect(response.status).toBe(status);
+		}
+		expect(await (await call("GET", path)).json()).toEqual({ agents: [] });
 	});
 
 	test("rejects private DNS, non-HTTPS and credential-bearing URLs even with relaxed provider settings", async () => {

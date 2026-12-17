@@ -1,3 +1,5 @@
+import { isUtf8 } from "node:buffer";
+
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
@@ -86,7 +88,11 @@ async function readJson(
 		{ signal },
 	);
 	signal.throwIfAborted();
-	return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+	const bytes = Buffer.concat(chunks, size);
+	if (!isUtf8(bytes)) {
+		throw new SyntaxError("Invalid UTF-8");
+	}
+	return JSON.parse(bytes.toString("utf8"));
 }
 
 async function dispatch(
@@ -160,12 +166,30 @@ a2a.post("/:agentId", async (c) => {
 		}
 		throw error;
 	}
-	const access = await requireAgent(c, c.req.param("agentId"));
-	const request = await prepareRpc(input, access);
+	const upstream = new AbortController();
+	let access: Awaited<ReturnType<typeof requireAgent>>;
+	let request: Awaited<ReturnType<typeof prepareRpc>>;
+	try {
+		access = await raceClientAbort(
+			requireAgent(c, c.req.param("agentId")),
+			signal,
+			upstream,
+		);
+		signal.throwIfAborted();
+		request = await raceClientAbort(
+			prepareRpc(input, access),
+			signal,
+			upstream,
+		);
+	} catch (error) {
+		if (signal.aborted) {
+			return c.json(rpcError(null, -32000, "Agent request timed out"), 504);
+		}
+		throw error;
+	}
 	if ("error" in request) {
 		return c.json(request);
 	}
-	const upstream = new AbortController();
 	try {
 		signal.throwIfAborted();
 		return await raceClientAbort(

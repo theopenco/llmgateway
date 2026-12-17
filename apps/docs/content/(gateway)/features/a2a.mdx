@@ -36,11 +36,15 @@ Use an authenticated dashboard session with the management API (`https://interna
 
 Replace the URL with the agent's public HTTPS JSON-RPC endpoint on port 443. Do not put credentials in the URL or card. User info, query strings, fragments, private addresses and redirects are rejected. The gateway validates the destination at registration and on each call. It does not fetch a card or follow links supplied by an agent.
 
-A project can have 32 registrations. IDs are unique within a project (duplicate: `409`). `GET /projects/{projectId}/a2a-agents` lists its registrations and grants. To change an endpoint, delete its registration and register a new card.
+Both default mode lists must include `text/plain`. Registration returns `400` for invalid targets, `503` for temporary DNS failures and `504` if endpoint validation times out.
+
+A project can have 32 registrations. Agent IDs are unique within a project (duplicate: `409`). `GET /projects/{projectId}/a2a-agents` lists registrations and grants. To change an endpoint, delete its registration and register a new card.
 
 ## Grant access
 
-Registrations default to disabled. Replace the complete access policy with `PUT /projects/{projectId}/a2a-agents/translator`:
+Registrations default to disabled. Review the endpoint and use the `registrationId` from the create or list response for both updates and deletes. Reusing an agent name creates a new `registrationId`; requests with the old one return `404`.
+
+Replace the complete access policy with `PUT /projects/{projectId}/a2a-agents/translator?registrationId={registrationId}`:
 
 ```json
 {
@@ -52,7 +56,7 @@ Registrations default to disabled. Replace the complete access policy with `PUT 
 
 Use IDs, **not secret keys**. At least one list must be nonempty when enabled. With both lists set, the key must match and its creator must belong to an allowed team. An empty list imposes no additional restriction. Only regular project keys and teams assigned to that project qualify. The creator must still have project access, including the personal and team grants required for developers.
 
-Set `enabled` to `false` with both lists empty to revoke access, or `DELETE /projects/{projectId}/a2a-agents/translator` to remove the registration. This does not cancel a job already accepted by the external agent.
+Set `enabled` to `false` with both lists empty to revoke access, or `DELETE /projects/{projectId}/a2a-agents/translator?registrationId={registrationId}` to remove the registration. This does not cancel a job already accepted by the external agent.
 
 ## Discover and invoke
 
@@ -76,7 +80,7 @@ A successful response has the same JSON-RPC `id` and a `result` of kind `message
 }
 ```
 
-Requests are limited to 64 KiB and replies to 1 MiB. The ten-second deadline includes DNS and response reading. An invalid upstream reply returns `502`; a slow upstream returns `504`. The gateway never retries. Batches, streaming, push notifications, attachments, arbitrary metadata, history and resuming contexts are not supported.
+The gateway normalizes `configuration.acceptedOutputModes` values of `text` or `text/plain` to `["text/plain"]`. Requests and replies must be UTF-8 JSON, limited to 64 KiB and 1 MiB respectively. Malformed requests return `400`; invalid upstream replies return `502`. The ten-second deadline covers request reading (`408` on timeout), authorization, RPC preparation, DNS and the upstream response (`504` after request reading). The gateway never retries. Batches, streaming, push notifications, attachments, arbitrary metadata, history and resuming contexts are not supported.
 
 When gateway rate limits are enabled, discovery and invocation share the organization's A2A request limit. Enterprise organizations are exempt from that limit; their invocations instead share a per-project limit across agents (60 per minute by default). Too many requests return `429` with `Retry-After`.
 
@@ -85,3 +89,7 @@ When gateway rate limits are enabled, discovery and invocation share the organiz
 The external agent receives the text, a scoped message ID, the JSON-RPC correlation ID and the configured client IP header, not gateway credentials or cookies. Only register an agent you trust with this data. The gateway does not store messages, perform model inference or bill model usage for this proxy. The agent's own retention, charges and side effects are independent.
 
 Organization, member, team and key permissions apply to discovery and invocation. The gateway checks these permissions and IP restrictions again after DNS validation, before sending the request. External agents cannot attest to model, provider or price constraints, so non-IP IAM rules, provider restrictions or active compliance policies block access. A2A is unavailable on the EU gateway, DevPass and Chat workspaces.
+
+## Self-hosted deployments
+
+During key rotation, retain the previous signing secret for at least the one-hour task lifetime. To roll back, redeploy the previous API and gateway images. Keep the `a2a_agent` table, schema definition and migration history intact.

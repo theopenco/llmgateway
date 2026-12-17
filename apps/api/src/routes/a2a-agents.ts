@@ -18,6 +18,7 @@ import {
 	resolveAgentEndpoint,
 } from "@llmgateway/shared/a2a-node";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import { isTransientHostResolutionError } from "@llmgateway/shared/url-safety-node";
 
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
@@ -28,12 +29,18 @@ const item = `${collection}/{agentId}`;
 const id = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
 const projectParams = z.object({ projectId: z.string().min(1).max(128) });
 const itemParams = projectParams.extend({ agentId: id });
+const registrationId = z.string().min(1).max(128);
+const mutation = { params: itemParams, query: z.object({ registrationId }) };
 const text = z.string().trim().min(1).max(128);
 const description = z.string().trim().min(1).max(1024);
 const modes = z
 	.array(z.enum(["text", "text/plain"]))
 	.min(1)
-	.max(2);
+	.max(2)
+	.refine(
+		(values) => values.includes("text/plain"),
+		"Expected text/plain support",
+	);
 const card = z.strictObject({
 	protocolVersion: z.literal("0.3.0"),
 	preferredTransport: z.literal("JSONRPC").optional(),
@@ -73,7 +80,7 @@ const registration = z.strictObject({
 	allowedKeyIds: grants.default([]),
 	allowedTeamIds: grants.default([]),
 });
-const agent = policy.extend({ id, card });
+const agent = policy.extend({ id, registrationId, card });
 const agentResponse = {
 	description: "Registered agent and current grants",
 	content: { "application/json": { schema: z.object({ agent }) } },
@@ -174,6 +181,7 @@ function serialize(
 ): z.infer<typeof agent> {
 	return {
 		id: row.agentId,
+		registrationId: row.id,
 		card: {
 			...row.card,
 			...agentTransport(row.endpoint),
@@ -184,8 +192,13 @@ function serialize(
 	};
 }
 
-function agentWhere(projectId: string, agentId: string) {
+function agentWhere(
+	projectId: string,
+	agentId: string,
+	registrationId: string,
+) {
 	return and(
+		eq(tables.a2aAgent.id, registrationId),
 		eq(tables.a2aAgent.projectId, projectId),
 		eq(tables.a2aAgent.agentId, agentId),
 	);
@@ -244,11 +257,18 @@ a2aAgents.openapi(
 			c.req.raw.signal,
 			AbortSignal.timeout(3000),
 		]);
-		const endpoint = await resolveAgentEndpoint(url, signal).catch(() => {
-			throw new HTTPException(signal.aborted ? 504 : 400, {
-				message: "Could not validate public HTTPS agent endpoint",
-			});
-		});
+		const endpoint = await resolveAgentEndpoint(url, signal).catch(
+			(error: unknown) => {
+				const status = signal.aborted
+					? 504
+					: isTransientHostResolutionError(error)
+						? 503
+						: 400;
+				throw new HTTPException(status, {
+					message: "Could not validate public HTTPS agent endpoint",
+				});
+			},
+		);
 		const row = await db.transaction(async (tx) => {
 			await tx.execute(
 				sql`SELECT pg_advisory_xact_lock(hashtext(${`a2a:${projectId}`}))`,
@@ -296,7 +316,7 @@ a2aAgents.openapi(
 		method: "put",
 		path: item,
 		request: {
-			params: itemParams,
+			...mutation,
 			body: {
 				required: true,
 				content: { "application/json": { schema: policy } },
@@ -315,7 +335,9 @@ a2aAgents.openapi(
 		const [row] = await db
 			.update(tables.a2aAgent)
 			.set(permissions)
-			.where(agentWhere(projectId, agentId))
+			.where(
+				agentWhere(projectId, agentId, c.req.valid("query").registrationId),
+			)
 			.returning();
 		if (!row) {
 			throw new HTTPException(404, { message: "Agent not found" });
@@ -335,7 +357,7 @@ a2aAgents.openapi(
 	createRoute({
 		method: "delete",
 		path: item,
-		request: { params: itemParams },
+		request: mutation,
 		responses: {
 			200: {
 				description: "Registration removed",
@@ -350,7 +372,9 @@ a2aAgents.openapi(
 		const actor = await authorize(c, projectId);
 		const [row] = await db
 			.delete(tables.a2aAgent)
-			.where(agentWhere(projectId, agentId))
+			.where(
+				agentWhere(projectId, agentId, c.req.valid("query").registrationId),
+			)
 			.returning();
 		if (!row) {
 			throw new HTTPException(404, { message: "Agent not found" });
