@@ -21,8 +21,11 @@ import { loadDecisionImage } from "./load-decision-image.js";
 import {
 	decisionInputHasPart,
 	fromTypeSafeResponse,
+	loadPerplexityImages,
 	loadTypeSafeAssets,
+	planPerplexityImages,
 	planTypeSafeImages,
+	toPerplexityDecisionRequest,
 	toTypeSafeRequest,
 	typeSafeRequestHeaders,
 } from "./typesafe-translation.js";
@@ -382,6 +385,32 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 							? { safety_identifier: safetyIdentifier }
 							: {}),
 					},
+				};
+			}
+			if (providerId === "perplexity") {
+				const imageUrls = planPerplexityImages(request.input);
+				return {
+					path,
+					body: toPerplexityDecisionRequest(upstreamModel, request, imageUrls),
+					...(imageUrls.length > 0
+						? {
+								// Perplexity takes images only as inline data URLs.
+								loadBody: async (signal) => {
+									const dataUrls = await loadPerplexityImages(
+										imageUrls,
+										(url, maxSizeMB) =>
+											loadDecisionImage(url, maxSizeMB, signal),
+									);
+									return {
+										state: toPerplexityDecisionRequest(
+											upstreamModel,
+											request,
+											dataUrls,
+										).state,
+									};
+								},
+							}
+						: {}),
 				};
 			}
 			const images = planTypeSafeImages(request.input);

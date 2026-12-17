@@ -236,6 +236,14 @@ describe("isContentFilterErrorText", () => {
 		).toBe(true);
 	});
 
+	test("detects Meta Muse image and video content policy blocks", () => {
+		expect(
+			isContentFilterErrorText(
+				'{"error":{"code":"content_policy_violation","message":"The request was blocked by the content policy.","type":"invalid_request_error"}}',
+			),
+		).toBe(true);
+	});
+
 	test("detects Z.AI / Zhipu GLM content moderation (code 1301)", () => {
 		expect(
 			isContentFilterErrorText(

@@ -830,10 +830,12 @@ export function transformResponseToOpenai(
 		case "meta-contributor":
 		case "aws-mantle":
 		case "openai": {
-			// OpenAI / Azure image generation responses (e.g. gpt-image-2):
+			// OpenAI / Azure / Meta Images API responses (e.g. gpt-image-2):
 			// { created: number, data: [{ b64_json?: string, url?: string }], usage?: {...} }
 			if (
-				(usedProvider === "openai" || usedProvider === "azure") &&
+				(usedProvider === "openai" ||
+					usedProvider === "azure" ||
+					usedProvider === "meta") &&
 				json.data &&
 				Array.isArray(json.data) &&
 				!json.choices &&

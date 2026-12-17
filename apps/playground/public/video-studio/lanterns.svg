@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <title>Paper crane and lanterns under a jade moon</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#041d39"/><stop offset=".55" stop-color="#0b868a"/><stop offset="1" stop-color="#ffd69c"/></linearGradient>
+    <radialGradient id="moon"><stop stop-color="#efffc6"/><stop offset="1" stop-color="#4de6b8" stop-opacity="0"/></radialGradient>
+    <radialGradient id="amber"><stop stop-color="#ffbd4f"/><stop offset="1" stop-color="#fb6533" stop-opacity="0"/></radialGradient>
+    <linearGradient id="silk" x2="0" y2="1"><stop stop-color="#f35024"/><stop offset=".7" stop-color="#ffb638"/><stop offset="1" stop-color="#fffca8"/></linearGradient>
+    <pattern id="stars" width="256" height="149" patternUnits="userSpaceOnUse"><path d="M20 32h3v3h-3zM103 60h2v2h-2zM125 39h3v3h-3zM68 127h1v1h-1zM202 84h3v3h-3zM234 14h2v2h-2z" fill="#fffed5"/></pattern>
+    <g id="light"><circle r="99" fill="url(#amber)" opacity=".77"/><path d="M-25-31Q0-43 25-31L18 27Q0 36-18 27Z" fill="url(#silk)"/><path d="M-14-34L-10 29M11-34L9 29" stroke="#e7752d" stroke-width="2" opacity=".44"/><ellipse cy="30" rx="17" ry="4" fill="#d34323"/><ellipse cy="28" rx="13" ry="3" fill="#fffcdc"/></g>
+    <path id="fir" d="M0 0L-20 61L-10 58L-40 109L-20 102L-56 166L-28 155L-73 237L-10 226L-7 282H7L10 226L74 237L32 155L58 166L20 102L41 109L12 58L19 61Z"/>
+    <g id="forest"><use href="#fir" x="30" y="-30"/><use href="#fir" x="92" y="39"/><use href="#fir" x="159"/><use href="#fir" x="234" y="49"/><use href="#fir" x="301" y="12"/></g>
+    <g id="roof"><path d="M-95 21H95V93H-95Z" fill="#0c212b"/><path d="M-80 40H80V80H-80Z" fill="#ff9242"/><path d="M-75 62H75M-61 40V82M-39 40V82M-14 40V82M14 40V82M39 40V82M61 40V82" stroke="#772b25" stroke-width="5"/><path d="M-176 14Q-103 22 0-41Q103 22 176 14L158 32L98 43H-98L-158 32Z" fill="#061a28"/><path d="M-165 17Q-66 16 0-35Q64 16 165 17" stroke="#3e8074" stroke-width="5" fill="none"/></g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0H1280V720H0Z"/><path fill="url(#stars)" d="M0 0H1280V460H0Z"/>
+  <circle fill="url(#moon)" cx="760" cy="259" r="364"/><circle cx="760" cy="259" r="163" fill="#fff5ca"/>
+  <path fill="#88e2c8" opacity=".65" d="M112 246L748 214L408 249ZM745 349L1193 318L954 349ZM851 202L1279 153L1113 195Z"/>
+  <path fill="#167878" d="M0 317L120 389L371 306L578 480L772 404L841 420L1064 288L1280 367V720H0Z"/>
+  <path fill="#125663" d="M0 508L268 377L455 509L534 480L767 553L1003 411L1088 438L1201 382L1280 412V720H0Z"/>
+  <g fill="#103f49"><use href="#forest" x="29" y="421"/><use href="#forest" x="315" y="535"/><use href="#forest" x="674" y="506"/><use href="#forest" x="1031" y="396"/></g>
+  <path d="M0 578L693 606L360 613L0 643ZM700 556L1280 482V552Z" fill="#77b29d" opacity=".45"/>
+  <g transform="translate(316 457)"><path d="M0-148V-12" stroke="#0e2831" stroke-width="6"/><path d="M-12-95H12L3-87L15-72H-15L-3-87Z" fill="#10303a"/><use href="#roof" transform="scale(.66)"/><use href="#roof" transform="translate(0 66) scale(.84)"/><use href="#roof" transform="translate(0 140)"/><use href="#roof" transform="translate(0 225) scale(1.2)"/></g>
+  <g fill="#061c29"><use href="#forest" transform="translate(-77 284) scale(1.6 2)"/><use href="#forest" transform="translate(868 421) scale(1.8)"/><use href="#forest" x="515" y="634"/></g>
+  <g fill="#051624"><path d="M0 0H507Q332 101 144 104L0 290ZM1280 0H957L1110 90L1222 120L1280 243Z"/><path d="M30 195Q122 26 422 126L298 104L412 193L241 106L75 231ZM1246 38L1100 125L974 102L1095 149L1214 110L1080 212L1261 139Z"/></g>
+  <use href="#light" transform="translate(130 231) rotate(-12) scale(1.45)"/><use href="#light" transform="translate(350 206) rotate(6) scale(.54)"/><use href="#light" transform="translate(1011 266) rotate(10) scale(.85)"/><use href="#light" transform="translate(533 86) rotate(-8) scale(.38)"/><use href="#light" transform="translate(844 504) rotate(-12) scale(.46)"/><use href="#light" transform="translate(1107 535) rotate(13) scale(1.95)"/><use href="#light" transform="translate(684 658) rotate(-8) scale(.86)"/><use href="#light" transform="translate(950 63) scale(.28)"/><use href="#light" transform="translate(220 345) scale(.4)"/>
+  <g transform="translate(641 360) rotate(-9)"><path fill="#ade4dd" d="M-174-212L75 15L-8 119L-65 43Z"/><path fill="#fffdeb" d="M-274-11L-47 24L-106 77Z"/><path fill="#73afbf" d="M-274-11L-47 52L-99 86Z"/><path fill="#d7f3e0" d="M-111 56L86 9L37 107L-75 110Z"/><path fill="#fbfff2" d="M-111 56L-15-24L36 45L-11 77Z"/><path fill="#ffc482" d="M-111 56L-11 77L37 107L-75 110Z"/><path fill="#ffefca" d="M-22 76L227-187L125 9L67 49L35 111Z"/><path fill="#70adbd" d="M-22 76L227-187L42 73L35 111Z"/><path fill="#f6ffef" d="M37 107L174-37L229 3L180-9L80 83Z"/><path fill="#f99c59" d="M171-34L229 3L180-9Z"/><path fill="#518492" d="M-174-212L-68 5L-45 8Z"/></g>
+  <path d="M401 674L414 645L421 673L450 677L422 682L416 711L408 682L383 675ZM927 414L932 398L936 416L948 420L935 425L930 439L924 425L910 418Z" fill="#ffe88d"/>
+</svg>
