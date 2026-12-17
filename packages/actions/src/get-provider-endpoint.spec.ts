@@ -1928,6 +1928,7 @@ describe("getDecisionsUpstreamPath", () => {
 			"/providers/microsoft/v1/systemone",
 		);
 		expect(getDecisionsUpstreamPath("typesafe")).toBe("/v1/systemone");
+		expect(getDecisionsUpstreamPath("perplexity")).toBe("/v1/decisions");
 		expect(getDecisionsUpstreamPath("custom-carrier", "openai")).toBe(
 			"/v1/decisions",
 		);
