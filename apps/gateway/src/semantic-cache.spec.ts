@@ -231,6 +231,34 @@ describe("opt-in semantic response caching", () => {
 		expect(JSON.stringify(logs).includes(token)).toBe(false);
 	});
 
+	test("replays both answers after two concurrent cold misses on one key", async () => {
+		const inputs = [question, unrelated];
+		const tokens = await Promise.all(inputs.map((input) => receipt(input)));
+		const askBoth = () =>
+			Promise.all(inputs.map((input, i) => chat(input, tokens[i])));
+		const deferred = vi
+			.spyOn(semanticCache, "storeSemanticResponse")
+			.mockResolvedValue(undefined);
+		const misses = await askBoth();
+		expect(misses.map((result) => result.headers.get(statusHeader))).toEqual([
+			"MISS",
+			"MISS",
+		]);
+		const writes = deferred.mock.calls.slice();
+		deferred.mockRestore();
+		expect(writes).toHaveLength(2);
+		await Promise.all(
+			writes.map((args) => semanticCache.storeSemanticResponse(...args)),
+		);
+
+		const hits = await askBoth();
+		for (const [i, hit] of hits.entries()) {
+			expect(hit.headers.get(statusHeader)).toBe("HIT");
+			expect((await hit.json()).id).toBe((await misses[i].json()).id);
+		}
+		expect(upstream.filter((body) => body.messages)).toHaveLength(2);
+	});
+
 	test("observes without replay by default and rejects low similarity, negation, dates and changed instructions", async () => {
 		const messages = (content: string, instruction = "Use English.") => [
 			{ role: "system", content: instruction },
@@ -264,10 +292,12 @@ describe("opt-in semantic response caching", () => {
 			messages: messages(unrelated),
 		});
 		expect(low.headers.get(statusHeader)).toBe("MISS");
-		expect(Number(low.headers.get(scoreHeader))).toBeLessThan(0.4);
+		expect(low.headers.has(scoreHeader)).toBe(true);
+		expect(Number(low.headers.get(scoreHeader))).toBeCloseTo(0.29686, 5);
 		for (const text of [
 			"Where can I not find the installation guide?",
 			"Where is the installation guide from 2024?",
+			"  Installation?  ",
 		]) {
 			const guarded = await chat(text, await receipt(text), {
 				messages: messages(text),
@@ -638,7 +668,7 @@ describe("opt-in semantic response caching", () => {
 		const token = await receipt(question);
 		await chat(question, token);
 		expect(store).toHaveBeenCalledTimes(1);
-		const { key } = store.mock.calls[0][0];
+		const [key] = store.mock.calls[0][0].keys;
 		const ttl = await storageRedisClient.pttl(key);
 		expect(ttl).toBeGreaterThan(0);
 		expect(ttl).toBeLessThanOrEqual(30000);

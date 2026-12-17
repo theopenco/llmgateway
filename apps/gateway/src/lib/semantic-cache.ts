@@ -290,7 +290,7 @@ async function cacheOperation<T>(
 }
 
 interface WriteTarget {
-	key: string;
+	keys: string[];
 	scope: string;
 	packed: string;
 	ttlMs: number;
@@ -356,10 +356,8 @@ export async function lookupSemanticCache(
 	if (!rows) {
 		return null;
 	}
-	let oldest = Infinity;
-	let slot = 0;
 	let best: { score: number; entry: z.infer<typeof entrySchema> } | undefined;
-	for (const [index, raw] of rows.entries()) {
+	for (const raw of rows) {
 		let entry: z.infer<typeof entrySchema> | undefined;
 		if (raw && raw.length <= MAX_ENTRY_BYTES) {
 			try {
@@ -368,12 +366,7 @@ export async function lookupSemanticCache(
 				logger.warn("Ignoring unreadable semantic cache entry");
 			}
 		}
-		const expiry = entry?.expiresAt ?? 0;
-		if (expiry < oldest) {
-			oldest = expiry;
-			slot = index;
-		}
-		if (!entry || expiry <= Date.now() || entry.scope !== signature) {
+		if (!entry || entry.expiresAt <= Date.now() || entry.scope !== signature) {
 			continue;
 		}
 		const vector = unitVector(entry.packed);
@@ -403,13 +396,25 @@ export async function lookupSemanticCache(
 		status: "MISS",
 		score: best?.score,
 		write: {
-			key: keys[slot],
+			keys,
 			scope: signature,
 			packed: receipt.packed,
 			ttlMs: scope.ttlMs,
 		},
 	};
 }
+
+const STORE_IN_EARLIEST_SLOT = `
+local slot, shortest = KEYS[1], math.huge
+for _, key in ipairs(KEYS) do
+	local ttl = redis.call('PTTL', key)
+	if ttl < shortest then
+		slot, shortest = key, ttl
+	end
+	if ttl == -2 then break end
+end
+return redis.call('SET', slot, ARGV[1], 'PXAT', ARGV[2])
+`;
 
 export async function storeSemanticResponse(
 	target: WriteTarget,
@@ -420,7 +425,7 @@ export async function storeSemanticResponse(
 	if (!parsed.success) {
 		return;
 	}
-	const { key, scope, packed, ttlMs } = target;
+	const { keys, scope, packed, ttlMs } = target;
 	const expiresAt = Date.now() + ttlMs;
 	const value = JSON.stringify({
 		scope,
@@ -430,6 +435,14 @@ export async function storeSemanticResponse(
 		response: parsed.data,
 	});
 	if (Buffer.byteLength(value) <= MAX_ENTRY_BYTES) {
-		await cacheOperation((client) => client.set(key, value, "PXAT", expiresAt));
+		await cacheOperation((client) =>
+			client.eval(
+				STORE_IN_EARLIEST_SLOT,
+				keys.length,
+				...keys,
+				value,
+				expiresAt,
+			),
+		);
 	}
 }
