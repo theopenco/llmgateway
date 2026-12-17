@@ -13,7 +13,7 @@ This option is for credits-mode projects in regular pay-as-you-go organizations,
 1. POST the JSON body with your API key and `X-Payment-Mode: x402`. A `402` with **`Payment-Required`** is a quote, not a charge. Decode that header as base64 JSON. A `402` without it is an error. A quote does not consume or reserve a provider request slot. Limits are checked again on the signed retry.
 2. Check the resource URL, recipient, amount, asset and network against your own policy. `accepts[0]` specifies x402 v2 `exact` USDC on Base (`eip155:8453`). Amounts are integer millionths of USDC. Quotes expire in 120 seconds.
 3. Sign the EIP-3009 authorization with your wallet. **Use the supplied `extra.nonce` and `extra.validBefore`**, not a library-generated nonce or expiry. The nonce binds the account, API key, request, route, price and expiry. A client that always generates its own nonce needs a custom signer.
-4. Retry the same POST with both original headers and `Payment-Signature` set to base64 JSON of the payment payload below. A settled payment returns a base64 JSON `Payment-Response` with the transaction hash. Never log the signature.
+4. Retry the same POST with both original headers and `Payment-Signature` set to base64 JSON of the payment payload below. The gateway sets `Payment-Response` (base64 JSON with the transaction hash) only after crediting the organization. A `503` without this header can still follow a successful transfer. Never log the signature.
 
 Example payload construction after checking the quote, using a viem wallet client connected to Base:
 
@@ -66,7 +66,12 @@ const paymentSignature = Buffer.from(
 
 The exact transfer prepays an estimate based on the serialized prompt size (one input token per request byte), output ceiling, current prices, discounts and retention. Quotes above 10 USDC are refused. The gateway credits the organization once **before** inference. The usual billing worker deducts actual billable usage, including storage, once. Unused funds, including a prepayment for a failed call with no billable usage, remain organization credits, not an on-chain refund. The estimate is not a hard usage cap: overages debit regular credits.
 
-Verification failures do not fund or run inference. On a timeout, retry only the identical signed request. Expired quotes cannot initiate a transfer. If settlement was confirmed but crediting failed, the identical proof can finish crediting and run the request even after expiry, subject to the same access checks, route and price. `409` means the payment is already claimed; do not sign again. For an uncertain settlement or a missing result, give the operator the nonce. A retry cannot replay a completion.
+Keep the quote nonce. On a timeout or `503` without a receipt, retry only the identical signed request or give the operator the nonce for reconciliation. Never infer that a transfer failed from a missing receipt. A retry cannot replay a completion.
+
+- Verification failures do not fund or run inference. Expired quotes cannot initiate a transfer.
+- If a `402` explicitly says the payment was **not submitted**, the gateway retired the nonce before transfer. Request a fresh quote.
+- If settlement was confirmed but crediting failed, the identical proof can finish crediting and run the request even after expiry, subject to the same access checks, route, price and capacity.
+- `409` means the payment is already claimed. Do not sign again. Ask the operator to reconcile uncertain settlements or missing results.
 
 ## Deployment
 

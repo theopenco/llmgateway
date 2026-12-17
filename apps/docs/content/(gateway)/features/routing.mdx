@@ -10,6 +10,8 @@ LLMGateway provides flexible and intelligent routing options to help you get the
 
 LLMGateway also includes **automatic retry and fallback** — if a provider fails, your request is seamlessly retried on the next best provider, all within the same API call.
 
+[x402 payments](/features/x402) require a direct provider and disable fallback. Quotes and rejected payments do not advance round-robin credentials or change session pins. A verified retry must reserve capacity before transfer. If funding fails, the gateway releases the slot.
+
 ## Dated model snapshots
 
 Use the canonical snapshot ID shown in the [models directory](https://llmgateway.io/models)

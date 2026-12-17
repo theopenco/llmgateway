@@ -675,7 +675,9 @@ export const inferencePayment = snakeCase.table(
 		asset: text().notNull(),
 		amount: decimal().notNull(),
 		expiresAt: timestamp().notNull(),
-		status: text({ enum: ["pending", "failed", "confirmed", "credited"] })
+		status: text({
+			enum: ["pending", "unsubmitted", "failed", "confirmed", "credited"],
+		})
 			.notNull()
 			.default("pending"),
 		transactionHash: text().unique(),

@@ -20,7 +20,7 @@ import {
 	paymentConfig,
 	timeoutSeconds,
 } from "./facilitator.js";
-import { fundInference } from "./settlement.js";
+import { prepareInferenceFunding } from "./settlement.js";
 
 import type { Requirements } from "./facilitator.js";
 import type { PaymentAccount } from "./settlement.js";
@@ -130,7 +130,7 @@ async function quoteAmount(
 	return amount.toFixed(0);
 }
 
-export async function payForInference(
+export async function authorizeInferencePayment(
 	prepared: PreparedPayment,
 	account: PaymentAccount,
 	inference: Inference,
@@ -221,7 +221,7 @@ export async function payForInference(
 			message: "Payment does not match this chat quote",
 		});
 	}
-	const funded = await fundInference(
+	const fund = await prepareInferenceFunding(
 		account,
 		logId,
 		baseUrl,
@@ -229,13 +229,18 @@ export async function payForInference(
 		request.signal,
 	);
 	return {
-		credits: funded.credits,
-		receipt: encodePayment({
-			success: true,
-			transaction: funded.transaction,
-			network,
-			payer: auth.from,
-			amount,
-		}),
+		fund: async () => {
+			const funded = await fund();
+			return {
+				credits: funded.credits,
+				receipt: encodePayment({
+					success: true,
+					transaction: funded.transaction,
+					network,
+					payer: auth.from,
+					amount,
+				}),
+			};
+		},
 	} as const;
 }

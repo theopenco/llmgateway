@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 
 import { findEffectiveRateLimit } from "./cached-queries.js";
@@ -32,6 +33,7 @@ export interface ProviderRateLimitResult {
 	bypassReason?: "session_pin" | "explicit_provider";
 	retryAfter?: number;
 	limits: Record<ProviderRateLimitWindow, ProviderRateLimitWindowState>;
+	release?: () => Promise<void>;
 }
 
 // Sentinels for shared limits whose matched row left a dimension as a wildcard,
@@ -438,6 +440,19 @@ export async function pickNonRateLimitedCandidates<
 		: candidates.filter((p) => !enforcedLimits.has(p.providerId));
 }
 
+const RESERVE_REQUEST_WINDOWS = `
+for i, key in ipairs(KEYS) do
+	local limit = tonumber(ARGV[2 * i + 1])
+	if limit >= 0 and redis.call('ZCARD', key) >= limit then
+		return i
+	end
+end
+for i, key in ipairs(KEYS) do
+	redis.call('ZADD', key, ARGV[1], ARGV[2])
+	redis.call('EXPIRE', key, ARGV[2 * i + 2])
+end
+return 0`;
+
 /**
  * Check configurable provider/model caps stored in the database.
  * Uses a Redis sliding window approach identical to free model rate limiting.
@@ -447,7 +462,7 @@ export async function checkProviderRateLimit(
 	organizationId: string,
 	provider: string,
 	model: string,
-	options: ProviderRateLimitExemption = {},
+	options: ProviderRateLimitExemption & { reserve?: boolean } = {},
 ): Promise<ProviderRateLimitResult> {
 	try {
 		const { keys, limits } = await getProviderRateLimitStates(
@@ -497,11 +512,60 @@ export async function checkProviderRateLimit(
 				(limit.limit > 0 || limit.rateLimited),
 		);
 
-		await Promise.all(
-			configuredWindows.map(([window]) =>
-				addWindowEntry(keys[window], window, now, member),
-			),
-		);
+		let release: ProviderRateLimitResult["release"];
+		if (options.reserve && configuredWindows.length > 0) {
+			const reservedKeys = configuredWindows.map(([window]) => keys[window]);
+			const blocked = await redisClient.eval(
+				RESERVE_REQUEST_WINDOWS,
+				reservedKeys.length,
+				...reservedKeys,
+				now,
+				member,
+				...configuredWindows.flatMap(([window, limit]) => [
+					isRateLimitExempt(limit.mode, options) ? -1 : limit.limit,
+					providerRateLimitWindows[window].seconds * 2,
+				]),
+			);
+			if (typeof blocked !== "number") {
+				throw new Error("Invalid provider reservation result");
+			}
+			if (blocked > 0) {
+				const [window, limit] = configuredWindows[blocked - 1];
+				limits[window] = await readRequestWindow(
+					keys[window],
+					window,
+					limit.limit,
+					Date.now(),
+					limit.source,
+					limit.mode,
+				);
+				return {
+					allowed: false,
+					rateLimited: true,
+					blockedBy: [window],
+					limits,
+					retryAfter: limits[window].retryAfter,
+				};
+			}
+			release = async () => {
+				try {
+					await Promise.all(
+						reservedKeys.map((key) => redisClient.zrem(key, member)),
+					);
+				} catch (error) {
+					logger.error(
+						"Failed to release provider reservation",
+						error as Error,
+					);
+				}
+			};
+		} else {
+			await Promise.all(
+				configuredWindows.map(([window]) =>
+					addWindowEntry(keys[window], window, now, member),
+				),
+			);
+		}
 
 		const updatedLimits = configuredWindows.reduce(
 			(acc, [window, limit]) => {
@@ -527,10 +591,14 @@ export async function checkProviderRateLimit(
 			rateLimited: false,
 			blockedBy: [],
 			...(bypassReason && { bypassReason }),
+			...(release && { release }),
 			limits: updatedLimits,
 		};
 	} catch (error) {
 		logger.error("Error checking provider rate limit:", error as Error);
+		if (options.reserve) {
+			throw error;
+		}
 		return buildFallbackResult();
 	}
 }

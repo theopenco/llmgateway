@@ -201,7 +201,7 @@ import {
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 import {
-	payForInference,
+	authorizeInferencePayment,
 	prepareInferencePayment,
 } from "@/x402/inference-payment.js";
 
@@ -3648,17 +3648,15 @@ chat.openapi(completions, async (c) => {
 	const providerKeyRateLimitExemption = (providerId: string) =>
 		providerRateLimitExemption(providerId, initialProviderFallback);
 	const consumeProviderRateLimit = (providerId: string, fallback: boolean) =>
-		checkProviderRateLimit(
-			project.organizationId,
-			providerId,
-			modelInfo.id,
-			providerRateLimitExemption(
+		checkProviderRateLimit(project.organizationId, providerId, modelInfo.id, {
+			...providerRateLimitExemption(
 				providerId,
 				fallback ||
 					initialProviderFallback ||
 					providerId !== initialRateLimitProvider,
 			),
-		);
+			reserve: !!payment && !fallback,
+		});
 	const rejectProviderRateLimit = async (
 		result: ProviderRateLimitResult,
 	): Promise<never> => {
@@ -7538,6 +7536,42 @@ chat.openapi(completions, async (c) => {
 			? pinnedCredential.credential
 			: undefined;
 
+	const selectCreditsCredential = async (
+		provider: Provider,
+		advanceRoundRobin: boolean,
+	) => {
+		const platformCredential =
+			pinnedPlatformCredential ??
+			(await resolvePlatformCredential(provider, {
+				selectionScope: usedInternalModel,
+				model: usedInternalModel,
+				variant: envVariant,
+				organizationId: project.organizationId,
+				region: usedRegion,
+				requiresServiceTier: isRequestedServiceTier(service_tier),
+				rateLimitExemption: providerKeyRateLimitExemption,
+				advanceRoundRobin,
+			}));
+		managedKey = platformCredential.managedKey;
+		usedToken = platformCredential.token;
+		configIndex = platformCredential.configIndex;
+		envVarName = platformCredential.envVarName;
+		trackedKeyHealthId = managedKey?.id;
+		if (usedRegion && !managedKey && !pinnedPlatformCredential) {
+			const name = getRegionSpecificEnvVarName(
+				provider,
+				usedRegion,
+				envVariant,
+			);
+			const token = name && process.env[name];
+			if (token) {
+				usedToken = token;
+				envVarName = name;
+				configIndex = 0;
+			}
+		}
+	};
+
 	if (project.mode === "api-keys") {
 		// Get the provider key from the database using cached helper function
 		if (usedProvider === "custom" && customProviderName) {
@@ -7678,43 +7712,7 @@ chat.openapi(completions, async (c) => {
 			});
 		}
 
-		const platformCredential =
-			pinnedPlatformCredential ??
-			(await resolvePlatformCredential(usedProvider, {
-				selectionScope: usedInternalModel,
-				model: usedInternalModel,
-				variant: envVariant,
-				organizationId: project.organizationId,
-				region: usedRegion,
-				requiresServiceTier: isRequestedServiceTier(service_tier),
-				rateLimitExemption: providerKeyRateLimitExemption,
-			}));
-		managedKey = platformCredential.managedKey;
-		usedToken = platformCredential.token;
-		configIndex = platformCredential.configIndex;
-		envVarName = platformCredential.envVarName;
-		trackedKeyHealthId = managedKey?.id;
-
-		// Override with region-specific env var if a non-default region is selected.
-		// Managed credentials are already selected per region, so this only
-		// applies to the env-var path. Health attribution must follow the
-		// credential we actually send. A pinned env credential already names
-		// the exact var that produced the replayed reasoning.
-		if (usedRegion && !managedKey && !pinnedPlatformCredential) {
-			const regionEnvVarName = getRegionSpecificEnvVarName(
-				usedProvider,
-				usedRegion,
-				envVariant,
-			);
-			if (regionEnvVarName) {
-				const regionToken = process.env[regionEnvVarName];
-				if (regionToken) {
-					usedToken = regionToken;
-					envVarName = regionEnvVarName;
-					configIndex = 0;
-				}
-			}
-		}
+		await selectCreditsCredential(usedProvider, !payment);
 	} else if (project.mode === "hybrid") {
 		// First try to get the provider key from the database
 		if (usedProvider === "custom" && customProviderName) {
@@ -7909,9 +7907,50 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
-	// Consume a rate-limit slot for the chosen provider (routing already filtered rate-limited ones)
+	if (!usedToken) {
+		throw new HTTPException(500, { message: `No token` });
+	}
+	if (
+		payment &&
+		(usedProvider !== requestedProvider ||
+			!usedProvider ||
+			isImageGeneration ||
+			((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+				"image",
+			))
+	) {
+		return await logPaymentRejection(
+			new HTTPException(400, { message: "x402 requires a direct text model" }),
+		);
+	}
+	const authorization = payment
+		? await authorizeInferencePayment(
+				payment,
+				{
+					organizationId: project.organizationId,
+					projectId: project.id,
+					apiKeyId: apiKey.id,
+				},
+				{
+					model: usedInternalModel,
+					provider: usedProvider,
+					region: usedRegion ?? null,
+					retentionLevel,
+				},
+				finalLogId,
+				c.req.raw,
+			).catch(logPaymentRejection)
+		: undefined;
+	if (authorization?.required !== undefined) {
+		c.header("Payment-Required", authorization.required);
+		throw new HTTPException(402, {
+			message: "Sign the x402 payment and retry this request",
+		});
+	}
+
+	let billingOrganization = organization;
 	const initialRateLimitProvider = usedProvider;
-	if (!payment || c.req.raw.headers.has("payment-signature")) {
+	{
 		const providerRateLimitResult = await consumeProviderRateLimit(
 			usedProvider,
 			false,
@@ -7954,6 +7993,27 @@ chat.openapi(completions, async (c) => {
 				},
 			);
 		}
+		if (authorization) {
+			try {
+				const result = await authorization.fund();
+				c.header("Payment-Response", result.receipt);
+				billingOrganization = { ...organization, credits: result.credits };
+				if (
+					getAvailableCredits(billingOrganization).totalAvailableCredits <= 0
+				) {
+					throw new HTTPException(402, {
+						message:
+							"Payment credited but organization has insufficient credits",
+					});
+				}
+				if (managedKey?.selectionStrategy === "round_robin") {
+					await selectCreditsCredential(usedProvider, true);
+				}
+			} catch (error) {
+				await providerRateLimitResult.release?.();
+				return await logPaymentRejection(error);
+			}
+		}
 		// Serving an explicitly requested provider skips provider selection and
 		// its pinning, so pin here: the session's later requests then count as
 		// ongoing under a soft limit and stay on this provider's prompt cache.
@@ -7971,63 +8031,6 @@ chat.openapi(completions, async (c) => {
 				sessionId,
 				routingCfg.session.ttlSeconds,
 			).set(usedProvider, usedRegion);
-		}
-	}
-
-	if (!usedToken) {
-		throw new HTTPException(500, {
-			message: `No token`,
-		});
-	}
-
-	// Only the empty PAYG balance check can be deferred. All access, budget,
-	// spend and provider limits have run on this request before any transfer.
-	let billingOrganization = organization;
-	if (payment) {
-		if (
-			usedProvider !== requestedProvider ||
-			!usedProvider ||
-			isImageGeneration ||
-			((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
-				"image",
-			)
-		) {
-			return await logPaymentRejection(
-				new HTTPException(400, {
-					message: "x402 requires a direct text model",
-				}),
-			);
-		}
-		const result = await payForInference(
-			payment,
-			{
-				organizationId: project.organizationId,
-				projectId: project.id,
-				apiKeyId: apiKey.id,
-			},
-			{
-				model: usedInternalModel,
-				provider: usedProvider,
-				region: usedRegion ?? null,
-				retentionLevel,
-			},
-			finalLogId,
-			c.req.raw,
-		).catch(logPaymentRejection);
-		if (result.required !== undefined) {
-			c.header("Payment-Required", result.required);
-			throw new HTTPException(402, {
-				message: "Sign the x402 payment and retry this request",
-			});
-		}
-		c.header("Payment-Response", result.receipt);
-		billingOrganization = { ...organization, credits: result.credits };
-		if (getAvailableCredits(billingOrganization).totalAvailableCredits <= 0) {
-			return await logPaymentRejection(
-				new HTTPException(402, {
-					message: "Payment credited but organization has insufficient credits",
-				}),
-			);
 		}
 	}
 

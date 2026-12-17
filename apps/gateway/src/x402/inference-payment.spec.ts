@@ -15,12 +15,18 @@ import {
 import { batchProcessLogs } from "worker";
 
 import { app } from "@/app.js";
+import { createSessionProviderStore } from "@/lib/preferred-provider.js";
+import {
+	checkProviderRateLimit,
+	peekProviderRateLimit,
+} from "@/lib/provider-rate-limit.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
 	clearCache,
 	waitForLogByRequestId,
 } from "@/test-utils/test-helpers.js";
 
+import * as actions from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import * as urls from "@llmgateway/shared/url-safety-node";
@@ -50,10 +56,12 @@ function request(
 		body?: object;
 		headers?: Record<string, string>;
 		path?: string;
+		signal?: AbortSignal;
 	} = {},
 ) {
 	return app.request(options.path ?? "/v1/chat/completions", {
 		method: "POST",
+		signal: options.signal,
 		headers: {
 			"content-type": "application/json",
 			authorization: "Bearer test-token",
@@ -65,8 +73,8 @@ function request(
 	});
 }
 
-async function quote(input: object = body) {
-	const res = await request(undefined, { body: input });
+async function quote(input: object = body, headers?: Record<string, string>) {
+	const res = await request(undefined, { body: input, headers });
 	expect(res.status, await res.clone().text()).toBe(402);
 	const required = decode(res, "payment-required") as {
 		x402Version: number;
@@ -265,7 +273,7 @@ describe("x402 exact chat inference", () => {
 		});
 	});
 
-	test("an unsigned quote does not consume the only provider slot", async () => {
+	async function limitProvider() {
 		await db.insert(tables.rateLimit).values({
 			id: "x402-one-slot",
 			organizationId: "org-id",
@@ -274,6 +282,151 @@ describe("x402 exact chat inference", () => {
 			mode: "strict",
 			maxRpm: 1,
 		});
+	}
+
+	test("quotes round storage and inference up together and reject totals over the cap", async () => {
+		expect((await quote({ ...body, max_tokens: 130 })).accepted.amount).toBe(
+			"95",
+		);
+		const calculate = actions.calculateCosts;
+		vi.spyOn(actions, "calculateCosts").mockImplementationOnce(
+			async (...args) => {
+				const costs = await calculate(...args);
+				if (costs.totalCost === null) {
+					throw new Error("Expected a priced model");
+				}
+				return { ...costs, totalCost: 10 };
+			},
+		);
+		const response = await request();
+		expect(response.status).toBe(400);
+		expect(await response.text()).toContain("exceeds the x402 payment limit");
+	});
+
+	test("only one concurrent payment can reserve the last provider slot", async () => {
+		await limitProvider();
+		const payments = await Promise.all([quote(), quote()]);
+		const replies = await Promise.all(
+			payments.map((payment) => request(payment)),
+		);
+		expect(replies.map((reply) => reply.status).sort()).toEqual([200, 429]);
+		expect(calls.filter((call) => call.path === "/v2/settle")).toHaveLength(1);
+		expect(providerCalls).toBe(1);
+	});
+
+	test("only funded requests advance round-robin credentials", async () => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		await db.insert(tables.providerKey).values(
+			["round-a", "round-b"].map((id, sortOrder) => ({
+				id,
+				sortOrder,
+				provider: "openai",
+				managed: true,
+				organizationId: null,
+				selectionStrategy: "round_robin" as const,
+				config: { baseUrl: harness.mockServerUrl },
+				...actions.encryptProviderKeyForStorage(`local-${id}`, id, null),
+			})),
+		);
+
+		for (let i = 0; i < 2; i++) {
+			transaction = txHash();
+			const paid = await request(await quote());
+			expect(paid.status).toBe(200);
+		}
+		const credentials = vi
+			.mocked(globalThis.fetch)
+			.mock.calls.filter(([input]) =>
+				String(input).startsWith(harness.mockServerUrl),
+			)
+			.map(([, init]) => new Headers(init?.headers).get("authorization"));
+		expect(credentials.every(Boolean)).toBe(true);
+		expect(new Set(credentials).size).toBe(2);
+	});
+
+	test("rejected and duplicate proofs leave the last provider slot and session pin intact", async () => {
+		const headers = { "x-session-id": "payment-session" };
+		const store = createSessionProviderStore(
+			"org-id",
+			"gpt-4o-mini",
+			headers["x-session-id"],
+			3600,
+		);
+		const spent = await quote(body, headers);
+		expect((await request(spent, { headers })).status).toBe(200);
+		await limitProvider();
+		await clearCache();
+		await store.set("other");
+		const signed = await quote(body, headers);
+		expect((await request(spent, { headers })).status).toBe(409);
+		expect(
+			(
+				await request(signed, {
+					headers: { ...headers, "payment-signature": "invalid" },
+				})
+			).status,
+		).toBe(402);
+		scenario = "invalid";
+		expect((await request(signed, { headers })).status).toBe(402);
+		scenario = "failed";
+		expect((await request(signed, { headers })).status).toBe(402);
+		expect((await store.get())?.providerId).toBe("other");
+		scenario = "success";
+		transaction = txHash();
+		expect(
+			(await request(await quote(body, headers), { headers })).status,
+		).toBe(200);
+		expect((await store.get())?.providerId).toBe("openai");
+		expect((await request()).status).toBe(429);
+	});
+
+	test("rechecks capacity after verification and before transfer", async () => {
+		await limitProvider();
+		const signed = await quote();
+		const verify = vi.mocked(urls.fetchSafeUserUrl).getMockImplementation()!;
+		vi.mocked(urls.fetchSafeUserUrl).mockImplementationOnce(async (...args) => {
+			await checkProviderRateLimit("org-id", "openai", "gpt-4o-mini");
+			return await verify(...args);
+		});
+		expect((await request(signed)).status).toBe(429);
+		expect(calls.map((c) => c.path)).toEqual(["/v2/verify"]);
+		expect(await paymentRow(signed)).toBeUndefined();
+	});
+
+	test("disconnect during nonce insertion leaves an unsubmitted, non-replayable claim", async () => {
+		await limitProvider();
+		const signed = await quote();
+		const controller = new AbortController();
+		const insert = db.insert.bind(db);
+		vi.spyOn(db, "insert").mockImplementation((table) => {
+			if (table === tables.inferencePayment) {
+				controller.abort();
+			}
+			return insert(table);
+		});
+		await request(signed, { signal: controller.signal });
+		expect((await paymentRow(signed))?.status).toBe("unsubmitted");
+		const retry = await request(signed);
+		expect(retry.status).toBe(402);
+		expect(await retry.text()).toContain("not submitted");
+		expect(
+			(
+				await request({
+					...signed,
+					payload: { ...signed.payload, signature: `0x${"44".repeat(65)}` },
+				})
+			).status,
+		).toBe(409);
+		expect(
+			(await peekProviderRateLimit("org-id", "openai", "gpt-4o-mini")).limits
+				.rpm.currentCount,
+		).toBe(0);
+		expect(calls.map((c) => c.path)).toEqual(["/v2/verify"]);
+		expect(providerCalls).toBe(0);
+	});
+
+	test("an unsigned quote does not consume the only provider slot", async () => {
+		await limitProvider();
 		const signed = await quote();
 		expect(providerCalls).toBe(0);
 		expect((await request(signed)).status).toBe(200);
@@ -452,7 +605,7 @@ describe("x402 exact chat inference", () => {
 		expect(await paymentRow(signed)).toBeUndefined();
 	});
 
-	test("verifies, settles and funds once under parallel retries, then bills actual usage", async () => {
+	test("settles and funds once under parallel retries, then bills actual usage", async () => {
 		const signed = await quote();
 		expect(calls).toHaveLength(0);
 		expect((await credits()).isZero()).toBe(true);
@@ -565,7 +718,9 @@ describe("x402 exact chat inference", () => {
 	test("only the original proof can recover confirmed funds after expiry", async () => {
 		const signed = await quote();
 		scenario = "interrupted";
-		expect((await request(signed)).status).toBe(503);
+		const interrupted = await request(signed);
+		expect(interrupted.status).toBe(503);
+		expect(interrupted.headers.has("payment-response")).toBe(false);
 		expect((await paymentRow(signed))?.status).toBe("confirmed");
 		expect((await credits()).isZero()).toBe(true);
 		expect(
