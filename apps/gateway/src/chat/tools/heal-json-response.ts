@@ -240,7 +240,10 @@ function fixJsonSyntax(content: string): string {
 /**
  * Attempts to complete truncated JSON by adding missing closing brackets
  */
-function completeTruncatedJson(content: string): string | null {
+export function completeTruncatedJson(
+	content: string,
+	maxDepth = Infinity,
+): string | null {
 	let completed = content.trim();
 
 	// Track unclosed structures with a string-aware scan. A naive bracket count
@@ -270,6 +273,9 @@ function completeTruncatedJson(content: string): string | null {
 			continue;
 		}
 
+		if ((char === "{" || char === "[") && stack.length >= maxDepth) {
+			return null;
+		}
 		if (char === "{") {
 			stack.push("}");
 		} else if (char === "[") {

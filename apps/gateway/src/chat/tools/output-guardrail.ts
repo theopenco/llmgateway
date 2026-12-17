@@ -3,7 +3,7 @@ import { z } from "zod";
 import { raceClientAbort } from "@/lib/client-abort.js";
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
 import { streamSSE, trackPendingWork } from "@/lib/pending-work.js";
-import { createTimeoutSignal } from "@/lib/timeout-config.js";
+import { createTimeoutSignal, isTimeoutError } from "@/lib/timeout-config.js";
 
 import { and, db, eq, isNull, or, tables } from "@llmgateway/db";
 import { logViolation } from "@llmgateway/guardrails";
@@ -15,6 +15,7 @@ import {
 } from "@llmgateway/shared/url-safety-node";
 
 import { collapseChatSse } from "./collapse-chat-sse.js";
+import { completeTruncatedJson } from "./heal-json-response.js";
 
 import type { prepareGuardrails, RuleViolation } from "@llmgateway/guardrails";
 
@@ -81,16 +82,24 @@ async function readLimitedText(
 			const { value, done } = await reader.read();
 			signal.throwIfAborted();
 			if (done) {
-				return text + decoder.decode();
+				return { text: text + decoder.decode(), overflow: false };
 			}
 			size += value.byteLength;
 			if (size > limit) {
-				throw new Error("Output screening size limit exceeded");
+				cancel();
+				const prefix = value.subarray(0, value.byteLength - (size - limit));
+				return {
+					text: text + decoder.decode(prefix, { stream: true }),
+					overflow: true,
+				};
 			}
 			text += decoder.decode(value, { stream: true });
 		}
-	} catch {
+	} catch (error) {
 		cancel();
+		if (isTimeoutError(signal.reason) || isTimeoutError(error)) {
+			throw new DOMException("Screened response timed out", "TimeoutError");
+		}
 		throw new Error("Failed to read screened response");
 	} finally {
 		signal.removeEventListener("abort", cancel);
@@ -98,12 +107,53 @@ async function readLimitedText(
 	}
 }
 
-export function readScreenedResponse(response: Response, signal: AbortSignal) {
-	return readLimitedText(
+export async function readScreenedResponse(
+	response: Response,
+	signal: AbortSignal,
+	stream: boolean,
+) {
+	const { text, overflow } = await readLimitedText(
 		response,
-		AbortSignal.any([signal, createTimeoutSignal()]),
+		signal,
 		MAX_BODY_BYTES,
 	);
+	const length = text.length;
+	if (!overflow) {
+		const json: unknown = stream ? collapseChatSse(text) : JSON.parse(text);
+		return { json, length, overflow };
+	}
+	// The bounded prefix is only for billing. Never screen or deliver a repaired reply.
+	try {
+		const json: unknown = stream
+			? collapseChatSse(text)
+			: JSON.parse(completeTruncatedJson(text, 64) ?? "{}");
+		if (json && typeof json === "object" && !Array.isArray(json)) {
+			return { json, length, overflow };
+		}
+	} catch {
+		logger.warn("guardrail_overflow_usage_unavailable");
+	}
+	return { json: {}, length, overflow };
+}
+
+export function screenedProviderError(reason: unknown) {
+	const type =
+		reason === "client_error" ||
+		reason === "gateway_error" ||
+		reason === "upstream_timeout"
+			? reason
+			: "upstream_error";
+	return {
+		error: {
+			message:
+				type === "upstream_timeout"
+					? "Upstream provider timeout"
+					: "Provider request failed",
+			type,
+			param: null,
+			code: type === "upstream_timeout" ? "timeout" : type,
+		},
+	};
 }
 
 export async function readScreenedError(
@@ -112,13 +162,14 @@ export async function readScreenedError(
 	controller?: AbortController,
 ) {
 	try {
-		return await readLimitedText(
+		const { text, overflow } = await readLimitedText(
 			response,
 			controller
 				? AbortSignal.any([signal, createTimeoutSignal()])
 				: createTimeoutSignal(),
 			MAX_TEXT_BYTES,
 		);
+		return overflow ? "Provider error too large" : text;
 	} catch {
 		return controller && signal.aborted
 			? null
@@ -230,7 +281,10 @@ async function customerVerdict(
 			.catch(() => logger.warn("guardrail_cancel_failed"));
 		throw new Error("Verdict request failed");
 	}
-	const raw = await readLimitedText(response, signal, 1024);
+	const { text: raw, overflow } = await readLimitedText(response, signal, 1024);
+	if (overflow) {
+		throw new Error("Verdict response too large");
+	}
 	return webhookReply.parse(JSON.parse(raw)).verdict;
 }
 
@@ -256,7 +310,7 @@ const completionSchema = z.object({
 			z.object({
 				index: z.number().int().min(0).max(127).optional(),
 				message: z.object({
-					content: z.string(),
+					content: z.string().nullable(),
 					tool_calls: z.tuple([]).nullish(),
 					function_call: z.null().optional(),
 					images: z.tuple([]).nullish(),
@@ -293,24 +347,39 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 			action,
 		});
 
+	const canceled = { kind: "canceled" } as const;
+	const blocked = { kind: "blocked" } as const;
 	async function screen(completion: unknown, unsupported = false) {
 		let webhook = false;
 		try {
+			context.signal.throwIfAborted();
 			if (unsupported) {
 				throw new Error("Unsupported output");
 			}
 			const { choices, usage } = completionSchema.parse(completion);
-			const texts = choices.map((choice) => choice.message.content);
+			const texts = choices.map(({ message, finish_reason }) => {
+				if (message.content === null && finish_reason !== "content_filter") {
+					throw new Error("Missing assistant text");
+				}
+				return message.content ?? "";
+			});
+			const filtered = choices.every(
+				({ message, finish_reason }) =>
+					finish_reason === "content_filter" && !message.content,
+			);
 			if (
 				texts.reduce((size, text) => size + Buffer.byteLength(text), 0) >
 				MAX_TEXT_BYTES
 			) {
 				throw new Error("Output too large");
 			}
-			const local = await policy.screen(texts);
+			const local = filtered
+				? { text: texts, violations: [] }
+				: await policy.screen(texts);
+			context.signal.throwIfAborted();
 			local.violations.slice(0, 16).forEach(record);
 			if (!local.text) {
-				return null;
+				return blocked;
 			}
 			const safe = local.text;
 			if (
@@ -319,20 +388,21 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 			) {
 				throw new Error("Redacted output too large");
 			}
-			if (policy.webhookUrl !== undefined) {
+			if (!filtered && policy.webhookUrl !== undefined) {
 				webhook = true;
 				const verdict = await customerVerdict(context, policy.webhookUrl, safe);
+				context.signal.throwIfAborted();
 				if (verdict !== "allow") {
 					policyEvent(verdict, true);
 					if (verdict === "block") {
-						return null;
+						return blocked;
 					}
 					safe.fill("[REDACTED]");
 				}
 			}
 			// Rebuild rather than patch: provider extensions, logprobs, replay
 			// payloads and annotations can each duplicate the original text.
-			return {
+			const reply = {
 				id: `chatcmpl-${context.logId}`,
 				object: "chat.completion",
 				created: Math.floor(Date.now() / 1000),
@@ -345,9 +415,13 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 				usage,
 				metadata: context.metadata(),
 			};
+			return { kind: "allowed" as const, reply };
 		} catch {
+			if (context.signal.aborted) {
+				return canceled;
+			}
 			policyEvent("block", webhook);
-			return null;
+			return blocked;
 		}
 	}
 
@@ -356,6 +430,7 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 	let frameBytes = 0;
 	let done = false;
 	let failed = false;
+	let providerError: ReturnType<typeof screenedProviderError> | undefined;
 	function collect({
 		data,
 		event,
@@ -364,7 +439,11 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 		event?: string;
 		id?: string;
 	}) {
-		if (done || event === "error" || frames.length >= MAX_EVENTS) {
+		if (event === "error") {
+			providerError = screenedProviderError(JSON.parse(data)?.error?.type);
+			return;
+		}
+		if (done || frames.length >= MAX_EVENTS) {
 			failed = true;
 		}
 		if (data === "[DONE]") {
@@ -377,25 +456,43 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 		}
 	}
 
-	let reply: Awaited<ReturnType<typeof screen>> | undefined;
-	async function screenStream(unsupported: boolean) {
-		if (
-			!unsupported &&
-			done &&
-			!failed &&
-			frameBytes <= MAX_BODY_BYTES &&
-			rawBytes <= MAX_BODY_BYTES
+	let result: Awaited<ReturnType<typeof screen>> | undefined;
+	async function screenStream(input: {
+		canceled: boolean;
+		failure: string | null;
+		unsupported: boolean;
+	}) {
+		if (input.canceled || context.signal.aborted) {
+			result = canceled;
+		} else if (providerError || input.failure) {
+			providerError ??= screenedProviderError(input.failure);
+			return "failed";
+		} else if (
+			input.unsupported ||
+			failed ||
+			frameBytes > MAX_BODY_BYTES ||
+			rawBytes > MAX_BODY_BYTES
 		) {
+			policyEvent("block", false);
+			result = blocked;
+		} else if (!done) {
+			providerError = screenedProviderError("upstream_error");
+			return "failed";
+		} else {
+			let completion;
 			try {
-				reply = await screen(collapseChatSse(frames.join("")));
-				return reply !== null;
+				completion = collapseChatSse(frames.join(""));
 			} catch {
-				failed = true;
+				providerError = screenedProviderError("upstream_error");
+				return "failed";
 			}
+			if (completion.error) {
+				providerError = screenedProviderError("upstream_error");
+				return "failed";
+			}
+			result = await screen(completion);
 		}
-		policyEvent("block", false);
-		reply = null;
-		return false;
+		return result.kind;
 	}
 
 	const stream: typeof streamSSE = (c, run, onError) =>
@@ -403,11 +500,13 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 			c,
 			async (writer) => {
 				await run(writer);
-				if (reply === undefined) {
-					policyEvent("block", false);
-				}
-				if (reply) {
-					const { choices, usage, metadata, ...base } = reply;
+				if (context.signal.aborted || result?.kind === "canceled") {
+					await writer.writeSSE({
+						event: "canceled",
+						data: JSON.stringify({ message: "Request canceled by client" }),
+					});
+				} else if (result?.kind === "allowed") {
+					const { choices, usage, metadata, ...base } = result.reply;
 					const header = { ...base, object: "chat.completion.chunk" };
 					await writer.writeSSE({
 						data: JSON.stringify({
@@ -434,7 +533,11 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 				} else {
 					await writer.writeSSE({
 						event: "error",
-						data: JSON.stringify(blockedOutput),
+						data: JSON.stringify(
+							result?.kind === "blocked"
+								? blockedOutput
+								: (providerError ?? screenedProviderError("upstream_error")),
+						),
 					});
 				}
 				await writer.writeSSE({ event: "done", data: "[DONE]" });

@@ -50,10 +50,21 @@ Rules that look for instructions (prompt injection, jailbreak, topic restriction
 
 ## Output screening
 
-Output screening is off by default. In the dashboard API, send a `PUT` to `/guardrails/config/{organizationId}` or `/guardrails/projects/{projectId}/config` with:
+Output screening is off by default. To enable it for an organization and all inheriting projects, send `PUT /guardrails/config/{organizationId}` in the dashboard API:
 
 ```json
 {
+	"enabled": true,
+	"outputScreening": { "enabled": true }
+}
+```
+
+To enable screening for a project independently, send `PUT /guardrails/projects/{projectId}/config`. This replaces the organization's settings and custom rules with the project's own. Without `inheritOrganization: false`, a new project continues to use the organization's policy.
+
+```json
+{
+	"enabled": true,
+	"inheritOrganization": false,
 	"outputScreening": { "enabled": true }
 }
 ```
@@ -66,7 +77,9 @@ The gateway checks every assistant text choice against the active scope's local 
 
 For `/v1/chat/completions` and adapters that use it (including `/v1/messages` and `/v1/responses`), streaming waits for the full reply and sends screened text followed by the finish and usage chunk. A match split across events is checked as one string. A blocked chat completion returns HTTP 400 with `content_policy_violation`; an already-open chat stream sends an error event and `[DONE]` without assistant text.
 
-The gateway blocks rather than truncates for inspection. Limits are 16 choices, 64 KiB of combined text, 4 MiB each for upstream and normalized stream data, 16,384 buffered events, 64 active custom pattern rules, 256 blocked terms and 256 literal masks per reply.
+The gateway blocks rather than truncates for inspection. Limits are 16 choices, 64 KiB of combined text, 4 MiB per upstream response (streamed or not), 4 MiB of normalized stream data, 16,384 buffered events, 64 active custom pattern rules, 256 blocked terms and 256 literal masks per reply. If an oversized reply exceeds the buffer before usage arrives, the gateway estimates usage from the prompt and available assistant text.
+
+Provider failures and timeouts return sanitized errors, not policy violations. Client disconnects during screening count as cancellations, not security blocks.
 
 A screening block is logged as a guardrail error. Provider usage remains billable even when delivery is blocked. Screened requests bypass response caching and shared sessions. Their activity logs contain no request or response payloads, even with debug headers. Output security events keep rule and action metadata, not samples or matches. Responses API storage, when requested and permitted, receives only the screened reply. Screening does not reprocess previously stored data or other endpoints such as Realtime, speech or video.
 

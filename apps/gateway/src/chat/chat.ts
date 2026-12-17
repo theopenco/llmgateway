@@ -442,6 +442,7 @@ import {
 	createOutputGuardrail,
 	readScreenedError,
 	readScreenedResponse,
+	screenedProviderError,
 } from "./tools/output-guardrail.js";
 import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
@@ -3127,10 +3128,18 @@ chat.openapi(completions, async (c) => {
 		organization,
 		apiKey,
 	);
-	let retentionLevel: ReturnType<typeof getEffectiveRetentionLevel> =
+	const effectiveRetentionLevel =
 		sponsoredOnboarding || zeroDataRetentionEnabled
 			? "none"
 			: getEffectiveRetentionLevel(organization, apiKey);
+	const policy = hasOrganizationEnterpriseFeature(organization, "guardrails")
+		? await prepareGuardrails(project.organizationId, project.id)
+		: null;
+	const screening = policy?.outputScreening;
+	const retentionLevel = screening ? "none" : effectiveRetentionLevel;
+	if (screening) {
+		debugMode = false;
+	}
 
 	// Surface gateway-side rejections (guardrails, unsupported parameters,
 	// rate limits) in the activity feed as a client_error so users can see why
@@ -3659,9 +3668,6 @@ chat.openapi(completions, async (c) => {
 		chatPlanExpiresAt: organization.chatPlanExpiresAt,
 	};
 
-	const policy = hasOrganizationEnterpriseFeature(organization, "guardrails")
-		? await prepareGuardrails(project.organizationId, project.id)
-		: null;
 	if (policy) {
 		const guardrailResult = await policy.check({
 			messages: messages as Parameters<typeof policy.check>[0]["messages"],
@@ -3684,7 +3690,7 @@ chat.openapi(completions, async (c) => {
 				await logViolation(project.organizationId, violation, {
 					apiKeyId: apiKey.id,
 					model: requestedModel,
-					retainSensitiveContent: retentionLevel === "retain",
+					retainSensitiveContent: effectiveRetentionLevel === "retain",
 				});
 			} catch (error) {
 				// The request outcome must not depend on the audit write.
@@ -3772,7 +3778,6 @@ chat.openapi(completions, async (c) => {
 	const modelEmitsImages =
 		modelInfo.output?.includes("image") === true ||
 		modelInfo.providers.some((p) => p.imageGenerations === true);
-	const screening = policy?.outputScreening;
 	const outputGuard = screening
 		? createOutputGuardrail(screening, {
 				organizationId: project.organizationId,
@@ -3794,7 +3799,7 @@ chat.openapi(completions, async (c) => {
 			modelEmitsImages ||
 			webSearchTool ||
 			(screening.webhookUrl !== undefined &&
-				(retentionLevel !== "retain" || isEuGatewayMode()))
+				(effectiveRetentionLevel !== "retain" || isEuGatewayMode()))
 		) {
 			await logGatewayRejection({
 				message: blockedOutput.error.message,
@@ -3804,9 +3809,6 @@ chat.openapi(completions, async (c) => {
 			});
 			return c.json(blockedOutput, 400);
 		}
-		// Neither the provider payload nor partial stream data may reach logs.
-		retentionLevel = "none";
-		debugMode = false;
 	}
 	if (isDevPlan && modelEmitsImages) {
 		throw new HTTPException(403, {
@@ -11555,10 +11557,17 @@ chat.openapi(completions, async (c) => {
 									underlying_used_model: usedInternalModel,
 								},
 							});
+							await outputGuard?.screenStream({
+								canceled,
+								failure: null,
+								unsupported: false,
+							});
 						} else {
 							// For client errors, return the original provider error response
 							let errorData;
-							if (documentErr) {
+							if (outputGuard) {
+								errorData = screenedProviderError(finishReason);
+							} else if (documentErr) {
 								errorData = {
 									error: {
 										message: documentErr.message,
@@ -14528,6 +14537,22 @@ chat.openapi(completions, async (c) => {
 					) {
 						finishReason = "upstream_error";
 					}
+					const streamOutcome = await outputGuard?.screenStream({
+						canceled,
+						failure:
+							streamingError || failedChoice
+								? (finishReason ?? "upstream_error")
+								: null,
+						unsupported: Boolean(
+							streamingToolCalls?.length || imageByteSize || outputImageCount,
+						),
+					});
+					canceled ||= streamOutcome === "canceled";
+					if (streamOutcome === "failed" && !streamingError) {
+						finishReason = "upstream_error";
+						streamingError = screenedProviderError(finishReason).error;
+						zeroInferenceCosts(costs);
+					}
 					const unifiedFinishReason = getUnifiedFinishReason(
 						canceled ? "canceled" : finishReason,
 						transportProvider,
@@ -14640,16 +14665,6 @@ chat.openapi(completions, async (c) => {
 						canceled,
 					});
 
-					const streamAllowed = await outputGuard?.screenStream(
-						Boolean(
-							streamingError ||
-							canceled ||
-							failedChoice ||
-							streamingToolCalls?.length ||
-							imageByteSize ||
-							outputImageCount,
-						),
-					);
 					await insertLogEntry({
 						...baseLogEntry,
 						providerKeyId: trackedKeyHealthId ?? null,
@@ -14755,11 +14770,7 @@ chat.openapi(completions, async (c) => {
 						tools,
 						toolResults: streamingToolCalls,
 						toolChoice: tool_choice,
-						...(streamAllowed === false &&
-							!canceled &&
-							!streamingError &&
-							!failedChoice &&
-							blockedOutputLog),
+						...(streamOutcome === "blocked" && blockedOutputLog),
 					});
 
 					// Report key health for the selected token source
@@ -14864,6 +14875,18 @@ chat.openapi(completions, async (c) => {
 	// canceled" response. Shared by the in-loop fetch-cancellation path and the
 	// body-read cancellation path so a client disconnect is always recorded as
 	// canceled rather than surfacing as an error or a bare 499.
+	const canceledResponse = () =>
+		c.json(
+			{
+				error: {
+					message: "Request canceled by client",
+					type: "canceled",
+					param: null,
+					code: "request_canceled",
+				},
+			},
+			400,
+		);
 	const respondCanceled = async () => {
 		const canceledNonStreamingPluginIds = plugins?.map((p) => p.id) ?? [];
 
@@ -14997,17 +15020,7 @@ chat.openapi(completions, async (c) => {
 			toolResults: null,
 		});
 
-		return c.json(
-			{
-				error: {
-					message: "Request canceled by client",
-					type: "canceled",
-					param: null,
-					code: "request_canceled",
-				},
-			},
-			400,
-		); // Using 400 status code for client closed request
+		return canceledResponse();
 	};
 
 	// Wrap an upstream body read (res.text()/res.json()) so a client disconnect
@@ -15031,6 +15044,7 @@ chat.openapi(completions, async (c) => {
 	let canceled = false;
 	let fetchError: Error | null = null;
 	let isTimeoutFetchError = false;
+	let providerSignal = controller.signal;
 	let res: Response | undefined;
 	for (
 		let retryAttempt = 0;
@@ -15180,7 +15194,7 @@ chat.openapi(completions, async (c) => {
 			// Non-streaming requests use a shorter timeout (default 80s).
 			// When we're forcing upstream SSE for openai/azure gpt-image-* (to
 			// dodge Azure's 122s sync wall), use the longer streaming timeout.
-			const fetchSignal = forceImageStreamUpstream
+			providerSignal = forceImageStreamUpstream
 				? createStreamingCombinedSignal(
 						requestCanBeCanceled ? controller : undefined,
 						routingCfg,
@@ -15210,7 +15224,7 @@ chat.openapi(completions, async (c) => {
 						requestBody instanceof FormData
 							? requestBody
 							: JSON.stringify(requestBody),
-					signal: fetchSignal,
+					signal: providerSignal,
 				},
 				providerKey?.baseUrl ?? airsideCustomBaseUrl,
 			);
@@ -15452,7 +15466,7 @@ chat.openapi(completions, async (c) => {
 							isTimeoutFetchError
 								? "Upstream provider timeout"
 								: "Failed to connect to provider",
-							errorMessage,
+							outputGuard ? "Provider request failed" : errorMessage,
 						),
 						type: isTimeoutFetchError ? "upstream_timeout" : "upstream_error",
 						param: null,
@@ -15861,7 +15875,10 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if (outputGuard) {
-				return c.json(blockedOutput, 400);
+				return c.json(
+					screenedProviderError(finishReason),
+					finishReason === "client_error" ? (res.status as 400) : 500,
+				);
 			}
 			// For client errors, return the provider error in the OpenAI
 			// `{ error }` envelope (passing OpenAI-shaped bodies through unchanged,
@@ -15972,14 +15989,18 @@ chat.openapi(completions, async (c) => {
 	if (c.req.raw.signal.aborted) {
 		onAbort();
 	}
+	let screenedOverflow = false;
 	const responseText = (response: Response) =>
-		readBodyWithClientAbort(
-			outputGuard
-				? readScreenedResponse(response, controller.signal)
-				: response.text(),
-		);
+		readBodyWithClientAbort(response.text());
 	try {
-		if (forceStream && res.body) {
+		if (outputGuard) {
+			const body = await readBodyWithClientAbort(
+				readScreenedResponse(res, providerSignal, forceStream),
+			);
+			json = body.json;
+			upstreamBodyLength = body.length;
+			screenedOverflow = body.overflow;
+		} else if (forceStream && res.body) {
 			// Stream-only model: upstream returned SSE but client expects JSON.
 			// Read the full stream and assemble a non-streaming response.
 			const text = await responseText(res);
@@ -16152,7 +16173,7 @@ chat.openapi(completions, async (c) => {
 		if (json === null || typeof json !== "object" || Array.isArray(json)) {
 			throw new TypeError("Provider response body must be a JSON object");
 		}
-		if (json.error && !isImageGeneration) {
+		if (!screenedOverflow && json.error && !isImageGeneration) {
 			const text = JSON.stringify({ error: json.error });
 			const status = inferStreamingErrorStatusCode(json.error, text);
 			const type = getFinishReasonFromError(status, text);
@@ -16478,6 +16499,7 @@ chat.openapi(completions, async (c) => {
 	} = {};
 
 	const shouldHealNonStreaming =
+		!screenedOverflow &&
 		isJsonResponseFormat &&
 		(responseHealingEnabled === true ||
 			(isAnthropicMessagesProvider(transportProvider) &&
@@ -16629,21 +16651,21 @@ chat.openapi(completions, async (c) => {
 		zeroInferenceCosts(costs);
 	}
 
-	const hasEmptyNonStreamingResponse = isEmptyCompletion(
-		transportProvider,
-		finishReason,
-		{
+	const hasEmptyNonStreamingResponse =
+		!screenedOverflow &&
+		isEmptyCompletion(transportProvider, finishReason, {
 			completionTokens: calculatedCompletionTokens,
 			reasoningTokens: calculatedReasoningTokens,
 			content,
 			reasoningContent,
 			toolResults,
 			images: convertedImages,
-		},
-	);
-	const loggedFinishReason = hasEmptyNonStreamingResponse
-		? "upstream_error"
-		: finishReason;
+		});
+	const loggedFinishReason = screenedOverflow
+		? "length"
+		: hasEmptyNonStreamingResponse
+			? "upstream_error"
+			: finishReason;
 	const unifiedFinishReason = getUnifiedFinishReason(
 		loggedFinishReason,
 		transportProvider,
@@ -16916,10 +16938,13 @@ chat.openapi(completions, async (c) => {
 		hasError: failedResponse,
 	});
 
-	const screenedReply = await outputGuard?.screen(
-		transformedResponse,
-		failedResponse || !!toolResults?.length || !!images?.length,
-	);
+	const screenedReply = failedResponse
+		? undefined
+		: await outputGuard?.screen(
+				transformedResponse,
+				screenedOverflow || !!toolResults?.length || !!images?.length,
+			);
+	canceled = screenedReply?.kind === "canceled";
 	await insertLogEntry({
 		...baseLogEntry,
 		providerKeyId: trackedKeyHealthId ?? null,
@@ -16930,8 +16955,8 @@ chat.openapi(completions, async (c) => {
 		responseSize,
 		content: logContent,
 		reasoningContent: reasoningContent,
-		finishReason: loggedFinishReason,
-		unifiedFinishReason,
+		finishReason: canceled ? "canceled" : loggedFinishReason,
+		unifiedFinishReason: canceled ? "canceled" : unifiedFinishReason,
 		promptTokens: calculatedPromptTokens?.toString() ?? null,
 		completionTokens: calculatedCompletionTokens?.toString() ?? null,
 		totalTokens:
@@ -16946,20 +16971,22 @@ chat.openapi(completions, async (c) => {
 		cacheWrite1hTokens: cacheCreation1hTokens?.toString() ?? null,
 		hasError: failedResponse,
 		streamed: false,
-		canceled: false,
-		errorDetails: hasEmptyNonStreamingResponse
-			? {
-					statusCode: 500,
-					statusText: "Empty Response",
-					responseText:
-						"Response finished successfully but returned no content or tool calls",
-				}
-			: errorFinishReasonDetails(
-					finishReason,
-					transportProvider,
-					res.status,
-					parsedResponse.rawFinishReason,
-				),
+		canceled,
+		errorDetails: canceled
+			? null
+			: hasEmptyNonStreamingResponse
+				? {
+						statusCode: 500,
+						statusText: "Empty Response",
+						responseText:
+							"Response finished successfully but returned no content or tool calls",
+					}
+				: errorFinishReasonDetails(
+						finishReason,
+						transportProvider,
+						res.status,
+						parsedResponse.rawFinishReason,
+					),
 		inputCost: costs.inputCost,
 		outputCost: costs.outputCost,
 		cachedInputCost: costs.cachedInputCost,
@@ -16989,7 +17016,7 @@ chat.openapi(completions, async (c) => {
 		tools,
 		toolResults,
 		toolChoice: tool_choice,
-		...(screenedReply === null && !failedResponse && blockedOutputLog),
+		...(screenedReply?.kind === "blocked" && blockedOutputLog),
 	});
 
 	if (!failedResponse) {
@@ -17003,9 +17030,18 @@ chat.openapi(completions, async (c) => {
 
 	if (outputGuard) {
 		if (!screenedReply) {
+			return c.json(screenedProviderError(unifiedFinishReason), 502);
+		}
+		if (screenedReply.kind === "canceled") {
+			return canceledResponse();
+		}
+		if (screenedReply.kind === "blocked") {
 			return c.json(blockedOutput, 400);
 		}
-		return captureInProcessJson(c, screenedReply) ?? c.json(screenedReply);
+		return (
+			captureInProcessJson(c, screenedReply.reply) ??
+			c.json(screenedReply.reply)
+		);
 	}
 
 	if (cachingEnabled && cacheKey && !stream && !failedResponse) {

@@ -32,9 +32,14 @@ const headers = {
 };
 const usage = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
 
-function request(stream = false, options: Record<string, unknown> = {}) {
+function request(
+	stream = false,
+	options: Record<string, unknown> = {},
+	signal?: AbortSignal,
+) {
 	return app.request("/v1/chat/completions", {
 		method: "POST",
+		signal,
 		headers,
 		body: JSON.stringify({
 			model,
@@ -110,6 +115,7 @@ describe("enterprise output screening", () => {
 		setResponsesStorageForTesting(undefined);
 		hook.mockReset();
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 	});
 	async function enable(url?: string) {
 		await db.insert(tables.guardrailConfig).values({
@@ -131,6 +137,276 @@ describe("enterprise output screening", () => {
 			action: "block",
 		});
 	}
+	async function events() {
+		await waitForPendingWork(5000);
+		return await db.query.guardrailViolation.findMany();
+	}
+	test.each(["request", "web search"])(
+		"keeps %s rejections payload-free with retention and debug",
+		async (kind) => {
+			await enable(webhookUrl);
+			if (kind === "request") {
+				await blockTerm("say hello");
+			}
+			const upstream = vi.spyOn(mockOpenAIServer, "fetch");
+			const res = await request(false, {
+				web_search: kind === "web search",
+				tools: [
+					{
+						type: "function",
+						function: { name: "private_tool", description: marker },
+					},
+				],
+			});
+			expect(res.status).toBe(400);
+			expect(await res.text()).toContain("content_policy_violation");
+			expect(upstream).not.toHaveBeenCalled();
+			const [log] = await waitForLogs();
+			expect(log).toMatchObject({
+				messages: null,
+				tools: null,
+				rawRequest: null,
+				rawResponse: null,
+			});
+			expect(JSON.stringify(log)).not.toMatch(
+				/private instructions|say hello|private_tool|orchid/,
+			);
+		},
+	);
+	test.each([true, false])(
+		"blocks oversized provider bodies and bills once (usage available %s)",
+		async (reported) => {
+			await enable(webhookUrl);
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+				Response.json({
+					usage: reported ? usage : undefined,
+					choices: [
+						{
+							index: 0,
+							message: { role: "assistant", content: marker },
+							finish_reason: "stop",
+						},
+					],
+					auxiliary: "x".repeat(4 * 1024 * 1024),
+				}),
+			);
+			const res = await request();
+			expect(res.status).toBe(400);
+			const body = await res.text();
+			expect(body).toContain("content_policy_violation");
+			expect(body).not.toContain(marker);
+			expect(hook).not.toHaveBeenCalled();
+			const logs = await waitForLogs();
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				errorCategory: "guardrail",
+				hasError: true,
+				canceled: false,
+			});
+			expect(Number(logs[0].cost)).toBeGreaterThan(0);
+			expect(Number(logs[0].completionTokens)).toBe(
+				reported ? 20 : Math.ceil(marker.length / 4),
+			);
+			expect(await events()).toMatchObject([
+				{ actionTaken: "blocked", logId: logs[0].id },
+			]);
+		},
+	);
+	test.each([false, true])(
+		"sanitizes final provider errors without a policy veto (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+				Response.json(
+					{ error: { message: marker, type: marker } },
+					{ status: 503 },
+				),
+			);
+			const res = await request(stream);
+			expect(res.status).toBe(stream ? 200 : 500);
+			const raw = await res.text();
+			expect(raw).toContain("upstream_error");
+			expect(raw).not.toMatch(/orchid|content_policy_violation/);
+			if (stream) {
+				expect(raw.match(/\[DONE\]/g)).toHaveLength(1);
+			}
+			expect(hook).not.toHaveBeenCalled();
+			const logs = await waitForLogs();
+			expect(logs.at(-1)).toMatchObject({
+				hasError: true,
+				finishReason: "upstream_error",
+				errorDetails: { statusCode: 503 },
+			});
+			expect(JSON.stringify(logs)).not.toContain(marker);
+			expect(await events()).toHaveLength(0);
+		},
+	);
+	test.each([false, true])(
+		"keeps provider content filters distinct from policy vetoes (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+				Response.json(
+					{
+						error: {
+							code: "content_filter",
+							message: `ResponsibleAIPolicyViolation ${marker}`,
+						},
+					},
+					{ status: 400 },
+				),
+			);
+			const res = await request(stream);
+			expect(res.status).toBe(200);
+			const raw = await res.text();
+			expect(raw).toContain('"finish_reason":"content_filter"');
+			expect(raw).not.toMatch(/orchid|content_policy_violation/);
+			expect(hook).not.toHaveBeenCalled();
+			expect(await events()).toHaveLength(0);
+		},
+	);
+	test.each([false, true])(
+		"reports empty completions as upstream failures (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+				stream
+					? new Response(
+							'data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\ndata: [DONE]\n\n',
+							{ headers: { "Content-Type": "text/event-stream" } },
+						)
+					: Response.json({
+							choices: [
+								{
+									index: 0,
+									message: { role: "assistant", content: null },
+									finish_reason: "error",
+								},
+							],
+						}),
+			);
+			const res = await request(stream);
+			expect(res.status).toBe(stream ? 200 : 502);
+			const raw = await res.text();
+			expect(raw).toContain("upstream_error");
+			expect(raw).not.toContain("content_policy_violation");
+			expect(hook).not.toHaveBeenCalled();
+			expect(await events()).toHaveLength(0);
+		},
+	);
+	test("does not audit a client disconnect while buffering a stream", async () => {
+		await enable(webhookUrl);
+		const client = new AbortController();
+		const upstream = vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(
+			() =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(
+								new TextEncoder().encode(
+									'data: {"choices":[{"index":0,"delta":{"content":"withheld"}}]}\n\n',
+								),
+							);
+						},
+					}),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+		);
+		const res = await request(true, {}, client.signal);
+		await vi.waitFor(() => expect(upstream).toHaveBeenCalledOnce());
+		client.abort();
+		const raw = await res.text();
+		expect(raw).toContain("canceled");
+		expect(raw).not.toMatch(/withheld|content_policy_violation/);
+		expect(hook).not.toHaveBeenCalled();
+		const [log] = await waitForLogs();
+		expect(log).toMatchObject({
+			canceled: true,
+			unifiedFinishReason: "canceled",
+		});
+		expect(await events()).toHaveLength(0);
+	});
+	test.each([false, true])(
+		"preserves stalled provider body timeouts (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			vi.stubEnv(stream ? "AI_STREAMING_TIMEOUT_MS" : "AI_TIMEOUT_MS", "500");
+			const cancel = vi.fn();
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(
+				() =>
+					new Response(
+						new ReadableStream({
+							start(controller) {
+								const data = {
+									choices: [{ index: 0, delta: { content: marker } }],
+								};
+								controller.enqueue(
+									new TextEncoder().encode(
+										stream
+											? `data: ${JSON.stringify(data)}\n\n`
+											: JSON.stringify(data),
+									),
+								);
+							},
+							cancel,
+						}),
+						{
+							headers: {
+								"Content-Type": stream
+									? "text/event-stream"
+									: "application/json",
+							},
+						},
+					),
+			);
+			const res = await request(stream);
+			expect(res.status).toBe(stream ? 200 : 504);
+			const raw = await res.text();
+			expect(raw).toContain('"type":"upstream_timeout"');
+			expect(raw).toContain('"code":"timeout"');
+			expect(raw).not.toMatch(/orchid|content_policy_violation/);
+			await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+			const [log] = await waitForLogs();
+			expect(log).toMatchObject({
+				hasError: true,
+				finishReason: "upstream_error",
+				canceled: false,
+			});
+			expect(Number(log.cost)).toBe(0);
+			expect(await events()).toHaveLength(0);
+		},
+		15000,
+	);
+	test.each([false, true])(
+		"keeps usage on client cancellation during the verdict (stream %s)",
+		async (stream) => {
+			await enable(webhookUrl);
+			const client = new AbortController();
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+				stream ? chunks("withheld") : completion("withheld"),
+			);
+			hook.mockImplementationOnce(() => {
+				client.abort();
+				return new Promise(() => {});
+			});
+			const res = await request(stream, {}, client.signal);
+			expect(res.status).toBe(stream ? 200 : 400);
+			const raw = await res.text();
+			expect(raw).not.toMatch(/withheld|content_policy_violation/);
+			expect(raw).toContain("canceled");
+			expect(hook).toHaveBeenCalledOnce();
+			const logs = await waitForLogs();
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				hasError: false,
+				canceled: true,
+				unifiedFinishReason: "canceled",
+			});
+			expect(Number(logs[0].completionTokens)).toBe(20);
+			expect(Number(logs[0].cost)).toBeGreaterThan(0);
+			expect(await events()).toHaveLength(0);
+		},
+	);
 	test("keeps the provider reply untouched by default", async () => {
 		await db
 			.insert(tables.guardrailConfig)
@@ -262,6 +538,12 @@ describe("enterprise output screening", () => {
 			expect(Number(logs[0].completionTokens)).toBe(20);
 			expect(Number(logs[0].cost)).toBeGreaterThan(0);
 			expect(JSON.stringify(logs)).not.toContain(marker);
+			await waitForPendingWork(5000);
+			expect(
+				await db.query.guardrailViolation.findMany({
+					where: { actionTaken: { eq: "blocked" } },
+				}),
+			).toMatchObject([{ logId: logs[0].id, category: "output:webhook" }]);
 		},
 	);
 	test("screens the joined SSE before any delivery and sends only redacted choices to the webhook", async () => {
@@ -419,13 +701,16 @@ describe("enterprise output screening", () => {
 			if (kind === "error") {
 				hook.mockRejectedValueOnce(new Error(marker));
 			} else {
+				const body = JSON.stringify(
+					kind === "invalid"
+						? { verdict: "allow", unsafe: marker }
+						: { verdict: "allow" },
+				);
 				hook.mockResolvedValueOnce(
-					Response.json(
-						kind === "large"
-							? { verdict: "allow", unsafe: "x".repeat(1024) }
-							: { verdict: "allow", unsafe: marker },
-						{ status: kind === "http" ? 503 : 200 },
-					),
+					new Response(kind === "large" ? body.padEnd(1025) : body, {
+						status: kind === "http" ? 503 : 200,
+						headers: { "Content-Type": "application/json" },
+					}),
 				);
 			}
 			const res = await request();
