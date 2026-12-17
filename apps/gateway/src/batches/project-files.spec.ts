@@ -559,14 +559,12 @@ describe("project sandbox files", () => {
 				.update(tables.organization)
 				.set({ plan: "enterprise" })
 				.where(eq(tables.organization.id, "org-id"));
-			await db
-				.insert(tables.guardrailConfig)
-				.values({
-					organizationId: "org-id",
-					projectId,
-					inheritOrganization: false,
-					enabled: true,
-				});
+			await db.insert(tables.guardrailConfig).values({
+				organizationId: "org-id",
+				projectId,
+				inheritOrganization: false,
+				enabled: true,
+			});
 			await clearCache();
 			const response = await run([id]);
 			expect(response.status).toBe(403);
