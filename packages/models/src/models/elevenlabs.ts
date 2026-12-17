@@ -62,6 +62,31 @@ export const elevenlabsModels = [
 		],
 	},
 	{
+		id: "eleven-v4",
+		name: "Eleven v4",
+		description:
+			"ElevenLabs' most emotive text-to-speech model with audio tags for fine-grained control across 90+ languages. Generates speech via the /v1/audio/speech endpoint.",
+		family: "elevenlabs",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-28"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "eleven_v4",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "80e-6",
+				requestPrice: "0",
+				contextSize: 100000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: ELEVENLABS_VOICES,
+			},
+		],
+	},
+	{
 		id: "eleven-v3",
 		name: "Eleven v3",
 		description:
