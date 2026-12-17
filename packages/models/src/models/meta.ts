@@ -36,6 +36,53 @@ export const metaModels = [
 		],
 	},
 	{
+		id: "muse-video-2.0",
+		name: "Muse Video 2",
+		description:
+			"Meta's video model generating 4 to 30 second 720p clips with synchronized dialogue and sound from a text prompt and up to 20 reference images.",
+		family: "meta",
+		output: ["video"],
+		maxVideoDurationSeconds: 30,
+		releasedAt: new Date("2026-12-16"),
+		providers: [
+			{
+				providerId: "meta",
+				externalId: "muse-video-2.0",
+				supportsVideoStartFrame: false,
+				supportsVideoEndFrame: false,
+				maxInputImages: 20,
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0",
+				perSecondPrice: {
+					default: "0.08",
+					"720p": "0.08",
+				},
+				contextSize: 20000,
+				maxOutput: 1,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				videoGenerations: true,
+				supportedVideoSizes: [
+					"1280x720",
+					"720x1280",
+					"960x720",
+					"720x720",
+					"720x960",
+					"1680x720",
+				],
+				supportedVideoDurationsSeconds: [
+					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+					23, 24, 25, 26, 27, 28, 29, 30,
+				],
+				supportsVideoAudio: true,
+				supportsVideoWithoutAudio: false,
+			},
+		],
+	},
+	{
 		id: "muse-wonder-1.0",
 		name: "Muse Wonder 1.0",
 		description:
