@@ -157,6 +157,9 @@ export function withRegisteredTools(
 	}
 	const { method, params } = message.data;
 	if (method === "tools/list") {
+		if (context.signal.aborted || !context.consumeMessage()) {
+			return server;
+		}
 		// Use the SDK's low-level listing handler so remote JSON schemas stay data, not executable validators.
 		const catalogue = new McpServer({ name: "llmgateway", version: "1.0.0" });
 		catalogue.server.registerCapabilities({ tools: {} });
@@ -178,7 +181,10 @@ export function withRegisteredTools(
 		server.registerTool(
 			name,
 			{ inputSchema: z.looseObject({}) },
-			async (args) => await invoke(context, name, args),
+			async (args) =>
+				context.consumeMessage()
+					? await invoke(context, name, args)
+					: unavailable(),
 		);
 	}
 	return server;

@@ -69,6 +69,25 @@ async function discover(
 	return tools;
 }
 
+function containsCredential(data: unknown, token: string): boolean {
+	if (typeof data === "string") {
+		return data.includes(token);
+	}
+	if (data === null || typeof data !== "object") {
+		return typeof data === "number" && String(data).includes(token);
+	}
+	return Object.entries(data).some(([field, value]) => {
+		if (
+			field === "structuredContent" ||
+			field === "_meta" ||
+			field === "inputSchema"
+		) {
+			return JSON.stringify(value)?.includes(token);
+		}
+		return field !== "type" && containsCredential(value, token);
+	});
+}
+
 export async function withRemoteTools<T>(
 	server: AuthorizedServer,
 	ipHeaders: Headers,
@@ -103,10 +122,14 @@ export async function withRemoteTools<T>(
 			if (init?.method === "GET") {
 				return new Response(null, { status: 405 });
 			}
+			const terminating = init?.method === "DELETE";
 			if (
-				init?.method !== "POST" ||
-				typeof init.body !== "string" ||
-				++requests > MAX_PAGES + 3
+				!init ||
+				(terminating
+					? init.body !== undefined
+					: init.method !== "POST" ||
+						typeof init.body !== "string" ||
+						++requests > MAX_PAGES + 3)
 			) {
 				throw new Error("Unexpected MCP request");
 			}
@@ -126,13 +149,16 @@ export async function withRemoteTools<T>(
 				headers.set("Authorization", `Bearer ${token}`);
 			}
 			const response = await fetchSafeUserUrl(url, {
-				method: "POST",
+				method: init.method,
 				headers,
 				body: init.body,
 				redirect: "error",
 				credentials: "omit",
 				signal,
 			});
+			if (terminating) {
+				return response;
+			}
 			if (!response.ok) {
 				await response.body?.cancel();
 				throw new Error("MCP request failed");
@@ -156,14 +182,30 @@ export async function withRemoteTools<T>(
 		},
 	});
 	const client = new Client({ name: "llmgateway", version: "1.0.0" });
+	let completed: { value: T } | undefined;
 	async function execute() {
-		await client.connect(transport, { signal });
-		const tools = await discover(client, server, signal);
-		const result = await run(tools, client, signal);
-		if (token && JSON.stringify(result).includes(token)) {
-			throw new Error("MCP server returned credentials");
+		try {
+			await client.connect(transport, { signal });
+			const tools = await discover(client, server, signal);
+			const result = await run(tools, client, signal);
+			if (token && containsCredential(result, token)) {
+				throw new Error("MCP server returned credentials");
+			}
+			completed = { value: result };
+			return result;
+		} finally {
+			if (transport.sessionId && !signal.aborted) {
+				try {
+					await raceClientAbort(
+						transport.terminateSession(),
+						AbortSignal.any([deadline, AbortSignal.timeout(500)]),
+						controller,
+					);
+				} catch {
+					logger.warn("Could not terminate registered MCP session");
+				}
+			}
 		}
-		return result;
 	}
 	try {
 		return await raceClientAbort(
@@ -171,6 +213,11 @@ export async function withRemoteTools<T>(
 			deadline,
 			controller,
 		);
+	} catch (error) {
+		if (deadline.aborted && completed) {
+			return completed.value;
+		}
+		throw error;
 	} finally {
 		controller.abort();
 		await client.close();

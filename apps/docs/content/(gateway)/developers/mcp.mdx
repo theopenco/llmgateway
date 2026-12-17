@@ -245,7 +245,9 @@ Organization owners and admins can register up to six public HTTPS Streamable HT
 
 Only regular user keys in standard organizations are eligible, including MCP OAuth grants for those keys. The registry is unavailable in EU mode or with an active organization or key provider compliance policy. It does not change Lounge connectors or provider-hosted realtime tools.
 
-Trust only servers you intend to share with those callers. They receive tool arguments, may charge independently and may return untrusted content. Discovery reads up to three pages of 256 tools per server. Each server exchange is limited to 512 KiB of responses, arguments to 64 KiB and remote work to eight seconds per gateway request. Legacy HTTP batches accept up to eight messages.
+Trust only servers you intend to share with those callers. They receive tool arguments, may charge independently and may return untrusted content. Discovery reads up to three pages of 256 tools per server. Each server exchange is limited to 512 KiB of responses, arguments to 64 KiB and remote work to eight seconds per gateway request. The gateway attempts to close upstream sessions within this deadline.
+
+In a legacy HTTP batch, only the first eight `tools/list` requests or calls to registered tool names can use the registry, counted together. Later listings return built-ins only, and later registered calls return a tool error. Pings and built-in calls do not count toward this limit.
 
 Organizations share a limit of six concurrent exchanges and 60 exchanges per rolling minute across all keys and both transports. Listing counts once per authorized server. Calling a tool counts once, including its discovery. Over-limit or unavailable servers are omitted from listings; calls return a tool error without retrying. These limits do not apply to built-in tools.
 

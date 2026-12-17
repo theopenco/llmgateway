@@ -47,14 +47,23 @@ const schema = {
 	required: ["term"],
 };
 
+function remoteMessage(init?: RequestInit) {
+	return init?.method === "DELETE"
+		? { method: "DELETE" }
+		: JSON.parse(String(init?.body));
+}
+
 async function upstream(target: string | URL, init?: RequestInit) {
-	const { id, method, params } = JSON.parse(String(init?.body));
+	const { id, method, params } = remoteMessage(init);
 	calls.push({
 		url: String(target),
 		headers: new Headers(init?.headers),
 		method,
 		params,
 	});
+	if (method === "DELETE") {
+		return new Response(null, { status: 204 });
+	}
 	if (method === "notifications/initialized") {
 		return new Response(null, { status: 202 });
 	}
@@ -145,6 +154,27 @@ async function denied(name = tool, streamable = true, token?: string) {
 		return;
 	}
 	expect((await response.json()).result.isError).toBe(true);
+}
+
+async function batch(methods: string[]) {
+	const response = await app.request("/mcp", {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Accept: "application/json",
+			Authorization: "Bearer test-token",
+		},
+		body: JSON.stringify(
+			methods.map((method, id) => ({
+				jsonrpc: "2.0",
+				id,
+				method,
+				params: method === "tools/call" ? { name: tool } : undefined,
+			})),
+		),
+	});
+	expect(response.status).toBe(200);
+	return await response.json();
 }
 
 describe("shared MCP tools", () => {
@@ -272,7 +302,7 @@ describe("shared MCP tools", () => {
 			release = resolve;
 		});
 		remote.mockImplementation(async (target, init) => {
-			if (JSON.parse(String(init?.body)).method === "tools/list") {
+			if (remoteMessage(init).method === "tools/list") {
 				await held;
 			}
 			return await upstream(target, init);
@@ -307,7 +337,7 @@ describe("shared MCP tools", () => {
 			const list = await names(false);
 			expect(list.filter((name) => name.startsWith("mcp_"))).toHaveLength(1);
 			expect(list).toContain("chat");
-			expect(remote).toHaveBeenCalledTimes(3);
+			expect(remote).toHaveBeenCalledTimes(4);
 			remote.mockClear();
 			await denied();
 			expect(await names()).toContain("chat");
@@ -317,6 +347,42 @@ describe("shared MCP tools", () => {
 		} finally {
 			await redisClient.del(key);
 		}
+	});
+
+	test("answers nine legacy pings in order without a registry", async () => {
+		await db.delete(tables.mcpServer);
+		const pings = Array.from({ length: 9 }, () => "ping");
+		expect(await batch(pings)).toEqual(
+			pings.map((_, id) => ({ jsonrpc: "2.0", id, result: {} })),
+		);
+		expect(remote).not.toHaveBeenCalled();
+	});
+
+	test("limits only registry work in mixed legacy batches", async () => {
+		const replies = await batch([
+			"ping",
+			...Array.from({ length: 7 }, () => "tools/list"),
+			"tools/call",
+			"tools/list",
+			"tools/call",
+			"ping",
+		]);
+		expect(replies[0]).toMatchObject({ id: 0, result: {} });
+		expect(replies[7].result.tools).toContainEqual(
+			expect.objectContaining({ name: tool }),
+		);
+		expect(replies[8].result.content[0].text).toBe("found");
+		expect(replies[9].result.tools).toContainEqual(
+			expect.objectContaining({ name: "chat" }),
+		);
+		expect(replies[9].result.tools).not.toContainEqual(
+			expect.objectContaining({ name: tool }),
+		);
+		expect(replies[10].result.isError).toBe(true);
+		expect(replies[11]).toMatchObject({ id: 11, result: {} });
+		expect(calls.filter(({ method }) => method === "initialize")).toHaveLength(
+			8,
+		);
 	});
 
 	test("checks each legacy batch call and only dispatches the granted name", async () => {
@@ -345,6 +411,7 @@ describe("shared MCP tools", () => {
 			"notifications/initialized",
 			"tools/list",
 			"tools/call",
+			"DELETE",
 		]);
 	});
 
@@ -394,7 +461,7 @@ describe("shared MCP tools", () => {
 		await db.update(tables.userOrganization).set({ teamId: null });
 		expect(await names()).toContain(tool);
 		remote.mockImplementation(async (url, init) => {
-			const message = JSON.parse(String(init?.body));
+			const message = remoteMessage(init);
 			if (message.method === "tools/list") {
 				return Response.json({
 					jsonrpc: "2.0",
@@ -406,7 +473,7 @@ describe("shared MCP tools", () => {
 		});
 		remote.mockClear();
 		await denied();
-		expect(remote).toHaveBeenCalledTimes(5);
+		expect(remote).toHaveBeenCalledTimes(6);
 		expect(calls.some((call) => call.method === "tools/call")).toBe(false);
 	});
 
@@ -429,7 +496,7 @@ describe("shared MCP tools", () => {
 		async (method) => {
 			remote.mockImplementation(async (url, init) => {
 				const response = await upstream(url, init);
-				if (JSON.parse(String(init?.body)).method === "tools/list") {
+				if (remoteMessage(init).method === "tools/list") {
 					await db.delete(tables.organizationTeamProject);
 				}
 				return response;
@@ -477,6 +544,115 @@ describe("shared MCP tools", () => {
 		}
 		expect(remote).not.toHaveBeenCalled();
 	});
+
+	test.each(["list", "call", "list recheck", "call recheck"])(
+		"bounds stalled authorization during %s",
+		async (phase) => {
+			const deadline = new AbortController();
+			const first = db.query.mcpServer.findMany();
+			const stalled = db.query.mcpServer.findMany();
+			vi.spyOn(stalled, "execute").mockImplementation(async () => {
+				deadline.abort();
+				return await new Promise<never>(() => {});
+			});
+			const lookup = vi.spyOn(db.query.mcpServer, "findMany");
+			const recheck = phase.endsWith("recheck");
+			if (recheck) {
+				lookup.mockReturnValueOnce(first);
+			}
+			lookup.mockReturnValueOnce(stalled);
+			const call = phase.startsWith("call");
+			const response = await rpc(
+				call ? tool : undefined,
+				false,
+				undefined,
+				undefined,
+				deadline.signal,
+			);
+			const { result } = await response.json();
+			if (call) {
+				expect(result.isError).toBe(true);
+			} else {
+				expect(result.tools).toContainEqual(
+					expect.objectContaining({ name: "chat" }),
+				);
+				expect(result.tools).not.toContainEqual(
+					expect.objectContaining({ name: tool }),
+				);
+			}
+			expect(lookup).toHaveBeenCalledTimes(recheck ? 2 : 1);
+			expect(calls.some(({ method }) => method === "tools/call")).toBe(false);
+			if (!recheck) {
+				expect(remote).not.toHaveBeenCalled();
+			}
+		},
+		3000,
+	);
+
+	test("skips reauthorization when discovery exhausts the deadline", async () => {
+		const deadline = new AbortController();
+		const lookup = vi.spyOn(db.query.mcpServer, "findMany");
+		remote.mockImplementation(async (url, init) => {
+			if (remoteMessage(init).method === "tools/list") {
+				deadline.abort();
+			}
+			return await upstream(url, init);
+		});
+		const response = await rpc(
+			undefined,
+			false,
+			undefined,
+			undefined,
+			deadline.signal,
+		);
+		expect((await response.json()).result.tools).toContainEqual(
+			expect.objectContaining({ name: "chat" }),
+		);
+		expect(lookup).toHaveBeenCalledTimes(1);
+	});
+
+	test.each([405, 500, "stalled", "deadline"])(
+		"preserves completed calls when session cleanup returns %s",
+		async (status) => {
+			const deadline = new AbortController();
+			let cleanup: RequestInit | undefined;
+			let slots = 0;
+			remote.mockImplementation(async (url, init) => {
+				if (init?.method !== "DELETE") {
+					return await upstream(url, init);
+				}
+				cleanup = init;
+				slots = await redisClient.zcard(
+					`mcp:registry:inflight:${server.organizationId}`,
+				);
+				if (status === "deadline") {
+					deadline.abort();
+				}
+				if (typeof status === "string") {
+					return await new Promise<never>(() => {});
+				}
+				return new Response(null, { status });
+			});
+			const response = await rpc(
+				tool,
+				false,
+				undefined,
+				undefined,
+				deadline.signal,
+			);
+			expect((await response.json()).result.content[0].text).toBe("found");
+			expect(slots).toBe(1);
+			expect(cleanup?.body).toBeUndefined();
+			expect(cleanup?.signal?.aborted).toBe(true);
+			expect(new Headers(cleanup?.headers).get("mcp-session-id")).toBe(
+				"upstream-session",
+			);
+			expect(
+				remote.mock.calls.filter(([, init]) => init?.method === "DELETE"),
+			).toHaveLength(1);
+		},
+		3000,
+	);
 
 	test.each(["headers", "body"])(
 		"cancels stalled %s at the exchange deadline",
@@ -527,9 +703,89 @@ describe("shared MCP tools", () => {
 		},
 	);
 
-	test("bounds upstream bodies and suppresses upstream secrets and failures", async () => {
+	test.each(["content", "text", "inputSchema"])(
+		"accepts fixed protocol fields matching %s",
+		async (field) => {
+			await db
+				.update(tables.mcpServer)
+				.set({
+					bearerCiphertext: encryptProviderKey(
+						field,
+						mcpCredentialScope(server.alias, endpoint),
+						server.organizationId,
+					),
+				});
+			expect(await names()).toContain(tool);
+			expect((await (await rpc(tool)).json()).result.content[0].text).toBe(
+				"found",
+			);
+		},
+	);
+
+	test("rejects echoed credentials in valid call values and dynamic keys", async () => {
+		for (const echo of ["control", "value", "key", "metadata"]) {
+			remote.mockImplementation(async (url, init) => {
+				const { method, id } = remoteMessage(init);
+				if (method !== "tools/call") {
+					return await upstream(url, init);
+				}
+				return Response.json({
+					jsonrpc: "2.0",
+					id,
+					result: {
+						content: [
+							{
+								type: "text",
+								text: echo === "value" ? `found ${auth}` : "found",
+								_meta: echo === "metadata" ? { [auth]: 1 } : {},
+							},
+						],
+						structuredContent: {
+							nested: { [echo === "key" ? auth : "content"]: true },
+						},
+					},
+				});
+			});
+			const output = await (await rpc(tool)).json();
+			expect(JSON.stringify(output).includes(auth)).toBe(false);
+			expect(output.result.isError === true).toBe(echo !== "control");
+		}
+	});
+
+	test("accepts exactly 512 KiB of valid responses and rejects one byte more", async () => {
+		for (const excess of [0, 1]) {
+			const limit = 512 * 1024;
+			let remaining = limit + excess;
+			remote.mockImplementation(async (url, init) => {
+				const { method, id } = remoteMessage(init);
+				if (method !== "tools/call") {
+					const response = await upstream(url, init);
+					remaining -= (await response.clone().arrayBuffer()).byteLength;
+					return response;
+				}
+				const envelope = (text: string) => ({
+					jsonrpc: "2.0",
+					id,
+					result: { content: [{ type: "text", text }] },
+				});
+				return Response.json(
+					envelope(
+						"x".repeat(
+							remaining - Buffer.byteLength(JSON.stringify(envelope(""))),
+						),
+					),
+				);
+			});
+			const { result } = await (await rpc(tool)).json();
+			expect(result.isError === true).toBe(excess === 1);
+			if (!excess) {
+				expect(result.content[0].text.length).toBeGreaterThan(511 * 1024);
+			}
+		}
+	});
+
+	test("suppresses upstream failures and redirects", async () => {
 		for (const result of [
-			() => new Response("x".repeat(1024 * 1024)),
 			() => new Response(auth, { status: 500 }),
 			() =>
 				new Response(null, {

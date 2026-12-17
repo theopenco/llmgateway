@@ -1,3 +1,4 @@
+import { raceClientAbort } from "@/lib/client-abort.js";
 import { getActiveCompliancePolicy } from "@/lib/compliance.js";
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { isMcpBearerTokenActive } from "@/mcp/oauth.js";
@@ -27,6 +28,7 @@ export interface RegistryContext {
 	bearer: string;
 	headers: Headers;
 	signal: AbortSignal;
+	consumeMessage: () => boolean;
 }
 
 export interface AuthorizedServer extends InferSelectModel<
@@ -52,6 +54,19 @@ export async function authorizedServers(
 	context: RegistryContext,
 	requested?: string,
 ): Promise<AuthorizedServer[]> {
+	context.signal.throwIfAborted();
+	const controller = new AbortController();
+	return await raceClientAbort(
+		lookupServers({ ...context, signal: controller.signal }, requested),
+		context.signal,
+		controller,
+	);
+}
+
+async function lookupServers(
+	context: RegistryContext,
+	requested?: string,
+): Promise<AuthorizedServer[]> {
 	const { organizationId, key, apiKey, bearer, headers } = context;
 	if (isEuGatewayMode() || key.keyType !== "user" || key.kind !== "regular") {
 		return [];
@@ -61,6 +76,7 @@ export async function authorizedServers(
 		orderBy: { alias: "asc" },
 		limit: MAX_MCP_SERVERS,
 	});
+	context.signal.throwIfAborted();
 	if (!servers.length) {
 		return [];
 	}
@@ -115,6 +131,7 @@ export async function authorizedServers(
 		}),
 		isMcpBearerTokenActive(bearer, apiKey),
 	]);
+	context.signal.throwIfAborted();
 	const org = active?.project?.organization;
 	if (
 		!credentialActive ||

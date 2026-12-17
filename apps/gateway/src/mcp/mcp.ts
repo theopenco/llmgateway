@@ -904,7 +904,7 @@ const jsonRpcRequestSchema = z.object({
 	params: z.unknown().optional(),
 });
 
-const jsonRpcBatchRequestSchema = z.array(jsonRpcRequestSchema).min(1).max(8);
+const jsonRpcBatchRequestSchema = z.array(jsonRpcRequestSchema).min(1);
 
 const jsonRpcPayloadSchema = z.union([
 	jsonRpcRequestSchema,
@@ -1291,6 +1291,7 @@ export async function mcpHandler(c: Context): Promise<Response> {
 		);
 	}
 
+	let remainingRegistryMessages = 8;
 	const createServer = (body: unknown, signal: AbortSignal) => {
 		const clientHeaders = internalPrincipalHeaders(c.req.raw.headers);
 		for (const header of [
@@ -1319,6 +1320,7 @@ export async function mcpHandler(c: Context): Promise<Response> {
 					bearer: bearerToken,
 					headers: c.req.raw.headers,
 					signal,
+					consumeMessage: () => remainingRegistryMessages-- > 0,
 				})
 			: server;
 	};
