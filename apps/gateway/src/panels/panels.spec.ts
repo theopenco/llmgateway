@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import * as internal from "@/lib/internal-request.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { clearCache, waitForLogs } from "@/test-utils/test-helpers.js";
@@ -78,6 +79,97 @@ describe("POST /v1/panels", () => {
 	const harness = createGatewayApiTestHarness();
 	let calls: ChatRequest[];
 	let respond: (body: ChatRequest, signal: AbortSignal) => Promise<Response>;
+
+	test("skips synthesis and keeps both members' usage after a truncated text draft", async () => {
+		respond = async (body) =>
+			complete(
+				body,
+				body.model === "gpt-4.1-mini" ? { finish_reason: "length" } : {},
+			);
+		const response = await post();
+		expect(response.status).toBe(502);
+		expect(await response.json()).toMatchObject({
+			calls: [{ status: 200 }, { status: 502, usage: { total_tokens: 15 } }],
+			usage: { total_tokens: 28 },
+		});
+		expect(calls).toHaveLength(2);
+	});
+
+	test.each([0, 1])(
+		"forwards chat quota headers when member %i is limited and its sibling is truncated",
+		async (limitedIndex) => {
+			vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+			vi.stubEnv("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM", "1");
+			let resolve!: () => void;
+			const promise = new Promise<void>((ready) => {
+				resolve = ready;
+			});
+			const admitted = { promise, resolve };
+			const { internalRequest } = internal;
+			let index = 0;
+			vi.spyOn(internal, "internalRequest").mockImplementation(
+				async (path, init) => {
+					if (index++ === limitedIndex) {
+						await admitted.promise;
+					}
+					return await internalRequest(path, init);
+				},
+			);
+			respond = async (body) => {
+				admitted.resolve();
+				return complete(body, { finish_reason: "length" });
+			};
+			const response = await post();
+			const raw = await response.text();
+			expect(response.status, raw).toBe(429);
+			expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+			expect(response.headers.get("RateLimit-Limit")).toBe("1");
+			expect(response.headers.get("RateLimit-Remaining")).toBe("0");
+			expect(response.headers.get("RateLimit-Reset")).toBeTruthy();
+			expect(JSON.parse(raw)).toMatchObject({
+				calls: request.models.map((model, i) => ({
+					model,
+					role: "member",
+					status: i === limitedIndex ? 429 : 502,
+					usage: i === limitedIndex ? null : { total_tokens: [13, 15][i] },
+				})),
+				usage: null,
+			});
+			expect(calls).toHaveLength(1);
+		},
+	);
+
+	test("ignores unrelated custom models when checking allowed and denied panels", async () => {
+		await harness.setProjectMode("hybrid");
+		await db.insert(tables.providerKey).values({
+			id: "custom-key",
+			organizationId: "org-id",
+			provider: "custom",
+			name: "unrelated",
+			...encryptProviderKeyForStorage("test-token", "custom-key", "org-id"),
+			baseUrl: harness.mockServerUrl,
+		});
+		await db.insert(tables.customModel).values({
+			organizationId: "org-id",
+			providerKeyId: "custom-key",
+			modelName: "test-model",
+			inputPrice: "1e-6",
+			outputPrice: "2e-6",
+			contextSize: 8192,
+		});
+		await db.insert(tables.apiKeyIamRule).values({
+			apiKeyId: "panel-key",
+			ruleType: "deny_models",
+			ruleValue: { models: ["gpt-4.1"] },
+		});
+		const denied = await post({ ...request, analyst: "openai/gpt-4.1" });
+		expect(denied.status, await denied.text()).toBe(403);
+		expect(calls).toHaveLength(0);
+		const allowed = await post();
+		expect(allowed.status, await allowed.text()).toBe(200);
+		expect(calls).toHaveLength(3);
+	});
+
 	beforeEach(async () => {
 		vi.stubEnv("CLIENT_IP_HEADER", "x-client-ip");
 		await db.insert(tables.apiKey).values({

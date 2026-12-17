@@ -234,7 +234,11 @@ panels.openapi(createPanel, async (c) => {
 		),
 	);
 	const calls = members.map(({ call }) => call);
-	let result = members.find(({ call }) => call.status !== 200);
+	let result =
+		members.find(
+			({ response }) =>
+				response?.status === 429 && response.headers.has("Retry-After"),
+		) ?? members.find(({ call }) => call.status !== 200);
 	if (!result && !signal.aborted) {
 		result = await callModel(
 			analyst,
