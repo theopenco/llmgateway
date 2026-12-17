@@ -167,6 +167,7 @@ import {
 	buildVideoUsage,
 	type ContentFilterClassifier,
 	getVideoProxyRedisKey,
+	isContentFilterErrorText,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -4064,6 +4065,10 @@ function isDebugMode(c: Context): boolean {
 	);
 }
 
+// Tags a submission the provider's own moderation rejected. The client-facing
+// message can lose the error code that identifies the block.
+const PROVIDER_CONTENT_FILTER_CAUSE = "provider_content_filter";
+
 async function fetchUpstreamJson(
 	url: string,
 	init: RequestInit,
@@ -4136,6 +4141,9 @@ async function fetchUpstreamJson(
 		const blockedSafetyIdentifier = hasBlockedSafetyIdentifierError(
 			JSON.stringify(body),
 		);
+		const providerContentFilter = isContentFilterErrorText(
+			JSON.stringify(body),
+		);
 		logger.warn("Upstream video request failed", {
 			url: upstreamUrlForLog(url),
 			status: response.status,
@@ -4155,6 +4163,9 @@ async function fetchUpstreamJson(
 							response.status,
 							rawMessage,
 						),
+						...(providerContentFilter && {
+							cause: PROVIDER_CONTENT_FILTER_CAUSE,
+						}),
 					},
 		);
 	}
@@ -6226,6 +6237,9 @@ async function insertVideoClientErrorLog(options: {
 	// When the client got its response; defaults to now. Set it when the log is
 	// written after background work, so that work stays out of the duration.
 	endedAt?: number;
+	// The provider's own moderation rejected the submission: a content filter
+	// on a failed attempt, not a client error.
+	providerContentFilter?: boolean;
 	// A gateway decision made before any provider attempt, e.g. a content
 	// filter block: overrides the client_error classification and keeps the
 	// routing metadata as routed instead of recording a failed attempt.
@@ -6268,9 +6282,14 @@ async function insertVideoClientErrorLog(options: {
 		responseSize: responseText.length,
 		content: null,
 		reasoningContent: null,
-		finishReason: options.outcome?.finishReason ?? "client_error",
+		finishReason:
+			options.outcome?.finishReason ??
+			(options.providerContentFilter ? "content_filter" : "client_error"),
 		unifiedFinishReason:
-			options.outcome?.unifiedFinishReason ?? UnifiedFinishReason.CLIENT_ERROR,
+			options.outcome?.unifiedFinishReason ??
+			(options.providerContentFilter
+				? UnifiedFinishReason.CONTENT_FILTER
+				: UnifiedFinishReason.CLIENT_ERROR),
 		internalContentFilter: options.outcome?.internalContentFilter ?? null,
 		gatewayContentFilterEvaluation:
 			options.outcome?.gatewayContentFilterEvaluation ?? null,
@@ -6290,7 +6309,7 @@ async function insertVideoClientErrorLog(options: {
 						},
 					]
 				: null,
-		hasError: options.outcome?.hasError ?? true,
+		hasError: options.outcome?.hasError ?? !options.providerContentFilter,
 		errorDetails: {
 			statusCode: options.statusCode,
 			statusText: "Bad Request",
@@ -7133,6 +7152,8 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						statusCode,
 						message: error.message,
 						startedAt,
+						providerContentFilter:
+							error.cause === PROVIDER_CONTENT_FILTER_CAUSE,
 					});
 				}
 				const blockedSafetyIdentifier =

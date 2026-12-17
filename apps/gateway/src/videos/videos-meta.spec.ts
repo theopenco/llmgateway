@@ -182,6 +182,68 @@ describe("Meta Muse Video 2 safety handling", () => {
 		expect(await db.select().from(tables.childSafetyReviewCase)).toEqual([]);
 	});
 
+	test("logs a submission Meta's content policy refused as an unbilled content filter", async () => {
+		await useByokKey();
+		createResponse = () =>
+			Response.json(
+				{
+					error: {
+						code: "content_policy_violation",
+						message: "A reference image was refused.",
+						type: "invalid_request_error",
+						param: "reference_images",
+					},
+				},
+				{ status: 400 },
+			);
+
+		const response = await submit();
+
+		expect(response.status).toBe(400);
+		expect(requests).toHaveLength(1);
+		expect(await db.select().from(tables.videoJob)).toEqual([]);
+		const logs = await db.query.log.findMany({
+			where: { usedModel: { eq: "meta/muse-video-2.0" } },
+		});
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toMatchObject({
+			finishReason: "content_filter",
+			unifiedFinishReason: "content_filter",
+			hasError: false,
+			usedProvider: "meta",
+		});
+		expect(logs[0].errorDetails?.statusCode).toBe(400);
+		expect(Number(logs[0].cost ?? 0)).toBe(0);
+	});
+
+	test("keeps an ordinary rejected submission a client error", async () => {
+		await useByokKey();
+		createResponse = () =>
+			Response.json(
+				{
+					error: {
+						code: "invalid_request_error",
+						message: "Unknown tag @Image3.",
+						param: "prompt",
+					},
+				},
+				{ status: 400 },
+			);
+
+		const response = await submit();
+
+		expect(response.status).toBe(400);
+		const logs = await db.query.log.findMany({
+			where: { usedModel: { eq: "meta/muse-video-2.0" } },
+		});
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toMatchObject({
+			finishReason: "client_error",
+			unifiedFinishReason: "client_error",
+			hasError: true,
+		});
+	});
+
 	test("logs a job Meta's content policy blocked as an unbilled content filter", async () => {
 		await useByokKey();
 		const created = await create();
