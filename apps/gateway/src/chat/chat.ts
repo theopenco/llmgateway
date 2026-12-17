@@ -1625,6 +1625,7 @@ export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
 	timing?: ProviderStreamTiming,
+	screenedSignal?: AbortSignal,
 ): Promise<
 	| {
 			response: Response;
@@ -1666,10 +1667,16 @@ export async function inspectImmediateStreamingProviderError(
 	const decoder = new TextDecoder();
 	const replayChunks: Uint8Array[] = [];
 	let peekBuffer = "";
+	const cancelPeek = () => {
+		void reader.cancel().catch(() => logger.warn("guardrail_cancel_failed"));
+	};
+	screenedSignal?.addEventListener("abort", cancelPeek, { once: true });
 
 	try {
+		screenedSignal?.throwIfAborted();
 		peek: while (peekBuffer.length < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
 			const { done, value } = await reader.read();
+			screenedSignal?.throwIfAborted();
 			if (done) {
 				break;
 			}
@@ -1754,6 +1761,12 @@ export async function inspectImmediateStreamingProviderError(
 			// Ignore cancellation errors - the response body is no longer needed.
 		}
 
+		if (
+			screenedSignal &&
+			(isTimeoutError(screenedSignal.reason) || isTimeoutError(error))
+		) {
+			throw new DOMException("Screened response timed out", "TimeoutError");
+		}
 		return {
 			response,
 			immediateError: {
@@ -1766,6 +1779,8 @@ export async function inspectImmediateStreamingProviderError(
 				statusText: "stream_read_error",
 			},
 		};
+	} finally {
+		screenedSignal?.removeEventListener("abort", cancelPeek);
 	}
 
 	const replayStream = new ReadableStream<Uint8Array>({
@@ -10374,6 +10389,33 @@ chat.openapi(completions, async (c) => {
 					doneSent = true;
 				};
 
+				const finishFilteredStream = async (provider: Provider) => {
+					await writeStreamingContentFilterResponse({
+						billingModel: usedInternalModel,
+						billingProvider: provider,
+						billingRegion: usedRegion ?? null,
+						responseModel: formatUsedModelForDisplay(
+							provider,
+							usedInternalModel,
+							customProviderName,
+							usedRegion,
+						),
+						metadata: {
+							requested_model: initialRequestedModel,
+							requested_provider: requestedProvider,
+							used_model: usedInternalModel,
+							used_provider: provider,
+							...(usedRegion && { used_region: usedRegion }),
+							underlying_used_model: usedInternalModel,
+						},
+					});
+					await outputGuard?.screenStream({
+						canceled,
+						failure: null,
+						unsupported: false,
+					});
+				};
+
 				// Set up cancellation handling
 				const controller = new AbortController();
 				// Set up a listener for the request being aborted
@@ -10789,6 +10831,7 @@ chat.openapi(completions, async (c) => {
 									res,
 									transportProvider,
 									streamTiming,
+									outputGuard ? fetchSignal : undefined,
 								),
 							);
 							res = inspected.response;
@@ -11538,30 +11581,7 @@ chat.openapi(completions, async (c) => {
 						// For content_filter, return a proper completion chunk (not an error)
 						// This handles Azure ResponsibleAIPolicyViolation and similar content filtering errors
 						if (finishReason === "content_filter") {
-							await writeStreamingContentFilterResponse({
-								billingModel: usedInternalModel,
-								billingProvider: usedProvider,
-								billingRegion: usedRegion ?? null,
-								responseModel: formatUsedModelForDisplay(
-									usedProvider,
-									usedInternalModel,
-									customProviderName,
-									usedRegion,
-								),
-								metadata: {
-									requested_model: initialRequestedModel,
-									requested_provider: requestedProvider,
-									used_model: usedInternalModel,
-									used_provider: usedProvider,
-									...(usedRegion && { used_region: usedRegion }),
-									underlying_used_model: usedInternalModel,
-								},
-							});
-							await outputGuard?.screenStream({
-								canceled,
-								failure: null,
-								unsupported: false,
-							});
+							await finishFilteredStream(usedProvider);
 						} else {
 							// For client errors, return the original provider error response
 							let errorData;
@@ -11857,6 +11877,12 @@ chat.openapi(completions, async (c) => {
 						if (willRetryStreamingError) {
 							failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 							continue;
+						}
+
+						if (outputGuard && errorType === "content_filter") {
+							await finishFilteredStream(usedProvider);
+							clearKeepalive();
+							return;
 						}
 
 						{

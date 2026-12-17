@@ -265,6 +265,26 @@ describe("enterprise output screening", () => {
 			expect(await events()).toHaveLength(0);
 		},
 	);
+	test("preserves a provider filter in the first SSE event", async () => {
+		await enable(webhookUrl);
+		const error = {
+			code: "content_filter",
+			message: `ResponsibleAIPolicyViolation ${marker}`,
+		};
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(
+			() =>
+				new Response(`data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`, {
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+		);
+		const res = await request(true);
+		const raw = await res.text();
+		expect(raw).toContain('"finish_reason":"content_filter"');
+		expect(raw).not.toMatch(/orchid|content_policy_violation|upstream_error/);
+		expect(raw.match(/\[DONE\]/g)).toHaveLength(1);
+		expect(hook).not.toHaveBeenCalled();
+		expect(await events()).toHaveLength(0);
+	});
 	test.each([false, true])(
 		"reports empty completions as upstream failures (stream %s)",
 		async (stream) => {
@@ -326,9 +346,13 @@ describe("enterprise output screening", () => {
 		});
 		expect(await events()).toHaveLength(0);
 	});
-	test.each([false, true])(
-		"preserves stalled provider body timeouts (stream %s)",
-		async (stream) => {
+	test.each([
+		[false, false],
+		[true, false],
+		[true, true],
+	])(
+		"preserves stalled provider body timeouts (stream %s, preamble %s)",
+		async (stream, preamble) => {
 			await enable(webhookUrl);
 			vi.stubEnv(stream ? "AI_STREAMING_TIMEOUT_MS" : "AI_TIMEOUT_MS", "500");
 			const cancel = vi.fn();
@@ -342,9 +366,11 @@ describe("enterprise output screening", () => {
 								};
 								controller.enqueue(
 									new TextEncoder().encode(
-										stream
-											? `data: ${JSON.stringify(data)}\n\n`
-											: JSON.stringify(data),
+										preamble
+											? ": waiting\n\n"
+											: stream
+												? `data: ${JSON.stringify(data)}\n\n`
+												: JSON.stringify(data),
 									),
 								);
 							},
