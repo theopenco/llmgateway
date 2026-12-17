@@ -533,9 +533,11 @@ export async function loadPerplexityImages(
 		loadImage,
 		PERPLEXITY_IMAGE_FORMATS,
 	);
-	return images.map(
-		({ data, mimeType }) => `data:${mimeType.toLowerCase()};base64,${data}`,
-	);
+	return images.map(({ data, mimeType }) => {
+		// `image/jpg` is not a registered type; send the canonical one.
+		const type = mimeType.toLowerCase();
+		return `data:${type === "image/jpg" ? "image/jpeg" : type};base64,${data}`;
+	});
 }
 
 /**

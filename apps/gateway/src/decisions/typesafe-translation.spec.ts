@@ -358,6 +358,14 @@ describe("perplexity translation", () => {
 		});
 	});
 
+	it("sends image/jpg as image/jpeg", async () => {
+		const [url] = await loadPerplexityImages(
+			["https://example.com/a.jpg"],
+			async () => ({ data: "/9j/", mimeType: "image/JPG" }),
+		);
+		expect(url).toBe("data:image/jpeg;base64,/9j/");
+	});
+
 	it("sends text-only input as a string state", () => {
 		const body = toPerplexityDecisionRequest("guardian-1-decider", {
 			...request,
