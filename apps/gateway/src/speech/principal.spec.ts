@@ -111,6 +111,7 @@ vi.mock("@llmgateway/actions", () => ({
 	getProviderHeaders: vi.fn(() => ({})),
 	getUpstreamRequestId: vi.fn(() => null),
 	isEuGatewayMode: vi.fn(() => false),
+	isRegionalGatewayMode: vi.fn(() => false),
 	managedCredentialOptions: vi.fn(),
 	providerKeyLabel: vi.fn(),
 	readProviderKey: vi.fn(() => "byok-test-key"),

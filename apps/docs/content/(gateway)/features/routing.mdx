@@ -591,7 +591,7 @@ On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidat
 
 Set `GATEWAY_REGION=us-only` on a dedicated self-hosted gateway and restart it. **Leaving the variable unset or setting it to `us` keeps unrestricted routing**, including global deployments. `eu` keeps the [EU endpoint](#eu-endpoint) behavior. A client header or region suffix cannot enable or relax the boundary.
 
-1. Run the gateway and its internal classifier in the US. Set `REDIS_HOST` and `STORAGE_REDIS_HOST` explicitly to regional instances. In production set `LLM_CONTENT_FILTER_INTERNAL_URL` to the in-cluster classifier. Leave `LLM_CONTENT_FILTER_METHOD` unset or use `internal` for an enabled environment filter. Remove provider base URL overrides.
+1. Run the gateway and its internal classifier in the US. Set `REDIS_HOST` and `STORAGE_REDIS_HOST` explicitly to regional instances. In production set `LLM_CONTENT_FILTER_INTERNAL_URL` to the in-cluster classifier. If `LLM_CONTENT_FILTER_MODE` is `monitor` or `enabled`, set `LLM_CONTENT_FILTER_METHOD=internal`. If the filter is off, you can leave the method unset. Remove provider base URL overrides.
 2. Configure a platform credential or a provider key with an explicit US region. Check `GET /v1/models` on this instance for eligible models and regions. A US headquarters, a US hostname alone, or a workspace with an unverified processing scope is not enough.
 3. Send text and function tools to `/v1/chat/completions`, `/v1/messages`, `/v1/responses` (set `store: false`), or the AI SDK language-model route. Check `x-llmgateway-data-region: us` on the response.
 

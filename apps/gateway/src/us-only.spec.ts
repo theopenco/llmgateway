@@ -330,6 +330,11 @@ describe("US-only inference", () => {
 			{ url: usUrl, model: usModel },
 			{ url: usUrl, model: usModel },
 		]);
+		const logs = await waitForLogs(2);
+		expect(logs.map((log) => log.providerKeyId).sort()).toEqual([
+			"us-managed-aws-bedrock-1",
+			"us-managed-aws-bedrock-2",
+		]);
 	});
 
 	test.each([false, true])(
