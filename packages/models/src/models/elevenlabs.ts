@@ -137,6 +137,31 @@ export const elevenlabsModels = [
 		],
 	},
 	{
+		id: "eleven-v4-turbo",
+		name: "Eleven v4 Turbo",
+		description:
+			"ElevenLabs' low-latency Eleven v4 text-to-speech model for real-time use, with v4 expressiveness across 90+ languages. Generates speech via the /v1/audio/speech endpoint.",
+		family: "elevenlabs",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-28"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "eleven_v4_turbo",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "40e-6",
+				requestPrice: "0",
+				contextSize: 100000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: ELEVENLABS_VOICES,
+			},
+		],
+	},
+	{
 		id: "scribe-v3",
 		name: "Scribe v3",
 		description:
