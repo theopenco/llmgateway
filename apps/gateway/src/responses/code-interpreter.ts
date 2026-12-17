@@ -2,8 +2,15 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { assertSandboxEnabled, MAX_MOUNTS } from "@/batches/project-files.js";
+import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
 import { fetchProvider } from "@/lib/fetch-provider.js";
+import { hasInvalidProviderCredentialError } from "@/lib/provider-auth-errors.js";
+import {
+	hasBlockedSafetyIdentifierError,
+	SAFETY_IDENTIFIER_BLOCKED_CODE,
+} from "@/lib/safety-identifier-errors.js";
 
+import { hasFeatureAccessDeniedError } from "@llmgateway/actions";
 import { logger } from "@llmgateway/logger";
 
 import type { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
@@ -71,6 +78,7 @@ export interface SandboxRequest {
 	toolChoice: "auto" | "required";
 	calls: z.infer<typeof interpreterCall>[];
 	include?: ["code_interpreter_call.outputs"];
+	rejection?: { finishReason: string; skipKeyPenalty: boolean };
 }
 
 export function parseSandboxRequest(
@@ -139,6 +147,39 @@ const fileSchema = z.object({
 	bytes: z.number(),
 });
 
+async function sandboxRejection(
+	sandbox: SandboxRequest,
+	response: Response,
+	signal: AbortSignal,
+	stage: "setup" | "inference",
+) {
+	const { status } = response;
+	let text = "";
+	if (response.body) {
+		try {
+			text = await readBoundedBody(response, signal, MAX_METADATA_BYTES);
+		} catch {
+			logger.warn("Unable to read sandbox rejection body", { status, stage });
+		}
+	}
+	const finishReason = getFinishReasonFromError(status, text);
+	const blocked = hasBlockedSafetyIdentifierError(text);
+	const filtered = finishReason === "content_filter";
+	sandbox.rejection = {
+		finishReason: stage === "setup" && filtered ? "client_error" : finishReason,
+		skipKeyPenalty: blocked || filtered || hasFeatureAccessDeniedError(text),
+	};
+	const code = blocked
+		? SAFETY_IDENTIFIER_BLOCKED_CODE
+		: hasInvalidProviderCredentialError(text)
+			? "invalid_api_key"
+			: undefined;
+	return Response.json(
+		{ error: { message: "OpenAI rejected the sandbox request.", code } },
+		{ status },
+	);
+}
+
 export async function fetchSandboxResponse(
 	sandbox: SandboxRequest,
 	files: File[],
@@ -172,15 +213,12 @@ export async function fetchSandboxResponse(
 			signal: setupSignal,
 			redirect: "error",
 		});
-		const text = await readBoundedBody(
-			response,
-			setupSignal,
-			MAX_METADATA_BYTES,
-		);
 		if (!response.ok) {
-			throw new Error("Sandbox setup rejected");
+			return await sandboxRejection(sandbox, response, setupSignal, "setup");
 		}
-		return JSON.parse(text);
+		return JSON.parse(
+			await readBoundedBody(response, setupSignal, MAX_METADATA_BYTES),
+		);
 	};
 	let containerId: string | undefined;
 	let setupComplete = false;
@@ -192,13 +230,18 @@ export async function fetchSandboxResponse(
 				expires_after: { anchor: "last_active_at", minutes: 20 },
 			}),
 		);
+		if (created instanceof Response) {
+			return created;
+		}
 		containerId = containerSchema.parse(created).id;
 		for (const file of files) {
 			const data = new FormData();
 			data.set("file", file);
-			const mounted = fileSchema.parse(
-				await upload(`/${containerId}/files`, data),
-			);
+			const uploaded = await upload(`/${containerId}/files`, data);
+			if (uploaded instanceof Response) {
+				return uploaded;
+			}
+			const mounted = fileSchema.parse(uploaded);
 			if (mounted.container_id !== containerId || mounted.bytes !== file.size) {
 				throw new Error("Unconfirmed sandbox file");
 			}
@@ -219,13 +262,10 @@ export async function fetchSandboxResponse(
 			redirect: "error",
 			signal,
 		});
-		const text = await readBoundedBody(response, signal, MAX_RESPONSE_BYTES);
 		if (!response.ok) {
-			return Response.json(
-				{ error: { message: "OpenAI rejected the sandbox request." } },
-				{ status: response.status },
-			);
+			return await sandboxRejection(sandbox, response, signal, "inference");
 		}
+		const text = await readBoundedBody(response, signal, MAX_RESPONSE_BYTES);
 		const result: unknown = JSON.parse(text);
 		if (
 			result &&
@@ -251,7 +291,10 @@ export async function fetchSandboxResponse(
 				return false;
 			});
 		}
-		return Response.json(result, { headers: response.headers });
+		const requestId = response.headers.get("x-request-id");
+		return Response.json(result, {
+			headers: requestId ? { "x-request-id": requestId } : undefined,
+		});
 	} catch {
 		if (!setupComplete) {
 			setupSignal.throwIfAborted();

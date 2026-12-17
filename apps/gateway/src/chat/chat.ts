@@ -280,6 +280,7 @@ import {
 import {
 	applyRedactions,
 	checkGuardrails,
+	getGuardrailConfig,
 	logViolation,
 	type RuleViolation,
 } from "@llmgateway/guardrails";
@@ -3661,6 +3662,20 @@ chat.openapi(completions, async (c) => {
 	// Run guardrails check for enterprise organizations
 	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
 	if (hasOrganizationEnterpriseFeature(organization, "guardrails")) {
+		if (
+			sandbox &&
+			(await getGuardrailConfig(project.organizationId, project.id))?.enabled
+		) {
+			const message =
+				"Sandbox files cannot be mounted while guardrails are enabled.";
+			await logGatewayRejection({
+				message,
+				statusCode: 403,
+				statusText: "Forbidden",
+				cause: "sandbox_guardrails_enabled",
+			});
+			throw new HTTPException(403, { message });
+		}
 		guardrailResult = await checkGuardrails({
 			organizationId: project.organizationId,
 			projectId: project.id,
@@ -15468,10 +15483,9 @@ chat.openapi(completions, async (c) => {
 			}
 
 			// Determine the finish reason first
-			const finishReason = getFinishReasonFromError(
-				res.status,
-				errorResponseText,
-			);
+			const finishReason =
+				sandbox?.rejection?.finishReason ??
+				getFinishReasonFromError(res.status, errorResponseText);
 
 			if (hasBlockedSafetyIdentifierError(errorResponseText)) {
 				reportBlockedSafetyIdentifier({
@@ -15746,7 +15760,11 @@ chat.openapi(completions, async (c) => {
 					usedInternalModel,
 				);
 			}
-			if (trackedKeyHealthId && finishReason !== "content_filter") {
+			if (
+				trackedKeyHealthId &&
+				finishReason !== "content_filter" &&
+				!sandbox?.rejection?.skipKeyPenalty
+			) {
 				reportTrackedKeyError(
 					trackedKeyHealthId,
 					res.status,

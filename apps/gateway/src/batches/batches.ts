@@ -249,8 +249,8 @@ const uploadFile = createRoute({
 					schema: z.object({
 						file: z.any().openapi({ type: "string", format: "binary" }),
 						purpose: z
-							.enum(["batch", "user_data"])
-							.openapi({ example: "batch" }),
+							.string()
+							.openapi({ enum: ["batch", "user_data"], example: "batch" }),
 					}),
 				},
 			},

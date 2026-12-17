@@ -449,7 +449,19 @@ responses.post("/", async (c) => {
 	}
 
 	const { project, organization } = authResult;
-	const sandbox = req.tools?.some((tool) => tool.type === "code_interpreter")
+	const sandbox = req.tools?.some((tool: Record<string, unknown>) => {
+		if (tool.type !== "code_interpreter") {
+			return false;
+		}
+		const { container } = tool;
+		return (
+			"file_ids" in tool ||
+			typeof container === "string" ||
+			(container !== null &&
+				typeof container === "object" &&
+				"file_ids" in container)
+		);
+	})
 		? parseSandboxRequest(rawBody, await getAuthenticatedReadAccess(c))
 		: undefined;
 	if (sandbox) {
