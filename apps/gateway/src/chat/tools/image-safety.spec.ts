@@ -360,6 +360,25 @@ describe("startImageSafetyScan", () => {
 			expect((await start(settings())!.outcome).action).toBe("blocked");
 		});
 
+		test("a verdict for an image the scan did not submit is ignored", async () => {
+			mockService(() =>
+				Response.json({
+					decision: "block",
+					images: [
+						{ index: 0, verdict: "clear" },
+						{ index: -1, verdict: "match" },
+					],
+					incomplete: false,
+				}),
+			);
+			const scan = start(settings({ failMode: "closed" }))!;
+			const outcome = await scan.outcome;
+			// The explicit block holds, but no finding is recorded.
+			expect(outcome.action).toBe("blocked");
+			expect(outcome.flagged).toBe(false);
+			expect(await scan.imagesCleared()).toBe(false);
+		});
+
 		test("a malformed response is a failure", async () => {
 			mockService(() => Response.json({ nope: true }));
 			const outcome = await start(settings())!.outcome;

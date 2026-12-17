@@ -16733,9 +16733,12 @@ chat.openapi(completions, async (c) => {
 			images: convertedImages,
 		},
 	);
+	// A withheld image is no completed response, so it never pins a fallback.
 	const loggedFinishReason = hasEmptyNonStreamingResponse
 		? "upstream_error"
-		: finishReason;
+		: generatedImagesWithheld
+			? "content_filter"
+			: finishReason;
 	const unifiedFinishReason = getUnifiedFinishReason(
 		loggedFinishReason,
 		transportProvider,

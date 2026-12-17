@@ -6810,6 +6810,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
 			: "Image screening is temporarily unavailable. Please retry shortly.";
 		const status = blocked ? 403 : 503;
+		// The screening answer never depends on the log write.
 		await insertVideoClientErrorLog({
 			request,
 			requestId,
@@ -6835,6 +6836,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						},
 					}
 				: {}),
+		}).catch((error: unknown) => {
+			logger.error("Failed to log an image-safety rejection", toError(error), {
+				requestId,
+			});
 		});
 		throw new HTTPException(status, { message });
 	}

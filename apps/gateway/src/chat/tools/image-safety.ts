@@ -290,7 +290,14 @@ async function scan(options: ScanOptions): Promise<ScanResult> {
 		if (!response.ok) {
 			throw new Error(`Moderation service returned ${response.status}`);
 		}
-		const result = scanResponseSchema.parse(await response.json());
+		const parsed = scanResponseSchema.parse(await response.json());
+		// Only verdicts for images this scan submitted count, as findings or
+		// as clearance; anything else would point evidence at another image.
+		const submitted = new Set(images.map((image) => image.index));
+		const result = {
+			...parsed,
+			images: parsed.images.filter((image) => submitted.has(image.index)),
+		};
 		const flagged = result.images.some(
 			(image) => image.verdict === "match" || image.verdict === "suspected",
 		);
