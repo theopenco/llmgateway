@@ -90,6 +90,43 @@ describe("private vector search", () => {
 		vi.restoreAllMocks();
 	});
 
+	test("distinguishes collection, backend and configuration errors in OpenAPI", async () => {
+		const response = await app.request("/openapi.json");
+		const spec = await response.json();
+		expect(spec).toHaveProperty(
+			["paths", path, "post", "responses"],
+			expect.objectContaining({
+				404: expect.objectContaining({
+					description: expect.stringMatching(/collection/i),
+				}),
+				502: expect.objectContaining({
+					description: expect.stringMatching(/Milvus.*invalid/i),
+				}),
+				503: expect.objectContaining({
+					description: expect.stringMatching(/configuration.*quota/i),
+				}),
+			}),
+		);
+	});
+
+	test("preserves rank and IDs when a nullable text field is null", async () => {
+		outbound.mockResolvedValueOnce(
+			Response.json({
+				code: 0,
+				data: [hit, { document_id: 42, distance: 0.9, excerpt: null }],
+			}),
+		);
+		const response = await request();
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			collection: query.collection,
+			results: [
+				{ id: hit.document_id, distance: hit.distance, text: hit.excerpt },
+				{ id: "42", distance: 0.9 },
+			],
+		});
+	});
+
 	test("bounds authorized searches per collection even for RPM-exempt enterprise organizations", async () => {
 		await db
 			.update(tables.organization)
@@ -462,6 +499,7 @@ describe("private vector search", () => {
 			new Response("not JSON"),
 			Response.json({ code: 0, data: [hit, hit] }),
 			Response.json({ code: 0, data: [{ ...hit, distance: null }] }),
+			Response.json({ code: 0, data: [{ ...hit, excerpt: false }] }),
 			Response.json({ code: 0, data: [{ ...hit, document_id: 2 ** 54 }] }),
 			Response.json({ code: 0, data: [{ ...hit, excerpt: "a".repeat(4097) }] }),
 			Response.json({ code: 0, data: [{ ...hit, excerpt: backendToken }] }),

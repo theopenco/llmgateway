@@ -46,6 +46,7 @@ const requestSchema = z
 	})
 	.strict();
 
+const errors = standardErrorResponses();
 export const vectorSearchRoute = new OpenAPIHono<ServerTypes>();
 
 vectorSearchRoute.openAPIRegistry.registerPath({
@@ -75,7 +76,21 @@ vectorSearchRoute.openAPIRegistry.registerPath({
 				},
 			},
 		},
-		...standardErrorResponses(),
+		...errors,
+		404: {
+			...errors[404],
+			description:
+				"The collection is missing, disabled or not granted to this API key.",
+		},
+		502: {
+			...errors[502],
+			description: "The Milvus request failed or returned invalid results.",
+		},
+		503: {
+			...errors[503],
+			description:
+				"Vector search configuration or credentials are unavailable, or the gateway cannot check the collection quota.",
+		},
 	},
 });
 

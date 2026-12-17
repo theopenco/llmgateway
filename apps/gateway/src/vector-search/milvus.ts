@@ -164,7 +164,9 @@ function projectHits(
 		const result = resultSchema.parse({
 			id: Number.isSafeInteger(id) ? String(id) : id,
 			distance: hit.distance,
-			text: binding.textField ? hit[binding.textField] : undefined,
+			text: binding.textField
+				? (hit[binding.textField] ?? undefined)
+				: undefined,
 		});
 		if (result.id.includes(token) || result.text?.includes(token)) {
 			throw new Error("Unsafe search hit");

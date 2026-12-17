@@ -49,10 +49,10 @@ The default limits (requests per minute, per organization) are:
 
 <Callout type="info">
 	**[Enterprise](https://llmgateway.io/enterprise) organizations are exempt**
-	from these per-organization endpoint limits. The separate [vector
-	search](/features/vector-search) limit of 120 attempts per collection per
-	minute applies on every plan. [Contact us](mailto:contact@llmgateway.io) about
-	enterprise plans.
+	from these per-organization endpoint limits. On every plan, [private vector
+	search](/features/vector-search) allows 120 authorized attempts per collection
+	binding per rolling minute, shared across all its keys. [Contact
+	us](mailto:contact@llmgateway.io) about enterprise plans.
 </Callout>
 
 ### Trust Tiers (account age or spend)
@@ -129,16 +129,17 @@ Dev plans cover text inference only: **chat completions (including the AI SDK pr
 
 ### Enterprise
 
-Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, spend, or top-up limits**. Your request rate is limited only by your credit balance and any upstream provider limits. The only gateway limit that still applies is a greatly elevated [concurrent-request ceiling](#concurrent-request-limits).
+Organizations on the **[Enterprise plan](https://llmgateway.io/enterprise) have no per-organization requests-per-minute, spend, or top-up limits**. Your credit balance, upstream provider limits and a higher [concurrent-request ceiling](#concurrent-request-limits) still apply. The Enterprise exemption does not raise the [private vector search](/features/vector-search) limit.
 
 <Callout type="info">
-	Need unlimited gateway throughput? [Contact us](mailto:contact@llmgateway.io)
-	about an enterprise plan.
+	All keys on a collection binding share 120 authorized search attempts per
+	rolling minute. The 121st attempt returns `429` even if you have concurrency
+	slots available. Wait for `Retry-After` before retrying.
 </Callout>
 
 ## Concurrent Request Limits
 
-Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, creating or compacting a response, embeddings, moderations, rerank, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface) and batch file uploads. A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes. A [background response](/features/data-retention) holds its own slot until it finishes, after its request has returned. Reading, deleting, or cancelling a stored response never takes a slot, so you can still cancel a background response while your organization is at its limit.
+Separately from the per-minute request limits above, each organization has one fleet-wide budget of **concurrent in-flight requests** across all inference endpoints (chat completions, messages, creating or compacting a response, embeddings, moderations, rerank, private vector search, Decisions, System One, search, OCR, images, speech, transcriptions, videos, and the AI SDK surface) and batch file uploads. A slot is held for a request's full lifetime — including the entire duration of a streamed response — and freed when the response finishes or the connection closes. A [background response](/features/data-retention) holds its own slot until it finishes, after its request has returned. Reading, deleting, or cancelling a stored response never takes a slot, so you can still cancel a background response while your organization is at its limit.
 
 This bounds what a per-minute limit cannot: long-running requests. Six hundred requests per minute that each stream for two minutes hold 1,200 connections open; the concurrency budget is what keeps that pile-up from exhausting shared gateway capacity.
 
