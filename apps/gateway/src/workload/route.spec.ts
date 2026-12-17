@@ -21,7 +21,10 @@ import { waitForLogs } from "@/test-utils/test-helpers.js";
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
-import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import {
+	getApiKeyHashSecret,
+	hashApiKeyForStorage,
+} from "@llmgateway/shared/api-key-hash";
 
 import type { JWK, JWTPayload } from "jose";
 
@@ -40,6 +43,7 @@ const headers = {
 	"X-Client-Ip": trustedIp,
 };
 const env = "GATEWAY_WORKLOAD_OIDC_BINDINGS";
+const hashEnv = "GATEWAY_API_KEY_HASH_SECRET";
 let signingKey: CryptoKey;
 
 function assertion(
@@ -151,13 +155,72 @@ describe("workload identity exchange", () => {
 		});
 	});
 
+	test("resolves and revokes older grants across rotation and rollback", async () => {
+		const previous = getApiKeyHashSecret();
+		const jwt = await assertion();
+		const response = await exchange(jwt);
+		expect(response.status).toBe(200);
+		const { access_token } = (await response.json()) as {
+			access_token: string;
+		};
+		vi.stubEnv(hashEnv, `${randomUUID()},${previous}`);
+		expect((await exchange(jwt)).status).toBe(401);
+		expect((await chat(access_token)).status).toBe(200);
+		const revoked = await app.request("/v1/workload/revoke", {
+			method: "POST",
+			headers: { Authorization: `Bearer ${access_token}` },
+		});
+		expect(revoked.status).toBe(204);
+		vi.stubEnv(hashEnv, previous);
+		expect((await chat(access_token)).status).toBe(401);
+		expect((await exchange(jwt)).status).toBe(401);
+	});
+
+	test("claims an assertion once across concurrent exchanges with overlapping keyrings", async () => {
+		const previous = getApiKeyHashSecret();
+		const jwt = await assertion();
+		vi.stubEnv(hashEnv, `${randomUUID()},${previous}`);
+		const evaluate = redisClient.eval.bind(redisClient);
+		vi.spyOn(redisClient, "eval").mockImplementation((...args) => {
+			if (String(args[2]).startsWith("workload:used:")) {
+				vi.stubEnv(hashEnv, previous);
+			}
+			return evaluate(...args);
+		});
+		const responses = await Promise.all([exchange(jwt), exchange(jwt)]);
+		expect(responses.map((r) => r.status).sort()).toEqual([200, 401]);
+		expect((await exchange(jwt)).status).toBe(401);
+	});
+
+	test("rechecks the remaining grant lifetime after Redis acknowledges issuance", async () => {
+		const now = Math.floor(Date.now() / 1000);
+		vi.useFakeTimers({ toFake: ["Date"], now: now * 1000 });
+		try {
+			const evaluate = redisClient.eval.bind(redisClient);
+			vi.spyOn(redisClient, "eval").mockImplementation(async (...args) => {
+				const result = await evaluate(...args);
+				if (String(args[2]).startsWith("workload:used:")) {
+					vi.setSystemTime(Date.now() + 5000);
+				}
+				return result;
+			});
+			const expired = await exchange(await assertion({ exp: now + 5 }));
+			expect(expired.status).toBe(401);
+			expect(await expired.json()).not.toHaveProperty("access_token");
+			expect((await mint()).expires_in).toBe(895);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	test("leaves the same assertion usable if Redis rejects the grant write", async () => {
+		vi.stubEnv(hashEnv, `${randomUUID()},${getApiKeyHashSecret()}`);
 		const jwt = await assertion();
 		const evaluate = redisClient.eval.bind(redisClient);
 		const fault = vi
 			.spyOn(redisClient, "eval")
 			.mockImplementation((...args) => {
-				// Force the second SET to fail in Redis with an invalid grant TTL.
+				// Force the grant write to fail after all replay claims.
 				if (String(args[2]).startsWith("workload:used:")) {
 					args[args.length - 1] = "0";
 				}
@@ -243,7 +306,8 @@ describe("workload identity exchange", () => {
 
 	test("uses the existing scoped key and bills actual provider usage", async () => {
 		const grant = await mint();
-		expect(grant.expires_in).toBe(900);
+		expect(grant.expires_in).toBeGreaterThan(0);
+		expect(grant.expires_in).toBeLessThanOrEqual(900);
 		const response = await chat(grant.access_token);
 		expect(response.status, await response.clone().text()).toBe(200);
 		const { usage } = (await response.json()) as {
@@ -297,6 +361,18 @@ describe("workload identity exchange", () => {
 			expect(openAIErrorSchema.safeParse(JSON.parse(body)).success).toBe(true);
 		}
 		expect(network).not.toHaveBeenCalled();
+	});
+
+	test("limits binding configuration to 128 KiB of UTF-8", async () => {
+		const subject = "é";
+		const config = JSON.stringify([{ ...binding, subject }]);
+		const limit = 128 * 1024;
+		const exact = config + " ".repeat(limit - Buffer.byteLength(config));
+		const jwt = await assertion({ sub: subject });
+		vi.stubEnv(env, exact + " ");
+		expect((await exchange(jwt)).status).toBe(401);
+		vi.stubEnv(env, exact);
+		expect((await exchange(jwt)).status).toBe(200);
 	});
 
 	test("is opt-in, bounds the request, and rejects ambiguous and cross-project bindings", async () => {

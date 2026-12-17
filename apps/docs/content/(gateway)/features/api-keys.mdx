@@ -75,10 +75,19 @@ This is off by default. There is no issuer discovery or remote key lookup.
 
 Use a dedicated audience. Each binding ID and each issuer/subject/audience
 combination must be unique. Pin up to 16 public RS256 keys per binding and
-update the set before issuer rotation. Configuration accepts up to 64 bindings
-and 128 KiB. Invalid configuration disables exchange. Replicas must share the
-gateway hash secret and a non-sharded Redis instance with eviction disabled.
+update the set before issuer rotation. Changing the JWKS, even adding a key,
+invalidates existing grants for that binding on updated replicas. Coordinate
+updates across replicas, then obtain fresh ID tokens and exchange them again.
+Configuration accepts up to 64 bindings and 128 KiB of UTF-8. Invalid
+configuration disables exchange.
+
+Replicas must share a non-sharded Redis instance with eviction disabled.
 Configure `CLIENT_IP_HEADER` to a header your trusted proxy overwrites.
+When rotating `GATEWAY_API_KEY_HASH_SECRET`, include both secrets on every
+replica before switching the first (current) entry. Keep both during rollback
+so every replica can resolve and revoke grants. Retain the previous secret
+for at least an hour after the last replica switches to cover outstanding ID
+tokens, and longer if other gateway credentials still depend on it.
 
 ### Exchange and use a token
 
@@ -102,8 +111,8 @@ const { access_token, expires_in } = await response.json();
 const headers = { Authorization: `Bearer ${access_token}` };
 ```
 
-Each ID token can be exchanged once. If the gateway stores the grant but the
-response is lost, request a new ID token. Retrying a completed exchange never
+Each ID token can be exchanged once. If the response is lost or the grant
+expires during storage (`401`), request a new ID token. Retrying a completed exchange never
 returns its bearer token. `expires_in` is in seconds, at most 900 and never
 beyond the assertion or key expiration. Exchange allows 60 attempts per client
 IP per minute.

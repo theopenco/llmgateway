@@ -12,7 +12,7 @@ import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { and, db, eq, tables } from "@llmgateway/db";
-import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
+import { getApiKeyFingerprints } from "@llmgateway/shared/api-key-hash";
 import { isIpAllowedByIamRules } from "@llmgateway/shared/client-ip";
 
 import { WORKLOAD_TOKEN_PREFIX } from "./context.js";
@@ -26,13 +26,19 @@ export const MAX_TTL = 15 * 60;
 
 // Redis scripts serialize exchanges but don't roll back failed commands.
 const ISSUE_GRANT = `
-if not redis.call('SET', KEYS[1], '1', 'EX', ARGV[1], 'NX') then
-  return 0
-end
-local saved = redis.pcall('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
-if saved.err then
-  redis.call('DEL', KEYS[1])
-  return saved
+for i, key in ipairs(KEYS) do
+  local saved
+  if i == #KEYS then
+    saved = redis.pcall('SET', key, ARGV[2], 'EX', ARGV[3])
+  else
+    saved = redis.pcall('SET', key, '1', 'EX', ARGV[1], 'NX')
+  end
+  if not saved or saved.err then
+    for j = 1, i - 1 do
+      redis.call('DEL', KEYS[j])
+    end
+    return saved or 0
+  end
 end
 return 1
 `;
@@ -43,8 +49,9 @@ const grantSchema = z.strictObject({
 	proof: z.string(),
 });
 
-function redisKey(token: string) {
-	return `workload:grant:${getApiKeyFingerprint(`workload:grant:${token}`)}`;
+function redisKeys(kind: "used" | "grant", value: string) {
+	const prefix = `workload:${kind}:`;
+	return getApiKeyFingerprints(prefix + value).map((hash) => prefix + hash);
 }
 
 export function isWorkloadToken(token: string): boolean {
@@ -117,13 +124,13 @@ async function resolvePrincipal(binding: WorkloadBinding) {
 
 type Principal = NonNullable<Awaited<ReturnType<typeof resolvePrincipal>>>;
 
-function grantProof(
+function grantProofs(
 	binding: WorkloadBinding,
 	principal: Principal,
 	token: string,
 	expiresAt: number,
 ) {
-	return getApiKeyFingerprint(
+	return getApiKeyFingerprints(
 		`workload:proof:${JSON.stringify([binding, principal.organizationId, principal.key.createdBy, principal.key.tokenHash, token, expiresAt])}`,
 	);
 }
@@ -175,24 +182,26 @@ export async function exchangeAssertion(
 	const grant = {
 		bindingId,
 		expiresAt,
-		proof: grantProof(binding, principal, token, expiresAt),
+		proof: grantProofs(binding, principal, token, expiresAt)[0],
 	};
+	const claims = new Set(redisKeys("used", signedInput));
 	const issued = await redisClient.eval(
 		ISSUE_GRANT,
-		2,
-		`workload:used:${getApiKeyFingerprint(`workload:used:${signedInput}`)}`,
-		redisKey(token),
+		claims.size + 1,
+		...claims,
+		redisKeys("grant", token)[0],
 		exp - now,
 		JSON.stringify(grant),
 		expiresAt - now,
 	);
-	if (issued !== 1) {
+	const remaining = expiresAt - Math.max(now, Math.floor(Date.now() / 1000));
+	if (issued !== 1 || remaining <= 0) {
 		return undefined;
 	}
 	return {
 		access_token: token,
 		token_type: "Bearer",
-		expires_in: expiresAt - now,
+		expires_in: remaining,
 	};
 }
 
@@ -200,7 +209,9 @@ export async function resolveGrant(token: string) {
 	if (!isWorkloadToken(token) || !process.env.GATEWAY_WORKLOAD_OIDC_BINDINGS) {
 		return undefined;
 	}
-	const value = await redisClient.get(redisKey(token));
+	const values = await redisClient.mget(...redisKeys("grant", token));
+	const index = values.findIndex((value) => value !== null);
+	const value = values[index];
 	if (!value) {
 		return undefined;
 	}
@@ -212,7 +223,7 @@ export async function resolveGrant(token: string) {
 	const principal = await resolvePrincipal(binding);
 	if (
 		!principal ||
-		proof !== grantProof(binding, principal, token, expiresAt)
+		proof !== grantProofs(binding, principal, token, expiresAt)[index]
 	) {
 		return undefined;
 	}
@@ -231,5 +242,5 @@ export async function resolveGrant(token: string) {
 }
 
 export async function revokeGrant(token: string) {
-	await redisClient.del(redisKey(token));
+	await redisClient.del(...redisKeys("grant", token));
 }

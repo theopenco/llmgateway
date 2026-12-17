@@ -35,7 +35,7 @@ export type WorkloadBinding = z.infer<typeof bindingSchema>;
 
 export function findBinding(id: string): WorkloadBinding | undefined {
 	const config = process.env.GATEWAY_WORKLOAD_OIDC_BINDINGS;
-	if (!config || config.length > 128 * 1024) {
+	if (!config || Buffer.byteLength(config, "utf8") > 128 * 1024) {
 		return undefined;
 	}
 	let raw: unknown;
