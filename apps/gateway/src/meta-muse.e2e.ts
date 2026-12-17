@@ -113,8 +113,7 @@ function submissions(path: string) {
 	return upstreamCalls.filter((c) => c.method === "POST" && c.path === path);
 }
 
-async function waitForSettledVideo(id: string) {
-	const pollTimeoutMs = 10 * 60_000;
+async function waitForSettledVideo(id: string, pollTimeoutMs = 10 * 60_000) {
 	const deadline = Date.now() + pollTimeoutMs;
 	while (Date.now() < deadline) {
 		await processPendingVideoJobs();
@@ -132,7 +131,7 @@ async function waitForSettledVideo(id: string) {
 		}
 		await setTimeout(5_000);
 	}
-	throw new Error("Video job did not settle within 10 minutes");
+	throw new Error(`Video job did not settle within ${pollTimeoutMs} ms`);
 }
 
 describe("e2e Meta Muse", { concurrent: false }, () => {
@@ -313,6 +312,7 @@ describe("e2e Meta Muse", { concurrent: false }, () => {
 			{ timeout: 11 * 60_000, retry: 0 },
 			async () => {
 				// Refused jobs are not billed, so a resubmission costs nothing.
+				// Meta refuses within seconds, so three attempts fit the test timeout.
 				for (let attempt = 1; attempt <= 3; attempt++) {
 					upstreamCalls = [];
 					const requestId = generateTestRequestId();
@@ -329,7 +329,7 @@ describe("e2e Meta Muse", { concurrent: false }, () => {
 					expect(submit?.status).toBe(200);
 					expect(submit?.body).not.toHaveProperty("safety_identifier");
 
-					const job = await waitForSettledVideo(created.id);
+					const job = await waitForSettledVideo(created.id, 3 * 60_000);
 					expect(job.status).toBe("failed");
 					expect(Number(job.cost ?? 0)).toBe(0);
 					const log = await waitForLogByRequestId(requestId);
