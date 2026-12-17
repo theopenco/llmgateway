@@ -137,16 +137,61 @@ describe("Meta Muse Image 2 on the Images API", () => {
 
 		expect(requests).toHaveLength(1);
 		expect(requests[0].path).toBe("/v1/images/edits");
-		expect(requests[0].body).toMatchObject({
+		expect(requests[0].body).toEqual({
 			model: "muse-image-2.0",
+			prompt:
+				"Edit the provided image(s) based on the following description: The woman from @Image1 at the cafe in @Image2",
 			images: [{ image_url: INPUT_IMAGE }, { image_url: INPUT_IMAGE }],
 		});
-		expect(requests[0].body.prompt).toContain(
-			"The woman from @Image1 at the cafe in @Image2",
-		);
 
 		const log = await waitForLogByRequestId(requestId);
 		expect(Number(log.cost)).toBeCloseTo(0.01, 9);
+	});
+
+	test("sends the edit output format as a field, never as prompt text", async () => {
+		const res = await post("/v1/images/edits", randomUUID(), {
+			prompt: "Make it night",
+			images: [{ image_url: INPUT_IMAGE }],
+			output_format: "png",
+			output_compression: 80,
+		});
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		// Meta returned WebP here; the response reports what was delivered.
+		expect(json.output_format).toBe("webp");
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0].body).toEqual({
+			model: "muse-image-2.0",
+			prompt:
+				"Edit the provided image(s) based on the following description: Make it night",
+			images: [{ image_url: INPUT_IMAGE }],
+			output_format: "png",
+		});
+	});
+
+	test("keeps the output format hint for Muse Image 1 on the Responses API", async () => {
+		upstream = () =>
+			Response.json({
+				id: "resp_muse",
+				status: "completed",
+				created_at: 1797465600,
+				output: [{ type: "image_generation_call", result: WEBP_B64 }],
+				usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+			});
+		const res = await post("/v1/images/edits", randomUUID(), {
+			model: "meta/muse-image-1.0",
+			prompt: "Make it night",
+			images: [{ image_url: INPUT_IMAGE }],
+			output_format: "png",
+		});
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0].path).toBe("/v1/responses");
+		expect(requests[0].body).not.toHaveProperty("output_format");
+		expect(JSON.stringify(requests[0].body)).toContain("Output format: png.");
 	});
 
 	test("rejects more than 10 input images before calling Meta", async () => {
