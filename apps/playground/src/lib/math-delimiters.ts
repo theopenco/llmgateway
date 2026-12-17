@@ -10,6 +10,9 @@ const WHITESPACE = /\s/;
 const ALPHANUMERIC = /[A-Za-z0-9]/;
 const INVALID_AFTER_CLOSE = /[\d$]/;
 const CITATION = /^[\s\d,.–-]+$/;
+const INDENTED = /^(?: {4}|\t)/;
+const LIST_CONTEXT = /^(?:[ \t]|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$))/;
+const MAX_LOOKBACK_LINES = 100;
 
 type Closer = ")" | "]";
 
@@ -94,6 +97,67 @@ function fencedCodeEnd(text: string, start: number): number {
 		const close = FENCE_CLOSE.exec(text.slice(lineStart, lineEnd))?.[1];
 		if (close?.[0] === fence[0] && close.length >= fence.length) {
 			return lineEnd;
+		}
+	}
+	return text.length;
+}
+
+function indentedCodeEnd(text: string, start: number): number {
+	let end = lineEndOf(text, start);
+	const line = text.slice(start, end);
+	if (!INDENTED.test(line) || TRAILING_SPACE.test(line)) {
+		return start;
+	}
+	if (start > 0) {
+		const previousStart = lineStartOf(text, start - 1);
+		if (!TRAILING_SPACE.test(text.slice(previousStart, start - 1))) {
+			return start;
+		}
+		let cursor = previousStart;
+		for (let lines = 0; cursor > 0; lines++) {
+			if (lines === MAX_LOOKBACK_LINES) {
+				return start;
+			}
+			const baseStart = lineStartOf(text, cursor - 1);
+			const base = text.slice(baseStart, cursor - 1);
+			if (!TRAILING_SPACE.test(base) && !INDENTED.test(base)) {
+				if (LIST_CONTEXT.test(base)) {
+					return start;
+				}
+				break;
+			}
+			cursor = baseStart;
+		}
+	}
+	while (end < text.length) {
+		const nextEnd = lineEndOf(text, end + 1);
+		const next = text.slice(end + 1, nextEnd);
+		if (!TRAILING_SPACE.test(next) && !INDENTED.test(next)) {
+			break;
+		}
+		end = nextEnd;
+	}
+	return end;
+}
+
+function linkDestinationEnd(text: string, start: number): number {
+	let depth = 0;
+	for (let index = start + 1; index < text.length; index++) {
+		const char = text[index]!;
+		if (WHITESPACE.test(char)) {
+			return index;
+		}
+		if (char === "\\") {
+			if (!WHITESPACE.test(text[index + 1] ?? "")) {
+				index++;
+			}
+		} else if (char === "(") {
+			depth++;
+		} else if (char === ")") {
+			depth--;
+			if (depth === 0) {
+				return index + 1;
+			}
 		}
 	}
 	return text.length;
@@ -262,9 +326,12 @@ function scan(
 	state: ScanState,
 ): number | Conversion {
 	if (index === 0 || text[index - 1] === "\n") {
-		const fenceEnd = fencedCodeEnd(text, index);
-		if (fenceEnd > index) {
-			return fenceEnd;
+		const codeEnd = Math.max(
+			fencedCodeEnd(text, index),
+			indentedCodeEnd(text, index),
+		);
+		if (codeEnd > index) {
+			return codeEnd;
 		}
 	}
 	switch (text[index]) {
@@ -276,6 +343,10 @@ function scan(
 		}
 		case "`":
 			return codeSpanEnd(text, index, state);
+		case "]":
+			return text[index + 1] === "("
+				? linkDestinationEnd(text, index)
+				: index + 1;
 		case "$": {
 			const size = runLength(text, index);
 			if (size > 1) {

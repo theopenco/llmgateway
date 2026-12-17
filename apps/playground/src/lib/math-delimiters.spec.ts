@@ -22,6 +22,11 @@ describe("normalizeMathDelimiters", () => {
 		[String.raw`then \[x+1\] inline`, "then $$x+1$$ inline"],
 		[String.raw`\(a\)\(b\)`, "$$a$$ $$b$$"],
 		[String.raw`\(p\)$5`, "$$p$$ $5"],
+		["- Item\n\n    with $x$", "- Item\n\n    with $$x$$"],
+		[
+			"[see $x$](https://example.com/$a$) and $y$",
+			"[see $$x$$](https://example.com/$a$) and $$y$$",
+		],
 	])("converts inline math %j", (input, expected) => {
 		expect(normalizeMathDelimiters(input)).toBe(expected);
 	});
@@ -57,6 +62,8 @@ describe("normalizeMathDelimiters", () => {
 		"```bash\necho $a$\n```",
 		"~~~\n" + String.raw`\(x\)` + "\n~~~",
 		"```tex\n$x$",
+		"Run this:\n\n    echo $HOME$\n\n    printf $a$",
+		"[docs](https://example.com/a_(b)/$x$)",
 		"PID is $$.\n```bash\necho $$\nprintf '$a$b'\n```",
 		"Inline $$a+b$$ and\n\n$$\nE = mc^2\n$$",
 		"$$\n\\text{open } $x$",
