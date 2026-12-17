@@ -79,6 +79,7 @@ import {
 	prepareProviderKeyReservation,
 } from "@/lib/provider-key-rate-limit.js";
 import { getProviderMetricsForRouting } from "@/lib/provider-metrics-for-routing.js";
+import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
 import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import { getNoFallbackRoutingMetadata } from "@/lib/routing-metadata.js";
@@ -5430,6 +5431,17 @@ function toDataUrl(image: ProcessedVideoImageInput): string {
 	return `data:${image.mimeType};base64,${image.bytesBase64Encoded}`;
 }
 
+// Muse Video is the only video submission that carries the organization's
+// identifier upstream.
+function sendsOrganizationSafetyIdentifier(
+	providerContext: ProviderContext,
+): boolean {
+	return (
+		providerContext.providerId === "meta" &&
+		providerContext.forwardsSafetyIdentifier === true
+	);
+}
+
 // Muse Video takes duration/ratio (it 400s on seconds/size) and always renders audio.
 async function createMetaVideoJob(
 	providerContext: ProviderContext,
@@ -5451,7 +5463,7 @@ async function createMetaVideoJob(
 		duration: durationSeconds,
 		ratio: getClosestVideoRatio(videoSize.width, videoSize.height),
 		resolution: videoSize.resolution,
-		...(providerContext.forwardsSafetyIdentifier && {
+		...(sendsOrganizationSafetyIdentifier(providerContext) && {
 			safety_identifier: organizationSafetyIdentifier,
 		}),
 	};
@@ -7126,6 +7138,19 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				const blockedSafetyIdentifier =
 					error instanceof HTTPException &&
 					error.cause === SAFETY_IDENTIFIER_BLOCKED_CODE;
+				if (blockedSafetyIdentifier) {
+					reportBlockedSafetyIdentifier({
+						organizationId: organization.id,
+						projectId: project.id,
+						apiKeyId: apiKey.id,
+						requestId,
+						usedProvider: selectedProviderContext.providerId,
+						usedModel: selectedUpstreamModelName,
+						sentSafetyIdentifier: sendsOrganizationSafetyIdentifier(
+							selectedProviderContext,
+						),
+					});
+				}
 				const retryErrorType =
 					statusCode === 0
 						? "network_error"

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { processPendingVideoJobs } from "worker";
 
 import { app } from "@/app.js";
+import { waitForPendingWork } from "@/lib/pending-work.js";
+import { resetBlockedSafetyIdentifierReports } from "@/lib/report-blocked-safety-identifier.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { getOrganizationSafetyIdentifier } from "@/test-utils/test-helpers.js";
 
@@ -18,6 +20,7 @@ describe("Meta Muse Video 2 safety handling", () => {
 		body: Record<string, unknown>;
 	}>;
 	let jobStatus: Record<string, unknown>;
+	let createResponse: () => Response;
 
 	const queuedJob = {
 		type: "video",
@@ -34,6 +37,8 @@ describe("Meta Muse Video 2 safety handling", () => {
 	beforeEach(async () => {
 		requests = [];
 		jobStatus = { ...queuedJob, status: "completed", progress: 100 };
+		createResponse = () => Response.json(queuedJob);
+		resetBlockedSafetyIdentifierReports();
 		await db.insert(tables.apiKey).values({
 			id: "meta-video-token",
 			...hashApiKeyForStorage("meta-video-token"),
@@ -59,17 +64,19 @@ describe("Meta Muse Video 2 safety handling", () => {
 					? (JSON.parse(String(init.body)) as Record<string, unknown>)
 					: {},
 			});
-			return Response.json(method === "POST" ? queuedJob : jobStatus);
+			return method === "POST" ? createResponse() : Response.json(jobStatus);
 		});
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		// Detached review writes must land before the harness reseeds.
+		expect(await waitForPendingWork(5000)).toBe(0);
 		vi.unstubAllEnvs();
 		vi.restoreAllMocks();
 	});
 
-	async function create() {
-		const response = await app.request("/v1/videos", {
+	async function submit() {
+		return await app.request("/v1/videos", {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
@@ -82,8 +89,25 @@ describe("Meta Muse Video 2 safety handling", () => {
 				seconds: 10,
 			}),
 		});
+	}
+
+	async function create() {
+		const response = await submit();
 		expect(response.status, await response.clone().text()).toBe(200);
 		return (await response.json()) as { id: string };
+	}
+
+	function blockIdentifier() {
+		createResponse = () =>
+			Response.json(
+				{
+					error: {
+						code: "safety_identifier_blocked",
+						message: "This safety identifier has been blocked.",
+					},
+				},
+				{ status: 403 },
+			);
 	}
 
 	async function useByokKey() {
@@ -120,6 +144,42 @@ describe("Meta Muse Video 2 safety handling", () => {
 		expect(requests).toHaveLength(1);
 		expect(requests[0].authorization).toBe("Bearer meta-byok-key");
 		expect(requests[0].body).not.toHaveProperty("safety_identifier");
+	});
+
+	test("opens a review case when Meta blocks the forwarded identifier", async () => {
+		await harness.setProjectMode("credits");
+		vi.stubEnv("LLM_META_API_KEY", "meta-platform-key");
+		blockIdentifier();
+
+		const response = await submit();
+		await waitForPendingWork(5000);
+
+		expect(response.status).toBe(403);
+		expect(requests).toHaveLength(1);
+		const cases = await db.select().from(tables.childSafetyReviewCase);
+		expect(cases).toHaveLength(1);
+		expect(cases[0]).toMatchObject({
+			organizationId: "org-id",
+			status: "open",
+		});
+		expect(await db.select().from(tables.childSafetyReviewHit)).toEqual([
+			expect.objectContaining({
+				caseId: cases[0].id,
+				source: "provider_safety_identifier",
+				provider: "meta",
+			}),
+		]);
+	});
+
+	test("opens no review case when a BYOK key is blocked", async () => {
+		await useByokKey();
+		blockIdentifier();
+
+		const response = await submit();
+		await waitForPendingWork(5000);
+
+		expect(response.status).toBe(403);
+		expect(await db.select().from(tables.childSafetyReviewCase)).toEqual([]);
 	});
 
 	test("logs a job Meta's content policy blocked as an unbilled content filter", async () => {
