@@ -1,0 +1,236 @@
+[
+	{
+		"id": "01",
+		"title": "Before the blink",
+		"start": "00:00",
+		"end": "00:18",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 18,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–2s: Begin mid-swing. At curb height a fist enters from the right and stops a finger’s width from a still face. 2–6s: Orbit on the far side of the halted punch. The eyes follow it, the head never moves. 6–12s: A pressure wave flattens the puddle and ripples the shutters behind them. 12–18s: Snap back wide as the street peels up from a painted crossing. A late clap and a bicycle bell.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "02",
+		"title": "Wrong side of the glass",
+		"start": "00:18",
+		"end": "00:30",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 12,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–3s: Track beside two rivals moving up a glass office facade. 3–7s: Cut inside. The room is perfectly still. Both figures streak across the far window in reflection. 7–12s: A seam runs across the glass after they pass. Paper shoots toward it. Drop the sound to a fluorescent hum on the interior cut.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "03",
+		"title": "Blind corner",
+		"start": "00:30",
+		"end": "00:46",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 16,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: Match a white sheet of paper to a lane marking under an overpass. 4–9s: Pan beside the charge. Hide the two bodies behind the nearest pillar for three frames. 9–13s: Reveal that they have changed places. 13–16s: Lock on a palm stopping the next blow. Two pairs of footsteps stop on different beats.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "04",
+		"title": "The first tell",
+		"start": "00:46",
+		"end": "00:56",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 10,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–3s: An extreme close-up of the two faces on opposite sides of the raised palm. 3–6s: The smiling fighter tries to pull away. The hand stays fixed. 6–10s: Tilt down. Pebbles and a single metal washer are falling up. Let the washer ring twice.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "05",
+		"title": "No ground",
+		"start": "00:56",
+		"end": "01:10",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 14,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: Roll with a fighter landing upside down beneath the overpass. 4–8s: Rotate the horizon until the city is above both of them. 8–14s: The camera pulls back. A whole empty intersection lifts free. Dust hangs below the slab like a waterfall. Let the traffic signal click in empty air.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "06",
+		"title": "First change",
+		"start": "01:10",
+		"end": "01:30",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 20,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: A loose thread on the still fighter’s cuff freezes horizontally. 4–9s: Black and crimson ribbons of pressure curl inward, compressing to a thin dark contour. 9–13s: Hold a recognizable profile. The eyes open as the new outline settles. 13–20s: The suspended intersection splits around the figure, revealing a straight corridor through the broken city. A low tone cuts off sharply.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "07",
+		"title": "Falling sideways",
+		"start": "01:30",
+		"end": "01:52",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 22,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: A rival darts into the corridor. 4–10s: Race the camera along the windows of an empty bus spinning through the air. Let the figures cross an opening one at a time. 10–16s: The bus turns edge on, revealing towers tilting away on both sides. 16–22s: A flat palm turns the fall into a sideways sprint. Wind shifts from left to right.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "08",
+		"title": "Second change",
+		"start": "01:52",
+		"end": "02:10",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 18,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: The other fighter plants a foot on a falling slab. It bends far past breaking. 4–9s: White light races up the outline in two uneven pulses. Keep the eyes clear against the glow. 9–14s: The new bright silhouette hangs weightless, laughing as the slab curls below. 14–18s: Release the bend. The fighter springs upward past camera. Fit the launch between two bass beats.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "09",
+		"title": "Break the ceiling",
+		"start": "02:10",
+		"end": "02:26",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 16,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: Follow a dark streak and a white one climbing through a corkscrew of windows and asphalt. 4–9s: Drop to a fixed street-level view. Two tiny streaks cut a hole in the cloud deck. 9–13s: Burst through the opening behind them. 13–16s: Steady the horizon and leave open blue sky between their silhouettes. Let the city sound fall away.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "10",
+		"title": "Hold the stare",
+		"start": "02:26",
+		"end": "02:38",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 12,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–3s: Above the clouds, keep both fighters tiny. They collide once. A white ring races outward. 3–7s: Hold the horizon. A broken district rises into the sky behind them. 7–9s: Rush toward the fighter on the right as the smile fades. 9–12s: Hold on the serious face. No cut, no zoom. Only wind in the fabric. Drop the impact sounds.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "11",
+		"title": "A step out of time",
+		"start": "02:38",
+		"end": "02:53",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 15,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–3s: Start on the same eyes. A spinning washer passes through their reflection. 3–7s: The fighter pivots half a step before the rival appears behind him. 7–12s: Both vanish beyond the right edge. Hold on empty sky until the shock front arrives. 12–15s: The washer snaps back the other way. One clean metallic ping.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "12",
+		"title": "Cloud corridor",
+		"start": "02:53",
+		"end": "03:13",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 20,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: The two figures skim a sunlit cloud bank. 4–10s: Track sideways through deep blue shadow, dark silhouette leading. 10–15s: Cut straight overhead. Their wakes draw a double helix around a floating rooftop. 15–20s: The bright fighter banks late, using the rooftop as a spring. The older wake tears in two. Sound rushes away under the bank.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "13",
+		"title": "One bad landing",
+		"start": "03:13",
+		"end": "03:27",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 14,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: Drop with the dark figure onto a sloping roof above the clouds. 4–9s: The roof breaks away under the landing but the feet do not move. 9–14s: Swing under that roof. The falling blocks are headed toward their starting intersection. Match the shape of the crossing. A dull structural groan replaces the wind.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "14",
+		"title": "The choice",
+		"start": "03:27",
+		"end": "03:49",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 22,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–5s: Both rivals launch at once, parallel to the falling avenue. 5–10s: A tight shot shows both looking past one another. 10–16s: The dark figure abandons the attack to catch a tilted neighborhood in a field of still air. 16–22s: The bright fighter overshoots, sees the strain and turns sharply back. Follow only the eyes during the turn. No dialogue.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "15",
+		"title": "Opposite sides",
+		"start": "03:49",
+		"end": "04:03",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 14,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: The bright fighter lands on the opposite edge of the avenue. 4–9s: Compress the entire slab like a spring, keeping the buildings upright. 9–14s: The dark figure steadies the center. For the first time their shadows move together. One long intake of breath.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "16",
+		"title": "The last exchange",
+		"start": "04:03",
+		"end": "04:19",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 16,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–5s: Break the shared silhouette into two opposing arcs above the empty district. 5–9s: Follow the turn of a shoulder, not the fist. 9–12s: Two frames of white at contact, then a black contour drawing and a full-color wide. 12–16s: Both figures hang in place as the clouds bend outward. Delay the sound until the wide.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "17",
+		"title": "The long way down",
+		"start": "04:19",
+		"end": "04:40",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 21,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–4s: Pull back through a ring-shaped clearing in the clouds. 4–10s: Let the city sink into its own outline as two tiny specks fall past it. 10–15s: Cut to the office window from the opening. The same paper drifts back to a desk. 15–21s: A single aftershock rocks a glass of water. Return the fluorescent hum.",
+			"draft": true,
+			"size": "848x480"
+		}
+	},
+	{
+		"id": "18",
+		"title": "One inch",
+		"start": "04:40",
+		"end": "05:00",
+		"request": {
+			"model": "atlascloud/kling-v4-5-preview",
+			"seconds": 20,
+			"prompt": "Hand-drawn anime fight, sharp ink shadows, expressive faces, clear screen direction. Keep the same two rivals throughout. No captions, logos, dialogue or music.\n0–5s: Back at the original curb, both fighters touch down on opposite sides. Their transformed outlines settle back to normal. 5–10s: Recreate the first composition with the fist halted an inch away. 10–14s: This time the other fighter taps the knuckles instead of blocking. 14–20s: The metal washer finally lands. Hold the empty crossing as both walk out on opposite sides. End on the bicycle bell.",
+			"draft": true,
+			"size": "848x480"
+		}
+	}
+]

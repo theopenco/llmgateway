@@ -98,9 +98,23 @@ export const MAX_TYPESAFE_TOTAL_IMAGE_MB =
 
 const BYTES_PER_MB = 1024 * 1024;
 
-function unsupportedImageFormat(mimeType: string): HTTPException {
+function unsupportedImageFormat(
+	mimeType: string,
+	formats: Record<string, string> = TYPESAFE_IMAGE_FORMATS,
+): HTTPException {
+	const names = [...new Set(Object.values(formats))].map((format) =>
+		format === "jpg"
+			? "JPEG"
+			: format === "webp"
+				? "WebP"
+				: format.toUpperCase(),
+	);
+	const list =
+		names.length > 1
+			? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+			: names[0];
 	return badRequest(
-		`This decision model accepts PNG and JPEG images only, not ${mimeType || "an untyped image"}.`,
+		`This decision model accepts ${list} images only, not ${mimeType || "an untyped image"}.`,
 	);
 }
 
@@ -144,15 +158,29 @@ function newImageRef(): string {
 
 /** `otherImages` counts images already in the request, such as caller assets. */
 function checkTypeSafeImageUrls(urls: string[], otherImages = 0): void {
-	if (urls.length > 0 && urls.length + otherImages > MAX_TYPESAFE_IMAGES) {
+	checkImageUrls(
+		urls,
+		MAX_TYPESAFE_IMAGES,
+		TYPESAFE_IMAGE_FORMATS,
+		otherImages,
+	);
+}
+
+function checkImageUrls(
+	urls: string[],
+	maxImages: number,
+	formats: Record<string, string>,
+	otherImages = 0,
+): void {
+	if (urls.length > 0 && urls.length + otherImages > maxImages) {
 		throw badRequest(
-			`This decision model accepts at most ${MAX_TYPESAFE_IMAGES} images per request.`,
+			`This decision model accepts at most ${maxImages} images per request.`,
 		);
 	}
 	for (const url of urls) {
 		const mediaType = /^data:([^;,]*)/i.exec(url)?.[1]?.toLowerCase();
-		if (mediaType !== undefined && !TYPESAFE_IMAGE_FORMATS[mediaType]) {
-			throw unsupportedImageFormat(mediaType);
+		if (mediaType !== undefined && !formats[mediaType]) {
+			throw unsupportedImageFormat(mediaType, formats);
 		}
 	}
 }
@@ -168,7 +196,34 @@ export async function loadTypeSafeAssets(
 	usedBase64MB = 0,
 ): Promise<Record<string, TypeSafeImageAsset>> {
 	const assets: Record<string, TypeSafeImageAsset> = {};
-	for (const [index, url] of plan.urls.entries()) {
+	const images = await loadDecisionImages(
+		plan.urls,
+		loadImage,
+		TYPESAFE_IMAGE_FORMATS,
+		usedBase64MB,
+	);
+	for (const [index, { data, mimeType }] of images.entries()) {
+		assets[plan.refs[index]] = {
+			type: "image",
+			format: TYPESAFE_IMAGE_FORMATS[mimeType.toLowerCase()],
+			data_base64: data,
+		};
+	}
+	return assets;
+}
+
+/**
+ * Loads images one at a time, each limited to what is left of the request's
+ * base64 budget, so the budget also caps the memory a request holds.
+ */
+async function loadDecisionImages(
+	urls: string[],
+	loadImage: DecisionImageLoader,
+	formats: Record<string, string>,
+	usedBase64MB = 0,
+): Promise<{ data: string; mimeType: string }[]> {
+	const images: { data: string; mimeType: string }[] = [];
+	for (const url of urls) {
 		const remainingBase64MB = MAX_TYPESAFE_IMAGE_BASE64_MB - usedBase64MB;
 		const remainingMB = remainingBase64MB / BASE64_PER_DECODED_BYTE;
 		// One decimal keeps size errors readable ("the 6.2MB limit").
@@ -179,15 +234,14 @@ export async function loadTypeSafeAssets(
 				`Images in one request may total at most ${MAX_TYPESAFE_TOTAL_IMAGE_MB}MB.`,
 			);
 		}
-		const { data, mimeType } = await loadImage(url, limitMB);
-		const format = TYPESAFE_IMAGE_FORMATS[mimeType.toLowerCase()];
-		if (!format) {
-			throw unsupportedImageFormat(mimeType);
+		const image = await loadImage(url, limitMB);
+		if (!formats[image.mimeType.toLowerCase()]) {
+			throw unsupportedImageFormat(image.mimeType, formats);
 		}
-		usedBase64MB += data.length / BYTES_PER_MB;
-		assets[plan.refs[index]] = { type: "image", format, data_base64: data };
+		usedBase64MB += image.data.length / BYTES_PER_MB;
+		images.push(image);
 	}
-	return assets;
+	return images;
 }
 
 /** Header that raises Jev's context from 64k to 262k tokens per request. */
@@ -412,8 +466,19 @@ export function toTypeSafeRequest(
 			`Expected ${imageCount} image references, got ${imageRefs.length}`,
 		);
 	}
+	return {
+		model: upstreamModel,
+		state: inputToState(request.input, imageRefs),
+		questions: toSystemOneQuestions(request.questions),
+	};
+}
+
+/** System One questions keyed by `questionKeys`. */
+function toSystemOneQuestions(
+	questions: DecisionQuestion[],
+): Record<string, unknown> {
 	if (
-		request.questions.some(
+		questions.some(
 			(q) =>
 				q.type === "score" && q.levels.length > MAX_SYSTEM_ONE_SCORE_LEVELS,
 		)
@@ -422,16 +487,102 @@ export function toTypeSafeRequest(
 			`This model accepts at most ${MAX_SYSTEM_ONE_SCORE_LEVELS} score levels per question`,
 		);
 	}
-	const keys = questionKeys(request.questions);
+	const keys = questionKeys(questions);
+	return Object.fromEntries(
+		questions.map((question, index) => [
+			keys[index],
+			toKeyedQuestion(question, "system-one"),
+		]),
+	);
+}
+
+/** Perplexity's per-request image cap on its decision models. */
+export const MAX_PERPLEXITY_DECISION_IMAGES = 8;
+
+const PERPLEXITY_IMAGE_FORMATS: Record<string, string> = {
+	"image/png": "png",
+	"image/jpeg": "jpg",
+	"image/jpg": "jpg",
+	"image/webp": "webp",
+};
+
+/**
+ * The `input_image` URLs of a Perplexity request, checked without
+ * downloading them.
+ */
+export function planPerplexityImages(input: DecisionInput): string[] {
+	const urls = inputImageUrls(input);
+	checkImageUrls(
+		urls,
+		MAX_PERPLEXITY_DECISION_IMAGES,
+		PERPLEXITY_IMAGE_FORMATS,
+	);
+	return urls;
+}
+
+/**
+ * Loads images as the base64 data URLs Perplexity requires; it rejects
+ * http(s) image URLs.
+ */
+export async function loadPerplexityImages(
+	urls: string[],
+	loadImage: DecisionImageLoader,
+): Promise<string[]> {
+	const images = await loadDecisionImages(
+		urls,
+		loadImage,
+		PERPLEXITY_IMAGE_FORMATS,
+	);
+	return images.map(({ data, mimeType }) => {
+		// `image/jpg` is not a registered type; send the canonical one.
+		const type = mimeType.toLowerCase();
+		return `data:${type === "image/jpg" ? "image/jpeg" : type};base64,${data}`;
+	});
+}
+
+/**
+ * Builds Perplexity's `/v1/decisions` body: System One questions, with
+ * images inline in an array `state` as Chat Completions `image_url` parts,
+ * where System One uses `assets`. `imageUrls` holds one URL per
+ * `input_image` part, in input order.
+ */
+export function toPerplexityDecisionRequest(
+	upstreamModel: string,
+	request: DecisionRequestBody,
+	imageUrls: string[] = inputImageUrls(request.input),
+): Record<string, unknown> {
+	const { input } = request;
+	const imageCount = inputImageUrls(input).length;
+	if (imageUrls.length !== imageCount) {
+		throw new Error(
+			`Expected ${imageCount} image URLs, got ${imageUrls.length}`,
+		);
+	}
+	let imageIndex = 0;
 	return {
 		model: upstreamModel,
-		state: inputToState(request.input, imageRefs),
-		questions: Object.fromEntries(
-			request.questions.map((question, index) => [
-				keys[index],
-				toKeyedQuestion(question, "system-one"),
-			]),
-		),
+		state:
+			imageCount === 0
+				? inputToState(input, [])
+				: (input as DecisionInputMessage[]).flatMap((message) =>
+						typeof message.content === "string"
+							? [message.content]
+							: message.content.map((part) => {
+									if (part.type === "input_text") {
+										return part.text;
+									}
+									if (part.type === "input_file") {
+										throw badRequest(
+											"This decision model does not accept input_file parts.",
+										);
+									}
+									return {
+										type: "image_url",
+										image_url: { url: imageUrls[imageIndex++] },
+									};
+								}),
+					),
+		questions: toSystemOneQuestions(request.questions),
 	};
 }
 

@@ -1143,6 +1143,28 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 				if (!normalizedResponse.id) {
 					normalizedResponse.id = requestId;
 				}
+				// Cohere returns `document` as { text }; our schema returns the text.
+				if (Array.isArray(normalizedResponse.results)) {
+					normalizedResponse.results = normalizedResponse.results.map(
+						(item: Record<string, unknown>) => {
+							const doc = item?.document as { text?: unknown } | undefined;
+							return doc &&
+								typeof doc === "object" &&
+								typeof doc.text === "string"
+								? { ...item, document: doc.text }
+								: item;
+						},
+					);
+				}
+				// Token-billed rerankers (Cohere Rerank 5) report the billed
+				// tokens in meta.billed_units.input_tokens.
+				const meta = normalizedResponse.meta as
+					{ billed_units?: { input_tokens?: unknown } } | undefined;
+				const billedTokens = meta?.billed_units?.input_tokens;
+				if (typeof billedTokens === "number" && Number.isFinite(billedTokens)) {
+					promptTokens = billedTokens;
+					totalTokens = billedTokens;
+				}
 			}
 			normalizedResponse.model = responseModel;
 

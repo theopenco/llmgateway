@@ -7,6 +7,10 @@ import type {
 } from "@llmgateway/shared/video-generation-config";
 import type { Client } from "openapi-fetch";
 
+export const KLING_PREVIEW_FRAME_TYPES = ["image/png", "image/jpeg"];
+export const KLING_PREVIEW_FRAME_ERROR =
+	"Kling 4.5 Preview frames must be PNG or JPEG.";
+
 export * from "@llmgateway/shared/video-generation-config";
 
 export function getVideoReasoningRequestFields(

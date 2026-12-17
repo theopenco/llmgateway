@@ -1355,9 +1355,45 @@ function routesOnlyToNativeOutputOptionProviders(model: string): boolean {
 	);
 }
 
+// Meta's Images API (Muse Image 2) takes `output_format` as a request field
+// and has no compression control. Muse Image 1 runs on the Responses API,
+// where neither is a field.
+function isMetaImagesApiMapping(mapping: ProviderModelMapping): boolean {
+	return (
+		mapping.providerId === "meta" &&
+		mapping.imageGenerations === true &&
+		mapping.supportsResponsesApi !== true
+	);
+}
+
+// Whether every active mapping the request can route to handles the output
+// encoding (format and compression) outside the prompt. Such a model would
+// otherwise read the hint as part of the image description.
+function routesOnlyToOutputEncodingFields(model: string): boolean {
+	if (routesOnlyToNativeOutputOptionProviders(model)) {
+		return true;
+	}
+	const { providerId, modelId } = parseImageModelRef(model);
+	const now = new Date();
+	const mappings = providerMappings(modelId).filter(
+		(p) =>
+			(!providerId || p.providerId === providerId) &&
+			(!p.deactivatedAt || p.deactivatedAt > now),
+	);
+	return (
+		mappings.length > 0 &&
+		mappings.every(
+			(p) =>
+				nativeOutputOptionProviders.has(p.providerId) ||
+				isMetaImagesApiMapping(p),
+		)
+	);
+}
+
 function buildEditPrompt(
 	request: ImageEditsRequest,
 	nativeOutputOptions: boolean,
+	outputEncodingFields: boolean,
 ): string {
 	let prompt = `Edit the provided image(s) based on the following description: ${request.prompt}`;
 
@@ -1377,11 +1413,11 @@ function buildEditPrompt(
 		prompt += "\n\nQuality: prioritize speed over detail.";
 	}
 
-	if (!nativeOutputOptions && request.output_format) {
+	if (!outputEncodingFields && request.output_format) {
 		prompt += `\n\nOutput format: ${request.output_format}.`;
 	}
 
-	if (!nativeOutputOptions && request.output_compression !== undefined) {
+	if (!outputEncodingFields && request.output_compression !== undefined) {
 		prompt += `\n\nOutput compression: ${request.output_compression}.`;
 	}
 
@@ -1638,6 +1674,7 @@ async function processImageEdit(
 	const chatPrompt = buildEditPrompt(
 		request,
 		routesOnlyToNativeOutputOptionProviders(model),
+		routesOnlyToOutputEncodingFields(model),
 	);
 	contentParts.push({
 		type: "text",

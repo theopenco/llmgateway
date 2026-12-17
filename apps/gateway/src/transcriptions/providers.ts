@@ -18,7 +18,15 @@ const UPSTREAM_PATHS: Partial<Record<string, string>> = {
 	xai: "/v1/stt",
 	elevenlabs: "/v1/speech-to-text",
 	"google-ai-studio": "/v1beta/interactions",
+	groq: "/v1/audio/transcriptions",
+	deepinfra: "/audio/transcriptions",
 };
+
+// Providers serving Whisper behind OpenAI's /audio/transcriptions contract.
+const WHISPER_PROVIDERS = new Set(["groq", "deepinfra"]);
+
+// DeepInfra requires an uploaded `file`; Groq also fetches a `url` itself.
+const WHISPER_URL_PROVIDERS = new Set(["groq"]);
 
 // Gemini meters input audio at 25 tokens per second.
 const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
@@ -76,7 +84,8 @@ export function getTranscriptionUpstreamPath(providerId: string): string {
 /**
  * Request fields a provider cannot serve at the mapping's catalogue price.
  * ElevenLabs bills keyterm prompting as a per-hour surcharge the catalogue
- * does not model, so keyterms are refused instead of under-billed.
+ * does not model, so keyterms are refused instead of under-billed. Whisper
+ * has no diarization, filler-word or keyterm controls.
  */
 export function getUnsupportedTranscriptionParam(
 	providerId: string,
@@ -84,6 +93,20 @@ export function getUnsupportedTranscriptionParam(
 ): string | null {
 	if (providerId === "elevenlabs" && options.keyterms.length > 0) {
 		return "keyterm";
+	}
+	if (WHISPER_PROVIDERS.has(providerId)) {
+		if (options.diarize) {
+			return "diarize";
+		}
+		if (options.fillerWords) {
+			return "filler_words";
+		}
+		if (options.keyterms.length > 0) {
+			return "keyterm";
+		}
+		if (options.url && !WHISPER_URL_PROVIDERS.has(providerId)) {
+			return "url";
+		}
 	}
 	return null;
 }
@@ -199,6 +222,22 @@ export function buildTranscriptionForm(
 		}
 		if (url) {
 			form.append("source_url", url);
+		} else if (file) {
+			form.append("file", file, file.name || "audio");
+		}
+		return form;
+	}
+
+	if (WHISPER_PROVIDERS.has(providerId)) {
+		form.append("model", upstreamModel);
+		// verbose_json carries the duration billing needs plus word timestamps.
+		form.append("response_format", "verbose_json");
+		form.append("timestamp_granularities[]", "word");
+		if (language) {
+			form.append("language", language);
+		}
+		if (url) {
+			form.append("url", url);
 		} else if (file) {
 			form.append("file", file, file.name || "audio");
 		}
@@ -426,6 +465,32 @@ function normalizeGeminiTranscription(
 	};
 }
 
+/**
+ * Map an OpenAI-compatible Whisper `verbose_json` response onto the gateway's
+ * transcription shape; `word` entries become `text` and padding is trimmed.
+ */
+function normalizeWhisperTranscription(
+	body: Record<string, unknown>,
+): Record<string, unknown> {
+	const words = records(body.words).flatMap((word) =>
+		typeof word.word === "string"
+			? [
+					{
+						text: word.word.trim(),
+						start: finiteNumber(word.start),
+						end: finiteNumber(word.end),
+					},
+				]
+			: [],
+	);
+	return {
+		text: typeof body.text === "string" ? body.text.trim() : "",
+		language: typeof body.language === "string" ? body.language : undefined,
+		duration: finiteNumber(body.duration),
+		words,
+	};
+}
+
 export function normalizeTranscriptionResponse(
 	providerId: string,
 	body: Record<string, unknown>,
@@ -435,6 +500,9 @@ export function normalizeTranscriptionResponse(
 	}
 	if (providerId === "google-ai-studio") {
 		return normalizeGeminiTranscription(body);
+	}
+	if (WHISPER_PROVIDERS.has(providerId)) {
+		return normalizeWhisperTranscription(body);
 	}
 	return body;
 }
