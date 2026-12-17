@@ -119,11 +119,11 @@ function classifyTask(row: Traffic) {
 					.safeParse(content)
 					.data?.map((part) => part.text)
 					.join(" ");
-	const prompt = text?.trim().slice(0, 4096);
-	if (!prompt) {
+	const prompt = text?.trim().slice(0, 4096) ?? "";
+	const toolCall = row.unifiedFinishReason === "tool_calls";
+	if (!prompt && !toolCall) {
 		return null;
 	}
-	const toolCall = row.unifiedFinishReason === "tool_calls";
 	const task = toolCall
 		? "agentic"
 		: taskRules.find(([, pattern]) => pattern.test(prompt))?.[0];

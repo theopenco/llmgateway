@@ -421,6 +421,26 @@ describe("POST /projects/{id}/model-fit", () => {
 		expect(result.totals.costUsd).toBe("0.000000123456789");
 	});
 
+	test("counts tool calls without user text and skips other textless requests", async () => {
+		const messages = [{ role: "system", content: "Call the lookup tool" }];
+		await db
+			.insert(tables.log)
+			.values([
+				log("system-tools", { messages, unifiedFinishReason: "tool_calls" }),
+				log("system-text", { messages }),
+			]);
+		const result = await report();
+		expect(result.requests).toMatchObject([
+			{
+				logId: "system-tools",
+				task: "agentic",
+				difficulty: "medium",
+				reason: "Tool call",
+			},
+		]);
+		expect(result.totals).toMatchObject({ requestCount: 1, costUsd: "0.1" });
+	});
+
 	test("requires active project management access, including a project admin's grant", async () => {
 		expect((await request(consent, "other")).status).toBe(404);
 		await db
