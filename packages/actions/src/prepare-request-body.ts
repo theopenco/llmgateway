@@ -2538,6 +2538,47 @@ export async function prepareRequestBody(
 		} as unknown as ProviderRequestBody;
 	}
 
+	// Meta's Images API (Muse Image 2). Reference images switch chat.ts to the
+	// JSON /v1/images/edits endpoint; Responses API mappings (Muse Image 1) are
+	// shaped in the switch below instead.
+	if (
+		imageGenerations &&
+		usedProvider === "meta" &&
+		providerMappingForOptions?.supportsResponsesApi !== true
+	) {
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+		// Meta downloads remote URLs itself and some hosts refuse it, so inline
+		// them through the SSRF-guarded fetch.
+		const images = await Promise.all(
+			imageUrls.map(async (url) => {
+				if (url.startsWith("data:")) {
+					return { image_url: url };
+				}
+				const { data, mimeType } = await processImageUrl(
+					url,
+					isProd,
+					maxImageSizeMB,
+					userPlan,
+				);
+				return { image_url: `data:${mimeType};base64,${data}` };
+			}),
+		);
+		const outputFormat = image_config?.output_format;
+
+		return {
+			model: usedExternalId,
+			prompt,
+			...(images.length > 0 && { images }),
+			...(image_config?.image_size && { size: image_config.image_size }),
+			...(image_config?.n && { n: image_config.n }),
+			...(outputFormat &&
+				["png", "jpeg", "jpg", "webp"].includes(outputFormat) && {
+					output_format: outputFormat,
+				}),
+			...(safety_identifier !== undefined && { safety_identifier }),
+		} as unknown as ProviderRequestBody;
+	}
+
 	// Handle Alibaba image generation models
 	if (imageGenerations && usedProvider === "alibaba") {
 		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);

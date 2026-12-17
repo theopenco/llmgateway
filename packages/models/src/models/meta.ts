@@ -2,6 +2,49 @@ import type { ModelDefinition } from "@/models.js";
 
 export const metaModels = [
 	{
+		id: "muse-image-2.0",
+		name: "Muse Image 2.0",
+		description:
+			"Meta's most capable image model for generation, editing, and composing up to 10 reference images, with clean lettering and consistent people and products.",
+		family: "meta",
+		output: ["image"],
+		releasedAt: new Date("2026-12-16"),
+		providers: [
+			{
+				// Bills per generated image, so it stays out of the default e2e sweep.
+				test: "skip",
+				providerId: "meta",
+				externalId: "muse-image-2.0",
+				supportsTransparentBackground: false,
+				supportsCustomImageSize: true,
+				supportedImageSizes: [
+					"1024x1024",
+					"1536x1024",
+					"1024x1536",
+					"1280x720",
+					"720x1280",
+					"2048x2048",
+					"2560x1440",
+					"1440x2560",
+				],
+				maxInputImages: 10,
+				maxImagesPerRequest: 10,
+				supportsImageEdit: true,
+				inputPrice: "0",
+				outputPrice: "0",
+				perImagePrice: {
+					default: "0.01",
+				},
+				requestPrice: "0",
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				imageGenerations: true,
+			},
+		],
+	},
+	{
 		id: "muse-image-1.0",
 		name: "Muse Image 1.0",
 		description:

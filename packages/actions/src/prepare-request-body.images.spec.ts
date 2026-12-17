@@ -371,3 +371,89 @@ describe("prepareRequestBody - Azure Grok remote images", () => {
 		},
 	);
 });
+
+describe("prepareRequestBody - Muse Image 2", () => {
+	beforeEach(() => {
+		processImageUrl.mockReset();
+	});
+
+	async function prepareMuseImage2(
+		content: unknown,
+		imageConfig: Parameters<typeof prepareRequestBody>[20],
+	) {
+		return await prepareRequestBody(
+			"meta",
+			"muse-image-2.0",
+			null,
+			"muse-image-2.0",
+			[{ role: "user", content }] as Parameters<typeof prepareRequestBody>[4],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			imageConfig,
+			undefined,
+			true,
+		);
+	}
+
+	test("sends an Images API body with a custom size, n and output format", async () => {
+		const requestBody = await prepareMuseImage2("A lighthouse at dawn", {
+			image_size: "1000x700",
+			n: 2,
+			output_format: "png",
+			image_quality: "high",
+		});
+
+		expect(requestBody).toEqual({
+			model: "muse-image-2.0",
+			prompt: "A lighthouse at dawn",
+			size: "1000x700",
+			n: 2,
+			output_format: "png",
+		});
+	});
+
+	test("inlines remote reference images and keeps data URLs", async () => {
+		processImageUrl.mockResolvedValue({
+			data: "aGVsbG8=",
+			mimeType: "image/png",
+		});
+
+		const requestBody = await prepareMuseImage2(
+			[
+				{ type: "text", text: "The cat from @Image1 in the room from @Image2" },
+				imagePart("https://example.com/cat.png"),
+				imagePart("data:image/webp;base64,d29ybGQ="),
+			],
+			{ image_size: "1536x1024" },
+		);
+
+		expect(processImageUrl).toHaveBeenCalledWith(
+			"https://example.com/cat.png",
+			false,
+			20,
+			null,
+		);
+		expect(requestBody).toEqual({
+			model: "muse-image-2.0",
+			prompt: "The cat from @Image1 in the room from @Image2",
+			images: [
+				{ image_url: "data:image/png;base64,aGVsbG8=" },
+				{ image_url: "data:image/webp;base64,d29ybGQ=" },
+			],
+			size: "1536x1024",
+		});
+	});
+});
