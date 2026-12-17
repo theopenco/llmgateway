@@ -246,6 +246,63 @@ describe("data streams", () => {
 		expect(received).toHaveLength(1);
 	});
 
+	test("normalizes only trailing HTTP whitespace in encrypted legacy webhook tokens", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedAudit(["a"], old);
+		const credentials = {
+			signingSecret: SIGNING_SECRET,
+			token: `${collectorToken} \t `,
+		};
+		const stream = await seedStream(new Date(old.getTime() - 1000), {
+			secret: encryptDataStreamSecret(credentials, STREAM_ID, ORG_ID),
+		});
+		expect(() =>
+			validateDataStreamConfig("webhook", stream.config, credentials),
+		).toThrow("Invalid bearer token");
+		expect(await runDataStream(stream)).toEqual({ delivered: 1 });
+		expect(received[0].authorization === `Bearer ${collectorToken}`).toBe(true);
+		for (const token of [" \t", "invalid token", "invalid\r\n"]) {
+			const secret = encryptDataStreamSecret(
+				{ ...credentials, token },
+				STREAM_ID,
+				ORG_ID,
+			);
+			expect(await runDataStream({ ...stream, secret })).toMatchObject({
+				error: "Invalid bearer token",
+			});
+		}
+		expect(received).toHaveLength(1);
+	});
+
+	test.each([202, 403])(
+		"preserves webhook status %i when response cleanup fails",
+		async (code) => {
+			const old = new Date(Date.now() - TEN_MINUTES_MS);
+			await seedAudit(["a"], old);
+			const stream = await seedStream(new Date(old.getTime() - 1000));
+			const body = new ReadableStream({
+				start(controller) {
+					controller.error(new Error("body failed"));
+				},
+			});
+			const request = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(new Response(body, { status: code }));
+			try {
+				const result = await runDataStream(stream);
+				expect(result.error).toBe(
+					code === 202 ? undefined : "Destination responded 403",
+				);
+				expect(await reload()).toMatchObject({
+					cursorId: code === 202 ? "a" : "",
+					rejectionCount: code === 403 ? 1 : 0,
+				});
+			} finally {
+				request.mockRestore();
+			}
+		},
+	);
+
 	test("does not redeliver rows whose created_at has microseconds", async () => {
 		// One statement, so both rows share the database's now() to the microsecond.
 		await db.insert(tables.auditLog).values(
@@ -481,7 +538,11 @@ describe("data streams", () => {
 		await deliverDataStreamBatch(stream, {}, [
 			buildDataStreamTestEvent(stream),
 		]);
-		expect(received[3].raw).toContain("llmgateway.test");
+		expect(JSON.parse(received[3].raw)).toMatchObject({
+			resourceSpans: [
+				{ scopeSpans: [{ spans: [{ name: "llmgateway.test" }] }] },
+			],
+		});
 	});
 
 	test("does not advance or echo collector details on a partial OTLP rejection", async () => {
@@ -504,13 +565,88 @@ describe("data streams", () => {
 		expect(saved.lastError?.includes(collectorToken)).toBe(false);
 	});
 
-	test("rejects invalid and oversized OTLP acknowledgements without losing events", async () => {
+	test.each(["endpoint", "credentials"])(
+		"does not pause a replacement OTLP %s after an in-flight partial rejection",
+		async (change) => {
+			const old = new Date(Date.now() - TEN_MINUTES_MS);
+			await seedRequests(["a", "b"], old);
+			const stream = await seedCollector(old);
+			vi.mocked(fetchSafeUserUrl).mockImplementationOnce(async () => {
+				await db
+					.update(tables.dataStream)
+					.set(
+						change === "endpoint"
+							? {
+									config: {
+										...stream.config,
+										url: "https://replacement.example.com/v1/traces",
+									},
+								}
+							: {
+									secret: encryptDataStreamSecret(
+										{},
+										STREAM_ID,
+										ORG_ID,
+										stream,
+									),
+								},
+					)
+					.where(eq(tables.dataStream.id, STREAM_ID));
+				return Response.json({ partialSuccess: { rejectedSpans: "1" } });
+			});
+			expect(await runDataStream(stream)).toMatchObject({
+				delivered: 0,
+				paused: false,
+				error: "OTLP receiver rejected spans",
+			});
+			expect(await reload()).toMatchObject({
+				enabled: true,
+				failureCount: 0,
+				lastError: null,
+				pausedReason: null,
+				cursorId: "",
+			});
+		},
+	);
+
+	test("pauses on an oversized OTLP acknowledgement without exposing diagnostics", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedRequests(["a", "b"], old);
+		const stream = await seedCollector(old);
+		acknowledgement = JSON.stringify({
+			partialSuccess: {
+				rejectedSpans: "1",
+				errorMessage: collectorToken + "x".repeat(65_536),
+			},
+		});
+		expect(await runDataStream(stream)).toMatchObject({
+			delivered: 0,
+			paused: true,
+		});
+		expect(await reload()).toMatchObject({
+			enabled: false,
+			cursorId: "",
+			deliveredCount: 0,
+			lastError: "OTLP acknowledgement exceeds 64 KiB; acceptance unknown",
+		});
+	});
+
+	test("accepts OTLP JSON success with unknown extension fields", async () => {
+		const old = new Date(Date.now() - TEN_MINUTES_MS);
+		await seedRequests(["a"], old);
+		acknowledgement = JSON.stringify({ futureMetadata: { version: 1 } });
+		expect(await runDataStream(await seedCollector(old))).toEqual({
+			delivered: 1,
+		});
+	});
+
+	test("rejects invalid OTLP acknowledgements without losing events", async () => {
 		const old = new Date(Date.now() - TEN_MINUTES_MS);
 		await seedRequests(["a"], old);
 		await seedCollector(old);
 		for (const invalid of [
 			"not JSON",
-			" ".repeat(65_537) + "{}",
+			"[]",
 			'{"partialSuccess":{"rejectedSpans":false}}',
 		]) {
 			acknowledgement = invalid;
@@ -684,8 +820,9 @@ describe("data streams", () => {
 	});
 
 	test("records an undecryptable secret as a stream error instead of throwing", async () => {
-		const stream = await seedStream(new Date());
-		const broken = { ...stream, secret: "not-a-valid-ciphertext" };
+		const broken = await seedStream(new Date(), {
+			secret: "not-a-valid-ciphertext",
+		});
 		const result = await runDataStream(broken);
 		expect(result.delivered).toBe(0);
 		expect(result.error).toBeTruthy();

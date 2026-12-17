@@ -8,6 +8,7 @@ import {
 	exists,
 	gt,
 	inArray,
+	isNull,
 	lte,
 	or,
 	sql,
@@ -388,8 +389,8 @@ export async function runDataStream(
 			throw error.cause;
 		}
 		const message = error instanceof Error ? error.message : String(error);
-		const partial =
-			error instanceof DataStreamDeliveryError && error.partialSuccess;
+		const pauseImmediately =
+			error instanceof DataStreamDeliveryError && error.pauseImmediately;
 		const rejected =
 			error instanceof DataStreamDeliveryError && error.permanent;
 		// Counted in SQL: a batch accepted earlier in this run already reset
@@ -406,14 +407,25 @@ export async function runDataStream(
 				lastErrorAt: now,
 				failureCount,
 				rejectionCount,
-				enabled: sql`not (${partial} or ${rejectedOut} or ${failedOut})`,
+				enabled: sql`not (${pauseImmediately} or ${rejectedOut} or ${failedOut})`,
 				pausedReason: sql`case
-					when ${partial} then 'OTLP receiver rejected spans; check the collector before resuming'
+					when ${pauseImmediately} then ${message} || '; check the collector before resuming'
 					when ${rejectedOut} then format('Paused after %s rejected deliveries', ${rejectionCount})
 					when ${failedOut} then format('Paused after %s failed deliveries', ${failureCount})
 					else ${t.pausedReason} end`,
 			})
-			.where(and(eq(t.id, stream.id), eq(t.enabled, true), owned))
+			.where(
+				and(
+					eq(t.id, stream.id),
+					eq(t.enabled, true),
+					eq(t.destination, stream.destination),
+					eq(t.config, stream.config),
+					stream.secret === null
+						? isNull(t.secret)
+						: eq(t.secret, stream.secret),
+					owned,
+				),
+			)
 			.returning({ enabled: t.enabled, pausedReason: t.pausedReason });
 		const paused = updated?.enabled === false;
 		if (paused) {

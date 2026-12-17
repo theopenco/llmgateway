@@ -37,7 +37,7 @@ Choose **OpenTelemetry (OTLP)** and enter the full public HTTPS traces endpoint,
 
 Each `POST` is an OTLP `ExportTraceServiceRequest` with `resourceSpans`, service name `llmgateway`, and one independent `llmgateway.request` span per selected log. Span end time is the log timestamp; start time subtracts the recorded duration. Attributes include the log, request, project and API key IDs, `gen_ai.*` model, provider and token usage, recorded cost, latency and outcome. Trace and span IDs stay the same on retry and replay. OTLP requests do not carry webhook signatures.
 
-Return HTTP `200` with a JSON acknowledgement (`{}` for full success). A partial success with rejected spans pauses the stream without advancing the cursor. Fix the receiver before resuming: the whole batch is sent again, including any spans already accepted.
+Return HTTP `200` with an `application/json` acknowledgement (`{}` for full success). Unknown OTLP fields are ignored. If the collector rejects spans or the acknowledgement exceeds 64 KiB, the stream pauses without advancing the cursor. Check the collector before resuming: the whole batch is sent again, including any spans already accepted.
 
 ## Signed webhooks
 

@@ -92,33 +92,47 @@ export function otlpTraceRequest(
 	};
 }
 
-export async function allSpansAccepted(
+export async function readOtlpAcknowledgement(
 	response: Response,
 	signal: AbortSignal,
-): Promise<boolean> {
+): Promise<"accepted" | "rejected" | "oversized"> {
 	const chunks: Uint8Array[] = [];
 	let size = 0;
-	await response.body?.pipeTo(
-		new WritableStream<Uint8Array>({
-			write(chunk) {
-				size += chunk.byteLength;
-				if (size > MAX_ACK_BYTES) {
-					throw new Error("Oversized OTLP response");
-				}
-				chunks.push(chunk);
-			},
-		}),
-		{ signal },
-	);
+	try {
+		await response.body?.pipeTo(
+			new WritableStream<Uint8Array>({
+				write(chunk) {
+					size += chunk.byteLength;
+					if (size > MAX_ACK_BYTES) {
+						throw new Error("Oversized OTLP response");
+					}
+					chunks.push(chunk);
+				},
+			}),
+			{ signal },
+		);
+	} catch (error) {
+		if (size > MAX_ACK_BYTES) {
+			return "oversized";
+		}
+		throw error;
+	}
 	const ack: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 	if (!ack || typeof ack !== "object" || Array.isArray(ack)) {
 		throw new Error("Invalid OTLP response");
 	}
 	if (!("partialSuccess" in ack)) {
-		if (Object.keys(ack).length !== 0) {
+		if (
+			Object.keys(ack).length !== 0 &&
+			response.headers
+				.get("content-type")
+				?.split(";")[0]
+				.trim()
+				.toLowerCase() !== "application/json"
+		) {
 			throw new Error("Invalid OTLP response");
 		}
-		return true;
+		return "accepted";
 	}
 	const partial = ack.partialSuccess;
 	if (!partial || typeof partial !== "object" || Array.isArray(partial)) {
@@ -131,5 +145,5 @@ export async function allSpansAccepted(
 	) {
 		throw new Error("Invalid OTLP response");
 	}
-	return Number(count) === 0;
+	return Number(count) === 0 ? "accepted" : "rejected";
 }

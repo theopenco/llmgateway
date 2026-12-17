@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 
+import { logger } from "@llmgateway/logger";
 import {
 	assertSafeUserUrl,
 	isProviderUrlGuardEnabled,
@@ -10,7 +11,10 @@ import {
 } from "@llmgateway/shared/provider-key-crypto";
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
-import { allSpansAccepted, otlpTraceRequest } from "./data-stream-otlp.js";
+import {
+	otlpTraceRequest,
+	readOtlpAcknowledgement,
+} from "./data-stream-otlp.js";
 import { fetchNoRedirect } from "./fetch-no-redirect.js";
 
 import type {
@@ -73,12 +77,17 @@ export function decryptDataStreamSecret(
 	if (!ciphertext) {
 		throw new Error("Missing encrypted stream credentials");
 	}
-	const encrypted = ciphertext.startsWith(SCOPED_STREAM_PREFIX)
+	const scoped = ciphertext.startsWith(SCOPED_STREAM_PREFIX);
+	const encrypted = scoped
 		? ciphertext.slice(SCOPED_STREAM_PREFIX.length)
 		: ciphertext;
-	return JSON.parse(
+	const secret = JSON.parse(
 		decryptProviderKey(encrypted, streamId, organizationId),
 	) as DataStreamSecret;
+	if (!scoped && typeof secret.token === "string") {
+		secret.token = secret.token.replace(/[ \t]+$/, "");
+	}
+	return secret;
 }
 
 export interface AuditLogRow {
@@ -233,7 +242,10 @@ export function validateDataStreamConfig(
 			"Use a credential-free endpoint and put credentials in the bearer token field",
 		);
 	}
-	if (secret.token && /[^\x21-\x7e]/.test(secret.token)) {
+	if (
+		secret.token !== undefined &&
+		(typeof secret.token !== "string" || !/^[\x21-\x7e]+$/.test(secret.token))
+	) {
 		throw new DataStreamConfigError("Invalid bearer token");
 	}
 	if (destination === "otlp") {
@@ -281,7 +293,7 @@ export class DataStreamDeliveryError extends Error {
 	public constructor(
 		message: string,
 		public readonly status: number | null,
-		public readonly partialSuccess = false,
+		public readonly pauseImmediately = false,
 	) {
 		super(message);
 	}
@@ -331,16 +343,26 @@ export async function deliverDataStreamBatch(
 			? await fetchSafeUserUrl(url, init)
 			: await fetchNoRedirect(url, init);
 		if (!otlp || res.status !== 200) {
-			await res.body?.cancel();
+			void res.body?.cancel().catch(() => {
+				logger.warn("Failed to discard data stream response body", {
+					dataStreamId: stream.id,
+					status: res.status,
+				});
+			});
 			if (otlp || !res.ok) {
 				throw new DataStreamDeliveryError(
 					`Destination responded ${res.status}`,
 					res.status,
 				);
 			}
-		} else if (!(await allSpansAccepted(res, signal))) {
+			return;
+		}
+		const ack = await readOtlpAcknowledgement(res, signal);
+		if (ack !== "accepted") {
 			throw new DataStreamDeliveryError(
-				"OTLP receiver rejected spans",
+				ack === "oversized"
+					? "OTLP acknowledgement exceeds 64 KiB; acceptance unknown"
+					: "OTLP receiver rejected spans",
 				res.status,
 				true,
 			);
