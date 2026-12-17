@@ -143,24 +143,20 @@ describe("batched project stats refresh", () => {
 
 	test("replays a missed settled hour without historical backfill", async () => {
 		const createdAt = new Date("2026-09-12T06:30:00Z");
-		await db
-			.insert(tables.log)
-			.values(
-				logValues({
-					id: "missed-log",
-					chatBudgetAttemptId: "missed",
-					createdAt,
-				}),
-			);
-		await db
-			.insert(tables.chatBudgetHold)
-			.values({
-				attemptId: "missed",
-				apiKeyId: "batch-key-user",
-				amount: "0.25",
-				scope: "period",
-				settledAt: createdAt,
-			});
+		await db.insert(tables.log).values(
+			logValues({
+				id: "missed-log",
+				chatBudgetAttemptId: "missed",
+				createdAt,
+			}),
+		);
+		await db.insert(tables.chatBudgetHold).values({
+			attemptId: "missed",
+			apiKeyId: "batch-key-user",
+			amount: "0.25",
+			scope: "period",
+			settledAt: createdAt,
+		});
 		await refreshProjectHourlyStats();
 		const stats = await db.query.apiKeyHourlyStats.findFirst({
 			where: { apiKeyId: "batch-key-user" },
