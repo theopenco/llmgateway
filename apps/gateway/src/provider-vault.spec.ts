@@ -355,15 +355,13 @@ describe("runtime provider vault", () => {
 	test.for([false, true])(
 		"records an inline network failure before denying a Vault alternate (stream=%s)",
 		async (stream, { onTestFinished }) => {
-			await cdb
-				.insert(tables.providerKey)
-				.values({
-					id: "inline",
-					organizationId: org,
-					provider: "openai",
-					sortOrder: 0,
-					...encryptProviderKeyForStorage(randomUUID(), "inline", org),
-				});
+			await cdb.insert(tables.providerKey).values({
+				id: "inline",
+				organizationId: org,
+				provider: "openai",
+				sortOrder: 0,
+				...encryptProviderKeyForStorage(randomUUID(), "inline", org),
+			});
 			await addVault("openai", 1);
 			const report = vi.spyOn(health, "reportTrackedKeyError");
 			onTestFinished(() => report.mockRestore());
