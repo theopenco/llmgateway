@@ -425,6 +425,17 @@ describe("prepareRequestBody - Muse Image 2", () => {
 		});
 	});
 
+	test.each(["1280X720", "1280*720"])(
+		"normalizes size %s to WIDTHxHEIGHT",
+		async (imageSize) => {
+			const requestBody = await prepareMuseImage2("A harbor", {
+				image_size: imageSize,
+			});
+
+			expect(requestBody).toMatchObject({ size: "1280x720" });
+		},
+	);
+
 	test("inlines remote reference images and keeps data URLs", async () => {
 		processImageUrl.mockResolvedValue({
 			data: "aGVsbG8=",

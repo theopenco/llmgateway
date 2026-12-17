@@ -2564,12 +2564,14 @@ export async function prepareRequestBody(
 			}),
 		);
 		const outputFormat = image_config?.output_format;
+		// The gateway accepts 1024X1024 and 1024*1024; Meta takes only WxH.
+		const size = image_config?.image_size?.toLowerCase().replace("*", "x");
 
 		return {
 			model: usedExternalId,
 			prompt,
 			...(images.length > 0 && { images }),
-			...(image_config?.image_size && { size: image_config.image_size }),
+			...(size && { size }),
 			...(image_config?.n && { n: image_config.n }),
 			...(outputFormat &&
 				["png", "jpeg", "jpg", "webp"].includes(outputFormat) && {
