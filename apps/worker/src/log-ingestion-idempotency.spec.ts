@@ -160,16 +160,14 @@ describe("log ingestion idempotency", () => {
 	it("retries only the scoped settlement after persisting a mixed batch", async () => {
 		const logId = randomUUID();
 		const id = randomUUID();
-		await db
-			.insert(tables.scopedBudget)
-			.values({
-				id,
-				organizationId: ids.orgId,
-				name: "support",
-				usageLimit: "1",
-				reservationId: logId,
-				reservedAt: new Date(),
-			});
+		await db.insert(tables.scopedBudget).values({
+			id,
+			organizationId: ids.orgId,
+			name: "support",
+			usageLimit: "1",
+			reservationId: logId,
+			reservedAt: new Date(),
+		});
 		const ordinary = queuedLog({ id: randomUUID() });
 		const scoped = queuedLog({
 			id: logId,

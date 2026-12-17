@@ -500,19 +500,17 @@ describe("scoped API key budgets", () => {
 	test("settles a typed document rejection before admitting another key", async () => {
 		await key("one", { tagOnly: true });
 		await key("two");
-		await db
-			.insert(tables.providerKey)
-			.values({
-				id: "local-google",
-				...encryptProviderKeyForStorage(
-					"test-google",
-					"local-google",
-					organizationId,
-				),
-				provider: "google-ai-studio",
+		await db.insert(tables.providerKey).values({
+			id: "local-google",
+			...encryptProviderKeyForStorage(
+				"test-google",
+				"local-google",
 				organizationId,
-				baseUrl: harness.mockServerUrl,
-			});
+			),
+			provider: "google-ai-studio",
+			organizationId,
+			baseUrl: harness.mockServerUrl,
+		});
 		vi.mocked(globalThis.fetch).mockResolvedValueOnce(
 			Response.json(
 				{ error: { message: "Unsupported MIME type: application/pdf" } },
