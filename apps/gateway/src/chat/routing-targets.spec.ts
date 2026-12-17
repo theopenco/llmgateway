@@ -212,13 +212,11 @@ describe("chat routing targets", () => {
 	});
 
 	test("an output ceiling leaves IAM base input pricing intact", async () => {
-		await db
-			.insert(tables.apiKeyIamRule)
-			.values({
-				apiKeyId: "routing-key",
-				ruleType: "allow_pricing",
-				ruleValue: { maxInputPrice: 5e-6 },
-			});
+		await db.insert(tables.apiKeyIamRule).values({
+			apiKeyId: "routing-key",
+			ruleType: "allow_pricing",
+			ruleValue: { maxInputPrice: 5e-6 },
+		});
 		const pinned = "anthropic/claude-opus-4-7";
 		expect(await served({ model: pinned, max_price: { output: 25e-6 } })).toBe(
 			"anthropic",
@@ -347,15 +345,13 @@ describe("chat routing targets", () => {
 	test.each([false, true])(
 		"a rejected alternate key still permits affordable provider fallback (stream=%s)",
 		async (stream) => {
-			await db
-				.insert(tables.providerKey)
-				.values({
-					id: "other-key",
-					provider: "together-ai",
-					organizationId: "org-id",
-					baseUrl: harness.mockServerUrl,
-					...encryptProviderKeyForStorage("other-token", "other-key", "org-id"),
-				});
+			await db.insert(tables.providerKey).values({
+				id: "other-key",
+				provider: "together-ai",
+				organizationId: "org-id",
+				baseUrl: harness.mockServerUrl,
+				...encryptProviderKeyForStorage("other-token", "other-key", "org-id"),
+			});
 			const first = models
 				.find((m) => m.id === model)!
 				.providers.find((p) => p.providerId === "together-ai")!;
@@ -667,17 +663,15 @@ describe("chat routing targets", () => {
 				preferredPerformanceRoutes([route("novita")], null, undefined, 0.01);
 			try {
 				await harness.setProjectMode("credits");
-				await db
-					.insert(tables.providerKey)
-					.values({
-						id: "managed",
-						provider: "novita",
-						managed: true,
-						organizationId: null,
-						baseUrl: harness.mockServerUrl,
-						config: { baseUrl: harness.mockServerUrl },
-						...encryptProviderKeyForStorage("test-token", "managed", null),
-					});
+				await db.insert(tables.providerKey).values({
+					id: "managed",
+					provider: "novita",
+					managed: true,
+					organizationId: null,
+					baseUrl: harness.mockServerUrl,
+					config: { baseUrl: harness.mockServerUrl },
+					...encryptProviderKeyForStorage("test-token", "managed", null),
+				});
 				for (let i = 0; i < 9; i++) {
 					await sample();
 				}
