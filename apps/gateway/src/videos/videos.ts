@@ -5415,6 +5415,17 @@ async function createMetaVideoJob(
 	upstreamRequest: Record<string, unknown>;
 	upstreamResponse: Record<string, unknown>;
 }> {
+	// Meta fetches the audio itself; still refuse internal targets.
+	for (const audioUrl of referenceAudioUrls) {
+		try {
+			await assertSafeUserContentUrl(audioUrl);
+		} catch (error) {
+			throw new HTTPException(400, {
+				message: `Invalid audio URL: ${toError(error).message}`,
+			});
+		}
+	}
+
 	const upstreamModelName = providerMapping.externalId;
 	const upstreamRequest: Record<string, unknown> = {
 		model: upstreamModelName,

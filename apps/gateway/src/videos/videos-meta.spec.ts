@@ -2,11 +2,13 @@ import { createServer } from "node:http";
 
 import {
 	afterAll,
+	afterEach,
 	beforeAll,
 	beforeEach,
 	describe,
 	expect,
 	test,
+	vi,
 } from "vitest";
 import { processPendingVideoJobs } from "worker";
 
@@ -123,6 +125,10 @@ describe("Meta Muse Video 2", () => {
 		});
 	});
 
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
 	async function submit(extra: Record<string, unknown> = {}) {
 		return await app.request("/v1/videos", {
 			method: "POST",
@@ -184,6 +190,19 @@ describe("Meta Muse Video 2", () => {
 			reference_images: [{ image_url: image }, { image_url: image }],
 			reference_audios: [{ audio_url: "https://example.com/voice.wav" }],
 		});
+	});
+
+	test("refuses a reference audio URL that points at an internal host", async () => {
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
+		const response = await submit({
+			reference_audios: [{ audio_url: "https://169.254.169.254/voice.wav" }],
+		});
+
+		expect(response.status).toBe(400);
+		expect(JSON.stringify(await response.json())).toContain(
+			"Invalid audio URL",
+		);
+		expect(requests).toHaveLength(0);
 	});
 
 	test("bills the requested seconds once the job completes", async () => {
