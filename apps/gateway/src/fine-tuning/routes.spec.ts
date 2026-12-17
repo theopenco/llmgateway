@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
+import { clearCache } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { storageRedisClient } from "@llmgateway/cache";
@@ -92,7 +93,7 @@ function create(training_file = file, key = binding.apiKeyId, extra = {}) {
 	return send(jobs, "POST", { model, training_file, ...extra }, key);
 }
 
-function fileResponse(id = "file-input") {
+function fileResponse(id = "file-input", data = examples) {
 	const created_at = Math.floor(Date.now() / 1000);
 	return Response.json({
 		object: "file",
@@ -100,7 +101,7 @@ function fileResponse(id = "file-input") {
 		purpose: "fine-tune",
 		created_at,
 		expires_at: created_at + 86400,
-		bytes: Buffer.byteLength(examples),
+		bytes: Buffer.byteLength(data),
 		filename: "training.jsonl",
 		status: "processed",
 	});
@@ -118,6 +119,9 @@ describe("BYOK fine-tuning", () => {
 	let responses: Response[];
 	beforeEach(async () => {
 		providerToken = randomUUID();
+		binding.providerKeyId = randomUUID();
+		other.providerKeyId = binding.providerKeyId;
+		sibling.providerKeyId = binding.providerKeyId;
 		vi.stubEnv(
 			"OPENAI_FINE_TUNING_BINDINGS",
 			JSON.stringify([binding, other, sibling]),
@@ -168,6 +172,52 @@ describe("BYOK fine-tuning", () => {
 		await ok(await upload());
 		await ok(await create());
 	}
+
+	test("retains the daily submission limit across provider token rotation", async () => {
+		await seedJob();
+		for (let i = 0; i < 4; i++) {
+			expect((await create()).status).toBe(409);
+		}
+		await db
+			.update(tables.providerKey)
+			.set(
+				encryptProviderKeyForStorage(
+					randomUUID(),
+					binding.providerKeyId,
+					"org-id",
+				),
+			)
+			.where(eq(tables.providerKey.id, binding.providerKeyId));
+		await clearCache();
+		expect((await send(`/v1/files/${file}`)).status).toBe(404);
+		responses.push(fileResponse("file-new"));
+		const next = await ok(await upload());
+		const response = await create(next.id);
+		expect(response.status).toBe(429);
+		expect(await response.text()).toContain("Daily fine-tuning limit reached");
+		expect(requests).toHaveLength(3);
+	});
+
+	test("requires ten examples for training but accepts nine for validation", async () => {
+		const nine = `${JSON.stringify(example)}\n`.repeat(9);
+		responses.push(
+			fileResponse("file-validation", nine),
+			fileResponse(),
+			Response.json({ ...job, validation_file: "file-validation" }),
+		);
+		const validation = await ok(await upload(nine));
+		expect((await create(validation.id)).status).toBe(400);
+		expect(requests).toHaveLength(1);
+		await ok(await upload());
+		await ok(
+			await create(file, binding.apiKeyId, { validation_file: validation.id }),
+		);
+		await clearCache();
+		for (let i = 0; i < 4; i++) {
+			expect((await create()).status).toBe(409);
+		}
+		expect(requests).toHaveLength(3);
+	});
 
 	test("uploads validated examples, requests expiry and creates one supervised job with a separate validation input", async () => {
 		responses.push(
@@ -385,8 +435,6 @@ describe("BYOK fine-tuning", () => {
 				],
 			}),
 			new Uint8Array([255]),
-			"{}\n".repeat(5001),
-			"x".repeat(65537),
 		]) {
 			expect((await upload(value)).status).toBe(400);
 		}
@@ -395,13 +443,32 @@ describe("BYOK fine-tuning", () => {
 		form.append("file", new File([examples], "train.jsonl"));
 		form.append("file", new File([examples], "second.jsonl"));
 		expect((await send("/v1/files", "POST", form)).status).toBe(400);
-		const fileLimit = 5 * 1024 * 1024;
-		expect((await upload(new Uint8Array(fileLimit + 1))).status).toBe(413);
+
 		expect(
 			(await create(file, binding.apiKeyId, { suffix: "x".repeat(4096) }))
 				.status,
 		).toBe(413);
 		expect(requests).toHaveLength(0);
+	});
+
+	test("accepts the exact example and line limits and rejects valid JSONL just over them", async () => {
+		const line = JSON.stringify(example);
+		const sizedLine = (bytes: number) =>
+			line.replace(
+				"Hello!",
+				`Hello!${"x".repeat(bytes - Buffer.byteLength(line))}`,
+			);
+		const maxLine = sizedLine(65536);
+		const maxFile = `${maxLine}\n${`${line}\n`.repeat(4999)}`;
+		responses.push(fileResponse("file-input", maxFile));
+		await ok(await upload(maxFile));
+		expect((await upload(`${maxFile}${line}\n`)).status).toBe(400);
+		expect((await upload(sizedLine(65537))).status).toBe(400);
+		const fiveMiB = `${sizedLine(65535)}\n`.repeat(80);
+		responses.push(fileResponse("file-large", fiveMiB));
+		await ok(await upload(fiveMiB));
+		expect((await upload(fiveMiB.replace("x", "xx"))).status).toBe(413);
+		expect(requests).toHaveLength(2);
 	});
 
 	test("rejects batch files and unscoped provider file IDs", async () => {

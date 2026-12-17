@@ -224,21 +224,19 @@ export async function authorizeTraining(
 		}
 	}
 	const token = readProviderKey(credential);
-	const scope = createHmac("sha256", getApiKeyHashSecret())
+	const ids = [organization.id, project.id, apiKey.id, credential.id];
+	const secret = getApiKeyHashSecret();
+	const scope = createHmac("sha256", secret)
 		.update("fine-tuning:v1:")
-		.update(
-			JSON.stringify([
-				organization.id,
-				project.id,
-				apiKey.id,
-				credential.id,
-				token,
-				config.model,
-			]),
-		)
+		.update(JSON.stringify([...ids, token, config.model]))
+		.digest("base64url");
+	const quotaScope = createHmac("sha256", secret)
+		.update("fine-tuning:quota:v1:")
+		.update(JSON.stringify([...ids, config.model]))
 		.digest("base64url");
 	return {
 		scope,
+		quotaScope,
 		model: config.model,
 		headers: {
 			...forwardedIpHeaders(request.headers),

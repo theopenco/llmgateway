@@ -120,7 +120,7 @@ async function trainingData(file: File) {
 			message: "Encoded training data exceeds 5 MiB",
 		});
 	}
-	return data;
+	return { data, count: lines.length };
 }
 
 export async function uploadTrainingFile(
@@ -137,14 +137,21 @@ export async function uploadTrainingFile(
 	) {
 		invalidInput("Provide only purpose=fine-tune and one file");
 	}
-	const data = await trainingData(file);
+	const { data, count } = await trainingData(file);
 	const body = new FormData();
 	body.set("purpose", "fine-tune");
 	body.set("file", data);
 	body.set("expires_after[anchor]", "created_at");
 	body.set("expires_after[seconds]", String(DAY_SECONDS));
-	await reserveSubmission(training, "upload");
-	const uploaded = await openAI(training, "files", receipt, "POST", body);
+	const refund = await reserveSubmission(training);
+	const uploaded = await openAI(
+		training,
+		"files",
+		receipt,
+		"POST",
+		body,
+		refund,
+	);
 	const ttl = uploaded.expires_at - Math.ceil(Date.now() / 1000);
 	if (
 		ttl <= 0 ||
@@ -156,7 +163,7 @@ export async function uploadTrainingFile(
 	const id = publicFileId(uploaded.id);
 	await storageRedisClient.set(
 		resourceKey(training, id),
-		uploaded.id,
+		`${uploaded.id}:${count}`,
 		"EX",
 		Math.min(ttl, DAY_SECONDS),
 	);
@@ -167,14 +174,15 @@ export async function ownedFile(training: TrainingAccess, id: string) {
 	if (!trainingFileId.safeParse(id).success) {
 		invalidInput("Use a file uploaded with purpose=fine-tune");
 	}
-	const remote = await requireOwned(training, id);
-	if (
-		!upstreamFileId.safeParse(remote).success ||
-		publicFileId(remote) !== id
-	) {
+	const stored = await requireOwned(training, id);
+	const parsed = z
+		.tuple([upstreamFileId, z.coerce.number().int().min(1).max(MAX_LINES)])
+		.safeParse(stored.split(":"));
+	if (!parsed.success || publicFileId(parsed.data[0]) !== id) {
 		invalidResponse();
 	}
-	return remote;
+	const [remote, count] = parsed.data;
+	return { remote, count };
 }
 
 export async function manageTrainingFile(
@@ -188,7 +196,7 @@ export async function manageTrainingFile(
 		request,
 		deleting ? "delete" : "manage",
 	);
-	const remote = await ownedFile(training, id);
+	const { remote } = await ownedFile(training, id);
 	if (deleting) {
 		const deletion = z.object({
 			id: z.literal(remote),

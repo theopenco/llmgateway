@@ -27,9 +27,13 @@ export async function openAI<T>(
 	schema: z.ZodType<T>,
 	method: "GET" | "POST" | "DELETE" = "GET",
 	body?: FormData | string,
+	refundBeforeDispatch?: () => Promise<void>,
 ): Promise<T> {
 	const { signal, headers } = access;
 	const release = method === "GET" ? await acquirePoll(access) : undefined;
+	if (signal.aborted && refundBeforeDispatch) {
+		await refundBeforeDispatch();
+	}
 	const controller = new AbortController();
 	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 	try {

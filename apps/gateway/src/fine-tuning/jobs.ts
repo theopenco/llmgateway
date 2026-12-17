@@ -174,29 +174,26 @@ export async function createJob(
 				"Use the configured OpenAI training snapshot and distinct training and validation files",
 		});
 	}
-	const files = {
-		training_file: await ownedFile(access, body.training_file),
-		validation_file: body.validation_file
-			? await ownedFile(access, body.validation_file)
-			: null,
-	};
-	await reserveSubmission(access, "create");
-	// Never retry an ambiguous POST: the provider may already be training.
-	const nonce = randomUUID();
-	const pin = inputPin(files);
-	const claimed = await storageRedisClient.set(
-		reservationKey(access, files.training_file),
-		`${nonce}:${pin}`,
-		"EX",
-		JOB_TTL,
-		"NX",
-	);
-	if (!claimed) {
-		throw new HTTPException(409, {
-			message:
-				"This training file was already submitted. Check existing jobs before uploading again.",
+	const training = await ownedFile(access, body.training_file);
+	if (training.count < 10) {
+		throw new HTTPException(400, {
+			message: "Training requires at least 10 examples",
 		});
 	}
+	const files = {
+		training_file: training.remote,
+		validation_file: body.validation_file
+			? (await ownedFile(access, body.validation_file)).remote
+			: null,
+	};
+	const nonce = randomUUID();
+	const pin = inputPin(files);
+	const refund = await reserveSubmission(access, {
+		key: reservationKey(access, files.training_file),
+		nonce,
+		pin,
+		ttl: JOB_TTL,
+	});
 	const job = await openAI(
 		access,
 		endpoint,
@@ -215,6 +212,7 @@ export async function createJob(
 				llmgateway_submission: nonce,
 			},
 		}),
+		refund,
 	);
 	const result = publicJob(access, job, pin);
 	if (!(await pinSubmission(access, job, nonce))) {

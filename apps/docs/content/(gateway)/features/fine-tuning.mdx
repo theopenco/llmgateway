@@ -25,12 +25,12 @@ Choose a supported OpenAI snapshot for a live [model](https://llmgateway.io/mode
 
 - Use an active **API keys** project in a regular organization. Hybrid, credits, managed credentials, custom base URLs and wallet sessions are not supported.
 - Training requires retention. The [EU endpoint](/features/eu-endpoint), zero retention and policies blocking training or prompt logging are incompatible. Project access, IP rules, provider and model restrictions apply to every operation.
-- New submissions are blocked for accounts with inference spend limits on the key, project, member, team or provider credential, IAM pricing rules or provider-key rate caps. Training is not metered as gateway inference. A binding allows up to 20 uploads and 5 job submissions per UTC day, including failed upstream attempts.
+- New submissions are blocked for accounts with inference spend limits on the key, project, member, team or provider credential, IAM pricing rules or provider-key rate caps. Training is not metered as gateway inference. A binding allows up to 20 uploads and 5 job submissions per UTC day. Failed provider requests and duplicate job submissions rejected locally with `409` count. Rotating the provider token does not reset daily or read limits.
 - On every plan, each binding allows four simultaneous provider reads and 60 read attempts per rolling minute. This includes file metadata, each list page fetched from OpenAI and the status check before cancellation. Slow down polling if you receive `429`.
 
 ## Upload the examples
 
-Prepare a UTF-8 `.jsonl` file with one JSON object per line. Include at least ten training examples. Use only `messages` with text `content` and `system`, `user` or `assistant` roles. Each example needs a user message and must end with an assistant message. No tools, structured content or attachments.
+Prepare a UTF-8 `.jsonl` file with one JSON object per line. Job creation requires at least ten examples in the training file. Smaller files can be used for validation. If you submit one as `training_file`, the gateway returns `400` without using a job submission. Use only `messages` with text `content` and `system`, `user` or `assistant` roles. Each example needs a user message and must end with an assistant message. No tools, structured content or attachments.
 
 ```jsonl
 {"messages":[{"role":"user","content":"Package arrived late"},{"role":"assistant","content":"shipping"}]}
@@ -61,7 +61,7 @@ For a validation set, upload another file with the same purpose and pass its ID 
 
 `status` comes from the provider. `trained_tokens` and `fine_tuned_model` stay null until reported. Pages are newest first. Use `last_id` as `after` when `has_more` is true (`limit` is 1–20). The gateway scans up to four provider pages per request. When more scanning is needed, even an empty page can return a `ftcursor-` continuation valid for five minutes. Pass it back unchanged. Gateway access is restricted to the creating key, project, configured model and original provider credential, even when other projects use the same provider account.
 
-Each training file can be submitted **once**. The gateway does not retry job creation. If the request times out or fails ambiguously, list jobs with the same key. Listing can recover a submission when the provider returns matching submission metadata and the gateway still has the reservation. Check the original provider account before uploading again: training may have started even if the list is empty.
+Each training file can be submitted **once**. The gateway does not retry job creation. If a request is cancelled before dispatch, the gateway releases the file and refunds the submission attempt. If the request times out or fails ambiguously, list jobs with the same key. Listing can recover a submission when the provider returns matching submission metadata and the gateway still has the reservation. Check the original provider account before uploading again: training may have started even if the list is empty.
 
 ## Cancel and delete
 

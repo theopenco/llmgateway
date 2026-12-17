@@ -6,6 +6,7 @@ import { redisClient, storageRedisClient } from "@llmgateway/cache";
 
 import { createJob, listJobs, manageJob } from "./jobs.js";
 import { resourceKey } from "./registry.js";
+import * as registry from "./registry.js";
 
 import type { TrainingAccess } from "./access.js";
 
@@ -29,13 +30,14 @@ let access: TrainingAccess;
 beforeEach(async () => {
 	access = {
 		scope: randomUUID(),
+		quotaScope: randomUUID(),
 		model,
 		headers: { Authorization: `Bearer ${randomUUID()}` },
 		signal: AbortSignal.timeout(30000),
 	};
 	await storageRedisClient.set(
 		resourceKey(access, body.training_file),
-		job.training_file,
+		`${job.training_file}:10`,
 		"EX",
 		60,
 	);
@@ -43,6 +45,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	provider.mockReset();
 	vi.unstubAllGlobals();
 });
@@ -94,22 +97,22 @@ test("bounds a sparse scan and resumes with a short-lived, binding-only cursor",
 	});
 	expect(lastQuery().get("after")).toBe("ftjob-foreign-3");
 	const key = resourceKey(access, next.after);
-	expect(await storageRedisClient.ttl(key)).toBeLessThanOrEqual(300);
+	const ttl = await storageRedisClient.ttl(key);
+	expect(ttl).toBeGreaterThan(0);
+	expect(ttl).toBeLessThanOrEqual(300);
 	await storageRedisClient.del(key);
 	await expect(listJobs(access, next)).rejects.toMatchObject({ status: 404 });
 	expect(provider).toHaveBeenCalledTimes(6);
 });
 
 test("recovers a failed pin write once without extending the reservation or replaying the POST", async () => {
-	provider.mockResolvedValueOnce(Response.json(job));
-	const failure = vi
-		.spyOn(storageRedisClient, "eval")
-		.mockRejectedValueOnce(new Error("pin unavailable"));
-	try {
-		await expect(createJob(access, body)).rejects.toThrow("pin unavailable");
-	} finally {
-		failure.mockRestore();
-	}
+	provider.mockImplementationOnce(async () => {
+		vi.spyOn(storageRedisClient, "eval").mockRejectedValueOnce(
+			new Error("pin unavailable"),
+		);
+		return Response.json(job);
+	});
+	await expect(createJob(access, body)).rejects.toThrow("pin unavailable");
 	await expect(createJob(access, body)).rejects.toMatchObject({ status: 409 });
 	expect(provider).toHaveBeenCalledTimes(1);
 	const { metadata } = JSON.parse(String(provider.mock.calls[0][1]?.body));
@@ -167,7 +170,9 @@ test("caps provider reads independently of plan and releases slots when stalled 
 	);
 	try {
 		await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(5));
-		await expect(listJobs(access, { limit: 1 })).rejects.toMatchObject({
+		await expect(
+			listJobs({ ...access, scope: randomUUID() }, { limit: 1 }),
+		).rejects.toMatchObject({
 			status: 429,
 		});
 		expect(provider).toHaveBeenCalledTimes(5);
@@ -177,7 +182,7 @@ test("caps provider reads independently of plan and releases slots when stalled 
 	}
 	provider.mockResolvedValueOnce(Response.json(job));
 	await manageJob(access, job.id);
-	const key = resourceKey(access, "polls");
+	const key = registry.quotaKey(access, "polls");
 	expect(await redisClient.zcard(key)).toBe(6);
 	await redisClient.zadd(
 		key,
@@ -191,5 +196,68 @@ test("caps provider reads independently of plan and releases slots when stalled 
 	});
 	expect(provider).toHaveBeenCalledTimes(6);
 	page([]);
-	await listJobs({ ...access, scope: randomUUID() }, { limit: 1 });
+	await expect(
+		listJobs({ ...access, scope: randomUUID() }, { limit: 1 }),
+	).rejects.toMatchObject({ status: 429 });
+	await listJobs(
+		{ ...access, scope: randomUUID(), quotaScope: randomUUID() },
+		{ limit: 1 },
+	);
+});
+
+test("refunds an abort during reservation and allows the same file to retry", async () => {
+	const client = new AbortController();
+	const reserve = registry.reserveSubmission;
+	vi.spyOn(registry, "reserveSubmission").mockImplementationOnce(
+		async (...args) => {
+			const pending = reserve(...args);
+			client.abort();
+			return await pending;
+		},
+	);
+	await expect(
+		createJob({ ...access, signal: client.signal }, body),
+	).rejects.toMatchObject({ name: "AbortError" });
+	expect(provider).not.toHaveBeenCalled();
+	await seedJob();
+	for (let i = 0; i < 4; i++) {
+		await expect(createJob(access, body)).rejects.toMatchObject({
+			status: 409,
+		});
+	}
+	await expect(createJob(access, body)).rejects.toMatchObject({ status: 429 });
+	expect(provider).toHaveBeenCalledOnce();
+});
+
+test("keeps the file claimed if the client aborts after dispatch", async () => {
+	const client = new AbortController();
+	provider.mockImplementationOnce(async () => {
+		client.abort();
+		return Response.json(job);
+	});
+	await expect(
+		createJob({ ...access, signal: client.signal }, body),
+	).rejects.toMatchObject({ name: "AbortError" });
+	await expect(createJob(access, body)).rejects.toMatchObject({ status: 409 });
+	expect(provider).toHaveBeenCalledOnce();
+});
+
+test("an abort cannot release a replacement reservation", async () => {
+	const client = new AbortController();
+	const reserve = registry.reserveSubmission;
+	const key = resourceKey(access, `used:${body.training_file}`);
+	const replacement = randomUUID();
+	vi.spyOn(registry, "reserveSubmission").mockImplementationOnce(
+		async (...args) => {
+			const refund = await reserve(...args);
+			await storageRedisClient.set(key, replacement, "EX", 60);
+			client.abort();
+			return refund;
+		},
+	);
+	await expect(
+		createJob({ ...access, signal: client.signal }, body),
+	).rejects.toMatchObject({ name: "AbortError" });
+	expect(await storageRedisClient.get(key)).toBe(replacement);
+	expect(provider).not.toHaveBeenCalled();
 });

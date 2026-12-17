@@ -23,40 +23,70 @@ export async function requireOwned(access: TrainingAccess, id: string) {
 	return value;
 }
 
+export function quotaKey({ quotaScope }: TrainingAccess, id: string) {
+	return `fine-tuning:${quotaScope}:${id}`;
+}
+
 export async function reserveSubmission(
 	access: TrainingAccess,
-	operation: "upload" | "create",
+	claim?: { key: string; nonce: string; pin: string; ttl: number },
 ) {
-	const key = resourceKey(
+	access.signal.throwIfAborted();
+	const operation = claim ? "create" : "upload";
+	const key = quotaKey(
 		access,
 		`${operation}:${Math.floor(Date.now() / 86_400_000)}`,
 	);
-	const result = await storageRedisClient
-		.multi()
-		.incr(key)
-		.expire(key, DAY_SECONDS)
-		.exec();
-	if (
-		!result ||
-		result.some(([error]) => error) ||
-		typeof result[0][1] !== "number"
-	) {
-		throw new HTTPException(503, {
-			message: "Could not reserve fine-tuning capacity",
-		});
-	}
-	if (result[0][1] > (operation === "upload" ? 20 : 5)) {
+	const keys = claim ? [key, claim.key] : [key];
+	const nonce = claim?.nonce ?? randomUUID();
+	const value = claim ? `${nonce}:${claim.pin}` : "";
+	const result = await storageRedisClient.eval(
+		`if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 429 end
+		redis.call('SADD', KEYS[1], ARGV[2])
+		redis.call('EXPIRE', KEYS[1], ARGV[3])
+		if KEYS[2] and not redis.call('SET', KEYS[2], ARGV[4], 'EX', ARGV[5], 'NX') then return 409 end
+		return 1`,
+		keys.length,
+		...keys,
+		claim ? 5 : 20,
+		nonce,
+		DAY_SECONDS,
+		value,
+		claim?.ttl ?? 0,
+	);
+	if (result === 429) {
 		throw new HTTPException(429, {
 			message: "Daily fine-tuning limit reached",
 		});
 	}
+	if (result === 409) {
+		throw new HTTPException(409, {
+			message:
+				"This training file was already submitted. Check existing jobs before uploading again.",
+		});
+	}
+	if (result !== 1) {
+		throw new HTTPException(503, {
+			message: "Could not reserve fine-tuning capacity",
+		});
+	}
+	return async () => {
+		await storageRedisClient.eval(
+			`if KEYS[2] and redis.call('GET', KEYS[2]) == ARGV[2] then redis.call('DEL', KEYS[2]) end
+			return redis.call('SREM', KEYS[1], ARGV[1])`,
+			keys.length,
+			...keys,
+			nonce,
+			value,
+		);
+	};
 }
 
 export async function acquirePoll(access: TrainingAccess) {
 	const now = Date.now();
 	const member = randomUUID();
-	const inflight = resourceKey(access, "inflight");
-	const minute = resourceKey(access, "polls");
+	const inflight = quotaKey(access, "inflight");
+	const minute = quotaKey(access, "polls");
 	if (
 		!(await checkAndAddSlidingWindow(minute, 60, 60, now, member)).allowed ||
 		!(await checkAndAddSlidingWindow(inflight, 60, 4, now, member)).allowed
