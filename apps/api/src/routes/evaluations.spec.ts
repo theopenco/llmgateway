@@ -211,15 +211,13 @@ describe("retained trace evaluations", () => {
 
 	test("defers a failed settlement and scores the next sample in the same batch", async () => {
 		const path = `${await run()}/production`;
-		await db
-			.insert(tables.log)
-			.values(
-				log("healthy", {
-					promptId,
-					promptVersion: 2,
-					promptLabel: "production",
-				}),
-			);
+		await db.insert(tables.log).values(
+			log("healthy", {
+				promptId,
+				promptVersion: 2,
+				promptLabel: "production",
+			}),
+		);
 		for (const logId of ["live", "healthy"]) {
 			expect((await call("POST", path, { ...sample, logId })).status).toBe(202);
 		}
@@ -265,15 +263,13 @@ describe("retained trace evaluations", () => {
 		const path = await run();
 		expect((await call("POST", `${path}/production`, sample)).status).toBe(202);
 		const samples = tables.evaluationSample;
-		await db
-			.insert(samples)
-			.values({
-				...sample,
-				logId: "expired",
-				experimentId: path.split("/").at(-1)!,
-				createdBy: userId,
-				expiresAt: new Date(0),
-			});
+		await db.insert(samples).values({
+			...sample,
+			logId: "expired",
+			experimentId: path.split("/").at(-1)!,
+			createdBy: userId,
+			expiresAt: new Date(0),
+		});
 		const batch = createEvaluationBatch(() => false);
 		await db.transaction(async (tx) => {
 			await tx
