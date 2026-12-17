@@ -14825,6 +14825,17 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
+	if (chatShadow && c.req.raw.signal.aborted) {
+		const message = "Shadow deadline exceeded before provider dispatch";
+		await logGatewayRejection({
+			message,
+			statusCode: 408,
+			statusText: "Request Timeout",
+			cause: "shadow_deadline_exceeded",
+		});
+		throw new HTTPException(408, { message });
+	}
+
 	// Handle non-streaming response
 	const controller = new AbortController();
 	// Set up a listener for the request being aborted

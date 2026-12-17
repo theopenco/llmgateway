@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { batchProcessLogs } from "worker";
@@ -15,6 +17,8 @@ import { waitForLogs } from "@/test-utils/test-helpers.js";
 import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables, withDefaultSystemRules } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+
+import { currentChatShadow } from "./tools/shadow-traffic.js";
 
 const target = "openai/gpt-4o-mini";
 const shadow = {
@@ -76,6 +80,14 @@ function completion(copy: boolean) {
 
 function streamBody() {
 	return `data: ${JSON.stringify({ id: "chatcmpl-test", model: "gpt-4o", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "primary answer" }, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 } })}\n\ndata: [DONE]\n\n`;
+}
+
+async function credits() {
+	const org = await db.query.organization.findFirst({
+		where: { id: { eq: "org-id" } },
+		columns: { credits: true },
+	});
+	return new Decimal(org?.credits ?? 0);
 }
 
 describe("opt-in chat shadows", () => {
@@ -191,13 +203,6 @@ describe("opt-in chat shadows", () => {
 		expect(await redisClient.hget(key, "used")).toBe(
 			billed.times(1e9).ceil().toFixed(),
 		);
-		const credits = async () => {
-			const org = await db.query.organization.findFirst({
-				where: { id: { eq: "org-id" } },
-				columns: { credits: true },
-			});
-			return new Decimal(org?.credits ?? 0);
-		};
 		const before = await credits();
 		await batchProcessLogs();
 		await batchProcessLogs();
@@ -313,7 +318,52 @@ describe("opt-in chat shadows", () => {
 		expect(upstream).toHaveLength(1);
 	});
 
+	test("releases the hold without dispatch or debit when shadow routing outlasts the deadline", async () => {
+		vi.stubEnv("BILL_CANCELLED_REQUESTS", "true");
+		const original = cachedQueries.findApiKeyByToken;
+		const lookup = vi.spyOn(cachedQueries, "findApiKeyByToken");
+		lookup.mockImplementation(async (...args) => {
+			if (currentChatShadow()) {
+				lookup.mockRestore();
+				await delay(1100);
+			}
+			return await original(...args);
+		});
+		respond = (copy, init) => {
+			init?.signal?.throwIfAborted();
+			return completion(copy);
+		};
+		const response = await chat({ shadow: { ...shadow, timeout_ms: 1000 } });
+		expect(response.status).toBe(200);
+		const json = await response.json();
+		expect(await waitForPendingWork(5000)).toBe(0);
+		expect(upstream).toHaveLength(1);
+		const logs = await waitForLogs(2);
+		const primary = logs.find((row) => row.id === json.metadata.log_id);
+		const copy = logs.find(
+			(row) => row.id === `shadow_${json.metadata.log_id}`,
+		);
+		expect(copy).toMatchObject({
+			canceled: false,
+			cost: 0,
+			errorDetails: { statusCode: 408, cause: "shadow_deadline_exceeded" },
+		});
+		expect(Number(copy?.dataStorageCost)).toBe(0);
+		const key = `chat-shadow:project-id:${new Date().toISOString().slice(0, 10)}`;
+		expect(await redisClient.hgetall(key)).toEqual({ used: "0" });
+		const before = await credits();
+		await batchProcessLogs();
+		const billed = new Decimal(json.usage.cost).plus(
+			primary?.dataStorageCost ?? 0,
+		);
+		expect(before.minus(await credits()).toNumber()).toBeCloseTo(
+			billed.toNumber(),
+			10,
+		);
+	});
+
 	test("silently aborts a slow secondary with its own deadline and no retry", async () => {
+		vi.stubEnv("BILL_CANCELLED_REQUESTS", "true");
 		let aborted = false;
 		respond = async (copy, init) => {
 			if (!copy) {
@@ -336,6 +386,10 @@ describe("opt-in chat shadows", () => {
 		expect(await waitForPendingWork(5000)).toBe(0);
 		expect(aborted).toBe(true);
 		expect(upstream).toHaveLength(2);
+		const logs = await waitForLogs(2);
+		const copy = logs.find((row) => row.id.startsWith("shadow_"));
+		expect(copy?.canceled).toBe(true);
+		expect(copy?.cost).toBeGreaterThan(0);
 	});
 
 	test("keeps the primary on a provider error and never retries a shadow", async () => {
@@ -396,6 +450,9 @@ describe("opt-in chat shadows", () => {
 		expect(upstream).toHaveLength(1);
 		const logs = await waitForLogs(1);
 		expect(logs).toHaveLength(1);
+		expect(logs[0].messages).toBeNull();
+		expect(logs[0].rawRequest).toBeNull();
+		expect(logs[0].upstreamRequest).toBeNull();
 		expect(logs[0].content).toBeNull();
 	});
 

@@ -12,9 +12,13 @@ LLMGateway also includes **automatic retry and fallback** — if a provider fail
 
 ## Shadow traffic
 
-Compare a second model on a sample of successful `POST /v1/chat/completions` requests without changing the answer or stream your client receives. Unlike a percentage split, **a shadow sends the conversation to an additional provider and bills a second request**. Both requests use the same project and API key.
+Compare a second model on a sample of successful `POST /v1/chat/completions` requests without changing the answer or stream your client receives. Unlike a percentage split, **a shadow is a separately billed request**. It sends the conversation to the same provider or a different one, depending on the target. Both requests use the same project and API key.
 
-Mirroring is off by default. The gateway operator must set `CHAT_SHADOW_DAILY_BUDGET_USD` to a positive decimal USD limit per project per UTC day (up to four whole digits and nine fractional digits). Then add `shadow` to each request you want to sample. Use a pinned `provider/model` from the [models directory](https://llmgateway.io/models), not an alias, URL, custom model, regional suffix or dynamic route.
+Mirroring is off by default. To enable it, set `CHAT_SHADOW_DAILY_BUDGET_USD` to a positive decimal USD limit per project per UTC day (up to four whole digits and nine fractional digits).
+
+All gateways serving a project must use the same limit and share one persistent Redis ledger with eviction disabled. An empty or separate ledger starts the daily allowance over. If ledger state is lost, disable mirroring on all gateways until you restore the ledger or the next UTC day begins.
+
+Add `shadow` to each request you want to sample. Use a pinned `provider/model` from the [models directory](https://llmgateway.io/models), not an alias, URL, custom model, regional suffix or dynamic route.
 
 ```json
 {
@@ -33,7 +37,7 @@ Mirroring is off by default. The gateway operator must set `CHAT_SHADOW_DAILY_BU
 - `sample_rate` is a probability from `0` (never) to `1` (every eligible request). Omit `shadow` or set `enabled` to `false` to stop. Invalid or nested options skip the copy.
 - `max_cost_usd` is a positive per-copy ceiling of at most `1`. Before dispatch the gateway reserves the target's **full context window** at the highest applicable input rate, plus bounded output, fees and storage. Even a short prompt can exceed this ceiling. The shared daily counter includes outstanding reservations. It settles to the logged charge; an unknown result keeps its reservation. Missing budget or unavailable capacity skips the copy.
 - Only direct, uncached credit-mode chat in regular organizations qualifies. Use up to 32 plain string messages totaling 16 KiB. Wallets, sponsored calls, ZDR, shared sessions, prompt templates, tools, plugins and media are excluded. The gateway skips requests that triggered a guardrail classifier or redaction. Targets must support non-streaming text with a bounded output, fixed token rates, no reasoning or native search. Unsupported targets are skipped.
-- A copy runs once, without fallback, after the primary is logged. It rechecks access, IP, residency, retention, spend and rate limits. It carries no user or session key and bypasses response caching. Output is capped at the smaller of `max_tokens` and 512, defaulting to 512. `timeout_ms` (1,000–15,000; default 15,000) sets the deadline for the discount lookup and cancellation of the provider call. Billing and log publication can finish later. A failed primary or a disconnect detected before scheduling skips the copy.
+- A copy runs once, without fallback, after the primary is logged. It rechecks access, IP, residency, retention, spend and rate limits. It carries no user or session key and bypasses response caching. Output is capped at the smaller of `max_tokens` and 512, defaulting to 512. `timeout_ms` (1,000–15,000; default 15,000) covers the discount lookup, routing and provider call. If the deadline expires before dispatch, the gateway skips the copy without charge. After dispatch, normal cancellation billing applies. Billing and log publication can finish later. A failed primary or a disconnect detected before scheduling skips the copy.
 
 Look for request ID `shadow_<primary log ID>` in project logs using `metadata.log_id` from the primary. The second row has its own measured usage, cost and outcome. Its answer is available only when retention permits. The client's `usage` covers the primary alone.
 
