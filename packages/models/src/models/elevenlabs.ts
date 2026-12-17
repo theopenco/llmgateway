@@ -186,4 +186,27 @@ export const elevenlabsModels = [
 			},
 		],
 	},
+	{
+		id: "scribe-v2",
+		name: "Scribe v2",
+		description:
+			"ElevenLabs' speech-to-text model for batch transcription, subtitling and captioning, with word-level timestamps, speaker diarization and audio event tagging across 90+ languages. Transcribes via the /v1/audio/transcriptions endpoint.",
+		family: "elevenlabs",
+		output: ["transcription"],
+		releasedAt: new Date("2026-01-09"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "scribe_v2",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputAudioHourPrice: "0.20",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];
