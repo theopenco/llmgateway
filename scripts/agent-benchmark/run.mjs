@@ -1,14 +1,32 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
-	cpSync,
+	constants,
 	existsSync,
 	mkdirSync,
 	readFileSync,
 	rmSync,
-	symlinkSync,
+	renameSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { cp } from "node:fs/promises";
+import {
+	checkBudget,
+	commands,
+	empryoBin,
+	fingerprint,
+	grade,
+	limits,
+	prepareSuite,
+	runProcess,
+	selectAgents,
+	withProxy,
+} from "./harness.mjs";
+import {
+	certificatesValid,
+	indexed,
+	linkRuntime,
+	taskReady,
+} from "./setup.mjs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -23,6 +41,7 @@ const { values: opts } = parseArgs({
 		reps: { type: "string", default: "1" },
 		concurrency: { type: "string", default: "3" },
 		"timeout-min": { type: "string", default: "25" },
+		"grade-timeout-min": { type: "string", default: "5" },
 		"max-spend": { type: "string" },
 		"min-credits": { type: "string", default: "2" },
 		suite: { type: "string", default: new Date().toISOString().slice(0, 10) },
@@ -35,22 +54,34 @@ if (!apiKey) {
 }
 const certs = join(workRoot, "certs");
 const taskConfig = JSON.parse(readFileSync(join(here, "tasks.json"), "utf8"));
-const modelConfig = JSON.parse(
-	readFileSync(join(here, "models.json"), "utf8"),
-).models;
-const agents = opts.agents.split(",");
-const modelKeys = opts.models
-	? opts.models.split(",")
-	: Object.keys(modelConfig);
-const tasks = opts.tasks
-	? taskConfig.tasks.filter((t) => opts.tasks.split(",").includes(t.id))
-	: taskConfig.tasks;
-const timeoutMs = Number(opts["timeout-min"]) * 60_000;
+const pricing = JSON.parse(readFileSync(join(here, "models.json"), "utf8"));
+const modelConfig = pricing.models;
+const agents = selectAgents(opts.agents);
+const guard = limits(opts["min-credits"], opts["max-spend"]);
+const modelKeys = opts.models?.split(",") ?? Object.keys(modelConfig);
+const taskIds = opts.tasks?.split(",") ?? taskConfig.tasks.map((t) => t.id);
+const tasks = taskConfig.tasks.filter((t) => taskIds.includes(t.id));
+if (
+	tasks.length !== taskIds.length ||
+	new Set(modelKeys).size !== modelKeys.length ||
+	modelKeys.some((key) => !Object.hasOwn(modelConfig, key))
+)
+	throw new Error("Unknown or duplicate task or model");
+if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(opts.suite))
+	throw new Error("Invalid --suite");
+function positive(name, multiplier = 1) {
+	const n = Number(opts[name]) * multiplier;
+	if (!Number.isSafeInteger(n) || n < 1 || n > 2147483647)
+		throw new Error(`Invalid --${name}`);
+	return n;
+}
+const reps = positive("reps");
+const concurrency = positive("concurrency");
+const timeoutMs = positive("timeout-min", 60000);
+const gradeTimeoutMs = positive("grade-timeout-min", 60000);
 const resultsRoot = join(here, "results", opts.suite);
 const scratchRoot = join(workRoot, "runs", opts.suite);
-const empryoBin =
-	process.env.EMPRYO_BIN ?? join(homedir(), ".empryo", "bin", "empryo");
-const empryoRuntime = dirname(dirname(empryoBin));
+
 const empryoConfig = {
 	cache: { ttl: "5m", coldPrune: false },
 	compaction: { onResume: false },
@@ -75,6 +106,8 @@ const empryoConfig = {
 const sh = (cmd, args, cwd) =>
 	execFileSync(cmd, args, {
 		cwd,
+		timeout: 30000,
+		killSignal: "SIGKILL",
 		stdio: ["ignore", "pipe", "pipe"],
 		maxBuffer: 64 * 1024 * 1024,
 	}).toString();
@@ -82,6 +115,7 @@ const sh = (cmd, args, cwd) =>
 async function account() {
 	const res = await fetch("https://internal.llmgateway.io/mcp/account", {
 		headers: { Authorization: `Bearer ${apiKey}` },
+		signal: AbortSignal.timeout(15000),
 	});
 	if (!res.ok) {
 		throw new Error(`account check returned HTTP ${res.status}`);
@@ -89,69 +123,9 @@ async function account() {
 	const body = await res.json();
 	return {
 		usage: body.apiKey?.usageUsd ?? null,
-		limit: body.apiKey?.usageLimitUsd ?? null,
+		limit: body.apiKey?.usageLimitUsd,
 		credits: body.creditsBalanceUsd ?? null,
 	};
-}
-
-async function keyUsage() {
-	return (await account()).usage;
-}
-
-async function budgetStop(startUsage) {
-	let now;
-	try {
-		now = await account();
-	} catch (err) {
-		// Fail closed: without a balance the spend guards cannot run.
-		return `account check failed (${err.message})`;
-	}
-	if (now.credits !== null && now.credits < Number(opts["min-credits"])) {
-		return `organization credits at $${now.credits.toFixed(2)}, below --min-credits`;
-	}
-	if (
-		now.limit !== null &&
-		now.usage !== null &&
-		now.limit - now.usage < Number(opts["min-credits"])
-	) {
-		return `API key at $${now.usage.toFixed(2)} of its $${now.limit} limit`;
-	}
-	if (
-		opts["max-spend"] &&
-		now.usage !== null &&
-		startUsage !== null &&
-		now.usage - startUsage >= Number(opts["max-spend"])
-	) {
-		return `spent $${(now.usage - startUsage).toFixed(2)}, reached --max-spend`;
-	}
-	return null;
-}
-
-function startProxy(runId, logFile) {
-	return new Promise((resolve, reject) => {
-		const child = spawn(process.execPath, [join(here, "proxy.mjs")], {
-			env: {
-				...process.env,
-				BENCH_RUN_ID: runId,
-				BENCH_LOG_FILE: logFile,
-				BENCH_PROXY_PORT: "0",
-				BENCH_CERT: join(certs, "leaf.crt"),
-				BENCH_KEY: join(certs, "leaf-private.key"),
-			},
-			stdio: ["ignore", "pipe", "inherit"],
-		});
-		child.stdout.once("data", (chunk) => {
-			try {
-				resolve({
-					child,
-					port: JSON.parse(chunk.toString().split("\n")[0]).port,
-				});
-			} catch (err) {
-				reject(err);
-			}
-		});
-		child.once("exit", (code) => reject(new Error(`proxy exited ${code}`)));
-	});
 }
 
 function agentCommand(agent, model, prompt, workdir, home) {
@@ -227,29 +201,11 @@ function agentCommand(agent, model, prompt, workdir, home) {
 		};
 	}
 	if (agent === "empryo") {
-		const empryoHome = join(home, ".empryo");
-		mkdirSync(empryoHome, { recursive: true });
+		const empryoHome = linkRuntime(home);
 		writeFileSync(
 			join(empryoHome, "config.json"),
 			JSON.stringify(empryoConfig, null, 2),
 		);
-		for (const dir of [
-			"bin",
-			"native",
-			"wasm",
-			"engines",
-			"installs",
-			"deps",
-			"opentui-assets",
-			"locales",
-		]) {
-			if (
-				existsSync(join(empryoRuntime, dir)) &&
-				!existsSync(join(empryoHome, dir))
-			) {
-				symlinkSync(join(empryoRuntime, dir), join(empryoHome, dir));
-			}
-		}
 		return {
 			config: empryoConfig,
 			cmd: empryoBin,
@@ -274,89 +230,14 @@ function agentCommand(agent, model, prompt, workdir, home) {
 	throw new Error(`unknown agent ${agent}`);
 }
 
-function runProcess(cmd, args, { cwd, env, stdoutFile, stderrFile, timeout }) {
-	return new Promise((resolve) => {
-		const started = Date.now();
-		const child = spawn(cmd, args, {
-			cwd,
-			env,
-			detached: true,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		const out = [];
-		const err = [];
-		child.stdout.on("data", (c) => out.push(c));
-		child.stderr.on("data", (c) => err.push(c));
-		let timedOut = false;
-		const timer = setTimeout(() => {
-			timedOut = true;
-			try {
-				process.kill(-child.pid, "SIGTERM");
-				setTimeout(() => {
-					try {
-						process.kill(-child.pid, "SIGKILL");
-					} catch {}
-				}, 10_000);
-			} catch {}
-		}, timeout);
-		child.on("close", (code, signal) => {
-			clearTimeout(timer);
-			writeFileSync(stdoutFile, Buffer.concat(out));
-			writeFileSync(stderrFile, Buffer.concat(err));
-			resolve({ code, signal, timedOut, wallMs: Date.now() - started });
-		});
-	});
-}
-
-function grade(task, workdir, runDir) {
-	const patch =
-		sh("git", ["diff"], workdir) +
-		sh(
-			"sh",
-			[
-				"-c",
-				"git ls-files --others --exclude-standard | xargs -I{} git diff --no-index /dev/null {} || true",
-			],
-			workdir,
-		);
-	writeFileSync(join(runDir, "patch.diff"), redactPaths(patch));
-	for (const file of task.hiddenTests) {
-		cpSync(join(workRoot, "hidden", task.id, file), join(workdir, file));
-	}
-	let output = "";
-	let passed = false;
-	try {
-		output = sh(
-			"./node_modules/.bin/vitest",
-			[
-				"--run",
-				"--project",
-				"main",
-				"--coverage.enabled=false",
-				task.testTarget,
-			],
-			workdir,
-		);
-		passed = true;
-	} catch (err) {
-		output = (err.stdout?.toString() ?? "") + (err.stderr?.toString() ?? "");
-	}
-	writeFileSync(join(runDir, "grade.log"), redactPaths(output));
-	const tests =
-		/Tests\s+(.+?)\s*\(/.exec(output.replace(/\x1b\[[0-9;]*m/g, ""))?.[1] ??
-		null;
-	return {
-		passed,
-		tests,
-		patchLines: patch.split("\n").filter((l) => /^[+-][^+-]/.test(l)).length,
-	};
-}
-
 async function runOne({ task, agent, modelKey, rep }) {
 	const model = modelConfig[modelKey];
 	const runId = `${task.id}__${agent}__${modelKey}__r${rep}`;
 	const runDir = join(resultsRoot, runId);
 	if (existsSync(join(runDir, "result.json"))) {
+		const saved = JSON.parse(readFileSync(join(runDir, "result.json"), "utf8"));
+		if (saved.runId !== runId || saved.fingerprint !== digest)
+			throw new Error("Incompatible result; choose a new --suite");
 		console.log(`skip ${runId}`);
 		return;
 	}
@@ -376,7 +257,11 @@ async function runOne({ task, agent, modelKey, rep }) {
 	]) {
 		writeFileSync(join(home, rc), shellPath);
 	}
-	sh("cp", ["-c", "-R", join(workRoot, "bases", task.id), workdir]);
+	await cp(join(workRoot, "bases", task.id), workdir, {
+		recursive: true,
+		mode: constants.COPYFILE_FICLONE,
+		verbatimSymlinks: true,
+	});
 	sh("git", ["init", "-q"], workdir);
 	writeFileSync(join(workdir, ".git", "info", "exclude"), ".empryo/\n");
 	sh("git", ["add", "-A"], workdir);
@@ -396,35 +281,36 @@ async function runOne({ task, agent, modelKey, rep }) {
 
 	const logFile = join(runDir, "requests.jsonl");
 	rmSync(logFile, { force: true });
-	const proxy = await startProxy(runId, logFile);
+	const base = sh("git", ["rev-parse", "HEAD"], workdir).trim();
 	const prompt = task.prompt + taskConfig.suffix;
 	const command = agentCommand(agent, model, prompt, workdir, home);
-	const proxyUrl = `http://127.0.0.1:${proxy.port}`;
-	const env = {
-		PATH: process.env.PATH,
-		TERM: "dumb",
-		LANG: process.env.LANG ?? "en_US.UTF-8",
-		HOME: home,
-		SHELL: process.env.SHELL ?? "/bin/zsh",
-		USER: process.env.USER,
-		LOGNAME: process.env.LOGNAME,
-		TMPDIR: process.env.TMPDIR,
-		HTTPS_PROXY: proxyUrl,
-		https_proxy: proxyUrl,
-		NO_PROXY: "localhost,127.0.0.1",
-		NODE_EXTRA_CA_CERTS: join(certs, "ca.crt"),
-		CI: "1",
-		...command.env,
-	};
-	console.log(`start ${runId}`);
-	const proc = await runProcess(command.cmd, command.args, {
-		cwd: workdir,
-		env,
-		stdoutFile: join(scratch, "agent.stdout"),
-		stderrFile: join(scratch, "agent.stderr"),
-		timeout: timeoutMs,
+	const startedAt = new Date().toISOString();
+	const proc = await withProxy(certs, runId, logFile, (proxyUrl) => {
+		const env = {
+			PATH: process.env.PATH,
+			TERM: "dumb",
+			LANG: process.env.LANG ?? "en_US.UTF-8",
+			HOME: home,
+			SHELL: process.env.SHELL ?? "/bin/zsh",
+			USER: process.env.USER,
+			LOGNAME: process.env.LOGNAME,
+			TMPDIR: process.env.TMPDIR,
+			HTTPS_PROXY: proxyUrl,
+			https_proxy: proxyUrl,
+			NO_PROXY: "localhost,127.0.0.1",
+			NODE_EXTRA_CA_CERTS: join(certs, "ca.crt"),
+			CI: "1",
+			...command.env,
+		};
+		console.log(`start ${runId}`);
+		return runProcess(command.cmd, command.args, {
+			cwd: workdir,
+			env,
+			stdoutFile: join(scratch, "agent.stdout"),
+			stderrFile: join(scratch, "agent.stderr"),
+			timeout: timeoutMs,
+		});
 	});
-	proxy.child.kill();
 	const result = {
 		runId,
 		task: task.id,
@@ -432,10 +318,12 @@ async function runOne({ task, agent, modelKey, rep }) {
 		model: modelKey,
 		gatewayId: model.gatewayId,
 		rep,
-		startedAt: new Date(Date.now() - proc.wallMs).toISOString(),
+		startedAt,
+		base,
+		fingerprint: digest,
 		...proc,
-		...grade(task, workdir, runDir),
-		agentVersion: sh(command.cmd, ["--version"], workdir).trim().split("\n")[0],
+		...(await grade(task, workdir, runDir, base, gradeTimeoutMs)),
+		agentVersion: versions[agent],
 		agentConfig: command.config,
 	};
 	const stdout = readFileSync(join(scratch, "agent.stdout"), "utf8");
@@ -443,14 +331,57 @@ async function runOne({ task, agent, modelKey, rep }) {
 		join(runDir, "agent-output.tail.txt"),
 		redactPaths(stdout.slice(-20_000)),
 	);
-	writeFileSync(join(runDir, "result.json"), JSON.stringify(result, null, 2));
+	const temp = join(runDir, "result.tmp");
+	writeFileSync(temp, JSON.stringify(result, null, 2));
+	renameSync(temp, join(runDir, "result.json"));
 	console.log(
 		`done ${runId} pass=${result.passed} wall=${Math.round(proc.wallMs / 1000)}s code=${proc.code}${proc.timedOut ? " TIMEOUT" : ""}`,
 	);
 }
 
+const version = (cmd) => {
+	const value = sh(cmd, ["--version"]).trim().split("\n")[0];
+	if (!value) throw new Error(`Missing version for ${cmd}`);
+	return value;
+};
+const versions = Object.fromEntries(
+	agents.map((agent) => [agent, version(commands[agent])]),
+);
+const tools = {
+	node: process.version,
+	bun: version("bun"),
+	git: version("git"),
+};
+if (!certificatesValid(certs))
+	throw new Error("Run setup.mjs to renew proxy certificates");
+for (const task of tasks) {
+	if (
+		!taskReady(workRoot, task) ||
+		(agents.includes("empryo") && !indexed(task))
+	)
+		throw new Error(`Run setup.mjs to prepare ${task.id}`);
+}
+const harness = fingerprint(
+	["run.mjs", "setup.mjs", "harness.mjs", "proxy.mjs"].map((file) =>
+		readFileSync(join(here, file), "utf8"),
+	),
+);
+const digest = prepareSuite(resultsRoot, {
+	agents,
+	versions,
+	tools,
+	taskConfig,
+	pricing,
+	harness,
+	empryoConfig,
+	timeoutMs,
+	gradeTimeoutMs,
+});
+const before = await account();
+const usageBefore = before.usage;
+checkBudget(before, guard, usageBefore);
 const queue = [];
-for (let rep = 1; rep <= Number(opts.reps); rep++) {
+for (let rep = 1; rep <= reps; rep++) {
 	for (const task of tasks) {
 		for (const modelKey of modelKeys) {
 			for (const agent of agents) {
@@ -459,14 +390,16 @@ for (let rep = 1; rep <= Number(opts.reps); rep++) {
 		}
 	}
 }
-mkdirSync(resultsRoot, { recursive: true });
-const usageBefore = await keyUsage();
 await Promise.all(
-	Array.from({ length: Number(opts.concurrency) }, async () => {
+	Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
 		while (queue.length) {
-			const stop = await budgetStop(usageBefore);
-			if (stop) {
-				console.log(`stopping before ${queue.length} queued runs: ${stop}`);
+			try {
+				checkBudget(await account(), guard, usageBefore);
+			} catch (err) {
+				console.error(
+					`stopping before ${queue.length} queued runs: ${err.message}`,
+				);
+				process.exitCode = 1;
 				queue.length = 0;
 				break;
 			}
@@ -477,6 +410,8 @@ await Promise.all(
 			try {
 				await runOne(job);
 			} catch (err) {
+				process.exitCode = 1;
+				queue.length = 0;
 				console.error(
 					`failed ${job.task.id} ${job.agent} ${job.modelKey}: ${err.stack ?? err}`,
 				);
@@ -485,7 +420,7 @@ await Promise.all(
 	}),
 );
 await new Promise((r) => setTimeout(r, 30_000));
-const usageAfter = await keyUsage();
+const usageAfter = (await account()).usage;
 const ledgerFile = join(resultsRoot, "key-usage.jsonl");
 writeFileSync(
 	ledgerFile,

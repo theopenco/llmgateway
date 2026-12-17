@@ -1,32 +1,31 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { Decimal } from "decimal.js";
 
-const here = dirname(fileURLToPath(import.meta.url));
 const suite = process.argv[2] ?? new Date().toISOString().slice(0, 10);
-const suiteDir = join(here, "results", suite);
-const models = JSON.parse(
-	readFileSync(join(here, "models.json"), "utf8"),
-).models;
-const agentOrder = ["empryo", "claude-code", "opencode"];
-
-function pricesAt(model, ts) {
-	const peak = model.peak;
-	if (!peak) {
-		return model.prices;
-	}
-	const date = new Date(ts);
-	const offPeakDay = peak.offPeakDaysUtc?.includes(date.getUTCDay());
-	const hour = date.getUTCHours();
-	const inPeak =
-		!offPeakDay &&
-		peak.hoursUtc.some(([from, to]) => hour >= from && hour < to);
-	return inPeak ? peak.prices : model.prices;
-}
+if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(suite))
+	throw new Error("Invalid suite");
+const suiteDir = join(import.meta.dirname, "results", suite);
+const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
+const manifest = join(suiteDir, "suite.json");
+const config = existsSync(manifest) ? readJson(manifest) : null;
+const agents = config?.agents ?? ["empryo", "claude-code", "opencode"];
+const entries = readdirSync(suiteDir).filter((name) =>
+	existsSync(join(suiteDir, name, "result.json")),
+);
+if (!entries.length)
+	throw new Error("No raw results; keeping existing summaries");
+const pricing =
+	config?.pricing ??
+	readJson(join(import.meta.dirname, "models.2026-11-04.json"));
+const { models } = pricing;
 
 function requestCost(model, record) {
 	const u = record.usage;
-	const p = pricesAt(model, record.ts);
+	const p =
+		model.longContext && u.input > model.longContext.above
+			? model.longContext.prices
+			: model.prices;
 	const uncached = Math.max(0, u.input - u.cacheRead - u.cacheWrite);
 	const creation =
 		record.rawUsage?.cache_creation ??
@@ -35,40 +34,44 @@ function requestCost(model, record) {
 		u.cacheWrite,
 		creation?.ephemeral_1h_input_tokens ?? 0,
 	);
-	const write5m = u.cacheWrite - write1h;
 	const writePrice = p.cacheWrite ?? p.input;
-	return (
-		(uncached * p.input +
-			u.cacheRead * p.cacheRead +
-			write5m * writePrice +
-			write1h * (p.cacheWrite1h ?? writePrice) +
-			u.output * p.output) /
-		1e6
-	);
+	return new Decimal(uncached)
+		.times(p.input)
+		.plus(new Decimal(u.cacheRead).times(p.cacheRead))
+		.plus(new Decimal(u.cacheWrite - write1h).times(writePrice))
+		.plus(new Decimal(write1h).times(p.cacheWrite1h ?? writePrice))
+		.plus(new Decimal(u.output).times(p.output))
+		.div(1e6);
 }
-
-const allRuns = [];
-for (const name of readdirSync(suiteDir)) {
-	const resultFile = join(suiteDir, name, "result.json");
-	if (!existsSync(resultFile)) {
-		continue;
-	}
-	const result = JSON.parse(readFileSync(resultFile, "utf8"));
-	const model = models[result.model];
-	const requests = readFileSync(join(suiteDir, name, "requests.jsonl"), "utf8")
-		.split("\n")
-		.filter(Boolean)
-		.map((line) => JSON.parse(line))
-		.filter((r) => r.modelCall);
-	const ok = requests.filter((r) => r.usage);
-	const sum = (pick) => ok.reduce((total, r) => total + pick(r), 0);
-	const modelsUsed = [
-		...new Set(requests.map((r) => r.request.model).filter(Boolean)),
-	];
-	const firstRequest =
-		ok.find((r) => r.request.toolCount > 0) ??
-		ok.find((r) => r.request.toolCount === undefined);
-	allRuns.push({
+const dollars = (rows, pick) =>
+	rows.reduce((total, row) => total.plus(pick(row)), new Decimal(0)).toNumber();
+function summarize(name) {
+	const dir = join(suiteDir, name);
+	const result = readJson(join(dir, "result.json"));
+	const file = join(dir, "requests.jsonl");
+	const requests = existsSync(file)
+		? readFileSync(file, "utf8")
+				.split("\n")
+				.filter((line) => line.trim())
+				.map((line) => JSON.parse(line))
+				.filter((r) => r.modelCall)
+		: [];
+	const ok = requests.filter((r) => r.usage && !r.incomplete && !r.cancelled);
+	const incompleteRequests = requests.filter((r) => r.incomplete).length;
+	const cancelledRequests = requests.filter((r) => r.cancelled).length;
+	const measurement = !ok.length
+		? "unmeasured"
+		: ok.length === requests.length
+			? "measured"
+			: "partial";
+	const sum = (pick) =>
+		ok.length ? ok.reduce((total, r) => total + pick(r), 0) : null;
+	const first = ok
+		.filter((r) => r.request?.toolCount > 0)
+		.sort(
+			(a, b) => Date.parse(a.ts) - Date.parse(b.ts) || a.sequence - b.sequence,
+		)[0];
+	return {
 		runId: result.runId,
 		task: result.task,
 		agent: result.agent,
@@ -77,44 +80,70 @@ for (const name of readdirSync(suiteDir)) {
 		passed: result.passed,
 		tests: result.tests,
 		timedOut: result.timedOut,
+		gradeTimedOut: result.gradeTimedOut,
 		exitCode: result.code,
 		wallSeconds: Math.round(result.wallMs / 1000),
+		measurement,
 		requests: requests.length,
 		failedRequests: requests.length - ok.length,
+		incompleteRequests,
+		cancelledRequests,
 		inputTokens: sum((r) => r.usage.input),
 		cacheReadTokens: sum((r) => r.usage.cacheRead),
 		cacheWriteTokens: sum((r) => r.usage.cacheWrite),
 		outputTokens: sum((r) => r.usage.output),
 		totalTokens: sum((r) => r.usage.input + r.usage.output),
-		firstRequestInputTokens: firstRequest?.usage.input ?? 0,
-		toolsInFirstRequest: firstRequest?.request.toolCount ?? 0,
-		costUsd: sum((r) => requestCost(model, r)),
-		gatewayReportedCostUsd: ok.every((r) => r.usage.gatewayCost !== null)
-			? sum((r) => r.usage.gatewayCost)
+		firstRequestInputTokens: first?.usage.input ?? null,
+		toolsInFirstRequest: first?.request.toolCount ?? null,
+		costUsd: ok.length
+			? dollars(ok, (r) => requestCost(models[result.model], r))
 			: null,
-		modelsUsed,
+		gatewayReportedCostUsd:
+			ok.length && ok.every((r) => Number.isFinite(r.usage.gatewayCost))
+				? dollars(ok, (r) => r.usage.gatewayCost)
+				: null,
+		modelsUsed: [
+			...new Set(requests.map((r) => r.request?.model).filter(Boolean)),
+		],
 		agentVersion: result.agentVersion,
 		patchLines: result.patchLines,
-	});
+	};
 }
-const cellKey = (r) => `${r.task}|${r.model}|${r.rep}`;
-const agentsPerCell = new Map();
-for (const r of allRuns) {
-	agentsPerCell.set(cellKey(r), (agentsPerCell.get(cellKey(r)) ?? 0) + 1);
+const runs = entries
+	.map(summarize)
+	.sort(
+		(a, b) =>
+			a.task.localeCompare(b.task) ||
+			a.model.localeCompare(b.model) ||
+			a.rep - b.rep ||
+			agents.indexOf(a.agent) - agents.indexOf(b.agent),
+	);
+const cells = Map.groupBy(runs, (r) =>
+	JSON.stringify([r.task, r.model, r.rep]),
+);
+const complete = [];
+const excludedRuns = [];
+for (const rows of cells.values()) {
+	const byName = new Map(rows.map((r) => [r.agent, r]));
+	const reason =
+		byName.size !== rows.length
+			? "duplicate"
+			: rows.length !== agents.length ||
+				  !agents.every((agent) => byName.has(agent))
+				? "membership"
+				: rows.some((r) => r.measurement !== "measured")
+					? "measurement"
+					: null;
+	if (reason) {
+		for (const row of rows) {
+			row.excluded = reason;
+			excludedRuns.push(row.runId);
+		}
+	} else {
+		complete.push(byName);
+	}
 }
-const runs = allRuns.filter(
-	(r) => agentsPerCell.get(cellKey(r)) === agentOrder.length,
-);
-const excludedRuns = allRuns
-	.filter((r) => !runs.includes(r))
-	.map((r) => r.runId);
-runs.sort(
-	(a, b) =>
-		a.task.localeCompare(b.task) ||
-		a.model.localeCompare(b.model) ||
-		agentOrder.indexOf(a.agent) - agentOrder.indexOf(b.agent),
-);
-
+const paired = runs.filter((r) => !r.excluded);
 function aggregate(rows) {
 	const total = (key) => rows.reduce((s, r) => s + r[key], 0);
 	return {
@@ -126,89 +155,67 @@ function aggregate(rows) {
 		cacheWriteTokens: total("cacheWriteTokens"),
 		outputTokens: total("outputTokens"),
 		totalTokens: total("totalTokens"),
-		costUsd: total("costUsd"),
+		costUsd: dollars(rows, (r) => r.costUsd),
 		wallSeconds: total("wallSeconds"),
 	};
 }
-
-const byAgent = Object.fromEntries(
-	agentOrder.map((agent) => [
-		agent,
-		aggregate(runs.filter((r) => r.agent === agent)),
-	]),
-);
-const byModel = {};
-for (const model of Object.keys(models)) {
-	const rows = runs.filter((r) => r.model === model);
-	if (rows.length) {
-		byModel[model] = Object.fromEntries(
-			agentOrder.map((agent) => [
-				agent,
-				aggregate(rows.filter((r) => r.agent === agent)),
-			]),
-		);
-	}
-}
-const byTask = {};
-for (const task of [...new Set(runs.map((r) => r.task))]) {
-	byTask[task] = Object.fromEntries(
-		agentOrder.map((agent) => [
+const totals = (rows) =>
+	Object.fromEntries(
+		agents.map((agent) => [
 			agent,
-			aggregate(runs.filter((r) => r.task === task && r.agent === agent)),
+			aggregate(rows.filter((r) => r.agent === agent)),
 		]),
 	);
-}
-const pairs = [];
-for (const r of runs.filter((r) => r.agent === "empryo")) {
-	for (const other of ["claude-code", "opencode"]) {
-		const o = runs.find(
-			(x) =>
-				x.task === r.task &&
-				x.model === r.model &&
-				x.rep === r.rep &&
-				x.agent === other,
-		);
-		if (o) {
-			pairs.push({
-				task: r.task,
-				model: r.model,
-				other,
-				empryoTokens: r.totalTokens,
-				otherTokens: o.totalTokens,
-				empryoLess: r.totalTokens < o.totalTokens,
-			});
-		}
-	}
-}
+const grouped = (key) =>
+	Object.fromEntries(
+		[...Map.groupBy(paired, (r) => r[key])].map(([value, rows]) => [
+			value,
+			totals(rows),
+		]),
+	);
+const compare = (other) => {
+	const pairs = complete.filter(
+		(cell) => cell.has("empryo") && cell.has(other),
+	);
+	return {
+		empryoLess: pairs.filter(
+			(cell) => cell.get("empryo").totalTokens < cell.get(other).totalTokens,
+		).length,
+		of: pairs.length,
+	};
+};
+const byAgent = totals(paired);
+const byModel = grouped("model");
 const summary = {
 	suite,
+	agents,
+	pricing,
 	excludedRuns,
 	generatedAt: new Date().toISOString(),
 	byAgent,
 	byModel,
-	byTask,
+	byTask: grouped("task"),
 	headToHead: {
-		vsClaudeCode: {
-			empryoLess: pairs.filter((p) => p.other === "claude-code" && p.empryoLess)
-				.length,
-			of: pairs.filter((p) => p.other === "claude-code").length,
-		},
-		vsOpenCode: {
-			empryoLess: pairs.filter((p) => p.other === "opencode" && p.empryoLess)
-				.length,
-			of: pairs.filter((p) => p.other === "opencode").length,
-		},
+		vsClaudeCode: compare("claude-code"),
+		vsOpenCode: compare("opencode"),
 	},
 	runs,
 };
-writeFileSync(join(suiteDir, "summary.json"), JSON.stringify(summary, null, 2));
-
-const m = (n) => (n / 1e6).toFixed(2) + "M";
-const usd = (n) => "$" + n.toFixed(n < 1 ? 3 : 2);
+const json = join(suiteDir, "summary.json");
+if (existsSync(json)) {
+	const ids = new Set(runs.map((r) => r.runId));
+	if (readJson(json).runs.some((r) => !ids.has(r.runId)))
+		throw new Error("Missing retained runs; keeping existing summaries");
+}
+const m = (n) => (n === null ? "n/a" : (n / 1e6).toFixed(2) + "M");
+const usd = (n) =>
+	n === null ? "n/a" : "$" + new Decimal(n).toFixed(n < 1 ? 3 : 2);
 const lines = [
 	`# Agent token benchmark: ${suite}`,
 	"",
-	"## By agent (all tasks and models)",
+	`Prices: ${pricing.asOf}. Aggregates include only complete, measured comparisons. Excluded runs: ${excludedRuns.length}.`,
+	"",
+	"## By agent",
 	"",
 	"| Agent | Runs | Solved | Requests | Input tokens | Cached | Output tokens | Total tokens | Cost |",
 	"| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -220,32 +227,32 @@ for (const [agent, a] of Object.entries(byAgent)) {
 }
 lines.push(
 	"",
-	"## By model (total tokens, summed over tasks)",
+	"## By model",
 	"",
-	"| Model | Empryo | Claude Code | OpenCode | Empryo cost | Claude Code cost | OpenCode cost |",
-	"| --- | --- | --- | --- | --- | --- | --- |",
+	"| Model | Agent | Solved | Total tokens | Cost |",
+	"| --- | --- | --- | --- | --- |",
 );
-for (const [model, a] of Object.entries(byModel)) {
-	lines.push(
-		`| ${models[model].label} | ${m(a.empryo.totalTokens)} (${a.empryo.passed}/${a.empryo.runs}) | ${m(a["claude-code"].totalTokens)} (${a["claude-code"].passed}/${a["claude-code"].runs}) | ${m(a.opencode.totalTokens)} (${a.opencode.passed}/${a.opencode.runs}) | ${usd(a.empryo.costUsd)} | ${usd(a["claude-code"].costUsd)} | ${usd(a.opencode.costUsd)} |`,
-	);
+for (const [model, rows] of Object.entries(byModel)) {
+	for (const [agent, a] of Object.entries(rows))
+		lines.push(
+			`| ${models[model].label} | ${agent} | ${a.passed}/${a.runs} | ${m(a.totalTokens)} | ${usd(a.costUsd)} |`,
+		);
 }
+console.log(lines.join("\n"));
 lines.push(
 	"",
 	"## Every run",
 	"",
-	"| Task | Model | Agent | Solved | Requests | Total tokens | Cached | Output | First request | Cost | Wall |",
-	"| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+	"Partial figures include only observed usage. First input counts the earliest measured request with tools.",
+	"",
+	"| Run | Measurement | Exclusion | Solved | Requests | Incomplete | Cancelled | Total tokens | Cached | Output | First input | Cost | Wall |",
+	"| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
 );
 for (const r of runs) {
 	lines.push(
-		`| ${r.task} | ${r.model} | ${r.agent} | ${r.passed ? "yes" : "no"} | ${r.requests} | ${m(r.totalTokens)} | ${m(r.cacheReadTokens)} | ${(r.outputTokens / 1000).toFixed(1)}K | ${(r.firstRequestInputTokens / 1000).toFixed(1)}K | ${usd(r.costUsd)} | ${r.wallSeconds}s |`,
+		`| ${r.runId} | ${r.measurement} | ${r.excluded ?? "-"} | ${r.gradeTimedOut ? "grade timeout" : r.passed ? "yes" : "no"} | ${r.requests} | ${r.incompleteRequests} | ${r.cancelledRequests} | ${m(r.totalTokens)} | ${m(r.cacheReadTokens)} | ${r.outputTokens ?? "n/a"} | ${r.firstRequestInputTokens ?? "n/a"} | ${usd(r.costUsd)} | ${r.wallSeconds}s |`,
 	);
 }
+writeFileSync(json, JSON.stringify(summary, null, 2));
 writeFileSync(join(suiteDir, "summary.md"), lines.join("\n") + "\n");
-console.log(
-	lines
-		.slice(0, 5 + Object.keys(byAgent).length + 4 + Object.keys(byModel).length)
-		.join("\n"),
-);
 console.log(JSON.stringify(summary.headToHead));

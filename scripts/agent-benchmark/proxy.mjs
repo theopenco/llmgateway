@@ -17,7 +17,7 @@ const interceptHost = process.env.BENCH_INTERCEPT_HOST ?? "api.llmgateway.io";
 const upstream = `https://${interceptHost}`;
 const certFile = process.env.BENCH_CERT;
 const keyFile = process.env.BENCH_KEY;
-mkdirSync(dirname(logFile), { recursive: true });
+let sequence = 0;
 
 const dropRequestHeaders = new Set([
 	"host",
@@ -83,7 +83,7 @@ function describeMessages(messages) {
 	return { roles, userChars };
 }
 
-function describeRequest(body) {
+export function describeRequest(body) {
 	if (!body || typeof body !== "object") {
 		return {};
 	}
@@ -91,7 +91,9 @@ function describeRequest(body) {
 		? body.messages
 		: Array.isArray(body.input)
 			? body.input
-			: [];
+			: typeof body.input === "string"
+				? [{ role: "user", content: body.input }]
+				: [];
 	const systemFromMessages = messages.filter(
 		(m) => m?.role === "system" || m?.role === "developer",
 	);
@@ -120,7 +122,9 @@ function mergeUsage(target, usage) {
 	return target;
 }
 
-function extractUsage(text, contentType) {
+export function extractUsage(text, contentType) {
+	let provisional = false;
+	let incomplete = false;
 	const raw = {};
 	let provider;
 	let format;
@@ -128,10 +132,21 @@ function extractUsage(text, contentType) {
 		if (!event || typeof event !== "object") {
 			return;
 		}
-		if (event.type === "message_start" && event.message?.usage) {
+		if (
+			event.type === "error" ||
+			event.error ||
+			event.type === "response.failed"
+		)
+			incomplete = true;
+		if (event.type === "message_start") {
+			provisional = true;
 			format = "anthropic";
-			mergeUsage(raw, event.message.usage);
-		} else if (event.type === "message_delta" && event.usage) {
+			mergeUsage(raw, event.message?.usage);
+		} else if (
+			event.type === "message_delta" &&
+			Number.isFinite(event.usage?.output_tokens)
+		) {
+			provisional = false;
 			format = "anthropic";
 			mergeUsage(raw, event.usage);
 		} else if (event.type === "message" && event.usage) {
@@ -169,14 +184,25 @@ function extractUsage(text, contentType) {
 			}
 			try {
 				visit(JSON.parse(payload));
-			} catch {}
+			} catch {
+				incomplete = true;
+			}
 		}
 	} else {
 		try {
 			visit(JSON.parse(text));
-		} catch {}
+		} catch {
+			incomplete = true;
+		}
 	}
-	return { format, provider, raw, usage: normalizeUsage(format, raw) };
+	incomplete ||= provisional;
+	return {
+		format,
+		provider,
+		raw,
+		incomplete,
+		usage: incomplete ? null : normalizeUsage(format, raw),
+	};
 }
 
 function normalizeUsage(format, u) {
@@ -246,40 +272,49 @@ function decodeBody(body, encoding) {
 		.reduce(decodeOne, body);
 }
 
-const server = createServer(async (req, res) => {
+export async function proxyRequest(req, res, destination = logFile) {
 	const started = Date.now();
-	const rawUrl = req.url ?? "/";
-	const path = rawUrl.startsWith("http")
-		? new URL(rawUrl).pathname + new URL(rawUrl).search
-		: rawUrl;
-	const chunks = [];
-	for await (const chunk of req) {
-		chunks.push(chunk);
-	}
-	const requestBody = Buffer.concat(chunks);
-	let parsedBody;
-	try {
-		parsedBody = requestBody.length
-			? JSON.parse(
-					decodeBody(requestBody, req.headers["content-encoding"]).toString(
-						"utf8",
-					),
-				)
-			: undefined;
-	} catch {}
-	const headers = {};
-	for (const [key, value] of Object.entries(req.headers)) {
-		if (!dropRequestHeaders.has(key.toLowerCase()) && value !== undefined) {
-			headers[key] = Array.isArray(value) ? value.join(", ") : value;
-		}
-	}
-	headers["x-llmgateway-benchmark-run"] = runId;
+	const arrival = ++sequence;
+	const controller = new AbortController();
+	res.once("close", () => {
+		if (!res.writableFinished) controller.abort();
+	});
 	let status = 0;
 	let responseText = "";
 	let contentType = "";
 	let error;
+	let parsedBody;
+	let metadataError = false;
+	const rawUrl = req.url ?? "/";
+	const path = rawUrl.startsWith("http")
+		? new URL(rawUrl).pathname + new URL(rawUrl).search
+		: rawUrl;
 	try {
+		const chunks = [];
+		for await (const chunk of req) {
+			chunks.push(chunk);
+		}
+		const requestBody = Buffer.concat(chunks);
+		try {
+			parsedBody = requestBody.length
+				? JSON.parse(
+						decodeBody(requestBody, req.headers["content-encoding"]).toString(
+							"utf8",
+						),
+					)
+				: undefined;
+		} catch {
+			metadataError = true;
+		}
+		const headers = {};
+		for (const [key, value] of Object.entries(req.headers)) {
+			if (!dropRequestHeaders.has(key.toLowerCase()) && value !== undefined) {
+				headers[key] = Array.isArray(value) ? value.join(", ") : value;
+			}
+		}
+		headers["x-llmgateway-benchmark-run"] = runId;
 		const upstreamRes = await fetch(upstream + path, {
+			signal: controller.signal,
 			method: req.method,
 			headers,
 			body: ["GET", "HEAD"].includes(req.method ?? "GET")
@@ -298,6 +333,7 @@ const server = createServer(async (req, res) => {
 		const decoder = new TextDecoder();
 		if (upstreamRes.body) {
 			for await (const chunk of upstreamRes.body) {
+				controller.signal.throwIfAborted();
 				res.write(chunk);
 				responseText += decoder.decode(chunk, { stream: true });
 			}
@@ -306,13 +342,18 @@ const server = createServer(async (req, res) => {
 		res.end();
 	} catch (err) {
 		error = String(err);
-		if (!res.headersSent) {
-			res.writeHead(502, { "content-type": "application/json" });
+		if (!res.destroyed) {
+			if (!res.headersSent) {
+				res.writeHead(502, { "content-type": "application/json" });
+			}
+			res.end(
+				JSON.stringify({
+					error: { message: "benchmark proxy upstream error" },
+				}),
+			);
 		}
-		res.end(
-			JSON.stringify({ error: { message: "benchmark proxy upstream error" } }),
-		);
 	}
+	const cancelled = controller.signal.aborted;
 	const isModelCall = /\/(messages|chat\/completions|responses)$/.test(
 		path.split("?")[0],
 	);
@@ -321,6 +362,14 @@ const server = createServer(async (req, res) => {
 		: { usage: null };
 	const record = {
 		ts: new Date(started).toISOString(),
+		sequence: arrival,
+		cancelled,
+		metadataError,
+		incomplete:
+			!cancelled &&
+			isModelCall &&
+			status < 400 &&
+			Boolean(error || extracted.incomplete),
 		runId,
 		method: req.method,
 		path,
@@ -330,52 +379,57 @@ const server = createServer(async (req, res) => {
 		request: describeRequest(parsedBody),
 		format: extracted.format ?? null,
 		usedProvider: extracted.provider ?? null,
-		usage: extracted.usage,
+		usage: cancelled || error || status >= 400 ? null : extracted.usage,
 		rawUsage: extracted.raw ?? null,
 		error: error ?? (status >= 400 ? responseText.slice(0, 2000) : undefined),
 	};
-	appendFileSync(logFile, JSON.stringify(record) + "\n");
-});
+	appendFileSync(destination, JSON.stringify(record) + "\n");
+}
 
-const tlsOptions =
-	certFile && keyFile
-		? { cert: readFileSync(certFile), key: readFileSync(keyFile) }
-		: null;
+if (import.meta.main) {
+	mkdirSync(dirname(logFile), { recursive: true });
+	const server = createServer(proxyRequest);
 
-server.on("connect", (req, clientSocket, head) => {
-	const [host, targetPort = "443"] = (req.url ?? "").split(":");
-	if (host === interceptHost && tlsOptions) {
-		clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-		if (head?.length) {
-			clientSocket.unshift(head);
+	const tlsOptions =
+		certFile && keyFile
+			? { cert: readFileSync(certFile), key: readFileSync(keyFile) }
+			: null;
+
+	server.on("connect", (req, clientSocket, head) => {
+		const [host, targetPort = "443"] = (req.url ?? "").split(":");
+		if (host === interceptHost && tlsOptions) {
+			clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+			if (head?.length) {
+				clientSocket.unshift(head);
+			}
+			const tlsSocket = new TLSSocket(clientSocket, {
+				isServer: true,
+				...tlsOptions,
+				ALPNProtocols: ["http/1.1"],
+			});
+			server.emit("connection", tlsSocket);
+			return;
 		}
-		const tlsSocket = new TLSSocket(clientSocket, {
-			isServer: true,
-			...tlsOptions,
-			ALPNProtocols: ["http/1.1"],
+		const target = connect(Number(targetPort), host, () => {
+			clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+			if (head?.length) {
+				target.write(head);
+			}
+			target.pipe(clientSocket);
+			clientSocket.pipe(target);
 		});
-		server.emit("connection", tlsSocket);
-		return;
-	}
-	const target = connect(Number(targetPort), host, () => {
-		clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-		if (head?.length) {
-			target.write(head);
-		}
-		target.pipe(clientSocket);
-		clientSocket.pipe(target);
+		target.on("error", () => clientSocket.destroy());
+		clientSocket.on("error", () => target.destroy());
 	});
-	target.on("error", () => clientSocket.destroy());
-	clientSocket.on("error", () => target.destroy());
-});
 
-server.listen(port, "127.0.0.1", () => {
-	const address = server.address();
-	console.log(
-		JSON.stringify({
-			port: typeof address === "object" && address ? address.port : port,
-			runId,
-			logFile,
-		}),
-	);
-});
+	server.listen(port, "127.0.0.1", () => {
+		const address = server.address();
+		console.log(
+			JSON.stringify({
+				port: typeof address === "object" && address ? address.port : port,
+				runId,
+				logFile,
+			}),
+		);
+	});
+}

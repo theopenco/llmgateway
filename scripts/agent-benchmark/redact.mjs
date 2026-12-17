@@ -1,10 +1,15 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const workRoot =
-	process.env.BENCH_HOME ?? join(homedir(), "agent-benchmark-work");
+export const workRoot = resolve(
+	process.env.BENCH_HOME ?? join(homedir(), "agent-benchmark-work"),
+);
+for (const root of [workRoot, homedir()]) {
+	if (!root || root === parse(root).root)
+		throw new Error("Unsafe benchmark or home directory");
+}
 
 export const redactPaths = (text) =>
 	text.replaceAll(workRoot, "$BENCH_HOME").replaceAll(homedir(), "~");

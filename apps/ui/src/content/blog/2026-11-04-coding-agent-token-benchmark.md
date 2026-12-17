@@ -3,17 +3,17 @@ id: "blog-coding-agent-token-benchmark"
 slug: "coding-agent-token-benchmark"
 date: "2026-11-04"
 title: "Coding Agent Token Benchmark: Empryo vs Claude Code vs OpenCode"
-summary: "We ran Empryo, Claude Code and OpenCode on the same three real bug fixes with six models, 594 runs and $105 of inference, and counted every token at the LLM Gateway proxy. OpenCode used the fewest tokens with every model and solved 197 of 198 runs. Claude Code and Empryo cost about the same, but Empryo used 69% more tokens, almost all of them on the cheap models. Here is the coding agent benchmark, why the numbers come out this way, and how to reproduce it."
+summary: "We compared Empryo, Claude Code and OpenCode on three real bug fixes with six models, using the token counts returned by LLM Gateway across 594 runs. OpenCode used the fewest tokens with every model and solved 197 of 198 runs. Claude Code and Empryo cost about the same, but Empryo used 69% more tokens, almost all of them on the cheap models. Here is the coding agent benchmark, why the numbers come out this way, and how to reproduce it."
 categories: ["Guides", "Engineering"]
 faqs:
   - question: "Which coding agent uses the fewest tokens?"
     answer: "In this benchmark, OpenCode. Across 594 runs on three real bug fixes it used 45.1M tokens, against 102.0M for Claude Code and 172.7M for Empryo, and it used the fewest tokens with every one of the six models. It also solved the most runs: 197 of 198, against 195 for Claude Code and 188 for Empryo."
   - question: "Why do coding agents use such different amounts of tokens for the same task?"
-    answer: "Fixed prompt overhead and the number of turns. Every request resends the system prompt and the tool definitions: Empryo's first request averaged 16.2K tokens, Claude Code's 14.5K and OpenCode's 8.2K. Empryo also took the most turns, 22.2 requests per run against 19.2 for Claude Code and 14.1 for OpenCode, and the gap was widest on the cheaper models."
+    answer: "Both input size and request count varied. Empryo averaged 22.2 requests per run, Claude Code 19.2 and OpenCode 14.1. The November chart uses the first completed call with usage and tools, falling back to the first with usage and unknown tools for compressed requests. It does not isolate prompt overhead before file reads."
   - question: "How were tokens counted?"
-    answer: "All three agents sent their traffic to https://api.llmgateway.io through a local proxy that forwards each request unchanged and records the usage block the gateway returned. The same code counted every agent. The computed cost of the 594 runs was $104.70; the API key was billed $104.81 while the suite ran."
+    answer: "A local proxy recorded usage returned by LLM Gateway for all three agents. Nine requests had no usage. Applying the November price snapshot to recorded tokens gave an estimated cost of $104.70 across 594 runs."
   - question: "Can I reproduce this coding agent benchmark?"
-    answer: "Yes. The harness, task definitions, prices and the per-run results summary are in scripts/agent-benchmark in the LLM Gateway repository. You need Node 24, Bun, the three CLIs and an LLM Gateway API key."
+    answer: "Yes. The harness, task definitions, prices and the per-run results summary are in scripts/agent-benchmark in the LLM Gateway repository. Follow the README for dependencies, CLI paths, overrides and a key with organization balance access. New suites use a separate price snapshot and stricter measurement rules."
 image:
   src: "/blog/coding-agent-token-benchmark.png"
   alt: "Three glowing agent pods racing on a light track on the central chip of a dark circuit board, each trailing a different length of token cubes, surrounded by terminal, stopwatch, coin, chart and bug icons, representing a coding agent token benchmark"
@@ -21,13 +21,13 @@ image:
   height: 1024
 ---
 
-Give three coding agents the same model and the same bug, and one of them will spend twice the tokens of another. The model sets the price per token. The agent decides how many tokens you buy.
+On the same model and bug, one coding agent can use twice as many tokens as another. The model sets the price per token. The agent decides how many tokens you buy.
 
-We wanted a number for that, so we ran a **coding agent token benchmark**: Empryo, Claude Code and OpenCode, six models, three real bug fixes, eleven runs of each, 594 runs in total and $105 of inference. Every request went through **LLM Gateway**, and every token was counted by the same code at the same place, between the agent and the gateway.
+We wanted a number for that, so we ran a **coding agent token benchmark**: Empryo, Claude Code and OpenCode, six models, three real bug fixes, eleven runs of each, 594 runs in total. We measured usage at the same point for all three agents, between the agent and **LLM Gateway**.
 
 ## How the benchmark worked
 
-**Tasks.** Three merged bug fixes from [hono](https://github.com/honojs/hono), a web framework with about 190 source files:
+**Tasks.** Three merged bug fixes from [hono](https://github.com/honojs/hono), a web framework:
 
 - [LinearRouter matched an empty path segment as a route param](https://github.com/honojs/hono/pull/5373)
 - [The AWS Lambda adapter dropped empty query parameters](https://github.com/honojs/hono/pull/5292)
@@ -35,11 +35,11 @@ We wanted a number for that, so we ran a **coding agent token benchmark**: Empry
 
 Each run started from the commit before the fix, with no git history, and got an issue-style prompt that describes the bug but not the files to change. The prompt asks for a fix, a regression test and a test run.
 
-**Grading.** After the agent exits, the fix commit's own test file replaces the agent's copy and runs. A run only counts as solved if the upstream tests pass. Runs are cut off after 25 minutes.
+**Grading.** After the agent exits, the fix commit's own test file replaces the agent's copy and runs. A run only counts as solved if the upstream tests pass. The agent had a 25-minute deadline. Grading ran separately, even after a timeout.
 
-**Models.** Claude Fable 5.1, Claude Opus 5.5, GPT-6.1 Sol, GPT-6 Luna, DeepSeek V4.1 Flash and GLM 5.3 Flash, each pinned to one provider so all three agents hit the same upstream and the same prompt cache.
+**Models.** Claude Fable 5.1, Claude Opus 5.5, GPT-6.1 Sol, GPT-6 Luna, DeepSeek V4.1 Flash and GLM 5.3 Flash, each pinned to the same provider across agents.
 
-**Agents.** Claude Code 2.1.317, OpenCode 1.18.29 and Empryo 3.12.4-beta, each headless with its defaults and a fresh home directory, so no personal instructions, memory, plugins or MCP servers were loaded:
+**Agents.** Claude Code 2.1.317, OpenCode 1.18.29 and Empryo 3.12.4-beta, each run headless with a fresh home directory and explicit settings:
 
 ```bash
 claude -p "$PROMPT" --dangerously-skip-permissions --output-format json
@@ -47,9 +47,9 @@ opencode run --auto --format json --model "llmgateway/$MODEL" "$PROMPT"
 empryo --headless --json --mode auto --model "llmgateway/$MODEL" "$PROMPT"
 ```
 
-Claude Code pointed at `https://api.llmgateway.io` with every model slot, including subagents, set to the model under test. OpenCode and Empryo used their built-in LLM Gateway providers. Empryo ran with its shipped defaults and experimental features off, and asked Anthropic for the same five-minute prompt cache the other two use.
+Claude Code pointed at `https://api.llmgateway.io` with every model slot, including subagents, set to the model under test. OpenCode also used the test model for its small-model slot. We disabled updates for Claude Code and OpenCode. Empryo reused its installed runtime and a repository index built before timing. Its configuration requested a five-minute Anthropic cache and disabled skills, instruction files and experimental features including cold pruning and the request map.
 
-**Counting.** The agents report their own usage in different formats, so we did not use those numbers. Each agent's HTTPS traffic went through a local proxy that forwards requests to `api.llmgateway.io` unchanged and records the usage the gateway returned. Input tokens include cache reads and cache writes.
+**Counting.** The agents report their own usage in different formats, so we did not use those numbers. A local proxy forwarded request bodies to `api.llmgateway.io` and recorded the usage the gateway returned. Input tokens include cache reads and writes. The November totals include all runs but only reported tokens: nine requests lacked usage. Costs are estimates, not invoices.
 
 ## Results: OpenCode used the fewest tokens and solved the most
 
@@ -80,15 +80,17 @@ Token columns are the average per run. Cost columns are the total for 33 runs: t
 
 With Fable and Opus, the three agents landed within 9% of each other on cost. Tokens spread a little wider: 13% from lowest to highest on Fable, 27% on Opus. Empryo was the cheapest agent on Fable, $19.99 against $21.12 for Claude Code, because it wrote 30% less output at $50 per million tokens. OpenCode took more turns with the Anthropic models, 14.2 requests per run on Fable against about 9.5 for the other two, but each of its requests was small enough to come out level.
 
-Sol shows that tokens and cost can point in different directions. Empryo used 19% more tokens than Claude Code and cost 30% less, $3.91 against $5.59: Claude Code sent about 50% more of its prompt uncached and wrote 60% more output tokens.
+Sol shows that tokens and cost can point in different directions. Empryo used 19% more tokens than Claude Code and cost 30% less, $3.91 against $5.59: Claude Code recorded about 50% more cache-write tokens (1,384,730 versus 925,882) and generated 60% more output tokens.
 
-## Why the gap is so wide: fixed prompt overhead and turns
+## Input size and request count both varied
 
-![Tokens in the first request: Empryo 16.2K, Claude Code 14.5K, OpenCode 8.2K](/blog/coding-agent-token-benchmark/first-request.png)
+![Input tokens in the first selected request: Empryo 16.2K, Claude Code 14.5K, OpenCode 8.2K](/blog/coding-agent-token-benchmark/first-request.png)
 
-Before an agent reads a single file, its first request already holds the system prompt and every tool definition. Empryo's first request averaged 16.2K tokens, Claude Code's 14.5K and OpenCode's 8.2K. Agentic loops resend that prefix on every turn, and the context grows as the agent reads files, so the average request was 38.8K input tokens for Empryo, 26.3K for Claude Code and 15.9K for OpenCode.
+The November chart uses completion order, not arrival order. For each run we selected the first call with reported usage and at least one tool. If none qualified, we used the first call with usage but unknown tool metadata. The proxy could not yet decode Empryo's compressed requests, so a recorded zero for tools can mean unknown. These averages (16.2K, 14.5K and 8.2K) do not establish what each agent sent before reading files.
 
-Turns multiply it. Empryo averaged 22.2 requests per run, Claude Code 19.2 and OpenCode 14.1. Output was small for everyone, 1.0% to 2.1% of tokens. Prompt caching makes the overhead cheaper, not smaller: 89% to 96% of input tokens were cache reads, and you pay for every one of them.
+Across all logged requests, recorded input averaged 38.8K tokens for Empryo, 26.3K for Claude Code and 15.9K for OpenCode.
+
+Empryo averaged 22.2 requests per run, Claude Code 19.2 and OpenCode 14.1. Output was small for everyone, 1.0% to 2.1% of tokens. Prompt caching makes the overhead cheaper, not smaller: 89% to 96% of input tokens were cache reads, and you pay for every one of them.
 
 ## Where the cheap models changed the picture
 
@@ -98,18 +100,18 @@ The cheaper models are where the agents pulled apart, in both directions:
 - **GPT-6 Luna.** Empryo averaged 36.4 requests per run against 17.3 for Claude Code and used 2.8 times as many tokens. Its Luna runs on the AWS Lambda task ranged up to 128 requests.
 - **DeepSeek V4.1 Flash.** Here Claude Code ran long: 39.4 requests per run and four runs cut off at 25 minutes. Empryo used 42% fewer tokens and cost 46% less, but solved only 5 of its 11 `prettyJSON()` runs.
 
-On a cheap model a long run costs cents, so these differences barely move the bill: Empryo's 88M tokens on GLM cost $3.20. They do move the wall clock and the solve rate.
+Even with the long run, Empryo's 88M tokens on GLM cost an estimated $3.20. The timeout still matters when comparing elapsed time and solve rates.
 
 ## What this benchmark does not show
 
-- **Small, well-specified bugs.** Each fix touched one or two files. On long, exploratory tasks, an agent that makes fewer, better-targeted requests could recover its larger prompt. We did not test that here.
+- **Small, well-specified bugs.** On long, exploratory tasks, an agent that makes fewer, better-targeted requests could recover its larger prompt. We did not test that here.
 - **Runs vary.** Eleven runs per combination smooth the noise, but single runs still swing, as the 346-request GLM run shows.
-- **Defaults only.** Every agent ran with a fresh install and its default settings. Tuned setups will differ.
-- **One day of pricing.** Costs use the pinned providers' list prices from November 4, 2026.
+- **One configuration per agent.** Fresh homes did not mean fresh installs. The results include the overrides above and exclude Empryo's indexing time.
+- **One day of pricing.** Costs use the November 4, 2026 snapshot in `models.2026-11-04.json`. New runs use the rates in `models.json`.
 
 ## Reproduce it
 
-The harness, task definitions, prices and a per-run results summary are in [`scripts/agent-benchmark`](https://github.com/theopenco/llmgateway/tree/main/scripts/agent-benchmark):
+Follow the prerequisites in [`scripts/agent-benchmark`](https://github.com/theopenco/llmgateway/tree/main/scripts/agent-benchmark) and use a key that can read the organization balance. Runs incur real charges:
 
 ```bash
 export LLM_GATEWAY_API_KEY=your_key
@@ -118,7 +120,7 @@ node scripts/agent-benchmark/run.mjs --suite my-run --reps 11 --concurrency 6 --
 node scripts/agent-benchmark/report.mjs my-run
 ```
 
-`setup.mjs` clones hono, installs each task's starting commit, saves the hidden tests and creates a local certificate authority for the counting proxy. `run.mjs` takes `--agents`, `--models`, `--tasks` and `--reps`, resumes a suite where it stopped and stops queuing runs at `--max-spend`. The computed cost of our 594 runs was $104.70; the API key was billed $104.81 while the suite ran.
+`setup.mjs` clones hono, installs each task's starting commit, saves the hidden tests and creates a local certificate authority for the counting proxy. `run.mjs` resumes compatible suites and stops queuing jobs when reported usage reaches `--max-spend` for that invocation. Concurrent jobs and billing delays can push spend above it. New reports select the earliest arriving measured request with tools and exclude incomplete comparisons from aggregates.
 
 ## Measure your own agent
 
