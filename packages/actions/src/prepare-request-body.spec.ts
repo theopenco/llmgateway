@@ -2187,6 +2187,62 @@ describe("prepareRequestBody - Meta Muse Image 2", () => {
 	});
 });
 
+describe("prepareRequestBody - Meta Muse Image 2 input limits", () => {
+	const image = "data:image/png;base64,aGVsbG8=";
+	const prepare = async (imageUrls: string[], maxImageSizeMB = 20) =>
+		await prepareRequestBody(
+			"meta",
+			"muse-image-2.0",
+			null,
+			"muse-image-2.0",
+			[
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "Combine them" },
+						...imageUrls.map((url) => ({
+							type: "image_url" as const,
+							image_url: { url },
+						})),
+					],
+				},
+			],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			maxImageSizeMB,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			true,
+		);
+
+	test("rejects more input images than the mapping accepts", async () => {
+		await expect(prepare(Array(11).fill(image))).rejects.toThrow(
+			"muse-image-2.0 accepts at most 10 input images",
+		);
+		await expect(prepare(Array(10).fill(image))).resolves.toMatchObject({
+			images: Array(10).fill({ image_url: image }),
+		});
+	});
+
+	test("applies the image size limit to inline data URLs", async () => {
+		const oversized = `data:image/png;base64,${"A".repeat(2 * 1024 * 1024)}`;
+
+		await expect(prepare([oversized], 1)).rejects.toThrow("exceeds the 1MB");
+	});
+});
+
 describe("prepareRequestBody - Tencent Hy Image generation", () => {
 	async function prepareTencentImageRequest(
 		messages: BaseMessage[],

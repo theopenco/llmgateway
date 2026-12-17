@@ -2541,18 +2541,22 @@ export async function prepareRequestBody(
 	// Handle Meta Muse Image 2, which is served only by the Images API (Muse
 	// Image 1 stays on the Responses API). Input images switch chat.ts to the
 	// JSON /v1/images/edits endpoint, which takes them as images[].image_url.
-	// Meta cannot download from every host, so remote images are inlined.
+	// Meta cannot download from every host, so each input image is size-checked
+	// and inlined, after the count is checked against the mapping's limit.
 	if (
 		imageGenerations &&
 		usedProvider === "meta" &&
 		providerMappingForOptions?.supportsResponsesApi !== true
 	) {
 		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+		const maxInputImages = providerMappingForOptions?.maxInputImages;
+		if (maxInputImages !== undefined && imageUrls.length > maxInputImages) {
+			throw new RequestError(
+				`${usedInternalModel} accepts at most ${maxInputImages} input images`,
+			);
+		}
 		const inputImages = await Promise.all(
 			imageUrls.map(async (url) => {
-				if (url.startsWith("data:")) {
-					return { image_url: url };
-				}
 				const { data, mimeType } = await processImageUrl(
 					url,
 					isProd,

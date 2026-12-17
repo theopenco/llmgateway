@@ -14,6 +14,7 @@ import { processPendingVideoJobs } from "worker";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
+import { getOrganizationSafetyIdentifier } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
@@ -22,7 +23,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import type { AddressInfo } from "node:net";
 
 describe("Meta Muse Video 2", () => {
-	createGatewayApiTestHarness();
+	const harness = createGatewayApiTestHarness();
 	let baseUrl: string;
 	let jobStatus: Record<string, unknown>;
 	let requests: Array<{
@@ -127,6 +128,7 @@ describe("Meta Muse Video 2", () => {
 
 	afterEach(() => {
 		vi.unstubAllEnvs();
+		vi.restoreAllMocks();
 	});
 
 	async function submit(extra: Record<string, unknown> = {}) {
@@ -190,6 +192,53 @@ describe("Meta Muse Video 2", () => {
 			reference_images: [{ image_url: image }, { image_url: image }],
 			reference_audios: [{ audio_url: "https://example.com/voice.wav" }],
 		});
+	});
+
+	test("forwards the organization identifier on a platform credential", async () => {
+		await harness.setProjectMode("credits");
+		vi.stubEnv("LLM_META_API_KEY", "meta-platform-key");
+		const platformRequests: Array<{
+			url: string;
+			authorization: string | null;
+			body: Record<string, unknown>;
+		}> = [];
+		const originalFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url =
+				typeof input === "string" || input instanceof URL
+					? String(input)
+					: input.url;
+			if (!url.startsWith("https://api.meta.ai/")) {
+				return await originalFetch(input, init);
+			}
+			platformRequests.push({
+				url,
+				authorization: new Headers(init?.headers).get("authorization"),
+				body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+			});
+			return Response.json({
+				type: "video",
+				id: "video_platform",
+				object: "video",
+				model: "muse-video-2.0",
+				status: "queued",
+				progress: 0,
+				created_at: 1797465600,
+				size: "1280x720",
+				seconds: "10",
+			});
+		});
+
+		await create();
+
+		expect(platformRequests).toHaveLength(1);
+		expect(platformRequests[0]).toMatchObject({
+			url: "https://api.meta.ai/v1/videos",
+			authorization: "Bearer meta-platform-key",
+		});
+		expect(platformRequests[0].body.safety_identifier).toBe(
+			await getOrganizationSafetyIdentifier("org-id"),
+		);
 	});
 
 	test("refuses a reference audio URL that points at an internal host", async () => {

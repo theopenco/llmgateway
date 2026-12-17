@@ -89,6 +89,7 @@ import {
 } from "@/lib/safety-identifier-errors.js";
 import {
 	clientSafetyIdentifierFields,
+	forwardedSafetyIdentifier,
 	getClientSafetyIdentifierParams,
 } from "@/lib/safety-identifier.js";
 import { assertSpendLimit, recordSpend } from "@/lib/spend-limit.js";
@@ -1084,6 +1085,12 @@ interface ProviderContext {
 	 * providerKeyLabel() returns undefined for a platform credential.
 	 */
 	providerKeyLabel?: string;
+	/**
+	 * Whether this credential forwards LLM Gateway's organization identifier
+	 * upstream: platform credentials do unless the managed key opts out, BYOK
+	 * never does.
+	 */
+	forwardsSafetyIdentifier?: boolean;
 	vertexProjectId?: string;
 	vertexRegion?: string;
 	vertexTokenType?: VertexTokenType;
@@ -2600,6 +2607,8 @@ async function resolvePlatformVideoProviderContext(
 		usedMode: "credits",
 		configIndex,
 		managedProviderKeyId: managedKey?.id,
+		forwardsSafetyIdentifier:
+			forwardedSafetyIdentifier(managedKey, "forwarded") !== undefined,
 		reserveKeyRequest:
 			managedKey && prepareVideoKeyReservation(managedKey, selection),
 		envSources: managedKey
@@ -5410,6 +5419,7 @@ async function createMetaVideoJob(
 	durationSeconds: number,
 	processedReferenceImages: ProcessedVideoImageInput[],
 	referenceAudioUrls: string[],
+	organizationSafetyIdentifier: string,
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
@@ -5442,6 +5452,9 @@ async function createMetaVideoJob(
 			reference_audios: referenceAudioUrls.map((url) => ({
 				audio_url: url,
 			})),
+		}),
+		...(providerContext.forwardsSafetyIdentifier && {
+			safety_identifier: organizationSafetyIdentifier,
 		}),
 	};
 
@@ -5757,6 +5770,7 @@ async function createUpstreamVideoJob(
 	organizationId: string,
 	projectId: string,
 	sourceVideo: VideoSourceInput | null,
+	organizationSafetyIdentifier: string,
 	reasoningEffort?: "low" | "high",
 	draft: VideoDraftOptions | null = null,
 	seed?: number,
@@ -5891,6 +5905,7 @@ async function createUpstreamVideoJob(
 				durationSeconds,
 				processedReferenceImages,
 				referenceAudioUrls,
+				organizationSafetyIdentifier,
 			);
 		default:
 			throw new HTTPException(500, {
@@ -7069,6 +7084,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 					organization.id,
 					project.id,
 					sourceVideoInput,
+					organization.safetyIdentifier,
 					request.reasoning_effort,
 					draftOptions,
 					request.seed,

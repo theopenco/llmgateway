@@ -804,11 +804,11 @@ curl -X POST "https://api.llmgateway.io/v1/images/generations" \
   }'
 ```
 
-| Parameter       | Type    | Description                                                                                                                                              |
-| --------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `size`          | string  | `WIDTHxHEIGHT` in pixels, any aspect ratio from 1:4 to 4:1 and 262,144 to 4,608,000 pixels in total. When omitted, Meta picks the shape from the prompt. |
-| `n`             | integer | Images to return, `1`–`10`. Each returned image is billed.                                                                                               |
-| `output_format` | string  | `webp` (default), `png`, or `jpeg`.                                                                                                                      |
+| Parameter       | Type    | Description                                                                                                                                                                                                     |
+| --------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `size`          | string  | `WIDTHxHEIGHT` in pixels, any aspect ratio from 1:4 to 4:1 and 262,144 to 4,608,000 pixels in total, counted with each side rounded up to a multiple of 16. When omitted, Meta picks the shape from the prompt. |
+| `n`             | integer | Images to return, `1`–`10`. Each returned image is billed.                                                                                                                                                      |
+| `output_format` | string  | `webp` (default), `png`, or `jpeg`.                                                                                                                                                                             |
 
 To edit an image or combine several, send up to 10 input images to
 `/v1/images/edits` and name them `@Image1`, `@Image2`, and so on in the
