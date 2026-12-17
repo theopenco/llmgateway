@@ -60,12 +60,12 @@ describe("startWorker with WORKER_ROLE=log-queue", () => {
 		await redisClient.del(queueConsumersKey(LOG_QUEUE));
 	});
 
-	it("starts only the log queue loops", async () => {
+	it("starts only the log queue and scoped budget retry loops", async () => {
 		vi.stubEnv("WORKER_ROLE", "log-queue");
 
 		await startWorker();
 
-		expect(getActiveLoopCount()).toBe(LOG_QUEUE_CONCURRENCY);
+		expect(getActiveLoopCount()).toBe(LOG_QUEUE_CONCURRENCY + 1);
 		expect(syncProvidersAndModels).not.toHaveBeenCalled();
 		const expected = Array.from({ length: LOG_QUEUE_CONCURRENCY }, (_, i) =>
 			queueConsumerId(i),
