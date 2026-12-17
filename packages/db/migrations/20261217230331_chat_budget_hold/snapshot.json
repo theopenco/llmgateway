@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "fcf55cd3-885c-4587-a509-901dbfc9008a",
+  "id": "d4d6906d-0aeb-498e-af40-85aa084cd397",
   "prevIds": [
     "bf0d6a4b-e262-4c35-816e-6a13f7ceb373",
     "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
@@ -26,6 +26,44 @@
       ],
       "reads": [
         "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "log",
+        "chat_budget_attempt_id"
+      ],
+      "writes": [
+        "s|col|public.log.chat_budget_attempt_id",
+        "n|col|public.log.chat_budget_attempt_id",
+        "e|col|public.log.chat_budget_attempt_id"
+      ],
+      "reads": [
+        "n|tbl|public.log",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "chat_budget_hold",
+        "chat_budget_hold_settled_period_idx"
+      ],
+      "writes": [
+        "s|idx|public.chat_budget_hold_settled_period_idx",
+        "n|idx|public.chat_budget_hold_settled_period_idx",
+        "e|idx|public.chat_budget_hold_settled_period_idx",
+        "n|rel|public.chat_budget_hold_settled_period_idx"
+      ],
+      "reads": [
+        "n|tbl|public.chat_budget_hold",
+        "n|sch|public",
+        "n|col|public.chat_budget_hold.settled_at"
       ]
     },
     {
@@ -88,7 +126,7 @@
       "row": {
         "schema": "public",
         "table": "chat_budget_hold",
-        "name": "log_id",
+        "name": "attempt_id",
         "type": "text",
         "typeSchema": null,
         "notNull": true,
@@ -183,6 +221,46 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "table": "log",
+        "name": "chat_budget_attempt_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "chat_budget_hold",
+        "name": "chat_budget_hold_settled_period_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "settled_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": "\"scope\" = 'period' and \"settled_at\" is not null",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "chat_budget_hold",
         "name": "chat_budget_hold_key_idx",
         "nameExplicit": true,
@@ -237,7 +315,7 @@
         "table": "chat_budget_hold",
         "name": "chat_budget_hold_pkey",
         "columns": [
-          "log_id",
+          "attempt_id",
           "scope"
         ],
         "nameExplicit": false,

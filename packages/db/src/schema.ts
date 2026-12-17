@@ -2243,7 +2243,7 @@ export const apiKey = snakeCase.table(
 export const chatBudgetHold = snakeCase.table(
 	"chat_budget_hold",
 	{
-		logId: text().notNull(),
+		attemptId: text().notNull(),
 		scope: text({ enum: ["lifetime", "period"] }).notNull(),
 		apiKeyId: text()
 			.notNull()
@@ -2253,7 +2253,10 @@ export const chatBudgetHold = snakeCase.table(
 		settledAt: timestamp(),
 	},
 	(table) => [
-		primaryKey({ columns: [table.logId, table.scope] }),
+		primaryKey({ columns: [table.attemptId, table.scope] }),
+		index("chat_budget_hold_settled_period_idx")
+			.on(table.settledAt)
+			.where(sql`${table.scope} = 'period' and ${table.settledAt} is not null`),
 		index("chat_budget_hold_key_idx").on(table.apiKeyId, table.scope),
 	],
 );
@@ -3115,6 +3118,7 @@ export const log = snakeCase.table(
 		}>(),
 		retried: boolean().default(false),
 		retriedByLogId: text(),
+		chatBudgetAttemptId: text(),
 		internalContentFilter: boolean(),
 		gatewayContentFilterResponse:
 			jsonb().$type<z.infer<typeof gatewayContentFilterResponseSchema>>(),

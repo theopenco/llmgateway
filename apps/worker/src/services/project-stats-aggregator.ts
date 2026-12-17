@@ -848,7 +848,7 @@ async function recalculateApiKeyHourlyStats(
 								.from(log)
 								.where(
 									and(
-										eq(log.id, chatBudgetHold.logId),
+										eq(log.chatBudgetAttemptId, chatBudgetHold.attemptId),
 										gt(log.cost, 0),
 										eq(log.apiKeyId, chatBudgetHold.apiKeyId),
 										inArray(log.projectId, projectIds),
@@ -1202,6 +1202,27 @@ export async function aggregateHistoricalStats() {
 	let totalBucketsProcessed = 0;
 
 	try {
+		const settledBuckets = await database
+			.selectDistinct({
+				projectId: apiKey.projectId,
+				hourTimestamp:
+					sql<string>`to_char(${chatBudgetHold.settledAt}, 'YYYY-MM-DD HH24:00:00')`.as(
+						"hour",
+					),
+			})
+			.from(chatBudgetHold)
+			.innerJoin(apiKey, eq(apiKey.id, chatBudgetHold.apiKeyId))
+			.where(
+				and(
+					eq(chatBudgetHold.scope, "period"),
+					sql`${chatBudgetHold.settledAt} < ${currentHourStart}::timestamp - interval '1 hour'`,
+				),
+			)
+			.orderBy(sql`"hour"`, apiKey.projectId)
+			.limit(STATS_BATCH_SIZE);
+		await recalculateBucketsByHour(settledBuckets, "chat-budget");
+		totalBucketsProcessed += settledBuckets.length;
+
 		// Phase 1: Re-process stale buckets where new logs arrived after the last aggregation.
 		// This runs first so that recently-active hours stay accurate even while
 		// a large backfill is in progress.

@@ -104,9 +104,11 @@ For external monitoring, `/health/deep` checks Postgres and Redis and returns
 
 ## Strict chat budgets
 
-After deploying the migration and updated workers, set `STRICT_CHAT_BUDGETS=true` on all gateway replicas to [reserve estimated project and member spend](/features/project-budgets#strict-chat-budgets). The default is off. Enabling it adds a database transaction before dispatch. Allow outstanding billing and hourly updates to finish before switching modes.
+Set `STRICT_CHAT_BUDGETS=true` to [reserve estimated project and member spend](/features/project-budgets#strict-chat-budgets). The default is off. Enabling it adds a database transaction before dispatch.
 
-Monitor `chat_budget_hold` for old rows. After a crash, failed cleanup or queue outage, check the log ID, key, retry chain and worker progress. A missing log is not proof that no work ran. Before manually releasing a hold, confirm the request is finished and either unbilled or already included in the corresponding usage total. Otherwise keep it reserved. Holds never expire on a timer. A null `settled_at` on a period hold means the log hour is still unknown.
+Deploy the migration and update all workers first. Before switching modes, pause incoming traffic and drain in-flight requests, log queues, billing and hourly updates. Switch every gateway replica together, then resume traffic. A mixed fleet can spend the same headroom twice.
+
+Monitor `chat_budget_hold` for old rows. After a crash, failed cleanup or queue outage, match `attempt_id` to `log.chat_budget_attempt_id` and check the key, retry chain and worker progress. A missing log is not proof that no work ran. Before manually releasing a hold, confirm the request is finished and either unbilled or already included in the corresponding usage total. Otherwise keep it reserved. Holds never expire on a timer. A null `settled_at` on a period hold means the log hour is still unknown.
 
 ## Admin dashboard access
 

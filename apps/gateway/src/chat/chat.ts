@@ -3658,12 +3658,7 @@ chat.openapi(completions, async (c) => {
 
 	const chatBudget = sponsoredOnboarding
 		? undefined
-		: createChatBudget(
-				apiKey,
-				project.organizationId,
-				finalLogId,
-				logGatewayRejection,
-			);
+		: createChatBudget(apiKey, project.organizationId, logGatewayRejection);
 	// These paths can incur charges before a bounded text attempt exists.
 	const unpricedChat = !!(
 		parseResult.dynamicRouteName ||
@@ -3683,12 +3678,27 @@ chat.openapi(completions, async (c) => {
 	// Run guardrails check for enterprise organizations
 	let guardrailResult: Awaited<ReturnType<typeof checkGuardrails>> | undefined;
 	if (hasOrganizationEnterpriseFeature(organization, "guardrails")) {
+		const classify = createGuardrailClassifier(c);
+		let budgetRejection: Error | undefined;
 		guardrailResult = await checkGuardrails({
 			organizationId: project.organizationId,
 			projectId: project.id,
 			messages: messages as Parameters<typeof checkGuardrails>[0]["messages"],
-			classify: createGuardrailClassifier(c),
+			classify: async (input) => {
+				if (chatBudget) {
+					try {
+						await chatBudget.reserve(null);
+					} catch (error) {
+						budgetRejection = toError(error);
+						throw error;
+					}
+				}
+				return await classify(input);
+			},
 		});
+		if (budgetRejection) {
+			throw budgetRejection;
+		}
 
 		if (guardrailResult.classifier?.error) {
 			// Classifier rules fail open; pattern rules still applied.
@@ -7412,6 +7422,7 @@ chat.openapi(completions, async (c) => {
 		errorType: string,
 		willRetry: boolean,
 	): string {
+		chatBudget?.markRejected(statusCode);
 		const logId = willRetry ? shortid() : finalLogId;
 		attempts.push(
 			buildRoutingAttempt(

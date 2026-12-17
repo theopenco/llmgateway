@@ -141,6 +141,39 @@ describe("batched project stats refresh", () => {
 		await cleanup();
 	});
 
+	test("replays a missed settled hour without historical backfill", async () => {
+		const createdAt = new Date("2026-09-12T06:30:00Z");
+		await db
+			.insert(tables.log)
+			.values(
+				logValues({
+					id: "missed-log",
+					chatBudgetAttemptId: "missed",
+					createdAt,
+				}),
+			);
+		await db
+			.insert(tables.chatBudgetHold)
+			.values({
+				attemptId: "missed",
+				apiKeyId: "batch-key-user",
+				amount: "0.25",
+				scope: "period",
+				settledAt: createdAt,
+			});
+		await refreshProjectHourlyStats();
+		const stats = await db.query.apiKeyHourlyStats.findFirst({
+			where: { apiKeyId: "batch-key-user" },
+		});
+		expect(stats?.cost).toBe(0.25);
+		expect(stats?.hourTimestamp).toEqual(new Date("2026-09-12T06:00:00Z"));
+		expect(
+			await db.query.chatBudgetHold.findFirst({
+				where: { attemptId: "missed" },
+			}),
+		).toBeUndefined();
+	});
+
 	test("retires only the period holds covered by the hourly snapshot", async () => {
 		const common = {
 			apiKeyId: "batch-key-user",
@@ -148,29 +181,33 @@ describe("batched project stats refresh", () => {
 			settledAt: new Date(),
 		};
 		await db.insert(tables.chatBudgetHold).values([
-			{ ...common, logId: "included", scope: "lifetime" },
-			{ ...common, logId: "included", scope: "period" },
-			{ ...common, logId: "queued", scope: "period" },
-			{ ...common, logId: "next-hour", scope: "period" },
+			{ ...common, attemptId: "included", scope: "lifetime" },
+			{ ...common, attemptId: "included", scope: "period" },
+			{ ...common, attemptId: "queued", scope: "period" },
+			{ ...common, attemptId: "next-hour", scope: "period" },
 		]);
 		await db.insert(tables.log).values([
-			logValues({ id: "included" }),
+			logValues({ id: "included-log", chatBudgetAttemptId: "included" }),
 			logValues({
-				id: "next-hour",
+				id: "next-hour-log",
+				chatBudgetAttemptId: "next-hour",
 				createdAt: new Date("2026-09-12T11:00:00Z"),
 			}),
 		]);
 		await refreshCurrentHourStats();
 		const holds = await db
 			.select({
-				logId: tables.chatBudgetHold.logId,
+				attemptId: tables.chatBudgetHold.attemptId,
 				scope: tables.chatBudgetHold.scope,
 			})
 			.from(tables.chatBudgetHold)
 			.where(eq(tables.chatBudgetHold.apiKeyId, common.apiKeyId));
 		expect(holds).toHaveLength(3);
-		expect(holds).toContainEqual({ logId: "included", scope: "lifetime" });
-		expect(holds).not.toContainEqual({ logId: "included", scope: "period" });
+		expect(holds).toContainEqual({ attemptId: "included", scope: "lifetime" });
+		expect(holds).not.toContainEqual({
+			attemptId: "included",
+			scope: "period",
+		});
 		const stats = await db.query.apiKeyHourlyStats.findFirst({
 			where: { apiKeyId: common.apiKeyId },
 		});

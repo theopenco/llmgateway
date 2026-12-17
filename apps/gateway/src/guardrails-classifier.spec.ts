@@ -58,6 +58,33 @@ describe("guardrail classifier", () => {
 		});
 	}
 
+	test("strict capped chat rejects before a billable guardrail classifier", async () => {
+		vi.stubEnv("STRICT_CHAT_BUDGETS", "true");
+		try {
+			await seed("guardrail-strict");
+			await db
+				.update(tables.project)
+				.set({ usageLimit: "1" })
+				.where(eq(tables.project.id, "project-id"));
+			await db.insert(tables.chatBudgetHold).values({
+				attemptId: "pending",
+				scope: "lifetime",
+				amount: "1",
+				apiKeyId: "token-id-guardrail-strict",
+			});
+			const upstream = vi.spyOn(globalThis, "fetch");
+			const res = await request("guardrail-strict", "hello");
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({
+				error: { code: "chat_budget_unpriceable" },
+			});
+			expect(upstream).not.toHaveBeenCalled();
+		} finally {
+			vi.unstubAllEnvs();
+			vi.restoreAllMocks();
+		}
+	});
+
 	test("blocks on a classifier verdict and bills the check as its own request", async () => {
 		await seed("guardrail-block");
 
@@ -71,6 +98,7 @@ describe("guardrail classifier", () => {
 		const logs = await waitForLogs(2);
 		const check = logs.find((log) => log.apiOrigin === "decisions");
 		expect(check?.usedModel).toBe("typesafe/jev-1.14.0");
+		expect(check?.apiKeyId).toBe("token-id-guardrail-block");
 		expect(check?.hasError).toBe(false);
 		expect(Number(check?.cost)).toBeGreaterThan(0);
 		expect(

@@ -29,14 +29,14 @@ By default, usage aggregates refresh about once a minute. Concurrent requests an
 
 ## Strict chat budgets
 
-Self-hosted operators can set `STRICT_CHAT_BUDGETS=true` on every gateway replica after migrating the database and updating all workers. Leave it unset for the default behavior. No client header is needed.
+Self-hosted operators can set `STRICT_CHAT_BUDGETS=true` on every gateway replica during a [coordinated cutover](/self-host#strict-chat-budgets). Leave it unset for the default behavior. No client header is needed.
 
 For developer keys, chat completions check the project's lifetime and recurring limits together with the key creator's limits across the organization, including developer defaults and team ceilings. Before each provider attempt, the gateway reserves the estimated cost against all applicable limits in one transaction. Two simultaneous requests cannot both reserve the same remaining budget.
 
 - The estimate counts the outgoing text request at one input token per UTF-8 byte, including tools and added context. It uses the effective output limit per choice, or the model's maximum when omitted, and the highest applicable catalog rates before discounts. Set `max_tokens` to limit the reservation.
-- Each billed attempt replaces its estimate with the logged inference cost, including on streams and cancellations. Actual usage can exceed an estimate; billing is never clipped to a budget. Confirmed unbilled failures release their holds. If the gateway loses the outcome after dispatch, the estimate stays reserved until reconciled.
+- Each billed attempt replaces its estimate with the logged inference cost, including on streams and cancellations. Actual usage can exceed an estimate; billing is never clipped to a budget. Confirmed unbilled failures release their holds. If the gateway loses the outcome after dispatch, for example on a timeout, the estimate stays reserved until reconciled. A retry needs its own reservation. Adding a lifetime or recurring limit counts pending reservations made under the other limit.
 - Lifetime spend stays reserved until key usage updates. Recurring spend counts across hour boundaries until the billing worker confirms the log hour or the hourly rollup includes it. Once the hour is known, only windows that include that hour count the pending cost.
-- For capped traffic, unpriced requests or requests without a verifiable output bound return `400 chat_budget_unpriceable`. This includes multimodal input, image generation, smart and dynamic routes, web search, and custom models without catalog pricing. Unavailable budget data returns `503 chat_budget_unavailable` rather than allowing an unchecked request.
+- For capped traffic, unpriced requests or requests without a verifiable output bound return `400 chat_budget_unpriceable`. This includes multimodal input, image generation, smart and dynamic routes, web search, requests that require a separately billed guardrail classifier, and custom models without catalog pricing. Unavailable budget data returns `503 chat_budget_unavailable` rather than allowing an unchecked request.
 - This covers chat completions and calls forwarded through them. Other inference paths, per-key limits and wallet-funded sessions do not acquire these holds. Their usage can still lag. Cache hits and known zero-cost text routes need no reservation. A fallback rejected after streaming starts returns an error in the stream rather than changing the HTTP status.
 
 ## When the budget is reached

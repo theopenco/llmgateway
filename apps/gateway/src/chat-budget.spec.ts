@@ -14,7 +14,7 @@ import {
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { db, eq, sql, tables } from "@llmgateway/db";
+import { db, eq, sql, tables, type LogInsertData } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import {
 	MEMBER_BUDGET_EXCEEDED_ERROR_CODE,
@@ -149,8 +149,11 @@ describe("strict chat budgets", () => {
 					},
 				});
 				const rows = await holds();
-				expect(rows).toHaveLength(1);
-				expect(rows[0].settledAt).toBeNull();
+				expect(rows.map((row) => row.scope).sort()).toEqual([
+					"lifetime",
+					"period",
+				]);
+				expect(rows.every((row) => row.settledAt === null)).toBe(true);
 				expect(new Decimal(rows[0].amount).times(2).gt(cap)).toBe(true);
 			} finally {
 				proceed();
@@ -158,10 +161,12 @@ describe("strict chat budgets", () => {
 			const stream = await responses.find((r) => r.ok)!.text();
 			expect(stream).toContain("[DONE]");
 			expect(upstream).toHaveBeenCalledTimes(1);
-			const [settled] = await holds();
+			const settled = (await holds()).find(
+				(row) => row.scope === (member ? "period" : "lifetime"),
+			)!;
 			expect(settled.settledAt === null).toBe(member);
 			const log = (await waitForLogs(2)).find((row) => !row.hasError)!;
-			expect(settled.logId).toBe(log.id);
+			expect(settled.attemptId).toBe(log.chatBudgetAttemptId);
 			expect(log.cost).toBeGreaterThan(0);
 			expect(Number(settled.amount)).toBeCloseTo(log.cost!, 10);
 		},
@@ -188,7 +193,7 @@ describe("strict chat budgets", () => {
 		expect((await send()).status).toBe(401);
 		await waitForLogs(2);
 		await batchProcessLogs();
-		expect(await holds()).toHaveLength(0);
+		expect(await holds()).toMatchObject([{ scope: "period" }]);
 		expect((await send()).status).toBe(401);
 		await limit(estimate.plus(cost.times(1.5)).toString());
 		expect((await send()).status).toBe(200);
@@ -208,7 +213,7 @@ describe("strict chat budgets", () => {
 		const old = new Date();
 		old.setUTCHours(old.getUTCHours() - 2);
 		await db.insert(tables.chatBudgetHold).values({
-			logId: "lost",
+			attemptId: "lost",
 			scope: "period",
 			apiKeyId: "first",
 			amount: cap,
@@ -221,7 +226,7 @@ describe("strict chat budgets", () => {
 		expect(upstream).not.toHaveBeenCalled();
 		await db
 			.delete(tables.chatBudgetHold)
-			.where(eq(tables.chatBudgetHold.logId, "lost"));
+			.where(eq(tables.chatBudgetHold.attemptId, "lost"));
 		upstream.mockResolvedValueOnce(
 			Response.json({
 				id: "high-usage",
@@ -293,7 +298,7 @@ describe("strict chat budgets", () => {
 		expect(fits.status).toBe(200);
 		const rows = await holds();
 		expect(rows.map((row) => row.scope).sort()).toEqual(["lifetime", "period"]);
-		expect(rows[0].logId).toBe(rows[1].logId);
+		expect(rows[0].attemptId).toBe(rows[1].attemptId);
 		expect(rows[0].amount).toBe(rows[1].amount);
 	});
 
@@ -323,6 +328,123 @@ describe("strict chat budgets", () => {
 		expect(upstream).not.toHaveBeenCalled();
 		expect(await holds()).toHaveLength(0);
 	});
+
+	test.each(["lifetime", "period"])(
+		"counts a stream when a %s cap is added mid-flight",
+		async (scope) => {
+			const period = (amount: string) =>
+				db
+					.update(tables.project)
+					.set({
+						periodUsageLimit: amount,
+						periodUsageDurationUnit: "day",
+						periodUsageDurationValue: 1,
+					})
+					.where(eq(tables.project.id, projectId));
+			await (scope === "lifetime" ? period : limit)("10");
+			const original = globalThis.fetch;
+			let denied: Response | undefined;
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementationOnce(async (url, options) => {
+					await (scope === "lifetime" ? limit : period)(cap);
+					denied = await app.request(path, request("new cap"));
+					return await original(url, options);
+				});
+			const first = await app.request(
+				path,
+				request("first request", { stream: true }),
+			);
+			expect(await first.text()).toContain("[DONE]");
+			expect(denied?.status).toBe(401);
+			expect(upstream).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	test.each([false, true])(
+		"does not free a dispatched estimate on timeout (stream=%s)",
+		async (stream) => {
+			await limit(cap);
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"));
+			const response = await app.request(
+				path,
+				request("lost outcome", { stream }),
+			);
+			await response.text();
+			const [log] = await waitForLogs(1);
+			expect(log.errorDetails?.statusCode).toBe(0);
+			expect((await app.request(path, request("next"))).status).toBe(401);
+			expect(upstream).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	test.each([false, true])(
+		"reserves again without overwriting a timed out attempt (stream=%s)",
+		async (stream) => {
+			await limit("1");
+			await provider("backup");
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"));
+			const response = await app.request(
+				path,
+				request("retry timeout", { stream }, "first", true),
+			);
+			await response.text();
+			const logs = await waitForLogs(2);
+			expect(upstream).toHaveBeenCalledTimes(2);
+			expect(logs.find((row) => row.retried)?.retriedByLogId).toBe(
+				logs.find((row) => !row.retried)?.id,
+			);
+			const rows = await holds();
+			expect(rows).toHaveLength(4);
+			const timedOut = logs.find((row) => row.retried)!;
+			expect(
+				rows.filter(
+					(row) =>
+						row.attemptId === timedOut.chatBudgetAttemptId &&
+						row.settledAt === null,
+				),
+			).toHaveLength(2);
+			await batchProcessLogs();
+			expect(
+				(await holds())
+					.filter((row) => row.scope === "lifetime")
+					.map((row) => row.attemptId),
+			).toEqual([timedOut.chatBudgetAttemptId]);
+		},
+	);
+
+	test.each([true, false])(
+		"publishes despite blocked hold write (billed=%s)",
+		async (billed) => {
+			await limit(cap);
+			const original = globalThis.fetch;
+			await db.transaction(async (tx) => {
+				vi.spyOn(globalThis, "fetch").mockImplementationOnce(
+					async (url, options) => {
+						await tx.select().from(tables.chatBudgetHold).for("update");
+						return await original(url, options);
+					},
+				);
+				const result = await Promise.race([
+					app.request(
+						path,
+						request(billed ? "locked write" : "TRIGGER_4XX_BODY_DROP"),
+					),
+					new Promise<null>((resolve) =>
+						setTimeout(() => resolve(null), 5000).unref(),
+					),
+				]);
+				expect(result?.status).toBe(billed ? 200 : 400);
+				await waitForLogs(1);
+				expect((await holds())[0].settledAt).toBeNull();
+			});
+		},
+		10000,
+	);
 
 	test("times out blocked admission before dispatch", async () => {
 		await limit(cap);
@@ -360,31 +482,31 @@ describe("strict chat budgets", () => {
 			body: { model: "gpt-4o-mini", messages: [], max_tokens: 1 },
 			choices: 1,
 		};
-		const budget = (id: string) =>
-			createChatBudget(principal!, organizationId, id, vi.fn())!;
+		const budget = () => createChatBudget(principal!, organizationId, vi.fn())!;
 		await expect(
-			budget("unknown").reserve({ ...attempt, mapping: undefined }),
+			budget().reserve({ ...attempt, mapping: undefined }),
 		).rejects.toMatchObject({ code: "chat_budget_unpriceable" });
 		{
-			await using before = budget("before");
+			await using before = budget();
 			await before.reserve(attempt);
 		}
 		expect(await holds()).toHaveLength(0);
 		{
-			await using after = budget("after");
+			await using after = budget();
 			await after.reserve(attempt);
 			after.markDispatched();
 		}
 		await db
 			.update(tables.chatBudgetHold)
 			.set({ createdAt: new Date(0) })
-			.where(eq(tables.chatBudgetHold.logId, "after"));
+			.where(eq(tables.chatBudgetHold.apiKeyId, "first"));
 		await batchProcessLogs();
-		await expect(budget("another").reserve(attempt)).rejects.toMatchObject({
+		await expect(budget().reserve(attempt)).rejects.toMatchObject({
 			status: 401,
 		});
 		expect(await holds()).toMatchObject([
-			{ logId: "after", settledAt: null, amount: cap },
+			{ settledAt: null, amount: cap },
+			{ settledAt: null, amount: cap },
 		]);
 	});
 
@@ -420,11 +542,16 @@ describe("strict chat budgets", () => {
 		async (stream) => {
 			await limit(cap);
 			await provider("backup");
-			const release = vi.spyOn(db, "delete").mockImplementationOnce(() => {
-				throw new Error("transient write failure");
-			});
+			const original = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementationOnce(
+				async (url, options) => {
+					vi.spyOn(db, "transaction").mockRejectedValueOnce(
+						new Error("transient write failure"),
+					);
+					return await original(url, options);
+				},
+			);
 			const failure = await app.request(path, request("TRIGGER_4XX_BODY_DROP"));
-			expect(release).toHaveBeenCalledTimes(2);
 			expect(failure.status).toBe(400);
 			expect(await holds()).toHaveLength(0);
 			const success = await app.request(
@@ -438,8 +565,10 @@ describe("strict chat budgets", () => {
 			const logs = await waitForLogs(3);
 			expect(logs.filter((row) => row.retried)).toHaveLength(1);
 			const rows = await holds();
-			expect(rows).toHaveLength(1);
-			expect(rows[0].logId).toBe(logs.find((row) => !row.hasError)?.id);
+			expect(rows).toHaveLength(2);
+			expect(rows[0].attemptId).toBe(
+				logs.find((row) => !row.hasError)?.chatBudgetAttemptId,
+			);
 			expect(Number(rows[0].amount)).toBeCloseTo(
 				logs.find((row) => !row.hasError)!.cost!,
 				10,
@@ -472,7 +601,7 @@ describe("strict chat budgets", () => {
 				const [log] = await waitForLogs(1);
 				expect(log.canceled).toBe(true);
 				const rows = await holds();
-				expect(rows).toHaveLength(bill ? 1 : 0);
+				expect(rows).toHaveLength(bill ? 2 : 0);
 				if (bill) {
 					expect(log.cost).toBeGreaterThan(0);
 					expect(Number(rows[0].amount)).toBeCloseTo(log.cost!, 10);
@@ -484,6 +613,66 @@ describe("strict chat budgets", () => {
 		},
 		15000,
 	);
+
+	test("billing retires a paid retry by attempt ID after a failed settlement", async () => {
+		await limit("1");
+		const principal = await db.query.apiKey.findFirst({
+			where: { id: "first" },
+		});
+		await using budget = createChatBudget(principal!, organizationId, vi.fn())!;
+		const attempt = {
+			model: "gpt-4o-mini",
+			mapping: {
+				providerId: "openai" as const,
+				externalId: "gpt-4o-mini",
+				streaming: true,
+				inputPrice: "0",
+				outputPrice: cap,
+			},
+			body: { model: "gpt-4o-mini", messages: [], max_tokens: 1 },
+			choices: 1,
+		};
+		await budget.reserve(attempt);
+		budget.markDispatched();
+		const [initial] = await holds();
+		const log: LogInsertData = {
+			id: "paid-retry",
+			requestId: "retry-request",
+			organizationId,
+			projectId,
+			apiKeyId: "first",
+			requestedModel: attempt.model,
+			usedModel: attempt.model,
+			usedProvider: "openai",
+			mode: "api-keys",
+			usedMode: "api-keys",
+			duration: 100,
+			responseSize: 1,
+			streamed: false,
+			cost: 0.002,
+			retried: true,
+			retriedByLogId: "final",
+		};
+		vi.spyOn(db, "transaction").mockRejectedValueOnce(
+			new Error("settlement failed"),
+		);
+		await budget.settle(log);
+		expect(log.chatBudgetAttemptId).toBe(initial.attemptId);
+		expect((await holds())[0].amount).toBe(initial.amount);
+		await db.insert(tables.log).values(log);
+		await budget.reserve(attempt);
+		expect(await holds()).toHaveLength(4);
+		await batchProcessLogs();
+		const rows = await holds();
+		expect(
+			rows.filter((row) => row.attemptId === initial.attemptId),
+		).toMatchObject([
+			{ scope: "period", amount: "0.002", settledAt: expect.any(Date) },
+		]);
+		expect(
+			rows.filter((row) => row.attemptId !== initial.attemptId),
+		).toHaveLength(2);
+	});
 
 	test("default mode and uncapped members do not reserve", async () => {
 		expect((await app.request(path, request("uncapped"))).status).toBe(200);

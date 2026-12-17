@@ -320,6 +320,7 @@ const schema = z.object({
 	id: z.string(),
 	created_at: z.date(),
 	request_id: z.string(),
+	chat_budget_attempt_id: z.string().nullable(),
 	organization_id: z.string(),
 	project_id: z.string(),
 	cost: z.number().nullable(),
@@ -1331,6 +1332,7 @@ export async function batchProcessLogs(): Promise<number> {
 					id: log.id,
 					created_at: log.createdAt,
 					request_id: log.requestId,
+					chat_budget_attempt_id: log.chatBudgetAttemptId,
 					organization_id: log.organizationId,
 					project_id: log.projectId,
 					cost: log.cost,
@@ -1399,8 +1401,12 @@ export async function batchProcessLogs(): Promise<number> {
 			}
 			const orgCosts = new Map<string, OrgCostBuckets>();
 			const apiKeyEvents = new Map<string, ApiKeyUsageEvent[]>();
-			const keyUsageLogIds: string[] = [];
-			const keyUsageLogTimes: string[] = [];
+			const billedAttempts: {
+				id: string;
+				keyId: string;
+				time: string;
+				amount: string;
+			}[] = [];
 			const endUserSessionEvents = new Map<string, ApiKeyUsageEvent[]>();
 			const logIds: string[] = [];
 			// LLM SDK: end-user wallet costs are accumulated separately and
@@ -1570,8 +1576,14 @@ export async function batchProcessLogs(): Promise<number> {
 						const existingEvents = apiKeyEvents.get(row.api_key_id) ?? [];
 						existingEvents.push(usageEvent);
 						apiKeyEvents.set(row.api_key_id, existingEvents);
-						keyUsageLogIds.push(row.id);
-						keyUsageLogTimes.push(row.created_at.toISOString());
+						if (row.chat_budget_attempt_id) {
+							billedAttempts.push({
+								id: row.chat_budget_attempt_id,
+								keyId: row.api_key_id,
+								time: row.created_at.toISOString(),
+								amount: apiKeyCost.toString(),
+							});
+						}
 					}
 
 					// LLM SDK: end-user session traffic debits the wallet, not
@@ -2128,32 +2140,37 @@ export async function batchProcessLogs(): Promise<number> {
 					logger.debug(`Added ${costStr} usage to API key ${apiKeyId}`);
 				}
 
-				// Transfer pending chat spend to key usage in the same commit.
-				const hold = tables.chatBudgetHold;
-				// Attribute recurring spend to the same hour as the hourly rollup,
-				// not when a long stream started or the queue accepted the log.
-				await tx
-					.update(hold)
-					.set({ settledAt: sql`billed.logged_at` })
-					.from(
-						sql`unnest(${sql.param(keyUsageLogIds)}::text[], ${sql.param(keyUsageLogTimes)}::timestamp[]) as billed(id, logged_at)`,
-					)
-					.where(
-						and(
-							eq(hold.scope, "period"),
-							sql`${hold.logId} = billed.id`,
-							sql`${hold.apiKeyId} = ANY(${sql.param(apiKeyIds)}::text[])`,
-						),
-					);
-				await tx
-					.delete(hold)
-					.where(
-						and(
-							eq(hold.scope, "lifetime"),
-							sql`${hold.logId} = ANY(${sql.param(keyUsageLogIds)}::text[])`,
-							sql`${hold.apiKeyId} = ANY(${sql.param(apiKeyIds)}::text[])`,
-						),
-					);
+				if (billedAttempts.length) {
+					const hold = tables.chatBudgetHold;
+					const ids = billedAttempts.map(({ id }) => id);
+					const keys = billedAttempts.map(({ keyId }) => keyId);
+					const times = billedAttempts.map(({ time }) => time);
+					const amounts = billedAttempts.map(({ amount }) => amount);
+					await tx
+						.update(hold)
+						.set({
+							settledAt: sql`billed.logged_at`,
+							amount: sql`billed.amount`,
+						})
+						.from(
+							sql`unnest(${sql.param(ids)}::text[], ${sql.param(keys)}::text[], ${sql.param(times)}::timestamp[], ${sql.param(amounts)}::numeric[]) as billed(id, key_id, logged_at, amount)`,
+						)
+						.where(
+							and(
+								eq(hold.scope, "period"),
+								sql`${hold.attemptId} = billed.id`,
+								sql`${hold.apiKeyId} = billed.key_id`,
+							),
+						);
+					await tx
+						.delete(hold)
+						.where(
+							and(
+								eq(hold.scope, "lifetime"),
+								sql`(${hold.attemptId}, ${hold.apiKeyId}) in (select * from unnest(${sql.param(ids)}::text[], ${sql.param(keys)}::text[]))`,
+							),
+						);
+				}
 			}
 
 			// Batch update end-user session usage separately from the hidden

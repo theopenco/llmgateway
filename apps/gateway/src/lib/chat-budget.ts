@@ -20,6 +20,7 @@ import {
 	userOrganization,
 	type ApiKey,
 	type LogInsertData,
+	shortid,
 } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -37,7 +38,6 @@ type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type Principal = Pick<ApiKey, "id" | "projectId" | "createdBy"> & {
 	organizationId: string;
 };
-type Scope = typeof chatBudgetHold.$inferSelect.scope;
 
 function budgetColumns(
 	table: typeof project | typeof userOrganization | typeof organizationTeam,
@@ -181,7 +181,7 @@ async function checkSpend(
 
 async function reserve(
 	principal: Principal,
-	logId: string,
+	attemptId: string,
 	attempt: ChatBudgetAttempt | null,
 ) {
 	return await db.transaction(async (tx) => {
@@ -202,7 +202,7 @@ async function reserve(
 		if (estimate.isZero()) {
 			return false;
 		}
-		const scopes = new Set<Scope>();
+		const scopes = ["lifetime", "period"] as const;
 		const now = new Date();
 		for (const { source, budget } of limits) {
 			if (budget.usageLimit !== null) {
@@ -213,7 +213,6 @@ async function reserve(
 					budget.usageLimit,
 					estimate,
 				);
-				scopes.add("lifetime");
 			}
 			if (budget.periodUsageLimit !== null) {
 				if (
@@ -238,12 +237,11 @@ async function reserve(
 					estimate,
 					start,
 				);
-				scopes.add("period");
 			}
 		}
 		await tx.insert(chatBudgetHold).values(
-			[...scopes].map((scope) => ({
-				logId,
+			scopes.map((scope) => ({
+				attemptId,
 				apiKeyId: principal.id,
 				scope,
 				amount: estimate.toString(),
@@ -256,7 +254,6 @@ async function reserve(
 export function createChatBudget(
 	key: ApiKey,
 	organizationId: string,
-	logId: string,
 	logRejection: (error: {
 		message: string;
 		statusCode: number;
@@ -273,23 +270,33 @@ export function createChatBudget(
 		projectId: key.projectId,
 		organizationId,
 	};
-	const active = and(
-		eq(chatBudgetHold.logId, logId),
-		eq(chatBudgetHold.apiKeyId, key.id),
-		isNull(chatBudgetHold.settledAt),
-	);
-	let state: "idle" | "reserved" | "dispatched" | "releasing" = "idle";
-	async function release() {
-		state = "releasing";
+	let active:
+		| { readonly id: string; state: "reserved" | "unknown" | "rejected" }
+		| undefined;
+	function pending(id: string) {
+		return and(
+			eq(chatBudgetHold.attemptId, id),
+			eq(chatBudgetHold.apiKeyId, key.id),
+			isNull(chatBudgetHold.settledAt),
+		);
+	}
+	async function writeHold(write: (tx: Transaction) => Promise<void>) {
+		await db.transaction(async (tx) => {
+			await tx.execute(sql`set local statement_timeout = '500ms'`);
+			await write(tx);
+		});
+	}
+	async function release(id: string) {
 		for (let attempt = 1; attempt <= 2; attempt++) {
 			try {
-				await db.delete(chatBudgetHold).where(active);
-				state = "idle";
+				await writeHold(async (tx) => {
+					await tx.delete(chatBudgetHold).where(pending(id));
+				});
 				return;
 			} catch (error) {
 				logger.error("Failed to release chat budget hold", toError(error), {
 					organizationId,
-					logId,
+					attemptId: id,
 					attempt,
 				});
 			}
@@ -297,18 +304,19 @@ export function createChatBudget(
 	}
 	return {
 		async reserve(attempt: ChatBudgetAttempt | null) {
+			const attemptId = shortid();
 			try {
-				if (state !== "idle") {
+				if (active) {
 					throw new Error("Previous chat budget hold unresolved");
 				}
-				if (await reserve(principal, logId, attempt)) {
-					state = "reserved";
+				if (await reserve(principal, attemptId, attempt)) {
+					active = { id: attemptId, state: "reserved" };
 				}
 			} catch (error) {
 				if (!(error instanceof CodedHTTPException)) {
 					logger.error("Strict chat budget unavailable", toError(error), {
 						organizationId,
-						logId,
+						attemptId,
 					});
 				}
 				const rejection =
@@ -328,58 +336,62 @@ export function createChatBudget(
 			}
 		},
 		markDispatched() {
-			if (state === "reserved") {
-				state = "dispatched";
+			if (active) {
+				active.state = "unknown";
+			}
+		},
+		markRejected(status: number) {
+			if (active && status >= 400 && status !== 408 && status !== 504) {
+				active.state = "rejected";
 			}
 		},
 		async settle(log: LogInsertData) {
-			if (state !== "reserved" && state !== "dispatched") {
+			if (!active) {
 				return;
 			}
-			state = "idle";
-			const cost = log.billingCost ?? log.cost ?? null;
-			if (
-				log.cached ||
-				cost === 0 ||
-				(cost === null &&
-					(log.hasError ||
-						log.canceled ||
-						log.retried ||
-						log.finishReason === "content_filter"))
-			) {
-				await release();
-				return;
-			}
-			// Never release a possibly billed attempt, even if publishing the log
-			// fails or a client disconnects while its billing tail runs.
+			const { id, state } = active;
+			active = undefined;
+			log.chatBudgetAttemptId = id;
 			try {
-				const amount = cost === null ? null : new Decimal(cost);
-				if (!amount || !amount.isFinite() || amount.isNegative() || !log.id) {
-					throw new Error("Missing or invalid chat cost");
+				const cost = log.billingCost ?? log.cost;
+				const amount =
+					cost === null || cost === undefined ? null : new Decimal(cost);
+				if (amount && (!amount.isFinite() || amount.isNegative())) {
+					throw new Error("Invalid chat cost");
 				}
-				if (amount.isZero()) {
-					await release();
-				} else {
-					await db
+				if (log.cached || !amount || amount.isZero()) {
+					const unbilled =
+						state !== "unknown" ||
+						log.cached ||
+						log.canceled ||
+						log.finishReason === "content_filter" ||
+						(!log.hasError && amount?.isZero());
+					if (unbilled) {
+						await release(id);
+					}
+					return;
+				}
+				await writeHold(async (tx) => {
+					await tx
 						.update(chatBudgetHold)
 						.set({
-							logId: log.id,
 							amount: amount.toString(),
 							settledAt: sql`case when ${chatBudgetHold.scope} = 'lifetime' then now() end`,
 						})
-						.where(active);
-				}
+						.where(pending(id));
+				});
 			} catch (error) {
 				logger.error(
 					"Chat cost could not be settled; retaining estimate",
 					toError(error),
-					{ organizationId, logId },
+					{ organizationId, attemptId: id },
 				);
 			}
 		},
 		async [Symbol.asyncDispose]() {
-			if (state === "reserved" || state === "releasing") {
-				await release();
+			if (active?.state === "reserved") {
+				await release(active.id);
+				active = undefined;
 			}
 		},
 	};
