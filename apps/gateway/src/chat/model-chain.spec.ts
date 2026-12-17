@@ -1,3 +1,4 @@
+import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
@@ -46,8 +47,7 @@ describe("ordered chat model fallback", () => {
 	let calls: string[];
 	let reply: (model: string) => Response | Promise<Response>;
 
-	async function addProvider(provider: string) {
-		const id = `chain-${provider}`;
+	async function addProvider(provider: string, id = `chain-${provider}`) {
 		await db.insert(tables.providerKey).values({
 			id,
 			provider,
@@ -134,6 +134,10 @@ describe("ordered chat model fallback", () => {
 			hasError: false,
 		});
 		expect(Number(served?.totalTokens)).toBe(20);
+		const expected = new Decimal("0.15e-6")
+			.times(13)
+			.plus(new Decimal("0.6e-6").times(7));
+		expect(new Decimal(served?.cost ?? 0).equals(expected)).toBe(true);
 		const failed = logs.filter((log) => log.retried);
 		expect(failed.map((log) => log.usedProvider).sort()).toEqual([
 			"novita",
@@ -144,6 +148,119 @@ describe("ordered chat model fallback", () => {
 			expect(Number(log.cost)).toBe(0);
 		}
 	});
+
+	test.each([false, true])(
+		"stops at a provider cap reached during retry setup (stream: %s)",
+		async (stream) => {
+			await addProvider("novita");
+			await addProvider("together-ai");
+			reply = async () => {
+				if (calls.length === 1) {
+					for (const provider of ["novita", "together-ai"]) {
+						await db.insert(tables.rateLimit).values({
+							id: `limit-${provider}`,
+							organizationId: "org-id",
+							provider,
+							model: "glm-4.7",
+							maxRpm: 0,
+							mode: "lax",
+						});
+					}
+					await clearCache();
+				}
+				return failure();
+			};
+			const res = await request({ models: ["glm-4.7", primary], stream });
+			await res.text();
+			expect(calls).toHaveLength(1);
+			const logs = await waitForLogs(1);
+			expect(logs[0].retried).toBe(false);
+		},
+	);
+
+	test.each([false, true])(
+		"advances when the remaining provider loses its credential (stream: %s)",
+		async (stream) => {
+			await addProvider("novita");
+			await addProvider("together-ai");
+			reply = async (model) => {
+				if (calls.length === 1) {
+					for (const provider of ["novita", "together-ai"]) {
+						await db
+							.update(tables.providerKey)
+							.set({ allowedModels: ["other-model"] })
+							.where(eq(tables.providerKey.id, `chain-${provider}`));
+					}
+					await clearCache();
+					return failure();
+				}
+				return stream
+					? events({
+							id: "chatcmpl-chain",
+							model,
+							choices: [
+								{
+									index: 0,
+									delta: { content: "hello" },
+									finish_reason: "stop",
+								},
+							],
+						})
+					: success(model);
+			};
+			const res = await request({ models: ["glm-4.7", primary], stream });
+			expect(await res.text()).toContain("hello");
+			expect(calls).toHaveLength(2);
+			expect(calls[1]).toBe("gpt-4o-mini");
+			const logs = await waitForLogs(2);
+			const terminal = logs.find((log) => !log.retried);
+			expect(terminal?.usedModel).toBe(primary);
+			expect(logs.find((log) => log.retried)?.retriedByLogId).toBe(
+				terminal?.id,
+			);
+		},
+	);
+
+	test.each([false, true])(
+		"retries a reset after JSON headers only before the first byte (partial: %s)",
+		async (partial) => {
+			reply = (model) => {
+				if (calls.length > 1) {
+					return success(model);
+				}
+				let sent = false;
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						pull(controller) {
+							if (partial && !sent) {
+								sent = true;
+								controller.enqueue(new TextEncoder().encode("{"));
+								return;
+							}
+							controller.error(
+								Object.assign(new Error("connection reset"), {
+									code: "ECONNRESET",
+								}),
+							);
+						},
+					}),
+					{ headers: { "Content-Type": "application/json" } },
+				);
+			};
+			const res = await request({ models: [primary, backup] });
+			expect(res.status).toBe(partial ? 502 : 200);
+			expect(calls).toEqual(
+				partial ? ["gpt-4o-mini"] : ["gpt-4o-mini", "gpt-4o"],
+			);
+			const logs = await waitForLogs(calls.length);
+			expect(logs.filter((log) => !log.retried)).toHaveLength(1);
+			if (!partial) {
+				expect(logs.find((log) => log.retried)?.retriedByLogId).toBe(
+					logs.find((log) => !log.retried)?.id,
+				);
+			}
+		},
+	);
 
 	test("keeps an explicit primary first and stops at the first success", async () => {
 		reply = success;
@@ -337,6 +454,7 @@ describe("ordered chat model fallback", () => {
 
 	test("a signed reasoning replay cannot leave its provider or model", async () => {
 		await addProvider("google-ai-studio");
+		await addProvider("google-ai-studio", "chain-google-alternate");
 		const res = await request(
 			{
 				models: ["google-ai-studio/gemini-3.1-flash-lite", primary],
@@ -385,6 +503,19 @@ describe("ordered chat model fallback", () => {
 		{
 			name: "done without data",
 			first: () => events(),
+		},
+		{
+			name: "response lifecycle then done",
+			first: () =>
+				events({ type: "response.created" }, { type: "response.in_progress" }),
+		},
+		{
+			name: "response lifecycle then EOF",
+			first: () =>
+				new Response(
+					'event: response.created\ndata: {"type":"response.created"}\n\n',
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
 		},
 		{
 			name: "keepalive then EOF",

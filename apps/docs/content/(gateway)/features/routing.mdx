@@ -646,8 +646,9 @@ curl https://api.llmgateway.io/v1/chat/completions \
 
 The gateway tries eligible providers of the current model before moving on.
 Only transient connection failures, timeouts and upstream outages before output
-qualify. An empty SSE stream, including one with only keepalive comments or a
-`[DONE]` marker, counts as an outage. An invalid request, access denial, content
+qualify. For JSON responses, a connection reset after headers qualifies only
+before the first body byte. An SSE stream that ends with only keepalives,
+lifecycle events or `[DONE]` counts as an outage. An invalid request, access denial, content
 block, rate limit (including
 `429`), exhausted budget or client disconnect stops the chain. `X-No-Fallback:
 true` disables switching. Once streaming output starts, a failure ends that
@@ -656,7 +657,9 @@ stream. The gateway never restarts it on another model.
 Each model runs through normal access, residency, capability and spending checks.
 The session ID stays the same, but provider pins are scoped to each model. A
 backup cannot claim a pinned-provider rate-limit exemption. Replayed
-provider-bound reasoning prevents model changes. The serving model's pricing
+provider-bound reasoning prevents model changes. The gateway can retry the same
+model on another credential without OpenAI encrypted reasoning. Gemini signatures
+stay pinned to the original credential. The serving model's pricing
 applies. Check `metadata.used_model`, `metadata.used_provider` and `usage` in the
 response or the final stream usage chunk.
 

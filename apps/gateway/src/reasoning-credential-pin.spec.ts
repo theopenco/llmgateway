@@ -179,6 +179,7 @@ describe("reasoning credential pinning", () => {
 		reasoningData?: string | { data: string; id?: string }[],
 		model = MODEL,
 		requestId?: string,
+		models?: string[],
 	) {
 		const messages: unknown[] = [{ role: "user", content: "Start" }];
 		const payloads =
@@ -210,7 +211,7 @@ describe("reasoning credential pinning", () => {
 				"Content-Type": "application/json",
 				...(requestId && { "x-request-id": requestId }),
 			},
-			body: JSON.stringify({ model, messages }),
+			body: JSON.stringify({ model, messages, models }),
 		});
 		return res;
 	}
@@ -592,6 +593,33 @@ describe("reasoning credential pinning", () => {
 				?.encryptedReasoningDropped,
 		).toBe(true);
 	});
+
+	test.each([200, 503])(
+		"a chain retries a pinned model without replaying on another credential (second status: %i)",
+		async (secondStatus) => {
+			await harness.setProjectMode("credits");
+			await seedKey({ id: "managed-a", token: "chain-a", managed: true });
+			mockUpstream();
+			const reasoning = await firstTurnReasoning();
+			await seedKey({ id: "managed-b", token: "chain-b", managed: true });
+			vi.restoreAllMocks();
+			const models: string[] = [];
+			const attempts = mockUpstream((auth, body) => {
+				models.push(JSON.parse(body).model);
+				return auth === "Bearer chain-a" ? 503 : secondStatus;
+			});
+			const res = await turn(reasoning, MODEL, undefined, [
+				"openai/gpt-4o-mini",
+			]);
+			expect(attempts).toHaveLength(2);
+			expect(
+				attempts[0] === "Bearer chain-a" && attempts[1] === "Bearer chain-b",
+			).toBe(true);
+			expect(replayedReasoning).toEqual([true, false]);
+			expect(models).toEqual(["gpt-6.1-sol", "gpt-6.1-sol"]);
+			expect(res.ok).toBe(secondStatus === 200);
+		},
+	);
 
 	test("retries once without reasoning an account rejects", async () => {
 		await harness.setProjectMode("credits");
