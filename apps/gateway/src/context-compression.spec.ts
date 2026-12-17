@@ -178,12 +178,10 @@ describe("chat context-compression plugin", () => {
 			expect(dropped % 2).toBe(0);
 			expect(attempt.messages.length).toBeGreaterThan(1);
 			expect(attempt.messages).toMatchObject(
-				messages
-					.slice(dropped)
-					.map(({ role, content }) => ({
-						role,
-						content: [{ type: "text", text: content }],
-					})),
+				messages.slice(dropped).map(({ role, content }) => ({
+					role,
+					content: [{ type: "text", text: content }],
+				})),
 			);
 			expect(attempt.max_tokens).toBe(thinking ? 5000 : 1024);
 			const used =
