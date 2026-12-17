@@ -114,7 +114,8 @@ function submissions(path: string) {
 }
 
 async function waitForSettledVideo(id: string) {
-	const deadline = Date.now() + 10 * 60_000;
+	const pollTimeoutMs = 10 * 60_000;
+	const deadline = Date.now() + pollTimeoutMs;
 	while (Date.now() < deadline) {
 		await processPendingVideoJobs();
 		const job = await db.query.videoJob.findFirst({
