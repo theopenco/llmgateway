@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     tar \
     xz-utils \
+    libatomic1 \
     supervisor \
     tini \
     gosu \
