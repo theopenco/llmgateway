@@ -355,6 +355,8 @@ export function getGatewayContentFilterMessage(
  *   cybersecurity risk`
  * - MiniMax H3 Image (codes 1026/1027): `failed safety check`, `failed content
  *   safety check`
+ * - Meta Muse Image and Muse Video (a 400 on the request, or a failed video
+ *   job's error code): `content_policy_violation`
  */
 const CONTENT_FILTER_ERROR_SIGNALS = [
 	"ResponsibleAIPolicyViolation",
@@ -371,6 +373,7 @@ const CONTENT_FILTER_ERROR_SIGNALS = [
 	"flagged for possible cybersecurity risk",
 	"failed safety check",
 	"failed content safety check",
+	"content_policy_violation",
 ];
 
 /**

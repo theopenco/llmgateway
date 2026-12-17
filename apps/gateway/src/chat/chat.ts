@@ -1263,7 +1263,7 @@ function resolveImageEditUrl(
 	if (
 		(provider === "xai" &&
 			("image" in requestBody || "images" in requestBody)) ||
-		(provider === "minimax" && "images" in requestBody)
+		((provider === "minimax" || provider === "meta") && "images" in requestBody)
 	) {
 		return url.replace("/v1/images/generations", "/v1/images/edits");
 	}

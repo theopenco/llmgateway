@@ -1780,6 +1780,36 @@ mockOpenAIServer.post("/openai/v1/decisions", async (c) => {
 // TypeSafe shape so specs prove the gateway translated the request.
 mockOpenAIServer.post("/v1/decisions", async (c) => {
 	const body = await c.req.json();
+	// Perplexity takes the System One body here: images only as inline
+	// data-URL image_url parts in `state`, and no `assets` or TypeSafe headers.
+	if (body.state !== undefined && !Array.isArray(body.questions)) {
+		const imageUrls = (Array.isArray(body.state) ? body.state : [])
+			.filter(
+				(item: unknown): item is { image_url: { url: string } } =>
+					typeof item === "object" &&
+					item !== null &&
+					(item as { type?: unknown }).type === "image_url",
+			)
+			.map((item: { image_url: { url: string } }) => item.image_url.url);
+		if (
+			body.assets !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Images") !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Long-Context") !== undefined ||
+			imageUrls.some((url: string) => !url.startsWith("data:image/"))
+		) {
+			c.status(400);
+			return c.json({
+				error: { message: "Unsupported request", type: "invalid_request" },
+			});
+		}
+		return await mockOpenAIServer.fetch(
+			new Request(new URL("/v1/systemone", c.req.url), {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			}),
+		);
+	}
 	if (
 		!Array.isArray(body.questions) ||
 		(typeof body.input !== "string" && !Array.isArray(body.input))
@@ -2262,6 +2292,31 @@ mockOpenAIServer.post("/v1/inference/:owner/:model", async (c) => {
 			return 1 - penalty;
 		}),
 		input_tokens: combinedInput.length,
+	});
+});
+
+// Cohere rerank: POST /v1/rerank returns ranked results and, for token-billed
+// models, the billed input tokens in meta.billed_units.
+mockOpenAIServer.post("/v1/rerank", async (c) => {
+	const body = await c.req.json();
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const combinedInput = [body.query, ...documents].join(" ");
+	return c.json({
+		id: "mock-cohere-rerank",
+		results: documents.map((text, index) => {
+			const penalty = index * 0.1;
+			return {
+				index,
+				relevance_score: 1 - penalty,
+				...(body.return_documents ? { document: { text } } : {}),
+			};
+		}),
+		meta: {
+			api_version: { version: "1" },
+			billed_units: { input_tokens: combinedInput.length },
+		},
 	});
 });
 
