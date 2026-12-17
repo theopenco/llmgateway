@@ -70,4 +70,13 @@ export async function drainPendingWork(
  * post-stream billing/logging tail races graceful shutdown.
  */
 export const streamSSE: typeof honoStreamSSE = (c, cb, onError) =>
-	honoStreamSSE(c, (stream) => trackPendingWork(cb(stream)), onError);
+	honoStreamSSE(
+		c,
+		(stream) => {
+			const producer = trackPendingWork(cb(stream));
+			const bindings = c.env as { sseProducers?: Promise<void>[] } | undefined;
+			bindings?.sseProducers?.push(producer);
+			return producer;
+		},
+		onError,
+	);

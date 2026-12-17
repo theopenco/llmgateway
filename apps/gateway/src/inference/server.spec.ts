@@ -1,12 +1,13 @@
 import { on, once } from "node:events";
 
 import { createAdaptorServer } from "@hono/node-server";
+import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 
 import { app } from "@/app.js";
 import * as cachedQueries from "@/lib/cached-queries.js";
-import { waitForPendingWork } from "@/lib/pending-work.js";
+import { streamSSE, waitForPendingWork } from "@/lib/pending-work.js";
 import * as realtimeUpstream from "@/realtime/connect-upstream.js";
 import { attachGatewayWebSockets } from "@/realtime/server.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -27,6 +28,7 @@ import { waitForSwrMirrorWrites } from "@llmgateway/cache";
 import { cdb, db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
+import { MAX_MESSAGE_BYTES } from "./protocol.js";
 import { InferenceSocketServer } from "./server.js";
 
 import type { EventEmitter } from "node:events";
@@ -130,6 +132,92 @@ describe("ordinary inference over WebSocket", () => {
 			},
 		};
 	}
+
+	test("reuses canceled socket slots but counts live SSE producers against the process limit", async () => {
+		attachGatewayWebSockets(server, { realtime: false, inference });
+		let finish!: () => void;
+		const held = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const upstream = new Hono().post(chatPath, (c) => streamSSE(c, () => held));
+		const dispatch = vi
+			.spyOn(app, "request")
+			.mockImplementation((path, init, env) =>
+				upstream.request(path, init, env),
+			);
+		const probe = await connect();
+		try {
+			for (let connection = 0; connection < 8; connection++) {
+				const socket = await connect();
+				for (let i = 0; i < 64; i++) {
+					const id = String(i);
+					socket.send(chat(id, "Stream", true));
+					expect(await socket.receive()).toMatchObject({ type: "start", id });
+					socket.send({ type: "cancel", id });
+					expect(await socket.receive()).toMatchObject({
+						code: "canceled",
+						id,
+					});
+				}
+				socket.client.close();
+			}
+			dispatch.mockResolvedValueOnce(Response.json({ ok: true }));
+			probe.send(chat("full"));
+			expect(await probe.receive()).toMatchObject({ id: "full", code: "busy" });
+		} finally {
+			finish();
+		}
+		expect(await waitForPendingWork(5000)).toBe(0);
+		probe.send(chat("released"));
+		expect(await probe.receive()).toMatchObject({
+			id: "released",
+			type: "response",
+			status: 200,
+		});
+	});
+
+	test.each([false, true])(
+		"enforces the SSE event byte limit with split separator: %s",
+		async (split) => {
+			attachGatewayWebSockets(server, { realtime: false, inference });
+			const socket = await connect();
+			const dispatch = vi.spyOn(app, "request");
+			for (const extra of [0, 1]) {
+				const id = String(extra);
+				const event = "data: ".padEnd(MAX_MESSAGE_BYTES + extra, "x");
+				const chunks = split
+					? [`${event}\n`, "\ndata: [DONE]\n\n"]
+					: [`${event}\n\ndata: [DONE]\n\n`];
+				dispatch.mockResolvedValueOnce(
+					new Response(
+						new ReadableStream({
+							start(controller) {
+								for (const chunk of chunks) {
+									controller.enqueue(Buffer.from(chunk));
+								}
+								controller.close();
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					),
+				);
+				socket.send(chat(id, "Stream", true));
+				expect(await socket.receive()).toMatchObject({ type: "start", id });
+				if (extra) {
+					expect(await socket.receive()).toMatchObject({
+						id,
+						code: "response_too_large",
+					});
+				} else {
+					expect((await socket.receive()).data?.length).toBe(
+						MAX_MESSAGE_BYTES - 6,
+					);
+					expect(await socket.receive()).toMatchObject({ id, data: "[DONE]" });
+					expect(await socket.receive()).toEqual({ type: "end", id });
+				}
+			}
+		},
+	);
 
 	test("authenticates upgrades without query credentials or subprotocols and preserves realtime", async () => {
 		attachGatewayWebSockets(server, { realtime: true, inference });

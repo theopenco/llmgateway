@@ -314,6 +314,7 @@ class InferenceSession {
 		this.requests.set(id, request);
 		const timeout = setTimeout(() => this.cancel(id, "timeout"), REQUEST_MS);
 		outstandingDispatches++;
+		const sseProducers: Promise<void>[] = [];
 		const dispatch = dispatchInference(
 			frame,
 			this.headers,
@@ -325,8 +326,11 @@ class InferenceSession {
 					await this.send({ id, ...message });
 				}
 			},
+			sseProducers,
 		).finally(() => {
-			outstandingDispatches--;
+			void Promise.allSettled(sseProducers).then(() => {
+				outstandingDispatches--;
+			});
 		});
 		// Bound the socket wait, not the HTTP handler's own billing and logging tail.
 		void trackPendingWork(

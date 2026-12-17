@@ -133,7 +133,8 @@ async function forwardResponse(
 				}
 				boundary = pending.indexOf("\n\n");
 			}
-			if (eventBytes > MAX_MESSAGE_BYTES) {
+			const separatorBytes = pending.endsWith("\n") ? 1 : 0;
+			if (eventBytes - separatorBytes > MAX_MESSAGE_BYTES) {
 				throw new RangeError("Event too large");
 			}
 		}
@@ -167,6 +168,7 @@ export async function dispatchInference(
 	headers: Record<string, string>,
 	signal: AbortSignal,
 	send: Send,
+	sseProducers: Promise<void>[],
 ) {
 	// Keep the same pod and organization slots as HTTP until the body settles.
 	const inferenceResponse = new EventEmitter();
@@ -178,7 +180,7 @@ export async function dispatchInference(
 		const response = await app.request(
 			frame.path,
 			{ method: "POST", headers, body: JSON.stringify(frame.body), signal },
-			{ inferenceResponse },
+			{ inferenceResponse, sseProducers },
 		);
 		await forwardResponse(response, signal, send);
 	} finally {

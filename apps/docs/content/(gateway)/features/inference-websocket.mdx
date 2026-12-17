@@ -96,13 +96,16 @@ connection doesn't imply a request is safe to repeat.
 
 Each socket accepts four concurrent requests and 128 client messages, including
 cancellations. Idle sockets close after 60 seconds; the socket lifetime is 10
-minutes and each request has a 2-minute deadline. A timeout frees the socket
-slot and discards late output. Work that hasn't stopped still counts toward the
-process limit of 512 outstanding socket requests. Each gateway process accepts
-up to 128 connections including pending upgrades, with eight open per project.
-An upgrade waiting on authentication disconnects after five seconds.
+minutes and each request has a 2-minute deadline. Cancellation or timeout frees
+the socket slot and discards late output. A request still counts toward the
+process limit of 512 until both generation and forwarding stop.
 
-Messages, ordinary replies and individual SSE events are limited to 1 MiB each;
-streams are limited to 16 MiB. Read replies promptly: a write stalled for 10
-seconds or more than 2 MiB of queued data disconnects the socket. Use HTTP for
-larger payloads, uploads or longer jobs.
+Each gateway process accepts up to 128 connections including pending upgrades,
+with eight open per project. An upgrade waiting on authentication disconnects
+after five seconds.
+
+Messages, ordinary replies and individual SSE events are limited to 1 MiB each.
+The gateway counts SSE events after normalizing line endings to `\n`, excluding
+the `\n\n` separator. Streams are limited to 16 MiB. Read replies promptly:
+a write stalled for 10 seconds or more than 2 MiB of queued data disconnects
+the socket. Use HTTP for larger payloads, uploads or longer jobs.
