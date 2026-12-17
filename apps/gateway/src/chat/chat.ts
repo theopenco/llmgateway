@@ -8122,6 +8122,15 @@ chat.openapi(completions, async (c) => {
 			evaluation,
 		};
 	};
+	// Images flagged, blocked or unscreenable under fail-closed never stay in
+	// the log, matching what the client is refused.
+	const withholdsImages = (outcome: {
+		flagged: boolean;
+		action: string;
+	}): boolean =>
+		outcome.flagged ||
+		outcome.action === "blocked" ||
+		outcome.action === "failed_closed";
 	// Screen of the images the model returns; set once the response is in.
 	let outputImageScan: StartedImageSafetyScan | null = null;
 	const publishLog = async (
@@ -8136,10 +8145,12 @@ chat.openapi(completions, async (c) => {
 		const redactFlaggedImages =
 			Array.isArray(logData.messages) &&
 			((webSearchLoopRound?.followUp === true && imageSafetyActive) ||
-				(imageSafetyScan !== null && (await imageSafetyScan.outcome).flagged));
-		// A flagged generated image lives in the raw provider response.
+				(imageSafetyScan !== null &&
+					withholdsImages(await imageSafetyScan.outcome)));
+		// A withheld generated image lives in the raw provider response.
 		const redactGeneratedImages =
-			outputImageScan !== null && (await outputImageScan.outcome).flagged;
+			outputImageScan !== null &&
+			withholdsImages(await outputImageScan.outcome);
 		return await _insertLog(
 			{
 				...logData,
