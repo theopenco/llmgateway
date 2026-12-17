@@ -3,6 +3,8 @@ import { expect, test } from "@playwright/test";
 const reply = [
 	"Compounds: $H_2O_2$ and $P_2O_5$.",
 	"",
+	String.raw`Water is H$_2$O, peroxide is $\ce{H2O2}$.`,
+	"",
 	String.raw`- **Beete:** 4 Beete à $30\text{ m} \times 1,4\text{ m}$ mit je 1 Doppelreihe`,
 	String.raw`- **Pflanzenzahl:** $30\text{ m} / 0,40\text{ m} = 75$ Pflanzen/Reihe $\rightarrow$ 150 Pflanzen/Beet`,
 	"",
@@ -68,7 +70,8 @@ test("renders single-dollar and bracket math, but not prices or code", async ({
 		log.getByText("Seeds cost $5 and compost costs $10."),
 	).toBeVisible();
 	await expect(log.locator(".katex-display")).toHaveCount(1);
-	await expect(log.locator(".katex")).toHaveCount(7);
+	await expect(log.locator(".katex")).toHaveCount(9);
+	await expect(log.locator(".katex-error")).toHaveCount(0);
 	await expect(log.locator("code", { hasText: "echo $HOME$" })).toBeVisible();
 	await expect(log).not.toContainText("$H_2O_2$");
 });

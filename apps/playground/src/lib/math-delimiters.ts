@@ -1,13 +1,15 @@
 const FENCE_OPEN =
 	/^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE = /^[ \t]*(?:>[ \t]*)*(`+|~+)[ \t]*$/;
+const MATH_FENCE_CLOSE = /^[ \t]*(?:>[ \t]*)*(\$+)[ \t]*$/;
 const LINE_PREFIX = /^[ \t]*(?:>[ \t]*)*$/;
 const TABLE_ROW = /^[ \t]*(?:>[ \t]*)*\|/;
 const TRAILING_SPACE = /^[ \t]*$/;
 const LEADING_LINE_BREAK = /^[ \t]*\n/;
 const WHITESPACE = /\s/;
-const INVALID_BEFORE_OPEN = /[A-Za-z0-9$]/;
+const ALPHANUMERIC = /[A-Za-z0-9]/;
 const INVALID_AFTER_CLOSE = /[\d$]/;
+const CITATION = /^[\s\d,.–-]+$/;
 
 type Closer = ")" | "]";
 
@@ -17,6 +19,7 @@ interface Conversion {
 }
 
 interface ScanState {
+	streaming: boolean;
 	lineStart: number;
 	lineEnd: number;
 	tableRow: boolean;
@@ -42,6 +45,16 @@ function isTableRow(text: string, index: number, state: ScanState): boolean {
 	return state.tableRow;
 }
 
+function paragraphEndOf(text: string, start: number, state: ScanState): number {
+	if (state.paragraphEnd < start) {
+		const paragraphBreak =
+			/\n[ \t]*(?:>[ \t]*)*(?:\n|$|`{3}|~{3}|\$\$[^$\n]*(?:\n|$))/g;
+		paragraphBreak.lastIndex = start;
+		state.paragraphEnd = paragraphBreak.exec(text)?.index ?? text.length;
+	}
+	return state.paragraphEnd;
+}
+
 function runLength(text: string, index: number): number {
 	let end = index;
 	while (end < text.length && text[end] === text[index]) {
@@ -54,7 +67,7 @@ function findRun(
 	text: string,
 	from: number,
 	size: number,
-	limit = text.length,
+	limit: number,
 ): number {
 	const char = text[from - 1]!;
 	let index = text.indexOf(char, from);
@@ -87,22 +100,46 @@ function fencedCodeEnd(text: string, start: number): number {
 }
 
 function codeSpanEnd(text: string, start: number, state: ScanState): number {
-	if (state.paragraphEnd < start) {
-		const paragraphBreak = /\n[ \t]*(?:>[ \t]*)*(?:\n|$|`{3}|~{3})/g;
-		paragraphBreak.lastIndex = start;
-		state.paragraphEnd = paragraphBreak.exec(text)?.index ?? text.length;
-	}
+	const paragraphEnd = paragraphEndOf(text, start, state);
 	const size = runLength(text, start);
-	const close = findRun(text, start + size, size, state.paragraphEnd);
-	return close === -1 ? state.paragraphEnd : close + size;
+	const close = findRun(text, start + size, size, paragraphEnd);
+	return close === -1 ? paragraphEnd : close + size;
+}
+
+function existingMathEnd(
+	text: string,
+	start: number,
+	size: number,
+	state: ScanState,
+): number {
+	let lineEnd = lineEndOf(text, start);
+	const block =
+		LINE_PREFIX.test(text.slice(lineStartOf(text, start), start)) &&
+		!text.slice(start + size, lineEnd).includes("$");
+	if (!block) {
+		const limit = paragraphEndOf(text, start, state);
+		const close = findRun(text, start + size, size, limit);
+		return close === -1 ? start + size : close + size;
+	}
+	while (lineEnd < text.length) {
+		const lineStart = lineEnd + 1;
+		lineEnd = lineEndOf(text, lineStart);
+		const close = MATH_FENCE_CLOSE.exec(text.slice(lineStart, lineEnd))?.[1];
+		if (close && close.length >= size) {
+			return lineEnd;
+		}
+	}
+	return text.length;
 }
 
 function dollarMathEnd(text: string, start: number, state: ScanState): number {
 	const first = text[start + 1];
+	const before = text[start - 1] ?? "";
 	if (
 		first === undefined ||
 		WHITESPACE.test(first) ||
-		(start > 0 && INVALID_BEFORE_OPEN.test(text[start - 1]!))
+		before === "$" ||
+		(ALPHANUMERIC.test(before) && first !== "_" && first !== "^")
 	) {
 		return -1;
 	}
@@ -120,9 +157,13 @@ function dollarMathEnd(text: string, start: number, state: ScanState): number {
 			return -1;
 		} else if (char === "$") {
 			const after = text[index + 1];
+			const previous = text[index - 1]!;
 			const closes =
-				!WHITESPACE.test(text[index - 1]!) &&
-				(after === undefined || !INVALID_AFTER_CLOSE.test(after));
+				!WHITESPACE.test(previous) &&
+				previous !== "$" &&
+				(after === undefined
+					? !state.streaming
+					: !INVALID_AFTER_CLOSE.test(after));
 			return closes ? index : -1;
 		}
 	}
@@ -192,7 +233,11 @@ function bracketMath(
 		return null;
 	}
 	const content = text.slice(start + 2, close);
-	if (!content.trim() || content.includes("$$")) {
+	if (
+		!content.trim() ||
+		content.includes("$$") ||
+		(closer === "]" && CITATION.test(content))
+	) {
 		return null;
 	}
 	const end = close + 2;
@@ -234,8 +279,7 @@ function scan(
 		case "$": {
 			const size = runLength(text, index);
 			if (size > 1) {
-				const close = findRun(text, index + size, size);
-				return close === -1 ? index + size : close + size;
+				return existingMathEnd(text, index, size, state);
 			}
 			const close = dollarMathEnd(text, index, state);
 			return close === -1
@@ -251,9 +295,15 @@ function scan(
  * Streamdown only parses `$$…$$` as math, so single dollars stay free for
  * prices. Rewrites the `$…$`, `\(…\)` and `\[…\]` math models also emit into
  * `$$` form, using Pandoc's rules to tell `$x$` apart from `$5 and $10`.
+ * While `streaming`, a `$` that ends the text does not close math yet, so
+ * `$5–$` does not flash as a formula before `10` arrives.
  */
-export function normalizeMathDelimiters(markdown: string): string {
+export function normalizeMathDelimiters(
+	markdown: string,
+	streaming = false,
+): string {
 	const state: ScanState = {
+		streaming,
 		lineStart: 0,
 		lineEnd: -1,
 		tableRow: false,
@@ -261,6 +311,7 @@ export function normalizeMathDelimiters(markdown: string): string {
 		unclosedUntil: { ")": -1, "]": -1 },
 	};
 	let output = "";
+	let written = "";
 	let copied = 0;
 	let index = 0;
 	while (index < markdown.length) {
@@ -268,7 +319,11 @@ export function normalizeMathDelimiters(markdown: string): string {
 		if (typeof result === "number") {
 			index = result;
 		} else {
-			output += markdown.slice(copied, index) + result.text;
+			const before = index > copied ? markdown[index - 1] : written;
+			const lead = before === "$" ? " " : "";
+			const trail = markdown[result.end] === "$" ? " " : "";
+			output += markdown.slice(copied, index) + lead + result.text + trail;
+			written = trail || "$";
 			index = result.end;
 			copied = index;
 		}

@@ -3,6 +3,7 @@
 import { cjk } from "@streamdown/cjk";
 import { createCodePlugin } from "@streamdown/code";
 import { math } from "@streamdown/math";
+import "katex/contrib/mhchem";
 import "katex/dist/katex.min.css";
 import { type ComponentProps, memo } from "react";
 import { Streamdown } from "streamdown";
@@ -61,7 +62,7 @@ export const Response = memo(
 			linkSafety={{ enabled: true, onLinkCheck: isTrustedLink }}
 			{...props}
 		>
-			{children && normalizeMathDelimiters(children)}
+			{children && normalizeMathDelimiters(children, isStreaming)}
 		</Streamdown>
 	),
 );
