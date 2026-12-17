@@ -706,15 +706,13 @@ describe("shared MCP tools", () => {
 	test.each(["content", "text", "inputSchema"])(
 		"accepts fixed protocol fields matching %s",
 		async (field) => {
-			await db
-				.update(tables.mcpServer)
-				.set({
-					bearerCiphertext: encryptProviderKey(
-						field,
-						mcpCredentialScope(server.alias, endpoint),
-						server.organizationId,
-					),
-				});
+			await db.update(tables.mcpServer).set({
+				bearerCiphertext: encryptProviderKey(
+					field,
+					mcpCredentialScope(server.alias, endpoint),
+					server.organizationId,
+				),
+			});
 			expect(await names()).toContain(tool);
 			expect((await (await rpc(tool)).json()).result.content[0].text).toBe(
 				"found",
