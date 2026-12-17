@@ -373,6 +373,11 @@ export interface ProviderModelMapping {
 	 */
 	inputAudioHourPrice?: Price;
 	/**
+	 * Minimum audio duration in seconds a duration-billed transcription request
+	 * is charged for (e.g. Groq bills every request as at least 10 seconds).
+	 */
+	minBilledAudioSeconds?: number;
+	/**
 	 * Price per user text input item in USD. Used by realtime speech-to-speech
 	 * models that bill session time plus a flat fee for each text
 	 * message the caller adds to the conversation (e.g. xAI Grok Voice).

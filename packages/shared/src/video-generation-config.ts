@@ -106,6 +106,10 @@ export type VideoSize =
 	| "540x960"
 	| "1280x720"
 	| "720x1280"
+	| "960x720"
+	| "720x720"
+	| "720x960"
+	| "1680x720"
 	| "1366x768"
 	| "768x1366"
 	| "1696x960"
@@ -266,6 +270,30 @@ const VIDEO_SIZE_SPECS: Record<VideoSize, VideoSizeSpec> = {
 		orientation: "portrait",
 		width: 720,
 		height: 1280,
+	},
+	"960x720": {
+		resolution: "720p",
+		orientation: "4:3",
+		width: 960,
+		height: 720,
+	},
+	"720x720": {
+		resolution: "720p",
+		orientation: "1:1",
+		width: 720,
+		height: 720,
+	},
+	"720x960": {
+		resolution: "720p",
+		orientation: "3:4",
+		width: 720,
+		height: 960,
+	},
+	"1680x720": {
+		resolution: "720p",
+		orientation: "21:9",
+		width: 1680,
+		height: 720,
 	},
 	"1366x768": {
 		resolution: "768p",
@@ -699,16 +727,17 @@ export function buildAnimePrompt(
 	].join("\n");
 }
 
-function isMuseVideoModel(canonicalModelId: string): boolean {
-	return canonicalModelId === "muse-video-2.0";
-}
-
 function isKlingOmniVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "kling-v3-0-omni";
 }
 
 function isLumaRayVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "luma-ray-3-2";
+}
+
+// Muse Video: only reference images are wired, not its video or audio references.
+function isMuseVideoModel(canonicalModelId: string): boolean {
+	return canonicalModelId === "muse-video-2.0";
 }
 
 function isVeedFabricVideoModel(canonicalModelId: string): boolean {
@@ -782,10 +811,6 @@ export function supportsVideoReferenceAudioInput(modelId: string): boolean {
 
 	if (isVeedFabricVideoModel(canonicalModelId)) {
 		return providerId === undefined || providerId === "atlascloud";
-	}
-
-	if (isMuseVideoModel(canonicalModelId)) {
-		return providerId === undefined || providerId === "meta";
 	}
 
 	if (providerId !== undefined && providerId !== "bytedance") {

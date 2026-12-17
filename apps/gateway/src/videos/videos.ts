@@ -292,6 +292,34 @@ const SUPPORTED_VIDEO_SIZES = {
 		resolution: "720p",
 		orientation: "portrait",
 	},
+	"960x720": {
+		size: "960x720",
+		width: 960,
+		height: 720,
+		resolution: "720p",
+		orientation: "landscape",
+	},
+	"720x720": {
+		size: "720x720",
+		width: 720,
+		height: 720,
+		resolution: "720p",
+		orientation: "square",
+	},
+	"720x960": {
+		size: "720x960",
+		width: 720,
+		height: 960,
+		resolution: "720p",
+		orientation: "portrait",
+	},
+	"1680x720": {
+		size: "1680x720",
+		width: 1680,
+		height: 720,
+		resolution: "720p",
+		orientation: "landscape",
+	},
 	"1366x768": {
 		size: "1366x768",
 		width: 1366,
@@ -499,7 +527,6 @@ const SEEDANCE_2_MAX_REFERENCE_IMAGES = 9;
 const DEFAULT_MAX_REFERENCE_IMAGES = 3;
 const ALIBABA_WAN3_MAX_REFERENCE_IMAGES = 10;
 const META_MAX_REFERENCE_IMAGES = 20;
-const META_MAX_REFERENCE_AUDIOS = 5;
 // Seedance 2.5 takes 30 reference images and 10 videos and 10 audio clips.
 // Per-provider checks enforce lower limits.
 const MAX_REFERENCE_IMAGES = 30;
@@ -662,7 +689,7 @@ const createVideoRequestSchema = z
 		image: videoImageInputSchema.optional(),
 		reference_images: videoReferenceImagesSchema.optional().openapi({
 			description:
-				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 accepts up to 30, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
+				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 accepts up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
 			example: [
 				{
 					image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
@@ -1760,23 +1787,17 @@ function getVideoProviderConstraintReasons(
 	if (provider.providerId === "meta") {
 		if (inputMode === "frames") {
 			reasons.push(
-				`${modelId} takes no image or last_frame input; pass the frame in reference_images and name it in the prompt (e.g. @Image1)`,
+				"frame inputs are unsupported on meta; pass images as reference_images",
 			);
 		}
-		// Meta bills each second of input video, which the gateway cannot meter.
-		if (referenceVideoCount > 0) {
-			reasons.push(`reference videos are unsupported on ${modelId}`);
+		if (referenceVideoCount > 0 || referenceAudioCount > 0) {
+			reasons.push("reference videos and audio are unsupported on meta");
 		}
 		const maxReferenceImages =
 			provider.maxInputImages ?? META_MAX_REFERENCE_IMAGES;
 		if (inputMode === "reference" && inputImageCount > maxReferenceImages) {
 			reasons.push(
 				`${modelId} supports at most ${maxReferenceImages} reference images`,
-			);
-		}
-		if (referenceAudioCount > META_MAX_REFERENCE_AUDIOS) {
-			reasons.push(
-				`${modelId} supports at most ${META_MAX_REFERENCE_AUDIOS} reference audio clips`,
 			);
 		}
 		return reasons;
@@ -5409,8 +5430,7 @@ function toDataUrl(image: ProcessedVideoImageInput): string {
 	return `data:${image.mimeType};base64,${image.bytesBase64Encoded}`;
 }
 
-// Muse Video takes `duration` and `ratio` in a JSON body; it rejects the
-// multipart form and the `seconds` and `size` fields OpenAI's /v1/videos uses.
+// Muse Video takes duration/ratio (it 400s on seconds/size) and always renders audio.
 async function createMetaVideoJob(
 	providerContext: ProviderContext,
 	providerMapping: ProviderModelMapping,
@@ -5418,45 +5438,28 @@ async function createMetaVideoJob(
 	prompt: string,
 	durationSeconds: number,
 	processedReferenceImages: ProcessedVideoImageInput[],
-	referenceAudioUrls: string[],
 	organizationSafetyIdentifier: string,
 ): Promise<{
 	upstreamId: string;
 	upstreamRequest: Record<string, unknown>;
 	upstreamResponse: Record<string, unknown>;
 }> {
-	// Meta fetches the audio itself; still refuse internal targets.
-	for (const audioUrl of referenceAudioUrls) {
-		try {
-			await assertSafeUserContentUrl(audioUrl);
-		} catch (error) {
-			throw new HTTPException(400, {
-				message: `Invalid audio URL: ${toError(error).message}`,
-			});
-		}
-	}
-
 	const upstreamModelName = providerMapping.externalId;
 	const upstreamRequest: Record<string, unknown> = {
 		model: upstreamModelName,
 		prompt,
 		duration: durationSeconds,
-		ratio: videoSize.orientation === "portrait" ? "9:16" : "16:9",
+		ratio: getClosestVideoRatio(videoSize.width, videoSize.height),
 		resolution: videoSize.resolution,
-		...(processedReferenceImages.length > 0 && {
-			reference_images: processedReferenceImages.map((image) => ({
-				image_url: toDataUrl(image),
-			})),
-		}),
-		...(referenceAudioUrls.length > 0 && {
-			reference_audios: referenceAudioUrls.map((url) => ({
-				audio_url: url,
-			})),
-		}),
 		...(providerContext.forwardsSafetyIdentifier && {
 			safety_identifier: organizationSafetyIdentifier,
 		}),
 	};
+	if (processedReferenceImages.length > 0) {
+		upstreamRequest.reference_images = processedReferenceImages.map(
+			(image) => ({ image_url: toDataUrl(image) }),
+		);
+	}
 
 	const rawResponse = await fetchUpstreamJson(
 		joinUrl(providerContext.baseUrl, "/v1/videos"),
@@ -5472,7 +5475,6 @@ async function createMetaVideoJob(
 		},
 		providerContext,
 	);
-
 	const upstreamResponse = addRequestedVideoMetadata(
 		{
 			...rawResponse,
@@ -5883,6 +5885,16 @@ async function createUpstreamVideoJob(
 				processedLastFrame,
 				processedReferenceImages,
 			);
+		case "meta":
+			return await createMetaVideoJob(
+				providerContext,
+				providerMapping,
+				videoSize,
+				prompt,
+				durationSeconds,
+				processedReferenceImages,
+				organizationSafetyIdentifier,
+			);
 		case "google-ai-studio":
 			return await createGoogleAiStudioVideoJob(
 				providerContext,
@@ -5895,17 +5907,6 @@ async function createUpstreamVideoJob(
 				processedReferenceImages,
 				referenceVideoUrls,
 				sourceVideo,
-			);
-		case "meta":
-			return await createMetaVideoJob(
-				providerContext,
-				providerMapping,
-				videoSize,
-				prompt,
-				durationSeconds,
-				processedReferenceImages,
-				referenceAudioUrls,
-				organizationSafetyIdentifier,
 			);
 		default:
 			throw new HTTPException(500, {

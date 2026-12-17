@@ -4320,6 +4320,216 @@ describe("videos", () => {
 		expect(log?.unifiedFinishReason).toBe("content_filter");
 	});
 
+	describe("meta muse video", () => {
+		async function startMetaVideoMock() {
+			const requests: Array<{
+				authorization?: string;
+				body: Record<string, unknown>;
+			}> = [];
+			const contentRequests: string[] = [];
+			const server = createServer((req, res) => {
+				let body = "";
+				req.on("data", (chunk) => {
+					body += chunk;
+				});
+				req.on("end", () => {
+					if (req.method === "POST" && req.url === "/v1/videos") {
+						const parsed = JSON.parse(body) as Record<string, unknown>;
+						requests.push({
+							authorization: req.headers.authorization,
+							body: parsed,
+						});
+						res.setHeader("Content-Type", "application/json");
+						res.end(
+							JSON.stringify({
+								id: `video_meta_${requests.length}`,
+								object: "video",
+								model: parsed.model,
+								status: "queued",
+								progress: 0,
+								seconds: String(parsed.duration),
+							}),
+						);
+						return;
+					}
+					const match = req.url?.match(/^\/v1\/videos\/video_meta_(\d+)$/);
+					if (req.method === "GET" && match) {
+						const created = requests[Number(match[1]) - 1];
+						res.setHeader("Content-Type", "application/json");
+						res.end(
+							JSON.stringify({
+								id: `video_meta_${match[1]}`,
+								object: "video",
+								status: "completed",
+								progress: 100,
+								seconds: String(created.body.duration),
+								usage: {
+									output_video_seconds: created.body.duration,
+									input_video_seconds: 0,
+									input_images: 0,
+								},
+							}),
+						);
+						return;
+					}
+					if (req.method === "GET" && req.url?.endsWith("/content")) {
+						contentRequests.push(req.headers.authorization ?? "");
+						res.setHeader("Content-Type", "video/mp4");
+						res.end("meta-video-bytes");
+						return;
+					}
+					res.statusCode = 404;
+					res.end("{}");
+				});
+			});
+			await new Promise<void>((resolve) => {
+				server.listen(0, "127.0.0.1", resolve);
+			});
+			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-meta-video",
+				...encryptProviderKeyForStorage(
+					"meta-test-token",
+					"provider-key-meta-video",
+					"org-id",
+				),
+				provider: "meta",
+				organizationId: "org-id",
+				baseUrl: url,
+			});
+
+			return {
+				requests,
+				contentRequests,
+				close: async () =>
+					await new Promise<void>((resolve) => {
+						server.close(() => resolve());
+					}),
+			};
+		}
+
+		async function createMetaVideo(body: Record<string, unknown>) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "meta/muse-video-2.0",
+					prompt: "A paper boat drifting on a pond",
+					...body,
+				}),
+			});
+		}
+
+		test("sends duration, ratio and resolution, then bills and serves the clip", async () => {
+			const mock = await startMetaVideoMock();
+			try {
+				const res = await createMetaVideo({ size: "1680x720", seconds: 12 });
+				expect(res.status, await res.clone().text()).toBe(200);
+				const { id } = (await res.json()) as { id: string };
+				expect(mock.requests).toHaveLength(1);
+				expect(mock.requests[0].authorization).toBe("Bearer meta-test-token");
+				expect(mock.requests[0].body).toEqual({
+					model: "muse-video-2.0",
+					prompt: "A paper boat drifting on a pond",
+					duration: 12,
+					ratio: "21:9",
+					resolution: "720p",
+				});
+
+				await processPendingVideoJobs();
+				const job = await db.query.videoJob.findFirst({
+					where: { id: { eq: id } },
+				});
+				expect(job?.status).toBe("completed");
+				expect(job?.usedProvider).toBe("meta");
+				const log = await db.query.log.findFirst({
+					where: { id: { eq: job!.logId! } },
+					columns: { cost: true },
+				});
+				expect(log?.cost).toBeCloseTo(
+					new Decimal("0.08").times(12).toNumber(),
+					6,
+				);
+
+				const content = await app.request(`/v1/videos/${id}/content`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				expect(content.status).toBe(200);
+				expect(await content.text()).toBe("meta-video-bytes");
+				expect(mock.contentRequests.at(-1)).toBe("Bearer meta-test-token");
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("sends square reference images as data URLs", async () => {
+			const mock = await startMetaVideoMock();
+			const image = readFixtureImageDataUrl();
+			try {
+				const res = await createMetaVideo({
+					size: "720x720",
+					seconds: 4,
+					reference_images: [image, image],
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				const body = mock.requests[0].body as {
+					ratio: string;
+					reference_images: Array<{ image_url: string }>;
+				};
+				expect(body.ratio).toBe("1:1");
+				expect(body.reference_images).toHaveLength(2);
+				expect(
+					body.reference_images.every((item) =>
+						item.image_url.startsWith("data:image/png;base64,"),
+					),
+				).toBe(true);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("rejects inputs Muse Video is not wired for before calling upstream", async () => {
+			const mock = await startMetaVideoMock();
+			const image = readFixtureImageDataUrl();
+			try {
+				for (const body of [
+					{ size: "1280x720", seconds: 4, image },
+					{ size: "1280x720", seconds: 4, audio: false },
+					{ size: "1280x720", seconds: 3 },
+					{ size: "1920x1080", seconds: 4 },
+					{
+						size: "1280x720",
+						seconds: 4,
+						reference_images: Array.from({ length: 21 }, () => image),
+					},
+					{
+						size: "1280x720",
+						seconds: 4,
+						reference_images: [image],
+						reference_audios: [{ audio_url: "https://example.com/a.mp3" }],
+					},
+				]) {
+					const res = await createMetaVideo(body);
+					expect(res.status, JSON.stringify(body)).toBe(400);
+				}
+				expect(mock.requests).toHaveLength(0);
+			} finally {
+				await mock.close();
+			}
+		});
+	});
+
 	describe("alibaba wan video", () => {
 		async function startAlibabaVideoMock() {
 			const requests: Array<{

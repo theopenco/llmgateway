@@ -2590,7 +2590,6 @@ async function fetchUpstreamContentMetadata(
 ): Promise<Record<string, unknown> | null> {
 	if (
 		job.usedProvider === "xai" ||
-		job.usedProvider === "meta" ||
 		isBytedanceVideoProvider(job.usedProvider) ||
 		job.usedProvider === "fal-ai" ||
 		isGoogleVertexVideoProvider(job.usedProvider) ||

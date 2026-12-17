@@ -96,17 +96,6 @@ describe("getModelImageConfig", () => {
 		expect(config.maxInputImages).toBe(20);
 	});
 
-	it("offers Muse Image 2 its wider size presets and 10 input images", () => {
-		const config = getModelImageConfig("meta/muse-image-2.0");
-
-		expect(config.usesPixelDimensions).toBe(true);
-		expect(config.availableSizes).toContain("1280x720");
-		expect(config.availableSizes).toContain("2048x2048");
-		expect(config.defaultSize).toBe("1024x1024");
-		expect(config.supportsQuality).toBe(false);
-		expect(config.maxInputImages).toBe(10);
-	});
-
 	it("offers Muse sizes without an unsupported quality control", () => {
 		const config = getModelImageConfig("meta/muse-image-1.0");
 
@@ -119,6 +108,17 @@ describe("getModelImageConfig", () => {
 		expect(config.defaultSize).toBe("1024x1024");
 		expect(config.supportsQuality).toBe(false);
 		expect(config.availableQualities).toEqual([]);
+	});
+
+	it("offers Muse Image 2 presets up to 4 MP and 10 reference images", () => {
+		const config = getModelImageConfig("meta/muse-image-2.0");
+
+		expect(config.usesPixelDimensions).toBe(true);
+		expect(config.availableSizes).toContain("2560x1440");
+		expect(config.availableSizes).toContain("720x1280");
+		expect(config.defaultSize).toBe("1024x1024");
+		expect(config.supportsQuality).toBe(false);
+		expect(config.maxInputImages).toBe(10);
 	});
 
 	it("offers Seedream 5.0 Pro's 1K, 1.5K, and 2K presets with reference images", () => {

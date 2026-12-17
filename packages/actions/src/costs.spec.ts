@@ -2605,24 +2605,26 @@ describe("calculateCosts", () => {
 		expect(result.totalCost).toBeCloseTo(0.01);
 	});
 
-	it("bills Muse Image 2 per returned image", async () => {
+	it("bills Muse Image 2 per returned image at any size", async () => {
+		// Live usage for n=2 at 512x512; token counts are not billed.
 		const result = await calculateCosts(
 			"muse-image-2.0",
 			"meta",
 			null,
-			null,
-			null,
-			null,
+			2982,
+			3009,
 			undefined,
-			null,
-			3,
-			"1280x720",
+			undefined,
+			undefined,
+			2,
+			"2560x1440",
 			0,
 		);
 
 		expect(result.inputCost).toBe(0);
-		expect(result.imageOutputCost).toBeCloseTo(0.03);
-		expect(result.totalCost).toBeCloseTo(0.03);
+		expect(result.imageOutputCost).toBeCloseTo(0.02);
+		expect(result.outputCost).toBeCloseTo(0.02);
+		expect(result.totalCost).toBeCloseTo(0.02);
 	});
 
 	it("bills perImagePrice even when prompt usage is absent or zero", async () => {

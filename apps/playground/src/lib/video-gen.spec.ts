@@ -720,3 +720,49 @@ test("anime storyboards follow the selected duration, soundtrack and frame", () 
 		expect(short).toContain(shot.motion);
 	}
 });
+
+test("Muse Video 2 offers six 720p ratios and 4–30 seconds with reference images only", () => {
+	const modelId = "muse-video-2.0";
+	const selection = "meta/muse-video-2.0";
+	const mapping = models.find((item) => item.id === modelId)!.providers[0];
+	const model = makeModel(
+		[
+			makeMapping({
+				modelId,
+				providerId: mapping.providerId,
+				externalId: mapping.externalId,
+				supportedVideoSizes: [...mapping.supportedVideoSizes],
+				supportedVideoDurationsSeconds: [
+					...mapping.supportedVideoDurationsSeconds,
+				],
+				supportedVideoDurationsSecondsImageToVideo: null,
+				supportsVideoWithoutAudio: mapping.supportsVideoWithoutAudio,
+			}),
+		],
+		modelId,
+	);
+	expect(supportsVideoFrameInput(selection)).toBe(false);
+	expect(supportsVideoReferenceInput(modelId)).toBe(true);
+	expect(supportsVideoReferenceInput(selection)).toBe(true);
+	expect(supportsVideoReferenceInput("openai/muse-video-2.0")).toBe(false);
+	expect(supportsVideoReferenceVideoInput(selection)).toBe(false);
+	expect(supportsVideoReferenceAudioInput(selection)).toBe(false);
+	expect(
+		getSupportedVideoRequestOptions([model], [selection], "frames").sizes,
+	).toEqual([]);
+	for (const mode of ["none", "reference"] as const) {
+		const options = getSupportedVideoRequestOptions([model], [selection], mode);
+		expect(options.durations).toEqual(
+			Array.from({ length: 27 }, (_, index) => index + 4),
+		);
+		expect(getVideoResolutions(options.sizes)).toEqual(["720p"]);
+		expect(getVideoOrientations(options.sizes, "720p")).toEqual([
+			"landscape",
+			"portrait",
+			"4:3",
+			"1:1",
+			"3:4",
+			"21:9",
+		]);
+	}
+});

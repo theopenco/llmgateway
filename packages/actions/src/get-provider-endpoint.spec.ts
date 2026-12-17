@@ -173,6 +173,27 @@ describe("getProviderEndpoint", () => {
 		);
 	});
 
+	it("routes Muse Image 2 to the Images API and Muse Image 1 to Responses", () => {
+		const endpoint = (model: string) =>
+			getProviderEndpoint(
+				"meta",
+				undefined,
+				model,
+				undefined,
+				false,
+				false,
+				false,
+				undefined,
+				undefined,
+				true,
+			);
+
+		expect(endpoint("muse-image-2.0")).toBe(
+			"https://api.meta.ai/v1/images/generations",
+		);
+		expect(endpoint("muse-image-1.0")).toBe("https://api.meta.ai/v1/responses");
+	});
+
 	it("rejects unsupported Runpod models", () => {
 		expect(() =>
 			getProviderEndpoint("runpod", undefined, "unregistered-model"),
@@ -1105,28 +1126,6 @@ describe("getProviderEndpoint", () => {
 			expect(endpoint).toBe("https://meta-proxy.example/v1/chat/completions");
 		});
 
-		it.each([
-			["muse-image-2.0", "https://meta-proxy.example/v1/images/generations"],
-			["muse-image-1.0", "https://meta-proxy.example/v1/responses"],
-		])("routes Meta image model %s to %s", (model, expected) => {
-			const endpoint = getProviderEndpoint(
-				"meta",
-				undefined,
-				model,
-				undefined,
-				undefined,
-				undefined,
-				undefined,
-				{ env_config: { baseUrl: "https://meta-proxy.example/" } },
-				undefined,
-				true, // imageGenerations
-				undefined,
-				true, // skipEnvVars
-			);
-
-			expect(endpoint).toBe(expected);
-		});
-
 		it("falls back to the anthropic default when no base URL is configured", () => {
 			const endpoint = getProviderEndpoint(
 				"anthropic",
@@ -1950,6 +1949,7 @@ describe("getDecisionsUpstreamPath", () => {
 			"/providers/microsoft/v1/systemone",
 		);
 		expect(getDecisionsUpstreamPath("typesafe")).toBe("/v1/systemone");
+		expect(getDecisionsUpstreamPath("perplexity")).toBe("/v1/decisions");
 		expect(getDecisionsUpstreamPath("custom-carrier", "openai")).toBe(
 			"/v1/decisions",
 		);

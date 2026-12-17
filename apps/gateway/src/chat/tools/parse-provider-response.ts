@@ -1054,8 +1054,7 @@ export function parseProviderResponse(
 					(promptTokens ?? 0) + (completionTokens ?? 0);
 				break;
 			}
-			// Check if this is an OpenAI / Azure / Meta image generation response
-			// (e.g. gpt-image-2, muse-image-2.0)
+			// Check if this is an OpenAI / Azure / Meta Images API response (e.g. gpt-image-2)
 			// Format: { created: number, data: [{ b64_json?: string, url?: string, revised_prompt?: string }], usage?: {...} }
 			if (
 				(usedProvider === "openai" ||

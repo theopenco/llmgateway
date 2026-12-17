@@ -46,17 +46,17 @@ const HY_IMAGE_SIZES = [
 	"1024x1536",
 ] as const;
 
-// Muse Image 2 takes any WxH from 1:4 to 4:1 between 262,144 and 4,608,000
-// pixels; these presets cover common aspect ratios.
+// Muse Image 2 takes any WxH from 1:4 to 4:1 with 262,144-4,608,000 pixels;
+// these presets cover common aspect ratios up to about 4 MP.
 const MUSE_IMAGE_2_SIZES = [
 	"1024x1024",
 	"1536x1024",
 	"1024x1536",
 	"1280x720",
 	"720x1280",
-	"2048x1152",
-	"1152x2048",
 	"2048x2048",
+	"2560x1440",
+	"1440x2560",
 ] as const;
 
 // fal bills these models by megapixel, so the catalogue prices each preset

@@ -2538,11 +2538,9 @@ export async function prepareRequestBody(
 		} as unknown as ProviderRequestBody;
 	}
 
-	// Handle Meta Muse Image 2, which is served only by the Images API (Muse
-	// Image 1 stays on the Responses API). Input images switch chat.ts to the
-	// JSON /v1/images/edits endpoint, which takes them as images[].image_url.
-	// Meta cannot download from every host, so each input image is size-checked
-	// and inlined, after the count is checked against the mapping's limit.
+	// Meta's Images API (Muse Image 2). Reference images switch chat.ts to the
+	// JSON /v1/images/edits endpoint; Responses API mappings (Muse Image 1) are
+	// shaped in the switch below instead.
 	if (
 		imageGenerations &&
 		usedProvider === "meta" &&
@@ -2555,7 +2553,10 @@ export async function prepareRequestBody(
 				`${usedInternalModel} accepts at most ${maxInputImages} input images`,
 			);
 		}
-		const inputImages = await Promise.all(
+		// Meta downloads remote URLs itself and some hosts refuse it, so inline
+		// them through the SSRF-guarded fetch. Data URLs take the same path for
+		// its size limit.
+		const images = await Promise.all(
 			imageUrls.map(async (url) => {
 				const { data, mimeType } = await processImageUrl(
 					url,
@@ -2567,15 +2568,17 @@ export async function prepareRequestBody(
 			}),
 		);
 		const outputFormat = image_config?.output_format;
+		// The gateway accepts 1024X1024 and 1024*1024; Meta takes only WxH.
+		const size = image_config?.image_size?.toLowerCase().replaceAll("*", "x");
 
 		return {
 			model: usedExternalId,
 			prompt,
-			...(inputImages.length > 0 && { images: inputImages }),
-			...(image_config?.image_size && { size: image_config.image_size }),
+			...(images.length > 0 && { images }),
+			...(size && { size }),
 			...(image_config?.n && { n: image_config.n }),
 			...(outputFormat &&
-				["png", "jpeg", "webp"].includes(outputFormat) && {
+				["png", "jpeg", "jpg", "webp"].includes(outputFormat) && {
 					output_format: outputFormat,
 				}),
 			...(safety_identifier !== undefined && { safety_identifier }),
