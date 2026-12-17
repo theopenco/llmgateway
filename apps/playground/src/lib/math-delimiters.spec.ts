@@ -47,6 +47,7 @@ describe("normalizeMathDelimiters", () => {
 		"$ x$ and $x $",
 		"$a +\nb$",
 		String.raw`Escaped \$5 and \$x\$`,
+		String.raw`\$$x$`,
 		"Run `echo $HOME$` first.",
 		"```bash\necho $a$\n```",
 		"~~~\n" + String.raw`\(x\)` + "\n~~~",

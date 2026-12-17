@@ -6,12 +6,22 @@ const TABLE_ROW = /^[ \t]*(?:>[ \t]*)*\|/;
 const TRAILING_SPACE = /^[ \t]*$/;
 const LEADING_LINE_BREAK = /^[ \t]*\n/;
 const WHITESPACE = /\s/;
-const WORD_CHARACTER = /[A-Za-z0-9]/;
+const INVALID_BEFORE_OPEN = /[A-Za-z0-9$]/;
 const INVALID_AFTER_CLOSE = /[\d$]/;
+
+type Closer = ")" | "]";
 
 interface Conversion {
 	end: number;
 	text: string;
+}
+
+interface ScanState {
+	lineStart: number;
+	lineEnd: number;
+	tableRow: boolean;
+	paragraphEnd: number;
+	unclosedUntil: Record<Closer, number>;
 }
 
 function lineStartOf(text: string, index: number): number {
@@ -23,8 +33,13 @@ function lineEndOf(text: string, index: number): number {
 	return end === -1 ? text.length : end;
 }
 
-function isTableRow(text: string, index: number): boolean {
-	return TABLE_ROW.test(text.slice(lineStartOf(text, index), index));
+function isTableRow(text: string, index: number, state: ScanState): boolean {
+	if (index < state.lineStart || index > state.lineEnd) {
+		state.lineStart = lineStartOf(text, index);
+		state.lineEnd = lineEndOf(text, index);
+		state.tableRow = TABLE_ROW.test(text.slice(state.lineStart, state.lineEnd));
+	}
+	return state.tableRow;
 }
 
 function runLength(text: string, index: number): number {
@@ -35,10 +50,15 @@ function runLength(text: string, index: number): number {
 	return end - index;
 }
 
-function findRun(text: string, from: number, size: number): number {
+function findRun(
+	text: string,
+	from: number,
+	size: number,
+	limit = text.length,
+): number {
 	const char = text[from - 1]!;
 	let index = text.indexOf(char, from);
-	while (index !== -1) {
+	while (index !== -1 && index < limit) {
 		const run = runLength(text, index);
 		if (run === size) {
 			return index;
@@ -66,32 +86,37 @@ function fencedCodeEnd(text: string, start: number): number {
 	return text.length;
 }
 
-function codeSpanEnd(text: string, start: number): number {
-	const paragraphBreak = /\n[ \t]*(?:>[ \t]*)*(?:\n|$|`{3}|~{3})/g;
-	paragraphBreak.lastIndex = start;
-	const paragraphEnd = paragraphBreak.exec(text)?.index ?? text.length;
+function codeSpanEnd(text: string, start: number, state: ScanState): number {
+	if (state.paragraphEnd < start) {
+		const paragraphBreak = /\n[ \t]*(?:>[ \t]*)*(?:\n|$|`{3}|~{3})/g;
+		paragraphBreak.lastIndex = start;
+		state.paragraphEnd = paragraphBreak.exec(text)?.index ?? text.length;
+	}
 	const size = runLength(text, start);
-	const close = findRun(text, start + size, size);
-	return close !== -1 && close < paragraphEnd ? close + size : paragraphEnd;
+	const close = findRun(text, start + size, size, state.paragraphEnd);
+	return close === -1 ? state.paragraphEnd : close + size;
 }
 
-function dollarMathEnd(text: string, start: number): number {
+function dollarMathEnd(text: string, start: number, state: ScanState): number {
 	const first = text[start + 1];
 	if (
 		first === undefined ||
 		WHITESPACE.test(first) ||
-		(start > 0 && WORD_CHARACTER.test(text[start - 1]!))
+		(start > 0 && INVALID_BEFORE_OPEN.test(text[start - 1]!))
 	) {
 		return -1;
 	}
-	const tableRow = isTableRow(text, start);
 	for (let index = start + 1; index < text.length; index++) {
 		const char = text[index]!;
 		if (char === "\\") {
 			if (text[index + 1] !== "\n") {
 				index++;
 			}
-		} else if (char === "\n" || char === "`" || (tableRow && char === "|")) {
+		} else if (
+			char === "\n" ||
+			char === "`" ||
+			(char === "|" && isTableRow(text, start, state))
+		) {
 			return -1;
 		} else if (char === "$") {
 			const after = text[index + 1];
@@ -104,8 +129,16 @@ function dollarMathEnd(text: string, start: number): number {
 	return -1;
 }
 
-function bracketMathEnd(text: string, start: number, closer: string): number {
-	const tableRow = isTableRow(text, start);
+function bracketMathEnd(
+	text: string,
+	start: number,
+	closer: Closer,
+	state: ScanState,
+): number {
+	if (start < state.unclosedUntil[closer]) {
+		return -1;
+	}
+	let firstLine = true;
 	for (let index = start + 2; index < text.length; index++) {
 		const char = text[index]!;
 		if (char === "\\") {
@@ -115,16 +148,20 @@ function bracketMathEnd(text: string, start: number, closer: string): number {
 			if (text[index + 1] !== "\n") {
 				index++;
 			}
-		} else if (char === "`" || (tableRow && char === "|")) {
-			return -1;
 		} else if (
-			char === "\n" &&
-			(closer === ")" ||
-				LINE_PREFIX.test(text.slice(index + 1, lineEndOf(text, index + 1))))
+			char === "`" ||
+			(char === "|" && firstLine && isTableRow(text, start, state)) ||
+			(char === "\n" &&
+				(closer === ")" ||
+					LINE_PREFIX.test(text.slice(index + 1, lineEndOf(text, index + 1)))))
 		) {
+			state.unclosedUntil[closer] = index;
 			return -1;
+		} else if (char === "\n") {
+			firstLine = false;
 		}
 	}
+	state.unclosedUntil[closer] = text.length;
 	return -1;
 }
 
@@ -144,9 +181,13 @@ function displayMath(content: string, prefix: string): string {
 	return `$$${body}$$`;
 }
 
-function bracketMath(text: string, start: number): Conversion | null {
+function bracketMath(
+	text: string,
+	start: number,
+	state: ScanState,
+): Conversion | null {
 	const closer = text[start + 1] === "(" ? ")" : "]";
-	const close = bracketMathEnd(text, start, closer);
+	const close = bracketMathEnd(text, start, closer, state);
 	if (close === -1) {
 		return null;
 	}
@@ -170,7 +211,11 @@ function bracketMath(text: string, start: number): Conversion | null {
 	return { end, text: inlineMath(content) };
 }
 
-function scan(text: string, index: number): number | Conversion {
+function scan(
+	text: string,
+	index: number,
+	state: ScanState,
+): number | Conversion {
 	if (index === 0 || text[index - 1] === "\n") {
 		const fenceEnd = fencedCodeEnd(text, index);
 		if (fenceEnd > index) {
@@ -181,18 +226,18 @@ function scan(text: string, index: number): number | Conversion {
 		case "\\": {
 			const next = text[index + 1];
 			const converted =
-				next === "(" || next === "[" ? bracketMath(text, index) : null;
+				next === "(" || next === "[" ? bracketMath(text, index, state) : null;
 			return converted ?? index + 2;
 		}
 		case "`":
-			return codeSpanEnd(text, index);
+			return codeSpanEnd(text, index, state);
 		case "$": {
 			const size = runLength(text, index);
 			if (size > 1) {
 				const close = findRun(text, index + size, size);
 				return close === -1 ? index + size : close + size;
 			}
-			const close = dollarMathEnd(text, index);
+			const close = dollarMathEnd(text, index, state);
 			return close === -1
 				? index + 1
 				: { end: close + 1, text: inlineMath(text.slice(index + 1, close)) };
@@ -208,11 +253,18 @@ function scan(text: string, index: number): number | Conversion {
  * `$$` form, using Pandoc's rules to tell `$x$` apart from `$5 and $10`.
  */
 export function normalizeMathDelimiters(markdown: string): string {
+	const state: ScanState = {
+		lineStart: 0,
+		lineEnd: -1,
+		tableRow: false,
+		paragraphEnd: -1,
+		unclosedUntil: { ")": -1, "]": -1 },
+	};
 	let output = "";
 	let copied = 0;
 	let index = 0;
 	while (index < markdown.length) {
-		const result = scan(markdown, index);
+		const result = scan(markdown, index, state);
 		if (typeof result === "number") {
 			index = result;
 		} else {
