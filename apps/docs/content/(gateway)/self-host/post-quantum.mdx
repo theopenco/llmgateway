@@ -24,7 +24,9 @@ its stored secrets and signed tokens use algorithms that stay safe.
 
 The official images run Node.js 26 with OpenSSL 3.5, which offers
 `X25519MLKEM768` first on every outgoing TLS connection. For custom images,
-use Node.js 24 or later with OpenSSL 3.5 or later.
+use a patched Node.js LTS release with OpenSSL 3.5 or later. Verifying hybrid
+enterprise licenses requires [Node.js 24.6.0 or later](https://nodejs.org/en/blog/release/v24.6.0)
+for ML-DSA support.
 
 <Callout type="info">
 	Two parts cannot be post-quantum yet. Google signs service-account tokens and
