@@ -1238,6 +1238,10 @@ function resolveProviderEndpoint(
 			if (model && providerMapping?.supportsResponsesApi === true) {
 				return `${url}/v1/responses`;
 			}
+			// Muse Image 2 is served only by the Images API.
+			if (imageGenerations) {
+				return `${url}/v1/images/generations`;
+			}
 			return `${url}/v1/chat/completions`;
 		}
 		case "minimax":

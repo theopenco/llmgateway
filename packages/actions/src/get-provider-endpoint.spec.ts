@@ -173,6 +173,27 @@ describe("getProviderEndpoint", () => {
 		);
 	});
 
+	it("routes Muse Image 2 to the Images API and Muse Image 1 to Responses", () => {
+		const endpoint = (model: string) =>
+			getProviderEndpoint(
+				"meta",
+				undefined,
+				model,
+				undefined,
+				false,
+				false,
+				false,
+				undefined,
+				undefined,
+				true,
+			);
+
+		expect(endpoint("muse-image-2.0")).toBe(
+			"https://api.meta.ai/v1/images/generations",
+		);
+		expect(endpoint("muse-image-1.0")).toBe("https://api.meta.ai/v1/responses");
+	});
+
 	it("rejects unsupported Runpod models", () => {
 		expect(() =>
 			getProviderEndpoint("runpod", undefined, "unregistered-model"),
