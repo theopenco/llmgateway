@@ -81,11 +81,11 @@ const taskRules: [SmartRoutingTaskType, RegExp][] = [
 	["extraction", /\b(extract|classify|categorize|reformat|convert to json)\b/i],
 	[
 		"coding",
-		/\b(code|debug|refactor|implement|function|typescript|python|sql|algorithm|unit tests?|race condition)\b|```/i,
+		/\b(code|debug|refactor|implement|function|typescript|python|sql|algorithm|unit tests?|race conditions?)\b|```/i,
 	],
 	[
 		"math",
-		/\b(calculate|solve|equation|proof|prove|theorem|integral|derivative)\b/i,
+		/\b(calculate|solve|equation|proofs?|prove|theorem|integral|derivative)\b/i,
 	],
 	[
 		"analysis",
@@ -95,7 +95,7 @@ const taskRules: [SmartRoutingTaskType, RegExp][] = [
 	["conversation", /^(hi|hey|hello|thanks|thank you|good morning)[!.?, ]*$/i],
 ];
 const deepReasoning =
-	/\b(prove|proof|theorem|multi[- ](file|step)|architecture|race condition|distributed systems?|root cause|time complexity)\b/i;
+	/\b(prove|proofs?|theorem|multi[- ](file|step)|architecture|race conditions?|distributed systems?|root cause|time complexity)\b/i;
 const longPrompt = 2048;
 const messageList = z.array(
 	z.object({ role: z.string(), content: z.unknown().optional() }),
@@ -232,7 +232,7 @@ export function analyzeModelFit(rows: Traffic[]) {
 	return {
 		criteria: {
 			task: "Tool calls are agentic. Otherwise, match English keywords in the first 4096 characters of the last user message. Skip unknown tasks.",
-			difficulty: `Proofs, multi-step or multi-file work, architecture, race conditions, distributed systems, root cause and time complexity score high. Below ${longPrompt} prompt tokens, translation, summarization, extraction and greetings score low. Other matches score medium.`,
+			difficulty: `Proofs, multi-step or multi-file work, architecture, race conditions, distributed systems, root cause and time complexity score high. Otherwise, below ${longPrompt} prompt tokens, translation, summarization, extraction and greetings score low. Other matches score medium.`,
 			modelBand:
 				"Low, medium and high are thirds of distinct positive smart-routing prices across the current text catalogue. Price is a proxy, not a quality measurement.",
 			fit: "A model band above, equal to or below task difficulty is overpowered, appropriate or underpowered, respectively.",

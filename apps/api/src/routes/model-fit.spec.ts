@@ -355,6 +355,51 @@ describe("POST /projects/{id}/model-fit", () => {
 		expect(result.criteria.modelBand).toContain("price");
 	});
 
+	test("scores plural proofs and race conditions as high even in short prompts", async () => {
+		const prompts = [
+			["debug", "Debug race conditions", "coding"],
+			["races", "Explain race conditions", "coding"],
+			["proofs", "Explain these proofs", "math"],
+			["summary", "Summarize these proofs", "summarization"],
+		] as const;
+		await db
+			.insert(tables.log)
+			.values(
+				prompts.map(([id, content]) =>
+					log(id, { messages: [{ role: "user", content }] }),
+				),
+			);
+
+		const result = await report();
+		for (const [logId, , task] of prompts) {
+			expect(result.requests.find((row) => row.logId === logId)).toMatchObject({
+				task,
+				difficulty: "high",
+				modelBand: "high",
+				fit: "appropriate",
+			});
+		}
+		expect(result.totals).toMatchObject({
+			requestCount: 4,
+			appropriate: 4,
+			overpowered: 0,
+		});
+		for (const [task, count] of Object.entries({
+			coding: 2,
+			math: 1,
+			summarization: 1,
+		})) {
+			expect(
+				result.byModelAndTask.find((group) => group.task === task),
+			).toMatchObject({
+				model: "gpt-5.4-pro",
+				requestCount: count,
+				appropriate: count,
+				overpowered: 0,
+			});
+		}
+	});
+
 	test("uses the serving model, actual tool use and the precise cost when present", async () => {
 		await db.insert(tables.log).values(
 			log("tools", {
