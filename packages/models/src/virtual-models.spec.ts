@@ -22,7 +22,7 @@ describe("virtual models", () => {
 	it.each([
 		["jev", "jev-1.14.0"],
 		["jev-latest", "jev-1.14.0"],
-		["jev-preview", "jev-1.14.0"],
+		["jev-preview", "jev-1.16.0"],
 	])("resolves %s to its current cut", (alias, target) => {
 		expect(getVirtualModelTarget(alias)?.id).toBe(target);
 	});
@@ -37,7 +37,7 @@ describe("virtual models", () => {
 		];
 		const cut = { id: "jev-1.14.0", name: "Jev 1.14", mappings };
 		const expanded = expandVirtualModels([cut]);
-		expect(expanded).toHaveLength(4);
+		expect(expanded).toHaveLength(3);
 		expect(expanded.find((m) => m.id === "jev-latest")).toMatchObject({
 			virtualModelTarget: cut.id,
 			mappings,
@@ -62,11 +62,7 @@ describe("virtual models", () => {
 });
 describe("requested model aliases", () => {
 	it("lists a model's catalogue aliases", () => {
-		expect(getModelAliases("jev-1.14.0")).toEqual([
-			"jev",
-			"jev-latest",
-			"jev-preview",
-		]);
+		expect(getModelAliases("jev-1.14.0")).toEqual(["jev", "jev-latest"]);
 		expect(getModelAliases("missing-model")).toEqual([]);
 	});
 	it.each([
@@ -77,7 +73,7 @@ describe("requested model aliases", () => {
 		expect(getRequestedModelAlias(input, "jev-1.14.0")).toBe(alias);
 	});
 	it("relates a model, its aliases and listings named after them for deny lists", () => {
-		const refs = ["jev", "jev-latest", "jev-preview", "jev-1.14.0"];
+		const refs = ["jev", "jev-latest", "jev-1.14.0"];
 		expect(getModelDenyRefs("jev-1.14.0").sort()).toEqual([...refs].sort());
 		expect(getModelDenyRefs("jev-latest").sort()).toEqual([...refs].sort());
 		expect(getModelDenyRefs("unknown-model")).toEqual(["unknown-model"]);
