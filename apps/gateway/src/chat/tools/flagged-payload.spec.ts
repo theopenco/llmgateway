@@ -45,6 +45,7 @@ const plan: TieredContentFilterPlan = {
 	preserveFlaggedGroups: ["csam", "sexual"],
 	preserveFlaggedImages: true,
 	preserveImagesMinorsThreshold: 0.9,
+	hashFlaggedPayloadImages: true,
 };
 
 function evaluation(
@@ -700,6 +701,38 @@ describe("flagged payload images", () => {
 			pdq: RINGS_PDQ,
 			stored: false,
 		});
+	});
+
+	test("hashes and decodes nothing with image hashing off", async () => {
+		const unhashed = { ...plan, hashFlaggedPayloadImages: false };
+		const store = async (keepImages: boolean) =>
+			await readRow(
+				await storeFlaggedPayload({
+					plan: unhashed,
+					evaluation: evaluation(),
+					messages: await imageMessages(),
+					context: CONTEXT,
+					origin: {
+						endpoint: "chat",
+						model: "gpt-4o",
+						zeroDataRetention: false,
+					},
+					groups: ["csam"],
+					keepImages,
+				}),
+			);
+		// Hashes only: no image is fetched at all.
+		const hashOnly = await store(false);
+		expect(hashOnly?.imageCount).toBe(2);
+		expect(hashOnly?.imageHashes).toBeNull();
+		// Kept images keep their bytes, with no SHA-256 or PDQ.
+		const kept = await store(true);
+		expect(kept?.imagesCiphertext).toBeTruthy();
+		for (const entry of kept?.imageHashes ?? []) {
+			expect(entry).not.toHaveProperty("sha256");
+			expect(entry).not.toHaveProperty("pdq");
+			expect(entry).not.toHaveProperty("urlSha256");
+		}
 	});
 
 	async function preserve(

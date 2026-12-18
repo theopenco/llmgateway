@@ -207,8 +207,11 @@ export const contentFilterSettingsSchema = z.object({
 		.default(["csam", "sexual"]),
 	// Whether a request with images that fires a minor signal (any
 	// classifier, shadows included) is preserved with its images, encrypted.
-	// Other preserved requests keep only image hashes.
-	preserveFlaggedImages: z.boolean().default(true),
+	// Off unless an admin opts in; stored settings without it read as off.
+	preserveFlaggedImages: z.boolean().default(false),
+	// Whether preserved payloads record SHA-256 and PDQ hashes of their
+	// images. Off: no image is fetched or decoded for hashing.
+	hashFlaggedPayloadImages: z.boolean().default(false),
 	// `sexual/minors` score, on any input, that counts as a minor signal.
 	preserveImagesMinorsThreshold: z
 		.number()
@@ -277,6 +280,7 @@ export function toEuContentFilterSettings(
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,
 		preserveFlaggedImages: false,
+		hashFlaggedPayloadImages: false,
 	};
 }
 

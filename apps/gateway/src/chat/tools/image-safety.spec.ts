@@ -55,6 +55,8 @@ function settings(
 ): ContentFilterSettings {
 	return {
 		...DEFAULT_CONTENT_FILTER_SETTINGS,
+		// Keeping flagged images is opt-in.
+		preserveFlaggedImages: true,
 		// Review cases default to off outside the hosted service.
 		childSafetyReview: {
 			...DEFAULT_CONTENT_FILTER_SETTINGS.childSafetyReview,
@@ -204,6 +206,15 @@ describe("startImageSafetyScan", () => {
 			),
 		) as { images: { data: string }[] };
 		expect(kept.images[0]?.data).toBe(IMAGE_BYTES.toString("base64"));
+	});
+
+	test("keeps no image unless image keeping is on", async () => {
+		mockService(() => verdict("block", { verdict: "match", category: "csam" }));
+		const scan = start({ ...settings(), preserveFlaggedImages: false })!;
+		expect((await scan.outcome).action).toBe("blocked");
+		const { cases, payloads } = await rows();
+		expect(cases).toHaveLength(1);
+		expect(payloads).toEqual([]);
 	});
 
 	test("a clear image passes and records nothing", async () => {

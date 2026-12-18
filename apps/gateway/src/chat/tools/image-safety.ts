@@ -535,6 +535,7 @@ function recordImageSafetyFinding(
 					classifier: "image_safety",
 					tier,
 					level,
+					hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 				},
 				evaluation: {
 					action: result.action === "blocked" ? "blocked" : "logged",

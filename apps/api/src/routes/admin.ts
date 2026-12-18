@@ -6698,6 +6698,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		preserveFlaggedImages: z.boolean(),
 		preserveImagesMinorsThreshold: z.number(),
+		hashFlaggedPayloadImages: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
 		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
@@ -6745,6 +6746,7 @@ const updateContentFilterSettingsRoute = createRoute({
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
 						preserveFlaggedImages: z.boolean().optional(),
+						hashFlaggedPayloadImages: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6789,6 +6791,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
 		preserveFlaggedImages: settings.preserveFlaggedImages,
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
 		lowTrustSexualImages: settings.lowTrustSexualImages,
@@ -6820,6 +6823,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		preserveImagesMinorsThreshold:
 			input.preserveImagesMinorsThreshold ??
 			stored.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages:
+			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
 		lowTrustSexualImages:
