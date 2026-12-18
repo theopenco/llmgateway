@@ -1488,13 +1488,13 @@ The LLM Gateway Team`.trim();
 					// Auto-accept pending team invites once the email is trustworthy:
 					// verified (email/social flows), asserted by the IdP on one of the
 					// connection's verified domains (SSO callback paths), or self-hosted
-					// (emails are auto-verified below). Runs before the default-org
-					// logic so invited users join their team's org instead of getting a
-					// personal default org.
+					// (emails are auto-verified below, except admin-allowlisted ones).
+					// Runs before the default-org logic so invited users join their
+					// team's org instead of getting a personal default org.
 					if (
 						newSession.user.emailVerified ||
 						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
-						!isHosted
+						(!isHosted && !isAdminAllowlistedEmail(newSession.user.email))
 					) {
 						await acceptPendingInvitesForUser({
 							id: userId,
