@@ -375,6 +375,48 @@ export const mistralModels = [
 		],
 	},
 	{
+		id: "mistral-5-nano",
+		name: "Mistral 5 Nano",
+		description:
+			"Compact open-weight Mistral MoE model (95B total, 6.7B active) co-pretrained with NVIDIA, for high-volume, latency-sensitive reasoning and agentic tasks, with image input and a 1M-token context.",
+		family: "mistral",
+		openWeights: true,
+		releasedAt: new Date("2026-12-17"),
+		providers: [
+			{
+				providerId: "mistral",
+				externalId: "mistral-5-nano",
+				inputPrice: "0.105e-6",
+				cachedInputPrice: "0.0125e-6",
+				// Mistral returns no cache hits below a ~3-4K token prefix.
+				minCacheableTokens: 4096,
+				outputPrice: "0.3e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 262144,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "high", "max"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsDeveloperRole: false,
+				// Sampling is fixed by reasoning_effort; any other temperature,
+				// top_p or penalty value is a 422.
+				supportedParameters: [
+					"max_tokens",
+					"stop",
+					"response_format",
+					"tools",
+					"tool_choice",
+					"reasoning_effort",
+				],
+			},
+		],
+	},
+	{
 		id: "mistral-large-4",
 		name: "Mistral Large 4",
 		description:
