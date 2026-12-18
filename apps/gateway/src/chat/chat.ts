@@ -5893,6 +5893,7 @@ chat.openapi(completions, async (c) => {
 	// round already filtered, plus web results the caller never wrote.
 	const shouldApplyGatewayContentFilter =
 		contentFilterMode !== "disabled" &&
+		!organization.contentFilterExempt &&
 		shouldApplyContentFilterToModel(requestedModel) &&
 		!webSearchLoopRound?.followUp;
 	const keywordContentFilterMatch =

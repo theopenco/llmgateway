@@ -417,6 +417,10 @@ export const organization = snakeCase.table(
 		// When true the gateway content filter still samples and logs this org's
 		// requests but never blocks them.
 		contentFilterLogOnly: boolean().notNull().default(false),
+		// When true the gateway runs no content filter at all for this org: no
+		// moderation call, verdict, flagged payload or child-safety review. For
+		// organizations covered by a provider zero-data-retention agreement.
+		contentFilterExempt: boolean().notNull().default(false),
 		// Organization kind:
 		// - "default": regular dashboard/team org.
 		// - "devpass": per-user personal org backing the Dev Plans (DevPass) product.
