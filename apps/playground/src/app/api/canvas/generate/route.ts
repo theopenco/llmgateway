@@ -1,5 +1,6 @@
 import { streamText } from "ai";
 
+import { canvasStreamFailure } from "@/lib/canvas-stream";
 import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
 import { resolvePlaygroundKey } from "@/lib/playground-key";
@@ -118,15 +119,15 @@ export async function POST(req: Request) {
 						controller.close();
 						return;
 					}
-					// A later failure must not read as a complete spec: erroring the
-					// stream makes the browser's reader throw.
+					// A later failure must not read as a complete spec, and the
+					// status is already sent, so the message ends the stream.
 					if (value.type === "error") {
-						controller.error(
-							new Error(
-								describeGatewayError(value.error, "Canvas generation failed")
-									.message,
-							),
+						const { message } = describeGatewayError(
+							value.error,
+							"Canvas generation failed",
 						);
+						controller.enqueue(encoder.encode(canvasStreamFailure(message)));
+						controller.close();
 						return;
 					}
 					if (value.type === "text-delta") {

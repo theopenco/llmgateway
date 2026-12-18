@@ -69,6 +69,7 @@ import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { rememberChatPlanChoice } from "@/lib/billing-context";
 import { registry } from "@/lib/canvas/registry-web";
+import { readCanvasStream } from "@/lib/canvas-stream";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { canvasSuggestions, sampleSuggestions } from "@/lib/hero-suggestions";
 import {
@@ -548,6 +549,7 @@ export default function CanvasPageClient({
 				}
 
 				const decoder = new TextDecoder();
+				let streamed = "";
 				let specStreamBuffer = "";
 				let didResetForStream = false;
 
@@ -557,7 +559,13 @@ export default function CanvasPageClient({
 						break;
 					}
 
-					specStreamBuffer += decoder.decode(value, { stream: true });
+					streamed += decoder.decode(value, { stream: true });
+					const { spec, failure } = readCanvasStream(streamed);
+					if (failure !== undefined) {
+						// Read the rest of the failure message.
+						continue;
+					}
+					specStreamBuffer = spec;
 
 					if (specStreamBuffer.trim()) {
 						if (!didResetForStream) {
@@ -576,6 +584,11 @@ export default function CanvasPageClient({
 							// Spec not complete yet, continue
 						}
 					}
+				}
+
+				const { failure } = readCanvasStream(streamed);
+				if (failure !== undefined) {
+					throw new Error(failure);
 				}
 
 				if (!specStreamBuffer.trim()) {

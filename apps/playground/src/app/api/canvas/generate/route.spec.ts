@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { readCanvasStream } from "@/lib/canvas-stream";
+
 import { models, type ModelDefinition } from "@llmgateway/models";
 
 import { POST } from "./route";
@@ -72,14 +74,17 @@ describe("canvas generate route", () => {
 		expect(body.error).not.toContain("Ab12Cd34");
 	});
 
-	it("fails the stream when generation breaks off after some text", async () => {
+	it("ends the stream with the failure when generation breaks off after some text", async () => {
 		stream.parts = [
 			{ type: "text-delta", id: "t", text: '{"root":' },
 			{ type: "error", error: new Error("Upstream closed") },
 		];
 		const response = await generate();
 		expect(response.status).toBe(200);
-		await expect(response.text()).rejects.toThrow("Upstream closed");
+		expect(readCanvasStream(await response.text())).toEqual({
+			spec: '{"root":',
+			failure: "Upstream closed",
+		});
 	});
 
 	it("treats an empty generation as an error", async () => {
