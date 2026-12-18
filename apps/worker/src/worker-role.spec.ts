@@ -62,6 +62,7 @@ describe("startWorker with WORKER_ROLE=log-queue", () => {
 
 	it("starts only the log queue and scoped budget retry loops", async () => {
 		vi.stubEnv("WORKER_ROLE", "log-queue");
+		await redisClient.del(queueConsumersKey(LOG_QUEUE));
 
 		await startWorker();
 

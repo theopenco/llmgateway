@@ -181,6 +181,8 @@ describe("scoped API key budgets", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: false,
 			preserveFlaggedGroups: [],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
 		});
 		vi.spyOn(classifier, "startTieredContentFilter").mockResolvedValueOnce({
 			outcome: null,
