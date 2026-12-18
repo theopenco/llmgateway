@@ -89,7 +89,7 @@ test("keeps the chat when the connection drops", async ({ page }) => {
 	await expectChatKept(page, prompt);
 });
 
-test("removes a new chat whose reply failed before any output", async ({
+test("keeps a new chat whose reply failed before any output", async ({
 	page,
 }) => {
 	await page.route("**/api/chat", (route) =>
@@ -99,10 +99,14 @@ test("removes a new chat whose reply failed before any output", async ({
 		]),
 	);
 	const prompt = await send(page);
-	await expect(page.getByText("Chat deleted successfully")).toBeVisible();
-	await page.reload();
-	await expect(page.getByPlaceholder("Message")).toBeVisible();
-	await expect(page.getByRole("main").getByText(prompt)).toHaveCount(0);
+	await expect(page.getByRole("log").getByRole("alert")).toContainText(
+		"Insufficient credits",
+	);
+	await expect(
+		page.getByRole("button", { name: "Retry", exact: true }),
+	).toBeVisible();
+	await expect(page.getByText("Chat deleted successfully")).toHaveCount(0);
+	await expectChatKept(page, prompt);
 });
 
 test("a failed first reply keeps the comparison and allows the next synced prompt", async ({

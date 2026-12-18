@@ -271,7 +271,8 @@ function ChatHistoryItem({
 								{chat.title}
 							</div>
 							<div className="text-xs text-muted-foreground">
-								{chat.messageCount} messages •{" "}
+								{chat.messageCount}{" "}
+								{chat.messageCount === 1 ? "message" : "messages"} •{" "}
 								{formatRelativeDate(chat.updatedAt, now)}
 							</div>
 						</div>

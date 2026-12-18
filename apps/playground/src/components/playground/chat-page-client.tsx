@@ -51,6 +51,7 @@ import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
 import { createChatSettingsPersister } from "@/lib/chat-settings";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { organizationCreditErrorMessage } from "@/lib/credit-error";
 import { getModelImageConfig } from "@/lib/image-gen";
 import { parseImageFile } from "@/lib/image-utils";
@@ -818,7 +819,6 @@ export default function ChatPageClient({
 		onFinish: async ({ result, interrupted, reply, shown, save }) => {
 			const { message, finishReason: reason, isError } = result;
 			const chatId = reply?.chatId ?? null;
-			const newChatId = reply?.isNewChat ? chatId : null;
 
 			if (interrupted || (result.isAbort && !hasAssistantOutput(message))) {
 				if (shown) {
@@ -836,25 +836,9 @@ export default function ChatPageClient({
 				);
 			}
 
-			// If an error already occurred during streaming, skip saving the response
+			// A failed reply saves nothing. The prompt stays in its chat, even a
+			// new one, so the error banner's Retry can send it again.
 			if (isError) {
-				if (newChatId && !comparisonEnabled && !hasAssistantOutput(message)) {
-					try {
-						await deleteChat.mutateAsync({
-							params: { path: { id: newChatId } },
-						});
-						if (chatIdRef.current === newChatId) {
-							setCurrentChatId(null);
-							clearingChatRef.current = true;
-							chatIdRef.current = null;
-							setMessages([]);
-						}
-					} catch (cleanupError) {
-						toast.error(
-							"Failed to cleanup chat: " + getErrorMessage(cleanupError),
-						);
-					}
-				}
 				return;
 			}
 			// A reply stopped because its chat was deleted has nowhere to go.
@@ -1121,6 +1105,7 @@ export default function ChatPageClient({
 				...options,
 				headers: {
 					...(options?.headers ?? {}),
+					...playgroundProjectHeaders(selectedProject?.id),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: {
@@ -1167,6 +1152,7 @@ export default function ChatPageClient({
 			isTemporaryChat,
 			activeProjectId,
 			activeSkills,
+			selectedProject,
 		],
 	);
 
@@ -1298,8 +1284,9 @@ export default function ChatPageClient({
 
 	const updateMessage = useUpdateMessage();
 	const updateChat = useUpdateChat({ silent: true });
-	const deleteChat = useDeleteChat();
-	const deleteComparisonChat = useDeleteChat({ silent: true });
+	// Deletes only as part of another action (an empty chat whose first
+	// message failed to save, a closed comparison window), so without a toast.
+	const deleteChat = useDeleteChat({ silent: true });
 	const forkChat = useForkChat();
 	const {
 		data: currentChatData,
@@ -2007,6 +1994,7 @@ export default function ChatPageClient({
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
+					...playgroundProjectHeaders(selectedProject?.id),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: JSON.stringify({ model: ocrModel, document }),
@@ -2645,7 +2633,7 @@ export default function ChatPageClient({
 											if (removedChatId) {
 												// Its reply has nowhere left to go.
 												discardReply(removedChatId);
-												deleteComparisonChat.mutate({
+												deleteChat.mutate({
 													params: { path: { id: removedChatId } },
 												});
 											}
@@ -2844,6 +2832,7 @@ export default function ChatPageClient({
 												turns={turns}
 												userId={user?.id}
 												organizationRole={selectedOrganization?.role}
+												billingProjectId={selectedProject?.id}
 												panelIndex={index + 2}
 												models={models}
 												providers={providers}
@@ -2949,6 +2938,8 @@ export default function ChatPageClient({
 interface ExtraChatPanelProps {
 	userId: string | undefined;
 	organizationRole?: string;
+	/** The project the primary chat bills, named on every request. */
+	billingProjectId?: string;
 	panelIndex: number;
 	models: ApiModel[];
 	providers: ApiProvider[];
@@ -2980,6 +2971,7 @@ function ExtraChatPanel({
 	turns,
 	userId,
 	organizationRole,
+	billingProjectId,
 	panelIndex,
 	heroSuggestions,
 	models,
@@ -3422,6 +3414,7 @@ function ExtraChatPanel({
 				...options,
 				headers: {
 					...(options?.headers ?? {}),
+					...playgroundProjectHeaders(billingProjectId),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: {
@@ -3460,6 +3453,7 @@ function ExtraChatPanel({
 			webSearchEnabled,
 			supportsWebSearch,
 			effectiveSkills,
+			billingProjectId,
 		],
 	);
 
