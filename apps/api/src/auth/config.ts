@@ -323,6 +323,30 @@ export const SIGN_IN_DAILY_LIMIT = 100;
 const DAY_SECONDS = 24 * 60 * 60;
 
 /**
+ * Whether a device authorization request carries a non-empty user_id, in the
+ * parsed body or in the form-encoded body the plugin re-reads per RFC 8628.
+ */
+async function requestsDeviceCodeUserBinding(
+	body: unknown,
+	request: Request | undefined,
+): Promise<boolean> {
+	const values: unknown[] = [];
+	if (body && typeof body === "object" && "user_id" in body) {
+		const value = (body as { user_id?: unknown }).user_id;
+		values.push(...(Array.isArray(value) ? value : [value]));
+	}
+	const contentType = request?.headers.get("content-type")?.toLowerCase() ?? "";
+	if (request && contentType.includes("application/x-www-form-urlencoded")) {
+		values.push(
+			...new URLSearchParams(await request.clone().text()).getAll("user_id"),
+		);
+	}
+	return values.some(
+		(value) => value !== undefined && value !== null && value !== "",
+	);
+}
+
+/**
  * Count an email sign-in attempt against a fixed 24h window per IP.
  */
 export async function recordDailySignInAttempt(
@@ -1007,6 +1031,30 @@ The LLM Gateway Team`.trim();
 					) {
 						const body = ctx.body as { revokeOtherSessions?: boolean };
 						body.revokeOtherSessions = true;
+					}
+
+					// Better Auth's device authorization endpoint accepts an optional
+					// user_id that pre-binds the new code to that user. The endpoint is
+					// unauthenticated and our clients never send it, so a caller could
+					// bind codes to arbitrary users (and an unknown id fails the foreign
+					// key with a 500). Reject it before the plugin sees it.
+					if (
+						ctx.path === "/device/code" &&
+						(await requestsDeviceCodeUserBinding(ctx.body, ctx.request))
+					) {
+						return new Response(
+							JSON.stringify({
+								error: "invalid_request",
+								error_description: "user_id is not supported",
+							}),
+							{
+								status: 400,
+								headers: {
+									"Content-Type": "application/json",
+									"Cache-Control": "no-store",
+								},
+							},
+						);
 					}
 
 					if (ctx.path === "/sign-in/email") {
