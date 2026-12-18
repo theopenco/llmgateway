@@ -1,7 +1,5 @@
 import { Decimal } from "decimal.js";
 
-import { findEffectiveDiscount } from "@/lib/cached-queries.js";
-import { raceClientAbort } from "@/lib/client-abort.js";
 import { calculateDataStorageCost } from "@/lib/logs.js";
 
 import { redisClient } from "@llmgateway/cache";
@@ -10,12 +8,19 @@ import { isLiveMapping, models } from "@llmgateway/models";
 import type { ModelDefinition } from "@llmgateway/models";
 
 // One atomic reservation per copy, including concurrent requests on other pods.
-// Integer nanodollars keep the cap exact. A lost reply leaves the hold in place.
+// Integer nanodollars keep the cap exact.
 const RESERVE = `
 local used = tonumber(redis.call('HGET', KEYS[1], 'used') or '0')
 if used + tonumber(ARGV[2]) > tonumber(ARGV[3]) then return 0 end
 if redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2]) == 0 then return 0 end
 redis.call('HINCRBY', KEYS[1], 'used', ARGV[2])
+redis.call('EXPIRE', KEYS[1], 172800)
+return 1`;
+
+const CANCEL = `
+local held = redis.call('HGET', KEYS[1], ARGV[1])
+if held then redis.call('HINCRBY', KEYS[1], 'used', -tonumber(held)) end
+redis.call('HSET', KEYS[1], ARGV[1], '0')
 redis.call('EXPIRE', KEYS[1], 172800)
 return 1`;
 
@@ -52,7 +57,6 @@ async function updateBudget(script: string, key: string, ...args: string[]) {
 }
 
 export async function reserveShadowBudget(options: {
-	organizationId: string;
 	projectId: string;
 	logId: string;
 	target: string;
@@ -63,7 +67,7 @@ export async function reserveShadowBudget(options: {
 	const daily = process.env.CHAT_SHADOW_DAILY_BUDGET_USD;
 	if (
 		!daily ||
-		!/^\d{1,4}(?:\.\d{1,9})?$/.test(daily) ||
+		!/^(?:\d{1,4}|\d{0,4}\.\d{1,9})$/.test(daily) ||
 		new Decimal(daily).isZero()
 	) {
 		return;
@@ -116,18 +120,12 @@ export async function reserveShadowBudget(options: {
 		mapping.cacheWriteInputPrice ?? 0,
 		mapping.cacheWriteInputPrice1h ?? 0,
 	);
-	const { discount } = await raceClientAbort(
-		findEffectiveDiscount(options.organizationId, provider, modelId),
-		options.signal,
-		new AbortController(),
-	);
 	options.signal.throwIfAborted();
 	const upper = input
 		.times(mapping.contextSize)
 		.plus(new Decimal(mapping.outputPrice).times(options.maxTokens))
 		.plus(mapping.requestPrice ?? 0)
 		.plus(mapping.contentFilterPrice ?? 0)
-		.times(Decimal.max(1, new Decimal(1).minus(discount)))
 		.plus(
 			calculateDataStorageCost(
 				mapping.contextSize,
@@ -151,7 +149,10 @@ export async function reserveShadowBudget(options: {
 		options.logId,
 		upper.times(NANOS).ceil().toFixed(),
 		new Decimal(daily).times(NANOS).toFixed(),
-	);
+	).catch(async (error: unknown) => {
+		await updateBudget(CANCEL, key, options.logId);
+		throw error;
+	});
 	if (!reserved) {
 		return;
 	}

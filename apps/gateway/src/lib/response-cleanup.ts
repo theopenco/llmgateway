@@ -1,6 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
 import type { ServerResponse } from "node:http";
+
+export const internalResponseDeadline = new AsyncLocalStorage<Promise<null>>();
 
 /**
  * Runs `next()` and invokes `cleanup` exactly once when the response settles.
@@ -36,7 +40,14 @@ export async function runWithResponseCleanup(
 	}
 
 	try {
-		await next();
+		const deadline = internalResponseDeadline.getStore();
+		if (!deadline) {
+			await next();
+			return;
+		}
+		if ((await Promise.race([next(), deadline])) === null && !c.finalized) {
+			c.res = new Response(null, { status: 408 });
+		}
 	} finally {
 		runCleanup();
 	}

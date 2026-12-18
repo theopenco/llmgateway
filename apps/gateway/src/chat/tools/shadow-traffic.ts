@@ -6,6 +6,7 @@ import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { internalRequest } from "@/lib/internal-request.js";
 import { organizationBilledCost } from "@/lib/logs.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { internalResponseDeadline } from "@/lib/response-cleanup.js";
 
 import { logger } from "@llmgateway/logger";
 import { randomFloat } from "@llmgateway/shared/random";
@@ -22,6 +23,7 @@ interface ShadowContext {
 	organizationId: string;
 	projectId: string;
 	apiKeyId: string;
+	dispatched: boolean;
 }
 
 const shadow = new AsyncLocalStorage<ShadowContext>();
@@ -73,17 +75,32 @@ async function mirror(
 		return;
 	}
 	const watcher = watchHopLog(context.logId);
+	let expire!: () => void;
+	const deadline = new Promise<null>((resolve) => {
+		expire = () => {
+			if (!context.dispatched) {
+				resolve(null);
+			}
+		};
+	});
+	signal.addEventListener("abort", expire, { once: true });
 	try {
 		// No internal-origin exemption: a copy needs its own request and
 		// concurrency slots, authorization, policy checks and billing row.
-		const response = await shadow.run(context, () =>
-			internalRequest("/v1/chat/completions", {
-				method: "POST",
-				headers,
-				body,
-				signal,
-			}),
+		const request = internalResponseDeadline.run(deadline, () =>
+			shadow.run(context, () =>
+				internalRequest("/v1/chat/completions", {
+					method: "POST",
+					headers,
+					body,
+					signal,
+				}),
+			),
 		);
+		const response = await Promise.race([request, deadline]);
+		if (!response) {
+			return;
+		}
 		await response.body?.cancel();
 		if (!response.ok) {
 			logger.warn("Chat shadow rejected", {
@@ -91,18 +108,22 @@ async function mirror(
 				status: response.status,
 			});
 		}
+		if (!context.dispatched) {
+			return;
+		}
 		if (!(await watcher.settled(5000)) || watcher.unpublished) {
 			logger.warn("Chat shadow billing unresolved", { logId: context.logId });
 		} else if (watcher.row) {
 			await settle(organizationBilledCost(watcher.row));
-		} else if (response.status >= 400 && response.status < 500) {
-			// A middleware rejection has its own zero-cost log, not a chat hop row.
-			await settle(0);
 		} else {
 			logger.warn("Chat shadow billing row missing", { logId: context.logId });
 		}
 	} finally {
+		signal.removeEventListener("abort", expire);
 		watcher.close();
+		if (!context.dispatched) {
+			await settle(0);
+		}
 	}
 }
 
@@ -173,6 +194,7 @@ export function queueChatShadow(
 		organizationId: primary.organizationId,
 		projectId: primary.projectId,
 		apiKeyId: primary.apiKeyId,
+		dispatched: false,
 	};
 	const body = JSON.stringify({
 		model: options.model,

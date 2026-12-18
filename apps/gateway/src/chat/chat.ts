@@ -15369,6 +15369,9 @@ chat.openapi(completions, async (c) => {
 				forwardedServiceTier,
 			);
 
+			if (chatShadow) {
+				chatShadow.dispatched = true;
+			}
 			res = await fetchProvider(
 				url,
 				{

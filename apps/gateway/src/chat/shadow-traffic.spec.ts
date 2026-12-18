@@ -1,11 +1,10 @@
-import { setTimeout as delay } from "node:timers/promises";
-
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { batchProcessLogs } from "worker";
 
 import { app } from "@/app.js";
 import * as cachedQueries from "@/lib/cached-queries.js";
+import { HopLogWatcher } from "@/lib/hop-log.js";
 import {
 	drainPendingWork,
 	pendingWorkCount,
@@ -18,7 +17,19 @@ import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables, withDefaultSystemRules } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
+import { reserveShadowBudget } from "./tools/shadow-budget.js";
 import { currentChatShadow } from "./tools/shadow-traffic.js";
+
+const catalogDate = new Date("2026-12-01T12:00:00Z");
+const budgetKey = `chat-shadow:project-id:${catalogDate.toISOString().slice(0, 10)}`;
+
+function deferred() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
 
 const target = "openai/gpt-4o-mini";
 const shadow = {
@@ -97,6 +108,16 @@ describe("opt-in chat shadows", () => {
 		| ((copy: boolean, init?: RequestInit) => Response | Promise<Response>)
 		| undefined;
 
+	test("a copy can exhaust the request quota for the next primary", async () => {
+		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM", "2");
+		vi.stubEnv("GATEWAY_RATE_LIMIT_WINDOW_SECONDS", "60");
+		expect((await chat()).status).toBe(200);
+		expect(await waitForPendingWork(5000)).toBe(0);
+		expect(upstream).toHaveLength(2);
+		expect((await chat({ shadow: undefined })).status).toBe(429);
+	});
+
 	test("the secondary takes its own organization request slot", async () => {
 		vi.stubEnv("GATEWAY_RATE_LIMITS_ENABLED", "true");
 		vi.stubEnv("GATEWAY_RATE_LIMIT_CHAT_COMPLETIONS_RPM", "1");
@@ -114,6 +135,11 @@ describe("opt-in chat shadows", () => {
 	});
 
 	beforeEach(async () => {
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: catalogDate,
+			shouldAdvanceTime: true,
+		});
 		vi.stubEnv("LLM_OPENAI_API_KEY", "openai-test");
 		vi.stubEnv("LLM_HETZNER_API_KEY", "hetzner-test");
 		vi.stubEnv("CHAT_SHADOW_DAILY_BUDGET_USD", "0.03");
@@ -152,6 +178,7 @@ describe("opt-in chat shadows", () => {
 
 	afterEach(async () => {
 		const pending = await waitForPendingWork(5000);
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		expect(pending).toBe(0);
@@ -198,9 +225,9 @@ describe("opt-in chat shadows", () => {
 		});
 		expect(Number(copy?.totalTokens)).toBe(24);
 		expect(copy?.cost).toBeCloseTo(0.00000495, 10);
-		const key = `chat-shadow:project-id:${new Date().toISOString().slice(0, 10)}`;
+
 		const billed = new Decimal("0.00000495").plus(copy?.dataStorageCost ?? 0);
-		expect(await redisClient.hget(key, "used")).toBe(
+		expect(await redisClient.hget(budgetKey, "used")).toBe(
 			billed.times(1e9).ceil().toFixed(),
 		);
 		const before = await credits();
@@ -236,7 +263,7 @@ describe("opt-in chat shadows", () => {
 		},
 	);
 
-	test.each([undefined, "0", "0.01", "NaN"])(
+	test.each([undefined, "0", ".0", ".", ".0300000000", "10000", "0.01", "NaN"])(
 		"requires a funded operator cap (%s)",
 		async (budget) => {
 			vi.stubEnv("CHAT_SHADOW_DAILY_BUDGET_USD", budget);
@@ -247,10 +274,7 @@ describe("opt-in chat shadows", () => {
 	);
 
 	test("does not wait for a blocked copy, but shutdown does; concurrent calls cannot spend its reservation", async () => {
-		let release!: () => void;
-		const hold = new Promise<void>((resolve) => {
-			release = resolve;
-		});
+		const { promise: hold, resolve: release } = deferred();
 		respond = async (copy) => {
 			if (copy) {
 				await hold;
@@ -283,49 +307,77 @@ describe("opt-in chat shadows", () => {
 		expect(upstream).toHaveLength(5);
 	});
 
-	test("drains a stalled discount lookup without reserving or dispatching after the deadline", async () => {
-		let release!: () => void;
-		const hold = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const original = cachedQueries.findEffectiveDiscount;
-		const stalled = vi.fn();
-		vi.spyOn(cachedQueries, "findEffectiveDiscount").mockImplementation(
-			async (...args) => {
-				const result = await original(...args);
-				if (args[2] === "gpt-4o-mini") {
-					stalled();
-					await hold;
-				}
-				return result;
-			},
-		);
-		try {
-			const response = await chat({ shadow: { ...shadow, timeout_ms: 1000 } });
-			expect(response.status).toBe(200);
-			expect((await response.json()).choices[0].message.content).toBe(
-				"primary answer",
-			);
-			await vi.waitFor(() => expect(stalled).toHaveBeenCalledOnce());
-			expect(pendingWorkCount()).toBeGreaterThan(0);
-			expect(await waitForPendingWork(3000)).toBe(0);
-		} finally {
-			release();
-		}
-		await new Promise<void>((resolve) => setImmediate(resolve));
-		const key = `chat-shadow:project-id:${new Date().toISOString().slice(0, 10)}`;
-		expect(await redisClient.exists(key)).toBe(0);
-		expect(upstream).toHaveLength(1);
+	test("accepts a funded fractional cap without a leading zero", async () => {
+		vi.stubEnv("CHAT_SHADOW_DAILY_BUDGET_USD", ".03");
+		expect((await chat()).status).toBe(200);
+		expect(await waitForPendingWork(5000)).toBe(0);
+		expect(upstream).toHaveLength(2);
 	});
+
+	const reserve = (logId: string) =>
+		reserveShadowBudget({
+			projectId: "project-id",
+			logId,
+			target,
+			maxTokens: 16,
+			maxCostUsd: shadow.max_cost_usd,
+			signal: new AbortController().signal,
+		});
+
+	test("reserves list price without looking up discounts", async () => {
+		const lookup = vi.spyOn(cachedQueries, "findEffectiveDiscount");
+		const settle = await reserve("shadow_list");
+		expect(settle).toBeDefined();
+		expect(lookup).not.toHaveBeenCalled();
+		await settle?.(0);
+	});
+
+	test.each(["command", "reply"])(
+		"reconciles a late Redis reservation %s without consuming another hold",
+		async (late) => {
+			vi.stubEnv("CHAT_SHADOW_DAILY_BUDGET_USD", "0.05");
+			const other = await reserve("shadow_other");
+			const used = await redisClient.hget(budgetKey, "used");
+			expect(used).not.toBeNull();
+			const pipeline = redisClient.pipeline();
+			const exec = pipeline.exec.bind(pipeline);
+			const gate = deferred();
+			const finished = deferred();
+			vi.spyOn(pipeline, "exec").mockImplementationOnce(async () => {
+				if (late === "command") {
+					await gate.promise;
+				}
+				const result = await exec();
+				if (late === "reply") {
+					await gate.promise;
+				}
+				finished.resolve();
+				return result;
+			});
+			vi.spyOn(redisClient, "pipeline").mockReturnValueOnce(pipeline);
+			try {
+				await expect(reserve("shadow_late")).rejects.toThrow(
+					"Shadow budget timed out",
+				);
+			} finally {
+				gate.resolve();
+			}
+			await finished.promise;
+			expect(await redisClient.hget(budgetKey, "used")).toBe(used);
+			expect(await reserve("shadow_next")).toBeDefined();
+			await other?.(0);
+		},
+	);
 
 	test("releases the hold without dispatch or debit when shadow routing outlasts the deadline", async () => {
 		vi.stubEnv("BILL_CANCELLED_REQUESTS", "true");
+		const gate = deferred();
 		const original = cachedQueries.findApiKeyByToken;
 		const lookup = vi.spyOn(cachedQueries, "findApiKeyByToken");
 		lookup.mockImplementation(async (...args) => {
 			if (currentChatShadow()) {
 				lookup.mockRestore();
-				await delay(1100);
+				await gate.promise;
 			}
 			return await original(...args);
 		});
@@ -336,7 +388,12 @@ describe("opt-in chat shadows", () => {
 		const response = await chat({ shadow: { ...shadow, timeout_ms: 1000 } });
 		expect(response.status).toBe(200);
 		const json = await response.json();
-		expect(await waitForPendingWork(5000)).toBe(0);
+		try {
+			expect(await waitForPendingWork(2500)).toBe(0);
+			expect(await redisClient.hgetall(budgetKey)).toEqual({ used: "0" });
+		} finally {
+			gate.resolve();
+		}
 		expect(upstream).toHaveLength(1);
 		const logs = await waitForLogs(2);
 		const primary = logs.find((row) => row.id === json.metadata.log_id);
@@ -349,8 +406,8 @@ describe("opt-in chat shadows", () => {
 			errorDetails: { statusCode: 408, cause: "shadow_deadline_exceeded" },
 		});
 		expect(Number(copy?.dataStorageCost)).toBe(0);
-		const key = `chat-shadow:project-id:${new Date().toISOString().slice(0, 10)}`;
-		expect(await redisClient.hgetall(key)).toEqual({ used: "0" });
+		expect(upstream).toHaveLength(1);
+		expect(await redisClient.hgetall(budgetKey)).toEqual({ used: "0" });
 		const before = await credits();
 		await batchProcessLogs();
 		const billed = new Decimal(json.usage.cost).plus(
@@ -390,6 +447,32 @@ describe("opt-in chat shadows", () => {
 		const copy = logs.find((row) => row.id.startsWith("shadow_"));
 		expect(copy?.canceled).toBe(true);
 		expect(copy?.cost).toBeGreaterThan(0);
+		const billed = new Decimal(copy?.cost ?? 0).plus(
+			copy?.dataStorageCost ?? 0,
+		);
+		expect(await redisClient.hgetall(budgetKey)).toEqual({
+			used: billed.times(1e9).ceil().toFixed(),
+		});
+	});
+
+	test("keeps the hold after dispatch if a 4xx has no billing row", async () => {
+		vi.spyOn(HopLogWatcher.prototype, "record").mockImplementation(
+			() => undefined,
+		);
+		respond = (copy) =>
+			copy
+				? Response.json(
+						{ error: { message: "invalid request" } },
+						{ status: 400 },
+					)
+				: completion(false);
+		const response = await chat();
+		const json = await response.json();
+		expect(await waitForPendingWork(5000)).toBe(0);
+		expect(upstream).toHaveLength(2);
+		const ledger = await redisClient.hgetall(budgetKey);
+		expect(Number(ledger.used)).toBeGreaterThan(0);
+		expect(ledger[`shadow_${json.metadata.log_id}`]).toBe(ledger.used);
 	});
 
 	test("keeps the primary on a provider error and never retries a shadow", async () => {
