@@ -65,6 +65,7 @@ export interface ContentFilterSettingsInput {
 	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];
 	preserveFlaggedImages: boolean;
 	preserveImagesMinorsThreshold: number;
+	hashFlaggedPayloadImages: boolean;
 }
 
 export async function getContentFilterSettings() {

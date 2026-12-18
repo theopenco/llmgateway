@@ -429,7 +429,7 @@ async function withImageHashingSlot<T>(
 }
 
 /**
- * SHA-256 and PDQ of a flagged request's newest images (up to
+ * With `hash`, SHA-256 and PDQ of a flagged request's newest images (up to
  * {@link MAX_FLAGGED_PAYLOAD_IMAGES}), and with `keepBytes` the bytes
  * themselves, up to {@link MAX_FLAGGED_PAYLOAD_IMAGE_BYTES} in total. Images
  * are handled one at a time to bound memory.
@@ -438,6 +438,7 @@ export async function hashFlaggedImages(
 	messages: BaseMessage[],
 	keepBytes: boolean,
 	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
+	hash = true,
 ): Promise<{
 	hashes: FlaggedPayloadImageHash[];
 	images: FlaggedPayloadImages["images"];
@@ -452,6 +453,7 @@ export async function hashFlaggedImages(
 			await hashImages(
 				requestImages,
 				keepBytes,
+				hash,
 				context,
 				AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
 			),
@@ -482,6 +484,7 @@ export async function hashFlaggedImages(
 async function hashImages(
 	requestImages: RequestImage[],
 	keepBytes: boolean,
+	hash: boolean,
 	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
 	signal: AbortSignal,
 ): Promise<{
@@ -495,7 +498,7 @@ async function hashImages(
 		const entry: FlaggedPayloadImageHash = {
 			index: image.index,
 			stored: false,
-			...("url" in image && !DATA_URL.test(image.url)
+			...(hash && "url" in image && !DATA_URL.test(image.url)
 				? { urlSha256: sha256(Buffer.from(image.url, "utf8")) }
 				: {}),
 		};
@@ -512,22 +515,25 @@ async function hashImages(
 			});
 			continue;
 		}
-		entry.sha256 = sha256(loaded.bytes);
 		entry.bytes = loaded.bytes.length;
 		if (loaded.mimeType) {
 			entry.mimeType = loaded.mimeType;
 		}
-		try {
-			const pdq = await computeImagePdq(loaded.bytes);
-			entry.pdq = pdq.hash;
-			entry.pdqQuality = pdq.quality;
-		} catch (error) {
-			entry.error = "decode_failed";
-			logger.warn("Flagged payload image decode failed", {
-				requestId: context.requestId,
-				imageIndex: image.index,
-				error: toError(error),
-			});
+		// Hashing off: the image is never hashed or decoded.
+		if (hash) {
+			entry.sha256 = sha256(loaded.bytes);
+			try {
+				const pdq = await computeImagePdq(loaded.bytes);
+				entry.pdq = pdq.hash;
+				entry.pdqQuality = pdq.quality;
+			} catch (error) {
+				entry.error = "decode_failed";
+				logger.warn("Flagged payload image decode failed", {
+					requestId: context.requestId,
+					imageIndex: image.index,
+					error: toError(error),
+				});
+			}
 		}
 		if (!keepBytes) {
 			continue;
@@ -682,12 +688,16 @@ export async function storeFlaggedPayload(
 	const now = options.now ?? new Date();
 	const id = shortid();
 	const payload = buildFlaggedPayload(options.messages);
+	const keepImages = options.keepImages === true;
+	const hashPayloadImages = plan.hashFlaggedPayloadImages === true;
+	// With hashing and image keeping both off, no image is fetched at all.
 	const { hashes, images } =
-		payload.imageCount > 0
+		payload.imageCount > 0 && (keepImages || hashPayloadImages)
 			? await hashFlaggedImages(
 					options.messages,
-					options.keepImages === true,
+					keepImages,
 					context,
+					hashPayloadImages,
 				)
 			: { hashes: [], images: [] };
 	await db.insert(tables.contentFilterFlaggedPayload).values({

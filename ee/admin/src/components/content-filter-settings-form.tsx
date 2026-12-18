@@ -210,6 +210,7 @@ interface ContentFilterSettingsFormProps {
 		preserveFlaggedGroups: BlockGroup[];
 		preserveFlaggedImages: boolean;
 		preserveImagesMinorsThreshold: number;
+		hashFlaggedPayloadImages: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
 		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
@@ -282,6 +283,9 @@ export function ContentFilterSettingsForm({
 	);
 	const [preserveImages, setPreserveImages] = useState(
 		settings.preserveFlaggedImages,
+	);
+	const [hashImages, setHashImages] = useState(
+		settings.hashFlaggedPayloadImages,
 	);
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
@@ -505,6 +509,9 @@ export function ContentFilterSettingsForm({
 					// settings never overwrites another admin's newer values.
 					...(preserveImages !== settings.preserveFlaggedImages
 						? { preserveFlaggedImages: preserveImages }
+						: {}),
+					...(hashImages !== settings.hashFlaggedPayloadImages
+						? { hashFlaggedPayloadImages: hashImages }
 						: {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
@@ -750,10 +757,31 @@ export function ContentFilterSettingsForm({
 								Keep images on a minor signal
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								A request with images where any classifier, shadows included,
-								raises a minor signal is preserved with its images, encrypted
-								(up to 10 MiB). Other flagged requests keep only image hashes
-								(SHA-256 and PDQ).
+								Off by default. A request with images where any classifier,
+								shadows included, raises a minor signal is preserved with its
+								images, encrypted (up to 10 MiB).
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-hash-images"
+							checked={preserveFlaggedPayloads && hashImages}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setHashImages(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-hash-images">
+								Hash preserved images
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Preserved requests record SHA-256 and PDQ hashes
+								of their images, which fetches and decodes each image. Off, no
+								image is hashed or decoded.
 							</p>
 						</div>
 					</div>

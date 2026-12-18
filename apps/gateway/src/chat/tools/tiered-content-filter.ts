@@ -79,6 +79,8 @@ export interface TieredContentFilterPlan {
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
 	/** Whether a request with images that fires a minor signal keeps its images. */
 	preserveFlaggedImages: boolean;
+	/** Whether preserved payloads record SHA-256 and PDQ hashes of their images. */
+	hashFlaggedPayloadImages?: boolean;
 	/** `sexual/minors` score, on any input, that counts as a minor signal. */
 	preserveImagesMinorsThreshold: number;
 	/** When a hit opens a child-safety review case; absent means the defaults. */
@@ -276,6 +278,7 @@ export async function resolveTieredContentFilterPlan(
 		preserveImagesMinorsThreshold:
 			settings.preserveImagesMinorsThreshold ??
 			DEFAULT_CONTENT_FILTER_SETTINGS.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages === true,
 		// Optional: settings cached by the previous release lack this field.
 		childSafetyReview: normalizeChildSafetyReviewSettings(
 			settings.childSafetyReview,

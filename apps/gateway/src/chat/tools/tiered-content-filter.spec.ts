@@ -152,8 +152,9 @@ describe("resolveTieredContentFilterPlan", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedGroups: ["csam", "sexual"],
-			preserveFlaggedImages: true,
+			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 		});
 	});
