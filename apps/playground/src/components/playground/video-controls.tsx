@@ -16,7 +16,9 @@ import {
 	useEffect,
 	useRef,
 	useState,
+	type RefObject,
 } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -46,9 +48,13 @@ import {
 	type VideoOrientation,
 	type VideoResolution,
 	type VideoSize,
+	KLING_PREVIEW_FRAME_TYPES,
+	KLING_PREVIEW_FRAME_ERROR,
+	isKling45Preview,
 } from "@/lib/video-gen";
 
 interface VideoControlsProps {
+	promptRef: RefObject<HTMLTextAreaElement | null>;
 	prompt: string;
 	setPrompt: (prompt: string) => void;
 	selectedModels: string[];
@@ -64,6 +70,7 @@ interface VideoControlsProps {
 	audioToggleDisabledReason?: string;
 	canUseFrameInputs: boolean;
 	canUseEndFrameInputs: boolean;
+	allowFrameOnly: boolean;
 	canUseReferenceInputs: boolean;
 	canUseReferenceVideoInputs: boolean;
 	canUseReferenceAudioInputs: boolean;
@@ -92,6 +99,7 @@ function formatEstimate(value: number): string {
 }
 
 export function VideoControls({
+	promptRef,
 	prompt,
 	setPrompt,
 	selectedModels,
@@ -107,6 +115,7 @@ export function VideoControls({
 	audioToggleDisabledReason,
 	canUseFrameInputs,
 	canUseEndFrameInputs,
+	allowFrameOnly,
 	canUseReferenceInputs,
 	canUseReferenceVideoInputs,
 	canUseReferenceAudioInputs,
@@ -125,7 +134,7 @@ export function VideoControls({
 	onGenerate,
 	imageInputRequired,
 }: VideoControlsProps) {
-	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const draftMode = allowFrameOnly && getVideoResolution(videoSize) === "480p";
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const dropZoneRef = useRef<HTMLDivElement>(null);
 	const [isDragging, setIsDragging] = useState(false);
@@ -209,20 +218,24 @@ export function VideoControls({
 		[setReferenceAudios],
 	);
 
+	const followsFrame =
+		allowFrameOnly && !!(frameInputs.start || frameInputs.end);
 	const hasImageInput = !!frameInputs.start;
 	const missingRequiredImage = imageInputRequired && !hasImageInput;
 	const canGenerate =
-		prompt.trim().length > 0 &&
+		(prompt.trim().length > 0 || followsFrame) &&
 		selectedModels.length > 0 &&
+		supportedVideoSizes.includes(videoSize) &&
+		supportedVideoDurations.includes(videoDuration) &&
 		!missingRequiredImage;
 	const canAcceptInput = canUseFrameInputs || canUseReferenceInputs;
-	// A last frame is only accepted alongside a first frame.
-	const canAddEndFrame = canUseEndFrameInputs && !!frameInputs.start;
+	const canAddEndFrame =
+		canUseEndFrameInputs && (allowFrameOnly || !!frameInputs.start);
 	const endFrameDisabledReason = !canUseFrameInputs
 		? "Frame input not supported by selected model"
 		: !canUseEndFrameInputs
 			? "The selected model only accepts a first frame"
-			: !frameInputs.start
+			: !canAddEndFrame
 				? "Add a first frame before a last frame"
 				: undefined;
 	const defaultUploadTarget: UploadTarget = !canUseReferenceInputs
@@ -237,9 +250,15 @@ export function VideoControls({
 				? "frame-end"
 				: "frame-start";
 
+	const restrictFrameType = selectedModels.some(isKling45Preview);
 	const addImageFile = useCallback(
 		(file: File, explicitTarget?: UploadTarget) => {
 			if (!canAcceptInput || !file.type.startsWith("image/")) {
+				return;
+			}
+
+			if (restrictFrameType && !KLING_PREVIEW_FRAME_TYPES.includes(file.type)) {
+				toast.error(KLING_PREVIEW_FRAME_ERROR);
 				return;
 			}
 
@@ -309,6 +328,7 @@ export function VideoControls({
 			canUseFrameInputs,
 			canUseReferenceInputs,
 			defaultUploadTarget,
+			restrictFrameType,
 			setFrameInputs,
 			setReferenceImages,
 			setReferenceVideos,
@@ -435,15 +455,27 @@ export function VideoControls({
 			: `Estimated cost for ${videoCount} video${videoCount === 1 ? "" : "s"} at ${getVideoSizeDimensions(videoSize)} for ${videoDuration}s. The actual charge is settled when the job finishes.`;
 
 	return (
-		<div className="border-b bg-background p-4">
+		<div className="border-b bg-background px-4 py-5 sm:py-6">
 			<div className="max-w-4xl mx-auto space-y-3">
+				<div className="flex flex-wrap items-center justify-between gap-1">
+					<h1 className="text-base font-semibold tracking-tight">
+						Video Studio
+					</h1>
+					<span className="text-xs text-muted-foreground">
+						{allowFrameOnly
+							? draftMode
+								? "480p draft · Finish at 1080p within 14 days"
+								: "1080p final · Audio included"
+							: audioToggleDisabledReason}
+					</span>
+				</div>
 				<div
 					ref={dropZoneRef}
 					onDragOver={handleDragOver}
 					onDragLeave={handleDragLeave}
 					onDrop={handleDrop}
 					onPaste={handlePaste}
-					className={`rounded-md border-input border dark:bg-input/30 shadow-xs focus-within:ring-1 focus-within:ring-ring transition-colors ${
+					className={`rounded-xl border-input border dark:bg-input/30 shadow-xs focus-within:ring-1 focus-within:ring-ring transition-colors ${
 						isDragging ? "border-primary bg-primary/5 ring-1 ring-primary" : ""
 					}`}
 				>
@@ -486,7 +518,7 @@ export function VideoControls({
 												type="button"
 												aria-label={`Remove ${item.label} frame`}
 												onClick={() => removeFrameImage(item.key)}
-												className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full border bg-background text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground"
+												className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full border bg-background text-muted-foreground transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground"
 											>
 												<X className="h-3 w-3" />
 											</button>
@@ -567,38 +599,44 @@ export function VideoControls({
 						</div>
 					)}
 					<Textarea
-						ref={textareaRef}
+						ref={promptRef}
+						aria-label="Video prompt"
 						value={prompt}
 						onChange={(e) => setPrompt(e.target.value)}
 						onKeyDown={handleKeyDown}
-						placeholder="Describe the video you want to generate... (optionally paste or drop a first/last frame or reference image)"
-						className="min-h-[80px] max-h-[200px] resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
+						placeholder={
+							followsFrame
+								? "Describe the motion (optional)"
+								: allowFrameOnly
+									? "Describe a video or add a first or last frame"
+									: "Describe the video you want to generate... (optionally paste or drop a first/last frame or reference image)"
+						}
+						className="min-h-[88px] max-h-[220px] resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent"
 						disabled={isGenerating}
 					/>
 				</div>
 				<input
 					ref={fileInputRef}
 					type="file"
-					accept="image/*"
+					accept={
+						restrictFrameType ? KLING_PREVIEW_FRAME_TYPES.join(",") : "image/*"
+					}
 					className="hidden"
 					onChange={handleFileSelect}
 				/>
 				<div className="flex flex-wrap items-center gap-2">
-					<Button
-						variant="outline"
-						size="sm"
-						onClick={() => openFilePicker("frame-start")}
-						disabled={isGenerating || !canUseFrameInputs}
-						title={
-							!canUseFrameInputs
-								? "Frame input not supported by selected model"
-								: undefined
-						}
-					>
-						<ImagePlus className="mr-1.5 h-4 w-4" />
-						{frameInputs.start ? "Replace first" : "First frame"}
-					</Button>
-					{!imageInputRequired && (
+					{canUseFrameInputs && (
+						<Button
+							variant="outline"
+							size="sm"
+							onClick={() => openFilePicker("frame-start")}
+							disabled={isGenerating}
+						>
+							<ImagePlus className="mr-1.5 h-4 w-4" />
+							{frameInputs.start ? "Replace first" : "First frame"}
+						</Button>
+					)}
+					{canUseEndFrameInputs && !imageInputRequired && (
 						<Button
 							variant="outline"
 							size="sm"
@@ -610,21 +648,12 @@ export function VideoControls({
 							{frameInputs.end ? "Replace last" : "Last frame"}
 						</Button>
 					)}
-					{!imageInputRequired && (
+					{canUseReferenceInputs && !imageInputRequired && (
 						<Button
 							variant="outline"
 							size="sm"
 							onClick={() => openFilePicker("reference")}
-							disabled={
-								isGenerating ||
-								!canUseReferenceInputs ||
-								referenceImages.length >= 3
-							}
-							title={
-								!canUseReferenceInputs
-									? "Reference images not supported by selected model"
-									: undefined
-							}
+							disabled={isGenerating || referenceImages.length >= 3}
 						>
 							<ImagePlus className="mr-1.5 h-4 w-4" />
 							{referenceImages.length === 0
@@ -714,36 +743,44 @@ export function VideoControls({
 						<SelectContent>
 							{resolutions.map((option) => (
 								<SelectItem key={option} value={option}>
-									{getVideoResolutionLabel(option)}
+									{allowFrameOnly
+										? option === "480p"
+											? "480p draft"
+											: "1080p final"
+										: getVideoResolutionLabel(option)}
 								</SelectItem>
 							))}
 						</SelectContent>
 					</Select>
-					<Select
-						value={orientation}
-						onValueChange={(val) => selectOrientation(val as VideoOrientation)}
-						disabled={isGenerating || orientations.length < 2}
-					>
-						<SelectTrigger
-							size="sm"
-							className="min-w-[120px]"
-							aria-label="Aspect ratio"
-							title={
-								orientations.length < 2
-									? `Only ${getVideoOrientationLabel(orientation).toLowerCase()} is available at ${getVideoResolutionLabel(resolution)} for the selected model`
-									: "Aspect ratio"
+					{!followsFrame && (
+						<Select
+							value={orientation}
+							onValueChange={(val) =>
+								selectOrientation(val as VideoOrientation)
 							}
+							disabled={isGenerating || orientations.length < 2}
 						>
-							<SelectValue placeholder="Aspect ratio" />
-						</SelectTrigger>
-						<SelectContent>
-							{orientations.map((option) => (
-								<SelectItem key={option} value={option}>
-									{getVideoOrientationLabel(option)}
-								</SelectItem>
-							))}
-						</SelectContent>
-					</Select>
+							<SelectTrigger
+								size="sm"
+								className="min-w-[120px]"
+								aria-label="Aspect ratio"
+								title={
+									orientations.length < 2
+										? `Only ${getVideoOrientationLabel(orientation).toLowerCase()} is available at ${getVideoResolutionLabel(resolution)} for the selected model`
+										: "Aspect ratio"
+								}
+							>
+								<SelectValue placeholder="Aspect ratio" />
+							</SelectTrigger>
+							<SelectContent>
+								{orientations.map((option) => (
+									<SelectItem key={option} value={option}>
+										{getVideoOrientationLabel(option)}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+					)}
 					{selectedModels.some(supportsVideoReasoningEffort) && (
 						<Select
 							value={reasoningEffort}
@@ -770,7 +807,7 @@ export function VideoControls({
 						className="text-xs text-muted-foreground tabular-nums"
 						title="Output size"
 					>
-						{getVideoSizeDimensions(videoSize)}
+						{followsFrame ? "Matches frame" : getVideoSizeDimensions(videoSize)}
 					</span>
 					<Select
 						value={String(videoDuration)}
@@ -795,21 +832,16 @@ export function VideoControls({
 							))}
 						</SelectContent>
 					</Select>
-					<label
-						className="flex items-center gap-2 rounded-md border px-3 py-1.5 text-sm"
-						title={
-							audioToggleDisabled && !isGenerating
-								? audioToggleDisabledReason
-								: undefined
-						}
-					>
-						<Switch
-							checked={audioEnabled}
-							onCheckedChange={setAudioEnabled}
-							disabled={audioToggleDisabled}
-						/>
-						<span>Audio</span>
-					</label>
+					{!audioToggleDisabled ? (
+						<label className="flex items-center gap-2 rounded-md border px-3 py-1.5 text-sm">
+							<Switch
+								checked={audioEnabled}
+								onCheckedChange={setAudioEnabled}
+								disabled={isGenerating}
+							/>
+							<span>Audio</span>
+						</label>
+					) : null}
 					<div className="flex-1" />
 					{missingRequiredImage && (
 						<p className="text-sm text-destructive">
@@ -825,7 +857,7 @@ export function VideoControls({
 						</span>
 					)}
 					<Button
-						onClick={onGenerate}
+						onClick={() => onGenerate()}
 						disabled={isGenerating || !canGenerate}
 						className="min-w-[120px]"
 					>
@@ -837,7 +869,7 @@ export function VideoControls({
 						) : (
 							<>
 								<Sparkles className="mr-2 h-4 w-4" />
-								Generate
+								{draftMode ? "Generate draft" : "Generate"}
 							</>
 						)}
 					</Button>

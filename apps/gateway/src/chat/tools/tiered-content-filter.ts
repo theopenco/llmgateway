@@ -51,6 +51,7 @@ export type TieredContentFilterOrg = Pick<
 	| "trustTierOverride"
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 >;
 
 export interface TieredContentFilterPlan {
@@ -77,6 +78,12 @@ export interface TieredContentFilterPlan {
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
+	/** Whether a request with images that fires a minor signal keeps its images. */
+	preserveFlaggedImages: boolean;
+	/** Whether preserved payloads record SHA-256 and PDQ hashes of their images. */
+	hashFlaggedPayloadImages?: boolean;
+	/** `sexual/minors` score, on any input, that counts as a minor signal. */
+	preserveImagesMinorsThreshold: number;
 	/** When a hit opens a child-safety review case; absent means the defaults. */
 	childSafetyReview?: ChildSafetyReviewSettings;
 	/** Set for a low-trust organization's image request: awaited and gated. */
@@ -177,6 +184,12 @@ export async function resolveTieredContentFilterPlan(
 	if (!settings.enabled) {
 		return null;
 	}
+	// Exempt organizations (provider zero-data-retention agreements) skip every
+	// check, the low-trust image gate included. Absent on an org row cached by
+	// an older release.
+	if (organization.contentFilterExempt) {
+		return null;
+	}
 	let spend: Promise<number> | undefined;
 	const loadLifetimeSpend = () =>
 		(spend ??= getOrganizationLifetimeSpend(organization.id));
@@ -265,6 +278,14 @@ export async function resolveTieredContentFilterPlan(
 		preserveFlaggedGroups: settings.preserveFlaggedGroups ?? [
 			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
 		],
+		// Optional: settings cached by the previous release lack these fields.
+		preserveFlaggedImages:
+			settings.preserveFlaggedImages ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			settings.preserveImagesMinorsThreshold ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages === true,
 		// Optional: settings cached by the previous release lack this field.
 		childSafetyReview: normalizeChildSafetyReviewSettings(
 			settings.childSafetyReview,

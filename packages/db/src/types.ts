@@ -205,6 +205,7 @@ type SerializedOrganizationBase = Omit<
 	// Admin-only content filter pin and enforcement override.
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 	// Admin-only provider/model access restriction.
 	| "providerAccessRestriction"
 	// Served by GET /orgs/{id}/compliance-alerts.
