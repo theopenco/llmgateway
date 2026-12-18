@@ -1,7 +1,12 @@
+import { createServer } from "node:http";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PathRateLimitConfig } from "@/lib/org-rate-limit.js";
 import type { Context, Next } from "hono";
+import type { AddressInfo } from "node:net";
 
 vi.mock("@/lib/extract-api-token.js", () => ({
 	parseApiToken: vi.fn(),
@@ -580,6 +585,76 @@ describe("orgRateLimitMiddleware", () => {
 				limit: 0,
 			});
 			expect(lib.acquireOrgInflightSlot).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("request retention", () => {
+		setFlagsFromString("--expose-gc");
+		const gc = runInNewContext("gc") as () => void;
+		const REQUESTS = 20;
+
+		// Sends REQUESTS concurrent requests, each holding a payload that only its
+		// `next` reaches (as Hono's `next` reaches the context), and each opening
+		// a keep-alive upstream socket. Returns how many payloads are still alive
+		// after GC while those sockets stay open.
+		async function retainedPayloads(
+			handle: (c: Context, next: Next) => Promise<unknown>,
+		): Promise<number> {
+			const server = createServer((req, res) => {
+				req.resume();
+				req.on("end", () => setTimeout(() => res.end("ok"), 20));
+			});
+			server.keepAliveTimeout = 60_000;
+			await new Promise<void>((resolve) =>
+				server.listen(0, "127.0.0.1", resolve),
+			);
+			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+			const payloads: Array<WeakRef<{ body: string }>> = [];
+			try {
+				await Promise.all(
+					Array.from({ length: REQUESTS }, async (_, i) => {
+						const payload = { body: `${i}`.padEnd(256 * 1024, "x") };
+						payloads.push(new WeakRef(payload));
+						const next = (async () => {
+							const response = await fetch(url, { method: "POST", body: "x" });
+							await response.text();
+							return payload.body.length;
+						}) as unknown as Next;
+						await handle(makeContext(), next);
+					}),
+				);
+				// Mock call records hold the middleware's closures.
+				vi.clearAllMocks();
+				await new Promise((resolve) => setImmediate(resolve));
+				gc();
+				await new Promise((resolve) => setImmediate(resolve));
+				gc();
+				const openSockets = await new Promise<number>((resolve, reject) =>
+					server.getConnections((error, count) =>
+						error ? reject(error) : resolve(count),
+					),
+				);
+				expect(openSockets).toBeGreaterThan(0);
+				return payloads.filter((ref) => ref.deref() !== undefined).length;
+			} finally {
+				server.closeAllConnections();
+				await new Promise((resolve) => server.close(resolve));
+			}
+		}
+
+		it("lets finished requests be collected while their upstream sockets stay open", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			vi.mocked(lib.acquireOrgInflightSlot).mockResolvedValue({
+				allowed: true,
+				limit: 500,
+				release: vi.fn(),
+			});
+
+			const baseline = await retainedPayloads(async (_c, next) => await next());
+			const scoped = await retainedPayloads(orgRateLimitMiddleware);
+
+			expect(baseline).toBe(0);
+			expect(scoped).toBe(baseline);
 		});
 	});
 });
