@@ -14,6 +14,7 @@ import {
 	eq,
 	desc,
 	isNull,
+	or,
 } from "@llmgateway/db";
 
 import {
@@ -57,63 +58,7 @@ import type {
 	PiiEntity,
 } from "@llmgateway/db";
 
-const guardrailConfigTableName = getTableName(guardrailConfig);
 const guardrailRuleTableName = getTableName(guardrailRule);
-
-async function getOrganizationGuardrailConfig(
-	organizationId: string,
-): Promise<GuardrailConfigData | null> {
-	return await swrWrap(
-		`guardrailConfig:v2:org:${organizationId}`,
-		[guardrailConfigTableName],
-		async () => {
-			const configs = await cdb
-				.select()
-				.from(guardrailConfig)
-				.where(
-					and(
-						eq(guardrailConfig.organizationId, organizationId),
-						isNull(guardrailConfig.projectId),
-					),
-				)
-				.limit(1);
-
-			return toConfigData(configs[0]);
-		},
-	);
-}
-
-async function getProjectGuardrailConfig(
-	organizationId: string,
-	projectId: string,
-): Promise<GuardrailConfigData | null> {
-	return await swrWrap(
-		`guardrailConfig:project:${organizationId}:${projectId}`,
-		[guardrailConfigTableName],
-		async () => {
-			const configs = await cdb
-				.select()
-				.from(guardrailConfig)
-				.where(
-					and(
-						eq(guardrailConfig.organizationId, organizationId),
-						eq(guardrailConfig.projectId, projectId),
-					),
-				)
-				.limit(1);
-
-			const config = configs[0];
-
-			// A project row that still inherits is not an override — the caller
-			// falls back to the organization config.
-			if (!config || config.inheritOrganization) {
-				return null;
-			}
-
-			return toConfigData(config);
-		},
-	);
-}
 
 function toConfigData(
 	config:
@@ -150,18 +95,24 @@ export async function resolveGuardrailScope(
 	organizationId: string,
 	projectId?: string,
 ): Promise<GuardrailScope | null> {
-	if (projectId) {
-		const projectConfig = await getProjectGuardrailConfig(
-			organizationId,
-			projectId,
-		);
-		if (projectConfig) {
-			return { config: projectConfig, projectId };
-		}
-	}
-
-	const orgConfig = await getOrganizationGuardrailConfig(organizationId);
-	return orgConfig ? { config: orgConfig, projectId: null } : null;
+	const configs = await db
+		.select()
+		.from(guardrailConfig)
+		.where(
+			and(
+				eq(guardrailConfig.organizationId, organizationId),
+				or(
+					isNull(guardrailConfig.projectId),
+					projectId ? eq(guardrailConfig.projectId, projectId) : undefined,
+				),
+			),
+		)
+		.limit(2);
+	const current =
+		configs.find((row) => row.projectId && !row.inheritOrganization) ??
+		configs.find((row) => row.projectId === null);
+	const config = toConfigData(current);
+	return config ? { config, projectId: current?.projectId ?? null } : null;
 }
 
 export async function getGuardrailConfig(
@@ -173,39 +124,29 @@ export async function getGuardrailConfig(
 }
 
 function getGuardrailRules(organizationId: string, scope: GuardrailScope) {
-	if (scope.projectId) {
-		const { projectId } = scope;
-		return swrWrap(
-			`guardrailRules:project:${organizationId}:${projectId}`,
-			[guardrailRuleTableName],
-			async () =>
-				await cdb
-					.select()
-					.from(guardrailRule)
-					.where(
-						and(
-							eq(guardrailRule.organizationId, organizationId),
-							eq(guardrailRule.projectId, projectId),
-						),
-					)
-					.orderBy(desc(guardrailRule.priority)),
-		);
+	const { projectId, config } = scope;
+	const read = async () =>
+		await (config.outputScreening ? db : cdb)
+			.select()
+			.from(guardrailRule)
+			.where(
+				and(
+					eq(guardrailRule.organizationId, organizationId),
+					projectId
+						? eq(guardrailRule.projectId, projectId)
+						: isNull(guardrailRule.projectId),
+				),
+			)
+			.orderBy(desc(guardrailRule.priority));
+	if (config.outputScreening) {
+		return read();
 	}
-
 	return swrWrap(
-		`guardrailRules:org:${organizationId}`,
+		projectId
+			? `guardrailRules:project:${organizationId}:${projectId}`
+			: `guardrailRules:org:${organizationId}`,
 		[guardrailRuleTableName],
-		async () =>
-			await cdb
-				.select()
-				.from(guardrailRule)
-				.where(
-					and(
-						eq(guardrailRule.organizationId, organizationId),
-						isNull(guardrailRule.projectId),
-					),
-				)
-				.orderBy(desc(guardrailRule.priority)),
+		read,
 	);
 }
 
@@ -651,6 +592,7 @@ async function screenOutput(
 				(settings.matchType === "regex" &&
 					settings.terms.some(
 						(term) =>
+							term.trim() &&
 							!compileUserRegex(term, settings.caseSensitive ? "g" : "gi"),
 					))
 			) {

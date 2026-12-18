@@ -3816,6 +3816,7 @@ chat.openapi(completions, async (c) => {
 				organizationId: project.organizationId,
 				projectId: project.id,
 				apiKeyId: apiKey.id,
+				endUserSessionId: apiKey.endUserSession?.id,
 				logId: finalLogId,
 				model: initialRequestedModel,
 				signal: c.req.raw.signal,
@@ -12313,13 +12314,21 @@ chat.openapi(completions, async (c) => {
 						let pendingBytes = 0;
 						if (value instanceof Uint8Array) {
 							receivedAt = streamTiming.arrivals.get(value) ?? Date.now();
-							chunk = streamTextDecoder.decode(value, { stream: true });
+							chunk = streamTextDecoder.decode(
+								outputGuard ? outputGuard.limitChunk(value) : value,
+								{ stream: true },
+							);
 						} else {
 							if ("error" in value) {
 								throw value.error;
 							}
 							receivedAt = value.receivedAt;
-							chunk = value.sse;
+							chunk = outputGuard
+								? streamTextDecoder.decode(
+										outputGuard.limitChunk(Buffer.from(value.sse)),
+										{ stream: true },
+									)
+								: value.sse;
 							if (value.invalid) {
 								logger.error("Malformed AWS EventStream frame", {
 									provider: usedProvider,
@@ -12333,9 +12342,8 @@ chat.openapi(completions, async (c) => {
 							}
 						}
 
-						if (outputGuard && !outputGuard.withinLimit(chunk)) {
-							finishReason = "length";
-							break;
+						if (outputGuard?.overflow) {
+							shouldTerminateStream = true;
 						}
 
 						// Log error on large chunks (1MB+) - should almost never happen
@@ -13781,6 +13789,9 @@ chat.openapi(completions, async (c) => {
 							}
 						}
 
+						if (outputGuard?.overflow && !streamingError && !failedChoice) {
+							finishReason = "length";
+						}
 						if (shouldTerminateStream) {
 							break;
 						}

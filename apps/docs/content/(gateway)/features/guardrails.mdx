@@ -73,11 +73,11 @@ Guardrails must be enabled. When switching to `inheritOrganization: false`, incl
 
 Resetting the organization configuration turns output screening off there. Resetting a project restores inheritance, so the organization's screening may still apply.
 
-The gateway checks every assistant text choice against the active scope's local pattern rules. Classifiers and file checks remain request-only. A block rejects the whole response. Redactions are checked again before release. Warnings allow the reply. Only text is returned: auxiliary provider fields, logprobs, citations and reasoning are omitted. Use this mode for text chat, not tool calls, web search or image generation. Unsupported outputs fail closed.
+The gateway checks every assistant text choice against the active scope's local pattern rules. Classifiers and file checks remain request-only. A block rejects the whole response. Redactions are checked again before release. Warnings allow the reply. Approved replies include text, usage and the gateway's cost breakdown when available. Auxiliary provider fields, logprobs, citations and reasoning are omitted. Use this mode for text chat, not tool calls, web search or image generation. Unsupported outputs fail closed.
 
 For `/v1/chat/completions` and adapters that use it (including `/v1/messages` and `/v1/responses`), streaming waits for the full reply and sends screened text followed by the finish and usage chunk. A match split across events is checked as one string. A blocked chat completion returns HTTP 400 with `content_policy_violation`; an already-open chat stream sends an error event and `[DONE]` without assistant text.
 
-The gateway blocks rather than truncates for inspection. Limits are 16 choices, 64 KiB of combined text, 4 MiB per upstream response (streamed or not), 4 MiB of normalized stream data, 16,384 buffered events, 64 active custom pattern rules, 256 blocked terms and 256 literal masks per reply. If an oversized reply exceeds the buffer before usage arrives, the gateway estimates usage from the prompt and available assistant text.
+The gateway blocks rather than truncates for inspection. Limits are 16 choices, 64 KiB of combined text, 4 MiB per upstream response (streamed or not), 4 MiB of normalized stream data, 16,384 buffered data events (excluding `[DONE]`), 64 active custom pattern rules, 256 blocked terms and 256 literal masks per reply. If an oversized reply exceeds the buffer before usage arrives, the gateway estimates usage from the prompt and available assistant text.
 
 Provider failures and timeouts return sanitized errors, not policy violations. Client disconnects during screening count as cancellations, not security blocks.
 
@@ -85,7 +85,7 @@ A screening block is logged as a guardrail error. Provider usage remains billabl
 
 ### Synchronous verdict webhook
 
-Only organization owners and admins can set or view the verdict URL. Project admins see the screening status without the URL. The webhook receives locally screened text. This is an explicit export: choose a trusted endpoint and manage retention there. Replace the `outputScreening` object in the same `PUT`:
+Only organization owners and admins can set or view the verdict URL. Project admins see the screening status without the URL. The webhook receives locally screened text. If the API key or end-user session expires or is revoked during generation, the gateway blocks delivery without sending the text. This is an explicit export: choose a trusted endpoint and manage retention there. Replace the `outputScreening` object in the same `PUT`:
 
 ```json
 {

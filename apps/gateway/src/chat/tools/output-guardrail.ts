@@ -5,7 +5,18 @@ import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
 import { streamSSE, trackPendingWork } from "@/lib/pending-work.js";
 import { createTimeoutSignal, isTimeoutError } from "@/lib/timeout-config.js";
 
-import { and, db, eq, isNull, or, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	exists,
+	gt,
+	isNull,
+	ne,
+	or,
+	sql,
+	tables,
+} from "@llmgateway/db";
 import { logViolation } from "@llmgateway/guardrails";
 import { logger } from "@llmgateway/logger";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
@@ -27,6 +38,7 @@ interface Context {
 	organizationId: string;
 	projectId: string;
 	apiKeyId: string;
+	endUserSessionId?: string;
 	logId: string;
 	model: string;
 	signal: AbortSignal;
@@ -107,6 +119,42 @@ async function readLimitedText(
 	}
 }
 
+function parseBillingPrefix(text: string): unknown {
+	const completed = completeTruncatedJson(text, 64);
+	if (completed) {
+		try {
+			return JSON.parse(completed);
+		} catch (error) {
+			if (!(error instanceof SyntaxError)) {
+				throw error;
+			}
+		}
+	}
+	let quoted = false;
+	let end = 0;
+	let depth = 0;
+	for (let index = 0; index < text.length; index++) {
+		const char = text[index];
+		if (quoted && char === "\\") {
+			index++;
+		} else if (char === '"') {
+			quoted = !quoted;
+		} else if (!quoted) {
+			if (char === ",") {
+				end = index;
+			} else if (char === "{" || char === "[") {
+				if (++depth > 64) {
+					break;
+				}
+			} else if (char === "}" || char === "]") {
+				depth--;
+				end = index + 1;
+			}
+		}
+	}
+	return JSON.parse(completeTruncatedJson(text.slice(0, end), 64) ?? "{}");
+}
+
 export async function readScreenedResponse(
 	response: Response,
 	signal: AbortSignal,
@@ -126,7 +174,7 @@ export async function readScreenedResponse(
 	try {
 		const json: unknown = stream
 			? collapseChatSse(text)
-			: JSON.parse(completeTruncatedJson(text, 64) ?? "{}");
+			: parseBillingPrefix(text);
 		if (json && typeof json === "object" && !Array.isArray(json)) {
 			return { json, length, overflow };
 		}
@@ -184,7 +232,48 @@ const webhookReply = z.strictObject({
 // An in-flight request must not export text after an administrator has
 // removed the endpoint, disabled retention or revoked access.
 async function verifyExport(context: Context, webhookUrl: string) {
-	const { guardrailConfig, project, organization, apiKey } = tables;
+	const {
+		guardrailConfig,
+		project,
+		organization,
+		apiKey,
+		endUserSession,
+		wallet,
+		endCustomer,
+	} = tables;
+	const now = sql`clock_timestamp() AT TIME ZONE 'UTC'`;
+	const credential = context.endUserSessionId
+		? and(
+				eq(apiKey.keyType, "end_user_customer"),
+				eq(project.endUserEnabled, true),
+				exists(
+					db
+						.select({ id: endUserSession.id })
+						.from(endUserSession)
+						.innerJoin(wallet, eq(wallet.id, endUserSession.walletId))
+						.innerJoin(
+							endCustomer,
+							eq(endCustomer.id, endUserSession.endCustomerId),
+						)
+						.where(
+							and(
+								eq(endUserSession.id, context.endUserSessionId),
+								eq(endUserSession.organizationId, organization.id),
+								eq(endUserSession.projectId, project.id),
+								eq(endUserSession.walletId, apiKey.endCustomerWalletId),
+								eq(wallet.endCustomerId, endCustomer.id),
+								eq(wallet.status, "active"),
+								eq(endCustomer.status, "active"),
+								eq(endUserSession.status, "active"),
+								gt(endUserSession.expiresAt, now),
+							),
+						),
+				),
+			)
+		: and(
+				ne(apiKey.keyType, "end_user_customer"),
+				or(isNull(apiKey.expiresAt), gt(apiKey.expiresAt, now)),
+			);
 	const configs = await db
 		.select({
 			projectId: guardrailConfig.projectId,
@@ -215,6 +304,7 @@ async function verifyExport(context: Context, webhookUrl: string) {
 				eq(project.status, "active"),
 				eq(apiKey.id, context.apiKeyId),
 				eq(apiKey.status, "active"),
+				credential,
 				or(
 					isNull(guardrailConfig.projectId),
 					eq(guardrailConfig.projectId, context.projectId),
@@ -293,6 +383,25 @@ const usageSchema = z.object({
 	completion_tokens: z.number().optional(),
 	total_tokens: z.number().optional(),
 	cost: z.number().nullish(),
+	cost_details: z
+		.object({
+			upstream_inference_cost: z.number().nullish(),
+			upstream_inference_prompt_cost: z.number().nullish(),
+			upstream_inference_completions_cost: z.number().nullish(),
+			total_cost: z.number().nullish(),
+			input_cost: z.number().nullish(),
+			output_cost: z.number().nullish(),
+			cached_input_cost: z.number().nullish(),
+			cache_write_input_cost: z.number().nullish(),
+			request_cost: z.number().nullish(),
+			web_search_cost: z.number().nullish(),
+			image_input_cost: z.number().nullish(),
+			image_output_cost: z.number().nullish(),
+			audio_input_cost: z.number().nullish(),
+			content_filter_cost: z.number().nullish(),
+			data_storage_cost: z.number().nullish(),
+		})
+		.nullish(),
 	prompt_tokens_details: z
 		.object({
 			cached_tokens: z.number().nullish(),
@@ -443,11 +552,12 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 			providerError = screenedProviderError(JSON.parse(data)?.error?.type);
 			return;
 		}
+		if (!done && data === "[DONE]") {
+			done = true;
+			return;
+		}
 		if (done || frames.length >= MAX_EVENTS) {
 			failed = true;
-		}
-		if (data === "[DONE]") {
-			done = true;
 			return;
 		}
 		frameBytes += Buffer.byteLength(data);
@@ -549,9 +659,13 @@ export function createOutputGuardrail(policy: Screening, context: Context) {
 		stream,
 		collect,
 		screenStream,
-		withinLimit(chunk: string) {
-			rawBytes += Buffer.byteLength(chunk);
-			return rawBytes <= MAX_BODY_BYTES;
+		limitChunk(chunk: Uint8Array) {
+			const remaining = Math.max(0, MAX_BODY_BYTES - rawBytes);
+			rawBytes += chunk.byteLength;
+			return chunk.subarray(0, remaining);
+		},
+		get overflow() {
+			return rawBytes > MAX_BODY_BYTES;
 		},
 	};
 }

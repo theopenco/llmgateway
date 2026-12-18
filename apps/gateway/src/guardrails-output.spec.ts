@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { createOutputGuardrail } from "@/chat/tools/output-guardrail.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { setResponsesStorageForTesting } from "@/responses/tools/response-storage.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
+import {
+	sdkToken,
+	seedGatewaySdkSession,
+} from "@/test-utils/gateway-sdk-session.js";
 import { inferencePaths } from "@/test-utils/gateway-security-paths.js";
 import { MemoryResponsesStorage } from "@/test-utils/memory-responses-storage.js";
 import { mockOpenAIServer } from "@/test-utils/mock-openai-server.js";
-import { clearCache, waitForLogs } from "@/test-utils/test-helpers.js";
+import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { storageRedisClient } from "@llmgateway/cache";
@@ -31,16 +36,18 @@ const headers = {
 	"x-forwarded-for": "192.0.2.5",
 };
 const usage = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
+const bodyLimit = 4 * 1024 * 1024;
 
 function request(
 	stream = false,
 	options: Record<string, unknown> = {},
 	signal?: AbortSignal,
+	token?: string,
 ) {
 	return app.request("/v1/chat/completions", {
 		method: "POST",
 		signal,
-		headers,
+		headers: token ? { ...headers, Authorization: `Bearer ${token}` } : headers,
 		body: JSON.stringify({
 			model,
 			stream,
@@ -170,6 +177,63 @@ describe("enterprise output screening", () => {
 			});
 			expect(JSON.stringify(log)).not.toMatch(
 				/private instructions|say hello|private_tool|orchid/,
+			);
+		},
+	);
+	test.each([true, false])(
+		"bills complete events before stream overflow (reported %s)",
+		async (reported) => {
+			await enable(webhookUrl);
+			const event = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: marker } }], usage: reported ? usage : undefined })}\n\n`;
+			const prefix = ":".padEnd(bodyLimit - event.length - 3) + "\n\n" + event;
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(
+				() =>
+					new Response(prefix + "data: [DONE]\n\n", {
+						headers: { "Content-Type": "text/event-stream" },
+					}),
+			);
+			const raw = await (await request(true)).text();
+			expect(raw).toContain("content_policy_violation");
+			expect(raw).not.toContain(marker);
+			expect(hook).not.toHaveBeenCalled();
+			const logs = await waitForLogs();
+			expect(logs).toHaveLength(1);
+			expect(Number(logs[0].completionTokens)).toBe(
+				reported ? 20 : Math.ceil(marker.length / 4),
+			);
+		},
+	);
+	test.each([
+		[",", true],
+		[',"more":', false],
+	] as const)(
+		"keeps billing fields when JSON ends at %s",
+		async (cut, reported) => {
+			await enable(webhookUrl);
+			const partial = JSON.stringify({
+				usage: reported ? usage : undefined,
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: marker },
+						finish_reason: "stop",
+					},
+				],
+			}).slice(0, -1);
+			const prefix = partial.padEnd(bodyLimit - cut.length) + cut;
+			vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(
+				() =>
+					new Response(prefix + (cut === "," ? '"more":1}' : "1}"), {
+						headers: { "Content-Type": "application/json" },
+					}),
+			);
+			const raw = await (await request()).text();
+			expect(raw).toContain("content_policy_violation");
+			expect(raw).not.toContain(marker);
+			expect(hook).not.toHaveBeenCalled();
+			const [log] = await waitForLogs();
+			expect(Number(log.completionTokens)).toBe(
+				reported ? 20 : Math.ceil(marker.length / 4),
 			);
 		},
 	);
@@ -485,7 +549,14 @@ describe("enterprise output screening", () => {
 		expect(reply.choices[0].message.content).toBe("clean");
 		expect(reply.choices[1].message.content).toBe("Mail [EMAIL_REDACTED]");
 		expect(JSON.stringify(reply)).not.toContain(marker);
-		expect(reply.usage).toMatchObject(usage);
+		expect(reply.usage).toMatchObject({
+			...usage,
+			cost_details: {
+				total_cost: reply.usage.cost,
+				input_cost: expect.any(Number),
+				output_cost: expect.any(Number),
+			},
+		});
 		const [log] = await waitForLogs();
 		expect(log.hasError).toBe(false);
 		expect(Number(log.completionTokens)).toBe(20);
@@ -616,6 +687,7 @@ describe("enterprise output screening", () => {
 		expect(raw).toContain("[EMAIL_REDACTED]");
 		expect(raw).not.toMatch(/orchid|example\.com/);
 		expect(raw).toContain('"completion_tokens":20');
+		expect(raw).toContain('"upstream_inference_cost":');
 		expect(raw.match(/\[DONE\]/g)).toHaveLength(1);
 		expect((await waitForLogs())[0].hasError).toBe(false);
 	});
@@ -655,6 +727,98 @@ describe("enterprise output screening", () => {
 			expect(hook).not.toHaveBeenCalled();
 		},
 	);
+	test("accepts exactly 16,384 data frames plus one terminator", async () => {
+		const guard = () =>
+			createOutputGuardrail(
+				{ enabled: true, screen: async (text) => ({ text, violations: [] }) },
+				{
+					organizationId: "org-id",
+					projectId: "project-id",
+					apiKeyId: "key-id",
+					logId: "log-id",
+					model,
+					signal: new AbortController().signal,
+					metadata: () => ({}),
+				},
+			);
+		const data = JSON.stringify({
+			choices: [{ index: 0, delta: { content: "a" } }],
+		});
+		for (const [count, tail, expected] of [
+			[16384, [], "allowed"],
+			[16385, [], "blocked"],
+			[1, ["[DONE]"], "blocked"],
+			[1, [data], "blocked"],
+		] as const) {
+			const collector = guard();
+			for (let i = 0; i < count; i++) {
+				collector.collect({ data });
+			}
+			collector.collect({ data: "[DONE]" });
+			for (const extra of tail) {
+				collector.collect({ data: extra });
+			}
+			expect(
+				await collector.screenStream({
+					canceled: false,
+					failure: null,
+					unsupported: false,
+				}),
+			).toBe(expected);
+		}
+	});
+	test("ignores blank regex terms but enforces nonblank patterns", async () => {
+		await enable();
+		await db.insert(tables.guardrailRule).values({
+			organizationId: "org-id",
+			type: "blocked_terms",
+			name: "Regex terms",
+			config: {
+				type: "blocked_terms",
+				terms: ["", "  ", "secret-\\d+"],
+				caseSensitive: false,
+				matchType: "regex",
+			},
+			action: "block",
+		});
+		vi.spyOn(mockOpenAIServer, "fetch")
+			.mockImplementationOnce(() => completion("clean"))
+			.mockImplementationOnce(() => completion("secret-123"));
+		expect((await request()).status).toBe(200);
+		expect((await request()).status).toBe(400);
+	});
+	test("reads project screening and rule changes without clearing caches", async () => {
+		await db.insert(tables.guardrailConfig).values({
+			organizationId: "org-id",
+			projectId: "project-id",
+			inheritOrganization: false,
+		});
+		vi.spyOn(mockOpenAIServer, "fetch").mockImplementation(() =>
+			completion(marker),
+		);
+		expect(await (await request()).text()).toContain(marker);
+		await db
+			.update(tables.guardrailConfig)
+			.set({ outputScreening: { enabled: true } })
+			.where(eq(tables.guardrailConfig.projectId, "project-id"));
+		expect(await (await request()).text()).toContain("[EMAIL_REDACTED]");
+		await db.insert(tables.guardrailRule).values({
+			organizationId: "org-id",
+			projectId: "project-id",
+			type: "blocked_terms",
+			name: "Invalid regex",
+			config: {
+				type: "blocked_terms",
+				terms: ["", "["],
+				caseSensitive: false,
+				matchType: "regex",
+			},
+			action: "block",
+		});
+		expect(await (await request()).text()).toContain(
+			"content_policy_violation",
+		);
+	});
 	test("rejects a veto and checks again instead of serving a cached allow", async () => {
 		await db
 			.update(tables.project)
@@ -677,8 +841,6 @@ describe("enterprise output screening", () => {
 			const replay = await request();
 			expect(replay.headers.get("x-llmgateway-cache")).toBe("HIT");
 			await enable(webhookUrl);
-			await clearCache();
-			await storageRedisClient.set(key, raw, "EX", 60);
 			hook.mockResolvedValueOnce(Response.json({ verdict: "block" }));
 			const guarded = await request();
 			expect(guarded.status).toBe(400);
@@ -780,6 +942,59 @@ describe("enterprise output screening", () => {
 		expect((await request()).status).toBe(400);
 		await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
 	}, 15_000);
+	test.each(["expired developer key", "expired session", "active session"])(
+		"rechecks the credential before export: %s",
+		async (kind) => {
+			await enable(webhookUrl);
+			const session = kind !== "expired developer key";
+			if (session) {
+				vi.stubEnv("LLM_OPENAI_API_KEY", "test-token");
+				vi.stubEnv("LLM_OPENAI_BASE_URL", harness.mockServerUrl);
+				await seedGatewaySdkSession();
+				await db
+					.update(tables.wallet)
+					.set({ mode: "live" })
+					.where(eq(tables.wallet.id, "sdk-wallet"));
+			}
+			const provider = vi
+				.spyOn(mockOpenAIServer, "fetch")
+				.mockImplementationOnce(async () => {
+					const expiresAt = new Date(Date.now() - 1000);
+					if (kind === "active session") {
+						return completion("allowed");
+					}
+					if (session) {
+						await db
+							.update(tables.endUserSession)
+							.set({ expiresAt })
+							.where(eq(tables.endUserSession.id, "sdk-session"));
+					} else {
+						await db
+							.update(tables.apiKey)
+							.set({ expiresAt })
+							.where(eq(tables.apiKey.id, "key-id"));
+					}
+					return completion("withheld");
+				});
+			hook.mockResolvedValueOnce(Response.json({ verdict: "allow" }));
+			const result = await request(
+				false,
+				{},
+				undefined,
+				session ? sdkToken : undefined,
+			);
+			const raw = await result.text();
+			expect(raw).toContain(
+				kind === "active session" ? "allowed" : "content_policy_violation",
+			);
+			expect(provider).toHaveBeenCalledOnce();
+			if (kind === "active session") {
+				expect(hook).toHaveBeenCalledOnce();
+				return;
+			}
+			expect(hook).not.toHaveBeenCalled();
+		},
+	);
 	test("rechecks effective retention immediately before sending to a webhook", async () => {
 		await enable(webhookUrl);
 		vi.spyOn(mockOpenAIServer, "fetch").mockImplementationOnce(async () => {
