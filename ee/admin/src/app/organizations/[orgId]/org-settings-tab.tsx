@@ -403,9 +403,17 @@ export function OrgSettingsTab({
 						</SettingRow>
 						<SettingRow label="Content filter enforcement">
 							<Badge
-								variant={org.contentFilterLogOnly ? "outline" : "secondary"}
+								variant={
+									org.contentFilterExempt || org.contentFilterLogOnly
+										? "outline"
+										: "secondary"
+								}
 							>
-								{org.contentFilterLogOnly ? "Log only" : "Global setting"}
+								{org.contentFilterExempt
+									? "Exempt"
+									: org.contentFilterLogOnly
+										? "Log only"
+										: "Global setting"}
 							</Badge>
 						</SettingRow>
 						<SettingRow label="Seats">{org.seats ?? "plan default"}</SettingRow>

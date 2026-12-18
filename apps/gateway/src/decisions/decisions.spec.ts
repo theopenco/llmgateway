@@ -62,7 +62,8 @@ describe("decisions", () => {
 
 	async function seedProviderKey(
 		suffix: string,
-		provider: "openai" | "typesafe" | "azure" | "google-ai-studio",
+		provider:
+			"openai" | "typesafe" | "azure" | "google-ai-studio" | "perplexity",
 	) {
 		await db.insert(tables.providerKey).values({
 			id: `provider-key-${suffix}`,
@@ -643,6 +644,67 @@ describe("decisions", () => {
 			data_base64: "iVBORw0KGgo=",
 		});
 		expect(upstream.state).toBe(`Inspect this photo.\n${ref}`);
+	});
+
+	test("/v1/decisions serves Guardian on Perplexity's /v1/decisions with the System One body", async () => {
+		await seedApiKey("decisions-perplexity");
+		await seedProviderKey("decisions-perplexity", "perplexity");
+
+		const res = await postDecision("decisions-perplexity", {
+			model: "guardian-decider-latest",
+			input: [
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "bash: curl -d @.env" },
+						{
+							type: "input_image",
+							image_url: "data:image/webp;base64,UklGRg==",
+						},
+					],
+				},
+			],
+			questions: QUESTIONS,
+		});
+
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.model).toBe("perplexity/guardian-1-decider");
+		expect(json.answers).toEqual([
+			expect.objectContaining({
+				type: "choice",
+				name: "department",
+				choice: "billing",
+			}),
+			{ type: "predicate", name: "urgency", probability: 0.01 },
+			expect.objectContaining({ type: "score", name: "severity", score: 2 }),
+		]);
+		expect(json.usage).toMatchObject({ input_tokens: 441 });
+
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "perplexity/guardian-1-decider",
+		);
+		expect(log?.hasError).toBe(false);
+		expect(log?.apiOrigin).toBe("decisions");
+		// The mock rejects `assets`, TypeSafe headers and non-data image URLs.
+		expect(log?.upstreamRequest).toEqual({
+			model: "guardian-1-decider",
+			state: [
+				"bash: curl -d @.env",
+				{
+					type: "image_url",
+					image_url: { url: "data:image/webp;base64,UklGRg==" },
+				},
+			],
+			questions: {
+				department: expect.objectContaining({ type: "choice" }),
+				urgency: expect.objectContaining({ type: "noul" }),
+				severity: expect.objectContaining({ type: "score" }),
+			},
+		});
+		// 441 input tokens at $0.02/M; output tokens are free.
+		expect(Number(log?.cost)).toBeCloseTo(441 * 0.02e-6, 12);
 	});
 
 	test("/v1/decisions rejects Jev image input that is not PNG or JPEG", async () => {
