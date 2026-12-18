@@ -1330,6 +1330,13 @@ export function ModelSelector({
 		setFocusedIndex(-1);
 	}, [open, searchQuery]);
 
+	// Each opening starts a new search.
+	React.useEffect(() => {
+		if (!open) {
+			setSearchQuery("");
+		}
+	}, [open]);
+
 	const handleInputKeyDown = React.useCallback(
 		(e: React.KeyboardEvent<HTMLInputElement>) => {
 			if (e.key === "ArrowDown") {
@@ -1351,7 +1358,8 @@ export function ModelSelector({
 			} else if (e.key === "Enter") {
 				e.preventDefault();
 				e.stopPropagation();
-				const entry = filteredEntries[focusedIndex];
+				// Enter right after typing picks the top match.
+				const entry = filteredEntries[Math.max(focusedIndex, 0)];
 				if (!entry) {
 					return;
 				}

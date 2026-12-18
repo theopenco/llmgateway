@@ -287,9 +287,9 @@ export async function renderPlaygroundShell({
 				<LastUsedProjectTracker
 					orgId={projectOrgId}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization !== null}
 				/>
 			) : null}
-			{isMember ? <PlaygroundSeoSection variant="chat" /> : null}
 			<ChatPageClient
 				initiallySignedOut={
 					!cookieStore.has("better-auth.session_token") &&
@@ -306,6 +306,8 @@ export async function renderPlaygroundShell({
 				heroSuggestions={getRandomHeroSuggestionGroups()}
 				initialComparisonPanels={initialComparisonPanels}
 			/>
+			{/* After the app, so its links do not come first in the tab order. */}
+			{isMember ? <PlaygroundSeoSection variant="chat" /> : null}
 			{isMember ? null : <LoungeLandingSections />}
 		</>
 	);

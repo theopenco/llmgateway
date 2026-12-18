@@ -68,6 +68,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { registry } from "@/lib/canvas/registry-web";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { canvasSuggestions, sampleSuggestions } from "@/lib/hero-suggestions";
 import {
 	CANVAS_MODEL_COOKIE,
@@ -525,7 +526,10 @@ export default function CanvasPageClient({
 			try {
 				const response = await fetch("/api/canvas/generate", {
 					method: "POST",
-					headers: { "Content-Type": "application/json" },
+					headers: {
+						"Content-Type": "application/json",
+						...playgroundProjectHeaders(selectedProject?.id),
+					},
 					body: JSON.stringify({
 						prompt,
 						model: selectedModel,
@@ -573,31 +577,35 @@ export default function CanvasPageClient({
 					}
 				}
 
-				if (specStreamBuffer.trim()) {
-					let appliedFinalSpec = false;
-					try {
-						const compiled = compileSpecStream(specStreamBuffer) as unknown;
-						if (isRenderableSpec(compiled)) {
-							applySpec(compiled);
-							setHasStreamingSpec(true);
-							appliedFinalSpec = true;
-						}
-					} catch {
-						// Fall back to JSON.parse below.
-					}
+				if (!specStreamBuffer.trim()) {
+					throw new Error(
+						"The model returned an empty canvas. Try again or pick another model.",
+					);
+				}
 
-					if (!appliedFinalSpec) {
-						try {
-							const parsed = JSON.parse(specStreamBuffer) as unknown;
-							if (isRenderableSpec(parsed)) {
-								applySpec(parsed);
-								setHasStreamingSpec(true);
-							} else {
-								setParseError("Failed to parse AI response as a valid spec");
-							}
-						} catch {
+				let appliedFinalSpec = false;
+				try {
+					const compiled = compileSpecStream(specStreamBuffer) as unknown;
+					if (isRenderableSpec(compiled)) {
+						applySpec(compiled);
+						setHasStreamingSpec(true);
+						appliedFinalSpec = true;
+					}
+				} catch {
+					// Fall back to JSON.parse below.
+				}
+
+				if (!appliedFinalSpec) {
+					try {
+						const parsed = JSON.parse(specStreamBuffer) as unknown;
+						if (isRenderableSpec(parsed)) {
+							applySpec(parsed);
+							setHasStreamingSpec(true);
+						} else {
 							setParseError("Failed to parse AI response as a valid spec");
 						}
+					} catch {
+						setParseError("Failed to parse AI response as a valid spec");
 					}
 				}
 			} catch (err) {
@@ -613,7 +621,14 @@ export default function CanvasPageClient({
 				refreshCredits();
 			}
 		},
-		[applySpec, isGenerating, selectedModel, generationReady, refreshCredits],
+		[
+			applySpec,
+			isGenerating,
+			selectedModel,
+			generationReady,
+			refreshCredits,
+			selectedProject?.id,
+		],
 	);
 
 	const handleStop = useCallback(() => {

@@ -23,6 +23,7 @@ import {
 } from "@/hooks/usePlaygroundHistory";
 import { useUser } from "@/hooks/useUser";
 import { useAppConfig } from "@/lib/config";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
@@ -1095,6 +1096,7 @@ export default function VideoPageClient({
 						method: "POST",
 						headers: {
 							"Content-Type": "application/json",
+							...playgroundProjectHeaders(selectedProject?.id),
 							...(noFallback ? { "x-no-fallback": "true" } : {}),
 						},
 						body: JSON.stringify(
@@ -1248,6 +1250,7 @@ export default function VideoPageClient({
 			someModelsRequireImage,
 			selectedOrganization?.id,
 			selectedOrganization?.role,
+			selectedProject?.id,
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,
@@ -1380,6 +1383,11 @@ export default function VideoPageClient({
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	// The plans replace the results, so a run started now would fail out of
+	// sight and take the prompt with it.
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "videos"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -1470,7 +1478,11 @@ export default function VideoPageClient({
 							supportedVideoDurations={supportedVideoRequestOptions.durations}
 							estimatedCostUsd={estimatedCostUsd}
 							isGenerating={isGenerating}
-							onGenerate={() => void generateVideos()}
+							onGenerate={
+								showPlanUpsell
+									? explainPlanRequired
+									: () => void generateVideos()
+							}
 							imageInputRequired={someModelsRequireImage}
 						/>
 						<div className="p-4">

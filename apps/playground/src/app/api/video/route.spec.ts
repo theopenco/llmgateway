@@ -2,12 +2,11 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { POST } from "./route";
 
-vi.mock("next/headers", () => ({ cookies: vi.fn().mockResolvedValue({}) }));
 vi.mock("@/lib/getUser", () => ({
 	getUser: vi.fn().mockResolvedValue({ id: "user" }),
 }));
-vi.mock("@/lib/constants", () => ({
-	getPlaygroundKeyForRequest: vi.fn().mockReturnValue("test-token"),
+vi.mock("@/lib/playground-key", () => ({
+	resolvePlaygroundKey: vi.fn().mockResolvedValue("test-token"),
 }));
 vi.mock("@llmgateway/shared/gateway-url", () => ({
 	getGatewayApiBaseUrl: () => "https://gateway.example/v1",

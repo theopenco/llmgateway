@@ -364,6 +364,7 @@ export default function RealtimePageClient({
 		// mapping is the provider the gateway will pin the session to.
 		provider: selectedMapping?.providerId ?? null,
 		transcriptionModel: callTranscriptionModel,
+		projectId: selectedProject?.id,
 		onCallError,
 	});
 	const {
@@ -382,6 +383,7 @@ export default function RealtimePageClient({
 	} = useTranscriptionSession({
 		model: transcriptionModel || null,
 		turnDetection: effectiveTurnDetection,
+		projectId: selectedProject?.id,
 		onError: onCallError,
 	});
 

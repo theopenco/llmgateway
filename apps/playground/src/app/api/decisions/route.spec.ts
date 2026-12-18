@@ -6,14 +6,11 @@ const fixture = vi.hoisted(() => ({
 	apiKey: "pk-fixture" as string | undefined,
 	user: { id: "fixture-user" } as { id: string } | null,
 }));
-vi.mock("next/headers", () => ({
-	cookies: async () => ({ get: () => undefined }),
-}));
 vi.mock("@/lib/getUser", () => ({
 	getUser: async () => fixture.user,
 }));
-vi.mock("@/lib/constants", () => ({
-	getPlaygroundKeyForRequest: () => fixture.apiKey,
+vi.mock("@/lib/playground-key", () => ({
+	resolvePlaygroundKey: async () => fixture.apiKey,
 }));
 vi.mock("@llmgateway/shared/gateway-url", () => ({
 	getGatewayApiBaseUrl: () => "https://gateway.test/v1",

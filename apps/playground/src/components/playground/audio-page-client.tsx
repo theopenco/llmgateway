@@ -22,6 +22,7 @@ import {
 import { useUser } from "@/hooks/useUser";
 import { getModelAudioConfig } from "@/lib/audio-gen";
 import { initialAudioModels } from "@/lib/audio-models";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
@@ -429,6 +430,7 @@ export default function AudioPageClient({
 			// Fire requests independently — each updates gallery as audio arrives.
 			const generationId = ++generationIdRef.current;
 			pendingRef.current = modelsToGenerate.length;
+			let delivered = 0;
 
 			for (const modelId of modelsToGenerate) {
 				const noFallback = shouldDisableFallback(modelId);
@@ -448,6 +450,7 @@ export default function AudioPageClient({
 							method: "POST",
 							headers: {
 								"Content-Type": "application/json",
+								...playgroundProjectHeaders(selectedProject?.id),
 								...(noFallback ? { "x-no-fallback": "true" } : {}),
 							},
 							body: JSON.stringify({
@@ -492,6 +495,7 @@ export default function AudioPageClient({
 								"The model did not generate any audio. Try a different model.",
 							);
 						}
+						delivered += 1;
 
 						setActiveItems((prev) =>
 							prev.map((item) => {
@@ -544,6 +548,10 @@ export default function AudioPageClient({
 							pendingRef.current--;
 							if (pendingRef.current === 0) {
 								setIsGenerating(false);
+								// Nothing came back: the prompt returns for an edit or retry.
+								if (delivered === 0) {
+									setPrompt((current) => current || currentPrompt);
+								}
 							}
 						}
 					}
@@ -562,6 +570,7 @@ export default function AudioPageClient({
 			instructions,
 			posthog,
 			selectedOrganization,
+			selectedProject?.id,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],
@@ -664,6 +673,11 @@ export default function AudioPageClient({
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	// The plans replace the results, so a run started now would fail out of
+	// sight and take the prompt with it.
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "audio"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -733,7 +747,7 @@ export default function AudioPageClient({
 						instructions={instructions}
 						setInstructions={setInstructions}
 						isGenerating={isGenerating}
-						onGenerate={generateAudio}
+						onGenerate={showPlanUpsell ? explainPlanRequired : generateAudio}
 					/>
 					<div className="flex-1 overflow-y-auto p-4">
 						{showPlanUpsell ? (

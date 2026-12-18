@@ -25,6 +25,7 @@ import {
 } from "@/hooks/usePlaygroundHistory";
 import { useUser } from "@/hooks/useUser";
 import { useAppConfig } from "@/lib/config";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
@@ -707,6 +708,7 @@ export default function ImagePageClient({
 			// Fire requests independently — each updates gallery as images stream in
 			pendingRef.current = modelsToGenerate.length;
 			const generationId = ++generationIdRef.current;
+			let delivered = 0;
 
 			for (const modelId of modelsToGenerate) {
 				const noFallback = shouldDisableFallback(modelId);
@@ -723,6 +725,7 @@ export default function ImagePageClient({
 							method: "POST",
 							headers: {
 								"Content-Type": "application/json",
+								...playgroundProjectHeaders(selectedProject?.id),
 								...(noFallback ? { "x-no-fallback": "true" } : {}),
 							},
 							body: JSON.stringify({
@@ -767,6 +770,7 @@ export default function ImagePageClient({
 								"The model did not generate any images. Try a different model.",
 							);
 						}
+						delivered += 1;
 
 						setActiveItems((prev) =>
 							prev.map((item) => {
@@ -819,6 +823,10 @@ export default function ImagePageClient({
 							pendingRef.current--;
 							if (pendingRef.current === 0) {
 								setIsGenerating(false);
+								// Nothing came back: the prompt returns for an edit or retry.
+								if (delivered === 0) {
+									setPrompt((current) => current || currentPrompt);
+								}
 							}
 						}
 					}
@@ -845,6 +853,7 @@ export default function ImagePageClient({
 			requiresImageInput,
 			selectedOrganization?.id,
 			selectedOrganization?.role,
+			selectedProject?.id,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],
@@ -983,6 +992,11 @@ export default function ImagePageClient({
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	// The plans replace the results, so a run started now would fail out of
+	// sight and take the prompt with it.
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "images"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -1062,7 +1076,7 @@ export default function ImagePageClient({
 						setServiceTier={handleServiceTierChange}
 						supportsFlex={supportsFlex}
 						isGenerating={isGenerating}
-						onGenerate={generateImages}
+						onGenerate={showPlanUpsell ? explainPlanRequired : generateImages}
 						isEditModel={isEditModel}
 						requiresImageInput={requiresImageInput}
 						inputImages={inputImages}
