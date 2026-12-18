@@ -3,8 +3,10 @@ import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
 import {
 	fromGeminiAnswers,
+	fromKeyedAnswers,
 	geminiDecisionInputTokens,
 	toGeminiQuestions,
+	toKeyedQuestion,
 } from "./decision-questions.js";
 import {
 	getProviderDefaultBaseUrl,
@@ -327,10 +329,13 @@ export function decisionsEndpoint(options: RunDecisionVerificationOptions) {
 		root = root.slice(0, -1);
 	}
 	const gemini = getDecisionWireFormat(provider) === "gemini";
-	const path = gemini
-		? getDecisionsUpstreamPath(provider)
-		: DECISIONS_UPSTREAM_PATH;
-	return { url: root + path, provider, path, gemini };
+	// Perplexity serves the System One body on `/v1/decisions`.
+	const systemOne = provider === "perplexity";
+	const path =
+		gemini || systemOne
+			? getDecisionsUpstreamPath(provider)
+			: DECISIONS_UPSTREAM_PATH;
+	return { url: root + path, provider, path, gemini, systemOne };
 }
 
 function geminiProbe(request: DecisionVerificationRequest) {
@@ -367,7 +372,8 @@ async function sendDecisionRequest(
 ): Promise<string | null> {
 	for (let attempt = 1; ; attempt++) {
 		try {
-			const { url, provider, path, gemini } = decisionsEndpoint(options);
+			const { url, provider, path, gemini, systemOne } =
+				decisionsEndpoint(options);
 			if (options.baseUrl) {
 				await assertSafeProviderUrl(options.baseUrl);
 			}
@@ -377,12 +383,22 @@ async function sendDecisionRequest(
 				headers: {
 					"Content-Type": "application/json",
 					...getProviderHeaders(provider, options.token, {
-						decisionWireFormat: gemini ? "gemini" : "openai",
+						decisionWireFormat: gemini
+							? "gemini"
+							: systemOne
+								? "system-one"
+								: "openai",
 						providerKeyOptions: options.providerKeyOptions,
 						skipEnvVars: options.skipEnvVars,
 					}),
 				},
-				body: JSON.stringify(gemini ? geminiProbe(request) : request),
+				body: JSON.stringify(
+					gemini
+						? geminiProbe(request)
+						: systemOne
+							? systemOneProbe(request)
+							: request,
+				),
 				signal: AbortSignal.timeout(120_000),
 			});
 			const text = await response.text();
@@ -405,6 +421,17 @@ async function sendDecisionRequest(
 							? geminiDecisionInputTokens(body.usage)
 							: null,
 					},
+				};
+			}
+			if (systemOne && isRecord(body)) {
+				body = {
+					answers: fromKeyedAnswers(
+						body.answers,
+						request.questions,
+						request.questions.map(({ name }) => name),
+						"system-one",
+					),
+					usage: body.usage,
 				};
 			}
 			return decisionResponseDefect(request, body) ?? judge?.(body) ?? null;
@@ -527,4 +554,30 @@ export async function runDecisionKeySmokeTest(
 	);
 	const defect = await sendDecisionRequest(request, options);
 	return defect ? redactToken(defect, options.token) : null;
+}
+
+/**
+ * Perplexity's System One body: questions keyed by name, and images inline
+ * in an array `state` as Chat Completions `image_url` parts.
+ */
+function systemOneProbe(request: DecisionVerificationRequest) {
+	return {
+		model: request.model,
+		state:
+			typeof request.input === "string"
+				? request.input
+				: request.input.flatMap(({ content }) =>
+						content.map((part) =>
+							part.type === "input_text"
+								? part.text
+								: { type: "image_url", image_url: { url: part.image_url } },
+						),
+					),
+		questions: Object.fromEntries(
+			request.questions.map((question) => [
+				question.name,
+				toKeyedQuestion(question, "system-one"),
+			]),
+		),
+	};
 }

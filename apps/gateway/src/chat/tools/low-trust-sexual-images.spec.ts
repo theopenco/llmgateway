@@ -238,6 +238,7 @@ describe("resolveLowTrustImageGate", () => {
 		createdAt: new Date(),
 		trustTierOverride: null,
 		contentFilterLogOnly: false,
+		contentFilterExempt: false,
 	};
 	const settings = {
 		...DEFAULT_CONTENT_FILTER_SETTINGS,

@@ -1,7 +1,7 @@
 ---
 id: "1"
 slug: "terms"
-date: "2026-12-09"
+date: "2026-12-16"
 title: "Terms Of Use"
 description: "Terms of Use for LLM Gateway: account eligibility, billing and credits, AI outputs, acceptable use, warranties, liability, and dispute resolution."
 ---
@@ -114,9 +114,9 @@ You are solely responsible for your use of the Service and any content you submi
 
 **Screening.** We screen requests, including text, images, and tool calls, with automated classifiers to detect content that violates these Terms, such as child sexual exploitation, sexual content, cyber abuse and malware, violence and weapons, self-harm, hate and harassment, fraud, and other illicit activity. The classifiers are our own self-hosted models, which run in our infrastructure, and third-party moderation services listed on our [Sub-processor page](https://llmgateway.io/legal/sub-processors). A request may be sent to a moderation service even when it is routed to a different AI provider. Screening applies to every plan, including Enterprise, is used only for trust and safety, and is never used to train models. We may block a request that is flagged; which categories are blocked can depend on your plan and on the AI provider serving the request. For every screened request we store the classifier verdict (the categories and scores, not the content) with the request metadata.
 
-**Flagged content we keep.** When the classifier that decides a request's outcome flags it for abuse, such as child sexual exploitation, sexual content, or cyber abuse, we may keep an encrypted copy of it, whether or not it was blocked. We decide at our discretion which categories of flagged content we keep, and may change them at any time.
+**Flagged content we keep.** When the classifier that decides a request's outcome flags it for abuse, such as child sexual exploitation, sexual content, or cyber abuse, we may keep an encrypted copy of it, whether or not it was blocked. We may also keep one when a request that contains images shows signs of sexual content involving a minor to any of our classifiers. We decide at our discretion which categories of flagged content we keep, and may change them at any time.
 
-- **What is kept:** the request's text and tool calls, up to a size limit, with older messages dropped first. Images, audio, and files we recognize are kept only as a hash and metadata such as type and size, and image links are kept without their credentials or query string.
+- **What is kept:** the request's text and tool calls, up to a size limit, with older messages dropped first. Images, audio, and files we recognize are kept as a hash and metadata such as type and size, images also as a perceptual hash, and image links are kept without their credentials or query string. When a request that contains images shows signs of sexual content involving a minor, its images, including linked ones, are kept as well, encrypted and up to a size limit.
 - **Retention settings:** this applies regardless of your organization's data retention setting. While a zero-data-retention policy is active, only requests flagged for child sexual exploitation are kept.
 - **Enterprise:** we do not keep flagged content for organizations on the Enterprise plan unless their signed agreement provides for it (see Section 16).
 - **Access:** only a limited set of authorized staff with full administrative access can review these copies, and every access is logged.

@@ -318,6 +318,7 @@ import {
 	type ContentFilterClassifier,
 	detectCodingAgentFromReferer,
 	detectCodingAgentFromTitle,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getSupportedAgentsList,
 	isChatPlanModelAllowed,
@@ -394,6 +395,7 @@ import { isGoogleOutputImagePart } from "./tools/extract-images.js";
 import { extractReasoning } from "./tools/extract-reasoning.js";
 import { extractTokenUsage } from "./tools/extract-token-usage.js";
 import { extractToolCalls } from "./tools/extract-tool-calls.js";
+import { listRequestImages } from "./tools/flagged-payload.js";
 import { getFinishReasonFromError } from "./tools/get-finish-reason-from-error.js";
 import { getEnvKeyCount } from "./tools/get-provider-env.js";
 import { createGuardrailClassifier } from "./tools/guardrail-classifier.js";
@@ -406,6 +408,12 @@ import {
 	platformCredentialCoversRegion,
 	preferProvidersWithKeys,
 } from "./tools/hybrid-provider-routing.js";
+import {
+	isImageSafetyActive,
+	redactImages,
+	startImageSafetyScan,
+	type StartedImageSafetyScan,
+} from "./tools/image-safety.js";
 import {
 	addInternalWebSearchCost,
 	buildWebSearchQuery,
@@ -1263,7 +1271,7 @@ function resolveImageEditUrl(
 	if (
 		(provider === "xai" &&
 			("image" in requestBody || "images" in requestBody)) ||
-		(provider === "minimax" && "images" in requestBody)
+		((provider === "minimax" || provider === "meta") && "images" in requestBody)
 	) {
 		return url.replace("/v1/images/generations", "/v1/images/edits");
 	}
@@ -3161,12 +3169,17 @@ chat.openapi(completions, async (c) => {
 	// the request never reached a provider. Uses _insertLog directly: the local
 	// insertLog wrapper is declared further down and would be in its temporal
 	// dead zone here.
+	// Set once image safety flags the request: later rejections (e.g. a rate
+	// limit) must not log its images either.
+	let redactRejectedImages = false;
 	const logGatewayRejection = async (rejection: {
 		message: string;
 		statusCode: number;
 		statusText: string;
 		cause: string;
 		responseText?: string;
+		/** Drop the request's images from the log (unscreened images). */
+		redactImages?: boolean;
 	}) => {
 		try {
 			await _insertLog(
@@ -3181,7 +3194,9 @@ chat.openapi(completions, async (c) => {
 						"llmgateway",
 						requestedModel,
 						requestedProvider,
-						messages as any[],
+						(rejection.redactImages || redactRejectedImages
+							? redactImages(messages as BaseMessage[])
+							: messages) as any[],
 						temperature,
 						max_tokens,
 						top_p,
@@ -3200,6 +3215,9 @@ chat.openapi(completions, async (c) => {
 						image_config,
 					),
 					...(logIdOverride ? { id: logIdOverride } : {}),
+					...(rejection.redactImages || redactRejectedImages
+						? { rawRequest: null, upstreamRequest: null }
+						: {}),
 					apiOrigin,
 					sessionId: sessionId ?? null,
 					content: null,
@@ -5952,6 +5970,7 @@ chat.openapi(completions, async (c) => {
 	// round already filtered, plus web results the caller never wrote.
 	const shouldApplyGatewayContentFilter =
 		contentFilterMode !== "disabled" &&
+		!organization.contentFilterExempt &&
 		shouldApplyContentFilterToModel(requestedModel) &&
 		!webSearchLoopRound?.followUp;
 	const keywordContentFilterMatch =
@@ -5973,9 +5992,82 @@ chat.openapi(completions, async (c) => {
 		projectId: project.id,
 		apiKeyId: apiKey.id,
 	};
+	// Image safety screens the images before any classifier or the provider
+	// sees them. A blocking scan is awaited here; otherwise it runs in the
+	// background and only keeps flagged images from the classifiers.
+	// Only a request with images reads the settings here, so a text-only one
+	// keeps its early exits.
+	// An edit's markup image goes to the provider too; screen it with them.
+	const imageSafetyMessages: BaseMessage[] = image_config?.markup
+		? [
+				...(messages as BaseMessage[]),
+				{
+					role: "user",
+					content: [
+						{
+							type: "image_url",
+							image_url: { url: image_config.markup.image_url },
+						},
+					],
+				},
+			]
+		: (messages as BaseMessage[]);
+	const requestHasImages = listRequestImages(imageSafetyMessages).length > 0;
+	const imageSafetySettings = requestHasImages
+		? await getContentFilterSettings()
+		: null;
+	const imageSafetyActive =
+		imageSafetySettings !== null &&
+		isImageSafetyActive(imageSafetySettings, organization);
+	const imageSafetyScan =
+		webSearchLoopRound?.followUp || !imageSafetySettings
+			? null
+			: startImageSafetyScan({
+					messages: imageSafetyMessages,
+					settings: imageSafetySettings,
+					organization,
+					context: contentFilterContext,
+					origin: {
+						endpoint: "chat",
+						model: usedInternalModel,
+						zeroDataRetention: zeroDataRetentionEnabled,
+					},
+					provider: usedProvider,
+					signal: c.req.raw.signal,
+				});
+	const imageSafety = imageSafetyScan?.blocking
+		? await imageSafetyScan.outcome
+		: null;
+	if (imageSafety?.action === "failed_closed") {
+		const message =
+			"Image screening is temporarily unavailable. Please retry shortly.";
+		await logGatewayRejection({
+			message,
+			statusCode: 503,
+			statusText: "Service Unavailable",
+			cause: "image_safety_unavailable",
+			responseText: JSON.stringify({ message }),
+			// The images could not be screened: they stay out of the log.
+			redactImages: true,
+		});
+		throw new HTTPException(503, { message });
+	}
+	const imageSafetyBlocked = imageSafety?.action === "blocked";
+	// A scan-only verdict can still be pending (or flagged) when a later
+	// rejection is logged, so those logs never keep the images either.
+	redactRejectedImages =
+		imageSafetyBlocked ||
+		(imageSafetyScan !== null && !imageSafetyScan.blocking);
+	// A follow-up search round repeats the images the first round screened;
+	// they do not go to OpenAI moderation a second time.
+	const imagesCleared =
+		webSearchLoopRound?.followUp && imageSafetyActive
+			? async () => false
+			: imageSafetyScan?.imagesCleared;
 	const envFilterClassifier: ContentFilterClassifier | null =
 		contentFilterMethod === "keywords" ? null : contentFilterMethod;
 	const envContentFilterResult: ContentFilterCheckResult | null =
+		!imageSafetyBlocked &&
 		shouldApplyGatewayContentFilter &&
 		envFilterClassifier !== null &&
 		contentFilterClassifierAllowed(envFilterClassifier)
@@ -5985,7 +6077,11 @@ chat.openapi(completions, async (c) => {
 					contentFilterContext,
 					c.req.raw.signal,
 					// The env filter has always read the whole conversation.
-					{ imagesAllowed: openAiContentFilterAllowed, openaiScope: "full" },
+					{
+						imagesAllowed: openAiContentFilterAllowed,
+						openaiScope: "full",
+						imagesCleared,
+					},
 				)
 			: null;
 	const contentFilterMatched =
@@ -7959,7 +8055,13 @@ chat.openapi(completions, async (c) => {
 	// A sponsored onboarding call is exempt: its storage cost is zeroed below, so
 	// there is nothing to fund. Without this, a new account that turned retention
 	// on before finishing the wizard hits the very 402 this path exists to avoid.
-	if (organization && retentionLevel === "retain" && !sponsoredOnboarding) {
+	// A request image safety blocked is answered with the block, not a 402.
+	if (
+		organization &&
+		retentionLevel === "retain" &&
+		!sponsoredOnboarding &&
+		!imageSafetyBlocked
+	) {
 		const { totalAvailableCredits } = getAvailableCredits(organization);
 
 		if (totalAvailableCredits <= 0) {
@@ -8053,7 +8155,8 @@ chat.openapi(completions, async (c) => {
 				) === true,
 		},
 	);
-	if (tieredContentFilterPlan) {
+	// An image safety block needs no further classification.
+	if (tieredContentFilterPlan && !imageSafetyBlocked) {
 		const started = await startTieredContentFilter({
 			plan: tieredContentFilterPlan,
 			messages: contentFilterMessages,
@@ -8063,6 +8166,7 @@ chat.openapi(completions, async (c) => {
 			classifierAllowed: contentFilterClassifierAllowed,
 			// The env filter never saw the markup image.
 			existing: image_config?.markup ? null : envContentFilterResult,
+			imagesCleared,
 			origin: {
 				endpoint: "chat",
 				model: usedInternalModel,
@@ -8096,13 +8200,36 @@ chat.openapi(completions, async (c) => {
 			evaluation,
 		};
 	};
-	const publishLog = (
+	// Images flagged, blocked or unscreenable under fail-closed never stay in
+	// the log, matching what the client is refused.
+	const withholdsImages = (outcome: {
+		flagged: boolean;
+		action: string;
+	}): boolean =>
+		outcome.flagged ||
+		outcome.action === "blocked" ||
+		outcome.action === "failed_closed";
+	// Screen of the images the model returns; set once the response is in.
+	let outputImageScan: StartedImageSafetyScan | null = null;
+	const publishLog = async (
 		tiered: TieredContentFilterOutcome,
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	) => {
 		const contentFilter = contentFilterLogFields(tiered);
-		return _insertLog(
+		// Images image safety flagged never stay in the customer-visible log. A
+		// follow-up search round does not know the first round's verdict, so
+		// it keeps no images in its log at all.
+		const redactFlaggedImages =
+			Array.isArray(logData.messages) &&
+			((webSearchLoopRound?.followUp === true && imageSafetyActive) ||
+				(imageSafetyScan !== null &&
+					withholdsImages(await imageSafetyScan.outcome)));
+		// A withheld generated image lives in the raw provider response.
+		const redactGeneratedImages =
+			outputImageScan !== null &&
+			withholdsImages(await outputImageScan.outcome);
+		return await _insertLog(
 			{
 				...logData,
 				...(outputGuard &&
@@ -8113,6 +8240,29 @@ chat.openapi(completions, async (c) => {
 							responseText: "Response withheld",
 						},
 					}),
+				// Debug payloads carry the same images; they are dropped.
+				...(redactFlaggedImages
+					? {
+							messages: redactImages(logData.messages as BaseMessage[]),
+							rawRequest: null,
+							upstreamRequest: null,
+						}
+					: {}),
+				...(redactGeneratedImages
+					? {
+							rawResponse: null,
+							upstreamResponse: null,
+							// Image generations log their images as data URLs.
+							...(typeof logData.content === "string"
+								? {
+										content: logData.content.replace(
+											/data:image\/[\w.+-]+;base64,[\w+/=]+/g,
+											"[image removed]",
+										),
+									}
+								: {}),
+						}
+					: {}),
 				sessionId: logData.sessionId ?? sessionId ?? null,
 				apiOrigin: logData.apiOrigin ?? apiOrigin,
 				promptId: promptExpansion.applied?.promptId ?? null,
@@ -8136,14 +8286,21 @@ chat.openapi(completions, async (c) => {
 		logData: Parameters<typeof _insertLog>[0],
 		options?: Parameters<typeof _insertLog>[1],
 	): Promise<void> => {
-		if (!pendingTieredContentFilter) {
+		// A background image scan also decides what the row may keep.
+		const backgroundImageScans = [imageSafetyScan, outputImageScan]
+			.filter((scan) => scan !== null && !scan.blocking)
+			.map((scan) => scan!.outcome);
+		if (!pendingTieredContentFilter && backgroundImageScans.length === 0) {
 			await publishLog(tieredContentFilter, logData, options);
 			return;
 		}
 		// Never hold the response for a background evaluation: publish the row
 		// once it settles.
-		const deferredWrite = pendingTieredContentFilter
-			.then((tiered) => publishLog(tiered, logData, options))
+		const deferredWrite = Promise.all([
+			pendingTieredContentFilter ?? tieredContentFilter,
+			...backgroundImageScans,
+		])
+			.then(async ([tiered]) => await publishLog(tiered, logData, options))
 			.catch((error: unknown) => {
 				logger.error("Failed to insert log after content filter", {
 					requestId,
@@ -8155,10 +8312,11 @@ chat.openapi(completions, async (c) => {
 		void trackPendingWork(deferredWrite);
 	};
 
-	if (contentFilterBlocked || tierContentFilterBlocked) {
+	if (contentFilterBlocked || tierContentFilterBlocked || imageSafetyBlocked) {
 		// A child-safety block points to help resources; the env keyword filter has no groups.
-		const contentFilterMessage =
-			tierContentFilterBlocked && tieredContentFilter
+		const contentFilterMessage = imageSafetyBlocked
+			? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+			: tierContentFilterBlocked && tieredContentFilter
 				? getContentFilterBlockMessage(
 						tieredContentFilterPlan,
 						tieredContentFilter.evaluation.matchedGroups,
@@ -8183,7 +8341,11 @@ chat.openapi(completions, async (c) => {
 						usedProvider,
 						requestedModel,
 						requestedProvider,
-						messages as any[],
+						// Flagged images never reach the customer-visible log; the
+						// preserved payload keeps them, encrypted.
+						(imageSafetyBlocked
+							? redactImages(messages as BaseMessage[])
+							: messages) as any[],
 						temperature,
 						max_tokens,
 						top_p,
@@ -8523,6 +8685,20 @@ chat.openapi(completions, async (c) => {
 		zeroDataRetentionEnabled:
 			zeroDataRetentionEnabled || sponsoredOnboarding || !!outputGuard,
 	});
+	// A cached generated image would skip the output screen, so image models
+	// are not cached while image safety is on.
+	// Read before dispatch, so the output screen never needs a second read
+	// after the provider has already generated (and billed) the image.
+	const outputImageSafetySettings =
+		isImageGeneration ||
+		((finalModelInfo ?? modelInfo) as ModelDefinition).output?.includes(
+			"image",
+		) === true
+			? (imageSafetySettings ?? (await getContentFilterSettings()))
+			: null;
+	const screensGeneratedImages =
+		outputImageSafetySettings !== null &&
+		isImageSafetyActive(outputImageSafetySettings, organization);
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
@@ -8530,6 +8706,7 @@ chat.openapi(completions, async (c) => {
 		zeroDataRetentionEnabled ||
 		outputGuard ||
 		sharedSessionsConfig !== null ||
+		screensGeneratedImages ||
 		isEuGatewayMode()
 			? false
 			: projectCachingEnabled;
@@ -9171,7 +9348,10 @@ chat.openapi(completions, async (c) => {
 		});
 		return c.json(blockedOutput, 400);
 	}
-	const fakeStreamingForImageGen = stream && isImageGeneration;
+	// While image safety is on, any model that can return images answers in
+	// one piece, so its images are screened before the client sees them.
+	const fakeStreamingForImageGen =
+		stream && (isImageGeneration || screensGeneratedImages);
 	const streamingSupport =
 		getUsedProviderMapping()?.streaming ??
 		getModelStreamingSupport(usedInternalModel, usedProvider, usedRegion);
@@ -16597,6 +16777,48 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	// Generated images are screened like inputs before they are returned. A
+	// blocked or unscreenable image is withheld; the generation is still billed.
+	let generatedImagesWithheld = false;
+	// Billing counts what the provider generated, withheld or not.
+	const generatedImageCount = convertedImages?.length ?? 0;
+	if (convertedImages && convertedImages.length > 0) {
+		const outputScan = startImageSafetyScan({
+			messages: [{ role: "assistant", content: convertedImages }],
+			direction: "output",
+			preserveMessages: [
+				...(messages as BaseMessage[]),
+				{ role: "assistant", content: convertedImages },
+			],
+			settings:
+				outputImageSafetySettings ??
+				imageSafetySettings ??
+				(await getContentFilterSettings()),
+			organization,
+			context: contentFilterContext,
+			origin: {
+				endpoint: "chat",
+				model: usedInternalModel,
+				zeroDataRetention: zeroDataRetentionEnabled,
+			},
+			provider: usedProvider,
+			signal: c.req.raw.signal,
+		});
+		outputImageScan = outputScan;
+		const outputSafety = outputScan?.blocking ? await outputScan.outcome : null;
+		if (
+			outputSafety?.action === "blocked" ||
+			outputSafety?.action === "failed_closed"
+		) {
+			generatedImagesWithheld = true;
+			convertedImages = [];
+			content =
+				outputSafety.action === "blocked"
+					? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+					: "The generated image could not be screened and was withheld. Please retry shortly.";
+		}
+	}
+
 	// Estimate tokens if not provided by the API
 	const estimatedTokens = estimateTokens(
 		transportProvider,
@@ -16638,7 +16860,7 @@ chat.openapi(completions, async (c) => {
 			toolResults: toolResults,
 		},
 		reasoningTokens,
-		convertedImages?.length || 0,
+		generatedImageCount,
 		alibabaServedImageTier ?? image_config?.image_size,
 		inputImageCountFor(usedInternalModel),
 		webSearchCount,
@@ -16687,11 +16909,14 @@ chat.openapi(completions, async (c) => {
 			toolResults,
 			images: convertedImages,
 		});
+	// A withheld image is no completed response, so it never pins a fallback.
 	const loggedFinishReason = screenedOverflow
 		? "length"
 		: hasEmptyNonStreamingResponse
 			? "upstream_error"
-			: finishReason;
+			: generatedImagesWithheld
+				? "content_filter"
+				: finishReason;
 	const unifiedFinishReason = getUnifiedFinishReason(
 		loggedFinishReason,
 		transportProvider,
@@ -16795,6 +17020,15 @@ chat.openapi(completions, async (c) => {
 		transportProvider,
 		searchResults,
 	);
+	if (generatedImagesWithheld && transformedResponse.choices?.[0]) {
+		// Some providers' replies pass through with their own image field.
+		const choice = transformedResponse.choices[0];
+		choice.finish_reason = "content_filter";
+		if (choice.message) {
+			delete choice.message.images;
+			choice.message.content = content;
+		}
+	}
 	// Attach opaque reasoning payloads (e.g. OpenAI encrypted reasoning) to the
 	// assistant message so clients can replay them on later turns to preserve
 	// reasoning across calls without stored responses.
@@ -17070,7 +17304,13 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
-	if (cachingEnabled && cacheKey && !stream && !failedResponse) {
+	if (
+		cachingEnabled &&
+		cacheKey &&
+		!stream &&
+		!failedResponse &&
+		!generatedImagesWithheld
+	) {
 		await setCache(
 			cacheKey,
 			stripRequestScopedMetadataFromOpenAiResponse(transformedResponse),
