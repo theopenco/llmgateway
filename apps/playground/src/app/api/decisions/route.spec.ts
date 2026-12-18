@@ -50,7 +50,9 @@ describe("POST /api/decisions", () => {
 
 	it("rejects a missing playground key", async () => {
 		fixture.apiKey = undefined;
-		const response = await POST(request({}));
+		const response = await POST(
+			request({ model: "m", input: "hello", questions }),
+		);
 		expect(response.status).toBe(400);
 		expect(await response.json()).toEqual({ error: "Missing API key" });
 	});

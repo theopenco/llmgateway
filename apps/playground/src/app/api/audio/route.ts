@@ -47,12 +47,6 @@ export async function POST(req: Request) {
 		return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 	}
 
-	const apiKey = await resolvePlaygroundKey(req);
-
-	if (!apiKey) {
-		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
-	}
-
 	const bodyResult = await bodyPromise;
 	if (!bodyResult.ok) {
 		return NextResponse.json(
@@ -67,6 +61,12 @@ export async function POST(req: Request) {
 			{ error: "Missing input text for speech generation" },
 			{ status: 400 },
 		);
+	}
+
+	// Resolved after validation: it can issue a key.
+	const apiKey = await resolvePlaygroundKey(req);
+	if (!apiKey) {
+		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
 	}
 
 	const noFallback = req.headers.get("x-no-fallback");

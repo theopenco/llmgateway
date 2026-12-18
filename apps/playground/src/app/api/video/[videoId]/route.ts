@@ -1,11 +1,12 @@
+import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
 import {
 	getGatewayErrorMessage,
 	readGatewayResponseBody,
 } from "@/app/api/video/utils";
+import { readPlaygroundKey } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
-import { resolvePlaygroundKey } from "@/lib/playground-key";
 
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
@@ -46,7 +47,8 @@ export async function GET(
 
 	const { videoId } = await params;
 
-	const apiKey = await resolvePlaygroundKey(req);
+	// A status read never issues or rotates a key.
+	const apiKey = readPlaygroundKey(await cookies(), req.headers);
 
 	if (!apiKey) {
 		return NextResponse.json({ error: "Missing API key" }, { status: 400 });

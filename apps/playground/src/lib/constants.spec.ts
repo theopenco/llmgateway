@@ -4,7 +4,9 @@ import {
 	getPlaygroundKeyForRequest,
 	isLoungeId,
 	PLAYGROUND_KEY_COOKIE_NAME,
+	PLAYGROUND_PROJECT_HEADER,
 	playgroundKeyCookieName,
+	readPlaygroundKey,
 } from "@/lib/constants";
 
 function cookieStore(values: Record<string, string>) {
@@ -46,6 +48,26 @@ describe("getPlaygroundKeyForRequest", () => {
 			"project-a-token",
 		);
 		expect(getPlaygroundKeyForRequest(store, "project-b")).toBeUndefined();
+	});
+});
+
+describe("readPlaygroundKey", () => {
+	const store = cookieStore({
+		[PLAYGROUND_KEY_COOKIE_NAME]: "other-project-token",
+		[playgroundKeyCookieName("project-a")]: "project-a-token",
+	});
+	const headers = (projectId?: string) =>
+		new Headers(projectId ? { [PLAYGROUND_PROJECT_HEADER]: projectId } : {});
+
+	test("reads the key for the request's project", () => {
+		expect(readPlaygroundKey(store, headers("project-a"))).toBe(
+			"project-a-token",
+		);
+		expect(readPlaygroundKey(store, headers())).toBe("other-project-token");
+	});
+
+	test("finds no key for a project it holds none for", () => {
+		expect(readPlaygroundKey(store, headers("project-b"))).toBeUndefined();
 	});
 });
 

@@ -50,6 +50,18 @@ export function getPlaygroundKeyForRequest(
 	);
 }
 
+/** The key a request already holds for its project; never issues one. */
+export function readPlaygroundKey(
+	cookieStore: PlaygroundCookieStore,
+	headers: Headers,
+): string | undefined {
+	const header = headers.get(PLAYGROUND_PROJECT_HEADER);
+	const projectId = isLoungeId(header) ? header : undefined;
+	return (
+		getPlaygroundKeyForRequest(cookieStore, projectId)?.trim() || undefined
+	);
+}
+
 // Set when the user explicitly picks the "Chat plan" context in the org
 // switcher; cleared when they pick a dashboard org. The playground shell's
 // funded-org fallback must not override an explicit choice.
