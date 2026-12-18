@@ -276,6 +276,12 @@ export function createGatewayApiTestHarness() {
 				.set({ contentFilterLogOnly })
 				.where(eq(tables.organization.id, TEST_ORGANIZATION_ID));
 		},
+		async setContentFilterExempt(contentFilterExempt: boolean) {
+			await db
+				.update(tables.organization)
+				.set({ contentFilterExempt })
+				.where(eq(tables.organization.id, TEST_ORGANIZATION_ID));
+		},
 		// The gateway pins this row in cache for a minute, so clear it after
 		// writing.
 		async setContentFilterSettings(settings: Partial<ContentFilterSettings>) {
