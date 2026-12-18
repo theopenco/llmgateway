@@ -9,10 +9,12 @@ import { logger } from "@llmgateway/logger";
 
 import type { TrainingAccess } from "./access.js";
 
+export const FINE_TUNING_KEY_PREFIX = "fine-tuning:";
+
 export const DAY_SECONDS = 86_400;
 
 export function resourceKey({ scope }: TrainingAccess, id: string) {
-	return `fine-tuning:${scope}:${id}`;
+	return `${FINE_TUNING_KEY_PREFIX}${scope}:${id}`;
 }
 
 export async function requireOwned(access: TrainingAccess, id: string) {
@@ -24,7 +26,7 @@ export async function requireOwned(access: TrainingAccess, id: string) {
 }
 
 export function quotaKey({ quotaScope }: TrainingAccess, id: string) {
-	return `fine-tuning:${quotaScope}:${id}`;
+	return `${FINE_TUNING_KEY_PREFIX}${quotaScope}:${id}`;
 }
 
 export async function reserveSubmission(

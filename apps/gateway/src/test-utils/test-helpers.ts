@@ -1,5 +1,6 @@
 import { processLogQueue } from "worker";
 
+import { FINE_TUNING_KEY_PREFIX } from "@/fine-tuning/registry.js";
 import { RESPONSES_STORAGE_KEY_PREFIX } from "@/responses/tools/response-state.js";
 
 import { redisClient, resetSwrLocalMirrorClaims } from "@llmgateway/cache";
@@ -20,7 +21,8 @@ export async function getOrganizationSafetyIdentifier(
 }
 
 /**
- * Reset Redis state between tests, except the Responses API state store.
+ * Reset Redis state between tests, except the Responses API and fine-tuning
+ * state stores.
  *
  * Test files run in parallel and the e2e suites run their tests concurrently,
  * all against a single Redis (the storage Redis falls back to the main
@@ -28,8 +30,8 @@ export async function getOrganizationSafetyIdentifier(
  * fires while sibling tests are mid-conversation and deletes the responses
  * they stored, which surfaces as a follow-up `previous_response_id` turn
  * losing its history or `GET /v1/responses/:id` returning 404. Those keys
- * carry their own TTL and are namespaced per response id, so leaving them
- * behind cannot leak into another test.
+ * carry their own TTL and are namespaced per response id or credential scope,
+ * so leaving them behind cannot leak into another test.
  */
 export async function clearCache() {
 	let cursor = "0";
@@ -37,7 +39,9 @@ export async function clearCache() {
 		const [nextCursor, keys] = await redisClient.scan(cursor, "COUNT", 1000);
 		cursor = nextCursor;
 		const deletable = keys.filter(
-			(key) => !key.startsWith(RESPONSES_STORAGE_KEY_PREFIX),
+			(key) =>
+				!key.startsWith(RESPONSES_STORAGE_KEY_PREFIX) &&
+				!key.startsWith(FINE_TUNING_KEY_PREFIX),
 		);
 		if (deletable.length > 0) {
 			await redisClient.unlink(...deletable);
