@@ -676,6 +676,31 @@ describe("tiered gateway content filter", () => {
 		});
 	});
 
+	test("exempt organizations are never moderated", async () => {
+		moderation(violent);
+		await harness.setContentFilterExempt(true);
+		await harness.setContentFilterSettings({
+			providerIds: ["llmgateway"],
+			enforce: true,
+		});
+
+		const res = await chat("tier-org-exempt");
+		expect((await res.json()).choices[0].finish_reason).toBe("stop");
+		const log = await waitForLogByRequestId("tier-org-exempt");
+		expect(log.gatewayContentFilterEvaluation).toBeNull();
+		expect(moderationCalls).toBe(0);
+		// Nothing is preserved for an exempt organization either.
+		await waitForPendingWork(10_000);
+		expect(
+			await db
+				.select()
+				.from(tables.contentFilterFlaggedPayload)
+				.where(
+					eq(tables.contentFilterFlaggedPayload.requestId, "tier-org-exempt"),
+				),
+		).toEqual([]);
+	});
+
 	test("a zero sample rate never calls moderation", async () => {
 		moderation(violent);
 		await harness.setContentFilterSettings({
