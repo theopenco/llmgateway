@@ -29,6 +29,7 @@
 	"deepseek-v4.1-flash-cyber-vs-qwen4-max",
 	"gemini-4-carbon-vs-deepseek-v4.1-flash-1017-ultrafast",
 	"gemini-4-carbon-vs-gemini-4-neon",
+	"gemini-4-carbon-vs-gemini-helium",
 	"gemini-4-carbon-vs-glm-5.3-prime",
 	"gemini-4-carbon-vs-gpt-6-astra",
 	"gemini-4-carbon-vs-grok-4-7",
