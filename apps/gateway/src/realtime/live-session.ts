@@ -160,6 +160,7 @@ export class LiveProxySession {
 	/** Close code and reason to apply once session.closed has been billed. */
 	private pendingClose: { code: number; reason: string } | null = null;
 	private closeTimer: NodeJS.Timeout | null = null;
+	private gateRunning = false;
 
 	private finalized = false;
 	private clientAlive = true;
@@ -494,8 +495,20 @@ export class LiveProxySession {
 			this.shutdown(pending.code, pending.reason);
 			return;
 		}
-		if (event.type === "session.usage.updated") {
-			await this.enforceLimits();
+		if (event.type === "session.usage.updated" && !this.gateRunning) {
+			// Off the upstream queue, so the account reads never stall audio.
+			this.gateRunning = true;
+			void this.enforceLimits()
+				.catch((error: unknown) => {
+					logger.error(
+						"Live post-billing gate failed; closing session",
+						error as Error,
+					);
+					this.endSession(1011, "internal_error");
+				})
+				.finally(() => {
+					this.gateRunning = false;
+				});
 		}
 	}
 
