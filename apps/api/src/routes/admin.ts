@@ -10225,7 +10225,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				? org.contentFilterTierOverride
 				: contentFilterTierOverride,
 		contentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
-		contentFilterExempt: contentFilterExempt ?? org.contentFilterExempt,
+		contentFilterExempt: contentFilterExempt ?? previous.contentFilterExempt,
 		planExpiresAt: expiresAt?.toISOString() ?? null,
 		planStartedAt: startedAt?.toISOString() ?? null,
 		isTrialActive,
