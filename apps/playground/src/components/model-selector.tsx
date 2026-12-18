@@ -1362,14 +1362,17 @@ export function ModelSelector({
 				}
 				e.preventDefault();
 				e.stopPropagation();
-				// Enter right after typing picks the top match, once the deferred
-				// list has caught up with the query.
-				const index =
-					focusedIndex >= 0
-						? focusedIndex
-						: deferredSearch === searchQuery
-							? 0
-							: -1;
+				// Enter right after typing a search picks the top match, once the
+				// deferred list has caught up with the query. With no search,
+				// Enter without a focused row selects nothing.
+				let index = focusedIndex;
+				if (
+					index < 0 &&
+					searchQuery.trim() !== "" &&
+					deferredSearch === searchQuery
+				) {
+					index = 0;
+				}
 				const entry = filteredEntries[index];
 				if (!entry) {
 					return;
