@@ -5994,7 +5994,11 @@ chat.openapi(completions, async (c) => {
 		throw new HTTPException(503, { message });
 	}
 	const imageSafetyBlocked = imageSafety?.action === "blocked";
-	redactRejectedImages = imageSafetyBlocked;
+	// A scan-only verdict can still be pending (or flagged) when a later
+	// rejection is logged, so those logs never keep the images either.
+	redactRejectedImages =
+		imageSafetyBlocked ||
+		(imageSafetyScan !== null && !imageSafetyScan.blocking);
 	// A follow-up search round repeats the images the first round screened;
 	// they do not go to OpenAI moderation a second time.
 	const imagesCleared =
