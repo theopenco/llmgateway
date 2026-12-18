@@ -62,9 +62,10 @@ export function hasNonStringBodyField(
 		return false;
 	}
 	const record = body as Record<string, unknown>;
-	return fields.some(
-		(field) => record[field] != null && typeof record[field] !== "string",
-	);
+	return fields.some((field) => {
+		const value = record[field];
+		return value !== undefined && value !== null && typeof value !== "string";
+	});
 }
 
 const apiUrl = getApiBaseUrl();
