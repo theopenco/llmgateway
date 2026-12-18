@@ -95,6 +95,19 @@ describe("admin organization content filter tier", () => {
 		expect((await readOrg())?.contentFilterTierOverride).toBeNull();
 	});
 
+	it("sets and clears the content filter exemption", async () => {
+		const res = await manage(cookie, { contentFilterExempt: true });
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({ contentFilterExempt: true });
+		expect((await readOrg())?.contentFilterExempt).toBe(true);
+
+		const unchanged = await manage(cookie, {});
+		expect(await unchanged.json()).toMatchObject({ contentFilterExempt: true });
+
+		await manage(cookie, { contentFilterExempt: false });
+		expect((await readOrg())?.contentFilterExempt).toBe(false);
+	});
+
 	it("rejects a pin outside the ladder", async () => {
 		const res = await manage(cookie, { contentFilterTierOverride: 5 });
 		expect(res.status).toBe(400);
