@@ -49,7 +49,15 @@ const imageVerdictSchema = z.object({
 	index: z.number().int(),
 	verdict: z.enum(["match", "suspected", "clear", "unknown"]),
 	category: z.string().nullish(),
-	score: z.number().nullish(),
+	// A score outside 0-1 is no evidence; it reads as missing.
+	score: z
+		.number()
+		.nullish()
+		.transform((score) =>
+			score !== null && score !== undefined && score >= 0 && score <= 1
+				? score
+				: null,
+		),
 	matchType: z.string().nullish(),
 	signals: z
 		.array(
@@ -319,10 +327,17 @@ async function scan(options: ScanOptions): Promise<ScanResult> {
 			throw new Error("The moderation service blocked without a finding");
 		}
 		// Only a complete all-clear releases the images: every image answered,
-		// none unknown, nothing reported missing.
+		// every verdict for it clear, nothing reported missing.
+		const notClear = new Set(
+			result.images
+				.filter((image) => image.verdict !== "clear")
+				.map((image) => image.index),
+		);
 		const answered = new Set(
 			result.images
-				.filter((image) => image.verdict === "clear")
+				.filter(
+					(image) => image.verdict === "clear" && !notClear.has(image.index),
+				)
 				.map((image) => image.index),
 		);
 		if (

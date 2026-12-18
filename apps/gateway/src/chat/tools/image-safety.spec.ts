@@ -420,6 +420,34 @@ describe("startImageSafetyScan", () => {
 			expect(await scan.imagesCleared()).toBe(false);
 		});
 
+		test("an image is cleared only when every verdict for it is clear", async () => {
+			mockService(() =>
+				Response.json({
+					decision: "allow",
+					images: [
+						{ index: 0, verdict: "clear" },
+						{ index: 0, verdict: "unknown" },
+					],
+					incomplete: false,
+				}),
+			);
+			const scan = start(settings({ failMode: "closed" }))!;
+			expect((await scan.outcome).action).toBe("failed_closed");
+			expect(await scan.imagesCleared()).toBe(false);
+		});
+
+		test("an out-of-range score is no evidence", async () => {
+			mockService(() =>
+				verdict("block", { verdict: "suspected", category: "csam", score: 2 }),
+			);
+			const outcome = await start(settings())!.outcome;
+			// The service's block still holds.
+			expect(outcome.action).toBe("blocked");
+			expect(outcome.images[0]?.score).toBeNull();
+			await waitForPendingWork(10_000);
+			expect((await rows()).cases).toEqual([]);
+		});
+
 		test("a malformed response is a failure", async () => {
 			mockService(() => Response.json({ nope: true }));
 			const outcome = await start(settings())!.outcome;

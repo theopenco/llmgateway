@@ -3138,6 +3138,9 @@ chat.openapi(completions, async (c) => {
 	// the request never reached a provider. Uses _insertLog directly: the local
 	// insertLog wrapper is declared further down and would be in its temporal
 	// dead zone here.
+	// Set once image safety flags the request: later rejections (e.g. a rate
+	// limit) must not log its images either.
+	let redactRejectedImages = false;
 	const logGatewayRejection = async (rejection: {
 		message: string;
 		statusCode: number;
@@ -3160,7 +3163,7 @@ chat.openapi(completions, async (c) => {
 						"llmgateway",
 						requestedModel,
 						requestedProvider,
-						(rejection.redactImages
+						(rejection.redactImages || redactRejectedImages
 							? redactImages(messages as BaseMessage[])
 							: messages) as any[],
 						temperature,
@@ -3181,7 +3184,7 @@ chat.openapi(completions, async (c) => {
 						image_config,
 					),
 					...(logIdOverride ? { id: logIdOverride } : {}),
-					...(rejection.redactImages
+					...(rejection.redactImages || redactRejectedImages
 						? { rawRequest: null, upstreamRequest: null }
 						: {}),
 					apiOrigin,
@@ -5991,6 +5994,7 @@ chat.openapi(completions, async (c) => {
 		throw new HTTPException(503, { message });
 	}
 	const imageSafetyBlocked = imageSafety?.action === "blocked";
+	redactRejectedImages = imageSafetyBlocked;
 	// A follow-up search round repeats the images the first round screened;
 	// they do not go to OpenAI moderation a second time.
 	const imagesCleared =
