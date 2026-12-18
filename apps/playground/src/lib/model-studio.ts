@@ -18,11 +18,27 @@ export interface ModelStudio {
 }
 
 /**
+ * Whether only the gateway's /v1/live/sessions endpoint serves the model
+ * (OpenAI Live). No Lounge surface speaks that protocol yet.
+ */
+function isLiveOnlyModel(model: Pick<ApiModel, "mappings">): boolean {
+	return (
+		model.mappings.length > 0 &&
+		model.mappings.every((mapping) => mapping.realtimeProtocol === "live")
+	);
+}
+
+/**
  * Whether the chat model picker lists the model. Models served by a studio
  * stay listed and open it on selection (getModelStudio).
  */
-export function isChatPickerModel(model: Pick<ApiModel, "output">): boolean {
-	return !NON_CHAT_OUTPUTS.some((output) => model.output?.includes(output));
+export function isChatPickerModel(
+	model: Pick<ApiModel, "output" | "mappings">,
+): boolean {
+	return (
+		!NON_CHAT_OUTPUTS.some((output) => model.output?.includes(output)) &&
+		!isLiveOnlyModel(model)
+	);
 }
 
 /** Group chat is text-only and cannot hand a model off to a studio. */
@@ -37,11 +53,15 @@ export function isGroupChatModel(
 }
 
 /**
- * The studio that serves a model the chat cannot, or null for chat models.
+ * The studio that serves a model the chat cannot, or null for chat models
+ * and for Live models, which no studio serves.
  */
 export function getModelStudio(
 	model: Pick<ApiModel, "id" | "output" | "mappings">,
 ): ModelStudio | null {
+	if (isLiveOnlyModel(model)) {
+		return null;
+	}
 	const id = encodeURIComponent(model.id);
 	if (model.output?.includes("video")) {
 		return {
