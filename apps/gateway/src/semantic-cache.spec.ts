@@ -450,6 +450,27 @@ describe("opt-in semantic response caching", () => {
 		expect((await chat(question, token)).status).toBe(403);
 	});
 
+	test("invalidates receipts and answers when the content filter exemption ends", async () => {
+		await cdb
+			.update(tables.organization)
+			.set({ contentFilterExempt: true })
+			.where(eq(tables.organization.id, "org-id"));
+		const token = await receipt(question);
+		expect((await chat(question, token)).headers.get(statusHeader)).toBe(
+			"MISS",
+		);
+		await cdb
+			.update(tables.organization)
+			.set({ contentFilterExempt: false })
+			.where(eq(tables.organization.id, "org-id"));
+		expect((await chat(question, token)).headers.get(statusHeader)).toBe(
+			"BYPASS",
+		);
+		expect(
+			(await chat(question, await receipt(question))).headers.get(statusHeader),
+		).toBe("MISS");
+	});
+
 	test("keeps exact cache entries and semantic entries separate and honors no-cache in both directions", async () => {
 		vi.stubEnv("NODE_ENV", "development");
 		const token = await receipt(question);

@@ -85,6 +85,7 @@ export function semanticCacheScope({
 			organization.providerAccessRestriction,
 			organization.contentFilterTierOverride,
 			organization.contentFilterLogOnly,
+			organization.contentFilterExempt,
 			getActiveCompliancePolicy(organization, apiKey),
 			iamRules,
 			contentFilterSettings,
