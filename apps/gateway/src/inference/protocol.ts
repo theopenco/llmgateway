@@ -144,7 +144,10 @@ async function forwardResponse(
 		pending += decoder.decode();
 		if (stream) {
 			await send(
-				doneSeen && !pending.trim()
+				doneSeen &&
+					pending
+						.split("\n")
+						.every((line) => line.startsWith(":") || !line.trim())
 					? { type: "end" }
 					: { type: "error", code: "incomplete_stream" },
 			);

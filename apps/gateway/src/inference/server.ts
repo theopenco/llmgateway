@@ -295,9 +295,12 @@ class InferenceSession {
 			return;
 		}
 		this.seen.add(id);
+		const active = [...this.requests.values()].filter(
+			({ controller }) => !controller.signal.aborted,
+		);
 		if (
 			this.draining ||
-			this.requests.size >= MAX_INFLIGHT ||
+			active.length >= MAX_INFLIGHT ||
 			outstandingDispatches >= MAX_DISPATCHES
 		) {
 			void this.send({

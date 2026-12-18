@@ -656,6 +656,28 @@ describe("ordinary inference over WebSocket", () => {
 		15000,
 	);
 
+	test.each([
+		[": ping\n", "end"],
+		[": ping\n: heartbeat\r\n", "end"],
+		[": ping\ndata: unfinished", "error"],
+	])("handles SSE text after [DONE]: %j", async (tail, type) => {
+		attachGatewayWebSockets(server, { realtime: false, inference });
+		const socket = await connect();
+		vi.spyOn(app, "request").mockResolvedValueOnce(
+			new Response(`data: [DONE]\n\n${tail}`, {
+				headers: { "content-type": "text/event-stream" },
+			}),
+		);
+		socket.send(chat("stream", "Stream", true));
+		expect(await socket.receive()).toMatchObject({ type: "start" });
+		expect(await socket.receive()).toMatchObject({ data: "[DONE]" });
+		expect(await socket.receive()).toEqual(
+			type === "end"
+				? { type, id: "stream" }
+				: { type, id: "stream", code: "incomplete_stream" },
+		);
+	});
+
 	test("preserves fragmented UTF-8 and multiline SSE boundaries, not private headers", async () => {
 		attachGatewayWebSockets(server, { realtime: false, inference });
 		const socket = await connect();
@@ -694,6 +716,41 @@ describe("ordinary inference over WebSocket", () => {
 		});
 		expect(await socket.receive()).toMatchObject({ data: "[DONE]" });
 		expect(await socket.receive()).toEqual({ type: "end", id: "split" });
+	});
+
+	test("admits a replacement in the same socket read as a cancellation", async () => {
+		attachGatewayWebSockets(server, { realtime: false, inference });
+		const listeners = vi.spyOn(WebSocket.prototype, "on");
+		const socket = await connect();
+		const peer = listeners.mock.contexts.find(
+			(ws): ws is WebSocket => ws instanceof WebSocket && ws !== socket.client,
+		)!;
+		vi.spyOn(app, "request").mockImplementation(() =>
+			Response.json({ ok: true }),
+		);
+		for (const frame of [
+			chat("a"),
+			chat("b"),
+			chat("c"),
+			chat("d"),
+			{ type: "cancel", id: "a" },
+			chat("e"),
+		]) {
+			peer.emit("message", Buffer.from(JSON.stringify(frame)), false);
+		}
+		expect(await socket.receive()).toEqual({
+			type: "error",
+			id: "a",
+			code: "canceled",
+		});
+		const replies = await Promise.all(
+			Array.from({ length: 4 }, () => socket.receive()),
+		);
+		for (const id of ["b", "c", "d", "e"]) {
+			expect(replies).toContainEqual(
+				expect.objectContaining({ id, status: 200 }),
+			);
+		}
 	});
 
 	test("sheds excessive concurrency without queueing or corrupting admitted replies", async () => {
