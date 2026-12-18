@@ -271,6 +271,23 @@ describe("startImageSafetyScan", () => {
 		});
 	});
 
+	test("scan-only mode never waits for the scan to clear images", async () => {
+		let answer: (() => void) | undefined;
+		mockService(
+			async () =>
+				await new Promise<Response>((resolve) => {
+					answer = () => resolve(verdict("allow", { verdict: "clear" }));
+				}),
+		);
+		const scan = start(settings({ enforce: false }))!;
+		// Still pending: the images are withheld, without waiting.
+		expect(await scan.imagesCleared()).toBe(false);
+		await vi.waitFor(() => expect(answer).toBeDefined());
+		answer!();
+		expect((await scan.outcome).action).toBe("passed");
+		expect(await scan.imagesCleared()).toBe(true);
+	});
+
 	test("sends only hashes when image bytes are off", async () => {
 		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
 		await start(settings({ sendImages: false }))!.outcome;

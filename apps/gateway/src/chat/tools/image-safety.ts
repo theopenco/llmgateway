@@ -182,8 +182,10 @@ async function hashImage(
 }
 
 async function resolveTier(organization: TieredContentFilterOrg) {
+	// Either pin decides the tier without spend; no lookup to wait on.
 	const lifetimeSpend =
-		organization.contentFilterTierOverride !== null
+		organization.contentFilterTierOverride !== null ||
+		organization.trustTierOverride !== null
 			? 0
 			: await getOrganizationLifetimeSpend(organization.id);
 	return getOrgContentFilterTier(organization, lifetimeSpend);
@@ -418,12 +420,27 @@ export function startImageSafetyScan(options: {
 			return result;
 		}),
 	);
+	// Scan-only mode never holds the request for the scan: images it has
+	// not cleared yet stay out of OpenAI moderation.
+	let settled: ImageSafetyOutcome | null = null;
+	void outcome.then(
+		(result) => {
+			settled = result;
+		},
+		(error: unknown) => {
+			logger.error("Image safety scan rejected", toError(error), {
+				requestId: options.context.requestId,
+			});
+		},
+	);
 	return {
 		blocking: imageSafety.enforce,
 		outcome,
 		// Only a completed scan clears images; a failed one never sends them on
 		// to OpenAI moderation.
-		imagesCleared: async () => (await outcome).action === "passed",
+		imagesCleared: imageSafety.enforce
+			? async () => (await outcome).action === "passed"
+			: async () => await Promise.resolve(settled?.action === "passed"),
 	};
 }
 
@@ -555,6 +572,7 @@ function recordImageSafetyFinding(
 				messages: options.preserveMessages ?? options.messages,
 				// The bytes that were screened, not a second download.
 				preloadedImages: result.screened,
+				priorityImageIndices: flagged.map((image) => image.index),
 				context,
 				origin,
 				groups: ["csam"],

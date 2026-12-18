@@ -576,8 +576,9 @@ export function ContentFilterSettingsForm({
 				<div className="space-y-0.5">
 					<Label htmlFor={fieldId("enabled")}>Moderate sampled requests</Label>
 					<p className="text-xs text-muted-foreground">
-						Master switch. Off means no moderation calls and no evaluations are
-						recorded, whatever the provider list says.
+						Master switch for sampled moderation. Off means no moderation calls
+						and no evaluations are recorded, whatever the provider list says.
+						Image screening has its own switch below.
 					</p>
 				</div>
 			</div>

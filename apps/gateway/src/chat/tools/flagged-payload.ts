@@ -432,13 +432,14 @@ export async function loadImageBytes(
 			mimeType: image.mimeType,
 		};
 	}
-	// Data URLs are decoded in place; remote URLs go through the SSRF guard.
+	// Data URLs are decoded in place, with no network signal (a stalled
+	// remote image must not fail them); remote URLs go through the SSRF guard.
 	const { data, mimeType } = await processImageUrl(
 		image.url,
 		process.env.NODE_ENV === "production",
 		20,
 		null,
-		signal,
+		image.url.startsWith("data:") ? undefined : signal,
 	);
 	return { bytes: Buffer.from(data, "base64"), mimeType };
 }
@@ -492,14 +493,19 @@ export async function hashFlaggedImages(
 	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
 	hash = true,
 	preloaded?: Map<string, { bytes: Buffer; mimeType?: string }>,
+	priority: readonly number[] = [],
 ): Promise<{
 	hashes: FlaggedPayloadImageHash[];
 	images: FlaggedPayloadImages["images"];
 }> {
-	// Newest first, like the payload itself: the latest turn raised the flag.
-	const requestImages = listRequestImages(messages)
-		.reverse()
-		.slice(0, MAX_FLAGGED_PAYLOAD_IMAGES);
+	// Images that caused the finding first, then newest first, like the
+	// payload itself: the latest turn raised the flag.
+	const first = new Set(priority);
+	const newest = listRequestImages(messages).reverse();
+	const requestImages = [
+		...newest.filter((image) => first.has(image.index)),
+		...newest.filter((image) => !first.has(image.index)),
+	].slice(0, MAX_FLAGGED_PAYLOAD_IMAGES);
 	const result = await withImageHashingSlot(
 		keepBytes,
 		async () =>
@@ -750,6 +756,8 @@ export interface StoreFlaggedPayloadOptions {
 	keepImages?: boolean;
 	/** Remote images already downloaded, by URL; used instead of a refetch. */
 	preloadedImages?: Map<string, { bytes: Buffer; mimeType?: string }>;
+	/** Image indices that caused the finding; kept before the newest others. */
+	priorityImageIndices?: readonly number[];
 	now?: Date;
 }
 
@@ -771,6 +779,7 @@ export async function storeFlaggedPayload(
 					context,
 					hashPayloadImages,
 					options.preloadedImages,
+					options.priorityImageIndices,
 				)
 			: { hashes: [], images: [] };
 	await db.insert(tables.contentFilterFlaggedPayload).values({

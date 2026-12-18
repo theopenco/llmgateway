@@ -3144,6 +3144,8 @@ chat.openapi(completions, async (c) => {
 		statusText: string;
 		cause: string;
 		responseText?: string;
+		/** Drop the request's images from the log (unscreened images). */
+		redactImages?: boolean;
 	}) => {
 		try {
 			await _insertLog(
@@ -3158,7 +3160,9 @@ chat.openapi(completions, async (c) => {
 						"llmgateway",
 						requestedModel,
 						requestedProvider,
-						messages as any[],
+						(rejection.redactImages
+							? redactImages(messages as BaseMessage[])
+							: messages) as any[],
 						temperature,
 						max_tokens,
 						top_p,
@@ -3177,6 +3181,9 @@ chat.openapi(completions, async (c) => {
 						image_config,
 					),
 					...(logIdOverride ? { id: logIdOverride } : {}),
+					...(rejection.redactImages
+						? { rawRequest: null, upstreamRequest: null }
+						: {}),
 					apiOrigin,
 					sessionId: sessionId ?? null,
 					content: null,
@@ -5978,6 +5985,8 @@ chat.openapi(completions, async (c) => {
 			statusText: "Service Unavailable",
 			cause: "image_safety_unavailable",
 			responseText: JSON.stringify({ message }),
+			// The images could not be screened: they stay out of the log.
+			redactImages: true,
 		});
 		throw new HTTPException(503, { message });
 	}
