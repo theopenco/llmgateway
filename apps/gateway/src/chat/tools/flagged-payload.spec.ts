@@ -15,6 +15,7 @@ import {
 	buildFlaggedPayload,
 	detectMinorSignal,
 	getPreservedFlaggedGroups,
+	hashFlaggedImages,
 	preserveFlaggedContentFilterPayload,
 	storeFlaggedPayload,
 } from "./flagged-payload.js";
@@ -558,6 +559,45 @@ async function imageMessages(): Promise<BaseMessage[]> {
 		},
 	];
 }
+
+describe("hashFlaggedImages", () => {
+	test("keeps the images that caused a finding before newer ones", async () => {
+		const png = await ringsPng();
+		const messages: BaseMessage[] = [
+			{
+				role: "user",
+				content: Array.from({ length: 10 }, () => ({
+					type: "image_url" as const,
+					image_url: { url: `data:image/png;base64,${png}` },
+				})),
+			},
+		];
+		const context = { requestId: "priority", organizationId: "flagged-org" };
+		const newest = await hashFlaggedImages(messages, true, context, false);
+		expect(newest.images.map((image) => image.index)).not.toContain(0);
+		const matched = await hashFlaggedImages(
+			messages,
+			true,
+			context,
+			false,
+			undefined,
+			[0],
+		);
+		expect(matched.images[0]?.index).toBe(0);
+		expect(matched.images).toHaveLength(8);
+	});
+
+	test("hashes a data URL next to a remote image that fails", async () => {
+		const messages = await imageMessages();
+		const { hashes } = await hashFlaggedImages(
+			messages,
+			false,
+			{ requestId: "data-url", organizationId: "flagged-org" },
+			true,
+		);
+		expect(hashes.find((entry) => entry.index === 0)?.sha256).toHaveLength(64);
+	});
+});
 
 function check(
 	overrides: Partial<ContentFilterCheckResult>,

@@ -196,6 +196,7 @@ import {
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
 	euContentFilterSettingsInputSchema,
+	imageSafetySettingsSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
@@ -6699,6 +6700,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
+		imageSafety: imageSafetySettingsSchema,
 		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
 			z.object({
@@ -6751,6 +6753,7 @@ const updateContentFilterSettingsRoute = createRoute({
 							.max(1)
 							.optional(),
 						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
+						imageSafety: imageSafetySettingsSchema.optional(),
 						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
 					}),
 				},
@@ -6790,6 +6793,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		childSafetyReview: settings.childSafetyReview,
+		imageSafety: settings.imageSafety,
 		lowTrustSexualImages: settings.lowTrustSexualImages,
 		providers: listContentFilterProviders(settings),
 	};
@@ -6822,6 +6826,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
+		imageSafety: input.imageSafety ?? stored.imageSafety,
 		lowTrustSexualImages:
 			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
 	});

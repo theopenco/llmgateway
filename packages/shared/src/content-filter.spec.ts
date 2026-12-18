@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import { defaultChildSafetyReviewSettings } from "./child-safety-review.js";
 import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
@@ -40,6 +41,7 @@ describe("parseContentFilterSettings", () => {
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
@@ -79,6 +81,7 @@ describe("parseContentFilterSettings", () => {
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});

@@ -330,47 +330,99 @@ function describeMessage(message: BaseMessage): FlaggedPayloadMessage {
 
 /** Images in the request as sent, including messages dropped to fit the cap. */
 function countImages(messages: BaseMessage[]): number {
-	let count = 0;
-	for (const message of messages) {
-		if (Array.isArray(message.content)) {
-			count += message.content.filter(
-				(part) => part.type === "image_url" || part.type === "image",
-			).length;
-		}
-	}
-	return count;
+	return listRequestImages(messages).length;
 }
 
 // Remote images of a preserved request are fetched again, detached from it.
 const IMAGE_FETCH_TIMEOUT_MS = 15_000;
 
-type RequestImage =
+export type RequestImage =
 	| { index: number; url: string }
 	| { index: number; base64: string; mimeType: string };
 
-/** Top-level image parts of the request, in message order. */
-function listRequestImages(messages: BaseMessage[]): RequestImage[] {
+const MAX_NATIVE_BLOCK_DEPTH = 8;
+
+/**
+ * An Anthropic image block (`{ type: "image", source }`) with a base64 or
+ * URL source, as carried in a message's `anthropic_native_blocks`.
+ */
+export function nativeImageSource(
+	value: unknown,
+): { url: string } | { base64: string; mimeType: string } | null {
+	if (!isRecord(value) || value.type !== "image" || !isRecord(value.source)) {
+		return null;
+	}
+	const source = value.source;
+	if (source.type === "url" && typeof source.url === "string") {
+		return { url: source.url };
+	}
+	if (source.type === "base64" && typeof source.data === "string") {
+		return {
+			base64: source.data,
+			mimeType:
+				typeof source.media_type === "string"
+					? source.media_type
+					: "application/octet-stream",
+		};
+	}
+	return null;
+}
+
+function collectNativeImages(
+	value: unknown,
+	images: RequestImage[],
+	depth = 0,
+): void {
+	if (depth > MAX_NATIVE_BLOCK_DEPTH) {
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const entry of value) {
+			collectNativeImages(entry, images, depth + 1);
+		}
+		return;
+	}
+	const source = nativeImageSource(value);
+	if (source) {
+		images.push({ index: images.length, ...source });
+		return;
+	}
+	if (isRecord(value)) {
+		for (const entry of Object.values(value)) {
+			collectNativeImages(entry, images, depth + 1);
+		}
+	}
+}
+
+/**
+ * Image parts of the request, in message order, including images inside a
+ * message's Anthropic native blocks (e.g. a tool result), which reach an
+ * Anthropic upstream as sent.
+ */
+export function listRequestImages(messages: BaseMessage[]): RequestImage[] {
 	const images: RequestImage[] = [];
 	for (const message of messages) {
-		if (!Array.isArray(message.content)) {
-			continue;
-		}
-		for (const part of message.content) {
-			if (part.type === "image_url") {
-				images.push({ index: images.length, url: part.image_url.url });
-			} else if (part.type === "image") {
-				images.push({
-					index: images.length,
-					base64: part.source.data,
-					mimeType: part.source.media_type,
-				});
+		if (Array.isArray(message.content)) {
+			for (const part of message.content) {
+				if (part.type === "image_url") {
+					images.push({ index: images.length, url: part.image_url.url });
+				} else if (part.type === "image") {
+					images.push({
+						index: images.length,
+						base64: part.source.data,
+						mimeType: part.source.media_type,
+					});
+				}
 			}
+		}
+		if (message.anthropic_native_blocks?.length) {
+			collectNativeImages(message.anthropic_native_blocks, images);
 		}
 	}
 	return images;
 }
 
-async function loadImageBytes(
+export async function loadImageBytes(
 	image: RequestImage,
 	signal: AbortSignal,
 ): Promise<{ bytes: Buffer; mimeType?: string }> {
@@ -440,14 +492,20 @@ export async function hashFlaggedImages(
 	keepBytes: boolean,
 	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
 	hash = true,
+	preloaded?: Map<string, { bytes: Buffer; mimeType?: string }>,
+	priority: readonly number[] = [],
 ): Promise<{
 	hashes: FlaggedPayloadImageHash[];
 	images: FlaggedPayloadImages["images"];
 }> {
-	// Newest first, like the payload itself: the latest turn raised the flag.
-	const requestImages = listRequestImages(messages)
-		.reverse()
-		.slice(0, MAX_FLAGGED_PAYLOAD_IMAGES);
+	// Images that caused the finding first, then newest first, like the
+	// payload itself: the latest turn raised the flag.
+	const first = new Set(priority);
+	const newest = listRequestImages(messages).reverse();
+	const requestImages = [
+		...newest.filter((image) => first.has(image.index)),
+		...newest.filter((image) => !first.has(image.index)),
+	].slice(0, MAX_FLAGGED_PAYLOAD_IMAGES);
 	const result = await withImageHashingSlot(
 		keepBytes,
 		async () =>
@@ -457,6 +515,7 @@ export async function hashFlaggedImages(
 				hash,
 				context,
 				AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
+				preloaded,
 			),
 	);
 	if (result) {
@@ -488,6 +547,7 @@ async function hashImages(
 	hash: boolean,
 	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
 	signal: AbortSignal,
+	preloaded?: Map<string, { bytes: Buffer; mimeType?: string }>,
 ): Promise<{
 	hashes: FlaggedPayloadImageHash[];
 	images: FlaggedPayloadImages["images"];
@@ -506,7 +566,9 @@ async function hashImages(
 		hashes.push(entry);
 		let loaded: { bytes: Buffer; mimeType?: string };
 		try {
-			loaded = await loadImageBytes(image, signal);
+			loaded =
+				("url" in image ? preloaded?.get(image.url) : undefined) ??
+				(await loadImageBytes(image, signal));
 		} catch (error) {
 			entry.error = "fetch_failed";
 			logger.warn("Flagged payload image fetch failed", {
@@ -671,14 +733,31 @@ export function buildFlaggedPayload(
 }
 
 export interface StoreFlaggedPayloadOptions {
-	plan: TieredContentFilterPlan;
-	evaluation: GatewayContentFilterEvaluation;
+	/** What flagged it: a tiered plan, or another detector in its shape. */
+	plan: Pick<
+		TieredContentFilterPlan,
+		"provider" | "tier" | "level" | "hashFlaggedPayloadImages"
+	> & {
+		classifier: string;
+	};
+	evaluation: Pick<
+		GatewayContentFilterEvaluation,
+		| "action"
+		| "matchedCategories"
+		| "categoryScores"
+		| "matchedInputTypes"
+		| "categoryInputTypes"
+	>;
 	messages: BaseMessage[];
 	context: GatewayContentFilterContext;
 	origin: FlaggedPayloadOrigin;
 	groups: ContentFilterBlockGroup[];
 	/** Keep the image bytes, encrypted, not only their hashes. */
 	keepImages?: boolean;
+	/** Remote images already downloaded, by URL; used instead of a refetch. */
+	preloadedImages?: Map<string, { bytes: Buffer; mimeType?: string }>;
+	/** Image indices that caused the finding; kept before the newest others. */
+	priorityImageIndices?: readonly number[];
 	now?: Date;
 }
 
@@ -699,6 +778,8 @@ export async function storeFlaggedPayload(
 					keepImages,
 					context,
 					hashPayloadImages,
+					options.preloadedImages,
+					options.priorityImageIndices,
 				)
 			: { hashes: [], images: [] };
 	await db.insert(tables.contentFilterFlaggedPayload).values({
@@ -752,7 +833,12 @@ export async function storeFlaggedPayload(
  * shutdown); a failure is logged and never affects the response.
  */
 export function preserveFlaggedContentFilterPayload(
-	options: Omit<StoreFlaggedPayloadOptions, "groups" | "keepImages"> & {
+	options: Omit<
+		StoreFlaggedPayloadOptions,
+		"plan" | "evaluation" | "groups" | "keepImages"
+	> & {
+		plan: TieredContentFilterPlan;
+		evaluation: GatewayContentFilterEvaluation;
 		/** Every classifier result of the request, shadows included. */
 		checks: readonly ContentFilterCheckResult[];
 	},

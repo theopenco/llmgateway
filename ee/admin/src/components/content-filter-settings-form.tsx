@@ -4,6 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import {
+	DEFAULT_IMAGE_SAFETY,
+	ImageSafetySettingsFields,
+	type ImageSafetySettings,
+} from "@/components/image-safety-settings-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -212,6 +217,7 @@ interface ContentFilterSettingsFormProps {
 		preserveImagesMinorsThreshold: number;
 		hashFlaggedPayloadImages: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
+		imageSafety: ImageSafetySettings;
 		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
 	};
@@ -289,6 +295,9 @@ export function ContentFilterSettingsForm({
 	);
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
+	);
+	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
+		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
 	);
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,
@@ -427,6 +436,24 @@ export function ContentFilterSettingsForm({
 			setValidationError("Image minor-signal threshold must be 0.5 to 1.");
 			return;
 		}
+		const timeoutValid =
+			Number.isInteger(imageSafety.timeoutMs) &&
+			imageSafety.timeoutMs >= 200 &&
+			imageSafety.timeoutMs <= 10_000;
+		// A disabled field keeps the stored value instead of failing validation.
+		const timeoutEditable =
+			imageSafety.enabled && (!eu || imageSafety.allowInEu);
+		if (!timeoutValid && timeoutEditable) {
+			mutation.reset();
+			setValidationError("Image safety timeout must be 200 to 10000 ms.");
+			return;
+		}
+		const savedImageSafety = timeoutValid
+			? imageSafety
+			: {
+					...imageSafety,
+					timeoutMs: (settings.imageSafety ?? DEFAULT_IMAGE_SAFETY).timeoutMs,
+				};
 		const childSafetyNumbers = {} as Record<ChildSafetyNumberField, number>;
 		for (const field of CHILD_SAFETY_FIELDS) {
 			const raw = childSafetyValues[field.key];
@@ -479,6 +506,7 @@ export function ContentFilterSettingsForm({
 			moderateEmbeddings,
 			blockGroups: limitGroups ? blockGroups : null,
 			providerIds,
+			imageSafety: savedImageSafety,
 		};
 		const options = {
 			onSuccess: () => {
@@ -548,8 +576,9 @@ export function ContentFilterSettingsForm({
 				<div className="space-y-0.5">
 					<Label htmlFor={fieldId("enabled")}>Moderate sampled requests</Label>
 					<p className="text-xs text-muted-foreground">
-						Master switch. Off means no moderation calls and no evaluations are
-						recorded, whatever the provider list says.
+						Master switch for sampled moderation. Off means no moderation calls
+						and no evaluations are recorded, whatever the provider list says.
+						Image screening has its own switch below.
 					</p>
 				</div>
 			</div>
@@ -1292,6 +1321,17 @@ export function ContentFilterSettingsForm({
 					Ignored while blocking is on for everyone.
 				</p>
 			</div>
+
+			<ImageSafetySettingsFields
+				value={imageSafety}
+				onChange={(value) => {
+					setSaved(false);
+					setImageSafety(value);
+				}}
+				disabled={pending || readOnly}
+				eu={eu}
+				fieldId={fieldId}
+			/>
 
 			<div className="flex items-center gap-3">
 				{!readOnly && (

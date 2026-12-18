@@ -10,6 +10,7 @@ import { createTestUser, deleteAll } from "@/testing.js";
 import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	defaultChildSafetyReviewSettings,
 	defaultLowTrustSexualImagesSettings,
 	EU_CONTENT_FILTER_SETTING_ID,
@@ -123,6 +124,7 @@ describe("admin content filter settings", () => {
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
@@ -155,6 +157,14 @@ describe("admin content filter settings", () => {
 			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.6,
 		});
+		const imageSafety = {
+			...DEFAULT_IMAGE_SAFETY_SETTINGS,
+			enabled: true,
+			failMode: "closed_low_trust",
+		};
+		expect((await save({ imageSafety })).status).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect((await getContentFilterSettings()).imageSafety).toEqual(imageSafety);
 		// Floored like the child-safety thresholds.
 		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
 			400,
