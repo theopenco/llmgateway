@@ -208,6 +208,9 @@ interface ContentFilterSettingsFormProps {
 		preserveFlaggedPayloads: boolean;
 		preserveFlaggedPayloadsEnterprise: boolean;
 		preserveFlaggedGroups: BlockGroup[];
+		preserveFlaggedImages: boolean;
+		preserveImagesMinorsThreshold: number;
+		hashFlaggedPayloadImages: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
 		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
@@ -277,6 +280,15 @@ export function ContentFilterSettingsForm({
 	);
 	const [preserveGroups, setPreserveGroups] = useState<BlockGroup[]>(
 		settings.preserveFlaggedGroups,
+	);
+	const [preserveImages, setPreserveImages] = useState(
+		settings.preserveFlaggedImages,
+	);
+	const [hashImages, setHashImages] = useState(
+		settings.hashFlaggedPayloadImages,
+	);
+	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
+		String(settings.preserveImagesMinorsThreshold),
 	);
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,
@@ -399,6 +411,22 @@ export function ContentFilterSettingsForm({
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
+		// A disabled field is left out of the save, so the API keeps the stored
+		// value instead of failing validation or overwriting it.
+		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
+		const preserveImagesMinorsThreshold = Number(imagesMinorsThreshold);
+		if (
+			!eu &&
+			imagesThresholdEditable &&
+			(imagesMinorsThreshold.trim() === "" ||
+				!Number.isFinite(preserveImagesMinorsThreshold) ||
+				preserveImagesMinorsThreshold < 0.5 ||
+				preserveImagesMinorsThreshold > 1)
+		) {
+			mutation.reset();
+			setValidationError("Image minor-signal threshold must be 0.5 to 1.");
+			return;
+		}
 		const childSafetyNumbers = {} as Record<ChildSafetyNumberField, number>;
 		for (const field of CHILD_SAFETY_FIELDS) {
 			const raw = childSafetyValues[field.key];
@@ -477,6 +505,19 @@ export function ContentFilterSettingsForm({
 					preserveFlaggedPayloadsEnterprise:
 						preserveFlaggedPayloads && preserveEnterprise,
 					preserveFlaggedGroups: preserveGroups,
+					// Sent only when this form changed them, so a save of unrelated
+					// settings never overwrites another admin's newer values.
+					...(preserveImages !== settings.preserveFlaggedImages
+						? { preserveFlaggedImages: preserveImages }
+						: {}),
+					...(hashImages !== settings.hashFlaggedPayloadImages
+						? { hashFlaggedPayloadImages: hashImages }
+						: {}),
+					...(imagesThresholdEditable &&
+					preserveImagesMinorsThreshold !==
+						settings.preserveImagesMinorsThreshold
+						? { preserveImagesMinorsThreshold }
+						: {}),
 					childSafetyReview: {
 						enabled: childSafetyEnabled,
 						autoSuspend: childSafetyAutoSuspend,
@@ -699,6 +740,80 @@ export function ContentFilterSettingsForm({
 								{BLOCK_GROUP_LABELS[group]}
 							</label>
 						))}
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-preserve-images"
+							checked={preserveFlaggedPayloads && preserveImages}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setPreserveImages(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-preserve-images">
+								Keep images on a minor signal
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. A request with images where any classifier,
+								shadows included, raises a minor signal is preserved with its
+								images, encrypted (up to 10 MiB).
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-hash-images"
+							checked={preserveFlaggedPayloads && hashImages}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setHashImages(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-hash-images">
+								Hash preserved images
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Preserved requests record SHA-256 and PDQ hashes
+								of their images, which fetches and decodes each image. Off, no
+								image is hashed or decoded.
+							</p>
+						</div>
+					</div>
+
+					<div className="space-y-2 pl-12">
+						<Label htmlFor="content-filter-images-minors-threshold">
+							Minor-signal score
+						</Label>
+						<Input
+							id="content-filter-images-minors-threshold"
+							type="number"
+							min="0.5"
+							max="1"
+							step="any"
+							className="w-32"
+							value={imagesMinorsThreshold}
+							disabled={
+								pending ||
+								readOnly ||
+								!preserveFlaggedPayloads ||
+								!preserveImages
+							}
+							onChange={(event) => {
+								setSaved(false);
+								setImagesMinorsThreshold(event.target.value);
+							}}
+						/>
+						<p className="text-xs text-muted-foreground">
+							OpenAI &quot;sexual/minors&quot; score, on any input, that counts
+							as a minor signal. An internal classifier child-safety rule, or
+							its minor flag with a sexual rule, always does.
+						</p>
 					</div>
 
 					<div className="flex items-center gap-3">

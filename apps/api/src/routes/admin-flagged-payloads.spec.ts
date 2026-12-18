@@ -5,7 +5,10 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import { getFlaggedPayloadExpiry } from "@llmgateway/shared/flagged-payload";
-import { encryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto";
+import {
+	encryptFlaggedPayload,
+	encryptFlaggedPayloadImages,
+} from "@llmgateway/shared/flagged-payload-crypto";
 
 const ORG_ID = "flagged-payload-org";
 const ROW_ID = "flagged-payload-row";
@@ -165,6 +168,56 @@ describe("admin flagged payloads", () => {
 
 	test("returns 404 for an unknown payload", async () => {
 		expect((await request(`${BASE}/missing`)).status).toBe(404);
+	});
+
+	test("returns a kept image on its own audited request", async () => {
+		const data = Buffer.from("not really an image").toString("base64");
+		await db
+			.update(tables.contentFilterFlaggedPayload)
+			.set({
+				imageCount: 1,
+				imageHashes: [{ index: 0, sha256: "ab", pdq: "cd", stored: true }],
+				imagesCiphertext: encryptFlaggedPayloadImages(
+					JSON.stringify({
+						version: 1,
+						images: [{ index: 0, mimeType: "image/png", data }],
+					}),
+					ROW_ID,
+					ORG_ID,
+				),
+			})
+			.where(eq(tables.contentFilterFlaggedPayload.id, ROW_ID));
+
+		const view = await (await request(`${BASE}/${ROW_ID}`)).json();
+		expect(view.item).toMatchObject({
+			imagesStored: true,
+			imageHashes: [{ index: 0, sha256: "ab", pdq: "cd", stored: true }],
+		});
+		expect(JSON.stringify(view).includes(data)).toBe(false);
+
+		const res = await request(`${BASE}/${ROW_ID}/images/0`);
+		expect(res.status).toBe(200);
+		expect(res.headers.get("cache-control")).toBe("no-store");
+		expect(await res.json()).toEqual({
+			index: 0,
+			mimeType: "image/png",
+			data,
+		});
+		expect((await request(`${BASE}/${ROW_ID}/images/1`)).status).toBe(404);
+		const imageViews = (await platformAudit()).filter(
+			(entry) => entry.action === "content_filter_flagged_payload.view_image",
+		);
+		expect(imageViews).toHaveLength(2);
+		expect(imageViews[0]).toMatchObject({
+			resourceId: ROW_ID,
+			metadata: { organizationId: ORG_ID, imageIndex: 0 },
+		});
+	});
+
+	test("returns 404 for images of a payload that kept none", async () => {
+		const view = await (await request(`${BASE}/${ROW_ID}`)).json();
+		expect(view.item).toMatchObject({ imagesStored: false, imageHashes: null });
+		expect((await request(`${BASE}/${ROW_ID}/images/0`)).status).toBe(404);
 	});
 
 	test("marking reported holds the payload for a year from the first report", async () => {

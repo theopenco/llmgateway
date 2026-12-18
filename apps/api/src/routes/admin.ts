@@ -190,6 +190,7 @@ import {
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
+	CHILD_SAFETY_MIN_THRESHOLD,
 	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
@@ -6694,6 +6695,9 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
+		preserveFlaggedImages: z.boolean(),
+		preserveImagesMinorsThreshold: z.number(),
+		hashFlaggedPayloadImages: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
@@ -6739,6 +6743,13 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
+						preserveFlaggedImages: z.boolean().optional(),
+						hashFlaggedPayloadImages: z.boolean().optional(),
+						preserveImagesMinorsThreshold: z
+							.number()
+							.min(CHILD_SAFETY_MIN_THRESHOLD)
+							.max(1)
+							.optional(),
 						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
 						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
 					}),
@@ -6775,6 +6786,9 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
+		preserveFlaggedImages: settings.preserveFlaggedImages,
+		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		childSafetyReview: settings.childSafetyReview,
 		lowTrustSexualImages: settings.lowTrustSexualImages,
 		providers: listContentFilterProviders(settings),
@@ -6800,6 +6814,13 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			stored.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
+		preserveFlaggedImages:
+			input.preserveFlaggedImages ?? stored.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			input.preserveImagesMinorsThreshold ??
+			stored.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages:
+			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		lowTrustSexualImages:
 			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,

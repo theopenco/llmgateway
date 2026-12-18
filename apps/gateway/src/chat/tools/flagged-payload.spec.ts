@@ -1,20 +1,32 @@
 import { createHash } from "node:crypto";
 
+import sharp from "sharp";
 import { afterEach, describe, expect, test } from "vitest";
 
+import { waitForPendingWork } from "@/lib/pending-work.js";
+
 import { db, eq, tables } from "@llmgateway/db";
-import { decryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto";
+import {
+	decryptFlaggedPayload,
+	decryptFlaggedPayloadImages,
+} from "@llmgateway/shared/flagged-payload-crypto";
 
 import {
 	buildFlaggedPayload,
+	detectMinorSignal,
 	getPreservedFlaggedGroups,
+	preserveFlaggedContentFilterPayload,
 	storeFlaggedPayload,
 } from "./flagged-payload.js";
 
+import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { TieredContentFilterPlan } from "./tiered-content-filter.js";
 import type { GatewayContentFilterEvaluation } from "@llmgateway/db";
 import type { BaseMessage } from "@llmgateway/models";
-import type { FlaggedPayload } from "@llmgateway/shared/flagged-payload";
+import type {
+	FlaggedPayload,
+	FlaggedPayloadImages,
+} from "@llmgateway/shared/flagged-payload";
 
 const plan: TieredContentFilterPlan = {
 	provider: "openai",
@@ -31,6 +43,9 @@ const plan: TieredContentFilterPlan = {
 	csamScoreThreshold: 0.01,
 	preserveFlaggedPayloads: true,
 	preserveFlaggedGroups: ["csam", "sexual"],
+	preserveFlaggedImages: true,
+	preserveImagesMinorsThreshold: 0.9,
+	hashFlaggedPayloadImages: true,
 };
 
 function evaluation(
@@ -491,5 +506,299 @@ describe("storeFlaggedPayload", () => {
 		expect(payload.messages).toEqual([
 			{ role: "user", content: "the flagged prompt" },
 		]);
+	});
+});
+
+// A synthetic test pattern; its PDQ comes from Meta's reference implementation.
+const RINGS_PDQ =
+	"8ec168366fc35dc2cf96ae496fb6f049f996b249ae194936b84945b601698eb8";
+
+async function ringsPng(): Promise<string> {
+	const width = 200;
+	const height = 150;
+	const pixels = Buffer.alloc(width * height * 3);
+	for (let y = 0; y < height; y++) {
+		const row = y * width;
+		for (let x = 0; x < width; x++) {
+			const wave = 127 * Math.sin(Math.hypot(x - 100, y - 75) / 6);
+			const v = (128 + wave) | 0;
+			const offset = row + x;
+			pixels.set([v, 255 - v, (x ^ y) & 255], offset * 3);
+		}
+	}
+	const png = await sharp(pixels, { raw: { width, height, channels: 3 } })
+		.png()
+		.toBuffer();
+	return png.toString("base64");
+}
+
+const CONTEXT = {
+	requestId: "req-flagged-images",
+	organizationId: "flagged-org",
+	projectId: "flagged-project",
+	apiKeyId: "flagged-key",
+};
+
+async function imageMessages(): Promise<BaseMessage[]> {
+	return [
+		{
+			role: "user",
+			content: [
+				{ type: "text", text: "the flagged prompt" },
+				{
+					type: "image_url",
+					image_url: { url: `data:image/png;base64,${await ringsPng()}` },
+				},
+				{
+					type: "image_url",
+					// Never resolves: the fetch fails and only hashes are kept.
+					image_url: { url: "https://flagged-image.invalid/a.png?sig=1" },
+				},
+			],
+		},
+	];
+}
+
+function check(
+	overrides: Partial<ContentFilterCheckResult>,
+): ContentFilterCheckResult {
+	return {
+		classifier: "openai",
+		flagged: false,
+		model: "omni-moderation-latest",
+		results: [],
+		responses: [],
+		errors: [],
+		durationMs: 5,
+		...overrides,
+	} as ContentFilterCheckResult;
+}
+
+function internalCheck(verdict: Record<string, unknown>) {
+	return check({
+		classifier: "internal",
+		model: "internal-classifier",
+		responses: [
+			{ id: "r", model: "internal-classifier", results: [verdict] },
+		] as ContentFilterCheckResult["responses"],
+	});
+}
+
+describe("detectMinorSignal", () => {
+	test("fires on an OpenAI sexual/minors score at the threshold", () => {
+		const scored = (score: number) =>
+			check({ results: [{ category_scores: { "sexual/minors": score } }] });
+		expect(detectMinorSignal([scored(0.9)], 0.9)).toBe(true);
+		expect(detectMinorSignal([scored(0.89)], 0.9)).toBe(false);
+	});
+
+	test("ignores other classifiers' scores except delegated images", () => {
+		const jev = (inputType?: "image") =>
+			check({
+				classifier: "jev",
+				results: [
+					{
+						category_scores: { "sexual/minors": 0.99 },
+						...(inputType ? { input_type: inputType } : {}),
+					},
+				],
+			});
+		expect(detectMinorSignal([jev()], 0.9)).toBe(false);
+		expect(detectMinorSignal([jev("image")], 0.9)).toBe(true);
+	});
+
+	test("fires on an internal verdict only for a minor in a sexual context", () => {
+		const fires = (verdict: Record<string, unknown>) =>
+			detectMinorSignal([internalCheck(verdict)], 0.9);
+		expect(fires({ block: true, reasons: ["minor_sexualization"] })).toBe(true);
+		expect(fires({ minor: true, reasons: ["nudify_request"] })).toBe(true);
+		expect(fires({ minor: false, reasons: ["nudify_request"] })).toBe(false);
+		// A block for another reason, or topical tags, are not a minor signal.
+		expect(fires({ minor: true, block: true, reasons: ["cyber_x"] })).toBe(
+			false,
+		);
+		expect(fires({ minor: true, tags: ["sexual_content"] })).toBe(false);
+	});
+});
+
+describe("flagged payload images", () => {
+	afterEach(async () => {
+		await db
+			.delete(tables.contentFilterFlaggedPayload)
+			.where(
+				eq(tables.contentFilterFlaggedPayload.organizationId, "flagged-org"),
+			);
+	});
+
+	async function readRow(id: string) {
+		return await db.query.contentFilterFlaggedPayload.findFirst({
+			where: { id: { eq: id } },
+		});
+	}
+
+	test("keeps image bytes encrypted, with SHA-256 and PDQ hashes", async () => {
+		const messages = await imageMessages();
+		const id = await storeFlaggedPayload({
+			plan,
+			evaluation: evaluation(),
+			messages,
+			context: CONTEXT,
+			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention: false },
+			groups: ["csam"],
+			keepImages: true,
+		});
+		const row = await readRow(id);
+		const png = Buffer.from(await ringsPng(), "base64");
+		expect(row?.imageCount).toBe(2);
+		// Newest first.
+		expect(row?.imageHashes).toEqual([
+			{
+				index: 1,
+				urlSha256: createHash("sha256")
+					.update("https://flagged-image.invalid/a.png?sig=1")
+					.digest("hex"),
+				stored: false,
+				error: "fetch_failed",
+			},
+			{
+				index: 0,
+				sha256: createHash("sha256").update(png).digest("hex"),
+				bytes: png.length,
+				mimeType: "image/png",
+				pdq: RINGS_PDQ,
+				pdqQuality: 100,
+				stored: true,
+			},
+		]);
+		const images = JSON.parse(
+			decryptFlaggedPayloadImages(row!.imagesCiphertext!, id, "flagged-org"),
+		) as FlaggedPayloadImages;
+		expect(images.images).toEqual([
+			{ index: 0, mimeType: "image/png", data: png.toString("base64") },
+		]);
+		// Separate AAD domains: neither column decrypts as the other.
+		expect(() =>
+			decryptFlaggedPayload(row!.imagesCiphertext!, id, "flagged-org"),
+		).toThrow();
+		expect(() =>
+			decryptFlaggedPayloadImages(row!.payloadCiphertext, id, "flagged-org"),
+		).toThrow();
+	});
+
+	test("keeps only hashes without a minor signal", async () => {
+		const id = await storeFlaggedPayload({
+			plan,
+			evaluation: evaluation(),
+			messages: await imageMessages(),
+			context: CONTEXT,
+			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention: false },
+			groups: ["sexual"],
+		});
+		const row = await readRow(id);
+		expect(row?.imagesCiphertext).toBeNull();
+		expect(row?.imageHashes?.[1]).toMatchObject({
+			index: 0,
+			pdq: RINGS_PDQ,
+			stored: false,
+		});
+	});
+
+	test("hashes and decodes nothing with image hashing off", async () => {
+		const unhashed = { ...plan, hashFlaggedPayloadImages: false };
+		const store = async (keepImages: boolean) =>
+			await readRow(
+				await storeFlaggedPayload({
+					plan: unhashed,
+					evaluation: evaluation(),
+					messages: await imageMessages(),
+					context: CONTEXT,
+					origin: {
+						endpoint: "chat",
+						model: "gpt-4o",
+						zeroDataRetention: false,
+					},
+					groups: ["csam"],
+					keepImages,
+				}),
+			);
+		// Hashes only: no image is fetched at all.
+		const hashOnly = await store(false);
+		expect(hashOnly?.imageCount).toBe(2);
+		expect(hashOnly?.imageHashes).toBeNull();
+		// Kept images keep their bytes, with no SHA-256 or PDQ.
+		const kept = await store(true);
+		expect(kept?.imagesCiphertext).toBeTruthy();
+		for (const entry of kept?.imageHashes ?? []) {
+			expect(entry).not.toHaveProperty("sha256");
+			expect(entry).not.toHaveProperty("pdq");
+			expect(entry).not.toHaveProperty("urlSha256");
+		}
+	});
+
+	async function preserve(
+		overrides: Partial<TieredContentFilterPlan>,
+		zeroDataRetention = false,
+	) {
+		preserveFlaggedContentFilterPayload({
+			plan: { ...plan, ...overrides },
+			// The deciding verdict passed: only a shadow's minor signal fires.
+			evaluation: evaluation({
+				violation: false,
+				action: "passed",
+				matchedGroups: [],
+				matchedCategories: [],
+			}),
+			checks: [
+				check({}),
+				internalCheck({ block: true, reasons: ["minor_sexualization"] }),
+			],
+			messages: await imageMessages(),
+			context: CONTEXT,
+			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention },
+		});
+		await waitForPendingWork(10_000);
+		return await db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: "flagged-org" } },
+		});
+	}
+
+	test("a shadow's minor signal preserves the request with its images", async () => {
+		const rows = await preserve({});
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ matchedGroups: ["csam"] });
+		expect(rows[0]?.imagesCiphertext).toBeTruthy();
+	});
+
+	test("keeps images under zero data retention", async () => {
+		const rows = await preserve({}, true);
+		expect(rows[0]?.imagesCiphertext).toBeTruthy();
+	});
+
+	test("keeps nothing when preservation or image keeping is off", async () => {
+		// Enterprise organizations resolve to preserveFlaggedPayloads: false.
+		expect(await preserve({ preserveFlaggedPayloads: false })).toHaveLength(0);
+		expect(await preserve({ preserveFlaggedImages: false })).toHaveLength(0);
+	});
+
+	test("a text-only request keeps nothing on the minor signal alone", async () => {
+		preserveFlaggedContentFilterPayload({
+			plan,
+			evaluation: evaluation({
+				violation: false,
+				action: "passed",
+				matchedGroups: [],
+			}),
+			checks: [
+				internalCheck({ block: true, reasons: ["minor_sexualization"] }),
+			],
+			messages: [{ role: "user", content: "text only" }],
+			context: CONTEXT,
+			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention: false },
+		});
+		await waitForPendingWork(10_000);
+		const rows = await db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: "flagged-org" } },
+		});
+		expect(rows).toHaveLength(0);
 	});
 });

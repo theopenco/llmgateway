@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import {
+	CHILD_SAFETY_MIN_THRESHOLD,
 	childSafetyReviewSettingsSchema,
 	defaultChildSafetyReviewSettings,
 } from "./child-safety-review.js";
@@ -165,6 +166,19 @@ export const contentFilterSettingsSchema = z.object({
 	preserveFlaggedGroups: z
 		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 		.default(["csam", "sexual"]),
+	// Whether a request with images that fires a minor signal (any
+	// classifier, shadows included) is preserved with its images, encrypted.
+	// Off unless an admin opts in; stored settings without it read as off.
+	preserveFlaggedImages: z.boolean().default(false),
+	// Whether preserved payloads record SHA-256 and PDQ hashes of their
+	// images. Off: no image is fetched or decoded for hashing.
+	hashFlaggedPayloadImages: z.boolean().default(false),
+	// `sexual/minors` score, on any input, that counts as a minor signal.
+	preserveImagesMinorsThreshold: z
+		.number()
+		.min(CHILD_SAFETY_MIN_THRESHOLD)
+		.max(1)
+		.default(0.9),
 	// High-confidence child-safety hits that open a review case.
 	childSafetyReview: childSafetyReviewSettingsSchema.default(
 		defaultChildSafetyReviewSettings,
@@ -223,6 +237,8 @@ export function toEuContentFilterSettings(
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,
+		preserveFlaggedImages: false,
+		hashFlaggedPayloadImages: false,
 	};
 }
 

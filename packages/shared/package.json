@@ -170,6 +170,11 @@
 			"import": "./dist/flagged-payload.js",
 			"default": "./dist/flagged-payload.js"
 		},
+		"./pdq": {
+			"types": "./dist/pdq.d.ts",
+			"import": "./dist/pdq.js",
+			"default": "./dist/pdq.js"
+		},
 		"./flagged-payload-crypto": {
 			"types": "./dist/flagged-payload-crypto.d.ts",
 			"import": "./dist/flagged-payload-crypto.js",
