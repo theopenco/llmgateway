@@ -97,6 +97,21 @@ describe("getModelImageConfig", () => {
 		expect(config.supportedAspectRatios).toContain("21:9");
 		expect(config.supportedAspectRatios).not.toContain("4:1");
 	});
+	it("offers the catalogue's Muse Image 2 size presets", () => {
+		const mapping = models
+			.find((model) => model.id === "muse-image-2.0")
+			?.providers.find((p) => p.providerId === "meta") as
+			ProviderModelMapping | undefined;
+		const config = getModelImageConfig("meta/muse-image-2.0");
+
+		expect(config.availableSizes).toEqual(mapping?.supportedImageSizes);
+		expect(config.maxInputImages).toBe(10);
+		expect(getModelImageConfig("meta/muse-image-1.0").availableSizes).toEqual([
+			"1024x1024",
+			"1024x1536",
+			"1536x1024",
+		]);
+	});
 	it("exposes the cheapest supported image options", () => {
 		const gptImage = getModelImageConfig("openai/gpt-image-2");
 		const grok = getModelImageConfig("xai/grok-imagine-image-2-0");
