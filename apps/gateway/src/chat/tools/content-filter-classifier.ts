@@ -150,6 +150,11 @@ interface ContentFilterRunOptions {
 	internalScope?: ContentFilterInternalScope;
 	/** What OpenAI moderation reads of the text. Defaults to the latest turn. */
 	openaiScope?: ContentFilterInternalScope;
+	/**
+	 * Resolves false when image safety flagged an image: then no image goes
+	 * to OpenAI moderation, whatever the classifier.
+	 */
+	imagesCleared?: () => Promise<boolean>;
 }
 
 /**
@@ -183,6 +188,8 @@ export async function runContentFilterClassifier(
 	};
 }
 
+const WITHHELD = Symbol("images withheld");
+
 async function runClassifierChecks(
 	classifier: ContentFilterClassifier,
 	messages: BaseMessage[],
@@ -190,27 +197,50 @@ async function runClassifierChecks(
 	requestSignal: AbortSignal | undefined,
 	options: ContentFilterRunOptions,
 ): Promise<Omit<ContentFilterCheckResult, "durationMs">> {
+	const hasImages = buildOpenAIContentFilterImageInputs(messages).length > 0;
+	// Image safety must clear the images first; flagged ones never go out.
+	const imagesCleared = async () =>
+		!hasImages || !options.imagesCleared || (await options.imagesCleared());
 	if (classifier === "openai") {
+		const cleared = await imagesCleared();
 		const result = await checkOpenAIContentFilter(
 			messages,
 			context,
 			requestSignal,
-			{ scope: options.openaiScope },
+			{
+				scope: options.openaiScope,
+				...(cleared ? {} : { kinds: ["text" as const] }),
+			},
 		);
 		return { ...result, classifier };
 	}
 
 	// The image delegation runs alongside the text check, not after it, so a
 	// request with images waits for the slower of the two rather than both.
-	const moderateImages =
-		options.moderateImages !== false &&
-		buildOpenAIContentFilterImageInputs(messages).length > 0;
+	// Only the delegation waits for image safety.
+	const moderateImages = options.moderateImages !== false && hasImages;
 	const [text, image] = await Promise.all([
 		runTextCheck(classifier, messages, context, requestSignal, options),
 		moderateImages && options.imagesAllowed
-			? runImageCheck(messages, context, requestSignal)
+			? imagesCleared().then(async (cleared) =>
+					cleared
+						? await runImageCheck(messages, context, requestSignal)
+						: WITHHELD,
+				)
 			: null,
 	]);
+	if (image === WITHHELD) {
+		// Withheld by design, like image moderation turned off.
+		const { requestCount, durationMs, ...textResult } = text;
+		return {
+			...textResult,
+			classifierDurationMs: durationMs,
+			...(requestCount !== undefined
+				? { classifierRequests: requestCount }
+				: {}),
+			classifier,
+		};
+	}
 	const {
 		requestCount,
 		durationMs: classifierDurationMs,
@@ -294,6 +324,8 @@ export async function evaluateContentFilterWithClassifiers(options: {
 	classifierAllowed: (classifier: ContentFilterClassifier) => boolean;
 	/** Result already computed for this request, reused when its classifier matches. */
 	existing?: ContentFilterCheckResult | null;
+	/** See {@link ContentFilterRunOptions.imagesCleared}. */
+	imagesCleared?: () => Promise<boolean>;
 }): Promise<ContentFilterOutcome | null> {
 	const { plan, messages, context, signal, existing } = options;
 
@@ -314,6 +346,7 @@ export async function evaluateContentFilterWithClassifiers(options: {
 				moderateImages: plan.moderateImages,
 				internalScope: plan.internalScope,
 				openaiScope: plan.openaiScope,
+				imagesCleared: options.imagesCleared,
 			},
 		);
 	}
@@ -376,6 +409,7 @@ export async function runShadowContentFilters(
 					moderateImages: plan.moderateImages,
 					internalScope: plan.internalScope,
 					openaiScope: plan.openaiScope,
+					imagesCleared: options.imagesCleared,
 				},
 			);
 		}),

@@ -87,6 +87,8 @@ const PLAN: TieredContentFilterPlan = {
 	csamScoreThreshold: 0.01,
 	preserveFlaggedPayloads: true,
 	preserveFlaggedGroups: ["csam", "sexual"],
+	preserveFlaggedImages: true,
+	preserveImagesMinorsThreshold: 0.9,
 };
 
 describe("runContentFilterClassifier", () => {
@@ -134,6 +136,65 @@ describe("runContentFilterClassifier", () => {
 		expect(checked.flagged).toBe(true);
 		expect(checked.results).toHaveLength(2);
 		expect(checked.model).toBe("jev-1.13.0");
+	});
+
+	it("never sends images image safety flagged to OpenAI", async () => {
+		checkJev.mockResolvedValue(result(false, { violence: 0.1 }, "jev-1.13.0"));
+		checkOpenAI.mockResolvedValue(
+			result(false, { violence: 0.1 }, "omni-moderation-latest"),
+		);
+		const imagesCleared = vi.fn(async () => false);
+
+		await runContentFilterClassifier(
+			"jev",
+			IMAGE_MESSAGES,
+			CONTEXT,
+			undefined,
+			{ imagesAllowed: true, imagesCleared },
+		);
+		expect(checkOpenAI).not.toHaveBeenCalled();
+
+		await runContentFilterClassifier(
+			"openai",
+			IMAGE_MESSAGES,
+			CONTEXT,
+			undefined,
+			{ imagesAllowed: true, imagesCleared },
+		);
+		expect(checkOpenAI).toHaveBeenCalledWith(
+			IMAGE_MESSAGES,
+			CONTEXT,
+			undefined,
+			{ scope: undefined, kinds: ["text"] },
+		);
+	});
+
+	it("waits for image safety before delegating images", async () => {
+		checkJev.mockResolvedValue(result(false, { violence: 0.1 }, "jev-1.13.0"));
+		checkOpenAI.mockResolvedValue(
+			result(false, { violence: 0.1 }, "omni-moderation-latest"),
+		);
+		let clear!: (cleared: boolean) => void;
+		const cleared = new Promise<boolean>((resolve) => {
+			clear = resolve;
+		});
+		const run = runContentFilterClassifier(
+			"jev",
+			IMAGE_MESSAGES,
+			CONTEXT,
+			undefined,
+			{ imagesAllowed: true, imagesCleared: async () => await cleared },
+		);
+		await sleep(20);
+		expect(checkOpenAI).not.toHaveBeenCalled();
+		clear(true);
+		await run;
+		expect(checkOpenAI).toHaveBeenCalledWith(
+			IMAGE_MESSAGES,
+			CONTEXT,
+			undefined,
+			{ kinds: ["image"] },
+		);
 	});
 
 	it("runs the text check and the image delegation in parallel", async () => {
