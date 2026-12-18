@@ -380,13 +380,14 @@ async function loadImageBytes(
 			mimeType: image.mimeType,
 		};
 	}
-	// Data URLs are decoded in place; remote URLs go through the SSRF guard.
+	// Data URLs are decoded in place, with no network signal (a stalled
+	// remote image must not fail them); remote URLs go through the SSRF guard.
 	const { data, mimeType } = await processImageUrl(
 		image.url,
 		process.env.NODE_ENV === "production",
 		20,
 		null,
-		signal,
+		image.url.startsWith("data:") ? undefined : signal,
 	);
 	return { bytes: Buffer.from(data, "base64"), mimeType };
 }
