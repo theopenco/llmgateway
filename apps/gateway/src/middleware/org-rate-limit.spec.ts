@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -554,6 +555,35 @@ describe("orgRateLimitMiddleware", () => {
 			expect(countActiveVideoJobs).toHaveBeenCalledWith("org-1");
 		});
 
+		it("raises the image ceiling to the tier during the request, and to the base once released", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			vi.mocked(lib.resolvePathRateLimit).mockReturnValue(imagesConfig);
+			vi.mocked(lib.getOrgSpendTier).mockReturnValue({
+				tier: 2,
+				rpmMultiplier: 4,
+				inflightLimit: 100,
+				imageInflightLimit: 5,
+				videoInflightLimit: 2,
+				dailyCapUsd: 500,
+				monthlyCapUsd: 5000,
+				topUpDailyCapUsd: 2500,
+			});
+			const mediaMaxLimit = () =>
+				vi.mocked(lib.acquireOrgInflightSlot).mock.calls[1][2]();
+			let duringRequest: number | undefined;
+			const next = vi.fn(async () => {
+				duringRequest = await mediaMaxLimit();
+			}) as unknown as Next;
+
+			await orgRateLimitMiddleware(makeContext("/v1/images"), next);
+
+			expect(duringRequest).toBe(5);
+			expect(lib.getOrganizationLifetimeSpend).toHaveBeenCalledOnce();
+			// Released scopes drop their tier resolver and use the base ceiling.
+			await expect(mediaMaxLimit()).resolves.toBe(1);
+			expect(lib.getOrganizationLifetimeSpend).toHaveBeenCalledOnce();
+		});
+
 		it("lets the chat handler take an image slot inside the request scope, once", async () => {
 			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
 			const imageRelease = vi.fn();
@@ -599,6 +629,7 @@ describe("orgRateLimitMiddleware", () => {
 		// after GC while those sockets stay open.
 		async function retainedPayloads(
 			handle: (c: Context, next: Next) => Promise<unknown>,
+			{ holdResponseOpen = false } = {},
 		): Promise<number> {
 			const server = createServer((req, res) => {
 				req.resume();
@@ -620,7 +651,12 @@ describe("orgRateLimitMiddleware", () => {
 							await response.text();
 							return payload.body.length;
 						}) as unknown as Next;
-						await handle(makeContext(), next);
+						const c = makeContext();
+						if (holdResponseOpen) {
+							// No "close" ever fires, so the scope is never released.
+							Object.assign(c, { env: { outgoing: new EventEmitter() } });
+						}
+						await handle(c, next);
 					}),
 				);
 				// Mock call records hold the middleware's closures.
@@ -655,6 +691,19 @@ describe("orgRateLimitMiddleware", () => {
 
 			expect(baseline).toBe(0);
 			expect(scoped).toBe(baseline);
+		});
+
+		it("keeps an unreleased scope from reaching its request", async () => {
+			vi.mocked(findOrganizationCachedById).mockResolvedValue(orgWith("pro"));
+			vi.mocked(lib.acquireOrgInflightSlot).mockResolvedValue({
+				allowed: true,
+				limit: 500,
+				release: vi.fn(),
+			});
+
+			await expect(
+				retainedPayloads(orgRateLimitMiddleware, { holdResponseOpen: true }),
+			).resolves.toBe(0);
 		});
 	});
 });
