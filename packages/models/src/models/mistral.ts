@@ -401,4 +401,46 @@ export const mistralModels = [
 			},
 		],
 	},
+	{
+		id: "mistral-5-flash",
+		name: "Mistral 5 Flash",
+		description:
+			"Mistral's open-weight MoE model (422B total, 24B active) co-pretrained with NVIDIA, for agentic and coding workloads, with image input and a 1M-token context.",
+		family: "mistral",
+		openWeights: true,
+		releasedAt: new Date("2026-12-17"),
+		providers: [
+			{
+				providerId: "mistral",
+				externalId: "mistral-5-flash",
+				inputPrice: "0.21e-6",
+				cachedInputPrice: "0.025e-6",
+				// Mistral returns no cache hits below a ~3-4K token prefix.
+				minCacheableTokens: 4096,
+				outputPrice: "0.6e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 262144,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["low", "high", "max"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsDeveloperRole: false,
+				// Sampling is fixed by reasoning_effort; any other temperature,
+				// top_p or penalty value is a 422.
+				supportedParameters: [
+					"max_tokens",
+					"stop",
+					"response_format",
+					"tools",
+					"tool_choice",
+					"reasoning_effort",
+				],
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];
