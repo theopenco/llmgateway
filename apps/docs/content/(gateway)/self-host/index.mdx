@@ -108,7 +108,9 @@ Set `STRICT_CHAT_BUDGETS=true` to [reserve estimated project and member spend](/
 
 Deploy the migration and update all workers first. Before switching modes, pause incoming traffic and drain in-flight requests, log queues, billing and hourly updates. Switch every gateway replica together, then resume traffic. A mixed fleet can spend the same headroom twice.
 
-Monitor `chat_budget_hold` for old rows. After a crash, failed cleanup or queue outage, match `attempt_id` to `log.chat_budget_attempt_id` and check the key, retry chain and worker progress. A missing log is not proof that no work ran. Before manually releasing a hold, confirm the request is finished and either unbilled or already included in the corresponding usage total. Otherwise keep it reserved. Holds never expire on a timer. A null `settled_at` on a period hold means the log hour is still unknown.
+With [Docker Compose](/self-host/docker-compose), set the flag in `.env` and rerun the `up -d` command during cutover to recreate the unified container or the split gateway service. Restarting an existing container does not update its environment.
+
+The billing worker retries queued releases for confirmed unbilled and undispatched attempts, even without a log. Monitor `chat_budget_hold` for old rows. After a crash, failed cleanup or queue outage, match `attempt_id` to `log.chat_budget_attempt_id` and check the key, retry chain and worker progress. A missing log is not proof that no work ran. Before manually releasing a hold, confirm the request is finished and either unbilled or already included in the corresponding usage total. Otherwise keep it reserved. Holds never expire on a timer. A null `settled_at` on a period hold means the log hour is still unknown.
 
 ## Admin dashboard access
 

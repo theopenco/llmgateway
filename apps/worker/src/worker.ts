@@ -52,6 +52,8 @@ import {
 	sql,
 	tables,
 	shortid,
+	isNull,
+	notExists,
 } from "@llmgateway/db";
 import { recordLogPersistLag } from "@llmgateway/instrumentation";
 import { logger } from "@llmgateway/logger";
@@ -155,6 +157,31 @@ import {
 } from "./shutdown.js";
 
 import type { DevPlanTier } from "@llmgateway/shared";
+
+async function retryChatBudgetReleases() {
+	const { chatBudgetHold: hold, chatBudgetRelease: release } = tables;
+	const pending = and(
+		eq(hold.attemptId, release.attemptId),
+		eq(hold.apiKeyId, release.apiKeyId),
+		isNull(hold.settledAt),
+	);
+	const unlocked = db
+		.select({ attemptId: hold.attemptId, scope: hold.scope })
+		.from(release)
+		.innerJoin(hold, pending)
+		.limit(CREDIT_BATCH_SIZE)
+		.for("update", { of: [hold], skipLocked: true });
+	await db
+		.delete(hold)
+		.where(sql`(${hold.attemptId}, ${hold.scope}) in (${unlocked})`);
+	await db
+		.delete(release)
+		.where(
+			notExists(
+				db.select({ attemptId: hold.attemptId }).from(hold).where(pending),
+			),
+		);
+}
 
 // Configuration for current minute history calculation interval (defaults to 5 seconds)
 const CURRENT_MINUTE_HISTORY_INTERVAL_SECONDS =
@@ -1322,6 +1349,14 @@ export async function batchProcessLogs(): Promise<number> {
 	}> = [];
 
 	try {
+		try {
+			await retryChatBudgetReleases();
+		} catch (error) {
+			logger.error(
+				"Failed to retry chat budget releases",
+				error instanceof Error ? error : new Error(String(error)),
+			);
+		}
 		// Only batches that actually commit count toward processedCount, so a
 		// rolled-back transaction leaves it at 0 and the loop backs off instead
 		// of hot-looping on a failing batch.

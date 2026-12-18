@@ -2245,6 +2245,11 @@ export const apiKey = snakeCase.table(
 	],
 );
 
+export const chatBudgetRelease = snakeCase.table("chat_budget_release", {
+	attemptId: text().primaryKey(),
+	apiKeyId: text().notNull(),
+});
+
 export const chatBudgetHold = snakeCase.table(
 	"chat_budget_hold",
 	{

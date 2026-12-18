@@ -682,3 +682,68 @@ describe("strict chat budgets", () => {
 		expect(await holds()).toHaveLength(0);
 	});
 });
+
+describe("chat budget release recovery", () => {
+	createGatewayApiTestHarness();
+	afterEach(() => vi.unstubAllEnvs());
+
+	test("billing retries locked releases without logs and preserves unknown attempts", async () => {
+		vi.stubEnv("STRICT_CHAT_BUDGETS", "true");
+		await limit("1");
+		const [principal] = await db
+			.insert(tables.apiKey)
+			.values(key("first", projectId))
+			.returning();
+		const attempt = {
+			model: "gpt-4o-mini",
+			mapping: {
+				providerId: "openai" as const,
+				externalId: "gpt-4o-mini",
+				streaming: true,
+				inputPrice: "0",
+				outputPrice: cap,
+			},
+			body: { model: "gpt-4o-mini", messages: [], max_tokens: 1 },
+			choices: 1,
+		};
+		const budget = () => createChatBudget(principal, organizationId, vi.fn())!;
+		const log: LogInsertData = {
+			requestId: "failed-request",
+			organizationId,
+			projectId,
+			apiKeyId: principal.id,
+			requestedModel: attempt.model,
+			usedModel: attempt.model,
+			usedProvider: "openai",
+			mode: "api-keys",
+			usedMode: "api-keys",
+			duration: 100,
+			responseSize: 0,
+			streamed: false,
+			cost: 0,
+			hasError: true,
+		};
+		await using unknown = budget();
+		await unknown.reserve(attempt);
+		unknown.markDispatched();
+		await unknown.settle(log);
+		const expected = await holds();
+		expect(expected).toHaveLength(2);
+		await db.transaction(async (tx) => {
+			{
+				await using before = budget();
+				await before.reserve(attempt);
+				await using rejected = budget();
+				await rejected.reserve(attempt);
+				rejected.markDispatched();
+				rejected.markRejected(400);
+				await tx.select().from(tables.chatBudgetHold).for("update");
+				await rejected.settle({ ...log });
+			}
+			await batchProcessLogs();
+			expect(await holds()).toHaveLength(6);
+		});
+		await batchProcessLogs();
+		expect(await holds()).toEqual(expected);
+	}, 10000);
+});

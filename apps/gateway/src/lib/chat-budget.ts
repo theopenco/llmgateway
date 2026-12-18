@@ -21,6 +21,7 @@ import {
 	type ApiKey,
 	type LogInsertData,
 	shortid,
+	chatBudgetRelease,
 } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -300,6 +301,19 @@ export function createChatBudget(
 					attempt,
 				});
 			}
+		}
+		try {
+			await writeHold(async (tx) => {
+				await tx
+					.insert(chatBudgetRelease)
+					.values({ attemptId: id, apiKeyId: key.id })
+					.onConflictDoNothing();
+			});
+		} catch (error) {
+			logger.error("Failed to queue chat budget release", toError(error), {
+				organizationId,
+				attemptId: id,
+			});
 		}
 	}
 	return {

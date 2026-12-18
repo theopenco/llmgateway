@@ -2,11 +2,10 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "d4d6906d-0aeb-498e-af40-85aa084cd397",
+  "id": "82b338da-5f43-49a6-87e7-ffc990dfce45",
   "prevIds": [
-    "bf0d6a4b-e262-4c35-816e-6a13f7ceb373",
-    "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
-    "c6fa83d6-55cd-4d14-ade4-cde8b2e85301"
+    "ca5e81ba-5d1c-4725-8b53-1551dbea56a1",
+    "acbccca8-1ea9-468a-bb41-9042e61a6827"
   ],
   "footprints": [
     {
@@ -23,6 +22,25 @@
         "n|rel|public.chat_budget_hold",
         "n|type|public.chat_budget_hold",
         "n|rel|public.chat_budget_hold_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "chat_budget_release"
+      ],
+      "writes": [
+        "s|tbl|public.chat_budget_release",
+        "n|tbl|public.chat_budget_release",
+        "e|tbl|public.chat_budget_release",
+        "n|rel|public.chat_budget_release",
+        "n|type|public.chat_budget_release",
+        "n|rel|public.chat_budget_release_pkey"
       ],
       "reads": [
         "n|sch|public"
@@ -125,6 +143,15 @@
       "op": "create",
       "row": {
         "schema": "public",
+        "name": "chat_budget_release",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
         "table": "chat_budget_hold",
         "name": "attempt_id",
         "type": "text",
@@ -210,6 +237,38 @@
         "type": "timestamp",
         "typeSchema": null,
         "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "chat_budget_release",
+        "name": "attempt_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "chat_budget_release",
+        "name": "api_key_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
         "dimensions": 0,
         "default": null,
         "generated": null,
@@ -317,6 +376,19 @@
         "columns": [
           "attempt_id",
           "scope"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "chat_budget_release",
+        "name": "chat_budget_release_pkey",
+        "columns": [
+          "attempt_id"
         ],
         "nameExplicit": false,
         "entityType": "pks"
