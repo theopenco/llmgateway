@@ -649,6 +649,9 @@ responses.post("/", async (c) => {
 	const additionalTools = extractAdditionalTools(inputItems);
 	inputItems = additionalTools.items;
 	const toolRegistry = additionalTools.registry;
+	if (isUsOnlyGatewayMode() && toolRegistry.customNames.size > 0) {
+		return invalidQuery(c, "US-only mode supports only function tools.");
+	}
 	if (additionalTools.tools.length > 0) {
 		req.tools = [...(req.tools ?? []), ...additionalTools.tools];
 	}

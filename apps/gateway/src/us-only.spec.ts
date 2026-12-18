@@ -431,6 +431,46 @@ describe("US-only inference", () => {
 		expect(attempts).toEqual([]);
 	});
 
+	test("rejects freeform registry tools but keeps namespaced function tools", async () => {
+		await customerKey("aws-bedrock", { aws_bedrock_region: "us" });
+		const respond = (tools: unknown[]) =>
+			post("/v1/responses", {
+				model: pinned,
+				store: false,
+				input: [
+					{ type: "additional_tools", tools },
+					{ role: "user", content: "Hi" },
+				],
+			});
+		for (const tools of [
+			[{ type: "custom", name: "run" }],
+			[
+				{
+					type: "namespace",
+					name: "shell",
+					tools: [{ type: "custom", name: "run" }],
+				},
+			],
+		]) {
+			const res = await respond(tools);
+			expect(res.status).toBe(400);
+			expect(await res.json()).toMatchObject({
+				error: { code: "invalid_request" },
+			});
+		}
+		expect(attempts).toEqual([]);
+		const res = await respond([
+			{
+				type: "namespace",
+				name: "shell",
+				tools: [
+					{ type: "function", name: "run", parameters: { type: "object" } },
+				],
+			},
+		]);
+		expect(res.status, await res.text()).toBe(200);
+	});
+
 	test("denies external tools, media, storage, history, and queued work without egress", async () => {
 		await customerKey("aws-bedrock", { aws_bedrock_region: "us" });
 		expect(
