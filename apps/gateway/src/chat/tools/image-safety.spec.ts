@@ -7,7 +7,11 @@ import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
 import { decryptFlaggedPayloadImages } from "@llmgateway/shared/flagged-payload-crypto";
 
 import { listRequestImages } from "./flagged-payload.js";
-import { redactImages, startImageSafetyScan } from "./image-safety.js";
+import {
+	isImageSafetyActive,
+	redactImages,
+	startImageSafetyScan,
+} from "./image-safety.js";
 
 import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
 import type { BaseMessage } from "@llmgateway/models";
@@ -46,6 +50,7 @@ const ORGANIZATION: TieredContentFilterOrg = {
 	kind: "default",
 	createdAt: new Date(),
 	trustTierOverride: null,
+	contentFilterExempt: false,
 	contentFilterTierOverride: null,
 	contentFilterLogOnly: false,
 };
@@ -158,6 +163,18 @@ describe("startImageSafetyScan", () => {
 		).toBeNull();
 		vi.stubEnv("LLM_MODERATION_URL", "");
 		expect(start(settings())).toBeNull();
+	});
+
+	test("skips organizations exempt from the content filter", async () => {
+		const calls = mockService(() =>
+			verdict("block", { verdict: "match", category: "csam" }),
+		);
+		expect(start(settings(), { contentFilterExempt: true })).toBeNull();
+		expect(isImageSafetyActive(settings(), { contentFilterExempt: true })).toBe(
+			false,
+		);
+		expect(calls).toHaveLength(0);
+		expect(await rows()).toEqual({ cases: [], payloads: [] });
 	});
 
 	test("a hash match blocks, opens a case and keeps the image", async () => {

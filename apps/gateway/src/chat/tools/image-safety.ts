@@ -350,9 +350,18 @@ async function scan(options: ScanOptions): Promise<ScanResult> {
 }
 
 /** Whether image safety runs for requests with images on this gateway. */
-export function isImageSafetyActive(settings: ContentFilterSettings): boolean {
+/**
+ * Whether image safety screens this request: on in the settings, the service
+ * configured, allowed in this region, and the organization not exempt from
+ * the content filter.
+ */
+export function isImageSafetyActive(
+	settings: ContentFilterSettings,
+	organization?: { contentFilterExempt?: boolean | null },
+): boolean {
 	const imageSafety = settings.imageSafety;
 	return (
+		organization?.contentFilterExempt !== true &&
 		imageSafety?.enabled === true &&
 		getServiceConfig() !== null &&
 		(!isEuGatewayMode() || imageSafety.allowInEu)
@@ -383,7 +392,7 @@ export function startImageSafetyScan(options: {
 }): StartedImageSafetyScan | null {
 	const { settings } = options;
 	const imageSafety = settings.imageSafety;
-	if (!isImageSafetyActive(settings)) {
+	if (!isImageSafetyActive(settings, options.organization)) {
 		return null;
 	}
 	const all = listRequestImages(options.messages).reverse();

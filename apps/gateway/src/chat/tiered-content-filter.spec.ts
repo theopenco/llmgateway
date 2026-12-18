@@ -1035,5 +1035,50 @@ describe("tiered gateway content filter", () => {
 			expect(json.choices[0].finish_reason).not.toBe("content_filter");
 			expect(json.choices[0].message.images).toHaveLength(1);
 		});
+
+		test("exempt organizations are never screened, in or out", async () => {
+			let scans = 0;
+			imageSafetyResponse = () => {
+				scans++;
+				return Response.json({
+					decision: "block",
+					images: [{ index: 0, verdict: "match", category: "csam" }],
+					incomplete: false,
+				});
+			};
+			await harness.setContentFilterExempt(true);
+			await harness.setContentFilterSettings({
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "closed",
+					allowInEu: false,
+				},
+			});
+
+			const input = await chat("image-safety-exempt", withImage("exempt"));
+			expect((await input.json()).choices[0].finish_reason).not.toBe(
+				"content_filter",
+			);
+			const output = await chat("image-safety-exempt-output", {
+				messages: [{ role: "user", content: "Draw TRIGGER_IMAGE_OUTPUT" }],
+			});
+			expect((await output.json()).choices[0].message.images).toHaveLength(1);
+			await waitForPendingWork(10_000);
+			expect(scans).toBe(0);
+			expect(
+				await db
+					.select()
+					.from(tables.contentFilterFlaggedPayload)
+					.where(
+						eq(
+							tables.contentFilterFlaggedPayload.requestId,
+							"image-safety-exempt",
+						),
+					),
+			).toEqual([]);
+		});
 	});
 });

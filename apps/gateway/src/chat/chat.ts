@@ -5948,7 +5948,8 @@ chat.openapi(completions, async (c) => {
 		? await getContentFilterSettings()
 		: null;
 	const imageSafetyActive =
-		imageSafetySettings !== null && isImageSafetyActive(imageSafetySettings);
+		imageSafetySettings !== null &&
+		isImageSafetyActive(imageSafetySettings, organization);
 	const imageSafetyScan =
 		webSearchLoopRound?.followUp || !imageSafetySettings
 			? null
@@ -8612,7 +8613,7 @@ chat.openapi(completions, async (c) => {
 			: null;
 	const screensGeneratedImages =
 		outputImageSafetySettings !== null &&
-		isImageSafetyActive(outputImageSafetySettings);
+		isImageSafetyActive(outputImageSafetySettings, organization);
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
 		organization.devPlan !== "none" ||
