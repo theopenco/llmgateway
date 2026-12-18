@@ -439,7 +439,7 @@ export async function loadImageBytes(
 		process.env.NODE_ENV === "production",
 		20,
 		null,
-		image.url.startsWith("data:") ? undefined : signal,
+		/^data:/i.test(image.url) ? undefined : signal,
 	);
 	return { bytes: Buffer.from(data, "base64"), mimeType };
 }
