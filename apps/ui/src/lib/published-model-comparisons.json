@@ -69,6 +69,7 @@
 	"mistral-large-4-vs-glm-5.3-prime",
 	"mistral-large-4-vs-kimi-k3.1-pro-highspeed",
 	"mistral-large-4-vs-mistral-5-flash",
+	"mistral-large-4-vs-mistral-5-nano",
 	"mistral-large-4-vs-mistral-medium-3-5",
 	"mistral-large-4-vs-qwen4-max",
 	"muse-wonder-1.0-vs-glm-5.3-prime",
