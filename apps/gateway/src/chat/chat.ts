@@ -5835,6 +5835,67 @@ chat.openapi(completions, async (c) => {
 		}
 		return affordable;
 	};
+	const resolvePinnedCredential = async (provider: string) =>
+		usedProviderEncryptsReasoning()
+			? await resolveReasoningCredentialPin({
+					organizationId: project.organizationId,
+					projectMode: project.mode,
+					provider,
+					model: usedInternalModel,
+					pin: reasoningPin,
+				})
+			: undefined;
+	const serviceTierKeyFilter = isRequestedServiceTier(service_tier)
+		? providerKeySupportsServiceTier
+		: undefined;
+	const initialByokFilter = () =>
+		buildByokKeyFilter(usedInternalModel, serviceTierKeyFilter);
+	const requireProviderKey = async (provider: string) => {
+		const pinned = await resolvePinnedCredential(provider);
+		const filter = initialByokFilter();
+		const key =
+			provider === "custom" && customProviderName
+				? await findCustomProviderKey(
+						project.organizationId,
+						customProviderName,
+						usedInternalModel,
+						undefined,
+						providerKeyRateLimitExemption,
+					)
+				: pinned?.kind === "byok"
+					? pinned.providerKey
+					: await findProviderKey(
+							project.organizationId,
+							provider,
+							usedInternalModel,
+							undefined,
+							filter,
+							providerKeyRateLimitExemption,
+							usedInternalModel,
+						);
+		if (key) {
+			return key;
+		}
+		await assertProviderKeysNotRateLimited(project.organizationId, provider, {
+			customProviderName,
+			filter,
+			rateLimitExemption: providerKeyRateLimitExemption,
+			model: usedInternalModel,
+		});
+		const providerDisplayName =
+			provider === "custom" && customProviderName
+				? customProviderName
+				: provider;
+		throw new HTTPException(400, {
+			message: `No API key set for provider: ${providerDisplayName}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
+		});
+	};
+	const rejectPinnedPrice = async (provider: string) => {
+		if (project.mode === "api-keys") {
+			await requireProviderKey(provider);
+		}
+		await rejectRoute(maxPriceRejection);
+	};
 	if (max_price && usedProvider) {
 		const candidates =
 			requestedProvider === "custom"
@@ -5852,7 +5913,7 @@ chat.openapi(completions, async (c) => {
 					(!usedRegion || p.region === usedRegion),
 			)
 		) {
-			await rejectRoute(maxPriceRejection);
+			await rejectPinnedPrice(usedProvider);
 		}
 	}
 
@@ -5985,12 +6046,13 @@ chat.openapi(completions, async (c) => {
 						(p) => p.providerId === usedProvider,
 					),
 				);
+				if (filterEligibleModelProviders(uncapped, regionEligibility).length) {
+					await rejectPinnedPrice(usedProvider);
+				}
 				await rejectRoute(
-					filterEligibleModelProviders(uncapped, regionEligibility).length
-						? maxPriceRejection
-						: unavailableRoute(
-								`No eligible region for provider ${usedProvider} supports this request for model ${modelInfo.id}.`,
-							),
+					unavailableRoute(
+						`No eligible region for provider ${usedProvider} supports this request for model ${modelInfo.id}.`,
+					),
 				);
 			}
 			if (eligibleMappings.length > 0) {
@@ -7501,6 +7563,9 @@ chat.openapi(completions, async (c) => {
 		...args: Parameters<typeof getRoutePriceRejection>
 	) => {
 		const rejection = await getRoutePriceRejection(...args);
+		if (rejection === maxPriceRejection && requestedProvider === args[0]) {
+			await rejectPinnedPrice(args[0]);
+		}
 		if (rejection) {
 			await rejectRoute(rejection);
 		}
@@ -7738,15 +7803,7 @@ chat.openapi(completions, async (c) => {
 		}
 		return undefined;
 	}
-	// Skip Vertex credentials pinned to a region that cannot serve the tier.
-	const serviceTierKeyFilter = isRequestedServiceTier(service_tier)
-		? providerKeySupportsServiceTier
-		: undefined;
-	// Skip keys whose allowedModels exclude the model, like the retry path.
-	const byokKeyFilter = buildByokKeyFilter(
-		usedInternalModel,
-		serviceTierKeyFilter,
-	);
+
 	if (
 		project.mode === "credits" &&
 		(usedProvider === "custom" || usedProvider === "llmgateway")
@@ -7759,63 +7816,17 @@ chat.openapi(completions, async (c) => {
 
 	// Replayed account-bound reasoning only verifies on the credential that
 	// produced it, so that credential replaces normal key selection.
-	const pinnedCredential = usedProviderEncryptsReasoning()
-		? await resolveReasoningCredentialPin({
-				organizationId: project.organizationId,
-				projectMode: project.mode,
-				provider: usedProvider,
-				model: usedInternalModel,
-				pin: reasoningPin,
-			})
-		: undefined;
+	const pinnedCredential =
+		project.mode === "api-keys"
+			? undefined
+			: await resolvePinnedCredential(usedProvider);
 	const pinnedPlatformCredential =
 		pinnedCredential?.kind === "platform"
 			? pinnedCredential.credential
 			: undefined;
 
 	if (project.mode === "api-keys") {
-		// Get the provider key from the database using cached helper function
-		if (usedProvider === "custom" && customProviderName) {
-			providerKey = await findCustomProviderKey(
-				project.organizationId,
-				customProviderName,
-				usedInternalModel,
-				undefined,
-				providerKeyRateLimitExemption,
-			);
-		} else if (pinnedCredential?.kind === "byok") {
-			providerKey = pinnedCredential.providerKey;
-		} else {
-			providerKey = await findProviderKey(
-				project.organizationId,
-				usedProvider,
-				usedInternalModel,
-				undefined,
-				byokKeyFilter,
-				providerKeyRateLimitExemption,
-				usedInternalModel,
-			);
-		}
-
-		if (!providerKey) {
-			await assertProviderKeysNotRateLimited(
-				project.organizationId,
-				usedProvider,
-				{
-					customProviderName,
-					filter: byokKeyFilter,
-					rateLimitExemption: providerKeyRateLimitExemption,
-					model: usedInternalModel,
-				},
-			);
-			const providerDisplayName =
-				usedProvider === "custom" && customProviderName
-					? customProviderName
-					: usedProvider;
-			throw new HTTPException(400, {
-				message: `No API key set for provider: ${providerDisplayName}. Please add a provider key in your settings or add credits and switch to credits or hybrid mode.`,
-			});
-		}
+		providerKey = await requireProviderKey(usedProvider);
 
 		usedToken = readProviderKey(providerKey);
 		trackedKeyHealthId = providerKey.id;
@@ -7972,7 +7983,7 @@ chat.openapi(completions, async (c) => {
 				usedProvider,
 				usedInternalModel,
 				undefined,
-				byokKeyFilter,
+				initialByokFilter(),
 				providerKeyRateLimitExemption,
 				usedInternalModel,
 			);
@@ -10226,24 +10237,51 @@ chat.openapi(completions, async (c) => {
 
 	// A rejected candidate is not a terminal attempt while another route can still serve.
 	let retryRejection: Awaited<ReturnType<typeof getRoutePriceRejection>>;
-	async function applyResolvedProviderContext(
+	async function prepareRetryContext(
 		ctx: Awaited<ReturnType<typeof resolveProviderContext>>,
-	): Promise<boolean> {
+		fallback = false,
+	) {
 		const retryPrice =
 			ctx.usedProvider === "custom"
 				? customProviderKey && ctx.providerKey?.id === customProviderKey.id
 					? customPricingMapping
 					: undefined
 				: await resolveAirsidePricingMapping(ctx.usedProvider, ctx.usedRegion);
-		if (max_price) {
-			retryRejection = await getRoutePriceRejection(
-				ctx.usedProvider,
-				ctx.usedRegion,
-				retryPrice,
-			);
-			if (retryRejection) {
-				return false;
+		const rejection = await getRoutePriceRejection(
+			ctx.usedProvider,
+			ctx.usedRegion,
+			retryPrice,
+		);
+		if (
+			!rejection &&
+			(
+				await consumeProviderRateLimit(
+					ctx.usedProvider,
+					ctx.usedProvider !== usedProvider,
+				)
+			).rateLimited
+		) {
+			if (fallback) {
+				const score = routingMetadata?.providerScores.find(
+					(s) => s.providerId === ctx.usedProvider,
+				);
+				if (score) {
+					score.rate_limited = true;
+				}
 			}
+			return null;
+		}
+		return { ctx, retryPrice, rejection };
+	}
+	type RetryContext = Awaited<ReturnType<typeof prepareRetryContext>>;
+	function applyResolvedProviderContext({
+		ctx,
+		retryPrice,
+		rejection,
+	}: NonNullable<RetryContext>): boolean {
+		retryRejection = rejection;
+		if (rejection) {
+			return false;
 		}
 		if (contextsWithoutEncryptedReasoning.has(ctx) && routingMetadata) {
 			routingMetadata.encryptedReasoningDropped = true;
@@ -10331,19 +10369,28 @@ chat.openapi(completions, async (c) => {
 	}
 
 	let sameKeyRetryCount = 0;
-	async function retryCurrentProvider(
-		ctx: Awaited<ReturnType<typeof resolveProviderContext>> | null,
-		provider: string,
-	) {
-		if (ctx) {
-			return await applyResolvedProviderContext(ctx);
+	async function prepareSameKeyRetry(provider: string) {
+		if (max_price) {
+			await sameKeyRetryDelay(++sameKeyRetryCount);
+			retryRejection = await getRoutePriceRejection(
+				provider,
+				usedRegion,
+				customPricingMapping,
+			);
+			if (retryRejection) {
+				// Link the failed attempt to the terminal rejection, not another dispatch.
+				return true;
+			}
 		}
-		await sameKeyRetryDelay(++sameKeyRetryCount);
-		retryRejection = await getRoutePriceRejection(
-			provider,
-			usedRegion,
-			customPricingMapping,
-		);
+		return !(await consumeProviderRateLimit(provider, false)).rateLimited;
+	}
+	async function retryCurrentProvider(ctx: RetryContext) {
+		if (ctx) {
+			return applyResolvedProviderContext(ctx);
+		}
+		if (!max_price) {
+			await sameKeyRetryDelay(++sameKeyRetryCount);
+		}
 		return !retryRejection;
 	}
 
@@ -10352,7 +10399,8 @@ chat.openapi(completions, async (c) => {
 	) {
 		try {
 			const ctx = await resolveProviderContextForRetry(...args);
-			return await applyResolvedProviderContext(ctx);
+			const retry = await prepareRetryContext(ctx, true);
+			return retry !== null && applyResolvedProviderContext(retry);
 		} catch {
 			return false;
 		}
@@ -10360,7 +10408,7 @@ chat.openapi(completions, async (c) => {
 
 	async function tryResolveAlternateKeyForCurrentProvider(
 		streamValue: boolean,
-	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
+	): Promise<RetryContext> {
 		if (!usedProvider || !usedInternalModel) {
 			return null;
 		}
@@ -10393,10 +10441,7 @@ chat.openapi(completions, async (c) => {
 				return null;
 			}
 
-			if ((await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
-				return null;
-			}
-			return nextContext;
+			return await prepareRetryContext(nextContext);
 		} catch {
 			return null;
 		}
@@ -10409,7 +10454,7 @@ chat.openapi(completions, async (c) => {
 	async function tryResolveRetryWithoutEncryptedReasoning(
 		streamValue: boolean,
 		errorText: string | undefined,
-	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
+	): Promise<RetryContext> {
 		if (
 			retriedWithoutEncryptedReasoning ||
 			!usedProvider ||
@@ -10434,10 +10479,7 @@ chat.openapi(completions, async (c) => {
 				},
 				streamValue,
 			);
-			if ((await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
-				return null;
-			}
-			return nextContext;
+			return await prepareRetryContext(nextContext);
 		} catch {
 			return null;
 		}
@@ -10449,7 +10491,7 @@ chat.openapi(completions, async (c) => {
 	async function tryResolveRetryWithoutAnthropicThinking(
 		streamValue: boolean,
 		errorText: string | undefined,
-	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
+	): Promise<RetryContext> {
 		if (
 			retriedWithoutAnthropicThinking ||
 			!usedProvider ||
@@ -10472,10 +10514,7 @@ chat.openapi(completions, async (c) => {
 				},
 				streamValue,
 			);
-			if ((await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
-				return null;
-			}
-			return nextContext;
+			return await prepareRetryContext(nextContext);
 		} catch {
 			return null;
 		}
@@ -10487,7 +10526,7 @@ chat.openapi(completions, async (c) => {
 	async function tryResolveStandardTierRetryContext(
 		errorText: string,
 		streamValue: boolean,
-	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
+	): Promise<RetryContext> {
 		if (
 			serviceTierSource !== "coding-plan-default" ||
 			service_tier !== "flex" ||
@@ -10507,8 +10546,9 @@ chat.openapi(completions, async (c) => {
 				},
 				streamValue,
 			);
-			if (!(await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
-				return nextContext;
+			const retry = await prepareRetryContext(nextContext);
+			if (retry) {
+				return retry;
 			}
 		} catch (error) {
 			logger.warn(
@@ -11000,29 +11040,6 @@ chat.openapi(completions, async (c) => {
 							break;
 						}
 
-						// Check and consume a rate-limit slot for the fallback candidate.
-						// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
-						// requests routed to a provider via fallback, not just the initial pick.
-						const retryRateLimitResult = await consumeProviderRateLimit(
-							nextProvider.providerId,
-							nextProvider.providerId !== usedProvider,
-						);
-						if (retryRateLimitResult.rateLimited) {
-							failedProviderIds.add(
-								providerRetryKey(nextProvider.providerId, nextProvider.region),
-							);
-							// Mark as rate-limited in routing metadata
-							const scoreEntry = routingMetadata?.providerScores.find(
-								(s) => s.providerId === nextProvider.providerId,
-							);
-							if (scoreEntry) {
-								scoreEntry.rate_limited = true;
-							}
-							// Don't consume a retry slot for rate-limit skips
-							retryAttempt--;
-							continue;
-						}
-
 						if (!(await tryApplyFallback(nextProvider, true))) {
 							failedProviderIds.add(
 								providerRetryKey(nextProvider.providerId, nextProvider.region),
@@ -11197,9 +11214,7 @@ chat.openapi(completions, async (c) => {
 							// Log the timeout error in the database
 							const timeoutPluginIds = plugins?.map((p) => p.id) ?? [];
 
-							let sameProviderRetryContext: Awaited<
-								ReturnType<typeof resolveProviderContext>
-							> | null = null;
+							let sameProviderRetryContext: RetryContext = null;
 							rememberFailedKey(usedProvider, usedRegion, {
 								envVarName,
 								configIndex,
@@ -11239,10 +11254,7 @@ chat.openapi(completions, async (c) => {
 									retryCount: sameKeyRetryCount,
 									maxRetries: getSameKeyMaxRetries(),
 								}) &&
-								// Same-key retries re-hit the provider, so consume a rate-limit
-								// slot like fallback retries do and skip the retry when limited.
-								!(await consumeProviderRateLimit(usedProvider, false))
-									.rateLimited;
+								(await prepareSameKeyRetry(usedProvider));
 							const willRetryRequest =
 								willRetrySameProvider || willRetryTimeout || willRetrySameKey;
 
@@ -11331,12 +11343,7 @@ chat.openapi(completions, async (c) => {
 							});
 
 							if (willRetrySameProvider || willRetrySameKey) {
-								if (
-									await retryCurrentProvider(
-										sameProviderRetryContext,
-										usedProvider,
-									)
-								) {
+								if (await retryCurrentProvider(sameProviderRetryContext)) {
 									retryAttempt--;
 									continue;
 								}
@@ -11395,9 +11402,7 @@ chat.openapi(completions, async (c) => {
 							// Extract plugin IDs for logging (fetch error)
 							const fetchErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-							let sameProviderRetryContext: Awaited<
-								ReturnType<typeof resolveProviderContext>
-							> | null = null;
+							let sameProviderRetryContext: RetryContext = null;
 							if (isRetryableErrorType("network_error")) {
 								rememberFailedKey(usedProvider, usedRegion, {
 									envVarName,
@@ -11439,10 +11444,7 @@ chat.openapi(completions, async (c) => {
 									retryCount: sameKeyRetryCount,
 									maxRetries: getSameKeyMaxRetries(),
 								}) &&
-								// Same-key retries re-hit the provider, so consume a rate-limit
-								// slot like fallback retries do and skip the retry when limited.
-								!(await consumeProviderRateLimit(usedProvider, false))
-									.rateLimited;
+								(await prepareSameKeyRetry(usedProvider));
 							const willRetryRequest =
 								willRetrySameProvider || willRetryFetch || willRetrySameKey;
 
@@ -11550,12 +11552,7 @@ chat.openapi(completions, async (c) => {
 							}
 
 							if (willRetrySameProvider || willRetrySameKey) {
-								if (
-									await retryCurrentProvider(
-										sameProviderRetryContext,
-										usedProvider,
-									)
-								) {
+								if (await retryCurrentProvider(sameProviderRetryContext)) {
 									retryAttempt--;
 									continue;
 								}
@@ -11668,12 +11665,8 @@ chat.openapi(completions, async (c) => {
 						// Extract plugin IDs for logging
 						const streamingErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-						let sameProviderRetryContext: Awaited<
-							ReturnType<typeof resolveProviderContext>
-						> | null = await tryResolveStandardTierRetryContext(
-							errorResponseText,
-							true,
-						);
+						let sameProviderRetryContext: RetryContext =
+							await tryResolveStandardTierRetryContext(errorResponseText, true);
 						if (
 							!sameProviderRetryContext &&
 							shouldRetryAlternateKey(
@@ -11732,10 +11725,7 @@ chat.openapi(completions, async (c) => {
 								retryCount: sameKeyRetryCount,
 								maxRetries: getSameKeyMaxRetries(),
 							}) &&
-							// Same-key retries re-hit the provider, so consume a rate-limit
-							// slot like fallback retries do and skip the retry when limited.
-							!(await consumeProviderRateLimit(usedProvider, false))
-								.rateLimited;
+							(await prepareSameKeyRetry(usedProvider));
 						const willRetryRequest =
 							willRetrySameProvider || willRetryHttpError || willRetrySameKey;
 
@@ -11893,12 +11883,7 @@ chat.openapi(completions, async (c) => {
 						}
 
 						if (willRetrySameProvider || willRetrySameKey) {
-							if (
-								await retryCurrentProvider(
-									sameProviderRetryContext,
-									usedProvider,
-								)
-							) {
+							if (await retryCurrentProvider(sameProviderRetryContext)) {
 								retryAttempt--;
 								continue;
 							}
@@ -12035,12 +12020,8 @@ chat.openapi(completions, async (c) => {
 
 						const streamingErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-						let sameProviderRetryContext: Awaited<
-							ReturnType<typeof resolveProviderContext>
-						> | null = await tryResolveStandardTierRetryContext(
-							errorResponseText,
-							true,
-						);
+						let sameProviderRetryContext: RetryContext =
+							await tryResolveStandardTierRetryContext(errorResponseText, true);
 						if (
 							!sameProviderRetryContext &&
 							shouldRetryAlternateKey(
@@ -12098,10 +12079,7 @@ chat.openapi(completions, async (c) => {
 								retryCount: sameKeyRetryCount,
 								maxRetries: getSameKeyMaxRetries(),
 							}) &&
-							// Same-key retries re-hit the provider, so consume a rate-limit
-							// slot like fallback retries do and skip the retry when limited.
-							!(await consumeProviderRateLimit(usedProvider, false))
-								.rateLimited;
+							(await prepareSameKeyRetry(usedProvider));
 						const willRetryRequest =
 							willRetrySameProvider ||
 							willRetryStreamingError ||
@@ -12212,12 +12190,7 @@ chat.openapi(completions, async (c) => {
 						}
 
 						if (willRetrySameProvider || willRetrySameKey) {
-							if (
-								await retryCurrentProvider(
-									sameProviderRetryContext,
-									usedProvider,
-								)
-							) {
+							if (await retryCurrentProvider(sameProviderRetryContext)) {
 								retryAttempt--;
 								continue;
 							}
@@ -15459,27 +15432,6 @@ chat.openapi(completions, async (c) => {
 				break;
 			}
 
-			// Check and consume a rate-limit slot for the fallback candidate.
-			// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
-			// requests routed to a provider via fallback, not just the initial pick.
-			const retryRateLimitResult = await consumeProviderRateLimit(
-				nextProvider.providerId,
-				nextProvider.providerId !== usedProvider,
-			);
-			if (retryRateLimitResult.rateLimited) {
-				failedProviderIds.add(
-					providerRetryKey(nextProvider.providerId, nextProvider.region),
-				);
-				const scoreEntry = routingMetadata?.providerScores.find(
-					(s) => s.providerId === nextProvider.providerId,
-				);
-				if (scoreEntry) {
-					scoreEntry.rate_limited = true;
-				}
-				retryAttempt--;
-				continue;
-			}
-
 			if (!(await tryApplyFallback(nextProvider, stream))) {
 				failedProviderIds.add(
 					providerRetryKey(nextProvider.providerId, nextProvider.region),
@@ -15662,9 +15614,7 @@ chat.openapi(completions, async (c) => {
 			const nonStreamingFetchErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
 			// Check if we should retry before logging so we can mark the log as retried
-			let sameProviderRetryContext: Awaited<
-				ReturnType<typeof resolveProviderContext>
-			> | null = null;
+			let sameProviderRetryContext: RetryContext = null;
 			if (isRetryableErrorType("network_error")) {
 				rememberFailedKey(usedProvider, usedRegion, {
 					envVarName,
@@ -15705,9 +15655,7 @@ chat.openapi(completions, async (c) => {
 					retryCount: sameKeyRetryCount,
 					maxRetries: getSameKeyMaxRetries(),
 				}) &&
-				// Same-key retries re-hit the provider, so consume a rate-limit
-				// slot like fallback retries do and skip the retry when limited.
-				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
+				(await prepareSameKeyRetry(usedProvider));
 			const willRetryRequest =
 				willRetrySameProvider || willRetryFetchNonStreaming || willRetrySameKey;
 
@@ -15816,9 +15764,7 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if (willRetrySameProvider || willRetrySameKey) {
-				if (
-					await retryCurrentProvider(sameProviderRetryContext, usedProvider)
-				) {
+				if (await retryCurrentProvider(sameProviderRetryContext)) {
 					retryAttempt--;
 					continue;
 				}
@@ -15933,12 +15879,8 @@ chat.openapi(completions, async (c) => {
 			// Extract plugin IDs for logging
 			const providerErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-			let sameProviderRetryContext: Awaited<
-				ReturnType<typeof resolveProviderContext>
-			> | null = await tryResolveStandardTierRetryContext(
-				errorResponseText,
-				stream,
-			);
+			let sameProviderRetryContext: RetryContext =
+				await tryResolveStandardTierRetryContext(errorResponseText, stream);
 			if (
 				!sameProviderRetryContext &&
 				shouldRetryAlternateKey(finishReason, res.status, errorResponseText)
@@ -15993,9 +15935,7 @@ chat.openapi(completions, async (c) => {
 					retryCount: sameKeyRetryCount,
 					maxRetries: getSameKeyMaxRetries(),
 				}) &&
-				// Same-key retries re-hit the provider, so consume a rate-limit
-				// slot like fallback retries do and skip the retry when limited.
-				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
+				(await prepareSameKeyRetry(usedProvider));
 			const willRetryRequest =
 				willRetrySameProvider || willRetryHttpNonStreaming || willRetrySameKey;
 
@@ -16171,9 +16111,7 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if (willRetrySameProvider || willRetrySameKey) {
-				if (
-					await retryCurrentProvider(sameProviderRetryContext, usedProvider)
-				) {
+				if (await retryCurrentProvider(sameProviderRetryContext)) {
 					retryAttempt--;
 					continue;
 				}

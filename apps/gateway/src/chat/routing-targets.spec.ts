@@ -7,6 +7,7 @@ import {
 	createSessionProviderStore,
 	setPreferredProvider,
 } from "@/lib/preferred-provider.js";
+import { peekProviderRateLimit } from "@/lib/provider-rate-limit.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { resetFailOnceCounter } from "@/test-utils/mock-openai-server.js";
 import { readAll, waitForLogs } from "@/test-utils/test-helpers.js";
@@ -249,6 +250,20 @@ describe("chat routing targets", () => {
 		}
 	});
 
+	test("an over-cap provider pin preserves the missing API key error", async () => {
+		await db
+			.delete(tables.providerKey)
+			.where(eq(tables.providerKey.provider, "novita"));
+		const response = await chat({
+			model: `novita/${model}`,
+			max_price: { output: ceiling.output },
+		});
+		expect(response.status).toBe(400);
+		expect(await response.text()).toContain(
+			"No API key set for provider: novita",
+		);
+	});
+
 	test("an unaffordable route without credentials does not mask missing keys", async () => {
 		await db
 			.delete(tables.providerKey)
@@ -297,9 +312,22 @@ describe("chat routing targets", () => {
 		},
 	);
 
+	async function limitRequests(provider: string, maxRpm: number) {
+		await db.insert(tables.rateLimit).values({
+			id: "retry-limit",
+			provider,
+			enforcement: "global",
+			mode: "strict",
+			maxRpm,
+		});
+		return async () =>
+			(await peekProviderRateLimit("org-id", provider, model)).limits.rpm;
+	}
+
 	test.each([false, true])(
 		"links a terminal rejection when fallback pricing changes (stream=%s)",
 		async (stream) => {
+			const quota = await limitRequests("novita", 1);
 			const fallback = models
 				.find((m) => m.id === model)!
 				.providers.find((p) => p.providerId === "novita")!;
@@ -324,6 +352,7 @@ describe("chat routing targets", () => {
 				expect(attempts).toBe(1);
 				expect(response.status).toBe(stream ? 200 : 400);
 				expect(body).toContain("max_price");
+				expect(await quota()).toMatchObject({ currentCount: 0, remaining: 1 });
 				if (stream) {
 					expect(body).toContain("[DONE]");
 				}
@@ -345,6 +374,7 @@ describe("chat routing targets", () => {
 	test.each([false, true])(
 		"a rejected alternate key still permits affordable provider fallback (stream=%s)",
 		async (stream) => {
+			const quota = await limitRequests("together-ai", 2);
 			await db.insert(tables.providerKey).values({
 				id: "other-key",
 				provider: "together-ai",
@@ -378,6 +408,7 @@ describe("chat routing targets", () => {
 					"together-ai",
 				);
 				expect(logs.find((log) => !log.retried)?.usedProvider).toBe("novita");
+				expect(await quota()).toMatchObject({ currentCount: 1, remaining: 1 });
 			} finally {
 				spy.mockRestore();
 				Object.assign(first, { outputPrice: original });
@@ -389,6 +420,7 @@ describe("chat routing targets", () => {
 		"same-key retries recheck the ceiling after backoff (stream=%s)",
 		async (stream) => {
 			await harness.setProjectMode("credits");
+			const quota = await limitRequests("together-ai", 2);
 			vi.stubEnv("LLM_TOGETHER_AI_API_KEY", "test-token");
 
 			const first = models
@@ -417,6 +449,7 @@ describe("chat routing targets", () => {
 				expect(await response.text()).toContain("max_price");
 				expect(response.status).toBe(stream ? 200 : 400);
 				expect(attempts).toBe(1);
+				expect(await quota()).toMatchObject({ currentCount: 1, remaining: 1 });
 			} finally {
 				spy.mockRestore();
 				Object.assign(first, { outputPrice: original });
