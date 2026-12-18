@@ -453,14 +453,20 @@ responses.post("/", async (c) => {
 	// SDK state is wallet-scoped; Responses storage is project-scoped.
 	const shouldStore = req.store !== false && !authResult.apiKey.endUserSession;
 	req.store = shouldStore;
-	if (
-		isUsOnlyGatewayMode() &&
-		(shouldStore || req.background || req.conversation)
-	) {
-		return invalidQuery(
-			c,
-			"US-only mode requires stateless Responses. Set store to false and omit background and conversation.",
-		);
+	if (isUsOnlyGatewayMode()) {
+		if (shouldStore || req.background || req.conversation) {
+			return invalidQuery(
+				c,
+				"US-only mode requires stateless Responses. Set store to false and omit background and conversation.",
+			);
+		}
+		if (
+			req.tools?.some((tool) => tool.type !== "function") ||
+			(typeof req.tool_choice === "object" &&
+				req.tool_choice.type !== "function")
+		) {
+			return invalidQuery(c, "US-only mode supports only function tools.");
+		}
 	}
 	if (zeroDataRetentionEnabled && shouldStore) {
 		return c.json(

@@ -307,6 +307,9 @@ describe("US-only inference", () => {
 			model: pinned,
 			input: "Hi",
 			store: false,
+			tools: [
+				{ type: "function", name: "greet", parameters: { type: "object" } },
+			],
 		});
 		expect(responses.status, await responses.text()).toBe(200);
 		expect(attempts).toEqual([
@@ -406,6 +409,28 @@ describe("US-only inference", () => {
 		expect(attempts).toEqual([]);
 	});
 
+	test("rejects unsupported Responses tools before conversion or egress", async () => {
+		await customerKey("aws-bedrock", { aws_bedrock_region: "us" });
+		for (const type of [
+			"code_interpreter",
+			"image_generation",
+			"computer_use",
+			"unknown",
+		]) {
+			const res = await post("/v1/responses", {
+				model: pinned,
+				input: "Hi",
+				store: false,
+				tools: [{ type: "function", name: "greet" }, { type }],
+			});
+			expect(res.status, type).toBe(400);
+			expect(await res.json()).toMatchObject({
+				error: { code: "invalid_request" },
+			});
+		}
+		expect(attempts).toEqual([]);
+	});
+
 	test("denies external tools, media, storage, history, and queued work without egress", async () => {
 		await customerKey("aws-bedrock", { aws_bedrock_region: "us" });
 		expect(
@@ -445,6 +470,28 @@ describe("US-only inference", () => {
 			expect(res.status).toBe(400);
 		}
 		expect(attempts).toEqual([]);
+	});
+
+	test("model and provider price summaries use the US deployment in both views", async () => {
+		for (const mapped of [false, true]) {
+			const res = await app.request(`/v1/models?mapped=${mapped}`);
+			expect(res.status).toBe(200);
+			const id = `${mapped ? "aws-bedrock/" : ""}claude-fable-5-2`;
+			const pricing = { prompt: "8.8e-6", completion: "44e-6" };
+			const { data } = (await res.json()) as { data: { id: string }[] };
+			expect(data.filter((model) => model.id === id)).toMatchObject([
+				{
+					pricing,
+					providers: [
+						{
+							providerId: "aws-bedrock",
+							pricing,
+							regions: [{ id: "us", pricing }],
+						},
+					],
+				},
+			]);
+		}
 	});
 
 	test("public and mapped catalogues advertise only US deployments", async () => {

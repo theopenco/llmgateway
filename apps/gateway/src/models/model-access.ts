@@ -23,6 +23,7 @@ import {
 	assertOriginAllowed,
 	loadEndUserWallet,
 } from "@/lib/end-user-session.js";
+import { isRegionalGatewayMode } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { findRequestIamRules, validateRequestModelAccess } from "@/lib/iam.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
@@ -112,7 +113,12 @@ export async function filterAccessibleModels(
 		context?: ComplianceCheckContext;
 	}[] = models.map((model) => ({ model }));
 
-	if (!isDevPlan && !wallet && project.mode !== "credits") {
+	if (
+		!isRegionalGatewayMode() &&
+		!isDevPlan &&
+		!wallet &&
+		project.mode !== "credits"
+	) {
 		const keysById = new Map(providerKeys.map((key) => [key.id, key]));
 		for (const custom of await findActiveCustomModels(organization.id)) {
 			const key = keysById.get(custom.providerKeyId);

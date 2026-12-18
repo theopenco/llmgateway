@@ -638,6 +638,12 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 							(p) => p.id === provider.providerId,
 						);
 						const discount = discountOf(model)(provider);
+						const mapping = serializeProviderMapping(
+							provider,
+							model,
+							discount,
+							currentDate,
+						);
 						// Same rule as the model-level view, so a pinned entry never
 						// advertises a cap above its window or ignores its regions.
 						const limits = getModelLevelLimits([provider], currentDate);
@@ -681,10 +687,9 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 							top_provider: {
 								is_moderated: true,
 							},
-							providers: [serializeProviderMapping(provider, model, discount)],
+							providers: [mapping],
 							pricing: modelLevelPricing(
-								hasPricing(provider) ? provider : undefined,
-								discount,
+								mapping.pricing ?? buildPricingFields(undefined, discount),
 							),
 							context_length: limits.contextLength,
 							max_output: limits.maxOutput,
@@ -734,7 +739,11 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 			// caller can get.
 			const modelDiscountOf = discountOf(model);
 			const pricingProvider = pickPricingProvider(
-				model.providers,
+				isRegionalGatewayMode()
+					? filterResidentCandidates(
+							model.providers.flatMap(expandProviderRegions),
+						)
+					: model.providers,
 				currentDate,
 				modelDiscountOf,
 			);
@@ -761,11 +770,18 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 					is_moderated: true,
 				},
 				providers: model.providers.map((provider: ProviderModelMapping) =>
-					serializeProviderMapping(provider, model, modelDiscountOf(provider)),
+					serializeProviderMapping(
+						provider,
+						model,
+						modelDiscountOf(provider),
+						currentDate,
+					),
 				),
 				pricing: modelLevelPricing(
-					pricingProvider,
-					pricingProvider ? modelDiscountOf(pricingProvider) : undefined,
+					buildPricingFields(
+						pricingProvider,
+						pricingProvider ? modelDiscountOf(pricingProvider) : undefined,
+					),
 				),
 				context_length: modelLimits.contextLength,
 				max_output: modelLimits.maxOutput,
@@ -865,6 +881,7 @@ function serializeProviderMapping(
 	provider: ProviderModelMapping,
 	model: ModelDefinition,
 	discount: string | undefined,
+	currentDate: Date,
 ) {
 	const providerDef = getProviderDefinition(provider.providerId);
 	const supportedTierIds = new Set(provider.serviceTiers ?? []);
@@ -879,6 +896,9 @@ function serializeProviderMapping(
 	const allExpanded = expandProviderRegions(provider);
 	const regions = filterResidentCandidates(allExpanded.slice(1));
 	const expanded = filterResidentCandidates(allExpanded);
+	const pricingProvider = isRegionalGatewayMode()
+		? pickPricingProvider(expanded, currentDate, () => discount)
+		: provider;
 
 	return {
 		providerId: provider.providerId,
@@ -901,9 +921,10 @@ function serializeProviderMapping(
 		max_images_per_request: provider.maxImagesPerRequest,
 		supports_transparent_background: provider.supportsTransparentBackground,
 		supports_image_edit: provider.supportsImageEdit,
-		pricing: hasPricing(provider)
-			? buildPricingFields(provider, discount)
-			: undefined,
+		pricing:
+			pricingProvider && hasPricing(pricingProvider)
+				? buildPricingFields(pricingProvider, discount)
+				: undefined,
 		regions:
 			regions.length > 0
 				? regions.map((region) => ({
@@ -1099,12 +1120,9 @@ function serializePeakPricing(peakPricing: PeakPricing) {
 
 // Model-level pricing always carries internal_reasoning. web_search is listed
 // only for models that can search.
-function modelLevelPricing(
-	p: ProviderModelMapping | undefined,
-	discount: string | undefined,
-) {
+function modelLevelPricing(pricing: ReturnType<typeof buildPricingFields>) {
 	return {
-		...buildPricingFields(p, discount),
+		...pricing,
 		internal_reasoning: "0",
 	};
 }

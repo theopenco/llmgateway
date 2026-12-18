@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -87,6 +87,26 @@ describe("Authenticated model discovery", () => {
 			});
 		}
 	}
+
+	test("regional directories exclude private custom models in both views", async ({
+		onTestFinished,
+	}) => {
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		await seedCustomModels();
+		for (const region of ["us", "us-only", "eu"]) {
+			vi.stubEnv("GATEWAY_REGION", region);
+			for (const query of ["", "?mapped=true"]) {
+				const entries = await list(query);
+				expect(entries.length).toBeGreaterThan(0);
+				expect(
+					entries.some((model) => model.id === "approved/test-model"),
+					`${region}${query}`,
+				).toBe(region === "us");
+			}
+		}
+	});
 
 	test("public requests keep the full catalogue even with an active policy", async () => {
 		await setPolicy({
