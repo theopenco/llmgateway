@@ -51,6 +51,7 @@ export type TieredContentFilterOrg = Pick<
 	| "trustTierOverride"
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 >;
 
 export interface TieredContentFilterPlan {
@@ -175,6 +176,12 @@ export async function resolveTieredContentFilterPlan(
 		? toEuContentFilterSettings(storedSettings)
 		: storedSettings;
 	if (!settings.enabled) {
+		return null;
+	}
+	// Exempt organizations (provider zero-data-retention agreements) skip every
+	// check, the low-trust image gate included. Absent on an org row cached by
+	// an older release.
+	if (organization.contentFilterExempt) {
 		return null;
 	}
 	let spend: Promise<number> | undefined;

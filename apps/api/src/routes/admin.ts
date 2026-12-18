@@ -9948,6 +9948,8 @@ const manageOrganizationRoute = createRoute({
 							.optional(),
 						// Omitted leaves the current value unchanged.
 						contentFilterLogOnly: z.boolean().optional(),
+						// Omitted leaves the current value unchanged.
+						contentFilterExempt: z.boolean().optional(),
 						// Null clears the plan term (open-ended plan).
 						planExpiresAt: planTermDateSchema,
 						planStartedAt: planTermDateSchema,
@@ -9979,6 +9981,7 @@ const manageOrganizationRoute = createRoute({
 						trustTierOverride: z.number().int().nullable(),
 						contentFilterTierOverride: z.number().int().nullable(),
 						contentFilterLogOnly: z.boolean(),
+						contentFilterExempt: z.boolean(),
 						planExpiresAt: z.string().nullable(),
 						planStartedAt: z.string().nullable(),
 						isTrialActive: z.boolean(),
@@ -10015,6 +10018,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		trustTierOverride,
 		contentFilterTierOverride,
 		contentFilterLogOnly,
+		contentFilterExempt,
 		planExpiresAt,
 		planStartedAt,
 		isTrialActive,
@@ -10104,6 +10108,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				trustTierOverride,
 				contentFilterTierOverride,
 				contentFilterLogOnly,
+				contentFilterExempt,
 				planExpiresAt: expiresAt,
 				planStartedAt: startedAt,
 				isTrialActive,
@@ -10157,6 +10162,11 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		"contentFilterLogOnly",
 		previous.contentFilterLogOnly,
 		contentFilterLogOnly,
+	);
+	recordChange(
+		"contentFilterExempt",
+		previous.contentFilterExempt,
+		contentFilterExempt,
 	);
 	recordChange(
 		"planStartedAt",
@@ -10215,6 +10225,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				? org.contentFilterTierOverride
 				: contentFilterTierOverride,
 		contentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
+		contentFilterExempt: contentFilterExempt ?? org.contentFilterExempt,
 		planExpiresAt: expiresAt?.toISOString() ?? null,
 		planStartedAt: startedAt?.toISOString() ?? null,
 		isTrialActive,
