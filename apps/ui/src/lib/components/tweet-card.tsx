@@ -7,6 +7,7 @@ import {
 } from "react-tweet";
 import { fetchTweet, type Tweet } from "react-tweet/api";
 
+import { createLoadCache } from "@/lib/tweet-cache";
 import { cn } from "@/lib/utils";
 
 interface TwitterIconProps {
@@ -64,6 +65,30 @@ function normalizeTweetEntities(tweet: Tweet): Tweet {
 	}
 	return normalized;
 }
+
+const SECOND_MS = 1000;
+const MINUTE_MS = 60 * SECOND_MS;
+const FETCH_TIMEOUT_MS = 5 * SECOND_MS;
+
+async function loadTweet(id: string): Promise<Tweet | undefined> {
+	// Concurrent renders share this load, so a hung request must not stall them.
+	const result = await fetchTweet(id, {
+		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+	});
+	if (result.tombstone || result.notFound || !result.data?.user) {
+		return undefined;
+	}
+	return normalizeTweetEntities(result.data);
+}
+
+// Pages with tweets render dynamically on every request, so fetch each tweet
+// once per process instead of calling the syndication API on every render.
+const getTweet = createLoadCache<Tweet>({
+	load: loadTweet,
+	ttlMs: 60 * MINUTE_MS,
+	errorTtlMs: 5 * MINUTE_MS,
+	onLoadError: (err) => console.error("Failed to fetch tweet:", err),
+});
 
 export const truncate = (str: string | null, length: number) => {
 	if (!str || str.length <= length) {
@@ -284,27 +309,14 @@ export const TweetCard = async ({
 }: TweetProps & {
 	className?: string;
 }) => {
-	let tweet: Tweet | undefined;
-
 	if (!id) {
 		const NotFound = components?.TweetNotFound ?? TweetNotFound;
 		return <NotFound {...props} />;
 	}
 
-	try {
-		const result = await fetchTweet(id);
-		if (result.tombstone || result.notFound || !result.data?.user) {
-			tweet = undefined;
-		} else {
-			tweet = normalizeTweetEntities(result.data);
-		}
-	} catch (err) {
-		if (onError) {
-			onError(err);
-		} else {
-			console.error("Failed to fetch tweet:", err);
-		}
-		tweet = undefined;
+	const { value: tweet, error } = await getTweet(id);
+	if (error !== undefined) {
+		onError?.(error);
 	}
 
 	if (!tweet) {
