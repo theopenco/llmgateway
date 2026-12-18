@@ -24,6 +24,7 @@ import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
@@ -1487,13 +1488,13 @@ The LLM Gateway Team`.trim();
 					// Auto-accept pending team invites once the email is trustworthy:
 					// verified (email/social flows), asserted by the IdP on one of the
 					// connection's verified domains (SSO callback paths), or self-hosted
-					// (emails are auto-verified below). Runs before the default-org
-					// logic so invited users join their team's org instead of getting a
-					// personal default org.
+					// (emails are auto-verified below, except admin-allowlisted ones).
+					// Runs before the default-org logic so invited users join their
+					// team's org instead of getting a personal default org.
 					if (
 						newSession.user.emailVerified ||
 						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
-						!isHosted
+						(!isHosted && !isAdminAllowlistedEmail(newSession.user.email))
 					) {
 						await acceptPendingInvitesForUser({
 							id: userId,
@@ -1625,16 +1626,25 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					// For self-hosted installations, automatically verify the user's email
+					// For self-hosted installations, automatically verify the user's email.
+					// Never for admin-allowlisted emails: a verified one grants admin, so
+					// anyone signing up first with that address would take it over.
 					if (!isHosted) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
+						if (isAdminAllowlistedEmail(newSession.user.email)) {
+							logger.warn(
+								"Skipped email auto-verification for admin-allowlisted self-hosted user",
+								{ userId },
+							);
+						} else {
+							await db
+								.update(tables.user)
+								.set({ emailVerified: true })
+								.where(eq(tables.user.id, userId));
 
-						logger.info("Automatically verified email for self-hosted user", {
-							userId,
-						});
+							logger.info("Automatically verified email for self-hosted user", {
+								userId,
+							});
+						}
 					}
 
 					// Only brand-new users reach this point (everyone else returned
