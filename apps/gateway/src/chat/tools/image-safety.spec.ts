@@ -455,6 +455,16 @@ describe("startImageSafetyScan", () => {
 		});
 	});
 
+	test("US-only mode never starts image moderation or stores findings", async () => {
+		vi.stubEnv("GATEWAY_REGION", "us-only");
+		const calls = mockService(() => verdict("block", { verdict: "match" }));
+		const scan = start(settings({ allowInEu: true }));
+		await scan?.outcome;
+		expect(scan).toBeNull();
+		expect(calls).toHaveLength(0);
+		expect(await rows()).toEqual({ cases: [], payloads: [] });
+	});
+
 	describe("EU gateway", () => {
 		test("never calls the service unless allowed", () => {
 			vi.stubEnv("GATEWAY_REGION", "eu");

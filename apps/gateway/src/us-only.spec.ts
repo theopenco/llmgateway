@@ -428,6 +428,10 @@ describe("US-only inference", () => {
 				})
 			).status,
 		).toBe(400);
+		const markup = await chat(pinned, {
+			image_config: { markup: { image_url: "data:image/png;base64,AQID" } },
+		});
+		expect(markup.status).toBe(400);
 		for (const options of [
 			{ store: true },
 			{ background: true },

@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 
 import { z } from "zod";
 
-import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import {
+	isEuGatewayMode,
+	isRegionalGatewayMode,
+	isUsOnlyGatewayMode,
+} from "@/lib/eu-mode.js";
 import { computeImagePdq } from "@/lib/image-pdq.js";
 import { getOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
@@ -380,6 +384,7 @@ export function isImageSafetyActive(
 	return (
 		organization?.contentFilterExempt !== true &&
 		imageSafety?.enabled === true &&
+		!isUsOnlyGatewayMode() &&
 		getServiceConfig() !== null &&
 		(!isEuGatewayMode() || imageSafety.allowInEu)
 	);
@@ -513,8 +518,7 @@ function recordImageSafetyFinding(
 				category: image.category,
 			})),
 	});
-	// The EU gateway writes no case data and stores no content.
-	if (isEuGatewayMode()) {
+	if (isRegionalGatewayMode()) {
 		return;
 	}
 	const flagged = result.images.filter(

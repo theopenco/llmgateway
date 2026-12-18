@@ -3670,6 +3670,7 @@ chat.openapi(completions, async (c) => {
 	if (isUsOnlyGatewayMode()) {
 		const unsupported =
 			anthropicSafeguards !== undefined ||
+			image_config?.markup !== undefined ||
 			tools?.some((tool) => tool.type !== "function") ||
 			(messages as BaseMessage[]).some(
 				(message) =>
@@ -8645,7 +8646,6 @@ chat.openapi(completions, async (c) => {
 		hasFunctionTools: tools?.some((tool) => tool.type === "function") === true,
 		zeroDataRetentionEnabled: zeroDataRetentionEnabled || sponsoredOnboarding,
 	});
-
 	// A cached generated image would skip the output screen, so image models
 	// are not cached while image safety is on.
 	// Read before dispatch, so the output screen never needs a second read
