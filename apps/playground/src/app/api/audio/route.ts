@@ -56,7 +56,14 @@ export async function POST(req: Request) {
 	}
 	const body = bodyResult.body;
 
-	if (!body.input?.trim()) {
+	if (typeof body.model !== "string" || !body.model.trim()) {
+		return NextResponse.json(
+			{ error: "Missing speech model" },
+			{ status: 400 },
+		);
+	}
+
+	if (typeof body.input !== "string" || !body.input.trim()) {
 		return NextResponse.json(
 			{ error: "Missing input text for speech generation" },
 			{ status: 400 },

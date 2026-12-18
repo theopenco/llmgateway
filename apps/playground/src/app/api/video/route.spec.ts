@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import { resolvePlaygroundKey } from "@/lib/playground-key";
+
 import { POST } from "./route";
 
 vi.mock("@/lib/getUser", () => ({
@@ -61,6 +63,21 @@ describe("video proxy", () => {
 		);
 		expect(response.status).toBe(400);
 		expect(await response.json()).toEqual({ error: "Invalid JSON payload" });
+		expect(upstream).not.toHaveBeenCalled();
+	});
+
+	test("rejects a non-string model before resolving a key", async () => {
+		vi.mocked(resolvePlaygroundKey).mockClear();
+		const upstream = vi.spyOn(globalThis, "fetch");
+		const response = await POST(
+			new Request("http://localhost/api/video", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ model: 17, prompt: "A bird" }),
+			}),
+		);
+		expect(response.status).toBe(400);
+		expect(resolvePlaygroundKey).not.toHaveBeenCalled();
 		expect(upstream).not.toHaveBeenCalled();
 	});
 });

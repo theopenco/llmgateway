@@ -27,6 +27,18 @@ export async function POST(req: Request) {
 		);
 	}
 	const requestBody = bodyResult.body;
+	// Without a model the gateway default applies.
+	if (
+		typeof requestBody !== "object" ||
+		requestBody === null ||
+		Array.isArray(requestBody) ||
+		("model" in requestBody && typeof requestBody.model !== "string")
+	) {
+		return NextResponse.json(
+			{ error: "Invalid video request" },
+			{ status: 400 },
+		);
+	}
 
 	// Resolved after validation: it can issue a key.
 	const apiKey = await resolvePlaygroundKey(req);
