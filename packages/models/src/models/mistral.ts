@@ -152,6 +152,32 @@ export const mistralModels = [
 		],
 	},
 	{
+		id: "mistral-nemo",
+		name: "Mistral Nemo",
+		description:
+			"Mistral's 12B open-weight model built with NVIDIA, multilingual with a 128K-token context.",
+		family: "mistral",
+		openWeights: true,
+		releasedAt: new Date("2024-07-18"),
+		providers: [
+			{
+				providerId: "deepinfra",
+				externalId: "mistralai/Mistral-Nemo-Instruct-2407",
+				inputPrice: "0.029e-6",
+				outputPrice: "0.03e-6",
+				requestPrice: "0",
+				contextSize: 131072,
+				maxOutput: 131072,
+				quantization: "fp8",
+				streaming: true,
+				vision: false,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "ministral-14b-2512",
 		name: "Ministral 14B",
 		description:
