@@ -52,6 +52,22 @@ import {
 } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
+// True when the request body carries one of `fields` with a value that is
+// present but not a string (absent and null are fine).
+export function hasNonStringBodyField(
+	body: unknown,
+	fields: readonly string[],
+): boolean {
+	if (!body || typeof body !== "object") {
+		return false;
+	}
+	const record = body as Record<string, unknown>;
+	return fields.some((field) => {
+		const value = record[field];
+		return value !== undefined && value !== null && typeof value !== "string";
+	});
+}
+
 const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
 const uiUrl = process.env.UI_URL ?? "http://localhost:3002";
@@ -1000,6 +1016,22 @@ The LLM Gateway Team`.trim();
 					},
 			hooks: {
 				before: createAuthMiddleware(async (ctx) => {
+					// This hook runs before Better Auth validates the body, so a
+					// non-string `email`/`domain` (e.g. an array or object) would crash
+					// the string handling below with a 500. Reject it as a bad request.
+					if (hasNonStringBodyField(ctx.body, ["email", "domain"])) {
+						return new Response(
+							JSON.stringify({
+								error: "invalid_request",
+								message: "Invalid request body.",
+							}),
+							{
+								status: 400,
+								headers: { "Content-Type": "application/json" },
+							},
+						);
+					}
+
 					if (
 						ctx.path === "/change-password" &&
 						ctx.body &&
