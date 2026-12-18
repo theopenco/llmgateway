@@ -105,7 +105,10 @@ For external monitoring, `/health/deep` checks Postgres and Redis and returns
 ## Admin dashboard access
 
 Grant admin dashboard access with comma-separated email lists on the API service.
-Only verified email addresses count.
+Only verified email addresses count. Self-hosted sign-ups are verified
+automatically, except for addresses on these lists: after creating the account,
+mark it verified yourself, for example
+`UPDATE "user" SET email_verified = true WHERE email = '<address>';`.
 
 | Variable                   | Role    | Access                                         |
 | -------------------------- | ------- | ---------------------------------------------- |
