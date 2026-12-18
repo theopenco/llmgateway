@@ -133,6 +133,7 @@ describe("resolvePathRateLimit", () => {
 			"fine_tuning",
 		);
 		expect(INFLIGHT_LIMITED_KEYS.has("fine_tuning_create")).toBe(true);
+		expect(INFLIGHT_LIMITED_KEYS.has("fine_tuning")).toBe(false);
 	});
 
 	it("gives Batch API uploads and creation their own tighter buckets", () => {

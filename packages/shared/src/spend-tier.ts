@@ -795,7 +795,6 @@ export const INFLIGHT_LIMITED_KEYS: ReadonlySet<string> = new Set([
 	// Multipart uploads hold up to 50 MB in memory until they are stored.
 	"files_upload",
 	"fine_tuning_create",
-	"fine_tuning",
 ]);
 
 /** Redis sorted set holding an org's in-flight inference request slots. */
