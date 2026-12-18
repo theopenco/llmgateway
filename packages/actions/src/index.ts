@@ -48,5 +48,6 @@ export * from "./model-verification-target.js";
 export * from "./provider-key/region.js";
 
 export * from "./airside-verification-credential.js";
+export * from "./video-credential.js";
 
 export * from "./airside-inference-pricing.js";

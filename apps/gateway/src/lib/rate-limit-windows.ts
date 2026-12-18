@@ -2,6 +2,16 @@ import { redisClient } from "@llmgateway/cache";
 
 import type { RateLimitMode, RateLimitSource } from "@llmgateway/db";
 
+const READ_REQUEST_WINDOW = [
+	"redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])",
+	"local count = redis.call('ZCARD', KEYS[1])",
+	"local limit = tonumber(ARGV[2])",
+	"if limit <= 0 or count < limit then return {count} end",
+	"local rank = count - limit",
+	"local entry = redis.call('ZRANGE', KEYS[1], rank, rank, 'WITHSCORES')",
+	"return {count, entry[2]}",
+].join("\n");
+
 const MINUTE_SECONDS = 60;
 const DAY_SECONDS = 60 * 60 * 24;
 
@@ -110,22 +120,22 @@ export async function readRequestWindow(
 	const windowDurationMs = windowSeconds * 1000;
 	const windowStart = now - windowDurationMs;
 
-	const [, currentCount] = await Promise.all([
-		redisClient.zremrangebyscore(key, "-inf", windowStart),
-		redisClient.zcard(key),
-	]);
-
+	const result = await redisClient.eval(
+		READ_REQUEST_WINDOW,
+		1,
+		key,
+		windowStart,
+		limit,
+	);
+	if (!Array.isArray(result) || typeof result[0] !== "number") {
+		throw new Error("Invalid request window result");
+	}
+	const currentCount = result[0];
 	if (currentCount >= limit) {
-		const oldestEntry = await redisClient.zrange(key, 0, 0, "WITHSCORES");
-		const retryAfter =
-			oldestEntry.length > 1
-				? Math.max(
-						1,
-						Math.ceil(
-							(parseInt(oldestEntry[1], 10) + windowDurationMs - now) / 1000,
-						),
-					)
-				: windowSeconds;
+		const expires = Number(result[1]);
+		const retryAfter = Number.isFinite(expires)
+			? Math.max(1, Math.ceil((expires + windowDurationMs - now) / 1000))
+			: windowSeconds;
 
 		return {
 			currentCount,

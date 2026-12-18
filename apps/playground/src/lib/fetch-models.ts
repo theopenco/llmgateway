@@ -57,6 +57,7 @@ export interface ApiModelProviderMapping {
 	jsonOutputSchema: boolean | null;
 	webSearch: boolean | null;
 	realtime: boolean | null;
+	realtimeProtocol: "live" | null;
 	realtimeTranscription: boolean | null;
 	realtimeTranscriptionTurnDetection: boolean | null;
 	speechGenerations: boolean | null;
@@ -144,6 +145,7 @@ const API_MAPPING_KEYS = {
 	jsonOutputSchema: true,
 	webSearch: true,
 	realtime: true,
+	realtimeProtocol: true,
 	realtimeTranscription: true,
 	realtimeTranscriptionTurnDetection: true,
 	speechGenerations: true,

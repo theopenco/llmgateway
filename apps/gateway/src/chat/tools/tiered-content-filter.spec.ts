@@ -39,6 +39,7 @@ function org(
 		trustTierOverride: null,
 		contentFilterTierOverride: null,
 		contentFilterLogOnly: false,
+		contentFilterExempt: false,
 		...overrides,
 	};
 }
@@ -152,6 +153,9 @@ describe("resolveTieredContentFilterPlan", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 		});
 	});
@@ -211,6 +215,33 @@ describe("resolveTieredContentFilterPlan", () => {
 				enforcing,
 			),
 		).toMatchObject({ enforce: false, exemptReason: "org_log_only" });
+	});
+
+	test("skips exempt organizations entirely, the low-trust image gate included", async () => {
+		const enforcing = {
+			...enabledSettings,
+			enforce: true,
+			enforceProviderIds: ["openai"],
+		};
+		expect(
+			await resolveTieredContentFilterPlan(
+				org({ contentFilterExempt: true }),
+				"openai",
+				enforcing,
+			),
+		).toBeNull();
+		expect(
+			await resolveTieredContentFilterPlan(
+				org({ contentFilterExempt: true }),
+				"openai",
+				enforcing,
+				undefined,
+				{ hasImageInput: true, generatesImages: true },
+			),
+		).toBeNull();
+		expect(
+			await resolveTieredContentFilterPlan(org(), "openai", enforcing),
+		).not.toBeNull();
 	});
 
 	test("blocks on enforced providers while the rest stay log-only", async () => {
@@ -574,6 +605,8 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		csamScoreThreshold: 0.01,
 		preserveFlaggedPayloads: true,
 		preserveFlaggedGroups: ["csam" as const, "sexual" as const],
+		preserveFlaggedImages: true,
+		preserveImagesMinorsThreshold: 0.9,
 	};
 	const violation = {
 		violation: true,

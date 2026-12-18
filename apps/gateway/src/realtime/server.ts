@@ -34,6 +34,7 @@ import { buildElevenLabsRealtimeQuery } from "./elevenlabs.js";
 import { RealtimeConnectError } from "./errors.js";
 import { GeminiRealtimeProxySession } from "./gemini-session.js";
 import { acquireRealtimeLease, releaseRealtimeLease } from "./leases.js";
+import { LiveProxySession } from "./live-session.js";
 import { runRealtimePreflight } from "./preflight.js";
 import { RealtimeProxySession } from "./session.js";
 
@@ -279,7 +280,8 @@ export function attachGatewayWebSockets(
 				return;
 			}
 			const url = new URL(req.url ?? "/", "http://localhost");
-			if (!options.realtime || url.pathname !== "/v1/realtime") {
+			const live = url.pathname === "/v1/live/sessions";
+			if (!options.realtime || (url.pathname !== "/v1/realtime" && !live)) {
 				writeHttpError(socket, 404, "not_found", "Unknown WebSocket path");
 				return;
 			}
@@ -361,6 +363,17 @@ export function attachGatewayWebSockets(
 				return;
 			}
 
+			// Live sessions authenticate with an API key header only; client
+			// secrets are minted for /v1/realtime sessions.
+			if (live && subprotocolSecret) {
+				await reject(
+					400,
+					"client_secret_unsupported",
+					"Live sessions do not accept realtime client secrets. Use the Authorization header.",
+				);
+				return;
+			}
+
 			let intent = url.searchParams.get("intent") ?? undefined;
 			let secretTranscriptionModel: string | null = null;
 			let pinnedInstructions: string | null = null;
@@ -438,6 +451,7 @@ export function attachGatewayWebSockets(
 					token,
 					requestedModel,
 					intent,
+					live,
 					clientIp: extractClientIp(req),
 					clientSafetyIdentifier,
 				});
@@ -668,6 +682,22 @@ export function attachGatewayWebSockets(
 				}
 				if (!upstream) {
 					throw new Error("Realtime upstream is not connected");
+				}
+				if (preflight.sessionType === "live") {
+					const liveSession = new LiveProxySession({
+						clientSocket,
+						upstreamSocket: upstream,
+						preflight,
+						gatewayToken: token!,
+						requestedModel: requestedModel!,
+						sessionRecordId: sessionRecord.id,
+						lease,
+						source,
+						userAgent: req.headers["user-agent"],
+						onClosed,
+					});
+					upstream.resume();
+					return liveSession;
 				}
 				// Gemini Live speaks its own wire protocol end to end.
 				const session =

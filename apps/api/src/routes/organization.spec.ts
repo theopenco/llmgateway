@@ -49,6 +49,7 @@ const internalOrganizationFields = [
 	"trustTierOverride",
 	"contentFilterTierOverride",
 	"contentFilterLogOnly",
+	"contentFilterExempt",
 	"providerAccessRestriction",
 	"devPlanStripeSubscriptionId",
 	"devPlanCancelled",

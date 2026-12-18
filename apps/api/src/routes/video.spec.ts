@@ -81,6 +81,43 @@ describe("GET /video/{videoId}", () => {
 		await deleteAll();
 	});
 
+	test("quotes only completed, unexpired Kling drafts without exposing credential metadata", async () => {
+		vi.stubEnv(SECRET_ENV, "video-content-secret");
+		const read = async () => {
+			const response = await app.request("/video/video-id", {
+				headers: { Cookie: token },
+			});
+			expect(response.status).toBe(200);
+			return await response.json();
+		};
+		expect((await read()).draft).toBeUndefined();
+		await db
+			.update(tables.videoJob)
+			.set({
+				model: "kling-v4-5-preview",
+				usedProvider: "atlascloud",
+				upstreamCreateResponse: {
+					llmgateway_requested_duration_seconds: 10,
+					llmgateway_requested_resolution: "480p",
+					llmgateway_video_draft: true,
+					llmgateway_video_credential_pin: "private-fixture",
+				},
+			})
+			.where(eq(tables.videoJob.id, "video-id"));
+		const draft = await read();
+		expect(draft.draft).toEqual({
+			projectId: "project-id",
+			seconds: 10,
+			estimatedCostUsd: 2.2386,
+		});
+		expect(JSON.stringify(draft)).not.toContain("private-fixture");
+		await db
+			.update(tables.videoJob)
+			.set({ createdAt: new Date(0) })
+			.where(eq(tables.videoJob.id, "video-id"));
+		expect((await read()).draft).toBeUndefined();
+	});
+
 	test("returns a signed playback url for a completed job", async () => {
 		vi.stubEnv(SECRET_ENV, "video-content-secret");
 

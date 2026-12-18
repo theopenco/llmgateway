@@ -21,6 +21,7 @@ import {
 	resolveAzureBaseUrl,
 	getDecisionsUpstreamPath,
 	getGoogleVertexPublisherModelPath,
+	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
 	ProviderConfigError,
@@ -561,7 +562,9 @@ export async function validateProviderKey(
 			} else {
 				endpoint = appendPath(
 					resolvedBaseUrl,
-					provider === "deepinfra" ? "embeddings" : "v1/embeddings",
+					provider === "deepinfra"
+						? "embeddings"
+						: `${getOpenAiV1Prefix(provider).slice(1)}/embeddings`,
 				);
 				payload = { input: "Hello", model: validationModel.externalId };
 			}
