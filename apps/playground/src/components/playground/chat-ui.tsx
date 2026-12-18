@@ -1801,14 +1801,18 @@ export const ChatUI = ({
 						<span>
 							{interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error}
 						</span>
-						<button
-							type="button"
-							className="ml-auto shrink-0 font-medium underline"
-							disabled={isBusy}
-							onClick={() => regenerate()}
-						>
-							Retry
-						</button>
+						{/* Regenerate resends through chat completions, which an OCR
+						    request never went through. */}
+						{(interrupted || !isOcr) && (
+							<button
+								type="button"
+								className="ml-auto shrink-0 font-medium underline"
+								disabled={isBusy}
+								onClick={() => regenerate()}
+							>
+								Retry
+							</button>
+						)}
 					</div>
 				)}
 			</>

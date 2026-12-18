@@ -21,6 +21,13 @@ const SESSION_COOKIE = "better-auth.session_token";
 export type EnsuredPlaygroundKey =
 	{ ok: true; token: string; maxAge: number } | { ok: false; status: number };
 
+const ENSURE_TIMEOUT_MS = 10_000;
+
+// Each key the API issues for a project revokes the one before it, so
+// concurrent first requests from one session (a studio comparing models)
+// share a single ensure instead of revoking each other's keys.
+const pendingEnsures = new Map<string, Promise<EnsuredPlaygroundKey>>();
+
 /**
  * Issues the user's Lounge key for one project through the API. The key this
  * browser already holds is offered first, so the API reuses it rather than
@@ -42,25 +49,51 @@ export async function ensurePlaygroundKey(
 		getPlaygroundKeyForRequest(cookieStore, projectId) ??
 		getPlaygroundKeyForRequest(cookieStore);
 
-	const response = await fetch(
-		`${getConfig().apiBackendUrl}/playground/ensure-key`,
-		{
-			method: "POST",
-			headers: {
-				// Forward the visitor's address so the API's per-IP limits bucket
-				// them individually rather than behind this server's own address.
-				...forwardedIpHeaders(headers),
-				"Content-Type": "application/json",
-				Cookie: [
-					authCookie,
-					heldKey ? `${PLAYGROUND_KEY_COOKIE_NAME}=${heldKey}` : "",
-				]
-					.filter(Boolean)
-					.join("; "),
+	const pendingKey = `${authCookie}\n${projectId}`;
+	const pending = pendingEnsures.get(pendingKey);
+	if (pending) {
+		return await pending;
+	}
+	const request = requestPlaygroundKey(
+		headers,
+		[authCookie, heldKey ? `${PLAYGROUND_KEY_COOKIE_NAME}=${heldKey}` : ""]
+			.filter(Boolean)
+			.join("; "),
+		projectId,
+	).finally(() => {
+		pendingEnsures.delete(pendingKey);
+	});
+	pendingEnsures.set(pendingKey, request);
+	return await request;
+}
+
+async function requestPlaygroundKey(
+	headers: Headers,
+	cookie: string,
+	projectId: string,
+): Promise<EnsuredPlaygroundKey> {
+	let response: Response;
+	try {
+		response = await fetch(
+			`${getConfig().apiBackendUrl}/playground/ensure-key`,
+			{
+				method: "POST",
+				headers: {
+					// Forward the visitor's address so the API's per-IP limits bucket
+					// them individually rather than behind this server's own address.
+					...forwardedIpHeaders(headers),
+					"Content-Type": "application/json",
+					Cookie: cookie,
+				},
+				body: JSON.stringify({ projectId }),
+				signal: AbortSignal.timeout(ENSURE_TIMEOUT_MS),
 			},
-			body: JSON.stringify({ projectId }),
-		},
-	);
+		);
+	} catch (error) {
+		// The request answers "Missing API key" instead of failing outright.
+		console.error("Failed to reach the API to issue a Lounge key", error);
+		return { ok: false, status: 502 };
+	}
 	if (!response.ok) {
 		return {
 			ok: false,

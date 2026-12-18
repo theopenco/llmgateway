@@ -50,6 +50,21 @@ describe("gateway errors shown in Lounge", () => {
 		});
 	});
 
+	it("reports the last attempt of a retried failure", () => {
+		const lastError = Object.assign(new Error("Service Unavailable"), {
+			responseBody: JSON.stringify({
+				error: { message: "No provider is available for this model" },
+			}),
+		});
+		const retried = Object.assign(
+			new Error("Failed after 3 attempts. Last error: Service Unavailable"),
+			{ lastError },
+		);
+		expect(describeGatewayError(retried, "failed").message).toBe(
+			"No provider is available for this model",
+		);
+	});
+
 	it("rewrites an API error body", () => {
 		expect(
 			getErrorMessage({

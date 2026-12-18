@@ -91,6 +91,26 @@ describe("resolvePlaygroundKey", () => {
 		);
 	});
 
+	it("shares one key between concurrent first requests", async () => {
+		fetchMock.mockImplementation(async () =>
+			Response.json({ ok: true, token: "project-c-key", expiresIn: 60 }),
+		);
+		const keys = await Promise.all([
+			resolvePlaygroundKey(request("project-c")),
+			resolvePlaygroundKey(request("project-c")),
+			resolvePlaygroundKey(request("project-c")),
+		]);
+		expect(keys).toEqual(["project-c-key", "project-c-key", "project-c-key"]);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("returns no key when the API cannot be reached", async () => {
+		fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+		await expect(
+			resolvePlaygroundKey(request("project-d")),
+		).resolves.toBeUndefined();
+	});
+
 	it("ignores a malformed project header", async () => {
 		jar.set(PLAYGROUND_KEY_COOKIE_NAME, "shared-key");
 		await expect(resolvePlaygroundKey(request("a;b=c"))).resolves.toBe(

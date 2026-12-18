@@ -1358,8 +1358,15 @@ export function ModelSelector({
 			} else if (e.key === "Enter") {
 				e.preventDefault();
 				e.stopPropagation();
-				// Enter right after typing picks the top match.
-				const entry = filteredEntries[Math.max(focusedIndex, 0)];
+				// Enter right after typing picks the top match, once the deferred
+				// list has caught up with the query.
+				const index =
+					focusedIndex >= 0
+						? focusedIndex
+						: deferredSearch === searchQuery
+							? 0
+							: -1;
+				const entry = filteredEntries[index];
 				if (!entry) {
 					return;
 				}
@@ -1377,7 +1384,14 @@ export function ModelSelector({
 				setOpen(false);
 			}
 		},
-		[focusedIndex, filteredEntries, isOptionDisabled, onValueChange],
+		[
+			focusedIndex,
+			filteredEntries,
+			deferredSearch,
+			searchQuery,
+			isOptionDisabled,
+			onValueChange,
+		],
 	);
 
 	const rowProps = React.useMemo(

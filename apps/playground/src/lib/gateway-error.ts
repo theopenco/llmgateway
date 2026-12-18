@@ -7,9 +7,15 @@ import { isRecord } from "@/lib/message-metadata";
  * detailed message; prefer that over the SDK's generic Error message.
  */
 export function describeGatewayError(
-	error: unknown,
+	failure: unknown,
 	fallbackMessage: string,
 ): { message: string; status: number } {
+	// Retried failures arrive wrapped ("Failed after 3 attempts..."); the last
+	// attempt carries the gateway's own message.
+	const error =
+		isRecord(failure) && failure.lastError instanceof Error
+			? failure.lastError
+			: failure;
 	const status =
 		isRecord(error) && typeof error.status === "number" ? error.status : 500;
 
