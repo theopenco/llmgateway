@@ -56,16 +56,6 @@ export async function startTieredContentFilter(
 			evaluated && plan.lowTrustImageGate
 				? applyLowTrustImageGate(evaluated, plan.lowTrustImageGate)
 				: evaluated;
-		if (outcome) {
-			// Detached: never delays or fails the request.
-			preserveFlaggedContentFilterPayload({
-				plan,
-				evaluation: outcome.evaluation,
-				messages: options.messages,
-				context,
-				origin: options.origin,
-			});
-		}
 		if (outcome?.evaluation.violation) {
 			logger.debug("gateway_content_filter_tier", {
 				requestId: context.requestId,
@@ -133,10 +123,29 @@ export async function startTieredContentFilter(
 				}))
 			: { outcome: null, pending: track(run(undefined)) };
 
-	// Shadow verdicts count too: a hit can need two classifiers to agree.
+	// Shadow verdicts count too: a hit can need two classifiers to agree, and
+	// a shadow's minor signal keeps a request's images.
 	void (started.pending ?? Promise.resolve(started.outcome))
 		.then((outcome) => {
 			if (outcome) {
+				// Detached: never delays or fails the request, and a failure here
+				// never skips the review check below.
+				try {
+					preserveFlaggedContentFilterPayload({
+						plan,
+						evaluation: outcome.evaluation,
+						checks: outcome.results,
+						messages: options.messages,
+						context,
+						origin: options.origin,
+					});
+				} catch (error) {
+					logger.error(
+						"Failed to preserve flagged content filter payload",
+						toError(error),
+						{ requestId: context.requestId },
+					);
+				}
 				reviewChildSafetyHit({
 					plan,
 					checks: outcome.results,

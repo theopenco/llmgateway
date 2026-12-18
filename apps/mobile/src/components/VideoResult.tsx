@@ -1,17 +1,27 @@
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { Text, View, Alert } from "react-native";
 
 import { api } from "@/api/client";
 import { MediaPlayer } from "@/components/MediaPlayer";
 import { Button, ErrorNotice, Loading, styles } from "@/components/ui";
 import { exportRemoteFile } from "@/lib/export-file";
 
+import { isKling45Preview } from "@llmgateway/shared/video-generation-config";
+
 import type { VideoResult as Result } from "@/api/videos";
 
 const PLAYBACK_WAIT_MS = 60_000;
 
-export function VideoResult({ result }: { result: Result }) {
+export function VideoResult({
+	result,
+	projectId,
+	onFinishDraft,
+}: {
+	result: Result;
+	projectId?: string;
+	onFinishDraft?: (jobId: string) => void;
+}) {
 	const [playbackRevision, setPlaybackRevision] = useState(0);
 	const [playbackDeadline, setPlaybackDeadline] = useState<number>();
 	const job = api.useQuery(
@@ -35,6 +45,8 @@ export function VideoResult({ result }: { result: Result }) {
 			},
 		},
 	);
+	const draft = job.data?.draft;
+	const draftId = result.jobId;
 	const url = job.data?.content?.[0]?.url;
 	const preparingPlayback =
 		job.data?.status === "completed" && !url && !job.data.error;
@@ -88,6 +100,31 @@ export function VideoResult({ result }: { result: Result }) {
 				}
 			/>
 			{url && <MediaPlayer key={playbackRevision} uri={url} />}
+			{draft &&
+				draft.projectId === projectId &&
+				draftId &&
+				onFinishDraft &&
+				isKling45Preview(result.modelId) &&
+				job.data?.status === "completed" && (
+					<Button
+						title="Finish draft at 1080p"
+						onPress={() =>
+							Alert.alert(
+								"Finish this " + draft.seconds + "s draft?",
+								"A new 1080p render will cost approximately $" +
+									draft.estimatedCostUsd.toFixed(2) +
+									" in addition to the draft.",
+								[
+									{ text: "Cancel", style: "cancel" },
+									{
+										text: "Render at 1080p",
+										onPress: () => onFinishDraft(draftId),
+									},
+								],
+							)
+						}
+					/>
+				)}
 			{url && (
 				<View style={styles.row}>
 					<Button

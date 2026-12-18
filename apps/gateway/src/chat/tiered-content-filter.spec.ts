@@ -24,6 +24,10 @@ import { decryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto
 
 const MODERATION_URL = "https://api.openai.com/v1/moderations";
 const INTERNAL_CLASSIFIER_URL = "https://classifier.test";
+const IMAGE_SAFETY_URL = "https://moderation.test";
+// A few random bytes: the mocked image safety service decides, nothing looks
+// at the "image".
+const TEST_IMAGE = `data:image/png;base64,${Buffer.from([9, 8, 7, 6]).toString("base64")}`;
 
 interface ModerationResult {
 	flagged: boolean;
@@ -37,6 +41,9 @@ describe("tiered gateway content filter", () => {
 	let previousContentFilterMode: string | undefined;
 	let fetchSpy: ReturnType<typeof vi.spyOn> | null = null;
 	let moderationCalls = 0;
+	let moderationBodies: string[] = [];
+	let imageSafetyResponse: () => Response | Promise<Response> = () =>
+		new Response("{}");
 	let moderationResponse: () => Response | Promise<Response> = () =>
 		new Response("{}");
 	let previousInternalUrl: string | undefined;
@@ -54,6 +61,7 @@ describe("tiered gateway content filter", () => {
 		process.env.LLM_OPENAI_API_KEY = "sk-openai-test";
 		delete process.env.LLM_CONTENT_FILTER_MODE;
 		moderationCalls = 0;
+		moderationBodies = [];
 		previousInternalUrl = process.env.LLM_CONTENT_FILTER_INTERNAL_URL;
 		process.env.LLM_CONTENT_FILTER_INTERNAL_URL = INTERNAL_CLASSIFIER_URL;
 		internalCalls = 0;
@@ -89,7 +97,11 @@ describe("tiered gateway content filter", () => {
 							: input.url;
 				if (url === MODERATION_URL) {
 					moderationCalls += 1;
+					moderationBodies.push(String(init?.body));
 					return await moderationResponse();
+				}
+				if (new URL(url).origin === IMAGE_SAFETY_URL) {
+					return await imageSafetyResponse();
 				}
 				if (new URL(url).origin === INTERNAL_CLASSIFIER_URL) {
 					internalCalls += 1;
@@ -664,6 +676,31 @@ describe("tiered gateway content filter", () => {
 		});
 	});
 
+	test("exempt organizations are never moderated", async () => {
+		moderation(violent);
+		await harness.setContentFilterExempt(true);
+		await harness.setContentFilterSettings({
+			providerIds: ["llmgateway"],
+			enforce: true,
+		});
+
+		const res = await chat("tier-org-exempt");
+		expect((await res.json()).choices[0].finish_reason).toBe("stop");
+		const log = await waitForLogByRequestId("tier-org-exempt");
+		expect(log.gatewayContentFilterEvaluation).toBeNull();
+		expect(moderationCalls).toBe(0);
+		// Nothing is preserved for an exempt organization either.
+		await waitForPendingWork(10_000);
+		expect(
+			await db
+				.select()
+				.from(tables.contentFilterFlaggedPayload)
+				.where(
+					eq(tables.contentFilterFlaggedPayload.requestId, "tier-org-exempt"),
+				),
+		).toEqual([]);
+	});
+
 	test("a zero sample rate never calls moderation", async () => {
 		moderation(violent);
 		await harness.setContentFilterSettings({
@@ -809,5 +846,239 @@ describe("tiered gateway content filter", () => {
 		expect(JSON.stringify(json.content)).toContain(
 			"blocked by LLM Gateway's content filter",
 		);
+	});
+
+	describe("image safety", () => {
+		beforeEach(() => {
+			vi.stubEnv("LLM_MODERATION_URL", IMAGE_SAFETY_URL);
+		});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+		});
+
+		function imageVerdict(decision: "allow" | "block", verdict: string) {
+			imageSafetyResponse = () =>
+				Response.json({
+					decision,
+					images: [{ index: 0, verdict, category: "csam" }],
+					incomplete: false,
+				});
+		}
+
+		const withImage = (requestId: string) => ({
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: `What is this? ${requestId}` },
+						{ type: "image_url", image_url: { url: TEST_IMAGE } },
+					],
+				},
+			],
+		});
+
+		test("a match blocks before moderation and the provider, without logging the image", async () => {
+			moderation(violent);
+			imageVerdict("block", "match");
+			await harness.setContentFilterSettings({
+				providerIds: ["llmgateway"],
+				enforce: true,
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "open",
+					allowInEu: false,
+				},
+			});
+
+			const res = await chat("image-safety-block", withImage("block"));
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(json.choices[0].finish_reason).toBe("content_filter");
+			expect(json.choices[0].message.content).toBe(
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+			);
+			// omni-moderation never sees the image, nor the request at all.
+			expect(moderationCalls).toBe(0);
+
+			const log = await waitForLogByRequestId("image-safety-block");
+			expect(log.finishReason).toBe("llmgateway_content_filter");
+			expect(JSON.stringify(log.messages)).not.toContain(TEST_IMAGE);
+			expect(JSON.stringify(log.messages)).toContain("[image removed]");
+			await waitForPendingWork(10_000);
+		});
+
+		test("scan-only mode lets the request through but keeps the image from moderation", async () => {
+			moderation([{ flagged: false, category_scores: { violence: 0.01 } }]);
+			imageVerdict("block", "suspected");
+			await harness.setContentFilterSettings({
+				providerIds: ["llmgateway"],
+				enforce: true,
+				imageSafety: {
+					enabled: true,
+					enforce: false,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "open",
+					allowInEu: false,
+				},
+			});
+
+			const res = await chat("image-safety-scan", withImage("scan"));
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(json.choices[0].finish_reason).not.toBe("content_filter");
+			expect(moderationCalls).toBeGreaterThan(0);
+			expect(moderationBodies.join("\n")).not.toContain("image_url");
+			await waitForPendingWork(10_000);
+		});
+
+		test("a failed scan fails closed when configured", async () => {
+			imageSafetyResponse = () => new Response("unavailable", { status: 503 });
+			await harness.setContentFilterSettings({
+				providerIds: ["llmgateway"],
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "closed",
+					allowInEu: false,
+				},
+			});
+
+			const res = await chat("image-safety-closed", withImage("closed"));
+			expect(res.status).toBe(503);
+			expect(moderationCalls).toBe(0);
+		});
+
+		test("a clear image is moderated as before", async () => {
+			moderation([{ flagged: false, category_scores: { violence: 0.01 } }]);
+			imageVerdict("allow", "clear");
+			await harness.setContentFilterSettings({
+				providerIds: ["llmgateway"],
+				enforce: true,
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "open",
+					allowInEu: false,
+				},
+			});
+
+			const res = await chat("image-safety-clear", withImage("clear"));
+			expect(res.status).toBe(200);
+			expect(moderationBodies.join("\n")).toContain("image_url");
+		});
+
+		test("a flagged generated image is withheld from the response", async () => {
+			const directions: string[] = [];
+			imageSafetyResponse = async () =>
+				Response.json({
+					decision: "block",
+					images: [{ index: 0, verdict: "match", category: "csam" }],
+					incomplete: false,
+				});
+			const originalResponse = imageSafetyResponse;
+			imageSafetyResponse = async () => {
+				directions.push("scan");
+				return await originalResponse();
+			};
+			await harness.setContentFilterSettings({
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "open",
+					allowInEu: false,
+				},
+			});
+
+			// A text-only prompt: only the generated image is screened.
+			const res = await chat("image-safety-output", {
+				messages: [{ role: "user", content: "Draw TRIGGER_IMAGE_OUTPUT" }],
+			});
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(directions).toEqual(["scan"]);
+			expect(json.choices[0].finish_reason).toBe("content_filter");
+			expect(json.choices[0].message.content).toBe(
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+			);
+			expect(json.choices[0].message.images ?? []).toEqual([]);
+			await waitForPendingWork(10_000);
+		});
+
+		test("a clear generated image is returned", async () => {
+			imageVerdict("allow", "clear");
+			await harness.setContentFilterSettings({
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "open",
+					allowInEu: false,
+				},
+			});
+
+			const res = await chat("image-safety-output-clear", {
+				messages: [{ role: "user", content: "Draw TRIGGER_IMAGE_OUTPUT" }],
+			});
+			const json = await res.json();
+			expect(json.choices[0].finish_reason).not.toBe("content_filter");
+			expect(json.choices[0].message.images).toHaveLength(1);
+		});
+
+		test("exempt organizations are never screened, in or out", async () => {
+			let scans = 0;
+			imageSafetyResponse = () => {
+				scans++;
+				return Response.json({
+					decision: "block",
+					images: [{ index: 0, verdict: "match", category: "csam" }],
+					incomplete: false,
+				});
+			};
+			await harness.setContentFilterExempt(true);
+			await harness.setContentFilterSettings({
+				imageSafety: {
+					enabled: true,
+					enforce: true,
+					sendImages: true,
+					timeoutMs: 1500,
+					failMode: "closed",
+					allowInEu: false,
+				},
+			});
+
+			const input = await chat("image-safety-exempt", withImage("exempt"));
+			expect((await input.json()).choices[0].finish_reason).not.toBe(
+				"content_filter",
+			);
+			const output = await chat("image-safety-exempt-output", {
+				messages: [{ role: "user", content: "Draw TRIGGER_IMAGE_OUTPUT" }],
+			});
+			expect((await output.json()).choices[0].message.images).toHaveLength(1);
+			await waitForPendingWork(10_000);
+			expect(scans).toBe(0);
+			expect(
+				await db
+					.select()
+					.from(tables.contentFilterFlaggedPayload)
+					.where(
+						eq(
+							tables.contentFilterFlaggedPayload.requestId,
+							"image-safety-exempt",
+						),
+					),
+			).toEqual([]);
+		});
 	});
 });

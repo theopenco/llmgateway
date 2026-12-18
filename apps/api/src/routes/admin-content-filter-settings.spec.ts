@@ -10,6 +10,7 @@ import { createTestUser, deleteAll } from "@/testing.js";
 import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	defaultChildSafetyReviewSettings,
 	defaultLowTrustSexualImagesSettings,
 	EU_CONTENT_FILTER_SETTING_ID,
@@ -119,9 +120,55 @@ describe("admin content filter settings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
+	});
+
+	test("keeps the flagged image settings when a save omits them", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+
+		expect(
+			(
+				await save({
+					preserveFlaggedImages: false,
+					preserveImagesMinorsThreshold: 0.6,
+				})
+			).status,
+		).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject({
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.6,
+		});
+		const imageSafety = {
+			...DEFAULT_IMAGE_SAFETY_SETTINGS,
+			enabled: true,
+			failMode: "closed_low_trust",
+		};
+		expect((await save({ imageSafety })).status).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect((await getContentFilterSettings()).imageSafety).toEqual(imageSafety);
+		// Floored like the child-safety thresholds.
+		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
+			400,
+		);
 	});
 
 	test("stores the low-trust sexual image policy and keeps it when a save omits it", async () => {
