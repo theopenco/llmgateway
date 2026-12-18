@@ -1356,6 +1356,10 @@ export function ModelSelector({
 					?.firstElementChild as HTMLElement | null;
 				scrollEl?.scrollTo({ top: prev * ROW_HEIGHT });
 			} else if (e.key === "Enter") {
+				// Enter that confirms an IME composition is not a selection.
+				if (e.nativeEvent.isComposing || e.keyCode === 229) {
+					return;
+				}
 				e.preventDefault();
 				e.stopPropagation();
 				// Enter right after typing picks the top match, once the deferred

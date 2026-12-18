@@ -785,8 +785,12 @@ export default function DecisionsPageClient({
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
-	// The plans replace the results, so a run started now would fail out of
-	// sight.
+	// With nothing left the plans replace the results, so a run would fail out
+	// of sight. A low balance can still pay.
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
 	const explainPlanRequired = () => {
 		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "decisions"));
 	};
@@ -861,7 +865,7 @@ export default function DecisionsPageClient({
 							selectedModels={selectedModels}
 							isGenerating={isGenerating}
 							isRestoring={isRestoring}
-							onGenerate={showPlanUpsell ? explainPlanRequired : runDecision}
+							onGenerate={planExhausted ? explainPlanRequired : runDecision}
 							onLoadScenario={handleLoadScenario}
 						/>
 						<div className="p-4">

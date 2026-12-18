@@ -182,6 +182,21 @@ export default function GroupChatClient({
 		});
 
 		try {
+			// Refreshes this project's key when another browser rotated it; the
+			// server keeps the key and every seat below names the project.
+			const ensured = await fetch("/api/ensure-playground-key", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ projectId: selectedProject.id }),
+			});
+			if (!ensured.ok) {
+				throw new Error(
+					"Could not prepare this organization for chat. Please try again.",
+				);
+			}
+			if (stoppedRef.current) {
+				return;
+			}
 			if (messages.length === 0) {
 				setAiMessages([]);
 				turnCounterRef.current = 0;

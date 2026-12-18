@@ -114,10 +114,19 @@ export async function POST(req: Request) {
 			async pull(controller) {
 				for (;;) {
 					const { done, value } = await parts.next();
-					// A later failure ends the spec early; the browser reports it
-					// as unparseable.
-					if (done || value.type === "error") {
+					if (done) {
 						controller.close();
+						return;
+					}
+					// A later failure must not read as a complete spec: erroring the
+					// stream makes the browser's reader throw.
+					if (value.type === "error") {
+						controller.error(
+							new Error(
+								describeGatewayError(value.error, "Canvas generation failed")
+									.message,
+							),
+						);
 						return;
 					}
 					if (value.type === "text-delta") {

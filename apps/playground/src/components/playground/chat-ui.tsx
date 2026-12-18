@@ -502,7 +502,7 @@ function MessageMetadataPopover({
 						<Button
 							aria-label={
 								summary
-									? `Response details: ${summary}`
+									? `Show response metadata: ${summary}`
 									: "Show response metadata"
 							}
 							className="relative h-9 min-w-9 gap-1.5 p-1.5 text-muted-foreground hover:text-foreground"

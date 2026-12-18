@@ -1383,8 +1383,12 @@ export default function VideoPageClient({
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
-	// The plans replace the results, so a run started now would fail out of
-	// sight and take the prompt with it.
+	// With nothing left the plans replace the results, so a run would fail out
+	// of sight and take the prompt with it. A low balance can still pay.
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
 	const explainPlanRequired = () => {
 		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "videos"));
 	};
@@ -1479,7 +1483,7 @@ export default function VideoPageClient({
 							estimatedCostUsd={estimatedCostUsd}
 							isGenerating={isGenerating}
 							onGenerate={
-								showPlanUpsell
+								planExhausted
 									? explainPlanRequired
 									: () => void generateVideos()
 							}

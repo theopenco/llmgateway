@@ -16,8 +16,14 @@ export function describeGatewayError(
 		isRecord(failure) && failure.lastError instanceof Error
 			? failure.lastError
 			: failure;
-	const status =
-		isRecord(error) && typeof error.status === "number" ? error.status : 500;
+	// AI SDK call errors carry `statusCode`; image generation errors `status`.
+	const status = !isRecord(error)
+		? 500
+		: typeof error.status === "number"
+			? error.status
+			: typeof error.statusCode === "number"
+				? error.statusCode
+				: 500;
 
 	let message = error instanceof Error ? error.message : fallbackMessage;
 

@@ -67,6 +67,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
+import { rememberChatPlanChoice } from "@/lib/billing-context";
 import { registry } from "@/lib/canvas/registry-web";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { canvasSuggestions, sampleSuggestions } from "@/lib/hero-suggestions";
@@ -964,7 +965,10 @@ export default function CanvasPageClient({
 												<Button
 													variant="ghost"
 													size="sm"
-													onClick={() => handleSelectOrganization(null)}
+													onClick={() => {
+														rememberChatPlanChoice(true);
+														handleSelectOrganization(null);
+													}}
 												>
 													Use Chat plan
 												</Button>

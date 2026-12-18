@@ -55,8 +55,9 @@ describe("canvas generate route", () => {
 		stream.parts = [
 			{
 				type: "error",
+				// The shape of the AI SDK's APICallError.
 				error: Object.assign(new Error("Payment Required"), {
-					status: 402,
+					statusCode: 402,
 					responseBody: JSON.stringify({
 						error: {
 							message: "Organization Ab12Cd34 has insufficient credits",
@@ -69,6 +70,16 @@ describe("canvas generate route", () => {
 		expect(response.status).toBe(402);
 		const body = (await response.json()) as { error: string };
 		expect(body.error).not.toContain("Ab12Cd34");
+	});
+
+	it("fails the stream when generation breaks off after some text", async () => {
+		stream.parts = [
+			{ type: "text-delta", id: "t", text: '{"root":' },
+			{ type: "error", error: new Error("Upstream closed") },
+		];
+		const response = await generate();
+		expect(response.status).toBe(200);
+		await expect(response.text()).rejects.toThrow("Upstream closed");
 	});
 
 	it("treats an empty generation as an error", async () => {
