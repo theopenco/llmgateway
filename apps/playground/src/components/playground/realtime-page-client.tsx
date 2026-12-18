@@ -211,7 +211,11 @@ export default function RealtimePageClient({
 
 	const realtimeModels = useMemo(
 		() =>
-			restrictToSessionModels(models, (mapping) => mapping.realtime === true),
+			restrictToSessionModels(
+				models,
+				(mapping) =>
+					mapping.realtime === true && mapping.realtimeProtocol !== "live",
+			),
 		[models],
 	);
 	const transcriptionModels = useMemo(
