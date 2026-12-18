@@ -113,6 +113,13 @@ export async function openAI<T>(
 		void reader
 			?.cancel()
 			.catch(() => logger.warn("Could not cancel fine-tuning response stream"));
-		await release?.();
+		if (release) {
+			const cleanup = release().catch(() => {
+				logger.warn("Could not release fine-tuning polling slot");
+			});
+			await raceClientAbort(cleanup, signal, controller).catch(() => {
+				logger.warn("Fine-tuning request ended before polling slot release");
+			});
+		}
 	}
 }

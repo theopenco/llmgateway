@@ -246,7 +246,12 @@ const uploadFile = createRoute({
 				"multipart/form-data": {
 					schema: z.object({
 						file: z.any().openapi({ type: "string", format: "binary" }),
-						purpose: z.string().openapi({ example: "batch" }),
+						purpose: z
+							.union([
+								z.enum(["batch", "fine-tune"]),
+								z.array(z.literal("batch")).min(1),
+							])
+							.openapi({ example: "batch" }),
 					}),
 				},
 			},
@@ -274,13 +279,11 @@ files.openapi(uploadFile, async (c): Promise<any> => {
 	} catch {
 		invalidRequest("Invalid multipart form data");
 	}
-	if (form.getAll("purpose").length !== 1) {
-		invalidRequest("Provide exactly one file purpose");
-	}
-	if (form.get("purpose") === "fine-tune") {
+	const purposes = form.getAll("purpose");
+	if (purposes.length === 1 && purposes[0] === "fine-tune") {
 		return c.json(await uploadTrainingFile(access, c.req.raw, form));
 	}
-	if (form.get("purpose") !== "batch") {
+	if (!purposes.length || purposes.some((purpose) => purpose !== "batch")) {
 		invalidRequest("Use purpose=batch or purpose=fine-tune");
 	}
 	assertCanQueueBatchWork(access);

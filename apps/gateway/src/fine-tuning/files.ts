@@ -1,6 +1,8 @@
 import { z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
+import { CodedHTTPException } from "@/lib/error-response.js";
+
 import { storageRedisClient } from "@llmgateway/cache";
 
 import {
@@ -112,9 +114,13 @@ async function trainingData(file: File) {
 		}
 		lines[index] = JSON.stringify(result.data);
 	}
-	const data = new File([`${lines.join("\n")}\n`], "training.jsonl", {
-		type: "application/jsonl",
-	});
+	const data = new File(
+		[lines.join("\n"), text.endsWith("\n") ? "\n" : ""],
+		"training.jsonl",
+		{
+			type: "application/jsonl",
+		},
+	);
 	if (data.size > MAX_FILE_BYTES) {
 		throw new HTTPException(413, {
 			message: "Encoded training data exceeds 5 MiB",
@@ -203,7 +209,17 @@ export async function manageTrainingFile(
 			object: z.literal("file"),
 			deleted: z.literal(true),
 		});
-		await openAI(training, `files/${remote}`, deletion, "DELETE");
+		try {
+			await openAI(training, `files/${remote}`, deletion, "DELETE");
+		} catch (error) {
+			if (
+				!(error instanceof CodedHTTPException) ||
+				error.status !== 404 ||
+				error.code !== "fine_tuning_provider_error"
+			) {
+				throw error;
+			}
+		}
 		await storageRedisClient.del(resourceKey(training, id));
 		return { id, object: "file", deleted: true };
 	}

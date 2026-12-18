@@ -43,7 +43,11 @@ export async function reserveSubmission(
 	const nonce = claim?.nonce ?? randomUUID();
 	const value = claim ? `${nonce}:${claim.pin}` : "";
 	const result = await storageRedisClient.eval(
-		`if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 429 end
+		`if redis.call('SISMEMBER', KEYS[1], ARGV[2]) == 1 then
+			if KEYS[2] and redis.call('GET', KEYS[2]) ~= ARGV[4] then return 409 end
+			return 1
+		end
+		if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 429 end
 		redis.call('SADD', KEYS[1], ARGV[2])
 		redis.call('EXPIRE', KEYS[1], ARGV[3])
 		if KEYS[2] and not redis.call('SET', KEYS[2], ARGV[4], 'EX', ARGV[5], 'NX') then return 409 end

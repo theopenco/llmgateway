@@ -37,7 +37,7 @@ Prepare a UTF-8 `.jsonl` file with one JSON object per line. Job creation requir
 {"messages":[{"role":"user","content":"Need a copy of my receipt"},{"role":"assistant","content":"billing"}]}
 ```
 
-The limit is 5 MiB and 5,000 examples per file, 64 KiB and 128 messages per line. The gateway validates and re-encodes the examples, replacing the filename with `training.jsonl`.
+The limit is 5 MiB and 5,000 examples per file, 64 KiB and 128 messages per line. The final newline is optional. The gateway validates and re-encodes the examples, replacing the filename with `training.jsonl`.
 
 ```bash
 BASE=https://api.llmgateway.io/v1
@@ -71,10 +71,10 @@ curl -fsS "$BASE/files/$FILE_ID" -H "$AUTH"
 curl -fsS -X DELETE "$BASE/files/$FILE_ID" -H "$AUTH"
 ```
 
-Cancel only unfinished jobs. A finished job returns `409`. Deleting a file does not cancel training or remove a trained model. Check job status before deleting its inputs. A legal hold prevents new submissions and file deletion.
+Cancel only unfinished jobs. A finished job returns `409`. Cancellation uses management and provider read limits, not inference concurrency slots. Deleting a file does not cancel training or remove a trained model. If a delete fails, retry with the same handle. If OpenAI reports the file is already gone, the gateway clears the handle. Check job status before deleting its inputs. A legal hold prevents new submissions and file deletion.
 
 ## Retention
 
 The gateway keeps ownership records in storage Redis, not the examples. File handles expire within 24 hours, and the gateway requests the same expiry on OpenAI. Job ownership and pending submission records expire 30 days after submission. Recovery does not restart that period. Fine-tuning files cannot be downloaded or listed through the [Batch API](/features/batch).
 
-Revoking a binding, rotating a credential or losing Redis state can end gateway access earlier. It does **not** cancel a job or delete provider-side artifacts. Use the original provider account to manage remaining jobs, result files and trained models under its retention policy.
+Prepending a gateway secret while retaining the original keyring entry preserves ownership, expiry and quotas. Revoking a binding, replacing the provider token or losing Redis state can end gateway access earlier. It does **not** cancel a job or delete provider-side artifacts. Use the original provider account to manage remaining jobs, result files and trained models under its retention policy.

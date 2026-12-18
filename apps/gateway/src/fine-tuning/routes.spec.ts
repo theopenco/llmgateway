@@ -7,9 +7,14 @@ import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harne
 import { clearCache } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { storageRedisClient } from "@llmgateway/cache";
+import { redisClient, storageRedisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
-import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+import {
+	getApiKeyHashSecrets,
+	hashApiKeyForStorage,
+} from "@llmgateway/shared/api-key-hash";
+
+import * as registry from "./registry.js";
 
 const jobs = "/v1/fine_tuning/jobs";
 const model = "gpt-4.1-mini-2025-04-14";
@@ -163,6 +168,7 @@ describe("BYOK fine-tuning", () => {
 		);
 	});
 	afterEach(() => {
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		vi.unstubAllEnvs();
 	});
@@ -172,6 +178,38 @@ describe("BYOK fine-tuning", () => {
 		await ok(await upload());
 		await ok(await create());
 	}
+
+	test("keeps ownership, expiry and quotas across gateway secret rotation", async () => {
+		await seedJob();
+		const poll = vi.spyOn(registry, "acquirePoll");
+		responses.push(fileResponse(), fileResponse(), Response.json(job));
+		await ok(await send(`/v1/files/${file}`));
+		const access = poll.mock.calls[0][0];
+		const keys = [file, job.id].map((id) => registry.resourceKey(access, id));
+		for (const key of keys) {
+			await storageRedisClient.expire(key, 120);
+		}
+		vi.stubEnv(
+			"GATEWAY_API_KEY_HASH_SECRET",
+			[randomUUID(), ...getApiKeyHashSecrets()].join(","),
+		);
+		await clearCache();
+		await ok(await send(`/v1/files/${file}`));
+		await ok(await send(`${jobs}/${job.id}`));
+		expect(await redisClient.zcard(registry.quotaKey(access, "polls"))).toBe(3);
+		for (const key of keys) {
+			const ttl = await storageRedisClient.ttl(key);
+			expect(ttl).toBeGreaterThan(0);
+			expect(ttl).toBeLessThanOrEqual(120);
+		}
+		for (let i = 0; i < 4; i++) {
+			expect((await create()).status).toBe(409);
+		}
+		expect(await (await create()).text()).toContain(
+			"Daily fine-tuning limit reached",
+		);
+		expect(requests).toHaveLength(5);
+	});
 
 	test("retains the daily submission limit across provider token rotation", async () => {
 		await seedJob();
@@ -397,6 +435,26 @@ describe("BYOK fine-tuning", () => {
 		expect(requests).toHaveLength(3);
 	});
 
+	test("reconciles an upstream 404 on delete retry but keeps ownership on ambiguous errors", async () => {
+		responses.push(
+			fileResponse(),
+			new Response(null, { status: 503 }),
+			fileResponse(),
+			new Response(null, { status: 404 }),
+		);
+		await ok(await upload());
+		const path = `/v1/files/${file}`;
+		expect((await send(path, "DELETE")).status).toBe(502);
+		await ok(await send(path));
+		expect(await ok(await send(path, "DELETE"))).toMatchObject({
+			id: file,
+			deleted: true,
+		});
+		expect((await create()).status).toBe(404);
+		expect((await send(path)).status).toBe(404);
+		expect(requests).toHaveLength(4);
+	});
+
 	test("expires scoped ownership without retaining examples or credentials", async () => {
 		await seedJob();
 		const scope = (await requests[1].json()).metadata.llmgateway_scope;
@@ -441,6 +499,12 @@ describe("BYOK fine-tuning", () => {
 		const form = new FormData();
 		form.append("purpose", "fine-tune");
 		form.append("file", new File([examples], "train.jsonl"));
+		for (const purpose of ["fine-tune", "batch"]) {
+			form.set("purpose", "fine-tune");
+			form.append("purpose", purpose);
+			expect((await send("/v1/files", "POST", form)).status).toBe(400);
+		}
+		form.set("purpose", "fine-tune");
 		form.append("file", new File([examples], "second.jsonl"));
 		expect((await send("/v1/files", "POST", form)).status).toBe(400);
 
@@ -467,8 +531,11 @@ describe("BYOK fine-tuning", () => {
 		const fiveMiB = `${sizedLine(65535)}\n`.repeat(80);
 		responses.push(fileResponse("file-large", fiveMiB));
 		await ok(await upload(fiveMiB));
+		const noFinalLf = `${sizedLine(65535)}\n`.repeat(79) + maxLine;
+		responses.push(fileResponse("file-no-lf", noFinalLf));
+		await ok(await upload(noFinalLf));
 		expect((await upload(fiveMiB.replace("x", "xx"))).status).toBe(413);
-		expect(requests).toHaveLength(2);
+		expect(requests).toHaveLength(3);
 	});
 
 	test("rejects batch files and unscoped provider file IDs", async () => {

@@ -148,8 +148,9 @@ describe("Batch API", () => {
 		});
 	});
 
-	test("uses the last file part for a batch upload", async () => {
+	test("accepts repeated batch purposes and uses the last file part", async () => {
 		const form = new FormData();
+		form.append("purpose", "batch");
 		form.append("purpose", "batch");
 		form.append("file", new File([chatLine("first")], "first.jsonl"));
 		const corrected = chatLine("corrected");

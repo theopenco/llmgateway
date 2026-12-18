@@ -205,6 +205,66 @@ test("caps provider reads independently of plan and releases slots when stalled 
 	);
 });
 
+test("a stalled poll release cannot hold a completed read past its deadline", async () => {
+	await seedJob();
+	const deadline = new AbortController();
+	let rejectRelease!: (error: Error) => void;
+	const pending = new Promise<void>((_, reject) => {
+		rejectRelease = reject;
+	});
+	const release = vi.fn(() => pending);
+	vi.spyOn(registry, "acquirePoll").mockResolvedValueOnce(release);
+	provider.mockResolvedValueOnce(Response.json(job));
+	const result = manageJob({ ...access, signal: deadline.signal }, job.id);
+	await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+	deadline.abort(new DOMException("Deadline", "TimeoutError"));
+	try {
+		await expect(result).resolves.toMatchObject({ id: job.id });
+	} finally {
+		rejectRelease(new Error("Late cleanup failure"));
+	}
+}, 2000);
+
+test("replays a matching reservation at capacity and refunds it only once", async () => {
+	const claim = {
+		key: resourceKey(access, `used:${body.training_file}`),
+		nonce: randomUUID(),
+		pin: "input",
+		ttl: 120,
+	};
+	await registry.reserveSubmission(access, claim);
+	for (let i = 0; i < 4; i++) {
+		await expect(
+			registry.reserveSubmission(access, { ...claim, nonce: randomUUID() }),
+		).rejects.toMatchObject({ status: 409 });
+	}
+	await expect(
+		registry.reserveSubmission(access, { ...claim, nonce: randomUUID() }),
+	).rejects.toMatchObject({ status: 429 });
+	await expect(
+		registry.reserveSubmission(access, { ...claim, pin: "different" }),
+	).rejects.toMatchObject({ status: 409 });
+	const refund = await registry.reserveSubmission(access, claim);
+	await refund();
+	expect(await storageRedisClient.exists(claim.key)).toBe(0);
+	await seedJob();
+	expect(provider).toHaveBeenCalledOnce();
+});
+
+test("replaying the last upload reservation does not exceed the daily limit", async () => {
+	for (let i = 0; i < 19; i++) {
+		await registry.reserveSubmission(access);
+	}
+	const evaluate = vi.spyOn(storageRedisClient, "eval");
+	const refund = await registry.reserveSubmission(access);
+	expect(await storageRedisClient.eval(...evaluate.mock.calls[0])).toBe(1);
+	await expect(registry.reserveSubmission(access)).rejects.toMatchObject({
+		status: 429,
+	});
+	await refund();
+	await registry.reserveSubmission(access);
+});
+
 test("refunds an abort during reservation and allows the same file to retry", async () => {
 	const client = new AbortController();
 	const reserve = registry.reserveSubmission;

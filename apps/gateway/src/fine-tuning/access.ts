@@ -12,13 +12,17 @@ import {
 	assertProviderCompliant,
 	getEffectiveRetentionLevel,
 } from "@/lib/compliance.js";
+import { parseApiTokenFromHeaders } from "@/lib/extract-api-token.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 
 import { readProviderKey } from "@llmgateway/actions";
 import { and, db, eq, providerKeyAllowsModel, tables } from "@llmgateway/db";
 import { isLiveMapping, models } from "@llmgateway/models";
-import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+import {
+	getApiKeyFingerprints,
+	getApiKeyHashSecrets,
+} from "@llmgateway/shared/api-key-hash";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 
 import type { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
@@ -225,7 +229,16 @@ export async function authorizeTraining(
 	}
 	const token = readProviderKey(credential);
 	const ids = [organization.id, project.id, apiKey.id, credential.id];
-	const secret = getApiKeyHashSecret();
+	const gatewayToken = parseApiTokenFromHeaders((name) =>
+		request.headers.get(name),
+	);
+	const secretIndex = gatewayToken
+		? getApiKeyFingerprints(gatewayToken).indexOf(access.apiKey.tokenHash)
+		: -1;
+	const secret = getApiKeyHashSecrets()[secretIndex];
+	if (!secret) {
+		denied("Fine-tuning requires the original API key");
+	}
 	const scope = createHmac("sha256", secret)
 		.update("fine-tuning:v1:")
 		.update(JSON.stringify([...ids, token, config.model]))
