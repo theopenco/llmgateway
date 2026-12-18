@@ -287,7 +287,11 @@ const modelSchema = z.object({
 			document: z.boolean().optional(),
 			realtime: z.boolean().optional().openapi({
 				description:
-					"Whether this mapping is served via the /v1/realtime WebSocket endpoint instead of /v1/chat/completions.",
+					"Whether this mapping is served via a realtime WebSocket endpoint instead of /v1/chat/completions.",
+			}),
+			realtime_protocol: z.literal("live").optional().openapi({
+				description:
+					'Realtime wire protocol. "live" mappings are served via the /v1/live/sessions WebSocket (OpenAI Live API); otherwise /v1/realtime.',
 			}),
 			cancellation: z.boolean(),
 			tools: z.boolean(),
@@ -934,6 +938,7 @@ function serializeProviderMapping(
 		audio: provider.audio,
 		document: provider.document,
 		realtime: provider.realtime === true ? true : undefined,
+		realtime_protocol: provider.realtimeProtocol,
 		cancellation: providerDef?.cancellation ?? false,
 		tools: provider.tools ?? false,
 		parallelToolCalls: provider.parallelToolCalls ?? false,

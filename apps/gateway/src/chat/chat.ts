@@ -2874,7 +2874,7 @@ chat.openapi(completions, async (c) => {
 		)
 	) {
 		throw new HTTPException(400, {
-			message: `Model ${requestedModel} is a realtime model and cannot be used with /v1/chat/completions. Connect to the /v1/realtime WebSocket endpoint instead.`,
+			message: `Model ${requestedModel} is a realtime model and cannot be used with /v1/chat/completions. Connect to the ${modelInfo.providers.some((p) => p.realtimeProtocol === "live") ? "/v1/live/sessions" : "/v1/realtime"} WebSocket endpoint instead.`,
 		});
 	}
 

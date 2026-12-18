@@ -171,6 +171,7 @@ const modelProviderMappingSchema = z.object({
 	webSearch: z.boolean().nullable(),
 	webSearchPrice: z.string().nullable(),
 	realtime: z.boolean().nullable(),
+	realtimeProtocol: z.literal("live").nullable(),
 	speechGenerations: z.boolean().nullable(),
 	realtimeTranscription: z.boolean().nullable(),
 	realtimeTranscriptionTurnDetection: z.boolean().nullable(),
@@ -331,6 +332,7 @@ internalModels.openapi(getModelsRoute, async (c) => {
 				audio: mapping.audio ?? sharedMapping?.audio ?? null,
 				document: sharedMapping?.document ?? null,
 				realtime: sharedMapping?.realtime ?? null,
+				realtimeProtocol: sharedMapping?.realtimeProtocol ?? null,
 				speechGenerations: sharedMapping?.speechGenerations ?? null,
 				realtimeTranscription: sharedMapping?.realtimeTranscription ?? null,
 				realtimeTranscriptionTurnDetection:
