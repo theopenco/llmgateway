@@ -252,6 +252,31 @@ export interface RateLimitResult {
 	remaining: number;
 }
 
+const SIGNUP_BACKOFF_BASE_MS = 60 * 1000;
+const SIGNUP_BACKOFF_MAX_MS = 24 * 60 * 60 * 1000;
+
+// Signup backoff: read, compare and record in one script so concurrent attempts
+// from one IP cannot all see the pre-attempt state and pass. The delay starts
+// at ARGV[2] and doubles per attempt, capped at ARGV[3].
+// Returns {allowed, resetTime, attemptCount}.
+const RECORD_SIGNUP_ATTEMPT = `
+local last = tonumber(redis.call('get', KEYS[1]))
+local attempts = tonumber(redis.call('get', KEYS[2])) or 0
+local now = tonumber(ARGV[1])
+local base = tonumber(ARGV[2])
+local cap = tonumber(ARGV[3])
+if last and attempts > 0 then
+	local reset = last + math.min(base * 2 ^ (attempts - 1), cap)
+	if now < reset then
+		return {0, reset, attempts}
+	end
+end
+attempts = attempts + 1
+redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[4])
+redis.call('set', KEYS[2], attempts, 'EX', ARGV[4])
+return {1, now + math.min(base * 2 ^ (attempts - 1), cap), attempts}
+`;
+
 /**
  * Check and record signup attempt with exponential backoff
  * This applies to ALL signup attempts regardless of success/failure
@@ -264,62 +289,29 @@ export async function checkAndRecordSignupAttempt(
 	const now = Date.now();
 
 	try {
-		const pipeline = redisClient.pipeline();
-		pipeline.get(key);
-		pipeline.get(attemptsKey);
-		const results = await pipeline.exec();
+		const [allowed, resetTime, attemptCount] = (await redisClient.eval(
+			RECORD_SIGNUP_ATTEMPT,
+			2,
+			key,
+			attemptsKey,
+			String(now),
+			String(SIGNUP_BACKOFF_BASE_MS),
+			String(SIGNUP_BACKOFF_MAX_MS),
+			// Keys outlive the longest delay so the count survives it.
+			String(SIGNUP_BACKOFF_MAX_MS / 1000),
+		)) as [number, number, number];
 
-		if (!results) {
-			throw new Error("Redis pipeline execution failed");
+		if (allowed === 1) {
+			logger.debug("Signup attempt recorded", {
+				ipAddress,
+				attemptCount,
+				nextResetTime: resetTime,
+			});
 		}
-
-		const lastAttemptTime = results[0][1] as string | null;
-		const attemptCount = parseInt((results[1][1] as string) || "0", 10);
-
-		// Check if we're currently in a rate limit period
-		if (lastAttemptTime && attemptCount > 0) {
-			const lastTime = parseInt(lastAttemptTime, 10);
-			const delayMs = Math.min(
-				60 * 1000 * Math.pow(2, attemptCount - 1), // Start at 1 minute, double each time
-				24 * 60 * 60 * 1000, // Cap at 24 hours
-			);
-			const resetTime = lastTime + delayMs;
-
-			if (now < resetTime) {
-				return {
-					allowed: false,
-					resetTime,
-					remaining: 0,
-				};
-			}
-		}
-
-		// Allow the request and record the attempt
-		const newAttemptCount = attemptCount + 1;
-		const nextDelayMs = Math.min(
-			60 * 1000 * Math.pow(2, newAttemptCount - 1), // Next delay
-			24 * 60 * 60 * 1000, // Cap at 24 hours
-		);
-		const nextResetTime = now + nextDelayMs;
-
-		// Update Redis with new attempt
-		const updatePipeline = redisClient.pipeline();
-		updatePipeline.set(key, now.toString());
-		updatePipeline.set(attemptsKey, newAttemptCount.toString());
-		updatePipeline.expire(key, Math.ceil((24 * 60 * 60 * 1000) / 1000)); // 24 hours
-		updatePipeline.expire(attemptsKey, Math.ceil((24 * 60 * 60 * 1000) / 1000));
-		await updatePipeline.exec();
-
-		logger.debug("Signup attempt recorded", {
-			ipAddress,
-			attemptCount: newAttemptCount,
-			nextDelayMs,
-			nextResetTime,
-		});
 
 		return {
-			allowed: true,
-			resetTime: nextResetTime,
+			allowed: allowed === 1,
+			resetTime,
 			remaining: 0,
 		};
 	} catch (error) {
