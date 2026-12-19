@@ -27,6 +27,15 @@ const clean = [
 // Assembled at runtime so the fixtures do not trip secret scanners.
 const stripeKey = ["sk", "live", "51H8xQ2eZvKYlo2CabcdefghijK"].join("_");
 
+function pem(type: string, body: string[]): string {
+	const dashes = "-".repeat(5);
+	return [
+		`${dashes}BEGIN ${type}PRIVATE KEY${dashes}`,
+		...body,
+		`${dashes}END ${type}PRIVATE KEY${dashes}`,
+	].join("\n");
+}
+
 const detected = [
 	["AWS Access Key", "AKIAIOSFODNN7EXAMPLE"],
 	[
@@ -93,6 +102,37 @@ describe("redactSecrets", () => {
 	it("redacts a quoted value containing a comma in full", () => {
 		expect(redactSecrets('password: "hunter,2000!"').redacted).toBe(
 			'password: "[SECRET_REDACTED]"',
+		);
+	});
+
+	it.each(["RSA ", "EC ", "OPENSSH ", ""])(
+		"redacts a %sPEM private key block including its body",
+		(type) => {
+			const key = pem(type, [
+				"MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo",
+				"4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0",
+				"/IlbzRQ5Q==",
+			]);
+			const { redacted } = redactSecrets(`before\n${key}\nafter`);
+			expect(redacted).toBe("before\n[SECRET_REDACTED]\nafter");
+			expect(redacted.includes("MIIEow")).toBe(false);
+		},
+	);
+
+	it("redacts each PEM block separately and keeps text between them", () => {
+		const key = pem("RSA ", [
+			"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+		]).replaceAll("\n", "\r\n");
+		expect(redactSecrets(`${key}\nkeep this text\n${key}`).redacted).toBe(
+			"[SECRET_REDACTED]\nkeep this text\n[SECRET_REDACTED]",
+		);
+	});
+
+	it("redacts a truncated PEM block to the end of the content", () => {
+		const key = pem("EC ", ["MHcCAQEEIBkg4LVWM9nuwNSk3yByxZpYRTBn"]);
+		const truncated = key.slice(0, key.indexOf("-----END"));
+		expect(redactSecrets(`key:\n${truncated}`).redacted).toBe(
+			"key:\n[SECRET_REDACTED]",
 		);
 	});
 
