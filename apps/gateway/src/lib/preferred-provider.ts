@@ -240,6 +240,59 @@ interface ConversationMessage {
 }
 
 /**
+ * JSON-like serialization that stops after `limit` characters, so the cost
+ * stays bounded however large the value is. Only used for hashing, so it
+ * just needs to be deterministic and unambiguous within the budget.
+ */
+export function serializeBounded(value: unknown, limit: number): string {
+	let out = "";
+	const append = (text: string): boolean => {
+		out += text.slice(0, limit - out.length);
+		return out.length < limit;
+	};
+	const walk = (node: unknown): boolean => {
+		if (typeof node === "string") {
+			// Escape only the part that can still fit in the budget.
+			return append(JSON.stringify(node.slice(0, limit - out.length)));
+		}
+		if (node === null || typeof node !== "object") {
+			return append(JSON.stringify(node) ?? "null");
+		}
+		if (Array.isArray(node)) {
+			if (!append("[")) {
+				return false;
+			}
+			for (let i = 0; i < node.length; i++) {
+				if ((i > 0 && !append(",")) || !walk(node[i])) {
+					return false;
+				}
+			}
+			return append("]");
+		}
+		if (!append("{")) {
+			return false;
+		}
+		let first = true;
+		for (const [key, child] of Object.entries(node)) {
+			if (child === undefined) {
+				continue;
+			}
+			if (
+				(!first && !append(",")) ||
+				!append(`${JSON.stringify(key)}:`) ||
+				!walk(child)
+			) {
+				return false;
+			}
+			first = false;
+		}
+		return append("}");
+	};
+	walk(value);
+	return out;
+}
+
+/**
  * Derive a stable routing key for a conversation sent without a session id:
  * a hash over its leading system/developer messages and first user message,
  * which every later turn of the same chat repeats verbatim. Returns undefined
@@ -259,11 +312,9 @@ export function deriveConversationAffinityKey(
 		.slice(0, firstUser + 1)
 		.map((message) => [message.role, message.name ?? null, message.content]);
 	// Only the prefix matters (it is what the upstream cache keys on), and
-	// bounding it keeps hashing cheap for huge system prompts.
-	const serialized = JSON.stringify(opening).slice(
-		0,
-		CONVERSATION_KEY_PREFIX_CHARS,
-	);
+	// serializing at most that much keeps huge system prompts and inline
+	// base64 images from being copied on every request.
+	const serialized = serializeBounded(opening, CONVERSATION_KEY_PREFIX_CHARS);
 	return createHash("sha256").update(serialized).digest("hex").slice(0, 32);
 }
 

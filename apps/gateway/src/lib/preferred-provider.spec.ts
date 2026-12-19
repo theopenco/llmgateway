@@ -4,6 +4,7 @@ import {
 	deriveConversationAffinityKey,
 	resolveConversationProvider,
 	resolvePreferredProvider,
+	serializeBounded,
 } from "./preferred-provider.js";
 
 const candidates = [
@@ -242,5 +243,33 @@ describe("resolveConversationProvider", () => {
 				sticky,
 			),
 		).toBeNull();
+	});
+});
+
+describe("serializeBounded", () => {
+	it("matches JSON.stringify within the budget", () => {
+		const value = [
+			["system", null, "You are helpful."],
+			["user", null, [{ type: "text", text: 'quote " and \\ ' }]],
+			{ a: 1, b: true, c: undefined, d: [null] },
+		];
+		expect(serializeBounded(value, 10_000)).toBe(JSON.stringify(value));
+	});
+
+	it("stops at the limit for huge content", () => {
+		const image = `data:image/png;base64,${"A".repeat(5_000_000)}`;
+		const value = [
+			[
+				"user",
+				null,
+				[
+					{ type: "image_url", image_url: { url: image } },
+					{ type: "text", text: "after the image" },
+				],
+			],
+		];
+		const out = serializeBounded(value, 1024);
+		expect(out).toHaveLength(1024);
+		expect(JSON.stringify(value).startsWith(out)).toBe(true);
 	});
 });
