@@ -14,31 +14,6 @@ import {
 	setResponsesStorageForTesting,
 } from "./tools/response-storage.js";
 
-const dbSelectLimit = vi.fn().mockResolvedValue([]);
-vi.mock("@llmgateway/db", async (importOriginal) => {
-	const actual = await importOriginal<Record<string, unknown>>();
-	// The legacy fallbacks query through the cached client and end the chain
-	// with .$withCache(config), which is what resolves the rows.
-	const resolveRows = {
-		$withCache: (...args: unknown[]) => dbSelectLimit(...args),
-	};
-	return {
-		...actual,
-		cdb: {
-			select: vi.fn().mockReturnValue({
-				from: vi.fn().mockReturnValue({
-					where: vi.fn().mockReturnValue({
-						limit: vi.fn().mockReturnValue(resolveRows),
-						orderBy: vi.fn().mockReturnValue({
-							limit: vi.fn().mockReturnValue(resolveRows),
-						}),
-					}),
-				}),
-			}),
-		},
-	};
-});
-
 vi.mock("@llmgateway/cache", () => ({
 	setSwrSchemaVersion: vi.fn(),
 	redisClient: {},
@@ -61,7 +36,6 @@ let memory: MemoryResponsesStorage;
 beforeEach(() => {
 	memory = new MemoryResponsesStorage();
 	setResponsesStorageForTesting(memory);
-	dbSelectLimit.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -290,52 +264,33 @@ describe("storeResponse / getStoredResponse", () => {
 		]);
 	});
 
-	it("keeps reading records stored with id refs before content refs", async () => {
-		// As main stored them: every item with an id under that id.
+	it("refuses a record stored before the generated-item split", async () => {
+		// Its refs are ids the caller chose, so mapping them could hand back
+		// another item's content: such a record reads as missing.
 		memory.store.set(
 			"responses:item:project_1:msg_1",
 			JSON.stringify(outputMessage),
 		);
 		memory.store.set(
-			"responses:item:project_1:msg_in",
-			JSON.stringify({ ...userMessage, id: "msg_in" }),
-		);
-		memory.store.set(
 			"responses:resp:project_1:resp_old",
 			JSON.stringify({
 				model: "m",
 				status: "completed",
-				inputRefs: ["msg_in"],
+				inputRefs: [],
 				outputRefs: ["msg_1"],
 			}),
 		);
-		const stored = await getStoredResponse("resp_old", "project_1");
-		expect(stored!.input).toEqual([{ ...userMessage, id: "msg_in" }]);
-		expect(stored!.output).toEqual([outputMessage]);
-		expect(stored!.inputItemIds).toEqual(["msg_in"]);
+		expect(await getStoredResponse("resp_old", "project_1")).toBeNull();
+		expect(await deleteStoredResponse("resp_old", "project_1")).toBe(false);
 	});
 
-	it("never resolves a legacy caller item whose id looks like a generated ref", async () => {
-		// Stored before the split: a caller item keyed by the id it chose.
-		const planted = { ...userMessage, id: "gen:msg_x" };
+	it("never resolves a caller item whose id looks like a generated ref", async () => {
+		// A caller item keyed by the id it chose, as stored before the split.
 		memory.store.set(
 			"responses:item:project_1:gen:msg_x",
-			JSON.stringify(planted),
-		);
-		memory.store.set(
-			"responses:resp:project_1:resp_old",
-			JSON.stringify({
-				model: "m",
-				status: "completed",
-				inputRefs: ["gen:msg_x"],
-				outputRefs: [],
-			}),
+			JSON.stringify({ ...userMessage, id: "gen:msg_x" }),
 		);
 		expect(await resolveStoredItem("msg_x", "project_1")).toBeNull();
-		// The legacy record still reads its own item.
-		expect((await getStoredResponse("resp_old", "project_1"))!.input).toEqual([
-			planted,
-		]);
 	});
 
 	it("preserves incomplete_details and reasoning metadata", async () => {
@@ -365,27 +320,7 @@ describe("storeResponse / getStoredResponse", () => {
 		});
 	});
 
-	it("falls back to legacy log.responsesApiData rows on a storage miss", async () => {
-		dbSelectLimit.mockResolvedValueOnce([
-			{
-				responsesApiData: {
-					input: [userMessage],
-					output: [outputMessage],
-					instructions: "legacy",
-					model: "openai/gpt-4o",
-					status: "completed",
-				},
-			},
-		]);
-
-		const stored = await getStoredResponse("resp_legacy", "project_1");
-		expect(stored).not.toBeNull();
-		expect(stored!.input).toEqual([userMessage]);
-		expect(stored!.output).toEqual([outputMessage]);
-		expect(stored!.instructions).toBe("legacy");
-	});
-
-	it("returns null when neither storage nor the legacy fallback has the response", async () => {
+	it("returns null when storage has no such response", async () => {
 		expect(await getStoredResponse("resp_missing", "project_1")).toBeNull();
 	});
 
@@ -475,20 +410,6 @@ describe("deleteStoredResponse", () => {
 		expect(await resolveStoredItem("msg_1", "project_1")).toEqual(
 			outputMessage,
 		);
-	});
-
-	it("keeps a deleted legacy response from coming back through the log fallback", async () => {
-		const legacyRow = {
-			responsesApiData: {
-				input: [userMessage],
-				output: [outputMessage],
-				model: "openai/gpt-4o",
-			},
-		};
-		dbSelectLimit.mockResolvedValue([legacyRow]);
-
-		expect(await deleteStoredResponse("resp_legacy", "project_1")).toBe(true);
-		expect(await getStoredResponse("resp_legacy", "project_1")).toBeNull();
 	});
 
 	it("returns false when there is nothing to delete", async () => {
