@@ -159,6 +159,7 @@ import {
 } from "@/lib/provider-rate-limit.js";
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
 import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
+import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import {
@@ -355,7 +356,11 @@ import {
 } from "@llmgateway/shared/smart-routing";
 import { injectSharedSessionContext } from "@llmgateway/shared-sessions";
 
-import { completionsRequestSchema } from "./schemas/completions.js";
+import {
+	chatModelId,
+	completionsRequestSchema,
+	MAX_CHAT_MODELS,
+} from "./schemas/completions.js";
 import {
 	anthropicRequestNeedsEffortBeta,
 	anthropicThinkingBetas,
@@ -449,6 +454,15 @@ import {
 import { messagesContainDocuments } from "./tools/messages-contain-documents.js";
 import { messagesContainImages } from "./tools/messages-contain-images.js";
 import { messagesEndWithAssistant } from "./tools/messages-end-with-assistant.js";
+import {
+	canRetryChainAttempt,
+	chainAttemptBudgetSpent,
+	chainHasAttemptBudget,
+	getModelChainHop,
+	runModelChain,
+	streamModelAttempt,
+	type AttemptFailure,
+} from "./tools/model-chain.js";
 import { nextSseDataEvent } from "./tools/next-sse-data-event.js";
 import { normalizeClientErrorBody } from "./tools/normalize-client-error.js";
 import {
@@ -517,6 +531,7 @@ import {
 	buildDevPlanCreditLimitError,
 	formatUsedModelForDisplay,
 	getAvailableCredits,
+	MissingProviderKeyError,
 	resolveEligibleProviderKeys,
 	resolveProviderContext,
 } from "./tools/resolve-provider-context.js";
@@ -1638,6 +1653,7 @@ export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
 	timing?: ProviderStreamTiming,
+	rejectEmptyStream = false,
 ): Promise<
 	| {
 			response: Response;
@@ -1655,18 +1671,19 @@ export async function inspectImmediateStreamingProviderError(
 			};
 	  }
 > {
+	const missingBody = () => ({
+		response,
+		immediateError: {
+			errorCode: "missing_response_body",
+			errorMessage: "No response body from provider",
+			errorResponseText: "",
+			errorType: "upstream_error",
+			inferredStatusCode: 502,
+			statusText: "missing_response_body",
+		},
+	});
 	if (!response.body) {
-		return {
-			response,
-			immediateError: {
-				errorCode: "missing_response_body",
-				errorMessage: "No response body from provider",
-				errorResponseText: "",
-				errorType: "upstream_error",
-				inferredStatusCode: 502,
-				statusText: "missing_response_body",
-			},
-		};
+		return missingBody();
 	}
 	if (provider === "aws-bedrock") {
 		return {
@@ -1679,11 +1696,41 @@ export async function inspectImmediateStreamingProviderError(
 	const decoder = new TextDecoder();
 	const replayChunks: Uint8Array[] = [];
 	let peekBuffer = "";
+	// Model chains only: a stream that ends with nothing but lifecycle events,
+	// keepalives or [DONE] produced no output, so the next model can serve it.
+	const emptyStream = () => {
+		if (
+			peekBuffer
+				.split(/[\r\n]/)
+				.some(
+					(line) => line.trim() && !/^(?:data:|event:|id:|retry:|:)/.test(line),
+				)
+		) {
+			return false;
+		}
+		return extractSseEventData(peekBuffer + "\n\n").every((data) => {
+			if (data === "[DONE]") {
+				return true;
+			}
+			try {
+				const event: unknown = JSON.parse(data);
+				return !getStreamError(event) && isStreamPreambleEvent(event);
+			} catch {
+				return false;
+			}
+		});
+	};
 
 	try {
 		peek: while (peekBuffer.length < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
 			const { done, value } = await reader.read();
 			if (done) {
+				if (rejectEmptyStream) {
+					peekBuffer += decoder.decode();
+					if (emptyStream()) {
+						return missingBody();
+					}
+				}
 				break;
 			}
 
@@ -1694,6 +1741,10 @@ export async function inspectImmediateStreamingProviderError(
 			let parsedEvent: unknown = null;
 			let openAiCompatibleStreamError: Record<string, unknown> | null = null;
 			for (const eventData of extractSseEventData(peekBuffer)) {
+				if (rejectEmptyStream && eventData === "[DONE]" && emptyStream()) {
+					await reader.cancel();
+					return missingBody();
+				}
 				try {
 					parsedEvent = JSON.parse(eventData);
 				} catch {
@@ -1781,6 +1832,18 @@ export async function inspectImmediateStreamingProviderError(
 		};
 	}
 
+	return {
+		response: replayProviderResponse(response, reader, replayChunks, timing),
+		immediateError: null,
+	};
+}
+
+function replayProviderResponse(
+	response: Response,
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	replayChunks: Uint8Array[],
+	timing?: ProviderStreamTiming,
+) {
 	const replayStream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			try {
@@ -1814,14 +1877,11 @@ export async function inspectImmediateStreamingProviderError(
 		},
 	});
 
-	return {
-		response: new Response(replayStream, {
-			status: response.status,
-			statusText: response.statusText,
-			headers: new Headers(response.headers),
-		}),
-		immediateError: null,
-	};
+	return new Response(replayStream, {
+		status: response.status,
+		statusText: response.statusText,
+		headers: new Headers(response.headers),
+	});
 }
 
 export const chat = new OpenAPIHono<ServerTypes>({
@@ -1870,17 +1930,45 @@ export const chat = new OpenAPIHono<ServerTypes>({
 
 // A `prompt` reference supplies model and messages, so the route only
 // requires them without one. The handler re-validates the expanded body
-// against the full schema.
+// against the full schema. A model chain supplies the model per hop.
 const completionsRouteBodySchema = completionsRequestSchema
 	.partial({ model: true, messages: true })
 	.refine(
 		(body) =>
+			body.models !== undefined ||
 			body.prompt !== undefined ||
 			parsePromptModelReference(body.model) !== undefined ||
 			(body.model !== undefined && body.messages !== undefined),
 		{
 			message:
 				"model and messages are required unless prompt is set or model references a prompt",
+		},
+	)
+	.refine(
+		(body) => {
+			if (body.models === undefined) {
+				return true;
+			}
+			const ids =
+				body.model === undefined
+					? body.models
+					: [body.model.trim(), ...body.models];
+			return (
+				body.messages !== undefined &&
+				!body.prompt &&
+				!body.web_search &&
+				!body.web_search_options &&
+				!body.tools?.some((tool) => tool.type === "web_search") &&
+				ids.length <= MAX_CHAT_MODELS &&
+				new Set(ids).size === ids.length &&
+				ids.every(
+					(id) =>
+						chatModelId.safeParse(id).success && !parsePromptModelReference(id),
+				)
+			);
+		},
+		{
+			message: `models needs messages and up to ${MAX_CHAT_MODELS} distinct chat model IDs including model; it cannot be combined with prompt or web search`,
 		},
 	);
 
@@ -2141,6 +2229,28 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
+	const routeBody = c.req.valid("json");
+	if (routeBody?.models) {
+		if (isInternalApiOrigin(c) || sponsoredOnboarding) {
+			const message = "Model chains require a direct chat completions request";
+			await logGatewayClientError(c, {
+				apiOrigin: "chat-completions",
+				rawBody,
+				message,
+				cause: "invalid_parameters",
+			});
+			throw new HTTPException(400, { message });
+		}
+		return await runModelChain(
+			c,
+			requestId,
+			rawBody as Record<string, unknown>,
+			routeBody.model === undefined
+				? routeBody.models
+				: [routeBody.model.trim(), ...routeBody.models],
+		);
+	}
+	const modelChain = getModelChainHop(c.req.raw);
 	const promptExpansion = await applyPromptReference(
 		rawBody,
 		c.req.raw.headers,
@@ -2625,7 +2735,7 @@ chat.openapi(completions, async (c) => {
 	const responsesContext = responsesContextKey
 		? getResponsesContext(responsesContextKey)
 		: undefined;
-	const logIdOverride = responsesContext?.logId;
+	const logIdOverride = responsesContext?.logId ?? modelChain?.finalLogId;
 	const finalLogId = logIdOverride ?? shortid();
 
 	// Priciest models the router could have picked for an auto / smart /
@@ -2831,9 +2941,10 @@ chat.openapi(completions, async (c) => {
 	let requestedProvider = modelInfoResult.requestedProvider;
 	// A gateway-run search round is pinned by the gateway, not the caller, so it
 	// gets no pinned-provider rate limit exemption.
-	const explicitRateLimitProvider = webSearchLoopRound
-		? undefined
-		: modelInfoResult.requestedProvider;
+	const explicitRateLimitProvider =
+		webSearchLoopRound || modelChain?.fallback
+			? undefined
+			: modelInfoResult.requestedProvider;
 	const explicitRateLimitModel = modelInfoResult.modelInfo.id;
 
 	// If a specific region was requested (e.g. "alibaba/qwen-plus:cn-beijing"),
@@ -3585,7 +3696,7 @@ chat.openapi(completions, async (c) => {
 	};
 
 	// Snapshot the existing pin before any routing can create or replace it.
-	let initialProviderFallback = false;
+	let initialProviderFallback = modelChain?.fallback ?? false;
 	const providerRateLimitExemption = (
 		providerId: string,
 		fallback = false,
@@ -5723,9 +5834,9 @@ chat.openapi(completions, async (c) => {
 	// explicitly-requested (or custom) paid model with a pointer to the auto route.
 	assertTestWalletModelAllowed(endUserWallet, modelInfo);
 
-	const existingSessionProvider = (
-		await createSessionStore(modelInfo.id)?.get()
-	)?.providerId;
+	const existingSessionProvider = modelChain?.fallback
+		? undefined
+		: (await createSessionStore(modelInfo.id)?.get())?.providerId;
 
 	// Peek the requested provider's caps before region selection below, which
 	// pins the session: read afterwards, a brand-new session would look already
@@ -7966,6 +8077,7 @@ chat.openapi(completions, async (c) => {
 		// Lax and zero caps require an exemption even when every candidate is capped.
 		if (!providerRateLimitResult.allowed) {
 			if (
+				modelChain ||
 				(noFallback && requestedProvider) ||
 				mustEnforceProviderRateLimit(providerRateLimitResult)
 			) {
@@ -8253,6 +8365,9 @@ chat.openapi(completions, async (c) => {
 					error: toError(error),
 				});
 			});
+		if (modelChain && !logData.retried) {
+			markRequestLogged(logData.id);
+		}
 		// A background response waits for this row to learn what it billed.
 		trackHopLogWrite(logData.id, deferredWrite);
 		void trackPendingWork(deferredWrite);
@@ -8308,6 +8423,7 @@ chat.openapi(completions, async (c) => {
 						c.req.header("x-debug") === "true",
 						c.req.header("user-agent"),
 					),
+					...(modelChain && { id: finalLogId }),
 					content: contentFilterMessage,
 					responseSize: contentFilterMessage.length,
 					finishReason: "llmgateway_content_filter",
@@ -8617,7 +8733,7 @@ chat.openapi(completions, async (c) => {
 	// byte-identical request expect a fresh sample rather than a replay, so let
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
-	const noCache = c.req.header("x-no-cache") === "true";
+	const noCache = !!modelChain || c.req.header("x-no-cache") === "true";
 	// Shared sessions (enterprise): set when this request takes part. Its
 	// answer draws on one member's earlier sessions, so it is neither cached
 	// nor replayed for another caller.
@@ -10161,6 +10277,16 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
+	// A model chain must not route around an admission check (IAM, spend,
+	// plan) by moving to another model. A missing credential is not a denial.
+	function retryAdmissionDenied(error: unknown) {
+		return (
+			error instanceof HTTPException &&
+			error.status < 500 &&
+			!(error instanceof MissingProviderKeyError)
+		);
+	}
+
 	async function tryResolveAlternateKeyForCurrentProvider(
 		streamValue: boolean,
 	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
@@ -10197,10 +10323,16 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if ((await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
+				if (modelChain) {
+					modelChain.denied = true;
+				}
 				return null;
 			}
 			return nextContext;
-		} catch {
+		} catch (error) {
+			if (modelChain && retryAdmissionDenied(error)) {
+				modelChain.denied = true;
+			}
 			return null;
 		}
 	}
@@ -10327,12 +10459,40 @@ chat.openapi(completions, async (c) => {
 		return null;
 	}
 
+	// A model chain tries every eligible provider of a model before moving on.
+	const maxProviderRetries = modelChain
+		? (routingMetadata?.providerScores.length ?? 0)
+		: routingCfg.retry.maxRetries;
+	// The last attempt a chain's budget allows is terminal, so its log row is
+	// the final one rather than a retried attempt.
+	const providerRetryLimit = () =>
+		modelChain && !chainHasAttemptBudget(modelChain) ? 0 : maxProviderRetries;
+
+	// Whether a failure that ends this model's attempts moves to the next model
+	// of a chain. Always false without `models`.
+	function advancesModelChain(failure: AttemptFailure) {
+		return (
+			!!modelChain &&
+			modelChain.hasNext &&
+			!modelChain.denied &&
+			!noFallback &&
+			!c.req.raw.signal.aborted &&
+			!contentFilterRoutingApplied &&
+			!internalWebSearch &&
+			!isProviderPinned() &&
+			!reasoningPinFor(modelInfo.id) &&
+			!hasProviderBoundReasoning(messages) &&
+			canRetryChainAttempt(modelChain, failure)
+		);
+	}
+
 	// Handle streaming response if requested
 	// For image generation models, we skip real streaming and use fake streaming later
 	// For stream-only models where the client didn't request streaming, use the non-streaming path
 	// (effectiveStream forces streaming upstream, but the client gets a regular JSON response)
 	if (effectiveStream && !forceStream) {
-		return streamSSE(
+		return await streamModelAttempt(
+			modelChain,
 			c,
 			async (stream) => {
 				let eventId = 0;
@@ -10359,6 +10519,9 @@ chat.openapi(completions, async (c) => {
 				// last_event_id is already set.
 				const KEEPALIVE_INTERVAL_MS = 15000;
 				const keepaliveInterval = setInterval(() => {
+					if (modelChain?.commitStream) {
+						return;
+					}
 					stream.write(": ping\n").catch(() => {
 						// Stream likely closed, cleanup will happen via abort handler or finally
 					});
@@ -10378,6 +10541,7 @@ chat.openapi(completions, async (c) => {
 					event?: string;
 					id?: string;
 				}) => {
+					modelChain?.commitStream?.();
 					await stream.writeSSE(sseData);
 
 					// Collect raw response data for logging only in debug mode and within size limit
@@ -10569,6 +10733,17 @@ chat.openapi(completions, async (c) => {
 					}
 				};
 
+				// Hands an uncommitted stream to the next model of a chain.
+				function handOffStream(advance: boolean) {
+					if (!modelChain || !advance) {
+						return false;
+					}
+					clearKeepalive();
+					c.req.raw.signal.removeEventListener("abort", onAbort);
+					modelChain.advance = true;
+					return true;
+				}
+
 				// Add event listener for the abort event on the connection
 				c.req.raw.signal.addEventListener("abort", onAbort);
 
@@ -10754,7 +10929,7 @@ chat.openapi(completions, async (c) => {
 				};
 
 				// --- Retry loop for provider fallback ---
-				const routingAttempts: RoutingAttempt[] = [];
+				const routingAttempts: RoutingAttempt[] = modelChain?.attempts ?? [];
 
 				// Routing metadata used to ride on a separate chunk emitted after the
 				// stream drained, but that chunk is skipped whenever the upstream SSE
@@ -10769,10 +10944,11 @@ chat.openapi(completions, async (c) => {
 				});
 				const failedProviderIds = new Set<string>();
 				let sameKeyRetryCount = 0;
+				let lastChainAdvance = false;
 				let res: Response | undefined;
 				for (
 					let retryAttempt = 0;
-					retryAttempt <= routingCfg.retry.maxRetries;
+					retryAttempt <= maxProviderRetries;
 					retryAttempt++
 				) {
 					// Type guard: narrow variables that TypeScript widens due to loop reassignment
@@ -10803,6 +10979,10 @@ chat.openapi(completions, async (c) => {
 						if (!nextProvider) {
 							break;
 						}
+						if (modelChain && chainAttemptBudgetSpent(modelChain)) {
+							res = undefined;
+							break;
+						}
 
 						// Check and consume a rate-limit slot for the fallback candidate.
 						// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
@@ -10812,6 +10992,9 @@ chat.openapi(completions, async (c) => {
 							nextProvider.providerId !== usedProvider,
 						);
 						if (retryRateLimitResult.rateLimited) {
+							if (modelChain) {
+								modelChain.denied = true;
+							}
 							failedProviderIds.add(
 								providerRetryKey(nextProvider.providerId, nextProvider.region),
 							);
@@ -10833,7 +11016,10 @@ chat.openapi(completions, async (c) => {
 								true,
 							);
 							await applyResolvedProviderContext(ctx);
-						} catch {
+						} catch (error) {
+							if (modelChain && retryAdmissionDenied(error)) {
+								modelChain.denied = true;
+							}
 							failedProviderIds.add(
 								providerRetryKey(nextProvider.providerId, nextProvider.region),
 							);
@@ -10932,6 +11118,14 @@ chat.openapi(completions, async (c) => {
 							routingCfg,
 						);
 
+						if (modelChain) {
+							if (chainAttemptBudgetSpent(modelChain)) {
+								res = undefined;
+								break;
+							}
+							c.req.raw.signal.throwIfAborted();
+							modelChain.deadline.throwIfAborted();
+						}
 						res = await fetchProvider(
 							url,
 							{
@@ -10944,7 +11138,9 @@ chat.openapi(completions, async (c) => {
 								redirect: "error",
 								headers,
 								body: JSON.stringify(requestBody),
-								signal: fetchSignal,
+								signal: modelChain
+									? AbortSignal.any([fetchSignal, modelChain.deadline])
+									: fetchSignal,
 							},
 							providerKey?.baseUrl ?? airsideCustomBaseUrl,
 						);
@@ -10973,6 +11169,7 @@ chat.openapi(completions, async (c) => {
 									res,
 									transportProvider,
 									streamTiming,
+									!!modelChain,
 								),
 							);
 							res = inspected.response;
@@ -11030,10 +11227,11 @@ chat.openapi(completions, async (c) => {
 									failedProviderIds.size -
 									1,
 								usedProvider,
-								maxRetries: routingCfg.retry.maxRetries,
+								maxRetries: providerRetryLimit(),
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
+								!modelChain &&
 								!willRetrySameProvider &&
 								!willRetryTimeout &&
 								shouldRetrySameKey({
@@ -11053,8 +11251,17 @@ chat.openapi(completions, async (c) => {
 								// slot like fallback retries do and skip the retry when limited.
 								!(await consumeProviderRateLimit(usedProvider, false))
 									.rateLimited;
+							const chainAdvance = advancesModelChain({
+								type: "upstream_timeout",
+								status: 0,
+								fetchError: error,
+							});
+							lastChainAdvance = chainAdvance;
 							const willRetryRequest =
-								willRetrySameProvider || willRetryTimeout || willRetrySameKey;
+								willRetrySameProvider ||
+								willRetryTimeout ||
+								willRetrySameKey ||
+								chainAdvance;
 
 							const attemptLogId = recordFailedAttempt(
 								routingAttempts,
@@ -11160,6 +11367,10 @@ chat.openapi(completions, async (c) => {
 								continue;
 							}
 
+							if (handOffStream(chainAdvance)) {
+								return;
+							}
+
 							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
@@ -11228,10 +11439,11 @@ chat.openapi(completions, async (c) => {
 									failedProviderIds.size -
 									1,
 								usedProvider,
-								maxRetries: routingCfg.retry.maxRetries,
+								maxRetries: providerRetryLimit(),
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
+								!modelChain &&
 								!willRetrySameProvider &&
 								!willRetryFetch &&
 								shouldRetrySameKey({
@@ -11251,8 +11463,17 @@ chat.openapi(completions, async (c) => {
 								// slot like fallback retries do and skip the retry when limited.
 								!(await consumeProviderRateLimit(usedProvider, false))
 									.rateLimited;
+							const chainAdvance = advancesModelChain({
+								type: "network_error",
+								status: 0,
+								fetchError: error,
+							});
+							lastChainAdvance = chainAdvance;
 							const willRetryRequest =
-								willRetrySameProvider || willRetryFetch || willRetrySameKey;
+								willRetrySameProvider ||
+								willRetryFetch ||
+								willRetrySameKey ||
+								chainAdvance;
 
 							const attemptLogId = recordFailedAttempt(
 								routingAttempts,
@@ -11375,6 +11596,10 @@ chat.openapi(completions, async (c) => {
 									providerRetryKey(usedProvider, usedRegion),
 								);
 								continue;
+							}
+
+							if (handOffStream(chainAdvance)) {
+								return;
 							}
 
 							// Send error event to the client
@@ -11519,10 +11744,11 @@ chat.openapi(completions, async (c) => {
 								failedProviderIds.size -
 								1,
 							usedProvider,
-							maxRetries: routingCfg.retry.maxRetries,
+							maxRetries: providerRetryLimit(),
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
+							!modelChain &&
 							!willRetrySameProvider &&
 							!willRetryHttpError &&
 							shouldRetrySameKey({
@@ -11542,8 +11768,17 @@ chat.openapi(completions, async (c) => {
 							// slot like fallback retries do and skip the retry when limited.
 							!(await consumeProviderRateLimit(usedProvider, false))
 								.rateLimited;
+						const chainAdvance = advancesModelChain({
+							type: finishReason,
+							status: res.status,
+							text: errorResponseText,
+						});
+						lastChainAdvance = chainAdvance;
 						const willRetryRequest =
-							willRetrySameProvider || willRetryHttpError || willRetrySameKey;
+							willRetrySameProvider ||
+							willRetryHttpError ||
+							willRetrySameKey ||
+							chainAdvance;
 
 						const attemptLogId = recordFailedAttempt(
 							routingAttempts,
@@ -11714,6 +11949,10 @@ chat.openapi(completions, async (c) => {
 						if (willRetryHttpError) {
 							failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 							continue;
+						}
+
+						if (handOffStream(chainAdvance)) {
+							return;
 						}
 
 						// For content_filter, return a proper completion chunk (not an error)
@@ -11899,10 +12138,11 @@ chat.openapi(completions, async (c) => {
 								failedProviderIds.size -
 								1,
 							usedProvider,
-							maxRetries: routingCfg.retry.maxRetries,
+							maxRetries: providerRetryLimit(),
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
+							!modelChain &&
 							!willRetrySameProvider &&
 							!willRetryStreamingError &&
 							shouldRetrySameKey({
@@ -11922,10 +12162,18 @@ chat.openapi(completions, async (c) => {
 							// slot like fallback retries do and skip the retry when limited.
 							!(await consumeProviderRateLimit(usedProvider, false))
 								.rateLimited;
+						const chainAdvance = advancesModelChain({
+							type: errorType,
+							status: inferredStatusCode,
+							text: errorResponseText,
+							streamCode: errorCode,
+						});
+						lastChainAdvance = chainAdvance;
 						const willRetryRequest =
 							willRetrySameProvider ||
 							willRetryStreamingError ||
-							willRetrySameKey;
+							willRetrySameKey ||
+							chainAdvance;
 
 						const attemptLogId = recordFailedAttempt(
 							routingAttempts,
@@ -12049,6 +12297,10 @@ chat.openapi(completions, async (c) => {
 							continue;
 						}
 
+						if (handOffStream(chainAdvance)) {
+							return;
+						}
+
 						{
 							const redactStreamError = shouldRedactProviderError(usedProvider);
 							await writeSSEAndCache({
@@ -12104,6 +12356,7 @@ chat.openapi(completions, async (c) => {
 						return;
 					}
 
+					modelChain?.commitStream?.();
 					break; // Fetch succeeded, exit retry loop
 				} // End of retry for loop
 
@@ -12137,6 +12390,9 @@ chat.openapi(completions, async (c) => {
 
 				// If all retries exhausted without a successful response
 				if (!res?.body || !res.ok) {
+					if (handOffStream(lastChainAdvance && !modelChain?.denied)) {
+						return;
+					}
 					await writeSSEAndCache({
 						event: "error",
 						data: JSON.stringify({
@@ -15216,16 +15472,17 @@ chat.openapi(completions, async (c) => {
 		);
 
 	// --- Retry loop for provider fallback ---
-	const routingAttempts: RoutingAttempt[] = [];
+	const routingAttempts: RoutingAttempt[] = modelChain?.attempts ?? [];
 	const failedProviderIds = new Set<string>();
 	let sameKeyRetryCount = 0;
+	let lastChainAdvance = false;
 	let canceled = false;
 	let fetchError: Error | null = null;
 	let isTimeoutFetchError = false;
 	let res: Response | undefined;
 	for (
 		let retryAttempt = 0;
-		retryAttempt <= routingCfg.retry.maxRetries;
+		retryAttempt <= maxProviderRetries;
 		retryAttempt++
 	) {
 		// Type guard: narrow variables that TypeScript widens due to loop reassignment
@@ -15256,6 +15513,10 @@ chat.openapi(completions, async (c) => {
 			if (!nextProvider) {
 				break;
 			}
+			if (modelChain && chainAttemptBudgetSpent(modelChain)) {
+				res = undefined;
+				break;
+			}
 
 			// Check and consume a rate-limit slot for the fallback candidate.
 			// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
@@ -15265,6 +15526,9 @@ chat.openapi(completions, async (c) => {
 				nextProvider.providerId !== usedProvider,
 			);
 			if (retryRateLimitResult.rateLimited) {
+				if (modelChain) {
+					modelChain.denied = true;
+				}
 				failedProviderIds.add(
 					providerRetryKey(nextProvider.providerId, nextProvider.region),
 				);
@@ -15281,7 +15545,10 @@ chat.openapi(completions, async (c) => {
 			try {
 				const ctx = await resolveProviderContextForRetry(nextProvider, stream);
 				await applyResolvedProviderContext(ctx);
-			} catch {
+			} catch (error) {
+				if (modelChain && retryAdmissionDenied(error)) {
+					modelChain.denied = true;
+				}
 				failedProviderIds.add(
 					providerRetryKey(nextProvider.providerId, nextProvider.region),
 				);
@@ -15389,6 +15656,14 @@ chat.openapi(completions, async (c) => {
 				forwardedServiceTier,
 			);
 
+			if (modelChain) {
+				if (chainAttemptBudgetSpent(modelChain)) {
+					res = undefined;
+					break;
+				}
+				c.req.raw.signal.throwIfAborted();
+				modelChain.deadline.throwIfAborted();
+			}
 			res = await fetchProvider(
 				url,
 				{
@@ -15401,7 +15676,9 @@ chat.openapi(completions, async (c) => {
 						requestBody instanceof FormData
 							? requestBody
 							: JSON.stringify(requestBody),
-					signal: fetchSignal,
+					signal: modelChain
+						? AbortSignal.any([fetchSignal, modelChain.deadline])
+						: fetchSignal,
 				},
 				providerKey?.baseUrl ?? airsideCustomBaseUrl,
 			);
@@ -15421,6 +15698,20 @@ chat.openapi(completions, async (c) => {
 					forwardedServiceTier,
 					res?.ok ?? false,
 				);
+			// A model chain can still move on if the connection drops before the
+			// first body byte, so read it inside the fetch error handling.
+			if (modelChain && res?.ok && res.body) {
+				const reader = res.body.getReader();
+				let first = await readBodyWithClientAbort(reader.read());
+				while (!first.done && !first.value.byteLength) {
+					first = await readBodyWithClientAbort(reader.read());
+				}
+				res = replayProviderResponse(
+					res,
+					reader,
+					first.done ? [] : [first.value],
+				);
+			}
 		} catch (error) {
 			// Check for timeout error first (AbortSignal.timeout throws TimeoutError)
 			if (isTimeoutError(error)) {
@@ -15487,10 +15778,11 @@ chat.openapi(completions, async (c) => {
 					failedProviderIds.size -
 					1,
 				usedProvider,
-				maxRetries: routingCfg.retry.maxRetries,
+				maxRetries: providerRetryLimit(),
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
+				!modelChain &&
 				!willRetrySameProvider &&
 				!willRetryFetchNonStreaming &&
 				shouldRetrySameKey({
@@ -15509,8 +15801,17 @@ chat.openapi(completions, async (c) => {
 				// Same-key retries re-hit the provider, so consume a rate-limit
 				// slot like fallback retries do and skip the retry when limited.
 				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
+			const chainAdvance = advancesModelChain({
+				type: "network_error",
+				status: 0,
+				fetchError,
+			});
+			lastChainAdvance = chainAdvance;
 			const willRetryRequest =
-				willRetrySameProvider || willRetryFetchNonStreaming || willRetrySameKey;
+				willRetrySameProvider ||
+				willRetryFetchNonStreaming ||
+				willRetrySameKey ||
+				chainAdvance;
 
 			const attemptLogId = recordFailedAttempt(
 				routingAttempts,
@@ -15632,6 +15933,10 @@ chat.openapi(completions, async (c) => {
 			if (willRetryFetchNonStreaming) {
 				failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 				continue;
+			}
+
+			if (modelChain) {
+				modelChain.advance = chainAdvance;
 			}
 
 			// Return error response - use 504 for timeouts, 502 for other connection failures
@@ -15776,10 +16081,11 @@ chat.openapi(completions, async (c) => {
 					failedProviderIds.size -
 					1,
 				usedProvider,
-				maxRetries: routingCfg.retry.maxRetries,
+				maxRetries: providerRetryLimit(),
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
+				!modelChain &&
 				!willRetrySameProvider &&
 				!willRetryHttpNonStreaming &&
 				shouldRetrySameKey({
@@ -15798,8 +16104,17 @@ chat.openapi(completions, async (c) => {
 				// Same-key retries re-hit the provider, so consume a rate-limit
 				// slot like fallback retries do and skip the retry when limited.
 				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
+			const chainAdvance = advancesModelChain({
+				type: finishReason,
+				status: res.status,
+				text: errorResponseText,
+			});
+			lastChainAdvance = chainAdvance;
 			const willRetryRequest =
-				willRetrySameProvider || willRetryHttpNonStreaming || willRetrySameKey;
+				willRetrySameProvider ||
+				willRetryHttpNonStreaming ||
+				willRetrySameKey ||
+				chainAdvance;
 
 			const attemptLogId = recordFailedAttempt(
 				routingAttempts,
@@ -15990,6 +16305,10 @@ chat.openapi(completions, async (c) => {
 				continue;
 			}
 
+			if (modelChain) {
+				modelChain.advance = chainAdvance;
+			}
+
 			// For content_filter, return a proper completion response (not an error)
 			// This handles Azure ResponsibleAIPolicyViolation and similar content filtering errors
 			if (finishReason === "content_filter") {
@@ -16127,6 +16446,9 @@ chat.openapi(completions, async (c) => {
 	}
 
 	if (!res || !res.ok) {
+		if (modelChain) {
+			modelChain.advance = lastChainAdvance && !modelChain.denied;
+		}
 		// All retries exhausted
 		return c.json(
 			{

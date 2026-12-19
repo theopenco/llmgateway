@@ -1,5 +1,8 @@
 import { z } from "@hono/zod-openapi";
 
+export const MAX_CHAT_MODELS = 3;
+export const chatModelId = z.string().trim().min(1).max(256);
+
 export const googleExtraContentSchema = z.object({
 	google: z.object({ thought_signature: z.string().optional() }).optional(),
 });
@@ -30,6 +33,10 @@ export const imageMarkupSchema = z.object({ image_url: z.string().min(1) });
 export const completionsRequestSchema = z.object({
 	model: z.string().openapi({
 		example: "gpt-5",
+	}),
+	models: z.array(chatModelId).min(1).max(MAX_CHAT_MODELS).optional().openapi({
+		description:
+			"Opt-in ordered model fallback. Up to three distinct model IDs, counting model, which goes first when set. Each model uses normal provider routing; the next model is tried only after a timeout, connection error or upstream 5xx outage before any output. Requires messages; cannot be combined with prompt or web search.",
 	}),
 	messages: z.array(
 		z.object({

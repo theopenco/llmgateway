@@ -1,4 +1,7 @@
-type InternalRequest = (path: string, init: RequestInit) => Promise<Response>;
+type InternalRequest = (
+	path: string | Request,
+	init?: RequestInit,
+) => Promise<Response>;
 
 let handler: InternalRequest | undefined;
 
@@ -11,8 +14,8 @@ export function setInternalRequestHandler(next: InternalRequest): void {
 }
 
 export async function internalRequest(
-	path: string,
-	init: RequestInit,
+	path: string | Request,
+	init?: RequestInit,
 ): Promise<Response> {
 	if (!handler) {
 		throw new Error("Internal request handler is not registered");
