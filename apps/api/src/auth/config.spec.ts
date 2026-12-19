@@ -9,6 +9,7 @@ import { randomInt } from "@llmgateway/shared/random";
 
 import {
 	apiAuth,
+	checkAndRecordSignupAttempt,
 	hasNonStringBodyField,
 	isClientAuthError,
 	isClientJsonError,
@@ -1096,5 +1097,50 @@ describe("Email sign-in daily IP limit", () => {
 		const response = await signIn();
 
 		expect(response.status).toBe(401);
+	});
+});
+
+describe("Signup attempt backoff", () => {
+	let ip = "";
+	let keys: [string, string] = ["", ""];
+
+	beforeEach(() => {
+		ip = `198.51.100.${randomInt(0, 255)}`;
+		keys = [`signup_rate_limit:${ip}`, `signup_rate_limit_attempts:${ip}`];
+	});
+
+	afterEach(async () => {
+		await redisClient.del(...keys);
+	});
+
+	test("admits only one of many concurrent attempts per IP", async () => {
+		const before = Date.now();
+
+		const attempts = await Promise.all(
+			Array.from({ length: 12 }, () => checkAndRecordSignupAttempt(ip)),
+		);
+
+		expect(attempts.filter((attempt) => attempt.allowed)).toHaveLength(1);
+		for (const attempt of attempts) {
+			expect(attempt.remaining).toBe(0);
+			expect(attempt.resetTime).toBeGreaterThanOrEqual(before + 60_000);
+			expect(attempt.resetTime).toBeLessThanOrEqual(Date.now() + 60_000);
+		}
+		expect(await redisClient.get(keys[1])).toBe("1");
+		expect(await redisClient.ttl(keys[1])).toBeGreaterThan(23 * 60 * 60);
+	});
+
+	test("doubles the delay once the previous one has passed", async () => {
+		await redisClient.set(keys[0], String(Date.now() - 61_000), "EX", 3600);
+		await redisClient.set(keys[1], "1", "EX", 3600);
+		const before = Date.now();
+
+		const result = await checkAndRecordSignupAttempt(ip);
+
+		expect(result.allowed).toBe(true);
+		expect(result.resetTime).toBeGreaterThanOrEqual(before + 120_000);
+		expect(result.resetTime).toBeLessThanOrEqual(Date.now() + 120_000);
+		expect(await redisClient.get(keys[1])).toBe("2");
+		expect((await checkAndRecordSignupAttempt(ip)).allowed).toBe(false);
 	});
 });

@@ -38,7 +38,7 @@ const MAX_MEMORIES_PER_PROJECT = 50;
 const MAX_MEMORY_CHARS = 1000;
 // Model used to extract durable memories from chat exchanges; must support
 // tool calling.
-const MEMORY_EXTRACTION_MODEL = "openai/gpt-5-mini";
+const MEMORY_EXTRACTION_MODEL = "openai/gpt-6.1-terra";
 const MEMORY_EXTRACTION_TIMEOUT_MS = 60_000;
 
 const chatProjectSchema = z.object({

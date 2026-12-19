@@ -101,6 +101,39 @@ describe("collectProviderEnvCredentials", () => {
 		expect(collectProviderEnvCredentials("google-vertex")).toHaveLength(1);
 	});
 
+	it("splits several JSON credentials like the gateway, keeping indices", () => {
+		for (const variant of ["__ENTERPRISE", "__PLANS"]) {
+			vi.stubEnv(`LLM_GOOGLE_VERTEX_API_KEY${variant}`, "");
+		}
+		const keys = [
+			'{"type":"service_account","project_id":"first","private_key":"a,b"}',
+			'{"type":"service_account","project_id":"second","private_key":"c"}',
+		];
+		vi.stubEnv("LLM_GOOGLE_VERTEX_API_KEY", keys.join(","));
+
+		expect(
+			collectProviderEnvCredentials("google-vertex").map((entry) => [
+				entry.index,
+				entry.tokenHash,
+			]),
+		).toEqual(keys.map((key, index) => [index, getApiKeyFingerprint(key)]));
+	});
+
+	it("still splits a plain comma-separated list", () => {
+		vi.stubEnv(BASE, " sk-a , sk-b ,,sk-c ");
+
+		expect(
+			collectProviderEnvCredentials("alibaba")
+				.filter((entry) => entry.envVar === BASE)
+				.map((entry) => [entry.index, entry.tokenHash]),
+		).toEqual(
+			["sk-a", "sk-b", "sk-c"].map((key, index) => [
+				index,
+				getApiKeyFingerprint(key),
+			]),
+		);
+	});
+
 	it("returns nothing for a provider with no API-key env var", () => {
 		expect(collectProviderEnvCredentials("not-a-provider")).toEqual([]);
 	});

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
+import { fakeResendContacts } from "@/testing-resend.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
@@ -360,6 +361,44 @@ describe("admin organization deletion credit guard", () => {
 		expect(audit?.metadata).toMatchObject({
 			blockedWithOrganizationId: "block-member-org",
 		});
+	});
+
+	it("removes every member's contact when Resend rate-limits the burst", async () => {
+		vi.stubEnv("RESEND_API_KEY", "test-resend-key");
+		const list = fakeResendContacts(globalThis.fetch);
+		vi.spyOn(globalThis, "fetch").mockImplementation(list.fetch);
+		await insertOrg("team-org", "0");
+		const emails = ["a", "b", "c"].map((id) => `${id}@team.test`);
+		await db.insert(tables.user).values(
+			emails.map((email) => ({
+				id: email,
+				name: email,
+				email,
+				emailVerified: true,
+			})),
+		);
+		await db
+			.insert(tables.userOrganization)
+			.values(
+				emails.map((email) => ({ userId: email, organizationId: "team-org" })),
+			);
+		for (const email of emails) {
+			list.contacts.set(email, {
+				unsubscribed: false,
+				topics: {},
+				segments: [],
+			});
+		}
+		list.failure = "rate-limited";
+		list.failures = 2;
+
+		try {
+			expect((await block("team-org", cookie)).status).toBe(200);
+			expect(list.contacts.size).toBe(0);
+		} finally {
+			vi.mocked(globalThis.fetch).mockRestore();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("keeps shared organizations and ones holding credits active", async () => {

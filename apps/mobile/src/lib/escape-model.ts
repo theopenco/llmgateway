@@ -5,4 +5,4 @@ export const {
 	load: loadEscapeModel,
 	save: saveEscapeModel,
 	useModel: useEscapeModel,
-} = createModelPreference("escape", "openai/gpt-5-mini");
+} = createModelPreference("escape", "openai/gpt-6.1-terra");

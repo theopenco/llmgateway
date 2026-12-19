@@ -4483,7 +4483,7 @@ chat.openapi(completions, async (c) => {
 
 	const rejectUnsupportedSafeguards = async (): Promise<never> => {
 		const message =
-			"No compatible provider is available for the requested Anthropic safeguards. Use Claude on Anthropic or Amazon Bedrock, or remove safeguards (in Claude Code, set CLAUDE_CODE_AUTO_MODE_SERVER=0 to use billed client-side classifier requests).";
+			"No compatible provider is available for the requested Anthropic safeguards. Use Claude on Anthropic, Amazon Bedrock, Google Vertex AI or Microsoft Foundry, or remove safeguards (in Claude Code, CLAUDE_CODE_AUTO_MODE_SERVER=0 uses billed client-side classifier requests until February 16, 2027).";
 		await logGatewayRejection({
 			message,
 			statusCode: 400,
@@ -9755,6 +9755,7 @@ chat.openapi(completions, async (c) => {
 			parallel_tool_calls,
 			usedWebSearchFormat(),
 			providerKey?.forwardCacheControl,
+			apiOrigin === "responses",
 			stop,
 			seed,
 		);
@@ -10023,6 +10024,7 @@ chat.openapi(completions, async (c) => {
 				clientRequestedServiceTier: clientRequestedServiceTier(),
 				verbosity,
 				parallel_tool_calls,
+				keepUnsetToolStrict: apiOrigin === "responses",
 				stop,
 				seed,
 			},

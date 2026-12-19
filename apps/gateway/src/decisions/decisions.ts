@@ -230,9 +230,16 @@ function readUsage(
 			? (upstream.usage as Record<string, unknown>)
 			: {};
 	if (wireFormat === "gemini") {
+		// Gemini reports thinking apart from output; both count as output.
+		const output = tokenCount(usage.total_output_tokens);
+		const reasoningTokens = tokenCount(usage.total_thought_tokens);
 		return {
 			inputTokens: geminiDecisionInputTokens(usage),
-			outputTokens: 0,
+			outputTokens:
+				output === null && reasoningTokens === null
+					? null
+					: (output ?? 0) + (reasoningTokens ?? 0),
+			reasoningTokens,
 		};
 	}
 	const details =

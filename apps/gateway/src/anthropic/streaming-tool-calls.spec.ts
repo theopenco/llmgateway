@@ -27,52 +27,78 @@ function toolCall(id: string, args: string) {
 	};
 }
 
+async function streamedCalls(upstream: string) {
+	vi.mocked(app.request).mockResolvedValue(
+		new Response(upstream + chunk({}, "tool_calls") + "data: [DONE]\n\n", {
+			headers: { "content-type": "text/event-stream" },
+		}),
+	);
+
+	const response = await anthropic.request("/", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({
+			model: "openai/gpt-4o-mini",
+			max_tokens: 100,
+			stream: true,
+			messages: [{ role: "user", content: "Weather?" }],
+		}),
+	});
+	const events = (await response.text())
+		.split("\n")
+		.filter((line) => line.startsWith("data: {"))
+		.map((line) => JSON.parse(line.slice(6)));
+
+	return events
+		.filter((event) => event.type === "content_block_start")
+		.map((start) => [
+			start.content_block.id,
+			events
+				.filter(
+					(event) =>
+						event.type === "content_block_delta" && event.index === start.index,
+				)
+				.map((event) => event.delta.partial_json)
+				.join(""),
+		]);
+}
+
 describe("/v1/messages streaming tool calls", () => {
 	it("opens a new tool_use block when a new call reuses an index", async () => {
-		vi.mocked(app.request).mockResolvedValue(
-			new Response(
-				chunk(toolCall("call_first", '{"city":"Rome"}')) +
-					chunk(toolCall("call_second", "")) +
-					chunk({
-						tool_calls: [{ index: 0, function: { arguments: '{"city":' } }],
-					}) +
-					chunk({
-						tool_calls: [{ index: 0, function: { arguments: '"Oslo"}' } }],
-					}) +
-					chunk({}, "tool_calls") +
-					"data: [DONE]\n\n",
-				{ headers: { "content-type": "text/event-stream" } },
-			),
+		const calls = await streamedCalls(
+			chunk(toolCall("call_first", '{"city":"Rome"}')) +
+				chunk(toolCall("call_second", "")) +
+				chunk({
+					tool_calls: [{ index: 0, function: { arguments: '{"city":' } }],
+				}) +
+				chunk({
+					tool_calls: [{ index: 0, function: { arguments: '"Oslo"}' } }],
+				}),
 		);
 
-		const response = await anthropic.request("/", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({
-				model: "openai/gpt-4o-mini",
-				max_tokens: 100,
-				stream: true,
-				messages: [{ role: "user", content: "Weather?" }],
-			}),
-		});
-		const events = (await response.text())
-			.split("\n")
-			.filter((line) => line.startsWith("data: {"))
-			.map((line) => JSON.parse(line.slice(6)));
+		expect(calls).toEqual([
+			["call_first", '{"city":"Rome"}'],
+			["call_second", '{"city":"Oslo"}'],
+		]);
+	});
 
-		const calls = events
-			.filter((event) => event.type === "content_block_start")
-			.map((start) => [
-				start.content_block.id,
-				events
-					.filter(
-						(event) =>
-							event.type === "content_block_delta" &&
-							event.index === start.index,
-					)
-					.map((event) => event.delta.partial_json)
-					.join(""),
-			]);
+	it("splits a reused index after the first call waited for its name", async () => {
+		const calls = await streamedCalls(
+			chunk({
+				tool_calls: [
+					{ index: 0, id: "call_first", function: { arguments: '{"city":' } },
+				],
+			}) +
+				chunk({
+					tool_calls: [
+						{
+							index: 0,
+							function: { name: "get_weather", arguments: '"Rome"}' },
+						},
+					],
+				}) +
+				chunk(toolCall("call_second", '{"city":"Oslo"}')),
+		);
 
 		expect(calls).toEqual([
 			["call_first", '{"city":"Rome"}'],
