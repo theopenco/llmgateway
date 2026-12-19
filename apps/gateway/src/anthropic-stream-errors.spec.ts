@@ -108,6 +108,34 @@ describe("/v1/messages streaming upstream errors", () => {
 		},
 	);
 
+	test("an error event that opens the upstream stream keeps its status and details", async () => {
+		await seedAnthropicKey();
+		const spy = mockAnthropicUpstream(
+			() =>
+				new Response(
+					`event: error\ndata: ${JSON.stringify({
+						type: "error",
+						error: {
+							type: "invalid_request_error",
+							message: "rejected in stream",
+							details: { error_code: "example_code" },
+						},
+					})}\n\n`,
+					{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+				),
+		);
+		try {
+			const res = await postMessages("/v1/messages", { stream: true });
+			expect(res.status).toBe(400);
+			const json = await res.json();
+			expect(json.type).toBe("error");
+			expect(json.error.type).toBe("invalid_request_error");
+			expect(json.error.details).toEqual({ error_code: "example_code" });
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	test("a gateway 4xx on a streaming request is a plain HTTP error", async () => {
 		const res = await app.request("/v1/messages", {
 			method: "POST",

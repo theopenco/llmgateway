@@ -86,7 +86,10 @@ import {
 	getLicensedOrganizationPlan,
 	hasOrganizationEnterpriseFeature,
 } from "@/lib/enterprise.js";
-import { INTERNAL_STREAM_ERROR_STATUS_FIELD } from "@/lib/error-response.js";
+import {
+	extractAnthropicErrorDetailsFromJson,
+	INTERNAL_STREAM_ERROR_STATUS_FIELD,
+} from "@/lib/error-response.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import {
@@ -12070,6 +12073,14 @@ chat.openapi(completions, async (c) => {
 													responseText: redactStreamError
 														? redactedProviderErrorText(inferredStatusCode)
 														: errorResponseText,
+													// Anthropic's machine-readable detail (e.g.
+													// `error_code`), kept like on an HTTP-level error.
+													...(!redactStreamError && {
+														details:
+															extractAnthropicErrorDetailsFromJson(
+																errorResponseText,
+															),
+													}),
 												},
 									...(apiOrigin === "messages" &&
 										errorType === "client_error" &&

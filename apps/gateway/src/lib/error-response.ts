@@ -70,6 +70,17 @@ export function extractAnthropicErrorDetails(
 		: undefined;
 }
 
+/** `error.details` from a JSON error body string; undefined when unparseable. */
+export function extractAnthropicErrorDetailsFromJson(
+	text: string,
+): Record<string, unknown> | undefined {
+	try {
+		return extractAnthropicErrorDetails(JSON.parse(text));
+	} catch {
+		return undefined;
+	}
+}
+
 // Maps an HTTP status code to the canonical OpenAI `error.type`/`error.code`
 // pair. Used as the default when a caller does not provide a more specific one.
 export function getOpenAIErrorMeta(status: number): {
