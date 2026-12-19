@@ -550,7 +550,7 @@ describe("airside provider portal", () => {
 	});
 
 	beforeEach(async () => {
-		vi.spyOn(emailUtils, "sendTransactionalEmail").mockResolvedValue(undefined);
+		vi.spyOn(emailUtils, "sendTransactionalEmail").mockResolvedValue(true);
 		vi.spyOn(discordUtils, "notifyAirsideFiling").mockResolvedValue(undefined);
 		cookie = await createTestUser();
 	});

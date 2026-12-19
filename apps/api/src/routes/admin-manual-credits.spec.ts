@@ -50,7 +50,7 @@ describe("admin manual credits", () => {
 	test("emails the invoice once and lets the org download it", async () => {
 		const sendEmail = vi
 			.spyOn(emailUtils, "sendTransactionalEmail")
-			.mockResolvedValue(undefined);
+			.mockResolvedValue(true);
 		await db.insert(tables.userOrganization).values({
 			userId: "test-user-id",
 			organizationId: ORG_ID,
@@ -103,7 +103,7 @@ describe("admin manual credits", () => {
 	test("bills a DevPass org against the owner's main org details", async () => {
 		const sendEmail = vi
 			.spyOn(emailUtils, "sendTransactionalEmail")
-			.mockResolvedValue(undefined);
+			.mockResolvedValue(true);
 		await db
 			.update(tables.organization)
 			.set({ kind: "devpass" })

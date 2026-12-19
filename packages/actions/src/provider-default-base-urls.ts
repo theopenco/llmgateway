@@ -35,6 +35,7 @@ const PROVIDER_DEFAULT_BASE_URLS: Partial<Record<ProviderId, string>> = {
 	baidu: "https://api.baiduqianfan.ai",
 	atria: "https://api.atria-asi.ai",
 	hetzner: "https://inference.hetzner.com",
+	cohere: "https://api.cohere.com",
 	tencent: "https://tokenhub-intl.tencentcloudmaas.com",
 	typesafe: "https://api.typesafe.ai",
 	"fal-ai": "https://queue.fal.run",

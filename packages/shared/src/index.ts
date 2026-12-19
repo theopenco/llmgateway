@@ -308,9 +308,11 @@ export {
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
 	EU_CONTENT_FILTER_SETTING_ID,
 	euContentFilterSettingsInputSchema,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
+	getGatewayContentFilterMessage,
 	INTERNAL_CLASSIFIER_MODEL,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
@@ -321,7 +323,34 @@ export {
 	type ContentFilterInternalScope,
 	type ContentFilterSettings,
 	type EuContentFilterSettingsInput,
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
+	IMAGE_SAFETY_FAIL_MODES,
+	imageSafetySettingsSchema,
+	type ImageSafetyFailMode,
+	type ImageSafetySettings,
 } from "./content-filter.js";
+
+export {
+	CHILD_SAFETY_MIN_THRESHOLD,
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+	childSafetyReviewSettingsSchema,
+	defaultChildSafetyReviewSettings,
+	isChildSafetyAutoSuspendEligible,
+	isChildSafetyHitPattern,
+	normalizeChildSafetyReviewSettings,
+	type ChildSafetyHitPatternRule,
+	type ChildSafetyReviewSettings,
+} from "./child-safety-review.js";
+
+export {
+	defaultLowTrustSexualImagesSettings,
+	isLowTrustOrganization,
+	lowTrustSexualImagesSettingsSchema,
+	normalizeLowTrustSexualImagesSettings,
+	type LowTrustOrganization,
+	type LowTrustSexualImagesSettings,
+} from "./low-trust-sexual-images.js";
 
 export { FAILURE_LABELS, failureLabel } from "./compliance-failure-labels.js";
 export {

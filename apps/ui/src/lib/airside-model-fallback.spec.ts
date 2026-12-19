@@ -262,15 +262,16 @@ describe("mergeApiModelDefinition", () => {
 	});
 });
 describe("virtual public model pages", () => {
-	it.each(["jev", "jev-latest", "jev-preview"])(
-		"renders %s as its own page",
-		(alias) => {
-			const model = resolvePublicModelDefinition(alias, []);
-			expect(model?.id).toBe(alias);
-			expect(model?.virtualModelTarget).toBe("jev-1.14.0");
-			expect(model?.providers.length).toBeGreaterThan(0);
-		},
-	);
+	it.each([
+		["jev", "jev-1.14.0"],
+		["jev-latest", "jev-1.14.0"],
+		["jev-preview", "jev-1.16.0"],
+	])("renders %s as its own page", (alias, target) => {
+		const model = resolvePublicModelDefinition(alias, []);
+		expect(model?.id).toBe(alias);
+		expect(model?.virtualModelTarget).toBe(target);
+		expect(model?.providers.length).toBeGreaterThan(0);
+	});
 	it("uses the target's live pricing and hides unlisted mappings", () => {
 		const target = {
 			...apiModel([mapping({ providerId: "typesafe", inputPrice: "0.05e-6" })]),

@@ -62,6 +62,31 @@ export const elevenlabsModels = [
 		],
 	},
 	{
+		id: "eleven-v4",
+		name: "Eleven v4",
+		description:
+			"ElevenLabs' most emotive text-to-speech model with audio tags for fine-grained control across 90+ languages. Generates speech via the /v1/audio/speech endpoint.",
+		family: "elevenlabs",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-28"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "eleven_v4",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "80e-6",
+				requestPrice: "0",
+				contextSize: 100000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: ELEVENLABS_VOICES,
+			},
+		],
+	},
+	{
 		id: "eleven-v3",
 		name: "Eleven v3",
 		description:
@@ -137,6 +162,31 @@ export const elevenlabsModels = [
 		],
 	},
 	{
+		id: "eleven-v4-turbo",
+		name: "Eleven v4 Turbo",
+		description:
+			"ElevenLabs' low-latency Eleven v4 text-to-speech model for real-time use, with v4 expressiveness across 90+ languages. Generates speech via the /v1/audio/speech endpoint.",
+		family: "elevenlabs",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-28"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "eleven_v4_turbo",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "40e-6",
+				requestPrice: "0",
+				contextSize: 100000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: ELEVENLABS_VOICES,
+			},
+		],
+	},
+	{
 		id: "scribe-v3",
 		name: "Scribe v3",
 		description:
@@ -183,6 +233,29 @@ export const elevenlabsModels = [
 				realtimeTranscription: true,
 				realtimeTranscriptionTurnDetection: true,
 				test: "skip",
+			},
+		],
+	},
+	{
+		id: "scribe-v2",
+		name: "Scribe v2",
+		description:
+			"ElevenLabs' speech-to-text model for batch transcription, subtitling and captioning, with word-level timestamps, speaker diarization and audio event tagging across 90+ languages. Transcribes via the /v1/audio/transcriptions endpoint.",
+		family: "elevenlabs",
+		output: ["transcription"],
+		releasedAt: new Date("2026-01-09"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "scribe_v2",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputAudioHourPrice: "0.20",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
 			},
 		],
 	},

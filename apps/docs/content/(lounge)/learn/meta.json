@@ -8,6 +8,12 @@
 		"playground-audio",
 		"playground-decisions",
 		"playground-realtime",
+		"playground-canvas",
+		"playground-projects",
+		"playground-skills",
+		"playground-escape",
+		"playground-profile",
+		"playground-leaderboard",
 		"chat-plans"
 	]
 }

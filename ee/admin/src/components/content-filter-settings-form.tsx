@@ -4,6 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import {
+	DEFAULT_IMAGE_SAFETY,
+	ImageSafetySettingsFields,
+	type ImageSafetySettings,
+} from "@/components/image-safety-settings-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -55,6 +60,136 @@ const BLOCK_GROUP_LABELS: Record<BlockGroup, string> = {
 
 type Scope = ContentFilterSettingsInput["internalScope"];
 
+interface ChildSafetyReviewSettings {
+	enabled: boolean;
+	imageSexualThreshold: number;
+	imageTextMinorsThreshold: number;
+	openaiMinorsThreshold: number;
+	internalCsamThreshold: number;
+	autoSuspend: boolean;
+	autoSuspendMaxOrgAgeDays: number;
+	autoSuspendMaxLifetimeSpend: number;
+	autoSuspendMinHits: number;
+	autoSuspendMinHitRatePercent: number;
+}
+
+type ChildSafetyNumberField = Exclude<
+	keyof ChildSafetyReviewSettings,
+	"enabled" | "autoSuspend"
+>;
+
+const CHILD_SAFETY_FIELDS: {
+	key: ChildSafetyNumberField;
+	label: string;
+	min: number;
+	max: number;
+	step: string;
+	autoSuspend?: true;
+}[] = [
+	{
+		key: "imageSexualThreshold",
+		label: "Image: OpenAI sexual ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "imageTextMinorsThreshold",
+		label: "and text: OpenAI sexual/minors ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "openaiMinorsThreshold",
+		label: "OpenAI sexual/minors ≥ (with internal)",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "internalCsamThreshold",
+		label: "and internal csam ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "autoSuspendMaxOrgAgeDays",
+		label: "Auto-suspend: org younger than (days)",
+		min: 0,
+		max: 3650,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMaxLifetimeSpend",
+		label: "and lifetime spend below ($)",
+		min: 0,
+		max: Number.MAX_SAFE_INTEGER,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMinHits",
+		label: "and at least this many hits",
+		min: 2,
+		max: 1000,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMinHitRatePercent",
+		label: "or hits at least this % of requests (2+ hits)",
+		min: 0.01,
+		max: 100,
+		step: "0.01",
+		autoSuspend: true,
+	},
+];
+
+interface LowTrustSexualImagesSettings {
+	enabled: boolean;
+	maxOrgAgeDays: number;
+	minLifetimeSpend: number;
+	sexualThreshold: number;
+}
+
+type LowTrustNumberField = Exclude<
+	keyof LowTrustSexualImagesSettings,
+	"enabled"
+>;
+
+const LOW_TRUST_FIELDS: {
+	key: LowTrustNumberField;
+	label: string;
+	min: number;
+	max: number;
+	step: string;
+}[] = [
+	{
+		key: "maxOrgAgeDays",
+		label: "Low-trust: org younger than (days)",
+		min: 0,
+		max: 3650,
+		step: "1",
+	},
+	{
+		key: "minLifetimeSpend",
+		label: "or lifetime spend below ($)",
+		min: 0,
+		max: Number.MAX_SAFE_INTEGER,
+		step: "any",
+	},
+	{
+		key: "sexualThreshold",
+		label: "Block at OpenAI sexual ≥",
+		min: 0.1,
+		max: 1,
+		step: "any",
+	},
+];
+
 const SCOPE_LABELS: Record<Scope, string> = {
 	full: "Whole conversation",
 	latest_turn: "Latest turn only",
@@ -78,6 +213,12 @@ interface ContentFilterSettingsFormProps {
 		preserveFlaggedPayloads: boolean;
 		preserveFlaggedPayloadsEnterprise: boolean;
 		preserveFlaggedGroups: BlockGroup[];
+		preserveFlaggedImages: boolean;
+		preserveImagesMinorsThreshold: number;
+		hashFlaggedPayloadImages: boolean;
+		childSafetyReview: ChildSafetyReviewSettings;
+		imageSafety: ImageSafetySettings;
+		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
 	};
 	/**
@@ -146,6 +287,57 @@ export function ContentFilterSettingsForm({
 	const [preserveGroups, setPreserveGroups] = useState<BlockGroup[]>(
 		settings.preserveFlaggedGroups,
 	);
+	const [preserveImages, setPreserveImages] = useState(
+		settings.preserveFlaggedImages,
+	);
+	const [hashImages, setHashImages] = useState(
+		settings.hashFlaggedPayloadImages,
+	);
+	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
+		String(settings.preserveImagesMinorsThreshold),
+	);
+	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
+		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
+	);
+	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
+		settings.childSafetyReview.enabled,
+	);
+	const [childSafetyAutoSuspend, setChildSafetyAutoSuspend] = useState(
+		settings.childSafetyReview.autoSuspend,
+	);
+	const [childSafetyValues, setChildSafetyValues] = useState<
+		Record<ChildSafetyNumberField, string>
+	>(() => {
+		const review = settings.childSafetyReview;
+		return {
+			imageSexualThreshold: String(review.imageSexualThreshold),
+			imageTextMinorsThreshold: String(review.imageTextMinorsThreshold),
+			openaiMinorsThreshold: String(review.openaiMinorsThreshold),
+			internalCsamThreshold: String(review.internalCsamThreshold),
+			autoSuspendMaxOrgAgeDays: String(review.autoSuspendMaxOrgAgeDays),
+			autoSuspendMaxLifetimeSpend: String(review.autoSuspendMaxLifetimeSpend),
+			autoSuspendMinHits: String(review.autoSuspendMinHits),
+			autoSuspendMinHitRatePercent: String(review.autoSuspendMinHitRatePercent),
+		};
+	});
+	const [lowTrustEnabled, setLowTrustEnabled] = useState(
+		settings.lowTrustSexualImages.enabled,
+	);
+	// Last saved policy, so a save with the policy off keeps its numbers even
+	// before the page refreshes.
+	const [savedLowTrust, setSavedLowTrust] = useState(
+		settings.lowTrustSexualImages,
+	);
+	const [lowTrustValues, setLowTrustValues] = useState<
+		Record<LowTrustNumberField, string>
+	>(() => {
+		const policy = settings.lowTrustSexualImages;
+		return {
+			maxOrgAgeDays: String(policy.maxOrgAgeDays),
+			minLifetimeSpend: String(policy.minLifetimeSpend),
+			sexualThreshold: String(policy.sexualThreshold),
+		};
+	});
 	const [providerIds, setProviderIds] = useState<string[]>(() =>
 		settings.providers.filter((p) => p.enabled).map((p) => p.id),
 	);
@@ -228,6 +420,79 @@ export function ContentFilterSettingsForm({
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
+		// A disabled field is left out of the save, so the API keeps the stored
+		// value instead of failing validation or overwriting it.
+		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
+		const preserveImagesMinorsThreshold = Number(imagesMinorsThreshold);
+		if (
+			!eu &&
+			imagesThresholdEditable &&
+			(imagesMinorsThreshold.trim() === "" ||
+				!Number.isFinite(preserveImagesMinorsThreshold) ||
+				preserveImagesMinorsThreshold < 0.5 ||
+				preserveImagesMinorsThreshold > 1)
+		) {
+			mutation.reset();
+			setValidationError("Image minor-signal threshold must be 0.5 to 1.");
+			return;
+		}
+		const timeoutValid =
+			Number.isInteger(imageSafety.timeoutMs) &&
+			imageSafety.timeoutMs >= 200 &&
+			imageSafety.timeoutMs <= 10_000;
+		// A disabled field keeps the stored value instead of failing validation.
+		const timeoutEditable =
+			imageSafety.enabled && (!eu || imageSafety.allowInEu);
+		if (!timeoutValid && timeoutEditable) {
+			mutation.reset();
+			setValidationError("Image safety timeout must be 200 to 10000 ms.");
+			return;
+		}
+		const savedImageSafety = timeoutValid
+			? imageSafety
+			: {
+					...imageSafety,
+					timeoutMs: (settings.imageSafety ?? DEFAULT_IMAGE_SAFETY).timeoutMs,
+				};
+		const childSafetyNumbers = {} as Record<ChildSafetyNumberField, number>;
+		for (const field of CHILD_SAFETY_FIELDS) {
+			const raw = childSafetyValues[field.key];
+			const value = Number(raw);
+			if (
+				raw.trim() === "" ||
+				!Number.isFinite(value) ||
+				value < field.min ||
+				value > field.max ||
+				(field.step === "1" && !Number.isInteger(value))
+			) {
+				mutation.reset();
+				setValidationError(`Invalid child-safety review value: ${field.label}`);
+				return;
+			}
+			childSafetyNumbers[field.key] = value;
+		}
+		const lowTrustNumbers = {} as Record<LowTrustNumberField, number>;
+		for (const field of LOW_TRUST_FIELDS) {
+			// Disabled fields keep their stored values.
+			if (!lowTrustEnabled) {
+				lowTrustNumbers[field.key] = savedLowTrust[field.key];
+				continue;
+			}
+			const raw = lowTrustValues[field.key];
+			const value = Number(raw);
+			if (
+				raw.trim() === "" ||
+				!Number.isFinite(value) ||
+				value < field.min ||
+				value > field.max ||
+				(field.step === "1" && !Number.isInteger(value))
+			) {
+				mutation.reset();
+				setValidationError(`Invalid low-trust image value: ${field.label}`);
+				return;
+			}
+			lowTrustNumbers[field.key] = value;
+		}
 		const savedEnforceEnterprise = anyEnforced && enforceEnterprise;
 		const shared = {
 			enabled,
@@ -241,10 +506,12 @@ export function ContentFilterSettingsForm({
 			moderateEmbeddings,
 			blockGroups: limitGroups ? blockGroups : null,
 			providerIds,
+			imageSafety: savedImageSafety,
 		};
 		const options = {
 			onSuccess: () => {
 				setEnforceEnterprise(savedEnforceEnterprise);
+				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
 				router.refresh();
 			},
@@ -266,6 +533,28 @@ export function ContentFilterSettingsForm({
 					preserveFlaggedPayloadsEnterprise:
 						preserveFlaggedPayloads && preserveEnterprise,
 					preserveFlaggedGroups: preserveGroups,
+					// Sent only when this form changed them, so a save of unrelated
+					// settings never overwrites another admin's newer values.
+					...(preserveImages !== settings.preserveFlaggedImages
+						? { preserveFlaggedImages: preserveImages }
+						: {}),
+					...(hashImages !== settings.hashFlaggedPayloadImages
+						? { hashFlaggedPayloadImages: hashImages }
+						: {}),
+					...(imagesThresholdEditable &&
+					preserveImagesMinorsThreshold !==
+						settings.preserveImagesMinorsThreshold
+						? { preserveImagesMinorsThreshold }
+						: {}),
+					childSafetyReview: {
+						enabled: childSafetyEnabled,
+						autoSuspend: childSafetyAutoSuspend,
+						...childSafetyNumbers,
+					},
+					lowTrustSexualImages: {
+						enabled: lowTrustEnabled,
+						...lowTrustNumbers,
+					},
 				},
 			},
 			options,
@@ -287,8 +576,9 @@ export function ContentFilterSettingsForm({
 				<div className="space-y-0.5">
 					<Label htmlFor={fieldId("enabled")}>Moderate sampled requests</Label>
 					<p className="text-xs text-muted-foreground">
-						Master switch. Off means no moderation calls and no evaluations are
-						recorded, whatever the provider list says.
+						Master switch for sampled moderation. Off means no moderation calls
+						and no evaluations are recorded, whatever the provider list says.
+						Image screening has its own switch below.
 					</p>
 				</div>
 			</div>
@@ -483,6 +773,80 @@ export function ContentFilterSettingsForm({
 
 					<div className="flex items-center gap-3">
 						<Switch
+							id="content-filter-preserve-images"
+							checked={preserveFlaggedPayloads && preserveImages}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setPreserveImages(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-preserve-images">
+								Keep images on a minor signal
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. A request with images where any classifier,
+								shadows included, raises a minor signal is preserved with its
+								images, encrypted (up to 10 MiB).
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-hash-images"
+							checked={preserveFlaggedPayloads && hashImages}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setHashImages(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-hash-images">
+								Hash preserved images
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Preserved requests record SHA-256 and PDQ hashes
+								of their images, which fetches and decodes each image. Off, no
+								image is hashed or decoded.
+							</p>
+						</div>
+					</div>
+
+					<div className="space-y-2 pl-12">
+						<Label htmlFor="content-filter-images-minors-threshold">
+							Minor-signal score
+						</Label>
+						<Input
+							id="content-filter-images-minors-threshold"
+							type="number"
+							min="0.5"
+							max="1"
+							step="any"
+							className="w-32"
+							value={imagesMinorsThreshold}
+							disabled={
+								pending ||
+								readOnly ||
+								!preserveFlaggedPayloads ||
+								!preserveImages
+							}
+							onChange={(event) => {
+								setSaved(false);
+								setImagesMinorsThreshold(event.target.value);
+							}}
+						/>
+						<p className="text-xs text-muted-foreground">
+							OpenAI &quot;sexual/minors&quot; score, on any input, that counts
+							as a minor signal. An internal classifier child-safety rule, or
+							its minor flag with a sexual rule, always does.
+						</p>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
 							id="content-filter-preserve-enterprise"
 							checked={preserveFlaggedPayloads && preserveEnterprise}
 							disabled={pending || readOnly || !preserveFlaggedPayloads}
@@ -500,6 +864,143 @@ export function ContentFilterSettingsForm({
 								Turn it on only where their agreement permits it.
 							</p>
 						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-child-safety-review"
+							checked={childSafetyEnabled}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setChildSafetyEnabled(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-child-safety-review">
+								Open child-safety review cases
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								A high-confidence hit opens a priority case for the organization
+								and alerts reviewers: an image OpenAI scores sexual/minors at
+								the image threshold, or OpenAI sexual/minors and the internal
+								classifier&apos;s csam both at theirs on the same request (needs
+								both classifiers, one as a shadow). Text flagged by one
+								classifier alone never qualifies.{" "}
+								<Link
+									href="/content-filter/child-safety-review"
+									className="underline"
+								>
+									Review queue
+								</Link>
+								.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3 pl-12">
+						<Switch
+							id="content-filter-child-safety-auto-suspend"
+							checked={childSafetyAutoSuspend}
+							disabled={pending || readOnly || !childSafetyEnabled}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setChildSafetyAutoSuspend(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-child-safety-auto-suspend">
+								Suspend new organizations pending review
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Suspends young, low-spend organizations (below both limits) once
+								their open case shows a pattern: enough hits, or 2+ hits at a
+								high share of their requests. A single hit never suspends.
+								Everything else, and enterprise organizations, is only queued.
+							</p>
+						</div>
+					</div>
+
+					<div className="grid gap-3 pl-12 sm:grid-cols-2 lg:grid-cols-3">
+						{CHILD_SAFETY_FIELDS.map((field) => (
+							<div key={field.key} className="space-y-1">
+								<Label htmlFor={`content-filter-child-safety-${field.key}`}>
+									{field.label}
+								</Label>
+								<Input
+									id={`content-filter-child-safety-${field.key}`}
+									type="number"
+									min={field.min}
+									step={field.step}
+									value={childSafetyValues[field.key]}
+									disabled={
+										pending ||
+										readOnly ||
+										!childSafetyEnabled ||
+										(field.autoSuspend === true && !childSafetyAutoSuspend)
+									}
+									onChange={(event) => {
+										setSaved(false);
+										setChildSafetyValues((current) => ({
+											...current,
+											[field.key]: event.target.value,
+										}));
+									}}
+								/>
+							</div>
+						))}
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-low-trust-sexual-images"
+							checked={lowTrustEnabled}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setLowTrustEnabled(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-low-trust-sexual-images">
+								Block sexual images for low-trust organizations
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Organizations younger than the age limit or below the spend
+								limit cannot send images OpenAI scores sexual at the threshold,
+								or generate or edit images from such a prompt (or one scored
+								sexual/minors at the CSAM threshold). Their image requests are
+								moderated and awaited on every provider while moderation is on;
+								the prompt check needs OpenAI as the classifier. Enterprise
+								organizations, ones with a trust tier override and log-only ones
+								are exempt.
+							</p>
+						</div>
+					</div>
+
+					<div className="grid gap-3 pl-12 sm:grid-cols-2 lg:grid-cols-3">
+						{LOW_TRUST_FIELDS.map((field) => (
+							<div key={field.key} className="space-y-1">
+								<Label htmlFor={`content-filter-low-trust-${field.key}`}>
+									{field.label}
+								</Label>
+								<Input
+									id={`content-filter-low-trust-${field.key}`}
+									type="number"
+									min={field.min}
+									step={field.step}
+									value={lowTrustValues[field.key]}
+									disabled={pending || readOnly || !lowTrustEnabled}
+									onChange={(event) => {
+										setSaved(false);
+										setLowTrustValues((current) => ({
+											...current,
+											[field.key]: event.target.value,
+										}));
+									}}
+								/>
+							</div>
+						))}
 					</div>
 
 					<div className="space-y-2">
@@ -820,6 +1321,17 @@ export function ContentFilterSettingsForm({
 					Ignored while blocking is on for everyone.
 				</p>
 			</div>
+
+			<ImageSafetySettingsFields
+				value={imageSafety}
+				onChange={(value) => {
+					setSaved(false);
+					setImageSafety(value);
+				}}
+				disabled={pending || readOnly}
+				eu={eu}
+				fieldId={fieldId}
+			/>
 
 			<div className="flex items-center gap-3">
 				{!readOnly && (

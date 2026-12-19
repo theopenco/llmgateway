@@ -138,7 +138,12 @@ export function resolveUpstreamTarget(
 
 	const baseUrl = credentialBaseUrl ?? "https://api.openai.com";
 	return {
-		url: `${baseUrl.replace(/^http/, "ws")}/v1/realtime?${query}`,
+		// The Live API takes no query parameters: the model travels in the
+		// client's session.start, which the session pins to this mapping.
+		url:
+			preflight.sessionType === "live"
+				? `${baseUrl.replace(/^http/, "ws")}/v1/live/sessions`
+				: `${baseUrl.replace(/^http/, "ws")}/v1/realtime?${query}`,
 		headers: {
 			Authorization: `Bearer ${preflight.upstreamToken}`,
 			...clientRequestIdHeaders(providerId, preflight),

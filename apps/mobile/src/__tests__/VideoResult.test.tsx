@@ -10,6 +10,7 @@ import {
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
+import { Alert } from "react-native";
 import { useVideoPlayer } from "react-native-video";
 
 import { api } from "@/api/client";
@@ -210,4 +211,50 @@ test.each<VideoJob>([
 	expect(screen.queryByText("Preparing playback…")).toBeNull();
 	await act(() => jest.advanceTimersByTimeAsync(9000));
 	expect(fetchJob).toHaveBeenCalledTimes(1);
+});
+
+test("confirms the additional price before finishing a Kling draft in its project", async () => {
+	const finish = jest.fn();
+	const alert = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
+	query.mockReturnValue({
+		...mockQuery,
+		data: {
+			...mockQuery.data,
+			model: "kling-v4-5-preview",
+			draft: { projectId: "project", seconds: 10, estimatedCostUsd: 2.2386 },
+		},
+	});
+	const result = {
+		modelId: "atlascloud/kling-v4-5-preview",
+		modelName: "Kling 4.5 Preview",
+		jobId: "draft",
+		videoUrl: null,
+	};
+	try {
+		const user = userEvent.setup();
+		const root = await render(
+			<QueryClientProvider client={new QueryClient()}>
+				<VideoResult result={result} projectId="other" onFinishDraft={finish} />
+			</QueryClientProvider>,
+		);
+		expect(screen.queryByText("Finish draft at 1080p")).toBeNull();
+		await root.rerender(
+			<QueryClientProvider client={new QueryClient()}>
+				<VideoResult
+					result={result}
+					projectId="project"
+					onFinishDraft={finish}
+				/>
+			</QueryClientProvider>,
+		);
+		await user.press(
+			screen.getByRole("button", { name: "Finish draft at 1080p" }),
+		);
+		expect(finish).not.toHaveBeenCalled();
+		expect(alert.mock.calls[0][1]).toContain("$2.24");
+		alert.mock.calls[0][2]?.[1].onPress?.();
+		expect(finish).toHaveBeenCalledWith("draft");
+	} finally {
+		alert.mockRestore();
+	}
 });

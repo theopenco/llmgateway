@@ -7,11 +7,22 @@ import {
 	DEFAULT_CONTENT_FILTER_TIER_THRESHOLDS,
 	getContentFilterCategoryGroup,
 	getContentFilterRuleGroup,
+	getGatewayContentFilterMessage,
 	getOrgContentFilterTier,
+	normalizeChildSafetyReviewSettings,
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { randomFloat } from "@llmgateway/shared/random";
 
+import {
+	NO_IMAGE_REQUEST,
+	resolveLowTrustImageGate,
+} from "./low-trust-sexual-images.js";
+
+import type {
+	ImageRequestKind,
+	LowTrustImageGate,
+} from "./low-trust-sexual-images.js";
 import type { OpenAIModerationResult } from "./openai-content-filter.js";
 import type {
 	ContentFilterShadowVerdict,
@@ -21,6 +32,7 @@ import type {
 	ContentFilterInputType,
 } from "@llmgateway/db";
 import type {
+	ChildSafetyReviewSettings,
 	ContentFilterBlockGroup,
 	ContentFilterClassifier,
 	ContentFilterInternalScope,
@@ -39,6 +51,7 @@ export type TieredContentFilterOrg = Pick<
 	| "trustTierOverride"
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 >;
 
 export interface TieredContentFilterPlan {
@@ -65,6 +78,16 @@ export interface TieredContentFilterPlan {
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
+	/** Whether a request with images that fires a minor signal keeps its images. */
+	preserveFlaggedImages: boolean;
+	/** Whether preserved payloads record SHA-256 and PDQ hashes of their images. */
+	hashFlaggedPayloadImages?: boolean;
+	/** `sexual/minors` score, on any input, that counts as a minor signal. */
+	preserveImagesMinorsThreshold: number;
+	/** When a hit opens a child-safety review case; absent means the defaults. */
+	childSafetyReview?: ChildSafetyReviewSettings;
+	/** Set for a low-trust organization's image request: awaited and gated. */
+	lowTrustImageGate?: LowTrustImageGate;
 }
 
 export interface TieredContentFilterEvaluation {
@@ -151,21 +174,40 @@ export async function resolveTieredContentFilterPlan(
 	providerId: string,
 	storedSettings: ContentFilterSettings,
 	random: () => number = randomFloat,
+	imageRequest: ImageRequestKind = NO_IMAGE_REQUEST,
 ): Promise<TieredContentFilterPlan | null> {
 	// EU mode runs only the internal classifier in the EU cluster, whatever
 	// settings the caller passed.
 	const settings = isEuGatewayMode()
 		? toEuContentFilterSettings(storedSettings)
 		: storedSettings;
+	if (!settings.enabled) {
+		return null;
+	}
+	// Exempt organizations (provider zero-data-retention agreements) skip every
+	// check, the low-trust image gate included. Absent on an org row cached by
+	// an older release.
+	if (organization.contentFilterExempt) {
+		return null;
+	}
+	let spend: Promise<number> | undefined;
+	const loadLifetimeSpend = () =>
+		(spend ??= getOrganizationLifetimeSpend(organization.id));
+	// Low-trust image requests are always moderated, on every provider, and
+	// awaited so the gate can block.
+	const lowTrustImageGate = await resolveLowTrustImageGate(
+		organization,
+		settings,
+		imageRequest,
+		loadLifetimeSpend,
+	);
 	// Optional: settings cached by an older release lack these fields.
 	const providerEnforced =
 		(settings.enforceProviderIds?.includes(providerId) ?? false) ||
 		(organization.kind === "devpass" &&
 			(settings.devPassEnforceProviderIds?.includes(providerId) ?? false));
-	if (
-		!settings.enabled ||
-		(!providerEnforced && !settings.providerIds.includes(providerId))
-	) {
+	const listed = providerEnforced || settings.providerIds.includes(providerId);
+	if (!listed && !lowTrustImageGate) {
 		return null;
 	}
 	// A blocking provider blocks at its own rate; requests that miss it fall
@@ -174,21 +216,22 @@ export async function resolveTieredContentFilterPlan(
 		providerEnforced &&
 		!settings.enforce &&
 		isSampled(settings.enforceSampleRatePercent ?? 100, random);
-	if (!blockingSampled && !isContentFilterSampled(settings, random)) {
+	const sampled =
+		listed && (blockingSampled || isContentFilterSampled(settings, random));
+	if (!sampled && !lowTrustImageGate) {
 		return null;
 	}
 
 	const pinned = organization.contentFilterTierOverride !== null;
-	const lifetimeSpend = pinned
-		? 0
-		: await getOrganizationLifetimeSpend(organization.id);
+	const lifetimeSpend = pinned ? 0 : await loadLifetimeSpend();
 	const { tier, overridden, level } = getOrgContentFilterTier(
 		organization,
 		lifetimeSpend,
 	);
 
 	let exemptReason: TieredContentFilterPlan["exemptReason"];
-	if (!settings.enforce && !blockingSampled) {
+	// Moderated only for the low-trust gate: the general filter stays log-only.
+	if (!sampled || (!settings.enforce && !blockingSampled)) {
 		exemptReason = "global_log_only";
 	} else if (
 		organization.plan === "enterprise" &&
@@ -208,14 +251,19 @@ export async function resolveTieredContentFilterPlan(
 		...(exemptReason ? { exemptReason } : {}),
 		classifier: settings.classifier,
 		// Optional: settings cached by the previous release lack this field.
-		shadowClassifiers: [...new Set(settings.shadowClassifiers ?? [])].filter(
-			(classifier) => classifier !== settings.classifier,
-		),
+		// A plan that exists only for the low-trust gate runs no shadows: they
+		// would skew the per-classifier rates of sampled traffic.
+		shadowClassifiers: sampled
+			? [...new Set(settings.shadowClassifiers ?? [])].filter(
+					(classifier) => classifier !== settings.classifier,
+				)
+			: [],
 		internalScope: settings.internalScope,
 		// Optional: settings cached by the previous release lack this field.
 		openaiScope:
 			settings.openaiScope ?? DEFAULT_CONTENT_FILTER_SETTINGS.openaiScope,
-		moderateImages: settings.moderateImages,
+		// The gate needs image scores even where image moderation is off.
+		moderateImages: settings.moderateImages || lowTrustImageGate !== null,
 		// Optional: settings cached by the previous release lack these fields.
 		blockGroups: settings.blockGroups ?? null,
 		csamScoreThreshold:
@@ -230,6 +278,19 @@ export async function resolveTieredContentFilterPlan(
 		preserveFlaggedGroups: settings.preserveFlaggedGroups ?? [
 			...DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedGroups,
 		],
+		// Optional: settings cached by the previous release lack these fields.
+		preserveFlaggedImages:
+			settings.preserveFlaggedImages ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			settings.preserveImagesMinorsThreshold ??
+			DEFAULT_CONTENT_FILTER_SETTINGS.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages === true,
+		// Optional: settings cached by the previous release lack this field.
+		childSafetyReview: normalizeChildSafetyReviewSettings(
+			settings.childSafetyReview,
+		),
+		...(lowTrustImageGate ? { lowTrustImageGate } : {}),
 	};
 }
 
@@ -424,4 +485,32 @@ export function buildGatewayContentFilterEvaluation(
 			? { internalScope: plan.internalScope }
 			: {}),
 	};
+}
+
+/**
+ * Message for a block, from the groups that authorized it: a match outside the
+ * plan's block groups does not name the policy. A low-trust image block names
+ * the child-safety policy only when its minors signal fired.
+ */
+export function getContentFilterBlockMessage(
+	plan:
+		| (Pick<TieredContentFilterPlan, "blockGroups"> &
+				Partial<Pick<TieredContentFilterPlan, "enforce">>)
+		| null,
+	matchedGroups: readonly string[] | undefined,
+	lowTrustImageBlock?: GatewayContentFilterEvaluation["lowTrustImageBlock"],
+): string {
+	const blockGroups: readonly string[] | null = plan?.blockGroups ?? null;
+	// Under a log-only plan only the gate authorized the block.
+	const groups =
+		lowTrustImageBlock && plan?.enforce === false ? [] : (matchedGroups ?? []);
+	const authorized =
+		blockGroups === null
+			? groups
+			: groups.filter((group) => blockGroups.includes(group));
+	return getGatewayContentFilterMessage(
+		lowTrustImageBlock?.trigger === "image_prompt_minors"
+			? [...authorized, "csam"]
+			: authorized,
+	);
 }

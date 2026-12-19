@@ -46,6 +46,7 @@
 		"ioredis": "5.7.0",
 		"posthog-node": "5.10.4",
 		"redis": "5.9.0",
+		"sharp": "0.35.5",
 		"undici": "8.12.3",
 		"worker": "workspace:*",
 		"ws": "8.23.0",
