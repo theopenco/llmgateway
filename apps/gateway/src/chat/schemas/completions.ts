@@ -1,5 +1,10 @@
 import { z } from "@hono/zod-openapi";
 
+// OpenRouter accepts prices as numbers or numeric strings.
+const maxPriceValue = z
+	.union([z.number().finite().nonnegative(), z.string().regex(/^\d+(\.\d+)?$/)])
+	.optional();
+
 export const googleExtraContentSchema = z.object({
 	google: z.object({ thought_signature: z.string().optional() }).optional(),
 });
@@ -572,6 +577,35 @@ export const completionsRequestSchema = z.object({
 			description:
 				"Provider selection strategy for model-id routing, named after the factor it optimizes. `auto` (default) uses the full weighted smart-routing score. `price`, `throughput`, and `latency` each give a 90% relative weight to that factor while keeping a small uptime weight so requests still fall back to other providers when the top pick has extremely bad uptime. `latency` only biases streaming requests. Combining `routing` with a specific provider prefix (e.g. `openai/gpt-4o`) returns a 400. On coding (dev) plans only `auto` and `price` are allowed.",
 			example: "price",
+		}),
+	provider: z
+		.object({
+			max_price: z
+				.object({
+					prompt: maxPriceValue.openapi({
+						description: "USD per million prompt tokens",
+					}),
+					completion: maxPriceValue.openapi({
+						description: "USD per million completion tokens",
+					}),
+					request: maxPriceValue.openapi({
+						description: "USD per request",
+					}),
+					image: maxPriceValue.openapi({
+						description: "USD per image",
+					}),
+				})
+				.optional()
+				.openapi({
+					description:
+						"Highest list price you accept, as on OpenRouter. Providers priced above any given limit are skipped during routing and fallback; when none remains the request fails with a 400. A price a provider does not list counts as zero.",
+					example: { prompt: 1, completion: 2 },
+				}),
+		})
+		.optional()
+		.openapi({
+			description:
+				"OpenRouter-compatible provider preferences. Only `max_price` is supported; other fields are ignored.",
 		}),
 	free_models_only: z.boolean().optional().default(false).openapi({
 		description:

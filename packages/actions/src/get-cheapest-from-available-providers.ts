@@ -502,46 +502,17 @@ export function getProviderSelectionPrice(
 	promptTokens?: number,
 ): Decimal {
 	const requestPrice = providerInfo?.requestPrice;
-	// Resolve peak/off-peak time-of-day pricing (DeepSeek first-party): token
-	// rates vary by UTC hour once the mapping's peakPricing is effective, so
-	// routing must rank with the same rates billing uses.
-	const timeBasedPricing = providerInfo
-		? resolveTimeBasedPricing(providerInfo, now)
+	const rates = providerInfo
+		? resolveSelectionTokenRates(providerInfo, now, promptTokens)
 		: undefined;
-	// Context-length pricing tiers override the base/time-based token rates by
-	// prompt size, mirroring billing's getPricingForTokenCount: without this a
-	// long-context request would rank a tiered mapping (e.g. xAI over 128K) at
-	// its cheaper base rates and select a provider billing then charges more
-	// for.
-	const matchedTier =
-		promptTokens !== undefined && providerInfo?.pricingTiers?.length
-			? (providerInfo.pricingTiers.find(
-					(tier) => promptTokens <= tier.upToTokens,
-				) ?? providerInfo.pricingTiers[providerInfo.pricingTiers.length - 1])
-			: undefined;
-	const pricingTier = matchedTier
-		? resolveTierTimeBasedPricing(
-				matchedTier,
-				resolvePricingPeriod(providerInfo ?? {}, now),
-			)
-		: undefined;
-	const inputPrice =
-		pricingTier?.inputPrice ??
-		timeBasedPricing?.inputPrice ??
-		providerInfo?.inputPrice;
-	const outputPrice =
-		pricingTier?.outputPrice ??
-		timeBasedPricing?.outputPrice ??
-		providerInfo?.outputPrice;
+	const inputPrice = rates?.inputPrice;
+	const outputPrice = rates?.outputPrice;
 	// For cache-relevant requests, rank on the input price a cached workload
 	// actually pays: cachedInputPrice weighted by the assumed hit rate. Billing
 	// falls back to inputPrice when a mapping declares no cache price, so the
 	// same fallback here keeps such mappings ranked exactly as today.
 	const cacheHitRate = cachePricing?.hitRate ?? 0;
-	const cachedInputPrice =
-		pricingTier?.cachedInputPrice ??
-		timeBasedPricing?.cachedInputPrice ??
-		providerInfo?.cachedInputPrice;
+	const cachedInputPrice = rates?.cachedInputPrice;
 	const effectiveInputPrice =
 		cacheHitRate > 0 &&
 		inputPrice !== undefined &&
@@ -1214,5 +1185,49 @@ function selectByPriceOnly<T extends AvailableModelProvider>(
 	return {
 		provider: cheapestProvider,
 		metadata,
+	};
+}
+
+/**
+ * Per-token rates a mapping charges at `now` for a prompt of `promptTokens`,
+ * as billing resolves them (getPricingForTokenCount): the matching
+ * context-length tier, else peak/off-peak rates, else the base rates. Routing
+ * must use the same rates, or it picks a provider billing then charges more.
+ */
+export function resolveSelectionTokenRates(
+	providerInfo: Pick<ProviderModelMapping, "inputPrice" | "outputPrice"> &
+		Partial<
+			Pick<
+				ProviderModelMapping,
+				"peakPricing" | "cachedInputPrice" | "pricingTiers"
+			>
+		>,
+	now: Date = new Date(),
+	promptTokens?: number,
+): {
+	inputPrice: string | undefined;
+	outputPrice: string | undefined;
+	cachedInputPrice: string | undefined;
+} {
+	const timeBasedPricing = resolveTimeBasedPricing(providerInfo, now);
+	const matchedTier =
+		promptTokens !== undefined && providerInfo.pricingTiers?.length
+			? (providerInfo.pricingTiers.find(
+					(tier) => promptTokens <= tier.upToTokens,
+				) ?? providerInfo.pricingTiers[providerInfo.pricingTiers.length - 1])
+			: undefined;
+	const pricingTier = matchedTier
+		? resolveTierTimeBasedPricing(
+				matchedTier,
+				resolvePricingPeriod(providerInfo, now),
+			)
+		: undefined;
+	return {
+		inputPrice: pricingTier?.inputPrice ?? timeBasedPricing.inputPrice,
+		outputPrice: pricingTier?.outputPrice ?? timeBasedPricing.outputPrice,
+		cachedInputPrice:
+			pricingTier?.cachedInputPrice ??
+			timeBasedPricing.cachedInputPrice ??
+			providerInfo.cachedInputPrice,
 	};
 }

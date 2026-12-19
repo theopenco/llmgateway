@@ -435,6 +435,7 @@ import {
 	isZeroCostModel,
 } from "./tools/is-model-truly-free.js";
 import { mapFinishReasonToOpenai } from "./tools/map-finish-reason-to-openai.js";
+import { exceedsMaxPrice } from "./tools/max-price.js";
 import {
 	getAudioFormatsFromMessages,
 	messagesContainAudio,
@@ -577,6 +578,7 @@ import {
 	WEB_SEARCH_PLANNER_PROVIDER,
 } from "./tools/web-search-planner.js";
 
+import type { MaxPriceCheck } from "./tools/max-price.js";
 import type {
 	FilteredProvider,
 	ProviderFilterReason,
@@ -2203,6 +2205,7 @@ chat.openapi(completions, async (c) => {
 	// their dashboard settings, which is applied below when the request itself
 	// doesn't specify one.
 	let service_tier = validationResult.data.service_tier;
+	const maxPriceLimits = validationResult.data.provider?.max_price;
 
 	// The processing tier the gateway ends up requesting upstream (flex /
 	// priority). Null when no premium tier is in play. Stored on every log
@@ -4523,6 +4526,58 @@ chat.openapi(completions, async (c) => {
 		}
 	};
 
+	// `provider.max_price`: drop mappings priced above the caller's limits from
+	// routing and retry candidates, and fail when none remains.
+	const maxPriceCheck: MaxPriceCheck | undefined = maxPriceLimits
+		? {
+				limits: maxPriceLimits,
+				promptTokens: routingPromptTokens,
+				serviceTier: requestedServiceTier,
+			}
+		: undefined;
+	const withinMaxPrice = (provider: ProviderModelMapping) =>
+		!maxPriceCheck || !exceedsMaxPrice(provider, maxPriceCheck);
+	const rejectMaxPrice = async (): Promise<never> => {
+		const message = `No provider for model ${modelInfo.id}${usedProvider && usedProvider !== "llmgateway" ? ` on ${usedProvider}` : ""} is within the requested max_price.`;
+		await logGatewayRejection({
+			message,
+			statusCode: 400,
+			statusText: "Bad Request",
+			cause: "max_price_exceeded",
+		});
+		throw new HTTPException(400, { message, cause: "max_price_exceeded" });
+	};
+	const enforceMaxPrice = async () => {
+		if (!maxPriceCheck) {
+			return;
+		}
+		const eligible = iamFilteredModelProviders.filter(withinMaxPrice);
+		recordPreRoutingDrops(
+			iamFilteredModelProviders,
+			eligible,
+			exclusionReason("max_price").message,
+			"max_price",
+		);
+		iamFilteredModelProviders = eligible;
+		expandedIamFilteredModelProviders =
+			expandedIamFilteredModelProviders.filter(withinMaxPrice);
+		// Regional mappings can be priced apart from their root, so a provider
+		// stays eligible while either list still holds one of its mappings.
+		const remaining = [
+			...iamFilteredModelProviders,
+			...expandedIamFilteredModelProviders,
+		];
+		if (
+			remaining.length === 0 ||
+			(usedProvider !== undefined &&
+				usedProvider !== "llmgateway" &&
+				usedProvider !== "custom" &&
+				!remaining.some((provider) => provider.providerId === usedProvider))
+		) {
+			await rejectMaxPrice();
+		}
+	};
+
 	// For auto/smart routing, modelInfo is still the synthetic "llmgateway"
 	// model here; compliance is enforced after the real model/provider is
 	// resolved (and the candidate set is compliance-filtered during selection
@@ -4531,6 +4586,7 @@ chat.openapi(completions, async (c) => {
 		await enforceCompliancePolicy();
 		await enforceServiceTierKeyEligibility();
 		await enforceAnthropicSafeguards();
+		await enforceMaxPrice();
 	}
 
 	// Pricing override for custom-provider requests that match an enterprise
@@ -4911,6 +4967,7 @@ chat.openapi(completions, async (c) => {
 			maxTokens: max_tokens,
 			n,
 			stream,
+			maxPrice: maxPriceCheck,
 		};
 
 		// Track whether the compliance policy is what removed every candidate, so
@@ -5702,6 +5759,7 @@ chat.openapi(completions, async (c) => {
 		await enforceCompliancePolicy();
 		await enforceServiceTierKeyEligibility();
 		await enforceAnthropicSafeguards();
+		await enforceMaxPrice();
 	} else if (
 		(usedProvider === "llmgateway" && usedInternalModel === "custom") ||
 		usedInternalModel === "custom"
@@ -5744,7 +5802,7 @@ chat.openapi(completions, async (c) => {
 		usedProvider !== "custom"
 	) {
 		const allSameProviderMappings = modelInfo.providers.filter(
-			(p) => p.providerId === usedProvider,
+			(p) => p.providerId === usedProvider && withinMaxPrice(p),
 		);
 		let sameProviderMappings = isDevPlan
 			? allSameProviderMappings.filter(providerSupportsCachedInput)
@@ -5908,6 +5966,14 @@ chat.openapi(completions, async (c) => {
 				usedInternalModel = modelInfo.id;
 				usedExternalId = firstRegionalMatch.externalId;
 			}
+		}
+
+		// An explicit region pin bypasses the regional choice above.
+		const servedMapping = expandAllProviderRegions(modelInfo.providers).find(
+			(p) => p.providerId === usedProvider && p.region === usedRegion,
+		);
+		if (servedMapping && !withinMaxPrice(servedMapping)) {
+			await rejectMaxPrice();
 		}
 	}
 

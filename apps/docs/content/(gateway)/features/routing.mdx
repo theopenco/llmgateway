@@ -419,6 +419,42 @@ See [Claude Code auto mode](/features/anthropic-endpoint#auto-mode-safeguard-rev
 for upstream availability and the opt-out that restores broader routing with
 billed client-side classifier requests.
 
+### Max price
+
+Cap what a request may cost with `provider.max_price`, in OpenRouter's format.
+Providers whose list price exceeds any limit you set are skipped by provider
+selection, session pins and retries; the remaining providers are ranked as
+usual. Combine it with a [routing strategy](#routing-strategy) to get, for
+example, the fastest provider under a price ceiling.
+
+| Field        | Limit                         |
+| ------------ | ----------------------------- |
+| `prompt`     | USD per million input tokens  |
+| `completion` | USD per million output tokens |
+| `request`    | USD per request               |
+| `image`      | USD per image                 |
+
+Token prices are compared at the rates billing would use for this request:
+the context-length tier its prompt falls into, peak or off-peak hours, and a
+`priority` service tier's surcharge. A price a provider does not list counts as
+zero. Limits compare list prices, before any discount.
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v3.2",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "provider": { "max_price": { "prompt": 0.5, "completion": 1 } }
+  }'
+```
+
+When no provider of the model is within the limits, or a provider you pinned
+(e.g. `openai/gpt-4o`) is above them, the request fails with a `400` instead of
+routing to a more expensive provider. Other `provider` fields OpenRouter
+accepts are ignored.
+
 ### Sticky Session Routing
 
 When a model is served by multiple providers, every request is normally scored independently — so a multi-turn conversation can bounce between providers. That defeats provider-side **prompt caching**, which only pays off when consecutive requests with a shared prefix hit the **same** provider.
@@ -1015,4 +1051,5 @@ Cache hits, retried attempts and requests without token usage are excluded. Each
 
 - Let auto routing handle model selection to automatically use the most cost-effective options, or smart routing to spend more only on the requests that need it
 - Use model IDs without provider prefixes to always get the cheapest available provider
+- Set [`provider.max_price`](#max-price) to never route to a provider above your price ceiling
 - Monitor your usage analytics to track cost savings from intelligent routing

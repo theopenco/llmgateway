@@ -9,7 +9,9 @@ import {
 } from "@llmgateway/shared";
 
 import { mappingSupportsAnthropicSafeguards } from "./anthropic-safeguards.js";
+import { exceedsMaxPrice } from "./max-price.js";
 
+import type { MaxPriceCheck } from "./max-price.js";
 import type {
 	ProviderModelMapping,
 	ReasoningMode,
@@ -45,6 +47,8 @@ export interface ProviderFilterOptions {
 	maxTokens?: number;
 	n?: number;
 	stream?: boolean;
+	/** The request's `provider.max_price`; dearer mappings are dropped. */
+	maxPrice?: MaxPriceCheck;
 }
 
 export interface FilteredProvider {
@@ -354,6 +358,9 @@ export function getProviderFilterReasons(
 		options.maxTokens > provider.maxOutput
 	) {
 		reasons.push(exclusionReason("max_tokens"));
+	}
+	if (options.maxPrice && exceedsMaxPrice(provider, options.maxPrice)) {
+		reasons.push(exclusionReason("max_price"));
 	}
 
 	return reasons;
