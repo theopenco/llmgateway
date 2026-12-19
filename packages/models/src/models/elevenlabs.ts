@@ -4,7 +4,9 @@ import type { ModelDefinition } from "@/models.js";
  * When callers omit `voice`, the gateway uses the first alias, "Sarah",
  * which maps to Talia. Using Voice Library voices via the ElevenLabs API
  * requires a paid plan. Callers can set `voice` to the raw ID of another
- * voice their API key can access.
+ * voice their API key can access. Callum uses ElevenLabs' Infinity "Callum -
+ * Conversational and Warm": the replacement ID in ElevenLabs' retirement
+ * table (fs2OqxduwXgp9foh2xjK) returns voice_not_found.
  */
 export const ELEVENLABS_VOICE_IDS: Record<string, string> = {
 	Sarah: "OZ0L6eISlOejga3XjDFt",
@@ -13,7 +15,7 @@ export const ELEVENLABS_VOICE_IDS: Record<string, string> = {
 	Laura: "WQP7cQUF5aAS6Axh5yaa",
 	Charlie: "jSuBIjxMKhqIfb0wCK1F",
 	George: "6WwXjDDEMyNmFG95zycZ",
-	Callum: "fs2OqxduwXgp9foh2xjK",
+	Callum: "wNrcUqZN35sbTl2vAQU2",
 	River: "dvbL7qkNGZY1IqPGZAjM",
 	Liam: "ktkP7Nsj67dw2zcplQYt",
 	Charlotte: "XB0fDUnXU5powFXDhCwa",
