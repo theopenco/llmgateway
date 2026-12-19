@@ -633,6 +633,7 @@ const organizationSchema = z.object({
 	legalHoldUntil: z.string().nullable().optional(),
 	referralBonusEnabled: z.boolean().optional(),
 	referralBonusPercent: z.number().optional(),
+	referralUnlocked: z.boolean().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
 	requestLogExportEnabled: z.boolean().optional(),
 	ownerUserId: z.string().nullable().optional(),
@@ -3740,6 +3741,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			legalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
 			referralBonusEnabled: org.referralBonusEnabled,
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
+			referralUnlocked: org.referralUnlocked,
 			dataStreamsEnabled: org.dataStreamsEnabled,
 			requestLogExportEnabled: org.requestLogExportEnabled,
 		},
@@ -9735,6 +9737,9 @@ const updateReferralBonusRoute = createRoute({
 					schema: z.object({
 						enabled: z.boolean(),
 						percent: z.number().min(0).max(1000),
+						// Waives the minimum paid top-ups for referring others. Omit to
+						// keep the current value.
+						unlocked: z.boolean().optional(),
 					}),
 				},
 			},
@@ -9748,6 +9753,7 @@ const updateReferralBonusRoute = createRoute({
 						message: z.string(),
 						referralBonusEnabled: z.boolean(),
 						referralBonusPercent: z.number(),
+						referralUnlocked: z.boolean(),
 					}),
 				},
 			},
@@ -9769,7 +9775,7 @@ const updateReferralBonusRoute = createRoute({
 admin.openapi(updateReferralBonusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { enabled, percent } = c.req.valid("json");
+	const { enabled, percent, unlocked } = c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
 		where: {
@@ -9783,11 +9789,14 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		});
 	}
 
+	const referralUnlocked = unlocked ?? org.referralUnlocked;
+
 	await db
 		.update(tables.organization)
 		.set({
 			referralBonusEnabled: enabled,
 			referralBonusPercent: percent.toString(),
+			referralUnlocked,
 		})
 		.where(eq(tables.organization.id, orgId));
 
@@ -9800,6 +9809,10 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		metadata: {
 			enabled,
 			percent,
+			...(unlocked !== undefined &&
+				unlocked !== org.referralUnlocked && {
+					referralUnlocked: { from: org.referralUnlocked, to: unlocked },
+				}),
 		},
 	});
 
@@ -9807,6 +9820,7 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		message: "Referral bonus updated successfully",
 		referralBonusEnabled: enabled,
 		referralBonusPercent: percent,
+		referralUnlocked,
 	});
 });
 

@@ -2045,7 +2045,7 @@ organization.openapi(getReferralStats, async (c) => {
 		});
 	}
 
-	const [referrals, netPaidTopUps] = await Promise.all([
+	const [referrals, netPaidTopUps, org] = await Promise.all([
 		db.query.referral.findMany({
 			where: {
 				referrerOrganizationId: {
@@ -2054,13 +2054,19 @@ organization.openapi(getReferralStats, async (c) => {
 			},
 		}),
 		getNetPaidTopUps(id),
+		db.query.organization.findFirst({
+			where: { id: { eq: id } },
+			columns: { referralUnlocked: true },
+		}),
 	]);
 
 	return c.json({
 		referredCount: referrals.length,
 		netPaidTopUps: netPaidTopUps.toFixed(2),
 		minNetTopUps: REFERRAL_MIN_NET_TOP_UPS_USD,
-		eligible: netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
+		eligible:
+			Boolean(org?.referralUnlocked) ||
+			netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
 	});
 });
 
