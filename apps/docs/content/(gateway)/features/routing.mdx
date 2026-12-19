@@ -790,7 +790,7 @@ Provider retry keeps the same model. To fall back to a different model, list up 
 ```
 
 - `model` is optional when `models` is set; when present it is tried first. To use a [stored prompt](/features/prompt-management) with fallback models, reference it with `prompt` rather than `model: "@prompt/..."`.
-- Each model first goes through the full provider retry above. The next model is tried only when that ended in a `429` or `5xx` (streaming: an upstream error event) before any output reached the client. Client errors such as a `400` are returned as they are.
+- Each model first goes through the full provider retry above. The next model is tried only when that ended in an upstream error (`upstream_error` or `upstream_timeout`, including provider rate limits) before any output reached the client. Gateway rejections such as invalid requests, spend caps or rate limits are returned as they are.
 - Once a stream has sent output, a later error ends it; there is no fallback.
 - Each model attempt is a separate request with its own log entry and cost. The first uses your `x-request-id`; later ones append `-m1`, `-m2`.
 - The response's `model` field names the model that served the request.

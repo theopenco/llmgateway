@@ -24,11 +24,12 @@ export function parseModelChain(body: unknown): ModelChainBody | undefined {
 
 const encoder = new TextEncoder();
 
-/** Stream error types the gateway writes once every provider failed. */
-const UPSTREAM_STREAM_ERROR_TYPES = new Set([
-	"upstream_error",
-	"upstream_timeout",
-]);
+/**
+ * Error types the gateway reports once every provider failed. Its own
+ * rejections (spend caps, rate limits, client errors) use other types and
+ * would fail the same way on the next model.
+ */
+const UPSTREAM_ERROR_TYPES = new Set(["upstream_error", "upstream_timeout"]);
 
 function isEventStream(res: Response): boolean {
 	return (
@@ -36,26 +37,31 @@ function isEventStream(res: Response): boolean {
 	);
 }
 
-function isFallbackStatus(status: number): boolean {
-	return status === 429 || status >= 500;
+function isUpstreamFailure(json: string): boolean {
+	try {
+		const parsed: { error?: { type?: unknown } } = JSON.parse(json);
+		return UPSTREAM_ERROR_TYPES.has(String(parsed.error?.type));
+	} catch {
+		// Not the gateway's own JSON error body.
+		return false;
+	}
+}
+
+async function isUpstreamFailureResponse(res: Response): Promise<boolean> {
+	return !res.ok && isUpstreamFailure(await res.clone().text());
 }
 
 function isUpstreamFailureEvent(event: string): boolean {
 	const lines = event.split("\n");
-	if (!lines.includes("event: error")) {
-		return false;
-	}
-	const data = lines
-		.filter((line) => line.startsWith("data:"))
-		.map((line) => line.slice(5).trim())
-		.join("\n");
-	try {
-		const parsed: { error?: { type?: unknown } } = JSON.parse(data);
-		return UPSTREAM_STREAM_ERROR_TYPES.has(String(parsed.error?.type));
-	} catch {
-		// Not the gateway's own JSON error event.
-		return false;
-	}
+	return (
+		lines.includes("event: error") &&
+		isUpstreamFailure(
+			lines
+				.filter((line) => line.startsWith("data:"))
+				.map((line) => line.slice(5).trim())
+				.join("\n"),
+		)
+	);
 }
 
 /**
@@ -124,8 +130,8 @@ async function relayStream(
  * OpenRouter-style ordered model fallback (`models`). Each model is an
  * internal `/v1/chat/completions` hop, so it gets the routing, provider
  * fallback, logging and billing of a direct request. The next model runs only
- * after a hop failed without output: a 429 or 5xx, or, when streaming, an
- * upstream error as the first event.
+ * after a hop failed upstream without output: an upstream error response,
+ * or, when streaming, an upstream error as the first event.
  */
 export async function dispatchModelFallback(
 	c: Context,
@@ -153,7 +159,11 @@ export async function dispatchModelFallback(
 	const hasNext = () => index + 1 < chain.length && !c.req.raw.signal.aborted;
 
 	let res = await send();
-	while (!isEventStream(res) && isFallbackStatus(res.status) && hasNext()) {
+	while (
+		!isEventStream(res) &&
+		hasNext() &&
+		(await isUpstreamFailureResponse(res))
+	) {
 		await res.body?.cancel();
 		index++;
 		res = await send();
@@ -170,7 +180,7 @@ export async function dispatchModelFallback(
 				if (await relayStream(res.body, writer, hasNext())) {
 					break;
 				}
-			} else if (isFallbackStatus(res.status) && hasNext()) {
+			} else if (hasNext() && (await isUpstreamFailureResponse(res))) {
 				await res.body?.cancel();
 			} else {
 				// A later model failed before streaming: report it in the stream.

@@ -181,6 +181,18 @@ describe("ordered model fallback (models)", () => {
 		expect(calls).not.toContain("google/gemma-4-26b-a4b-it");
 	});
 
+	test("returns a gateway rejection without trying the next model", async () => {
+		const calls = mockUpstream({});
+		await harness.setOrganizationCredits("0");
+		const requests = vi.spyOn(app, "request");
+		const res = await send({ models: [FIRST, SECOND] }, "mf-no-credits");
+
+		expect(res.ok).toBe(false);
+		expect(calls).toEqual([]);
+		// The caller's request and one hop: the second model never ran.
+		expect(requests).toHaveBeenCalledTimes(2);
+	});
+
 	test.each([
 		{ name: "not an array", models: FIRST },
 		{ name: "empty", models: [] },
