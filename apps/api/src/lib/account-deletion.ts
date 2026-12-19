@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 import Stripe from "stripe";
 
+import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
 import { getStripe } from "@/routes/payments.js";
 
 import { db, eq, invalidateOrganizationsCache, tables } from "@llmgateway/db";
@@ -281,26 +282,51 @@ export async function tearDownSoleMemberOrganizations(
 	}
 
 	const now = new Date();
+	const closed: SoleMemberOrganization[] = [];
 
 	for (const org of organizations) {
-		const cancelled = await cancelOrganizationSubscriptions(org.subscriptions);
+		// Under the membership lock a concurrent join either committed before the
+		// re-check below (the org is no longer sole-member and survives) or waits
+		// and then sees the org deleted.
+		const deleted = await db.transaction(async (tx) => {
+			await lockOrganizationMembership(tx, org.id);
+			const current = await tx.query.organization.findFirst({
+				where: { id: { eq: org.id } },
+			});
+			if (!current || current.status === "deleted") {
+				return false;
+			}
+			const members = await tx.query.userOrganization.findMany({
+				where: { organizationId: { eq: org.id } },
+				columns: { userId: true },
+			});
+			if (members.some((member) => member.userId !== userId)) {
+				return false;
+			}
 
-		if (cancelled.length > 0) {
-			logger.info(
-				`Cancelled Stripe subscriptions for organization ${org.id} on account deletion of user ${userId}: ${cancelled.join(", ")}`,
-			);
+			const cancelled = await cancelOrganizationSubscriptions(current);
+			if (cancelled.length > 0) {
+				logger.info(
+					`Cancelled Stripe subscriptions for organization ${org.id} on account deletion of user ${userId}: ${cancelled.join(", ")}`,
+				);
+			}
+
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					...getCancelledOrganizationPlanState(now),
+				})
+				.where(eq(tables.organization.id, org.id));
+			return true;
+		});
+		if (!deleted) {
+			continue;
 		}
-
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				...getCancelledOrganizationPlanState(now),
-			})
-			.where(eq(tables.organization.id, org.id));
 		// Evict per org so a later Stripe failure cannot leave this one cached.
 		await invalidateOrganizationsCache([org.id]);
+		closed.push(org);
 	}
 
-	return organizations;
+	return closed;
 }
