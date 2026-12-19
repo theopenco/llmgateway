@@ -208,6 +208,8 @@ type SerializedOrganizationBase = Omit<
 	| "providerAccessRestriction"
 	// Served by GET /orgs/{id}/compliance-alerts.
 	| "complianceAlertSettings"
+	// Served by GET /orgs/{id}/provider-key-alerts.
+	| "providerKeyAlertSettings"
 	// Served by GET /sso/auto-join-domain as the effective `trusted` state.
 	| "ssoAutoJoinVerifiedDomain"
 	| "devPlanBillingCycleStart"

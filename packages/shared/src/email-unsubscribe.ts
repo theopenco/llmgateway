@@ -15,6 +15,7 @@ export const notificationCategories = [
 	"org_limit",
 	"data_stream",
 	"model_price_change",
+	"provider_key_errors",
 ] as const;
 export type NotificationCategory = (typeof notificationCategories)[number];
 
@@ -45,6 +46,7 @@ const CATEGORY_LABELS: Record<EmailCategory, string> = {
 	org_limit: "organization limit alerts",
 	data_stream: "data stream delivery alerts",
 	model_price_change: "model price change alerts",
+	provider_key_errors: "provider key error alerts",
 	marketing: "product tips and offers",
 	credit_alerts: "credit balance reminders",
 };
