@@ -639,6 +639,7 @@ export default async function OrganizationPage({
 											orgName={org.name}
 											enabled={org.referralBonusEnabled ?? false}
 											percent={org.referralBonusPercent ?? 50}
+											unlocked={org.referralUnlocked ?? false}
 										/>
 										<DataStreamsDialog
 											orgId={orgId}

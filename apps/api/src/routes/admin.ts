@@ -633,6 +633,7 @@ const organizationSchema = z.object({
 	legalHoldUntil: z.string().nullable().optional(),
 	referralBonusEnabled: z.boolean().optional(),
 	referralBonusPercent: z.number().optional(),
+	referralUnlocked: z.boolean().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
 	requestLogExportEnabled: z.boolean().optional(),
 	ownerUserId: z.string().nullable().optional(),
@@ -3740,6 +3741,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			legalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
 			referralBonusEnabled: org.referralBonusEnabled,
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
+			referralUnlocked: org.referralUnlocked,
 			dataStreamsEnabled: org.dataStreamsEnabled,
 			requestLogExportEnabled: org.requestLogExportEnabled,
 		},
@@ -9735,6 +9737,9 @@ const updateReferralBonusRoute = createRoute({
 					schema: z.object({
 						enabled: z.boolean(),
 						percent: z.number().min(0).max(1000),
+						// Waives the minimum paid top-ups for referring others. Omit to
+						// keep the current value.
+						unlocked: z.boolean().optional(),
 					}),
 				},
 			},
@@ -9748,6 +9753,7 @@ const updateReferralBonusRoute = createRoute({
 						message: z.string(),
 						referralBonusEnabled: z.boolean(),
 						referralBonusPercent: z.number(),
+						referralUnlocked: z.boolean(),
 					}),
 				},
 			},
@@ -9769,27 +9775,45 @@ const updateReferralBonusRoute = createRoute({
 admin.openapi(updateReferralBonusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { enabled, percent } = c.req.valid("json");
+	const { enabled, percent, unlocked } = c.req.valid("json");
 
-	const org = await db.query.organization.findFirst({
-		where: {
-			id: { eq: orgId },
+	// The unlock transition is audited from the locked row, so a concurrent
+	// save cannot make the recorded "from" value stale.
+	const { previousUnlocked, referralUnlocked } = await db.transaction(
+		async (tx) => {
+			const [org] = await tx
+				.select({
+					status: tables.organization.status,
+					referralUnlocked: tables.organization.referralUnlocked,
+				})
+				.from(tables.organization)
+				.where(eq(tables.organization.id, orgId))
+				.for("update")
+				.$withCache(false);
+
+			if (!org || org.status === "deleted") {
+				throw new HTTPException(404, {
+					message: "Organization not found",
+				});
+			}
+
+			const [updated] = await tx
+				.update(tables.organization)
+				.set({
+					referralBonusEnabled: enabled,
+					referralBonusPercent: percent.toString(),
+					// Omitted means unchanged: never write the flag back.
+					...(unlocked !== undefined && { referralUnlocked: unlocked }),
+				})
+				.where(eq(tables.organization.id, orgId))
+				.returning({ referralUnlocked: tables.organization.referralUnlocked });
+
+			return {
+				previousUnlocked: org.referralUnlocked,
+				referralUnlocked: updated.referralUnlocked,
+			};
 		},
-	});
-
-	if (!org || org.status === "deleted") {
-		throw new HTTPException(404, {
-			message: "Organization not found",
-		});
-	}
-
-	await db
-		.update(tables.organization)
-		.set({
-			referralBonusEnabled: enabled,
-			referralBonusPercent: percent.toString(),
-		})
-		.where(eq(tables.organization.id, orgId));
+	);
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -9800,6 +9824,9 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		metadata: {
 			enabled,
 			percent,
+			...(referralUnlocked !== previousUnlocked && {
+				referralUnlocked: { from: previousUnlocked, to: referralUnlocked },
+			}),
 		},
 	});
 
@@ -9807,6 +9834,7 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		message: "Referral bonus updated successfully",
 		referralBonusEnabled: enabled,
 		referralBonusPercent: percent,
+		referralUnlocked,
 	});
 });
 

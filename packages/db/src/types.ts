@@ -234,6 +234,9 @@ type SerializedOrganizationBase = Omit<
 	// Internal abuse-review state, surfaced in the admin dashboard only. The
 	// enforcement messages on top-up and inference already explain the block.
 	| "riskFlagged"
+	// Admin-only referral minimum override; GET /orgs/{id}/referral-stats
+	// reports the resulting eligibility.
+	| "referralUnlocked"
 	// Trust & safety state, admin dashboard only.
 	| "legalHoldUntil"
 	// GET /orgs returns the effective list instead.

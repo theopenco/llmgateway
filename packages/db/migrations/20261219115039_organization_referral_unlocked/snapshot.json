@@ -1,0 +1,48 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "12be6fe4-4575-44cb-8e6e-7c123df2b776",
+  "prevIds": [
+    "ca5e81ba-5d1c-4725-8b53-1551dbea56a1",
+    "acbccca8-1ea9-468a-bb41-9042e61a6827"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "referral_unlocked"
+      ],
+      "writes": [
+        "s|col|public.organization.referral_unlocked",
+        "n|col|public.organization.referral_unlocked",
+        "e|col|public.organization.referral_unlocked"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "referral_unlocked",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

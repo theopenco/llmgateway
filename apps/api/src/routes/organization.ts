@@ -2045,7 +2045,7 @@ organization.openapi(getReferralStats, async (c) => {
 		});
 	}
 
-	const [referrals, netPaidTopUps] = await Promise.all([
+	const [referrals, netPaidTopUps, org] = await Promise.all([
 		db.query.referral.findMany({
 			where: {
 				referrerOrganizationId: {
@@ -2054,13 +2054,26 @@ organization.openapi(getReferralStats, async (c) => {
 			},
 		}),
 		getNetPaidTopUps(id),
+		db.query.organization.findFirst({
+			where: { id: { eq: id } },
+			columns: { status: true, riskFlagged: true, referralUnlocked: true },
+		}),
 	]);
+
+	// The unlock only waives the paid minimum; it shows the links only when
+	// checkReferrerEligibility would also accept them (active, not flagged).
+	const unlocked =
+		org?.referralUnlocked === true &&
+		org.status === "active" &&
+		!org.riskFlagged;
 
 	return c.json({
 		referredCount: referrals.length,
 		netPaidTopUps: netPaidTopUps.toFixed(2),
 		minNetTopUps: REFERRAL_MIN_NET_TOP_UPS_USD,
-		eligible: netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
+		eligible:
+			unlocked ||
+			netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
 	});
 });
 
