@@ -159,7 +159,6 @@ import {
 } from "@/lib/provider-rate-limit.js";
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
 import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
-import { markRequestLogged } from "@/lib/request-log-context.js";
 import { getResponsesContext } from "@/lib/responses-context.js";
 import { getResolvedRoutingConfig } from "@/lib/routing-config-loader.js";
 import {
@@ -356,11 +355,7 @@ import {
 } from "@llmgateway/shared/smart-routing";
 import { injectSharedSessionContext } from "@llmgateway/shared-sessions";
 
-import {
-	chatModelId,
-	completionsRequestSchema,
-	MAX_CHAT_MODELS,
-} from "./schemas/completions.js";
+import { completionsRequestSchema } from "./schemas/completions.js";
 import {
 	anthropicRequestNeedsEffortBeta,
 	anthropicThinkingBetas,
@@ -454,13 +449,6 @@ import {
 import { messagesContainDocuments } from "./tools/messages-contain-documents.js";
 import { messagesContainImages } from "./tools/messages-contain-images.js";
 import { messagesEndWithAssistant } from "./tools/messages-end-with-assistant.js";
-import {
-	canRetryChainAttempt,
-	getModelChainHop,
-	runModelChain,
-	streamModelAttempt,
-	type AttemptFailure,
-} from "./tools/model-chain.js";
 import { nextSseDataEvent } from "./tools/next-sse-data-event.js";
 import { normalizeClientErrorBody } from "./tools/normalize-client-error.js";
 import {
@@ -529,7 +517,6 @@ import {
 	buildDevPlanCreditLimitError,
 	formatUsedModelForDisplay,
 	getAvailableCredits,
-	MissingProviderKeyError,
 	resolveEligibleProviderKeys,
 	resolveProviderContext,
 } from "./tools/resolve-provider-context.js";
@@ -538,6 +525,7 @@ import {
 	type RoutingAttempt,
 	getErrorType,
 	getSameKeyMaxRetries,
+	isRetryableErrorType,
 	providerRetryKey,
 	sameKeyRetryDelay,
 	selectNextProvider,
@@ -1650,7 +1638,6 @@ export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
 	timing?: ProviderStreamTiming,
-	rejectEmptyStream = false,
 ): Promise<
 	| {
 			response: Response;
@@ -1668,19 +1655,18 @@ export async function inspectImmediateStreamingProviderError(
 			};
 	  }
 > {
-	const missingBody = () => ({
-		response,
-		immediateError: {
-			errorCode: "missing_response_body",
-			errorMessage: "No response body from provider",
-			errorResponseText: "",
-			errorType: "upstream_error",
-			inferredStatusCode: 502,
-			statusText: "missing_response_body",
-		},
-	});
 	if (!response.body) {
-		return missingBody();
+		return {
+			response,
+			immediateError: {
+				errorCode: "missing_response_body",
+				errorMessage: "No response body from provider",
+				errorResponseText: "",
+				errorType: "upstream_error",
+				inferredStatusCode: 502,
+				statusText: "missing_response_body",
+			},
+		};
 	}
 	if (provider === "aws-bedrock") {
 		return {
@@ -1693,37 +1679,11 @@ export async function inspectImmediateStreamingProviderError(
 	const decoder = new TextDecoder();
 	const replayChunks: Uint8Array[] = [];
 	let peekBuffer = "";
-	const emptyStream = () => {
-		if (
-			peekBuffer
-				.split(/[\r\n]/)
-				.some(
-					(line) => line.trim() && !/^(?:data:|event:|id:|retry:|:)/.test(line),
-				)
-		) {
-			return false;
-		}
-		return extractSseEventData(peekBuffer + "\n\n").every((data) => {
-			if (data === "[DONE]") {
-				return true;
-			}
-			try {
-				const event: unknown = JSON.parse(data);
-				return !getStreamError(event) && isStreamPreambleEvent(event);
-			} catch {
-				return false;
-			}
-		});
-	};
 
 	try {
 		peek: while (peekBuffer.length < IMMEDIATE_STREAM_ERROR_PEEK_LIMIT) {
 			const { done, value } = await reader.read();
 			if (done) {
-				peekBuffer += decoder.decode();
-				if (rejectEmptyStream && emptyStream()) {
-					return missingBody();
-				}
 				break;
 			}
 
@@ -1734,10 +1694,6 @@ export async function inspectImmediateStreamingProviderError(
 			let parsedEvent: unknown = null;
 			let openAiCompatibleStreamError: Record<string, unknown> | null = null;
 			for (const eventData of extractSseEventData(peekBuffer)) {
-				if (rejectEmptyStream && eventData === "[DONE]" && emptyStream()) {
-					await reader.cancel();
-					return missingBody();
-				}
 				try {
 					parsedEvent = JSON.parse(eventData);
 				} catch {
@@ -1825,18 +1781,6 @@ export async function inspectImmediateStreamingProviderError(
 		};
 	}
 
-	return {
-		response: replayProviderResponse(response, reader, replayChunks, timing),
-		immediateError: null,
-	};
-}
-
-function replayProviderResponse(
-	response: Response,
-	reader: ReadableStreamDefaultReader<Uint8Array>,
-	replayChunks: Uint8Array[],
-	timing?: ProviderStreamTiming,
-) {
 	const replayStream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			try {
@@ -1870,7 +1814,14 @@ function replayProviderResponse(
 		},
 	});
 
-	return new Response(replayStream, response);
+	return {
+		response: new Response(replayStream, {
+			status: response.status,
+			statusText: response.statusText,
+			headers: new Headers(response.headers),
+		}),
+		immediateError: null,
+	};
 }
 
 export const chat = new OpenAPIHono<ServerTypes>({
@@ -1917,39 +1868,19 @@ export const chat = new OpenAPIHono<ServerTypes>({
 	},
 });
 
-// A prompt supplies model and messages. A chain supplies the model per hop.
+// A `prompt` reference supplies model and messages, so the route only
+// requires them without one. The handler re-validates the expanded body
+// against the full schema.
 const completionsRouteBodySchema = completionsRequestSchema
 	.partial({ model: true, messages: true })
 	.refine(
-		(body) => {
-			if (!body.models) {
-				return (
-					body.prompt !== undefined ||
-					parsePromptModelReference(body.model) !== undefined ||
-					(body.model !== undefined && body.messages !== undefined)
-				);
-			}
-			const ids =
-				body.model === undefined
-					? body.models
-					: [body.model.trim(), ...body.models];
-			return (
-				body.messages !== undefined &&
-				!body.prompt &&
-				!body.web_search &&
-				!body.web_search_options &&
-				!body.tools?.some((tool) => tool.type === "web_search") &&
-				ids.length <= MAX_CHAT_MODELS &&
-				new Set(ids).size === ids.length &&
-				ids.every(
-					(id) =>
-						chatModelId.safeParse(id).success && !parsePromptModelReference(id),
-				)
-			);
-		},
+		(body) =>
+			body.prompt !== undefined ||
+			parsePromptModelReference(body.model) !== undefined ||
+			(body.model !== undefined && body.messages !== undefined),
 		{
 			message:
-				"Supply a model and messages, a prompt, or distinct ordered chat models and messages",
+				"model and messages are required unless prompt is set or model references a prompt",
 		},
 	);
 
@@ -2210,28 +2141,6 @@ chat.openapi(completions, async (c) => {
 		);
 	}
 
-	const routeBody = c.req.valid("json");
-	if (routeBody?.models) {
-		if (isInternalApiOrigin(c) || sponsoredOnboarding) {
-			const message = "Model chains require a direct chat completions request";
-			await logGatewayClientError(c, {
-				apiOrigin: "chat-completions",
-				rawBody,
-				message,
-				cause: "invalid_parameters",
-			});
-			throw new HTTPException(400, { message });
-		}
-		return await runModelChain(
-			c,
-			requestId,
-			rawBody as Record<string, unknown>,
-			routeBody.model === undefined
-				? routeBody.models
-				: [routeBody.model.trim(), ...routeBody.models],
-		);
-	}
-	const modelChain = getModelChainHop(c.req.raw);
 	const promptExpansion = await applyPromptReference(
 		rawBody,
 		c.req.raw.headers,
@@ -2716,7 +2625,7 @@ chat.openapi(completions, async (c) => {
 	const responsesContext = responsesContextKey
 		? getResponsesContext(responsesContextKey)
 		: undefined;
-	const logIdOverride = responsesContext?.logId ?? modelChain?.finalLogId;
+	const logIdOverride = responsesContext?.logId;
 	const finalLogId = logIdOverride ?? shortid();
 
 	// Priciest models the router could have picked for an auto / smart /
@@ -2922,10 +2831,9 @@ chat.openapi(completions, async (c) => {
 	let requestedProvider = modelInfoResult.requestedProvider;
 	// A gateway-run search round is pinned by the gateway, not the caller, so it
 	// gets no pinned-provider rate limit exemption.
-	const explicitRateLimitProvider =
-		webSearchLoopRound || modelChain?.fallback
-			? undefined
-			: modelInfoResult.requestedProvider;
+	const explicitRateLimitProvider = webSearchLoopRound
+		? undefined
+		: modelInfoResult.requestedProvider;
 	const explicitRateLimitModel = modelInfoResult.modelInfo.id;
 
 	// If a specific region was requested (e.g. "alibaba/qwen-plus:cn-beijing"),
@@ -3677,7 +3585,7 @@ chat.openapi(completions, async (c) => {
 	};
 
 	// Snapshot the existing pin before any routing can create or replace it.
-	let initialProviderFallback = modelChain?.fallback ?? false;
+	let initialProviderFallback = false;
 	const providerRateLimitExemption = (
 		providerId: string,
 		fallback = false,
@@ -5815,9 +5723,9 @@ chat.openapi(completions, async (c) => {
 	// explicitly-requested (or custom) paid model with a pointer to the auto route.
 	assertTestWalletModelAllowed(endUserWallet, modelInfo);
 
-	const existingSessionProvider = modelChain?.fallback
-		? undefined
-		: (await createSessionStore(modelInfo.id)?.get())?.providerId;
+	const existingSessionProvider = (
+		await createSessionStore(modelInfo.id)?.get()
+	)?.providerId;
 
 	// Peek the requested provider's caps before region selection below, which
 	// pins the session: read afterwards, a brand-new session would look already
@@ -8058,7 +7966,6 @@ chat.openapi(completions, async (c) => {
 		// Lax and zero caps require an exemption even when every candidate is capped.
 		if (!providerRateLimitResult.allowed) {
 			if (
-				modelChain ||
 				(noFallback && requestedProvider) ||
 				mustEnforceProviderRateLimit(providerRateLimitResult)
 			) {
@@ -8346,9 +8253,6 @@ chat.openapi(completions, async (c) => {
 					error: toError(error),
 				});
 			});
-		if (modelChain && !logData.retried) {
-			markRequestLogged(logData.id);
-		}
 		// A background response waits for this row to learn what it billed.
 		trackHopLogWrite(logData.id, deferredWrite);
 		void trackPendingWork(deferredWrite);
@@ -8404,7 +8308,6 @@ chat.openapi(completions, async (c) => {
 						c.req.header("x-debug") === "true",
 						c.req.header("user-agent"),
 					),
-					...(modelChain && { id: finalLogId }),
 					content: contentFilterMessage,
 					responseSize: contentFilterMessage.length,
 					finishReason: "llmgateway_content_filter",
@@ -8714,7 +8617,7 @@ chat.openapi(completions, async (c) => {
 	// byte-identical request expect a fresh sample rather than a replay, so let
 	// a caller bypass the response cache (both read and write) without turning
 	// the project setting off.
-	const noCache = !!modelChain || c.req.header("x-no-cache") === "true";
+	const noCache = c.req.header("x-no-cache") === "true";
 	// Shared sessions (enterprise): set when this request takes part. Its
 	// answer draws on one member's earlier sessions, so it is neither cached
 	// nor replayed for another caller.
@@ -10258,19 +10161,9 @@ chat.openapi(completions, async (c) => {
 		}
 	}
 
-	function retryAdmissionDenied(error: unknown) {
-		return (
-			error instanceof HTTPException &&
-			error.status < 500 &&
-			!(error instanceof MissingProviderKeyError)
-		);
-	}
-
 	async function tryResolveAlternateKeyForCurrentProvider(
 		streamValue: boolean,
-	): Promise<
-		Awaited<ReturnType<typeof resolveProviderContext>> | "denied" | null
-	> {
+	): Promise<Awaited<ReturnType<typeof resolveProviderContext>> | null> {
 		if (!usedProvider || !usedInternalModel) {
 			return null;
 		}
@@ -10304,11 +10197,11 @@ chat.openapi(completions, async (c) => {
 			}
 
 			if ((await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
-				return modelChain ? "denied" : null;
+				return null;
 			}
 			return nextContext;
-		} catch (error) {
-			return modelChain && retryAdmissionDenied(error) ? "denied" : null;
+		} catch {
+			return null;
 		}
 	}
 
@@ -10434,177 +10327,12 @@ chat.openapi(completions, async (c) => {
 		return null;
 	}
 
-	const maxProviderRetries = modelChain
-		? (routingMetadata?.providerScores.length ?? 0)
-		: routingCfg.retry.maxRetries;
-
-	// Decide before inserting the attempt log so all retries link to one terminal row.
-	async function planPreOutputRetry(
-		failure: AttemptFailure,
-		streamValue: boolean,
-		retryCount: number,
-		sameKeyRetryCount: number,
-		failed: Set<string>,
-	) {
-		const provider = usedProvider;
-		const stopRetry = {
-			sameProviderRetryContext: null,
-			nextProviderContext: null,
-			willRetrySameKey: false,
-			willRetryRequest: false,
-		};
-		if (
-			!provider ||
-			(modelChain &&
-				(noFallback ||
-					c.req.raw.signal.aborted ||
-					contentFilterRoutingApplied ||
-					internalWebSearch ||
-					isProviderPinned() ||
-					!canRetryChainAttempt(modelChain, failure)))
-		) {
-			return stopRetry;
-		}
-		const { type: errorType, status: statusCode, text } = failure;
-		let sameProviderRetryContext =
-			text === undefined
-				? null
-				: await tryResolveStandardTierRetryContext(text, streamValue);
-		if (
-			!sameProviderRetryContext &&
-			shouldRetryAlternateKey(errorType, statusCode, text)
-		) {
-			rememberFailedKey(provider, usedRegion, {
-				envVarName,
-				configIndex,
-				providerKeyId: providerKey?.id ?? managedKey?.id,
-			});
-			const alternate =
-				await tryResolveAlternateKeyForCurrentProvider(streamValue);
-			if (alternate === "denied") {
-				return stopRetry;
-			}
-			sameProviderRetryContext = alternate;
-		}
-		if (text !== undefined) {
-			sameProviderRetryContext ??=
-				await tryResolveRetryWithoutEncryptedReasoning(streamValue, text);
-			sameProviderRetryContext ??=
-				await tryResolveRetryWithoutAnthropicThinking(streamValue, text);
-		}
-		const stopped = () =>
-			modelChain && (modelChain.deadline.aborted || c.req.raw.signal.aborted);
-		if (stopped()) {
-			return stopRetry;
-		}
-		if (sameProviderRetryContext) {
-			return { ...stopRetry, sameProviderRetryContext, willRetryRequest: true };
-		}
-		if (
-			modelChain &&
-			(reasoningPinFor(modelInfo.id) || hasProviderBoundReasoning(messages))
-		) {
-			return stopRetry;
-		}
-		const scores = routingMetadata?.providerScores ?? [];
-		const providerPinned = isProviderPinned();
-		if (
-			shouldRetryRequest({
-				requestedProvider,
-				noFallback,
-				providerPinned,
-				errorType,
-				retryCount,
-				remainingProviders: modelChain
-					? scores.length
-					: scores.length - failed.size - 1,
-				usedProvider: provider,
-				maxRetries: maxProviderRetries,
-			})
-		) {
-			failed.add(providerRetryKey(provider, usedRegion));
-			while (!stopped()) {
-				const next = selectNextProvider(
-					scores,
-					failed,
-					iamFilteredModelProviders,
-					dynamicRouteSelection?.providers,
-				);
-				if (!next) {
-					break;
-				}
-				const limit = await consumeProviderRateLimit(
-					next.providerId,
-					next.providerId !== provider,
-				);
-				if (limit.rateLimited) {
-					const score = scores.find((s) => s.providerId === next.providerId);
-					if (score) {
-						score.rate_limited = true;
-					}
-					if (modelChain) {
-						return stopRetry;
-					}
-				} else {
-					try {
-						const nextProviderContext = await resolveProviderContextForRetry(
-							next,
-							streamValue,
-						);
-						return stopped()
-							? stopRetry
-							: { ...stopRetry, nextProviderContext, willRetryRequest: true };
-					} catch (error) {
-						if (modelChain && retryAdmissionDenied(error)) {
-							return stopRetry;
-						}
-						logger.debug("Skipping unavailable fallback provider", {
-							provider: next.providerId,
-							error: toError(error).message,
-						});
-					}
-				}
-				failed.add(providerRetryKey(next.providerId, next.region));
-			}
-			if (!modelChain) {
-				return { ...stopRetry, nextProviderContext: "exhausted" as const };
-			}
-		}
-		if (modelChain) {
-			return {
-				...stopRetry,
-				willRetryRequest:
-					modelChain.hasNext &&
-					!modelChain.deadline.aborted &&
-					!c.req.raw.signal.aborted,
-			};
-		}
-		const willRetrySameKey =
-			shouldRetrySameKey({
-				usedProvider: provider,
-				providerPinned: sessionStickyEnabled || providerPinned,
-				errorType,
-				statusCode,
-				envVarName,
-				envKeyCount: getEnvKeyCount(envVarName),
-				hasOtherProvider: scores.some((s) => s.providerId !== provider),
-				retryCount: sameKeyRetryCount,
-				maxRetries: getSameKeyMaxRetries(),
-			}) && !(await consumeProviderRateLimit(provider, false)).rateLimited;
-		return {
-			...stopRetry,
-			willRetrySameKey,
-			willRetryRequest: willRetrySameKey,
-		};
-	}
-
 	// Handle streaming response if requested
 	// For image generation models, we skip real streaming and use fake streaming later
 	// For stream-only models where the client didn't request streaming, use the non-streaming path
 	// (effectiveStream forces streaming upstream, but the client gets a regular JSON response)
 	if (effectiveStream && !forceStream) {
-		return await streamModelAttempt(
-			modelChain,
+		return streamSSE(
 			c,
 			async (stream) => {
 				let eventId = 0;
@@ -10631,9 +10359,6 @@ chat.openapi(completions, async (c) => {
 				// last_event_id is already set.
 				const KEEPALIVE_INTERVAL_MS = 15000;
 				const keepaliveInterval = setInterval(() => {
-					if (modelChain?.commitStream) {
-						return;
-					}
 					stream.write(": ping\n").catch(() => {
 						// Stream likely closed, cleanup will happen via abort handler or finally
 					});
@@ -10653,7 +10378,6 @@ chat.openapi(completions, async (c) => {
 					event?: string;
 					id?: string;
 				}) => {
-					modelChain?.commitStream?.();
 					await stream.writeSSE(sseData);
 
 					// Collect raw response data for logging only in debug mode and within size limit
@@ -10845,16 +10569,6 @@ chat.openapi(completions, async (c) => {
 					}
 				};
 
-				function handOffStream(retrying: boolean) {
-					if (!modelChain || !retrying) {
-						return false;
-					}
-					clearKeepalive();
-					c.req.raw.signal.removeEventListener("abort", onAbort);
-					modelChain.advance = true;
-					return true;
-				}
-
 				// Add event listener for the abort event on the connection
 				c.req.raw.signal.addEventListener("abort", onAbort);
 
@@ -11040,7 +10754,7 @@ chat.openapi(completions, async (c) => {
 				};
 
 				// --- Retry loop for provider fallback ---
-				const routingAttempts: RoutingAttempt[] = modelChain?.attempts ?? [];
+				const routingAttempts: RoutingAttempt[] = [];
 
 				// Routing metadata used to ride on a separate chunk emitted after the
 				// stream drained, but that chunk is skipped whenever the upstream SSE
@@ -11058,7 +10772,7 @@ chat.openapi(completions, async (c) => {
 				let res: Response | undefined;
 				for (
 					let retryAttempt = 0;
-					retryAttempt <= maxProviderRetries;
+					retryAttempt <= routingCfg.retry.maxRetries;
 					retryAttempt++
 				) {
 					// Type guard: narrow variables that TypeScript widens due to loop reassignment
@@ -11077,6 +10791,56 @@ chat.openapi(completions, async (c) => {
 					c.req.raw.signal.addEventListener("abort", onAbort);
 					if (c.req.raw.signal.aborted) {
 						onAbort();
+					}
+
+					if (retryAttempt > 0) {
+						const nextProvider = selectNextProvider(
+							routingMetadata?.providerScores ?? [],
+							failedProviderIds,
+							iamFilteredModelProviders,
+							dynamicRouteSelection?.providers,
+						);
+						if (!nextProvider) {
+							break;
+						}
+
+						// Check and consume a rate-limit slot for the fallback candidate.
+						// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
+						// requests routed to a provider via fallback, not just the initial pick.
+						const retryRateLimitResult = await consumeProviderRateLimit(
+							nextProvider.providerId,
+							nextProvider.providerId !== usedProvider,
+						);
+						if (retryRateLimitResult.rateLimited) {
+							failedProviderIds.add(
+								providerRetryKey(nextProvider.providerId, nextProvider.region),
+							);
+							// Mark as rate-limited in routing metadata
+							const scoreEntry = routingMetadata?.providerScores.find(
+								(s) => s.providerId === nextProvider.providerId,
+							);
+							if (scoreEntry) {
+								scoreEntry.rate_limited = true;
+							}
+							// Don't consume a retry slot for rate-limit skips
+							retryAttempt--;
+							continue;
+						}
+
+						try {
+							const ctx = await resolveProviderContextForRetry(
+								nextProvider,
+								true,
+							);
+							await applyResolvedProviderContext(ctx);
+						} catch {
+							failedProviderIds.add(
+								providerRetryKey(nextProvider.providerId, nextProvider.region),
+							);
+							// Don't consume a retry slot for context-resolution failures
+							retryAttempt--;
+							continue;
+						}
 					}
 
 					// Resolved outside the try so an unhonorable tier surfaces as a
@@ -11168,10 +10932,6 @@ chat.openapi(completions, async (c) => {
 							routingCfg,
 						);
 
-						if (modelChain) {
-							c.req.raw.signal.throwIfAborted();
-							modelChain.deadline.throwIfAborted();
-						}
 						res = await fetchProvider(
 							url,
 							{
@@ -11184,9 +10944,7 @@ chat.openapi(completions, async (c) => {
 								redirect: "error",
 								headers,
 								body: JSON.stringify(requestBody),
-								signal: modelChain
-									? AbortSignal.any([fetchSignal, modelChain.deadline])
-									: fetchSignal,
+								signal: fetchSignal,
 							},
 							providerKey?.baseUrl ?? airsideCustomBaseUrl,
 						);
@@ -11215,7 +10973,6 @@ chat.openapi(completions, async (c) => {
 									res,
 									transportProvider,
 									streamTiming,
-									!!modelChain,
 								),
 							);
 							res = inspected.response;
@@ -11250,18 +11007,54 @@ chat.openapi(completions, async (c) => {
 							// Log the timeout error in the database
 							const timeoutPluginIds = plugins?.map((p) => p.id) ?? [];
 
-							const {
-								sameProviderRetryContext,
-								nextProviderContext,
-								willRetrySameKey,
-								willRetryRequest,
-							} = await planPreOutputRetry(
-								{ type: "upstream_timeout", status: 0, fetchError: error },
-								true,
-								retryAttempt,
-								sameKeyRetryCount,
-								failedProviderIds,
-							);
+							let sameProviderRetryContext: Awaited<
+								ReturnType<typeof resolveProviderContext>
+							> | null = null;
+							rememberFailedKey(usedProvider, usedRegion, {
+								envVarName,
+								configIndex,
+								providerKeyId: providerKey?.id ?? managedKey?.id,
+							});
+							sameProviderRetryContext =
+								await tryResolveAlternateKeyForCurrentProvider(true);
+
+							// Check if we should retry before logging so we can mark the log as retried
+							const willRetryTimeout = shouldRetryRequest({
+								requestedProvider,
+								noFallback,
+								providerPinned: isProviderPinned(),
+								errorType: "upstream_timeout",
+								retryCount: retryAttempt,
+								remainingProviders:
+									(routingMetadata?.providerScores.length ?? 0) -
+									failedProviderIds.size -
+									1,
+								usedProvider,
+								maxRetries: routingCfg.retry.maxRetries,
+							});
+							const willRetrySameProvider = sameProviderRetryContext !== null;
+							const willRetrySameKey =
+								!willRetrySameProvider &&
+								!willRetryTimeout &&
+								shouldRetrySameKey({
+									usedProvider,
+									providerPinned: sessionStickyEnabled || isProviderPinned(),
+									errorType: "upstream_timeout",
+									statusCode: 0,
+									envVarName,
+									envKeyCount: getEnvKeyCount(envVarName),
+									hasOtherProvider: (
+										routingMetadata?.providerScores ?? []
+									).some((s) => s.providerId !== usedProvider),
+									retryCount: sameKeyRetryCount,
+									maxRetries: getSameKeyMaxRetries(),
+								}) &&
+								// Same-key retries re-hit the provider, so consume a rate-limit
+								// slot like fallback retries do and skip the retry when limited.
+								!(await consumeProviderRateLimit(usedProvider, false))
+									.rateLimited;
+							const willRetryRequest =
+								willRetrySameProvider || willRetryTimeout || willRetrySameKey;
 
 							const attemptLogId = recordFailedAttempt(
 								routingAttempts,
@@ -11347,7 +11140,7 @@ chat.openapi(completions, async (c) => {
 								retriedByLogId: willRetryRequest ? finalLogId : null,
 							});
 
-							if (sameProviderRetryContext) {
+							if (willRetrySameProvider && sameProviderRetryContext) {
 								await applyResolvedProviderContext(sameProviderRetryContext);
 								retryAttempt--;
 								continue;
@@ -11360,16 +11153,11 @@ chat.openapi(completions, async (c) => {
 								continue;
 							}
 
-							if (nextProviderContext === "exhausted") {
-								res = undefined;
-								break;
-							}
-							if (nextProviderContext) {
-								await applyResolvedProviderContext(nextProviderContext);
+							if (willRetryTimeout) {
+								failedProviderIds.add(
+									providerRetryKey(usedProvider, usedRegion),
+								);
 								continue;
-							}
-							if (handOffStream(willRetryRequest)) {
-								return;
 							}
 
 							await writeSSEAndCache({
@@ -11415,18 +11203,56 @@ chat.openapi(completions, async (c) => {
 							// Extract plugin IDs for logging (fetch error)
 							const fetchErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-							const {
-								sameProviderRetryContext,
-								nextProviderContext,
-								willRetrySameKey,
-								willRetryRequest,
-							} = await planPreOutputRetry(
-								{ type: "network_error", status: 0, fetchError: error },
-								true,
-								retryAttempt,
-								sameKeyRetryCount,
-								failedProviderIds,
-							);
+							let sameProviderRetryContext: Awaited<
+								ReturnType<typeof resolveProviderContext>
+							> | null = null;
+							if (isRetryableErrorType("network_error")) {
+								rememberFailedKey(usedProvider, usedRegion, {
+									envVarName,
+									configIndex,
+									providerKeyId: providerKey?.id ?? managedKey?.id,
+								});
+								sameProviderRetryContext =
+									await tryResolveAlternateKeyForCurrentProvider(true);
+							}
+
+							// Check if we should retry before logging so we can mark the log as retried
+							const willRetryFetch = shouldRetryRequest({
+								requestedProvider,
+								noFallback,
+								providerPinned: isProviderPinned(),
+								errorType: "network_error",
+								retryCount: retryAttempt,
+								remainingProviders:
+									(routingMetadata?.providerScores.length ?? 0) -
+									failedProviderIds.size -
+									1,
+								usedProvider,
+								maxRetries: routingCfg.retry.maxRetries,
+							});
+							const willRetrySameProvider = sameProviderRetryContext !== null;
+							const willRetrySameKey =
+								!willRetrySameProvider &&
+								!willRetryFetch &&
+								shouldRetrySameKey({
+									usedProvider,
+									providerPinned: sessionStickyEnabled || isProviderPinned(),
+									errorType: "network_error",
+									statusCode: 0,
+									envVarName,
+									envKeyCount: getEnvKeyCount(envVarName),
+									hasOtherProvider: (
+										routingMetadata?.providerScores ?? []
+									).some((s) => s.providerId !== usedProvider),
+									retryCount: sameKeyRetryCount,
+									maxRetries: getSameKeyMaxRetries(),
+								}) &&
+								// Same-key retries re-hit the provider, so consume a rate-limit
+								// slot like fallback retries do and skip the retry when limited.
+								!(await consumeProviderRateLimit(usedProvider, false))
+									.rateLimited;
+							const willRetryRequest =
+								willRetrySameProvider || willRetryFetch || willRetrySameKey;
 
 							const attemptLogId = recordFailedAttempt(
 								routingAttempts,
@@ -11531,7 +11357,7 @@ chat.openapi(completions, async (c) => {
 								);
 							}
 
-							if (sameProviderRetryContext) {
+							if (willRetrySameProvider && sameProviderRetryContext) {
 								await applyResolvedProviderContext(sameProviderRetryContext);
 								retryAttempt--;
 								continue;
@@ -11544,18 +11370,14 @@ chat.openapi(completions, async (c) => {
 								continue;
 							}
 
-							if (nextProviderContext === "exhausted") {
-								res = undefined;
-								break;
-							}
-							if (nextProviderContext) {
-								await applyResolvedProviderContext(nextProviderContext);
+							if (willRetryFetch) {
+								failedProviderIds.add(
+									providerRetryKey(usedProvider, usedRegion),
+								);
 								continue;
 							}
 
-							if (handOffStream(willRetryRequest)) {
-								return;
-							}
+							// Send error event to the client
 							await writeSSEAndCache({
 								event: "error",
 								data: JSON.stringify({
@@ -11652,22 +11474,76 @@ chat.openapi(completions, async (c) => {
 						// Extract plugin IDs for logging
 						const streamingErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-						const {
-							sameProviderRetryContext,
-							nextProviderContext,
-							willRetrySameKey,
-							willRetryRequest,
-						} = await planPreOutputRetry(
-							{
-								type: finishReason,
-								status: res.status,
-								text: errorResponseText,
-							},
+						let sameProviderRetryContext: Awaited<
+							ReturnType<typeof resolveProviderContext>
+						> | null = await tryResolveStandardTierRetryContext(
+							errorResponseText,
 							true,
-							retryAttempt,
-							sameKeyRetryCount,
-							failedProviderIds,
 						);
+						if (
+							!sameProviderRetryContext &&
+							shouldRetryAlternateKey(
+								finishReason,
+								res.status,
+								errorResponseText,
+							)
+						) {
+							rememberFailedKey(usedProvider, usedRegion, {
+								envVarName,
+								configIndex,
+								providerKeyId: providerKey?.id ?? managedKey?.id,
+							});
+							sameProviderRetryContext =
+								await tryResolveAlternateKeyForCurrentProvider(true);
+						}
+						sameProviderRetryContext ??=
+							await tryResolveRetryWithoutEncryptedReasoning(
+								true,
+								errorResponseText,
+							);
+						sameProviderRetryContext ??=
+							await tryResolveRetryWithoutAnthropicThinking(
+								true,
+								errorResponseText,
+							);
+
+						// Check if we should retry before logging so we can mark the log as retried
+						const willRetryHttpError = shouldRetryRequest({
+							requestedProvider,
+							noFallback,
+							providerPinned: isProviderPinned(),
+							errorType: finishReason,
+							retryCount: retryAttempt,
+							remainingProviders:
+								(routingMetadata?.providerScores.length ?? 0) -
+								failedProviderIds.size -
+								1,
+							usedProvider,
+							maxRetries: routingCfg.retry.maxRetries,
+						});
+						const willRetrySameProvider = sameProviderRetryContext !== null;
+						const willRetrySameKey =
+							!willRetrySameProvider &&
+							!willRetryHttpError &&
+							shouldRetrySameKey({
+								usedProvider,
+								providerPinned: sessionStickyEnabled || isProviderPinned(),
+								errorType: finishReason,
+								statusCode: res.status,
+								envVarName,
+								envKeyCount: getEnvKeyCount(envVarName),
+								hasOtherProvider: (routingMetadata?.providerScores ?? []).some(
+									(s) => s.providerId !== usedProvider,
+								),
+								retryCount: sameKeyRetryCount,
+								maxRetries: getSameKeyMaxRetries(),
+							}) &&
+							// Same-key retries re-hit the provider, so consume a rate-limit
+							// slot like fallback retries do and skip the retry when limited.
+							!(await consumeProviderRateLimit(usedProvider, false))
+								.rateLimited;
+						const willRetryRequest =
+							willRetrySameProvider || willRetryHttpError || willRetrySameKey;
 
 						const attemptLogId = recordFailedAttempt(
 							routingAttempts,
@@ -11822,7 +11698,7 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
-						if (sameProviderRetryContext) {
+						if (willRetrySameProvider && sameProviderRetryContext) {
 							await applyResolvedProviderContext(sameProviderRetryContext);
 							retryAttempt--;
 							continue;
@@ -11835,16 +11711,9 @@ chat.openapi(completions, async (c) => {
 							continue;
 						}
 
-						if (nextProviderContext === "exhausted") {
-							break;
-						}
-						if (nextProviderContext) {
-							await applyResolvedProviderContext(nextProviderContext);
+						if (willRetryHttpError) {
+							failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 							continue;
-						}
-
-						if (handOffStream(willRetryRequest)) {
-							return;
 						}
 
 						// For content_filter, return a proper completion chunk (not an error)
@@ -11986,23 +11855,77 @@ chat.openapi(completions, async (c) => {
 
 						const streamingErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-						const {
-							sameProviderRetryContext,
-							nextProviderContext,
-							willRetrySameKey,
-							willRetryRequest,
-						} = await planPreOutputRetry(
-							{
-								type: errorType,
-								status: inferredStatusCode,
-								text: errorResponseText,
-								streamCode: errorCode,
-							},
+						let sameProviderRetryContext: Awaited<
+							ReturnType<typeof resolveProviderContext>
+						> | null = await tryResolveStandardTierRetryContext(
+							errorResponseText,
 							true,
-							retryAttempt,
-							sameKeyRetryCount,
-							failedProviderIds,
 						);
+						if (
+							!sameProviderRetryContext &&
+							shouldRetryAlternateKey(
+								errorType,
+								inferredStatusCode,
+								errorResponseText,
+							)
+						) {
+							rememberFailedKey(usedProvider, usedRegion, {
+								envVarName,
+								configIndex,
+								providerKeyId: providerKey?.id ?? managedKey?.id,
+							});
+							sameProviderRetryContext =
+								await tryResolveAlternateKeyForCurrentProvider(true);
+						}
+						sameProviderRetryContext ??=
+							await tryResolveRetryWithoutEncryptedReasoning(
+								true,
+								errorResponseText,
+							);
+						sameProviderRetryContext ??=
+							await tryResolveRetryWithoutAnthropicThinking(
+								true,
+								errorResponseText,
+							);
+
+						const willRetryStreamingError = shouldRetryRequest({
+							requestedProvider,
+							noFallback,
+							providerPinned: isProviderPinned(),
+							errorType,
+							retryCount: retryAttempt,
+							remainingProviders:
+								(routingMetadata?.providerScores.length ?? 0) -
+								failedProviderIds.size -
+								1,
+							usedProvider,
+							maxRetries: routingCfg.retry.maxRetries,
+						});
+						const willRetrySameProvider = sameProviderRetryContext !== null;
+						const willRetrySameKey =
+							!willRetrySameProvider &&
+							!willRetryStreamingError &&
+							shouldRetrySameKey({
+								usedProvider,
+								providerPinned: sessionStickyEnabled || isProviderPinned(),
+								errorType,
+								statusCode: inferredStatusCode,
+								envVarName,
+								envKeyCount: getEnvKeyCount(envVarName),
+								hasOtherProvider: (routingMetadata?.providerScores ?? []).some(
+									(s) => s.providerId !== usedProvider,
+								),
+								retryCount: sameKeyRetryCount,
+								maxRetries: getSameKeyMaxRetries(),
+							}) &&
+							// Same-key retries re-hit the provider, so consume a rate-limit
+							// slot like fallback retries do and skip the retry when limited.
+							!(await consumeProviderRateLimit(usedProvider, false))
+								.rateLimited;
+						const willRetryRequest =
+							willRetrySameProvider ||
+							willRetryStreamingError ||
+							willRetrySameKey;
 
 						const attemptLogId = recordFailedAttempt(
 							routingAttempts,
@@ -12108,7 +12031,7 @@ chat.openapi(completions, async (c) => {
 							);
 						}
 
-						if (sameProviderRetryContext) {
+						if (willRetrySameProvider && sameProviderRetryContext) {
 							await applyResolvedProviderContext(sameProviderRetryContext);
 							retryAttempt--;
 							continue;
@@ -12121,18 +12044,11 @@ chat.openapi(completions, async (c) => {
 							continue;
 						}
 
-						if (nextProviderContext === "exhausted") {
-							res = undefined;
-							break;
-						}
-						if (nextProviderContext) {
-							await applyResolvedProviderContext(nextProviderContext);
+						if (willRetryStreamingError) {
+							failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 							continue;
 						}
 
-						if (handOffStream(willRetryRequest)) {
-							return;
-						}
 						{
 							const redactStreamError = shouldRedactProviderError(usedProvider);
 							await writeSSEAndCache({
@@ -12188,7 +12104,6 @@ chat.openapi(completions, async (c) => {
 						return;
 					}
 
-					modelChain?.commitStream?.();
 					break; // Fetch succeeded, exit retry loop
 				} // End of retry for loop
 
@@ -15301,7 +15216,7 @@ chat.openapi(completions, async (c) => {
 		);
 
 	// --- Retry loop for provider fallback ---
-	const routingAttempts: RoutingAttempt[] = modelChain?.attempts ?? [];
+	const routingAttempts: RoutingAttempt[] = [];
 	const failedProviderIds = new Set<string>();
 	let sameKeyRetryCount = 0;
 	let canceled = false;
@@ -15310,7 +15225,7 @@ chat.openapi(completions, async (c) => {
 	let res: Response | undefined;
 	for (
 		let retryAttempt = 0;
-		retryAttempt <= maxProviderRetries;
+		retryAttempt <= routingCfg.retry.maxRetries;
 		retryAttempt++
 	) {
 		// Type guard: narrow variables that TypeScript widens due to loop reassignment
@@ -15329,6 +15244,51 @@ chat.openapi(completions, async (c) => {
 		c.req.raw.signal.addEventListener("abort", onAbort);
 		if (c.req.raw.signal.aborted) {
 			onAbort();
+		}
+
+		if (retryAttempt > 0) {
+			const nextProvider = selectNextProvider(
+				routingMetadata?.providerScores ?? [],
+				failedProviderIds,
+				iamFilteredModelProviders,
+				dynamicRouteSelection?.providers,
+			);
+			if (!nextProvider) {
+				break;
+			}
+
+			// Check and consume a rate-limit slot for the fallback candidate.
+			// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
+			// requests routed to a provider via fallback, not just the initial pick.
+			const retryRateLimitResult = await consumeProviderRateLimit(
+				nextProvider.providerId,
+				nextProvider.providerId !== usedProvider,
+			);
+			if (retryRateLimitResult.rateLimited) {
+				failedProviderIds.add(
+					providerRetryKey(nextProvider.providerId, nextProvider.region),
+				);
+				const scoreEntry = routingMetadata?.providerScores.find(
+					(s) => s.providerId === nextProvider.providerId,
+				);
+				if (scoreEntry) {
+					scoreEntry.rate_limited = true;
+				}
+				retryAttempt--;
+				continue;
+			}
+
+			try {
+				const ctx = await resolveProviderContextForRetry(nextProvider, stream);
+				await applyResolvedProviderContext(ctx);
+			} catch {
+				failedProviderIds.add(
+					providerRetryKey(nextProvider.providerId, nextProvider.region),
+				);
+				// Don't consume a retry slot for context-resolution failures
+				retryAttempt--;
+				continue;
+			}
 		}
 
 		// Reset per-attempt state
@@ -15429,10 +15389,6 @@ chat.openapi(completions, async (c) => {
 				forwardedServiceTier,
 			);
 
-			if (modelChain) {
-				c.req.raw.signal.throwIfAborted();
-				modelChain.deadline.throwIfAborted();
-			}
 			res = await fetchProvider(
 				url,
 				{
@@ -15445,9 +15401,7 @@ chat.openapi(completions, async (c) => {
 						requestBody instanceof FormData
 							? requestBody
 							: JSON.stringify(requestBody),
-					signal: modelChain
-						? AbortSignal.any([fetchSignal, modelChain.deadline])
-						: fetchSignal,
+					signal: fetchSignal,
 				},
 				providerKey?.baseUrl ?? airsideCustomBaseUrl,
 			);
@@ -15467,18 +15421,6 @@ chat.openapi(completions, async (c) => {
 					forwardedServiceTier,
 					res?.ok ?? false,
 				);
-			if (modelChain && res?.ok && res.body) {
-				const reader = res.body.getReader();
-				let first = await readBodyWithClientAbort(reader.read());
-				while (!first.done && !first.value.byteLength) {
-					first = await readBodyWithClientAbort(reader.read());
-				}
-				res = replayProviderResponse(
-					res,
-					reader,
-					first.done ? [] : [first.value],
-				);
-			}
 		} catch (error) {
 			// Check for timeout error first (AbortSignal.timeout throws TimeoutError)
 			if (isTimeoutError(error)) {
@@ -15520,18 +15462,55 @@ chat.openapi(completions, async (c) => {
 			// Extract plugin IDs for logging (non-streaming fetch error)
 			const nonStreamingFetchErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-			const {
-				sameProviderRetryContext,
-				nextProviderContext,
-				willRetrySameKey,
-				willRetryRequest,
-			} = await planPreOutputRetry(
-				{ type: "network_error", status: 0, fetchError },
-				stream,
-				retryAttempt,
-				sameKeyRetryCount,
-				failedProviderIds,
-			);
+			// Check if we should retry before logging so we can mark the log as retried
+			let sameProviderRetryContext: Awaited<
+				ReturnType<typeof resolveProviderContext>
+			> | null = null;
+			if (isRetryableErrorType("network_error")) {
+				rememberFailedKey(usedProvider, usedRegion, {
+					envVarName,
+					configIndex,
+					providerKeyId: providerKey?.id ?? managedKey?.id,
+				});
+				sameProviderRetryContext =
+					await tryResolveAlternateKeyForCurrentProvider(stream);
+			}
+
+			const willRetryFetchNonStreaming = shouldRetryRequest({
+				requestedProvider,
+				noFallback,
+				providerPinned: isProviderPinned(),
+				errorType: "network_error",
+				retryCount: retryAttempt,
+				remainingProviders:
+					(routingMetadata?.providerScores.length ?? 0) -
+					failedProviderIds.size -
+					1,
+				usedProvider,
+				maxRetries: routingCfg.retry.maxRetries,
+			});
+			const willRetrySameProvider = sameProviderRetryContext !== null;
+			const willRetrySameKey =
+				!willRetrySameProvider &&
+				!willRetryFetchNonStreaming &&
+				shouldRetrySameKey({
+					usedProvider,
+					providerPinned: sessionStickyEnabled || isProviderPinned(),
+					errorType: "network_error",
+					statusCode: 0,
+					envVarName,
+					envKeyCount: getEnvKeyCount(envVarName),
+					hasOtherProvider: (routingMetadata?.providerScores ?? []).some(
+						(s) => s.providerId !== usedProvider,
+					),
+					retryCount: sameKeyRetryCount,
+					maxRetries: getSameKeyMaxRetries(),
+				}) &&
+				// Same-key retries re-hit the provider, so consume a rate-limit
+				// slot like fallback retries do and skip the retry when limited.
+				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
+			const willRetryRequest =
+				willRetrySameProvider || willRetryFetchNonStreaming || willRetrySameKey;
 
 			const attemptLogId = recordFailedAttempt(
 				routingAttempts,
@@ -15637,7 +15616,7 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 
-			if (sameProviderRetryContext) {
+			if (willRetrySameProvider && sameProviderRetryContext) {
 				await applyResolvedProviderContext(sameProviderRetryContext);
 				retryAttempt--;
 				continue;
@@ -15650,17 +15629,9 @@ chat.openapi(completions, async (c) => {
 				continue;
 			}
 
-			if (nextProviderContext === "exhausted") {
-				res = undefined;
-				break;
-			}
-			if (nextProviderContext) {
-				await applyResolvedProviderContext(nextProviderContext);
+			if (willRetryFetchNonStreaming) {
+				failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 				continue;
-			}
-
-			if (modelChain) {
-				modelChain.advance = willRetryRequest;
 			}
 
 			// Return error response - use 504 for timeouts, 502 for other connection failures
@@ -15764,18 +15735,71 @@ chat.openapi(completions, async (c) => {
 			// Extract plugin IDs for logging
 			const providerErrorPluginIds = plugins?.map((p) => p.id) ?? [];
 
-			const {
-				sameProviderRetryContext,
-				nextProviderContext,
-				willRetrySameKey,
-				willRetryRequest,
-			} = await planPreOutputRetry(
-				{ type: finishReason, status: res.status, text: errorResponseText },
+			let sameProviderRetryContext: Awaited<
+				ReturnType<typeof resolveProviderContext>
+			> | null = await tryResolveStandardTierRetryContext(
+				errorResponseText,
 				stream,
-				retryAttempt,
-				sameKeyRetryCount,
-				failedProviderIds,
 			);
+			if (
+				!sameProviderRetryContext &&
+				shouldRetryAlternateKey(finishReason, res.status, errorResponseText)
+			) {
+				rememberFailedKey(usedProvider, usedRegion, {
+					envVarName,
+					configIndex,
+					providerKeyId: providerKey?.id ?? managedKey?.id,
+				});
+				sameProviderRetryContext =
+					await tryResolveAlternateKeyForCurrentProvider(stream);
+			}
+			sameProviderRetryContext ??=
+				await tryResolveRetryWithoutEncryptedReasoning(
+					stream,
+					errorResponseText,
+				);
+			sameProviderRetryContext ??=
+				await tryResolveRetryWithoutAnthropicThinking(
+					stream,
+					errorResponseText,
+				);
+
+			// Check if we should retry before logging so we can mark the log as retried
+			const willRetryHttpNonStreaming = shouldRetryRequest({
+				requestedProvider,
+				noFallback,
+				providerPinned: isProviderPinned(),
+				errorType: finishReason,
+				retryCount: retryAttempt,
+				remainingProviders:
+					(routingMetadata?.providerScores.length ?? 0) -
+					failedProviderIds.size -
+					1,
+				usedProvider,
+				maxRetries: routingCfg.retry.maxRetries,
+			});
+			const willRetrySameProvider = sameProviderRetryContext !== null;
+			const willRetrySameKey =
+				!willRetrySameProvider &&
+				!willRetryHttpNonStreaming &&
+				shouldRetrySameKey({
+					usedProvider,
+					providerPinned: sessionStickyEnabled || isProviderPinned(),
+					errorType: finishReason,
+					statusCode: res.status,
+					envVarName,
+					envKeyCount: getEnvKeyCount(envVarName),
+					hasOtherProvider: (routingMetadata?.providerScores ?? []).some(
+						(s) => s.providerId !== usedProvider,
+					),
+					retryCount: sameKeyRetryCount,
+					maxRetries: getSameKeyMaxRetries(),
+				}) &&
+				// Same-key retries re-hit the provider, so consume a rate-limit
+				// slot like fallback retries do and skip the retry when limited.
+				!(await consumeProviderRateLimit(usedProvider, false)).rateLimited;
+			const willRetryRequest =
+				willRetrySameProvider || willRetryHttpNonStreaming || willRetrySameKey;
 
 			const attemptLogId = recordFailedAttempt(
 				routingAttempts,
@@ -15948,7 +15972,7 @@ chat.openapi(completions, async (c) => {
 				);
 			}
 
-			if (sameProviderRetryContext) {
+			if (willRetrySameProvider && sameProviderRetryContext) {
 				await applyResolvedProviderContext(sameProviderRetryContext);
 				retryAttempt--;
 				continue;
@@ -15961,16 +15985,9 @@ chat.openapi(completions, async (c) => {
 				continue;
 			}
 
-			if (nextProviderContext === "exhausted") {
-				break;
-			}
-			if (nextProviderContext) {
-				await applyResolvedProviderContext(nextProviderContext);
+			if (willRetryHttpNonStreaming) {
+				failedProviderIds.add(providerRetryKey(usedProvider, usedRegion));
 				continue;
-			}
-
-			if (modelChain) {
-				modelChain.advance = willRetryRequest;
 			}
 
 			// For content_filter, return a proper completion response (not an error)
