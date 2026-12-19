@@ -16,11 +16,22 @@ import type { Context } from "hono";
 
 const MAX_CHAIN_ATTEMPTS = 24;
 
+// Checked before every upstream dispatch of a hop: credential, provider and
+// model attempts share one budget.
+export function chainAttemptBudgetSpent(hop: ModelChainHop) {
+	if (hop.attempts.length < MAX_CHAIN_ATTEMPTS) {
+		return false;
+	}
+	hop.denied = true;
+	return true;
+}
+
 export interface ModelChainHop {
 	fallback: boolean;
 	hasNext: boolean;
 	advance: boolean;
-	// Set when an admission check (rate limit, IAM, spend) refused a retry.
+	// Set when an admission check (rate limit, IAM, spend) refused a retry or
+	// the attempt budget ran out; the chain then stops at this model.
 	denied: boolean;
 	attempts: RoutingAttempt[];
 	finalLogId: string;

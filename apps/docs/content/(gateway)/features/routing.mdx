@@ -670,11 +670,12 @@ The chain stops, and the last model's error is returned, when:
 - the error is a client error, an access or IAM denial, a content block, a rate
   limit (including `429`), an exhausted budget or a client disconnect;
 - a provider or key rate limit refused a retry, or a provider cap applies to the
-  model (a chain never takes the pinned-provider exemption);
+  model (fallback models never take the pinned-provider exemption);
 - `X-No-Fallback: true` is set, or the conversation replays provider-bound
   reasoning (OpenAI encrypted reasoning, Gemini thought signatures);
 - streaming output has started (a stream is never restarted on another model);
-- 24 upstream attempts have been made, or the gateway deadline passed.
+- 24 upstream attempts (credentials, providers and models together) have been
+  made, or the gateway deadline passed.
 
 The session ID stays the same, but provider pins are scoped to each model. The
 serving model's pricing applies; check `metadata.used_model`,
