@@ -143,6 +143,7 @@ describe("account deletion cancels subscriptions", () => {
 				invoice_now: false,
 				prorate: false,
 			},
+			{ timeout: 20_000, maxNetworkRetries: 0 },
 		);
 	});
 
