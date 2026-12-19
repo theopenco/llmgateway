@@ -11,6 +11,7 @@ import {
 	stripeRoutes,
 } from "./stripe.js";
 import { createTestUser, deleteAll } from "./testing.js";
+import { buildInvoiceDataForTransaction } from "./utils/invoice.js";
 
 import type * as PaymentsModule from "./routes/payments.js";
 import type * as DiscordModule from "./utils/discord.js";
@@ -627,8 +628,56 @@ describe("credit top-up refund status", () => {
 					where: { type: { eq: "adjustment" } },
 				});
 				expect(adjustments).toHaveLength(1);
+				// Only the rows the refund wrote were marked failed.
+				const failed = await db.query.transaction.findMany({
+					where: { status: { eq: "failed" } },
+				});
+				expect(failed.map((t) => t.type).sort()).toEqual(
+					endUserOnly
+						? []
+						: ["end_user_bonus", "end_user_refund", "end_user_topup"],
+				);
 			},
 		);
+
+		test("the margin claw-back's credit note shows the original top-up", async () => {
+			await seedWalletTopUp("live");
+			stripeMock.refunds.list.mockResolvedValue(walletRefundList("succeeded"));
+			await handleChargeRefunded(walletChargeRefunded());
+
+			const clawback = await db.query.transaction.findFirst({
+				where: { type: { eq: "end_user_refund" } },
+			});
+			// Resolved the way the invoice route resolves it.
+			const original = clawback?.relatedTransactionId
+				? await db.query.transaction.findFirst({
+						where: { id: { eq: clawback.relatedTransactionId } },
+					})
+				: null;
+			const note = buildInvoiceDataForTransaction(
+				clawback!,
+				{
+					id: ORG_ID,
+					name: "Refund Org",
+					billingEmail: "billing@refund.test",
+					billingCompany: null,
+					billingAddress: null,
+					billingTaxId: null,
+					billingNotes: null,
+				},
+				original,
+			);
+
+			expect(note.documentType).toBe("credit_note");
+			expect(note.originalAmount).toBe(12);
+			expect(note.lineItems).toEqual([
+				{
+					description:
+						"Refund — End-user credit top-up (wallet refund-status-wallet)",
+					amount: -2,
+				},
+			]);
+		});
 
 		test("a live refund.failed never undoes a sandbox wallet reversal", async () => {
 			await seedWalletTopUp("test");
