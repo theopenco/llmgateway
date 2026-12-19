@@ -665,6 +665,7 @@ export const providers: ProviderDefinition[] = [
 	{
 		id: "vertex-anthropic",
 		name: "Vertex AI (Anthropic)",
+		anthropicSafeguards: true,
 		forwardsSafetyIdentifier: true,
 		description:
 			"Access Claude models via Google Cloud Vertex AI with the Anthropic Messages API.",
@@ -1305,6 +1306,7 @@ export const providers: ProviderDefinition[] = [
 	{
 		id: "azure-anthropic",
 		name: "Azure Anthropic",
+		anthropicSafeguards: true,
 		forwardsSafetyIdentifier: true,
 		description:
 			"Anthropic Claude models on Microsoft Foundry via the Anthropic Messages API",

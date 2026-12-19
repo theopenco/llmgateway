@@ -16,6 +16,7 @@ import { logGatewayClientError } from "@/lib/client-error-log.js";
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
 import {
 	buildAnthropicErrorBody,
+	extractAnthropicErrorDetails,
 	getAnthropicErrorType,
 } from "@/lib/error-response.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
@@ -367,7 +368,7 @@ const anthropicRequestSchema = z.object({
 		.optional()
 		.openapi({
 			description:
-				"Anthropic server-side safeguard review, sent by Claude Code in auto mode with its paired `anthropic-beta` value. Forwarded to the Anthropic API only; the verdicts come back as `safeguard_results`.",
+				"Anthropic server-side safeguard review, sent by Claude Code in auto mode with its paired `anthropic-beta` value. Forwarded only to Claude on Anthropic, Amazon Bedrock, Google Vertex AI and Microsoft Foundry; the verdicts come back as `safeguard_results`.",
 		}),
 });
 
@@ -1432,6 +1433,10 @@ anthropic.openapi(messages, async (c) => {
 			typeof parsedError.error.message === "string"
 				? parsedError.error.message
 				: errorData || response.statusText;
+		// Anthropic's machine-readable error detail, kept as-is. Claude Code reads
+		// `error.details.error_code` (e.g. `auto_mode_gateway_check_retired` once
+		// the API stops accepting its fallback auto mode classifier requests).
+		const innerDetails = extractAnthropicErrorDetails(parsedError);
 
 		// Keep safeguard preflight rejections as HTTP 400s, including for
 		// streaming clients: no successful stream without the requested review.
@@ -1446,6 +1451,7 @@ anthropic.openapi(messages, async (c) => {
 				error: {
 					type: getAnthropicErrorType(response.status),
 					message: innerMessage,
+					...(innerDetails && { details: innerDetails }),
 				},
 			});
 			return streamSSE(c, async (stream) => {
@@ -1464,6 +1470,7 @@ anthropic.openapi(messages, async (c) => {
 			buildAnthropicErrorBody({
 				message: innerMessage,
 				status: response.status,
+				details: innerDetails,
 			}),
 			response.status as 400 | 401 | 402 | 403 | 404 | 429 | 500,
 		);

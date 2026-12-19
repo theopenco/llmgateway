@@ -203,11 +203,28 @@ Send every tool definition on every request, including the deferred ones — Ant
 
 ### Auto Mode Safeguard Review
 
-In [auto mode](https://code.claude.com/docs/en/permission-modes#server-side-classifier-review), Claude Code asks Anthropic to review risky tool calls as part of its normal requests, at no charge: it sends a `safeguards` field with a paired `anthropic-beta` value, and Anthropic returns the verdicts in `safeguard_results` (on the final `message_delta` event when streaming). The gateway forwards both halves to Claude on the Anthropic API or Amazon Bedrock and returns the verdicts unchanged, so Claude Code keeps using the free server-side checks instead of its own billed classifier requests. Run `/status` in Claude Code to confirm: the **Auto mode server** row reads `Enabled`.
+In [auto mode](https://code.claude.com/docs/en/permission-modes#server-side-classifier-review), Claude Code asks Anthropic to review risky tool calls as part of its normal requests, at no charge: it sends a `safeguards` field with a paired `anthropic-beta` value (currently `dangerous-tool-use-2026-09-03`), and the server returns the verdicts in `safeguard_results` (on the final `message_delta` event when streaming, at the top level otherwise). The gateway forwards both halves unchanged, returns the verdicts and the `tool_use` IDs they are keyed by unchanged, and keeps the response streaming event by event, as Anthropic's [gateway guide](https://code.claude.com/docs/en/llm-gateway-protocol#debug-auto-mode-checks) requires.
 
-**Routing requirements.** A nonempty `safeguards` field paired with its dated beta restricts automatic selection and retries to providers that support forwarding server-side review. These are the Anthropic API and Claude models on Amazon Bedrock. An incompatible saved session pin is replaced; an explicitly requested incompatible provider, or automatic selection with no compatible provider, returns HTTP `400`, including for streaming requests. A beta header alone does not restrict routing.
+From February 16, 2027, these server-side checks are the only way auto mode works: Claude Code stops sending its own classifier requests, so a session whose checks don't arrive asks for manual approval instead, and scripted runs can fail.
 
-Upstream availability still depends on the model, credentials, and rollout. If the provider returns no available verdict, Claude Code can fall back to its own billed classifier requests. To use another provider deliberately, set `CLAUDE_CODE_AUTO_MODE_SERVER=0` before starting Claude Code; its client-side classifier requests are billed normally.
+To confirm a session, start `claude --permission-mode auto` through the gateway, check the **Auto mode server** row in `/status`, ask Claude to run a shell command, and check the row again. It should read `Enabled` both times.
+
+**Where it works.** The review runs on Claude models served by these providers, on both streaming and non-streaming requests:
+
+| Provider                              | Route                                                                              |
+| ------------------------------------- | ---------------------------------------------------------------------------------- |
+| Anthropic                             | Messages API                                                                       |
+| Amazon Bedrock                        | Anthropic Messages API, and the Converse API for the few Claude models still on it |
+| Google Vertex AI (`vertex-anthropic`) | `rawPredict` / `streamRawPredict`                                                  |
+| Microsoft Foundry (`azure-anthropic`) | Anthropic Messages API                                                             |
+
+Anthropic's guide documents Bedrock's InvokeModel and Mantle routes and not Converse, so prefer Bedrock models on its Messages API.
+
+**Routing requirements.** A nonempty `safeguards` field paired with its dated beta restricts automatic selection and retries to those providers. Non-Claude models and custom providers can't run the review. An incompatible saved session pin is replaced; an explicitly requested incompatible provider, or automatic selection with no compatible provider, returns HTTP `400`, including for streaming requests. A beta header alone does not restrict routing.
+
+**Errors.** Upstream error bodies keep Anthropic's `error.details`. When the API stops accepting Claude Code's fallback classifier requests for an organization, the gateway returns its `400` (the `error` event when streaming) with `error.details.error_code: "auto_mode_gateway_check_retired"`, which Claude Code reads. Requests whose `metadata.user_id` carries Claude Code's `fallback_check` key are accepted like any other.
+
+Upstream availability still depends on the model, credentials, and rollout. Before February 16, 2027, Claude Code can fall back to its own billed classifier requests when no verdict comes back, and `CLAUDE_CODE_AUTO_MODE_SERVER=0` opts out of the server-side review to allow other providers. After that date the variable no longer brings back client-side classifier requests.
 
 ### Gateway Response Cache
 
