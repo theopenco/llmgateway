@@ -116,6 +116,39 @@ describe("compaction round trip", () => {
 		});
 	});
 
+	it("carries the prompt's cache writes and audio in the compaction usage", () => {
+		const compacted = convertChatResponseToCompaction(
+			{
+				choices: [{ message: { content: "Summary." } }],
+				usage: {
+					prompt_tokens: 60000,
+					completion_tokens: 500,
+					total_tokens: 60500,
+					prompt_tokens_details: {
+						cached_tokens: 0,
+						cache_write_tokens: 50000,
+						cache_creation: {
+							ephemeral_5m_input_tokens: 50000,
+							ephemeral_1h_input_tokens: 0,
+						},
+					},
+				},
+			},
+			history,
+			"resp_compact_usage",
+			1_700_000_000,
+		);
+
+		expect(compacted.usage.input_tokens_details).toEqual({
+			cached_tokens: 0,
+			cache_write_tokens: 50000,
+			cache_creation: {
+				ephemeral_5m_input_tokens: 50000,
+				ephemeral_1h_input_tokens: 0,
+			},
+		});
+	});
+
 	it("skips compaction items the gateway did not create", () => {
 		const messages = convertResponsesInputToMessages([
 			{
