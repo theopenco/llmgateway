@@ -2865,3 +2865,102 @@ describe("streaming tool call argument deltas", () => {
 		]);
 	});
 });
+
+describe("Responses usage carries the prompt's cache writes and audio", () => {
+	const promptTokensDetails = {
+		cached_tokens: 2000,
+		cache_write_tokens: 6000,
+		cache_creation_tokens: 6000,
+		cache_creation: {
+			ephemeral_5m_input_tokens: 4000,
+			ephemeral_1h_input_tokens: 2000,
+		},
+		audio_tokens: 1500,
+	};
+	const expected = {
+		cached_tokens: 2000,
+		cache_write_tokens: 6000,
+		cache_creation: {
+			ephemeral_5m_input_tokens: 4000,
+			ephemeral_1h_input_tokens: 2000,
+		},
+		audio_tokens: 1500,
+	};
+
+	it("passes them through on a non-streaming reply", () => {
+		const result = convertChatResponseToResponses(
+			{
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: "Hi" },
+						finish_reason: "stop",
+					},
+				],
+				usage: {
+					prompt_tokens: 10000,
+					completion_tokens: 100,
+					total_tokens: 10100,
+					prompt_tokens_details: promptTokensDetails,
+				},
+			},
+			"anthropic/claude-sonnet-4-5",
+		);
+
+		expect(result.usage!.input_tokens_details).toEqual(expected);
+	});
+
+	it("passes them through on the completed event of a stream", () => {
+		const state = createStreamingState(
+			"claude-sonnet-4-5",
+			"resp_usage_details",
+		);
+		processStreamChunk({ choices: [{ delta: { content: "Hi" } }] }, state);
+		processStreamChunk(
+			{
+				choices: [{ delta: {}, finish_reason: "stop" }],
+				usage: {
+					prompt_tokens: 10000,
+					completion_tokens: 100,
+					total_tokens: 10100,
+					prompt_tokens_details: promptTokensDetails,
+				},
+			},
+			state,
+		);
+		const completed = createCompletionEvents(state).find(
+			(e) => e.event === "response.completed",
+		)!;
+
+		expect(
+			JSON.parse(completed.data).response.usage.input_tokens_details,
+		).toEqual(expected);
+	});
+
+	it("leaves out what the chat usage did not report", () => {
+		const result = convertChatResponseToResponses(
+			{
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: "Hi" },
+						finish_reason: "stop",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 5,
+					total_tokens: 15,
+					prompt_tokens_details: {
+						cached_tokens: 0,
+						cache_write_tokens: 0,
+						audio_tokens: 0,
+					},
+				},
+			},
+			"openai/gpt-4o-mini",
+		);
+
+		expect(result.usage!.input_tokens_details).toEqual({ cached_tokens: 0 });
+	});
+});

@@ -1,5 +1,10 @@
 import { shortid } from "@llmgateway/db";
 
+import {
+	toResponsesInputTokensDetails,
+	type ResponsesInputTokensDetails,
+} from "./input-tokens-details.js";
+
 /** Id prefix of compaction items this gateway creates and can decode. */
 export const GATEWAY_COMPACTION_ID_PREFIX = "cmp_gw_";
 
@@ -7,7 +12,16 @@ interface ChatCompletionUsage {
 	prompt_tokens?: number;
 	completion_tokens?: number;
 	total_tokens?: number;
-	prompt_tokens_details?: { cached_tokens?: number };
+	prompt_tokens_details?: {
+		cached_tokens?: number;
+		cache_write_tokens?: number;
+		cache_creation_tokens?: number;
+		cache_creation?: {
+			ephemeral_5m_input_tokens?: number;
+			ephemeral_1h_input_tokens?: number;
+		};
+		audio_tokens?: number;
+	};
 	completion_tokens_details?: { reasoning_tokens?: number };
 	cost?: number;
 	cost_details?: Record<string, unknown>;
@@ -30,7 +44,7 @@ export interface CompactionUsage {
 	input_tokens: number;
 	output_tokens: number;
 	total_tokens: number;
-	input_tokens_details: { cached_tokens: number };
+	input_tokens_details: ResponsesInputTokensDetails;
 	output_tokens_details: { reasoning_tokens: number };
 	/** What the request was billed, the same figure as chat's `usage.cost`. */
 	cost?: number;
@@ -194,9 +208,9 @@ export function convertChatResponseToCompaction(
 		input_tokens: chat.usage?.prompt_tokens ?? 0,
 		output_tokens: chat.usage?.completion_tokens ?? 0,
 		total_tokens: chat.usage?.total_tokens ?? 0,
-		input_tokens_details: {
-			cached_tokens: chat.usage?.prompt_tokens_details?.cached_tokens ?? 0,
-		},
+		input_tokens_details: toResponsesInputTokensDetails(
+			chat.usage?.prompt_tokens_details,
+		),
 		output_tokens_details: {
 			reasoning_tokens:
 				chat.usage?.completion_tokens_details?.reasoning_tokens ?? 0,

@@ -9,6 +9,10 @@ import {
 	stripEncryptedReasoningContent,
 	webSearchSourceUrls,
 } from "./convert-chat-to-responses.js";
+import {
+	toResponsesInputTokensDetails,
+	type ResponsesInputTokensDetails,
+} from "./input-tokens-details.js";
 import { toResponsesToolCallItem } from "./tool-registry.js";
 
 import type { ResponsesEchoRequest } from "./convert-chat-to-responses.js";
@@ -106,7 +110,7 @@ interface StreamingState {
 		input_tokens: number;
 		output_tokens: number;
 		total_tokens: number;
-		input_tokens_details?: { cached_tokens: number };
+		input_tokens_details?: ResponsesInputTokensDetails;
 		output_tokens_details?: { reasoning_tokens: number };
 		cost?: number;
 		cost_details?: {
@@ -179,8 +183,8 @@ function buildResponsePayload(
 		input_tokens: state.usage.input_tokens,
 		output_tokens: state.usage.output_tokens,
 		total_tokens: state.usage.total_tokens,
-		input_tokens_details: {
-			cached_tokens: state.usage.input_tokens_details?.cached_tokens ?? 0,
+		input_tokens_details: state.usage.input_tokens_details ?? {
+			cached_tokens: 0,
 		},
 		output_tokens_details: {
 			reasoning_tokens:
@@ -1172,10 +1176,8 @@ function applyChunkUsage(state: StreamingState, rawUsage: unknown): void {
 		(usage.total_tokens as number) ?? state.usage.total_tokens;
 	const ptd = usage.prompt_tokens_details as
 		Record<string, unknown> | undefined;
-	if (ptd?.cached_tokens !== undefined) {
-		state.usage.input_tokens_details = {
-			cached_tokens: ptd.cached_tokens as number,
-		};
+	if (ptd !== undefined) {
+		state.usage.input_tokens_details = toResponsesInputTokensDetails(ptd);
 	}
 	const ctd = usage.completion_tokens_details as
 		Record<string, unknown> | undefined;
