@@ -175,6 +175,40 @@ describe.each(["llmgateway-cli", "llmgateway-lounge-ios"])(
 			});
 		});
 
+		test("rejects a client-supplied user_id instead of pre-binding the code", async () => {
+			for (const user_id of ["unknown-user", userId]) {
+				const response = await request("/device/code", {
+					client_id: clientId,
+					user_id,
+				});
+				expect(response.status).toBe(400);
+				expect(await response.json()).toMatchObject({
+					error: "invalid_request",
+				});
+			}
+			const form = await apiAuth.handler(
+				new Request(`${apiUrl}/auth/device/code`, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/x-www-form-urlencoded",
+						Origin: uiUrl,
+					},
+					body: new URLSearchParams([
+						["client_id", clientId],
+						["user_id", ""],
+						["user_id", userId],
+					]).toString(),
+				}),
+			);
+			expect(form.status).toBe(400);
+			expect(await db.query.deviceCode.findMany()).toHaveLength(0);
+			// An empty user_id is treated as omitted (RFC 8628 section 3.1).
+			expect(
+				(await request("/device/code", { client_id: clientId, user_id: "" }))
+					.status,
+			).toBe(200);
+		});
+
 		test("cannot redeem another allowed client's code", async () => {
 			const code = await start();
 			await approve(code.user_code);
