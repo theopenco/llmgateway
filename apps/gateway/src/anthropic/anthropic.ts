@@ -1589,6 +1589,7 @@ anthropic.openapi(messages, async (c) => {
 				let currentTextBlockIndex: number | null = null;
 				let currentThinkingBlockIndex: number | null = null;
 				const toolCallBlockIndex = new Map<number, number>();
+				const toolCallUpstreamId = new Map<number, string>();
 				// Tool calls seen before their name arrived; a tool_use block
 				// cannot start with an empty name.
 				const pendingToolCalls = new Map<
@@ -1602,7 +1603,6 @@ anthropic.openapi(messages, async (c) => {
 				// Anthropic's server-side safeguard verdicts, re-emitted on the
 				// final message_delta where Claude Code reads them.
 				let safeguardResults: unknown;
-				let contentBlockStopsSent = false;
 				let messageDeltaSent = false;
 
 				const extractUsage = (chunk: any) => {
@@ -1687,15 +1687,14 @@ anthropic.openapi(messages, async (c) => {
 					return index;
 				};
 
+				// Stops every open block. Runs again at stream end, so a block
+				// started after an earlier flush still gets its stop, once.
 				const sendContentBlockStops = async () => {
-					if (contentBlockStopsSent) {
-						return;
-					}
-					contentBlockStopsSent = true;
 					for (let i = 0; i < contentBlocks.length; i++) {
 						if (contentBlocks[i].stopped) {
 							continue;
 						}
+						contentBlocks[i].stopped = true;
 						await stream.writeSSE({
 							data: JSON.stringify({
 								type: "content_block_stop",
@@ -2207,9 +2206,28 @@ anthropic.openapi(messages, async (c) => {
 										}
 
 										let blockIndex = toolCallBlockIndex.get(toolCall.index);
+										// Some upstreams reuse an index for another call,
+										// announced by a new id and its function name. A call still
+										// waiting for its name keeps its buffer and takes the new id.
+										const upstreamId = toolCallUpstreamId.get(toolCall.index);
+										const reusesIndex =
+											blockIndex !== undefined &&
+											!!toolCall.id &&
+											!!toolCall.function?.name &&
+											!!upstreamId &&
+											toolCall.id !== upstreamId;
+										if (
+											toolCall.id &&
+											(reusesIndex || blockIndex === undefined || !upstreamId)
+										) {
+											toolCallUpstreamId.set(toolCall.index, toolCall.id);
+										}
+
 										let argumentsDelta = toolCall.function?.arguments ?? "";
-										if (blockIndex === undefined) {
-											const pending = pendingToolCalls.get(toolCall.index) ?? {
+										if (blockIndex === undefined || reusesIndex) {
+											const pending = (reusesIndex
+												? undefined
+												: pendingToolCalls.get(toolCall.index)) ?? {
 												id: `tool_${toolCall.index}`,
 												name: "",
 												input: "",
@@ -2223,6 +2241,22 @@ anthropic.openapi(messages, async (c) => {
 											}
 											pendingToolCalls.delete(toolCall.index);
 											argumentsDelta = pending.input;
+
+											// Close the call this index belonged to, so clients that
+											// track the open block see it end before the next starts.
+											if (
+												blockIndex !== undefined &&
+												!contentBlocks[blockIndex].stopped
+											) {
+												contentBlocks[blockIndex].stopped = true;
+												await stream.writeSSE({
+													data: JSON.stringify({
+														type: "content_block_stop",
+														index: blockIndex,
+													}),
+													event: "content_block_stop",
+												});
+											}
 
 											blockIndex = contentBlocks.length;
 											toolCallBlockIndex.set(toolCall.index, blockIndex);
