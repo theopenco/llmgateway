@@ -480,6 +480,27 @@ describe("assertSpendHold admission", () => {
 		expect(redisClient.eval).not.toHaveBeenCalled();
 	});
 
+	it("fails open without a reservation when the tier lookup is slow", async () => {
+		vi.useFakeTimers();
+		const scope = makeScope(0);
+		scope.resolveTier = vi.fn(
+			async () => await new Promise<ReturnType<typeof tier>>(() => {}),
+		);
+		const estimate = vi.fn(async () => 1);
+		const pending = runInInflightScope(
+			scope,
+			async () =>
+				await assertSpendHold(
+					{ header: vi.fn() },
+					{ org, availableCreditsUsd: 20, estimate },
+				),
+		);
+		await vi.advanceTimersByTimeAsync(300);
+		await expect(pending).resolves.toBeUndefined();
+		expect(estimate).not.toHaveBeenCalled();
+		expect(redisClient.eval).not.toHaveBeenCalled();
+	});
+
 	it("fails open without a reservation when the estimate is slow", async () => {
 		vi.useFakeTimers();
 		const c = { header: vi.fn() };

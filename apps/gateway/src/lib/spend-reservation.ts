@@ -79,8 +79,8 @@ const MICROS_PER_USD = 1_000_000;
 export const UNKNOWN_MAX_OUTPUT_TOKENS = 32_768;
 
 /**
- * Give up on the cost estimate, and separately on the reservation round trip,
- * after this long and fail open.
+ * Give up on the tier lookup, the cost estimate and the reservation round
+ * trip, each after this long, and fail open.
  */
 const RESERVE_TIMEOUT_MS = 250;
 
@@ -656,7 +656,12 @@ export async function assertSpendHold(
 	let result: SpendHoldResult;
 	let estimateUsd: number | null;
 	try {
-		const tier = await resolveTier();
+		// Earlier gates may not have resolved the tier yet; bound it like the rest.
+		const tier = await withTimeout(
+			resolveTier(),
+			RESERVE_TIMEOUT_MS,
+			"tier lookup",
+		);
 		if (tier.tier > getSpendHoldMaxTier()) {
 			return;
 		}
