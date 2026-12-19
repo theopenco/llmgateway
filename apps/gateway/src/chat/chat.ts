@@ -1880,6 +1880,13 @@ const completionsRouteBodySchema = completionsRequestSchema
 			message:
 				"model (or models) and messages are required unless prompt is set or model references a prompt",
 		},
+	)
+	// Each fallback hop replaces `model`, which would drop the prompt it names.
+	.refine(
+		(body) =>
+			body.models === undefined ||
+			parsePromptModelReference(body.model) === undefined,
+		{ message: "models cannot be combined with a prompt model; use prompt" },
 	);
 
 const completions = createRoute({

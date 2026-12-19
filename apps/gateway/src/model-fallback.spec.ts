@@ -186,9 +186,11 @@ describe("ordered model fallback (models)", () => {
 		{ name: "empty", models: [] },
 		{ name: "empty id", models: [""] },
 		{ name: "more than three", models: [FIRST, SECOND, FIRST, SECOND] },
-	])("rejects invalid models ($name) with 400", async ({ models }) => {
+		{ name: "prompt model", models: [SECOND], model: "@prompt/greeting" },
+	])("rejects invalid models ($name) with 400", async (body) => {
 		const calls = mockUpstream({});
-		const res = await send({ models }, "mf-invalid");
+		const { name: _name, ...fields } = body;
+		const res = await send(fields, "mf-invalid");
 
 		expect(res.status).toBe(400);
 		expect(calls).toEqual([]);
