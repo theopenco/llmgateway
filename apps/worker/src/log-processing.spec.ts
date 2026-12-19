@@ -10,6 +10,7 @@ import {
 	test,
 } from "vitest";
 
+import { CREDIT_CHANGES_CHANNEL, redisClient } from "@llmgateway/cache";
 import {
 	cdb,
 	eq,
@@ -206,6 +207,22 @@ describe("Log Processing", () => {
 			expect(Number(updatedOrg!.credits)).toBe(initialCredits - 0.01);
 		});
 
+		async function processWithChanges(expected: string[]) {
+			const subscriber = redisClient.duplicate({ enableAutoPipelining: false });
+			try {
+				const changes: string[][] = [];
+				subscriber.on("message", (_, payload) =>
+					changes.push(JSON.parse(payload)),
+				);
+				await subscriber.subscribe(CREDIT_CHANGES_CHANNEL);
+				await batchProcessLogs();
+				expect(await batchProcessLogs()).toBe(0);
+				await expect.poll(() => changes).toEqual([expected]);
+			} finally {
+				subscriber.disconnect();
+			}
+		}
+
 		describe("referral earnings", () => {
 			const referrerId = () => `${testOrg.id}-referrer`;
 
@@ -283,7 +300,7 @@ describe("Log Processing", () => {
 				await seedReferral({ paidTopUp: "100" });
 				await insertCostLog(1);
 
-				await batchProcessLogs();
+				await processWithChanges([testOrg.id, referrerId()]);
 
 				expect(await referrerEarnings()).toEqual({
 					credits: 0.01,
@@ -313,7 +330,7 @@ describe("Log Processing", () => {
 				await seedReferral({ paidTopUp: "100", referrerStatus: "deleted" });
 				await insertCostLog(1);
 
-				await batchProcessLogs();
+				await processWithChanges([testOrg.id]);
 
 				expect(await referrerEarnings()).toEqual({ credits: 0, earnings: 0 });
 			});
@@ -396,7 +413,7 @@ describe("Log Processing", () => {
 				mode: "credits",
 			});
 
-			await batchProcessLogs();
+			await processWithChanges([testOrg.id]);
 
 			// The debit goes through the uncached client, so without the
 			// worker's eviction this read would serve the stale 100.00 for the

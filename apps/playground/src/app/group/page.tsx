@@ -165,6 +165,7 @@ export default async function GroupPage({
 				<LastUsedProjectTracker
 					orgId={selectedOrganization.id}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization.kind === "default"}
 				/>
 			) : null}
 			<GroupChatClient

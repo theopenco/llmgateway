@@ -14,6 +14,8 @@ import {
 	type LucideIcon,
 } from "lucide-react";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import {
 	EU_ENDPOINT_BASE_URL,
 	EU_ENDPOINT_CLAIM,
@@ -170,8 +172,7 @@ export const features: FeatureDefinition[] = [
 		slug: "unified-api-interface",
 		title: "Unified API Interface",
 		subtitle: "One API for all LLM providers",
-		description:
-			"Compatible with the OpenAI API format — migrate by changing the base URL, keep your SDK, and reach 200+ models across 40+ providers with no code changes.",
+		description: `Keep your OpenAI-compatible SDK and connect to ${MARKETING_STATS.models} models across ${MARKETING_STATS.providers} providers with one base URL and key.`,
 		longDescription:
 			"LLM Gateway provides a unified API interface that's fully compatible with the OpenAI API format. This means you can easily migrate from OpenAI to any other provider without changing your code. Simply update the base URL and API key, and you're ready to go.",
 		icon: Plug,
@@ -231,10 +232,9 @@ export const features: FeatureDefinition[] = [
 		id: "multi-provider",
 		slug: "multi-provider-support",
 		title: "Multi-Provider Support",
-		subtitle: "Access 40+ LLM providers through one gateway",
+		subtitle: `Access ${MARKETING_STATS.providers} LLM providers through one gateway`,
 		description: "Connect to various LLM providers through a single gateway.",
-		longDescription:
-			"LLM Gateway supports 40+ LLM providers, including OpenAI, Anthropic, Google, AWS Bedrock, Azure, and many more. Access cutting-edge models from multiple providers without managing separate integrations.",
+		longDescription: `LLM Gateway connects you to ${MARKETING_STATS.providers} providers without a separate integration for each one. Check the directory for current model availability and prices.`,
 		icon: Layers,
 		category: "routing",
 		visual: {
@@ -248,17 +248,17 @@ export const features: FeatureDefinition[] = [
 				{ label: "AWS Bedrock", status: "active" },
 				{ label: "Azure", status: "active" },
 			],
-			caption: "40+ providers behind one key",
+			caption: `${MARKETING_STATS.providers} providers behind one key`,
 		},
 		demoComponent: "multi-provider",
 		benefits: [
 			{
-				title: "40+ Providers",
+				title: `${MARKETING_STATS.providers} Providers`,
 				description:
 					"OpenAI, Anthropic, Google, Together AI, Groq, xAI, and more",
 			},
 			{
-				title: "200+ Models",
+				title: `${MARKETING_STATS.models} Models`,
 				description: "Access to the latest and greatest AI models",
 			},
 			{

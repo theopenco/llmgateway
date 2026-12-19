@@ -41,6 +41,8 @@ const RESET_TABLES = [
 	tables.contentFilterHourlyModelStats,
 	tables.contentFilterHourlyStats,
 	tables.contentFilterFlaggedPayload,
+	tables.childSafetyReviewHit,
+	tables.childSafetyReviewCase,
 	tables.systemSetting,
 	// Routing reads uptime/latency from a 60-minute history window, so metric
 	// rows a test seeds (e.g. a 0%-uptime provider) must not leak into later
@@ -272,6 +274,12 @@ export function createGatewayApiTestHarness() {
 			await db
 				.update(tables.organization)
 				.set({ contentFilterLogOnly })
+				.where(eq(tables.organization.id, TEST_ORGANIZATION_ID));
+		},
+		async setContentFilterExempt(contentFilterExempt: boolean) {
+			await db
+				.update(tables.organization)
+				.set({ contentFilterExempt })
 				.where(eq(tables.organization.id, TEST_ORGANIZATION_ID));
 		},
 		// The gateway pins this row in cache for a minute, so clear it after

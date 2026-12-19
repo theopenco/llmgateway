@@ -102,6 +102,40 @@ export const gatewayRequestsShedTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
+// In-flight spend holds (apps/gateway/src/lib/spend-reservation.ts). result is
+// admitted, rejected, shadow_rejected (shadow mode would have rejected),
+// fail_open (Redis error or timeout) or skipped (unpriced model); reason is
+// the headroom that did not fit (balance, daily, monthly) or "".
+export const gatewaySpendHoldsTotal = new Counter({
+	name: "gateway_spend_holds_total",
+	help: "In-flight spend hold reservations by result and limiting headroom",
+	labelNames: ["result", "reason"] as const,
+	registers: [metricsRegistry],
+});
+
+// Hold releases: ok, retried (succeeded after a retry), gave_up (left to the
+// lease to expire). A rise in gave_up means holds are lingering for a lease.
+export const gatewaySpendHoldReleasesTotal = new Counter({
+	name: "gateway_spend_hold_releases_total",
+	help: "In-flight spend hold releases by result",
+	labelNames: ["result"] as const,
+	registers: [metricsRegistry],
+});
+
+// Holds dropped because their lease expired without a release: each one is a
+// request whose pod died or whose release and heartbeat both failed.
+export const gatewaySpendHoldsExpiredTotal = new Counter({
+	name: "gateway_spend_holds_expired_total",
+	help: "In-flight spend holds pruned after their lease expired",
+	registers: [metricsRegistry],
+});
+
+export const gatewaySpendHoldsActive = new Gauge({
+	name: "gateway_spend_holds_active",
+	help: "In-flight spend holds this pod currently keeps alive",
+	registers: [metricsRegistry],
+});
+
 // Requests whose client IP could not be read from CLIENT_IP_HEADER. Only
 // in-cluster probes should ever land here, so a rise means a route stopped
 // stamping the header or its name no longer matches the load balancer — the

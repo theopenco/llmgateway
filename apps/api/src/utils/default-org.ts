@@ -1,4 +1,5 @@
 import { isUserHighRisk } from "@/lib/account-risk.js";
+import { assertNotChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { checkReferralAllowed } from "@/lib/referral-eligibility.js";
 
 import { db, tables } from "@llmgateway/db";
@@ -91,6 +92,8 @@ export async function getOrCreateDefaultOrganization(
 	if (existingOrganization) {
 		return existingOrganization;
 	}
+
+	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
 	return await db.transaction(async (tx) => {
 		const currentUserOrganizations = await tx.query.userOrganization.findMany({

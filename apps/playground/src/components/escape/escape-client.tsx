@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { useApi } from "@/lib/fetch-client";
 import {
 	ESCAPE_MODEL_COOKIE,
@@ -289,7 +290,10 @@ export function EscapeClient({
 		try {
 			const response = await fetch("/api/escape/move", {
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
+				headers: {
+					"Content-Type": "application/json",
+					...playgroundProjectHeaders(selectedProject?.id),
+				},
 				body: JSON.stringify({
 					levelId,
 					moves: stateRef.current.moves,
@@ -357,7 +361,14 @@ export function EscapeClient({
 			}
 			refreshCredits();
 		}
-	}, [levelId, model, recordFinishedRun, refreshCredits, startedAt]);
+	}, [
+		levelId,
+		model,
+		recordFinishedRun,
+		refreshCredits,
+		selectedProject?.id,
+		startedAt,
+	]);
 
 	// Auto-run drives itself off state changes rather than a timer loop, so a
 	// pause, a reset, or a finished run stops it immediately.

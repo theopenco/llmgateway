@@ -7,11 +7,7 @@ import { JsonLd } from "@/components/seo/json-ld";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import { socialCardImages } from "@/lib/og";
 import {
-	activeModelCounts,
-	countApiModelsByProvider,
-	customCarrierGridProviders,
-	declaredComplianceByProvider,
-	listedProviders,
+	buildProviderDirectory,
 	uploadedMarksByProvider,
 } from "@/lib/providers-catalog";
 
@@ -29,33 +25,15 @@ function findCountry(code: string) {
 	);
 }
 
-function providersForCountry(code: string) {
-	return listedProviders.filter((provider) => provider.headquarters === code);
-}
-
-function modelCountForProviders(
-	providers: { id: string }[],
-	modelCounts: Record<string, number>,
-): number {
-	return providers.reduce(
-		(sum, provider) =>
-			sum + (modelCounts[provider.id] ?? activeModelCounts[provider.id] ?? 0),
-		0,
-	);
-}
-
 async function loadCountryProviders(code: string) {
 	const [apiProviders, apiModels] = await Promise.all([
 		fetchProviders(),
 		fetchModels(),
 	]);
-	const modelCounts = countApiModelsByProvider(apiModels);
-	const extraProviders = customCarrierGridProviders(apiProviders, modelCounts);
-	const countryProviders = [
-		...providersForCountry(code),
-		...extraProviders.filter((p) => p.headquarters === code),
-	];
-	return { apiProviders, modelCounts, extraProviders, countryProviders };
+	return {
+		...buildProviderDirectory(apiProviders, apiModels, code),
+		uploadedLogos: uploadedMarksByProvider(apiProviders),
+	};
 }
 
 export default async function ProviderCountryPage({
@@ -68,10 +46,11 @@ export default async function ProviderCountryPage({
 		notFound();
 	}
 
-	const { apiProviders, modelCounts, extraProviders, countryProviders } =
-		await loadCountryProviders(country.code);
-	const uploadedLogos = uploadedMarksByProvider(apiProviders);
-	const modelCount = modelCountForProviders(countryProviders, modelCounts);
+	const {
+		providers: countryProviders,
+		modelCount,
+		uploadedLogos,
+	} = await loadCountryProviders(country.code);
 
 	const countryUrl = `https://llmgateway.io/providers/country/${country.code.toLowerCase()}`;
 
@@ -125,14 +104,11 @@ export default async function ProviderCountryPage({
 				<HeroRSC />
 				<ProvidersGrid
 					countryCode={country.code}
-					modelCounts={modelCounts}
+					providers={countryProviders}
+					modelCount={modelCount}
 					uploadedLogos={uploadedLogos}
-					extraProviders={extraProviders}
-					declaredCompliance={declaredComplianceByProvider(apiProviders)}
 					heading={`${country.flag} AI Providers in ${country.name}`}
-					subheading={`Access ${modelCount} models from ${countryProviders.length} AI ${
-						countryProviders.length === 1 ? "provider" : "providers"
-					} headquartered in ${country.name} through our unified API`}
+					subheading={`Access ${modelCount} distinct ${modelCount === 1 ? "model" : "models"} from ${countryProviders.length} AI ${countryProviders.length === 1 ? "provider" : "providers"} headquartered in ${country.name} through our unified API`}
 				/>
 			</main>
 			<Footer />
@@ -156,7 +132,9 @@ export async function generateMetadata({
 		return {};
 	}
 
-	const { countryProviders } = await loadCountryProviders(country.code);
+	const { providers: countryProviders } = await loadCountryProviders(
+		country.code,
+	);
 	const description = `Browse ${countryProviders.length} AI providers headquartered in ${country.name} — access their models through LLM Gateway's OpenAI-compatible API with automatic fallback, caching, and cost analytics.`;
 	const canonical = `/providers/country/${country.code.toLowerCase()}`;
 	const images = socialCardImages(canonical, `AI providers in ${country.name}`);

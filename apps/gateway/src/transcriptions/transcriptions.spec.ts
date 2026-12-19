@@ -234,6 +234,142 @@ describe("transcriptions", () => {
 		},
 	);
 
+	async function seedProviderKey(provider: string, apiKeyId: string) {
+		await db.insert(tables.providerKey).values({
+			id: `provider-key-${provider}-${apiKeyId}`,
+			...encryptProviderKeyForStorage(
+				`${provider}-test-key`,
+				`provider-key-${provider}-${apiKeyId}`,
+				"org-id",
+			),
+			provider,
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+	}
+
+	test.each([
+		{
+			provider: "groq",
+			externalId: "whisper-large-v3-turbo",
+			path: "/v1/audio/transcriptions",
+			duration: 2.5,
+			// Groq bills at least 10 seconds per request at $0.04/hour.
+			expectedCost: (10 / 3600) * 0.04,
+		},
+		{
+			provider: "deepinfra",
+			externalId: "openai/whisper-large-v3-turbo",
+			path: "/audio/transcriptions",
+			duration: 2.5,
+			expectedCost: (2.5 / 3600) * 0.012,
+		},
+	])(
+		"/v1/audio/transcriptions maps Whisper on $provider",
+		async ({ provider, externalId, path, duration, expectedCost }) => {
+			await seedKeys(`real-token-whisper-${provider}`, `token-${provider}`);
+			await seedProviderKey(provider, `token-${provider}`);
+			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					task: "transcribe",
+					language: "en",
+					duration,
+					text: " Hello world.",
+					words: [
+						{ word: " Hello", start: 0.1, end: 0.5 },
+						{ word: " world.", start: 0.6, end: 1.2 },
+					],
+					segments: null,
+				}),
+			);
+			try {
+				const res = await app.request("/v1/audio/transcriptions", {
+					method: "POST",
+					headers: { Authorization: `Bearer real-token-whisper-${provider}` },
+					body: buildForm(`${provider}/whisper-large-v3-turbo`),
+				});
+
+				expect(res.status).toBe(200);
+				expect(await res.json()).toMatchObject({
+					text: "Hello world.",
+					language: "en",
+					duration,
+					words: [
+						{ text: "Hello", start: 0.1, end: 0.5 },
+						{ text: "world.", start: 0.6, end: 1.2 },
+					],
+				});
+
+				const [url, init] = spy.mock.calls[0] ?? [];
+				expect(String(url)).toBe(`${harness.mockServerUrl}${path}`);
+				const sent = init?.body as FormData;
+				expect(sent.get("model")).toBe(externalId);
+				expect(sent.get("response_format")).toBe("verbose_json");
+				expect(sent.get("timestamp_granularities[]")).toBe("word");
+				expect(sent.get("language")).toBe("en");
+				expect(sent.get("file")).toBeInstanceOf(File);
+
+				const logs = await waitForLogs(1);
+				const log = logs.find(
+					(l) => l.usedModel === `${provider}/whisper-large-v3-turbo`,
+				);
+				expect(log?.hasError).toBe(false);
+				expect(Number(log?.cost)).toBeCloseTo(expectedCost, 10);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		{ provider: "groq", field: "diarize", value: "true" },
+		{ provider: "groq", field: "filler_words", value: "true" },
+		{ provider: "groq", field: "keyterm", value: "LLM Gateway" },
+		{ provider: "deepinfra", field: "url", value: "https://example.com/a.wav" },
+	])(
+		"/v1/audio/transcriptions rejects $field for Whisper on $provider",
+		async ({ provider, field, value }) => {
+			await seedKeys(`real-token-whisper-rej-${provider}`, `token-rej`);
+			const form = new FormData();
+			form.append("model", `${provider}/whisper-large-v3-turbo`);
+			if (field !== "url") {
+				form.append(
+					"file",
+					new File([Buffer.from("MOCK_AUDIO_BYTES")], "a.mp3", {
+						type: "audio/mpeg",
+					}),
+				);
+			}
+			form.append(field, value);
+			const res = await app.request("/v1/audio/transcriptions", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer real-token-whisper-rej-${provider}`,
+				},
+				body: form,
+			});
+			expect(res.status).toBe(400);
+			const json = await res.json();
+			expect(json.error.code).toBe("unsupported_parameter");
+			expect(json.error.param).toBe(field);
+		},
+	);
+
+	test("buildTranscriptionForm forwards a Groq Whisper url", () => {
+		const form = buildTranscriptionForm("groq", "whisper-large-v3-turbo", {
+			diarize: false,
+			fillerWords: false,
+			keyterms: [],
+			url: "https://example.com/a.mp3",
+		});
+		expect(Object.fromEntries(form.entries())).toEqual({
+			model: "whisper-large-v3-turbo",
+			response_format: "verbose_json",
+			"timestamp_granularities[]": "word",
+			url: "https://example.com/a.mp3",
+		});
+	});
+
 	test("/v1/audio/transcriptions maps Gemini Transcribe requests and bills tokens", async () => {
 		await seedKeys("real-token-gemini-stt", "token-id-gemini-stt");
 		await seedGeminiKey("token-id-gemini-stt");
