@@ -1586,7 +1586,7 @@ interface CredentialFormValues {
 	allowedModels: string[];
 	/** Let the daily model sync append models the account starts serving. */
 	modelSyncEnabled: boolean;
-	/** Send the API key's safety identifier upstream on requests this key serves. */
+	/** Send the org's safety identifier upstream on requests this key serves. */
 	forwardSafetyIdentifier: boolean;
 	rateLimits: ProviderKeyRateLimits;
 	skipValidation: boolean;
@@ -2750,8 +2750,8 @@ function CredentialDialog({
 								Forward safety identifier
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Sends the calling API key's stable safety identifier upstream
-								(e.g. OpenAI <code>safety_identifier</code>, Anthropic{" "}
+								Sends the calling organization's stable safety identifier
+								upstream (e.g. OpenAI <code>safety_identifier</code>, Anthropic{" "}
 								<code>metadata.user_id</code>) on requests this credential
 								serves. Turn off to send none.
 							</p>

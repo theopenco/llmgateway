@@ -11,6 +11,9 @@ import {
 } from "@/auth/password-policy.js";
 import {
 	findSoleMemberOrganizations,
+	deleteUserUnlessLegalHold,
+	hasLegalHoldMembership,
+	LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
 	tearDownSoleMemberOrganizations,
 } from "@/lib/account-deletion.js";
 import { requestEmailChange } from "@/lib/email-change.js";
@@ -703,6 +706,16 @@ const deleteUser = createRoute({
 			},
 			description: "User not found.",
 		},
+		409: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+					}),
+				},
+			},
+			description: "An organization of the user is on legal hold.",
+		},
 	},
 });
 
@@ -724,6 +737,12 @@ user.openapi(deleteUser, async (c) => {
 	if (!userRecord) {
 		throw new HTTPException(404, {
 			message: "User not found",
+		});
+	}
+
+	if (await hasLegalHoldMembership(authUser.id)) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
 		});
 	}
 
@@ -756,7 +775,12 @@ user.openapi(deleteUser, async (c) => {
 		returnHeaders: true,
 	});
 
-	await db.delete(tables.user).where(eq(tables.user.id, authUser.id));
+	// Re-checks the hold under a row lock: a report can place one meanwhile.
+	if (!(await deleteUserUnlessLegalHold(authUser.id))) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE,
+		});
+	}
 
 	// The delete cascades the user's API keys and memberships without touching
 	// the query cache; evict the gateway's copies so they stop authorizing now.

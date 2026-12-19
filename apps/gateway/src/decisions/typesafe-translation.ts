@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 
 import { HTTPException } from "hono/http-exception";
 
+import { fromKeyedAnswers, toKeyedQuestion } from "@llmgateway/actions";
+
+import type { DecisionQuestion } from "@llmgateway/actions";
+
 /**
  * Translation between the OpenAI-compatible `/v1/decisions` wire format and
  * TypeSafe's `/v1/systemone`, so Jev can be served on `/v1/decisions`.
@@ -13,6 +17,7 @@ import { HTTPException } from "hono/http-exception";
 
 export type DecisionInputPart =
 	| { type: "input_text"; text: string }
+	| { type: "input_file"; file_data: string }
 	| {
 			type: "input_image";
 			image_url: string;
@@ -27,23 +32,6 @@ export interface DecisionInputMessage {
 
 export type DecisionInput = string | DecisionInputMessage[];
 
-export type DecisionChoiceValue = string | boolean;
-
-export type DecisionQuestion =
-	| { type: "predicate"; name?: string; instructions: string }
-	| {
-			type: "choice";
-			name?: string;
-			instructions: string;
-			choices: { value: DecisionChoiceValue; description?: string }[];
-	  }
-	| {
-			type: "score";
-			name?: string;
-			instructions: string;
-			levels: { label: string; description?: string }[];
-	  };
-
 export interface DecisionRequestBody {
 	model: string;
 	input: DecisionInput;
@@ -55,14 +43,16 @@ function badRequest(message: string): HTTPException {
 	return new HTTPException(400, { message });
 }
 
-/** Whether the input carries any image part. */
-export function decisionInputHasImages(input: DecisionInput): boolean {
+export function decisionInputHasPart(
+	input: DecisionInput,
+	type: DecisionInputPart["type"],
+): boolean {
 	return (
 		Array.isArray(input) &&
 		input.some(
 			(message) =>
 				Array.isArray(message.content) &&
-				message.content.some((part) => part.type === "input_image"),
+				message.content.some((part) => part.type === type),
 		)
 	);
 }
@@ -108,9 +98,23 @@ export const MAX_TYPESAFE_TOTAL_IMAGE_MB =
 
 const BYTES_PER_MB = 1024 * 1024;
 
-function unsupportedImageFormat(mimeType: string): HTTPException {
+function unsupportedImageFormat(
+	mimeType: string,
+	formats: Record<string, string> = TYPESAFE_IMAGE_FORMATS,
+): HTTPException {
+	const names = [...new Set(Object.values(formats))].map((format) =>
+		format === "jpg"
+			? "JPEG"
+			: format === "webp"
+				? "WebP"
+				: format.toUpperCase(),
+	);
+	const list =
+		names.length > 1
+			? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+			: names[0];
 	return badRequest(
-		`This decision model accepts PNG and JPEG images only, not ${mimeType || "an untyped image"}.`,
+		`This decision model accepts ${list} images only, not ${mimeType || "an untyped image"}.`,
 	);
 }
 
@@ -154,15 +158,29 @@ function newImageRef(): string {
 
 /** `otherImages` counts images already in the request, such as caller assets. */
 function checkTypeSafeImageUrls(urls: string[], otherImages = 0): void {
-	if (urls.length > 0 && urls.length + otherImages > MAX_TYPESAFE_IMAGES) {
+	checkImageUrls(
+		urls,
+		MAX_TYPESAFE_IMAGES,
+		TYPESAFE_IMAGE_FORMATS,
+		otherImages,
+	);
+}
+
+function checkImageUrls(
+	urls: string[],
+	maxImages: number,
+	formats: Record<string, string>,
+	otherImages = 0,
+): void {
+	if (urls.length > 0 && urls.length + otherImages > maxImages) {
 		throw badRequest(
-			`This decision model accepts at most ${MAX_TYPESAFE_IMAGES} images per request.`,
+			`This decision model accepts at most ${maxImages} images per request.`,
 		);
 	}
 	for (const url of urls) {
 		const mediaType = /^data:([^;,]*)/i.exec(url)?.[1]?.toLowerCase();
-		if (mediaType !== undefined && !TYPESAFE_IMAGE_FORMATS[mediaType]) {
-			throw unsupportedImageFormat(mediaType);
+		if (mediaType !== undefined && !formats[mediaType]) {
+			throw unsupportedImageFormat(mediaType, formats);
 		}
 	}
 }
@@ -178,7 +196,34 @@ export async function loadTypeSafeAssets(
 	usedBase64MB = 0,
 ): Promise<Record<string, TypeSafeImageAsset>> {
 	const assets: Record<string, TypeSafeImageAsset> = {};
-	for (const [index, url] of plan.urls.entries()) {
+	const images = await loadDecisionImages(
+		plan.urls,
+		loadImage,
+		TYPESAFE_IMAGE_FORMATS,
+		usedBase64MB,
+	);
+	for (const [index, { data, mimeType }] of images.entries()) {
+		assets[plan.refs[index]] = {
+			type: "image",
+			format: TYPESAFE_IMAGE_FORMATS[mimeType.toLowerCase()],
+			data_base64: data,
+		};
+	}
+	return assets;
+}
+
+/**
+ * Loads images one at a time, each limited to what is left of the request's
+ * base64 budget, so the budget also caps the memory a request holds.
+ */
+async function loadDecisionImages(
+	urls: string[],
+	loadImage: DecisionImageLoader,
+	formats: Record<string, string>,
+	usedBase64MB = 0,
+): Promise<{ data: string; mimeType: string }[]> {
+	const images: { data: string; mimeType: string }[] = [];
+	for (const url of urls) {
 		const remainingBase64MB = MAX_TYPESAFE_IMAGE_BASE64_MB - usedBase64MB;
 		const remainingMB = remainingBase64MB / BASE64_PER_DECODED_BYTE;
 		// One decimal keeps size errors readable ("the 6.2MB limit").
@@ -189,15 +234,14 @@ export async function loadTypeSafeAssets(
 				`Images in one request may total at most ${MAX_TYPESAFE_TOTAL_IMAGE_MB}MB.`,
 			);
 		}
-		const { data, mimeType } = await loadImage(url, limitMB);
-		const format = TYPESAFE_IMAGE_FORMATS[mimeType.toLowerCase()];
-		if (!format) {
-			throw unsupportedImageFormat(mimeType);
+		const image = await loadImage(url, limitMB);
+		if (!formats[image.mimeType.toLowerCase()]) {
+			throw unsupportedImageFormat(image.mimeType, formats);
 		}
-		usedBase64MB += data.length / BYTES_PER_MB;
-		assets[plan.refs[index]] = { type: "image", format, data_base64: data };
+		usedBase64MB += image.data.length / BYTES_PER_MB;
+		images.push(image);
 	}
-	return assets;
+	return images;
 }
 
 /** Header that raises Jev's context from 64k to 262k tokens per request. */
@@ -400,58 +444,6 @@ function questionKeys(questions: DecisionQuestion[]): string[] {
 /** System One rates a score question across two to ten levels. */
 const MAX_SYSTEM_ONE_SCORE_LEVELS = 10;
 
-/** Reads an own property only, so inherited names never resolve. */
-function ownValue(record: Record<string, unknown>, key: string): unknown {
-	return Object.hasOwn(record, key) ? record[key] : undefined;
-}
-
-function choiceKey(value: DecisionChoiceValue): string {
-	return String(value);
-}
-
-function toTypeSafeQuestion(question: DecisionQuestion) {
-	switch (question.type) {
-		case "predicate":
-			return { type: "noul", instructions: question.instructions };
-		case "choice": {
-			const seen = new Set<string>();
-			const entries: [string, string | null][] = [];
-			for (const choice of question.choices) {
-				const key = choiceKey(choice.value);
-				if (seen.has(key)) {
-					throw badRequest(
-						`Choice values must be unique as text for this model: ${key}`,
-					);
-				}
-				seen.add(key);
-				entries.push([key, choice.description ?? null]);
-			}
-			// fromEntries defines own properties, so values such as "__proto__"
-			// or "constructor" survive as ordinary keys.
-			return {
-				type: "choice",
-				instructions: question.instructions,
-				criteria: Object.fromEntries(entries),
-			};
-		}
-		case "score":
-			if (question.levels.length > MAX_SYSTEM_ONE_SCORE_LEVELS) {
-				throw badRequest(
-					`This model accepts at most ${MAX_SYSTEM_ONE_SCORE_LEVELS} score levels per question`,
-				);
-			}
-			return {
-				type: "score",
-				instructions: question.instructions,
-				criteria: question.levels.map((level) =>
-					level.description
-						? `${level.label}: ${level.description}`
-						: level.label,
-				),
-			};
-	}
-}
-
 /**
  * Builds the TypeSafe `/v1/systemone` body for an OpenAI-shaped request.
  * `imageRefs` holds the reference of each image part, from
@@ -474,16 +466,123 @@ export function toTypeSafeRequest(
 			`Expected ${imageCount} image references, got ${imageRefs.length}`,
 		);
 	}
-	const keys = questionKeys(request.questions);
 	return {
 		model: upstreamModel,
 		state: inputToState(request.input, imageRefs),
-		questions: Object.fromEntries(
-			request.questions.map((question, index) => [
-				keys[index],
-				toTypeSafeQuestion(question),
-			]),
-		),
+		questions: toSystemOneQuestions(request.questions),
+	};
+}
+
+/** System One questions keyed by `questionKeys`. */
+function toSystemOneQuestions(
+	questions: DecisionQuestion[],
+): Record<string, unknown> {
+	if (
+		questions.some(
+			(q) =>
+				q.type === "score" && q.levels.length > MAX_SYSTEM_ONE_SCORE_LEVELS,
+		)
+	) {
+		throw badRequest(
+			`This model accepts at most ${MAX_SYSTEM_ONE_SCORE_LEVELS} score levels per question`,
+		);
+	}
+	const keys = questionKeys(questions);
+	return Object.fromEntries(
+		questions.map((question, index) => [
+			keys[index],
+			toKeyedQuestion(question, "system-one"),
+		]),
+	);
+}
+
+/** Perplexity's per-request image cap on its decision models. */
+export const MAX_PERPLEXITY_DECISION_IMAGES = 8;
+
+const PERPLEXITY_IMAGE_FORMATS: Record<string, string> = {
+	"image/png": "png",
+	"image/jpeg": "jpg",
+	"image/jpg": "jpg",
+	"image/webp": "webp",
+};
+
+/**
+ * The `input_image` URLs of a Perplexity request, checked without
+ * downloading them.
+ */
+export function planPerplexityImages(input: DecisionInput): string[] {
+	const urls = inputImageUrls(input);
+	checkImageUrls(
+		urls,
+		MAX_PERPLEXITY_DECISION_IMAGES,
+		PERPLEXITY_IMAGE_FORMATS,
+	);
+	return urls;
+}
+
+/**
+ * Loads images as the base64 data URLs Perplexity requires; it rejects
+ * http(s) image URLs.
+ */
+export async function loadPerplexityImages(
+	urls: string[],
+	loadImage: DecisionImageLoader,
+): Promise<string[]> {
+	const images = await loadDecisionImages(
+		urls,
+		loadImage,
+		PERPLEXITY_IMAGE_FORMATS,
+	);
+	return images.map(({ data, mimeType }) => {
+		// `image/jpg` is not a registered type; send the canonical one.
+		const type = mimeType.toLowerCase();
+		return `data:${type === "image/jpg" ? "image/jpeg" : type};base64,${data}`;
+	});
+}
+
+/**
+ * Builds Perplexity's `/v1/decisions` body: System One questions, with
+ * images inline in an array `state` as Chat Completions `image_url` parts,
+ * where System One uses `assets`. `imageUrls` holds one URL per
+ * `input_image` part, in input order.
+ */
+export function toPerplexityDecisionRequest(
+	upstreamModel: string,
+	request: DecisionRequestBody,
+	imageUrls: string[] = inputImageUrls(request.input),
+): Record<string, unknown> {
+	const { input } = request;
+	const imageCount = inputImageUrls(input).length;
+	if (imageUrls.length !== imageCount) {
+		throw new Error(
+			`Expected ${imageCount} image URLs, got ${imageUrls.length}`,
+		);
+	}
+	let imageIndex = 0;
+	return {
+		model: upstreamModel,
+		state:
+			imageCount === 0
+				? inputToState(input, [])
+				: (input as DecisionInputMessage[]).flatMap((message) =>
+						typeof message.content === "string"
+							? [message.content]
+							: message.content.map((part) => {
+									if (part.type === "input_text") {
+										return part.text;
+									}
+									if (part.type === "input_file") {
+										throw badRequest(
+											"This decision model does not accept input_file parts.",
+										);
+									}
+									return {
+										type: "image_url",
+										image_url: { url: imageUrls[imageIndex++] },
+									};
+								}),
+					),
+		questions: toSystemOneQuestions(request.questions),
 	};
 }
 
@@ -493,62 +592,6 @@ function asRecord(value: unknown): Record<string, unknown> {
 		: {};
 }
 
-function toDecisionAnswer(
-	question: DecisionQuestion,
-	answer: Record<string, unknown>,
-): Record<string, unknown> {
-	const name = question.name ?? null;
-	const probabilities = asRecord(answer.probabilities);
-	switch (question.type) {
-		case "predicate":
-			if (answer.type !== "noul" || typeof answer.noul !== "number") {
-				break;
-			}
-			return { type: "predicate", name, probability: answer.noul };
-		case "choice": {
-			if (answer.type !== "choice" || typeof answer.choice !== "string") {
-				break;
-			}
-			const chosen = question.choices.find(
-				(choice) => choiceKey(choice.value) === answer.choice,
-			);
-			if (!chosen) {
-				break;
-			}
-			return {
-				type: "choice",
-				name,
-				choice: chosen.value,
-				probabilities: question.choices.map((choice) => ({
-					value: choice.value,
-					probability: Number(
-						ownValue(probabilities, choiceKey(choice.value)) ?? 0,
-					),
-				})),
-				confidence: answer.confidence,
-			};
-		}
-		case "score":
-			if (answer.type !== "score" || typeof answer.score !== "number") {
-				break;
-			}
-			return {
-				type: "score",
-				name,
-				score: answer.score,
-				probabilities: question.levels.map((level, index) => ({
-					value: index,
-					label: level.label,
-					probability: Number(ownValue(probabilities, String(index)) ?? 0),
-				})),
-				confidence: answer.confidence,
-			};
-	}
-	// TypeSafe has no refusal type; a missing or malformed answer is surfaced
-	// the way OpenAI reports a question it declined.
-	return { type: "refusal", name };
-}
-
 /** Converts a TypeSafe response into an OpenAI decision object. */
 export function fromTypeSafeResponse(
 	upstream: Record<string, unknown>,
@@ -556,7 +599,7 @@ export function fromTypeSafeResponse(
 	responseModel: string,
 ): Record<string, unknown> {
 	const keys = questionKeys(request.questions);
-	const answers = asRecord(upstream.answers);
+
 	const usage = asRecord(upstream.usage);
 	const inputTokens =
 		typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
@@ -564,8 +607,11 @@ export function fromTypeSafeResponse(
 		typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
 	return {
 		model: responseModel,
-		answers: request.questions.map((question, index) =>
-			toDecisionAnswer(question, asRecord(ownValue(answers, keys[index]))),
+		answers: fromKeyedAnswers(
+			upstream.answers,
+			request.questions,
+			keys,
+			"system-one",
 		),
 		usage: {
 			input_tokens: inputTokens,

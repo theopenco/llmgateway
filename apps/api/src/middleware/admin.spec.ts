@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, afterEach, vi } from "vitest";
 
 import {
 	getAdminRole,
+	isAdminAllowlistedEmail,
 	isAdminRequestAllowed,
 	redactStaffFields,
 } from "./admin.js";
@@ -133,6 +134,25 @@ describe("getAdminRole", () => {
 		expect(
 			getAdminRole({ email: "owner@example.com", emailVerified: false }),
 		).toBe(null);
+	});
+});
+
+describe("isAdminAllowlistedEmail", () => {
+	beforeEach(() => {
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "owner@example.com");
+		vi.stubEnv("ADMIN_SUPPORT_EMAILS", "support@example.com");
+		vi.stubEnv("ADMIN_VIEWER_EMAILS", "viewer@example.com");
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	test("matches every allowlist, case-insensitively", () => {
+		expect(isAdminAllowlistedEmail("Owner@example.com")).toBe(true);
+		expect(isAdminAllowlistedEmail("support@example.com")).toBe(true);
+		expect(isAdminAllowlistedEmail("viewer@example.com")).toBe(true);
+		expect(isAdminAllowlistedEmail("user@example.com")).toBe(false);
 	});
 });
 

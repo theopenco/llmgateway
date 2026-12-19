@@ -6,10 +6,12 @@ import {
 
 import { getUpstreamClientRequestIdHeader } from "./upstream-request-id.js";
 
+import type { DecisionWireFormat } from "./get-provider-endpoint.js";
 import type { ProviderKeyOptions } from "@llmgateway/db";
 
 export interface ProviderHeaderOptions {
 	requestId?: string;
+	decisionWireFormat?: DecisionWireFormat;
 	providerKeyOptions?: ProviderKeyOptions;
 	configIndex?: number;
 	/**
@@ -70,6 +72,9 @@ export function getProviderHeaders(
 				"anthropic-version": "2023-06-01",
 			};
 		case "google-ai-studio":
+			return options?.decisionWireFormat === "gemini"
+				? { ...requestIdHeader, "x-goog-api-key": token }
+				: requestIdHeader;
 		case "quartz":
 			return requestIdHeader;
 		case "google-vertex": {
@@ -161,6 +166,7 @@ export function getProviderHeaders(
 		case "atria":
 		case "cloudflare":
 		case "hetzner":
+		case "cohere":
 		case "deepinfra":
 		case "custom":
 		default:

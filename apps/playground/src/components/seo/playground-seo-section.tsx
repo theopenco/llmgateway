@@ -141,13 +141,13 @@ const variants: Record<SeoVariant, VariantContent> = {
 		],
 	},
 	realtime: {
-		h1: "AI voice calls — realtime speech to speech",
+		h1: "AI voice calls and live transcription",
 		intro:
-			"Have a live voice conversation with realtime speech-to-speech models. Pick a model and a voice, talk naturally, interrupt mid-sentence, and read both sides of the transcript afterwards.",
+			"Choose Call to speak with a model or Transcribe for live text without a spoken reply. Both require a regular pay-as-you-go workspace. Lounge and DevPass allowances do not cover realtime sessions.",
 		bullets: [
-			"Models include OpenAI gpt-realtime and gpt-realtime-mini plus other speech-to-speech providers.",
-			"Barge in mid-sentence; the model stops and listens like a phone call.",
-			"Calls route through LLM Gateway for unified billing and usage tracking.",
+			"Choose a compatible model and a voice for calls.",
+			"In Transcribe, select Server VAD for automatic pauses where supported, or Manual to commit turns yourself.",
+			"Copy your transcript after stopping. Live transcription is separate from call history.",
 		],
 		related: [
 			{ href: "/", label: "Lounge AI chat" },

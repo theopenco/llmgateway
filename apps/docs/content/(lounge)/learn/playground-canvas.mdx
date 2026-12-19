@@ -1,0 +1,29 @@
+---
+title: Canvas
+description: Build an interactive preview from a prompt or template, edit the JSON, and export a PNG or PDF.
+icon: PanelsTopLeft
+---
+
+import { ThemedImage } from "@/components/themed-image";
+
+Use [Canvas](https://lounge.llmgateway.io/canvas) to try a layout before you build it. Start with a working example or describe an interface to a model.
+
+<ThemedImage
+	alt="Canvas with a dashboard template, charts, and the prompt composer"
+	basePath="/learn/playground-canvas"
+	width={1440}
+	height={900}
+/>
+
+## Start a preview
+
+- **From a template:** open **Templates** and pick a layout, such as **Dashboard**. Try the controls in **Preview**. Loading a template replaces the current layout without making a model request.
+- **From a prompt:** choose a model, describe the interface, and send. For example, try “Build an onboarding checklist with a progress bar.” The preview updates as the model replies. **Stop** ends generation.
+
+## Edit the layout
+
+Choose **Show JSON** to see the specification behind the preview. Change a label or value, then select **Apply**. If the JSON is invalid, correct it and apply again. Choose **Hide JSON** to return to the full preview.
+
+## Keep a copy
+
+Choose **Export**, then **Export as PNG** or **Export as PDF**. Both capture the rendered layout, not an interactive app. Export before leaving the page or choosing **New Canvas** and confirming **Reset canvas**. Canvas does not save to [chat history](/learn/playground).
