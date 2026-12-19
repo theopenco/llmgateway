@@ -4551,7 +4551,12 @@ chat.openapi(completions, async (c) => {
 		if (!maxPriceCheck) {
 			return;
 		}
-		const eligible = iamFilteredModelProviders.filter(withinMaxPrice);
+		// Regions can be priced apart from their root: keep a root while any of
+		// its regions is within the limits, so retries can still resolve them.
+		// The expanded list, which routing ranks, drops each over-cap region.
+		const eligible = iamFilteredModelProviders.filter((provider) =>
+			expandProviderRegions(provider).some(withinMaxPrice),
+		);
 		recordPreRoutingDrops(
 			iamFilteredModelProviders,
 			eligible,
@@ -4561,8 +4566,6 @@ chat.openapi(completions, async (c) => {
 		iamFilteredModelProviders = eligible;
 		expandedIamFilteredModelProviders =
 			expandedIamFilteredModelProviders.filter(withinMaxPrice);
-		// Regional mappings can be priced apart from their root, so a provider
-		// stays eligible while either list still holds one of its mappings.
 		const remaining = [
 			...iamFilteredModelProviders,
 			...expandedIamFilteredModelProviders,
