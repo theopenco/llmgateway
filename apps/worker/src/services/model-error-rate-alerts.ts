@@ -13,6 +13,7 @@ import {
 	modelProviderMappingHistory,
 	or,
 	sql,
+	type SQL,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -141,6 +142,25 @@ type CountField = Exclude<
 	"mappingId" | "modelId" | "providerId" | "region"
 >;
 
+type CountRow = Pick<
+	MappingErrorCounts,
+	"mappingId" | "modelId" | "providerId" | "region"
+> &
+	Record<CountField, string> & {
+		/** Legacy regional traffic its root row also holds. */
+		legacy?: Record<CountField, number>;
+	};
+
+const COUNT_FIELDS: readonly CountField[] = [
+	"logsCount",
+	"cachedCount",
+	"clientErrorsCount",
+	"gatewayErrorsCount",
+	"upstreamErrorsCount",
+	"retriedGatewayErrorsCount",
+	"retriedUpstreamErrorsCount",
+];
+
 /**
  * Credit-traffic error counts over the last `windowMinutes`, per active
  * mapping, or per provider and model when `rollUpRegions` is set. Each
@@ -167,25 +187,74 @@ export async function queryMappingErrorCounts(
 	const windowMs = windowMinutes * MINUTE_MS;
 	const start = now.getTime() - windowMs;
 	const windowStart = new Date(start - (start % MINUTE_MS));
-	const counts = {
-		logsCount: sql<string>`coalesce(sum(${mph.logsCount}), 0)::bigint`,
-		cachedCount: sql<string>`coalesce(sum(${mph.cachedCount}), 0)::bigint`,
-		clientErrorsCount: sql<string>`coalesce(sum(${mph.clientErrorsCount}), 0)::bigint`,
-		gatewayErrorsCount: sql<string>`coalesce(sum(${mph.gatewayErrorsCount}), 0)::bigint`,
-		upstreamErrorsCount: sql<string>`coalesce(sum(${mph.upstreamErrorsCount}), 0)::bigint`,
-		retriedGatewayErrorsCount: sql<string>`coalesce(sum(${mph.retriedGatewayErrorsCount}), 0)::bigint`,
-		retriedUpstreamErrorsCount: sql<string>`coalesce(sum(${mph.retriedUpstreamErrorsCount}), 0)::bigint`,
+	const countSums = (only?: SQL) => {
+		const sums = {} as Record<CountField, SQL<string>>;
+		for (const field of COUNT_FIELDS) {
+			const value = only
+				? sql`case when ${only} then ${mph[field]} else 0 end`
+				: sql`${mph[field]}`;
+			sums[field] = sql<string>`coalesce(sum(${value}), 0)::bigint`;
+		}
+		return sums;
 	};
+	const counts = countSums();
 	const inWindow = and(
 		gte(mph.minuteTimestamp, windowStart),
 		// BYOK failures are usually the customer's key, not an incident.
 		eq(mph.usedMode, "credits"),
 	);
 	const countedOnce = countMappingHistoryOnce(mph, mph.minuteTimestamp);
-	const mappingJoin = and(
-		eq(modelProviderMapping.id, mph.modelProviderMappingId),
-		inService(modelProviderMapping),
-	);
+	// One statement, so a root and its regions come from one snapshot. Legacy
+	// root rows also hold their regions' traffic, which is subtracted again,
+	// including regions taken out of service since.
+	const queryPerMapping = async () => {
+		const legacySums = countSums(not(countedOnce));
+		const legacyFields = Object.fromEntries(
+			COUNT_FIELDS.map((field) => [`legacy_${field}`, legacySums[field]]),
+		) as Record<`legacy_${CountField}`, SQL<string>>;
+		const grouped = await db
+			.select({
+				mappingId: mph.modelProviderMappingId,
+				modelId: mph.modelId,
+				providerId: mph.providerId,
+				region: modelProviderMapping.region,
+				inService: sql<boolean>`coalesce(bool_or(${inService(modelProviderMapping)}), false)`,
+				...counts,
+				...legacyFields,
+			})
+			.from(mph)
+			.leftJoin(
+				modelProviderMapping,
+				eq(modelProviderMapping.id, mph.modelProviderMappingId),
+			)
+			.where(inWindow)
+			.groupBy(
+				mph.modelProviderMappingId,
+				mph.modelId,
+				mph.providerId,
+				modelProviderMapping.region,
+			);
+		const legacyByProvider = new Map<string, Record<CountField, number>>();
+		for (const row of grouped) {
+			const key = `${row.modelId}|${row.providerId}`;
+			const legacy =
+				legacyByProvider.get(key) ??
+				(Object.fromEntries(COUNT_FIELDS.map((field) => [field, 0])) as Record<
+					CountField,
+					number
+				>);
+			for (const field of COUNT_FIELDS) {
+				legacy[field] += Number(row[`legacy_${field}`]);
+			}
+			legacyByProvider.set(key, legacy);
+		}
+		return grouped
+			.filter((row) => row.inService)
+			.map((row) => ({
+				...row,
+				legacy: legacyByProvider.get(`${row.modelId}|${row.providerId}`),
+			}));
+	};
 	const rows = rollUpRegions
 		? // A provider's rows are summed onto its region-less root, counting
 			// each request once.
@@ -211,43 +280,12 @@ export async function queryMappingErrorCounts(
 				)
 				.where(and(inWindow, countedOnce))
 				.groupBy(rootMapping.id, mph.modelId, mph.providerId)
-		: await db
-				.select({
-					mappingId: mph.modelProviderMappingId,
-					modelId: mph.modelId,
-					providerId: mph.providerId,
-					region: modelProviderMapping.region,
-					...counts,
-				})
-				.from(mph)
-				.innerJoin(modelProviderMapping, mappingJoin)
-				.where(inWindow)
-				.groupBy(
-					mph.modelProviderMappingId,
-					mph.modelId,
-					mph.providerId,
-					modelProviderMapping.region,
-				);
+		: await queryPerMapping();
 
-	// Legacy root rows also hold their regions' traffic: per mapping, subtract
-	// it again, including regions taken out of service since.
-	const legacyRegional = rollUpRegions
-		? []
-		: await db
-				.select({ modelId: mph.modelId, providerId: mph.providerId, ...counts })
-				.from(mph)
-				.where(and(inWindow, not(countedOnce)))
-				.groupBy(mph.modelId, mph.providerId);
-	const legacyByProvider = new Map(
-		legacyRegional.map((row) => [`${row.modelId}|${row.providerId}`, row]),
-	);
-
-	return rows.map((row) => {
-		const legacy = row.region
-			? undefined
-			: legacyByProvider.get(`${row.modelId}|${row.providerId}`);
+	return rows.map((row: CountRow) => {
+		const legacy = row.region ? undefined : row.legacy;
 		const count = (field: CountField) =>
-			Math.max(Number(row[field]) - Number(legacy?.[field] ?? 0), 0);
+			Math.max(Number(row[field]) - (legacy?.[field] ?? 0), 0);
 		return {
 			mappingId: row.mappingId,
 			modelId: row.modelId,

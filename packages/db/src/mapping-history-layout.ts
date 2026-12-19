@@ -8,7 +8,9 @@ import type { AnyColumn, SQL } from "drizzle-orm";
 /**
  * `system_setting` row holding the first history bucket (an hour boundary, as
  * an ISO timestamp) written in the exact layout. The worker creates it once;
- * never delete or move it while older rows are retained.
+ * never delete or move it while older rows are retained, except when a
+ * pre-change worker is rolled back in after the cutover: delete it then, so the
+ * next deploy records a fresh cutover after that worker's legacy writes.
  *
  * Before the cutover the minute aggregator merged a mapping's regional traffic
  * into its region-less root row, so a regional request was stored twice. From
