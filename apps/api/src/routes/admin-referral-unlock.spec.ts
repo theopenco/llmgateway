@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 
@@ -84,6 +84,15 @@ describe("admin referral unlock", () => {
 
 		await updateReferrals(cookie, { unlocked: false });
 		expect((await readOrg())?.referralUnlocked).toBe(false);
+		expect(await referralStats(cookie)).toMatchObject({ eligible: false });
+	});
+
+	it("does not report an unlocked but risk-flagged org as eligible", async () => {
+		await updateReferrals(cookie, { unlocked: true });
+		await db
+			.update(tables.organization)
+			.set({ riskFlagged: true })
+			.where(eq(tables.organization.id, ORG_ID));
 		expect(await referralStats(cookie)).toMatchObject({ eligible: false });
 	});
 });

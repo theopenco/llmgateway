@@ -9777,28 +9777,43 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 	const { orgId } = c.req.valid("param");
 	const { enabled, percent, unlocked } = c.req.valid("json");
 
-	const org = await db.query.organization.findFirst({
-		where: {
-			id: { eq: orgId },
+	// The unlock transition is audited from the locked row, so a concurrent
+	// save cannot make the recorded "from" value stale.
+	const { previousUnlocked, referralUnlocked } = await db.transaction(
+		async (tx) => {
+			const [org] = await tx
+				.select({
+					status: tables.organization.status,
+					referralUnlocked: tables.organization.referralUnlocked,
+				})
+				.from(tables.organization)
+				.where(eq(tables.organization.id, orgId))
+				.for("update")
+				.$withCache(false);
+
+			if (!org || org.status === "deleted") {
+				throw new HTTPException(404, {
+					message: "Organization not found",
+				});
+			}
+
+			const [updated] = await tx
+				.update(tables.organization)
+				.set({
+					referralBonusEnabled: enabled,
+					referralBonusPercent: percent.toString(),
+					// Omitted means unchanged: never write the flag back.
+					...(unlocked !== undefined && { referralUnlocked: unlocked }),
+				})
+				.where(eq(tables.organization.id, orgId))
+				.returning({ referralUnlocked: tables.organization.referralUnlocked });
+
+			return {
+				previousUnlocked: org.referralUnlocked,
+				referralUnlocked: updated.referralUnlocked,
+			};
 		},
-	});
-
-	if (!org || org.status === "deleted") {
-		throw new HTTPException(404, {
-			message: "Organization not found",
-		});
-	}
-
-	const referralUnlocked = unlocked ?? org.referralUnlocked;
-
-	await db
-		.update(tables.organization)
-		.set({
-			referralBonusEnabled: enabled,
-			referralBonusPercent: percent.toString(),
-			referralUnlocked,
-		})
-		.where(eq(tables.organization.id, orgId));
+	);
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -9809,10 +9824,9 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		metadata: {
 			enabled,
 			percent,
-			...(unlocked !== undefined &&
-				unlocked !== org.referralUnlocked && {
-					referralUnlocked: { from: org.referralUnlocked, to: unlocked },
-				}),
+			...(referralUnlocked !== previousUnlocked && {
+				referralUnlocked: { from: previousUnlocked, to: referralUnlocked },
+			}),
 		},
 	});
 
