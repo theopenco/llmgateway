@@ -2785,6 +2785,7 @@ export interface RoutingMetadataBase {
 		providerId: string;
 		region?: string;
 		score: number;
+		meetsPerformanceTargets?: boolean;
 		uptime?: number;
 		latency?: number;
 		throughput?: number;

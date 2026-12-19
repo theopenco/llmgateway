@@ -447,6 +447,7 @@ import {
 	finishReasonForLog,
 	mapFinishReasonToOpenai,
 } from "./tools/map-finish-reason-to-openai.js";
+import { priceWithinCeiling } from "./tools/max-price.js";
 import {
 	getAudioFormatsFromMessages,
 	messagesContainAudio,
@@ -475,6 +476,7 @@ import { readAwsEventStream } from "./tools/parse-aws-eventstream.js";
 import { parseModelInput } from "./tools/parse-model-input.js";
 import { parseProviderResponse } from "./tools/parse-provider-response.js";
 import { parseTrailingUpstreamError } from "./tools/parse-trailing-upstream-error.js";
+import { preferredPerformanceRoutes } from "./tools/performance-targets.js";
 import {
 	type AutoReasoningEffortPick,
 	pickAutoReasoningEffort,
@@ -867,6 +869,7 @@ async function collapseProvidersToBestRegionPerProvider(
 	},
 	options: {
 		metricsMap: Map<string, ProviderMetrics>;
+		preferredRoutes?: ReadonlySet<string>;
 		providerOrder?: readonly string[];
 		isStreaming: boolean;
 		promptTokens?: number;
@@ -2300,6 +2303,9 @@ chat.openapi(completions, async (c) => {
 		prompt_cache_retention,
 		prompt_cache_options,
 		routing,
+		max_price,
+		preferred_max_latency,
+		preferred_min_throughput,
 		free_models_only,
 		no_reasoning,
 		sensitive_word_check,
@@ -3526,6 +3532,52 @@ chat.openapi(completions, async (c) => {
 		throw new HTTPException(400, {
 			message:
 				"The `routing` strategy is only supported for model-id routing and cannot be combined with a specific provider. Remove the provider prefix from `model` to use a routing strategy, or drop the `routing` field.",
+		});
+	}
+
+	// Opt-in routing targets (max_price, preferred_max_latency,
+	// preferred_min_throughput). Without them every helper here is a no-op.
+	const maxPriceRejection = {
+		message:
+			"No eligible provider has known, fixed token rates within max_price.",
+		statusCode: 400,
+		statusText: "Bad Request",
+		cause: "max_price_exceeded",
+	} as const;
+	const rejectRoute = async (
+		rejection: Parameters<typeof logGatewayRejection>[0] & {
+			statusCode: 400;
+		},
+	): Promise<never> => {
+		await logGatewayRejection(rejection);
+		throw new HTTPException(rejection.statusCode, {
+			message: rejection.message,
+			cause: rejection.cause,
+		});
+	};
+	const withinMaxPrice = (mapping: ProviderModelMapping, modelId: string) =>
+		!max_price ||
+		priceWithinCeiling(mapping, modelId, max_price, requestedServiceTier);
+	// Reads only the routing metrics already loaded for selection.
+	const performanceRoutes = (
+		metricsMap: ReadonlyMap<string, ProviderMetrics>,
+	) =>
+		preferredPerformanceRoutes(
+			metricsMap,
+			preferred_max_latency,
+			preferred_min_throughput,
+		);
+	if (
+		isDevPlan &&
+		(preferred_max_latency !== undefined ||
+			preferred_min_throughput !== undefined)
+	) {
+		await rejectRoute({
+			message:
+				"Latency and throughput preferences are not available on coding plans.",
+			statusCode: 400,
+			statusText: "Bad Request",
+			cause: "unsupported_performance_targets",
 		});
 	}
 
@@ -5037,6 +5089,7 @@ chat.openapi(completions, async (c) => {
 		let anyPreComplianceCandidate = false;
 		let anyPostComplianceCandidate = false;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
+		let excludedByPrice = false;
 
 		for (const staticModelDef of models) {
 			const modelDef = airsideOwnedModelIds.has(staticModelDef.id)
@@ -5374,6 +5427,14 @@ chat.openapi(completions, async (c) => {
 						return false;
 					}
 
+					if (!withinMaxPrice(provider, modelDef.id)) {
+						excludedByPrice = true;
+						recordFilteredProvider(filteredOutForModel, provider.providerId, [
+							exclusionReason("max_price"),
+						]);
+						return false;
+					}
+
 					return true;
 				},
 			);
@@ -5606,6 +5667,7 @@ chat.openapi(completions, async (c) => {
 					selectedModel,
 					{
 						metricsMap,
+						preferredRoutes: performanceRoutes(metricsMap),
 						providerOrder: dynamicRouteSelection?.providers,
 						isStreaming: stream,
 						promptTokens: routingPromptTokens,
@@ -5620,6 +5682,7 @@ chat.openapi(completions, async (c) => {
 				selectedModel,
 				{
 					metricsMap,
+					preferredRoutes: performanceRoutes(metricsMap),
 					isStreaming: stream,
 					promptTokens: routingPromptTokens,
 					sessionProviderStore: createSessionStore(selectedModel.id),
@@ -5695,6 +5758,19 @@ chat.openapi(completions, async (c) => {
 			}
 			if (anthropicSafeguards) {
 				await rejectUnsupportedSafeguards();
+			}
+			if (max_price) {
+				await rejectRoute(
+					excludedByPrice
+						? maxPriceRejection
+						: {
+								message:
+									"No available provider could be found for auto routing.",
+								statusCode: 400,
+								statusText: "Bad Request",
+								cause: "no_available_provider",
+							},
+				);
 			}
 			// A dynamic route must never silently fall back to the hardcoded
 			// default model — fail with the route's resolved target instead.
@@ -5829,6 +5905,48 @@ chat.openapi(completions, async (c) => {
 		usedExternalId = "custom";
 	}
 
+	// Price ceiling: drop routes whose catalogue token rates are unknown,
+	// variable or above max_price before any provider is chosen, so routing,
+	// session pins and retries only see affordable routes.
+	let uncappedExpandedProviders: ProviderModelMapping[] | undefined;
+	if (max_price && usedInternalModel !== "custom") {
+		uncappedExpandedProviders = expandedIamFilteredModelProviders;
+		const affordable = (mappings: ProviderModelMapping[]) =>
+			mappings.filter((mapping) => withinMaxPrice(mapping, modelInfo.id));
+		const affordableRegions = affordable(expandedIamFilteredModelProviders);
+		// A provider stays eligible when one of its concrete regions fits, even if
+		// its default rates do not; region selection and the final route check
+		// only ever dispatch to an affordable region.
+		const capped = iamFilteredModelProviders.filter(
+			(mapping) =>
+				withinMaxPrice(mapping, modelInfo.id) ||
+				affordableRegions.some(
+					(region) => region.providerId === mapping.providerId,
+				),
+		);
+		recordPreRoutingDrops(
+			iamFilteredModelProviders,
+			capped,
+			"token price unknown, variable or above max_price",
+			"max_price",
+		);
+		iamFilteredModelProviders = capped;
+		expandedIamFilteredModelProviders = affordableRegions;
+		allModelProviders = affordable(allModelProviders);
+		if (
+			!expandedIamFilteredModelProviders.length ||
+			(requestedProvider &&
+				requestedProvider !== "llmgateway" &&
+				!expandedIamFilteredModelProviders.some(
+					(mapping) =>
+						mapping.providerId === requestedProvider &&
+						(!requestedRegion || mapping.region === requestedRegion),
+				))
+		) {
+			await rejectRoute(maxPriceRejection);
+		}
+	}
+
 	// Wall for sandbox wallets: a test-mode end-user wallet may only spend on free
 	// models. Auto routing already filtered to free models above; this rejects an
 	// explicitly-requested (or custom) paid model with a pointer to the auto route.
@@ -5861,9 +5979,10 @@ chat.openapi(completions, async (c) => {
 		usedProvider !== "llmgateway" &&
 		usedProvider !== "custom"
 	) {
-		const allSameProviderMappings = modelInfo.providers.filter(
-			(p) => p.providerId === usedProvider,
-		);
+		// Under max_price only affordable regions of the pinned provider remain.
+		const allSameProviderMappings = (
+			max_price ? expandedIamFilteredModelProviders : modelInfo.providers
+		).filter((p) => p.providerId === usedProvider);
 		let sameProviderMappings = isDevPlan
 			? allSameProviderMappings.filter(providerSupportsCachedInput)
 			: allSameProviderMappings;
@@ -5906,7 +6025,10 @@ chat.openapi(completions, async (c) => {
 			? sameProviderMappings.filter((p) => p.region || p.routableRoot === true)
 			: sameProviderMappings;
 
-		if (sameProviderMappings.length > 1) {
+		if (
+			sameProviderMappings.length > 1 ||
+			(max_price && sameProviderMappings.some((p) => p.region))
+		) {
 			let lockedRegion = usedRegion;
 
 			if (
@@ -5987,6 +6109,7 @@ chat.openapi(completions, async (c) => {
 						},
 						{
 							metricsMap,
+							preferredRoutes: performanceRoutes(metricsMap),
 							isStreaming: stream,
 							promptTokens: routingPromptTokens,
 							sessionProviderStore: createSessionStore(modelInfo.id),
@@ -6325,6 +6448,7 @@ chat.openapi(completions, async (c) => {
 							modelWithPricing,
 							{
 								metricsMap: allMetricsMap,
+								preferredRoutes: performanceRoutes(allMetricsMap),
 								isStreaming: stream,
 								promptTokens: routingPromptTokens,
 								sessionProviderStore: createSessionStore(modelWithPricing.id),
@@ -6534,6 +6658,7 @@ chat.openapi(completions, async (c) => {
 								modelWithPricing,
 								{
 									metricsMap: allMetricsMap,
+									preferredRoutes: performanceRoutes(allMetricsMap),
 									isStreaming: stream,
 									promptTokens: routingPromptTokens,
 									session: sessionStickyEnabled,
@@ -6575,6 +6700,7 @@ chat.openapi(completions, async (c) => {
 								modelWithPricing,
 								{
 									metricsMap: allMetricsMap,
+									preferredRoutes: performanceRoutes(allMetricsMap),
 									isStreaming: stream,
 									promptTokens: routingPromptTokens,
 									sessionProviderStore: createSessionStore(modelWithPricing.id),
@@ -6674,7 +6800,10 @@ chat.openapi(completions, async (c) => {
 		// prices the regions against each other. Providers that pin their default
 		// region (AWS Bedrock) are collapsed straight back to it there by
 		// `applyPinnedDefaultRegions`, so their routing is unchanged.
+		// Under max_price the routing branch below applies key region locks and
+		// the context-tier filter to the affordable regions.
 		if (
+			!max_price &&
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
@@ -6781,6 +6910,22 @@ chat.openapi(completions, async (c) => {
 			);
 
 			if (availableModelProviders.length === 0) {
+				// The ceiling, not keys or capabilities, emptied the pool.
+				if (
+					max_price &&
+					uncappedExpandedProviders &&
+					filterEligibleModelProviders(
+						preferConcreteRegionalMappings(
+							applyPinnedDefaultRegions(uncappedExpandedProviders, {
+								explicitLocks: providerLockedRegions,
+								requestedRegion,
+							}),
+						),
+						{ ...eligibilityOptions, n, stream },
+					).length > 0
+				) {
+					await rejectRoute(maxPriceRejection);
+				}
 				const audience =
 					project.mode === "api-keys" ? "configured" : "available";
 				// When an n-specific constraint (the upstream cap or streaming)
@@ -6966,6 +7111,7 @@ chat.openapi(completions, async (c) => {
 						modelWithPricing,
 						{
 							metricsMap,
+							preferredRoutes: performanceRoutes(metricsMap),
 							isStreaming: stream,
 							promptTokens: routingPromptTokens,
 							session: sessionStickyEnabled,
@@ -6979,6 +7125,7 @@ chat.openapi(completions, async (c) => {
 					modelWithPricing,
 					{
 						metricsMap,
+						preferredRoutes: performanceRoutes(metricsMap),
 						isStreaming: stream,
 						promptTokens: routingPromptTokens,
 						sessionProviderStore: createSessionStore(modelWithPricing.id),
@@ -7005,6 +7152,10 @@ chat.openapi(completions, async (c) => {
 					if (
 						hysteresisSelectionReason !== "random-exploration" &&
 						routingCfg.sticky.enabled &&
+						!max_price &&
+						!cheapestResult.metadata.providerScores.some(
+							(score) => score.meetsPerformanceTargets,
+						) &&
 						!sessionStickyEnabled &&
 						!reasoningPinApplied
 					) {
@@ -7272,6 +7423,7 @@ chat.openapi(completions, async (c) => {
 							// No session store here: this call only computes scores for
 							// routing metadata and must not re-pin the session.
 							metricsMap,
+							preferredRoutes: performanceRoutes(metricsMap),
 							isStreaming: stream,
 							promptTokens: routingPromptTokens,
 							session: sessionStickyEnabled,
@@ -7414,6 +7566,34 @@ chat.openapi(completions, async (c) => {
 		if (airsideResolution || airsideMapping) {
 			applyAirsidePricingMapping(airsideMapping);
 		}
+	}
+
+	// The billed rates of the chosen route, Airside and custom pricing
+	// included, must also fit the ceiling.
+	const routeWithinMaxPrice = (
+		provider: string | undefined,
+		region: string | undefined,
+	) => {
+		if (!max_price) {
+			return true;
+		}
+		const billable =
+			provider === "custom"
+				? customPricingMapping
+				: (airsideResolution?.pricingMappings.find(
+						(mapping) =>
+							mapping.providerId === provider &&
+							(mapping.region ?? null) === (region ?? null),
+					) ??
+					(provider === usedProvider && region === usedRegion
+						? customPricingMapping
+						: undefined) ??
+					findFinalProviderMapping(provider, region));
+		return !!billable && withinMaxPrice(billable, modelInfo.id);
+	};
+	const initialPriceRegion = usedRegion;
+	if (!routeWithinMaxPrice(usedProvider, usedRegion)) {
+		await rejectRoute(maxPriceRejection);
 	}
 
 	// Deferred spend limits (see `spendLimitsDeferred`): a route that can never
@@ -8714,6 +8894,14 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
+	// Credential selection can move the route to another region.
+	if (
+		usedRegion !== initialPriceRegion &&
+		!routeWithinMaxPrice(usedProvider, usedRegion)
+	) {
+		await rejectRoute(maxPriceRejection);
+	}
+
 	// Check if caching is enabled for this project. Dev plan orgs never get
 	// gateway-level response caching — the feature is offered only on regular
 	// (non-devpass) organizations.
@@ -8762,6 +8950,7 @@ chat.openapi(completions, async (c) => {
 		isImageSafetyActive(outputImageSafetySettings, organization);
 	// EU mode stores no content, so it never caches responses.
 	const cachingEnabled =
+		max_price !== undefined ||
 		organization.devPlan !== "none" ||
 		noCache ||
 		zeroDataRetentionEnabled ||
@@ -10321,6 +10510,11 @@ chat.openapi(completions, async (c) => {
 			if (!isDifferentTrackedKey && !isDifferentEnvKey && !isDifferentToken) {
 				return null;
 			}
+			if (
+				!routeWithinMaxPrice(nextContext.usedProvider, nextContext.usedRegion)
+			) {
+				return null;
+			}
 
 			if ((await consumeProviderRateLimit(usedProvider, false)).rateLimited) {
 				if (modelChain) {
@@ -11015,6 +11209,9 @@ chat.openapi(completions, async (c) => {
 								nextProvider,
 								true,
 							);
+							if (!routeWithinMaxPrice(ctx.usedProvider, ctx.usedRegion)) {
+								throw new Error("Fallback route exceeds max_price");
+							}
 							await applyResolvedProviderContext(ctx);
 						} catch (error) {
 							if (modelChain && retryAdmissionDenied(error)) {
@@ -15544,6 +15741,9 @@ chat.openapi(completions, async (c) => {
 
 			try {
 				const ctx = await resolveProviderContextForRetry(nextProvider, stream);
+				if (!routeWithinMaxPrice(ctx.usedProvider, ctx.usedRegion)) {
+					throw new Error("Fallback route exceeds max_price");
+				}
 				await applyResolvedProviderContext(ctx);
 			} catch (error) {
 				if (modelChain && retryAdmissionDenied(error)) {
