@@ -1604,8 +1604,9 @@ mockOpenAIServer.post("/v1beta/decisions", async (c) => {
 		},
 		usage: {
 			total_input_tokens: 1234,
-			total_output_tokens: 0,
-			total_tokens: 1234,
+			total_output_tokens: 12,
+			total_thought_tokens: 30,
+			total_tokens: 1276,
 		},
 	});
 });
