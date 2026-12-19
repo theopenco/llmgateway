@@ -3,6 +3,15 @@ import { z } from "@hono/zod-openapi";
 export const MAX_CHAT_MODELS = 3;
 export const chatModelId = z.string().trim().min(1).max(256);
 
+export const performanceTargetSchema = z.number().finite().positive();
+
+export const maxPriceSchema = z
+	.strictObject({
+		input: z.number().finite().nonnegative().optional(),
+		output: z.number().finite().nonnegative().optional(),
+	})
+	.refine((price) => price.input !== undefined || price.output !== undefined);
+
 export const googleExtraContentSchema = z.object({
 	google: z.object({ thought_signature: z.string().optional() }).optional(),
 });
@@ -572,6 +581,21 @@ export const completionsRequestSchema = z.object({
 			description:
 				"Anthropic server-side safeguard review (Claude Code auto mode): the Messages API `safeguards` field and its paired beta values. Valid pairs restrict routing and fallback to compatible providers; unsupported provider pins return 400. Verdicts are returned as `anthropic_safeguard_results` on the assistant message.",
 		}),
+	max_price: maxPriceSchema.optional().openapi({
+		description:
+			"Opt-in hard ceiling in USD per token (not per million) for input and/or output, checked against catalogue rates before discounts. Routes with unknown or variable rates, or rates above the ceiling, are skipped, including provider pins and retries. Returns 400 when no eligible route fits. Bypasses the response cache.",
+		example: { input: 0.000001, output: 0.000005 },
+	}),
+	preferred_max_latency: performanceTargetSchema.optional().openapi({
+		description:
+			"Opt-in preference, in seconds: favor providers whose recent average time to first token is at most this value. Other providers stay available for routing and fallback. Not a timeout. Not available on coding plans.",
+		example: 2,
+	}),
+	preferred_min_throughput: performanceTargetSchema.optional().openapi({
+		description:
+			"Opt-in preference, in output tokens per second: favor providers whose recent average throughput is at least this value. Other providers stay available for routing and fallback. Not available on coding plans.",
+		example: 40,
+	}),
 	routing: z
 		.enum(["auto", "price", "throughput", "latency"])
 		.optional()
