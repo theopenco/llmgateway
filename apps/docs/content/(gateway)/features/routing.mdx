@@ -406,6 +406,70 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 	prompt-cache–aware routing those plans depend on.
 </Callout>
 
+### Price ceilings and performance targets
+
+`POST /v1/chat/completions` accepts three optional fields. Requests without them
+route exactly as described elsewhere on this page.
+
+```json
+{
+	"model": "glm-4.7",
+	"messages": [{ "role": "user", "content": "Hello!" }],
+	"max_price": { "input": 0.000001, "output": 0.000005 },
+	"preferred_max_latency": 2,
+	"preferred_min_throughput": 40
+}
+```
+
+#### `max_price`
+
+A **hard ceiling in USD per token**, not per million tokens or per request. The
+example allows up to $1 per million input tokens and $5 per million output
+tokens. Set `input`, `output` or both, each a number of at least `0`; equality
+is allowed, and `0` requires a known zero rate.
+
+The gateway compares catalogue rates (see the [models page](https://llmgateway.io/models)),
+before discounts:
+
+- Input covers the base input rate and every cache and modality input rate;
+  output covers the base output rate and image and audio output rates.
+- Both base rates must be known, even if only one side is capped.
+- A `priority` service tier is checked at its tier price. A `flex` request is
+  checked at standard rates, since a provider may serve it at those.
+- Routes priced by context tier, peak schedule, or per second, image, video,
+  character, audio hour or page, and routes without catalogue pricing, are
+  never eligible.
+
+The ceiling removes routes before a provider is chosen, for `auto`, `smart`,
+dynamic routes, model IDs, provider and region pins, and session pins. Retries
+only move to providers and keys inside the ceiling. It narrows what IAM allows
+and never widens IAM pricing rules. It does not cover separate fees such as web
+search or storage, or what a provider bills directly on your own key. Requests
+with `max_price` skip the response cache.
+
+When no eligible route fits, or an explicit provider or region pin is over the
+ceiling, the request fails before inference with `400` and the message "No
+eligible provider has known, fixed token rates within max_price."
+
+#### `preferred_max_latency` and `preferred_min_throughput`
+
+Positive numbers: seconds to the first token, and output tokens per second.
+They are preferences, not timeouts or guarantees. The gateway compares them
+with the recent average time to first token and throughput that routing already
+tracks for each provider and region of the model, at the request's service tier.
+A route without recent measurements does not meet a target.
+
+Routes meeting **every** target rank first, then normal scoring applies within
+each group. Explicit provider order and healthy session pins still take
+precedence, and routes below the low-uptime fallback threshold get no
+preference. Other routes stay available for fallback. If no route meets the
+targets, normal ranking applies. Coding plans reject these two fields with
+`400`.
+
+With [ordered model fallback](#ordered-model-fallback), every model in the chain
+uses these fields. A `max_price` rejection is not a provider outage, so it ends
+the chain.
+
 ### Anthropic safeguards
 
 A nonempty `safeguards` body with its paired dated beta makes server-side review
