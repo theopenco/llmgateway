@@ -1413,10 +1413,16 @@ async function beginProgress(job: AggregationJob, bucket: Date) {
 		});
 }
 
+/**
+ * `refreshedAt`, when given, records when the work started instead of now and
+ * never moves an existing timestamp back, so a write by another worker that
+ * landed during this one stays newer.
+ */
 async function recordProgress(
 	job: AggregationJob,
 	bucket: Date,
 	finalized: boolean,
+	refreshedAt?: Date,
 ) {
 	const now = new Date();
 	await db
@@ -1424,12 +1430,17 @@ async function recordProgress(
 		.values({
 			job,
 			bucketTimestamp: bucket,
-			refreshedAt: now,
+			refreshedAt: refreshedAt ?? now,
 			finalizedAt: finalized ? now : null,
 		})
 		.onConflictDoUpdate({
 			target: [aggregationProgress.job, aggregationProgress.bucketTimestamp],
-			set: { refreshedAt: now, ...(finalized ? { finalizedAt: now } : {}) },
+			set: {
+				refreshedAt: refreshedAt
+					? sql`greatest(${aggregationProgress.refreshedAt}, ${refreshedAt.toISOString()}::timestamp)`
+					: now,
+				...(finalized ? { finalizedAt: now } : {}),
+			},
 		});
 }
 
@@ -1464,6 +1475,7 @@ async function refreshMinute(minute: Date, incremental = false) {
 	return await serializeBucket(
 		`usage:${roundToHourStart(minute).getTime()}`,
 		async () => {
+			const startedAt = new Date();
 			await beginProgress("minute-usage", minute);
 			await db
 				.update(aggregationProgress)
@@ -1480,12 +1492,15 @@ async function refreshMinute(minute: Date, incremental = false) {
 			const modelResult = await calculateModelHistoryForMinute(minute, {
 				incremental,
 			});
-			await recordProgress("minute-usage", minute, !incremental);
-			// Written after the minute's progress, so a pre-change worker writing
-			// the minute later leaves the marker older (see
+			// Exact-layout minutes stamp their progress and marker with the start
+			// of this refresh. A pre-change worker writing the minute any time
+			// after that, even before this refresh records its progress, leaves
+			// the progress newer than the marker (see
 			// repairLegacyMinutesAfterCutover).
-			if (mappingResult.exactLayout) {
-				await recordProgress(EXACT_LAYOUT_JOB, minute, true);
+			const stamp = mappingResult.exactLayout ? startedAt : undefined;
+			await recordProgress("minute-usage", minute, !incremental, stamp);
+			if (stamp) {
+				await recordProgress(EXACT_LAYOUT_JOB, minute, true, stamp);
 			}
 			return { mappingResult, modelResult };
 		},
@@ -1614,9 +1629,9 @@ export async function backfillHistoryIfNeeded(maxBuckets = 1440) {
  * Rewrites, from `log`, minutes at or after the cutover that a pre-change
  * worker wrote last, in the legacy layout: a rollout still running old pods
  * past the cutover, or a revert followed by a re-land. Each minute this version
- * writes there gets an exact-layout marker after its minute progress, so a
- * minute whose progress is newer than its marker (or has none) was rewritten by
- * an older worker. Hours holding a repaired minute are reopened and re-rolled
+ * writes there gets an exact-layout marker stamped with the start of the
+ * write, so a minute whose progress is newer than its marker (or has none) was
+ * also written by an older worker since; rebuilding it is safe either way. Hours holding a repaired minute are reopened and re-rolled
  * by the hourly backfill. Minutes past log retention can no longer be rebuilt.
  * Returns how many minutes it repaired, at most `maxBuckets`.
  */

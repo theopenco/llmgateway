@@ -1139,6 +1139,22 @@ describe("stats-calculator", () => {
 					),
 				);
 			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
+
+			// A legacy write that lands while this version refreshes the minute
+			// stays newer than the marker, which is stamped with the refresh start.
+			const markMinuteWritten = async (at: string) =>
+				await db
+					.update(aggregationProgress)
+					.set({ refreshedAt: new Date(at) })
+					.where(
+						and(
+							eq(aggregationProgress.job, "minute-usage"),
+							eq(aggregationProgress.bucketTimestamp, minute),
+						),
+					);
+			await markMinuteWritten("2024-01-01T12:31:30.000Z");
+			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
+			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
 		});
 
 		it("records the cutover once, on an hour boundary two hours ahead", async () => {
