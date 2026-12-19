@@ -182,6 +182,40 @@ const PASSED_HEADERS = [
 ];
 
 /**
+ * Headers for an internal `/v1/chat/completions` hop made as the caller.
+ * `passed` names extra caller headers to copy alongside PASSED_HEADERS.
+ */
+export function chatHopHeaders(
+	c: Context,
+	apiOrigin: ApiOrigin,
+	requestId: string,
+	extraHeaders?: Record<string, string>,
+	passed: readonly string[] = [],
+): Record<string, string> {
+	const headers: Record<string, string> = {
+		"Content-Type": "application/json",
+		"x-request-id": requestId,
+		...internalApiOriginHeaders(apiOrigin, {
+			hasClientCacheMarkers: hasInternalClientCacheMarkers(c),
+		}),
+		...internalPrincipalHeaders(c.req.raw.headers),
+		...forwardedCustomHeaders(c.req.raw.headers),
+		...extraHeaders,
+	};
+	for (const name of [...PASSED_HEADERS, ...passed]) {
+		const value = c.req.header(name);
+		if (value !== undefined) {
+			headers[name] = value;
+		}
+	}
+	const thinkingType = c.req.header("x-llmgateway-thinking-type");
+	if (thinkingType && isInternalApiOrigin(c)) {
+		headers["x-llmgateway-thinking-type"] = thinkingType;
+	}
+	return headers;
+}
+
+/**
  * Sends rounds through `/v1/chat/completions` as the caller, so auth, limits,
  * routing, logging and billing apply to each model call as they would to the
  * caller's own request.
@@ -193,26 +227,12 @@ export function gatewayRoundDispatcher(
 ): WebSearchLoopOptions["dispatch"] {
 	let round = 0;
 	return async (body, extraHeaders) => {
-		const headers: Record<string, string> = {
-			"Content-Type": "application/json",
-			"x-request-id": `${requestId}-ws${round++}`,
-			...internalApiOriginHeaders(apiOrigin, {
-				hasClientCacheMarkers: hasInternalClientCacheMarkers(c),
-			}),
-			...internalPrincipalHeaders(c.req.raw.headers),
-			...forwardedCustomHeaders(c.req.raw.headers),
-			...extraHeaders,
-		};
-		for (const name of PASSED_HEADERS) {
-			const value = c.req.header(name);
-			if (value !== undefined) {
-				headers[name] = value;
-			}
-		}
-		const thinkingType = c.req.header("x-llmgateway-thinking-type");
-		if (thinkingType && isInternalApiOrigin(c)) {
-			headers["x-llmgateway-thinking-type"] = thinkingType;
-		}
+		const headers = chatHopHeaders(
+			c,
+			apiOrigin,
+			`${requestId}-ws${round++}`,
+			extraHeaders,
+		);
 		if (!roundTarget) {
 			throw new Error("Gateway web search round target is not registered");
 		}

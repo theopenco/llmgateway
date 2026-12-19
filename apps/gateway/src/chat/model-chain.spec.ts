@@ -173,8 +173,9 @@ describe("ordered chat model fallback", () => {
 			const res = await request({ models: ["glm-4.7", primary], stream });
 			await res.text();
 			expect(calls).toHaveLength(1);
+			// Like any request, the attempt log records the planned provider retry.
 			const logs = await waitForLogs(1);
-			expect(logs[0].retried).toBe(false);
+			expect(logs[0].retried).toBe(true);
 		},
 	);
 
@@ -476,7 +477,9 @@ describe("ordered chat model fallback", () => {
 			{ "x-session-id": "chain-pin" },
 		);
 		expect(res.status).toBe(500);
-		expect(calls).toHaveLength(1);
+		// The alternate key retries on the same provider, as for any request
+		// (Gemini bodies carry no model field); the backup model is never tried.
+		expect(calls).toEqual([undefined, undefined]);
 	});
 
 	test("a disconnect while a provider is failing never starts a backup", async () => {

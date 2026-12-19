@@ -20,6 +20,8 @@ export interface ModelChainHop {
 	fallback: boolean;
 	hasNext: boolean;
 	advance: boolean;
+	// Set when an admission check (rate limit, IAM, spend) refused a retry.
+	denied: boolean;
 	attempts: RoutingAttempt[];
 	finalLogId: string;
 	deadline: AbortSignal;
@@ -41,7 +43,11 @@ export async function runModelChain(
 	models: string[],
 ): Promise<Response> {
 	const { models: _models, ...input } = body;
-	const headers = chatHopHeaders(c, "chat-completions", requestId);
+	// App attribution headers reach every hop, so each model's log names the app.
+	const headers = chatHopHeaders(c, "chat-completions", requestId, undefined, [
+		"X-Title",
+		"X-OpenRouter-Title",
+	]);
 	const signal = c.req.raw.signal;
 	const deadline = AbortSignal.timeout(getGatewayTimeoutMs());
 	const attempts: RoutingAttempt[] = [];
@@ -60,6 +66,7 @@ export async function runModelChain(
 			fallback: index > 0,
 			hasNext: index + 1 < models.length,
 			advance: false,
+			denied: false,
 			attempts,
 			finalLogId,
 			deadline,

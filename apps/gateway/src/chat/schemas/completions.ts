@@ -36,7 +36,7 @@ export const completionsRequestSchema = z.object({
 	}),
 	models: z.array(chatModelId).min(1).max(MAX_CHAT_MODELS).optional().openapi({
 		description:
-			"Ordered chat models. If model is supplied it goes first. Up to three distinct IDs total. Tries the next model only after transient provider failures before output.",
+			"Opt-in ordered model fallback. Up to three distinct model IDs, counting model, which goes first when set. Each model uses normal provider routing; the next model is tried only after a timeout, connection error or upstream 5xx outage before any output. Requires messages; cannot be combined with prompt or web search.",
 	}),
 	messages: z.array(
 		z.object({

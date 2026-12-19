@@ -629,44 +629,58 @@ When the `X-No-Fallback` header is used, the routing metadata in logs will inclu
 
 ## Ordered model fallback
 
-Send `models` to `POST /v1/chat/completions` to choose your own fallback order.
-Use up to three distinct [model IDs](https://llmgateway.io/models) in total.
-If you also supply `model`, it comes first. Omit `models` for the normal
-single-model retry behavior below.
+Send `models` to `POST /v1/chat/completions` to choose your own fallback order
+across models. Requests without `models` route exactly as described in the rest
+of this page.
 
 ```bash
 curl https://api.llmgateway.io/v1/chat/completions \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "models": ["gpt-4o-mini", "gpt-4o"],
+    "model": "gpt-4o-mini",
+    "models": ["gpt-4o"],
     "messages": [{"role": "user", "content": "Summarize this conversation."}]
   }'
 ```
 
-The gateway tries eligible providers of the current model before moving on.
-Only transient connection failures, timeouts and upstream outages before output
-qualify. For JSON responses, a connection reset after headers qualifies only
-before the first body byte. An SSE stream that ends with only keepalives,
-lifecycle events or `[DONE]` counts as an outage. An invalid request, access denial, content
-block, rate limit (including
-`429`), exhausted budget or client disconnect stops the chain. `X-No-Fallback:
-true` disables switching. Once streaming output starts, a failure ends that
-stream. The gateway never restarts it on another model.
+- `models` holds 1 to 3 [model IDs](https://llmgateway.io/models) of up to 256
+  characters each, provider-prefixed IDs included. If you also send `model`, it
+  goes first, and the combined list must stay within 3 distinct IDs.
+- The request needs `messages`. It cannot be combined with `prompt`, a prompt
+  reference, `web_search`, `web_search_options` or a `web_search` tool. Any of
+  these, a duplicate or a fourth ID returns `400` with type
+  `invalid_request_error` and code `invalid_parameters`.
+- Only `/v1/chat/completions` accepts `models`. Sponsored onboarding requests
+  with `models` return `400` "Model chains require a direct chat completions
+  request".
 
-Each model runs through normal access, residency, capability and spending checks.
-The session ID stays the same, but provider pins are scoped to each model. A
-backup cannot claim a pinned-provider rate-limit exemption. Replayed
-provider-bound reasoning prevents model changes. The gateway can retry the same
-model on another credential without OpenAI encrypted reasoning. Gemini signatures
-stay pinned to the original credential. The serving model's pricing
-applies. Check `metadata.used_model`, `metadata.used_provider` and `usage` in the
-response or the final stream usage chunk.
+Each model runs as its own request: normal access, residency, capability and
+spending checks, then the [automatic provider fallback](#automatic-retry--fallback)
+below. A chain tries every eligible provider of a model instead of the configured
+retry count, and makes no same-key retries. When the last attempt of a model
+fails before any output, the next model starts if the failure was a timeout, a
+connection error, or an upstream `500`, `502`, `503`, `504` or `529` that is
+not a content, policy, credential, quota or rate-limit error. For JSON responses
+a connection reset counts only before the first body byte. An SSE stream that
+ends with only keepalives, lifecycle events or `[DONE]` counts as an outage.
 
-Chains skip the response cache and same-key retries. Instead of the normal
-provider retry count, they stop at 24 upstream attempts across all models or
-the gateway deadline, whichever comes first. Use direct chat messages, not
-prompt references or gateway web search.
+The chain stops, and the last model's error is returned, when:
+
+- the error is a client error, an access or IAM denial, a content block, a rate
+  limit (including `429`), an exhausted budget or a client disconnect;
+- a provider or key rate limit refused a retry, or a provider cap applies to the
+  model (a chain never takes the pinned-provider exemption);
+- `X-No-Fallback: true` is set, or the conversation replays provider-bound
+  reasoning (OpenAI encrypted reasoning, Gemini thought signatures);
+- streaming output has started (a stream is never restarted on another model);
+- 24 upstream attempts have been made, or the gateway deadline passed.
+
+The session ID stays the same, but provider pins are scoped to each model. The
+serving model's pricing applies; check `metadata.used_model`,
+`metadata.used_provider` and `usage` in the response or the final stream usage
+chunk. Every failed attempt is logged with `retried: true` and links to the
+serving request's log. Chains skip the response cache.
 
 ## Automatic Retry & Fallback
 
