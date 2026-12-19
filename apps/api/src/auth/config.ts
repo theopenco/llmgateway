@@ -369,7 +369,7 @@ export async function recordDailySignInAttempt(
  * Self-serve accounts one IP may create per window: email sign-ups and social
  * (OAuth) sign-ups. SSO and SCIM provisioning are exempt, since a company's
  * users legitimately arrive from one office address. `SIGNUP_ACCOUNTS_PER_IP_LIMIT`
- * (default 3, 0 disables) and `SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS` (default 24).
+ * (default 5, 0 disables) and `SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS` (default 24).
  */
 export function getSignupAccountsPerIpLimit(): {
 	limit: number;
@@ -381,7 +381,7 @@ export function getSignupAccountsPerIpLimit(): {
 		// Only an explicit 0 disables; 0.5 must not round down to "off".
 		limit:
 			limit === undefined || limit < 0
-				? 3
+				? 5
 				: limit === 0
 					? 0
 					: Math.max(1, Math.floor(limit)),

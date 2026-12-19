@@ -147,15 +147,15 @@ afterEach(async () => {
 });
 
 describe("per-IP account creation limit", () => {
-	test("defaults to 3 accounts per IP per 24 hours", () => {
-		expect(getSignupAccountsPerIpLimit()).toEqual({
-			limit: 3,
-			windowSeconds: 86_400,
-		});
-		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "5");
-		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS", "6");
+	test("defaults to 5 accounts per IP per 24 hours", () => {
 		expect(getSignupAccountsPerIpLimit()).toEqual({
 			limit: 5,
+			windowSeconds: 86_400,
+		});
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "7");
+		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS", "6");
+		expect(getSignupAccountsPerIpLimit()).toEqual({
+			limit: 7,
 			windowSeconds: 21_600,
 		});
 	});
@@ -164,13 +164,13 @@ describe("per-IP account creation limit", () => {
 		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "");
 		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS", " ");
 		expect(getSignupAccountsPerIpLimit()).toEqual({
-			limit: 3,
+			limit: 5,
 			windowSeconds: 86_400,
 		});
 		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "many");
 		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS", "-1");
 		expect(getSignupAccountsPerIpLimit()).toEqual({
-			limit: 3,
+			limit: 5,
 			windowSeconds: 86_400,
 		});
 		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "2.9");
@@ -204,8 +204,8 @@ describe("per-IP account creation limit", () => {
 		}
 	});
 
-	test("rejects the fourth account from one IP and keeps others open", async () => {
-		for (let i = 0; i < 3; i++) {
+	test("rejects the sixth account from one IP and keeps others open", async () => {
+		for (let i = 0; i < 5; i++) {
 			expect((await signUp(ip)).status).toBe(200);
 		}
 
@@ -226,7 +226,7 @@ describe("per-IP account creation limit", () => {
 
 	test("a limit of 0 disables the cap", async () => {
 		vi.stubEnv("SIGNUP_ACCOUNTS_PER_IP_LIMIT", "0");
-		for (let i = 0; i < 4; i++) {
+		for (let i = 0; i < 6; i++) {
 			expect((await signUp(ip)).status).toBe(200);
 		}
 	});
@@ -239,7 +239,7 @@ describe("per-IP account creation limit", () => {
 	});
 
 	test("rejected attempts do not extend the window", async () => {
-		await redisClient.set(counterKey(ip), 3, "EX", 600);
+		await redisClient.set(counterKey(ip), 5, "EX", 600);
 		expect((await signUp(ip)).status).toBe(429);
 		expect(await redisClient.ttl(counterKey(ip))).toBeLessThanOrEqual(600);
 	});
@@ -270,7 +270,7 @@ describe("per-IP account creation limit", () => {
 	});
 
 	test("sends a social sign-up over the cap back to the sign-up page", async () => {
-		await redisClient.set(counterKey(ip), 3, "EX", 600);
+		await redisClient.set(counterKey(ip), 5, "EX", 600);
 
 		const response = await signUpWithGithub(ip);
 

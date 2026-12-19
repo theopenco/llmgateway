@@ -216,7 +216,7 @@ checks remain active in hosted mode.
 
 ## Sign-up limit per IP address
 
-The API creates at most 3 accounts per client IP address in 24 hours, counting
+The API creates at most 5 accounts per client IP address in 24 hours, counting
 email and social sign-ups together; IPv6 addresses count per /64 network. The
 window starts at the first counted sign-up and rejected attempts do not extend
 it. Until it ends, further sign-ups from that address are rejected: the email form
@@ -227,7 +227,7 @@ limited.
 
 | Variable                              | Default | Effect                                           |
 | ------------------------------------- | ------- | ------------------------------------------------ |
-| `SIGNUP_ACCOUNTS_PER_IP_LIMIT`        | `3`     | Accounts per IP per window; `0` disables the cap |
+| `SIGNUP_ACCOUNTS_PER_IP_LIMIT`        | `5`     | Accounts per IP per window; `0` disables the cap |
 | `SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS` | `24`    | Window length in hours                           |
 
 Raise or disable the limit when many users sign up from one shared address, such
