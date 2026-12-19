@@ -474,13 +474,19 @@ Sessions on models with provider-bound reasoning keep their eligible provider th
 
 The selection reason in routing metadata shows `session-sticky` when a request was pinned via a session id.
 
+#### Conversations without a session id
+
+Requests without a session id still keep a conversation on one provider when its prompt is at least **%routing.thresholds.cachePromptTokens% tokens**. The gateway identifies the conversation by its opening messages (system or developer messages plus the first user message), which every later turn repeats, and pins it to the provider and region that served its latest turn. The pin lasts **%routing.sticky.ttlSeconds% seconds** after the most recent turn.
+
+The pinned provider is kept even when another provider scores better, because leaving it bills the whole prompt prefix again. The conversation moves when that provider drops below **%routing.sticky.uptimeThreshold%%** uptime or is no longer an eligible candidate. Unlike a session pin, this pin does not affect [automatic retry & fallback](#automatic-retry--fallback). When a fallback provider serves a turn, the pin moves to that provider. The selection reason shows `conversation-sticky`. A session id is still the most reliable signal, so clients that have one should send it.
+
 <Callout type="info">
 	Sticky routing optimizes for cache locality over per-request churn. Once a
 	session is pinned it stays on its provider even if a cheaper or faster
 	alternative becomes momentarily available, since the prompt-cache savings
 	typically outweigh the difference — but the initial pick still respects price
-	and priority. Requests without a session id are unaffected and continue to use
-	the weighted smart-routing algorithm.
+	and priority. Short requests without a session id are unaffected and continue
+	to use the weighted smart-routing algorithm.
 </Callout>
 
 ### Airside verification routing

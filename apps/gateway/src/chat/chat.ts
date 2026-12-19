@@ -3473,6 +3473,10 @@ chat.openapi(completions, async (c) => {
 		ReturnType<typeof createSessionProviderStore>
 	>();
 	const pendingSessionPins = new Set<string>();
+	// Set when scored routing pinned a session-less conversation, so a
+	// successful fallback can move the pin to the provider that served it.
+	let conversationPinStore:
+		ReturnType<typeof createConversationProviderStore> | undefined;
 	// Replayed provider-bound reasoning only verifies where it was produced, so
 	// the provider recorded for it outranks the session pin, and pins requests
 	// without a session id too. The key is pinned at credential selection.
@@ -6910,12 +6914,27 @@ chat.openapi(completions, async (c) => {
 									routingCfg.sticky.ttlSeconds,
 								)
 							: undefined;
+					conversationPinStore = conversationStore;
 					const conversationPin = await conversationStore?.get();
+					// Match the pinned region among all regional candidates: the
+					// collapsed list only keeps each provider's best region right
+					// now, which may not be the one holding the warm cache.
 					const conversationCandidate = conversationPin
 						? resolveConversationProvider(
 								conversationPin,
-								providerAgnosticCandidates,
-								cheapestResult.metadata.providerScores,
+								routingCandidates,
+								routingCandidates.map((candidate) => ({
+									providerId: candidate.providerId,
+									region: candidate.region,
+									score: 0,
+									uptime: metricsMap.get(
+										metricsKey(
+											modelWithPricing.id,
+											candidate.providerId,
+											candidate.region,
+										),
+									)?.uptime,
+								})),
 								routingCfg.sticky,
 							)
 						: null;
@@ -10091,8 +10110,6 @@ chat.openapi(completions, async (c) => {
 		canceled?: boolean;
 	}): Promise<void> {
 		if (
-			!sessionStickyEnabled ||
-			!sessionId ||
 			!usedProvider ||
 			options.failedProviders.size === 0 ||
 			options.hasError ||
@@ -10101,6 +10118,12 @@ chat.openapi(completions, async (c) => {
 				getUnifiedFinishReason(options.finishReason, transportProvider),
 			)
 		) {
+			return;
+		}
+		if (!sessionStickyEnabled || !sessionId) {
+			// A session-less conversation follows the provider that served it,
+			// whose prompt cache now holds its prefix.
+			await conversationPinStore?.set(usedProvider, usedRegion);
 			return;
 		}
 		await rememberDroppedReasoning(

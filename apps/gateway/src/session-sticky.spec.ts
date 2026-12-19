@@ -213,6 +213,30 @@ describe("session stickiness across candidate changes", () => {
 		});
 	});
 
+	test("a successful fallback moves the conversation pin to the provider that served it", async () => {
+		resetFailOnceCounter();
+		const token = await seedApiAndProviderKeys("conversation-fallback");
+		const messages = [
+			{ role: "system", content: LONG_SYSTEM_PROMPT },
+			{ role: "user", content: "TRIGGER_FAIL_ONCE conversation fallback" },
+		];
+
+		const res = await chatCompletion(token, { model: MODEL, messages });
+
+		// Azure wins the election and fails once; the conversation pin does not
+		// block falling back to openai, and the pin follows the provider that
+		// now holds the warm cache.
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.metadata?.routing?.[0]?.provider).toBe("azure");
+		expect(json.metadata?.used_provider).toBe("openai");
+
+		const pin = await redisClient.get(conversationPinKey(messages));
+		expect(pin ? JSON.parse(pin) : null).toMatchObject({
+			providerId: "openai",
+		});
+	});
+
 	test("short prompts write no conversation pin", async () => {
 		const token = await seedApiAndProviderKeys("conversation-short");
 
