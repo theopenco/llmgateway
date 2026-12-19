@@ -62,9 +62,9 @@ export const CODING_AGENTS: CodingAgentDefinition[] = [
 	},
 	{
 		id: "cursor",
-		label: "Cursor",
-		xSourceValues: ["cursor"],
-		userAgentPatterns: [/^Cursor\//i, /\bcursor-llm\b/i],
+		label: "Grok Build",
+		xSourceValues: ["cursor", "grok-build"],
+		userAgentPatterns: [/^Cursor\//i, /\bcursor-llm\b/i, /^grok[ -]?build\//i],
 	},
 	{
 		id: "autohand",

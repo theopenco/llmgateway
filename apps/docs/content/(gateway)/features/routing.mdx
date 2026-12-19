@@ -583,6 +583,10 @@ point, but that endpoint is rate-limited and carries no SLA. Set the workspace
 ID on the provider key (copy it from the API Host shown when you create the key)
 to route through your own endpoint instead.
 
+##### EU endpoint
+
+On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidate list is restricted to deployments in EU regions: automatic routing, `provider/model` region selection, retries, fallback and low-uptime protection only consider EU regions, and providers that default to a global region are pinned to an EU region instead. There is no cross-region fallback. A pin to a non-EU region, or a model with no EU deployment, returns `400` with `code: "model_not_available_in_region"`. [Smart routing](#smart-routing) skips its request classifier there and serves the configured fallback model, or the cheapest eligible model on your list. Regional pins such as `google-vertex/your-model-id:eu` work on both endpoints.
+
 #### Low-Uptime Protection
 
 When you specify a provider explicitly, LLMGateway checks the provider's recent uptime (from the time-decayed metrics window described above). If the uptime falls below %routing.retry.lowUptimeFallbackThreshold%%, the system automatically routes your request to the best available alternative provider to ensure reliability. This protects your application from providers experiencing temporary issues. The fallback threshold (default `90%`) is configurable. Models with [provider-bound reasoning](#smart-routing-algorithm) skip this reroute, since the alternative provider would reject the conversation's reasoning payloads.
@@ -654,6 +658,7 @@ Retries are **not** triggered by:
 
 - **4xx client errors** — a request that is genuinely invalid (validation errors, unsupported parameters) fails the same way everywhere, so it is passed through with its original status instead of retried
 - **Content filter responses** (Azure ResponsibleAI, etc.)
+- **A blocked safety identifier**, whatever its status code: it covers the whole organization, so no other key, region or provider is tried (see [Error Handling](/resources/error-handling#upstream-provider-errors))
 
 ### When Retry Is Disabled
 
@@ -834,7 +839,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Free Models Only
 
-When using auto routing, you can restrict the selection to only free models (models with zero input and output pricing) by setting the `free_models_only` parameter to `true`:
+With `"model": "auto"` or `"model": "smart"`, set `free_models_only` to `true` to restrict selection to models marked free. A model with no text token price may still charge per image, second, or request.
 
 ```bash
 # Auto route to free models only
@@ -848,16 +853,11 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-<Callout type="success">
-	Adding even a small amount of credits to your account (e.g., $10) will
-	immediately upgrade your free model rate limits from 5 requests per 10 minutes
-	to 20 requests per minute (free-model use still requires a verified email).
-</Callout>
-
 <Callout type="info">
-	The `free_models_only` parameter only works with auto routing (`"model":
-	"auto"`). If no free models are available that meet your request requirements,
-	the API will return an error.
+	Free model availability changes. If no eligible free model matches, routing
+	returns `400`. For `smart`, the search stays within your configured list.
+	Free-model usage requires a verified email and is subject to [rate
+	limits](/resources/rate-limits#free-models).
 </Callout>
 
 ### Reasoning models only
@@ -893,9 +893,8 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 ```
 
 <Callout type="info">
-	The `no_reasoning` parameter only works with auto routing (`"model": "auto"`).
-	If no non-reasoning models are available that meet your request requirements,
-	the API will return an error.
+	`no_reasoning` filters candidates for `auto` and `smart` routing. If no
+	eligible non-reasoning model matches, routing returns `400`.
 </Callout>
 
 <Callout type="success">

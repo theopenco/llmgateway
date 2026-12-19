@@ -11,9 +11,7 @@ import {
 
 vi.mock("@llmgateway/cache", () => ({
 	redisClient: {
-		zremrangebyscore: vi.fn(),
-		zcard: vi.fn(),
-		zrange: vi.fn(),
+		eval: vi.fn(),
 		zadd: vi.fn(),
 		expire: vi.fn(),
 		hgetall: vi.fn(),
@@ -48,8 +46,7 @@ const noLimits = {
 describe("checkProviderRateLimit", () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
-		vi.mocked(redis.zcard).mockResolvedValue(0);
-		vi.mocked(redis.zrange).mockResolvedValue([]);
+		vi.mocked(redis.eval).mockResolvedValue([0]);
 	});
 
 	it("allows requests when no limits are configured", async () => {
@@ -64,7 +61,7 @@ describe("checkProviderRateLimit", () => {
 		expect(result.blockedBy).toEqual([]);
 		expect(result.limits.rpm.limit).toBe(0);
 		expect(result.limits.rpd.limit).toBe(0);
-		expect(redis.zremrangebyscore).not.toHaveBeenCalled();
+		expect(redis.eval).not.toHaveBeenCalled();
 	});
 
 	it.each([
@@ -125,7 +122,9 @@ describe("checkProviderRateLimit", () => {
 			rpmRateLimitId: "rl-rpm",
 			rpdRateLimitId: "rl-rpd",
 		});
-		vi.mocked(redis.zcard).mockResolvedValueOnce(50).mockResolvedValueOnce(400);
+		vi.mocked(redis.eval)
+			.mockResolvedValueOnce([50])
+			.mockResolvedValueOnce([400]);
 
 		const result = await checkProviderRateLimit("org-1", "openai", "gpt-4o");
 
@@ -147,11 +146,9 @@ describe("checkProviderRateLimit", () => {
 			rpmRateLimitId: "rl-rpm",
 			rpdRateLimitId: "rl-rpd",
 		});
-		vi.mocked(redis.zcard).mockResolvedValueOnce(10).mockResolvedValueOnce(50);
-		vi.mocked(redis.zrange).mockResolvedValueOnce([
-			"member",
-			(now - 5_000).toString(),
-		]);
+		vi.mocked(redis.eval)
+			.mockResolvedValueOnce([10, String(now - 5_000)])
+			.mockResolvedValueOnce([50]);
 
 		try {
 			const result = await checkProviderRateLimit("org-1", "openai", "gpt-4o");
@@ -188,11 +185,7 @@ describe("checkProviderRateLimit", () => {
 					rpmMode,
 					rpdMode,
 				});
-				vi.mocked(redis.zcard).mockResolvedValue(1);
-				vi.mocked(redis.zrange).mockResolvedValue([
-					"seed",
-					Date.now().toString(),
-				]);
+				vi.mocked(redis.eval).mockResolvedValue([1, Date.now().toString()]);
 				const result = await checkProviderRateLimit(
 					"org-1",
 					"openai",
@@ -261,11 +254,7 @@ describe("checkProviderRateLimit", () => {
 		} as const;
 
 		beforeEach(() => {
-			vi.mocked(redis.zcard).mockResolvedValue(10);
-			vi.mocked(redis.zrange).mockResolvedValue([
-				"member",
-				Date.now().toString(),
-			]);
+			vi.mocked(redis.eval).mockResolvedValue([10, Date.now().toString()]);
 		});
 
 		it("blocks like a strict limit without the exemption", async () => {
@@ -323,7 +312,7 @@ describe("checkProviderRateLimit", () => {
 			rpdSource: "none",
 			rpmRateLimitId: "rl-rpm",
 		});
-		vi.mocked(redis.zcard).mockResolvedValueOnce(0);
+		vi.mocked(redis.eval).mockResolvedValueOnce([0]);
 
 		try {
 			await checkProviderRateLimit("org-1", "openai", "gpt-4o");
@@ -348,7 +337,7 @@ describe("checkProviderRateLimit", () => {
 			rpdSource: "none",
 			rpmRateLimitId: "rl-rpm",
 		});
-		vi.mocked(redis.zcard).mockResolvedValueOnce(0);
+		vi.mocked(redis.eval).mockResolvedValueOnce([0]);
 
 		await checkProviderRateLimit("org-1", "openai", "gpt-4o");
 
@@ -368,7 +357,7 @@ describe("checkProviderRateLimit", () => {
 			rpmProvider: "openai",
 			rpmModel: "gpt-4o",
 		});
-		vi.mocked(redis.zcard).mockResolvedValue(0);
+		vi.mocked(redis.eval).mockResolvedValue([0]);
 
 		await checkProviderRateLimit("org-1", "openai", "gpt-4o");
 		await checkProviderRateLimit("org-2", "openai", "gpt-4o");
@@ -392,7 +381,7 @@ describe("checkProviderRateLimit", () => {
 			rpmProvider: null,
 			rpmModel: "gpt-4o",
 		});
-		vi.mocked(redis.zcard).mockResolvedValue(0);
+		vi.mocked(redis.eval).mockResolvedValue([0]);
 
 		await checkProviderRateLimit("org-1", "openai", "gpt-4o");
 		await checkProviderRateLimit("org-2", "anthropic", "gpt-4o");
@@ -411,9 +400,7 @@ describe("checkProviderRateLimit", () => {
 			rpdSource: "none",
 			rpmRateLimitId: "rl-rpm",
 		});
-		vi.mocked(redis.zremrangebyscore).mockRejectedValue(
-			new Error("Redis error"),
-		);
+		vi.mocked(redis.eval).mockRejectedValue(new Error("Redis error"));
 
 		const result = await checkProviderRateLimit("org-1", "openai", "gpt-4o");
 
@@ -436,7 +423,9 @@ describe("peekProviderRateLimit", () => {
 			rpmRateLimitId: "rl-rpm",
 			rpdRateLimitId: "rl-rpd",
 		});
-		vi.mocked(redis.zcard).mockResolvedValueOnce(20).mockResolvedValueOnce(300);
+		vi.mocked(redis.eval)
+			.mockResolvedValueOnce([20])
+			.mockResolvedValueOnce([300]);
 
 		const result = await peekProviderRateLimit("org-1", "openai", "gpt-4o");
 
@@ -458,10 +447,9 @@ describe("peekProviderRateLimit", () => {
 			rpmRateLimitId: "rl-rpm",
 			rpdRateLimitId: "rl-rpd",
 		});
-		vi.mocked(redis.zcard).mockResolvedValueOnce(10).mockResolvedValueOnce(100);
-		vi.mocked(redis.zrange)
-			.mockResolvedValueOnce(["rpm-member", (now - 5_000).toString()])
-			.mockResolvedValueOnce(["rpd-member", (now - 10_000).toString()]);
+		vi.mocked(redis.eval)
+			.mockResolvedValueOnce([10, String(now - 5_000)])
+			.mockResolvedValueOnce([100, String(now - 10_000)]);
 
 		try {
 			const result = await peekProviderRateLimit("org-1", "openai", "gpt-4o");
@@ -497,11 +485,9 @@ describe("filterRateLimitedProviders", () => {
 				rpdSource: "global_provider",
 				rpdRateLimitId: "rl-anthropic",
 			});
-		vi.mocked(redis.zcard).mockResolvedValueOnce(10).mockResolvedValueOnce(900);
-		vi.mocked(redis.zrange).mockResolvedValueOnce([
-			"member",
-			Date.now().toString(),
-		]);
+		vi.mocked(redis.eval)
+			.mockResolvedValueOnce([10, Date.now().toString()])
+			.mockResolvedValueOnce([900]);
 
 		const result = await filterRateLimitedProviders("org-1", [
 			{ providerId: "openai", model: "gpt-4o" },
@@ -530,11 +516,7 @@ describe("filterRateLimitedProviders", () => {
 				rpdSource: "global_provider",
 				rpmMode: "soft",
 			});
-		vi.mocked(redis.zcard).mockResolvedValue(100);
-		vi.mocked(redis.zrange).mockResolvedValue([
-			"member",
-			Date.now().toString(),
-		]);
+		vi.mocked(redis.eval).mockResolvedValue([100, Date.now().toString()]);
 
 		const result = await filterRateLimitedProviders("org-1", [
 			{ providerId: "openai", model: "gpt-4o" },
@@ -572,8 +554,7 @@ describe("pickNonRateLimitedCandidates", () => {
 			...cappedRpm,
 			rpmMode: "lax",
 		});
-		vi.mocked(redis.zcard).mockResolvedValue(10);
-		vi.mocked(redis.zrange).mockResolvedValue(["seed", Date.now().toString()]);
+		vi.mocked(redis.eval).mockResolvedValue([10, Date.now().toString()]);
 		expect(
 			await pickNonRateLimitedCandidates("org-1", "gpt-4o", [
 				{ providerId: "openai" },
@@ -586,11 +567,9 @@ describe("pickNonRateLimitedCandidates", () => {
 		vi.mocked(mockCachedQueries.findEffectiveRateLimit)
 			.mockResolvedValueOnce(cappedRpm)
 			.mockResolvedValueOnce(openRpm);
-		vi.mocked(redis.zcard).mockResolvedValueOnce(10).mockResolvedValueOnce(20);
-		vi.mocked(redis.zrange).mockResolvedValueOnce([
-			"member",
-			Date.now().toString(),
-		]);
+		vi.mocked(redis.eval)
+			.mockResolvedValueOnce([10, Date.now().toString()])
+			.mockResolvedValueOnce([20]);
 
 		const result = await pickNonRateLimitedCandidates("org-1", "glm-4.7", [
 			{ providerId: "together-ai", externalId: "glm-4.7" },
@@ -604,10 +583,9 @@ describe("pickNonRateLimitedCandidates", () => {
 		vi.mocked(mockCachedQueries.findEffectiveRateLimit)
 			.mockResolvedValueOnce(cappedRpm)
 			.mockResolvedValueOnce(cappedRpm);
-		vi.mocked(redis.zcard).mockResolvedValueOnce(10).mockResolvedValueOnce(10);
-		vi.mocked(redis.zrange)
-			.mockResolvedValueOnce(["m1", Date.now().toString()])
-			.mockResolvedValueOnce(["m2", Date.now().toString()]);
+		vi.mocked(redis.eval)
+			.mockResolvedValueOnce([10, Date.now().toString()])
+			.mockResolvedValueOnce([10, Date.now().toString()]);
 
 		const candidates = [
 			{ providerId: "together-ai", externalId: "glm-4.7" },
@@ -626,7 +604,7 @@ describe("pickNonRateLimitedCandidates", () => {
 		vi.mocked(mockCachedQueries.findEffectiveRateLimit).mockResolvedValueOnce(
 			openRpm,
 		);
-		vi.mocked(redis.zcard).mockResolvedValueOnce(0);
+		vi.mocked(redis.eval).mockResolvedValueOnce([0]);
 
 		const candidates = [
 			{ providerId: "alibaba", externalId: "glm-4.6", region: "singapore" },
@@ -670,8 +648,7 @@ describe("token windows", () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
 		vi.spyOn(Date, "now").mockReturnValue(now);
-		vi.mocked(redis.zcard).mockResolvedValue(0);
-		vi.mocked(redis.zrange).mockResolvedValue([]);
+		vi.mocked(redis.eval).mockResolvedValue([0]);
 		vi.mocked(redis.hgetall).mockResolvedValue({});
 	});
 

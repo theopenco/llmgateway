@@ -6,6 +6,21 @@
 	"sideEffects": false,
 	"type": "module",
 	"exports": {
+		"./marketing": {
+			"types": "./dist/marketing.d.ts",
+			"import": "./dist/marketing.js",
+			"default": "./dist/marketing.js"
+		},
+		"./child-safety-review": {
+			"types": "./dist/child-safety-review.d.ts",
+			"import": "./dist/child-safety-review.js",
+			"default": "./dist/child-safety-review.js"
+		},
+		"./abuse-report": {
+			"types": "./dist/abuse-report.d.ts",
+			"import": "./dist/abuse-report.js",
+			"default": "./dist/abuse-report.js"
+		},
 		"./account-block": {
 			"types": "./dist/account-block.d.ts",
 			"import": "./dist/account-block.js",
@@ -20,6 +35,11 @@
 			"types": "./dist/image-generation-config.d.ts",
 			"import": "./dist/image-generation-config.js",
 			"default": "./dist/image-generation-config.js"
+		},
+		"./image-dimensions": {
+			"types": "./dist/image-dimensions.d.ts",
+			"import": "./dist/image-dimensions.js",
+			"default": "./dist/image-dimensions.js"
 		},
 		".": {
 			"types": "./dist/index.d.ts",
@@ -70,6 +90,11 @@
 			"import": "./dist/deactivation.js",
 			"default": "./dist/deactivation.js"
 		},
+		"./social-card": {
+			"types": "./dist/social-card.d.ts",
+			"import": "./dist/social-card.js",
+			"default": "./dist/social-card.js"
+		},
 		"./logo": {
 			"types": "./dist/components/ui/logo.d.ts",
 			"import": "./dist/components/ui/logo.js",
@@ -115,6 +140,11 @@
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
 		},
+		"./parse-env-list": {
+			"types": "./dist/parse-env-list.d.ts",
+			"import": "./dist/parse-env-list.js",
+			"default": "./dist/parse-env-list.js"
+		},
 		"./provider-issue-alerts": {
 			"types": "./dist/provider-issue-alerts.d.ts",
 			"import": "./dist/provider-issue-alerts.js",
@@ -144,6 +174,11 @@
 			"types": "./dist/flagged-payload.d.ts",
 			"import": "./dist/flagged-payload.js",
 			"default": "./dist/flagged-payload.js"
+		},
+		"./pdq": {
+			"types": "./dist/pdq.d.ts",
+			"import": "./dist/pdq.js",
+			"default": "./dist/pdq.js"
 		},
 		"./flagged-payload-crypto": {
 			"types": "./dist/flagged-payload-crypto.d.ts",
@@ -198,6 +233,11 @@
 			"types": "./dist/smart-routing.d.ts",
 			"import": "./dist/smart-routing.js",
 			"default": "./dist/smart-routing.js"
+		},
+		"./shared-sessions": {
+			"types": "./dist/shared-sessions.d.ts",
+			"import": "./dist/shared-sessions.js",
+			"default": "./dist/shared-sessions.js"
 		},
 		"./smart-routing-policy": {
 			"types": "./dist/smart-routing-policy.d.ts",
@@ -353,6 +393,11 @@
 			"types": "./dist/provider-cache-settings.d.ts",
 			"import": "./dist/provider-cache-settings.js",
 			"default": "./dist/provider-cache-settings.js"
+		},
+		"./posthog-lazy": {
+			"types": "./dist/posthog-lazy.d.ts",
+			"import": "./dist/posthog-lazy.js",
+			"default": "./dist/posthog-lazy.js"
 		}
 	},
 	"module": "./dist/index.js",
@@ -399,8 +444,9 @@
 		"ipaddr.js": "2.2.0",
 		"lucide-react": "0.561.0",
 		"motion": "12.23.24",
-		"next": "16.5.0",
+		"next": "16.5.1",
 		"next-themes": "^0.4.6",
+		"posthog-js": "1.372.1",
 		"pretty-bytes": "7.1.0",
 		"prism-react-renderer": "2.4.1",
 		"react": "19.3.1",

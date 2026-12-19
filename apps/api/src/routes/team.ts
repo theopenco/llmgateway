@@ -3,6 +3,11 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	assertMembershipNotFrozen,
+	assertNotChildSafetyRestricted,
+	CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+} from "@/lib/child-safety-restriction.js";
+import {
 	assertEnterpriseForIpCidrRule,
 	createIamRuleSchema,
 	iamRuleStatusEnum,
@@ -302,8 +307,11 @@ const getMembers = createRoute({
 				"application/json": {
 					schema: z.object({
 						members: z.array(teamMemberSchema).openapi({}),
-						// Pending invitations are accepted on verified sign-in or provisioning.
+						// Pending invitations (invitee emails); only owners/admins, who
+						// manage invites, see them. Empty for other roles.
 						invites: z.array(teamInviteSchema),
+						// Active pending invites; they reserve seats. Visible to every member.
+						pendingInviteCount: z.number().int(),
 						// The org-wide default developer budget (owner/admin only).
 						defaultDeveloperBudget: memberBudgetSchema.nullable(),
 						// Effective team-member seat cap (plan default or admin override).
@@ -408,8 +416,11 @@ team.openapi(getMembers, async (c) => {
 		: new Map<string, z.infer<typeof memberSpendSchema>>();
 	const seatLimit = resolveSeatLimit(organizationId, org?.plan, org?.seats);
 
+	// Invitee emails are only for those who can manage invites (owner/admin).
 	const pendingInvites = await listActivePendingInvites(organizationId);
-	const invites = await invitesWithProjects(organizationId, pendingInvites);
+	const invites = isPrivileged
+		? await invitesWithProjects(organizationId, pendingInvites)
+		: [];
 
 	return c.json({
 		members: members.map((m) => {
@@ -453,6 +464,7 @@ team.openapi(getMembers, async (c) => {
 			};
 		}),
 		invites,
+		pendingInviteCount: pendingInvites.length,
 		defaultDeveloperBudget: isPrivileged
 			? defaultBudgetFrom(orgDefaults)
 			: null,
@@ -668,6 +680,20 @@ team.openapi(addMember, async (c) => {
 		throw new HTTPException(400, {
 			message: "An invitation for this email is already pending",
 		});
+	}
+
+	if (role === "owner" || role === "admin") {
+		const invitee = await db.query.user.findFirst({
+			where: { email: { eq: normalizedEmail } },
+			columns: { id: true },
+		});
+		if (invitee) {
+			await assertNotChildSafetyRestricted(invitee.id, "add_owner_or_admin", {
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			});
+		}
 	}
 
 	const [invite] = await db
@@ -946,6 +972,26 @@ team.openapi(updateMember, async (c) => {
 		throw new HTTPException(403, {
 			message: "Only owners can grant owner role",
 		});
+	}
+
+	assertMembershipNotFrozen(userOrganization.organization);
+
+	// Only a raise to admin or owner; demotions stay allowed.
+	const isRaise =
+		(role === "owner" && targetMember.role !== "owner") ||
+		(role === "admin" &&
+			targetMember.role !== "owner" &&
+			targetMember.role !== "admin");
+	if (isRaise) {
+		await assertNotChildSafetyRestricted(
+			targetMember.userId,
+			"promote_to_owner_or_admin",
+			{
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			},
+		);
 	}
 
 	if (targetMember.role === "owner") {
@@ -1369,6 +1415,8 @@ team.openapi(removeMember, async (c) => {
 			message: "Admins cannot remove owners",
 		});
 	}
+
+	assertMembershipNotFrozen(userOrganization.organization);
 
 	if (targetMember.role === "owner") {
 		const ownerCount = await db.query.userOrganization.findMany({

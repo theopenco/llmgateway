@@ -7,6 +7,7 @@ export const deepseekModels = [
 		description:
 			"Large-scale Chinese AI model with strong multilingual capabilities.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2024-12-26"),
 		providers: [
 			{
@@ -31,6 +32,7 @@ export const deepseekModels = [
 		name: "DeepSeek R1 (0528)",
 		description: "May 2025 version of DeepSeek R1 reasoning model.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2025-05-28"),
 		providers: [
 			{
@@ -55,6 +57,7 @@ export const deepseekModels = [
 		name: "DeepSeek R1 Distill Llama 70B",
 		description: "DeepSeek R1 distilled into Llama 70B architecture.",
 		family: "deepseek",
+		openWeights: true,
 		stability: "beta" as const,
 		releasedAt: new Date("2025-01-20"),
 		providers: [
@@ -79,6 +82,7 @@ export const deepseekModels = [
 		name: "DeepSeek V3.1",
 		description: "Updated DeepSeek V3 with tools and improved performance.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2025-08-21"),
 		providers: [
 			{
@@ -105,6 +109,7 @@ export const deepseekModels = [
 		name: "DeepSeek V3.2",
 		description: "Latest DeepSeek V3 with tools and improved performance.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2025-09-29"),
 		providers: [
 			{
@@ -281,6 +286,7 @@ export const deepseekModels = [
 		description:
 			"DeepSeek's most capable V4 model with extended context and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-04-24"),
 		providers: [
 			{
@@ -356,6 +362,7 @@ export const deepseekModels = [
 			{
 				providerId: "together-ai",
 				externalId: "deepseek-ai/DeepSeek-V4-Pro-0813",
+				deactivatedAt: new Date("2026-12-09"),
 				// Together also lists an undated `deepseek-ai/DeepSeek-V4-Pro` slug at
 				// its own (higher input, lower output) rate; this mapping must stay on
 				// the dated -0813 slug's own live pricing, not that one.
@@ -744,6 +751,7 @@ export const deepseekModels = [
 		description:
 			"DeepSeek's fast and cost-efficient V4 model with extended context and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-04-24"),
 		providers: [
 			{
@@ -1196,6 +1204,7 @@ export const deepseekModels = [
 		description:
 			"The July 31 snapshot of DeepSeek V4 Flash with extended context and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-07-31"),
 		providers: [
 			{
@@ -1486,6 +1495,7 @@ export const deepseekModels = [
 		description:
 			"Experimental multimodal DeepSeek V4 Flash model with vision, extended context, and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		stability: "beta",
 		releasedAt: new Date("2026-08-21"),
 		providers: [
@@ -1563,6 +1573,7 @@ export const deepseekModels = [
 		description:
 			"DeepSeek's V4.1 Flash model with native vision, extended context, and reasoning; succeeds V4 Flash and V4 Pro.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-09-10"),
 		providers: [
 			{
@@ -1932,12 +1943,11 @@ export const deepseekModels = [
 	},
 	{
 		id: "deepseek-v4.1-flash-1017",
-		aliases: ["deepseek-v4.1-flash-latest"],
-		aliasesAreVirtual: true,
 		name: "DeepSeek V4.1 Flash 1017",
 		description:
 			"DeepSeek's October 2026 update of V4.1 Flash, with native vision, 1M context, and reasoning.",
 		family: "deepseek",
+		openWeights: true,
 		releasedAt: new Date("2026-10-17"),
 		providers: [
 			{
@@ -1989,6 +1999,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepseek",
 				externalId: "deepseek-flash",
+				deactivatedAt: new Date("2026-12-14"),
 				// DeepSeek fetches remote image URLs itself and fails on hosts it
 				// cannot reach, while the same bytes inline as a data URL work.
 				requiresBase64Images: true,
@@ -2026,9 +2037,10 @@ export const deepseekModels = [
 				tools: true,
 				// Hosted search runs only on DeepSeek's Anthropic Messages API for
 				// Flash (the Responses API accepts the tool but never searches).
-				// Searches and page fetches both bill per successful call.
+				// Model-triggered searches and fetches have no per-call fee since
+				// 2026-11-18; their results bill as input tokens.
 				webSearch: true,
-				webSearchPrice: "0.00075",
+				webSearchPrice: "0",
 				webSearchApiFormat: "anthropic-messages",
 				// DeepSeek's API 400s on the OpenAI-only `developer` role
 				// ("unknown variant `developer`, expected one of `system`, `user`,
@@ -2389,6 +2401,316 @@ export const deepseekModels = [
 				jsonOutput: true,
 				jsonOutputSchema: true,
 				regions: [{ id: "global" }],
+			},
+		],
+	},
+	{
+		id: "deepseek-v4.1-flash-1214",
+		aliases: ["deepseek-v4.1-flash-latest"],
+		aliasesAreVirtual: true,
+		name: "DeepSeek V4.1 Flash 1214",
+		description:
+			"DeepSeek's December 2026 update of V4.1 Flash, with stronger long-horizon agent and computer-use capabilities, native vision, 1M context, and reasoning.",
+		family: "deepseek",
+		openWeights: true,
+		releasedAt: new Date("2026-12-14"),
+		providers: [
+			{
+				providerId: "deepseek",
+				externalId: "deepseek-flash",
+				// DeepSeek fetches remote image URLs itself and fails on hosts it
+				// cannot reach, while the same bytes inline as a data URL work.
+				requiresBase64Images: true,
+				// Peak hours (01:00-04:00 and 06:00-10:00 UTC, Monday-Friday) bill
+				// at the peak rates below. All other hours and UTC weekends bill at
+				// the off-peak rates.
+				inputPrice: "0.15e-6",
+				outputPrice: "0.6e-6",
+				cachedInputPrice: "0.003e-6",
+				peakPricing: {
+					peak: {
+						inputPrice: "0.3e-6",
+						outputPrice: "1.2e-6",
+						cachedInputPrice: "0.006e-6",
+					},
+					offPeak: {
+						inputPrice: "0.15e-6",
+						outputPrice: "0.6e-6",
+						cachedInputPrice: "0.003e-6",
+					},
+					hoursUtc: [
+						[1, 4],
+						[6, 10],
+					],
+					offPeakDaysUtc: [0, 6],
+				},
+				requestPrice: "0",
+				contextSize: 1050000,
+				maxOutput: 393216,
+				jsonOutput: true,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["none", "low", "high", "max"],
+				vision: true,
+				tools: true,
+				// Hosted search runs only on DeepSeek's Anthropic Messages API for
+				// Flash (the Responses API accepts the tool but never searches).
+				// Model-triggered searches and fetches have no per-call fee since
+				// 2026-11-18; their results bill as input tokens.
+				webSearch: true,
+				webSearchPrice: "0",
+				webSearchApiFormat: "anthropic-messages",
+				// DeepSeek's API 400s on the OpenAI-only `developer` role
+				// ("unknown variant `developer`, expected one of `system`, `user`,
+				// `assistant`, `tool`, `latest_reminder`"), so it gets rewritten to
+				// `system` before the request goes out.
+				supportsDeveloperRole: false,
+				supportedParameters: [
+					"temperature",
+					"max_tokens",
+					"top_p",
+					"frequency_penalty",
+					"presence_penalty",
+					"stop",
+					"stream",
+					"response_format",
+					"tools",
+					"tool_choice",
+					"reasoning_effort",
+				],
+				// "required" and named-function tool_choice 400 with "Thinking mode
+				// does not support this tool_choice" until thinking is disabled
+				// (verified live 2026-11-01 on chat completions and the Anthropic
+				// API, which also accepts "required" with thinking on).
+				supportedToolChoices: ["auto", "none"],
+				supportedToolChoicesWithThinkingDisabled: ["required", "function"],
+			},
+			{
+				providerId: "inference.net",
+				externalId: "deepseek-v4.1-flash-1214",
+				inputPrice: "0.088e-6",
+				cachedInputPrice: "0.007e-6",
+				outputPrice: "0.698e-6",
+				requestPrice: "0",
+				contextSize: 1040000,
+				maxOutput: 943718,
+				// Accepts up to 2, but at 1.9 the output degenerates into
+				// thousands of gibberish tokens.
+				maxTemperature: 1.5,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["none", "low", "high", "xhigh", "max"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+			{
+				providerId: "cloudflare",
+				externalId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+				inputPrice: "0.3e-6",
+				cachedInputPrice: "0.006e-6",
+				outputPrice: "1.2e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 393216,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				requiresBase64Images: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsAssistantPrefill: false,
+			},
+			{
+				providerId: "deepinfra",
+				externalId: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+				inputPrice: "0.2e-6",
+				cachedInputPrice: "0.006e-6",
+				outputPrice: "0.6e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 393216,
+				quantization: "fp8",
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsAssistantPrefill: false,
+			},
+			{
+				providerId: "together-ai",
+				externalId: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+				inputPrice: "0.24e-6",
+				cachedInputPrice: "0.0048e-6",
+				outputPrice: "0.96e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 393216,
+				// Accepts up to 2, but at 1.4 and above longer outputs often
+				// degenerate into multilingual gibberish.
+				maxTemperature: 1.3,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsAssistantPrefill: false,
+			},
+			{
+				providerId: "alibaba",
+				externalId: "deepseek-v4.1-flash-1214",
+				inputPrice: "0.3e-6",
+				outputPrice: "1.2e-6",
+				cachedInputPrice: "0.006e-6",
+				peakPricing: {
+					peak: {
+						inputPrice: "0.3e-6",
+						outputPrice: "1.2e-6",
+						cachedInputPrice: "0.006e-6",
+					},
+					offPeak: {
+						inputPrice: "0.15e-6",
+						outputPrice: "0.6e-6",
+						cachedInputPrice: "0.003e-6",
+					},
+					hoursUtc: [[0, 14]],
+				},
+				regions: [
+					{ id: "singapore" },
+					{
+						id: "eu-frankfurt",
+						inputPrice: "0.283e-6",
+						outputPrice: "1.131e-6",
+						cachedInputPrice: "0.006e-6",
+						peakPricing: {
+							peak: {
+								inputPrice: "0.283e-6",
+								outputPrice: "1.131e-6",
+								cachedInputPrice: "0.006e-6",
+							},
+							offPeak: {
+								inputPrice: "0.141e-6",
+								outputPrice: "0.565e-6",
+								cachedInputPrice: "0.003e-6",
+							},
+							hoursUtc: [[0, 14]],
+						},
+					},
+					{
+						id: "us-virginia",
+						inputPrice: "0.283e-6",
+						outputPrice: "1.131e-6",
+						cachedInputPrice: "0.006e-6",
+						peakPricing: {
+							peak: {
+								inputPrice: "0.283e-6",
+								outputPrice: "1.131e-6",
+								cachedInputPrice: "0.006e-6",
+							},
+							offPeak: {
+								inputPrice: "0.141e-6",
+								outputPrice: "0.565e-6",
+								cachedInputPrice: "0.003e-6",
+							},
+							hoursUtc: [[0, 14]],
+						},
+					},
+					{
+						id: "cn-beijing",
+						inputPrice: "0.283e-6",
+						outputPrice: "1.131e-6",
+						cachedInputPrice: "0.006e-6",
+						peakPricing: {
+							peak: {
+								inputPrice: "0.283e-6",
+								outputPrice: "1.131e-6",
+								cachedInputPrice: "0.006e-6",
+							},
+							offPeak: {
+								inputPrice: "0.141e-6",
+								outputPrice: "0.565e-6",
+								cachedInputPrice: "0.003e-6",
+							},
+							hoursUtc: [[0, 14]],
+						},
+					},
+					{
+						id: "ap-tokyo",
+						inputPrice: "0.283e-6",
+						outputPrice: "1.131e-6",
+						cachedInputPrice: "0.006e-6",
+						peakPricing: {
+							peak: {
+								inputPrice: "0.283e-6",
+								outputPrice: "1.131e-6",
+								cachedInputPrice: "0.006e-6",
+							},
+							offPeak: {
+								inputPrice: "0.141e-6",
+								outputPrice: "0.565e-6",
+								cachedInputPrice: "0.003e-6",
+							},
+							hoursUtc: [[0, 14]],
+						},
+					},
+				],
+				requestPrice: "0",
+				contextSize: 1000000,
+				maxOutput: 393216,
+				streaming: true,
+				reasoning: true,
+				reasoningMaxTokens: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+				supportsAssistantPrefill: false,
 			},
 		],
 	},

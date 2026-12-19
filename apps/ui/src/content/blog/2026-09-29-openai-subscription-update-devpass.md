@@ -146,7 +146,7 @@ credits.
 
 **Choose DevPass if you want your coding budget to follow your tools and
 model choices.** Use one key across supported tools such as Codex CLI, Claude
-Code, Cursor, and OpenCode. You can change the model you use for a task without
+Code, Grok Build, and OpenCode. You can change the model you use for a task without
 buying a separate subscription for each provider. For example, DevPass Pro's
 planned $79 monthly price covers $158 of eligible usage, provided your work
 fits its daily and premium limits.

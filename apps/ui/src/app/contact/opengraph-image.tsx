@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "Contact the LLM Gateway team";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Talk to our team.";
 
 export default function Image() {
-	return ogImage({
+	return socialCard({
 		eyebrow: "Contact",
-		title: "Talk to the LLM Gateway Team",
-		subtitle:
-			"Email support, the Discord community, GitHub issues, and enterprise sales — pick the channel that fits.",
+		title: "Talk to",
+		accent: "our team.",
+		art: "lounge",
 	});
 }

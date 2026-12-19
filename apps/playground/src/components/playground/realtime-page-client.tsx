@@ -14,7 +14,6 @@ import {
 	Square,
 } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -55,6 +54,7 @@ import {
 	useSaveRealtimeHistory,
 	useUpdateRealtimeHistory,
 } from "@/hooks/usePlaygroundHistory";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { deriveCallTitle, formatCallDuration } from "@/lib/call-history";
 import {
@@ -77,6 +77,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type {
 	ApiModel,
@@ -139,7 +140,7 @@ const TURN_DETECTION_OPTIONS: {
 		value: "manual",
 		label: "Manual",
 		description:
-			"Audio streams uncommitted; press Commit turn to finalize. Anything not committed before you stop is never transcribed.",
+			"Use Commit turn to finish a segment while recording. Stop tries to submit pending audio and waits up to five seconds for text.",
 	},
 ];
 
@@ -210,7 +211,11 @@ export default function RealtimePageClient({
 
 	const realtimeModels = useMemo(
 		() =>
-			restrictToSessionModels(models, (mapping) => mapping.realtime === true),
+			restrictToSessionModels(
+				models,
+				(mapping) =>
+					mapping.realtime === true && mapping.realtimeProtocol !== "live",
+			),
 		[models],
 	);
 	const transcriptionModels = useMemo(
@@ -359,6 +364,7 @@ export default function RealtimePageClient({
 		// mapping is the provider the gateway will pin the session to.
 		provider: selectedMapping?.providerId ?? null,
 		transcriptionModel: callTranscriptionModel,
+		projectId: selectedProject?.id,
 		onCallError,
 	});
 	const {
@@ -377,6 +383,7 @@ export default function RealtimePageClient({
 	} = useTranscriptionSession({
 		model: transcriptionModel || null,
 		turnDetection: effectiveTurnDetection,
+		projectId: selectedProject?.id,
 		onError: onCallError,
 	});
 
@@ -389,6 +396,24 @@ export default function RealtimePageClient({
 		: elapsedSeconds;
 	const inCall = activeStatus !== "idle";
 	const controlsLocked = inCall;
+	// A call or transcription that just ended has been billed, saved or not.
+	const refreshCredits = useRefreshCredits();
+	const wasInCall = useRef(false);
+	useEffect(() => {
+		if (wasInCall.current && !inCall) {
+			refreshCredits();
+		}
+		wasInCall.current = inCall;
+	}, [inCall, refreshCredits]);
+	// Leaving the page ends a session without it going idle here first.
+	useEffect(
+		() => () => {
+			if (wasInCall.current) {
+				refreshCredits();
+			}
+		},
+		[refreshCredits],
+	);
 
 	const { data: historyData, isLoading: isHistoryLoading } = useRealtimeHistory(
 		isAuthenticated,

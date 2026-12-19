@@ -13,13 +13,11 @@ import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: pageTitle("About LLM Gateway — The Open-Source LLM API Gateway"),
-	description:
-		"LLM Gateway is an open-source LLM API gateway routing requests across 40+ providers through one OpenAI-compatible API. Learn who builds it and why.",
+	description: `LLM Gateway is an open-source LLM API gateway routing requests across ${MARKETING_STATS.providers} providers through one OpenAI-compatible API. Learn who builds it and why.`,
 	alternates: { canonical: "/about" },
 	openGraph: {
 		title: "About LLM Gateway",
-		description:
-			"LLM Gateway is an open-source LLM API gateway routing requests across 40+ providers through one OpenAI-compatible API. Learn who builds it and why.",
+		description: `LLM Gateway is an open-source LLM API gateway routing requests across ${MARKETING_STATS.providers} providers through one OpenAI-compatible API. Learn who builds it and why.`,
 		url: "https://llmgateway.io/about",
 		type: "website",
 	},
@@ -88,8 +86,7 @@ export default function AboutPage() {
 						</p>
 						<p>
 							The platform has routed {MARKETING_STATS.tokensRouted} tokens
-							across {MARKETING_STATS.requestsRouted} requests, and adds new
-							models within 48 hours of their provider release. Developers use
+							across {MARKETING_STATS.requestsRouted} requests. Developers use
 							the hosted service on pay-as-you-go credits with a flat{" "}
 							{MARKETING_STATS.platformFee} platform fee, bring their own
 							provider keys for free, or self-host the entire stack with one

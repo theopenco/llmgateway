@@ -1,5 +1,15 @@
 import { z } from "zod";
 
+import {
+	CHILD_SAFETY_MIN_THRESHOLD,
+	childSafetyReviewSettingsSchema,
+	defaultChildSafetyReviewSettings,
+} from "./child-safety-review.js";
+import {
+	defaultLowTrustSexualImagesSettings,
+	lowTrustSexualImagesSettingsSchema,
+} from "./low-trust-sexual-images.js";
+
 /** `system_setting` row holding the tiered gateway content filter settings. */
 export const CONTENT_FILTER_SETTING_ID = "content_filter";
 
@@ -104,6 +114,45 @@ export function getContentFilterRuleGroup(
 	return null;
 }
 
+/**
+ * What a failed image safety scan does: `open` lets the request through,
+ * `closed` refuses it, `closed_low_trust` refuses it only for organizations
+ * on the strict content filter level.
+ */
+export const IMAGE_SAFETY_FAIL_MODES = [
+	"open",
+	"closed_low_trust",
+	"closed",
+] as const;
+
+export type ImageSafetyFailMode = (typeof IMAGE_SAFETY_FAIL_MODES)[number];
+
+/**
+ * Image safety: images are hashed (SHA-256, PDQ) in the gateway and screened
+ * by the internal moderation service (`LLM_MODERATION_URL`) before any other
+ * classifier or the provider sees them. Which hash lists and classifiers the
+ * service consults is configured there. Off unless enabled here and the
+ * service is configured.
+ */
+export const imageSafetySettingsSchema = z.object({
+	enabled: z.boolean().default(false),
+	// Block on the service's decision, awaited before the provider call. Off
+	// scans in the background and only records what it finds.
+	enforce: z.boolean().default(false),
+	// Send the image bytes as well as their hashes. The service's classifiers
+	// need them; its hash lists do not.
+	sendImages: z.boolean().default(true),
+	timeoutMs: z.number().int().min(200).max(10_000).default(1500),
+	failMode: z.enum(IMAGE_SAFETY_FAIL_MODES).default("open"),
+	// The EU gateway calls the service only with this on.
+	allowInEu: z.boolean().default(false),
+});
+
+export type ImageSafetySettings = z.infer<typeof imageSafetySettingsSchema>;
+
+export const DEFAULT_IMAGE_SAFETY_SETTINGS: ImageSafetySettings =
+	imageSafetySettingsSchema.parse({});
+
 export const contentFilterSettingsSchema = z.object({
 	// Master switch for sampling requests through the moderation API.
 	enabled: z.boolean().default(true),
@@ -156,6 +205,30 @@ export const contentFilterSettingsSchema = z.object({
 	preserveFlaggedGroups: z
 		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 		.default(["csam", "sexual"]),
+	// Whether a request with images that fires a minor signal (any
+	// classifier, shadows included) is preserved with its images, encrypted.
+	// Off unless an admin opts in; stored settings without it read as off.
+	preserveFlaggedImages: z.boolean().default(false),
+	// Whether preserved payloads record SHA-256 and PDQ hashes of their
+	// images. Off: no image is fetched or decoded for hashing.
+	hashFlaggedPayloadImages: z.boolean().default(false),
+	// `sexual/minors` score, on any input, that counts as a minor signal.
+	preserveImagesMinorsThreshold: z
+		.number()
+		.min(CHILD_SAFETY_MIN_THRESHOLD)
+		.max(1)
+		.default(0.9),
+	// High-confidence child-safety hits that open a review case.
+	childSafetyReview: childSafetyReviewSettingsSchema.default(
+		defaultChildSafetyReviewSettings,
+	),
+	imageSafety: imageSafetySettingsSchema.default(() => ({
+		...DEFAULT_IMAGE_SAFETY_SETTINGS,
+	})),
+	// Low-trust organizations cannot send, generate or edit sexual images.
+	lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.default(
+		defaultLowTrustSexualImagesSettings,
+	),
 });
 
 export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;
@@ -163,25 +236,108 @@ export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;
 export const DEFAULT_CONTENT_FILTER_SETTINGS: ContentFilterSettings =
 	contentFilterSettingsSchema.parse({});
 
-/** Parse the stored JSON value; missing or invalid input yields the defaults. */
-export function parseContentFilterSettings(
+function safeParseContentFilterSettings(
 	value: string | null | undefined,
-): ContentFilterSettings {
+): ContentFilterSettings | null {
 	if (!value) {
-		return DEFAULT_CONTENT_FILTER_SETTINGS;
+		return null;
 	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(value);
 	} catch {
-		return DEFAULT_CONTENT_FILTER_SETTINGS;
+		return null;
 	}
 	const result = contentFilterSettingsSchema.safeParse(parsed);
-	return result.success ? result.data : DEFAULT_CONTENT_FILTER_SETTINGS;
+	return result.success ? result.data : null;
 }
+
+/** Parse the stored JSON value; missing or invalid input yields the defaults. */
+export function parseContentFilterSettings(
+	value: string | null | undefined,
+): ContentFilterSettings {
+	return (
+		safeParseContentFilterSettings(value) ?? DEFAULT_CONTENT_FILTER_SETTINGS
+	);
+}
+
+/** `system_setting` row holding the EU gateway's content filter settings. */
+export const EU_CONTENT_FILTER_SETTING_ID = "content_filter_eu";
+
+/**
+ * EU gateway settings: only the self-hosted classifier in the EU cluster runs.
+ * No shadows, no image delegation (images would go to OpenAI) and no flagged
+ * payload copies (stored in the US database).
+ */
+export function toEuContentFilterSettings(
+	settings: ContentFilterSettings,
+): ContentFilterSettings {
+	return {
+		...settings,
+		classifier: "internal",
+		shadowClassifiers: [],
+		moderateImages: false,
+		preserveFlaggedPayloads: false,
+		preserveFlaggedPayloadsEnterprise: false,
+		preserveFlaggedImages: false,
+		hashFlaggedPayloadImages: false,
+	};
+}
+
+/** EU defaults: off until an admin enables it. */
+export const DEFAULT_EU_CONTENT_FILTER_SETTINGS: ContentFilterSettings =
+	toEuContentFilterSettings({
+		...DEFAULT_CONTENT_FILTER_SETTINGS,
+		enabled: false,
+	});
+
+/** Parse the stored EU value, always normalized; missing or invalid is off. */
+export function parseEuContentFilterSettings(
+	value: string | null | undefined,
+): ContentFilterSettings {
+	const parsed = safeParseContentFilterSettings(value);
+	return parsed
+		? toEuContentFilterSettings(parsed)
+		: DEFAULT_EU_CONTENT_FILTER_SETTINGS;
+}
+
+/** Fields the EU settings expose; the rest are fixed by `toEuContentFilterSettings`. */
+export const euContentFilterSettingsInputSchema = z
+	.object({
+		enabled: z.boolean(),
+		providerIds: z.array(z.string()),
+		sampleRatePercent: z.number().min(0).max(100),
+		enforce: z.boolean(),
+		enforceProviderIds: z.array(z.string()),
+		enforceSampleRatePercent: z.number().min(0).max(100),
+		devPassEnforceProviderIds: z.array(z.string()),
+		enforceEnterprise: z.boolean(),
+		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		moderateEmbeddings: z.boolean(),
+		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
+		imageSafety: imageSafetySettingsSchema,
+	})
+	.partial();
+
+export type EuContentFilterSettingsInput = z.infer<
+	typeof euContentFilterSettingsInputSchema
+>;
 
 export const GATEWAY_CONTENT_FILTER_MESSAGE =
 	"This request was blocked by LLM Gateway's content filter. This is the gateway's own filter, not the model provider's. Please contact LLM Gateway support at contact@llmgateway.io to make sure your requests do not violate the Terms of Use; support can review your use case and help you get unblocked.";
+
+/** Block message when the child-safety (`csam`) group matched; links to help resources. */
+export const GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE =
+	"This request was blocked by LLM Gateway's content filter under our child-safety policy. This is the gateway's own filter, not the model provider's. If you are worried about sexual thoughts or behaviour involving children, whether your own or someone else's, Stop It Now offers free, confidential support: https://www.stopitnow.org (UK and Ireland: https://www.stopitnow.org.uk). If you believe this block is a mistake, contact LLM Gateway support at contact@llmgateway.io.";
+
+/** Message for a gateway content filter block, given the verdict's matched groups. */
+export function getGatewayContentFilterMessage(
+	matchedGroups: readonly string[] | null | undefined,
+): string {
+	return matchedGroups?.includes("csam")
+		? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+		: GATEWAY_CONTENT_FILTER_MESSAGE;
+}
 
 /**
  * Text fragments that uniquely identify a provider content-moderation / safety
@@ -203,6 +359,8 @@ export const GATEWAY_CONTENT_FILTER_MESSAGE =
  *   cybersecurity risk`
  * - MiniMax H3 Image (codes 1026/1027): `failed safety check`, `failed content
  *   safety check`
+ * - Meta Muse Image and Muse Video (a 400 on the request, or a failed video
+ *   job's error code): `content_policy_violation`
  */
 const CONTENT_FILTER_ERROR_SIGNALS = [
 	"ResponsibleAIPolicyViolation",
@@ -219,6 +377,7 @@ const CONTENT_FILTER_ERROR_SIGNALS = [
 	"flagged for possible cybersecurity risk",
 	"failed safety check",
 	"failed content safety check",
+	"content_policy_violation",
 ];
 
 /**

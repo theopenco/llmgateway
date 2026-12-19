@@ -6,6 +6,8 @@ import { usePathname } from "next/navigation";
 import { Button } from "@/lib/components/button";
 import { usePostHog } from "@/lib/posthog";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 // Conversion card embeddable in markdown content via the `BlogCta` override in
 // getMarkdownOptions. The DevPass variant leans into the passport/boarding-pass
 // brand language used across DevPass surfaces.
@@ -44,8 +46,9 @@ export function BlogCta({
 					Put a compliance boundary in front of your LLM traffic.
 				</h3>
 				<p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">
-					Provider compliance policies, custom data retention, audit logs, and
-					SSO — enforced at the gateway, before any prompt leaves your boundary.
+					Provider compliance policies, optional payload retention, audit logs,
+					and SSO — enforced at the gateway, before any prompt leaves your
+					boundary.
 				</p>
 				<div className="mt-5 flex flex-wrap items-center gap-3">
 					<Button
@@ -86,8 +89,9 @@ export function BlogCta({
 					One API key for every model.
 				</h3>
 				<p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">
-					Route to 200+ models with automatic failover, caching, and real-time
-					cost analytics. Free to start — no credit card required.
+					Route to {MARKETING_STATS.models} models with automatic failover,
+					caching, and real-time cost analytics. Free to start — no credit card
+					required.
 				</p>
 				<div className="mt-5 flex flex-wrap items-center gap-3">
 					<Button
@@ -130,12 +134,12 @@ export function BlogCta({
 					</div>
 				</div>
 				<h3 className="mt-3 text-2xl font-bold tracking-tight text-foreground">
-					Every frontier model. One flat rate.
+					One coding plan across your tools.
 				</h3>
 				<p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">
-					Run Claude, GPT-5.5, Gemini, and 200+ more through Claude Code,
-					Cursor, or whatever tool you already use. From $29/mo — no token math,
-					no surprise invoices.
+					Use your monthly allowance in Claude Code, supported Grok Build chat
+					and other compatible coding tools. Check the coding catalogue for
+					eligible models.
 				</p>
 				<div className="mt-5 flex flex-wrap items-center gap-3">
 					<Button

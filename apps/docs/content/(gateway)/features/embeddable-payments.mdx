@@ -98,6 +98,13 @@ gets a plain receipt instead.
 
 Refunds send a credit note the same way.
 
+A refunded top-up takes back the same share of what it granted: a refund of a
+quarter of the payment removes a quarter of the wallet credit, the bonus, and
+your margin. The wallet debit stops at the balance left, so credit the end-user
+already spent is not clawed back, and the margin claw-back stops at your unpaid
+margin balance, which never goes below zero. Each partial refund is booked on
+its own.
+
 <Callout type="warn">
 	We can only send a receipt to an address we have. Mint sessions with
 	`customer: { externalId: "user_123", email: "user@example.com" }` — a bare
@@ -116,9 +123,8 @@ Refunds send a credit note the same way.
 	through Stripe's sandbox (use Stripe [test cards](https://docs.stripe.com/testing),
 	no real charges), and its wallets are fully segregated from live ones — the same
 	end-user gets independent test and live wallets. To keep sandbox money from
-	buying real inference, **test-mode wallets can only call free models**: use the
-	`auto` route (it picks a free model automatically) or a free model id; paid
-	models return a `403`. Pair a test secret key on your backend with
+	buying real inference, **test-mode wallets can only call free models**. Check
+	the [catalogue](https://llmgateway.io/models) first: `auto` requires a matching free model, and there may be none. Paid models return a `403`. Pair a test secret key on your backend with
 	`mode="test"` on `<LLMGatewayProvider>` (see below) — the two must match.
 	Test-mode top-ups never receive the developer-funded top-up bonus, and a
 	`sk_test_…` key cannot manage webhook endpoints or use Stripe Connect

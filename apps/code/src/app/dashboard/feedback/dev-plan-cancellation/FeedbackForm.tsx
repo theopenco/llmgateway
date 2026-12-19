@@ -3,7 +3,6 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
@@ -30,6 +29,7 @@ import {
 	DEV_PLAN_CANCELLATION_REASONS,
 	type DevPlanCancellationReason,
 } from "@llmgateway/shared";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 export type PreviousDevPlan = "lite" | "pro" | "max" | null;
 

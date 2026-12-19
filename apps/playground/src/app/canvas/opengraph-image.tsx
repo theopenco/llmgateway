@@ -1,15 +1,17 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "Canvas — build UIs from JSON specs with live preview";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: JSON in. UI out.";
 
-export default function CanvasOgImage() {
-	return loungeOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
 		eyebrow: "Canvas",
-		title: "Build UIs from JSON specs",
-		subtitle:
-			"Generate and edit interactive UI specs with any of 200+ models, preview live, and export to PDF or PNG.",
-		path: "/canvas",
+		title: "JSON in.",
+		accent: "UI out.",
+		art: "create",
 	});
 }

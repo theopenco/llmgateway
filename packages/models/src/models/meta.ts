@@ -2,6 +2,49 @@ import type { ModelDefinition } from "@/models.js";
 
 export const metaModels = [
 	{
+		id: "muse-image-2.0",
+		name: "Muse Image 2.0",
+		description:
+			"Meta's most capable image model for generation, editing, and composing up to 10 reference images, with clean lettering and consistent people and products.",
+		family: "meta",
+		output: ["image"],
+		releasedAt: new Date("2026-12-16"),
+		providers: [
+			{
+				// Bills per generated image, so it stays out of the default e2e sweep.
+				test: "skip",
+				providerId: "meta",
+				externalId: "muse-image-2.0",
+				supportsTransparentBackground: false,
+				supportsCustomImageSize: true,
+				supportedImageSizes: [
+					"1024x1024",
+					"1536x1024",
+					"1024x1536",
+					"1280x720",
+					"720x1280",
+					"2048x2048",
+					"2560x1440",
+					"1440x2560",
+				],
+				maxInputImages: 10,
+				maxImagesPerRequest: 10,
+				supportsImageEdit: true,
+				inputPrice: "0",
+				outputPrice: "0",
+				perImagePrice: {
+					default: "0.01",
+				},
+				requestPrice: "0",
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				imageGenerations: true,
+			},
+		],
+	},
+	{
 		id: "muse-image-1.0",
 		name: "Muse Image 1.0",
 		description:
@@ -36,6 +79,53 @@ export const metaModels = [
 		],
 	},
 	{
+		id: "muse-video-2.0",
+		name: "Muse Video 2",
+		description:
+			"Meta's video model generating 4 to 30 second 720p clips with synchronized dialogue and sound from a text prompt and up to 20 reference images.",
+		family: "meta",
+		output: ["video"],
+		maxVideoDurationSeconds: 30,
+		releasedAt: new Date("2026-12-16"),
+		providers: [
+			{
+				providerId: "meta",
+				externalId: "muse-video-2.0",
+				supportsVideoStartFrame: false,
+				supportsVideoEndFrame: false,
+				maxInputImages: 20,
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0",
+				perSecondPrice: {
+					default: "0.08",
+					"720p": "0.08",
+				},
+				contextSize: 20000,
+				maxOutput: 1,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				videoGenerations: true,
+				supportedVideoSizes: [
+					"1280x720",
+					"720x1280",
+					"960x720",
+					"720x720",
+					"720x960",
+					"1680x720",
+				],
+				supportedVideoDurationsSeconds: [
+					4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+					23, 24, 25, 26, 27, 28, 29, 30,
+				],
+				supportsVideoAudio: true,
+				supportsVideoWithoutAudio: false,
+			},
+		],
+	},
+	{
 		id: "muse-wonder-1.0",
 		name: "Muse Wonder 1.0",
 		description:
@@ -62,6 +152,41 @@ export const metaModels = [
 				supportsResponsesApi: true,
 				vision: true,
 				requiresBase64Images: true,
+				tools: true,
+				supportedToolChoices: ["auto"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
+		id: "muse-ember-1.1",
+		name: "Muse Ember 1.1",
+		description:
+			"Meta's lightweight execution model for high-volume coding and agent work, with stronger multi-step tool use and document and image understanding than Muse Ember 1.0.",
+		family: "meta",
+		releasedAt: new Date("2026-12-07"),
+		providers: [
+			{
+				providerId: "meta",
+				externalId: "muse-ember-1.1",
+				stability: "beta",
+				inputPrice: "0.07e-6",
+				cachedInputPrice: "0.002e-6",
+				outputPrice: "0.35e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 524288,
+				maxTemperature: 1,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
+				reasoningMode: "adaptive",
+				reasoningOutput: "omit",
+				supportsResponsesApi: true,
+				vision: true,
+				requiresBase64Images: true,
+				audio: true,
 				tools: true,
 				supportedToolChoices: ["auto"],
 				jsonOutput: true,
@@ -165,6 +290,8 @@ export const metaModels = [
 				providerId: "meta-contributor",
 				externalId: "muse-spark-1.3-contributor",
 				stability: "beta",
+				deprecatedAt: new Date("2026-12-13"),
+				deactivatedAt: new Date("2026-12-16T16:00:00Z"),
 				inputPrice: "0.10e-6",
 				cachedInputPrice: "0.002e-6",
 				outputPrice: "0.20e-6",
@@ -236,6 +363,8 @@ export const metaModels = [
 				providerId: "meta-contributor",
 				externalId: "muse-spark-1.2-contributor",
 				stability: "beta",
+				deprecatedAt: new Date("2026-12-13"),
+				deactivatedAt: new Date("2026-12-16T16:00:00Z"),
 				inputPrice: "0.10e-6",
 				cachedInputPrice: "0.002e-6",
 				outputPrice: "0.20e-6",
@@ -299,6 +428,7 @@ export const metaModels = [
 		description:
 			"Meta's open-weight multimodal MoE model (816B total, 42B active) trained for agentic coding, with reliable tool calling and image understanding.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2026-10-15"),
 		providers: [
 			{
@@ -347,6 +477,7 @@ export const metaModels = [
 		description:
 			"Meta Superintelligence Labs' dense open-weight multimodal model distilled from Muse Spark, optimized for autonomous agents.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2026-08-10"),
 		providers: [
 			{
@@ -393,6 +524,7 @@ export const metaModels = [
 		name: "Llama 3.1 8B Instruct",
 		description: "Compact Llama 3.1 for efficient text generation.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-07-23"),
 		providers: [
 			{
@@ -497,6 +629,7 @@ export const metaModels = [
 		name: "Llama 3.1 70B Instruct",
 		description: "Mid-size Llama 3.1 with balanced performance.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-07-23"),
 		providers: [
 			{
@@ -526,6 +659,7 @@ export const metaModels = [
 		name: "Llama 3.2 11B Instruct",
 		description: "Llama 3.2 with improved instruction following.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-09-25"),
 		providers: [
 			{
@@ -550,6 +684,7 @@ export const metaModels = [
 		name: "Llama 3.1 Nemotron Ultra 253B",
 		description: "NVIDIA-tuned Llama 3.1 253B for maximum capability.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-07"),
 		providers: [
 			{
@@ -574,6 +709,7 @@ export const metaModels = [
 		name: "Llama Guard 4 12B",
 		description: "Safety-focused model for content moderation.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-30"),
 		providers: [
 			{
@@ -598,6 +734,7 @@ export const metaModels = [
 		name: "Llama 3.3 70B Instruct",
 		description: "Latest Llama 3.3 70B with enhanced capabilities.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-12-06"),
 		providers: [
 			{
@@ -671,6 +808,7 @@ export const metaModels = [
 		name: "Llama 3.1 405B Instruct",
 		description: "Largest Llama 3.1 model with 405B parameters.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-07-23"),
 		providers: [
 			{
@@ -717,6 +855,7 @@ export const metaModels = [
 		name: "Llama 4 Scout",
 		description: "Llama 4 Scout for efficient multi-turn conversations.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-05"),
 		providers: [
 			{
@@ -741,6 +880,7 @@ export const metaModels = [
 		name: "Llama 4 Scout 17B Instruct",
 		description: "Compact Llama 4 Scout with vision support.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-05"),
 		providers: [
 			{
@@ -786,6 +926,7 @@ export const metaModels = [
 		name: "Llama 4 Maverick 17B Instruct",
 		description: "Llama 4 Maverick variant with vision capabilities.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-05"),
 		providers: [
 			{
@@ -830,6 +971,7 @@ export const metaModels = [
 		name: "Llama 3 8B Instruct",
 		description: "Llama 3 8B instruction-following model.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2025-04-03"),
 		providers: [
 			{
@@ -853,6 +995,7 @@ export const metaModels = [
 		name: "Llama 3 70B Instruct",
 		description: "Llama 3 70B instruction-following model.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-04-18"),
 		providers: [
 			{
@@ -877,6 +1020,7 @@ export const metaModels = [
 		name: "Llama 3.2 3B Instruct",
 		description: "Compact Llama 3.2 3B for efficient inference.",
 		family: "meta",
+		openWeights: true,
 		releasedAt: new Date("2024-09-18"),
 		providers: [
 			{

@@ -1,13 +1,13 @@
 # LLM Gateway — Pricing
 
-Last updated: 2026-11-21
+Last updated: 2026-12-15
 
 > One OpenAI-compatible API for the models and providers in the live catalogue. Per-token prices match each provider's published rates; LLM Gateway charges a flat 5% platform fee when you buy credits. Bringing your own provider keys is free, and self-hosting is free under AGPLv3.
 
 ## Managed cloud — pay-as-you-go credits
 
 - Price: $0 subscription. Prepaid credits, $10 minimum / $5,000 maximum per top-up.
-- Platform fee: flat 5% added at credit purchase (plus 1.5% for international cards).
+- Platform fee: 5% on credit purchases. Direct top-ups with non-US cards add 1.5%. Hosted Stripe Checkout does not add that card fee.
 - Token pricing: provider list rates per token — no markup on tokens. Live per-model prices: https://llmgateway.io/models
 - Image pricing: provider rates, per image or per image token depending on the model. Lowest live price of one image per model: https://llmgateway.io/products/image-generation
 - Includes: access to the live model catalogue, automatic failover, response caching, usage analytics, and cost tracking.
@@ -23,13 +23,13 @@ Last updated: 2026-11-21
 
 ## Enterprise
 
-- Price: custom — volume discounts, custom routing, full request and response retention for as long as you choose, 99.9% uptime SLA.
+- Price: custom. Enterprise Cloud includes volume discounts, custom routing and a 99.9% uptime SLA. Optional full request and response storage costs $0.01 per million tokens.
 - Details: https://llmgateway.io/enterprise — contact contact@llmgateway.io
 - Committed use: for an organization that buys credits every month, the same usage on an Enterprise Cloud contract with volume discounts on the platform fee, invoicing options and a contractual SLA. It starts with the 30-Day Production Pilot: https://llmgateway.io/enterprise#committed-use
 
 ## Refunds
 
-- Self-serve, no support ticket: refund a purchase from the billing dashboard within 14 days while less than 10% of it has been used. Payments made before October 15, 2026, at 00:00 UTC retain the 20% limit for their existing refund window.
+- Organization owners can refund their latest eligible purchase in Billing within 14 days if less than 10% of the credits or allowance have been used. A full plan refund requests cancellation. Check the subscription status after the refund.
 - Applies to credit top-ups, DevPass plan payments, and Lounge memberships. DevPass Reset Passes: within 7 days, while the pass is unused.
 
 ## Related products
@@ -40,5 +40,5 @@ Last updated: 2026-11-21
 ## Notes
 
 - The API is OpenAI-compatible: point your existing SDK at the gateway base URL.
-- Free models are available on the free tier without buying credits.
+- Creating an account is free. Check the [model directory](https://llmgateway.io/models) for available models and current rates.
 - Human-readable pricing page: https://llmgateway.io/pricing

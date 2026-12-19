@@ -4,6 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import {
+	DEFAULT_IMAGE_SAFETY,
+	ImageSafetySettingsFields,
+	type ImageSafetySettings,
+} from "@/components/image-safety-settings-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -55,6 +60,136 @@ const BLOCK_GROUP_LABELS: Record<BlockGroup, string> = {
 
 type Scope = ContentFilterSettingsInput["internalScope"];
 
+interface ChildSafetyReviewSettings {
+	enabled: boolean;
+	imageSexualThreshold: number;
+	imageTextMinorsThreshold: number;
+	openaiMinorsThreshold: number;
+	internalCsamThreshold: number;
+	autoSuspend: boolean;
+	autoSuspendMaxOrgAgeDays: number;
+	autoSuspendMaxLifetimeSpend: number;
+	autoSuspendMinHits: number;
+	autoSuspendMinHitRatePercent: number;
+}
+
+type ChildSafetyNumberField = Exclude<
+	keyof ChildSafetyReviewSettings,
+	"enabled" | "autoSuspend"
+>;
+
+const CHILD_SAFETY_FIELDS: {
+	key: ChildSafetyNumberField;
+	label: string;
+	min: number;
+	max: number;
+	step: string;
+	autoSuspend?: true;
+}[] = [
+	{
+		key: "imageSexualThreshold",
+		label: "Image: OpenAI sexual ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "imageTextMinorsThreshold",
+		label: "and text: OpenAI sexual/minors ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "openaiMinorsThreshold",
+		label: "OpenAI sexual/minors ≥ (with internal)",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "internalCsamThreshold",
+		label: "and internal csam ≥",
+		min: 0.5,
+		max: 1,
+		step: "0.01",
+	},
+	{
+		key: "autoSuspendMaxOrgAgeDays",
+		label: "Auto-suspend: org younger than (days)",
+		min: 0,
+		max: 3650,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMaxLifetimeSpend",
+		label: "and lifetime spend below ($)",
+		min: 0,
+		max: Number.MAX_SAFE_INTEGER,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMinHits",
+		label: "and at least this many hits",
+		min: 2,
+		max: 1000,
+		step: "1",
+		autoSuspend: true,
+	},
+	{
+		key: "autoSuspendMinHitRatePercent",
+		label: "or hits at least this % of requests (2+ hits)",
+		min: 0.01,
+		max: 100,
+		step: "0.01",
+		autoSuspend: true,
+	},
+];
+
+interface LowTrustSexualImagesSettings {
+	enabled: boolean;
+	maxOrgAgeDays: number;
+	minLifetimeSpend: number;
+	sexualThreshold: number;
+}
+
+type LowTrustNumberField = Exclude<
+	keyof LowTrustSexualImagesSettings,
+	"enabled"
+>;
+
+const LOW_TRUST_FIELDS: {
+	key: LowTrustNumberField;
+	label: string;
+	min: number;
+	max: number;
+	step: string;
+}[] = [
+	{
+		key: "maxOrgAgeDays",
+		label: "Low-trust: org younger than (days)",
+		min: 0,
+		max: 3650,
+		step: "1",
+	},
+	{
+		key: "minLifetimeSpend",
+		label: "or lifetime spend below ($)",
+		min: 0,
+		max: Number.MAX_SAFE_INTEGER,
+		step: "any",
+	},
+	{
+		key: "sexualThreshold",
+		label: "Block at OpenAI sexual ≥",
+		min: 0.1,
+		max: 1,
+		step: "any",
+	},
+];
+
 const SCOPE_LABELS: Record<Scope, string> = {
 	full: "Whole conversation",
 	latest_turn: "Latest turn only",
@@ -78,16 +213,33 @@ interface ContentFilterSettingsFormProps {
 		preserveFlaggedPayloads: boolean;
 		preserveFlaggedPayloadsEnterprise: boolean;
 		preserveFlaggedGroups: BlockGroup[];
+		preserveFlaggedImages: boolean;
+		preserveImagesMinorsThreshold: number;
+		hashFlaggedPayloadImages: boolean;
+		childSafetyReview: ChildSafetyReviewSettings;
+		imageSafety: ImageSafetySettings;
+		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
 	};
+	/**
+	 * Which gateway the settings apply to. The EU gateway runs only the
+	 * internal classifier, so its classifier, shadows, image moderation and
+	 * payload preservation are fixed.
+	 */
+	region?: "us" | "eu";
 }
 
 export function ContentFilterSettingsForm({
 	settings,
+	region = "us",
 }: ContentFilterSettingsFormProps) {
 	const router = useRouter();
 	const readOnly = !canWrite(useAdminRole());
 	const $api = useApi();
+	const eu = region === "eu";
+	// Both regions' forms stay mounted on the page, so their ids differ.
+	const fieldId = (name: string) =>
+		eu ? `content-filter-eu-${name}` : `content-filter-${name}`;
 	const [enabled, setEnabled] = useState(settings.enabled);
 	const [sampleRate, setSampleRate] = useState(
 		String(settings.sampleRatePercent),
@@ -105,11 +257,12 @@ export function ContentFilterSettingsForm({
 		(option) => option !== classifier,
 	);
 	const runsInternal =
-		classifier === "internal" || activeShadows.includes("internal");
+		eu || classifier === "internal" || activeShadows.includes("internal");
 	const runsOpenAI =
-		classifier === "openai" || activeShadows.includes("openai");
+		!eu && (classifier === "openai" || activeShadows.includes("openai"));
 	const runsTextOnly =
-		classifier !== "openai" || activeShadows.some((c) => c !== "openai");
+		!eu &&
+		(classifier !== "openai" || activeShadows.some((c) => c !== "openai"));
 	const [internalScope, setInternalScope] = useState<Scope>(
 		settings.internalScope,
 	);
@@ -134,6 +287,57 @@ export function ContentFilterSettingsForm({
 	const [preserveGroups, setPreserveGroups] = useState<BlockGroup[]>(
 		settings.preserveFlaggedGroups,
 	);
+	const [preserveImages, setPreserveImages] = useState(
+		settings.preserveFlaggedImages,
+	);
+	const [hashImages, setHashImages] = useState(
+		settings.hashFlaggedPayloadImages,
+	);
+	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
+		String(settings.preserveImagesMinorsThreshold),
+	);
+	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
+		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
+	);
+	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
+		settings.childSafetyReview.enabled,
+	);
+	const [childSafetyAutoSuspend, setChildSafetyAutoSuspend] = useState(
+		settings.childSafetyReview.autoSuspend,
+	);
+	const [childSafetyValues, setChildSafetyValues] = useState<
+		Record<ChildSafetyNumberField, string>
+	>(() => {
+		const review = settings.childSafetyReview;
+		return {
+			imageSexualThreshold: String(review.imageSexualThreshold),
+			imageTextMinorsThreshold: String(review.imageTextMinorsThreshold),
+			openaiMinorsThreshold: String(review.openaiMinorsThreshold),
+			internalCsamThreshold: String(review.internalCsamThreshold),
+			autoSuspendMaxOrgAgeDays: String(review.autoSuspendMaxOrgAgeDays),
+			autoSuspendMaxLifetimeSpend: String(review.autoSuspendMaxLifetimeSpend),
+			autoSuspendMinHits: String(review.autoSuspendMinHits),
+			autoSuspendMinHitRatePercent: String(review.autoSuspendMinHitRatePercent),
+		};
+	});
+	const [lowTrustEnabled, setLowTrustEnabled] = useState(
+		settings.lowTrustSexualImages.enabled,
+	);
+	// Last saved policy, so a save with the policy off keeps its numbers even
+	// before the page refreshes.
+	const [savedLowTrust, setSavedLowTrust] = useState(
+		settings.lowTrustSexualImages,
+	);
+	const [lowTrustValues, setLowTrustValues] = useState<
+		Record<LowTrustNumberField, string>
+	>(() => {
+		const policy = settings.lowTrustSexualImages;
+		return {
+			maxOrgAgeDays: String(policy.maxOrgAgeDays),
+			minLifetimeSpend: String(policy.minLifetimeSpend),
+			sexualThreshold: String(policy.sexualThreshold),
+		};
+	});
 	const [providerIds, setProviderIds] = useState<string[]>(() =>
 		settings.providers.filter((p) => p.enabled).map((p) => p.id),
 	);
@@ -156,9 +360,15 @@ export function ContentFilterSettingsForm({
 	// Client-side validation; API failures come from the mutation.
 	const [validationError, setValidationError] = useState<string | null>(null);
 	const [saved, setSaved] = useState(false);
-	const mutation = $api.useMutation("put", "/admin/settings/content-filter", {
+	const usMutation = $api.useMutation("put", "/admin/settings/content-filter", {
 		meta: { inlineError: true },
 	});
+	const euMutation = $api.useMutation(
+		"put",
+		"/admin/settings/content-filter/eu",
+		{ meta: { inlineError: true } },
+	);
+	const mutation = eu ? euMutation : usMutation;
 	const pending = mutation.isPending;
 	const error =
 		validationError ??
@@ -200,48 +410,154 @@ export function ContentFilterSettingsForm({
 		}
 		const csamScoreThreshold = Number(csamThreshold);
 		if (
-			csamThreshold.trim() === "" ||
-			!Number.isFinite(csamScoreThreshold) ||
-			csamScoreThreshold < 0 ||
-			csamScoreThreshold > 1
+			!eu &&
+			(csamThreshold.trim() === "" ||
+				!Number.isFinite(csamScoreThreshold) ||
+				csamScoreThreshold < 0 ||
+				csamScoreThreshold > 1)
 		) {
 			mutation.reset();
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
+		// A disabled field is left out of the save, so the API keeps the stored
+		// value instead of failing validation or overwriting it.
+		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
+		const preserveImagesMinorsThreshold = Number(imagesMinorsThreshold);
+		if (
+			!eu &&
+			imagesThresholdEditable &&
+			(imagesMinorsThreshold.trim() === "" ||
+				!Number.isFinite(preserveImagesMinorsThreshold) ||
+				preserveImagesMinorsThreshold < 0.5 ||
+				preserveImagesMinorsThreshold > 1)
+		) {
+			mutation.reset();
+			setValidationError("Image minor-signal threshold must be 0.5 to 1.");
+			return;
+		}
+		const timeoutValid =
+			Number.isInteger(imageSafety.timeoutMs) &&
+			imageSafety.timeoutMs >= 200 &&
+			imageSafety.timeoutMs <= 10_000;
+		// A disabled field keeps the stored value instead of failing validation.
+		const timeoutEditable =
+			imageSafety.enabled && (!eu || imageSafety.allowInEu);
+		if (!timeoutValid && timeoutEditable) {
+			mutation.reset();
+			setValidationError("Image safety timeout must be 200 to 10000 ms.");
+			return;
+		}
+		const savedImageSafety = timeoutValid
+			? imageSafety
+			: {
+					...imageSafety,
+					timeoutMs: (settings.imageSafety ?? DEFAULT_IMAGE_SAFETY).timeoutMs,
+				};
+		const childSafetyNumbers = {} as Record<ChildSafetyNumberField, number>;
+		for (const field of CHILD_SAFETY_FIELDS) {
+			const raw = childSafetyValues[field.key];
+			const value = Number(raw);
+			if (
+				raw.trim() === "" ||
+				!Number.isFinite(value) ||
+				value < field.min ||
+				value > field.max ||
+				(field.step === "1" && !Number.isInteger(value))
+			) {
+				mutation.reset();
+				setValidationError(`Invalid child-safety review value: ${field.label}`);
+				return;
+			}
+			childSafetyNumbers[field.key] = value;
+		}
+		const lowTrustNumbers = {} as Record<LowTrustNumberField, number>;
+		for (const field of LOW_TRUST_FIELDS) {
+			// Disabled fields keep their stored values.
+			if (!lowTrustEnabled) {
+				lowTrustNumbers[field.key] = savedLowTrust[field.key];
+				continue;
+			}
+			const raw = lowTrustValues[field.key];
+			const value = Number(raw);
+			if (
+				raw.trim() === "" ||
+				!Number.isFinite(value) ||
+				value < field.min ||
+				value > field.max ||
+				(field.step === "1" && !Number.isInteger(value))
+			) {
+				mutation.reset();
+				setValidationError(`Invalid low-trust image value: ${field.label}`);
+				return;
+			}
+			lowTrustNumbers[field.key] = value;
+		}
 		const savedEnforceEnterprise = anyEnforced && enforceEnterprise;
-		mutation.mutate(
+		const shared = {
+			enabled,
+			sampleRatePercent: rate,
+			enforce,
+			enforceProviderIds,
+			devPassEnforceProviderIds,
+			enforceSampleRatePercent: enforceRate,
+			enforceEnterprise: savedEnforceEnterprise,
+			internalScope,
+			moderateEmbeddings,
+			blockGroups: limitGroups ? blockGroups : null,
+			providerIds,
+			imageSafety: savedImageSafety,
+		};
+		const options = {
+			onSuccess: () => {
+				setEnforceEnterprise(savedEnforceEnterprise);
+				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
+				setSaved(true);
+				router.refresh();
+			},
+		};
+		if (eu) {
+			euMutation.mutate({ body: shared }, options);
+			return;
+		}
+		usMutation.mutate(
 			{
 				body: {
-					enabled,
-					sampleRatePercent: rate,
-					enforce,
-					enforceProviderIds,
-					devPassEnforceProviderIds,
-					enforceSampleRatePercent: enforceRate,
-					enforceEnterprise: savedEnforceEnterprise,
+					...shared,
 					classifier,
 					shadowClassifiers: activeShadows,
-					internalScope,
 					openaiScope,
 					moderateImages,
-					moderateEmbeddings,
-					blockGroups: limitGroups ? blockGroups : null,
 					csamScoreThreshold,
 					preserveFlaggedPayloads,
 					preserveFlaggedPayloadsEnterprise:
 						preserveFlaggedPayloads && preserveEnterprise,
 					preserveFlaggedGroups: preserveGroups,
-					providerIds,
+					// Sent only when this form changed them, so a save of unrelated
+					// settings never overwrites another admin's newer values.
+					...(preserveImages !== settings.preserveFlaggedImages
+						? { preserveFlaggedImages: preserveImages }
+						: {}),
+					...(hashImages !== settings.hashFlaggedPayloadImages
+						? { hashFlaggedPayloadImages: hashImages }
+						: {}),
+					...(imagesThresholdEditable &&
+					preserveImagesMinorsThreshold !==
+						settings.preserveImagesMinorsThreshold
+						? { preserveImagesMinorsThreshold }
+						: {}),
+					childSafetyReview: {
+						enabled: childSafetyEnabled,
+						autoSuspend: childSafetyAutoSuspend,
+						...childSafetyNumbers,
+					},
+					lowTrustSexualImages: {
+						enabled: lowTrustEnabled,
+						...lowTrustNumbers,
+					},
 				},
 			},
-			{
-				onSuccess: () => {
-					setEnforceEnterprise(savedEnforceEnterprise);
-					setSaved(true);
-					router.refresh();
-				},
-			},
+			options,
 		);
 	};
 
@@ -249,7 +565,7 @@ export function ContentFilterSettingsForm({
 		<form className="flex flex-col gap-6" onSubmit={handleSubmit}>
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-enabled"
+					id={fieldId("enabled")}
 					checked={enabled}
 					disabled={pending || readOnly}
 					onCheckedChange={(checked) => {
@@ -258,20 +574,19 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-enabled">
-						Moderate sampled requests
-					</Label>
+					<Label htmlFor={fieldId("enabled")}>Moderate sampled requests</Label>
 					<p className="text-xs text-muted-foreground">
-						Master switch. Off means no moderation calls and no evaluations are
-						recorded, whatever the provider list says.
+						Master switch for sampled moderation. Off means no moderation calls
+						and no evaluations are recorded, whatever the provider list says.
+						Image screening has its own switch below.
 					</p>
 				</div>
 			</div>
 
 			<div className="space-y-2">
-				<Label htmlFor="content-filter-sample-rate">Sample rate (%)</Label>
+				<Label htmlFor={fieldId("sample-rate")}>Sample rate (%)</Label>
 				<Input
-					id="content-filter-sample-rate"
+					id={fieldId("sample-rate")}
 					type="number"
 					min={0}
 					max={100}
@@ -294,7 +609,7 @@ export function ContentFilterSettingsForm({
 
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-enforce"
+					id={fieldId("enforce")}
 					checked={enforce}
 					disabled={pending || readOnly}
 					onCheckedChange={(checked) => {
@@ -303,9 +618,7 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-enforce">
-						Block violating requests
-					</Label>
+					<Label htmlFor={fieldId("enforce")}>Block violating requests</Label>
 					<p className="text-xs text-muted-foreground">
 						Off records violations as metadata only. On returns the gateway
 						content filter response for requests over their tier&apos;s
@@ -318,7 +631,7 @@ export function ContentFilterSettingsForm({
 
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-enforce-enterprise"
+					id={fieldId("enforce-enterprise")}
 					checked={anyEnforced && enforceEnterprise}
 					disabled={pending || readOnly || !anyEnforced}
 					onCheckedChange={(checked) => {
@@ -327,7 +640,7 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-enforce-enterprise">
+					<Label htmlFor={fieldId("enforce-enterprise")}>
 						Also block enterprise organizations
 					</Label>
 					<p className="text-xs text-muted-foreground">
@@ -340,7 +653,7 @@ export function ContentFilterSettingsForm({
 			<div className="space-y-3">
 				<div className="flex items-center gap-3">
 					<Switch
-						id="content-filter-limit-groups"
+						id={fieldId("limit-groups")}
 						checked={limitGroups}
 						disabled={pending || readOnly}
 						onCheckedChange={(checked) => {
@@ -349,7 +662,7 @@ export function ContentFilterSettingsForm({
 						}}
 					/>
 					<div className="space-y-0.5">
-						<Label htmlFor="content-filter-limit-groups">
+						<Label htmlFor={fieldId("limit-groups")}>
 							Block only selected groups
 						</Label>
 						<p className="text-xs text-muted-foreground">
@@ -382,168 +695,390 @@ export function ContentFilterSettingsForm({
 				) : null}
 			</div>
 
-			<div className="space-y-2">
-				<Label htmlFor="content-filter-csam-threshold">
-					CSAM score threshold
-				</Label>
-				<Input
-					id="content-filter-csam-threshold"
-					className="w-32"
-					inputMode="decimal"
-					value={csamThreshold}
-					disabled={pending || readOnly}
-					onChange={(event) => {
-						setSaved(false);
-						setCsamThreshold(event.target.value);
-					}}
-				/>
-				<p className="text-xs text-muted-foreground">
-					OpenAI &quot;sexual/minors&quot; score above which a request is a
-					child-safety violation at every tier, independent of the tier
-					thresholds.
-				</p>
-			</div>
-
-			<div className="flex items-center gap-3">
-				<Switch
-					id="content-filter-preserve-flagged"
-					checked={preserveFlaggedPayloads}
-					disabled={pending || readOnly}
-					onCheckedChange={(checked) => {
-						setSaved(false);
-						setPreserveFlaggedPayloads(checked);
-					}}
-				/>
-				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-preserve-flagged">
-						Preserve flagged payloads
-					</Label>
-					<p className="text-xs text-muted-foreground">
-						Keeps an encrypted copy of requests the deciding classifier flags
-						for the groups checked below, whether or not they are blocked, for
-						90 days (one year after an NCMEC report). Only child safety is kept
-						under zero data retention.{" "}
-						<Link href="/content-filter/flagged-payloads" className="underline">
-							Review flagged payloads
-						</Link>
-						.
-					</p>
-				</div>
-			</div>
-
-			<div className="flex flex-wrap gap-4 pl-12">
-				{(Object.keys(BLOCK_GROUP_LABELS) as BlockGroup[]).map((group) => (
-					<label key={group} className="flex items-center gap-2 text-sm">
-						<Checkbox
-							checked={preserveGroups.includes(group)}
-							disabled={pending || readOnly || !preserveFlaggedPayloads}
-							onCheckedChange={(checked) => {
+			{eu ? (
+				<EuFixedSettings />
+			) : (
+				<>
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-csam-threshold">
+							CSAM score threshold
+						</Label>
+						<Input
+							id="content-filter-csam-threshold"
+							className="w-32"
+							inputMode="decimal"
+							value={csamThreshold}
+							disabled={pending || readOnly}
+							onChange={(event) => {
 								setSaved(false);
-								setPreserveGroups((current) =>
-									checked === true
-										? [...current.filter((g) => g !== group), group]
-										: current.filter((g) => g !== group),
-								);
+								setCsamThreshold(event.target.value);
 							}}
 						/>
-						{BLOCK_GROUP_LABELS[group]}
-					</label>
-				))}
-			</div>
+						<p className="text-xs text-muted-foreground">
+							OpenAI &quot;sexual/minors&quot; score above which a request is a
+							child-safety violation at every tier, independent of the tier
+							thresholds.
+						</p>
+					</div>
 
-			<div className="flex items-center gap-3">
-				<Switch
-					id="content-filter-preserve-enterprise"
-					checked={preserveFlaggedPayloads && preserveEnterprise}
-					disabled={pending || readOnly || !preserveFlaggedPayloads}
-					onCheckedChange={(checked) => {
-						setSaved(false);
-						setPreserveEnterprise(checked);
-					}}
-				/>
-				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-preserve-enterprise">
-						Also preserve for enterprise organizations
-					</Label>
-					<p className="text-xs text-muted-foreground">
-						Enterprise organizations are excluded unless this is on as well.
-						Turn it on only where their agreement permits it.
-					</p>
-				</div>
-			</div>
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-preserve-flagged"
+							checked={preserveFlaggedPayloads}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setPreserveFlaggedPayloads(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-preserve-flagged">
+								Preserve flagged payloads
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Keeps an encrypted copy of requests the deciding classifier
+								flags for the groups checked below, whether or not they are
+								blocked, for 90 days (one year after an NCMEC report). Only
+								child safety is kept under zero data retention.{" "}
+								<Link
+									href="/content-filter/flagged-payloads"
+									className="underline"
+								>
+									Review flagged payloads
+								</Link>
+								.
+							</p>
+						</div>
+					</div>
 
-			<div className="space-y-2">
-				<Label htmlFor="content-filter-classifier">Classifier</Label>
-				<Select
-					value={classifier}
-					disabled={pending || readOnly}
-					onValueChange={(value) => {
-						setSaved(false);
-						setClassifier(value as Classifier);
-					}}
-				>
-					<SelectTrigger id="content-filter-classifier" className="w-64">
-						<SelectValue />
-					</SelectTrigger>
-					<SelectContent>
-						{(Object.keys(CLASSIFIER_LABELS) as Classifier[]).map((option) => (
-							<SelectItem key={option} value={option}>
-								{CLASSIFIER_LABELS[option]}
-							</SelectItem>
-						))}
-					</SelectContent>
-				</Select>
-				<p className="text-xs text-muted-foreground">
-					Model that scores sampled requests and decides the outcome. Jev and
-					the internal classifier are text-only. The internal classifier runs in
-					our own infrastructure and blocks only on its own verdict; its topic
-					tags are recorded, never enforced. Thresholds are per classifier, so
-					re-measure before switching an enforcing filter.
-				</p>
-			</div>
-
-			<div className="space-y-2">
-				<p className="text-sm font-medium">Shadow classifiers</p>
-				<div className="flex flex-wrap gap-4">
-					{(Object.keys(CLASSIFIER_LABELS) as Classifier[])
-						.filter((option) => option !== classifier)
-						.map((option) => (
-							<div key={option} className="flex items-center gap-2">
+					<div className="flex flex-wrap gap-4 pl-12">
+						{(Object.keys(BLOCK_GROUP_LABELS) as BlockGroup[]).map((group) => (
+							<label key={group} className="flex items-center gap-2 text-sm">
 								<Checkbox
-									id={`content-filter-shadow-${option}`}
-									checked={activeShadows.includes(option)}
-									disabled={pending || readOnly}
+									checked={preserveGroups.includes(group)}
+									disabled={pending || readOnly || !preserveFlaggedPayloads}
 									onCheckedChange={(checked) => {
 										setSaved(false);
-										setShadowClassifiers((current) =>
+										setPreserveGroups((current) =>
 											checked === true
-												? [...current.filter((c) => c !== option), option]
-												: current.filter((c) => c !== option),
+												? [...current.filter((g) => g !== group), group]
+												: current.filter((g) => g !== group),
 										);
 									}}
 								/>
-								<Label htmlFor={`content-filter-shadow-${option}`}>
-									{CLASSIFIER_LABELS[option]}
+								{BLOCK_GROUP_LABELS[group]}
+							</label>
+						))}
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-preserve-images"
+							checked={preserveFlaggedPayloads && preserveImages}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setPreserveImages(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-preserve-images">
+								Keep images on a minor signal
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. A request with images where any classifier,
+								shadows included, raises a minor signal is preserved with its
+								images, encrypted (up to 10 MiB).
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-hash-images"
+							checked={preserveFlaggedPayloads && hashImages}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setHashImages(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-hash-images">
+								Hash preserved images
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Preserved requests record SHA-256 and PDQ hashes
+								of their images, which fetches and decodes each image. Off, no
+								image is hashed or decoded.
+							</p>
+						</div>
+					</div>
+
+					<div className="space-y-2 pl-12">
+						<Label htmlFor="content-filter-images-minors-threshold">
+							Minor-signal score
+						</Label>
+						<Input
+							id="content-filter-images-minors-threshold"
+							type="number"
+							min="0.5"
+							max="1"
+							step="any"
+							className="w-32"
+							value={imagesMinorsThreshold}
+							disabled={
+								pending ||
+								readOnly ||
+								!preserveFlaggedPayloads ||
+								!preserveImages
+							}
+							onChange={(event) => {
+								setSaved(false);
+								setImagesMinorsThreshold(event.target.value);
+							}}
+						/>
+						<p className="text-xs text-muted-foreground">
+							OpenAI &quot;sexual/minors&quot; score, on any input, that counts
+							as a minor signal. An internal classifier child-safety rule, or
+							its minor flag with a sexual rule, always does.
+						</p>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-preserve-enterprise"
+							checked={preserveFlaggedPayloads && preserveEnterprise}
+							disabled={pending || readOnly || !preserveFlaggedPayloads}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setPreserveEnterprise(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-preserve-enterprise">
+								Also preserve for enterprise organizations
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Enterprise organizations are excluded unless this is on as well.
+								Turn it on only where their agreement permits it.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-child-safety-review"
+							checked={childSafetyEnabled}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setChildSafetyEnabled(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-child-safety-review">
+								Open child-safety review cases
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								A high-confidence hit opens a priority case for the organization
+								and alerts reviewers: an image OpenAI scores sexual/minors at
+								the image threshold, or OpenAI sexual/minors and the internal
+								classifier&apos;s csam both at theirs on the same request (needs
+								both classifiers, one as a shadow). Text flagged by one
+								classifier alone never qualifies.{" "}
+								<Link
+									href="/content-filter/child-safety-review"
+									className="underline"
+								>
+									Review queue
+								</Link>
+								.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3 pl-12">
+						<Switch
+							id="content-filter-child-safety-auto-suspend"
+							checked={childSafetyAutoSuspend}
+							disabled={pending || readOnly || !childSafetyEnabled}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setChildSafetyAutoSuspend(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-child-safety-auto-suspend">
+								Suspend new organizations pending review
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Suspends young, low-spend organizations (below both limits) once
+								their open case shows a pattern: enough hits, or 2+ hits at a
+								high share of their requests. A single hit never suspends.
+								Everything else, and enterprise organizations, is only queued.
+							</p>
+						</div>
+					</div>
+
+					<div className="grid gap-3 pl-12 sm:grid-cols-2 lg:grid-cols-3">
+						{CHILD_SAFETY_FIELDS.map((field) => (
+							<div key={field.key} className="space-y-1">
+								<Label htmlFor={`content-filter-child-safety-${field.key}`}>
+									{field.label}
 								</Label>
+								<Input
+									id={`content-filter-child-safety-${field.key}`}
+									type="number"
+									min={field.min}
+									step={field.step}
+									value={childSafetyValues[field.key]}
+									disabled={
+										pending ||
+										readOnly ||
+										!childSafetyEnabled ||
+										(field.autoSuspend === true && !childSafetyAutoSuspend)
+									}
+									onChange={(event) => {
+										setSaved(false);
+										setChildSafetyValues((current) => ({
+											...current,
+											[field.key]: event.target.value,
+										}));
+									}}
+								/>
 							</div>
 						))}
-				</div>
-				<p className="text-xs text-muted-foreground">
-					Also score every sampled request with these classifiers, in the
-					background and in parallel with the deciding one. Their verdicts are
-					recorded and never block or delay a request. Each runs with the same
-					tier, input scope and image setting it would use if it decided, so its
-					flag rate compares with any other run of it on the{" "}
-					<Link href="/content-filter/classifiers" className="underline">
-						classifier comparison
-					</Link>
-					.
-				</p>
-			</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-low-trust-sexual-images"
+							checked={lowTrustEnabled}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setLowTrustEnabled(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-low-trust-sexual-images">
+								Block sexual images for low-trust organizations
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Organizations younger than the age limit or below the spend
+								limit cannot send images OpenAI scores sexual at the threshold,
+								or generate or edit images from such a prompt (or one scored
+								sexual/minors at the CSAM threshold). Their image requests are
+								moderated and awaited on every provider while moderation is on;
+								the prompt check needs OpenAI as the classifier. Enterprise
+								organizations, ones with a trust tier override and log-only ones
+								are exempt.
+							</p>
+						</div>
+					</div>
+
+					<div className="grid gap-3 pl-12 sm:grid-cols-2 lg:grid-cols-3">
+						{LOW_TRUST_FIELDS.map((field) => (
+							<div key={field.key} className="space-y-1">
+								<Label htmlFor={`content-filter-low-trust-${field.key}`}>
+									{field.label}
+								</Label>
+								<Input
+									id={`content-filter-low-trust-${field.key}`}
+									type="number"
+									min={field.min}
+									step={field.step}
+									value={lowTrustValues[field.key]}
+									disabled={pending || readOnly || !lowTrustEnabled}
+									onChange={(event) => {
+										setSaved(false);
+										setLowTrustValues((current) => ({
+											...current,
+											[field.key]: event.target.value,
+										}));
+									}}
+								/>
+							</div>
+						))}
+					</div>
+
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-classifier">Classifier</Label>
+						<Select
+							value={classifier}
+							disabled={pending || readOnly}
+							onValueChange={(value) => {
+								setSaved(false);
+								setClassifier(value as Classifier);
+							}}
+						>
+							<SelectTrigger id="content-filter-classifier" className="w-64">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{(Object.keys(CLASSIFIER_LABELS) as Classifier[]).map(
+									(option) => (
+										<SelectItem key={option} value={option}>
+											{CLASSIFIER_LABELS[option]}
+										</SelectItem>
+									),
+								)}
+							</SelectContent>
+						</Select>
+						<p className="text-xs text-muted-foreground">
+							Model that scores sampled requests and decides the outcome. Jev
+							and the internal classifier are text-only. The internal classifier
+							runs in our own infrastructure and blocks only on its own verdict;
+							its topic tags are recorded, never enforced. Thresholds are per
+							classifier, so re-measure before switching an enforcing filter.
+						</p>
+					</div>
+
+					<div className="space-y-2">
+						<p className="text-sm font-medium">Shadow classifiers</p>
+						<div className="flex flex-wrap gap-4">
+							{(Object.keys(CLASSIFIER_LABELS) as Classifier[])
+								.filter((option) => option !== classifier)
+								.map((option) => (
+									<div key={option} className="flex items-center gap-2">
+										<Checkbox
+											id={`content-filter-shadow-${option}`}
+											checked={activeShadows.includes(option)}
+											disabled={pending || readOnly}
+											onCheckedChange={(checked) => {
+												setSaved(false);
+												setShadowClassifiers((current) =>
+													checked === true
+														? [...current.filter((c) => c !== option), option]
+														: current.filter((c) => c !== option),
+												);
+											}}
+										/>
+										<Label htmlFor={`content-filter-shadow-${option}`}>
+											{CLASSIFIER_LABELS[option]}
+										</Label>
+									</div>
+								))}
+						</div>
+						<p className="text-xs text-muted-foreground">
+							Also score every sampled request with these classifiers, in the
+							background and in parallel with the deciding one. Their verdicts
+							are recorded and never block or delay a request. Each runs with
+							the same tier, input scope and image setting it would use if it
+							decided, so its flag rate compares with any other run of it on the{" "}
+							<Link href="/content-filter/classifiers" className="underline">
+								classifier comparison
+							</Link>
+							.
+						</p>
+					</div>
+				</>
+			)}
 
 			{runsInternal && (
 				<div className="space-y-2">
-					<Label htmlFor="content-filter-internal-scope">
+					<Label htmlFor={fieldId("internal-scope")}>
 						Internal classifier input
 					</Label>
 					<Select
@@ -554,7 +1089,7 @@ export function ContentFilterSettingsForm({
 							setInternalScope(value as Scope);
 						}}
 					>
-						<SelectTrigger id="content-filter-internal-scope" className="w-64">
+						<SelectTrigger id={fieldId("internal-scope")} className="w-64">
 							<SelectValue />
 						</SelectTrigger>
 						<SelectContent>
@@ -634,7 +1169,7 @@ export function ContentFilterSettingsForm({
 
 			<div className="flex items-center gap-3">
 				<Switch
-					id="content-filter-moderate-embeddings"
+					id={fieldId("moderate-embeddings")}
 					checked={moderateEmbeddings}
 					disabled={pending || readOnly}
 					onCheckedChange={(checked) => {
@@ -643,7 +1178,7 @@ export function ContentFilterSettingsForm({
 					}}
 				/>
 				<div className="space-y-0.5">
-					<Label htmlFor="content-filter-moderate-embeddings">
+					<Label htmlFor={fieldId("moderate-embeddings")}>
 						Moderate embeddings
 					</Label>
 					<p className="text-xs text-muted-foreground">
@@ -764,11 +1299,11 @@ export function ContentFilterSettingsForm({
 			</div>
 
 			<div className="space-y-2">
-				<Label htmlFor="content-filter-enforce-sample-rate">
+				<Label htmlFor={fieldId("enforce-sample-rate")}>
 					Blocking sample rate (%)
 				</Label>
 				<Input
-					id="content-filter-enforce-sample-rate"
+					id={fieldId("enforce-sample-rate")}
 					type="number"
 					min={0}
 					max={100}
@@ -787,6 +1322,17 @@ export function ContentFilterSettingsForm({
 				</p>
 			</div>
 
+			<ImageSafetySettingsFields
+				value={imageSafety}
+				onChange={(value) => {
+					setSaved(false);
+					setImageSafety(value);
+				}}
+				disabled={pending || readOnly}
+				eu={eu}
+				fieldId={fieldId}
+			/>
+
 			<div className="flex items-center gap-3">
 				{!readOnly && (
 					<Button type="submit" disabled={pending}>
@@ -799,5 +1345,46 @@ export function ContentFilterSettingsForm({
 				)}
 			</div>
 		</form>
+	);
+}
+
+const EU_FIXED_SETTINGS = [
+	{
+		label: "Classifier",
+		value: "Internal classifier",
+		note: "Runs in the EU cluster. OpenAI moderation and Jev run outside the EU, so request content never reaches them.",
+	},
+	{
+		label: "Shadow classifiers",
+		value: "None",
+		note: "Every other classifier runs outside the EU.",
+	},
+	{
+		label: "Image moderation",
+		value: "Off",
+		note: "The internal classifier is text-only; images would go to OpenAI.",
+	},
+	{
+		label: "Preserve flagged payloads",
+		value: "Off",
+		note: "Flagged payloads are stored in the US database, so EU requests are never copied.",
+	},
+];
+
+/** The EU gateway's fixed settings, shown instead of their controls. */
+function EuFixedSettings() {
+	return (
+		<div className="space-y-3 rounded-lg border bg-muted/40 p-4">
+			<p className="text-sm font-medium">Fixed for the EU endpoint</p>
+			<dl className="grid gap-3 sm:grid-cols-2">
+				{EU_FIXED_SETTINGS.map((item) => (
+					<div key={item.label} className="space-y-0.5">
+						<dt className="text-xs text-muted-foreground">{item.label}</dt>
+						<dd className="text-sm font-medium">{item.value}</dd>
+						<dd className="text-xs text-muted-foreground">{item.note}</dd>
+					</div>
+				))}
+			</dl>
+		</div>
 	);
 }

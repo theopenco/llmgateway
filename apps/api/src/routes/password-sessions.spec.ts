@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as email from "@/utils/email.js";
 
@@ -39,6 +40,8 @@ async function assertAccess(headers: Record<string, string>, status: number) {
 }
 
 describe("password session revocation", () => {
+	isolatePasswordResetQuota("admin@example.com");
+
 	let ownerCookie: string;
 	let otherCookie: string;
 	let otherToken: string;
@@ -137,7 +140,7 @@ describe("password session revocation", () => {
 	test("password resets revoke every session and allow signing in with the new password", async () => {
 		const sendEmail = vi
 			.spyOn(email, "sendTransactionalEmail")
-			.mockResolvedValue(undefined);
+			.mockResolvedValue(true);
 		const request = await app.request("/auth/request-password-reset", {
 			method: "POST",
 			headers: { "Content-Type": "application/json", Origin: origin },

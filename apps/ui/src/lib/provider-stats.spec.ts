@@ -6,6 +6,8 @@ import {
 	hasEnoughTtftSamplesForStats,
 	MIN_REQUESTS_FOR_STATS,
 	MIN_TTFT_SAMPLES_FOR_STATS,
+	formatPerformanceRate,
+	formatThroughput,
 } from "./provider-stats";
 
 describe("hasEnoughRequestsForStats", () => {
@@ -115,5 +117,20 @@ describe("gateProviderStats", () => {
 			avgTimeToFirstToken: null,
 			throughput: null,
 		});
+	});
+});
+
+describe("model performance precision", () => {
+	it("does not turn a rare failure into perfect uptime", () => {
+		expect(formatPerformanceRate(99.95)).toBe("99.95%");
+		expect(formatPerformanceRate(99.999)).toBe(">99.99%");
+		expect(formatPerformanceRate(0.001)).toBe("<0.01%");
+		expect(formatPerformanceRate(100)).toBe("100.00%");
+		expect(formatPerformanceRate(0)).toBe("0.00%");
+	});
+	it("keeps slow responses distinct from zero throughput", () => {
+		expect(formatThroughput(1 / 3)).toBe("0.33");
+		expect(formatThroughput(0.001)).toBe("<0.01");
+		expect(formatThroughput(1500)).toBe("1,500");
 	});
 });

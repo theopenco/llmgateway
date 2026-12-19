@@ -26,6 +26,7 @@ describe("getModelImageConfig", () => {
 			"fal-ai/flux-3-klein",
 			"z-image-turbo",
 			"fal-ai/recraft-v4.1-flash",
+			"fal-ai/recraft-v4.1-flash-v2",
 		]) {
 			expect(isFalImageModel(model)).toBe(true);
 			const config = getModelImageConfig(model);
@@ -47,6 +48,7 @@ describe("getModelImageConfig", () => {
 			"flux-2-klein-4b",
 			"flux-3-klein",
 			"recraft-v4.1-flash",
+			"recraft-v4.1-flash-v2",
 			"z-image-turbo",
 		]);
 		// Either one flat price, or a price for every preset plus a "default"
@@ -95,6 +97,21 @@ describe("getModelImageConfig", () => {
 		expect(config.supportedAspectRatios).toContain("21:9");
 		expect(config.supportedAspectRatios).not.toContain("4:1");
 	});
+	it("offers the catalogue's Muse Image 2 size presets", () => {
+		const mapping = models
+			.find((model) => model.id === "muse-image-2.0")
+			?.providers.find((p) => p.providerId === "meta") as
+			ProviderModelMapping | undefined;
+		const config = getModelImageConfig("meta/muse-image-2.0");
+
+		expect(config.availableSizes).toEqual(mapping?.supportedImageSizes);
+		expect(config.maxInputImages).toBe(10);
+		expect(getModelImageConfig("meta/muse-image-1.0").availableSizes).toEqual([
+			"1024x1024",
+			"1024x1536",
+			"1536x1024",
+		]);
+	});
 	it("exposes the cheapest supported image options", () => {
 		const gptImage = getModelImageConfig("openai/gpt-image-2");
 		const grok = getModelImageConfig("xai/grok-imagine-image-2-0");
@@ -130,6 +147,14 @@ describe("getModelImageConfig", () => {
 		);
 
 		expect(config.availableSizes).toEqual(["1K", "2K", "4K"]);
+		expect(config.defaultSize).toBe("1K");
+		expect(config.maxInputImages).toBe(14);
+	});
+
+	it("offers 1K–8K and 14 reference images for Nano Banana 3", () => {
+		const config = getModelImageConfig("google-ai-studio/gemini-nano-banana-3");
+
+		expect(config.availableSizes).toEqual(["1K", "2K", "4K", "8K"]);
 		expect(config.defaultSize).toBe("1K");
 		expect(config.maxInputImages).toBe(14);
 	});

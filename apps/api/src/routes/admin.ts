@@ -22,8 +22,10 @@ import {
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import {
 	getContentFilterSettings,
+	getEuContentFilterSettings,
 	listContentFilterProviders,
 	setContentFilterSettings,
+	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
@@ -128,6 +130,7 @@ import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
 
 import { getOrgTierQualifyingSpendUsd } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
+import { publishCreditChanges } from "@llmgateway/cache";
 import {
 	aliasedTable,
 	and,
@@ -188,7 +191,13 @@ import {
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
+	CHILD_SAFETY_MIN_THRESHOLD,
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
+	lowTrustSexualImagesSettingsSchema,
+	euContentFilterSettingsInputSchema,
+	imageSafetySettingsSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
@@ -217,7 +226,7 @@ import {
 } from "@llmgateway/shared/enterprise-features";
 
 import type { ServerTypes } from "@/vars.js";
-import type { SystemBanner } from "@llmgateway/shared";
+import type { ContentFilterSettings, SystemBanner } from "@llmgateway/shared";
 
 function escapeHtml(text: string): string {
 	const htmlEscapeMap: Record<string, string> = {
@@ -621,6 +630,8 @@ const organizationSchema = z.object({
 	// verification: no credit purchases and no inference until an admin
 	// activates the account under "Flagged Accounts".
 	riskFlagged: z.boolean().optional(),
+	// Legal hold end after a child-safety report; past or null = no hold.
+	legalHoldUntil: z.string().nullable().optional(),
 	referralBonusEnabled: z.boolean().optional(),
 	referralBonusPercent: z.number().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
@@ -3730,6 +3741,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
 			riskFlagged: org.riskFlagged,
+			legalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
 			referralBonusEnabled: org.referralBonusEnabled,
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
 			dataStreamsEnabled: org.dataStreamsEnabled,
@@ -6688,6 +6700,12 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
+		preserveFlaggedImages: z.boolean(),
+		preserveImagesMinorsThreshold: z.number(),
+		hashFlaggedPayloadImages: z.boolean(),
+		childSafetyReview: childSafetyReviewSettingsSchema,
+		imageSafety: imageSafetySettingsSchema,
+		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6731,6 +6749,16 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
+						preserveFlaggedImages: z.boolean().optional(),
+						hashFlaggedPayloadImages: z.boolean().optional(),
+						preserveImagesMinorsThreshold: z
+							.number()
+							.min(CHILD_SAFETY_MIN_THRESHOLD)
+							.max(1)
+							.optional(),
+						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
+						imageSafety: imageSafetySettingsSchema.optional(),
+						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
 					}),
 				},
 			},
@@ -6746,9 +6774,8 @@ const updateContentFilterSettingsRoute = createRoute({
 	},
 });
 
-admin.openapi(getContentFilterSettingsRoute, async (c) => {
-	const settings = await getContentFilterSettings();
-	return c.json({
+function contentFilterSettingsResponse(settings: ContentFilterSettings) {
+	return {
 		enabled: settings.enabled,
 		sampleRatePercent: settings.sampleRatePercent,
 		enforce: settings.enforce,
@@ -6766,8 +6793,20 @@ admin.openapi(getContentFilterSettingsRoute, async (c) => {
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
+		preserveFlaggedImages: settings.preserveFlaggedImages,
+		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
+		childSafetyReview: settings.childSafetyReview,
+		imageSafety: settings.imageSafety,
+		lowTrustSexualImages: settings.lowTrustSexualImages,
 		providers: listContentFilterProviders(settings),
-	});
+	};
+}
+
+admin.openapi(getContentFilterSettingsRoute, async (c) => {
+	return c.json(
+		contentFilterSettingsResponse(await getContentFilterSettings()),
+	);
 });
 
 admin.openapi(updateContentFilterSettingsRoute, async (c) => {
@@ -6783,27 +6822,69 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			stored.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
+		preserveFlaggedImages:
+			input.preserveFlaggedImages ?? stored.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			input.preserveImagesMinorsThreshold ??
+			stored.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages:
+			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
+		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
+		imageSafety: input.imageSafety ?? stored.imageSafety,
+		lowTrustSexualImages:
+			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
 	});
-	return c.json({
-		enabled: settings.enabled,
-		sampleRatePercent: settings.sampleRatePercent,
-		enforce: settings.enforce,
-		enforceSampleRatePercent: settings.enforceSampleRatePercent,
-		enforceEnterprise: settings.enforceEnterprise,
-		classifier: settings.classifier,
-		shadowClassifiers: settings.shadowClassifiers,
-		internalScope: settings.internalScope,
-		openaiScope: settings.openaiScope,
-		moderateImages: settings.moderateImages,
-		moderateEmbeddings: settings.moderateEmbeddings,
-		blockGroups: settings.blockGroups,
-		csamScoreThreshold: settings.csamScoreThreshold,
-		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
-		preserveFlaggedPayloadsEnterprise:
-			settings.preserveFlaggedPayloadsEnterprise,
-		preserveFlaggedGroups: settings.preserveFlaggedGroups,
-		providers: listContentFilterProviders(settings),
-	});
+	return c.json(contentFilterSettingsResponse(settings));
+});
+
+// The EU gateway's settings (`content_filter_eu`): internal classifier only,
+// so the classifier, shadows, image moderation and flagged payload copies are
+// fixed and not accepted here.
+const getEuContentFilterSettingsRoute = createRoute({
+	method: "get",
+	path: "/settings/content-filter/eu",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: contentFilterSettingsResponseSchema },
+			},
+			description:
+				"EU gateway content filter settings and every provider's enabled state.",
+		},
+	},
+});
+
+const updateEuContentFilterSettingsRoute = createRoute({
+	method: "put",
+	path: "/settings/content-filter/eu",
+	request: {
+		body: {
+			content: {
+				// Omitted fields keep the stored value.
+				"application/json": { schema: euContentFilterSettingsInputSchema },
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: contentFilterSettingsResponseSchema },
+			},
+			description: "Updated EU gateway content filter settings.",
+		},
+	},
+});
+
+admin.openapi(getEuContentFilterSettingsRoute, async (c) => {
+	return c.json(
+		contentFilterSettingsResponse(await getEuContentFilterSettings()),
+	);
+});
+
+admin.openapi(updateEuContentFilterSettingsRoute, async (c) => {
+	const settings = await setEuContentFilterSettings(c.req.valid("json"));
+	return c.json(contentFilterSettingsResponse(settings));
 });
 
 // --- Signup Country Blocking ---
@@ -9260,6 +9341,7 @@ admin.openapi(giftCreditsRoute, async (c) => {
 		};
 	});
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
@@ -9387,6 +9469,7 @@ admin.openapi(manualCreditsRoute, async (c) => {
 	});
 	const transactionId = txn.id;
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
@@ -9895,6 +9978,8 @@ const manageOrganizationRoute = createRoute({
 							.optional(),
 						// Omitted leaves the current value unchanged.
 						contentFilterLogOnly: z.boolean().optional(),
+						// Omitted leaves the current value unchanged.
+						contentFilterExempt: z.boolean().optional(),
 						// Null clears the plan term (open-ended plan).
 						planExpiresAt: planTermDateSchema,
 						planStartedAt: planTermDateSchema,
@@ -9926,6 +10011,7 @@ const manageOrganizationRoute = createRoute({
 						trustTierOverride: z.number().int().nullable(),
 						contentFilterTierOverride: z.number().int().nullable(),
 						contentFilterLogOnly: z.boolean(),
+						contentFilterExempt: z.boolean(),
 						planExpiresAt: z.string().nullable(),
 						planStartedAt: z.string().nullable(),
 						isTrialActive: z.boolean(),
@@ -9962,6 +10048,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		trustTierOverride,
 		contentFilterTierOverride,
 		contentFilterLogOnly,
+		contentFilterExempt,
 		planExpiresAt,
 		planStartedAt,
 		isTrialActive,
@@ -10051,6 +10138,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				trustTierOverride,
 				contentFilterTierOverride,
 				contentFilterLogOnly,
+				contentFilterExempt,
 				planExpiresAt: expiresAt,
 				planStartedAt: startedAt,
 				isTrialActive,
@@ -10104,6 +10192,11 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		"contentFilterLogOnly",
 		previous.contentFilterLogOnly,
 		contentFilterLogOnly,
+	);
+	recordChange(
+		"contentFilterExempt",
+		previous.contentFilterExempt,
+		contentFilterExempt,
 	);
 	recordChange(
 		"planStartedAt",
@@ -10162,6 +10255,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				? org.contentFilterTierOverride
 				: contentFilterTierOverride,
 		contentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
+		contentFilterExempt: contentFilterExempt ?? previous.contentFilterExempt,
 		planExpiresAt: expiresAt?.toISOString() ?? null,
 		planStartedAt: startedAt?.toISOString() ?? null,
 		isTrialActive,
@@ -10269,6 +10363,16 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
+	}
+	// Lifted only through the review queue, which audits the decision.
+	if (
+		status === "active" &&
+		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		throw new HTTPException(409, {
+			message:
+				"Organization is suspended pending child-safety review; restore it from the review queue",
+		});
 	}
 
 	const cancelledSubscriptionIds =
@@ -10552,15 +10656,6 @@ async function blockOrganizationById(
 
 	await invalidateOrganizationsCache([orgId]);
 
-	if (memberUserIds.length > 0) {
-		const members = await db.query.user.findMany({
-			where: { id: { in: memberUserIds } },
-			columns: { email: true, emailVerified: true },
-		});
-
-		await Promise.all(members.map((member) => deleteResendContact(member)));
-	}
-
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: adminUserId,
@@ -10585,6 +10680,18 @@ async function blockOrganizationById(
 			adminUserId,
 			blockReason,
 		);
+
+	// Last, so a slow mailing list never delays blocking the members' other
+	// organizations. One at a time: Resend rate-limits a team per second.
+	if (memberUserIds.length > 0) {
+		const members = await db.query.user.findMany({
+			where: { id: { in: memberUserIds } },
+			columns: { email: true, emailVerified: true },
+		});
+		for (const member of members) {
+			await deleteResendContact(member);
+		}
+	}
 
 	return {
 		cancelledSubscriptionIds,

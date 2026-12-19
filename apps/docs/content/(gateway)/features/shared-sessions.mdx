@@ -1,0 +1,142 @@
+---
+title: Shared Sessions
+description: Let coding agents continue each other's sessions, so a developer who switches agents keeps the plan, the decisions and the list of changed files.
+icon: ArrowRightLeft
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+A coding session lives in the agent that ran it. When a developer moves from one coding agent to another, the new agent starts with an empty context: it has to be told the task again and rediscover what was already decided and changed.
+
+**Shared sessions** keep that context at the gateway. Every coding agent on a project sends its requests through LLM Gateway, so the gateway records what was asked and what the agent answered, and gives it to the next session, whichever agent runs it.
+
+<Callout type="info">
+	Shared sessions are an [Enterprise](https://llmgateway.io/enterprise) feature,
+	off by default and enabled per project.
+</Callout>
+
+<video
+	src="https://llmgateway.io/changelog/shared-sessions-demo.webm"
+	controls
+	playsInline
+	preload="metadata"
+	className="w-full rounded-lg"
+/>
+
+The recording runs the same two commands with sharing off and then on: a plan agreed in Claude Code, then an implementation requested from Codex. Agent wait times are shortened.
+
+## How it works
+
+1. A coding agent sends a tool-calling request with a [session id](/features/sessions#setting-the-session-id) on the project's API key.
+2. On the session's first request, the gateway appends the most recent earlier sessions to the end of the system prompt, marked as reference data.
+3. When the request completes, the gateway stores what it added to the session.
+
+The same text is sent on every later turn, so provider prompt caches stay warm. The gateway rebuilds a session's context after two hours, or sooner when a session it quotes is gone (deleted, expired or pushed out by newer ones) or the project's sharing settings change. Between rebuilds, sessions recorded later are reachable through the [MCP tools](#read-sessions-on-demand).
+
+It works on `/v1/chat/completions`, the [Anthropic Messages endpoint](/features/anthropic-endpoint) and the Responses endpoint, so agents that speak different API formats share with each other. When the gateway added sessions to a request, the response carries `x-llmgateway-shared-sessions` with their count.
+
+### Which requests take part
+
+- The caller is a recognized coding agent, identified the same way as for [source attribution](/features/source). Workflow tools and plain SDK scripts are left out, so other traffic on the same key is never changed.
+- The request carries a session id and function tools. Title, summary and quota calls an agent makes without tools are ignored.
+- The key is a regular API key of an Enterprise organization.
+
+An agent that sends neither a session id nor tools takes no part. Requests that do take part bypass the project's [response cache](/features/caching/gateway-caching), since their answers draw on one member's sessions.
+
+### What a new session receives
+
+Up to five sessions, newest first, each with:
+
+- the agent, model and working directory,
+- the first request, the two latest requests and the last answer,
+- the files the agent changed.
+
+Only sessions from the same working directory are included: the same path, or the same directory name on another machine. Sessions whose directory is unknown follow them, and a session whose own directory is unknown starts with the newest ones. The block adds at most about 2,000 tokens to the prompt, billed as normal input.
+
+## What is stored
+
+| Stored per session                            | Limit                                                                   |
+| --------------------------------------------- | ----------------------------------------------------------------------- |
+| Agent, model, working directory, timestamps   |                                                                         |
+| What the developer typed                      | 2,000 characters per message                                            |
+| The agent's final answer of each turn         | 3,000 characters                                                        |
+| Paths of files changed by edit or patch calls | 40 paths                                                                |
+| Turns kept                                    | The latest 30 requests and answers                                      |
+| Sessions kept                                 | The latest 1,000 per project and 200 per member; older ones are deleted |
+
+Tool results, reasoning and text an agent's harness adds around a message are not stored. Messages and answers are stored as written, so a file a developer pasted or an agent quoted is kept with them. Within a session only the main conversation is recorded: a thread that opens with a different message and holds a single request, such as a subagent task, is skipped. Credentials in known formats are redacted before anything is written.
+
+Sessions are kept in dedicated storage, apart from request logs, for the retention you choose: 1 to 30 days after a session's last request. This is independent of the organization's [data retention level](/features/data-retention) and is not billed as data storage.
+
+<Callout type="warning">
+	While a [zero data retention policy](/features/compliance) applies, on the
+	organization or on the API key, its requests are neither stored nor given
+	earlier sessions. An organization-wide policy keeps the setting from being
+	turned on, and cannot be enabled until shared sessions are off in every
+	project. Sessions stored before stay until you delete them or they expire. The
+	[EU endpoint](/features/eu-endpoint) never stores or shares sessions.
+</Callout>
+
+## Choose who shares
+
+| Scope                        | A session starts with                                                     |
+| ---------------------------- | ------------------------------------------------------------------------- |
+| **Each developer** (default) | Sessions run on API keys the same member created in this project.         |
+| **Whole project**            | Every session in the project. Teammates' sessions are labelled as theirs. |
+
+Sessions never leave their project. Sharing follows the member who created the API key: a key several people use, or keys one member created for others, share their sessions with each other.
+
+<Callout type="warning">
+	With **Whole project**, what one developer typed and what an agent answered
+	becomes context for teammates' agents. The gateway quotes it as reference
+	data, not instructions, but choose this scope only for a team that shares its
+	work anyway.
+</Callout>
+
+## Enable it
+
+1. Open the project, then **Settings → Shared Sessions**.
+2. Turn on **Share sessions between coding agents**.
+3. Pick who shares and how long sessions are kept, then save.
+
+Organization owners and admins and project admins can change the settings. **Start new sessions with earlier ones** controls the automatic context; with it off, sessions are still recorded and reachable through the MCP tools.
+
+Developers change nothing: the next session in any agent on a key of this project takes part.
+
+## Read sessions on demand
+
+Connect the [LLM Gateway MCP server](/developers/mcp) with the same API key to give an agent two read-only tools:
+
+| Tool                   | Returns                                                                 |
+| ---------------------- | ----------------------------------------------------------------------- |
+| `list-shared-sessions` | Recent sessions with their task, latest request, last answer and files. |
+| `get-shared-session`   | Every stored request and answer of one session, in order.               |
+
+They follow the project's scope: under **Each developer** a key reads only its creator's sessions. Neither tool incurs model charges.
+
+## Review and delete
+
+**Settings → Shared Sessions** lists the project's sessions with their agent, developer, working directory and last activity. Open one to read its stored turns.
+
+Owners, admins and project admins can delete any session or all of them. Deleting removes the stored content at once, and sessions that received it drop it on their next request. Turning the feature off stops recording and sharing; sessions already stored stay until they expire or you delete them.
+
+Setting changes and deletions appear in the [audit log](/features/audit-logs) as `shared_sessions.update` and `shared_sessions.delete`, without session content.
+
+## API
+
+The dashboard uses these endpoints of the [platform API](https://internal.llmgateway.io/docs) with session authentication.
+
+| Method | Path                                         | Purpose                                                    |
+| ------ | -------------------------------------------- | ---------------------------------------------------------- |
+| GET    | `/projects/{id}/shared-sessions/settings`    | Settings, and whether the caller can change them           |
+| PUT    | `/projects/{id}/shared-sessions/settings`    | Replace `{ enabled, scope, injectContext, retentionDays }` |
+| GET    | `/projects/{id}/shared-sessions`             | Sessions the caller may see (`limit`, `offset`)            |
+| GET    | `/projects/{id}/shared-sessions/{sessionId}` | One session with its turns and files                       |
+| DELETE | `/projects/{id}/shared-sessions/{sessionId}` | Delete one session                                         |
+| DELETE | `/projects/{id}/shared-sessions`             | Delete all sessions the caller may delete                  |
+
+`scope` is `member` or `project`. Members who do not manage the project see and delete only their own sessions, unless the scope is `project`, which lets them read every session. Enabling the feature under zero data retention returns `400`.
+
+## Self-hosting
+
+Shared sessions need an Enterprise license that lists the `shared_sessions` feature. Licenses issued before the feature existed do not include it and must be reissued.

@@ -7,7 +7,9 @@ import {
 	baseLimitEnvVar,
 	checkOrgRateLimit,
 	getBaseLimit,
+	getMediaInflightClass,
 	getOrgInflightLimit,
+	getOrgMediaInflightLimit,
 	getOrgSpendTier,
 	getPlanClass,
 	INFLIGHT_LIMITED_KEYS,
@@ -74,6 +76,10 @@ const ENV_KEYS = [
 	"GATEWAY_ORG_INFLIGHT_STALE_SECONDS",
 	"GATEWAY_SPEND_TIER_0_INFLIGHT_LIMIT",
 	"GATEWAY_SPEND_TIER_2_INFLIGHT_LIMIT",
+	"GATEWAY_SPEND_TIER_0_IMAGE_INFLIGHT_LIMIT",
+	"GATEWAY_SPEND_TIER_3_VIDEO_INFLIGHT_LIMIT",
+	"GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_CHATPLAN",
+	"GATEWAY_ORG_VIDEOS_INFLIGHT_LIMIT_ENTERPRISE",
 ];
 
 beforeEach(() => {
@@ -552,7 +558,7 @@ describe("checkOrgRateLimit", () => {
 
 describe("getOrgInflightLimit", () => {
 	it("uses the per-plan-class defaults (regular = tier-0 base)", () => {
-		expect(getOrgInflightLimit("regular", false)).toBe(100);
+		expect(getOrgInflightLimit("regular", false)).toBe(5);
 		expect(getOrgInflightLimit("dev", false)).toBe(50);
 		expect(getOrgInflightLimit("chat", false)).toBe(10);
 	});
@@ -579,7 +585,61 @@ describe("spend tier inflight limits", () => {
 		const org = { createdAt: new Date(0) }; // ancient account → top tier by age
 		expect(getOrgSpendTier(org, 0).inflightLimit).toBe(2000);
 		const fresh = { createdAt: new Date() };
-		expect(getOrgSpendTier(fresh, 0).inflightLimit).toBe(100);
+		expect(getOrgSpendTier(fresh, 0).inflightLimit).toBe(5);
+	});
+
+	it("keeps image and video ceilings far below the general one", () => {
+		const fresh = getOrgSpendTier({ createdAt: new Date() }, 0);
+		expect(fresh.imageInflightLimit).toBe(1);
+		expect(fresh.videoInflightLimit).toBe(1);
+		const top = getOrgSpendTier({ createdAt: new Date(0) }, 0);
+		expect(top.imageInflightLimit).toBe(50);
+		expect(top.videoInflightLimit).toBe(10);
+		for (const trustTierOverride of [0, 1, 2, 3, 4]) {
+			const tier = getOrgSpendTier(
+				{ createdAt: new Date(), trustTierOverride },
+				0,
+			);
+			expect(tier.videoInflightLimit).toBeLessThanOrEqual(
+				tier.imageInflightLimit,
+			);
+			expect(tier.imageInflightLimit).toBeLessThan(tier.inflightLimit);
+		}
+	});
+
+	it("honors the per-tier media env overrides", () => {
+		vi.stubEnv("GATEWAY_SPEND_TIER_0_IMAGE_INFLIGHT_LIMIT", "3");
+		vi.stubEnv("GATEWAY_SPEND_TIER_3_VIDEO_INFLIGHT_LIMIT", "9");
+		expect(
+			getOrgSpendTier({ createdAt: new Date() }, 0).imageInflightLimit,
+		).toBe(3);
+		expect(
+			getOrgSpendTier({ createdAt: new Date(), trustTierOverride: 3 }, 0)
+				.videoInflightLimit,
+		).toBe(9);
+	});
+});
+
+describe("media inflight limits", () => {
+	it("maps only image and video endpoints to a media budget", () => {
+		expect(getMediaInflightClass("images")).toBe("images");
+		expect(getMediaInflightClass("videos")).toBe("videos");
+		expect(getMediaInflightClass("chat_completions")).toBeNull();
+	});
+
+	it("uses flat per-plan-class bases, with regular at tier 0", () => {
+		expect(getOrgMediaInflightLimit("images", "regular", false)).toBe(1);
+		expect(getOrgMediaInflightLimit("videos", "regular", false)).toBe(1);
+		expect(getOrgMediaInflightLimit("images", "chat", false)).toBe(2);
+		expect(getOrgMediaInflightLimit("images", "regular", true)).toBe(500);
+		expect(getOrgMediaInflightLimit("videos", "dev", true)).toBe(200);
+	});
+
+	it("honors env overrides per class", () => {
+		vi.stubEnv("GATEWAY_ORG_IMAGES_INFLIGHT_LIMIT_CHATPLAN", "4");
+		vi.stubEnv("GATEWAY_ORG_VIDEOS_INFLIGHT_LIMIT_ENTERPRISE", "7");
+		expect(getOrgMediaInflightLimit("images", "chat", false)).toBe(4);
+		expect(getOrgMediaInflightLimit("videos", "chat", true)).toBe(7);
 	});
 
 	it("honors the per-tier env override", () => {
@@ -704,6 +764,87 @@ describe("acquireOrgInflightSlot", () => {
 		expect(acquisition.release).toBeUndefined();
 		expect(redis.eval).not.toHaveBeenCalled();
 		expect(redis.pipeline).not.toHaveBeenCalled();
+	});
+
+	it("uses the media budget's own key", async () => {
+		const pipeline = stubPipeline();
+		vi.mocked(redis.eval).mockResolvedValue([1, 0]);
+
+		const acquisition = await acquireOrgInflightSlot(
+			orgId,
+			2,
+			maxOf(2),
+			"images",
+			{ mediaClass: "images" },
+		);
+
+		const [, , key, , limit, , member, ttl] = vi.mocked(redis.eval).mock
+			.calls[0];
+		expect(key).toBe(`rate_limit:org_inflight_images:${orgId}`);
+		expect(limit).toBe(2);
+		expect(ttl).toBe(1800);
+		acquisition.release!();
+		expect(pipeline.zrem).toHaveBeenCalledWith(
+			`rate_limit:org_inflight_images:${orgId}`,
+			member,
+		);
+	});
+
+	it("reads occupied work after taking the slot and gives the slot back when over", async () => {
+		const pipeline = stubPipeline();
+		vi.mocked(redis.eval).mockResolvedValue([1, 0]);
+		const getOccupied = vi.fn(async () => {
+			// The slot is already held when running work is counted.
+			expect(redis.eval).toHaveBeenCalledOnce();
+			return 2;
+		});
+
+		const acquisition = await acquireOrgInflightSlot(
+			orgId,
+			1,
+			maxOf(2),
+			"videos",
+			{ mediaClass: "videos", getOccupied },
+		);
+
+		// Base 1, then tier 2: two running jobs plus this one is still over.
+		expect(acquisition.allowed).toBe(false);
+		expect(acquisition.limit).toBe(2);
+		expect(acquisition.release).toBeUndefined();
+		expect(pipeline.zrem).toHaveBeenCalledOnce();
+	});
+
+	it("admits next to occupied work that fits the tier ceiling", async () => {
+		stubPipeline();
+		vi.mocked(redis.eval).mockResolvedValue([1, 0]);
+
+		const acquisition = await acquireOrgInflightSlot(
+			orgId,
+			1,
+			maxOf(5),
+			"videos",
+			{ mediaClass: "videos", getOccupied: async () => 3 },
+		);
+
+		expect(acquisition.allowed).toBe(true);
+		expect(acquisition.limit).toBe(5);
+		expect(acquisition.release).toBeDefined();
+	});
+
+	it("treats a tier ceiling of 0 as disabled", async () => {
+		vi.mocked(redis.eval).mockResolvedValue([0, 1]);
+
+		const acquisition = await acquireOrgInflightSlot(
+			orgId,
+			1,
+			maxOf(0),
+			"images",
+			{ mediaClass: "images" },
+		);
+
+		expect(acquisition.allowed).toBe(true);
+		expect(acquisition.limit).toBe(0);
+		expect(redis.eval).toHaveBeenCalledOnce();
 	});
 
 	it("fails open on Redis errors", async () => {

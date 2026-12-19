@@ -1,17 +1,18 @@
-import { compareOgImage } from "@/app/compare/compare-og";
 import { LiteLLMOgIcon } from "@/app/compare/og-icons";
 
-export {
-	compareOgSize as size,
-	compareOgContentType as contentType,
-} from "../compare-og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export default async function CompareLiteLLMOgImage() {
-	return compareOgImage({
-		competitor: "LiteLLM",
-		subtitle:
-			"Managed hosting or a self-operated gateway: compare costs and controls",
-		Icon: LiteLLMOgIcon,
-		iconSize: 64,
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway vs LiteLLM";
+export default function Image() {
+	return socialCard({
+		eyebrow: "Comparison",
+		title: "LLM Gateway vs",
+		accent: "LiteLLM",
+		art: "chip",
+		mark: <LiteLLMOgIcon size={86} />,
 	});
 }

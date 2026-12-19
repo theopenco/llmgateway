@@ -1,8 +1,10 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 
-import { useApi } from "@/lib/fetch-client";
+import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { getErrorMessage } from "@/lib/utils";
+
+import type { paths } from "@/lib/api/v1";
 
 export interface Chat {
 	id: string;
@@ -52,19 +54,23 @@ export function useChats(
 
 export function useDataChat(chatId: string) {
 	const api = useApi();
+	const queryClient = useQueryClient();
+	const init = { params: { path: { id: chatId } } };
+	const queryKey = api.queryOptions("get", "/chats/{id}", init).queryKey;
+	const isOutdated = () => !!queryClient.getQueryState(queryKey)?.isInvalidated;
+	const options = api.queryOptions("get", "/chats/{id}", init, {
+		enabled: !!chatId,
+		// An outdated copy is retried before the chat opens with it.
+		retry: (failureCount) => failureCount < 3 && isOutdated(),
+	});
+	const query = useQuery(options);
 
-	return api.useQuery(
-		"get",
-		"/chats/{id}",
-		{
-			params: {
-				path: { id: chatId },
-			},
-		},
-		{
-			enabled: !!chatId,
-		},
-	);
+	return {
+		...query,
+		// The cached copy was outdated by a save, such as a reply that finished
+		// while its chat was closed, and its replacement is still loading.
+		isRefreshing: query.isFetching && isOutdated(),
+	};
 }
 
 export function useCreateChat({ silent = false }: { silent?: boolean } = {}) {
@@ -72,9 +78,19 @@ export function useCreateChat({ silent = false }: { silent?: boolean } = {}) {
 	const api = useApi();
 
 	return api.useMutation("post", "/chats", {
-		onSuccess: () => {
+		onSuccess: (_data, variables) => {
 			const queryKey = api.queryOptions("get", "/chats").queryKey;
 			void queryClient.invalidateQueries({ queryKey });
+
+			// A comparison chat is listed on its parent, which reopens with it.
+			const parentChatId = variables.body.parentChatId;
+			if (parentChatId) {
+				void queryClient.invalidateQueries({
+					queryKey: api.queryOptions("get", "/chats/{id}", {
+						params: { path: { id: parentChatId } },
+					}).queryKey,
+				});
+			}
 			if (!silent) {
 				toast("Chat created successfully");
 			}
@@ -309,7 +325,36 @@ export function useAddMessage() {
 	const queryClient = useQueryClient();
 	const api = useApi();
 
-	return api.useMutation("post", "/chats/{id}/messages", {
+	const client = useFetchClient();
+	type Post = paths["/chats/{id}/messages"]["post"];
+	return useMutation({
+		mutationKey: ["post", "/chats/{id}/messages"],
+		mutationFn: async (input: {
+			params: Post["parameters"];
+			body: Post["requestBody"]["content"]["application/json"];
+		}) => {
+			const { data, response, error } = await client.POST(
+				"/chats/{id}/messages",
+				input,
+			);
+			const saved = data?.message;
+			if (
+				!response.ok ||
+				!saved?.id ||
+				saved.role !== input.body.role ||
+				(input.body.role === "assistant" &&
+					input.body.id &&
+					saved.id !== input.body.id)
+			) {
+				throw Object.assign(
+					new Error(
+						error ? getErrorMessage(error) : "Message save was not confirmed",
+					),
+					{ status: response.status },
+				);
+			}
+			return { message: saved };
+		},
 		onSuccess: (_data, variables) => {
 			// Invalidate the chats list
 			const chatsQueryKey = api.queryOptions("get", "/chats").queryKey;
@@ -331,8 +376,10 @@ export function useAddMessage() {
 			).queryKey;
 			void queryClient.invalidateQueries({ queryKey: pointsQueryKey });
 		},
-		onError: (error) => {
-			toast.error(getErrorMessage(error));
+		onError: (error, input) => {
+			if (input.body.role !== "assistant") {
+				toast.error(getErrorMessage(error));
+			}
 		},
 	});
 }

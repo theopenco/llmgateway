@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
+import * as creditChanges from "@/lib/credit-changes.js";
 import {
 	aggregateLogsForTesting,
 	createTestUser,
@@ -12,6 +13,7 @@ import {
 	redisClient,
 	swrWrap,
 	waitForSwrMirrorWrites,
+	publishCreditChanges,
 } from "@llmgateway/cache";
 import {
 	cdb,
@@ -24,7 +26,19 @@ import {
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { randomInt } from "@llmgateway/shared/random";
 
+const { resolveTxt } = vi.hoisted(() => ({
+	resolveTxt: vi.fn<(name: string) => Promise<string[][]>>(),
+}));
+
+vi.mock("node:dns/promises", () => ({
+	Resolver: class {
+		public resolveTxt = resolveTxt;
+	},
+}));
+
 const internalOrganizationFields = [
+	// Served by GET /sso/auto-join-domain as the effective `trusted` state.
+	"ssoAutoJoinVerifiedDomain",
 	"stripeCustomerId",
 	"stripeSubscriptionId",
 	"subscriptionCancelled",
@@ -35,6 +49,7 @@ const internalOrganizationFields = [
 	"trustTierOverride",
 	"contentFilterTierOverride",
 	"contentFilterLogOnly",
+	"contentFilterExempt",
 	"providerAccessRestriction",
 	"devPlanStripeSubscriptionId",
 	"devPlanCancelled",
@@ -50,6 +65,7 @@ const internalOrganizationFields = [
 	"stripeConnectOnboarded",
 	"safetyIdentifier",
 	"riskFlagged",
+	"legalHoldUntil",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",
 	// GET /orgs returns the effective list instead.
@@ -106,6 +122,79 @@ describe("organization route", () => {
 	afterEach(async () => {
 		vi.unstubAllEnvs();
 		await deleteAll();
+	});
+
+	test("credit changes still check access and the balance version when Redis cannot subscribe", async () => {
+		const request = (since: string) =>
+			app.request(
+				`/orgs/test-org-id/credit-changes?since=${encodeURIComponent(since)}`,
+				{ headers: { Cookie: token } },
+			);
+		const org = await db.query.organization.findFirst({
+			where: { id: "test-org-id" },
+		});
+		const since = org!.updatedAt.toISOString();
+		const failed = vi
+			.spyOn(creditChanges, "watchCreditChanges")
+			.mockRejectedValue(new Error("subscription unavailable"));
+		try {
+			const current = await request(since);
+			expect(current.status).toBe(200);
+			expect(await current.json()).toEqual({ changed: false, polling: true });
+			await db
+				.update(tables.organization)
+				.set({ credits: "1.25" })
+				.where(eq(tables.organization.id, "test-org-id"));
+			const changed = await request(since);
+			expect(changed.status).toBe(200);
+			expect(await changed.json()).toMatchObject({ changed: true });
+			await db
+				.update(tables.userOrganization)
+				.set({ role: "developer" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"));
+			expect((await request(since)).status).toBe(403);
+		} finally {
+			failed.mockRestore();
+		}
+	});
+
+	test("credit watchers only wake for their own organization and stop on abort", async () => {
+		const { watchCreditChanges } = creditChanges;
+		const request = new AbortController();
+		const first = await watchCreditChanges("test-org-id", request.signal);
+		const second = await watchCreditChanges("test-org-id", request.signal);
+		const other = await watchCreditChanges("another-org-id", request.signal);
+		try {
+			await publishCreditChanges(["test-org-id"]);
+			expect(await first.changed).toBe(true);
+			expect(await second.changed).toBe(true);
+			request.abort();
+			expect(await other.changed).toBe(false);
+		} finally {
+			first.close();
+			second.close();
+			other.close();
+		}
+	});
+
+	test("credit changes require an admin of the current organization", async () => {
+		const path =
+			"/orgs/test-org-id/credit-changes?since=2020-01-01T00:00:00.000Z";
+		const headers = { Cookie: token };
+		expect((await app.request(path)).status).toBe(401);
+		expect(
+			(await app.request(path.replace("test-org-id", "other-org"), { headers }))
+				.status,
+		).toBe(403);
+		const missed = await app.request(path, { headers });
+		expect(missed.status).toBe(200);
+		expect(await missed.json()).toEqual({ changed: true });
+		expect(missed.headers.get("Cache-Control")).toContain("no-store");
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "developer" })
+			.where(eq(tables.userOrganization.organizationId, "test-org-id"));
+		expect((await app.request(path, { headers })).status).toBe(403);
 	});
 
 	test.each([
@@ -1361,6 +1450,114 @@ describe("organization route", () => {
 		test("accepts an unrelated corporate domain", async () => {
 			expect((await patchAutoJoin("acme.example.com")).status).toBe(200);
 			expect(await storedAutoJoinDomain()).toBe("acme.example.com");
+		});
+
+		describe("when domain verification is required", () => {
+			const storedVerified = async () =>
+				(
+					await db.query.organization.findFirst({
+						where: { id: { eq: "test-org-id" } },
+						columns: { ssoAutoJoinVerifiedDomain: true },
+					})
+				)?.ssoAutoJoinVerifiedDomain;
+
+			beforeEach(async () => {
+				vi.stubEnv("HOSTED", "true");
+				// The hosted service grants only the org's listed features.
+				await db
+					.update(tables.organization)
+					.set({ enterpriseFeatures: ["sso"] })
+					.where(eq(tables.organization.id, "test-org-id"));
+				resolveTxt.mockReset();
+				resolveTxt.mockRejectedValue(
+					Object.assign(new Error("not found"), { code: "ENOTFOUND" }),
+				);
+			});
+
+			afterEach(() => {
+				vi.unstubAllEnvs();
+			});
+
+			test("rejects a domain the organization has not proven", async () => {
+				const response = await patchAutoJoin("acme.example.com");
+				expect(response.status).toBe(400);
+				expect(await response.text()).toContain(
+					"_llmgateway-sso.acme.example.com",
+				);
+				expect(await storedAutoJoinDomain()).toBeNull();
+			});
+
+			test("rejects a domain only on an unverified own connection", async () => {
+				await db.insert(tables.ssoProvider).values({
+					issuer: "https://idp.acme.example.com",
+					domain: "acme.example.com",
+					providerId: "auto-join-own-unverified",
+					organizationId: "test-org-id",
+					domainVerified: false,
+				});
+				expect((await patchAutoJoin("acme.example.com")).status).toBe(400);
+				expect(await storedAutoJoinDomain()).toBeNull();
+			});
+
+			test("accepts a domain proven by the organization's TXT record", async () => {
+				const status = await app.request(
+					"/sso/auto-join-domain?organizationId=test-org-id",
+					{ headers: { Cookie: token } },
+				);
+				expect(status.status).toBe(200);
+				const { recordNamePrefix, recordValue, trusted } =
+					(await status.json()) as {
+						recordNamePrefix: string;
+						recordValue: string;
+						trusted: boolean;
+					};
+				expect(trusted).toBe(false);
+				resolveTxt.mockImplementation(async (name) =>
+					name === `${recordNamePrefix}.acme.example.com`
+						? [[recordValue]]
+						: [],
+				);
+
+				expect((await patchAutoJoin("acme.example.com")).status).toBe(200);
+				expect(await storedAutoJoinDomain()).toBe("acme.example.com");
+				expect(await storedVerified()).toBe("acme.example.com");
+			});
+
+			test("does not carry stored proof over to a different domain", async () => {
+				await db
+					.update(tables.organization)
+					.set({
+						ssoAutoJoinDomain: "acme.example.com",
+						ssoAutoJoinVerifiedDomain: "acme.example.com",
+					})
+					.where(eq(tables.organization.id, "test-org-id"));
+
+				expect((await patchAutoJoin("acme.example.com")).status).toBe(200);
+				expect((await patchAutoJoin("other.example.com")).status).toBe(400);
+				expect(await storedAutoJoinDomain()).toBe("acme.example.com");
+			});
+
+			test("rejects another organization's TXT token", async () => {
+				resolveTxt.mockResolvedValue([
+					["llmgateway-sso-verification=someone-elses-token"],
+				]);
+				expect((await patchAutoJoin("acme.example.com")).status).toBe(400);
+			});
+
+			test("accepts a subdomain of a verified own connection without a record", async () => {
+				await db.insert(tables.ssoProvider).values({
+					issuer: "https://idp.acme.example.com",
+					domain: "acme.example.com",
+					providerId: "auto-join-own-verified",
+					organizationId: "test-org-id",
+					domainVerified: true,
+				});
+				expect((await patchAutoJoin("eu.acme.example.com")).status).toBe(200);
+				expect(await storedAutoJoinDomain()).toBe("eu.acme.example.com");
+				// Proven live by the connection, not stored as DNS-verified.
+				expect(await storedVerified()).toBeNull();
+				expect(resolveTxt).not.toHaveBeenCalled();
+			});
 		});
 	});
 });

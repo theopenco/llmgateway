@@ -167,44 +167,33 @@ describe("Models API", () => {
 		expect(sonnet.pricing.prompt).toBe(sonnet.providers[0].pricing.prompt);
 	});
 
-	test("GET /v1/models lists virtual aliases as entries mirroring their target", async () => {
-		const [canonicalRes, mappedRes] = await Promise.all([
-			app.request("/v1/models"),
-			app.request("/v1/models?mapped=true"),
-		]);
-		const canonical = (await canonicalRes.json()).data;
-		const mapped = (await mappedRes.json()).data;
-		const byId = (data: { id: string }[], id: string) =>
-			data.find((m) => m.id === id) as Record<string, unknown> | undefined;
-
-		const ids = canonical.map((m: { id: string }) => m.id);
-		expect(new Set(ids).size).toBe(ids.length);
-
-		const target = byId(canonical, "deepseek-v4.1-flash-1017");
-		const alias = byId(canonical, "deepseek-v4.1-flash-latest");
-		expect(target).toBeDefined();
-		expect(alias).toEqual({
-			...target,
-			id: "deepseek-v4.1-flash-latest",
-			name: "DeepSeek V4.1 Flash Latest",
-			display_name: "DeepSeek V4.1 Flash Latest",
-			aliases: undefined,
-			virtual_model_target: "deepseek-v4.1-flash-1017",
-		});
-
-		const mappedTarget = byId(mapped, "deepinfra/deepseek-v4.1-flash-1017");
-		const mappedAlias = byId(mapped, "deepinfra/deepseek-v4.1-flash-latest");
-		expect(mappedTarget).toBeDefined();
-		expect(mappedAlias).toMatchObject({
-			pricing: mappedTarget!.pricing,
-			providers: mappedTarget!.providers,
-			display_name: "DeepSeek V4.1 Flash Latest (DeepInfra)",
-			virtual_model_target: "deepinfra/deepseek-v4.1-flash-1017",
-		});
-
-		// Non-virtual aliases stay on their model only.
-		expect(byId(canonical, "gpt-realtime-2025-08-28")).toBeUndefined();
-	});
+	test.each([
+		["", "gemini-decision-2"],
+		["?mapped=true", "google-ai-studio/gemini-decision-2"],
+	])(
+		"GET /v1/models%s lists Gemini Decision media and decision output",
+		async (query, id) => {
+			const res = await app.request(`/v1/models${query}`);
+			const { data } = (await res.json()) as ListModelsResponse;
+			const model = data.find((entry) => entry.id === id);
+			expect(model?.architecture.input_modalities).toEqual([
+				"text",
+				"image",
+				"audio",
+				"video",
+			]);
+			expect(model?.architecture.output_modalities).toEqual(["decision"]);
+			expect(model?.supported_parameters).toEqual(["input", "questions"]);
+			expect(model?.providers[0].supported_parameters).toEqual(
+				model?.supported_parameters,
+			);
+			expect(model?.providers[0]).toMatchObject({
+				document: true,
+				streaming: false,
+				context_length: 262144,
+			});
+		},
+	);
 
 	test("GET /v1/models exposes min_cacheable_tokens on provider mappings that define it", async () => {
 		const res = await app.request("/v1/models");
@@ -1001,6 +990,7 @@ describe("Models API", () => {
 			"gemini-3.1-flash-image",
 			"gemini-3.1-flash-image-preview",
 			"gemini-nano-banana-2.1",
+			"gemini-nano-banana-3",
 		]) {
 			const imageModel = json.data.find((model: any) => model.id === modelId);
 
@@ -1030,6 +1020,32 @@ describe("Models API", () => {
 				"image",
 			]);
 		}
+	});
+
+	test("GET /v1/models exposes Kling 4.5 Preview frame, draft and audio constraints", async () => {
+		const res = await app.request("/v1/models");
+		expect(res.status).toBe(200);
+		const { data } = (await res.json()) as ListModelsResponse;
+		expect(
+			data.find((model) => model.id === "kling-v4-5-preview"),
+		).toMatchObject({
+			architecture: {
+				input_modalities: ["text", "image"],
+				output_modalities: ["video"],
+			},
+			per_request_limits: { max_video_duration_seconds: "45" },
+			providers: [
+				{
+					providerId: "atlascloud",
+					supports_video_start_frame: true,
+					supports_video_end_frame: true,
+					supports_video_draft: true,
+					supportsVideoAudio: true,
+					supportsVideoWithoutAudio: false,
+					max_input_images: 0,
+				},
+			],
+		});
 	});
 
 	test("GET /v1/models should include proper output modalities for Veo 3.1 preview models", async () => {

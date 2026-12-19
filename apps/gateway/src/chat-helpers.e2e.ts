@@ -184,7 +184,7 @@ if (hasOnlyModels) {
 	);
 }
 
-export const filteredModels = models
+export const filteredModels: (typeof models)[number][] = models
 	// Filter out auto/custom models
 	.filter((model) => !["custom", "auto"].includes(model.id))
 	// Filter out video-only, audio-only and transcription-only models (they use
@@ -921,7 +921,15 @@ export const elevenLabsRealtimeTranscriptionModels = realtimeTestCases(
 // protocol and are not covered there.
 export const realtimeModels = realtimeTestCases(
 	(provider) =>
-		provider.realtime === true && provider.providerId !== "google-ai-studio",
+		provider.realtime === true &&
+		provider.realtimeProtocol === undefined &&
+		provider.providerId !== "google-ai-studio",
+);
+
+// OpenAI Live mappings, served by /v1/live/sessions, for live.e2e.ts.
+export const liveModels = realtimeTestCases(
+	(provider) =>
+		provider.realtime === true && provider.realtimeProtocol === "live",
 );
 
 function realtimeTestCases(

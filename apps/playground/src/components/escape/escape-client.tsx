@@ -12,7 +12,6 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -25,14 +24,18 @@ import { AuthDialog } from "@/components/playground/auth-dialog";
 import { EscapeSidebar } from "@/components/playground/escape-sidebar";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { useApi } from "@/lib/fetch-client";
 import {
 	ESCAPE_MODEL_COOKIE,
+	isRetiredModelPreference,
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { cn } from "@/lib/utils";
 
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import {
 	createGame,
 	ESCAPE_LEVELS,
@@ -44,7 +47,7 @@ import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
 import type { Direction, GameState } from "@llmgateway/shared/sandbox-escape";
 
-const DEFAULT_MODEL = "openai/gpt-5-mini";
+const DEFAULT_MODEL = "openai/gpt-6.1-terra";
 /** Pause between turns so a move is readable before the next one lands. */
 const TURN_DELAY_MS = 420;
 
@@ -107,10 +110,18 @@ export function EscapeClient({
 	const posthog = usePostHog();
 	const api = useApi();
 	const queryClient = useQueryClient();
+	const refreshCredits = useRefreshCredits();
 	const { user, isLoading: isUserLoading } = useUser();
 
 	const [levelId, setLevelId] = useState(initialLevelId);
-	const [model, setModel] = useState(initialModelPreference ?? DEFAULT_MODEL);
+	// A saved pin to a retired mapping would fail every move; the cookie effect
+	// below then stores the default in its place.
+	const [model, setModel] = useState(() =>
+		initialModelPreference &&
+		!isRetiredModelPreference(initialModelPreference, models)
+			? initialModelPreference
+			: DEFAULT_MODEL,
+	);
 	const [state, setState] = useState<GameState>(() =>
 		createGame(initialLevelId),
 	);
@@ -287,7 +298,10 @@ export function EscapeClient({
 		try {
 			const response = await fetch("/api/escape/move", {
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
+				headers: {
+					"Content-Type": "application/json",
+					...playgroundProjectHeaders(selectedProject?.id),
+				},
 				body: JSON.stringify({
 					levelId,
 					moves: stateRef.current.moves,
@@ -353,8 +367,16 @@ export function EscapeClient({
 				inFlight.current = false;
 				setThinking(false);
 			}
+			refreshCredits();
 		}
-	}, [levelId, model, recordFinishedRun, startedAt]);
+	}, [
+		levelId,
+		model,
+		recordFinishedRun,
+		refreshCredits,
+		selectedProject?.id,
+		startedAt,
+	]);
 
 	// Auto-run drives itself off state changes rather than a timer loop, so a
 	// pause, a reset, or a finished run stops it immediately.

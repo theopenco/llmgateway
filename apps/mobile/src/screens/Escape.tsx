@@ -79,7 +79,7 @@ export function Escape({
 		return () => subscription.remove();
 	}, [session]);
 	const level = getLevel(run.game.levelId);
-	const selected = model.data ?? "openai/gpt-5-mini";
+	const selected = model.data ?? "openai/gpt-6.1-terra";
 	const finished = run.game.outcome !== "running";
 	const unavailable = model.isPending || model.isError || model.save.isPending;
 	const reset = (levelId = level.id) => {

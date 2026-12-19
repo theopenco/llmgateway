@@ -63,6 +63,17 @@ export interface ContentFilterSettingsInput {
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedPayloadsEnterprise: boolean;
 	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];
+	preserveFlaggedImages: boolean;
+	preserveImagesMinorsThreshold: number;
+	hashFlaggedPayloadImages: boolean;
+	imageSafety: {
+		enabled: boolean;
+		enforce: boolean;
+		sendImages: boolean;
+		timeoutMs: number;
+		failMode: "open" | "closed_low_trust" | "closed";
+		allowInEu: boolean;
+	};
 }
 
 export async function getContentFilterSettings() {
@@ -83,6 +94,12 @@ export async function getContentFilterSettings() {
 		);
 	}
 	return data;
+}
+
+export async function getEuContentFilterSettings() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/content-filter/eu");
+	return data ?? null;
 }
 
 export async function getBlockedSignupEmailDomains() {

@@ -6,13 +6,13 @@ import { JsonLd } from "@/components/seo/json-ld";
 import { allGuides } from "content-collections";
 
 export const metadata = {
-	title: "Guides — Integrate with Claude Code, Cursor, Cline",
+	title: "Guides for Claude Code, Grok Build and Cline",
 	description:
-		"Step-by-step guides for integrating LLM Gateway with Claude Code, Cursor, Cline, n8n, and more.",
+		"Step-by-step guides for integrating LLM Gateway with Claude Code, Grok Build, Cline, n8n, and more.",
 	openGraph: {
-		title: "Guides — Integrate with Claude Code, Cursor, Cline",
+		title: "Guides for Claude Code, Grok Build and Cline",
 		description:
-			"Step-by-step guides for integrating LLM Gateway with Claude Code, Cursor, Cline, n8n, and more.",
+			"Step-by-step guides for integrating LLM Gateway with Claude Code, Grok Build, Cline, n8n, and more.",
 	},
 };
 
@@ -21,7 +21,7 @@ const collectionSchema = {
 	"@type": "CollectionPage",
 	name: "LLM Gateway Guides",
 	description:
-		"Step-by-step guides for integrating LLM Gateway with Claude Code, Cursor, Cline, n8n, and more.",
+		"Step-by-step guides for integrating LLM Gateway with Claude Code, Grok Build, Cline, n8n, and more.",
 	url: "https://llmgateway.io/guides",
 	mainEntity: {
 		"@type": "ItemList",

@@ -1,5 +1,6 @@
 import { hasInvalidProviderCredentialError } from "@/lib/provider-auth-errors.js";
 import { hasExhaustedProviderAccountError } from "@/lib/provider-funding-errors.js";
+import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 
 import { isContentFilterErrorText } from "@llmgateway/shared";
 
@@ -35,6 +36,12 @@ export function getFinishReasonFromError(
 	statusCode: number,
 	errorText?: string,
 ): string {
+	// A blocked safety identifier covers the whole organization on every key and
+	// provider, so it is never retried, whatever the status code.
+	if (hasBlockedSafetyIdentifierError(errorText)) {
+		return "client_error";
+	}
+
 	if (statusCode >= 500) {
 		return "upstream_error";
 	}

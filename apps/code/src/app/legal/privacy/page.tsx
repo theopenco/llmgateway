@@ -85,7 +85,7 @@ export default function PrivacyPage() {
 				</li>
 				<li>
 					The model and provider used, the routing tier, and the source coding
-					tool (Claude Code, Cursor, Cline, OpenCode, Codex, Autohand, etc.)
+					tool (Claude Code, Grok Build, Cline, OpenCode, Codex, Autohand, etc.)
 				</li>
 				<li>IP address, user agent, and approximate region</li>
 			</ul>
@@ -118,7 +118,10 @@ export default function PrivacyPage() {
 				sexual exploitation, sexual content, or cyber abuse, may be kept as an
 				encrypted copy, readable only by authorized staff with full
 				administrative access, generally for 90 days, or one year after a report
-				to NCMEC.
+				to NCMEC. When a request that contains images shows signs of sexual
+				content involving a minor, the images themselves, including linked ones,
+				are kept as well, encrypted and up to a size limit; other flagged
+				requests keep only hashes of their images.
 			</p>
 			<h3>c. Cookies and Local Storage</h3>
 			<p>

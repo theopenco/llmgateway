@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — GitHub Copilot Cost Calculator";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: What does Copilot cost?";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Free Tool",
-		title: "Copilot Cost Calculator",
-		subtitle:
-			"Estimate your team's monthly GitHub Copilot AI-credits bill and compare the same workload at pass-through token prices.",
+	return socialCard({
+		eyebrow: "Cost calculator",
+		title: "What does",
+		accent: "Copilot cost?",
+		art: "pricing",
 	});
 }

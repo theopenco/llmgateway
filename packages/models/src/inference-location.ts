@@ -150,6 +150,19 @@ export const PROVIDER_INFERENCE_LOCATIONS = {
 		evidenceUrl: "https://www.hetzner.com/ai/inference-api/",
 		verifiedAt: "2026-12-08",
 	},
+	// "eu" here means the EEA, which can include Norway: data is hosted in the
+	// EEA by default for every account, and only the separate US endpoint
+	// (api.us.mistral.ai) runs inference in the US. Studio/API sub-processors:
+	// https://trust.mistral.ai/subprocessors. The gateway only calls the
+	// default host, api.mistral.ai, so customer keys are EEA too; eu-residency
+	// rejects every other Mistral host. Mistral's US-hosted image generation
+	// and web search tools are not used by the gateway.
+	mistral: {
+		location: "eu",
+		evidenceUrl:
+			"https://help.mistral.ai/en/articles/347629-where-do-you-store-my-data-or-my-organization-s-data",
+		verifiedAt: "2026-12-09",
+	},
 } as const satisfies ProviderInferenceLocationTable;
 
 function getInferenceLocationEntry(
@@ -158,6 +171,12 @@ function getInferenceLocationEntry(
 ): InferenceLocationEntry | undefined {
 	const table: InferenceLocationTable = REGION_INFERENCE_LOCATIONS;
 	if (!Object.hasOwn(table, providerId)) {
+		// A region on a fixed-location provider (e.g. an Airside listing's own
+		// deployment) is not the provider's default endpoint, so it is
+		// unclassified.
+		if (region) {
+			return undefined;
+		}
 		const fixed: ProviderInferenceLocationTable = PROVIDER_INFERENCE_LOCATIONS;
 		return Object.hasOwn(fixed, providerId) ? fixed[providerId] : undefined;
 	}

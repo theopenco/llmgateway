@@ -6,6 +6,7 @@ import {
 
 import { hasInvalidProviderCredentialError } from "./provider-auth-errors.js";
 import { hasExhaustedProviderAccountError } from "./provider-funding-errors.js";
+import { hasBlockedSafetyIdentifierError } from "./safety-identifier-errors.js";
 
 /**
  * In-memory API key health tracking for uptime-aware routing
@@ -15,7 +16,8 @@ import { hasExhaustedProviderAccountError } from "./provider-funding-errors.js";
  * - Sliding window tracking of success/error counts (default: 5 minutes)
  * - Uptime calculation (success rate percentage)
  * - Temporary blacklisting after consecutive errors
- * - Permanent blacklisting for auth errors (401/403)
+ * - Permanent blacklisting for auth errors: a 401 or invalid-key payload for
+ *   the whole key, a 403 only for the model mapping (selection scope) it hit
  *
  * Note: Health tracking is separate from error classification (get-finish-reason-from-error.ts).
  * While 401/403 errors are classified as "gateway_error" for logging purposes,
@@ -75,9 +77,18 @@ const METRICS_WINDOW_MS = 5 * 60 * 1000;
 const MAX_HISTORY_SIZE = 1000;
 
 /**
- * HTTP status codes that indicate permanent key issues (auth errors)
+ * Status codes that mean the credential itself is invalid. Auth validity is
+ * key-wide, so these blacklist the key for every model.
  */
-const PERMANENT_ERROR_CODES = [401, 403];
+const KEY_WIDE_PERMANENT_ERROR_CODES = [401];
+
+/**
+ * Status codes that mean the key may not serve this model mapping, while it
+ * keeps serving others. Vertex, for example, answers 403 PERMISSION_DENIED for
+ * a model the project lacks access to, or for a prompt it rejects under its
+ * terms of use. These blacklist only the selection scope (model) they hit.
+ */
+const SCOPED_PERMANENT_ERROR_CODES = [403];
 
 /**
  * 4xx responses that should still count against provider/key health.
@@ -88,7 +99,8 @@ const PERMANENT_ERROR_CODES = [401, 403];
  * cheapest pick, so every request eats a failed attempt before falling back.
  */
 const UPTIME_RELEVANT_4XX_CODES = new Set([
-	...PERMANENT_ERROR_CODES,
+	...KEY_WIDE_PERMANENT_ERROR_CODES,
+	...SCOPED_PERMANENT_ERROR_CODES,
 	402,
 	404,
 	429,
@@ -123,10 +135,10 @@ function getTrackedHealthKey(keyId: string, selectionScope?: string): string {
 }
 
 /**
- * Auth validity is provider-wide, not scope-specific. A 401/403 or
- * invalid-key payload on one model does not become valid on another.
- * The permanent blacklist is therefore stored on an unscoped record so
- * health checks for any future scope still see the key as bad.
+ * Auth validity is provider-wide, not scope-specific. A 401 or invalid-key
+ * payload on one model does not become valid on another, so that permanent
+ * blacklist is stored on an unscoped record and health checks for any future
+ * scope still see the key as bad. A 403 is recorded on the scoped record only.
  */
 function getOrCreateHealth(healthKey: string): KeyHealth {
 	let health = keyHealthMap.get(healthKey);
@@ -357,7 +369,11 @@ function reportErrorByKey(
 ): void {
 	// The key works; it just lacks one optional feature. Blacklisting it would
 	// take every other request down with it.
-	if (hasFeatureAccessDeniedError(errorText)) {
+	if (
+		hasFeatureAccessDeniedError(errorText) ||
+		// The block targets one organization's identifier, not the key.
+		hasBlockedSafetyIdentifierError(errorText)
+	) {
 		return;
 	}
 	const health = getOrCreateHealth(scopedKey);
@@ -382,14 +398,22 @@ function reportErrorByKey(
 		return;
 	}
 
-	// Check for permanent auth errors by status code or payload. Auth validity
-	// is provider-wide, so the blacklist is recorded on the unscoped record so
-	// future scopes (other models) also skip this key.
+	// Check for permanent errors by status code or payload. An invalid
+	// credential is invalid for every model, so it is recorded on the unscoped
+	// record and future scopes (other models) also skip this key. A 403 only
+	// says the key may not serve this model mapping, so it stays scoped.
+	const isKeyWide =
+		isPermanentErrorMessage ||
+		(statusCode !== undefined &&
+			KEY_WIDE_PERMANENT_ERROR_CODES.includes(statusCode));
 	if (
-		(statusCode && PERMANENT_ERROR_CODES.includes(statusCode)) ||
-		isPermanentErrorMessage
+		isKeyWide ||
+		(statusCode !== undefined &&
+			SCOPED_PERMANENT_ERROR_CODES.includes(statusCode))
 	) {
-		markUnscopedPermanentBlacklist(unscopedKey, now);
+		if (isKeyWide) {
+			markUnscopedPermanentBlacklist(unscopedKey, now);
+		}
 		health.permanentlyBlacklisted = true;
 		health.history.push({ timestamp: now, success: false });
 		pruneHistory(health, now);

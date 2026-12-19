@@ -290,6 +290,10 @@ export interface SpendTierDefaults {
 	rpmMultiplier: number;
 	/** Max concurrent in-flight inference requests (fleet-wide, per org). */
 	inflightLimit: number;
+	/** Max concurrent image generations, within `inflightLimit`. */
+	imageInflightLimit: number;
+	/** Max concurrent video generations (running jobs), within `inflightLimit`. */
+	videoInflightLimit: number;
 	/** Daily USD spend cap. */
 	dailyCapUsd: number;
 	/** Monthly USD spend cap. */
@@ -305,7 +309,9 @@ export const SPEND_TIER_DEFAULTS: readonly SpendTierDefaults[] = [
 		spendUsd: 0,
 		minAgeDays: 0,
 		rpmMultiplier: 1,
-		inflightLimit: 100,
+		inflightLimit: 5,
+		imageInflightLimit: 1,
+		videoInflightLimit: 1,
 		// High enough that a typical first top-up ($10-$50) is usable on day
 		// one; the min-age floors still stop day-0 burn from buying tiers.
 		dailyCapUsd: 25,
@@ -318,7 +324,11 @@ export const SPEND_TIER_DEFAULTS: readonly SpendTierDefaults[] = [
 		spendUsd: 10,
 		minAgeDays: 1,
 		rpmMultiplier: 2,
-		inflightLimit: 200,
+		// Tier 1 is reachable on day one with $10 of usage, so it stays close
+		// to tier 0; concurrency scales up from tier 2.
+		inflightLimit: 10,
+		imageInflightLimit: 2,
+		videoInflightLimit: 1,
 		dailyCapUsd: 100,
 		monthlyCapUsd: 1_000,
 		topUpDailyCapUsd: 500,
@@ -329,7 +339,11 @@ export const SPEND_TIER_DEFAULTS: readonly SpendTierDefaults[] = [
 		spendUsd: 100,
 		minAgeDays: 3,
 		rpmMultiplier: 4,
-		inflightLimit: 400,
+		// Reachable on day 3 with $100 of usage, so still kept well below the
+		// established tiers.
+		inflightLimit: 50,
+		imageInflightLimit: 5,
+		videoInflightLimit: 2,
 		dailyCapUsd: 500,
 		monthlyCapUsd: 5_000,
 		topUpDailyCapUsd: 2_500,
@@ -341,6 +355,8 @@ export const SPEND_TIER_DEFAULTS: readonly SpendTierDefaults[] = [
 		minAgeDays: 7,
 		rpmMultiplier: 10,
 		inflightLimit: 1_000,
+		imageInflightLimit: 20,
+		videoInflightLimit: 5,
 		dailyCapUsd: 5_000,
 		monthlyCapUsd: 50_000,
 		topUpDailyCapUsd: 10_000,
@@ -352,6 +368,8 @@ export const SPEND_TIER_DEFAULTS: readonly SpendTierDefaults[] = [
 		minAgeDays: 14,
 		rpmMultiplier: 20,
 		inflightLimit: 2_000,
+		imageInflightLimit: 50,
+		videoInflightLimit: 10,
 		dailyCapUsd: 15_000,
 		monthlyCapUsd: 200_000,
 		topUpDailyCapUsd: 20_000,
@@ -362,6 +380,8 @@ export interface ResolvedSpendTier {
 	tier: number;
 	rpmMultiplier: number;
 	inflightLimit: number;
+	imageInflightLimit: number;
+	videoInflightLimit: number;
 	dailyCapUsd: number;
 	monthlyCapUsd: number;
 	topUpDailyCapUsd: number;
@@ -408,6 +428,14 @@ function resolveTier(d: SpendTierDefaults): ResolvedSpendTier {
 		inflightLimit: getRateLimitEnvNumber(
 			`GATEWAY_SPEND_TIER_${d.tier}_INFLIGHT_LIMIT`,
 			d.inflightLimit,
+		),
+		imageInflightLimit: getRateLimitEnvNumber(
+			`GATEWAY_SPEND_TIER_${d.tier}_IMAGE_INFLIGHT_LIMIT`,
+			d.imageInflightLimit,
+		),
+		videoInflightLimit: getRateLimitEnvNumber(
+			`GATEWAY_SPEND_TIER_${d.tier}_VIDEO_INFLIGHT_LIMIT`,
+			d.videoInflightLimit,
 		),
 		dailyCapUsd: getRateLimitEnvNumber(
 			`GATEWAY_SPEND_TIER_${d.tier}_DAILY_CAP_USD`,
@@ -725,7 +753,8 @@ export type OrgLimitType =
 	| "spend_cap_daily"
 	| "spend_cap_monthly"
 	| "topup_velocity"
-	| "concurrency";
+	| "concurrency"
+	| "inflight_spend";
 
 /**
  * `PATH_RATE_LIMITS` keys whose requests are inference work: they can hold a
@@ -759,6 +788,82 @@ export const INFLIGHT_LIMITED_KEYS: ReadonlySet<string> = new Set([
 /** Redis sorted set holding an org's in-flight inference request slots. */
 export function orgInflightKey(organizationId: string): string {
 	return `rate_limit:org_inflight:${organizationId}`;
+}
+
+/**
+ * Expensive generation kinds with their own, much tighter concurrency budget,
+ * held on top of a slot in the org's general in-flight budget.
+ */
+export type MediaInflightClass = "images" | "videos";
+
+const MEDIA_INFLIGHT_CLASS_BY_KEY: Readonly<
+	Record<string, MediaInflightClass>
+> = {
+	images: "images",
+	videos: "videos",
+};
+
+/** The media budget a `PATH_RATE_LIMITS` key draws from, if any. */
+export function getMediaInflightClass(
+	endpointKey: string,
+): MediaInflightClass | null {
+	return MEDIA_INFLIGHT_CLASS_BY_KEY[endpointKey] ?? null;
+}
+
+/** Redis sorted set holding an org's in-flight slots for one media class. */
+export function orgMediaInflightKey(
+	organizationId: string,
+	mediaClass: MediaInflightClass,
+): string {
+	return `rate_limit:org_inflight_${mediaClass}:${organizationId}`;
+}
+
+/** The tier's ceiling for one media class. */
+export function getTierMediaInflightLimit(
+	tier: Pick<ResolvedSpendTier, "imageInflightLimit" | "videoInflightLimit">,
+	mediaClass: MediaInflightClass,
+): number {
+	return mediaClass === "images"
+		? tier.imageInflightLimit
+		: tier.videoInflightLimit;
+}
+
+const MEDIA_FLAT_DEFAULTS: Record<
+	MediaInflightClass,
+	{ enterprise: number; dev: number; chat: number }
+> = {
+	images: { enterprise: 500, dev: 1, chat: 2 },
+	videos: { enterprise: 200, dev: 1, chat: 1 },
+};
+
+/**
+ * Base media concurrency ceiling by plan class, mirroring
+ * {@link getOrgInflightLimit}: regular orgs start at tier 0 and the gateway
+ * raises it lazily by trust tier; dev, chat and enterprise are flat. Env:
+ * `GATEWAY_ORG_{IMAGES|VIDEOS}_INFLIGHT_LIMIT_{ENTERPRISE|DEV|CHATPLAN}`.
+ * 0 disables the check.
+ */
+export function getOrgMediaInflightLimit(
+	mediaClass: MediaInflightClass,
+	planClass: PlanClass,
+	isEnterprise: boolean,
+): number {
+	const flat = MEDIA_FLAT_DEFAULTS[mediaClass];
+	const prefix = `GATEWAY_ORG_${mediaClass.toUpperCase()}_INFLIGHT_LIMIT`;
+	if (isEnterprise) {
+		return getRateLimitEnvNumber(`${prefix}_ENTERPRISE`, flat.enterprise);
+	}
+	switch (planClass) {
+		case "dev":
+			return getRateLimitEnvNumber(`${prefix}_DEV`, flat.dev);
+		case "chat":
+			return getRateLimitEnvNumber(`${prefix}_CHATPLAN`, flat.chat);
+		default:
+			return getTierMediaInflightLimit(
+				resolveTier(SPEND_TIER_DEFAULTS[0]),
+				mediaClass,
+			);
+	}
 }
 
 /**

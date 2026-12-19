@@ -126,6 +126,15 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	// Moderation calls that failed during the check, at most a handful; why
 	// `moderationFailed` is set. Absent on older evaluations and on clean checks.
 	moderationErrors: z.array(contentFilterModerationErrorSchema).optional(),
+	// Set when the low-trust sexual image policy blocked the request: which
+	// OpenAI score fired, its value and the threshold it met.
+	lowTrustImageBlock: z
+		.object({
+			trigger: z.enum(["image_input", "image_prompt", "image_prompt_minors"]),
+			score: z.number(),
+			threshold: z.number(),
+		})
+		.optional(),
 	// Verdicts of the shadow classifiers that scored the same request in the
 	// background, one per classifier. They never change `action`.
 	shadows: z.array(contentFilterShadowVerdictSchema).optional(),

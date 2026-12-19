@@ -86,7 +86,7 @@ That is the honest test of one provider. Drop the header and the model prefix, a
 
 - **[Try LLM Gateway free](https://llmgateway.io/signup)** — one key for Kimi K3 and 200+ models, with per-provider routing built in
 - **[Kimi K3 uptime and latency](https://llmgateway.io/models/kimi-k3/uptime)** — live provider status, updated every minute
-- Setting it up? See [How to Use Kimi K3 with Claude Code, Cursor, and Cline](/blog/kimi-k3-claude-code)
+- Setting it up? See [How to Use Kimi K3 with Claude Code, Grok Build, and Cline](/blog/kimi-k3-claude-code)
 - Curious how routing decides? Read [How We Handle LLM Provider Failover at Scale](/blog/how-we-handle-llm-provider-failover)
 
 <BlogCta variant="gateway" location="bottom" />

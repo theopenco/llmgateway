@@ -39,7 +39,7 @@ beforeEach(() => {
 	vi.spyOn(discord, "notifyEnterpriseContact").mockResolvedValue();
 	sendTransactionalEmail = vi
 		.spyOn(emailUtils, "sendTransactionalEmail")
-		.mockResolvedValue();
+		.mockResolvedValue(true);
 });
 
 afterEach(async () => {

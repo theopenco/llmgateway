@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	getDecisionsUpstreamPath,
+	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
 	resolveAzureBaseUrl,
@@ -173,6 +174,27 @@ describe("getProviderEndpoint", () => {
 		);
 	});
 
+	it("routes Muse Image 2 to the Images API and Muse Image 1 to Responses", () => {
+		const endpoint = (model: string) =>
+			getProviderEndpoint(
+				"meta",
+				undefined,
+				model,
+				undefined,
+				false,
+				false,
+				false,
+				undefined,
+				undefined,
+				true,
+			);
+
+		expect(endpoint("muse-image-2.0")).toBe(
+			"https://api.meta.ai/v1/images/generations",
+		);
+		expect(endpoint("muse-image-1.0")).toBe("https://api.meta.ai/v1/responses");
+	});
+
 	it("rejects unsupported Runpod models", () => {
 		expect(() =>
 			getProviderEndpoint("runpod", undefined, "unregistered-model"),
@@ -216,6 +238,37 @@ describe("getProviderEndpoint", () => {
 		expect(
 			getProviderEndpoint("custom", `${fullEndpoint}?region=eu`, "custom"),
 		).toBe(`${fullEndpoint}?region=eu`);
+	});
+
+	it("drops trailing slashes from a base URL before adding the path", () => {
+		expect(
+			getProviderEndpoint("custom", "https://api.example.com/", "custom"),
+		).toBe("https://api.example.com/v1/chat/completions");
+		expect(
+			getProviderEndpoint("custom", "https://api.example.com/llm//", "custom"),
+		).toBe("https://api.example.com/llm/v1/chat/completions");
+	});
+
+	it("drops trailing slashes from env and catalogue provider base URLs", () => {
+		process.env.LLM_OPENAI_BASE_URL = "https://proxy.example.com/openai/";
+
+		expect(getProviderEndpoint("openai", undefined, "gpt-4o")).toBe(
+			"https://proxy.example.com/openai/v1/chat/completions",
+		);
+		expect(
+			getProviderEndpoint("anthropic", "https://proxy.example.com//"),
+		).toBe("https://proxy.example.com/v1/messages");
+		expect(
+			getProviderEndpoint(
+				"google-ai-studio",
+				"https://proxy.example.com/",
+				"gemini-2.5-flash",
+				"provider-key",
+				true,
+			),
+		).toBe(
+			"https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=provider-key&alt=sse",
+		);
 	});
 
 	it("honors an explicit OpenAI Chat Completions format", () => {
@@ -1884,9 +1937,21 @@ it(
 	azureSlashRuns,
 );
 
+describe("getOpenAiV1Prefix", () => {
+	it("returns each provider's OpenAI-compatible path prefix", () => {
+		expect(getOpenAiV1Prefix("openai")).toBe("/v1");
+		expect(getOpenAiV1Prefix("azure")).toBe("/openai/v1");
+		expect(getOpenAiV1Prefix("cohere")).toBe("/compatibility/v1");
+		expect(getProviderDefaultBaseUrl("cohere")).toBe("https://api.cohere.com");
+	});
+});
+
 describe("getDecisionsUpstreamPath", () => {
 	it("routes each decision wire format to its provider path", () => {
 		expect(getDecisionsUpstreamPath("openai")).toBe("/v1/decisions");
+		expect(getDecisionsUpstreamPath("google-ai-studio")).toBe(
+			"/v1beta/decisions",
+		);
 		expect(getDecisionsUpstreamPath("azure", "openai")).toBe(
 			"/openai/v1/decisions",
 		);
@@ -1894,6 +1959,7 @@ describe("getDecisionsUpstreamPath", () => {
 			"/providers/microsoft/v1/systemone",
 		);
 		expect(getDecisionsUpstreamPath("typesafe")).toBe("/v1/systemone");
+		expect(getDecisionsUpstreamPath("perplexity")).toBe("/v1/decisions");
 		expect(getDecisionsUpstreamPath("custom-carrier", "openai")).toBe(
 			"/v1/decisions",
 		);

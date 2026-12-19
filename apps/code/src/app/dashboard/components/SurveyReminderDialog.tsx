@@ -3,7 +3,6 @@
 import { Stamp } from "lucide-react";
 import { motion } from "motion/react";
 import { useRouter } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -20,6 +19,7 @@ import { getCookie, setCookie } from "@/lib/cookies";
 import { useApi } from "@/lib/fetch-client";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 // "Maybe later" keeps the census quiet for two weeks within the current
 // quarterly wave; a submission silences it for the rest of the quarter

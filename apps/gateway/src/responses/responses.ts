@@ -25,12 +25,15 @@ import { CodedHTTPException } from "@/lib/error-response.js";
 import { parseApiToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
+import { exceedsJsonDepth, JSON_TOO_DEEP_MESSAGE } from "@/lib/json-depth.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { streamSSE } from "@/lib/pending-work.js";
 import {
 	PROMPT_RESPONSE_HEADERS,
 	resolvePromptModel,
 } from "@/lib/prompt-template.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import {
 	setResponsesContext,
 	deleteResponsesContext,
@@ -40,6 +43,7 @@ import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { SHARED_SESSIONS_RESPONSE_HEADER } from "@llmgateway/shared/shared-sessions";
 
 import {
 	BackgroundResponseError,
@@ -93,6 +97,7 @@ import {
 	type StoredResponseError,
 	type StoredResponseStatus,
 } from "./tools/response-state.js";
+import { storedInput } from "./tools/stored-input.js";
 import { extractAdditionalTools } from "./tools/tool-registry.js";
 
 import type { ResponsesError } from "./tools/convert-streaming-to-responses.js";
@@ -124,7 +129,7 @@ function forwardedHeaders(c: Context<ServerTypes>): Record<string, string> {
 		Authorization: c.req.header("Authorization") ?? "",
 		"x-api-key": c.req.header("x-api-key") ?? "",
 		"User-Agent": c.req.header("User-Agent") ?? "",
-		"x-request-id": c.req.header("x-request-id") ?? "",
+		"x-request-id": resolveRequestId(c),
 		"x-source": c.req.header("x-source") ?? "",
 		"x-debug": c.req.header("x-debug") ?? "",
 		"HTTP-Referer": c.req.header("HTTP-Referer") ?? "",
@@ -172,7 +177,10 @@ function storedResponseData(
 ): StoredResponseData {
 	return {
 		id: responsesResponse.id,
-		input: inputItems,
+		input: storedInput(
+			inputItems,
+			responsesResponse.incomplete_details?.reason,
+		),
 		output: responsesResponse.output,
 		instructions: req.instructions,
 		model: responsesResponse.model,
@@ -371,6 +379,11 @@ responses.post("/", async (c) => {
 			},
 			400,
 		);
+	}
+
+	const tooDeep = await rejectTooDeepBody(c, rawBody);
+	if (tooDeep) {
+		return tooDeep;
 	}
 
 	const validation = responsesRequestSchema.safeParse(rawBody);
@@ -898,12 +911,16 @@ responses.post("/", async (c) => {
 		throw error;
 	}
 
-	for (const name of PROMPT_RESPONSE_HEADERS) {
+	for (const name of [
+		...PROMPT_RESPONSE_HEADERS,
+		SHARED_SESSIONS_RESPONSE_HEADER,
+	]) {
 		const value = response.headers.get(name);
 		if (value) {
 			c.header(name, value);
 		}
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		await settleConversationTurn(null);
@@ -1044,7 +1061,10 @@ responses.post("/", async (c) => {
 							logId,
 							{
 								id: logId,
-								input: inputItems,
+								input: storedInput(
+									inputItems,
+									completedResponse?.incomplete_details?.reason,
+								),
 								output,
 								instructions: req.instructions,
 								model: state.model,
@@ -1240,6 +1260,11 @@ responses.post("/compact", async (c) => {
 		);
 	}
 
+	const tooDeep = await rejectTooDeepBody(c, rawBody);
+	if (tooDeep) {
+		return tooDeep;
+	}
+
 	const validation = compactRequestSchema.safeParse(rawBody);
 	if (!validation.success) {
 		const message = `Invalid request: ${formatValidationError(validation.error)}`;
@@ -1406,6 +1431,7 @@ responses.post("/compact", async (c) => {
 	} finally {
 		deleteResponsesContext(contextKey);
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		logger.warn("Compaction -> chat completions request failed", {
@@ -1907,4 +1933,29 @@ async function appendTurnToConversation(
 			});
 		}
 	}
+}
+
+/**
+ * A 400 for a body nested too deeply to forward or store (`JSON.stringify`
+ * would overflow the stack), else null.
+ */
+async function rejectTooDeepBody(
+	c: Context<ServerTypes>,
+	rawBody: unknown,
+): Promise<Response | null> {
+	if (!exceedsJsonDepth(rawBody)) {
+		return null;
+	}
+	logger.warn("Responses API body nested too deeply", {
+		path: c.req.path,
+		method: c.req.method,
+	});
+	// Without the body: serializing it for the log would overflow too.
+	await logGatewayClientError(c, {
+		apiOrigin: "responses",
+		rawBody: null,
+		message: JSON_TOO_DEEP_MESSAGE,
+		cause: "invalid_request",
+	});
+	return invalidQuery(c, JSON_TOO_DEEP_MESSAGE);
 }

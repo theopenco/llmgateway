@@ -13,6 +13,7 @@ import {
 	SELF_REFUND_USAGE_PERCENT,
 	SELF_REFUND_WINDOW_DAYS,
 } from "@llmgateway/shared";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 import type { ReactNode } from "react";
 
@@ -20,7 +21,7 @@ const faqItems: { question: string; answer: ReactNode }[] = [
 	{
 		question: "Which coding agents work with DevPass?",
 		answer:
-			"Anything that speaks the OpenAI or Anthropic API — DevPass Code, Claude Code, OpenCode, GitHub Copilot, Empryo, SoulForge, Cursor, Cline, Continue, Aider, the OpenAI and Anthropic SDKs, and more. Set two environment variables and you're in.",
+			"Anything that speaks the OpenAI or Anthropic API — DevPass Code, Claude Code, OpenCode, GitHub Copilot, Empryo, SoulForge, Grok Build, Cline, Continue, Aider, the OpenAI and Anthropic SDKs, and more. Grok Build requires a plan and chat model that support your own key.",
 	},
 	{
 		question: "Can I pick which provider serves my requests?",
@@ -42,7 +43,7 @@ const faqItems: { question: string; answer: ReactNode }[] = [
 	},
 	{
 		question: "What models are included?",
-		answer: `Every plan includes the full 100+ model catalog — Claude, GPT-5, Gemini, GLM, Qwen, and the rest. Plans differ in the size of your monthly usage allowance, its daily pacing, and the weekly fair-use allowance on premium frontier models.`,
+		answer: `Each tier includes the same ${MARKETING_STATS.codingModels} coding models. Monthly credits, daily pacing, weekly premium caps, and Reset Passes vary by tier.`,
 	},
 	{
 		question: "How is usage metered?",
@@ -59,9 +60,9 @@ const faqItems: { question: string; answer: ReactNode }[] = [
 				<Link href="/dashboard/billing" className="underline">
 					Billing
 				</Link>{" "}
-				in your dashboard — no email needed. You get your first month back in
-				full, up to {SELF_REFUND_WINDOW_DAYS} days after the purchase; the
-				refund ends the plan right away, and there&apos;s no cancellation fee.
+				in your dashboard within {SELF_REFUND_WINDOW_DAYS} days of payment. A
+				full refund triggers a cancellation request. Check Billing to confirm
+				the plan has ended.
 			</>
 		),
 	},

@@ -8,6 +8,7 @@ import { LoungeLandingSections } from "@/components/seo/lounge-landing-sections"
 import { PlaygroundSeoSection } from "@/components/seo/playground-seo-section";
 import { CHAT_CONTEXT_COOKIE } from "@/lib/constants";
 import { fetchModels, fetchProviders } from "@/lib/fetch-models";
+import { getRandomHeroSuggestionGroups } from "@/lib/hero-suggestions";
 import { isChatPickerModel } from "@/lib/model-studio";
 import { findFallbackOrganization } from "@/lib/organization-fallback";
 import { fetchServerData } from "@/lib/server-api";
@@ -25,7 +26,8 @@ export interface PlaygroundSearchParams {
 	projectId?: string;
 	q?: string;
 	hints?: string;
-	model?: string;
+	model?: string | string[];
+	compare?: string | string[];
 }
 
 export interface OrgShareView {
@@ -263,6 +265,21 @@ export async function renderPlaygroundShell({
 	// visitors — which includes crawlers — get the visible landing sections
 	// below the app; members keep the clean full-viewport chat.
 	const isMember = chatOrg !== null;
+	const modelParam = Array.isArray(model) ? model[0] : model;
+	const { compare } = searchParams;
+	const compareParam = Array.isArray(compare) ? compare[0] : compare;
+	const initialComparisonPanels =
+		compareParam === "1" && modelParam
+			? modelParam
+					.split(",")
+					.slice(1)
+					.filter(Boolean)
+					.slice(0, 2)
+					.map((id) => ({
+						model: id,
+						heroSuggestions: getRandomHeroSuggestionGroups(),
+					}))
+			: [];
 
 	return (
 		<>
@@ -270,9 +287,9 @@ export async function renderPlaygroundShell({
 				<LastUsedProjectTracker
 					orgId={projectOrgId}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization !== null}
 				/>
 			) : null}
-			{isMember ? <PlaygroundSeoSection variant="chat" /> : null}
 			<ChatPageClient
 				initiallySignedOut={
 					!cookieStore.has("better-auth.session_token") &&
@@ -286,7 +303,11 @@ export async function renderPlaygroundShell({
 				selectedProject={selectedProject}
 				initialPrompt={q}
 				enableWebSearch={hints === "search"}
+				heroSuggestions={getRandomHeroSuggestionGroups()}
+				initialComparisonPanels={initialComparisonPanels}
 			/>
+			{/* After the app, so its links do not come first in the tab order. */}
+			{isMember ? <PlaygroundSeoSection variant="chat" /> : null}
 			{isMember ? null : <LoungeLandingSections />}
 		</>
 	);

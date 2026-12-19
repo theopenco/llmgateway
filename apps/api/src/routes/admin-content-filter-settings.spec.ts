@@ -1,10 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { app } from "@/index.js";
-import { getContentFilterSettings } from "@/lib/content-filter-settings.js";
+import {
+	getContentFilterSettings,
+	getEuContentFilterSettings,
+} from "@/lib/content-filter-settings.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
+import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
+import {
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
+	defaultChildSafetyReviewSettings,
+	defaultLowTrustSexualImagesSettings,
+	EU_CONTENT_FILTER_SETTING_ID,
+} from "@llmgateway/shared";
 
 const originalAdminEmails = process.env.ADMIN_FULL_ACCESS_EMAILS;
 
@@ -110,7 +120,92 @@ describe("admin content filter settings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
+	});
+
+	test("keeps the flagged image settings when a save omits them", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+
+		expect(
+			(
+				await save({
+					preserveFlaggedImages: false,
+					preserveImagesMinorsThreshold: 0.6,
+				})
+			).status,
+		).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject({
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.6,
+		});
+		const imageSafety = {
+			...DEFAULT_IMAGE_SAFETY_SETTINGS,
+			enabled: true,
+			failMode: "closed_low_trust",
+		};
+		expect((await save({ imageSafety })).status).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect((await getContentFilterSettings()).imageSafety).toEqual(imageSafety);
+		// Floored like the child-safety thresholds.
+		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
+			400,
+		);
+	});
+
+	test("stores the low-trust sexual image policy and keeps it when a save omits it", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceProviderIds: [],
+					enforceSampleRatePercent: 100,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+		const policy = {
+			enabled: true,
+			maxOrgAgeDays: 14,
+			minLifetimeSpend: 250,
+			sexualThreshold: 0.7,
+		};
+		const res = await save({ lowTrustSexualImages: policy });
+		expect(res.status).toBe(200);
+		expect((await res.json()).lowTrustSexualImages).toEqual(policy);
+
+		expect((await save({})).status).toBe(200);
+		expect((await getContentFilterSettings()).lowTrustSexualImages).toEqual(
+			policy,
+		);
+
+		const invalid = await save({
+			lowTrustSexualImages: { ...policy, sexualThreshold: 0.05 },
+		});
+		expect(invalid.status).toBe(400);
 	});
 
 	test("keeps the DevPass providers when a save omits them", async () => {
@@ -246,5 +341,121 @@ describe("admin content filter settings", () => {
 		expect(rate.status).toBe(400);
 
 		expect((await getContentFilterSettings()).providerIds).toEqual([]);
+	});
+
+	describe("EU settings", () => {
+		const saveEu = (body: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter/eu", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+
+		test("default to off with the internal classifier only", async () => {
+			const res = await app.request("/admin/settings/content-filter/eu", {
+				headers: { Cookie: cookie },
+			});
+			expect(res.status).toBe(200);
+			const body = await res.json();
+			expect(body).toMatchObject({
+				enabled: false,
+				classifier: "internal",
+				shadowClassifiers: [],
+				moderateImages: false,
+				preserveFlaggedPayloads: false,
+				preserveFlaggedPayloadsEnterprise: false,
+			});
+			expect(body.providers).toHaveLength(providers.length);
+		});
+
+		test("requires authentication", async () => {
+			const res = await app.request("/admin/settings/content-filter/eu");
+			expect(res.status).toBe(401);
+		});
+
+		test("round-trip, normalized, without touching the US settings", async () => {
+			const res = await saveEu({
+				enabled: true,
+				providerIds: ["mistral", "mistral"],
+				sampleRatePercent: 40,
+				enforce: true,
+				enforceProviderIds: ["mistral"],
+				internalScope: "latest_turn",
+				moderateEmbeddings: true,
+				blockGroups: ["csam"],
+				// Not accepted for the EU: dropped, then forced.
+				classifier: "openai",
+				shadowClassifiers: ["jev"],
+				moderateImages: true,
+				preserveFlaggedPayloads: true,
+			});
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				enabled: true,
+				sampleRatePercent: 40,
+				enforce: true,
+				internalScope: "latest_turn",
+				moderateEmbeddings: true,
+				blockGroups: ["csam"],
+				classifier: "internal",
+				shadowClassifiers: [],
+				moderateImages: false,
+				preserveFlaggedPayloads: false,
+			});
+
+			const stored = await db.query.systemSetting.findFirst({
+				where: { id: EU_CONTENT_FILTER_SETTING_ID },
+			});
+			expect(stored?.enabled).toBe(true);
+			expect(JSON.parse(stored!.value!)).toMatchObject({
+				providerIds: ["mistral"],
+				enforceProviderIds: ["mistral"],
+				classifier: "internal",
+				shadowClassifiers: [],
+				moderateImages: false,
+				preserveFlaggedPayloads: false,
+				preserveFlaggedPayloadsEnterprise: false,
+			});
+			expect(await getEuContentFilterSettings()).toMatchObject({
+				providerIds: ["mistral"],
+				sampleRatePercent: 40,
+			});
+			// The US row is separate.
+			expect(await getContentFilterSettings()).toMatchObject({
+				enabled: true,
+				providerIds: [],
+				classifier: "openai",
+			});
+
+			// Omitted fields keep the stored value.
+			expect((await saveEu({ sampleRatePercent: 10 })).status).toBe(200);
+			expect(await getEuContentFilterSettings()).toMatchObject({
+				enabled: true,
+				providerIds: ["mistral"],
+				sampleRatePercent: 10,
+			});
+		});
+
+		test("concurrent saves of different fields both persist", async () => {
+			const results = await Promise.all([
+				saveEu({ enabled: true }),
+				saveEu({ sampleRatePercent: 10 }),
+				saveEu({ moderateEmbeddings: true }),
+			]);
+			expect(results.map((res) => res.status)).toEqual([200, 200, 200]);
+			expect(await getEuContentFilterSettings()).toMatchObject({
+				enabled: true,
+				sampleRatePercent: 10,
+				moderateEmbeddings: true,
+			});
+		});
+
+		test("rejects unknown providers and out-of-range rates", async () => {
+			expect((await saveEu({ providerIds: ["not-a-provider"] })).status).toBe(
+				400,
+			);
+			expect((await saveEu({ sampleRatePercent: 101 })).status).toBe(400);
+			expect((await getEuContentFilterSettings()).providerIds).toEqual([]);
+		});
 	});
 });

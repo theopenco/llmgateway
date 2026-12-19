@@ -170,6 +170,14 @@ export default function Footer() {
 								</li>
 								<li>
 									<Link
+										href="/state-of-ai/2026"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										State of AI 2026
+									</Link>
+								</li>
+								<li>
+									<Link
 										href="/state-of-llm-usage"
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 									>
@@ -476,6 +484,14 @@ export default function Footer() {
 										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
 									>
 										Contact Us
+									</Link>
+								</li>
+								<li>
+									<Link
+										href="/report-abuse"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										Report Abuse
 									</Link>
 								</li>
 							</ul>
