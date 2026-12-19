@@ -6798,17 +6798,18 @@ chat.openapi(completions, async (c) => {
 		// prices the regions against each other. Providers that pin their default
 		// region (AWS Bedrock) are collapsed straight back to it there by
 		// `applyPinnedDefaultRegions`, so their routing is unchanged.
+		// Under max_price the routing branch below applies key region locks and
+		// the context-tier filter to the affordable regions.
 		if (
+			!max_price &&
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
 			// In EU mode the raw entry may be a synthetic root whose only EU
-			// region survived expansion, so take the expanded candidate. Under
-			// max_price only the expanded candidate is known to fit.
-			const singleCandidate =
-				isEuGatewayMode() || max_price
-					? expandedIamFilteredModelProviders[0]
-					: iamFilteredModelProviders[0];
+			// region survived expansion, so take the expanded candidate.
+			const singleCandidate = isEuGatewayMode()
+				? expandedIamFilteredModelProviders[0]
+				: iamFilteredModelProviders[0];
 			usedProvider = singleCandidate.providerId;
 			usedInternalModel = modelInfo.id;
 			usedExternalId = singleCandidate.externalId;
