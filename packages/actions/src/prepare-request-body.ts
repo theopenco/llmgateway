@@ -2066,6 +2066,11 @@ export async function prepareRequestBody(
 	 * markers. Only read when `usedProvider` is `custom`.
 	 */
 	forwardCacheControl = false,
+	/**
+	 * The caller used `/v1/responses`, where an unset tool `strict` means true,
+	 * so it stays unset upstream.
+	 */
+	keepUnsetToolStrict = false,
 	stop?: string | string[],
 	seed?: number,
 ): Promise<ProviderRequestBody | FormData> {
@@ -2989,10 +2994,13 @@ export async function prepareRequestBody(
 	// or not, so it gets the backfill on all assistant turns.
 	const isDeepseekV4 = usedInternalModel.startsWith("deepseek-v4");
 	const isReflectionBeam = usedInternalModel.startsWith("beam-");
+	const isMiniMaxM4 =
+		usedProvider === "minimax" && usedInternalModel === "minimax-m4";
 	if (
 		usedProvider === "deepseek" ||
 		usedProvider === "moonshot" ||
 		isDeepseekV4 ||
+		isMiniMaxM4 ||
 		isReflectionBeam
 	) {
 		const fallback = usedProvider === "deepseek" ? "" : " ";
@@ -3016,6 +3024,11 @@ export async function prepareRequestBody(
 					m.tool_calls.length === 0)
 			) {
 				return m;
+			}
+			// M4's adaptive thinking can omit reasoning on a tool call. Replay
+			// the actual reasoning when present and leave those turns alone.
+			if (isMiniMaxM4 && !reasoning) {
+				return rest;
 			}
 			return { ...rest, reasoning_content: reasoning || fallback };
 		});
@@ -3551,15 +3564,26 @@ export async function prepareRequestBody(
 					const functionTools = tools.filter(isFunctionTool);
 					if (functionTools.length > 0) {
 						// Transform tools from chat completions format to responses API format
-						responsesBody.tools = functionTools.map((tool) => ({
-							type: "function" as const,
-							name: tool.function.name,
-							description: tool.function.description,
-							parameters: tool.function.parameters as FunctionParameter,
-							...(typeof tool.function.strict === "boolean" && {
-								strict: tool.function.strict,
-							}),
-						}));
+						// Chat Completions treats an unset `strict` as false, the
+						// Responses API as true. Only OpenAI and Azure get the default:
+						// carriers on the "openai" transport keep the omission.
+						const strictHost =
+							resolvedProviderMapping?.providerId ?? usedProvider;
+						const defaultStrict =
+							!keepUnsetToolStrict &&
+							(strictHost === "openai" || strictHost === "azure")
+								? false
+								: undefined;
+						responsesBody.tools = functionTools.map((tool) => {
+							const strict = tool.function.strict ?? defaultStrict;
+							return {
+								type: "function" as const,
+								name: tool.function.name,
+								description: tool.function.description,
+								parameters: tool.function.parameters as FunctionParameter,
+								...(typeof strict === "boolean" && { strict }),
+							};
+						});
 					}
 				}
 
@@ -4031,16 +4055,21 @@ export async function prepareRequestBody(
 				requestBody.response_format = response_format;
 			}
 
-			applySamplingParams(requestBody);
-			if (supportsReasoning) {
+			applySamplingParams(requestBody, {
+				maxTokensField: isMiniMaxM4 ? "max_completion_tokens" : "max_tokens",
+			});
+			// M4 always returns native `reasoning_content`; `reasoning_split` is a
+			// no-op there.
+			if (supportsReasoning && !isMiniMaxM4) {
 				requestBody.extra_body = {
 					...(requestBody.extra_body ?? {}),
 					reasoning_split: true,
 				};
 			}
 			// Mappings listing `reasoning_effort` in supportedParameters
-			// (MiniMax-M3.1-Flash) take a graduated effort and reject disabling
-			// thinking, so none/minimal collapse onto the lowest declared tier.
+			// (MiniMax-M4, MiniMax-M3.1-Flash) take a graduated effort and reject
+			// disabling thinking, so none/minimal collapse onto the lowest declared
+			// tier.
 			// The older thinking models ignore `reasoning_effort` and take a
 			// binary `thinking` parameter (`{ type: "adaptive" | "disabled" }`)
 			// and think by default. Map `none`/`minimal` to an explicit disable and

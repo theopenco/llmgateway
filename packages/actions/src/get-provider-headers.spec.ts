@@ -22,6 +22,27 @@ describe("getProviderHeaders", () => {
 		});
 	});
 
+	it("sends the Perplexity integration header only to Perplexity", () => {
+		expect(
+			getProviderHeaders("perplexity", "token", { requestId: "request-id" }),
+		).toEqual({
+			"x-request-id": "request-id",
+			Authorization: "Bearer token",
+			"X-Pplx-Integration": "llmgateway",
+		});
+		for (const provider of [
+			"openai",
+			"inference.net",
+			"xai",
+			"groq",
+			"deepseek",
+		] as const) {
+			expect(getProviderHeaders(provider, "token")).toEqual({
+				Authorization: "Bearer token",
+			});
+		}
+	});
+
 	describe("anthropic", () => {
 		it("sends no anthropic-beta header", () => {
 			const headers = getProviderHeaders("anthropic", "sk-ant-example");

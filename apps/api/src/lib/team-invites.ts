@@ -1,4 +1,5 @@
 import {
+	DeletedOrganizationError,
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
@@ -187,6 +188,10 @@ export async function acceptPendingInvitesForUser(user: {
 				},
 			});
 		} catch (error) {
+			// The organization was torn down while this invite waited on it.
+			if (error instanceof DeletedOrganizationError) {
+				continue;
+			}
 			if (error instanceof EnterpriseSeatLimitError) {
 				logger.warn(
 					"Skipping team invite acceptance: Enterprise license at seat limit",

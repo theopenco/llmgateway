@@ -141,6 +141,8 @@ curl -X POST "https://api.llmgateway.io/v1/decisions" \
 ```
 
 `usage.cost` is what the request was billed in USD (see [Cost Breakdown](/features/cost-breakdown)).
+When the provider reports generated or thinking tokens, `output_tokens` counts
+them and `total_tokens` includes them; they are not billed.
 
 ## OpenAI SDK
 

@@ -16,6 +16,7 @@ import { logGatewayClientError } from "@/lib/client-error-log.js";
 import { getEffectiveRetentionLevel } from "@/lib/compliance.js";
 import {
 	buildAnthropicErrorBody,
+	extractAnthropicErrorDetails,
 	getAnthropicErrorType,
 } from "@/lib/error-response.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
@@ -283,6 +284,9 @@ const anthropicRequestSchema = z.object({
 		description: "Sampling temperature between 0 and 1",
 		example: 0.7,
 	}),
+	top_p: z.number().min(0).max(1).optional().openapi({
+		description: "Nucleus sampling threshold between 0 and 1",
+	}),
 	stop_sequences: z.array(z.string()).optional().openapi({
 		description: "Custom text sequences that stop generation",
 	}),
@@ -352,19 +356,26 @@ const anthropicRequestSchema = z.object({
 			effort: z
 				.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
 				.optional(),
+			format: z
+				.object({
+					type: z.string(),
+					schema: z.record(z.string(), z.unknown()).optional(),
+				})
+				.passthrough()
+				.nullish(),
 		})
 		.passthrough()
 		.optional()
 		.openapi({
 			description:
-				"Anthropic output configuration. `effort` controls adaptive reasoning depth on Opus 4.7+ models.",
+				"Anthropic output configuration. `effort` controls adaptive reasoning depth on Opus 4.7+ models. `format` requests structured output matching a JSON schema.",
 		}),
 	safeguards: z
 		.array(z.object({ type: z.string() }).passthrough())
 		.optional()
 		.openapi({
 			description:
-				"Anthropic server-side safeguard review, sent by Claude Code in auto mode with its paired `anthropic-beta` value. Forwarded to the Anthropic API only; the verdicts come back as `safeguard_results`.",
+				"Anthropic server-side safeguard review, sent by Claude Code in auto mode with its paired `anthropic-beta` value. Forwarded only to Claude on Anthropic, Amazon Bedrock, Google Vertex AI and Microsoft Foundry; the verdicts come back as `safeguard_results`.",
 		}),
 });
 
@@ -1298,6 +1309,7 @@ anthropic.openapi(messages, async (c) => {
 		messages: openaiMessages,
 		max_tokens: anthropicRequest.max_tokens,
 		temperature: anthropicRequest.temperature,
+		top_p: anthropicRequest.top_p,
 		stream: anthropicRequest.stream,
 	};
 
@@ -1318,6 +1330,17 @@ anthropic.openapi(messages, async (c) => {
 	// dropped, so a 400 here would break previously-working requests.
 	if (anthropicRequest.stop_sequences?.length) {
 		openaiRequest.stop = anthropicRequest.stop_sequences.slice(0, 4);
+	}
+
+	// Anthropic structured outputs map onto chat completions `response_format`.
+	// `strict` stays unset: OpenAI strict mode rejects schemas with optional
+	// properties, which Anthropic accepts.
+	const outputFormat = anthropicRequest.output_config?.format;
+	if (outputFormat?.type === "json_schema" && outputFormat.schema) {
+		openaiRequest.response_format = {
+			type: "json_schema",
+			json_schema: { name: "response", schema: outputFormat.schema },
+		};
 	}
 
 	// Translate Anthropic reasoning controls (extended `thinking` and adaptive
@@ -1428,6 +1451,10 @@ anthropic.openapi(messages, async (c) => {
 			typeof parsedError.error.message === "string"
 				? parsedError.error.message
 				: errorData || response.statusText;
+		// Anthropic's machine-readable error detail, kept as-is. Claude Code reads
+		// `error.details.error_code` (e.g. `auto_mode_gateway_check_retired` once
+		// the API stops accepting its fallback auto mode classifier requests).
+		const innerDetails = extractAnthropicErrorDetails(parsedError);
 
 		// Keep safeguard preflight rejections as HTTP 400s, including for
 		// streaming clients: no successful stream without the requested review.
@@ -1442,6 +1469,7 @@ anthropic.openapi(messages, async (c) => {
 				error: {
 					type: getAnthropicErrorType(response.status),
 					message: innerMessage,
+					...(innerDetails && { details: innerDetails }),
 				},
 			});
 			return streamSSE(c, async (stream) => {
@@ -1460,6 +1488,7 @@ anthropic.openapi(messages, async (c) => {
 			buildAnthropicErrorBody({
 				message: innerMessage,
 				status: response.status,
+				details: innerDetails,
 			}),
 			response.status as 400 | 401 | 402 | 403 | 404 | 429 | 500,
 		);
@@ -1543,6 +1572,12 @@ anthropic.openapi(messages, async (c) => {
 				let currentTextBlockIndex: number | null = null;
 				let currentThinkingBlockIndex: number | null = null;
 				const toolCallBlockIndex = new Map<number, number>();
+				// Tool calls seen before their name arrived; a tool_use block
+				// cannot start with an empty name.
+				const pendingToolCalls = new Map<
+					number,
+					{ id: string; name: string; input: string }
+				>();
 				let currentEventType: string | null = null;
 				let stopReason: string | null = null;
 				// Routing metadata from the inner final usage chunk.
@@ -2155,15 +2190,29 @@ anthropic.openapi(messages, async (c) => {
 										}
 
 										let blockIndex = toolCallBlockIndex.get(toolCall.index);
+										let argumentsDelta = toolCall.function?.arguments ?? "";
 										if (blockIndex === undefined) {
+											const pending = pendingToolCalls.get(toolCall.index) ?? {
+												id: `tool_${toolCall.index}`,
+												name: "",
+												input: "",
+											};
+											pending.id = toolCall.id ?? pending.id;
+											pending.name += toolCall.function?.name ?? "";
+											pending.input += argumentsDelta;
+											if (!pending.name) {
+												pendingToolCalls.set(toolCall.index, pending);
+												continue;
+											}
+											pendingToolCalls.delete(toolCall.index);
+											argumentsDelta = pending.input;
+
 											blockIndex = contentBlocks.length;
 											toolCallBlockIndex.set(toolCall.index, blockIndex);
-											const id = toolCall.id ?? `tool_${toolCall.index}`;
-											const name = toolCall.function?.name ?? "";
 											contentBlocks.push({
 												type: "tool_use",
-												id,
-												name,
+												id: pending.id,
+												name: pending.name,
 												input: "",
 											});
 
@@ -2173,8 +2222,8 @@ anthropic.openapi(messages, async (c) => {
 													index: blockIndex,
 													content_block: {
 														type: "tool_use",
-														id,
-														name,
+														id: pending.id,
+														name: pending.name,
 														input: {},
 													},
 												}),
@@ -2182,14 +2231,14 @@ anthropic.openapi(messages, async (c) => {
 											});
 										}
 
-										if (toolCall.function?.arguments) {
+										if (argumentsDelta) {
 											const toolBlock = contentBlocks[blockIndex] as {
 												type: "tool_use";
 												id: string;
 												name: string;
 												input: string;
 											};
-											toolBlock.input += toolCall.function.arguments;
+											toolBlock.input += argumentsDelta;
 
 											await stream.writeSSE({
 												data: JSON.stringify({
@@ -2197,7 +2246,7 @@ anthropic.openapi(messages, async (c) => {
 													index: blockIndex,
 													delta: {
 														type: "input_json_delta",
-														partial_json: toolCall.function.arguments,
+														partial_json: argumentsDelta,
 													},
 												}),
 												event: "content_block_delta",
