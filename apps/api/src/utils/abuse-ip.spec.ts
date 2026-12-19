@@ -146,6 +146,23 @@ describe("checkIpAbuse", () => {
 	});
 });
 
+describe("checkIpAbuse with a stalled Redis", () => {
+	test("bounds the cache read and write and still returns the lookup", async () => {
+		const stalled = () => new Promise<never>(() => {});
+		vi.spyOn(redisClient, "get").mockImplementation(stalled);
+		vi.spyOn(redisClient, "set").mockImplementation(stalled);
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			abuseIpdbResponse({ ipAddress: publicIp, abuseConfidenceScore: 100 }),
+		);
+
+		const started = Date.now();
+		expect(await checkIpAbuse(publicIp)).toMatchObject({
+			abuseConfidenceScore: 100,
+		});
+		expect(Date.now() - started).toBeLessThan(2000);
+	});
+});
+
 describe("describeAbuseReport", () => {
 	test("summarizes the fields an admin needs", () => {
 		expect(

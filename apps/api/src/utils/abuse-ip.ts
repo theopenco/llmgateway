@@ -2,10 +2,14 @@ import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 import { isPublicIp } from "@llmgateway/shared/client-ip";
 
+import { withTimeout } from "./with-timeout.js";
+
 import type { AbuseIpReport } from "@llmgateway/db";
 
 const ABUSE_IPDB_CHECK_URL = "https://api.abuseipdb.com/api/v2/check";
 const LOOKUP_TIMEOUT_MS = 3000;
+/** The shared Redis client has no command timeout; a stall must not block sign-up. */
+const CACHE_TIMEOUT_MS = 500;
 const REPORT_CACHE_TTL_SECONDS = 60 * 60 * 24;
 const DEFAULT_SCORE_THRESHOLD = 50;
 const DEFAULT_MAX_AGE_DAYS = 90;
@@ -40,7 +44,9 @@ export function isAbusiveReport(
 	report: AbuseIpReport | null | undefined,
 ): report is AbuseIpReport {
 	return Boolean(
-		report && report.abuseConfidenceScore >= getAbuseScoreThreshold(),
+		report &&
+		report.abuseConfidenceScore !== undefined &&
+		report.abuseConfidenceScore >= getAbuseScoreThreshold(),
 	);
 }
 
@@ -125,7 +131,8 @@ async function fetchReport(
  * Reputation of a client IP according to AbuseIPDB, cached in Redis for a day.
  * Returns null when the address cannot or should not be checked (no API key,
  * private address, lookup failure, nothing reported) so every caller fails
- * open: a reputation service being down must never block sign-ups.
+ * open: a reputation service or Redis being down or stalled must never block
+ * sign-ups.
  */
 export async function checkIpAbuse(
 	ip: string | null | undefined,
@@ -137,7 +144,11 @@ export async function checkIpAbuse(
 
 	const cacheKey = getAbuseIpCacheKey(ip);
 	try {
-		const cached = await redisClient.get(cacheKey);
+		const cached = await withTimeout(
+			redisClient.get(cacheKey),
+			CACHE_TIMEOUT_MS,
+			() => new Error("Abuse IP cache read timed out"),
+		);
 		if (cached) {
 			return cached === NO_REPORT
 				? null
@@ -156,11 +167,15 @@ export async function checkIpAbuse(
 	}
 
 	try {
-		await redisClient.set(
-			cacheKey,
-			report ? JSON.stringify(report) : NO_REPORT,
-			"EX",
-			REPORT_CACHE_TTL_SECONDS,
+		await withTimeout(
+			redisClient.set(
+				cacheKey,
+				report ? JSON.stringify(report) : NO_REPORT,
+				"EX",
+				REPORT_CACHE_TTL_SECONDS,
+			),
+			CACHE_TIMEOUT_MS,
+			() => new Error("Abuse IP cache write timed out"),
 		);
 	} catch (error) {
 		logger.warn("Abuse IP cache write failed", { error });

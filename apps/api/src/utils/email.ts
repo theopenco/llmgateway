@@ -16,6 +16,7 @@ import {
 	getBillingPageUrl,
 	type BillingOrganizationKind,
 } from "./billing-url.js";
+import { withTimeout } from "./with-timeout.js";
 
 import type { EmailCategory } from "@llmgateway/shared/email-unsubscribe";
 
@@ -72,18 +73,6 @@ export interface TransactionalEmailOptions {
 
 /** The provider did not answer in time; the email may still go out. */
 export class EmailTimeoutError extends Error {}
-
-function withTimeout<T>(
-	promise: Promise<T>,
-	ms: number,
-	message: string,
-): Promise<T> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new EmailTimeoutError(message)), ms);
-	});
-	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
 
 export function isReservedEmailAddress(email: string): boolean {
 	const separatorIndex = email.lastIndexOf("@");
@@ -211,7 +200,10 @@ export async function sendTransactionalEmail({
 			? withTimeout(
 					send,
 					timeoutMs,
-					`Resend did not respond within ${timeoutMs}ms`,
+					() =>
+						new EmailTimeoutError(
+							`Resend did not respond within ${timeoutMs}ms`,
+						),
 				)
 			: send);
 
