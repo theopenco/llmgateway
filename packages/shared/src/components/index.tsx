@@ -2,6 +2,7 @@ export * from "../deactivation";
 export * from "./airworthy-stamp";
 export * from "./carrier-mark";
 export * from "./credential-source-badge";
+export * from "./error-response-text";
 export * from "./integration-guides-grid";
 export * from "./integration-icons";
 export * from "./log-card";
@@ -41,3 +42,7 @@ export {
 export * from "./models-directory/pricing-schedule";
 export * from "./models-directory/use-case-filters";
 export { RoutingMetadataExpired } from "./routing-metadata-expired.js";
+export {
+	isPublicDirectoryProvider,
+	isVisibleMapping,
+} from "./models-directory/status-filters";

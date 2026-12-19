@@ -43,6 +43,27 @@ describe("cleanupExpiredFlaggedPayloads", () => {
 		await db
 			.delete(tables.contentFilterFlaggedPayload)
 			.where(eq(tables.contentFilterFlaggedPayload.organizationId, ORG));
+		await db.delete(tables.organization).where(eq(tables.organization.id, ORG));
+	});
+
+	test("keeps rows of an organization on legal hold until it lapses", async () => {
+		const now = new Date("2026-11-18T00:00:00Z");
+		const createdAt = new Date("2026-08-01T00:00:00Z");
+		const holdMs = 30 * DAY_MS;
+		await db.insert(tables.organization).values({
+			id: ORG,
+			name: "Held",
+			billingEmail: "held@example.com",
+			legalHoldUntil: new Date(now.getTime() + holdMs),
+		});
+		await db
+			.insert(tables.contentFilterFlaggedPayload)
+			.values(row("expired", createdAt));
+
+		expect(await cleanupExpiredFlaggedPayloads(now)).toBe(0);
+
+		const lapsed = new Date(now.getTime() + holdMs + DAY_MS);
+		expect(await cleanupExpiredFlaggedPayloads(lapsed)).toBe(1);
 	});
 
 	test("deletes rows past 90 days and keeps reported ones for a year", async () => {

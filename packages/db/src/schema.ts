@@ -35,6 +35,10 @@ import type {
 	ProviderCompliancePolicy,
 } from "@llmgateway/models";
 import type {
+	AbuseReportCategory,
+	AbuseReportStatus,
+} from "@llmgateway/shared/abuse-report";
+import type {
 	DecisionAnswer,
 	DecisionInputImage,
 	DecisionQuestion,
@@ -45,7 +49,9 @@ import type {
 	EmailCategory,
 	NotificationCategory,
 } from "@llmgateway/shared/email-unsubscribe";
+import type { FlaggedPayloadImageHash } from "@llmgateway/shared/flagged-payload";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
+import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import type z from "zod";
@@ -373,6 +379,12 @@ export const organization = snakeCase.table(
 		// already loads the organization on every request, so inference can be
 		// rejected without a second lookup. Credit purchases are blocked too.
 		riskFlagged: boolean().notNull().default(false),
+		// Legal hold: set for one year when a flagged payload of this organization
+		// is reported (18 U.S.C. 2258A(h)), extendable by a platform admin. While it
+		// is in the future, retention cleanup skips the organization's logs,
+		// flagged payloads and batch files, and the organization and its members'
+		// accounts cannot be deleted.
+		legalHoldUntil: timestamp(),
 		referralEarnings: decimal().notNull().default("0"),
 		// When enabled, organizations referred by this org receive a bonus on
 		// their first credit top-up. Configurable only via the admin dashboard.
@@ -406,6 +418,10 @@ export const organization = snakeCase.table(
 		// When true the gateway content filter still samples and logs this org's
 		// requests but never blocks them.
 		contentFilterLogOnly: boolean().notNull().default(false),
+		// When true the gateway runs no content filter at all for this org: no
+		// moderation call, verdict, flagged payload or child-safety review. For
+		// organizations covered by a provider zero-data-retention agreement.
+		contentFilterExempt: boolean().notNull().default(false),
 		// Organization kind:
 		// - "default": regular dashboard/team org.
 		// - "devpass": per-user personal org backing the Dev Plans (DevPass) product.
@@ -1157,6 +1173,40 @@ export const enterpriseContactSubmission = snakeCase.table(
 	],
 );
 
+/** Public abuse reports from `/report-abuse`, triaged in the admin queue. */
+export const abuseReport = snakeCase.table(
+	"abuse_report",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		category: text().$type<AbuseReportCategory>().notNull(),
+		description: text().notNull(),
+		requestId: text(),
+		apiKeyPrefix: text(),
+		url: text(),
+		reporterEmail: text(),
+		ipAddress: text(),
+		userAgent: text(),
+		// When the abuse inbox was emailed; NULL if the notification failed.
+		notifiedAt: timestamp(),
+		status: text().$type<AbuseReportStatus>().notNull().default("new"),
+		notes: text(),
+		updatedByUserId: text().references(() => user.id, {
+			onDelete: "set null",
+		}),
+	},
+	(table) => [
+		index("abuse_report_status_created_at_idx").on(
+			table.status,
+			table.createdAt,
+		),
+	],
+);
+
 export const CRM_STAGES = [
 	"lead",
 	"qualified",
@@ -1786,6 +1836,9 @@ export const project = snakeCase.table(
 		// Per-project override of the organization's smart-routing configuration.
 		// Null = inherit the organization default.
 		smartRoutingConfig: json().$type<SmartRoutingConfig>(),
+		// Shared coding-agent sessions (enterprise). Null = never configured,
+		// which reads as disabled.
+		sharedSessions: json().$type<SharedSessionsConfig>(),
 		// Hard spend budget for the whole project, shaped like the API key
 		// limits. Spend is read from the per-key aggregates (api_key.usage and
 		// api_key_hourly_stats), so no usage counter lives on this row.
@@ -2468,8 +2521,8 @@ export const providerKey = snakeCase.table(
 		// When true (custom providers only), caller-supplied Anthropic-style
 		// `cache_control` markers are forwarded upstream instead of stripped.
 		forwardCacheControl: boolean().notNull().default(false),
-		// Managed only: when false, the API key's safety identifier is not sent
-		// upstream on requests this credential serves. Ignored for BYOK keys.
+		// Managed only: when false, the organization's safety identifier is not
+		// sent upstream on requests this credential serves. Ignored for BYOK keys.
 		forwardSafetyIdentifier: boolean().notNull().default(true),
 		// Custom providers only. See ProviderKeyComplianceAttestation.
 		complianceAttestation: jsonb().$type<ProviderKeyComplianceAttestation>(),
@@ -2918,6 +2971,7 @@ export const log = snakeCase.table(
 		customHeaders: json().$type<{ [key: string]: string }>(),
 		routingMetadata: json().$type<
 			RoutingMetadataBase & {
+				providerTimingUnavailable?: boolean;
 				filteredProviders?: Array<{
 					providerId: string;
 					reasons: string[];
@@ -4211,6 +4265,20 @@ export const aggregationProgress = snakeCase.table(
 	],
 );
 
+function mappingPerformanceColumns() {
+	return {
+		performanceRequestCount: integer().notNull().default(0),
+		performanceGatewayErrors: integer().notNull().default(0),
+		performanceUpstreamErrors: integer().notNull().default(0),
+		effectiveTtftMs: bigint({ mode: "number" }).notNull().default(0),
+		effectiveTtftCount: integer().notNull().default(0),
+		responseDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		responseCount: integer().notNull().default(0),
+		throughputDurationMs: bigint({ mode: "number" }).notNull().default(0),
+		throughputOutputTokens: bigint({ mode: "number" }).notNull().default(0),
+	};
+}
+
 export const modelProviderMappingHistory = snakeCase.table(
 	"model_provider_mapping_history",
 	{
@@ -4261,6 +4329,7 @@ export const modelProviderMappingHistory = snakeCase.table(
 		// request count instead would dilute it with every non-streaming request.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// Per-token-type slices of totalCost, so the admin dashboard can attribute
 		// spend to input/cached/cache-write/output tokens instead of only showing one
@@ -4490,6 +4559,7 @@ export const modelProviderMappingHistoryHourly = snakeCase.table(
 		// average, counting only requests that produced a first-token sample.
 		timeToFirstTokenCount: integer().notNull().default(0),
 		timeToFirstReasoningTokenCount: integer().notNull().default(0),
+		...mappingPerformanceColumns(),
 		totalCost: real().notNull().default(0),
 		// See model_provider_mapping_history: per-token-type slices of totalCost.
 		totalInputCost: real().notNull().default(0),
@@ -5126,6 +5196,12 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		payloadBytes: integer().notNull(),
 		payloadTruncated: boolean().notNull().default(false),
 		imageCount: integer().notNull().default(0),
+		// SHA-256 and PDQ perceptual hash of each image, kept outside the
+		// ciphertext so hash lists can be re-matched later; never content.
+		imageHashes: jsonb().$type<FlaggedPayloadImageHash[]>(),
+		// AES-256-GCM over the FlaggedPayloadImages JSON: the image bytes,
+		// kept only when the request fired a minor signal.
+		imagesCiphertext: text(),
 		expiresAt: timestamp().notNull(),
 		reportedAt: timestamp(),
 		reportReference: text(),
@@ -5139,6 +5215,97 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		index("content_filter_flagged_payload_created_at_idx").on(table.createdAt),
 		index("content_filter_flagged_payload_expires_at_idx").on(table.expiresAt),
 		index("content_filter_flagged_payload_request_id_idx").on(table.requestId),
+	],
+);
+
+export const childSafetyReviewCaseStatuses = [
+	// Awaiting a reviewer; the organization may be suspended already.
+	"open",
+	// A reviewer confirmed it; the organization stays suspended.
+	"suspended",
+	"dismissed",
+	// Suspended, then restored by a reviewer.
+	"restored",
+] as const;
+
+export type ChildSafetyReviewCaseStatus =
+	(typeof childSafetyReviewCaseStatuses)[number];
+
+// Trust & safety review case for an organization with high-confidence
+// child-safety hits. At most one open case per organization collects every new
+// hit; a reviewer confirms (suspends) or dismisses it in the admin dashboard.
+// Ids are soft references so the record survives organization deletion.
+export const childSafetyReviewCase = snakeCase.table(
+	"child_safety_review_case",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text().notNull(),
+		status: text({ enum: childSafetyReviewCaseStatuses })
+			.notNull()
+			.default("open"),
+		hitCount: integer().notNull().default(0),
+		firstSeenAt: timestamp().notNull(),
+		lastSeenAt: timestamp().notNull(),
+		// Highest hit score and the request it came from.
+		maxScore: real(),
+		topRequestId: text(),
+		// Suspended by the gateway before review (young, low-spend orgs).
+		autoSuspended: boolean().notNull().default(false),
+		suspendedAt: timestamp(),
+		// Set by the worker once reviewers are alerted and, after a
+		// suspension, once the owners are notified.
+		reviewersAlertedAt: timestamp(),
+		ownersNotifiedAt: timestamp(),
+		resolvedAt: timestamp(),
+		resolvedByUserId: text(),
+		resolutionNote: text(),
+	},
+	(table) => [
+		uniqueIndex("child_safety_review_case_open_org_idx")
+			.on(table.organizationId)
+			.where(sql`status = 'open'`),
+		index("child_safety_review_case_status_last_seen_idx").on(
+			table.status,
+			table.lastSeenAt,
+		),
+	],
+);
+
+// One hit grouped into a review case. Ids are soft references, like the
+// preserved payload (`content_filter_flagged_payload.request_id`) it points to.
+export const childSafetyReviewHit = snakeCase.table(
+	"child_safety_review_hit",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		caseId: text()
+			.notNull()
+			.references(() => childSafetyReviewCase.id, { onDelete: "cascade" }),
+		organizationId: text().notNull(),
+		// "content_filter", or another detector such as an upstream safety signal.
+		source: text().notNull(),
+		// What fired, e.g. "image_sexual_and_minors" or "minors_and_csam".
+		trigger: text().notNull(),
+		requestId: text().notNull(),
+		projectId: text(),
+		apiKeyId: text(),
+		endpoint: text(),
+		provider: text(),
+		model: text(),
+		score: real(),
+		// Scores and inputs behind the hit; never content.
+		details: jsonb().$type<Record<string, unknown>>(),
+	},
+	(table) => [
+		index("child_safety_review_hit_case_created_at_idx").on(
+			table.caseId,
+			table.createdAt,
+		),
 	],
 );
 
@@ -5206,6 +5373,9 @@ export const auditLogActions = [
 	"organization_skill.create",
 	"organization_skill.update",
 	"organization_skill.delete",
+	// Shared coding-agent sessions
+	"shared_sessions.update",
+	"shared_sessions.delete",
 	// Prompt management
 	"prompt.create",
 	"prompt.update",
@@ -5320,6 +5490,7 @@ export const auditLogResourceTypes = [
 	"custom_model",
 	"prompt",
 	"organization_skill",
+	"shared_session",
 	"notification_channel",
 	"compliance_alert",
 	"data_stream",
@@ -5451,7 +5622,23 @@ export const platformAuditLogActions = [
 	// Trust & safety access to preserved content filter payloads.
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
+	"content_filter_flagged_payload.view_image",
 	"content_filter_flagged_payload.report",
+	// Child-safety review cases: opened by the gateway, decided by reviewers.
+	"child_safety_review.case_opened",
+	"child_safety_review.auto_suspended",
+	"child_safety_review.suspended",
+	"child_safety_review.dismissed",
+	"child_safety_review.restored",
+	// An owner or admin of a suspended organization tried to create or take
+	// over another one.
+	"child_safety_review.evasion_blocked",
+	// Trust & safety triage of public abuse reports.
+	"abuse_report.list",
+	"abuse_report.view",
+	"abuse_report.update",
+	// Legal hold placed or extended on an organization by a platform admin.
+	"organization.legal_hold.extend",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5474,6 +5661,41 @@ export interface FlaggedPayloadAuditMetadata {
 	organizationId?: string;
 	filters?: Record<string, string | number | boolean>;
 	reportReference?: string;
+	/** Legal hold end the report placed or kept on the organization. */
+	legalHoldUntil?: string;
+	/** Image viewed, by its position among the request's images. */
+	imageIndex?: number;
+}
+
+/** Metadata of an `organization.legal_hold.extend` entry. */
+export interface LegalHoldAuditMetadata {
+	actorEmail: string;
+	organizationId: string;
+	previousLegalHoldUntil: string | null;
+	legalHoldUntil: string;
+	reason: string;
+}
+
+/** Metadata of a `child_safety_review.*` entry. */
+export interface ChildSafetyReviewAuditMetadata {
+	organizationId: string;
+	/** Absent when the gateway acted. */
+	actorEmail?: string;
+	trigger?: string;
+	requestId?: string;
+	score?: number | null;
+	note?: string;
+	/** `evasion_blocked`: what was refused, and the organization it targeted. */
+	attempt?: string;
+	targetOrganizationId?: string;
+}
+
+/** Metadata of an `abuse_report.*` entry. */
+export interface AbuseReportAuditMetadata {
+	actorEmail: string;
+	filters?: Record<string, string | number | boolean>;
+	status?: AbuseReportStatus;
+	notesChanged?: boolean;
 }
 
 /**
@@ -5491,7 +5713,11 @@ export const platformAuditLog = snakeCase.table(
 		resourceType: text().notNull(),
 		resourceId: text(),
 		metadata: jsonb().$type<
-			ProviderKeyModelSyncMetadata | FlaggedPayloadAuditMetadata
+			| ProviderKeyModelSyncMetadata
+			| FlaggedPayloadAuditMetadata
+			| LegalHoldAuditMetadata
+			| ChildSafetyReviewAuditMetadata
+			| AbuseReportAuditMetadata
 		>(),
 	},
 	(table) => [
@@ -8054,6 +8280,7 @@ export const orgLimitHitDaily = snakeCase.table(
 				"spend_cap_monthly",
 				"topup_velocity",
 				"concurrency",
+				"inflight_spend",
 			],
 		}).notNull(),
 		// PATH_RATE_LIMITS key for rpm hits; "" for the other limit types

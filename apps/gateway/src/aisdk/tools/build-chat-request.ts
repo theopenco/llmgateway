@@ -31,7 +31,8 @@ export interface BuiltChatRequest {
  * `service_tier`, `routing`, `plugins`, `prompt_cache_key`, …) to AI SDK
  * callers, which otherwise have no way to set them. It is applied last so an
  * explicit option wins over the derived value, and `model`/`messages`/`stream`
- * are excluded because those are owned by this layer.
+ * are excluded because those are owned by this layer. An explicit `none`
+ * also owns tool selection, including the gateway search shortcuts.
  */
 export function buildChatRequest({
 	options,
@@ -118,6 +119,15 @@ export function buildChatRequest({
 	if (gatewayOptions) {
 		for (const [key, value] of Object.entries(gatewayOptions)) {
 			if (key === "model" || key === "messages" || key === "stream") {
+				continue;
+			}
+			if (
+				options.toolChoice?.type === "none" &&
+				(key === "tools" ||
+					key === "tool_choice" ||
+					key === "web_search" ||
+					key === "web_search_options")
+			) {
 				continue;
 			}
 			body[key] = value;

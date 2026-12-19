@@ -598,42 +598,9 @@ function delay(ms: number): Promise<void> {
 	});
 }
 
-// Azure AI Foundry serves the OpenAI-compatible endpoints under an /openai
-// prefix. Rewrite those paths to the plain handlers below so azure provider
-// keys pointing at the mock server can complete requests.
-function stripAzureOpenaiPrefix(c: Context): Response | Promise<Response> {
-	const url = new URL(c.req.url);
-	url.pathname = url.pathname.replace(/^\/openai/, "");
-	return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-}
-mockOpenAIServer.post("/openai/v1/responses", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/chat/completions", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/embeddings", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/audio/speech", stripAzureOpenaiPrefix);
-
-// The legacy Azure deployment-based surface, where the model lives in the path
-// and the api-version in the query string. Rewrite it to the plain handler so
-// `azure_deployment_type: "openai"` keys can complete requests too.
-mockOpenAIServer.post(
-	"/openai/deployments/:deployment/chat/completions",
-	(c) => {
-		const url = new URL(c.req.url);
-		url.pathname = "/v1/chat/completions";
-		url.search = "";
-		return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-	},
-);
-
-// Providers whose base URL already ends in the API version (Novita, among
-// others) call `/chat/completions` on it directly.
-mockOpenAIServer.post("/chat/completions", (c) => {
-	const url = new URL(c.req.url);
-	url.pathname = "/v1/chat/completions";
-	return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-});
-
 // Handle OpenAI Responses API endpoint (for gpt-5 and other models with supportsResponsesApi)
-mockOpenAIServer.post("/v1/responses", async (c) => {
+const responsePaths = ["/v1/responses", "/openai/v1/responses"];
+mockOpenAIServer.on("POST", responsePaths, async (c) => {
 	const body = await c.req.json();
 
 	// Get the user's message to include in the response. Used for both the error
@@ -711,12 +678,15 @@ mockOpenAIServer.post("/v1/responses", async (c) => {
 
 	// Azure (and OpenAI) silently serve a premium request at standard when the
 	// tier is unavailable, echoing `service_tier: "default"`. The echoed tier,
-	// not the requested one, is what the gateway must bill.
+	// not the requested one, is what the gateway must bill. Models after
+	// GPT-5.6 echo Fast mode as `service_tier: "fast"`.
 	const servedServiceTier = userMessage.includes(
 		"TRIGGER_SERVICE_TIER_DOWNGRADE",
 	)
 		? "default"
-		: body.service_tier;
+		: userMessage.includes("TRIGGER_SERVICE_TIER_FAST")
+			? "fast"
+			: body.service_tier;
 
 	const shouldEndAfterDoneEvent = userMessage.includes(
 		"TRIGGER_RESPONSES_DONE_WITHOUT_COMPLETED",
@@ -933,7 +903,13 @@ mockOpenAIServer.post("/v1/messages", anthropicMessagesHandler);
 mockOpenAIServer.post("/anthropic/v1/messages", anthropicMessagesHandler);
 
 // Handle chat completions endpoint
-mockOpenAIServer.post("/v1/chat/completions", async (c) => {
+const chatCompletionPaths = [
+	"/v1/chat/completions",
+	"/openai/v1/chat/completions",
+	"/openai/deployments/:deployment/chat/completions",
+	"/chat/completions",
+];
+mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 	const body = await c.req.json();
 	const chatMessages = getMockChatMessages(body.messages);
 
@@ -1018,6 +994,9 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 	} else if (userMessage.includes("TRIGGER_FAIL_ONCE")) {
 		failOnceCounter++;
 		if (failOnceCounter === 1) {
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_SLOW")) {
+				await delay(400);
+			}
 			c.status(500);
 			return c.json({
 				error: {
@@ -1099,6 +1078,10 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 			? body.n
 			: 1;
 
+	if (hasUserMessageTrigger(chatMessages, "TRIGGER_NO_STREAM_BODY")) {
+		return new Response(null, { status: 204 });
+	}
+
 	// Simulate an upstream that returns a non-OK status (500) plus a partial
 	// error body, then hangs without finishing it. The gateway's res.text() on
 	// the error path blocks waiting for the rest, letting a test abort the
@@ -1107,7 +1090,16 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 	// upstream response is a plain (non-SSE) body in both modes. The trigger
 	// deliberately avoids the "TRIGGER_ERROR" substring so the generic-error
 	// handler above doesn't short-circuit it.
-	if (hasUserMessageTrigger(chatMessages, "TRIGGER_5XX_BODY_HANG")) {
+	const clientError = hasUserMessageTrigger(
+		chatMessages,
+		"TRIGGER_4XX_BODY_DROP",
+	);
+	const dropErrorBody =
+		clientError || hasUserMessageTrigger(chatMessages, "TRIGGER_5XX_BODY_DROP");
+	if (
+		dropErrorBody ||
+		hasUserMessageTrigger(chatMessages, "TRIGGER_5XX_BODY_HANG")
+	) {
 		const encoder = new TextEncoder();
 		let sentPartialBody = false;
 		const hangingErrorBody = new ReadableStream({
@@ -1119,13 +1111,18 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					notifyMockCheckpoint("TRIGGER_5XX_BODY_HANG");
 					return;
 				}
+				if (dropErrorBody) {
+					return delay(50).then(() =>
+						controller.error(new Error("simulated socket close")),
+					);
+				}
 				// Never enqueue more and never close: the body read hangs until the
 				// client disconnects.
 				return new Promise<void>(() => {});
 			},
 		});
 		return new Response(hangingErrorBody, {
-			status: 500,
+			status: clientError ? 400 : 500,
 			headers: { "Content-Type": "application/json" },
 		});
 	}
@@ -1133,6 +1130,15 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 	if (body.stream === true) {
 		return streamSSE(c, async (stream) => {
 			let eventId = 0;
+
+			if (hasUserMessageTrigger(chatMessages, "TRIGGER_PEEK_ABORT")) {
+				await stream.writeSSE({
+					data: JSON.stringify({ type: "response.created" }),
+				});
+				notifyMockCheckpoint("TRIGGER_PEEK_ABORT");
+				await delay(1500);
+				return;
+			}
 
 			if (shouldFailOnceWithImmediateStream404) {
 				failOnceCounter++;
@@ -1191,6 +1197,15 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					}),
 					id: String(eventId++),
 				});
+			}
+
+			if (hasUserMessageTrigger(chatMessages, "TRIGGER_BAD_SSE_JSON")) {
+				await stream.writeSSE({ data: "{bad}" });
+			}
+
+			if (hasUserMessageTrigger(chatMessages, "TRIGGER_STALLED_STREAM")) {
+				await delay(4000);
+				return;
 			}
 
 			if (shouldReturnStreamedProviderError) {
@@ -1274,6 +1289,19 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 				});
 			}
 
+			if (hasUserMessageTrigger(chatMessages, "TRIGGER_HOLD_AFTER_FAILURE")) {
+				await stream.writeSSE({
+					data: JSON.stringify({
+						id: "chatcmpl-123",
+						object: "chat.completion.chunk",
+						choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+					}),
+				});
+				notifyMockCheckpoint("TRIGGER_HOLD_AFTER_FAILURE");
+				await delay(2000);
+				return;
+			}
+
 			if (shouldTruncateStream) {
 				return;
 			}
@@ -1319,7 +1347,10 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 							{
 								index,
 								delta: {},
-								finish_reason: finishReason,
+								finish_reason:
+									!isLastChoice && userMessage.includes("TRIGGER_CHOICE_ERROR")
+										? "error"
+										: finishReason,
 							},
 						],
 						...(isLastChoice && { usage: streamingUsage }),
@@ -1364,6 +1395,39 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 			status: 200,
 			headers: { "Content-Type": "application/json" },
 		});
+	}
+
+	const delayedError = hasUserMessageTrigger(
+		chatMessages,
+		"TRIGGER_DELAYED_5XX",
+	);
+	if (
+		delayedError ||
+		hasUserMessageTrigger(chatMessages, "TRIGGER_DELAYED_BODY")
+	) {
+		const encoder = new TextEncoder();
+		return new Response(
+			new ReadableStream({
+				async start(controller) {
+					controller.enqueue(encoder.encode(" "));
+					await delay(350);
+					controller.enqueue(
+						encoder.encode(
+							JSON.stringify(
+								delayedError
+									? sampleErrorResponse
+									: sampleChatCompletionResponse,
+							),
+						),
+					);
+					controller.close();
+				},
+			}),
+			{
+				status: delayedError ? 500 : 200,
+				headers: { "Content-Type": "application/json" },
+			},
+		);
 	}
 
 	if (hasUserMessageTrigger(chatMessages, "TRIGGER_NULL_BODY")) {
@@ -1411,6 +1475,15 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					? `${assistantContent} (variant ${index + 1})`
 					: assistantContent,
 			...(shouldReturnReasoning && { reasoning: reasoningContent }),
+			// A few random bytes standing in for a generated image.
+			...(userMessage.includes("TRIGGER_IMAGE_OUTPUT") && {
+				images: [
+					{
+						type: "image_url",
+						image_url: { url: "data:image/png;base64,AQIDBA==" },
+					},
+				],
+			}),
 		},
 	}));
 
@@ -1492,6 +1565,48 @@ mockOpenAIServer.post("/v1/moderations", async (c) => {
 				},
 			},
 		],
+	});
+});
+
+mockOpenAIServer.post("/v1beta/decisions", async (c) => {
+	if (!c.req.header("x-goog-api-key") || c.req.query("key")) {
+		return c.json({ error: { message: "Expected API key header" } }, 401);
+	}
+	const { questions } = await c.req.json();
+	if (questions.q1?.criteria?.c0) {
+		return c.json({
+			answers: {
+				q0: { type: "noul", noul: 0.6 },
+				q1: {
+					type: "choice",
+					choice: "c1",
+					probabilities: { c0: 0.1, c1: 0.7, c2: 0.2 },
+				},
+			},
+			usage: { total_input_tokens: 44, total_output_tokens: 0 },
+		});
+	}
+	return c.json({
+		answers: {
+			q2: {
+				type: "score",
+				score: 9.5,
+				confidence: 0.95,
+				probabilities: { "9": 0.5, "10": 0.5 },
+			},
+			q1: {
+				type: "choice",
+				choice: "false",
+				confidence: 0.8,
+				probabilities: { false: 0.8, true: 0.2 },
+			},
+			q0: { type: "noul", noul: 0.92, confidence: 0.92 },
+		},
+		usage: {
+			total_input_tokens: 1234,
+			total_output_tokens: 0,
+			total_tokens: 1234,
+		},
 	});
 });
 
@@ -1638,6 +1753,36 @@ mockOpenAIServer.post("/openai/v1/decisions", async (c) => {
 // TypeSafe shape so specs prove the gateway translated the request.
 mockOpenAIServer.post("/v1/decisions", async (c) => {
 	const body = await c.req.json();
+	// Perplexity takes the System One body here: images only as inline
+	// data-URL image_url parts in `state`, and no `assets` or TypeSafe headers.
+	if (body.state !== undefined && !Array.isArray(body.questions)) {
+		const imageUrls = (Array.isArray(body.state) ? body.state : [])
+			.filter(
+				(item: unknown): item is { image_url: { url: string } } =>
+					typeof item === "object" &&
+					item !== null &&
+					(item as { type?: unknown }).type === "image_url",
+			)
+			.map((item: { image_url: { url: string } }) => item.image_url.url);
+		if (
+			body.assets !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Images") !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Long-Context") !== undefined ||
+			imageUrls.some((url: string) => !url.startsWith("data:image/"))
+		) {
+			c.status(400);
+			return c.json({
+				error: { message: "Unsupported request", type: "invalid_request" },
+			});
+		}
+		return await mockOpenAIServer.fetch(
+			new Request(new URL("/v1/systemone", c.req.url), {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			}),
+		);
+	}
 	if (
 		!Array.isArray(body.questions) ||
 		(typeof body.input !== "string" && !Array.isArray(body.input))
@@ -1789,7 +1934,8 @@ mockOpenAIServer.post("/v1/ocr", async (c) => {
 	});
 });
 
-mockOpenAIServer.post("/v1/audio/speech", async (c) => {
+const speechPaths = ["/v1/audio/speech", "/openai/v1/audio/speech"];
+mockOpenAIServer.on("POST", speechPaths, async (c) => {
 	const body = await c.req.json();
 	const input = typeof body.input === "string" ? body.input : "";
 
@@ -1860,15 +2006,27 @@ mockOpenAIServer.post(
 		const origin = new URL(c.req.url).origin;
 		return c.json({
 			output: {
-				audio: { url: `${origin}/mock-dashscope-audio.wav` },
+				audio: {
+					url: `${origin}/mock-dashscope-audio.wav${text === "TRIGGER_DELAYED_AUDIO" ? "?delay=1" : ""}`,
+				},
 				finish_reason: "stop",
+			},
+			// DashScope counts each CJK character as two billable characters.
+			usage: {
+				characters: [...text].reduce(
+					(count, char) => count + (/\p{Script=Han}/u.test(char) ? 2 : 1),
+					0,
+				),
 			},
 			request_id: "mock-dashscope-request-id",
 		});
 	},
 );
 
-mockOpenAIServer.get("/mock-dashscope-audio.wav", (c) => {
+mockOpenAIServer.get("/mock-dashscope-audio.wav", async (c) => {
+	if (c.req.query("delay")) {
+		await delay(350);
+	}
 	const audio = Buffer.from("MOCK_DASHSCOPE_AUDIO");
 	return c.body(audio, 200, { "Content-Type": "audio/wav" });
 });
@@ -1976,6 +2134,69 @@ mockOpenAIServer.post("/v1/speech-to-text", async (c) => {
 	});
 });
 
+// Gemini Transcribe: POST /v1beta/interactions with an audio input and a
+// transcription_config returns a transcript step with word_info annotations.
+let lastGeminiTranscriptionRequest:
+	| { apiKey: string | undefined; url: string; body: Record<string, unknown> }
+	| undefined;
+
+export function getLastGeminiTranscriptionRequest() {
+	return lastGeminiTranscriptionRequest;
+}
+
+mockOpenAIServer.post("/v1beta/interactions", async (c) => {
+	const apiKey = c.req.header("x-goog-api-key");
+	const body = await c.req.json();
+	lastGeminiTranscriptionRequest = { apiKey, url: c.req.url, body };
+	if (!apiKey) {
+		c.status(401);
+		return c.json({ error: { code: 401, message: "API key not valid" } });
+	}
+	return c.json({
+		id: "mock-interaction-id",
+		status: "completed",
+		model: body.model,
+		steps: [
+			{
+				type: "model_output",
+				content: [
+					{
+						type: "text",
+						text: "Hello world.",
+						annotations: [
+							{
+								type: "word_info",
+								text: "Hello",
+								speaker: "spk:0",
+								language_code: "en",
+								start_offset: "0.100s",
+								end_offset: "0.500s",
+							},
+							{
+								type: "word_info",
+								text: "world.",
+								speaker: "spk:1",
+								language_code: "en",
+								start_offset: "0.600s",
+								end_offset: "1.200s",
+							},
+						],
+					},
+				],
+			},
+		],
+		usage: {
+			total_input_tokens: 190,
+			input_tokens_by_modality: [
+				{ modality: "audio", tokens: 180 },
+				{ modality: "text", tokens: 10 },
+			],
+			total_output_tokens: 40,
+			total_tokens: 230,
+		},
+	});
+});
+
 // ElevenLabs text-to-speech: POST /v1/text-to-speech/{voice_id}?output_format=…
 // Returns the audio already encoded; the content type is derived from the
 // requested output_format query param.
@@ -2055,7 +2276,33 @@ mockOpenAIServer.post("/v1/inference/:owner/:model", async (c) => {
 	});
 });
 
-mockOpenAIServer.post("/v1/embeddings", async (c) => {
+// Cohere rerank: POST /v1/rerank returns ranked results and, for token-billed
+// models, the billed input tokens in meta.billed_units.
+mockOpenAIServer.post("/v1/rerank", async (c) => {
+	const body = await c.req.json();
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const combinedInput = [body.query, ...documents].join(" ");
+	return c.json({
+		id: "mock-cohere-rerank",
+		results: documents.map((text, index) => {
+			const penalty = index * 0.1;
+			return {
+				index,
+				relevance_score: 1 - penalty,
+				...(body.return_documents ? { document: { text } } : {}),
+			};
+		}),
+		meta: {
+			api_version: { version: "1" },
+			billed_units: { input_tokens: combinedInput.length },
+		},
+	});
+});
+
+const embeddingPaths = ["/v1/embeddings", "/openai/v1/embeddings"];
+mockOpenAIServer.on("POST", embeddingPaths, async (c) => {
 	const body = await c.req.json();
 	const inputs = Array.isArray(body.input) ? body.input : [body.input];
 	const combinedInput = inputs
@@ -2334,6 +2581,44 @@ async function handleGoogleGenerateContent(c: Context) {
 		body.generationConfig?.responseModalities ?? [];
 	if (responseModalities.includes("AUDIO")) {
 		lastGoogleSpeechPart = body.contents?.[0]?.parts?.[0];
+		const speechText = lastGoogleSpeechPart?.text;
+		if (speechText === "TRIGGER_NO_AUDIO") {
+			return c.json({ candidates: [{ finishReason: "STOP" }] });
+		}
+		if (speechText === "TRIGGER_SAFETY") {
+			return c.json({ promptFeedback: { blockReason: "SAFETY" } });
+		}
+		if (speechText === "TRIGGER_DELAYED_AUDIO") {
+			return new Response(
+				new ReadableStream({
+					async start(controller) {
+						const encoder = new TextEncoder();
+						controller.enqueue(encoder.encode(" "));
+						await delay(350);
+						controller.enqueue(
+							encoder.encode(
+								JSON.stringify({
+									candidates: [
+										{
+											content: {
+												parts: [
+													{
+														inlineData: { mimeType: "audio/pcm", data: "AAAA" },
+													},
+												],
+											},
+											finishReason: "STOP",
+										},
+									],
+								}),
+							),
+						);
+						controller.close();
+					},
+				}),
+				{ headers: { "Content-Type": "application/json" } },
+			);
+		}
 		// 8 samples of 16-bit silence as a deterministic PCM payload.
 		const pcm = Buffer.alloc(16);
 		// Gemini 3.8 TTS returns a complete WAV file for unary requests.

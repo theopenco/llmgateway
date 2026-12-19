@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Legal";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Terms & policies";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Legal",
-		title: "Legal & Policies",
-		subtitle:
-			"Terms of Use, Privacy Policy, sub-processors, and AI provider legal and compliance information.",
+	return socialCard({
+		eyebrow: "Legal center",
+		title: "Terms &",
+		accent: "policies",
+		art: "guides",
 	});
 }

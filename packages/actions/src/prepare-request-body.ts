@@ -54,6 +54,10 @@ import {
 	toAnthropicWebFetchTool,
 	usesAnthropicMessagesApi,
 } from "./anthropic-tool-search.js";
+import {
+	dropEmptyAssistantTurns,
+	isBlankContent,
+} from "./drop-empty-assistant-turns.js";
 import { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
@@ -152,8 +156,9 @@ export function hashPromptCacheKey(key: string): string {
  * prefixes sent without a key land on different backends and report
  * `cached_tokens: 0` every time (verified live), while the same requests with
  * a stable key hit the cache once warm. Callers rarely send the key, so
- * derive a stable per-conversation one from the conversation prefix — the
- * first messages of an agent session are identical across its turns.
+ * derive a stable per-conversation one from the conversation prefix: the
+ * leading system messages plus the first other message, which stay
+ * identical across an agent session's turns.
  */
 export function deriveConversationCacheKey(
 	messages: BaseMessage[],
@@ -161,13 +166,34 @@ export function deriveConversationCacheKey(
 	if (!messages.length) {
 		return undefined;
 	}
+	const firstTurn = messages.findIndex((m) => m.role !== "system");
 	const prefix = messages
-		.slice(0, 2)
+		.slice(0, firstTurn === -1 ? messages.length : firstTurn + 1)
 		.map((m) => ({ role: m.role, content: m.content }));
 	return createHash("sha256")
 		.update(JSON.stringify(prefix))
 		.digest("hex")
 		.slice(0, 32);
+}
+
+/**
+ * The upstream `prompt_cache_key`: the caller's key, then the caller's session
+ * id (both hashed), then — only when `conversation` is given, for providers
+ * that route cache lookups by the key — one derived from the conversation
+ * prefix.
+ */
+function resolveUpstreamPromptCacheKey(
+	promptCacheKey: string | undefined,
+	sessionId: string | undefined,
+	conversation?: BaseMessage[],
+): string | undefined {
+	if (promptCacheKey !== undefined) {
+		return hashPromptCacheKey(promptCacheKey);
+	}
+	if (sessionId !== undefined) {
+		return hashSessionCacheKey(sessionId);
+	}
+	return conversation ? deriveConversationCacheKey(conversation) : undefined;
 }
 
 /**
@@ -647,10 +673,31 @@ function convertOpenAISchemaToGoogle(
 		converted.required = schema.required;
 	}
 
+	// Google's Schema has no `const`: pin a primitive value as a single-member
+	// enum, as stripUnsupportedSchemaProperties does for tool parameters. An
+	// explicit `enum` wins, and a bare const takes its type from the value.
+	const pinned =
+		schema.enum === undefined &&
+		converted.anyOf === undefined &&
+		schema.const !== "" &&
+		(typeof schema.const === "string" ||
+			typeof schema.const === "number" ||
+			typeof schema.const === "boolean")
+			? schema.const
+			: undefined;
+	if (pinned !== undefined && !converted.type) {
+		converted.type =
+			typeof pinned === "number" && Number.isInteger(pinned)
+				? "INTEGER"
+				: (typeof pinned).toUpperCase();
+	}
+
 	// Google's Schema proto represents every enum member as a string, and
 	// Vertex rejects an enum on any non-STRING schema with a 400. Keep a
 	// numeric or boolean enum as a description hint so the type survives.
-	const normalizedEnum = normalizeGoogleSchemaEnum(schema.enum);
+	const normalizedEnum = normalizeGoogleSchemaEnum(
+		pinned === undefined ? schema.enum : [pinned],
+	);
 	if (normalizedEnum !== undefined) {
 		if (!converted.type || converted.type === "STRING") {
 			converted.enum = normalizedEnum;
@@ -2031,6 +2078,15 @@ export async function prepareRequestBody(
 		});
 		messages = unnamedToolCalls.messages;
 	}
+	const emptyAssistantTurns = dropEmptyAssistantTurns(messages);
+	if (emptyAssistantTurns.droppedTurns > 0) {
+		logger.debug("Dropping empty assistant turns from conversation history", {
+			usedProvider,
+			usedInternalModel,
+			droppedTurns: emptyAssistantTurns.droppedTurns,
+		});
+		messages = emptyAssistantTurns.messages;
+	}
 	// Check after dropping unnamed calls, so a marker on a dropped result does
 	// not count, and before provider transforms can strip a caller's markers.
 	const hasCacheMarker = (part: object) =>
@@ -2482,6 +2538,53 @@ export async function prepareRequestBody(
 		} as unknown as ProviderRequestBody;
 	}
 
+	// Meta's Images API (Muse Image 2). Reference images switch chat.ts to the
+	// JSON /v1/images/edits endpoint; Responses API mappings (Muse Image 1) are
+	// shaped in the switch below instead.
+	if (
+		imageGenerations &&
+		usedProvider === "meta" &&
+		providerMappingForOptions?.supportsResponsesApi !== true
+	) {
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+		const maxInputImages = providerMappingForOptions?.maxInputImages;
+		if (maxInputImages !== undefined && imageUrls.length > maxInputImages) {
+			throw new RequestError(
+				`${usedInternalModel} accepts at most ${maxInputImages} input images`,
+			);
+		}
+		// Meta downloads remote URLs itself and some hosts refuse it, so inline
+		// them through the SSRF-guarded fetch. Data URLs take the same path for
+		// its size limit.
+		const images = await Promise.all(
+			imageUrls.map(async (url) => {
+				const { data, mimeType } = await processImageUrl(
+					url,
+					isProd,
+					maxImageSizeMB,
+					userPlan,
+				);
+				return { image_url: `data:${mimeType};base64,${data}` };
+			}),
+		);
+		const outputFormat = image_config?.output_format;
+		// The gateway accepts 1024X1024 and 1024*1024; Meta takes only WxH.
+		const size = image_config?.image_size?.toLowerCase().replaceAll("*", "x");
+
+		return {
+			model: usedExternalId,
+			prompt,
+			...(images.length > 0 && { images }),
+			...(size && { size }),
+			...(image_config?.n && { n: image_config.n }),
+			...(outputFormat &&
+				["png", "jpeg", "jpg", "webp"].includes(outputFormat) && {
+					output_format: outputFormat,
+				}),
+			...(safety_identifier !== undefined && { safety_identifier }),
+		} as unknown as ProviderRequestBody;
+	}
+
 	// Handle Alibaba image generation models
 	if (imageGenerations && usedProvider === "alibaba") {
 		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
@@ -2618,7 +2721,7 @@ export async function prepareRequestBody(
 		}
 		const [width, height] = imageSize.split("x").map(Number);
 		// Recraft accepts neither num_images nor output_format.
-		const isRecraft = usedInternalModel === "recraft-v4.1-flash";
+		const isRecraft = usedInternalModel.startsWith("recraft-");
 		const outputFormat = image_config?.output_format;
 		return {
 			prompt,
@@ -3060,8 +3163,8 @@ export async function prepareRequestBody(
 	// above and Claude's Messages/Converse transforms below, which rebuild each
 	// message and replay the provider's own thinking blocks from it. An
 	// assistant message that carried only reasoning (no content/tool_calls — an
-	// incomplete prior turn replayed for the Responses API) becomes empty here,
-	// so drop it.
+	// incomplete prior turn replayed for the Responses API, or a signed turn
+	// with blank content) becomes empty here, so drop it.
 	const replaysAnthropicThinking =
 		(modelDef?.family === "anthropic" ||
 			resolvedProviderMapping?.reasoning === true) &&
@@ -3089,7 +3192,7 @@ export async function prepareRequestBody(
 		if (
 			reasoningDetails !== undefined &&
 			m.role === "assistant" &&
-			(m.content === null || m.content === undefined) &&
+			isBlankContent(m.content) &&
 			(!m.tool_calls || m.tool_calls.length === 0)
 		) {
 			return [];
@@ -3315,6 +3418,10 @@ export async function prepareRequestBody(
 							: "high"
 						: (reasoning_effort ?? defaultEffort);
 
+				const useModelDefaultEffort =
+					reasoning_effort === undefined &&
+					optionsProvider === "openai" &&
+					providerMappingForOptions?.reasoningEfforts?.includes("none");
 				const reasoningSummary =
 					providerMappingForOptions?.reasoningSummary ?? "detailed";
 				const reasoningSummaryField =
@@ -3334,7 +3441,9 @@ export async function prepareRequestBody(
 									...reasoningSummaryField,
 								}
 							: {
-									effort: responsesReasoningEffort,
+									...(!useModelDefaultEffort && {
+										effort: responsesReasoningEffort,
+									}),
 									...reasoningSummaryField,
 									// reasoning.context is only documented on OpenAI's
 									// Responses API surface; other providers reject
@@ -3405,16 +3514,13 @@ export async function prepareRequestBody(
 						usedProvider === "meta" ||
 						usedProvider === "meta-contributor")
 				) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined) ??
-						(usedProvider === "meta" || usedProvider === "meta-contributor"
-							? deriveConversationCacheKey(processedMessages)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+						usedProvider === "meta" || usedProvider === "meta-contributor"
+							? processedMessages
+							: undefined,
+					);
 					if (upstreamCacheKey !== undefined) {
 						responsesBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -3619,13 +3725,10 @@ export async function prepareRequestBody(
 				}
 
 				if (usedProvider === "openai" && allowProviderCacheWrites) {
-					const upstreamCacheKey =
-						(prompt_cache_key !== undefined
-							? hashPromptCacheKey(prompt_cache_key)
-							: undefined) ??
-						(session_id !== undefined
-							? hashSessionCacheKey(session_id)
-							: undefined);
+					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+						prompt_cache_key,
+						session_id,
+					);
 					if (upstreamCacheKey !== undefined) {
 						requestBody.prompt_cache_key = upstreamCacheKey;
 					}
@@ -5392,7 +5495,9 @@ export async function prepareRequestBody(
 						usedProvider === "google-vertex"
 					) {
 						requestBody.generationConfig.responseJsonSchema =
-							foldSingleMemberAllOf(response_format.json_schema.schema);
+							pinJsonSchemaConst(
+								foldSingleMemberAllOf(response_format.json_schema.schema),
+							);
 					} else {
 						requestBody.generationConfig.responseSchema =
 							convertOpenAISchemaToGoogle(response_format.json_schema.schema);
@@ -5523,6 +5628,19 @@ export async function prepareRequestBody(
 
 			if (usedExternalId.startsWith(`${usedProvider}/`)) {
 				requestBody.model = usedExternalId.substring(usedProvider.length + 1);
+			}
+
+			// Together routes requests sharing a `prompt_cache_key` to the same
+			// cluster, so later turns of a conversation reuse its prompt cache.
+			if (usedProvider === "together-ai" && allowProviderCacheWrites) {
+				const upstreamCacheKey = resolveUpstreamPromptCacheKey(
+					prompt_cache_key,
+					session_id,
+					processedMessages,
+				);
+				if (upstreamCacheKey !== undefined) {
+					requestBody.prompt_cache_key = upstreamCacheKey;
+				}
 			}
 
 			// Together rejects assistant tool_call messages whose content is null
@@ -5931,6 +6049,82 @@ function foldSingleMemberAllOf(schema: any): any {
 	}
 	return result;
 }
+
+function pinnableConstType(value: unknown): string | undefined {
+	if (typeof value === "string") {
+		return value === "" ? undefined : "string";
+	}
+	if (typeof value !== "number") {
+		return undefined;
+	}
+	if (!Number.isInteger(value)) {
+		return "number";
+	}
+	return Number.isSafeInteger(value) ? "integer" : undefined;
+}
+
+const JSON_SCHEMA_SUBSCHEMA_KEYS = [
+	"items",
+	"prefixItems",
+	"additionalProperties",
+	"anyOf",
+	"oneOf",
+	"allOf",
+] as const;
+
+const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
+	"properties",
+	"$defs",
+	"definitions",
+] as const;
+
+function pinJsonSchemaConst(schema: any): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => pinJsonSchemaConst(item));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = pinJsonSchemaConst(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [
+					name,
+					pinJsonSchemaConst(member),
+				]),
+			);
+		}
+	}
+	const constType = pinnableConstType(result.const);
+	const declaredTypes: unknown[] = [result.type ?? constType].flat();
+	if (
+		constType === undefined ||
+		result.enum !== undefined ||
+		result.$ref !== undefined ||
+		result.anyOf !== undefined ||
+		result.oneOf !== undefined ||
+		!(
+			declaredTypes.includes(constType) ||
+			(constType === "integer" && declaredTypes.includes("number"))
+		)
+	) {
+		return result;
+	}
+	const { const: pinned, ...rest } = result;
+	return {
+		...rest,
+		type: typeof rest.type === "string" ? rest.type : constType,
+		enum: [pinned],
+	};
+}
+
 export interface SvgImageOptions {
 	model: string;
 	reasoning?: {

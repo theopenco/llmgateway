@@ -43,6 +43,7 @@ import { summarizeZodIssues } from "@/lib/zod-issue-log.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { SHARED_SESSIONS_RESPONSE_HEADER } from "@llmgateway/shared/shared-sessions";
 
 import {
 	BackgroundResponseError,
@@ -96,6 +97,7 @@ import {
 	type StoredResponseError,
 	type StoredResponseStatus,
 } from "./tools/response-state.js";
+import { storedInput } from "./tools/stored-input.js";
 import { extractAdditionalTools } from "./tools/tool-registry.js";
 
 import type { ResponsesError } from "./tools/convert-streaming-to-responses.js";
@@ -175,7 +177,10 @@ function storedResponseData(
 ): StoredResponseData {
 	return {
 		id: responsesResponse.id,
-		input: inputItems,
+		input: storedInput(
+			inputItems,
+			responsesResponse.incomplete_details?.reason,
+		),
 		output: responsesResponse.output,
 		instructions: req.instructions,
 		model: responsesResponse.model,
@@ -906,7 +911,10 @@ responses.post("/", async (c) => {
 		throw error;
 	}
 
-	for (const name of PROMPT_RESPONSE_HEADERS) {
+	for (const name of [
+		...PROMPT_RESPONSE_HEADERS,
+		SHARED_SESSIONS_RESPONSE_HEADER,
+	]) {
 		const value = response.headers.get(name);
 		if (value) {
 			c.header(name, value);
@@ -1053,7 +1061,10 @@ responses.post("/", async (c) => {
 							logId,
 							{
 								id: logId,
-								input: inputItems,
+								input: storedInput(
+									inputItems,
+									completedResponse?.incomplete_details?.reason,
+								),
 								output,
 								instructions: req.instructions,
 								model: state.model,

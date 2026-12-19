@@ -203,6 +203,7 @@ type SerializedOrganizationBase = Omit<
 	// Admin-only content filter pin and enforcement override.
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 	// Admin-only provider/model access restriction.
 	| "providerAccessRestriction"
 	// Served by GET /orgs/{id}/compliance-alerts.
@@ -233,6 +234,8 @@ type SerializedOrganizationBase = Omit<
 	// Internal abuse-review state, surfaced in the admin dashboard only. The
 	// enforcement messages on top-up and inference already explain the block.
 	| "riskFlagged"
+	// Trust & safety state, admin dashboard only.
+	| "legalHoldUntil"
 	// GET /orgs returns the effective list instead.
 	| "enterpriseFeatures"
 > & {
@@ -292,7 +295,12 @@ export type SerializedOrganization = Omit<
 		Pick<SerializedOrganizationBase, keyof typeof organizationBillingFields>
 	>;
 
-export type SerializedProject = Omit<Project, "createdAt" | "updatedAt"> & {
+// `sharedSessions` is read and written through its own endpoints, so the
+// project responses do not declare it.
+export type SerializedProject = Omit<
+	Project,
+	"createdAt" | "updatedAt" | "sharedSessions"
+> & {
 	createdAt: string;
 	updatedAt: string;
 };

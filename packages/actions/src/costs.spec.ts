@@ -2439,6 +2439,44 @@ describe("calculateCosts", () => {
 		expect(large.imageOutputCost).toBeCloseTo(0.035);
 	});
 
+	it("bills Seedream 5.0 Pro per output image tier plus references after the first", async () => {
+		// $0.045 per image up to 2.61MP (1K, 1.5K), $0.09 above (2K);
+		// first reference image free, $0.003 each after.
+		const cost = (size: string | undefined, refs: number) =>
+			calculateCosts(
+				"seedream-5-0-pro",
+				"bytedance",
+				null,
+				0,
+				0,
+				null,
+				undefined,
+				null,
+				1,
+				size,
+				refs,
+			);
+
+		const at1k = await cost("1K", 0);
+		expect(at1k.imageOutputCost).toBeCloseTo(0.045);
+		expect(at1k.imageInputCost).toBeNull();
+		expect(at1k.totalCost).toBeCloseTo(0.045);
+
+		expect((await cost("1.5K", 0)).imageOutputCost).toBeCloseTo(0.045);
+		expect((await cost("2K", 0)).imageOutputCost).toBeCloseTo(0.09);
+		expect((await cost(undefined, 0)).imageOutputCost).toBeCloseTo(0.09);
+		expect((await cost("1024x1024", 0)).imageOutputCost).toBeCloseTo(0.045);
+		expect((await cost("2560x1440", 0)).imageOutputCost).toBeCloseTo(0.09);
+
+		const oneRef = await cost("1K", 1);
+		expect(oneRef.imageInputCost).toBeNull();
+		expect(oneRef.totalCost).toBeCloseTo(0.045);
+
+		const threeRefs = await cost("2K", 3);
+		expect(threeRefs.imageInputCost).toBeCloseTo(0.006);
+		expect(threeRefs.totalCost).toBeCloseTo(0.096);
+	});
+
 	it("falls back to the default perImagePrice tier for unknown or missing sizes", async () => {
 		// A raw pixel size that is not a tier key must not undercharge: it falls
 		// back to "default" ($0.075 for the pro model, the no-size 2K case).
@@ -2480,6 +2518,8 @@ describe("calculateCosts", () => {
 		["flux-3-klein", "1536x1024", 1, 0.011],
 		["z-image-turbo", "1024x1536", 1, 0.01],
 		["recraft-v4.1-flash", "2048x2048", 1, 0.007],
+		["recraft-v4.1-flash-v2", undefined, 1, 0.007],
+		["recraft-v4.1-flash-v2", "2048x2048", 1, 0.007],
 	] as const)(
 		"bills fal %s at %s per megapixel tier",
 		async (model, size, images, expected) => {
@@ -2563,6 +2603,28 @@ describe("calculateCosts", () => {
 		expect(result.imageOutputCost).toBeCloseTo(0.01);
 		expect(result.outputCost).toBeCloseTo(0.01);
 		expect(result.totalCost).toBeCloseTo(0.01);
+	});
+
+	it("bills Muse Image 2 per returned image at any size", async () => {
+		// Live usage for n=2 at 512x512; token counts are not billed.
+		const result = await calculateCosts(
+			"muse-image-2.0",
+			"meta",
+			null,
+			2982,
+			3009,
+			undefined,
+			undefined,
+			undefined,
+			2,
+			"2560x1440",
+			0,
+		);
+
+		expect(result.inputCost).toBe(0);
+		expect(result.imageOutputCost).toBeCloseTo(0.02);
+		expect(result.outputCost).toBeCloseTo(0.02);
+		expect(result.totalCost).toBeCloseTo(0.02);
 	});
 
 	it("bills perImagePrice even when prompt usage is absent or zero", async () => {

@@ -8,6 +8,8 @@ import { ProviderLogo } from "@/components/landing/provider-logo";
 import { usePostHog } from "@/lib/posthog";
 import { cn } from "@/lib/utils";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type dimensions from "@/lib/provider-logo-dimensions.json";
 import type { BundledLanguage } from "shiki";
 
@@ -506,7 +508,7 @@ empryo --headless --model llmgateway/${m} \\
 				],
 			},
 			{
-				label: "Cursor & others",
+				label: "Grok Build & others",
 				file: "mcp.json",
 				docs: `${DOCS}/developers/mcp`,
 				snippets: [
@@ -539,7 +541,7 @@ function agentPrompt(
 	const names: Record<string, string> = {
 		CLI: "the LLM Gateway CLI (@llmgateway/cli)",
 		"Any language": snippet.label,
-		"Cursor & others": "Cursor or another MCP client",
+		"Grok Build & others": "Grok Build or another MCP client",
 	};
 	const target =
 		names[variant.label] ??
@@ -561,7 +563,7 @@ function agentPrompt(
 		: variant.docs;
 	return `${task}
 
-LLM Gateway is an OpenAI-compatible gateway at ${API} that routes to 200+ models with one API key. Create a key at https://llmgateway.io/dashboard. ${key}
+LLM Gateway is an OpenAI-compatible gateway at ${API} that routes to ${MARKETING_STATS.models} models with one API key. Create a key at https://llmgateway.io/dashboard. ${key}
 
 Reference snippet:
 

@@ -320,7 +320,7 @@ export default function DevPlanSettings({
 								Automatic adds cache markers to reusable prompt prefixes and
 								forwards the ones your client sends. Client-managed only
 								forwards your client&apos;s markers, so tools that manage their
-								own caching (Claude Code, Cursor, Cline) keep working while
+								own caching (Claude Code, Grok Build, Cline) keep working while
 								requests without markers never pay for a write. Disabled strips
 								every marker. Cache writes cost 1.25× for 5 minutes or 2× for 1
 								hour, while cache reads cost 0.1×.

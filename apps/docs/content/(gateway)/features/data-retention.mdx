@@ -23,14 +23,10 @@ LLM Gateway supports two retention levels that can be configured per organizatio
 </Callout>
 
 <Callout type="warning">
-	**Retain All Data** is an [Enterprise](https://llmgateway.io/enterprise)
-	feature. New organizations default to Metadata Only and cannot enable Retain
-	All Data unless they are on Enterprise. Existing non-Enterprise organizations
-	that currently have Retain All Data enabled keep it until **November 8,
-	2026**, when the hosted platform (llmgateway.io) switches them to Metadata
-	Only automatically; they can switch to Metadata Only earlier themselves.
-	Self-hosted deployments are not switched automatically. Once off, Retain All
-	Data cannot be turned back on without Enterprise.
+	**Retain All Data** requires [Enterprise](https://llmgateway.io/enterprise).
+	The hosted transition for non-Enterprise organizations ended on November 8,
+	2026. Self-hosted deployments were not switched automatically. Once disabled,
+	full retention cannot be re-enabled without Enterprise.
 </Callout>
 
 <Callout type="warning">
@@ -85,7 +81,7 @@ Only organization **owners** can change the retention level — admins and proje
 
 ## Retention Periods
 
-Data is retained for 30 days for all users, regardless of plan. After the retention period expires, the stored payloads (prompts, completions, tool payloads, raw request and response bodies) are automatically cleared; request metadata used for analytics is kept. Payloads already stored by a non-Enterprise organization during the transition window follow the same 30-day period after it switches to Metadata Only.
+Full request and response payloads in activity logs are cleared after **30 days**. This includes prompts, completions, tool payloads, and raw request and response bodies. Request metadata used for analytics is kept. The same period applies to payloads stored before switching to Metadata Only.
 
 <Callout type="info">
 	The Responses API does not require data retention. Stored responses (used for
@@ -158,16 +154,40 @@ Data is retained for 30 days for all users, regardless of plan. After the retent
 	`zdr_storage_conflict`.
 </Callout>
 
+<Callout type="info">
+	[Shared sessions](/features/shared-sessions) (Enterprise, off by default) keep
+	what a developer asked a coding agent and the agent's final answers in the
+	same dedicated storage, for 1 to 30 days after a session's last request,
+	regardless of your organization's data retention policy, and are not billed as
+	data storage. While zero data retention is active nothing is stored, and the
+	EU endpoint never stores sessions.
+</Callout>
+
 ## Flagged Content
 
-The [gateway content filter](/resources/error-handling#gateway-content-filter) keeps an encrypted copy of requests its deciding classifier flags for abuse categories LLM Gateway chooses to review (for example child safety, sexual content, or cyber abuse), whether or not the request was blocked. This happens on every plan except Enterprise (unless the Enterprise agreement provides for it) and independently of the retention level, so it also applies to Metadata Only, DevPass, and chat organizations.
+The [gateway content filter](/resources/error-handling#gateway-content-filter) keeps an encrypted copy of requests its deciding classifier flags for abuse categories LLM Gateway chooses to review (for example child safety, sexual content, or cyber abuse), whether or not the request was blocked. A request with images is also kept when any classifier, including one that only runs alongside the deciding one, raises a minor signal (below). This happens on every plan except Enterprise (unless the Enterprise agreement provides for it) and independently of the retention level, so it also applies to Metadata Only, DevPass, and chat organizations.
 
-- **What is kept:** the request's messages and tool calls, and image URLs without credentials, query string, or fragment (plus a hash of the full URL). Inline images, audio, and files, including media blocks, data URLs, and long base64 data inside tool calls and results, are reduced to a SHA-256 hash, type, size, and file name; their bytes are never stored. Conversations over about 1 MB are trimmed, oldest messages first.
+- **What is kept:** the request's messages and tool calls, and image URLs without credentials, query string, or fragment (plus a hash of the full URL). Inline images, audio, and files, including media blocks, data URLs, and long base64 data inside tool calls and results, are reduced to a SHA-256 hash, type, size, and file name. Where LLM Gateway turns on image hashing (off by default), the newest eight images sent as message image parts, linked ones included (not images nested in tool calls), also get a [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq) perceptual hash, so known abusive images can be recognized later. An image that cannot be fetched or decoded keeps no PDQ hash, and one that cannot be fetched is not kept either. Under heavy load, image hashing (and, for a long enough backlog, image keeping) can be skipped; the request itself is still kept. Conversations over about 1 MB are trimmed, oldest messages first.
+- **Images on a minor signal:** where LLM Gateway turns on image keeping (off by default), when a request that contains images also raises a minor signal with any classifier (an OpenAI `sexual/minors` score at or above the configured threshold, a child-safety rule of the self-hosted classifier, or its minor flag together with a sexual rule), it is kept even if the deciding classifier did not flag it, and its newest images themselves are kept too, encrypted separately, up to 10 MB per request, unless a heavy backlog skips them. Otherwise image bytes are never stored.
 - **How long:** generally 90 days, then deleted automatically. A request reported to NCMEC is kept for one year after the report, as U.S. law requires. A copy can be kept longer where the law requires it or to investigate abuse; see Section 6 of the [Terms of Use](https://llmgateway.io/legal/terms).
 - **Who can see it:** only authorized LLM Gateway staff with full administrative access. Copies are encrypted at the application level, never appear in your request logs or exports, and every access is recorded in an internal audit log.
 - **Zero data retention:** while a [ZDR policy](/features/compliance) is active, only requests flagged for child safety are kept.
 
 Self-hosted deployments choose the preserved categories in the admin content filter settings, delete expired copies in the worker's retention loop whether or not `ENABLE_DATA_RETENTION_CLEANUP` is set, and can turn preservation off in the admin content filter settings.
+
+### Reporting abuse
+
+Anyone can report child safety concerns, other illegal content, fraud, or cyber abuse involving LLM Gateway on the [Report Abuse page](https://llmgateway.io/report-abuse), anonymously or with an email address for follow-up. Include the request's `x-request-id` header, the first characters of the API key, or the URL where the abuse appears if you have them, but never a full API key or the abusive material itself. Our trust and safety team reviews every report, child safety reports first.
+
+## Legal Holds
+
+When flagged content from an organization is reported to NCMEC, the organization is placed on a legal hold for one year from the report. LLM Gateway staff can extend a hold, but never shorten it. While a hold is in effect:
+
+- Retention cleanup skips the organization's request logs, flagged content, and Batch API files, so they are kept past their usual retention period.
+- The organization cannot be deleted, no member can delete their account, and Batch API files cannot be deleted. These requests are refused with a message to contact support.
+- Billing and transaction records are kept, as they always are.
+
+Once the hold ends, normal retention resumes and the held data is cleaned up on the next run.
 
 ## Accessing Stored Data
 

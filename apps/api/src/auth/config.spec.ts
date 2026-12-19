@@ -9,6 +9,7 @@ import { randomInt } from "@llmgateway/shared/random";
 
 import {
 	apiAuth,
+	hasNonStringBodyField,
 	isClientAuthError,
 	isClientJsonError,
 	redisClient,
@@ -570,6 +571,41 @@ describe("API auth hooks functionality", () => {
 		expect(user).not.toBeNull();
 		expect(user?.name).toBe("Alice Wonder");
 	});
+
+	test.each(["%E0%A4%A", "%00"])(
+		"should create default organization despite referral cookie %s",
+		async (referralCookie) => {
+			const email = `test-referral-cookie-${Date.now()}@example.com`;
+
+			await redisClient.flushdb();
+			const signUpResponse = await apiAuth.handler(
+				new Request("http://localhost:4002/auth/sign-up/email", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Cookie: `llmgateway_referral=${referralCookie}`,
+					},
+					body: JSON.stringify({
+						email,
+						password: "Password123!",
+						name: "Test User",
+					}),
+				}),
+			);
+
+			expect(signUpResponse.status).toBe(200);
+
+			const user = await db.query.user.findFirst({
+				where: { email: { eq: email } },
+			});
+			const userOrganization = await db.query.userOrganization.findFirst({
+				where: { userId: { eq: user!.id } },
+				with: { organization: true },
+			});
+
+			expect(userOrganization?.organization?.name).toBe("Default Organization");
+		},
+	);
 });
 
 describe("Auth rate limiting", () => {
@@ -821,6 +857,46 @@ describe("Auth rate limiting", () => {
 			expect(response.status).not.toBe(429);
 		}
 	});
+});
+
+describe("non-string email in auth request bodies", () => {
+	test("hasNonStringBodyField flags only present non-string values", () => {
+		expect(hasNonStringBodyField({ email: "a@b.co" }, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({}, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({ email: null }, ["email"])).toBe(false);
+		expect(hasNonStringBodyField(undefined, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({ email: ["a@b.co"] }, ["email"])).toBe(true);
+		expect(hasNonStringBodyField({ email: { a: 1 } }, ["email"])).toBe(true);
+		expect(hasNonStringBodyField({ domain: 42 }, ["email", "domain"])).toBe(
+			true,
+		);
+	});
+
+	test.each([
+		["/sign-in/email", { email: ["a@example.com"], password: "Password123!" }],
+		["/sign-in/email", { email: { $ne: "" }, password: "Password123!" }],
+		["/sign-up/email", { email: 123, password: "Password123!", name: "X" }],
+		["/sign-in/sso", { email: ["a@example.com"], callbackURL: "/" }],
+		["/sign-in/sso", { domain: ["example.com"], callbackURL: "/" }],
+	])(
+		"rejects %s with a non-string field as 400, not 500",
+		async (path, body) => {
+			const error = vi.spyOn(logger, "error");
+			try {
+				const response = await apiAuth.handler(
+					new Request(`http://localhost:4002/auth${path}`, {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify(body),
+					}),
+				);
+				expect(response.status).toBe(400);
+				expect(error).not.toHaveBeenCalled();
+			} finally {
+				error.mockRestore();
+			}
+		},
+	);
 });
 
 describe("Signup country blocking", () => {

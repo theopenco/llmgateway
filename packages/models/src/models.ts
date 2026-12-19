@@ -9,6 +9,7 @@ import { baiduModels } from "./models/baidu.js";
 import { blackForestLabsModels } from "./models/black-forest-labs.js";
 import { bytedanceModels } from "./models/bytedance.js";
 import { canopylabsModels } from "./models/canopylabs.js";
+import { cohereModels } from "./models/cohere.js";
 import { deepseekModels } from "./models/deepseek.js";
 import { elevenlabsModels } from "./models/elevenlabs.js";
 import { googleModels } from "./models/google.js";
@@ -373,11 +374,22 @@ export interface ProviderModelMapping {
 	 */
 	inputAudioHourPrice?: Price;
 	/**
+	 * Minimum audio duration in seconds a duration-billed transcription request
+	 * is charged for (e.g. Groq bills every request as at least 10 seconds).
+	 */
+	minBilledAudioSeconds?: number;
+	/**
 	 * Price per user text input item in USD. Used by realtime speech-to-speech
 	 * models that bill session time plus a flat fee for each text
 	 * message the caller adds to the conversation (e.g. xAI Grok Voice).
 	 */
 	inputTextItemPrice?: Price;
+	/**
+	 * Price per hour of standby time in USD, for realtime mappings billed on
+	 * session duration with a cheaper rate while inference is paused (OpenAI
+	 * GPT-Live). Active time bills at inputAudioHourPrice.
+	 */
+	standbyAudioHourPrice?: Price;
 	/**
 	 * Price per image output token in USD (for models with separate text/image output pricing)
 	 */
@@ -492,6 +504,11 @@ export interface ProviderModelMapping {
 	 */
 	perInputImagePrice?: Price;
 	/**
+	 * Input images per request billed at $0 before `perInputImagePrice`
+	 * applies (Seedream 5.0 Pro: the first reference image is free).
+	 */
+	freeInputImages?: number;
+	/**
 	 * Per-image prices by output pixel area, ascending, for providers that bill
 	 * by area band. Used when a `WIDTHxHEIGHT` size has no `perImagePrice` key.
 	 */
@@ -554,6 +571,7 @@ export interface ProviderModelMapping {
 	 * audio content.
 	 */
 	audio?: boolean;
+	videoInput?: boolean;
 	/**
 	 * Whether this specific model accepts document inputs (`file` content
 	 * blocks carrying PDF or text-family MIME types) for this provider. Used by
@@ -949,6 +967,13 @@ export interface ProviderModelMapping {
 	 */
 	realtime?: boolean;
 	/**
+	 * Wire protocol of a realtime mapping. "live" is OpenAI's Live API, served
+	 * by the gateway's /v1/live/sessions WebSocket instead of /v1/realtime and
+	 * billed on session duration (inputAudioHourPrice active,
+	 * standbyAudioHourPrice paused). Unset means the /v1/realtime protocol.
+	 */
+	realtimeProtocol?: "live";
+	/**
 	 * Whether this mapping can transcribe input audio for realtime sessions.
 	 * When true, the gateway's /v1/realtime proxy allows this mapping as the
 	 * `input_audio_transcription.model` of a realtime session and bills each
@@ -1219,4 +1244,5 @@ export const models = [
 	...ibmModels,
 	...reflectionModels,
 	...amazonModels,
+	...cohereModels,
 ] as const satisfies ModelDefinition[];

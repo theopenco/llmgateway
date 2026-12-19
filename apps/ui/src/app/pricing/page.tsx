@@ -7,65 +7,54 @@ import { PricingSummary } from "@/components/pricing/pricing-summary";
 import { PricingTable } from "@/components/pricing/pricing-table";
 import { JsonLd } from "@/components/seo/json-ld";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
 	title: "LLM API Pricing — Provider Rates, Free BYOK",
-	description:
-		"Pay per-token at provider rates with a flat 5% platform fee on credits — or free with your own keys (BYOK). Volume discounts and one bill across 40+ providers.",
+	description: `Pay provider rates. A ${MARKETING_STATS.platformFee} platform fee applies on credit purchases. Non-US card fees may apply. No platform fee on your own keys.`,
 	alternates: { canonical: "/pricing" },
 	openGraph: {
 		title: "LLM API Pricing — Provider Rates, Free BYOK",
-		description:
-			"Pay per-token at provider rates with a flat 5% platform fee on credits, or free with your own keys. One bill across 40+ LLM providers.",
+		description: `Pay provider rates. A ${MARKETING_STATS.platformFee} platform fee applies on credit purchases. Non-US card fees may apply. No platform fee on your own keys.`,
 		type: "website",
 		url: "https://llmgateway.io/pricing",
 	},
 	twitter: {
 		card: "summary_large_image",
 		title: "LLM API Pricing — Provider Rates, Free BYOK",
-		description:
-			"Pay per-token at provider rates with a flat 5% platform fee on credits, or free with your own keys. One bill across 40+ LLM providers.",
+		description: `Pay provider rates. A ${MARKETING_STATS.platformFee} platform fee applies on credit purchases. Non-US card fees may apply. No platform fee on your own keys.`,
 	},
 };
 
 const pricingSchema = {
 	"@context": "https://schema.org",
-	"@type": "Product",
+	"@type": "Service",
 	name: "LLM Gateway API",
-	description:
-		"Unified API for 200+ LLM models across 40+ providers. Pay per-token at provider rates with a flat 5% platform fee on credits, bring your own keys for free, or self-host under AGPLv3.",
+	description: `Unified API for ${MARKETING_STATS.models} models across ${MARKETING_STATS.providers} providers. Pay provider rates, bring your own keys, or self-host under AGPLv3.`,
 	brand: {
 		"@type": "Brand",
 		name: "LLM Gateway",
 	},
 	url: "https://llmgateway.io/pricing",
 	image: "https://llmgateway.io/pricing/opengraph-image",
-	offers: {
-		"@type": "AggregateOffer",
-		priceCurrency: "USD",
-		lowPrice: "0",
-		offerCount: 2,
-		offers: [
-			{
-				"@type": "Offer",
-				name: "Free",
-				price: "0",
-				priceCurrency: "USD",
-				description:
-					"Access all 200+ models with a flat 5% platform fee on credit purchases, or bring your own provider keys for free.",
-				url: "https://llmgateway.io/pricing",
-			},
-			{
-				"@type": "Offer",
-				name: "Enterprise",
-				priceCurrency: "USD",
-				description:
-					"Volume discounts, custom routing, full request and response retention for as long as you choose, and a 99.9% uptime SLA.",
-				url: "https://llmgateway.io/enterprise",
-			},
-		],
-	},
+	offers: [
+		{
+			"@type": "Offer",
+			name: "Free",
+			price: "0",
+			priceCurrency: "USD",
+			description: `No subscription. Credit purchases add a ${MARKETING_STATS.platformFee} platform fee. Direct top-ups with non-US cards add ${MARKETING_STATS.internationalCardFee}. Hosted Stripe Checkout does not add that card fee.`,
+			url: "https://llmgateway.io/pricing",
+		},
+		{
+			"@type": "Offer",
+			name: "Enterprise",
+			description: `Volume discounts, custom routing, optional payload storage at ${MARKETING_STATS.dataStoragePrice}, and a ${MARKETING_STATS.uptimeSla} uptime SLA.`,
+			url: "https://llmgateway.io/enterprise",
+		},
+	],
 };
 
 const breadcrumbSchema = {

@@ -2,7 +2,6 @@
 
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -14,6 +13,8 @@ import { AuthDialog } from "@/components/playground/auth-dialog";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useLiveOrganization } from "@/hooks/useOrganization";
 import {
 	useAudioHistory,
 	useSaveAudioHistory,
@@ -21,12 +22,12 @@ import {
 import { useUser } from "@/hooks/useUser";
 import { getModelAudioConfig } from "@/lib/audio-gen";
 import { initialAudioModels } from "@/lib/audio-models";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
-import { useApi } from "@/lib/fetch-client";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	AUDIO_MODEL_COOKIE,
@@ -36,6 +37,7 @@ import {
 import { shouldDisableFallback } from "@/lib/no-fallback";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { AudioFormat, AudioGalleryItem } from "@/lib/audio-gen";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
@@ -72,7 +74,7 @@ export default function AudioPageClient({
 	initialModelPreference,
 }: AudioPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
-	const api = useApi();
+
 	const posthog = usePostHog();
 	const pathname = usePathname();
 	const router = useRouter();
@@ -370,11 +372,8 @@ export default function AudioPageClient({
 	// In the Chat plan context the plan status endpoint is the source of truth
 	// for remaining credits; the org row passed from the server can be stale.
 	const isChatPlanContext = Boolean(selectedOrganization?.kind === "chat");
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: isChatPlanContext && !!user, staleTime: 30_000 },
+	const { data: chatPlanStatus } = useChatPlanStatus(
+		isChatPlanContext && !!user,
 	);
 	const chatPlanSubscribed = Boolean(
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
@@ -431,6 +430,7 @@ export default function AudioPageClient({
 			// Fire requests independently — each updates gallery as audio arrives.
 			const generationId = ++generationIdRef.current;
 			pendingRef.current = modelsToGenerate.length;
+			let delivered = 0;
 
 			for (const modelId of modelsToGenerate) {
 				const noFallback = shouldDisableFallback(modelId);
@@ -450,6 +450,7 @@ export default function AudioPageClient({
 							method: "POST",
 							headers: {
 								"Content-Type": "application/json",
+								...playgroundProjectHeaders(selectedProject?.id),
 								...(noFallback ? { "x-no-fallback": "true" } : {}),
 							},
 							body: JSON.stringify({
@@ -494,6 +495,7 @@ export default function AudioPageClient({
 								"The model did not generate any audio. Try a different model.",
 							);
 						}
+						delivered += 1;
 
 						setActiveItems((prev) =>
 							prev.map((item) => {
@@ -546,6 +548,10 @@ export default function AudioPageClient({
 							pendingRef.current--;
 							if (pendingRef.current === 0) {
 								setIsGenerating(false);
+								// Nothing came back: the prompt returns for an edit or retry.
+								if (delivered === 0) {
+									setPrompt((current) => current || currentPrompt);
+								}
 							}
 						}
 					}
@@ -564,6 +570,7 @@ export default function AudioPageClient({
 			instructions,
 			posthog,
 			selectedOrganization,
+			selectedProject?.id,
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],
@@ -656,15 +663,25 @@ export default function AudioPageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none"
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
-	const isLowCredits = selectedOrganization
+	const billingOrganization = useLiveOrganization(selectedOrganization);
+	const isLowCredits = billingOrganization
 		? isChatPlanContext
-			? chatPlanStatus !== undefined &&
+			? !!chatPlanStatus &&
 				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(selectedOrganization.credits) < 1
+			: Number(billingOrganization.credits) < 1
 		: false;
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	// With nothing left the plans replace the results, so a run would fail out
+	// of sight and take the prompt with it. A low balance can still pay.
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "audio"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -734,7 +751,7 @@ export default function AudioPageClient({
 						instructions={instructions}
 						setInstructions={setInstructions}
 						isGenerating={isGenerating}
-						onGenerate={generateAudio}
+						onGenerate={planExhausted ? explainPlanRequired : generateAudio}
 					/>
 					<div className="flex-1 overflow-y-auto p-4">
 						{showPlanUpsell ? (

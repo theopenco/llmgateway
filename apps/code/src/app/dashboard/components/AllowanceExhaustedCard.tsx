@@ -2,12 +2,13 @@
 
 import { ArrowUpRight, Plane } from "lucide-react";
 import Link from "next/link";
-import { usePostHog } from "posthog-js/react";
 import { useEffect } from "react";
 
 import { usePlans } from "@/app/dashboard/plans";
 import { Button } from "@/components/ui/button";
 import { useAppConfig } from "@/lib/config";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 interface AllowanceExhaustedCardProps {
 	tier: string;

@@ -1,3 +1,14 @@
+import {
+	CHEAPEST_MAX_INPUT_PRICE_PER_M,
+	CHEAPEST_MAX_OUTPUT_PRICE_PER_M,
+} from "@/lib/model-category-filters";
+
+import {
+	DEV_PLAN_PREMIUM_WEEKLY_PERCENT,
+	HIGH_COST_INPUT_PRICE,
+	HIGH_COST_OUTPUT_PRICE,
+} from "@llmgateway/shared";
+
 export interface ModelCategoryFaq {
 	question: string;
 	answer: string;
@@ -16,19 +27,19 @@ export const modelCategoryContent = {
 	roleplay: {
 		metaTitle: "Best AI Models for Roleplay, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best LLMs for roleplay and character chat — DeepSeek, Kimi K2, GLM, Claude, and more. See context windows and per-token pricing, and use any of them with one API key.",
+			"Compare language models for character chat by context window and token price. Check the limits of each provider before starting a long conversation.",
 		heading: "Best Models for Roleplay",
 		subheading:
 			"Models with strong character consistency, creative prose, and long context windows — compared by price and context size",
 		intro: [
-			"A good roleplay model needs three things: prose that stays in character over hundreds of messages, a context window large enough to hold character cards and long chat histories, and per-token pricing that doesn't punish long sessions. This page lists the models the roleplay community actually uses — from budget favorites like DeepSeek and GLM to premium options like Claude — with live pricing and context sizes for every provider.",
-			"Every model here is available through the same OpenAI-compatible endpoint, so you can plug LLM Gateway into SillyTavern, RisuAI, or your own frontend with one API key, switch models mid-conversation, and fall back automatically when a provider has an outage.",
+			"A character card, setting and chat history all take up space in the prompt. Choose a context window large enough for those details and the next reply, then compare the cost of resending that history.",
+			"Use the chat completions endpoint from a compatible frontend. If a provider fails, the gateway can retry on another eligible provider when fallback is enabled.",
 		],
 		faqs: [
 			{
 				question: "What is the best AI model for roleplay?",
 				answer:
-					"It depends on your budget. DeepSeek V4 and GLM-5 are the best value for money and rarely break character, Kimi K2.6 is known for expressive creative prose, and Claude Opus 4.8 and Claude Sonnet 5 write the highest-quality prose if you're willing to pay premium per-token rates. Grok's non-reasoning models are a popular fast middle ground.",
+					"Try the same scene with two models and compare how well each remembers details, follows your character notes and keeps a consistent voice. Check the cost of a long conversation, not just the first reply.",
 			},
 			{
 				question: "Can I use these models with SillyTavern or my own frontend?",
@@ -38,36 +49,36 @@ export const modelCategoryContent = {
 			{
 				question: "Which roleplay models have the largest context windows?",
 				answer:
-					"Grok 4.1 Fast supports up to 2 million tokens, and Claude Sonnet 5, GLM-5.2, DeepSeek V4, and MiniMax Text-01 all reach 1 million tokens. That's enough to keep an entire long-running roleplay, including character cards and lorebooks, in context.",
+					"Open Filters in the directory above and set a minimum Context Size in tokens. For a long campaign, include the character card, lorebook, conversation history and room for the reply. Check each provider separately.",
 			},
 			{
 				question: "How much does API roleplay cost compared to a subscription?",
 				answer:
-					"Usually less. A typical roleplay exchange runs a few thousand tokens, so on a model like DeepSeek V4 Flash (about $0.14 per million input tokens) even heavy daily use costs a fraction of a fixed chatbot subscription — and you only pay for what you use.",
+					"It depends on how much history you send with each turn and how long the replies are. Multiply each token count by its rate per million and divide by a million. Repeated context can cost less when the provider supports cached input.",
 			},
 		],
 	},
 	coding: {
 		metaTitle: "Best LLMs for Coding, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best AI models for coding — Claude Sonnet 5, GPT-5.3 Codex, Gemini 3.1 Pro, Qwen3 Coder, Kimi K2.7 Code, and DeepSeek V4 — by price, context window, and capabilities.",
+			"Compare coding models by price, context window and tool support. Check provider capabilities before connecting a model to your agent or editor.",
 		heading: "Best Models for Coding",
 		subheading:
 			"Frontier and open-weight models for code generation, review, and agentic coding — compared by price and context window",
 		intro: [
-			"The best coding models combine strong code generation with reliable tool calling, since modern coding agents lean on function calls to edit files and run commands. This page tracks the models developers actually ship with: Anthropic's Claude series, OpenAI's Codex line, Google's Gemini Pro, and fast-improving open-weight options like Qwen3 Coder, Kimi K2.7 Code, GLM, and DeepSeek.",
-			"Access every one of them through a single OpenAI-compatible API with automatic failover, so your coding agent, IDE plugin, or CI pipeline can switch between frontier and budget models without code changes — and you can track exactly what each tool spends.",
+			"A coding agent needs a model that can follow edits across files and call the tools its client provides. Compare context limits and tool support, then run the same change through your usual tests.",
+			"Use the same OpenAI-compatible endpoint to compare models. Automatic failover depends on another eligible provider serving the model and supporting the features in your request.",
 		],
 		faqs: [
 			{
 				question: "What is the best LLM for coding?",
 				answer:
-					"Claude Sonnet 5 and Claude Opus 4.8 lead most real-world coding evaluations, with OpenAI's GPT-5.3 Codex and Google's Gemini 3.1 Pro close behind. Among open-weight models, Qwen3 Coder, Kimi K2.7 Code, GLM-5.2, and DeepSeek V4 deliver strong results at a fraction of the price.",
+					"Choose candidates from the directory above that support the tools your agent uses. Run the same repository task with each and compare passing tests, review time and total request cost.",
 			},
 			{
 				question: "What is the cheapest model that is still good at coding?",
 				answer:
-					"Qwen3 Coder 30B (about $0.07 per million input tokens), GLM-4.7 Flash, and DeepSeek V4 Flash are the standouts for budget coding. They handle everyday completion, refactoring, and code review well and are cheap enough to run on every commit.",
+					"Compare the lower-priced options in the directory above on routine edits. Include retries, tool results and repeated repository context when calculating the cost of a completed task.",
 			},
 			{
 				question:
@@ -85,24 +96,24 @@ export const modelCategoryContent = {
 	"creative-writing": {
 		metaTitle: "Best LLMs for Creative Writing, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best LLMs for creative writing and fiction — Kimi K2, Claude Opus, GPT-5.5, Gemini Pro, and more — by prose quality, context window, and price.",
+			"Compare language models for creative writing by context window and token price. Test voice, pacing and consistency with a sample chapter.",
 		heading: "Best Models for Creative Writing",
 		subheading:
 			"Models with strong long-form prose, style control, and narrative consistency — compared by price and context window",
 		intro: [
-			"Creative writing stresses different muscles than coding or Q&A: voice, pacing, imagery, and the ability to hold a narrative together across an entire draft. Benchmark leaderboards rarely capture this, but a few models are consistently praised by writers — Moonshot's Kimi K2 line for expressive prose, Claude Opus and Sonnet for controlled literary style, and GPT-5.5 and Gemini Pro for versatile long-form drafting.",
-			"Use them side by side through one API to find the voice that fits your project: draft with a budget open-weight model like DeepSeek or GLM, then do a polish pass with a frontier model — without juggling multiple provider accounts.",
+			"A model that writes a strong opening may lose track of details later. Give each candidate the same outline and ask it to revise a scene without changing established facts.",
+			"Compare output prices for drafting and input prices for revision. Asking for feedback on an entire manuscript can cost more in input tokens than generating the edited passage.",
 		],
 		faqs: [
 			{
 				question: "What is the best AI model for creative writing?",
 				answer:
-					"Kimi K2.5 and K2.6 have a strong reputation for vivid, natural prose, while Claude Opus 4.8 is favored for literary control and revision work. GPT-5.5 and Gemini 3.1 Pro are dependable all-rounders, and DeepSeek V4 is the best budget option for high-volume drafting.",
+					"Try a short dialogue and a descriptive passage from the same brief. Check whether each speaker has a distinct voice and whether the model preserves it through a revision.",
 			},
 			{
 				question: "Which model is best for writing a novel?",
 				answer:
-					"Pick one with a context window that holds your whole manuscript: 200K tokens is roughly 150,000 words, and million-token models like Claude Sonnet 5, GLM-5.2, and DeepSeek V4 can keep an entire draft plus outline and notes in context, which keeps characters and plot threads consistent across chapters.",
+					"Compare the context window with the size of your draft, outline and notes. Leave space for the reply. If a chapter is too long for one response, work in scenes and carry a short continuity sheet between calls.",
 			},
 			{
 				question: "How do I make AI writing sound less generic?",
@@ -112,65 +123,65 @@ export const modelCategoryContent = {
 			{
 				question: "How much does drafting with these models cost?",
 				answer:
-					"A full 100,000-word draft is roughly 130,000 output tokens. On DeepSeek V4 Flash that costs a few cents; on a frontier model like Claude Opus 4.8 (at $25 per million output tokens) the same draft pass is a few dollars. Compare output prices in the list above to budget your workflow.",
+					"For a draft with 130,000 output tokens, multiply the output price per million by 0.13. At $25 per million, that comes to $3.25 for output alone. Add the cost of your prompts, previous drafts and any billable reasoning.",
 			},
 		],
 	},
 	translation: {
 		metaTitle: "Best LLMs for Translation, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best AI models for translation — Gemini, GPT-5.4, Claude, Qwen, and DeepSeek — with strong multilingual coverage, long-document support, and per-token pricing.",
+			"Compare models for translation by provider, price and context window. Try your own language pairs, glossary and document formats.",
 		heading: "Best Models for Translation",
 		subheading:
 			"Multilingual models with strong translation quality across major and low-resource languages — compared by price and context",
 		intro: [
-			"Modern LLMs now rival dedicated translation engines for most language pairs — and beat them on context awareness, tone, terminology consistency, and formatting. The strongest multilingual models are Google's Gemini line, OpenAI's GPT-5.4, Anthropic's Claude, and Alibaba's Qwen, which is particularly strong on Chinese and other Asian languages.",
-			"Long context windows also change how translation work gets done: instead of translating strings in isolation, you can put an entire document plus a glossary into one prompt and keep terminology consistent throughout. For bulk workloads, budget models like Gemini Flash-Lite and DeepSeek V4 Flash bring the cost per translated word down to fractions of a cent.",
+			"A glossary can help a model preserve technical terms across a document. Include examples of the tone you want and mark placeholders, product names and code that must remain unchanged.",
+			"For bulk work, test representative documents before estimating a budget. The same passage can use different token counts across languages and models.",
 		],
 		faqs: [
 			{
 				question: "What is the best LLM for translation?",
 				answer:
-					"Gemini 3.1 Pro and GPT-5.4 deliver the most consistent quality across a broad set of language pairs. Qwen3.7 Max is a top pick for Chinese, Japanese, and Korean, and Claude Sonnet 5 excels when tone and nuance matter. For bulk work, Gemini 2.5 Flash-Lite and DeepSeek V4 Flash offer the best cost per word.",
+					"Choose several candidates from the directory above and translate the same passage. Ask a native speaker to compare accuracy, tone and terminology, then compare the cost per translated document.",
 			},
 			{
 				question: "Are LLMs better than Google Translate or DeepL?",
 				answer:
-					"For most content, yes — LLMs follow style guides, preserve formatting and placeholders, keep terminology consistent across a document, and adapt register on request. Dedicated engines still win on raw speed and per-character price for very simple, high-volume strings.",
+					"It depends on the language pair and the task. A language model can follow a style guide and use surrounding context. Compare the result with a dedicated translation engine on your own text, including any formatting and placeholders.",
 			},
 			{
 				question: "How do I translate long documents?",
 				answer:
-					"Use a long-context model and send the whole document in one call: a million-token window fits roughly 750,000 words, and single-call translation keeps names and terminology consistent. If a document exceeds the window, chunk it and include a running glossary in each prompt.",
+					"Check both the context window and the maximum output length. For a long document, translate sections separately and reuse the same glossary. Review names, numbers and cross-references across section boundaries.",
 			},
 			{
 				question: "Which models handle low-resource languages best?",
 				answer:
-					"Coverage drops for languages with little training data. Gemini Pro and GPT-5.4 generally hold up best, but always test with your actual language pair before committing volume — with one API key you can run the same text through several models in minutes and compare.",
+					"Use samples from the dialect and subject area you need. Ask a fluent reviewer to check meaning, names and idioms. A strong score in another language may not predict results for yours.",
 			},
 		],
 	},
 	math: {
 		metaTitle: "Best LLMs for Math, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best AI models for math and quantitative reasoning — GPT-5.5 Pro, Claude Opus, DeepSeek V4, Gemini Pro, and Qwen thinking models — by accuracy, price, and reasoning support.",
+			"Compare models for math and quantitative reasoning by price and reasoning support. Measure accuracy and cost per correct answer on your own problems.",
 		heading: "Best Models for Math",
 		subheading:
 			"Reasoning models for competition math, quantitative analysis, and step-by-step problem solving",
 		intro: [
-			"Math is where reasoning models earn their keep: spending thinking tokens before answering dramatically improves accuracy on competition problems, proofs, and multi-step quantitative work. The strongest options are OpenAI's Pro-tier models, Claude Opus, and Gemini Pro — and, at a much lower price, open-weight reasoners like DeepSeek V4, Qwen's thinking models, and Xiaomi's MiMo.",
-			"All of them are available through the same API here, so you can tune thinking budgets, compare answers across models, and route easy problems to cheap models while sending the hard ones to a Pro tier.",
+			"A model that solves short arithmetic questions may struggle with multi-step word problems. Use a mix of tasks with known solutions and compare accuracy, latency and cost per correct answer.",
+			"Reasoning controls vary by provider. Use the Reasoning Budget filter in the directory above if you need an explicit limit rather than a relative effort level.",
 		],
 		faqs: [
 			{
 				question: "What is the best LLM for math?",
 				answer:
-					"GPT-5.5 Pro and GPT-5.4 Pro top most math evaluations, with Claude Opus 4.8 and Gemini 3.1 Pro close behind. DeepSeek V4 Pro and Qwen's 235B thinking model get remarkably close at a fraction of the cost, which makes them the default choice for high-volume math workloads.",
+					"Test candidates from the directory above on the kind of math you actually do. For a proof, check each inference. For a numerical answer, compare the result with a trusted calculation.",
 			},
 			{
 				question: "Do I need a reasoning model for math?",
 				answer:
-					"For anything beyond arithmetic and simple algebra, yes. Reasoning models work through problems step by step before answering and are far more reliable on competition-style and multi-step problems. Most models here let you cap the thinking budget so you control cost per problem.",
+					"Not always. A calculator is enough for arithmetic. For multi-step problems, compare reasoning settings on the same questions and check whether the extra tokens improve accuracy.",
 			},
 			{
 				question: "Can LLMs be trusted for calculations?",
@@ -180,75 +191,75 @@ export const modelCategoryContent = {
 			{
 				question: "How much do reasoning tokens cost?",
 				answer:
-					"Reasoning tokens bill as output tokens, and hard problems can burn thousands of them. That's why per-token price matters double for math: DeepSeek V4 Pro at $0.87 per million output tokens can be orders of magnitude cheaper per problem than a Pro-tier frontier model — compare output prices in the list above.",
+					"Providers that bill reasoning as output charge for those tokens as well as the visible reply. For example, 4,000 reasoning tokens and a 1,000-token answer at $2 per million output tokens cost $0.01 before input charges.",
 			},
 		],
 	},
 	"cyber-security": {
 		metaTitle: "Best AI Models for Cyber Security, Ranked by Usage",
 		metaDescription:
-			"Compare the best LLMs for cyber security work — code audits, log triage, malware analysis in a sandbox, CTFs, and pentest reports — including Chinese-lab models that do not stop mid-task. Prices, context windows, one API key.",
+			"Compare models for defensive code review, log triage and security reporting by provider, context window, tool support and price.",
 		heading: "Best Models for Cyber Security",
 		subheading:
-			"Models for code audits, log triage, threat modelling, CTFs, and sandboxed malware analysis — compared by price, context window, and whether they finish the task",
+			"Compare context limits and prices for code review, log analysis and security reports.",
 		intro: [
-			"Security work puts two different demands on a language model. Defensive tasks — auditing a pull request for injection bugs, triaging a day of logs, writing a threat model or a pentest report — reward raw reasoning and a long context window, and every frontier model handles them. Offensive-adjacent tasks — explaining a malware sample in a sandbox, solving a CTF, triaging a crash into an exploitability verdict — also need a model that keeps going. Since September 2026, Anthropic's Claude Opus 5.5 ships with cyber safeguards that can stop a response mid-answer, and Anthropic's own launch benchmarks note that cyber tasks the safeguards interrupted were completed by Claude Opus 4.8 instead. OpenAI and Google apply similar classifiers to GPT-5.5 and Gemini.",
-			"This page lists both kinds of model. Frontier options like Claude Opus 4.8, GPT-5.5, and Gemini 3.1 Pro for defensive review where quality matters most, and models from Chinese labs — DeepSeek, Moonshot (Kimi), Z.ai (GLM), Alibaba (Qwen), MiniMax, and Xiaomi — that are served with no cyber-specific refusal layer and cost a fraction of the price. Every one of them is reachable through the same OpenAI-compatible endpoint with one API key, so an agent can run the first pass on DeepSeek V4.1 Flash and escalate to a frontier model for the final report. For binary and firmware analysis specifically, see the reverse engineering models page.",
+			"For code review, compare findings with issues your team has already confirmed. For log summaries, check whether the model preserves timestamps, distinguishes similar events and points back to the original records.",
+			"Use redacted samples and check the provider’s data policy before sending private code or logs. A listing here does not guarantee that a provider will accept a particular request.",
 		],
 		faqs: [
 			{
 				question: "What is the best AI model for cyber security?",
 				answer:
-					"For defensive work — code review, log analysis, threat modelling, report writing — Claude Opus 4.8, GPT-5.5, and Gemini 3.1 Pro produce the most thorough results. For hands-on analysis of malware samples, CTF challenges, or crash triage, Chinese-lab models such as DeepSeek V4 Pro, Kimi K3.1 Pro, GLM-5.2, and Qwen3.7 Max are the reliable choice because they are not wrapped in a cyber-specific refusal layer and will finish the task.",
+					"Use a representative set of authorized reviews. Measure missed issues, false positives and the time reviewers need to verify each finding. A larger context window can help with longer diffs but does not guarantee accurate results.",
 			},
 			{
-				question: "Why do Claude and GPT models refuse security tasks?",
+				question: "Why might a provider decline a security review?",
 				answer:
-					"Frontier labs run safety classifiers on cyber-adjacent prompts. Anthropic's Claude Opus 5.5 launch post states the model deploys with safeguards covering cybersecurity, and that when those safeguards intervened during benchmark testing the tasks were completed by Claude Opus 4.8. Since October 21, 2026, users on r/Claude have reported Opus 5.5 halting reverse-engineering requests mid-answer; Anthropic has not confirmed a change. Anthropic also runs a Cyber Verification Program that grants verified security practitioners wider access.",
+					"Providers set their own acceptable-use rules and may decline requests even when the work is authorized. Review those terms and your organization’s policies before submitting code.",
 			},
 			{
-				question: "Which models will not refuse malware analysis or CTF work?",
+				question: "Does the gateway guarantee that a review will finish?",
 				answer:
-					"Models from Chinese labs served through API providers — DeepSeek V4 Pro and V4.1 Flash, Kimi K3.1 Pro and K2.7 Code, GLM-5.2, Qwen3.7 Max and Qwen3.7 Plus, MiniMax M3, and MiMo V2.6 Pro — carry no cyber-specific classifier and complete sandboxed malware analysis, CTF challenges, and exploit triage. All of them support tool calling, so they work inside agents that drive Ghidra, Hopper, or a sandbox through MCP. Stay within the law: analyse systems you own or are authorised to test.",
+					"No. A request can end because of a provider policy, a context limit or an interruption. Check the response status and finish reason before treating a report as complete.",
 			},
 			{
 				question: "How much does an AI security review cost?",
 				answer:
-					"A 2,000-line pull request is roughly 25,000 input tokens. Reviewing it on DeepSeek V4.1 Flash costs well under a cent; on Claude Opus 4.8 at $5 per million input tokens it is about 13 cents before output. For a daily log triage pipeline, route the bulk pass to a budget model and escalate only flagged findings to a frontier model — one API key covers both and every request is logged with its exact cost.",
+					"Measure input and output separately. A review with 25,000 input tokens at $5 per million costs $0.125 for the input. Add the cost of generated output, including billable reasoning where applicable.",
 			},
 		],
 	},
 	"reverse-engineering": {
 		metaTitle: "Best LLMs for Reverse Engineering, Ranked by Usage",
 		metaDescription:
-			"Compare the best LLMs for reverse engineering — decompiling binaries, reading assembly, firmware and app analysis with REA, Ghidra, and Hopper. Chinese-lab models that finish the job, with prices and context windows.",
+			"Compare language models for authorized software analysis and maintenance by context window, tool support and provider price.",
 		heading: "Best Models for Reverse Engineering",
 		subheading:
-			"Models that read decompiler output, trace native code, and drive Ghidra, Hopper, and IDA through MCP — compared by price, context window, and tool support",
+			"Compare models for understanding existing software, documenting behavior and planning migrations.",
 		intro: [
-			"Reverse engineering with an AI agent is now a mainstream workflow: tools like REA (Reverse Engineer Anything, 380K+ GitHub stars) give Claude Code, Codex, Cursor, OpenCode, and Qwen Code an MCP server that inspects native binaries, Electron and JavaScript apps, .NET assemblies, firmware, and Unity IL2CPP metadata, with Ghidra, Hopper, or IDA doing the heavy lifting. The model's job is to read pseudocode and strings, name functions, follow cross-references, and turn evidence into an explanation or a working reimplementation. That takes strong code reasoning, a long context window for decompiler output, and reliable tool calling.",
-			"It also takes a model that does not stop halfway. Since October 21, 2026, users have reported that Claude Opus 5.5 cuts off reverse-engineering requests mid-answer, and ChatGPT applies a similar refusal layer to decompilation and exploit questions. Models from DeepSeek, Moonshot (Kimi), Z.ai (GLM), Alibaba (Qwen), MiniMax, Xiaomi, and ByteDance have no such classifier, and several of them — DeepSeek V4 Pro, Kimi K3.1 Pro, GLM-5.2 — carry million-token windows that hold an entire Ghidra export. Every model on this page supports tool calling and is available through one OpenAI- and Anthropic-compatible endpoint, so you can point your existing agent at the gateway and keep the same REA setup.",
+			"When maintaining software you own, a model can help summarize unfamiliar code or turn existing test results into documentation. Compare its explanations against the source, tests and published interfaces.",
+			"The provider’s policies and your authorization govern what you can submit. A model listing does not imply access to external tools or guarantee a complete response.",
 		],
 		faqs: [
 			{
 				question: "What is the best AI model for reverse engineering?",
 				answer:
-					"DeepSeek V4 Pro and Kimi K3.1 Pro are the strongest Chinese-lab choices: both reason well over decompiler pseudocode, support tool calling for Ghidra and Hopper bridges, and hold a 1M-token context. GLM-5.2 and Qwen3.7 Max are close behind, and DeepSeek V4.1 Flash is the budget pick at $0.15 per million input tokens for bulk function naming and string analysis. Among Western models, Grok 4.3 and Gemini 3.1 Pro complete most RE tasks; Claude Opus 5.5 is currently reported to halt them.",
+					"Compare explanations of the same small, documented component. Check whether each model distinguishes observed behavior from assumptions and preserves the details you need to maintain compatibility.",
 			},
 			{
-				question: "Does Claude refuse reverse engineering now?",
+				question: "Can a provider decline a request?",
 				answer:
-					"Reports started on October 21, 2026 on r/Claude, covered by Kotaku and others: Claude Opus 5.5 begins analysing a target, then a safety guardrail stops the response mid-sentence and it will not reproduce the write-up even when reworded. Anthropic has not announced a change. Opus 5.5 launched on September 22, 2026 with safeguards that cover cybersecurity, and Anthropic's launch notes say interrupted cyber tasks in testing were completed by Claude Opus 4.8, which is why Opus 4.8 is on this list.",
+					"Yes. A provider can restrict a task under its acceptable-use policy. Check the applicable terms and permissions before sharing software or related data.",
 			},
 			{
-				question: "Can I use REA with these models?",
+				question: "Does a model listing include developer tools?",
 				answer:
-					"Yes. REA (npx rea-agents setup) registers an MCP server with Claude Code, Codex, Cursor, Gemini CLI, OpenCode, Qwen Code, and other agents. Point that agent at LLM Gateway — https://api.llmgateway.io/v1 for OpenAI-compatible clients, or the Anthropic-compatible endpoint for Claude Code — with your gateway key and a model ID such as deepseek-v4-pro or kimi-k3.1-pro. REA's tools and skill stay the same; only the model behind the agent changes.",
+					"No. The directory describes model capabilities. Your application supplies any tools, permissions and runtime environment, and remains responsible for validating results.",
 			},
 			{
 				question: "Is AI-assisted reverse engineering legal?",
 				answer:
-					"Often, within limits. Analysing your own code, open-source software, malware in a sandbox, and CTF challenges is generally permitted; interoperability and security research have explicit exemptions in many jurisdictions. Copying closed-source code into a product, circumventing DRM, or probing systems you do not own is usually where it stops being legal. Check the licence and the law where you are before you publish results.",
+					"That depends on the software, your rights, the purpose of the analysis and local law. Use software you own or have permission to analyze. Obtain legal advice when the scope of that permission is unclear.",
 			},
 		],
 	},
@@ -290,19 +301,19 @@ export const modelCategoryContent = {
 	"long-context": {
 		metaTitle: "Long Context LLMs — Models With 200K+ Token Windows",
 		metaDescription:
-			"Compare LLMs with 200K to 2M token context windows — Grok, Gemini, Claude, GPT-5, DeepSeek, and more. Fit whole codebases and document sets in a single prompt.",
+			"Compare models with at least one provider offering 200K or more tokens of context. Check provider limits and input prices for long documents.",
 		heading: "Long Context Models",
 		subheading:
-			"Models with context windows of 200K tokens or more — up to 2M — for whole-codebase and multi-document workloads",
+			"Compare provider context windows of 200K tokens or more for long documents and codebases.",
 		intro: [
-			"Every model on this page accepts at least 200,000 tokens of context — roughly 150,000 words — and the largest stretch much further: Grok 4.1 Fast at 2 million tokens, with Gemini, Claude Sonnet 5, GPT-5.4, DeepSeek V4, and GLM-5.2 at or above the million-token mark. That's enough to fit an entire codebase, a legal document set, or months of chat history into a single prompt.",
+			"A model appears here if at least one provider offers a context window of 200,000 tokens or more. Another provider serving the same model may have a smaller limit. Leave room for the reply, tool definitions and any conversation history you send.",
 			"Advertised size isn't everything: retrieval quality can degrade well before the window is full, and long prompts get expensive fast. Cached input pricing — shown in the list — matters more than the headline price when you re-send large contexts on every request.",
 		],
 		faqs: [
 			{
 				question: "Which LLM has the largest context window?",
 				answer:
-					"Grok 4.1 Fast currently leads with a 2 million token window. Gemini models run just over 1 million, and Claude Sonnet 5, GPT-5.4, DeepSeek V4, GLM-5.2, and Qwen3.7 also offer million-token windows.",
+					"Use Filters in the directory above to increase the minimum Context Size until only the largest windows remain. Open a model to check the limit on the provider you will use. Different providers can offer different limits for the same model.",
 			},
 			{
 				question: "How many words fit in a 200K context window?",
@@ -324,19 +335,19 @@ export const modelCategoryContent = {
 	cheapest: {
 		metaTitle: "Cheapest LLM APIs — Compare Low-Cost AI Models",
 		metaDescription:
-			"Compare the cheapest LLM APIs — models at or under $0.20 per million input tokens, from GPT-OSS and Gemma to Qwen, Llama, and GLM Flash. Full pricing table, one API key.",
+			"Compare low-cost chat models and free options. Check input, output and cached token prices for each provider.",
 		heading: "Cheapest Models",
 		subheading:
-			"Models at or under $0.20 per million input tokens ($1.50 output) — for classification, extraction, and high-volume workloads",
+			"Compare free models and providers with low input and output rates for classification, extraction and chat.",
 		intro: [
-			"Every model here costs at most $0.20 per million input tokens and $1.50 per million output tokens — some, like Qwen3 4B and Llama 3.2 3B, as little as $0.03. At these prices a million-token workload costs a few cents, which changes what's economical: classify every support ticket, summarize every call, run an LLM check on every commit.",
-			"Cheap doesn't mean toy: GPT-OSS 120B, GLM-4.7 Flash, Gemini 2.5 Flash-Lite, and Qwen3.5 9B punch far above their price on everyday tasks. Route high-volume work here and reserve frontier models for the requests that actually need them.",
+			`This list includes free models and text models with at least one provider charging no more than $${CHEAPEST_MAX_INPUT_PRICE_PER_M.toFixed(2)} per million input tokens and $${CHEAPEST_MAX_OUTPUT_PRICE_PER_M.toFixed(2)} per million output tokens. Other providers for the same model can charge more.`,
+			"For extraction, most of your tokens may be in the prompt. For drafting, the output price can matter more. Estimate both with a sample request before choosing a model.",
 		],
 		faqs: [
 			{
 				question: "What is the cheapest LLM API?",
 				answer:
-					"In this catalog, Llama 3.2 3B and Qwen3 4B start around $0.03 per million input tokens, with GPT-OSS 20B at about $0.04 and GLM-4.7 Flash at $0.06. Prices differ per provider, so check the list — the same model is often cheaper through one provider than another.",
+					"Compare the input and output columns for the provider you intend to use. The lowest input rate is not always the cheapest option for long replies or requests with billable reasoning.",
 			},
 			{
 				question: "Are cheap models good enough for production?",
@@ -351,26 +362,26 @@ export const modelCategoryContent = {
 			{
 				question: "Are there free models?",
 				answer:
-					"Yes — free mappings show up at $0.00 in this list. They're rate-limited and best for prototyping; for production traffic, the paid models on this page are the reliable low-cost option.",
+					"Some models have free routes. Check for the free label and the applicable rate limits. A zero in just one price column does not mean the whole request is free.",
 			},
 		],
 	},
 	"open-source": {
 		metaTitle: "Best Open Source LLMs, Ranked by Real Usage",
 		metaDescription:
-			"Compare the best open-source and open-weight LLMs — Llama, DeepSeek, Qwen, GLM, Kimi K2, GPT-OSS, Gemma, and Mistral — served via API with per-token pricing.",
+			"Compare hosted open-weight models by provider and token price. Check each release’s license before downloading or self-hosting its weights.",
 		heading: "Open Source Models",
 		subheading:
-			"Open-weight models — Llama, DeepSeek, Qwen, GLM, Kimi, GPT-OSS, Gemma, and more — served through one API",
+			"Compare hosted open-weight models by provider, context window and price.",
 		intro: [
-			"Open-weight models have closed most of the gap with proprietary frontiers: DeepSeek V4, Qwen3.7, GLM-5, Kimi K2, and MiniMax M3 sit near the top of real-world leaderboards, joined by OpenAI's GPT-OSS and Google's Gemma releases. Their weights are public — but running a 200B+ parameter model yourself means serious GPU infrastructure.",
-			"This page lists open-weight models served by hosted providers, so you get the openness — inspectable weights, no lock-in, the option to self-host later — with API convenience. LLM Gateway itself is open source (AGPLv3) and self-hostable, so the whole stack can run on your terms.",
+			"An open-weight release lets you download the weights under its license. That does not necessarily include training data, training code or unrestricted commercial rights. Check the exact release, not just the model family.",
+			"Using a hosted provider lets you evaluate a model before committing to your own hardware. The provider’s pricing and data policies still apply.",
 		],
 		faqs: [
 			{
 				question: "What is the best open source LLM?",
 				answer:
-					"DeepSeek V4, Qwen3.7, GLM-5.2, Kimi K2.6, and MiniMax M3 are the current leaders, each within striking distance of proprietary frontier models. For smaller, hardware-friendly options, GPT-OSS 20B, Gemma 4, and Qwen3.5 9B are the standouts.",
+					"Try the same workload with models of different sizes. Compare quality and latency, then check whether the license and memory requirements fit your deployment.",
 			},
 			{
 				question: "What does 'open source' mean for LLMs?",
@@ -380,46 +391,45 @@ export const modelCategoryContent = {
 			{
 				question: "Should I self-host or use an API?",
 				answer:
-					"Self-hosting pays off with steady high volume, strict data-residency needs, or fine-tuned weights. For everything else, per-token APIs are cheaper than idle GPUs. A middle path: develop against hosted open models and keep self-hosting as an exit option, since the weights are public.",
+					"Compare the cost of running and maintaining enough hardware for peak demand with the cost of your actual API traffic. Include idle time, redundancy and any data residency requirements.",
 			},
 			{
 				question: "Are open models cheaper than proprietary ones?",
 				answer:
-					"Dramatically, per token. Competition among hosts drives prices down — DeepSeek V4 Flash and Qwen3 Coder 30B cost 10–50x less than frontier proprietary models. The list above shows every provider's price for each model.",
+					"Not necessarily. Hosted prices depend on the provider and model. Compare input and output rates and how many tokens each model uses for the same task.",
 			},
 		],
 	},
 	premium: {
 		metaTitle: "Premium AI Models — High-Cost Frontier LLMs",
 		metaDescription:
-			"See exactly which AI models are classified as premium — priced at $5+ per million input tokens or $15+ per million output tokens — and which count against DevPass weekly fair-use allowances.",
+			"See how public provider prices determine which models count toward the DevPass weekly premium allowance.",
 		heading: "Premium Models",
 		subheading:
-			"Models priced at $5+ per million input tokens or $15+ per million output tokens — the exact list used for DevPass fair-use limits",
+			"Models that meet the premium price threshold after public discounts. DevPass eligibility is separate.",
 		intro: [
-			"Premium is a pricing classification, not a curated list: a model lands on this page when any of its providers charges at least $5 per million input tokens or $15 per million output tokens. The classification is computed directly from catalogue prices after active public discounts, so this page always shows exactly which models are premium right now — every model not listed here is standard.",
-			"The distinction matters for DevPass coding plans, where premium models are subject to a weekly fair-use allowance (a percentage of the plan's monthly credits) on top of the normal credit balance. When you call the LLM Gateway API directly with pay-as-you-go credits, premium models have no extra cap and no markup — you pay the same per-token provider prices shown here.",
+			`A model is premium when at least one provider charges $${HIGH_COST_INPUT_PRICE * 1e6} or more per million input tokens or $${HIGH_COST_OUTPUT_PRICE * 1e6} or more per million output tokens after public discounts.`,
+			"The weekly premium allowance applies to eligible DevPass coding models. It is not extra credit. Pay-as-you-go requests are not subject to that weekly allowance.",
 		],
 		faqs: [
 			{
 				question: "What makes a model premium?",
 				answer:
-					"Pricing alone. A model is premium when at least one of its providers charges $5 or more per million input tokens, or $15 or more per million output tokens. Prices are taken after any active public discount, so a promotion that brings a model below both thresholds makes it standard while it runs. There is no hand-picked list — the classification is recomputed from the live model catalogue, so it updates automatically when prices change.",
+					"The gateway checks provider prices after public discounts. A promotion changes a model to standard only if every provider falls below both thresholds. Organization-specific discounts do not change the classification.",
 			},
 			{
 				question: "Do premium models cost extra on LLM Gateway?",
 				answer:
-					"No. LLM Gateway charges the same per-token provider prices for premium models as for any other model, with no markup. The premium classification only affects DevPass fair-use limits — it never changes what a request costs.",
+					"There is no surcharge for the premium label. You pay the rates for the model and provider you use. Funding fees are separate.",
 			},
 			{
 				question: "How do premium models work on DevPass plans?",
-				answer:
-					"DevPass plans include a weekly fair-use allowance for premium models: 10% of monthly credits on Lite, 12% on Pro, and 15% on Max. The allowance works on a rolling 7-day window that opens with your first premium request and fully resets when it ends; a monthly renewal starts a new window, and redeeming a Reset Pass clears the current one so your next premium request starts fresh. Standard models are never affected by it — they draw only on the plan's monthly allowance and its daily pacing, like every other model.",
+				answer: `The weekly premium cap is ${Math.round(DEV_PLAN_PREMIUM_WEEKLY_PERCENT.lite * 100)}% of monthly credits on Lite, ${Math.round(DEV_PLAN_PREMIUM_WEEKLY_PERCENT.pro * 100)}% on Pro and ${Math.round(DEV_PLAN_PREMIUM_WEEKLY_PERCENT.max * 100)}% on Max. Renewal starts a new seven-day window. After expiry, the next request billed to the plan can restart it, even on a standard model. After a Reset Pass, only premium usage charged to the plan restarts it. All models share the daily limit and monthly allowance.`,
 			},
 			{
 				question: "How do I check whether a specific model is premium?",
 				answer:
-					"If it appears on this page, it's premium; otherwise it's standard. In the full models directory, premium models are marked with a gem icon, and the DevPass models directory offers a pricing-tier filter, since the distinction only affects DevPass fair-use limits. The classification is also documented in the model categories guide in our docs.",
+					"Look for the gem in the models directory. On DevPass, use the Pricing Tier filter to see which coding models count toward the weekly cap.",
 			},
 		],
 	},

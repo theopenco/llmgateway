@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Migration Guides";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Switch to LLM Gateway";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Migration Guides",
-		title: "Switch to LLM Gateway",
-		subtitle:
-			"Step-by-step guides to migrate from GitHub Copilot, OpenRouter, Vercel AI Gateway, LiteLLM, Portkey, and more.",
+	return socialCard({
+		eyebrow: "Migration guides",
+		title: "Switch to",
+		accent: "LLM Gateway",
+		art: "guides",
 	});
 }

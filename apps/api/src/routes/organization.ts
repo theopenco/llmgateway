@@ -13,7 +13,14 @@ import {
 	MIN_API_KEY_LIFETIME_DAYS,
 } from "@/lib/api-key-lifetime.js";
 import {
+	assertMembershipNotFrozen,
+	assertNotChildSafetyRestricted,
+	skipIfChildSafetyRestricted,
+} from "@/lib/child-safety-restriction.js";
+import { watchCreditChanges } from "@/lib/credit-changes.js";
+import {
 	getOrganizationDeletionBlockers,
+	LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
 	ORGANIZATION_DELETE_IDLE_DAYS,
 	ORGANIZATION_DELETE_MAX_CREDITS,
 } from "@/lib/organization-deletion.js";
@@ -58,6 +65,7 @@ import { isConfigurableDomain, normalizeDomain } from "@/utils/sso-domain.js";
 import {
 	isZeroDataRetentionEnabled,
 	zdrCachingConflictMessage,
+	zdrSharedSessionsConflictMessage,
 } from "@/utils/zdr-settings.js";
 
 import {
@@ -78,6 +86,7 @@ import {
 	eq,
 	gte,
 	isNull,
+	lte,
 	or,
 	sql,
 	tables,
@@ -107,6 +116,7 @@ import {
 	spendDailyKey,
 	spendMonthlyKey,
 } from "@llmgateway/shared";
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 import {
 	ENTERPRISE_FEATURES,
 	getOrganizationEnterpriseFeatures,
@@ -451,12 +461,14 @@ organization.openapi(getOrganizations, async (c) => {
 		.filter((org) => includeChat === "true" || org.kind !== "chat");
 
 	if (organizations.length === 0) {
-		const defaultOrganization = await getOrCreateDefaultOrganization({
-			id: user.id,
-			email: user.email,
-		});
+		// An owner of an organization suspended for child-safety review gets no
+		// fresh one (the refusal is audited); the list stays empty.
+		const defaultOrganization = await skipIfChildSafetyRestricted(
+			getOrCreateDefaultOrganization({ id: user.id, email: user.email }),
+		);
 
 		if (
+			defaultOrganization &&
 			defaultOrganization.status !== "deleted" &&
 			defaultOrganization.kind !== "devpass"
 		) {
@@ -478,6 +490,66 @@ organization.openapi(getOrganizations, async (c) => {
 	return c.json({
 		organizations,
 	});
+});
+
+const getCreditChanges = createRoute({
+	method: "get",
+	path: "/{id}/credit-changes",
+	request: {
+		params: z.object({ id: z.string().min(1) }),
+		query: z.object({ since: z.iso.datetime() }),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						changed: z.boolean(),
+						polling: z.boolean().optional(),
+					}),
+				},
+			},
+			description:
+				"Wait up to 20 seconds for a credit change since the organization's updatedAt.",
+		},
+	},
+});
+
+organization.openapi(getCreditChanges, async (c) => {
+	const user = c.get("user");
+	if (!user) {
+		throw new HTTPException(401, { message: "Unauthorized" });
+	}
+	const { id } = c.req.valid("param");
+	const { since } = c.req.valid("query");
+	const watch = await watchCreditChanges(id, c.req.raw.signal).catch(
+		() => null,
+	);
+	try {
+		const membership = await db.query.userOrganization.findFirst({
+			where: { userId: user.id, organizationId: id },
+			columns: { role: true },
+			with: { organization: { columns: { updatedAt: true, status: true } } },
+		});
+		const org = membership?.organization;
+		if (
+			!org ||
+			org.status === "deleted" ||
+			!isOrganizationAdmin(membership.role)
+		) {
+			throw new HTTPException(403, {
+				message: "Organization admin access required",
+			});
+		}
+		c.header("Cache-Control", "private, no-store");
+		const changed = org.updatedAt.toISOString() !== since;
+		if (!watch) {
+			return c.json({ changed, polling: true });
+		}
+		return c.json({ changed: changed || (await watch.changed) });
+	} finally {
+		watch?.close();
+	}
 });
 
 const getProjects = createRoute({
@@ -576,6 +648,10 @@ organization.openapi(createOrganization, async (c) => {
 	}
 
 	const { name } = c.req.valid("json");
+
+	// An owner or admin of an organization suspended for child-safety review
+	// cannot start over in a fresh one.
+	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
 	// Get user's existing organizations to check limits
 	const userOrganizations = await db.query.userOrganization.findMany({
@@ -919,6 +995,23 @@ organization.openapi(updateOrganization, async (c) => {
 		if (cachedProject) {
 			throw new HTTPException(400, {
 				message: zdrCachingConflictMessage,
+			});
+		}
+		// Shared sessions store prompts and answers, like the response cache.
+		const [sharingProject] = await db
+			.select({ id: tables.project.id })
+			.from(tables.project)
+			.where(
+				and(
+					eq(tables.project.organizationId, id),
+					sql`${tables.project.status} is distinct from 'deleted'`,
+					sql`coalesce((${tables.project.sharedSessions}::jsonb ->> 'enabled')::boolean, false)`,
+				),
+			)
+			.limit(1);
+		if (sharingProject) {
+			throw new HTTPException(400, {
+				message: zdrSharedSessionsConflictMessage,
 			});
 		}
 	}
@@ -1293,12 +1386,22 @@ organization.openapi(updateOrganization, async (c) => {
 	});
 });
 
-/** Refuses (409) when credits are positive or the org served requests recently. */
+/**
+ * Refuses (409) on a legal hold, when credits are positive, or when the org
+ * served requests recently.
+ */
 async function assertOrganizationDeletionAllowed(org: {
 	id: string;
 	credits: string | null;
+	legalHoldUntil: Date | null;
 }): Promise<void> {
 	const blockers = await getOrganizationDeletionBlockers(org);
+
+	if (blockers.legalHold) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
+		});
+	}
 
 	if (blockers.blockingCredits) {
 		throw new HTTPException(409, {
@@ -1371,7 +1474,7 @@ const deleteOrganization = createRoute({
 				},
 			},
 			description:
-				"Organization still holds credits or served requests recently.",
+				"Organization is on legal hold, still holds credits, or served requests recently.",
 		},
 	},
 });
@@ -1432,6 +1535,7 @@ organization.openapi(deleteOrganization, async (c) => {
 	}
 
 	const org = userOrganization.organization!;
+	assertMembershipNotFrozen(org);
 	await assertOrganizationDeletionAllowed(org);
 
 	// Stripe first: a failed cancel aborts the delete instead of leaving a
@@ -1459,6 +1563,7 @@ organization.openapi(deleteOrganization, async (c) => {
 		) {
 			return false;
 		}
+		assertMembershipNotFrozen(current);
 		await assertOrganizationDeletionAllowed(current);
 
 		const rows = await tx
@@ -1471,7 +1576,13 @@ organization.openapi(deleteOrganization, async (c) => {
 				and(
 					eq(tables.organization.id, id),
 					sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
+					// A child-safety suspension committed meanwhile still wins.
+					sql`${tables.organization.blockReason} IS DISTINCT FROM ${CHILD_SAFETY_REVIEW_BLOCK_REASON}`,
 					sql`CAST(${tables.organization.credits} AS NUMERIC) < ${ORGANIZATION_DELETE_MAX_CREDITS}`,
+					or(
+						isNull(tables.organization.legalHoldUntil),
+						lte(tables.organization.legalHoldUntil, new Date()),
+					),
 				),
 			)
 			.returning({ id: tables.organization.id });
@@ -1519,6 +1630,7 @@ const getDeletionEligibility = createRoute({
 						canDelete: z.boolean(),
 						blockingCredits: z.boolean(),
 						recentActivity: z.boolean(),
+						legalHold: z.boolean(),
 						idleDays: z.number(),
 						maxCredits: z.number(),
 					}),
@@ -1602,7 +1714,8 @@ organization.openapi(getDeletionEligibility, async (c) => {
 			canDelete:
 				org.kind === "default" &&
 				!blockers.blockingCredits &&
-				!blockers.recentActivity,
+				!blockers.recentActivity &&
+				!blockers.legalHold,
 			...blockers,
 			idleDays: ORGANIZATION_DELETE_IDLE_DAYS,
 			maxCredits: ORGANIZATION_DELETE_MAX_CREDITS,

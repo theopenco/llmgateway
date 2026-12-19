@@ -17,12 +17,12 @@ export const revalidate = 300;
 export const metadata: Metadata = {
 	title: { absolute: "DevPass Leaderboard — Top Developers by Tokens Routed" },
 	description:
-		"See which developers route the most tokens through DevPass — one key, every model. Make your profile public to claim your spot.",
+		"See which developers route the most tokens through DevPass coding models. Make your profile public to claim your spot.",
 	alternates: { canonical: "/leaderboard" },
 	openGraph: {
 		title: "DevPass Leaderboard — Developers ranked by tokens routed",
 		description:
-			"The developers routing the most tokens through DevPass. One key, every model.",
+			"The developers routing the most tokens through DevPass coding models.",
 		type: "website",
 		url: `${BASE_URL}/leaderboard`,
 	},
@@ -30,7 +30,7 @@ export const metadata: Metadata = {
 		card: "summary_large_image",
 		title: "DevPass Leaderboard",
 		description:
-			"The developers routing the most tokens through DevPass. One key, every model.",
+			"The developers routing the most tokens through DevPass coding models.",
 	},
 };
 
@@ -54,8 +54,8 @@ export default async function LeaderboardPage() {
 							The most prolific developers on DevPass
 						</h1>
 						<p className="mx-auto mt-5 max-w-2xl text-lg leading-relaxed text-pretty text-muted-foreground">
-							Ranked by tokens routed across every model in the last year. One
-							key, every model — these developers ship with all of them.
+							Ranked by tokens routed through the DevPass coding catalog in the
+							last year.
 						</p>
 						<div className="mt-8 flex flex-col items-center gap-3 sm:flex-row sm:justify-center">
 							<GetDevPassButton

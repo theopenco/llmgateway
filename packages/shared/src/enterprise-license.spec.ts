@@ -234,10 +234,34 @@ describe("enterprise features", () => {
 		).toEqual([]);
 	});
 
-	it("grants every feature on a self-hosted deployment", () => {
+	it("grants every licensed feature on a self-hosted deployment", () => {
 		expect(
 			getOrganizationEnterpriseFeaturesForLicense(license, org(null), false),
+		).toEqual([...LEGACY_ENTERPRISE_FEATURES]);
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				evaluateEnterpriseLicense(
+					createToken({
+						entitlements: ["enterprise", ...ENTERPRISE_FEATURES],
+					}),
+					now,
+					publicKeys,
+				),
+				org(null),
+				false,
+			),
 		).toEqual([...ENTERPRISE_FEATURES]);
+	});
+
+	it("keeps features added after the legacy freeze off legacy licences", () => {
+		expect(LEGACY_ENTERPRISE_FEATURES).not.toContain("shared_sessions");
+		expect(
+			getOrganizationEnterpriseFeaturesForLicense(
+				license,
+				org(["shared_sessions", "skills"]),
+				false,
+			),
+		).toEqual(["skills"]);
 	});
 
 	it("grants nothing without enterprise plan or license", () => {

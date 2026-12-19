@@ -17,6 +17,7 @@ import {
 	cleanupExpiredModelHistory,
 	processAutoTopUp,
 	releaseLease,
+	resetLogRetentionCursor,
 	touchLease,
 	enforceRetentionPlanGating,
 	LeaseLostError,
@@ -116,6 +117,7 @@ describe("worker", () => {
 	};
 
 	beforeEach(async () => {
+		resetLogRetentionCursor();
 		await cleanupWorkerTestData();
 		await cleanupRetentionTestData();
 	});
@@ -540,50 +542,96 @@ describe("worker", () => {
 			vi.unstubAllEnvs();
 		});
 
-		test("stops before charging when PAYG is disabled mid-pass", async () => {
-			// The charging test above already invoked the payment mocks.
-			vi.clearAllMocks();
+		test.each(["inactive", "deleted"] as const)(
+			"never charges a %s organization",
+			async (status) => {
+				vi.clearAllMocks();
 
-			await db.insert(tables.organization).values({
-				id: "org-devpass-payg-race",
-				name: "DevPass PAYG Race",
-				billingEmail: "billing@example.com",
-				kind: "devpass",
-				devPlan: "pro",
-				devPlanPaygEnabled: true,
-				devPlanStripeSubscriptionId: "sub_devpass_race",
-				credits: "2",
-				autoTopUpEnabled: true,
-				autoTopUpThreshold: "10",
-				autoTopUpAmount: "25",
-				stripeCustomerId: "cus_devpass_race",
-			});
+				await db.insert(tables.organization).values({
+					id: "org-topup-not-active",
+					name: "Not Active",
+					billingEmail: "billing@example.com",
+					status,
+					kind: "devpass",
+					devPlan: "pro",
+					devPlanPaygEnabled: true,
+					devPlanStripeSubscriptionId: "sub_not_active",
+					credits: "2",
+					autoTopUpEnabled: true,
+					autoTopUpThreshold: "10",
+					autoTopUpAmount: "25",
+					stripeCustomerId: "cus_not_active",
+				});
+				stripeMock.subscriptions.retrieve.mockResolvedValue({
+					default_payment_method: "pm_not_active",
+				});
+				stripeMock.paymentMethods.retrieve.mockResolvedValue({
+					customer: "cus_not_active",
+					card: { country: "US" },
+				});
 
-			stripeMock.subscriptions.retrieve.mockResolvedValue({
-				default_payment_method: "pm_devpass_race",
-			});
-			// The user disables overflow while the worker is resolving the card
-			// (this mock runs before the pre-charge re-authorization). The
-			// recheck must catch the change and stop before any transaction or
-			// PaymentIntent is created.
-			stripeMock.paymentMethods.retrieve.mockImplementation(async () => {
-				await db
-					.update(tables.organization)
-					.set({ devPlanPaygEnabled: false })
-					.where(eq(tables.organization.id, "org-devpass-payg-race"));
-				return { customer: "cus_devpass_race", card: { country: "US" } };
-			});
+				await processAutoTopUp();
 
-			await processAutoTopUp();
+				expect(stripeMock.subscriptions.retrieve).not.toHaveBeenCalled();
+				expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+				const transactions = await db.query.transaction.findMany({
+					where: { organizationId: { eq: "org-topup-not-active" } },
+				});
+				expect(transactions).toHaveLength(0);
+			},
+		);
 
-			expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
-			const transactions = await db.query.transaction.findMany({
-				where: {
-					organizationId: { eq: "org-devpass-payg-race" },
-				},
-			});
-			expect(transactions).toHaveLength(0);
-		});
+		test.each([
+			{ devPlanPaygEnabled: false },
+			{ status: "inactive" as const },
+			{ status: "deleted" as const },
+		])(
+			"stops before charging when eligibility changes mid-pass: %j",
+			async (change) => {
+				// The charging test above already invoked the payment mocks.
+				vi.clearAllMocks();
+
+				await db.insert(tables.organization).values({
+					id: "org-devpass-payg-race",
+					name: "DevPass PAYG Race",
+					billingEmail: "billing@example.com",
+					kind: "devpass",
+					devPlan: "pro",
+					devPlanPaygEnabled: true,
+					devPlanStripeSubscriptionId: "sub_devpass_race",
+					credits: "2",
+					autoTopUpEnabled: true,
+					autoTopUpThreshold: "10",
+					autoTopUpAmount: "25",
+					stripeCustomerId: "cus_devpass_race",
+				});
+
+				stripeMock.subscriptions.retrieve.mockResolvedValue({
+					default_payment_method: "pm_devpass_race",
+				});
+				// The org changes while the worker is resolving the card (this mock
+				// runs before the pre-charge re-authorization). The recheck must
+				// catch the change and stop before any transaction or
+				// PaymentIntent is created.
+				stripeMock.paymentMethods.retrieve.mockImplementation(async () => {
+					await db
+						.update(tables.organization)
+						.set(change)
+						.where(eq(tables.organization.id, "org-devpass-payg-race"));
+					return { customer: "cus_devpass_race", card: { country: "US" } };
+				});
+
+				await processAutoTopUp();
+
+				expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+				const transactions = await db.query.transaction.findMany({
+					where: {
+						organizationId: { eq: "org-devpass-payg-race" },
+					},
+				});
+				expect(transactions).toHaveLength(0);
+			},
+		);
 
 		test("stops before charging once another worker takes the lease over", async () => {
 			vi.clearAllMocks();
@@ -888,6 +936,95 @@ describe("worker", () => {
 			});
 			expect(recentLog?.routingMetadata).toEqual(expiredLog.routingMetadata);
 			expect(recentLog?.dataRetentionCleanedUp).toBe(false);
+		});
+
+		test("skips organizations on legal hold until the hold lapses", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+			const DAY_MS = 24 * 60 * 60 * 1000;
+			const now = Date.now();
+
+			await db.insert(tables.organization).values([
+				{
+					id: "retention-held-org",
+					name: "Held Org",
+					billingEmail: "held@example.com",
+					legalHoldUntil: new Date(now + DAY_MS),
+				},
+				{
+					id: "retention-lapsed-org",
+					name: "Lapsed Org",
+					billingEmail: "lapsed@example.com",
+					legalHoldUntil: new Date(now - DAY_MS),
+				},
+			]);
+
+			const RETENTION_PASSED_MS = 31 * DAY_MS;
+			const oldCreatedAt = new Date(now - RETENTION_PASSED_MS);
+			const base = {
+				createdAt: oldCreatedAt,
+				updatedAt: oldCreatedAt,
+				projectId: "retention-hold-project",
+				apiKeyId: "retention-hold-key",
+				duration: 100,
+				requestedModel: "openai/gpt-4o-mini",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 100,
+				content: "response content",
+				messages: [{ role: "user", content: "hello" }],
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+			};
+			await db.insert(tables.log).values([
+				{
+					...base,
+					id: "retention-held-log",
+					requestId: "retention-held-request",
+					organizationId: "retention-held-org",
+				},
+				{
+					...base,
+					id: "retention-lapsed-log",
+					requestId: "retention-lapsed-request",
+					organizationId: "retention-lapsed-org",
+				},
+			]);
+
+			await cleanupExpiredLogData();
+
+			const held = await db.query.log.findFirst({
+				where: { id: { eq: "retention-held-log" } },
+			});
+			expect(held?.content).toBe("response content");
+			expect(held?.messages).toEqual(base.messages);
+			expect(held?.dataRetentionCleanedUp).toBe(false);
+
+			const lapsed = await db.query.log.findFirst({
+				where: { id: { eq: "retention-lapsed-log" } },
+			});
+			expect(lapsed?.content).toBeNull();
+			expect(lapsed?.messages).toBeNull();
+			expect(lapsed?.dataRetentionCleanedUp).toBe(true);
+
+			// The next run starts from the cursor and still cleans newer rows.
+			const newerCreatedAt = new Date(oldCreatedAt.getTime() + DAY_MS);
+			await db.insert(tables.log).values({
+				...base,
+				createdAt: newerCreatedAt,
+				updatedAt: newerCreatedAt,
+				id: "retention-newer-log",
+				requestId: "retention-newer-request",
+				organizationId: "retention-lapsed-org",
+			});
+			await cleanupExpiredLogData();
+			const newer = await db.query.log.findFirst({
+				where: { id: { eq: "retention-newer-log" } },
+			});
+			expect(newer?.dataRetentionCleanedUp).toBe(true);
+			const stillHeld = await db.query.log.findFirst({
+				where: { id: { eq: "retention-held-log" } },
+			});
+			expect(stillHeld?.content).toBe("response content");
 		});
 	});
 

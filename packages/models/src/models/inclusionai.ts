@@ -130,6 +130,40 @@ export const inclusionaiModels = [
 		],
 	},
 	{
+		id: "ling-3.2-flash",
+		name: "Ling 3.2 Flash",
+		description:
+			"InclusionAI's native multimodal hybrid-reasoning MoE model (560B total, 25B active) for agentic coding, long documents, and image understanding.",
+		family: "inclusionai",
+		openWeights: true,
+		releasedAt: new Date("2026-11-13"),
+		providers: [
+			{
+				providerId: "deepinfra",
+				externalId: "inclusionAI/Ling-3.2-flash",
+				inputPrice: "0.3e-6",
+				cachedInputPrice: "0.06e-6",
+				outputPrice: "0.9e-6",
+				requestPrice: "0",
+				contextSize: 262144,
+				maxOutput: 262144,
+				// No cache hits below a ~4K token prompt.
+				minCacheableTokens: 4096,
+				quantization: "fp4",
+				streaming: true,
+				reasoning: true,
+				// `none` turns thinking off; the other tiers are accepted but
+				// reason about the same.
+				reasoningEfforts: ["none", "low", "medium", "high"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "ling-3.0-flash-vl",
 		name: "Ling 3.0 Flash VL",
 		description:

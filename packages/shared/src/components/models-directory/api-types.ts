@@ -93,6 +93,7 @@ export interface ApiModelProviderMapping {
 	modelId: string;
 	providerId: string;
 	externalId: string;
+	source?: "catalogue" | "airside";
 	region?: string | null;
 	/**
 	 * Where the catalogue deployment runs inference; absent on surfaces built
@@ -255,6 +256,7 @@ const API_MAPPING_KEYS = {
 	modelId: true,
 	providerId: true,
 	externalId: true,
+	source: true,
 	region: true,
 	inferenceLocation: true,
 	regionLabel: true,
@@ -316,7 +318,10 @@ const API_MAPPING_KEYS = {
 	blockedReasons: true,
 } satisfies Record<keyof ApiModelProviderMapping, true>;
 
-function pickKeys<T extends object>(row: T, keys: Record<keyof T, true>): T {
+export function pickKeys<T extends object>(
+	row: T,
+	keys: Record<keyof T, true>,
+): T {
 	const picked: Partial<T> = {};
 	for (const key of Object.keys(keys) as (keyof T)[]) {
 		if (key in row) {

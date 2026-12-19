@@ -24,6 +24,7 @@ import {
 	TooltipProvider,
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import {
@@ -322,10 +323,7 @@ function RefundButton({
 export function ChatBillingHistory() {
 	const api = useApi();
 
-	const statusQuery = useQuery({
-		...api.queryOptions("get", "/chat-plans/status"),
-		staleTime: 30_000,
-	});
+	const statusQuery = useChatPlanStatus(true);
 	const orgId = statusQuery.data?.organizationId ?? null;
 
 	const transactionsQuery = useQuery({

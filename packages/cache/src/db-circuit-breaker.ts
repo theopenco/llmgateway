@@ -6,9 +6,13 @@ import { logger } from "@llmgateway/logger";
  * connection timeout behind an unavailable or lock-saturated database.
  */
 export class DbCircuitOpenError extends Error {
+	/** Seconds until the circuit lets the next probe through. */
+	public readonly retryAfterSeconds: number;
+
 	public constructor() {
 		super("Database temporarily unavailable (circuit open)");
 		this.name = "DbCircuitOpenError";
+		this.retryAfterSeconds = Math.ceil(openDurationMs() / 1000);
 	}
 }
 

@@ -3,7 +3,6 @@
 import { useChat } from "@ai-sdk/react";
 import { X } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useMemo, useState, useRef } from "react";
 
 import { ModelSelector } from "@/components/model-selector";
@@ -12,13 +11,15 @@ import { ChatSidebar } from "@/components/playground/chat-sidebar";
 import { GroupChatUI } from "@/components/playground/group-chat-ui";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
-import { useFetchClient } from "@/lib/fetch-client";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
@@ -49,8 +50,8 @@ export default function GroupChatClient({
 	selectedProject,
 }: GroupChatClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
+	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
-	const fetchClient = useFetchClient();
 	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
@@ -62,6 +63,16 @@ export default function GroupChatClient({
 		[chatModels, providers],
 	);
 	const availableModels: ComboboxModel[] = mapped;
+	// Indexed once: the selected-model chips otherwise rescan the ~1k-entry
+	// catalogue on every stream-driven re-render.
+	const modelById = useMemo(
+		() => new Map(availableModels.map((m) => [m.id, m])),
+		[availableModels],
+	);
+	const providerById = useMemo(
+		() => new Map(providers.map((p) => [p.id, p])),
+		[providers],
+	);
 
 	const [selectedModels, setSelectedModels] = useState<string[]>([]);
 	const [messages, setMessages] = useState<GroupMessage[]>([]);
@@ -118,6 +129,7 @@ export default function GroupChatClient({
 						: entry,
 				),
 			);
+			refreshCredits();
 		},
 	});
 
@@ -170,13 +182,14 @@ export default function GroupChatClient({
 		});
 
 		try {
-			const { data, error: keyError } = await fetchClient.POST(
-				"/playground/ensure-key",
-				{
-					body: { projectId: selectedProject.id },
-				},
-			);
-			if (keyError || !data) {
+			// Refreshes this project's key when another browser rotated it; the
+			// server keeps the key and every seat below names the project.
+			const ensured = await fetch("/api/ensure-playground-key", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ projectId: selectedProject.id }),
+			});
+			if (!ensured.ok) {
 				throw new Error(
 					"Could not prepare this organization for chat. Please try again.",
 				);
@@ -224,14 +237,13 @@ export default function GroupChatClient({
 						parts: [{ type: "text", text: instruction }],
 					},
 					{
-						headers: shouldDisableFallback(currentModel)
-							? { "x-no-fallback": "true" }
-							: {},
-						body: {
-							model: currentModel,
-							apiKey: data.token,
-							project_id: selectedProject.id,
+						headers: {
+							...playgroundProjectHeaders(selectedProject.id),
+							...(shouldDisableFallback(currentModel)
+								? { "x-no-fallback": "true" }
+								: {}),
 						},
+						body: { model: currentModel },
 					},
 				);
 				turnCounterRef.current += 1;
@@ -368,12 +380,10 @@ export default function GroupChatClient({
 								{selectedModels.length > 0 && (
 									<div className="flex flex-wrap gap-2">
 										{selectedModels.map((modelId) => {
-											const model = availableModels.find(
-												(m) => m.id === modelId,
-											);
-											const providerDef = providers.find(
-												(p) => p.id === model?.providerId,
-											);
+											const model = modelById.get(modelId);
+											const providerDef = model?.providerId
+												? providerById.get(model.providerId)
+												: undefined;
 											const ProviderIcon = providerDef
 												? getProviderIcon(providerDef.id)
 												: null;

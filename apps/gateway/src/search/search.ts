@@ -36,7 +36,6 @@ import {
 	findProjectById,
 	findProviderKey,
 } from "@/lib/cached-queries.js";
-import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getEffectiveRetentionLevel,
@@ -52,7 +51,7 @@ import {
 } from "@/lib/error-schemas.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchBufferedProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
@@ -64,7 +63,7 @@ import {
 	redactedProviderErrorText,
 	shouldRedactProviderError,
 } from "@/lib/stealth-provider-errors.js";
-import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageWithCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 import { validateModelOutput } from "@/lib/validate-model-output.js";
 
@@ -73,6 +72,7 @@ import {
 	getProviderHeaders,
 	providerKeyLabel,
 	readProviderKey,
+	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { providerKeyAllowsModel, shortid } from "@llmgateway/db";
 import { models as modelDefinitions, type Provider } from "@llmgateway/models";
@@ -353,7 +353,6 @@ const createSearch = createRoute({
 });
 
 search.openapi(createSearch, async (c): Promise<any> => {
-	const startedAt = Date.now();
 	const requestId = c.req.header("x-request-id")?.trim() || shortid(40);
 	c.header("x-request-id", requestId);
 
@@ -726,15 +725,16 @@ search.openapi(createSearch, async (c): Promise<any> => {
 			});
 		}
 
-		const resolvedBaseUrl =
+		const resolvedBaseUrl = trimTrailingSlashes(
 			providerKeyInner?.baseUrl ??
-			getCredentialSetting(
-				providerId as Provider,
-				"baseUrl",
-				{ providerKey: providerKeyInner, managedKey: managedKeyInner },
-				{ configIndex, variant: envVariant },
-			) ??
-			getProviderDefaultBaseUrl(providerId);
+				getCredentialSetting(
+					providerId as Provider,
+					"baseUrl",
+					{ providerKey: providerKeyInner, managedKey: managedKeyInner },
+					{ configIndex, variant: envVariant },
+				) ??
+				getProviderDefaultBaseUrl(providerId),
+		);
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
 				message: `No base URL set for provider: ${providerId}`,
@@ -801,6 +801,9 @@ search.openapi(createSearch, async (c): Promise<any> => {
 	const onAbort = () => {
 		controller.abort();
 	};
+	if (c.req.raw.signal.aborted) {
+		controller.abort();
+	}
 	c.req.raw.signal.addEventListener("abort", onAbort);
 
 	try {
@@ -843,53 +846,35 @@ search.openapi(createSearch, async (c): Promise<any> => {
 				upstreamRequest: attempt.requestBody,
 			});
 
-			let upstreamResponse: Response;
-			let upstreamText = "";
-			let fetchError: Error | null = null;
-			try {
-				const fetchSignal = createCombinedSignal(controller);
-				upstreamResponse = await fetchProvider(
-					attempt.upstreamUrl,
-					{
-						method: "POST",
-						redirect: "error",
-						headers: {
-							"Content-Type": "application/json",
-							...getProviderHeaders(providerId, attempt.usedToken, {
-								requestId,
-							}),
-						},
-						body: JSON.stringify(attempt.requestBody),
-						signal: fetchSignal,
+			const result = await fetchBufferedProvider(
+				attempt.upstreamUrl,
+				{
+					method: "POST",
+					redirect: "error",
+					headers: {
+						"Content-Type": "application/json",
+						...getProviderHeaders(providerId, attempt.usedToken, {
+							requestId,
+						}),
 					},
-					attempt.tenantBaseUrl,
-				);
-				upstreamText = await raceClientAbort(
-					upstreamResponse.text(),
-					c.req.raw.signal,
-					controller,
-				);
-			} catch (error) {
-				const isCanceled =
-					error instanceof Error &&
-					(error.name === "AbortError" || c.req.raw.signal.aborted);
-				const isTimeout = isTimeoutError(error);
-				const isNetworkError = error instanceof TypeError;
-				if (!isCanceled && !isTimeout && !isNetworkError) {
-					throw error;
-				}
-				fetchError = error instanceof Error ? error : new Error(String(error));
-				upstreamResponse = undefined as unknown as Response;
-			}
-
-			if (fetchError !== null) {
-				const isCanceled =
-					fetchError.name === "AbortError" || c.req.raw.signal.aborted;
+					body: JSON.stringify(attempt.requestBody),
+				},
+				attempt.tenantBaseUrl,
+				controller,
+				(body) =>
+					Array.isArray(body.results) &&
+					body.results.every(
+						(item) =>
+							typeof item?.url === "string" && typeof item?.title === "string",
+					),
+				"Invalid upstream search response",
+			);
+			const { duration } = result;
+			if (result.error !== null) {
+				const { error: fetchError, canceled: isCanceled } = result;
 				const isTimeout = isTimeoutError(fetchError);
-
-				const duration = Date.now() - startedAt;
 				// A client disconnect says nothing about the credential's health.
-				if (!c.req.raw.signal.aborted) {
+				if (!isCanceled) {
 					if (attempt.envVarName !== undefined) {
 						reportKeyError(
 							attempt.envVarName,
@@ -1036,34 +1021,9 @@ search.openapi(createSearch, async (c): Promise<any> => {
 				);
 			}
 
-			const duration = Date.now() - startedAt;
+			const { response: upstreamResponse, json: upstreamJson } = result;
+			const upstreamText = result.text;
 			const responseSize = upstreamText.length;
-
-			let upstreamJson: unknown = null;
-			if (upstreamText) {
-				try {
-					upstreamJson = JSON.parse(upstreamText);
-				} catch {
-					upstreamJson = upstreamText;
-				}
-			}
-
-			// A 2xx without a results array is not a usable search, so it takes the
-			// unbilled failure path instead of being charged as a success.
-			if (
-				upstreamResponse.ok &&
-				!(
-					upstreamJson &&
-					typeof upstreamJson === "object" &&
-					Array.isArray((upstreamJson as { results?: unknown }).results)
-				)
-			) {
-				upstreamResponse = new Response(null, {
-					status: 502,
-					statusText: "Invalid upstream search response",
-				});
-				upstreamJson = null;
-			}
 
 			if (!upstreamResponse.ok) {
 				const status = upstreamResponse.status;

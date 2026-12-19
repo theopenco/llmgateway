@@ -38,7 +38,7 @@ export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
 	metadataBase: new URL(BRAND.url),
 	title: {
-		default: `${BRAND.name} — Chat with 200+ AI Models (GPT, Claude, Gemini)`,
+		default: `${BRAND.name} — Compare AI Models and Create Media`,
 		template: `%s | ${BRAND.fullName}`,
 	},
 	description:
@@ -58,10 +58,10 @@ export const metadata: Metadata = {
 		},
 	},
 	openGraph: {
-		title: `${BRAND.name} — Chat with 200+ AI Models (GPT, Claude, Gemini)`,
+		title: `${BRAND.name} — Compare AI Models and Create Media`,
 		description:
 			"The members' lounge for AI. Chat, generate images and videos, and host multi-model council debates — every frontier model, one membership.",
-		images: ["/opengraph.png?v=3"],
+
 		type: "website",
 		url: BRAND.url,
 		siteName: BRAND.fullName,
@@ -69,7 +69,7 @@ export const metadata: Metadata = {
 	},
 	twitter: {
 		card: "summary_large_image",
-		title: `${BRAND.name} — Chat with 200+ AI Models (GPT, Claude, Gemini)`,
+		title: `${BRAND.name} — Compare AI Models and Create Media`,
 		description:
 			"The members' lounge for AI. Chat, generate images and videos, and host multi-model council debates — every frontier model, one membership.",
 		creator: "@llmgateway",
@@ -82,7 +82,7 @@ const webSiteSchema = {
 	name: BRAND.fullName,
 	url: BRAND.url,
 	description:
-		"The members' lounge for AI — chat with 200+ models, generate images and videos, and host multi-model council debates.",
+		"Compare replies, generate images and videos, and host multi-model discussions in Lounge.",
 	publisher: {
 		"@type": "Organization",
 		name: BRAND.publisher,
@@ -98,7 +98,7 @@ const softwareApplicationSchema = {
 	applicationCategory: "DeveloperApplication",
 	operatingSystem: "Web",
 	description:
-		"Chat with 200+ AI models including GPT, Claude, and Gemini, plus image and video generation — one membership, every frontier model.",
+		"Chat with AI models and generate images and video from one credit balance. Model access depends on your plan.",
 	offers: {
 		"@type": "AggregateOffer",
 		priceCurrency: "USD",

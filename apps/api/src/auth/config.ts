@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
+
 import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { instrumentBetterAuth } from "@kubiks/otel-better-auth";
 import { betterAuth } from "better-auth";
-import { createAuthMiddleware } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
@@ -13,13 +15,19 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
-import { resolveSignupMethod } from "@/auth/signup-method.js";
+import {
+	resolveSignupMethod,
+	isSelfServeSignupMethod,
+} from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
+import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
@@ -45,8 +53,25 @@ import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import {
 	getClientIpFromHeaders,
 	getClientIpHeaderName,
+	getIpRateLimitBucket,
 } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
+
+// True when the request body carries one of `fields` with a value that is
+// present but not a string (absent and null are fine).
+export function hasNonStringBodyField(
+	body: unknown,
+	fields: readonly string[],
+): boolean {
+	if (!body || typeof body !== "object") {
+		return false;
+	}
+	const record = body as Record<string, unknown>;
+	return fields.some((field) => {
+		const value = record[field];
+		return value !== undefined && value !== null && typeof value !== "string";
+	});
+}
 
 const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
@@ -181,6 +206,39 @@ if count == 1 or redis.call('ttl', KEYS[1]) < 0 then
 end
 return {count, redis.call('ttl', KEYS[1])}
 `;
+
+// Better Auth limits reset requests per IP only, so a flood spread across many
+// IPs could mail one inbox without bound and exhaust the Resend send rate.
+// Reset links live as long as the window (Better Auth's 1h default), so a
+// recipient capped by someone else's requests still holds a working link.
+export const PASSWORD_RESET_EMAILS_PER_HOUR = 5;
+const HOUR_SECONDS = 60 * 60;
+
+export function getPasswordResetRecipientRateLimitKey(email: string) {
+	const hash = createHash("sha256")
+		.update(email.trim().toLowerCase())
+		.digest("hex");
+	return `auth:password-reset:recipient:${hash}`;
+}
+
+export async function consumePasswordResetEmailQuota(
+	email: string,
+): Promise<boolean> {
+	try {
+		const [count] = (await redisClient.eval(
+			CONSUME_AUTH_RATE_LIMIT,
+			1,
+			getPasswordResetRecipientRateLimitKey(email),
+			String(HOUR_SECONDS),
+		)) as [number, number];
+		return count <= PASSWORD_RESET_EMAILS_PER_HOUR;
+	} catch (error) {
+		logger.warn("Password reset recipient rate limit unavailable", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return true;
+	}
+}
 
 export interface RateLimitConfig {
 	keyPrefix: string;
@@ -321,6 +379,93 @@ export async function recordDailySignInAttempt(
 			error instanceof Error ? error : new Error(String(error)),
 		);
 		// Fail open so a Redis outage does not block every sign-in.
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+}
+
+/**
+ * Self-serve accounts one IP may create per window: email sign-ups and social
+ * (OAuth) sign-ups. SSO and SCIM provisioning are exempt, since a company's
+ * users legitimately arrive from one office address. `SIGNUP_ACCOUNTS_PER_IP_LIMIT`
+ * (default 5, 0 disables) and `SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS` (default 24).
+ */
+export function getSignupAccountsPerIpLimit(): {
+	limit: number;
+	windowSeconds: number;
+} {
+	const limit = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_LIMIT");
+	const hours = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS");
+	return {
+		// Only an explicit 0 disables; 0.5 must not round down to "off".
+		limit:
+			limit === undefined || limit < 0
+				? 5
+				: limit === 0
+					? 0
+					: Math.max(1, Math.floor(limit)),
+		// Redis EXPIRE takes whole seconds.
+		windowSeconds: Math.max(
+			1,
+			Math.round((hours !== undefined && hours > 0 ? hours : 24) * 60 * 60),
+		),
+	};
+}
+
+// A blank value is an unset variable, not 0: `Number("")` is 0, which would
+// switch the cap off for a deployment that templates the variable empty.
+function readEnvNumber(name: string): number | undefined {
+	const value = process.env[name]?.trim();
+	if (!value) {
+		return undefined;
+	}
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
+export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
+
+/**
+ * Count one self-serve account creation for `ipAddress` in a fixed window and
+ * report whether it is within the per-IP limit. Unlike the exponential sign-up
+ * backoff (attempts on /sign-up only), this counts accounts actually being
+ * created, including OAuth sign-ups. A limit of 0 disables it.
+ *
+ * IPv6 counts per /64, the smallest block a subscriber controls. The window
+ * starts at the first creation and is not extended by rejected attempts, so
+ * retrying while over the cap cannot lock an address out for longer.
+ *
+ * The slot is taken before the INSERT so admission is atomic, and it is not
+ * handed back: the auth adapter runs without transactions, so a later failure
+ * leaves the user row in place, and only a failing INSERT itself (a same-email
+ * race, a database error) spends a slot without an account.
+ */
+export async function recordAccountCreationForIp(
+	ipAddress: string,
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+	const { limit, windowSeconds } = getSignupAccountsPerIpLimit();
+	if (limit === 0) {
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+	try {
+		const [count, ttl] = (await redisClient.eval(
+			CONSUME_AUTH_RATE_LIMIT,
+			1,
+			`signup_accounts_per_ip:${getIpRateLimitBucket(ipAddress)}`,
+			String(windowSeconds),
+		)) as [number, number];
+		return {
+			allowed: count <= limit,
+			// TTL rounds to 0 in a window's last half second; the script
+			// always leaves an expiry, so that means "almost over".
+			retryAfterSeconds: Math.max(ttl, 1),
+		};
+	} catch (error) {
+		logger.error(
+			"Per-IP account creation limit check failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+		// Fail open so a Redis outage does not block every sign-up.
 		return { allowed: true, retryAfterSeconds: 0 };
 	}
 }
@@ -665,10 +810,64 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				defaultCookieAttributes: {
 					domain: cookieDomain,
 				},
+				// Better Auth keeps OAuth state for 10 minutes but its signed `state`
+				// cookie for 5: a provider round trip of 5 to 10 minutes then fails
+				// with "State not persisted correctly"
+				// (better-auth/better-auth#11012).
+				cookies: {
+					state: { attributes: { maxAge: 10 * 60 } },
+				},
 			},
 			databaseHooks: {
 				user: {
 					create: {
+						// Caps self-serve accounts per client IP and window. Runs
+						// where the user row is created, so every route that creates
+						// one is covered: the email form, the OAuth callback and an
+						// ID-token sign-in on /sign-in/social. SSO provisioning and
+						// creations outside an auth route are exempt.
+						before: async (
+							_user: unknown,
+							ctx?: {
+								path?: string;
+								headers?: Headers;
+								request?: Request;
+							} | null,
+						) => {
+							if (
+								process.env.NODE_ENV === "development" ||
+								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
+							) {
+								return;
+							}
+							const ipAddress = getClientIpFromHeaders(
+								ctx?.headers ?? ctx?.request?.headers,
+							);
+							if (!ipAddress) {
+								return;
+							}
+							const result = await recordAccountCreationForIp(ipAddress);
+							if (!result.allowed) {
+								logger.warn("Per-IP account creation limit reached", {
+									ip: ipAddress,
+									path: ctx?.path,
+									retryAfterSeconds: result.retryAfterSeconds,
+								});
+								// The OAuth callback is a browser navigation: Better Auth
+								// redirects to the page that started the flow with
+								// `?error=<code>` only when the error carries a code, and
+								// answers with bare JSON on the API host otherwise.
+								throw new APIError(
+									"TOO_MANY_REQUESTS",
+									{
+										code: SIGNUP_IP_LIMIT_ERROR_CODE,
+										message:
+											"Too many accounts have been created from your network recently. Please try again later or contact support.",
+									},
+									{ "Retry-After": String(result.retryAfterSeconds) },
+								);
+							}
+						},
 						// Counted here, not in the browser: the client event is lost
 						// to blockers and OAuth redirects. The user id joins it to the
 						// browser's person once the dashboard identifies them.
@@ -734,7 +933,9 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 				},
 			},
 			plugins: [
-				serializedPasswordReset(),
+				serializedPasswordReset({
+					consumeEmailQuota: consumePasswordResetEmailQuota,
+				}),
 				bearer(),
 				deviceAuthorization({
 					verificationUri: `${uiUrl}/connect/device`,
@@ -954,6 +1155,22 @@ The LLM Gateway Team`.trim();
 					},
 			hooks: {
 				before: createAuthMiddleware(async (ctx) => {
+					// This hook runs before Better Auth validates the body, so a
+					// non-string `email`/`domain` (e.g. an array or object) would crash
+					// the string handling below with a 500. Reject it as a bad request.
+					if (hasNonStringBodyField(ctx.body, ["email", "domain"])) {
+						return new Response(
+							JSON.stringify({
+								error: "invalid_request",
+								message: "Invalid request body.",
+							}),
+							{
+								status: 400,
+								headers: { "Content-Type": "application/json" },
+							},
+						);
+					}
+
 					if (
 						ctx.path === "/change-password" &&
 						ctx.body &&
@@ -1409,13 +1626,13 @@ The LLM Gateway Team`.trim();
 					// Auto-accept pending team invites once the email is trustworthy:
 					// verified (email/social flows), asserted by the IdP on one of the
 					// connection's verified domains (SSO callback paths), or self-hosted
-					// (emails are auto-verified below). Runs before the default-org
-					// logic so invited users join their team's org instead of getting a
-					// personal default org.
+					// (emails are auto-verified below, except admin-allowlisted ones).
+					// Runs before the default-org logic so invited users join their
+					// team's org instead of getting a personal default org.
 					if (
 						newSession.user.emailVerified ||
 						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
-						!isHosted
+						(!isHosted && !isAdminAllowlistedEmail(newSession.user.email))
 					) {
 						await acceptPendingInvitesForUser({
 							id: userId,
@@ -1506,10 +1723,12 @@ The LLM Gateway Team`.trim();
 						isCodeAppOrigin(ctx.context.responseHeaders?.get("location"));
 
 					if (isCodeAppSignup) {
-						await getOrCreatePersonalOrg({
-							id: userId,
-							email: newSession.user.email,
-						});
+						await skipIfChildSafetyRestricted(
+							getOrCreatePersonalOrg({
+								id: userId,
+								email: newSession.user.email,
+							}),
+						);
 						if (
 							hasActivePersonalOrganization ||
 							hadActiveDashboardOrganization
@@ -1523,23 +1742,20 @@ The LLM Gateway Team`.trim();
 						// so only create the fallback default org when they didn't join one.
 						if (!autoJoinedOrgId) {
 							const cookieHeader = ctx.request?.headers.get("cookie") ?? "";
-							const referralMatch = cookieHeader.match(
-								/llmgateway_referral=([^;]+)/,
-							);
 
-							await getOrCreateDefaultOrganization(
-								{
-									id: userId,
-									email: newSession.user.email,
-								},
-								{
-									referralOrganizationId: referralMatch
-										? decodeURIComponent(referralMatch[1])
-										: null,
-									referralIpAddress:
-										newSession.session.ipAddress ||
-										getClientIpFromHeaders(ctx.headers),
-								},
+							await skipIfChildSafetyRestricted(
+								getOrCreateDefaultOrganization(
+									{
+										id: userId,
+										email: newSession.user.email,
+									},
+									{
+										referralOrganizationId: parseReferralCookie(cookieHeader),
+										referralIpAddress:
+											newSession.session.ipAddress ||
+											getClientIpFromHeaders(ctx.headers),
+									},
+								),
 							);
 						}
 
@@ -1548,16 +1764,25 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					// For self-hosted installations, automatically verify the user's email
+					// For self-hosted installations, automatically verify the user's email.
+					// Never for admin-allowlisted emails: a verified one grants admin, so
+					// anyone signing up first with that address would take it over.
 					if (!isHosted) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
+						if (isAdminAllowlistedEmail(newSession.user.email)) {
+							logger.warn(
+								"Skipped email auto-verification for admin-allowlisted self-hosted user",
+								{ userId },
+							);
+						} else {
+							await db
+								.update(tables.user)
+								.set({ emailVerified: true })
+								.where(eq(tables.user.id, userId));
 
-						logger.info("Automatically verified email for self-hosted user", {
-							userId,
-						});
+							logger.info("Automatically verified email for self-hosted user", {
+								userId,
+							});
+						}
 					}
 
 					// Only brand-new users reach this point (everyone else returned

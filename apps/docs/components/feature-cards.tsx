@@ -22,8 +22,9 @@ import {
 	Zap,
 } from "lucide-react";
 import Link from "next/link";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { ReactNode } from "react";
 

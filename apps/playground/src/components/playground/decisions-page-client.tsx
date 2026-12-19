@@ -2,7 +2,6 @@
 
 import dynamic from "next/dynamic";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { usePostHog } from "posthog-js/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -14,12 +13,15 @@ import { DecisionsSidebar } from "@/components/playground/decisions-sidebar";
 import { ChatPlanUpsell } from "@/components/pricing/chat-plan-upsell";
 import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useLiveOrganization } from "@/hooks/useOrganization";
 import {
 	useDecisionHistory,
 	useDecisionHistoryItem,
 	useSaveDecisionHistory,
 } from "@/hooks/usePlaygroundHistory";
 import { useUser } from "@/hooks/useUser";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
@@ -35,7 +37,6 @@ import {
 	normalizeDecisionQuestions,
 	toQuestionDrafts,
 } from "@/lib/decisions";
-import { useApi } from "@/lib/fetch-client";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	DECISIONS_MODEL_COOKIE,
@@ -45,6 +46,7 @@ import {
 import { shouldDisableFallback } from "@/lib/no-fallback";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type {
 	DecisionAnswer,
@@ -106,7 +108,7 @@ export default function DecisionsPageClient({
 	initialModelPreference,
 }: DecisionsPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
-	const api = useApi();
+
 	const posthog = usePostHog();
 	const pathname = usePathname();
 	const router = useRouter();
@@ -495,11 +497,8 @@ export default function DecisionsPageClient({
 	// In the Chat plan context the plan status endpoint is the source of truth
 	// for remaining credits; the org row passed from the server can be stale.
 	const isChatPlanContext = Boolean(selectedOrganization?.kind === "chat");
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: isChatPlanContext && !!user, staleTime: 30_000 },
+	const { data: chatPlanStatus } = useChatPlanStatus(
+		isChatPlanContext && !!user,
 	);
 	const chatPlanSubscribed = Boolean(
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
@@ -575,6 +574,7 @@ export default function DecisionsPageClient({
 						method: "POST",
 						headers: {
 							"Content-Type": "application/json",
+							...playgroundProjectHeaders(selectedProject?.id),
 							...(noFallback ? { "x-no-fallback": "true" } : {}),
 						},
 						body: JSON.stringify({
@@ -668,6 +668,7 @@ export default function DecisionsPageClient({
 		comparisonMode,
 		posthog,
 		selectedOrganization,
+		selectedProject?.id,
 		getModelName,
 		isChatPlanContext,
 		chatPlanSubscribed,
@@ -774,15 +775,25 @@ export default function DecisionsPageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none"
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
-	const isLowCredits = selectedOrganization
+	const billingOrganization = useLiveOrganization(selectedOrganization);
+	const isLowCredits = billingOrganization
 		? isChatPlanContext
-			? chatPlanStatus !== undefined &&
+			? !!chatPlanStatus &&
 				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(selectedOrganization.credits) < 1
+			: Number(billingOrganization.credits) < 1
 		: false;
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	// With nothing left the plans replace the results, so a run would fail out
+	// of sight. A low balance can still pay.
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "decisions"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -854,7 +865,7 @@ export default function DecisionsPageClient({
 							selectedModels={selectedModels}
 							isGenerating={isGenerating}
 							isRestoring={isRestoring}
-							onGenerate={runDecision}
+							onGenerate={planExhausted ? explainPlanRequired : runDecision}
 							onLoadScenario={handleLoadScenario}
 						/>
 						<div className="p-4">

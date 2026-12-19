@@ -326,7 +326,7 @@ Image generation models return responses in the standard chat completions format
 }
 ```
 
-A request stopped by the [gateway content filter](/resources/error-handling#gateway-content-filter) returns `finish_reason: "content_filter"` on the Chat Completions API and an empty `data` array on the Images API.
+A request stopped by the [gateway content filter](/resources/error-handling#gateway-content-filter) returns `finish_reason: "content_filter"` on the Chat Completions API and an empty `data` array on the Images API, or HTTP `403` with the explanation in `error.message` when it is a child-safety block. New and low-spend organizations cannot send sexual input images or generate or edit images from sexual prompts; see [Gateway content filter](/resources/error-handling#gateway-content-filter).
 
 A provider's own safety rejection is returned the same way, and it is billed the way the provider bills us: a rejection the provider returns as an error carries no usage and costs nothing, apart from a rejection fee the provider publishes (currently only xAI's chat models). A block the provider serves as a normal response with usage, as Gemini image models do, is charged for the input tokens it reports, never for the blocked image.
 
@@ -790,7 +790,32 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Meta Models
 
-Muse Image uses Meta's Responses API for generation and editing. It reasons
+Muse Image 2 generates and edits images through Meta's Images API. It returns
+exactly the requested size and composes up to 10 reference images; name them
+`@Image1`, `@Image2`, … in the prompt in the order you send them.
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/images/generations" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "meta/muse-image-2.0",
+    "prompt": "A retro travel poster of Lisbon at dusk, with the words \"Lisboa\" in bold serif type",
+    "size": "1280x720"
+  }'
+```
+
+| Parameter                     | Type   | Description                                                                                                                                               |
+| ----------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `size` / `image_size`         | string | `auto` or any `WIDTHxHEIGHT` with an aspect ratio from 1:4 to 4:1 and 262,144 to 4,608,000 pixels (sides rounded up to multiples of 16), e.g. `2560x1440` |
+| `n`                           | number | 1–10 images                                                                                                                                               |
+| `output_format`               | string | `webp` (default), `png` or `jpeg`                                                                                                                         |
+| `images` (`/v1/images/edits`) | array  | 1–10 input images                                                                                                                                         |
+
+Muse Image 2 has no quality, transparent background or streaming option, and
+bills a flat rate per returned image at any size.
+
+Muse Image 1 uses Meta's Responses API for generation and editing. It reasons
 before rendering and can use reference images across refinement turns.
 
 ```bash
@@ -815,19 +840,20 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 | ------------ | ------ | -------------------------------------------------------------------------- |
 | `image_size` | string | One of `"1024x1024"`, `"1024x1536"`, or `"1536x1024"`. Defaults to square. |
 
-Muse Image does not expose a quality setting. Use `image_size` to choose square,
+Muse Image 1 does not expose a quality setting. Use `image_size` to choose square,
 portrait, or landscape output.
 
 ### fal Models
 
 fal serves fast text-to-image models. They do not accept input images.
 
-| Model                       | Description                                   |
-| --------------------------- | --------------------------------------------- |
-| `fal-ai/flux-2-klein-4b`    | FLUX.2 Klein 4B, Black Forest Labs' fastest.  |
-| `fal-ai/flux-3-klein`       | FLUX 3 Klein with built-in prompt expansion.  |
-| `fal-ai/z-image-turbo`      | Z-Image Turbo, photorealistic with text.      |
-| `fal-ai/recraft-v4.1-flash` | Recraft V4.1 Flash for photo and illustration |
+| Model                          | Description                                         |
+| ------------------------------ | --------------------------------------------------- |
+| `fal-ai/flux-2-klein-4b`       | FLUX.2 Klein 4B, Black Forest Labs' fastest.        |
+| `fal-ai/flux-3-klein`          | FLUX 3 Klein with built-in prompt expansion.        |
+| `fal-ai/z-image-turbo`         | Z-Image Turbo, photorealistic with text.            |
+| `fal-ai/recraft-v4.1-flash`    | Recraft V4.1 Flash for photo and illustration       |
+| `fal-ai/recraft-v4.1-flash-v2` | Recraft V4.1 Flash V2, sharper text and fine detail |
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
@@ -840,12 +866,12 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-| Parameter       | Type    | Description                                                                                                                       |
-| --------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `image_size`    | string  | One of `"1024x1024"` (default), `"1536x1024"`, `"1024x1536"`, `"1344x768"`, `"768x1344"`, or `"2048x2048"`. Price varies by size. |
-| `n`             | integer | Number of images. Not supported by Recraft.                                                                                       |
-| `seed`          | integer | Random seed. Not supported by Recraft.                                                                                            |
-| `output_format` | string  | `png`, `jpeg`, or `webp`. Not supported by Recraft.                                                                               |
+| Parameter       | Type    | Description                                                                                                                                                                           |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image_size`    | string  | One of `"1024x1024"` (default), `"1536x1024"`, `"1024x1536"`, `"1344x768"`, `"768x1344"`, or `"2048x2048"`. Price varies by size, except Recraft, which has one flat price per image. |
+| `n`             | integer | Number of images. Not supported by Recraft.                                                                                                                                           |
+| `seed`          | integer | Random seed. Not supported by Recraft.                                                                                                                                                |
+| `output_format` | string  | `png`, `jpeg`, or `webp`. Not supported by Recraft.                                                                                                                                   |
 
 Images flagged by fal's safety checker are removed; if none remain, the response
 returns `finish_reason: "content_filter"`.
@@ -1037,7 +1063,7 @@ Available ByteDance models (see the [models page](https://llmgateway.io/models?f
 | ------------------------------ | --------------------------------------------------------------- |
 | `bytedance/seedream-4-0`       | High-quality text-to-image generation with 2K default output    |
 | `bytedance/seedream-4-5`       | Enhanced quality and consistency with improved prompt adherence |
-| `bytedance/seedream-5-0-pro`   | Precise generation and reference-image editing at 1K or 2K      |
+| `bytedance/seedream-5-0-pro`   | Precise generation and reference-image editing up to 2K         |
 | `bytedance/seedream-5-0-flash` | Fast, low-cost generation and reference-image editing up to 2K  |
 | `bytedance/seedream-5-5`       | Consistent editing, accurate text, and transparent backgrounds  |
 
@@ -1045,9 +1071,9 @@ Available ByteDance models (see the [models page](https://llmgateway.io/models?f
 	Seedream models support up to 2-10 reference images for multi-image fusion and
 	generation. The default output resolution is 2048×2048 (2K). Seedream 4.0 and
 	4.5 support up to 4096×4096 (4K); Seedream 5.0 Pro, 5.0 Flash, and 5.5 top out
-	at 2K. Seedream 5.5 accepts the `1K`, `1.5K`, and `2K` presets or custom sizes
-	between 921,600 and 4,624,220 pixels, and bills each reference image
-	separately.
+	at 2K and accept the `1K`, `1.5K`, and `2K` presets. Seedream 5.5 also accepts
+	custom sizes between 921,600 and 4,624,220 pixels. Seedream 5.5 bills each
+	reference image separately; Seedream 5.0 Pro bills each one after the first.
 </Callout>
 
 ### Tencent Models

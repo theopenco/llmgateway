@@ -2,7 +2,6 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import dynamic from "next/dynamic";
-import { usePostHog } from "posthog-js/react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -12,6 +11,8 @@ import { getCycleCarriedIn, usePlans } from "@/app/dashboard/plans";
 import { useDevPlanStatus } from "@/app/dashboard/useDevPlanStatus";
 import { useAppConfig } from "@/lib/config";
 import { useApi } from "@/lib/fetch-client";
+
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 const ActivityHeatmap = dynamic(
 	() => import("@/app/dashboard/components/ActivityHeatmap"),
@@ -24,6 +25,9 @@ const CodingAgents = dynamic(
 );
 const QuickStart = dynamic(
 	() => import("@/app/dashboard/components/QuickStart"),
+);
+const EuEndpointCard = dynamic(
+	() => import("@/app/dashboard/components/EuEndpointCard"),
 );
 const CapHitResetOfferDialog = dynamic(
 	() => import("@/app/dashboard/components/CapHitResetOfferDialog"),
@@ -179,6 +183,9 @@ export default function OverviewPage() {
 					)}
 				</div>
 			</div>
+
+			{/* Same key on eu.llmgateway.io */}
+			<EuEndpointCard />
 
 			{/* Coding Agents */}
 			{devPlanStatus.organizationId && (

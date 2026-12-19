@@ -4,7 +4,10 @@ import { enterpriseFeatures } from "@/lib/enterprise-features";
 import { isEuEndpointEnabled } from "@/lib/eu-endpoint";
 import { features } from "@/lib/features";
 import { GLOSSARY_UPDATED_AT, glossaryTerms } from "@/lib/glossary";
-import { comparisonPath, featuredComparisons } from "@/lib/model-comparisons";
+import {
+	comparisonPath,
+	indexableComparisonSlugs,
+} from "@/lib/model-comparisons";
 import { isRedirectedModelId } from "@/lib/model-redirects";
 import { listedProviders } from "@/lib/providers-catalog";
 import { slugify } from "@/lib/slugify";
@@ -99,6 +102,11 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 			url: `${baseUrl}/contact`,
 			changeFrequency: "monthly",
 			priority: 0.6,
+		},
+		{
+			url: `${baseUrl}/report-abuse`,
+			changeFrequency: "yearly",
+			priority: 0.3,
 		},
 		{
 			url: `${baseUrl}/blog`,
@@ -574,9 +582,10 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 		});
 	}
 
-	const modelComparisonPages: MetadataRoute.Sitemap = featuredComparisons.map(
-		(pair) => ({
-			url: `${baseUrl}${comparisonPath(pair.slug)}`,
+	const modelComparisonPages: MetadataRoute.Sitemap = Array.from(
+		indexableComparisonSlugs,
+		(slug) => ({
+			url: `${baseUrl}${comparisonPath(slug)}`,
 			changeFrequency: "weekly",
 			priority: 0.7,
 		}),

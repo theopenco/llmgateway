@@ -59,7 +59,7 @@ const STATS = [
 	{ value: MARKETING_STATS.models, label: "SI models" },
 	{ value: MARKETING_STATS.providers, label: "Providers" },
 	{ value: MARKETING_STATS.tokensRouted, label: "Tokens routed" },
-	{ value: MARKETING_STATS.effectiveUptime, label: "Effective uptime" },
+	{ value: MARKETING_STATS.uptimeSla, label: "Enterprise Cloud uptime SLA" },
 ];
 
 export function SiGatewayHero() {

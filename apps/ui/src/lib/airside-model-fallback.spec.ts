@@ -262,19 +262,16 @@ describe("mergeApiModelDefinition", () => {
 	});
 });
 describe("virtual public model pages", () => {
-	it.each(["deepseek-v4.1-flash-latest", "jev", "jev-latest", "jev-preview"])(
-		"renders %s as its own page",
-		(alias) => {
-			const model = resolvePublicModelDefinition(alias, []);
-			expect(model?.id).toBe(alias);
-			expect(model?.virtualModelTarget).toBe(
-				alias.startsWith("deepseek")
-					? "deepseek-v4.1-flash-1017"
-					: "jev-1.14.0",
-			);
-			expect(model?.providers.length).toBeGreaterThan(0);
-		},
-	);
+	it.each([
+		["jev", "jev-1.14.0"],
+		["jev-latest", "jev-1.14.0"],
+		["jev-preview", "jev-1.16.0"],
+	])("renders %s as its own page", (alias, target) => {
+		const model = resolvePublicModelDefinition(alias, []);
+		expect(model?.id).toBe(alias);
+		expect(model?.virtualModelTarget).toBe(target);
+		expect(model?.providers.length).toBeGreaterThan(0);
+	});
 	it("uses the target's live pricing and hides unlisted mappings", () => {
 		const target = {
 			...apiModel([mapping({ providerId: "typesafe", inputPrice: "0.05e-6" })]),
@@ -296,4 +293,26 @@ describe("virtual public model pages", () => {
 		).toBeUndefined();
 		expect(resolvePublicModelDefinition("unknown-latest", [])).toBeNull();
 	});
+});
+
+it("retains retirement for the same catalogue deployment, but not a replacement listing", () => {
+	const deactivatedAt = new Date("2025-01-01");
+	const model = {
+		id: "catalogue-model",
+		name: "Catalogue Model",
+		family: "catalogue",
+		providers: [
+			{
+				providerId: "openai",
+				externalId: "catalogue-model",
+				deactivatedAt,
+				streaming: true,
+			},
+		],
+	} satisfies ModelDefinition;
+	const merged = (source: "catalogue" | "airside") =>
+		mergeApiModelDefinition(apiModel([mapping({ source })]), model)
+			.providers[0];
+	expect(merged("catalogue").deactivatedAt).toEqual(deactivatedAt);
+	expect(merged("airside").deactivatedAt).toBeUndefined();
 });

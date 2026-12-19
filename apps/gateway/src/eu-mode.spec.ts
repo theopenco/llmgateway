@@ -14,6 +14,8 @@ import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harne
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
 const TOKEN = "eu-mode-token";
+// A DevPass coding model served only by US or global deployments.
+const NON_EU_CODING_MODEL = "gpt-5.5";
 
 interface ErrorBody {
 	error: { message: string; type: string; code: string | null };
@@ -471,6 +473,93 @@ describe("EU gateway mode", () => {
 		expect(new URL(upstreamUrls[0]).hostname).toMatch(
 			/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
 		);
+	});
+
+	describe("DevPass", () => {
+		beforeEach(async () => {
+			await harness.setProjectMode("credits");
+			await harness.setDevPlan({ devPlan: "pro" });
+		});
+
+		test.each(["hetzner", "mistral"])(
+			"serves glm-5.3 on a DevPass plan from %s in the EU",
+			async (provider) => {
+				vi.stubEnv("GATEWAY_REGION", "eu");
+				vi.stubEnv(
+					provider === "hetzner"
+						? "LLM_HETZNER_API_KEY"
+						: "LLM_MISTRAL_API_KEY",
+					"eu-managed-token",
+				);
+				const res = await chat("glm-5.3");
+				expect(res.status).toBe(200);
+				expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
+				expect(upstreamUrls).toHaveLength(1);
+				expect(new URL(upstreamUrls[0]).hostname).toBe(
+					provider === "hetzner" ? "inference.hetzner.com" : "api.mistral.ai",
+				);
+
+				const [log] = await waitForLogs(1);
+				expect(log.usedProvider).toBe(provider);
+				expect(log.gatewayRegion).toBe("eu");
+				expect(log.inferenceLocation).toBe("eu");
+				expect(log.messages).toBeNull();
+				expect(log.content).toBeNull();
+			},
+		);
+
+		test("serves Claude Code's /v1/messages from the Bedrock EU profile", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			await cdb.insert(tables.providerKey).values({
+				id: "eu-devpass-bedrock",
+				provider: "aws-bedrock",
+				...encryptProviderKeyForStorage(
+					"bedrock-managed-key",
+					"eu-devpass-bedrock",
+					null,
+				),
+				managed: true,
+				organizationId: null,
+				config: {},
+				sortOrder: 1,
+			});
+			const res = await app.request("/v1/messages", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"x-api-key": TOKEN,
+				},
+				body: JSON.stringify({
+					model: "claude-haiku-4-5",
+					max_tokens: 64,
+					messages: [{ role: "user", content: "Sag hallo" }],
+				}),
+			});
+			expect(res.status).toBe(200);
+			expect(res.headers.get("x-llmgateway-data-region")).toBe("eu");
+			expect(upstreamUrls).toHaveLength(1);
+			expect(new URL(upstreamUrls[0]).hostname).toMatch(
+				/^bedrock-runtime\.eu-(central|north|west)-\d\.amazonaws\.com$/,
+			);
+			expect(String(upstreamBodies[0].model)).toMatch(/^eu\.anthropic\./);
+		});
+
+		test("keeps DevPass routing rules on the EU endpoint", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			vi.stubEnv("LLM_HETZNER_API_KEY", "eu-managed-token");
+			const res = await chat("hetzner/glm-5.3");
+			expect(res.status).toBe(403);
+			expect(upstreamUrls).toEqual([]);
+		});
+
+		test("rejects a coding model without an EU deployment", async () => {
+			vi.stubEnv("GATEWAY_REGION", "eu");
+			const res = await chat(NON_EU_CODING_MODEL);
+			expect(res.status).toBe(400);
+			const body = (await res.json()) as ErrorBody;
+			expect(body.error.code).toBe("model_not_available_in_region");
+			expect(upstreamUrls).toEqual([]);
+		});
 	});
 
 	describe("platform-managed credentials", () => {
