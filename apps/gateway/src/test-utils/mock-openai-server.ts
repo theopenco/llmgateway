@@ -2011,6 +2011,13 @@ mockOpenAIServer.post(
 				},
 				finish_reason: "stop",
 			},
+			// DashScope counts each CJK character as two billable characters.
+			usage: {
+				characters: [...text].reduce(
+					(count, char) => count + (/\p{Script=Han}/u.test(char) ? 2 : 1),
+					0,
+				),
+			},
 			request_id: "mock-dashscope-request-id",
 		});
 	},
