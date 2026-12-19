@@ -174,4 +174,23 @@ describe("/v1/messages streaming tool calls", () => {
 			["call_b", "{}"],
 		]);
 	});
+
+	it("stops a block that starts after finish_reason exactly once", async () => {
+		const events = await streamedEvents(
+			chunk(toolCall("call_first", '{"city":"Rome"}'), "tool_calls") +
+				chunk(toolCall("call_second", '{"city":"Oslo"}')),
+		);
+
+		expect(
+			events
+				.filter((event) => event.type.startsWith("content_block_"))
+				.filter((event) => event.type !== "content_block_delta")
+				.map((event) => `${event.type}:${event.index}`),
+		).toEqual([
+			"content_block_start:0",
+			"content_block_stop:0",
+			"content_block_start:1",
+			"content_block_stop:1",
+		]);
+	});
 });

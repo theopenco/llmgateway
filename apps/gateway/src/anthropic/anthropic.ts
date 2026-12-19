@@ -1568,7 +1568,6 @@ anthropic.openapi(messages, async (c) => {
 				// Anthropic's server-side safeguard verdicts, re-emitted on the
 				// final message_delta where Claude Code reads them.
 				let safeguardResults: unknown;
-				let contentBlockStopsSent = false;
 				let messageDeltaSent = false;
 
 				const extractUsage = (chunk: any) => {
@@ -1653,15 +1652,14 @@ anthropic.openapi(messages, async (c) => {
 					return index;
 				};
 
+				// Stops every open block. Runs again at stream end, so a block
+				// started after an earlier flush still gets its stop, once.
 				const sendContentBlockStops = async () => {
-					if (contentBlockStopsSent) {
-						return;
-					}
-					contentBlockStopsSent = true;
 					for (let i = 0; i < contentBlocks.length; i++) {
 						if (contentBlocks[i].stopped) {
 							continue;
 						}
+						contentBlocks[i].stopped = true;
 						await stream.writeSSE({
 							data: JSON.stringify({
 								type: "content_block_stop",
