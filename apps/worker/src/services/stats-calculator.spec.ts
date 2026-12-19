@@ -42,6 +42,7 @@ import {
 	backfillHourlyHistoryIfNeeded,
 	resetMinuteWriteCache,
 	ensureMappingHistoryCutover,
+	repairLegacyMinutesAfterCutover,
 } from "./stats-calculator.js";
 
 // Mock current time for consistent testing
@@ -1038,6 +1039,108 @@ describe("stats-calculator", () => {
 			},
 		);
 
+		it("rebuilds minutes a pre-change worker wrote after the cutover", async () => {
+			const minute = new Date("2024-01-01T12:29:00.000Z");
+			await db.insert(provider).values({
+				id: "alibaba",
+				name: "Alibaba",
+				description: "Alibaba provider",
+				cancellation: false,
+				color: "#ff6a00",
+				website: "https://www.alibabacloud.com",
+				status: "active",
+			});
+			await db.insert(model).values({
+				id: "qwen3-vl-plus",
+				name: "Qwen3 VL Plus",
+				family: "qwen",
+				status: "active",
+			});
+			await db.insert(modelProviderMapping).values([
+				{
+					id: "mapping-qwen-base",
+					modelId: "qwen3-vl-plus",
+					providerId: "alibaba",
+					externalId: "qwen3-vl-plus",
+					status: "active",
+				},
+				{
+					id: "mapping-qwen-beijing",
+					modelId: "qwen3-vl-plus",
+					providerId: "alibaba",
+					externalId: "qwen3-vl-plus:cn-beijing",
+					region: "cn-beijing",
+					status: "active",
+				},
+			]);
+			await db.insert(log).values(
+				[
+					"alibaba/qwen3-vl-plus",
+					"alibaba/qwen3-vl-plus:cn-beijing",
+					"alibaba/qwen3-vl-plus:cn-beijing",
+				].map((usedModel, i) => ({
+					id: `log-repair-${i}`,
+					requestId: `req-repair-${i}`,
+					organizationId: "org-1",
+					projectId: "proj-1",
+					apiKeyId: "key-1",
+					duration: 1000,
+					requestedModel: "qwen3-vl-plus",
+					usedModel,
+					usedProvider: "alibaba",
+					responseSize: 10,
+					unifiedFinishReason: "completed",
+					mode: "credits" as const,
+					usedMode: "credits" as const,
+					createdAt: new Date(new Date(minute).setUTCSeconds(i + 1)),
+				})),
+			);
+			const rootLogs = async () =>
+				(
+					await db
+						.select()
+						.from(modelProviderMappingHistory)
+						.where(
+							eq(
+								modelProviderMappingHistory.modelProviderMappingId,
+								"mapping-qwen-base",
+							),
+						)
+				)[0]?.logsCount;
+
+			// A pre-change worker writes the minute in the legacy layout (it
+			// ignores the cutover), recording the minute's progress.
+			await db.insert(systemSetting).values({
+				id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+				enabled: true,
+				value: "2024-01-01T13:00:00.000Z",
+			});
+			await calculateMinutelyHistory();
+			expect(await rootLogs()).toBe(3);
+			await db
+				.update(systemSetting)
+				.set({ value: "2024-01-01T12:00:00.000Z" })
+				.where(eq(systemSetting.id, MAPPING_HISTORY_CUTOVER_SETTING_ID));
+
+			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
+			expect(await rootLogs()).toBe(1);
+			// The rebuilt minute carries a current marker, so a rerun is a no-op.
+			expect(await repairLegacyMinutesAfterCutover(10)).toBe(0);
+
+			// A later legacy write to the same minute is caught again.
+			vi.setSystemTime(new Date("2024-01-01T12:31:00.000Z"));
+			await db
+				.update(aggregationProgress)
+				.set({ refreshedAt: new Date() })
+				.where(
+					and(
+						eq(aggregationProgress.job, "minute-usage"),
+						eq(aggregationProgress.bucketTimestamp, minute),
+					),
+				);
+			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
+		});
+
 		it("records the cutover once, on an hour boundary two hours ahead", async () => {
 			await ensureMappingHistoryCutover(new Date("2024-01-01T12:30:00.000Z"));
 			await ensureMappingHistoryCutover(new Date("2024-01-01T18:00:00.000Z"));
@@ -1985,6 +2088,83 @@ describe("stats-calculator", () => {
 			expect(openaiProvider.upstreamErrorsCount).toBe(0);
 			expect(openaiProvider.statsUpdatedAt).not.toBeNull();
 		});
+
+		it.each([
+			{ layout: "legacy", cutover: null, rootLogs: 100, rootErrors: 40 },
+			{
+				layout: "exact",
+				cutover: "2024-01-01T12:00:00.000Z",
+				rootLogs: 40,
+				rootErrors: 0,
+			},
+		])(
+			"counts regional traffic once in provider and model stats ($layout layout)",
+			async ({ cutover, rootLogs, rootErrors }) => {
+				const now = new Date("2024-01-01T12:30:00.000Z");
+				if (cutover) {
+					await db.insert(systemSetting).values({
+						id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+						enabled: true,
+						value: cutover,
+					});
+				}
+				await db.insert(modelProviderMapping).values({
+					id: "mapping-1-eu",
+					modelId: "gpt-4",
+					providerId: "openai",
+					externalId: "gpt-4",
+					region: "eu",
+					status: "active",
+				});
+				// 40 base requests and 60 regional requests (40 failing).
+				const row = {
+					modelId: "gpt-4",
+					providerId: "openai",
+					usedMode: "credits" as const,
+					minuteTimestamp: minutesAgo(now, 4),
+				};
+				await db.insert(modelProviderMappingHistory).values([
+					{
+						...row,
+						modelProviderMappingId: "mapping-1",
+						logsCount: rootLogs,
+						errorsCount: rootErrors,
+						upstreamErrorsCount: rootErrors,
+					},
+					{
+						...row,
+						modelProviderMappingId: "mapping-1-eu",
+						logsCount: 60,
+						errorsCount: 40,
+						upstreamErrorsCount: 40,
+					},
+				]);
+
+				await calculateAggregatedStatistics();
+
+				const [openai] = await db
+					.select()
+					.from(provider)
+					.where(eq(provider.id, "openai"));
+				const [gpt4] = await db
+					.select()
+					.from(model)
+					.where(eq(model.id, "gpt-4"));
+				for (const stats of [openai, gpt4]) {
+					expect(stats).toMatchObject({ logsCount: 100, errorsCount: 40 });
+				}
+				const mappings = await db
+					.select()
+					.from(modelProviderMapping)
+					.where(eq(modelProviderMapping.modelId, "gpt-4"));
+				expect(
+					mappings.find((mapping) => mapping.id === "mapping-1"),
+				).toMatchObject({ logsCount: rootLogs });
+				expect(
+					mappings.find((mapping) => mapping.id === "mapping-1-eu"),
+				).toMatchObject({ logsCount: 60 });
+			},
+		);
 
 		it("should calculate and update model statistics", async () => {
 			const now = new Date("2024-01-01T12:30:00.000Z");

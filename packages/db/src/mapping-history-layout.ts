@@ -7,16 +7,18 @@ import type { AnyColumn, SQL } from "drizzle-orm";
 
 /**
  * `system_setting` row holding the first history bucket (an hour boundary, as
- * an ISO timestamp) written in the exact layout. The worker creates it once;
- * never delete or move it while older rows are retained, except when a
- * pre-change worker is rolled back in after the cutover: delete it then, so the
- * next deploy records a fresh cutover after that worker's legacy writes.
+ * an ISO timestamp) written in the exact layout. The worker creates it once.
+ * It may be moved to a later hour boundary only while it is still in the
+ * future; once it has passed, never move or delete it, since hourly rows are
+ * kept and are read relative to it.
  *
  * Before the cutover the minute aggregator merged a mapping's regional traffic
  * into its region-less root row, so a regional request was stored twice. From
  * the cutover on, each request is stored on exactly one mapping row. Both
  * worker versions write the legacy layout before the cutover, so pods of
- * either version can run side by side during a deploy.
+ * either version can run side by side during a deploy. A pre-change worker
+ * still writing after the cutover (a stuck rollout, or a revert) is detected
+ * and its minutes rebuilt by the worker's `repairLegacyMinutesAfterCutover`.
  */
 export const MAPPING_HISTORY_CUTOVER_SETTING_ID =
 	"mapping-history-exact-layout-cutover";

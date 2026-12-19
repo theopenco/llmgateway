@@ -367,56 +367,67 @@ describe("queryMappingErrorCounts across the layout cutover", () => {
 		await db.delete(tables.provider).where(eq(tables.provider.id, providerId));
 	});
 
-	it("counts each request once in a window spanning the cutover", async () => {
-		const now = new Date();
-		now.setSeconds(0, 0);
-		const before = new Date(now.getTime() - 120_000);
-		await db.insert(systemSetting).values({
-			id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
-			enabled: true,
-			value: now.toISOString(),
-		});
-		const row = (
-			mappingId: string,
-			minuteTimestamp: Date,
-			logsCount: number,
-			upstreamErrorsCount: number,
-		) => ({
-			modelId,
-			providerId,
-			modelProviderMappingId: mappingId,
-			usedMode: "credits" as const,
-			minuteTimestamp,
-			logsCount,
-			upstreamErrorsCount,
-		});
-		await db.insert(modelProviderMappingHistory).values([
-			// Legacy: the root also holds the 60 regional requests.
-			row(rootId, before, 100, 40),
-			row(regionalId, before, 60, 40),
-			// Exact: each request on one row.
-			row(rootId, now, 10, 0),
-			row(regionalId, now, 10, 10),
-		]);
+	it.each([{ regionInService: true }, { regionInService: false }])(
+		"counts each request once across the cutover (region in service: $regionInService)",
+		async ({ regionInService }) => {
+			const now = new Date();
+			now.setSeconds(0, 0);
+			const before = new Date(now.getTime() - 120_000);
+			await db.insert(systemSetting).values({
+				id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+				enabled: true,
+				value: now.toISOString(),
+			});
+			if (!regionInService) {
+				// Out of service: its legacy traffic still leaves the root's count.
+				await db
+					.update(tables.modelProviderMapping)
+					.set({ status: "inactive" })
+					.where(eq(tables.modelProviderMapping.id, regionalId));
+			}
+			const row = (
+				mappingId: string,
+				minuteTimestamp: Date,
+				logsCount: number,
+				upstreamErrorsCount: number,
+			) => ({
+				modelId,
+				providerId,
+				modelProviderMappingId: mappingId,
+				usedMode: "credits" as const,
+				minuteTimestamp,
+				logsCount,
+				upstreamErrorsCount,
+			});
+			await db.insert(modelProviderMappingHistory).values([
+				// Legacy: the root also holds the 60 regional requests.
+				row(rootId, before, 100, 40),
+				row(regionalId, before, 60, 40),
+				// Exact: each request on one row.
+				row(rootId, now, 10, 0),
+				row(regionalId, now, 10, 10),
+			]);
 
-		const pick = (rows: MappingErrorCounts[], id: string) =>
-			rows.find((counted) => counted.mappingId === id);
-		const rolledUp = await queryMappingErrorCounts(5, { now });
-		expect(pick(rolledUp, rootId)).toMatchObject({
-			logsCount: 120,
-			upstreamErrorsCount: 50,
-		});
-		const perMapping = await queryMappingErrorCounts(5, {
-			now,
-			rollUpRegions: false,
-		});
-		expect(pick(perMapping, rootId)).toMatchObject({
-			logsCount: 50,
-			upstreamErrorsCount: 0,
-		});
-		expect(pick(perMapping, regionalId)).toMatchObject({
-			logsCount: 70,
-			upstreamErrorsCount: 50,
-		});
-	});
+			const pick = (rows: MappingErrorCounts[], id: string) =>
+				rows.find((counted) => counted.mappingId === id);
+			const rolledUp = await queryMappingErrorCounts(5, { now });
+			expect(pick(rolledUp, rootId)).toMatchObject({
+				logsCount: 120,
+				upstreamErrorsCount: 50,
+			});
+			const perMapping = await queryMappingErrorCounts(5, {
+				now,
+				rollUpRegions: false,
+			});
+			expect(pick(perMapping, rootId)).toMatchObject({
+				logsCount: 50,
+				upstreamErrorsCount: 0,
+			});
+			expect(pick(perMapping, regionalId)).toEqual(
+				regionInService
+					? expect.objectContaining({ logsCount: 70, upstreamErrorsCount: 50 })
+					: undefined,
+			);
+		},
+	);
 });

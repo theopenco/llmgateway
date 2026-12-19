@@ -24,6 +24,8 @@ import {
 	or,
 	gte,
 	lt,
+	lte,
+	aliasedTable,
 	and,
 	inArray,
 	ROUTED_SERVICE_TIERS,
@@ -983,7 +985,12 @@ async function calculateHistoryForMinute(
 ) {
 	const roundedTargetMinute = roundToMinuteStart(targetMinute);
 	if (roundedTargetMinute < getLogRetentionCutoff()) {
-		return { totalMappings: 0, activeMappings: 0, inactiveMappings: 0 };
+		return {
+			totalMappings: 0,
+			activeMappings: 0,
+			inactiveMappings: 0,
+			exactLayout: false,
+		};
 	}
 	const writeCache = options.incremental
 		? getMinuteWriteCache(
@@ -1186,7 +1193,8 @@ async function calculateHistoryForMinute(
 	// From the cutover on, each log lands on exactly one mapping: the regional
 	// one when it names a region, the region-less root otherwise.
 	const cutover = await getMappingHistoryCutover();
-	if (!cutover || roundedTargetMinute < cutover) {
+	const exactLayout = cutover !== null && roundedTargetMinute >= cutover;
+	if (!exactLayout) {
 		mergeRegionalStatsIntoRoots(allMappings, activeMappingsMap);
 	}
 
@@ -1381,11 +1389,19 @@ async function calculateHistoryForMinute(
 		totalMappings: allMappings.length,
 		activeMappings: activeMappingIds.size,
 		inactiveMappings: allMappings.length - activeMappingIds.size,
+		exactLayout,
 	};
 }
 
+// Marks a minute this version wrote in the exact mapping-history layout.
+const EXACT_LAYOUT_JOB = "mapping-exact-layout";
+
 type AggregationJob =
-	"minute-usage" | "hourly-usage" | "routing" | "content-filter";
+	| "minute-usage"
+	| "hourly-usage"
+	| "routing"
+	| "content-filter"
+	| typeof EXACT_LAYOUT_JOB;
 
 async function beginProgress(job: AggregationJob, bucket: Date) {
 	await db
@@ -1465,15 +1481,20 @@ async function refreshMinute(minute: Date, incremental = false) {
 				incremental,
 			});
 			await recordProgress("minute-usage", minute, !incremental);
+			// Written after the minute's progress, so a pre-change worker writing
+			// the minute later leaves the marker older (see
+			// repairLegacyMinutesAfterCutover).
+			if (mappingResult.exactLayout) {
+				await recordProgress(EXACT_LAYOUT_JOB, minute, true);
+			}
 			return { mappingResult, modelResult };
 		},
 	);
 }
 
-// Persist the discovery boundary before starting live writers. A pending boundary
-// survives a failed/capped recovery and cannot be advanced by current-bucket work.
-// Long enough for every pre-cutover worker pod to have stopped, so no pod of
-// either version writes a bucket after the cutover in the legacy layout.
+// Long enough for every pre-change worker pod to have stopped before the
+// cutover in a normal rollout. One still writing after it is repaired by
+// repairLegacyMinutesAfterCutover.
 const MAPPING_HISTORY_CUTOVER_DELAY_MS = 2 * ONE_HOUR_MS;
 
 /**
@@ -1497,6 +1518,8 @@ export async function ensureMappingHistoryCutover(now = new Date()) {
 		.onConflictDoNothing();
 }
 
+// Persist the discovery boundary before starting live writers. A pending boundary
+// survives a failed/capped recovery and cannot be advanced by current-bucket work.
 export async function initializeMinuteRecovery() {
 	await ensureMappingHistoryCutover();
 	const cutoff = new Date(
@@ -1580,7 +1603,74 @@ export async function backfillHistoryIfNeeded(maxBuckets = 1440) {
 		await refreshMinute(new Date(ms));
 		computed++;
 	}
-	return true;
+	const remaining = maxBuckets - computed;
+	if (remaining === 0) {
+		return true;
+	}
+	return (await repairLegacyMinutesAfterCutover(remaining)) < remaining;
+}
+
+/**
+ * Rewrites, from `log`, minutes at or after the cutover that a pre-change
+ * worker wrote last, in the legacy layout: a rollout still running old pods
+ * past the cutover, or a revert followed by a re-land. Each minute this version
+ * writes there gets an exact-layout marker after its minute progress, so a
+ * minute whose progress is newer than its marker (or has none) was rewritten by
+ * an older worker. Hours holding a repaired minute are reopened and re-rolled
+ * by the hourly backfill. Minutes past log retention can no longer be rebuilt.
+ * Returns how many minutes it repaired, at most `maxBuckets`.
+ */
+export async function repairLegacyMinutesAfterCutover(maxBuckets: number) {
+	const cutover = await getMappingHistoryCutover();
+	if (!cutover) {
+		return 0;
+	}
+	const retained =
+		Math.ceil(getLogRetentionCutoff().getTime() / ONE_MINUTE_MS) *
+		ONE_MINUTE_MS;
+	const from = new Date(Math.max(cutover.getTime(), retained));
+	await db
+		.delete(aggregationProgress)
+		.where(
+			and(
+				eq(aggregationProgress.job, EXACT_LAYOUT_JOB),
+				lt(aggregationProgress.bucketTimestamp, from),
+			),
+		);
+	const marker = aliasedTable(aggregationProgress, "exact_layout_marker");
+	const stale = await db
+		.select({ minute: aggregationProgress.bucketTimestamp })
+		.from(aggregationProgress)
+		.leftJoin(
+			marker,
+			and(
+				eq(marker.job, EXACT_LAYOUT_JOB),
+				eq(marker.bucketTimestamp, aggregationProgress.bucketTimestamp),
+			),
+		)
+		.where(
+			and(
+				eq(aggregationProgress.job, "minute-usage"),
+				gte(aggregationProgress.bucketTimestamp, from),
+				lte(aggregationProgress.bucketTimestamp, getPreviousMinuteStart()),
+				isNotNull(aggregationProgress.refreshedAt),
+				or(
+					isNull(marker.refreshedAt),
+					lt(marker.refreshedAt, aggregationProgress.refreshedAt),
+				),
+			),
+		)
+		.orderBy(asc(aggregationProgress.bucketTimestamp))
+		.limit(maxBuckets);
+	for (const { minute } of stale) {
+		await refreshMinute(minute);
+	}
+	if (stale.length > 0) {
+		logger.warn(
+			`Rewrote ${stale.length} legacy-layout history minutes after the cutover`,
+		);
+	}
+	return stale.length;
 }
 
 /**
@@ -2105,6 +2195,7 @@ export async function backfillHourlyHistoryIfNeeded(
 				and(
 					// Keep the finalized hour even after its first minutes expire.
 					gte(aggregationProgress.bucketTimestamp, roundToHourStart(cutoff)),
+					ne(aggregationProgress.job, EXACT_LAYOUT_JOB),
 					or(
 						ne(aggregationProgress.job, "minute-usage"),
 						gte(aggregationProgress.bucketTimestamp, cutoff),
