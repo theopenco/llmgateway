@@ -1,6 +1,7 @@
 /**
  * The Responses API's `usage.input_tokens_details`, built from a chat
- * completion's `usage.prompt_tokens_details`. Besides `cached_tokens` it
+ * completion's `usage.prompt_tokens_details` (or a stored response's own
+ * `input_tokens_details`, which has the same keys). Besides `cached_tokens` it
  * carries what the chat usage reports of the prompt's cache writes
  * (`cache_write_tokens`, and `cache_creation` split by TTL) and of its audio
  * (`audio_tokens`), each a subset of `input_tokens` like `cached_tokens`, so a
@@ -31,10 +32,11 @@ export function toResponsesInputTokensDetails(
 			? (promptTokensDetails as Record<string, unknown>)
 			: {};
 	// `cache_write_tokens` is the canonical name; `cache_creation_tokens` the
-	// older one chat still emits beside it.
-	const cacheWrites =
-		positive(details.cache_write_tokens) ||
-		positive(details.cache_creation_tokens);
+	// older one chat still emits beside it, read only when the canonical one is
+	// absent (as applyExtendedUsageFields resolves them).
+	const cacheWrites = positive(
+		details.cache_write_tokens ?? details.cache_creation_tokens,
+	);
 	const creation =
 		details.cache_creation && typeof details.cache_creation === "object"
 			? (details.cache_creation as Record<string, unknown>)

@@ -56,6 +56,7 @@ import {
 	buildOpenAiRequestRejectionMessage,
 	detectOpenAiChatCompletionsFields,
 } from "./openai-request-detection.js";
+import { serverToolUsage } from "./server-tool-usage.js";
 import { buildAnthropicErrorEvent } from "./streaming-error-translation.js";
 import { mapAnthropicThinkingToReasoning } from "./thinking-to-reasoning.js";
 import {
@@ -583,36 +584,6 @@ function exposeThinking<T extends { type: string }>(block: T): T {
 		) as unknown as T;
 	}
 	return block;
-}
-
-// `usage.server_tool_use` for a turn: its successful web search and web fetch
-// results, which is what Anthropic and the gateway's billing count.
-function serverToolUsage(
-	blocks: Array<{ type: string; content?: unknown }>,
-): Record<string, number> | undefined {
-	let webSearchRequests = 0;
-	let webFetchRequests = 0;
-	for (const block of blocks) {
-		if (
-			block.type === "web_search_tool_result" &&
-			Array.isArray(block.content)
-		) {
-			webSearchRequests++;
-		} else if (
-			block.type === "web_fetch_tool_result" &&
-			(block.content as { type?: unknown } | undefined)?.type ===
-				"web_fetch_result"
-		) {
-			webFetchRequests++;
-		}
-	}
-	if (webSearchRequests === 0 && webFetchRequests === 0) {
-		return undefined;
-	}
-	return {
-		web_search_requests: webSearchRequests,
-		...(webFetchRequests > 0 && { web_fetch_requests: webFetchRequests }),
-	};
 }
 
 // Shaped like Anthropic's ids (no hyphens) for clients that validate them.
@@ -1563,6 +1534,9 @@ anthropic.openapi(messages, async (c) => {
 					// Web-search blocks are emitted complete (start + stop in one
 					// go), so the end-of-stream stop flush must skip them.
 					stopped?: boolean;
+					// Rebuilt from citations rather than returned by the provider;
+					// not a search to count (serverToolUsage).
+					synthesized?: boolean;
 				}> = [];
 				// Dedupe web-search citations across annotation chunks.
 				const seenCitationKeys = new Set<string>();
@@ -2037,6 +2011,7 @@ anthropic.openapi(messages, async (c) => {
 											id: serverToolUseId,
 											name: "web_search",
 											stopped: true,
+											synthesized: true,
 										});
 										await stream.writeSSE({
 											data: JSON.stringify({
@@ -2064,6 +2039,7 @@ anthropic.openapi(messages, async (c) => {
 											type: "web_search_tool_result",
 											content: webSearchResults,
 											stopped: true,
+											synthesized: true,
 										});
 										await stream.writeSSE({
 											data: JSON.stringify({
@@ -2453,19 +2429,23 @@ anthropic.openapi(messages, async (c) => {
 		: mapAnnotationsToWebSearchResults(
 				openaiResponse.choices?.[0]?.message?.annotations,
 			);
+	// Blocks rebuilt from citations, which serverToolUsage does not count.
+	const synthesizedBlocks = new Set<object>();
 	if (responseWebSearchResults.length > 0) {
 		const serverToolUseId = generateServerToolUseId();
-		content.push({
+		const toolUse = {
 			type: "server_tool_use",
 			id: serverToolUseId,
 			name: "web_search",
 			input: {},
-		});
-		content.push({
+		};
+		const toolResult = {
 			type: "web_search_tool_result",
 			tool_use_id: serverToolUseId,
 			content: responseWebSearchResults,
-		});
+		};
+		synthesizedBlocks.add(toolUse).add(toolResult);
+		content.push(toolUse, toolResult);
 	}
 
 	// Anthropic's server tool blocks come back verbatim from the inner response.
@@ -2530,7 +2510,10 @@ anthropic.openapi(messages, async (c) => {
 	const nativeContent = openaiResponse.choices?.[0]?.message?.anthropic_content;
 	const responseContent: Array<{ type: string; name?: unknown }> =
 		Array.isArray(nativeContent) ? nativeContent.map(exposeThinking) : content;
-	const serverToolUseUsage = serverToolUsage(responseContent);
+	const serverToolUseUsage = serverToolUsage(
+		responseContent,
+		synthesizedBlocks,
+	);
 
 	const anthropicResponse = {
 		id: toAnthropicMessageId(openaiResponse.id),
