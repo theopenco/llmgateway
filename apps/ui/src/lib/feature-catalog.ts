@@ -774,7 +774,7 @@ claude`,
 			mode: "speech",
 			title: "POST /v1/audio/speech",
 			words: ["Hello,", "welcome", "to", "LLM", "Gateway!"],
-			meta: "gemini-2.5-flash-preview-tts · voice Kore",
+			meta: "Gemini speech sample · voice Kore",
 			src: "/features/welcome-speech.m4a",
 			times: [
 				[0.261, 0.482],
@@ -806,7 +806,7 @@ claude`,
 			language: "bash",
 			code: `${curl(
 				"/v1/audio/speech",
-				'{"model": "gemini-2.5-flash-preview-tts", "input": "Hello, welcome to LLM Gateway!", "voice": "Kore"}',
+				'{"model": "gemini-3.8-flash-tts", "input": "Hello, welcome to LLM Gateway!", "voice": "Kore"}',
 			)} \\
   --output speech.wav`,
 		},

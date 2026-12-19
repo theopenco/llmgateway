@@ -17,7 +17,7 @@ const openRouterFaqs: CompareFaqItem[] = [
 	{
 		question: "How does OpenRouter pricing work?",
 		answer:
-			"OpenRouter lists a 5.5% platform fee on Standard and 8% on Business, with negotiated Enterprise terms. Standard and Business include a monthly BYOK allowance covering $25,000 of list-price inference; Enterprise includes $200,000. Above that allowance, the BYOK fee is 5% of equivalent OpenRouter inference cost.",
+			"On pay-as-you-go, OpenRouter includes $25,000 of list-price inference per month with your own keys. Above that allowance the fee is 5% of the equivalent OpenRouter inference cost. Enterprise allowances are custom.",
 	},
 	{
 		question: "How does LLM Gateway pricing compare?",
@@ -64,7 +64,7 @@ export default function CompareOpenRouterPage() {
 							label: "Your own provider keys",
 							llmGateway: "No platform fee",
 							competitor:
-								"Monthly allowance, then 5% of the equivalent inference cost",
+								"Pay-as-you-go: $25,000 of list-price inference per month included, then 5%. Enterprise: custom allowance.",
 						},
 					]}
 				/>

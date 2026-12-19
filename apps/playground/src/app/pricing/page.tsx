@@ -9,6 +9,7 @@ import {
 	getChatPlanCreditsMultipliers,
 	SELF_REFUND_USAGE_PERCENT,
 	SELF_REFUND_WINDOW_DAYS,
+	CHAT_PLAN_PRICES,
 } from "@llmgateway/shared";
 
 import type { Metadata } from "next";
@@ -16,14 +17,14 @@ import type { Metadata } from "next";
 export const metadata: Metadata = {
 	title: "Membership Pricing",
 	description:
-		"Every frontier model in one membership — Claude Opus, GPT-5, Gemini and Grok from $19/mo, fast models from $9/mo. Replaces ChatGPT Plus, Claude Pro and Gemini Advanced.",
+		"Compare Starter, Plus, and Pro monthly credits for chat, image, video, and audio generation. Realtime voice and transcription require pay-as-you-go.",
 	alternates: {
 		canonical: "/pricing",
 	},
 	openGraph: {
-		title: "Lounge Membership Pricing — Every Frontier Model, One Plan",
+		title: "Lounge Membership Pricing | Starter, Plus and Pro",
 		description:
-			"Claude Opus, GPT-5, Gemini and Grok from $19/mo, fast models from $9/mo. Replaces ChatGPT Plus, Claude Pro and Gemini Advanced.",
+			"Compare monthly credits and model access for Lounge memberships.",
 		type: "website",
 		url: "https://lounge.llmgateway.io/pricing",
 	},
@@ -49,15 +50,15 @@ export default async function PricingPage() {
 					<span aria-hidden className="h-px w-8 bg-lounge-gold/50" />
 				</p>
 				<h1 className="font-display text-4xl font-semibold tracking-tight sm:text-6xl">
-					Every frontier model.
+					Three ways to chat.
 					<br />
-					One membership.
+					One credit balance.
 				</h1>
 				<p className="mx-auto mt-5 max-w-2xl text-base text-muted-foreground sm:text-lg">
-					Claude Opus, GPT-5, Gemini and Grok — all waiting in one place, for
-					less than a single ChatGPT Plus subscription. Take a seat with fast
-					models from $9, or unlock every frontier flagship from $19. Every
-					membership gives you <strong>more usage than you pay for</strong>.
+					Starter includes everyday chat models and the media studios for $
+					{CHAT_PLAN_PRICES.starter} a month. Plus adds frontier chat models for
+					${CHAT_PLAN_PRICES.plus}. Pro covers the same models as Plus with a
+					larger allowance.
 				</p>
 			</header>
 
@@ -89,9 +90,9 @@ export default async function PricingPage() {
 						until the end of the period you already paid for.
 					</li>
 					<li>
-						<strong>Starter covers the fast models</strong> (Claude Sonnet,
-						Haiku, Gemini Flash and more). Plus and Pro add the frontier
-						flagships — Opus, GPT-5, Gemini Pro and Grok 4.
+						<strong>Realtime sessions are separate.</strong> Voice calls and
+						live transcription require a pay-as-you-go organization. Membership
+						credits cover generated speech, not live calls.
 					</li>
 				</ul>
 			</section>

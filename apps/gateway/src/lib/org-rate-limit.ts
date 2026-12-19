@@ -144,59 +144,7 @@ export async function getOrganizationLifetimeSpend(
 	organizationId: string,
 ): Promise<number> {
 	try {
-		const ttl = Math.max(
-			1,
-			getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS", 900),
-		);
-		return await swrWrap(
-			`orgSpend:${organizationId}`,
-			[projectHourlyStatsTableName, transactionTableName],
-			async () => {
-				const [usageRows, refundRows] = await Promise.all([
-					// creditsCost, NOT cost: only credits-billed usage qualifies. Total
-					// `cost` includes BYOK usage, which the spend caps don't bound —
-					// counting it would let free/stolen-provider-key traffic buy top
-					// tiers in a day.
-					cdb
-						.select({
-							total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
-						})
-						.from(projectHourlyStats)
-						.innerJoin(
-							projectTable,
-							eq(projectHourlyStats.projectId, projectTable.id),
-						)
-						.where(eq(projectTable.organizationId, organizationId))
-						.$withCache({
-							tag: `org-spend:${organizationId}`,
-							autoInvalidate: false,
-							config: { ex: ttl },
-						}),
-					// `credit_refund.amount` is the positive gross USD given back.
-					cdb
-						.select({
-							total: sql<string>`COALESCE(SUM(CAST(${transactionTable.amount} AS NUMERIC)), 0)`,
-						})
-						.from(transactionTable)
-						.where(
-							and(
-								eq(transactionTable.organizationId, organizationId),
-								eq(transactionTable.type, "credit_refund"),
-								eq(transactionTable.status, "completed"),
-							),
-						)
-						.$withCache({
-							tag: `org-spend-refunds:${organizationId}`,
-							autoInvalidate: false,
-							config: { ex: ttl },
-						}),
-				]);
-
-				const usage = Number(usageRows[0]?.total ?? "0") || 0;
-				const refunded = Number(refundRows[0]?.total ?? "0") || 0;
-				return Math.max(0, usage - refunded);
-			},
-		);
+		return await loadOrganizationLifetimeSpend(organizationId);
 	} catch (error) {
 		// Never let a spend-lookup failure break a request: fall back to the
 		// base tier (multiplier 1), which still applies the generous default
@@ -207,6 +155,65 @@ export async function getOrganizationLifetimeSpend(
 		);
 		return 0;
 	}
+}
+
+/** {@link getOrganizationLifetimeSpend} without the fallback: throws on failure. */
+export async function loadOrganizationLifetimeSpend(
+	organizationId: string,
+): Promise<number> {
+	const ttl = Math.max(
+		1,
+		getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS", 900),
+	);
+	return await swrWrap(
+		`orgSpend:${organizationId}`,
+		[projectHourlyStatsTableName, transactionTableName],
+		async () => {
+			const [usageRows, refundRows] = await Promise.all([
+				// creditsCost, NOT cost: only credits-billed usage qualifies. Total
+				// `cost` includes BYOK usage, which the spend caps don't bound —
+				// counting it would let free/stolen-provider-key traffic buy top
+				// tiers in a day.
+				cdb
+					.select({
+						total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
+					})
+					.from(projectHourlyStats)
+					.innerJoin(
+						projectTable,
+						eq(projectHourlyStats.projectId, projectTable.id),
+					)
+					.where(eq(projectTable.organizationId, organizationId))
+					.$withCache({
+						tag: `org-spend:${organizationId}`,
+						autoInvalidate: false,
+						config: { ex: ttl },
+					}),
+				// `credit_refund.amount` is the positive gross USD given back.
+				cdb
+					.select({
+						total: sql<string>`COALESCE(SUM(CAST(${transactionTable.amount} AS NUMERIC)), 0)`,
+					})
+					.from(transactionTable)
+					.where(
+						and(
+							eq(transactionTable.organizationId, organizationId),
+							eq(transactionTable.type, "credit_refund"),
+							eq(transactionTable.status, "completed"),
+						),
+					)
+					.$withCache({
+						tag: `org-spend-refunds:${organizationId}`,
+						autoInvalidate: false,
+						config: { ex: ttl },
+					}),
+			]);
+
+			const usage = Number(usageRows[0]?.total ?? "0") || 0;
+			const refunded = Number(refundRows[0]?.total ?? "0") || 0;
+			return Math.max(0, usage - refunded);
+		},
+	);
 }
 
 export interface RateLimitResult {

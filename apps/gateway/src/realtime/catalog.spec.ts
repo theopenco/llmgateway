@@ -58,6 +58,14 @@ describe("findRealtimeMapping", () => {
 		expect(findRealtimeMapping("gpt-live-transcribe")).toBeNull();
 	});
 
+	it("resolves OpenAI Live models only for the live protocol", () => {
+		expect(findRealtimeMapping("gpt-live-1.2")).toBeNull();
+		const match = findRealtimeMapping("openai/gpt-live-1.2", undefined, "live");
+		expect(match?.modelId).toBe("gpt-live-1.2");
+		expect(match?.mapping.realtimeProtocol).toBe("live");
+		expect(findRealtimeMapping("gpt-realtime", undefined, "live")).toBeNull();
+	});
+
 	it("returns null for unknown models", () => {
 		expect(findRealtimeMapping("not-a-model")).toBeNull();
 	});
