@@ -435,6 +435,11 @@ describe("admin catalog usage mode", () => {
 		expect(await fetchDetailStats(path, "total")).toMatchObject({
 			logsCount: 0,
 		});
+		const regional = await app.request(
+			`/admin/${path}?window=24h&mode=total&region=eu`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await regional.json()).mapping).toMatchObject({ logsCount: 0 });
 	});
 
 	it("rejects narrowed project-scoped model detail", async () => {

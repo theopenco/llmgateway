@@ -12390,35 +12390,38 @@ admin.openapi(getMappingDetail, async (c) => {
 	// The lifetime fallback counters blend every mode, so a narrowed view
 	// reports the window's sums only.
 	const hasWindowData = mode !== "total" || Number(aggRow?.logsCount ?? 0) > 0;
-	// Each request is counted on one mapping, so without a region the fallback
-	// spans every mapping of the provider and model. It is derived from the
-	// same source as the per-mapping counters (the last hour of credit
-	// traffic) rather than summing them, since inactive mappings keep stale ones.
+	// The fallback is derived from the same source as the per-mapping counters
+	// (the last hour of credit traffic) instead of reading them, since inactive
+	// mappings keep stale ones. Each request is counted on one mapping, so
+	// without a region it spans every mapping of the provider and model.
 	const minuteHistory = tables.modelProviderMappingHistory;
-	const [lifetime] =
-		hasWindowData || region !== undefined
-			? [m]
-			: await db
-					.select({
-						logsCount: sql<number>`COALESCE(SUM(${minuteHistory.logsCount}), 0)::int`,
-						errorsCount: sql<number>`COALESCE(SUM(${minuteHistory.errorsCount}), 0)::int`,
-						clientErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.clientErrorsCount}), 0)::int`,
-						gatewayErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.gatewayErrorsCount}), 0)::int`,
-						upstreamErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.upstreamErrorsCount}), 0)::int`,
-						cachedCount: sql<number>`COALESCE(SUM(${minuteHistory.cachedCount}), 0)::int`,
-					})
-					.from(minuteHistory)
-					.where(
-						and(
-							eq(minuteHistory.providerId, providerId),
-							eq(minuteHistory.modelId, modelId),
-							eq(minuteHistory.usedMode, "credits"),
-							gte(
-								minuteHistory.minuteTimestamp,
-								new Date(Date.now() - ROLLING_STATS_WINDOW_MS),
-							),
+	const [lifetime] = hasWindowData
+		? [m]
+		: await db
+				.select({
+					logsCount: sql<number>`COALESCE(SUM(${minuteHistory.logsCount}), 0)::int`,
+					errorsCount: sql<number>`COALESCE(SUM(${minuteHistory.errorsCount}), 0)::int`,
+					clientErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.clientErrorsCount}), 0)::int`,
+					gatewayErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.gatewayErrorsCount}), 0)::int`,
+					upstreamErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.upstreamErrorsCount}), 0)::int`,
+					cachedCount: sql<number>`COALESCE(SUM(${minuteHistory.cachedCount}), 0)::int`,
+				})
+				.from(minuteHistory)
+				.where(
+					and(
+						region !== undefined
+							? eq(minuteHistory.modelProviderMappingId, m.id)
+							: and(
+									eq(minuteHistory.providerId, providerId),
+									eq(minuteHistory.modelId, modelId),
+								),
+						eq(minuteHistory.usedMode, "credits"),
+						gte(
+							minuteHistory.minuteTimestamp,
+							new Date(Date.now() - ROLLING_STATS_WINDOW_MS),
 						),
-					);
+					),
+				);
 
 	return c.json({
 		mapping: {
