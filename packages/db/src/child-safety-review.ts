@@ -1,0 +1,584 @@
+import { and, eq, gt, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
+
+import { logger } from "@llmgateway/logger";
+import {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	isChildSafetyHitPattern,
+} from "@llmgateway/shared/child-safety-review";
+
+import { invalidateOrganizationsCache } from "./cache-helpers.js";
+import { db } from "./db.js";
+import {
+	childSafetyReviewCase,
+	childSafetyReviewHit,
+	organization,
+	platformAuditLog,
+	project,
+	projectHourlyStats,
+	userOrganization,
+} from "./schema.js";
+
+import type {
+	ChildSafetyReviewAuditMetadata,
+	ChildSafetyReviewCaseStatus,
+	PlatformAuditLogAction,
+} from "./schema.js";
+import type { ChildSafetyHitPatternRule } from "@llmgateway/shared/child-safety-review";
+
+const RESOURCE_TYPE = "child_safety_review_case";
+
+// A reviewer's dismissal or restore stands this long: later hits queue,
+// never suspend.
+const REVIEW_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Hourly request stats trail live traffic; an hour counts once it ended this
+// long ago.
+const STATS_SETTLE_MS = 5 * 60 * 1000;
+
+type Executor = Pick<typeof db, "insert" | "update" | "select">;
+
+export interface ChildSafetyReviewEvidence {
+	organizationId: string;
+	/** Detector: "content_filter", or e.g. "provider_safety_identifier". */
+	source: string;
+	/** What fired, e.g. "image_sexual_and_minors" or "minors_and_csam". */
+	trigger: string;
+	requestId: string;
+	projectId?: string | null;
+	apiKeyId?: string | null;
+	endpoint?: string | null;
+	provider?: string | null;
+	model?: string | null;
+	/** Highest score behind the hit; null for a binary signal. */
+	score?: number | null;
+	/** Small, content-free JSON: scores, input types. */
+	details?: Record<string, unknown>;
+}
+
+export interface OpenChildSafetyReviewCaseResult {
+	caseId: string;
+	/** A new case was opened rather than an open one extended. */
+	created: boolean;
+	/** This hit suspended the organization. */
+	suspended: boolean;
+}
+
+export class ChildSafetyReviewCaseError extends Error {
+	public constructor(
+		public readonly code: "not_found" | "invalid_state",
+		message: string,
+	) {
+		super(message);
+	}
+}
+
+async function audit(
+	executor: Executor,
+	action: PlatformAuditLogAction,
+	caseId: string,
+	metadata: ChildSafetyReviewAuditMetadata,
+	userId: string | null = null,
+): Promise<void> {
+	await executor.insert(platformAuditLog).values({
+		userId,
+		action,
+		resourceType: RESOURCE_TYPE,
+		resourceId: caseId,
+		metadata,
+	});
+}
+
+/**
+ * Suspend an organization for review. A deleted organization stays deleted;
+ * false when nothing changed hands to this block.
+ */
+async function suspendOrganization(
+	executor: Executor,
+	organizationId: string,
+	from: ("active" | "inactive")[] = ["active"],
+): Promise<boolean> {
+	const rows = await executor
+		.update(organization)
+		.set({ status: "inactive", blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON })
+		.where(
+			and(
+				eq(organization.id, organizationId),
+				inArray(organization.status, from),
+			),
+		)
+		.returning({ id: organization.id });
+	return rows.length > 0;
+}
+
+/** Whether another case of the organization holds a suspension. */
+async function isHeldByAnotherCase(
+	executor: Executor,
+	organizationId: string,
+	caseId: string,
+): Promise<boolean> {
+	const c = childSafetyReviewCase;
+	const rows = await executor
+		.select({ id: c.id })
+		.from(c)
+		.where(
+			and(
+				eq(c.organizationId, organizationId),
+				ne(c.id, caseId),
+				or(
+					eq(c.status, "suspended"),
+					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
+				),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
+/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
+/**
+ * Lock the organization row: serializes an automatic suspension against a
+ * reviewer's decision, so each sees the other's committed result.
+ */
+async function lockOrganization(
+	executor: Executor,
+	organizationId: string,
+): Promise<void> {
+	await executor
+		.select({ id: organization.id })
+		.from(organization)
+		.where(eq(organization.id, organizationId))
+		.for("update");
+}
+async function wasRecentlyCleared(
+	executor: Executor,
+	organizationId: string,
+	now: Date,
+): Promise<boolean> {
+	const c = childSafetyReviewCase;
+	const rows = await executor
+		.select({ id: c.id })
+		.from(c)
+		.where(
+			and(
+				eq(c.organizationId, organizationId),
+				inArray(c.status, ["dismissed", "restored"]),
+				gt(c.resolvedAt, new Date(now.getTime() - REVIEW_GRACE_MS)),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
+/** Lift a child-safety suspension; never touches another kind of block. */
+async function restoreOrganization(
+	executor: Executor,
+	organizationId: string,
+): Promise<boolean> {
+	const rows = await executor
+		.update(organization)
+		.set({ status: "active", blockReason: null })
+		.where(
+			and(
+				eq(organization.id, organizationId),
+				eq(organization.status, "inactive"),
+				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+			),
+		)
+		.returning({ id: organization.id });
+	return rows.length > 0;
+}
+
+function startOfHour(date: Date): Date {
+	const hour = new Date(date);
+	hour.setUTCMinutes(0, 0, 0);
+	return hour;
+}
+
+/**
+ * Requests behind the case's hits, optionally only before `before`. Request
+ * ids come from the caller, so they only merge records of different detectors
+ * (one request reported twice); repeats from one detector stay separate, and
+ * a reused id cannot hide repeated hits.
+ */
+async function countCaseRequests(
+	executor: Executor,
+	caseId: string,
+	before?: Date,
+): Promise<number> {
+	const h = childSafetyReviewHit;
+	const perSource = executor
+		.select({
+			requestId: h.requestId,
+			hits: sql<number>`count(*)`.as("hits"),
+		})
+		.from(h)
+		.where(
+			before
+				? and(eq(h.caseId, caseId), lt(h.createdAt, before))
+				: eq(h.caseId, caseId),
+		)
+		.groupBy(h.requestId, h.source)
+		.as("per_source");
+	const perRequest = executor
+		.select({ hits: sql<number>`max(${perSource.hits})`.as("hits") })
+		.from(perSource)
+		.groupBy(perSource.requestId)
+		.as("per_request");
+	const [row] = await executor
+		.select({ n: sql<number>`coalesce(sum(${perRequest.hits}), 0)::int` })
+		.from(perRequest);
+	return row?.n ?? 0;
+}
+
+/** Requests of the organization in hourly buckets in [from, to). */
+async function countOrganizationRequests(
+	organizationId: string,
+	from: Date,
+	to: Date,
+): Promise<number> {
+	const [row] = await db
+		.select({
+			total: sql<string>`coalesce(sum(${projectHourlyStats.requestCount}), 0)`,
+		})
+		.from(projectHourlyStats)
+		.innerJoin(project, eq(project.id, projectHourlyStats.projectId))
+		.where(
+			and(
+				eq(project.organizationId, organizationId),
+				gte(projectHourlyStats.hourTimestamp, from),
+				lt(projectHourlyStats.hourTimestamp, to),
+			),
+		);
+	return Number(row?.total ?? 0);
+}
+
+/**
+ * Whether the open case shows a pattern (see `isChildSafetyHitPattern`).
+ * The rate only covers hours the request stats already settled, and an
+ * unreadable request count never suspends.
+ */
+async function isHitPattern(
+	executor: Executor,
+	organizationId: string,
+	openCase: { id: string; firstSeenAt: Date },
+	rule: ChildSafetyHitPatternRule,
+	now: Date,
+): Promise<boolean> {
+	const settledUntil = startOfHour(new Date(now.getTime() - STATS_SETTLE_MS));
+	const [hitRequests, settledHitRequests] = await Promise.all([
+		countCaseRequests(executor, openCase.id),
+		countCaseRequests(executor, openCase.id, settledUntil),
+	]);
+	let settledRequests = 0;
+	if (settledHitRequests >= 2) {
+		try {
+			// Stats are committed data: read outside the transaction, so a
+			// failure cannot abort it.
+			settledRequests = await countOrganizationRequests(
+				organizationId,
+				startOfHour(openCase.firstSeenAt),
+				settledUntil,
+			);
+		} catch (error) {
+			logger.warn("Child-safety hit rate skipped: request count failed", {
+				organizationId,
+				error: error instanceof Error ? error : new Error(String(error)),
+			});
+		}
+	}
+	return isChildSafetyHitPattern(rule, {
+		hitRequests,
+		settledHitRequests,
+		settledRequests,
+	});
+}
+
+/**
+ * Record a high-confidence child-safety hit: opens the organization's review
+ * case, or adds the hit to its open one, and writes a platform audit entry for
+ * a new case. With `autoSuspend` the organization is also suspended pending
+ * review: `true` at once, or a rule only once the case shows a pattern of
+ * hits. The worker alerts reviewers and, after a suspension, the owners.
+ * Durable (one transaction) and throws on failure: call it detached from the
+ * request and log the error.
+ */
+export async function openChildSafetyReviewCase(
+	evidence: ChildSafetyReviewEvidence,
+	options: {
+		autoSuspend?: boolean | ChildSafetyHitPatternRule;
+		now?: Date;
+	} = {},
+): Promise<OpenChildSafetyReviewCaseResult> {
+	const now = options.now ?? new Date();
+	const score = evidence.score ?? null;
+	const result = await db.transaction(async (tx) => {
+		const c = childSafetyReviewCase;
+		// SET expressions read the row as it was, so the request only replaces
+		// the top one when its score beats the old maximum.
+		const [row] = await tx
+			.insert(c)
+			.values({
+				organizationId: evidence.organizationId,
+				hitCount: 1,
+				firstSeenAt: now,
+				lastSeenAt: now,
+				maxScore: score,
+				topRequestId: evidence.requestId,
+			})
+			.onConflictDoUpdate({
+				target: c.organizationId,
+				targetWhere: sql`status = 'open'`,
+				set: {
+					hitCount: sql`${c.hitCount} + 1`,
+					lastSeenAt: sql`greatest(${c.lastSeenAt}, excluded.last_seen_at)`,
+					maxScore: sql`greatest(${c.maxScore}, excluded.max_score)`,
+					topRequestId: sql`case when ${c.maxScore} is null or excluded.max_score > ${c.maxScore} then excluded.top_request_id else ${c.topRequestId} end`,
+					updatedAt: now,
+				},
+			})
+			.returning({
+				id: c.id,
+				created: sql<boolean>`xmax = 0`,
+				firstSeenAt: c.firstSeenAt,
+			});
+		if (!row) {
+			throw new Error("Child-safety review case upsert returned no row");
+		}
+
+		await tx.insert(childSafetyReviewHit).values({
+			createdAt: now,
+			caseId: row.id,
+			organizationId: evidence.organizationId,
+			source: evidence.source,
+			trigger: evidence.trigger,
+			requestId: evidence.requestId,
+			projectId: evidence.projectId ?? null,
+			apiKeyId: evidence.apiKeyId ?? null,
+			endpoint: evidence.endpoint ?? null,
+			provider: evidence.provider ?? null,
+			model: evidence.model ?? null,
+			score,
+			details: evidence.details ?? null,
+		});
+
+		const metadata: ChildSafetyReviewAuditMetadata = {
+			organizationId: evidence.organizationId,
+			trigger: evidence.trigger,
+			requestId: evidence.requestId,
+			score,
+		};
+		if (row.created) {
+			await audit(tx, "child_safety_review.case_opened", row.id, metadata);
+		}
+
+		let suspended = false;
+		if (options.autoSuspend) {
+			// Locked first, so a dismiss or restore in flight is seen.
+			await lockOrganization(tx, evidence.organizationId);
+		}
+		if (
+			options.autoSuspend &&
+			!(await wasRecentlyCleared(tx, evidence.organizationId, now)) &&
+			(options.autoSuspend === true ||
+				(await isHitPattern(
+					tx,
+					evidence.organizationId,
+					row,
+					options.autoSuspend,
+					now,
+				)))
+		) {
+			suspended = await suspendOrganization(tx, evidence.organizationId);
+			if (suspended) {
+				await tx
+					.update(c)
+					.set({ autoSuspended: true, suspendedAt: now })
+					.where(eq(c.id, row.id));
+				await audit(tx, "child_safety_review.auto_suspended", row.id, metadata);
+			}
+		}
+		return { caseId: row.id, created: row.created, suspended };
+	});
+	if (result.suspended) {
+		// The gateway caches organization rows; evict so every key stops now.
+		await invalidateOrganizationsCache([evidence.organizationId]);
+	}
+	return result;
+}
+
+export interface ChildSafetyReviewer {
+	userId: string;
+	email: string;
+}
+
+type ReviewDecision = "suspend" | "dismiss" | "restore";
+
+const DECISIONS: Record<
+	ReviewDecision,
+	{
+		from: ChildSafetyReviewCaseStatus;
+		to: ChildSafetyReviewCaseStatus;
+		action: PlatformAuditLogAction;
+	}
+> = {
+	suspend: {
+		from: "open",
+		to: "suspended",
+		action: "child_safety_review.suspended",
+	},
+	dismiss: {
+		from: "open",
+		to: "dismissed",
+		action: "child_safety_review.dismissed",
+	},
+	restore: {
+		from: "suspended",
+		to: "restored",
+		action: "child_safety_review.restored",
+	},
+};
+
+/**
+ * Apply a reviewer's decision: `suspend` confirms an open case and suspends
+ * the organization (a deleted one stays deleted); `dismiss` closes an open
+ * case and lifts its automatic suspension; `restore` lifts a confirmed
+ * suspension. Audited.
+ */
+export async function decideChildSafetyReviewCase(
+	caseId: string,
+	decision: ReviewDecision,
+	reviewer: ChildSafetyReviewer,
+	note: string | null,
+	now: Date = new Date(),
+): Promise<{ organizationId: string; organizationChanged: boolean }> {
+	const rule = DECISIONS[decision];
+	const result = await db.transaction(async (tx) => {
+		const c = childSafetyReviewCase;
+		const [existing] = await tx
+			.select({
+				organizationId: c.organizationId,
+				status: c.status,
+				suspendedAt: c.suspendedAt,
+			})
+			.from(c)
+			.where(eq(c.id, caseId))
+			.for("update");
+		if (!existing) {
+			throw new ChildSafetyReviewCaseError("not_found", "Case not found");
+		}
+		if (existing.status !== rule.from) {
+			throw new ChildSafetyReviewCaseError(
+				"invalid_state",
+				`Case is ${existing.status}, expected ${rule.from}`,
+			);
+		}
+		await lockOrganization(tx, existing.organizationId);
+		// Lift only a suspension this case set, and only when no other case
+		// holds one.
+		let organizationChanged = false;
+		if (decision === "suspend") {
+			organizationChanged = await suspendOrganization(
+				tx,
+				existing.organizationId,
+				["active", "inactive"],
+			);
+		} else if (
+			existing.suspendedAt &&
+			!(await isHeldByAnotherCase(tx, existing.organizationId, caseId))
+		) {
+			organizationChanged = await restoreOrganization(
+				tx,
+				existing.organizationId,
+			);
+		}
+		await tx
+			.update(c)
+			.set({
+				status: rule.to,
+				resolvedAt: now,
+				resolvedByUserId: reviewer.userId,
+				resolutionNote: note,
+				...(decision === "suspend" && organizationChanged
+					? { suspendedAt: existing.suspendedAt ?? now }
+					: {}),
+				updatedAt: now,
+			})
+			.where(eq(c.id, caseId));
+		await audit(
+			tx,
+			rule.action,
+			caseId,
+			{
+				organizationId: existing.organizationId,
+				actorEmail: reviewer.email,
+				...(note ? { note } : {}),
+			},
+			reviewer.userId,
+		);
+		return { organizationId: existing.organizationId, organizationChanged };
+	});
+	if (result.organizationChanged) {
+		await invalidateOrganizationsCache([result.organizationId]);
+	}
+	return result;
+}
+
+/** What an owner or admin of a suspended organization was refused. */
+export type ChildSafetyEvasionAttempt =
+	| "create_organization"
+	| "add_owner_or_admin"
+	| "promote_to_owner_or_admin"
+	| "accept_owner_or_admin_invite";
+
+/**
+ * The organization suspended for child-safety review in which the user is an
+ * owner or admin, or null. While one exists the user may not create an
+ * organization or become an owner or admin of another; restoring or
+ * dismissing the case lifts it.
+ */
+export async function findChildSafetyRestriction(
+	userId: string,
+): Promise<string | null> {
+	const [row] = await db
+		.select({ organizationId: organization.id })
+		.from(userOrganization)
+		.innerJoin(
+			organization,
+			eq(organization.id, userOrganization.organizationId),
+		)
+		.where(
+			and(
+				eq(userOrganization.userId, userId),
+				inArray(userOrganization.role, ["owner", "admin"]),
+				eq(organization.status, "inactive"),
+				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+			),
+		)
+		.limit(1);
+	return row?.organizationId ?? null;
+}
+
+/** Audit a refused attempt; `userId` is the restricted user. */
+export async function recordChildSafetyEvasionAttempt(options: {
+	userId: string;
+	suspendedOrganizationId: string;
+	attempt: ChildSafetyEvasionAttempt;
+	targetOrganizationId?: string;
+	/** A third party who acted on the user's behalf, e.g. an inviter. */
+	actorEmail?: string;
+}): Promise<void> {
+	await db.insert(platformAuditLog).values({
+		userId: options.userId,
+		action: "child_safety_review.evasion_blocked",
+		resourceType: "organization",
+		resourceId: options.suspendedOrganizationId,
+		metadata: {
+			organizationId: options.suspendedOrganizationId,
+			attempt: options.attempt,
+			...(options.targetOrganizationId
+				? { targetOrganizationId: options.targetOrganizationId }
+				: {}),
+			...(options.actorEmail ? { actorEmail: options.actorEmail } : {}),
+		},
+	});
+}

@@ -1,30 +1,67 @@
 import {
+	applyDeclaredCompliance,
+	getProviderDefinition,
 	models as modelDefinitions,
 	providers as providerDefinitions,
-	isStealthProvider,
-	type DeclaredCompliance,
 	type ModelDefinition,
 } from "@llmgateway/models";
-import { isMappingDeactivated } from "@llmgateway/shared/components";
+import {
+	isMappingDeactivated,
+	isPublicDirectoryProvider,
+	isVisibleMapping,
+} from "@llmgateway/shared/components";
 
-import type { ExtraGridProvider } from "@/components/providers/providers-grid";
-import type { ApiModel, ApiProvider } from "@llmgateway/shared/components";
+import type {
+	DeclaredCompliance,
+	ProviderDataPolicy,
+} from "@llmgateway/models";
+import type { ApiProvider } from "@llmgateway/shared/components";
 
-function getActiveModelCountsByProvider(): Record<string, number> {
-	const counts: Record<string, number> = {};
-	for (const model of modelDefinitions as readonly ModelDefinition[]) {
-		for (const providerMapping of model.providers) {
-			if (isMappingDeactivated(providerMapping)) {
-				continue;
-			}
-			const providerId = providerMapping.providerId;
-			counts[providerId] = (counts[providerId] || 0) + 1;
-		}
-	}
-	return counts;
+interface DirectoryMapping {
+	providerId: string;
+	status?: string;
+	deprecatedAt?: string | Date | null;
+	deactivatedAt?: string | Date | null;
 }
 
-export const activeModelCounts = getActiveModelCountsByProvider();
+interface DirectoryModel {
+	id: string;
+	mappings: readonly DirectoryMapping[];
+}
+
+function indexModels(models: readonly DirectoryModel[]) {
+	const idsByProvider = new Map<string, Set<string>>();
+	const now = new Date();
+	for (const model of models) {
+		for (const mapping of model.mappings) {
+			if (
+				mapping.status === "inactive" ||
+				!isVisibleMapping(
+					mapping,
+					{ status: null, showDeactivated: false },
+					now,
+				)
+			) {
+				continue;
+			}
+			const ids = idsByProvider.get(mapping.providerId) ?? new Set<string>();
+			ids.add(model.id);
+			idsByProvider.set(mapping.providerId, ids);
+		}
+	}
+	return idsByProvider;
+}
+
+const staticModelIds = indexModels(
+	modelDefinitions.map((model) => ({
+		id: model.id,
+		mappings: model.providers,
+	})),
+);
+
+export const activeModelCounts: Record<string, number> = Object.fromEntries(
+	Array.from(staticModelIds, ([id, ids]) => [id, ids.size]),
+);
 
 /** Providers with at least one active mapping that supports streaming. */
 export const streamingProviderIds = new Set(
@@ -44,10 +81,7 @@ export const streamingProviderIds = new Set(
  * not self-serve public entries.
  */
 export const publicProviderDefinitions = providerDefinitions.filter(
-	(provider) =>
-		provider.name !== "LLM Gateway" &&
-		provider.id !== "custom" &&
-		!isStealthProvider(provider),
+	(provider) => isPublicDirectoryProvider(provider.id),
 );
 
 export const listedProviders = publicProviderDefinitions.filter(
@@ -56,73 +90,76 @@ export const listedProviders = publicProviderDefinitions.filter(
 		("managedInAirside" in provider && provider.managedInAirside === true),
 );
 
-/** Active models per provider in the API catalogue, Airside listings included. */
-export function countApiModelsByProvider(
-	apiModels: ApiModel[],
-): Record<string, number> {
-	const counts: Record<string, number> = {};
-	for (const model of apiModels) {
-		const providerIds = new Set(
-			model.mappings
-				.filter(
-					(mapping) =>
-						mapping.status === "active" && !isMappingDeactivated(mapping),
-				)
-				.map((mapping) => mapping.providerId),
-		);
-		for (const providerId of Array.from(providerIds)) {
-			counts[providerId] = (counts[providerId] ?? 0) + 1;
+export interface DirectoryProvider {
+	id: string;
+	name: string;
+	description: string | null;
+	modelsCount: number;
+	headquarters: string | null;
+	website: string | null;
+	dataPolicy: ProviderDataPolicy | null;
+}
+
+function carrierProfile(
+	provider: ApiProvider,
+): Omit<DirectoryProvider, "modelsCount"> {
+	const profile = provider.airsideProfile;
+	const policy = profile?.dataPolicy;
+	return {
+		id: provider.id,
+		name: provider.name ?? provider.id,
+		description:
+			provider.description === "(empty)" ? null : provider.description,
+		headquarters: profile?.headquarters ?? null,
+		website: profile?.website ?? provider.website,
+		dataPolicy: policy
+			? { ...policy, soc2: policy.soc2 === 0 ? null : policy.soc2 }
+			: null,
+	};
+}
+
+export function buildProviderDirectory(
+	apiProviders: ApiProvider[],
+	apiModels: DirectoryModel[],
+	countryCode?: string,
+) {
+	const idsByProvider = apiModels.length
+		? indexModels(apiModels)
+		: staticModelIds;
+	const profiles = new Map(apiProviders.map((p) => [p.id, p]));
+	const providers: DirectoryProvider[] = [];
+	const modelIds = new Set<string>();
+	for (const [id, ids] of Array.from(idsByProvider)) {
+		const profile = profiles.get(id);
+		if (!isPublicDirectoryProvider(id) || profile?.status === "inactive") {
+			continue;
+		}
+		const definition = getProviderDefinition(id);
+		const provider = definition
+			? {
+					id,
+					name: definition.name,
+					description: definition.description ?? null,
+					headquarters: definition.headquarters ?? null,
+					website: definition.website ?? null,
+					dataPolicy:
+						applyDeclaredCompliance(
+							definition.dataPolicy,
+							profile?.airsideProfile?.compliance,
+						) ?? null,
+				}
+			: profile
+				? carrierProfile(profile)
+				: null;
+		if (!provider || (countryCode && provider.headquarters !== countryCode)) {
+			continue;
+		}
+		providers.push({ ...provider, modelsCount: ids.size });
+		for (const modelId of Array.from(ids)) {
+			modelIds.add(modelId);
 		}
 	}
-	return counts;
-}
-
-/**
- * DB-only providers (custom Airside carriers) with at least one active model.
- * Every static catalogue id — listed or not — stays owned by the static config.
- */
-export function customCarrierGridProviders(
-	apiProviders: ApiProvider[],
-	modelCounts: Record<string, number>,
-): ExtraGridProvider[] {
-	const staticIds = new Set(providerDefinitions.map((p) => p.id as string));
-	return apiProviders
-		.filter((p) => !staticIds.has(p.id) && (modelCounts[p.id] ?? 0) > 0)
-		.map((p) => {
-			const profile = p.airsideProfile;
-			const policy = profile?.dataPolicy;
-			return {
-				id: p.id,
-				name: p.name ?? p.id,
-				description:
-					p.description && p.description !== "(empty)" ? p.description : null,
-				modelsCount: modelCounts[p.id] ?? 0,
-				headquarters: profile?.headquarters ?? null,
-				website: profile?.website ?? p.website ?? null,
-				dataPolicy: policy
-					? {
-							apiTraining: policy.apiTraining,
-							promptLogging: policy.promptLogging,
-							retentionPeriod: policy.retentionPeriod,
-							gdpr: policy.gdpr,
-							iso27001: policy.iso27001,
-							hipaa: policy.hipaa,
-							soc2: policy.soc2 === 0 ? null : policy.soc2,
-						}
-					: null,
-			};
-		});
-}
-
-/** Certifications each claimed catalogue provider declared in Airside. */
-export function declaredComplianceByProvider(
-	apiProviders: ApiProvider[],
-): Record<string, DeclaredCompliance> {
-	return Object.fromEntries(
-		apiProviders.flatMap((p) =>
-			p.airsideProfile?.compliance ? [[p.id, p.airsideProfile.compliance]] : [],
-		),
-	);
+	return { providers, modelCount: modelIds.size };
 }
 
 /** Carrier-uploaded marks per provider: square icon first, wordmark as fallback. */
@@ -133,5 +170,16 @@ export function uploadedMarksByProvider(
 		apiProviders
 			.map((p) => [p.id, p.airsideIconUrl ?? p.airsideLogoUrl])
 			.filter((entry): entry is [string, string] => Boolean(entry[1])),
+	);
+}
+
+/** Certifications each claimed catalogue provider declared in Airside. */
+export function declaredComplianceByProvider(
+	apiProviders: ApiProvider[],
+): Record<string, DeclaredCompliance> {
+	return Object.fromEntries(
+		apiProviders.flatMap((p) =>
+			p.airsideProfile?.compliance ? [[p.id, p.airsideProfile.compliance]] : [],
+		),
 	);
 }

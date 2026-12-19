@@ -27,7 +27,10 @@ import {
 	startTieredContentFilter,
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterBlockMessage,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -110,7 +113,6 @@ import {
 	models as modelDefinitions,
 	resolveVertexTokenType,
 } from "@llmgateway/models";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -145,7 +147,7 @@ const speechRequestSchema = z.object({
 	...clientSafetyIdentifierFields,
 	model: z.string().openapi({
 		description: "ID of the speech generation (text-to-speech) model to use.",
-		example: "gemini-2.5-flash-preview-tts",
+		example: "gemini-3.8-flash-tts",
 	}),
 	input: z.string().min(1).openapi({
 		description: "The text to synthesize into speech.",
@@ -165,17 +167,17 @@ const speechRequestSchema = z.object({
 		.optional()
 		.openapi({
 			description:
-				"The audio format of the returned audio. OpenAI models support mp3 (default), opus, aac, flac, wav and pcm. Gemini models emit PCM, so only wav (default) and pcm are supported.",
+				"OpenAI speech supports mp3 (default), opus, aac, flac, wav and pcm. ElevenLabs supports mp3 (default), wav, pcm and opus. Gemini speech supports wav (default) and pcm. Qwen and Orpheus support wav only. Music returns mp3 on AI Studio and wav on Vertex.",
 			example: "wav",
 		}),
 	speed: z.number().min(0.25).max(4).optional().openapi({
 		description:
-			"Playback speed hint. Forwarded to OpenAI models; not applied by Gemini speech models.",
+			"Playback speed hint forwarded to OpenAI, Azure and ElevenLabs. Gemini, Qwen and Orpheus speech ignore it.",
 		example: 1,
 	}),
 	instructions: z.string().optional().openapi({
 		description:
-			"Optional style/delivery instructions prepended to the input as a natural-language directive (e.g. 'Say cheerfully').",
+			"Optional delivery style on supported models. Gemini 3.8 uses style metadata so the instruction is not spoken.",
 		example: "Say in a warm, friendly tone",
 	}),
 });
@@ -222,6 +224,7 @@ interface DashScopeTtsResponse {
 	};
 	message?: string;
 	code?: string;
+	usage?: { characters?: number };
 }
 
 async function downloadDashScopeAudio(
@@ -1340,6 +1343,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	};
 
 	if (tieredContentFilter?.evaluation.action === "blocked") {
+		const blockMessage = getContentFilterBlockMessage(
+			tieredContentFilterPlan,
+			tieredContentFilter.evaluation.matchedGroups,
+		);
 		const blocked = describeAttempt(attempt);
 		try {
 			await insertLog(
@@ -1354,7 +1361,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					duration: Date.now() - requestStartedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					responseSize: blockMessage.length,
 					content: null,
 					reasoningContent: null,
 					finishReason: "llmgateway_content_filter",
@@ -1371,7 +1378,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					errorDetails: {
 						statusCode: 403,
 						statusText: "Forbidden",
-						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+						responseText: blockMessage,
 					},
 					inputCost: 0,
 					outputCost: 0,
@@ -1398,7 +1405,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				error: toError(error),
 			});
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	let streamingResponse = false;
@@ -2065,7 +2072,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// Alibaba (DashScope): the non-streaming TTS response carries a
 			// short-lived URL to the synthesized WAV file, which the gateway
 			// downloads and returns as binary. Billed by input characters like the
-			// other character-priced TTS models.
+			// other character-priced TTS models, using DashScope's reported count:
+			// it counts each CJK character as two and excludes SSML tags.
 			if (dashScope) {
 				const {
 					out,
@@ -2171,7 +2179,13 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					);
 				}
 
-				const characters = request.input.length;
+				const reportedCharacters = dashScopeJson.usage?.characters;
+				const characters =
+					typeof reportedCharacters === "number" &&
+					Number.isInteger(reportedCharacters) &&
+					reportedCharacters >= 0
+						? reportedCharacters
+						: request.input.length;
 				const inputCostDecimal = new Decimal(characters).mul(
 					mapping.inputCharacterPrice ?? "0",
 				);

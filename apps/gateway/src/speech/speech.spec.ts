@@ -953,6 +953,35 @@ describe("speech", () => {
 		expect(log?.content).toBeTruthy();
 	});
 
+	test("Qwen TTS bills DashScope's reported character count", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-cjk",
+			"token-id-speech-qwen-cjk",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-cjk",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-plus",
+				input: "你好 TTS",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "alibaba/qwen-audio-3.1-tts-plus",
+		);
+		// Two CJK characters count double: 2 × 2 + 4 = 8 billable characters
+		// at $30.00 / 1M.
+		expect(Number(log?.inputCost)).toBeCloseTo(8 * 30e-6, 12);
+	});
+
 	test("preserves a speech HTTP 400 when the error body breaks", async () => {
 		await seedKeys("real-token-speech-wav", "token-id-speech-wav");
 		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(

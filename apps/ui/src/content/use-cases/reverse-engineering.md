@@ -4,7 +4,7 @@ slug: reverse-engineering
 date: 2026-10-25
 title: Reverse engineering with AI agents
 metaTitle: "LLM Gateway for AI Reverse Engineering — REA, Ghidra, Hopper"
-description: "Run REA (Reverse Engineer Anything), Ghidra and Hopper agents on models that do not stop mid-task. One key for DeepSeek, Kimi, GLM, Qwen and 200+ models, with Claude Code and Codex compatibility and per-request cost tracking."
+description: "Run REA (Reverse Engineer Anything), Ghidra and Hopper agents on compatible models. Use one API key across providers, with Claude Code and Codex compatibility and per-request cost tracking."
 headline: "Keep your REA, Claude Code or Codex setup. Swap the model behind it for one that finishes the analysis."
 summary: "Point your reverse-engineering agent at one endpoint and choose a model that reads decompiler output, calls Ghidra and Hopper tools, and does not halt halfway through a binary."
 benefits:

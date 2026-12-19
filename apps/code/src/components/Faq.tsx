@@ -193,9 +193,8 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 				"Anything that speaks the OpenAI or Anthropic API — Claude Code, GitHub Copilot, Empryo, SoulForge, Grok Build, Cline, Continue, Aider, the OpenAI and Anthropic SDKs, and more. Grok Build requires a plan and chat model that support your own key.",
 		},
 		{
-			question: "Are all 100+ models included on every plan?",
-			answer:
-				"Yes. Every plan includes the full catalog — Claude, GPT-5, Gemini, GLM, Qwen, and the rest. Plans differ in the size of your monthly usage allowance, its daily pacing, and the weekly fair-use allowance on premium frontier models.",
+			question: "Do all plans include the same models?",
+			answer: `Yes. All three tiers cover the same ${MARKETING_STATS.codingModels} coding models. They differ in monthly credits, daily pacing, weekly premium caps, and Reset Passes.`,
 		},
 		{
 			question: "Can I pin a specific provider, like on pay-as-you-go?",
@@ -272,12 +271,12 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 		},
 		{
 			question: "What if I hit the weekly premium allowance mid-week?",
-			answer: `Redeem a Reset Pass: it instantly restores your full weekly premium allowance and starts a fresh 7-day window. A pass removes the weekly limit only — it doesn't add credits, so usage still draws from your monthly allowance. Max includes ${DEV_PLAN_INCLUDED_RESET_PASSES.max} passes per billing cycle; on every tier, extra passes are a one-time purchase from your dashboard ($${DEV_PLAN_RESET_PASS_PRICES.lite} on Lite, $${DEV_PLAN_RESET_PASS_PRICES.pro} on Pro, $${DEV_PLAN_RESET_PASS_PRICES.max} on Max). Standard models keep working the whole time, and if you're resetting every week, upgrading a tier is usually the better deal.`,
+			answer: `A Reset Pass restores the weekly premium allowance. The next premium request billed to your plan starts a new seven-day window. Pay-as-you-go usage alone does not start it. Daily and monthly limits still apply. Max includes ${DEV_PLAN_INCLUDED_RESET_PASSES.max} passes per cycle. Extra passes cost $${DEV_PLAN_RESET_PASS_PRICES.lite} on Lite, $${DEV_PLAN_RESET_PASS_PRICES.pro} on Pro, and $${DEV_PLAN_RESET_PASS_PRICES.max} on Max.`,
 		},
 		{
 			question: "Does the weekly premium allowance reset when my plan renews?",
 			answer:
-				"Yes. Every monthly renewal starts all three fresh at once: your monthly usage, your weekly premium allowance (a fresh 7-day window starts at renewal), and your included Reset Passes. Unused monthly allowance is the one exception: it carries over, up to a cap. Between renewals the window is rolling — when 7 days end, the next window starts with your next premium request, and redeeming a Reset Pass clears the window so the next request starts a fresh one. There's no reset schedule to manage — neither the weekly window nor unused included passes carry into the next cycle. Purchased Reset Passes are separate: they persist until redeemed.",
+				"Yes. Every monthly renewal starts all three fresh at once: your monthly usage, your weekly premium allowance (a fresh 7-day window starts at renewal), and your included Reset Passes. Unused monthly allowance is the one exception: it carries over, up to a cap. After a window expires, the next plan-funded request can start another seven days, even on a standard model. After a Reset Pass, the window starts with the next premium usage charged to the plan. There's no reset schedule to manage — neither the weekly window nor unused included passes carry into the next cycle. Purchased Reset Passes are separate: they persist until redeemed.",
 			content: (
 				<>
 					<p>
@@ -287,12 +286,12 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 						allowance is the one exception: it carries over, up to a cap.
 					</p>
 					<p className="mt-3">
-						Between renewals the window is rolling — when 7 days end, the next
-						window starts with your next premium request, and redeeming a Reset
-						Pass clears the window so the next request starts a fresh one.
-						There&apos;s no reset schedule to manage — neither the weekly window
-						nor unused included passes carry into the next cycle. Purchased
-						Reset Passes are separate: they persist until redeemed. See{" "}
+						After a window expires, the next plan-funded request can start
+						another seven days, even on a standard model. After a Reset Pass,
+						the window starts with the next premium usage charged to the plan.
+						Neither the weekly window nor unused included passes carry over.
+						Purchased Reset Passes are separate: they persist until redeemed.
+						See{" "}
 						<Link
 							href="https://docs.llmgateway.io/learn/reset-passes"
 							className="underline"
@@ -306,19 +305,18 @@ function buildFaqData(credits: FaqCredits): FaqItem[] {
 		},
 		{
 			question: "Can I get a refund?",
-			answer: `Yes — DevPass comes with a first-month guarantee, and you don't need to email anyone. If you've used less than ${SELF_REFUND_USAGE_PERCENT}% of your monthly allowance, open Billing in your dashboard and hit Refund on the charge: your first month comes back in full, up to ${SELF_REFUND_WINDOW_DAYS} days after the purchase. The refund ends your plan immediately, and there's no cancellation fee.`,
+			answer: `Open Billing to request a refund for the latest active plan payment within ${SELF_REFUND_WINDOW_DAYS} days if less than ${SELF_REFUND_USAGE_PERCENT}% of the allowance has been used. A full refund triggers a cancellation request. Check Billing to confirm your plan has ended.`,
 			content: (
 				<>
-					Yes — DevPass comes with a <strong>first-month guarantee</strong>, and
-					you don&apos;t need to email anyone. If you&apos;ve used less than{" "}
-					{SELF_REFUND_USAGE_PERCENT}% of your monthly allowance, open{" "}
+					If you&apos;ve used less than {SELF_REFUND_USAGE_PERCENT}% of your
+					allowance, open{" "}
 					<Link href="/dashboard/billing" className="underline">
 						Billing
 					</Link>{" "}
-					in your dashboard and hit <strong>Refund</strong> on the charge: your
-					first month comes back in full, up to {SELF_REFUND_WINDOW_DAYS} days
-					after the purchase. The refund ends your plan immediately, and
-					there&apos;s no cancellation fee.
+					in your dashboard and choose <strong>Refund</strong> on your latest
+					active plan payment within {SELF_REFUND_WINDOW_DAYS} days. A full
+					refund triggers a cancellation request. Check Billing to confirm the
+					plan has ended.
 				</>
 			),
 		},

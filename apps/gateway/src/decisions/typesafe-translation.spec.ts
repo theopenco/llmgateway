@@ -3,9 +3,13 @@ import { describe, expect, it } from "vitest";
 
 import {
 	fromTypeSafeResponse,
+	loadPerplexityImages,
 	loadTypeSafeAssets,
+	MAX_PERPLEXITY_DECISION_IMAGES,
 	MAX_TYPESAFE_IMAGES,
+	planPerplexityImages,
 	planTypeSafeImages,
+	toPerplexityDecisionRequest,
 	toTypeSafeRequest,
 	type DecisionRequestBody,
 	extractInlineImages,
@@ -280,5 +284,118 @@ describe("typesafe translation", () => {
 			"typesafe/jev-1.13.0",
 		);
 		expect(response.answers).toEqual([{ type: "refusal", name: "x" }]);
+	});
+});
+
+describe("perplexity translation", () => {
+	const request: DecisionRequestBody = {
+		model: "guardian-1-decider",
+		input: [
+			{ role: "user", content: "Agent session:" },
+			{
+				role: "user",
+				content: [
+					{ type: "input_text", text: "Screenshot:" },
+					{ type: "input_image", image_url: "https://example.com/a.png" },
+				],
+			},
+		],
+		questions: [
+			{ type: "predicate", name: "exfil", instructions: "Exfiltration?" },
+			{
+				type: "choice",
+				name: "team",
+				instructions: "Which team?",
+				choices: [
+					{ value: "security", description: "Incidents" },
+					{ value: true },
+				],
+			},
+			{
+				type: "score",
+				name: "severity",
+				instructions: "How severe?",
+				levels: [{ label: "Low" }, { label: "High", description: "Breach" }],
+			},
+		],
+	};
+
+	it("puts images inline in an array state as data-URL image_url parts", async () => {
+		const urls = planPerplexityImages(request.input);
+		const dataUrls = await loadPerplexityImages(urls, async () => ({
+			data: "iVBORw0KGgo=",
+			mimeType: "image/PNG",
+		}));
+		const body = toPerplexityDecisionRequest(
+			"guardian-1-decider",
+			request,
+			dataUrls,
+		);
+
+		expect(body).toEqual({
+			model: "guardian-1-decider",
+			state: [
+				"Agent session:",
+				"Screenshot:",
+				{
+					type: "image_url",
+					image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+				},
+			],
+			questions: {
+				exfil: { type: "noul", instructions: "Exfiltration?" },
+				team: {
+					type: "choice",
+					instructions: "Which team?",
+					criteria: { security: "Incidents", true: null },
+				},
+				severity: {
+					type: "score",
+					instructions: "How severe?",
+					criteria: ["Low", "High: Breach"],
+				},
+			},
+		});
+	});
+
+	it("sends image/jpg as image/jpeg", async () => {
+		const [url] = await loadPerplexityImages(
+			["https://example.com/a.jpg"],
+			async () => ({ data: "/9j/", mimeType: "image/JPG" }),
+		);
+		expect(url).toBe("data:image/jpeg;base64,/9j/");
+	});
+
+	it("sends text-only input as a string state", () => {
+		const body = toPerplexityDecisionRequest("guardian-1-decider", {
+			...request,
+			input: "bash: cat .env",
+		});
+		expect(body.state).toBe("bash: cat .env");
+	});
+
+	it("accepts WebP and rejects other image types and too many images", async () => {
+		expect(
+			planPerplexityImages(imageInput(["data:image/webp;base64,UklGRg=="])),
+		).toHaveLength(1);
+		expect(() =>
+			planPerplexityImages(imageInput(["data:image/gif;base64,R0lG"])),
+		).toThrow("PNG, JPEG and WebP");
+		await expect(
+			loadPerplexityImages(["https://example.com/a.gif"], async () => ({
+				data: "R0lG",
+				mimeType: "image/gif",
+			})),
+		).rejects.toThrow("PNG, JPEG and WebP");
+		expect(() =>
+			planPerplexityImages(
+				imageInput(
+					Array.from(
+						{ length: MAX_PERPLEXITY_DECISION_IMAGES + 1 },
+						() => "data:image/png;base64,iVBORw0KGgo=",
+					),
+				),
+			),
+		).toThrow(`at most ${MAX_PERPLEXITY_DECISION_IMAGES} images`);
 	});
 });

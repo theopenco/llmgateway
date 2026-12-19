@@ -1,13 +1,19 @@
 import { describe, expect, test } from "vitest";
 
+import { defaultChildSafetyReviewSettings } from "./child-safety-review.js";
 import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+	getGatewayContentFilterMessage,
 	isContentFilterErrorText,
 	parseContentFilterSettings,
 	parseEuContentFilterSettings,
 	toEuContentFilterSettings,
 } from "./content-filter.js";
+import { defaultLowTrustSexualImagesSettings } from "./low-trust-sexual-images.js";
 
 describe("parseContentFilterSettings", () => {
 	test("defaults to log-only sampling with no providers", () => {
@@ -31,6 +37,12 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
 			DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -65,6 +77,12 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
 
@@ -115,6 +133,8 @@ describe("EU content filter settings", () => {
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,
+		preserveFlaggedImages: false,
+		hashFlaggedPayloadImages: false,
 	};
 
 	test("defaults to off with the internal classifier only", () => {
@@ -222,6 +242,14 @@ describe("isContentFilterErrorText", () => {
 		).toBe(true);
 	});
 
+	test("detects Meta Muse image and video content policy blocks", () => {
+		expect(
+			isContentFilterErrorText(
+				'{"error":{"code":"content_policy_violation","message":"The request was blocked by the content policy.","type":"invalid_request_error"}}',
+			),
+		).toBe(true);
+	});
+
 	test("detects Z.AI / Zhipu GLM content moderation (code 1301)", () => {
 		expect(
 			isContentFilterErrorText(
@@ -286,4 +314,30 @@ describe("structured guardrail types", () => {
 	])("ignores a token outside a parsed error type: %s", (text) => {
 		expect(isContentFilterErrorText(text)).toBe(false);
 	});
+});
+
+describe("getGatewayContentFilterMessage", () => {
+	test("points a child-safety block to help resources", () => {
+		expect(getGatewayContentFilterMessage(["csam"])).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(getGatewayContentFilterMessage(["sexual", "csam"])).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE).toContain(
+			"https://www.stopitnow.org (",
+		);
+		expect(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE).toContain(
+			"https://www.stopitnow.org.uk",
+		);
+	});
+
+	test.each([[[]], [["sexual"]], [["cyber"]], [null], [undefined]])(
+		"keeps the generic message for %j",
+		(groups) => {
+			expect(getGatewayContentFilterMessage(groups)).toBe(
+				GATEWAY_CONTENT_FILTER_MESSAGE,
+			);
+		},
+	);
 });

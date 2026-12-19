@@ -7,7 +7,13 @@ import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { db, eq, tables } from "@llmgateway/db";
+import {
+	db,
+	eq,
+	findChildSafetyRestriction,
+	recordChildSafetyEvasionAttempt,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
@@ -70,6 +76,26 @@ export async function acceptPendingInvitesForUser(user: {
 				},
 				columns: { id: true },
 			});
+
+			if (
+				!existingMembership &&
+				(invite.role === "owner" || invite.role === "admin")
+			) {
+				// Left pending: accepted on a later sign-in once the suspension of
+				// the user's own organization is lifted.
+				const suspendedOrganizationId = await findChildSafetyRestriction(
+					user.id,
+				);
+				if (suspendedOrganizationId) {
+					await recordChildSafetyEvasionAttempt({
+						userId: user.id,
+						suspendedOrganizationId,
+						attempt: "accept_owner_or_admin_invite",
+						targetOrganizationId: invite.organizationId,
+					});
+					continue;
+				}
+			}
 
 			if (!existingMembership) {
 				const currentMembers = await db.query.userOrganization.findMany({

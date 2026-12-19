@@ -895,6 +895,7 @@ export const PromptInputTextarea = ({
 
 	return (
 		<InputGroupTextarea
+			aria-label={placeholder}
 			className={cn("field-sizing-content max-h-48 min-h-16", className)}
 			name="message"
 			onKeyDown={handleKeyDown}
@@ -966,8 +967,12 @@ export const PromptInputActionMenuTrigger = ({
 	...props
 }: PromptInputActionMenuTriggerProps) => (
 	<DropdownMenuTrigger asChild>
-		<PromptInputButton className={className} {...props}>
-			{children ?? <PlusIcon className="size-4" />}
+		<PromptInputButton
+			aria-label={children ? undefined : "Add files and tools"}
+			className={className}
+			{...props}
+		>
+			{children ?? <PlusIcon aria-hidden className="size-4" />}
 		</PromptInputButton>
 	</DropdownMenuTrigger>
 );
@@ -1170,6 +1175,8 @@ export const PromptInputSpeechButton = ({
 
 	return (
 		<PromptInputButton
+			aria-label={isListening ? "Stop dictation" : "Dictate"}
+			aria-pressed={isListening}
 			className={cn(
 				"relative transition-all duration-200",
 				isListening && "animate-pulse bg-accent text-accent-foreground",
@@ -1179,7 +1186,7 @@ export const PromptInputSpeechButton = ({
 			onClick={toggleListening}
 			{...props}
 		>
-			<MicIcon className="size-4" />
+			<MicIcon aria-hidden className="size-4" />
 		</PromptInputButton>
 	);
 };
