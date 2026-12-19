@@ -125,6 +125,7 @@ import {
 	PROJECT_STATS_REFRESH_INTERVAL_SECONDS,
 	refreshProjectHourlyStats,
 } from "./services/project-stats-aggregator.js";
+import { checkProviderCostAlerts } from "./services/provider-cost-alerts.js";
 import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
@@ -4148,6 +4149,14 @@ async function runModelErrorRateAlertsLoop() {
 			try {
 				if (await acquireLock(MODEL_ERROR_RATE_ALERTS_LOCK_KEY)) {
 					try {
+						// First, with its own error handling: a failing error-rate
+						// check must not silence a cost spike.
+						await checkProviderCostAlerts().catch((error: unknown) => {
+							logger.error(
+								"Provider cost alerts failed",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						});
 						await checkModelErrorRateAlerts();
 						await checkFailingCredentialAlerts();
 					} finally {
