@@ -4,7 +4,7 @@ import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { instrumentBetterAuth } from "@kubiks/otel-better-auth";
 import { betterAuth } from "better-auth";
-import { createAuthMiddleware } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
@@ -15,7 +15,10 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
-import { resolveSignupMethod } from "@/auth/signup-method.js";
+import {
+	resolveSignupMethod,
+	isSelfServeSignupMethod,
+} from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
@@ -50,6 +53,7 @@ import { accountBlockMessage } from "@llmgateway/shared/account-block";
 import {
 	getClientIpFromHeaders,
 	getClientIpHeaderName,
+	getIpRateLimitBucket,
 } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
 
@@ -375,6 +379,93 @@ export async function recordDailySignInAttempt(
 			error instanceof Error ? error : new Error(String(error)),
 		);
 		// Fail open so a Redis outage does not block every sign-in.
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+}
+
+/**
+ * Self-serve accounts one IP may create per window: email sign-ups and social
+ * (OAuth) sign-ups. SSO and SCIM provisioning are exempt, since a company's
+ * users legitimately arrive from one office address. `SIGNUP_ACCOUNTS_PER_IP_LIMIT`
+ * (default 5, 0 disables) and `SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS` (default 24).
+ */
+export function getSignupAccountsPerIpLimit(): {
+	limit: number;
+	windowSeconds: number;
+} {
+	const limit = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_LIMIT");
+	const hours = readEnvNumber("SIGNUP_ACCOUNTS_PER_IP_WINDOW_HOURS");
+	return {
+		// Only an explicit 0 disables; 0.5 must not round down to "off".
+		limit:
+			limit === undefined || limit < 0
+				? 5
+				: limit === 0
+					? 0
+					: Math.max(1, Math.floor(limit)),
+		// Redis EXPIRE takes whole seconds.
+		windowSeconds: Math.max(
+			1,
+			Math.round((hours !== undefined && hours > 0 ? hours : 24) * 60 * 60),
+		),
+	};
+}
+
+// A blank value is an unset variable, not 0: `Number("")` is 0, which would
+// switch the cap off for a deployment that templates the variable empty.
+function readEnvNumber(name: string): number | undefined {
+	const value = process.env[name]?.trim();
+	if (!value) {
+		return undefined;
+	}
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
+export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
+
+/**
+ * Count one self-serve account creation for `ipAddress` in a fixed window and
+ * report whether it is within the per-IP limit. Unlike the exponential sign-up
+ * backoff (attempts on /sign-up only), this counts accounts actually being
+ * created, including OAuth sign-ups. A limit of 0 disables it.
+ *
+ * IPv6 counts per /64, the smallest block a subscriber controls. The window
+ * starts at the first creation and is not extended by rejected attempts, so
+ * retrying while over the cap cannot lock an address out for longer.
+ *
+ * The slot is taken before the INSERT so admission is atomic, and it is not
+ * handed back: the auth adapter runs without transactions, so a later failure
+ * leaves the user row in place, and only a failing INSERT itself (a same-email
+ * race, a database error) spends a slot without an account.
+ */
+export async function recordAccountCreationForIp(
+	ipAddress: string,
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+	const { limit, windowSeconds } = getSignupAccountsPerIpLimit();
+	if (limit === 0) {
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+	try {
+		const [count, ttl] = (await redisClient.eval(
+			CONSUME_AUTH_RATE_LIMIT,
+			1,
+			`signup_accounts_per_ip:${getIpRateLimitBucket(ipAddress)}`,
+			String(windowSeconds),
+		)) as [number, number];
+		return {
+			allowed: count <= limit,
+			// TTL rounds to 0 in a window's last half second; the script
+			// always leaves an expiry, so that means "almost over".
+			retryAfterSeconds: Math.max(ttl, 1),
+		};
+	} catch (error) {
+		logger.error(
+			"Per-IP account creation limit check failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+		// Fail open so a Redis outage does not block every sign-up.
 		return { allowed: true, retryAfterSeconds: 0 };
 	}
 }
@@ -730,6 +821,53 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 			databaseHooks: {
 				user: {
 					create: {
+						// Caps self-serve accounts per client IP and window. Runs
+						// where the user row is created, so every route that creates
+						// one is covered: the email form, the OAuth callback and an
+						// ID-token sign-in on /sign-in/social. SSO provisioning and
+						// creations outside an auth route are exempt.
+						before: async (
+							_user: unknown,
+							ctx?: {
+								path?: string;
+								headers?: Headers;
+								request?: Request;
+							} | null,
+						) => {
+							if (
+								process.env.NODE_ENV === "development" ||
+								!isSelfServeSignupMethod(resolveSignupMethod(ctx?.path))
+							) {
+								return;
+							}
+							const ipAddress = getClientIpFromHeaders(
+								ctx?.headers ?? ctx?.request?.headers,
+							);
+							if (!ipAddress) {
+								return;
+							}
+							const result = await recordAccountCreationForIp(ipAddress);
+							if (!result.allowed) {
+								logger.warn("Per-IP account creation limit reached", {
+									ip: ipAddress,
+									path: ctx?.path,
+									retryAfterSeconds: result.retryAfterSeconds,
+								});
+								// The OAuth callback is a browser navigation: Better Auth
+								// redirects to the page that started the flow with
+								// `?error=<code>` only when the error carries a code, and
+								// answers with bare JSON on the API host otherwise.
+								throw new APIError(
+									"TOO_MANY_REQUESTS",
+									{
+										code: SIGNUP_IP_LIMIT_ERROR_CODE,
+										message:
+											"Too many accounts have been created from your network recently. Please try again later or contact support.",
+									},
+									{ "Retry-After": String(result.retryAfterSeconds) },
+								);
+							}
+						},
 						// Counted here, not in the browser: the client event is lost
 						// to blockers and OAuth redirects. The user id joins it to the
 						// browser's person once the dashboard identifies them.
