@@ -3986,15 +3986,25 @@ export async function handleChargeRefunded(
 		// retried event can arrive after later refunds, so book every refund on
 		// the charge, oldest first. Each reverses only its own share of the
 		// top-up; already-booked refunds are skipped by their Stripe refund id.
-		const activeRefunds = (
-			await listChargeRefunds(charge.id, eventMode)
-		).filter(
+		const chargeRefunds = await listChargeRefunds(charge.id, eventMode);
+		// Any delivery also settles refunds that failed after an earlier one
+		// reversed them; the undo runs once per refund.
+		for (const refund of chargeRefunds) {
+			if (refund.status === "failed" || refund.status === "canceled") {
+				await reverseFailedRefund(refund, {
+					endUserOnly: eventMode === "test",
+				});
+			}
+		}
+		const activeRefunds = chargeRefunds.filter(
 			(refund) => refund.status !== "failed" && refund.status !== "canceled",
 		);
 		if (activeRefunds.length === 0) {
-			logger.error(
-				`No refund data found for charge ${charge.id} despite charge.refunded event`,
-			);
+			if (chargeRefunds.length === 0) {
+				logger.error(
+					`No refund data found for charge ${charge.id} despite charge.refunded event`,
+				);
+			}
 			return;
 		}
 		let previouslyRefunded = new Decimal(0);
@@ -4013,17 +4023,11 @@ export async function handleChargeRefunded(
 		// A refund can fail between the list read and its reversal. If its
 		// refund.failed event was handled before the reversal existed, nothing
 		// else undoes it, so check the live status once the reversals are written.
-		let liveRefunds: Stripe.Refund[] | undefined;
-		try {
-			liveRefunds = await listChargeRefunds(charge.id, eventMode);
-		} catch (error) {
-			logger.error(
-				`Could not re-check refunds on charge ${charge.id} after reversing them`,
-				error as Error,
-			);
-		}
+		// A failed read throws so Stripe redelivers, and the redelivery settles
+		// it above.
+		const liveRefunds = await listChargeRefunds(charge.id, eventMode);
 		const bookedIds = new Set(activeRefunds.map((refund) => refund.id));
-		for (const current of liveRefunds ?? []) {
+		for (const current of liveRefunds) {
 			if (
 				bookedIds.has(current.id) &&
 				(current.status === "failed" || current.status === "canceled")
@@ -4200,6 +4204,13 @@ export async function handleChargeRefunded(
 	}
 
 	const refunds = await listChargeRefunds(charge.id);
+	// Any delivery also settles refunds that failed after an earlier one booked
+	// them; the reversal runs once per refund.
+	for (const refund of refunds) {
+		if (refund.status === "failed" || refund.status === "canceled") {
+			await reverseFailedRefund(refund);
+		}
+	}
 	// Failed and canceled refunds returned no money.
 	const activeRefunds = refunds.filter(
 		(refund) => refund.status !== "failed" && refund.status !== "canceled",
@@ -4371,16 +4382,22 @@ export async function handleChargeRefunded(
 	}
 	let liveActiveMinorUnits: number | undefined;
 	if (liveRefunds) {
+		const isTerminal = (refund: Stripe.Refund | undefined) =>
+			refund?.status === "failed" || refund?.status === "canceled";
 		const live = new Map(liveRefunds.map((r) => [r.id, r]));
 		for (let i = booked.length - 1; i >= 0; i--) {
 			const current = live.get(booked[i].refund.id);
-			if (current?.status === "failed" || current?.status === "canceled") {
+			if (current && isTerminal(current)) {
 				await reverseFailedRefund(current);
 				booked.splice(i, 1);
-				liveActiveMinorUnits = liveRefunds
-					.filter((r) => r.status !== "failed" && r.status !== "canceled")
-					.reduce((sum, r) => sum + r.amount, 0);
 			}
+		}
+		// Once any refund counted above has failed, booked here or earlier, only
+		// the live refunds decide whether the charge is fully refunded.
+		if (activeRefunds.some((refund) => isTerminal(live.get(refund.id)))) {
+			liveActiveMinorUnits = liveRefunds
+				.filter((r) => !isTerminal(r))
+				.reduce((sum, r) => sum + r.amount, 0);
 		}
 	}
 
@@ -4390,8 +4407,7 @@ export async function handleChargeRefunded(
 
 	// Full-refund side effects run once: in the delivery that booked the newest
 	// refund, judged by the refunds on the charge now rather than the event's
-	// possibly stale snapshot. When a booked refund just failed, only the live
-	// refunds count.
+	// possibly stale snapshot.
 	const refundedMinorUnits = activeRefunds.reduce(
 		(sum, refund) => sum + refund.amount,
 		0,
@@ -4722,6 +4738,24 @@ async function undoWalletReversal(
 	}
 	if (bonusTaken.gt(0)) {
 		void publishCreditChanges([reversal.organizationId]);
+	}
+	// Another refund of the same top-up may have been clamped to the balance
+	// this one left; its reversal is not recomputed, so flag it.
+	const otherReversal = paymentIntentId
+		? await db.query.walletLedger.findFirst({
+				where: {
+					stripePaymentIntentId: { eq: paymentIntentId },
+					type: { eq: "reversal" },
+					id: { ne: reversal.id },
+				},
+				columns: { id: true },
+			})
+		: undefined;
+	if (otherReversal) {
+		logger.error(
+			"Wallet refund undone next to another refund of the same top-up; check that refund's reversal against the wallet",
+			{ ...details, otherReversalId: otherReversal.id },
+		);
 	}
 	logger.warn("Wallet refund failed in Stripe; reversal undone", {
 		...details,

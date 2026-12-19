@@ -227,6 +227,17 @@ describe("credit top-up refund status", () => {
 		expect((await org())?.credits).toBe("0");
 	});
 
+	test("a redelivered charge.refunded settles a refund that failed after booking", async () => {
+		await bookRefund();
+		stripeMock.refunds.list.mockResolvedValue(listedRefund("failed"));
+
+		await handleChargeRefunded(chargeRefunded());
+
+		const [refund] = await refundRows();
+		expect(refund?.status).toBe("failed");
+		expect((await org())?.credits).toBe("25");
+	});
+
 	test("a failed refund gives back the referrer's clawed-back earnings", async () => {
 		await db.insert(tables.organization).values({
 			id: REFERRER_ID,
@@ -518,6 +529,22 @@ describe("credit top-up refund status", () => {
 				refundUpdated("failed", "declined", "refund.failed"),
 			);
 
+			await handleChargeRefunded(walletChargeRefunded());
+
+			expect(await snapshot()).toEqual(before);
+		});
+
+		test("a failed wallet re-check throws, and the redelivery undoes the refund", async () => {
+			await seedWalletTopUp("live");
+			const before = await snapshot();
+			stripeMock.refunds.list
+				.mockResolvedValueOnce(walletRefundList("succeeded"))
+				.mockRejectedValueOnce(new Error("Stripe unavailable"));
+			await expect(
+				handleChargeRefunded(walletChargeRefunded()),
+			).rejects.toThrow("Stripe unavailable");
+
+			stripeMock.refunds.list.mockResolvedValue(walletRefundList("failed"));
 			await handleChargeRefunded(walletChargeRefunded());
 
 			expect(await snapshot()).toEqual(before);

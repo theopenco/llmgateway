@@ -822,6 +822,56 @@ describe("computeSelfRefundEligibility", () => {
 	});
 });
 
+describe("failed refunds and eligibility", () => {
+	beforeEach(async () => {
+		await createTestUser();
+	});
+
+	afterEach(async () => {
+		await deleteAll();
+	});
+
+	test("a failed top-up refund does not block a new request", async () => {
+		await seedOrg({ credits: "100" });
+		const tx = await seedTransaction();
+		await seedTransaction({
+			type: "credit_refund",
+			amount: "100",
+			creditAmount: "-100",
+			status: "failed",
+			relatedTransactionId: tx.id,
+		});
+
+		expect(await getEligibility(tx.id)).toEqual({ eligible: true });
+	});
+
+	test("a failed Reset Pass refund still blocks: its pass clawback stands", async () => {
+		await seedOrg({
+			kind: "devpass",
+			devPlan: "pro",
+			devPlanResetPassesPro: 1,
+		});
+		const pass = await seedTransaction({
+			type: "dev_plan_reset_pass",
+			amount: String(DEV_PLAN_RESET_PASS_PRICES.pro),
+			creditAmount: null,
+		});
+		await seedTransaction({
+			type: "credit_refund",
+			amount: String(DEV_PLAN_RESET_PASS_PRICES.pro),
+			creditAmount: "0",
+			status: "failed",
+			relatedTransactionId: pass.id,
+			stripePaymentIntentId: null,
+		});
+
+		expect(await getEligibility(pass.id)).toMatchObject({
+			eligible: false,
+			reason: "already_refunded",
+		});
+	});
+});
+
 describe("self-refund endpoints", () => {
 	let token: string;
 
@@ -832,6 +882,7 @@ describe("self-refund endpoints", () => {
 		stripeMock.invoices.retrieve.mockReset();
 		stripeMock.invoicePayments.list.mockReset();
 		stripeMock.refunds.create.mockResolvedValue({ id: "re_new_1" });
+		stripeMock.refunds.list.mockResolvedValue({ data: [] });
 		stripeMock.subscriptions.cancel.mockResolvedValue({});
 	});
 
@@ -849,6 +900,9 @@ describe("self-refund endpoints", () => {
 			status: "failed",
 			stripeRefundId: "re_test_failed",
 			relatedTransactionId: tx.id,
+		});
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_test_failed", status: "failed" }],
 		});
 
 		const response = await app.request(

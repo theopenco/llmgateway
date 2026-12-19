@@ -14,7 +14,7 @@ import {
 import type * as PaymentsModule from "@/routes/payments.js";
 
 const stripeMock = vi.hoisted(() => ({
-	refunds: { create: vi.fn() },
+	refunds: { create: vi.fn(), list: vi.fn() },
 	invoices: { retrieve: vi.fn() },
 	invoicePayments: { list: vi.fn() },
 }));
@@ -159,6 +159,7 @@ describe("admin refund execution", () => {
 		stripeMock.refunds.create.mockReset();
 		stripeMock.invoices.retrieve.mockReset();
 		stripeMock.refunds.create.mockResolvedValue({ id: "re_test_1" });
+		stripeMock.refunds.list.mockResolvedValue({ data: [] });
 	});
 
 	afterEach(async () => {
@@ -229,11 +230,9 @@ describe("admin refund execution", () => {
 			});
 
 		await refund();
-		await seedTransaction({
-			type: "credit_refund",
-			amount: "100",
-			status: "failed",
-			relatedTransactionId: payment.id,
+		// Stripe reports the first refund failed, even if no row was booked.
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_test_1", status: "failed" }],
 		});
 		await refund();
 
