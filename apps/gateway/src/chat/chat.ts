@@ -438,7 +438,10 @@ import {
 	isModelTrulyFree,
 	isZeroCostModel,
 } from "./tools/is-model-truly-free.js";
-import { mapFinishReasonToOpenai } from "./tools/map-finish-reason-to-openai.js";
+import {
+	finishReasonForLog,
+	mapFinishReasonToOpenai,
+} from "./tools/map-finish-reason-to-openai.js";
 import {
 	getAudioFormatsFromMessages,
 	messagesContainAudio,
@@ -16868,6 +16871,12 @@ chat.openapi(completions, async (c) => {
 		: generatedImagesWithheld
 			? "content_filter"
 			: finishReason;
+	// The client gets the canonical value; the log row keeps the provider's raw
+	// `model_length`/`sensitive` unless an override above replaced it.
+	const storedFinishReason =
+		hasEmptyNonStreamingResponse || generatedImagesWithheld
+			? loggedFinishReason
+			: finishReasonForLog(finishReason, parsedResponse.rawFinishReason);
 	const unifiedFinishReason = getUnifiedFinishReason(
 		loggedFinishReason,
 		transportProvider,
@@ -17159,7 +17168,7 @@ chat.openapi(completions, async (c) => {
 		responseSize,
 		content: logContent,
 		reasoningContent: reasoningContent,
-		finishReason: loggedFinishReason,
+		finishReason: storedFinishReason,
 		unifiedFinishReason,
 		promptTokens: calculatedPromptTokens?.toString() ?? null,
 		completionTokens: calculatedCompletionTokens?.toString() ?? null,
