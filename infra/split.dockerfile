@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     tar \
     xz-utils \
+    libatomic1 \
     ca-certificates \
     tini \
     wget \
@@ -152,7 +153,7 @@ RUN --mount=type=cache,target=/app/.turbo --mount=type=secret,id=TURBO_TOKEN,env
 FROM debian:12-slim AS runtime
 
 # Install base runtime dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends bash && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends bash libatomic1 && rm -rf /var/lib/apt/lists/*
 
 # copy asdf, nodejs, pnpm, and tini from base-builder stage
 COPY --from=base-builder /root/.asdf /root/.asdf

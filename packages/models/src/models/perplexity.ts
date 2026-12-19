@@ -136,4 +136,29 @@ export const perplexityModels = [
 			},
 		],
 	},
+	{
+		id: "guardian-1-decider",
+		name: "Guardian 1 Decider",
+		aliases: ["guardian-decider-latest"],
+		aliasesAreVirtual: true,
+		description:
+			"Perplexity's decision model for cybersecurity. Reads logs, agent sessions or untrusted content, including images, and returns calibrated yes/no, choice and score answers with probabilities instead of generated text. Served via the /v1/decisions endpoint.",
+		family: "perplexity",
+		output: ["decision"],
+		releasedAt: new Date("2026-12-15"),
+		providers: [
+			{
+				providerId: "perplexity",
+				externalId: "guardian-1-decider",
+				inputPrice: "0.02e-6",
+				outputPrice: "0",
+				contextSize: 262144,
+				streaming: false,
+				vision: true,
+				tools: false,
+				jsonOutput: false,
+				decisions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];

@@ -9,6 +9,7 @@ import { randomInt } from "@llmgateway/shared/random";
 
 import {
 	apiAuth,
+	hasNonStringBodyField,
 	isClientAuthError,
 	isClientJsonError,
 	redisClient,
@@ -856,6 +857,46 @@ describe("Auth rate limiting", () => {
 			expect(response.status).not.toBe(429);
 		}
 	});
+});
+
+describe("non-string email in auth request bodies", () => {
+	test("hasNonStringBodyField flags only present non-string values", () => {
+		expect(hasNonStringBodyField({ email: "a@b.co" }, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({}, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({ email: null }, ["email"])).toBe(false);
+		expect(hasNonStringBodyField(undefined, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({ email: ["a@b.co"] }, ["email"])).toBe(true);
+		expect(hasNonStringBodyField({ email: { a: 1 } }, ["email"])).toBe(true);
+		expect(hasNonStringBodyField({ domain: 42 }, ["email", "domain"])).toBe(
+			true,
+		);
+	});
+
+	test.each([
+		["/sign-in/email", { email: ["a@example.com"], password: "Password123!" }],
+		["/sign-in/email", { email: { $ne: "" }, password: "Password123!" }],
+		["/sign-up/email", { email: 123, password: "Password123!", name: "X" }],
+		["/sign-in/sso", { email: ["a@example.com"], callbackURL: "/" }],
+		["/sign-in/sso", { domain: ["example.com"], callbackURL: "/" }],
+	])(
+		"rejects %s with a non-string field as 400, not 500",
+		async (path, body) => {
+			const error = vi.spyOn(logger, "error");
+			try {
+				const response = await apiAuth.handler(
+					new Request(`http://localhost:4002/auth${path}`, {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify(body),
+					}),
+				);
+				expect(response.status).toBe(400);
+				expect(error).not.toHaveBeenCalled();
+			} finally {
+				error.mockRestore();
+			}
+		},
+	);
 });
 
 describe("Signup country blocking", () => {

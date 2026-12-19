@@ -63,6 +63,7 @@ export function findVoiceModel(selection: string, models: CatalogModel[]) {
 		for (const mapping of model.mappings) {
 			if (
 				!mapping.realtime ||
+				mapping.realtimeProtocol === "live" ||
 				mapping.status !== "active" ||
 				(mapping.deactivatedAt &&
 					new Date(mapping.deactivatedAt).getTime() <= Date.now())

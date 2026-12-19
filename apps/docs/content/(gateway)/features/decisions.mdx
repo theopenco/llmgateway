@@ -7,7 +7,7 @@ icon: SlidersHorizontal
 import { Callout } from "fumadocs-ui/components/callout";
 
 LLMGateway exposes an OpenAI-compatible `/v1/decisions` endpoint for decision
-models: models that read text or images, answer questions you define, and
+models: models that read text or media, answer questions you define, and
 return typed answers with calibrated probabilities. There is no free-form text
 in the response — every answer is a value your code can branch on directly.
 
@@ -207,6 +207,44 @@ request fits TypeSafe's body limit; TypeSafe rejects images under 280 or over
 1568 pixels per side. Requests with images run in TypeSafe's long-context mode
 (262k tokens). TypeSafe treats image input as experimental.
 
+Perplexity's `guardian-1-decider` takes PNG, JPEG and WebP images, up to 8 per
+request. Perplexity accepts only inline images, so the gateway downloads image
+URLs first, within the same size limits as above. Resize images to at most
+2,048 tiles of 32 × 32 pixels (1440 × 1440 fits): Perplexity times out larger
+ones. It answers `score` questions with up to 10 levels.
+
+## Gemini media inputs
+
+Use `gemini-decision-2` on Google AI Studio to ask up to 1,000 questions about
+the same input. The input and all questions share a 262,144-token window. A
+`score` question can have up to 255 levels. Use the same `predicate`, `choice`
+and `score` questions as above, not Google's native question map.
+
+Send images as `input_image`. For audio, video or a PDF, use `input_file` with
+a base64 data URL in `file_data`. File URLs and file IDs are not supported.
+The gateway accepts up to 16 images (16 MiB each) and 50 MB of media in total.
+
+```json
+{
+	"model": "gemini-decision-2",
+	"input": [
+		{
+			"role": "user",
+			"content": [
+				{ "type": "input_file", "file_data": "data:application/pdf;base64,…" }
+			]
+		}
+	],
+	"questions": [
+		{
+			"type": "predicate",
+			"name": "signed",
+			"instructions": "Did both parties sign the agreement?"
+		}
+	]
+}
+```
+
 <Callout type="info">
 	Decision models are billed on input tokens only — the input plus every
 	question. There is no output, cache-read or cache-write charge.
@@ -224,7 +262,7 @@ request fits TypeSafe's body limit; TypeSafe rejects images under 280 or over
 `/v1/systemone` is TypeSafe's request format and serves Jev only. It will be
 deprecated in favor of `/v1/decisions`, and new decision models ship on
 `/v1/decisions` only. Jev works on both, at the same price, so you can move
-without changing models. The exception is Jev 1.14's
+without changing models. The exception is Jev 1.14+'s
 [`box` questions](/features/system-one#bounding-boxes), which OpenAI's format
 has no type for: keep those on `/v1/systemone`.
 

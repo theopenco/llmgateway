@@ -24,22 +24,44 @@ import type { Context } from "hono";
  * limiter. Trusted internal hops (messages/responses/images to chat
  * completions) run in their caller's scope, so a slot taken deep in a handler
  * is released with the outer response and never taken twice.
+ *
+ * Sockets and timers opened during the request keep the scope reachable after
+ * the response ends, so it must never reference the request itself.
  */
 export interface InflightScope {
 	organizationId: string;
 	endpointKey: string;
 	planClass: PlanClass;
 	isEnterprise: boolean;
-	resolveTier: () => Promise<ResolvedSpendTier>;
+	/** Cleared on release; a released scope uses the base ceilings. */
+	resolveTier?: () => Promise<ResolvedSpendTier>;
 	held: Set<MediaInflightClass>;
 	releases: Array<() => void>;
 	closed: boolean;
+	/** The scope's in-flight spend hold, once one is taken. */
+	spendHold?: ScopeSpendHold;
+}
+
+/**
+ * One in-flight spend hold per scope (see spend-reservation.ts). `pending` is
+ * the latest reservation round trip; a release waits for it, so a hold
+ * written after the response closed is still deleted.
+ */
+export interface ScopeSpendHold {
+	key: string;
+	field: string;
+	state: "reserving" | "held" | "released";
+	pending?: Promise<unknown>;
+	/** Epoch ms the hold was created; bounds how long it may be renewed. */
+	createdAt: number;
 }
 
 const storage = new AsyncLocalStorage<InflightScope>();
 
 export function createInflightScope(
-	scope: Omit<InflightScope, "held" | "releases" | "closed">,
+	scope: Omit<InflightScope, "held" | "releases" | "closed" | "resolveTier"> & {
+		resolveTier: () => Promise<ResolvedSpendTier>;
+	},
 ): InflightScope {
 	return { ...scope, held: new Set(), releases: [], closed: false };
 }
@@ -51,8 +73,14 @@ export async function runInInflightScope<T>(
 	return await storage.run(scope, fn);
 }
 
+/** The in-flight scope of the current request, if the org limiter set one. */
+export function getCurrentInflightScope(): InflightScope | undefined {
+	return storage.getStore();
+}
+
 export function releaseInflightScope(scope: InflightScope): void {
 	scope.closed = true;
+	scope.resolveTier = undefined;
 	for (const release of scope.releases.splice(0)) {
 		release();
 	}
@@ -79,10 +107,12 @@ export async function acquireMediaSlot(
 	const acquisition = await acquireOrgInflightSlot(
 		scope.organizationId,
 		baseLimit,
-		async () =>
-			scope.isEnterprise || scope.planClass !== "regular"
+		async () => {
+			const { resolveTier } = scope;
+			return scope.isEnterprise || scope.planClass !== "regular" || !resolveTier
 				? baseLimit
-				: getTierMediaInflightLimit(await scope.resolveTier(), mediaClass),
+				: getTierMediaInflightLimit(await resolveTier(), mediaClass);
+		},
 		scope.endpointKey,
 		{ mediaClass, getOccupied },
 	);

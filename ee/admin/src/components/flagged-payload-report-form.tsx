@@ -63,7 +63,8 @@ export function FlaggedPayloadReportForm({
 			</div>
 			<p className="text-xs text-muted-foreground">
 				Marking a payload reported keeps it for one year from the first report
-				(18 U.S.C. 2258A(h)).
+				(18 U.S.C. 2258A(h)) and places the organization on legal hold for the
+				same year.
 			</p>
 			{error ? <p className="text-sm text-destructive">{error}</p> : null}
 		</form>
