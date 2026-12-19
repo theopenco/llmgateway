@@ -136,6 +136,14 @@ describe("redactSecrets", () => {
 		);
 	});
 
+	it("redacts a single-line key with escaped newlines inside JSON", () => {
+		const key = pem("RSA ", ["MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo"]);
+		const json = JSON.stringify({ private_key: key, type: "service_account" });
+		expect(redactSecrets(json).redacted).toBe(
+			'{"private_key":"[SECRET_REDACTED]","type":"service_account"}',
+		);
+	});
+
 	it("keeps redacting past an END line whose label does not match", () => {
 		const rsa = pem("RSA ", ["MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo"]);
 		const ec = pem("EC ", ["MHcCAQEEIBkg4LVWM9nuwNSk3yByxZpYRTBn"]);
