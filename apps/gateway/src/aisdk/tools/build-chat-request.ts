@@ -10,6 +10,16 @@ import { convertToolsToChat } from "./convert-tools-to-chat.js";
 import type { LanguageModelCallOptions } from "@/aisdk/schemas.js";
 import type { SpecVersion, SpecWarning } from "@/aisdk/spec.js";
 
+/** AI SDK `reasoning` levels the chat surface accepts as `reasoning_effort`. */
+const REASONING_EFFORTS = new Set([
+	"none",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+]);
+
 /**
  * Call options that chat completions has no field for. They are reported as
  * warnings instead of silently dropped so `result.warnings` tells the caller
@@ -99,6 +109,23 @@ export function buildChatRequest({
 		...(tools && { tools }),
 		...(tool_choice !== undefined && { tool_choice }),
 	};
+
+	if (
+		options.reasoning !== undefined &&
+		options.reasoning !== "provider-default"
+	) {
+		if (REASONING_EFFORTS.has(options.reasoning)) {
+			body.reasoning_effort = options.reasoning;
+		} else {
+			warnings.push(
+				unsupportedSettingWarning(
+					specVersion,
+					"reasoning",
+					"Unsupported reasoning effort.",
+				),
+			);
+		}
+	}
 
 	if (options.responseFormat?.type === "json") {
 		body.response_format = options.responseFormat.schema
