@@ -120,6 +120,17 @@ describe("chat routing targets", () => {
 		},
 	);
 
+	test("a bare model keeps a provider whose concrete region fits", async () => {
+		const response = await chat({
+			model: "qwen3.8-27b",
+			max_price: { output: 2e-6 },
+		});
+		expect(response.status).toBe(200);
+		const { metadata } = await response.json();
+		expect(metadata.used_provider).toBe("alibaba");
+		expect(metadata.used_region).toBe("cn-beijing");
+	});
+
 	test("a provider pin can still use a cheaper concrete region", async () => {
 		const response = await chat({
 			model: "alibaba/qwen3.8-27b",

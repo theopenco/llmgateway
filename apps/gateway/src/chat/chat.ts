@@ -5911,7 +5911,17 @@ chat.openapi(completions, async (c) => {
 	if (max_price && usedInternalModel !== "custom") {
 		const affordable = (mappings: ProviderModelMapping[]) =>
 			mappings.filter((mapping) => withinMaxPrice(mapping, modelInfo.id));
-		const capped = affordable(iamFilteredModelProviders);
+		const affordableRegions = affordable(expandedIamFilteredModelProviders);
+		// A provider stays eligible when one of its concrete regions fits, even if
+		// its default rates do not; region selection and the final route check
+		// only ever dispatch to an affordable region.
+		const capped = iamFilteredModelProviders.filter(
+			(mapping) =>
+				withinMaxPrice(mapping, modelInfo.id) ||
+				affordableRegions.some(
+					(region) => region.providerId === mapping.providerId,
+				),
+		);
 		recordPreRoutingDrops(
 			iamFilteredModelProviders,
 			capped,
@@ -5919,9 +5929,7 @@ chat.openapi(completions, async (c) => {
 			"max_price",
 		);
 		iamFilteredModelProviders = capped;
-		expandedIamFilteredModelProviders = affordable(
-			expandedIamFilteredModelProviders,
-		);
+		expandedIamFilteredModelProviders = affordableRegions;
 		allModelProviders = affordable(allModelProviders);
 		if (
 			!expandedIamFilteredModelProviders.length ||
@@ -6795,10 +6803,12 @@ chat.openapi(completions, async (c) => {
 			expandedIamFilteredModelProviders.length === 1
 		) {
 			// In EU mode the raw entry may be a synthetic root whose only EU
-			// region survived expansion, so take the expanded candidate.
-			const singleCandidate = isEuGatewayMode()
-				? expandedIamFilteredModelProviders[0]
-				: iamFilteredModelProviders[0];
+			// region survived expansion, so take the expanded candidate. Under
+			// max_price only the expanded candidate is known to fit.
+			const singleCandidate =
+				isEuGatewayMode() || max_price
+					? expandedIamFilteredModelProviders[0]
+					: iamFilteredModelProviders[0];
 			usedProvider = singleCandidate.providerId;
 			usedInternalModel = modelInfo.id;
 			usedExternalId = singleCandidate.externalId;
