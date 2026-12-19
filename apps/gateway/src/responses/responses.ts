@@ -60,6 +60,7 @@ import {
 	formatValidationError,
 	responsesRequestSchema,
 } from "./schemas.js";
+import { storedResponseUsage } from "./tools/billed-usage.js";
 import {
 	appendConversationItems,
 	CONVERSATION_MAX_ITEMS,
@@ -73,7 +74,6 @@ import {
 	stripEncryptedReasoningContent,
 	type ResponsesApiOutput,
 	type ResponsesApiResponse,
-	type ResponsesApiUsage,
 } from "./tools/convert-chat-to-responses.js";
 import { convertResponsesInputToMessages } from "./tools/convert-responses-to-chat.js";
 import {
@@ -1630,31 +1630,10 @@ function storedResponseBody(
 	// A background response reports usage once it is terminal: what its chat
 	// call was billed (zero when it never started), with the cost and its
 	// breakdown. Usage that is not known yet, or a pending response's, is null.
-	const usage: ResponsesApiResponse["usage"] =
-		storedUsage === undefined && !isFinished(status)
-			? null
-			: {
-					input_tokens: (storedUsage?.input_tokens as number) ?? 0,
-					output_tokens: (storedUsage?.output_tokens as number) ?? 0,
-					total_tokens: (storedUsage?.total_tokens as number) ?? 0,
-					input_tokens_details: {
-						cached_tokens:
-							((storedUsage?.input_tokens_details as Record<string, unknown>)
-								?.cached_tokens as number) ?? 0,
-					},
-					output_tokens_details: {
-						reasoning_tokens:
-							((storedUsage?.output_tokens_details as Record<string, unknown>)
-								?.reasoning_tokens as number) ?? 0,
-					},
-					...(typeof storedUsage?.cost === "number" && {
-						cost: storedUsage.cost,
-					}),
-					...(storedUsage?.cost_details !== undefined && {
-						cost_details:
-							storedUsage.cost_details as ResponsesApiUsage["cost_details"],
-					}),
-				};
+	const usage: ResponsesApiResponse["usage"] = storedResponseUsage(
+		storedUsage,
+		isFinished(status),
+	);
 
 	if (stored.response) {
 		return {

@@ -56,6 +56,7 @@ import {
 	buildOpenAiRequestRejectionMessage,
 	detectOpenAiChatCompletionsFields,
 } from "./openai-request-detection.js";
+import { serverToolUsage } from "./server-tool-usage.js";
 import { buildAnthropicErrorEvent } from "./streaming-error-translation.js";
 import { mapAnthropicThinkingToReasoning } from "./thinking-to-reasoning.js";
 import {
@@ -583,36 +584,6 @@ function exposeThinking<T extends { type: string }>(block: T): T {
 		) as unknown as T;
 	}
 	return block;
-}
-
-// `usage.server_tool_use` for a turn: its successful web search and web fetch
-// results, which is what Anthropic and the gateway's billing count.
-function serverToolUsage(
-	blocks: Array<{ type: string; content?: unknown }>,
-): Record<string, number> | undefined {
-	let webSearchRequests = 0;
-	let webFetchRequests = 0;
-	for (const block of blocks) {
-		if (
-			block.type === "web_search_tool_result" &&
-			Array.isArray(block.content)
-		) {
-			webSearchRequests++;
-		} else if (
-			block.type === "web_fetch_tool_result" &&
-			(block.content as { type?: unknown } | undefined)?.type ===
-				"web_fetch_result"
-		) {
-			webFetchRequests++;
-		}
-	}
-	if (webSearchRequests === 0 && webFetchRequests === 0) {
-		return undefined;
-	}
-	return {
-		web_search_requests: webSearchRequests,
-		...(webFetchRequests > 0 && { web_fetch_requests: webFetchRequests }),
-	};
 }
 
 // Shaped like Anthropic's ids (no hyphens) for clients that validate them.
@@ -1563,6 +1534,9 @@ anthropic.openapi(messages, async (c) => {
 					// Web-search blocks are emitted complete (start + stop in one
 					// go), so the end-of-stream stop flush must skip them.
 					stopped?: boolean;
+					// Rebuilt from citations rather than returned by the provider;
+					// not a search to count (serverToolUsage).
+					synthesized?: boolean;
 				}> = [];
 				// Dedupe web-search citations across annotation chunks.
 				const seenCitationKeys = new Set<string>();
@@ -1589,6 +1563,7 @@ anthropic.openapi(messages, async (c) => {
 				let currentTextBlockIndex: number | null = null;
 				let currentThinkingBlockIndex: number | null = null;
 				const toolCallBlockIndex = new Map<number, number>();
+				const toolCallUpstreamId = new Map<number, string>();
 				// Tool calls seen before their name arrived; a tool_use block
 				// cannot start with an empty name.
 				const pendingToolCalls = new Map<
@@ -1602,7 +1577,6 @@ anthropic.openapi(messages, async (c) => {
 				// Anthropic's server-side safeguard verdicts, re-emitted on the
 				// final message_delta where Claude Code reads them.
 				let safeguardResults: unknown;
-				let contentBlockStopsSent = false;
 				let messageDeltaSent = false;
 
 				const extractUsage = (chunk: any) => {
@@ -1687,15 +1661,14 @@ anthropic.openapi(messages, async (c) => {
 					return index;
 				};
 
+				// Stops every open block. Runs again at stream end, so a block
+				// started after an earlier flush still gets its stop, once.
 				const sendContentBlockStops = async () => {
-					if (contentBlockStopsSent) {
-						return;
-					}
-					contentBlockStopsSent = true;
 					for (let i = 0; i < contentBlocks.length; i++) {
 						if (contentBlocks[i].stopped) {
 							continue;
 						}
+						contentBlocks[i].stopped = true;
 						await stream.writeSSE({
 							data: JSON.stringify({
 								type: "content_block_stop",
@@ -2038,6 +2011,7 @@ anthropic.openapi(messages, async (c) => {
 											id: serverToolUseId,
 											name: "web_search",
 											stopped: true,
+											synthesized: true,
 										});
 										await stream.writeSSE({
 											data: JSON.stringify({
@@ -2065,6 +2039,7 @@ anthropic.openapi(messages, async (c) => {
 											type: "web_search_tool_result",
 											content: webSearchResults,
 											stopped: true,
+											synthesized: true,
 										});
 										await stream.writeSSE({
 											data: JSON.stringify({
@@ -2207,9 +2182,28 @@ anthropic.openapi(messages, async (c) => {
 										}
 
 										let blockIndex = toolCallBlockIndex.get(toolCall.index);
+										// Some upstreams reuse an index for another call,
+										// announced by a new id and its function name. A call still
+										// waiting for its name keeps its buffer and takes the new id.
+										const upstreamId = toolCallUpstreamId.get(toolCall.index);
+										const reusesIndex =
+											blockIndex !== undefined &&
+											!!toolCall.id &&
+											!!toolCall.function?.name &&
+											!!upstreamId &&
+											toolCall.id !== upstreamId;
+										if (
+											toolCall.id &&
+											(reusesIndex || blockIndex === undefined || !upstreamId)
+										) {
+											toolCallUpstreamId.set(toolCall.index, toolCall.id);
+										}
+
 										let argumentsDelta = toolCall.function?.arguments ?? "";
-										if (blockIndex === undefined) {
-											const pending = pendingToolCalls.get(toolCall.index) ?? {
+										if (blockIndex === undefined || reusesIndex) {
+											const pending = (reusesIndex
+												? undefined
+												: pendingToolCalls.get(toolCall.index)) ?? {
 												id: `tool_${toolCall.index}`,
 												name: "",
 												input: "",
@@ -2223,6 +2217,22 @@ anthropic.openapi(messages, async (c) => {
 											}
 											pendingToolCalls.delete(toolCall.index);
 											argumentsDelta = pending.input;
+
+											// Close the call this index belonged to, so clients that
+											// track the open block see it end before the next starts.
+											if (
+												blockIndex !== undefined &&
+												!contentBlocks[blockIndex].stopped
+											) {
+												contentBlocks[blockIndex].stopped = true;
+												await stream.writeSSE({
+													data: JSON.stringify({
+														type: "content_block_stop",
+														index: blockIndex,
+													}),
+													event: "content_block_stop",
+												});
+											}
 
 											blockIndex = contentBlocks.length;
 											toolCallBlockIndex.set(toolCall.index, blockIndex);
@@ -2419,19 +2429,23 @@ anthropic.openapi(messages, async (c) => {
 		: mapAnnotationsToWebSearchResults(
 				openaiResponse.choices?.[0]?.message?.annotations,
 			);
+	// Blocks rebuilt from citations, which serverToolUsage does not count.
+	const synthesizedBlocks = new Set<object>();
 	if (responseWebSearchResults.length > 0) {
 		const serverToolUseId = generateServerToolUseId();
-		content.push({
+		const toolUse = {
 			type: "server_tool_use",
 			id: serverToolUseId,
 			name: "web_search",
 			input: {},
-		});
-		content.push({
+		};
+		const toolResult = {
 			type: "web_search_tool_result",
 			tool_use_id: serverToolUseId,
 			content: responseWebSearchResults,
-		});
+		};
+		synthesizedBlocks.add(toolUse).add(toolResult);
+		content.push(toolUse, toolResult);
 	}
 
 	// Anthropic's server tool blocks come back verbatim from the inner response.
@@ -2496,7 +2510,10 @@ anthropic.openapi(messages, async (c) => {
 	const nativeContent = openaiResponse.choices?.[0]?.message?.anthropic_content;
 	const responseContent: Array<{ type: string; name?: unknown }> =
 		Array.isArray(nativeContent) ? nativeContent.map(exposeThinking) : content;
-	const serverToolUseUsage = serverToolUsage(responseContent);
+	const serverToolUseUsage = serverToolUsage(
+		responseContent,
+		synthesizedBlocks,
+	);
 
 	const anthropicResponse = {
 		id: toAnthropicMessageId(openaiResponse.id),
