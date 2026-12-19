@@ -4430,16 +4430,18 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// below collapses them into ONE PaymentIntent — so the gate and its
 	// reservation must also run once per purchase, or every retry would
 	// double-count the same attempt and can 429 legitimate resubmissions. The
-	// NX marker makes the gate idempotent; retries skip it (the original
-	// attempt's reservation still covers the amount). On failure the marker is
-	// cleared with the reservation so a fresh retry re-gates.
+	// NX marker makes the gate idempotent: it is "pending" while the gate runs
+	// and "passed" once it reserved, and only a passed marker lets a retry skip
+	// the gate (the original attempt's reservation still covers the amount).
+	// A rejected attempt clears its marker, and on a later failure the marker
+	// is cleared with the reservation, so a fresh retry re-gates.
 	const gateMarkerKey = devPassTopUpGateKey(personalOrg.id, purchaseId);
 	let firstGateAttempt = true;
 	try {
 		firstGateAttempt =
 			(await redisClient.set(
 				gateMarkerKey,
-				"1",
+				"pending",
 				"EX",
 				TOPUP_VELOCITY_RESERVATION_TTL_SECONDS,
 				"NX",
@@ -4450,7 +4452,41 @@ devPlans.openapi(topUpCredits, async (c) => {
 		firstGateAttempt = true;
 	}
 	if (firstGateAttempt) {
-		await assertTopUpVelocityAllowed(personalOrg, gateGrossUsd, { user });
+		try {
+			await assertTopUpVelocityAllowed(personalOrg, gateGrossUsd, { user });
+		} catch (err) {
+			// Rejected, so nothing is reserved: a retry must gate again.
+			await redisClient.del(gateMarkerKey).catch((error: unknown) => {
+				logger.warn("Could not clear a DevPass top-up gate marker", {
+					organizationId: personalOrg.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+			throw err;
+		}
+		// XX: never create a marker this request could not claim.
+		await redisClient
+			.set(
+				gateMarkerKey,
+				"passed",
+				"EX",
+				TOPUP_VELOCITY_RESERVATION_TTL_SECONDS,
+				"XX",
+			)
+			.catch((error: unknown) => {
+				// Duplicates then get a retryable 409 until the marker expires.
+				logger.warn("Could not mark a DevPass top-up gate as passed", {
+					organizationId: personalOrg.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+	} else if ((await redisClient.get(gateMarkerKey)) !== "passed") {
+		// A concurrent duplicate is still inside the gate (or was just
+		// rejected): charging now would skip the gate it may fail.
+		throw new HTTPException(409, {
+			message:
+				"This payment is still being processed. Retry in a moment with the same amount.",
+		});
 	}
 	// Whoever clears the marker releases the reservation (this route or the
 	// payment-failure webhook), so it is never released twice.
