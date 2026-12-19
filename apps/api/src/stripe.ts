@@ -3135,16 +3135,24 @@ export async function handleEndUserTopUpRefunded(
 			// Reverse this refund's share of the top-up revenue booked at top-up
 			// time, independent of how much of the wallet balance was already
 			// spent. Live wallets only, matching the `end_user_topup` grant above.
+			// It carries the refund id, and the margin and bonus rows point at it,
+			// so a refund that fails later can mark all of them failed.
+			let revenueReversalId: string | null = null;
 			if (wallet.mode !== "test" && (creditedShare.gt(0) || grossShare.gt(0))) {
-				await tx.insert(tables.transaction).values({
-					organizationId: topUp.organizationId,
-					type: "end_user_topup",
-					amount: grossShare.neg().toString(),
-					creditAmount: creditedShare.neg().toString(),
-					status: "completed",
-					stripePaymentIntentId: paymentIntentId,
-					description: `End-user top-up refund reversal (wallet ${topUp.walletId})`,
-				});
+				const [revenueReversal] = await tx
+					.insert(tables.transaction)
+					.values({
+						organizationId: topUp.organizationId,
+						type: "end_user_topup",
+						amount: grossShare.neg().toString(),
+						creditAmount: creditedShare.neg().toString(),
+						status: "completed",
+						stripePaymentIntentId: paymentIntentId,
+						stripeRefundId: refund.id,
+						description: `End-user top-up refund reversal (wallet ${topUp.walletId})`,
+					})
+					.returning({ id: tables.transaction.id });
+				revenueReversalId = revenueReversal.id;
 			}
 
 			if (marginShare.gt(0)) {
@@ -3162,6 +3170,7 @@ export async function handleEndUserTopUpRefunded(
 					creditAmount: marginShare.toString(),
 					status: "completed",
 					stripePaymentIntentId: paymentIntentId,
+					relatedTransactionId: revenueReversalId,
 					description: `End-user top-up refund margin claw-back (wallet ${topUp.walletId})`,
 				});
 			}
@@ -3182,6 +3191,7 @@ export async function handleEndUserTopUpRefunded(
 					creditAmount: bonusReversed.toString(),
 					status: "completed",
 					stripePaymentIntentId: paymentIntentId,
+					relatedTransactionId: revenueReversalId,
 					description: `End-user top-up bonus claw-back on refund (wallet ${topUp.walletId})`,
 				});
 			}
@@ -4380,10 +4390,9 @@ export async function handleChargeRefunded(
 			);
 		}
 	}
-	let liveActiveMinorUnits: number | undefined;
+	const isTerminal = (refund: Stripe.Refund) =>
+		refund.status === "failed" || refund.status === "canceled";
 	if (liveRefunds) {
-		const isTerminal = (refund: Stripe.Refund | undefined) =>
-			refund?.status === "failed" || refund?.status === "canceled";
 		const live = new Map(liveRefunds.map((r) => [r.id, r]));
 		for (let i = booked.length - 1; i >= 0; i--) {
 			const current = live.get(booked[i].refund.id);
@@ -4391,13 +4400,6 @@ export async function handleChargeRefunded(
 				await reverseFailedRefund(current);
 				booked.splice(i, 1);
 			}
-		}
-		// Once any refund counted above has failed, booked here or earlier, only
-		// the live refunds decide whether the charge is fully refunded.
-		if (activeRefunds.some((refund) => isTerminal(live.get(refund.id)))) {
-			liveActiveMinorUnits = liveRefunds
-				.filter((r) => !isTerminal(r))
-				.reduce((sum, r) => sum + r.amount, 0);
 		}
 	}
 
@@ -4407,16 +4409,20 @@ export async function handleChargeRefunded(
 
 	// Full-refund side effects run once: in the delivery that booked the newest
 	// refund, judged by the refunds on the charge now rather than the event's
-	// possibly stale snapshot.
-	const refundedMinorUnits = activeRefunds.reduce(
-		(sum, refund) => sum + refund.amount,
-		0,
-	);
+	// possibly stale snapshot. The event's `refunded` flag can count a refund
+	// that failed since, so once any refund on the charge failed, only the
+	// refunds still standing decide.
+	const currentRefunds = liveRefunds ?? refunds;
+	const refundedMinorUnits = currentRefunds
+		.filter((refund) => !isTerminal(refund))
+		.reduce((sum, refund) => sum + refund.amount, 0);
+	const anyRefundFailed =
+		refunds.some(isTerminal) || currentRefunds.some(isTerminal);
 	const fullyRefunded =
 		booked.some(({ refund }) => refund.id === newestRefund.id) &&
-		(liveActiveMinorUnits === undefined
-			? charge.refunded || refundedMinorUnits >= charge.amount_captured
-			: liveActiveMinorUnits >= charge.amount_captured);
+		(anyRefundFailed
+			? refundedMinorUnits >= charge.amount_captured
+			: charge.refunded || refundedMinorUnits >= charge.amount_captured);
 
 	// A full refund of a Reset Pass claws back one unredeemed pass from the
 	// tier-bound inventory the purchase granted, clamped at zero when the pass
@@ -4628,8 +4634,6 @@ async function undoWalletReversal(
 	}
 
 	const walletCredit = new Decimal(reversal.amount).neg();
-	const grossShare = new Decimal(reversal.grossPaid ?? 0);
-	const creditedShare = new Decimal(reversal.netCredited ?? 0);
 	const marginShare = new Decimal(reversal.developerMargin ?? 0);
 	const marginTaken = new Decimal(reversal.marginClawback);
 	const bonusTaken = new Decimal(reversal.bonusClawback);
@@ -4685,18 +4689,38 @@ async function undoWalletReversal(
 			description: "End-user top-up refund failed; reversal undone",
 		});
 
-		// Mirror each row the refund wrote, with the opposite sign.
-		if (wallet.mode !== "test" && (creditedShare.gt(0) || grossShare.gt(0))) {
-			await tx.insert(tables.transaction).values({
-				organizationId: reversal.organizationId,
-				type: "end_user_topup",
-				amount: grossShare.toString(),
-				creditAmount: creditedShare.toString(),
-				status: "completed",
-				stripePaymentIntentId: paymentIntentId,
-				description: `End-user top-up refund failed; revenue reversal undone (wallet ${reversal.walletId})`,
-			});
+		// Mark the rows the refund wrote failed, so no total counts them and no
+		// gross figure gains a second top-up: the revenue reversal carries the
+		// refund id, and its margin and bonus rows point at it.
+		const [revenueReversal] = await tx
+			.update(tables.transaction)
+			.set({ status: "failed" })
+			.where(
+				and(
+					eq(tables.transaction.stripeRefundId, refund.id),
+					eq(tables.transaction.type, "end_user_topup"),
+					eq(tables.transaction.status, "completed"),
+				),
+			)
+			.returning({ id: tables.transaction.id });
+		if (revenueReversal) {
+			await tx
+				.update(tables.transaction)
+				.set({ status: "failed" })
+				.where(
+					and(
+						eq(tables.transaction.relatedTransactionId, revenueReversal.id),
+						inArray(tables.transaction.type, [
+							"end_user_refund",
+							"end_user_bonus",
+						]),
+						eq(tables.transaction.status, "completed"),
+					),
+				);
 		}
+		// A sandbox refund writes no revenue reversal; mirror any margin or
+		// bonus row it wrote instead.
+		const mirror = !revenueReversal;
 		if (marginShare.gt(0)) {
 			await tx
 				.update(tables.organization)
@@ -4704,6 +4728,8 @@ async function undoWalletReversal(
 					endUserMarginBalance: sql`${tables.organization.endUserMarginBalance} + ${marginTaken.toString()}::numeric`,
 				})
 				.where(eq(tables.organization.id, reversal.organizationId));
+		}
+		if (mirror && marginShare.gt(0)) {
 			await tx.insert(tables.transaction).values({
 				organizationId: reversal.organizationId,
 				type: "end_user_refund",
@@ -4721,6 +4747,8 @@ async function undoWalletReversal(
 					credits: sql`${tables.organization.credits} - ${bonusTaken.toString()}::numeric`,
 				})
 				.where(eq(tables.organization.id, reversal.organizationId));
+		}
+		if (mirror && bonusTaken.gt(0)) {
 			await tx.insert(tables.transaction).values({
 				organizationId: reversal.organizationId,
 				type: "end_user_bonus",

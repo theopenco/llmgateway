@@ -1,23 +1,26 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { db, sql, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
+import { app } from "./index.js";
 import {
 	handleChargeRefunded,
 	handleChargeRefundUpdated,
 	handleEndUserTopUpSucceeded,
 	stripeRoutes,
 } from "./stripe.js";
-import { deleteAll } from "./testing.js";
+import { createTestUser, deleteAll } from "./testing.js";
 
 import type * as PaymentsModule from "./routes/payments.js";
+import type * as DiscordModule from "./utils/discord.js";
 import type Stripe from "stripe";
 
 const stripeMock = vi.hoisted(() => ({
 	refunds: { list: vi.fn() },
 	invoicePayments: { list: vi.fn() },
 	webhooks: { constructEvent: vi.fn() },
+	subscriptions: { cancel: vi.fn() },
 }));
 
 vi.mock("./routes/payments.js", async (importOriginal) => {
@@ -27,6 +30,12 @@ vi.mock("./routes/payments.js", async (importOriginal) => {
 
 vi.mock("./posthog.js", () => ({
 	posthog: { capture: vi.fn(), groupIdentify: vi.fn() },
+}));
+
+// Keep refund notifications off the real Discord webhook.
+vi.mock("./utils/discord.js", async (importOriginal) => ({
+	...(await importOriginal<typeof DiscordModule>()),
+	notifyRefund: vi.fn(),
 }));
 
 const ORG_ID = "refund-status-org";
@@ -119,9 +128,12 @@ async function bookRefund() {
 }
 
 describe("credit top-up refund status", () => {
+	// The admin session reads the gross revenue figures.
+	let cookie: string;
+
 	beforeEach(async () => {
 		vi.clearAllMocks();
-		await deleteAll();
+		cookie = await createTestUser();
 		await db.insert(tables.organization).values({
 			id: ORG_ID,
 			name: "Refund Org",
@@ -236,6 +248,90 @@ describe("credit top-up refund status", () => {
 		const [refund] = await refundRows();
 		expect(refund?.status).toBe("failed");
 		expect((await org())?.credits).toBe("25");
+	});
+
+	describe("plan refunds next to a failed refund", () => {
+		const PLAN_PI = "pi_plan_refund";
+
+		async function seedPlan() {
+			await db
+				.update(tables.organization)
+				.set({
+					devPlan: "pro",
+					devPlanCreditsLimit: "237",
+					devPlanStripeSubscriptionId: "sub_plan_refund",
+				})
+				.where(eq(tables.organization.id, ORG_ID));
+			await db.insert(tables.transaction).values({
+				organizationId: ORG_ID,
+				type: "dev_plan_start",
+				amount: "26.25",
+				currency: "USD",
+				status: "completed",
+				stripePaymentIntentId: PLAN_PI,
+			});
+		}
+
+		// The event still says `refunded: true` from the $15 refund that failed.
+		function planChargeRefunded(): Stripe.ChargeRefundedEvent {
+			return {
+				id: "evt_plan_refunded",
+				type: "charge.refunded",
+				data: {
+					object: {
+						id: "ch_plan_refund",
+						payment_intent: PLAN_PI,
+						refunded: true,
+						amount: 2625,
+						amount_captured: 2625,
+						invoice: null,
+						metadata: {},
+					},
+				},
+			} as unknown as Stripe.ChargeRefundedEvent;
+		}
+
+		function planRefunds(succeededAmount: number) {
+			return {
+				data: [
+					{
+						id: "re_plan_ok",
+						amount: succeededAmount,
+						currency: "usd",
+						status: "succeeded",
+					},
+					{
+						id: "re_plan_failed",
+						amount: 1500,
+						currency: "usd",
+						status: "failed",
+					},
+				],
+				has_more: false,
+			};
+		}
+
+		test("a partial refund next to a failed one does not cancel the plan", async () => {
+			await seedPlan();
+			stripeMock.refunds.list.mockResolvedValue(planRefunds(1125));
+
+			await handleChargeRefunded(planChargeRefunded());
+
+			const [refund] = await refundRows();
+			expect(refund?.stripeRefundId).toBe("re_plan_ok");
+			expect(stripeMock.subscriptions.cancel).not.toHaveBeenCalled();
+		});
+
+		test("a full refund next to a failed one still cancels the plan", async () => {
+			await seedPlan();
+			stripeMock.refunds.list.mockResolvedValue(planRefunds(2625));
+
+			await handleChargeRefunded(planChargeRefunded());
+
+			expect(stripeMock.subscriptions.cancel).toHaveBeenCalledWith(
+				"sub_plan_refund",
+			);
+		});
 	});
 
 	test("a failed refund gives back the referrer's clawed-back earnings", async () => {
@@ -442,8 +538,21 @@ describe("credit top-up refund status", () => {
 				.set({ balance: sql`${tables.wallet.balance} - 3` });
 		}
 
-		// Every balance and ledger total the refund and its undo touch.
+		beforeEach(() => {
+			vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "admin@example.com");
+		});
+
+		// Every balance and ledger total the refund and its undo touch, and the
+		// admin gross revenue figures, which count only positive rows.
 		async function snapshot() {
+			const res = await app.request("/admin/metrics", {
+				headers: { Cookie: cookie },
+			});
+			expect(res.status).toBe(200);
+			const metrics = (await res.json()) as {
+				grossCreditsRevenue: number;
+				grossSdkPaymentsRevenue: number;
+			};
 			const [wallet] = await db.select().from(tables.wallet);
 			const owner = await org();
 			const rows = await db.query.transaction.findMany({
@@ -455,6 +564,8 @@ describe("credit top-up refund status", () => {
 					.reduce((sum, t) => sum + Number(t.amount), 0)
 					.toFixed(6);
 			return {
+				grossCredits: metrics.grossCreditsRevenue,
+				grossSdk: metrics.grossSdkPaymentsRevenue,
 				wallet: Number(wallet.balance),
 				credits: Number(owner?.credits),
 				margin: Number(owner?.endUserMarginBalance),
@@ -470,6 +581,8 @@ describe("credit top-up refund status", () => {
 				await seedWalletTopUp(mode);
 				const before = await snapshot();
 				const endUserOnly = mode === "test";
+				// The $12 live charge is SDK revenue; sandbox money is not.
+				expect(before.grossSdk).toBe(endUserOnly ? 0 : 12);
 				stripeMock.refunds.list.mockResolvedValue(
 					walletRefundList("succeeded"),
 				);
