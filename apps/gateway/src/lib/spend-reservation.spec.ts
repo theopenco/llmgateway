@@ -475,7 +475,7 @@ describe("assertSpendHold admission", () => {
 
 	it("fails open on a tier lookup error", async () => {
 		const scope = makeScope(0);
-		vi.mocked(scope.resolveTier).mockRejectedValue(new Error("db"));
+		scope.resolveTier = vi.fn().mockRejectedValue(new Error("db"));
 		await expect(hold(scope, 1).promise).resolves.toBeUndefined();
 		expect(redisClient.eval).not.toHaveBeenCalled();
 	});
