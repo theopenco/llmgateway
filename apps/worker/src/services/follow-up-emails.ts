@@ -80,6 +80,7 @@ async function sendFollowUpEmail(opts: {
 	subject: string;
 	text: string;
 	category: EmailCategory;
+	idempotencyKey?: string;
 }): Promise<void> {
 	const client = getResendClient();
 	if (!client) {
@@ -92,13 +93,16 @@ async function sendFollowUpEmail(opts: {
 		return;
 	}
 
-	const { data, error } = await client.emails.send({
-		from: fromEmail,
-		to: [opts.to],
-		replyTo: replyToEmail,
-		subject: opts.subject,
-		...composeFollowUpBody(opts.to, opts.text, opts.category),
-	});
+	const { data, error } = await client.emails.send(
+		{
+			from: fromEmail,
+			to: [opts.to],
+			replyTo: replyToEmail,
+			subject: opts.subject,
+			...composeFollowUpBody(opts.to, opts.text, opts.category),
+		},
+		opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined,
+	);
 
 	if (error) {
 		throw new Error(`Resend API error: ${error.message}`);
@@ -210,6 +214,9 @@ async function sendAndRecord(
 		return;
 	}
 
+	// The unique (org, type) insert is the claim that keeps replicas from
+	// double-sending; it is released below if the send fails so the next run
+	// retries.
 	const result = await db
 		.insert(followUpEmail)
 		.values({
@@ -228,7 +235,27 @@ async function sendAndRecord(
 	}
 
 	if (process.env.EMAIL_FOLLOW_UPS === "true") {
-		await sendFollowUpEmail({ to: recipientEmail, subject, text, category });
+		try {
+			await sendFollowUpEmail({
+				to: recipientEmail,
+				subject,
+				text,
+				category,
+				// A retry after an ambiguous failure (Resend accepted, then timed
+				// out) must not deliver the once-ever nudge twice.
+				idempotencyKey: `follow-up/${organizationId}/${emailType}`,
+			});
+		} catch (error) {
+			await db
+				.delete(followUpEmail)
+				.where(
+					and(
+						eq(followUpEmail.organizationId, organizationId),
+						eq(followUpEmail.emailType, emailType),
+					),
+				);
+			throw error;
+		}
 		await interruptibleSleep(1000);
 	} else {
 		logger.info("Follow-up email (dry run)", {
