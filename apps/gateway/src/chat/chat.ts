@@ -457,6 +457,7 @@ import { messagesContainImages } from "./tools/messages-contain-images.js";
 import { messagesEndWithAssistant } from "./tools/messages-end-with-assistant.js";
 import {
 	canRetryChainAttempt,
+	chainAttemptBudgetSpent,
 	getModelChainHop,
 	runModelChain,
 	streamModelAttempt,
@@ -11277,6 +11278,10 @@ chat.openapi(completions, async (c) => {
 						);
 
 						if (modelChain) {
+							if (chainAttemptBudgetSpent(modelChain)) {
+								res = undefined;
+								break;
+							}
 							c.req.raw.signal.throwIfAborted();
 							modelChain.deadline.throwIfAborted();
 						}
@@ -11381,7 +11386,7 @@ chat.openapi(completions, async (c) => {
 									failedProviderIds.size -
 									1,
 								usedProvider,
-								maxRetries: routingCfg.retry.maxRetries,
+								maxRetries: maxProviderRetries,
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
@@ -11593,7 +11598,7 @@ chat.openapi(completions, async (c) => {
 									failedProviderIds.size -
 									1,
 								usedProvider,
-								maxRetries: routingCfg.retry.maxRetries,
+								maxRetries: maxProviderRetries,
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
@@ -11898,7 +11903,7 @@ chat.openapi(completions, async (c) => {
 								failedProviderIds.size -
 								1,
 							usedProvider,
-							maxRetries: routingCfg.retry.maxRetries,
+							maxRetries: maxProviderRetries,
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
@@ -12292,7 +12297,7 @@ chat.openapi(completions, async (c) => {
 								failedProviderIds.size -
 								1,
 							usedProvider,
-							maxRetries: routingCfg.retry.maxRetries,
+							maxRetries: maxProviderRetries,
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
@@ -15810,6 +15815,10 @@ chat.openapi(completions, async (c) => {
 			);
 
 			if (modelChain) {
+				if (chainAttemptBudgetSpent(modelChain)) {
+					res = undefined;
+					break;
+				}
 				c.req.raw.signal.throwIfAborted();
 				modelChain.deadline.throwIfAborted();
 			}
@@ -15927,7 +15936,7 @@ chat.openapi(completions, async (c) => {
 					failedProviderIds.size -
 					1,
 				usedProvider,
-				maxRetries: routingCfg.retry.maxRetries,
+				maxRetries: maxProviderRetries,
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
@@ -16230,7 +16239,7 @@ chat.openapi(completions, async (c) => {
 					failedProviderIds.size -
 					1,
 				usedProvider,
-				maxRetries: routingCfg.retry.maxRetries,
+				maxRetries: maxProviderRetries,
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
