@@ -4,6 +4,8 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import { CreditsDisplay } from "./credits-display";
 
+vi.mock("@/hooks/useRefreshCredits", () => ({ useCreditChanges: vi.fn() }));
+
 beforeAll(() => vi.stubGlobal("React", React));
 afterAll(() => vi.unstubAllGlobals());
 

@@ -1,4 +1,5 @@
 import { isUserHighRisk } from "@/lib/account-risk.js";
+import { assertNotChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 
 import { db, tables, sql } from "@llmgateway/db";
 
@@ -26,6 +27,8 @@ export async function getOrCreatePersonalOrg(user: PersonalOrgUser) {
 	if (existingPersonalOrg?.organization) {
 		return existingPersonalOrg.organization;
 	}
+
+	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
 	return await db.transaction(async (tx) => {
 		const [newOrg] = await tx
@@ -67,6 +70,7 @@ export async function getOrCreateChatOrg(user: PersonalOrgUser) {
 		return existingChatOrg;
 	}
 
+	await assertNotChildSafetyRestricted(user.id, "create_organization");
 	const riskFlagged = await isUserHighRisk(user.id);
 
 	return await db.transaction(async (tx) => {

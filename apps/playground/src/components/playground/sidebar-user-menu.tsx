@@ -1,6 +1,14 @@
 "use client";
 
-import { ChevronUp, CreditCard, ExternalLink, LogOut } from "lucide-react";
+import {
+	ChevronUp,
+	CreditCard,
+	ExternalLink,
+	FileText,
+	LifeBuoy,
+	LogOut,
+	Shield,
+} from "lucide-react";
 import Link from "next/link";
 
 import { ThemeToggle } from "@/components/landing/theme-toggle";
@@ -17,6 +25,7 @@ import {
 	SidebarMenuItem,
 } from "@/components/ui/sidebar";
 import { useLogout } from "@/hooks/useLogout";
+import { useAppConfig } from "@/lib/config";
 
 import type { ReactNode } from "react";
 
@@ -43,6 +52,7 @@ function getInitials(name: string | null | undefined): string {
 
 export function SidebarUserMenu({ user, leadingItems }: SidebarUserMenuProps) {
 	const logout = useLogout();
+	const { docsUrl, uiUrl } = useAppConfig();
 
 	return (
 		<SidebarMenu>
@@ -86,6 +96,32 @@ export function SidebarUserMenu({ user, leadingItems }: SidebarUserMenuProps) {
 							<a href={DASHBOARD_URL} target="_blank" rel="noopener noreferrer">
 								<ExternalLink className="mr-2 h-4 w-4" />
 								Dashboard
+							</a>
+						</DropdownMenuItem>
+						<DropdownMenuItem asChild>
+							<a href={docsUrl} target="_blank" rel="noopener noreferrer">
+								<LifeBuoy className="mr-2 h-4 w-4" />
+								Help
+							</a>
+						</DropdownMenuItem>
+						<DropdownMenuItem asChild>
+							<a
+								href={`${uiUrl}/legal/privacy`}
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								<Shield className="mr-2 h-4 w-4" />
+								Privacy
+							</a>
+						</DropdownMenuItem>
+						<DropdownMenuItem asChild>
+							<a
+								href={`${uiUrl}/legal/terms`}
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								<FileText className="mr-2 h-4 w-4" />
+								Terms
 							</a>
 						</DropdownMenuItem>
 						<DropdownMenuSeparator />

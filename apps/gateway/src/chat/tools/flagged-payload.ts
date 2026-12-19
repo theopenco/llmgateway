@@ -1,21 +1,36 @@
 import { createHash } from "node:crypto";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { computeImagePdq } from "@/lib/image-pdq.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
+import { processImageUrl } from "@llmgateway/actions";
 import { db, shortid, tables } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
+import {
+	CONTENT_FILTER_CSAM_CATEGORY,
+	getContentFilterRuleGroup,
+	INTERNAL_CLASSIFIER_MODEL,
+} from "@llmgateway/shared";
 import {
 	FLAGGED_PAYLOAD_ZDR_GROUPS,
 	getFlaggedPayloadExpiry,
 	MAX_FLAGGED_PAYLOAD_BYTES,
+	MAX_FLAGGED_PAYLOAD_IMAGE_BYTES,
+	MAX_FLAGGED_PAYLOAD_IMAGES,
 	type FlaggedPayload,
 	type FlaggedPayloadImage,
+	type FlaggedPayloadImageHash,
+	type FlaggedPayloadImages,
 	type FlaggedPayloadMessage,
 	type FlaggedPayloadPart,
 } from "@llmgateway/shared/flagged-payload";
-import { encryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto";
+import {
+	encryptFlaggedPayload,
+	encryptFlaggedPayloadImages,
+} from "@llmgateway/shared/flagged-payload-crypto";
 
+import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { GatewayContentFilterContext } from "./openai-content-filter.js";
 import type { TieredContentFilterPlan } from "./tiered-content-filter.js";
 import type { GatewayContentFilterEvaluation } from "@llmgateway/db";
@@ -315,15 +330,349 @@ function describeMessage(message: BaseMessage): FlaggedPayloadMessage {
 
 /** Images in the request as sent, including messages dropped to fit the cap. */
 function countImages(messages: BaseMessage[]): number {
-	let count = 0;
-	for (const message of messages) {
-		if (Array.isArray(message.content)) {
-			count += message.content.filter(
-				(part) => part.type === "image_url" || part.type === "image",
-			).length;
+	return listRequestImages(messages).length;
+}
+
+// Remote images of a preserved request are fetched again, detached from it.
+const IMAGE_FETCH_TIMEOUT_MS = 15_000;
+
+export type RequestImage =
+	| { index: number; url: string }
+	| { index: number; base64: string; mimeType: string };
+
+const MAX_NATIVE_BLOCK_DEPTH = 8;
+
+/**
+ * An Anthropic image block (`{ type: "image", source }`) with a base64 or
+ * URL source, as carried in a message's `anthropic_native_blocks`.
+ */
+export function nativeImageSource(
+	value: unknown,
+): { url: string } | { base64: string; mimeType: string } | null {
+	if (!isRecord(value) || value.type !== "image" || !isRecord(value.source)) {
+		return null;
+	}
+	const source = value.source;
+	if (source.type === "url" && typeof source.url === "string") {
+		return { url: source.url };
+	}
+	if (source.type === "base64" && typeof source.data === "string") {
+		return {
+			base64: source.data,
+			mimeType:
+				typeof source.media_type === "string"
+					? source.media_type
+					: "application/octet-stream",
+		};
+	}
+	return null;
+}
+
+function collectNativeImages(
+	value: unknown,
+	images: RequestImage[],
+	depth = 0,
+): void {
+	if (depth > MAX_NATIVE_BLOCK_DEPTH) {
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const entry of value) {
+			collectNativeImages(entry, images, depth + 1);
+		}
+		return;
+	}
+	const source = nativeImageSource(value);
+	if (source) {
+		images.push({ index: images.length, ...source });
+		return;
+	}
+	if (isRecord(value)) {
+		for (const entry of Object.values(value)) {
+			collectNativeImages(entry, images, depth + 1);
 		}
 	}
-	return count;
+}
+
+/**
+ * Image parts of the request, in message order, including images inside a
+ * message's Anthropic native blocks (e.g. a tool result), which reach an
+ * Anthropic upstream as sent.
+ */
+export function listRequestImages(messages: BaseMessage[]): RequestImage[] {
+	const images: RequestImage[] = [];
+	for (const message of messages) {
+		if (Array.isArray(message.content)) {
+			for (const part of message.content) {
+				if (part.type === "image_url") {
+					images.push({ index: images.length, url: part.image_url.url });
+				} else if (part.type === "image") {
+					images.push({
+						index: images.length,
+						base64: part.source.data,
+						mimeType: part.source.media_type,
+					});
+				}
+			}
+		}
+		if (message.anthropic_native_blocks?.length) {
+			collectNativeImages(message.anthropic_native_blocks, images);
+		}
+	}
+	return images;
+}
+
+export async function loadImageBytes(
+	image: RequestImage,
+	signal: AbortSignal,
+): Promise<{ bytes: Buffer; mimeType?: string }> {
+	if ("base64" in image) {
+		return {
+			bytes: Buffer.from(image.base64, "base64"),
+			mimeType: image.mimeType,
+		};
+	}
+	// Data URLs are decoded in place, with no network signal (a stalled
+	// remote image must not fail them); remote URLs go through the SSRF guard.
+	const { data, mimeType } = await processImageUrl(
+		image.url,
+		process.env.NODE_ENV === "production",
+		20,
+		null,
+		/^data:/i.test(image.url) ? undefined : signal,
+	);
+	return { bytes: Buffer.from(data, "base64"), mimeType };
+}
+
+// Hashing runs detached but shares the gateway's CPU and libuv thread pool:
+// a few payloads at a time, one image each. A backlog drops hash-only work
+// first; payloads that keep images get a longer, still bounded, queue.
+const MAX_IMAGE_HASHING = 2;
+const MAX_IMAGE_HASHING_BACKLOG = 16;
+const MAX_IMAGE_KEEPING_BACKLOG = 64;
+let activeImageHashing = 0;
+const imageHashingQueue: (() => void)[] = [];
+
+async function withImageHashingSlot<T>(
+	required: boolean,
+	work: () => Promise<T>,
+): Promise<T | null> {
+	if (activeImageHashing >= MAX_IMAGE_HASHING) {
+		const backlog = required
+			? MAX_IMAGE_KEEPING_BACKLOG
+			: MAX_IMAGE_HASHING_BACKLOG;
+		if (imageHashingQueue.length >= backlog) {
+			return null;
+		}
+		// The releasing run hands its slot over without decrementing.
+		await new Promise<void>((resolve) => imageHashingQueue.push(resolve));
+	} else {
+		activeImageHashing++;
+	}
+	try {
+		return await work();
+	} finally {
+		const next = imageHashingQueue.shift();
+		if (next) {
+			next();
+		} else {
+			activeImageHashing--;
+		}
+	}
+}
+
+/**
+ * With `hash`, SHA-256 and PDQ of a flagged request's newest images (up to
+ * {@link MAX_FLAGGED_PAYLOAD_IMAGES}), and with `keepBytes` the bytes
+ * themselves, up to {@link MAX_FLAGGED_PAYLOAD_IMAGE_BYTES} in total. Images
+ * are handled one at a time to bound memory.
+ */
+export async function hashFlaggedImages(
+	messages: BaseMessage[],
+	keepBytes: boolean,
+	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
+	hash = true,
+	preloaded?: Map<string, { bytes: Buffer; mimeType?: string }>,
+	priority: readonly number[] = [],
+): Promise<{
+	hashes: FlaggedPayloadImageHash[];
+	images: FlaggedPayloadImages["images"];
+}> {
+	// Images that caused the finding first, then newest first, like the
+	// payload itself: the latest turn raised the flag.
+	const first = new Set(priority);
+	const newest = listRequestImages(messages).reverse();
+	const requestImages = [
+		...newest.filter((image) => first.has(image.index)),
+		...newest.filter((image) => !first.has(image.index)),
+	].slice(0, MAX_FLAGGED_PAYLOAD_IMAGES);
+	const result = await withImageHashingSlot(
+		keepBytes,
+		async () =>
+			await hashImages(
+				requestImages,
+				keepBytes,
+				hash,
+				context,
+				AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
+				preloaded,
+			),
+	);
+	if (result) {
+		return result;
+	}
+	// The payload is still stored, with image hashes marked skipped.
+	logger[keepBytes ? "error" : "warn"](
+		"Flagged payload image hashing skipped: busy",
+		{
+			requestId: context.requestId,
+			organizationId: context.organizationId,
+			images: requestImages.length,
+			keepBytes,
+		},
+	);
+	return {
+		hashes: requestImages.map((image) => ({
+			index: image.index,
+			stored: false,
+			error: "skipped_busy",
+		})),
+		images: [],
+	};
+}
+
+async function hashImages(
+	requestImages: RequestImage[],
+	keepBytes: boolean,
+	hash: boolean,
+	context: Pick<GatewayContentFilterContext, "requestId" | "organizationId">,
+	signal: AbortSignal,
+	preloaded?: Map<string, { bytes: Buffer; mimeType?: string }>,
+): Promise<{
+	hashes: FlaggedPayloadImageHash[];
+	images: FlaggedPayloadImages["images"];
+}> {
+	const hashes: FlaggedPayloadImageHash[] = [];
+	const images: FlaggedPayloadImages["images"] = [];
+	let keptBytes = 0;
+	for (const image of requestImages) {
+		const entry: FlaggedPayloadImageHash = {
+			index: image.index,
+			stored: false,
+			...(hash && "url" in image && !DATA_URL.test(image.url)
+				? { urlSha256: sha256(Buffer.from(image.url, "utf8")) }
+				: {}),
+		};
+		hashes.push(entry);
+		let loaded: { bytes: Buffer; mimeType?: string };
+		try {
+			loaded =
+				("url" in image ? preloaded?.get(image.url) : undefined) ??
+				(await loadImageBytes(image, signal));
+		} catch (error) {
+			entry.error = "fetch_failed";
+			logger.warn("Flagged payload image fetch failed", {
+				requestId: context.requestId,
+				imageIndex: image.index,
+				error: toError(error),
+			});
+			continue;
+		}
+		entry.bytes = loaded.bytes.length;
+		if (loaded.mimeType) {
+			entry.mimeType = loaded.mimeType;
+		}
+		// Hashing off: the image is never hashed or decoded.
+		if (hash) {
+			entry.sha256 = sha256(loaded.bytes);
+			try {
+				const pdq = await computeImagePdq(loaded.bytes);
+				entry.pdq = pdq.hash;
+				entry.pdqQuality = pdq.quality;
+			} catch (error) {
+				entry.error = "decode_failed";
+				logger.warn("Flagged payload image decode failed", {
+					requestId: context.requestId,
+					imageIndex: image.index,
+					error: toError(error),
+				});
+			}
+		}
+		if (!keepBytes) {
+			continue;
+		}
+		if (keptBytes + loaded.bytes.length > MAX_FLAGGED_PAYLOAD_IMAGE_BYTES) {
+			entry.error ??= "over_size_cap";
+			continue;
+		}
+		keptBytes += loaded.bytes.length;
+		entry.stored = true;
+		images.push({
+			index: image.index,
+			mimeType: loaded.mimeType ?? "application/octet-stream",
+			data: loaded.bytes.toString("base64"),
+		});
+	}
+	return { hashes, images };
+}
+
+/**
+ * An internal classifier verdict naming a minor in a sexual context: a
+ * child-safety rule, or its `minor` flag with a sexual rule. Its tags are
+ * topical and its `minor` flag alone also fires on benign content about
+ * children, so neither counts on its own.
+ */
+function isInternalMinorVerdict(verdict: Record<string, unknown>): boolean {
+	const groups = (Array.isArray(verdict.reasons) ? verdict.reasons : []).map(
+		(rule) =>
+			typeof rule === "string" ? getContentFilterRuleGroup(rule) : null,
+	);
+	return (
+		groups.includes("csam") ||
+		(verdict.minor === true && groups.includes("sexual"))
+	);
+}
+
+/**
+ * Whether any classifier, deciding or shadow, raised a minor signal: an
+ * OpenAI `sexual/minors` score at or above `threshold` on any input, or an
+ * internal classifier minor verdict ({@link isInternalMinorVerdict}).
+ */
+export function detectMinorSignal(
+	checks: readonly ContentFilterCheckResult[],
+	threshold: number,
+): boolean {
+	for (const check of checks) {
+		for (const result of check.results) {
+			// Only OpenAI's scores are calibrated for the threshold; text-only
+			// classifiers delegate images to OpenAI.
+			const fromOpenAI =
+				check.classifier === "openai" || result.input_type === "image";
+			const score = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
+			if (fromOpenAI && typeof score === "number" && score >= threshold) {
+				return true;
+			}
+		}
+		if (check.classifier !== "internal") {
+			continue;
+		}
+		for (const response of check.responses) {
+			if (response.model !== INTERNAL_CLASSIFIER_MODEL) {
+				continue;
+			}
+			if (
+				(response.results ?? []).some(
+					(verdict) =>
+						verdict !== null &&
+						typeof verdict === "object" &&
+						isInternalMinorVerdict(verdict),
+				)
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 /**
@@ -384,12 +733,31 @@ export function buildFlaggedPayload(
 }
 
 export interface StoreFlaggedPayloadOptions {
-	plan: TieredContentFilterPlan;
-	evaluation: GatewayContentFilterEvaluation;
+	/** What flagged it: a tiered plan, or another detector in its shape. */
+	plan: Pick<
+		TieredContentFilterPlan,
+		"provider" | "tier" | "level" | "hashFlaggedPayloadImages"
+	> & {
+		classifier: string;
+	};
+	evaluation: Pick<
+		GatewayContentFilterEvaluation,
+		| "action"
+		| "matchedCategories"
+		| "categoryScores"
+		| "matchedInputTypes"
+		| "categoryInputTypes"
+	>;
 	messages: BaseMessage[];
 	context: GatewayContentFilterContext;
 	origin: FlaggedPayloadOrigin;
 	groups: ContentFilterBlockGroup[];
+	/** Keep the image bytes, encrypted, not only their hashes. */
+	keepImages?: boolean;
+	/** Remote images already downloaded, by URL; used instead of a refetch. */
+	preloadedImages?: Map<string, { bytes: Buffer; mimeType?: string }>;
+	/** Image indices that caused the finding; kept before the newest others. */
+	priorityImageIndices?: readonly number[];
 	now?: Date;
 }
 
@@ -400,6 +768,20 @@ export async function storeFlaggedPayload(
 	const now = options.now ?? new Date();
 	const id = shortid();
 	const payload = buildFlaggedPayload(options.messages);
+	const keepImages = options.keepImages === true;
+	const hashPayloadImages = plan.hashFlaggedPayloadImages === true;
+	// With hashing and image keeping both off, no image is fetched at all.
+	const { hashes, images } =
+		payload.imageCount > 0 && (keepImages || hashPayloadImages)
+			? await hashFlaggedImages(
+					options.messages,
+					keepImages,
+					context,
+					hashPayloadImages,
+					options.preloadedImages,
+					options.priorityImageIndices,
+				)
+			: { hashes: [], images: [] };
 	await db.insert(tables.contentFilterFlaggedPayload).values({
 		id,
 		createdAt: now,
@@ -427,40 +809,83 @@ export async function storeFlaggedPayload(
 		payloadBytes: payload.bytes,
 		payloadTruncated: payload.truncated,
 		imageCount: payload.imageCount,
+		imageHashes: hashes.length > 0 ? hashes : null,
+		imagesCiphertext:
+			images.length > 0
+				? encryptFlaggedPayloadImages(
+						JSON.stringify({
+							version: 1,
+							images,
+						} satisfies FlaggedPayloadImages),
+						id,
+						context.organizationId,
+					)
+				: null,
 		expiresAt: getFlaggedPayloadExpiry(now),
 	});
 	return id;
 }
 
 /**
- * Preserve the request when the deciding verdict matched a preserved group.
- * Runs detached from the request (tracked for graceful shutdown); a failure is
- * logged and never affects the response.
+ * Preserve the request when the deciding verdict matched a preserved group,
+ * or, with its images, when it carries images and any classifier raised a
+ * minor signal. Runs detached from the request (tracked for graceful
+ * shutdown); a failure is logged and never affects the response.
  */
 export function preserveFlaggedContentFilterPayload(
-	options: Omit<StoreFlaggedPayloadOptions, "groups">,
+	options: Omit<
+		StoreFlaggedPayloadOptions,
+		"plan" | "evaluation" | "groups" | "keepImages"
+	> & {
+		plan: TieredContentFilterPlan;
+		evaluation: GatewayContentFilterEvaluation;
+		/** Every classifier result of the request, shadows included. */
+		checks: readonly ContentFilterCheckResult[];
+	},
 ): void {
 	// EU mode never stores content, flagged or not.
 	if (isEuGatewayMode()) {
 		return;
 	}
+	const { plan, checks, ...storeOptions } = options;
 	const groups = getPreservedFlaggedGroups(
-		options.plan,
+		plan,
 		options.evaluation,
 		options.origin.zeroDataRetention,
 	);
+	// A request with images that fires a minor signal keeps its images: a
+	// benign image with a sexualizing prompt about a minor is reportable, and
+	// only the bytes show what was asked of it. It counts as `csam`, so it is
+	// kept under zero data retention too; Enterprise stays excluded.
+	const keepImages =
+		plan.preserveFlaggedPayloads &&
+		plan.preserveFlaggedImages &&
+		countImages(options.messages) > 0 &&
+		detectMinorSignal(checks, plan.preserveImagesMinorsThreshold);
+	if (keepImages && !groups.includes("csam")) {
+		groups.push("csam");
+	}
 	if (groups.length === 0) {
 		return;
 	}
 	void trackPendingWork(
 		Promise.resolve()
-			.then(async () => await storeFlaggedPayload({ ...options, groups }))
+			.then(
+				async () =>
+					await storeFlaggedPayload({
+						...storeOptions,
+						plan,
+						groups,
+						keepImages,
+					}),
+			)
 			.then((id) => {
 				logger.info("gateway_content_filter_payload_preserved", {
 					requestId: options.context.requestId,
 					organizationId: options.context.organizationId,
 					flaggedPayloadId: id,
 					groups,
+					keepImages,
 				});
 			})
 			.catch((error: unknown) => {

@@ -1,22 +1,18 @@
 "use client";
-
-import { useQuery } from "@tanstack/react-query";
 import Decimal from "decimal.js";
 import { ChevronRight, CreditCard, Sparkles, TrendingUp } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useState } from "react";
 
-import { useApi } from "@/lib/fetch-client";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useLiveOrganization } from "@/hooks/useOrganization";
+import { useCreditChanges } from "@/hooks/useRefreshCredits";
 import { formatCredits } from "@/lib/format-credits";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { Organization } from "@/lib/types";
-
-// Balances also refresh after each generation (useRefreshCredits) and on
-// every window focus, for usage from another tab or device.
-const BALANCE_STALE_MS = 30_000;
 
 // Every studio sidebar renders this component, so a static import here would
 // put the Stripe top-up dialog and @stripe/react-stripe-js back into each
@@ -40,40 +36,29 @@ export function CreditsDisplay({
 	isLoading,
 	isChatPlanOrg = false,
 }: CreditsDisplayProps) {
-	const api = useApi();
+	const currentOrg = useLiveOrganization(organization);
 	const [showTopUp, setShowTopUp] = useState(false);
 	// Mounted on first open and kept mounted after, so the chunk is never
 	// fetched for sidebars whose dialog is never opened, while closing keeps
 	// Radix's exit animation and the dialog's state.
 	const [topUpMounted, setTopUpMounted] = useState(false);
-	const showsBalance = isChatPlanOrg || isOrganizationAdmin(organization?.role);
-	const planQuery = useQuery({
-		...api.queryOptions("get", "/chat-plans/status"),
-		enabled: Boolean(organization) && isChatPlanOrg,
-		staleTime: BALANCE_STALE_MS,
-		refetchOnWindowFocus: "always",
-	});
+	const showsBalance = isChatPlanOrg || isOrganizationAdmin(currentOrg?.role);
+	const planQuery = useChatPlanStatus(isChatPlanOrg);
 	const plan = planQuery.data;
 	const hasActivePlan = isChatPlanOrg && plan && plan.chatPlan !== "none";
-	// The organization prop can come from the server render, which never
-	// updates, so the balance is read from the client's copy when it has one.
-	const orgsQuery = useQuery({
-		...api.queryOptions("get", "/orgs", {
-			params: { query: { includeChat: "true" } },
-		}),
-		enabled: Boolean(organization) && showsBalance,
-		staleTime: BALANCE_STALE_MS,
-		refetchOnWindowFocus: "always",
-	});
-	const credits =
-		orgsQuery.data?.organizations.find((org) => org.id === organization?.id)
-			?.credits ?? organization?.credits;
+	const credits = currentOrg?.credits;
+	const balanceOrgId = isChatPlanOrg ? plan?.organizationId : currentOrg?.id;
+	useCreditChanges(
+		showsBalance ? balanceOrgId : null,
+		isChatPlanOrg ? plan?.organizationUpdatedAt : currentOrg?.updatedAt,
+		isChatPlanOrg ? "/chat-plans/status" : "/orgs",
+	);
 
 	if (!showsBalance) {
 		return null;
 	}
 
-	if (isLoading) {
+	if (isLoading || (isChatPlanOrg && !plan)) {
 		return (
 			<div className="px-2 py-1.5">
 				<div className="w-full flex items-center justify-between p-2 rounded-md">
@@ -81,7 +66,11 @@ export function CreditsDisplay({
 						<CreditCard className="h-4 w-4 text-muted-foreground" />
 						<div className="flex flex-col">
 							<span className="text-sm font-medium">Credits</span>
-							<span className="text-xs text-muted-foreground">Loading...</span>
+							<span className="text-xs text-muted-foreground">
+								{isChatPlanOrg && planQuery.isError
+									? "Retrying…"
+									: "Loading..."}
+							</span>
 						</div>
 					</div>
 				</div>
@@ -162,7 +151,7 @@ export function CreditsDisplay({
 					)}
 				</>
 			)}
-			{isChatPlanOrg && !hasActivePlan && (
+			{isChatPlanOrg && plan?.chatPlan === "none" && (
 				<Link
 					href="/pricing"
 					className="group mt-1 flex items-center gap-2.5 rounded-md border border-lounge-gold/25 bg-lounge-gold/[0.06] px-2 py-2 transition-colors hover:bg-lounge-gold/10"

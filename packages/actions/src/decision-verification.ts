@@ -1,9 +1,21 @@
 import { providers, type ProviderId } from "@llmgateway/models";
 import { assertSafeProviderUrl } from "@llmgateway/shared/url-safety-node";
 
-import { getProviderDefaultBaseUrl } from "./get-provider-endpoint.js";
+import {
+	fromGeminiAnswers,
+	fromKeyedAnswers,
+	geminiDecisionInputTokens,
+	toGeminiQuestions,
+	toKeyedQuestion,
+} from "./decision-questions.js";
+import {
+	getProviderDefaultBaseUrl,
+	getDecisionsUpstreamPath,
+	getDecisionWireFormat,
+} from "./get-provider-endpoint.js";
 import { getProviderHeaders } from "./get-provider-headers.js";
 import { redactToken } from "./provider-key/redact.js";
+import { parseFileDataUrl } from "./transform-google-messages.js";
 import { RED_IMAGE_DATA_URL } from "./verification-image.js";
 
 import type { ModelVerificationRunResult } from "./model-verification.js";
@@ -297,12 +309,9 @@ function visionDefect(body: unknown): string | null {
 
 const CHECK_TIMEOUT_ATTEMPTS = 3;
 
-export function decisionsEndpoint(options: RunDecisionVerificationOptions): {
-	url: string;
-	provider: ProviderId;
-} {
+export function decisionsEndpoint(options: RunDecisionVerificationOptions) {
 	const knownProvider = providers.some(
-		(provider) => provider.id === options.target.providerId,
+		({ id }) => id === options.target.providerId,
 	);
 	const provider = (
 		knownProvider ? options.target.providerId : "custom"
@@ -319,7 +328,41 @@ export function decisionsEndpoint(options: RunDecisionVerificationOptions): {
 	while (root.endsWith("/")) {
 		root = root.slice(0, -1);
 	}
-	return { url: `${root}${DECISIONS_UPSTREAM_PATH}`, provider };
+	const gemini = getDecisionWireFormat(provider) === "gemini";
+	// Perplexity serves the System One body on `/v1/decisions`.
+	const systemOne = provider === "perplexity";
+	const path =
+		gemini || systemOne
+			? getDecisionsUpstreamPath(provider)
+			: DECISIONS_UPSTREAM_PATH;
+	return { url: root + path, provider, path, gemini, systemOne };
+}
+
+function geminiProbe(request: DecisionVerificationRequest) {
+	const input =
+		typeof request.input === "string"
+			? request.input
+			: request.input.flatMap(({ content }) =>
+					content.map((part) => {
+						if (part.type === "input_text") {
+							return { type: "text", text: part.text };
+						}
+						const image = parseFileDataUrl(part.image_url);
+						if (!image) {
+							throw new Error("Gemini image probes require an inline image.");
+						}
+						return {
+							type: "image",
+							mime_type: image.mimeType,
+							data: image.data,
+						};
+					}),
+				);
+	return {
+		model: request.model,
+		input,
+		questions: toGeminiQuestions(request.questions),
+	};
 }
 
 async function sendDecisionRequest(
@@ -329,7 +372,8 @@ async function sendDecisionRequest(
 ): Promise<string | null> {
 	for (let attempt = 1; ; attempt++) {
 		try {
-			const { url, provider } = decisionsEndpoint(options);
+			const { url, provider, path, gemini, systemOne } =
+				decisionsEndpoint(options);
 			if (options.baseUrl) {
 				await assertSafeProviderUrl(options.baseUrl);
 			}
@@ -339,17 +383,28 @@ async function sendDecisionRequest(
 				headers: {
 					"Content-Type": "application/json",
 					...getProviderHeaders(provider, options.token, {
+						decisionWireFormat: gemini
+							? "gemini"
+							: systemOne
+								? "system-one"
+								: "openai",
 						providerKeyOptions: options.providerKeyOptions,
 						skipEnvVars: options.skipEnvVars,
 					}),
 				},
-				body: JSON.stringify(request),
+				body: JSON.stringify(
+					gemini
+						? geminiProbe(request)
+						: systemOne
+							? systemOneProbe(request)
+							: request,
+				),
 				signal: AbortSignal.timeout(120_000),
 			});
 			const text = await response.text();
 			if (!response.ok) {
 				return response.status === 404
-					? `${upstreamErrorMessage(text, response.status)}. Decision models must be served on POST ${DECISIONS_UPSTREAM_PATH}.`
+					? `${upstreamErrorMessage(text, response.status)}. Decision models must be served on POST ${path}.`
 					: upstreamErrorMessage(text, response.status);
 			}
 			let body: unknown;
@@ -357,6 +412,27 @@ async function sendDecisionRequest(
 				body = JSON.parse(text);
 			} catch {
 				return "Response is not JSON.";
+			}
+			if (gemini && isRecord(body)) {
+				body = {
+					answers: fromGeminiAnswers(body.answers, request.questions),
+					usage: {
+						input_tokens: isRecord(body.usage)
+							? geminiDecisionInputTokens(body.usage)
+							: null,
+					},
+				};
+			}
+			if (systemOne && isRecord(body)) {
+				body = {
+					answers: fromKeyedAnswers(
+						body.answers,
+						request.questions,
+						request.questions.map(({ name }) => name),
+						"system-one",
+					),
+					usage: body.usage,
+				};
 			}
 			return decisionResponseDefect(request, body) ?? judge?.(body) ?? null;
 		} catch (error) {
@@ -478,4 +554,30 @@ export async function runDecisionKeySmokeTest(
 	);
 	const defect = await sendDecisionRequest(request, options);
 	return defect ? redactToken(defect, options.token) : null;
+}
+
+/**
+ * Perplexity's System One body: questions keyed by name, and images inline
+ * in an array `state` as Chat Completions `image_url` parts.
+ */
+function systemOneProbe(request: DecisionVerificationRequest) {
+	return {
+		model: request.model,
+		state:
+			typeof request.input === "string"
+				? request.input
+				: request.input.flatMap(({ content }) =>
+						content.map((part) =>
+							part.type === "input_text"
+								? part.text
+								: { type: "image_url", image_url: { url: part.image_url } },
+						),
+					),
+		questions: Object.fromEntries(
+			request.questions.map((question) => [
+				question.name,
+				toKeyedQuestion(question, "system-one"),
+			]),
+		),
+	};
 }

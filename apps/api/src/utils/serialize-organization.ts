@@ -1,4 +1,6 @@
 import { organizationBillingFields } from "@llmgateway/db";
+import { accountBlockMessage } from "@llmgateway/shared/account-block";
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { Organization, SerializedOrganization } from "@llmgateway/db";
@@ -34,7 +36,11 @@ export function serializeOrganization(
 		ssoAutoJoinDomain: organization.ssoAutoJoinDomain,
 		webSearchEngine: organization.webSearchEngine,
 		status: organization.status,
-		blockReason: organization.blockReason,
+		// The child-safety reason code is internal; customers see a neutral notice.
+		blockReason:
+			organization.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+				? accountBlockMessage(organization.blockReason)
+				: organization.blockReason,
 		autoTopUpEnabled: organization.autoTopUpEnabled,
 		autoTopUpThreshold: organization.autoTopUpThreshold,
 		autoTopUpAmount: organization.autoTopUpAmount,

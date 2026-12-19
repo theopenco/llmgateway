@@ -1,6 +1,8 @@
 import { ArrowRight } from "lucide-react";
 import Link from "next/link";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import { AnimatedGroup } from "./animated-group";
 import { GlowingEffect } from "./glowing-effect";
 
@@ -63,8 +65,7 @@ const features: FeatureItem[] = [
 			</svg>
 		),
 		title: "Multi-provider Support",
-		description:
-			"Access 40+ providers through one integration—no vendor lock-in, switch models instantly.",
+		description: `Access ${MARKETING_STATS.providers} providers through one integration—no vendor lock-in, switch models instantly.`,
 		slug: "multi-provider-support",
 	},
 	{
