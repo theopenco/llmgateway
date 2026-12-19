@@ -5152,22 +5152,35 @@ export async function handleInvoicePaymentSucceeded(event: {
 					stripeInvoiceId: invoice.id,
 					description: `Lounge ${organization.chatPlan?.toUpperCase()} membership renewed`,
 				})
+				.onConflictDoNothing({
+					target: tables.transaction.stripeInvoiceId,
+					where: sql`${tables.transaction.stripeInvoiceId} IS NOT NULL`,
+				})
 				.returning();
 
-			await tx
-				.update(tables.organization)
-				.set({
-					chatPlanCreditsLimit: creditsLimit.toString(),
-					chatPlanCreditsUsed: "0",
-					chatPlanBillingCycleStart: new Date(),
-					chatPlanExpiresAt: renewedPeriodEnd ?? undefined,
-					chatPlanCancelled: false,
-					subscriptionPaymentStatus: "current",
-				})
-				.where(eq(tables.organization.id, organizationId));
+			if (created) {
+				await tx
+					.update(tables.organization)
+					.set({
+						chatPlanCreditsLimit: creditsLimit.toString(),
+						chatPlanCreditsUsed: "0",
+						chatPlanBillingCycleStart: new Date(),
+						chatPlanExpiresAt: renewedPeriodEnd ?? undefined,
+						chatPlanCancelled: false,
+						subscriptionPaymentStatus: "current",
+					})
+					.where(eq(tables.organization.id, organizationId));
+			}
 
 			return created;
 		});
+
+		if (!renewalTransaction) {
+			logger.info(
+				`Skipping chat plan renewal for invoice ${invoice.id}: a concurrent delivery already recorded it`,
+			);
+			return;
+		}
 
 		logger.info(
 			`Chat plan ${organization.chatPlan} renewed for organization ${organizationId}, credits reset to 0/${creditsLimit}`,

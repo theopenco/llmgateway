@@ -1084,6 +1084,49 @@ describe("handleInvoicePaymentSucceeded — chat plan upgrade invoice", () => {
 		});
 	}
 
+	test("a duplicate renewal delivery that races past the invoice guard is a no-op", async () => {
+		await seedChatPlanOrg({
+			chatPlan: "plus",
+			creditsLimit: "47.5",
+			creditsUsed: "30",
+		});
+		const renewal = () =>
+			handleInvoicePaymentSucceeded(
+				makeInvoiceEvent({
+					billingReason: "subscription_cycle",
+					amountPaid: 1900,
+					invoiceId: "in_chat_cycle_dup",
+				}),
+			);
+
+		await renewal();
+		await db
+			.update(tables.organization)
+			.set({ chatPlanCreditsUsed: "5" })
+			.where(eq(tables.organization.id, ORG_ID));
+		sendEmailMock.mockClear();
+
+		const guardSpy = vi
+			.spyOn(db.query.transaction, "findFirst")
+			.mockResolvedValueOnce(undefined);
+		try {
+			await expect(renewal()).resolves.toBeUndefined();
+		} finally {
+			guardSpy.mockRestore();
+		}
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.chatPlanCreditsUsed).toBe("5");
+		expect(sendEmailMock).not.toHaveBeenCalled();
+		const txns = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txns).toHaveLength(1);
+		expect(txns[0].type).toBe("chat_plan_renewal");
+	});
+
 	test("leaves credits untouched when the endpoint already applied the upgrade", async () => {
 		// Normal flow: the change-tier endpoint already flipped the org to the new
 		// tier and reset the cycle before this webhook arrived. Usage consumed
