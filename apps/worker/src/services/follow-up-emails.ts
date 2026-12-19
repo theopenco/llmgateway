@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { interruptibleSleep, isStopRequested } from "@/shutdown.js";
 
 import {
@@ -242,8 +244,14 @@ async function sendAndRecord(
 				text,
 				category,
 				// A retry after an ambiguous failure (Resend accepted, then timed
-				// out) must not deliver the once-ever nudge twice.
-				idempotencyKey: `follow-up/${organizationId}/${emailType}`,
+				// out) must not deliver the once-ever nudge twice. no_purchase is
+				// deduplicated per recipient, so its retry may come from another
+				// org sharing that address.
+				idempotencyKey: `follow-up/${emailType}/${
+					emailType === "no_purchase"
+						? createHash("sha256").update(recipientEmail).digest("hex")
+						: organizationId
+				}`,
 			});
 		} catch (error) {
 			await db

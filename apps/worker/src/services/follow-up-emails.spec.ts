@@ -408,6 +408,44 @@ describe("processNoPurchaseEmails opt-outs", () => {
 		}
 	});
 
+	it("reuses the idempotency key when a shared recipient is retried via another org", async () => {
+		const org = await seedEligibleOrg("shared-retry@example.com");
+		const [otherOrg] = await db
+			.insert(organization)
+			.values({
+				name: "Other",
+				status: "active",
+				devPlan: "none",
+				billingEmail: "shared-retry@example.com",
+				createdAt: TWO_DAYS_AGO,
+			})
+			.returning();
+		const [owner] = await db
+			.select()
+			.from(userOrganization)
+			.where(eq(userOrganization.organizationId, org.id));
+		await db.insert(userOrganization).values({
+			userId: owner.userId,
+			organizationId: otherOrg.id,
+			role: "owner",
+		});
+		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
+		try {
+			sendEmail
+				.mockResolvedValueOnce({ data: null, error: { message: "Timeout" } })
+				.mockResolvedValueOnce({ data: { id: "sent" }, error: null });
+			await processNoPurchaseEmails();
+
+			expect(await db.select().from(followUpEmail)).toHaveLength(1);
+			expect(sendEmail).toHaveBeenCalledTimes(2);
+			const [first, second] = sendEmail.mock.calls.map((call) => call[1]);
+			expect(second).toEqual(first);
+		} finally {
+			vi.unstubAllEnvs();
+			sendEmail.mockReset();
+		}
+	});
+
 	it("resumes nudging after the recipient resubscribes", async () => {
 		await seedEligibleOrg("resub@example.com");
 		await db
