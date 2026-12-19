@@ -18,6 +18,7 @@ import {
 	CHAT_PLAN_PRICES,
 	type ChatPlanTier,
 } from "@llmgateway/shared";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 export type CompetitorCategory =
 	"single-vendor" | "aggregator" | "answer-engine" | "developer";
@@ -46,9 +47,8 @@ export const STUDIOS: Record<Studio, StudioProfile> = {
 		product: "Lounge",
 		href: "/",
 		cta: "Start chatting free",
-		finalHeading: "Every model. One subscription.",
-		finalBody:
-			"Chat with 200+ models — GPT, Claude, Gemini, Grok and more — from a single credit balance. Switch models mid-conversation.",
+		finalHeading: "Compare chat models in one place.",
+		finalBody: `Compare replies from ${MARKETING_STATS.chatModels} chat models across plans. Switch models mid-conversation.`,
 		membership: true,
 	},
 	video: {
@@ -76,7 +76,7 @@ export const STUDIOS: Record<Studio, StudioProfile> = {
 		product: "Lounge Audio Studio",
 		href: "/audio",
 		cta: "Open Audio Studio",
-		finalHeading: "Every voice model. One place to compare.",
+		finalHeading: "Compare generated speech in one place.",
 		finalBody:
 			"ElevenLabs, Qwen and more text-to-speech models side by side, with the same credits you use for chat, images and video.",
 		membership: true,
@@ -240,7 +240,7 @@ function planFacts(tier: ChatPlanTier) {
 export const US = {
 	name: "Lounge",
 	url: "https://lounge.llmgateway.io",
-	modelCount: "200+",
+	modelCount: MARKETING_STATS.chatModels,
 	plans: {
 		starter: planFacts("starter"),
 		plus: planFacts("plus"),
@@ -255,10 +255,10 @@ const baseChatComparisons: Comparison[] = [
 		competitorFull: "ChatGPT (OpenAI)",
 		competitorTagline: "The mainstream default — OpenAI models only",
 		category: "single-vendor",
-		metaTitle: "Lounge vs ChatGPT — every model, one subscription",
+		metaTitle: "Lounge vs ChatGPT — compare chat models and pricing",
 		metaDescription:
 			"ChatGPT only runs OpenAI models. Lounge gives you GPT, Claude, Gemini and Grok on one $19/mo subscription — switch models mid-chat.",
-		eyebrow: "Single vendor vs every frontier model",
+		eyebrow: "Single vendor vs multi-model chat",
 		verdict:
 			"ChatGPT is the most polished single-vendor assistant, and at $20/mo Plus you get GPT plus native image and voice. But you only ever get OpenAI models. Lounge runs GPT, Claude, Gemini, and Grok side by side for $19/mo — so you stop paying separate subscriptions to reach the model that's actually best for the task.",
 		usPrice: "$19/mo",
@@ -266,7 +266,7 @@ const baseChatComparisons: Comparison[] = [
 		table: [
 			{
 				label: "Models",
-				us: "200+ across OpenAI, Anthropic, Google, xAI, DeepSeek, Meta, Mistral and more",
+				us: `${US.modelCount} chat models across providers`,
 				them: "OpenAI only (GPT-5.x family)",
 				usWins: true,
 			},
@@ -278,7 +278,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Entry paid plan",
-				us: "$9 Starter, $19 Plus (all frontier models)",
+				us: "$9 Starter, $19 Plus with frontier chat models",
 				them: "$8 Go (with ads), $20 Plus",
 			},
 			{
@@ -293,8 +293,8 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Video generation",
-				us: "Yes — Veo, Wan and others",
-				them: "Sora, on higher tiers",
+				us: "Yes, in Video Studio",
+				them: "Check current plan and regional availability",
 			},
 			{
 				label: "Multi-model council debates",
@@ -304,7 +304,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Pay-as-you-go fallback",
-				us: "Top-ups never expire, used after monthly credits",
+				us: "Monthly allowance, separate pay-as-you-go balance",
 				them: "No — hard tier limits",
 				usWins: true,
 			},
@@ -319,7 +319,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				heading: "Pricing and value",
-				us: "Plus is $19/mo and your credits are worth $47.50 at provider rates — 2.5× what you pay. Spend it across any model. When credits run out, pay-as-you-go top-ups keep you going instead of hitting a wall.",
+				us: "Plus is $19/month for $47.50 in usage at provider rates. A separate pay-as-you-go balance can cover additional usage.",
 				them: "Plus is $20/mo for one model family. The next step up is a $200/mo Pro tier, and the cheaper $8 Go tier shows ads in the US.",
 				bottomLine:
 					"Comparable entry price, but Lounge spreads it across every provider.",
@@ -327,7 +327,7 @@ const baseChatComparisons: Comparison[] = [
 			{
 				heading: "Features beyond chat",
 				us: "Image, video, and audio generation plus multi-model council debates all sit in the same subscription and the same credit balance.",
-				them: "ChatGPT has excellent native image generation, Advanced Voice, and Sora video on higher tiers — a genuinely strong, well-integrated suite.",
+				them: "ChatGPT combines native image generation and voice conversations in its own interface.",
 				bottomLine:
 					"ChatGPT's native media is more polished; Lounge covers more providers under one balance.",
 			},
@@ -335,7 +335,7 @@ const baseChatComparisons: Comparison[] = [
 		chooseThem: [
 			"You're happy living inside OpenAI's ecosystem and Custom GPTs",
 			"You want the most polished native image and voice experience",
-			"You rely on Sora video or Agent Mode specifically",
+			"You rely on ChatGPT Agent Mode",
 		],
 		chooseUs: [
 			"You want GPT, Claude, Gemini, and Grok without three subscriptions",
@@ -355,15 +355,15 @@ const baseChatComparisons: Comparison[] = [
 		faq: [
 			{
 				q: "Is Lounge a ChatGPT alternative?",
-				a: "Yes. It's a multi-model chat app that includes OpenAI's GPT models alongside Claude, Gemini, Grok, and 200+ others, so a single $19/mo subscription replaces ChatGPT Plus plus the other AI subscriptions you'd otherwise stack on top.",
+				a: "Yes. Lounge lets you chat with models from multiple providers on one balance. A membership does not include subscriptions to the providers’ own apps.",
 			},
 			{
 				q: "Can I still use GPT-5 on Lounge?",
-				a: "Yes. GPT-5 and the rest of the OpenAI lineup are available on the Plus and Pro plans. Starter covers most models but excludes frontier tiers like GPT-5.",
+				a: "Plus and Pro include frontier chat models. Check the Lounge Plan filter in the model directory for current access by tier.",
 			},
 			{
 				q: "How is the pricing different from ChatGPT Plus?",
-				a: "Both are about $20/mo, but ChatGPT Plus only buys OpenAI models. On Lounge your $19 becomes $47.50 of credits at provider rates that you can spend across every model, with pay-as-you-go top-ups as a fallback.",
+				a: "Both are about $20/mo, but ChatGPT Plus only buys OpenAI models. On Lounge your $19 becomes $47.50 of credits at provider rates that you can spend on supported chat and media models, with pay-as-you-go top-ups as a fallback.",
 			},
 			{
 				q: "Does it have image generation like ChatGPT?",
@@ -377,7 +377,7 @@ const baseChatComparisons: Comparison[] = [
 		competitorFull: "Claude (Anthropic)",
 		competitorTagline: "Best-in-class writing and code — Anthropic models only",
 		category: "single-vendor",
-		metaTitle: "Lounge vs Claude — keep Claude, add every other model",
+		metaTitle: "Lounge vs Claude — compare chat models and pricing",
 		metaDescription:
 			"Claude Pro is $20/mo for Anthropic models only. Lounge keeps Claude and adds GPT, Gemini and Grok on one $19/mo balance — no opaque limits.",
 		eyebrow: "One great model vs all of them",
@@ -388,7 +388,7 @@ const baseChatComparisons: Comparison[] = [
 		table: [
 			{
 				label: "Models",
-				us: "Claude Opus, Sonnet, Haiku + GPT, Gemini, Grok and 200+ more",
+				us: `${US.modelCount} chat models across providers`,
 				them: "Anthropic only (Opus, Sonnet, Haiku)",
 				usWins: true,
 			},
@@ -412,7 +412,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Entry paid plan",
-				us: "$19 Plus (all frontier models)",
+				us: "$19 Plus with frontier chat models",
 				them: "$20 Pro, then $100 / $200 Max",
 			},
 			{
@@ -442,7 +442,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				heading: "Usage limits and transparency",
-				us: "You see the cost of each message and how much of your monthly credit is left. Run out and pay-as-you-go top-ups take over instead of cutting you off.",
+				us: "See the cost of each message and the balance remaining. Switch to a funded pay-as-you-go workspace to keep chatting.",
 				them: "Claude's biggest, most repeated complaint is opaque usage limits — a 'conversation budget' with weekly caps on Pro and Max that even paying users hit without warning.",
 				bottomLine:
 					"If predictable, visible usage matters to you, transparent credits beat an unpublished cap.",
@@ -478,7 +478,7 @@ const baseChatComparisons: Comparison[] = [
 		faq: [
 			{
 				q: "Does Lounge include Claude?",
-				a: "Yes. Claude Opus, Sonnet, and Haiku are available on the Plus and Pro plans, alongside GPT, Gemini, Grok, and 200+ other models on one credit balance.",
+				a: "Yes. You can use Claude alongside other chat models on one credit balance. Some models require Plus or Pro.",
 			},
 			{
 				q: "Why use Lounge instead of Claude Pro?",
@@ -512,7 +512,7 @@ const baseChatComparisons: Comparison[] = [
 		table: [
 			{
 				label: "Models",
-				us: "Gemini + GPT, Claude, Grok and 200+ more",
+				us: `${US.modelCount} chat models across providers`,
 				them: "Google only (Gemini family)",
 				usWins: true,
 			},
@@ -601,7 +601,7 @@ const baseChatComparisons: Comparison[] = [
 		faq: [
 			{
 				q: "Is Lounge a Google Gemini alternative?",
-				a: "Yes. It includes Gemini's models alongside GPT, Claude, Grok, and 200+ others on one $19/mo balance, without tying your chats to a Google account.",
+				a: "Yes. Use Gemini alongside other models on one credit balance, without tying your chats to a Google account.",
 			},
 			{
 				q: "Do I still get Gemini's long context window?",
@@ -609,7 +609,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				q: "How is this different from Google AI Pro?",
-				a: "Google AI Pro is $19.99/mo for Google's models plus storage and YouTube perks, with value tied to your Google account. Lounge is $19/mo for every frontier model on a standalone, transparent credit balance.",
+				a: "Google AI Pro is $19.99/mo for Google's models plus storage and YouTube perks, with value tied to your Google account. Lounge is $19/mo for Plus with frontier chat models on a standalone, transparent credit balance.",
 			},
 			{
 				q: "Does it generate video like Gemini?",
@@ -625,7 +625,7 @@ const baseChatComparisons: Comparison[] = [
 		category: "aggregator",
 		metaTitle: "Lounge vs Poe — multi-model chat without points math",
 		metaDescription:
-			"Poe meters every model with confusing compute points. Lounge gives you 200+ models on transparent provider-rate credits for $19/mo.",
+			"Poe meters usage in compute points. Lounge Plus gives you $47.50 in provider-rate credits for $19/month.",
 		eyebrow: "Compute points vs transparent credits",
 		verdict:
 			"Poe pioneered multi-model chat and has huge breadth, including user-built bots and group chats. Its weak point, by far the most common complaint, is the compute-points system: every model costs a different, hard-to-predict number of points, nothing rolls over, and frontier models drain your balance fast. Lounge is also one balance across every model, but priced as transparent credits at provider rates.",
@@ -634,7 +634,7 @@ const baseChatComparisons: Comparison[] = [
 		table: [
 			{
 				label: "Models",
-				us: "200+ across every major provider",
+				us: `${US.modelCount} chat models across providers`,
 				them: "100+ models plus user-built bots",
 			},
 			{
@@ -651,13 +651,13 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "When you run out",
-				us: "Pay-as-you-go top-ups take over — never expire",
+				us: "Use a separate pay-as-you-go balance or wait for renewal",
 				them: "Wait for reset or buy add-on points (about $30 per million)",
 				usWins: true,
 			},
 			{
 				label: "Rollover",
-				us: "Monthly credits reset; top-ups never expire",
+				us: "Unused membership credits expire at renewal",
 				them: "No rollover on any tier",
 			},
 			{
@@ -686,14 +686,14 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				heading: "Running out",
-				us: "When monthly credits are spent, pay-as-you-go top-ups kick in automatically and never expire. You're never forced to stop mid-task.",
+				us: "After spending your allowance, use a funded pay-as-you-go workspace, upgrade, or wait for renewal.",
 				them: "When points run out you wait for the reset, upgrade a tier, or buy add-on points at roughly $30 per million. Nothing rolls over.",
 				bottomLine:
 					"Both are one balance for many models; Lounge's balance is predictable and has a fallback.",
 			},
 			{
 				heading: "Breadth and bots",
-				us: "The focus is direct, fast access to 200+ first-party models with image, video, and audio generation and council debates.",
+				us: "Compare chat models, generate media, or run a group discussion.",
 				them: "Poe's real edge is its ecosystem: millions of user-created bots, creator monetization, and large group chats. If that ecosystem is why you're there, it's a genuine strength.",
 				bottomLine:
 					"Want a bot marketplace? Poe wins. Want clean, predictable access to the models themselves? That's us.",
@@ -707,7 +707,7 @@ const baseChatComparisons: Comparison[] = [
 		chooseUs: [
 			"You're tired of guessing how many messages your points buy",
 			"You want credits priced in real money at provider rates",
-			"You want a top-up fallback so you never hit a hard stop",
+			"You want the option to use a pay-as-you-go workspace",
 			"You want 2.5× credit value rather than opaque per-model pricing",
 		],
 		switchHeading: "Looking for a Poe alternative?",
@@ -726,11 +726,11 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				q: "Does it have as many models as Poe?",
-				a: "It includes 200+ first-party models across every major provider. Poe adds a large catalog of user-built bots on top; if a creator bot ecosystem is what you want, Poe is stronger there.",
+				a: `Lounge offers ${US.modelCount} chat models across plans. Poe also offers a catalog of user-built bots.`,
 			},
 			{
 				q: "Will I run out as fast as I do on Poe?",
-				a: "Plus gives you 2.5× your spend in credits at provider rates, and when monthly credits are gone, top-ups that never expire keep you going — so there's no hard stop the way there is when Poe points run out.",
+				a: "Plus gives you $47.50 in provider-rate credits for $19/month. Unused membership credits expire at renewal.",
 			},
 			{
 				q: "Can I do group chats like Poe?",
@@ -746,7 +746,7 @@ const baseChatComparisons: Comparison[] = [
 		category: "aggregator",
 		metaTitle: "Lounge vs T3 Chat — multi-model chat with a media studio",
 		metaDescription:
-			"T3 Chat is fast $8/mo multi-model chat with no media generation. Lounge adds image, video, audio and group chat across 200+ models.",
+			"Compare T3 Chat with Lounge for multi-model chat, media generation, and group discussions.",
 		eyebrow: "Fast and minimal vs full studio",
 		verdict:
 			"T3 Chat is genuinely excellent at one thing: fast, clean multi-model chat for $8/mo, with bring-your-own-key support. It's also deliberately minimal — no native mobile app, no voice, no persistent memory, and no real media generation. Lounge costs more but adds image, video, and audio generation, group chat, and a transparent credit balance.",
@@ -760,7 +760,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Models",
-				us: "200+ across every major provider",
+				us: `${US.modelCount} chat models across providers`,
 				them: "Dozens across major providers",
 			},
 			{
@@ -814,7 +814,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				heading: "How you pay",
-				us: "Credits priced at provider rates with 2.5× value on Plus and top-ups that never expire. You see the cost of each message.",
+				us: "Plus includes $47.50 of provider-rate usage for $19/month. You see the cost per message.",
 				them: "A flat $8/mo with a usage bar that refills on a timer, plus bring-your-own-key for unmetered use if you have your own provider keys.",
 				bottomLine:
 					"T3 is cheaper and BYOK-friendly; Lounge trades a higher price for more capability and clearer value.",
@@ -843,7 +843,7 @@ const baseChatComparisons: Comparison[] = [
 		faq: [
 			{
 				q: "Is Lounge worth more than T3 Chat's $8?",
-				a: "It depends on what you need. T3 is cheaper and faster for pure text chat. Lounge costs $19 on Plus but adds image, video, and audio generation, multi-model council debates, persistent shareable conversations, and 200+ models with transparent credits.",
+				a: "It depends on your workflow. Lounge Plus costs $19/month and includes media generation, group discussions, and shareable conversations.",
 			},
 			{
 				q: "Does it support bring-your-own-key like T3?",
@@ -881,7 +881,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Models",
-				us: "200+ — pick or switch any model per message",
+				us: `${US.modelCount} chat models across plans. Switch mid-conversation.`,
 				them: "Frontier models per query, plus its own Sonar",
 			},
 			{
@@ -975,7 +975,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				q: "Is it cheaper than Perplexity Pro?",
-				a: "Plus is $19/mo versus Perplexity Pro at $20/mo, and it covers chat, coding, and media generation across 200+ models rather than search alone.",
+				a: "Lounge Plus is $19/month and includes chat, coding, and media generation on one balance.",
 			},
 		],
 	},
@@ -1001,7 +1001,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				label: "Models",
-				us: "200+ across every major provider",
+				us: `${US.modelCount} chat models across providers`,
 				them: "400+ models from many providers",
 			},
 			{
@@ -1054,7 +1054,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				heading: "Breadth",
-				us: "200+ first-party models with a polished, persistent, media-capable interface.",
+				us: "Compare model replies in saved chats and generate media.",
 				them: "More raw models — 400+ — and zero inference markup, which genuinely matters if you're building software on the API.",
 				bottomLine:
 					"For sheer model count and API economics, OpenRouter leads; for the chat experience, Lounge does.",
@@ -1087,7 +1087,7 @@ const baseChatComparisons: Comparison[] = [
 			},
 			{
 				q: "Does it have more models than OpenRouter?",
-				a: "OpenRouter lists more raw models — 400+ versus 200+ — and has zero inference markup for API developers. For chatting, Lounge focuses on a polished experience across every major provider.",
+				a: "OpenRouter offers an API marketplace. Lounge focuses on chat, group discussions, and creative studios in one app.",
 			},
 			{
 				q: "Why pay a subscription instead of OpenRouter's pay-as-you-go?",

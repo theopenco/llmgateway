@@ -10,6 +10,7 @@ import {
 	useRef,
 	useCallback,
 	useId,
+	useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
 
@@ -35,6 +36,7 @@ import {
 import { SidebarProvider } from "@/components/ui/sidebar";
 // No local api key. We'll call backend to ensure key cookie exists after login.
 import { useConnectors } from "@/hooks/use-connectors";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import {
 	useAddMessage,
 	useCreateChat,
@@ -44,13 +46,13 @@ import {
 	useUpdateChat,
 	useUpdateMessage,
 } from "@/hooks/useChats";
-import { useOrganization } from "@/hooks/useOrganization";
+import { useOrganization, useLiveOrganization } from "@/hooks/useOrganization";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useUser } from "@/hooks/useUser";
 import { createChatSettingsPersister } from "@/lib/chat-settings";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { organizationCreditErrorMessage } from "@/lib/credit-error";
-import { useApi } from "@/lib/fetch-client";
 import { getModelImageConfig } from "@/lib/image-gen";
 import { parseImageFile } from "@/lib/image-utils";
 import { rememberChat } from "@/lib/last-chat";
@@ -61,6 +63,7 @@ import {
 	findLiveReply,
 	type ChatFinish,
 	type ReplyTarget,
+	type ReplyEnd,
 } from "@/lib/lounge-replies";
 import { mapModels } from "@/lib/mapmodels";
 import { parsePlaygroundMessageMetadata } from "@/lib/message-metadata";
@@ -84,6 +87,7 @@ import type {
 	ApiProvider,
 	ReasoningEffortOption,
 } from "@/lib/fetch-models";
+import type { HeroSuggestions } from "@/lib/hero-suggestions";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 import type { UIMessage } from "ai";
 
@@ -304,6 +308,11 @@ interface ChatPageClientProps {
 	selectedProject: Project | null;
 	initialPrompt?: string;
 	enableWebSearch?: boolean;
+	heroSuggestions: HeroSuggestions;
+	initialComparisonPanels: {
+		model: string;
+		heroSuggestions: HeroSuggestions;
+	}[];
 }
 
 function parseModelSelectorValue(value: string): {
@@ -437,6 +446,7 @@ type PanelSubmit = (content: string) => Promise<void>;
 
 interface ReplyFinish {
 	result: ChatFinish;
+	save: ReplyEnd["save"];
 	interrupted: boolean;
 	// The saved chat the reply belongs to; a temporary chat has none.
 	reply: ReplyTarget | null;
@@ -496,6 +506,11 @@ function useLoungeChat({
 	});
 	const [session, setSession] = useState(opened.session);
 	const shownSession = useRef(session);
+	const retrySave = useSyncExternalStore(
+		session.subscribeSave,
+		session.getRetrySave,
+		session.getRetrySave,
+	);
 	const beginTurn = useCallback(
 		(source: "local" | "mirror" = "local") =>
 			begin(panel, syncInput && source !== "mirror"),
@@ -520,7 +535,7 @@ function useLoungeChat({
 	useEffect(() => {
 		shownSession.current = session;
 		session.bind({
-			onEnd: async ({ result, reply, error }) => {
+			onEnd: async ({ result, reply, error, save }) => {
 				const shown = isShown();
 				const interrupted =
 					!result.isAbort &&
@@ -538,9 +553,11 @@ function useLoungeChat({
 					onError(error, shown);
 				}
 				try {
-					await onFinish({ result, interrupted, reply, shown });
+					await onFinish({ result, interrupted, reply, shown, save });
 				} finally {
-					endTurn();
+					if (!reply) {
+						endTurn();
+					}
 					refreshCredits();
 				}
 			},
@@ -609,6 +626,7 @@ function useLoungeChat({
 		newSession,
 		isBlank,
 		resumed: opened.resumed,
+		retrySave,
 		turnPending: busy && !streaming,
 		interrupted: interruptedId === chat.messages.at(-1)?.id && !streaming,
 	};
@@ -624,11 +642,14 @@ export default function ChatPageClient({
 	selectedProject,
 	initialPrompt,
 	enableWebSearch = false,
+	heroSuggestions,
+	initialComparisonPanels,
 }: ChatPageClientProps) {
 	const { user, isLoading: isUserLoading } = useUser();
 	// In the personal context selectedOrganization is null; billing + top-ups run
 	// under the dedicated Chat org resolved here.
 	const { organization: chatOrg } = useOrganization();
+	const billingOrganization = useLiveOrganization(selectedOrganization);
 	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
 	const router = useRouter();
@@ -775,6 +796,7 @@ export default function ChatPageClient({
 		newSession,
 		isBlank,
 		resumed,
+		retrySave,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
@@ -794,10 +816,9 @@ export default function ChatPageClient({
 			}
 			toast.error(msg);
 		},
-		onFinish: async ({ result, interrupted, reply, shown }) => {
+		onFinish: async ({ result, interrupted, reply, shown, save }) => {
 			const { message, finishReason: reason, isError } = result;
 			const chatId = reply?.chatId ?? null;
-			const newChatId = reply?.isNewChat ? chatId : null;
 
 			if (interrupted || (result.isAbort && !hasAssistantOutput(message))) {
 				if (shown) {
@@ -815,25 +836,9 @@ export default function ChatPageClient({
 				);
 			}
 
-			// If an error already occurred during streaming, skip saving the response
+			// A failed reply saves nothing. The prompt stays in its chat, even a
+			// new one, so the error banner's Retry can send it again.
 			if (isError) {
-				if (newChatId && !hasAssistantOutput(message)) {
-					try {
-						await deleteChat.mutateAsync({
-							params: { path: { id: newChatId } },
-						});
-						if (chatIdRef.current === newChatId) {
-							setCurrentChatId(null);
-							clearingChatRef.current = true;
-							chatIdRef.current = null;
-							setMessages([]);
-						}
-					} catch (cleanupError) {
-						toast.error(
-							"Failed to cleanup chat: " + getErrorMessage(cleanupError),
-						);
-					}
-				}
 				return;
 			}
 			// A reply stopped because its chat was deleted has nowhere to go.
@@ -924,17 +929,21 @@ export default function ChatPageClient({
 				...(metadata ? { metadata } : {}),
 			};
 
-			try {
-				await addMessage.mutateAsync({
-					params: { path: { id: chatId } },
-					body: bodyToSave,
-				});
-			} catch (error: any) {
-				// If chat not found, clear the stale chat ID
-				if (
-					error?.status === 404 &&
-					error?.message?.includes("Chat not found")
-				) {
+			await save(async () => {
+				try {
+					await addMessage.mutateAsync({
+						params: { path: { id: chatId } },
+						body: bodyToSave,
+					});
+				} catch (error) {
+					if (!(
+						error instanceof Error &&
+						"status" in error &&
+						error.status === 404 &&
+						error.message.includes("Chat not found")
+					)) {
+						throw error;
+					}
 					if (chatIdRef.current === chatId) {
 						clearingChatRef.current = true;
 						chatIdRef.current = null;
@@ -942,11 +951,8 @@ export default function ChatPageClient({
 						setMessages([]);
 					}
 					toast.error("Chat was deleted. Please start a new conversation.");
-				} else {
-					toast.error(`Failed to save AI response: ${getErrorMessage(error)}`);
 				}
-			}
-			// Note: useAddMessage already invalidates /chats query on success
+			});
 		},
 	});
 	// A chat resumed mid-reply already shows its messages; only its stored
@@ -1099,6 +1105,7 @@ export default function ChatPageClient({
 				...options,
 				headers: {
 					...(options?.headers ?? {}),
+					...playgroundProjectHeaders(selectedProject?.id),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: {
@@ -1145,6 +1152,7 @@ export default function ChatPageClient({
 			isTemporaryChat,
 			activeProjectId,
 			activeSkills,
+			selectedProject,
 		],
 	);
 
@@ -1235,21 +1243,12 @@ export default function ChatPageClient({
 	const [comparisonEnabled, setComparisonEnabled] = useState(
 		() => searchParams.get("compare") === "1",
 	);
-	const [extraPanelModels, setExtraPanelModels] = useState<string[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam && searchParams.get("compare") === "1") {
-			return modelParam.split(",").slice(1).filter(Boolean);
-		}
-		return [];
-	});
-	const [extraPanelIds, setExtraPanelIds] = useState<number[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam && searchParams.get("compare") === "1") {
-			const extras = modelParam.split(",").slice(1).filter(Boolean);
-			return extras.map((_, i) => i + 1);
-		}
-		return [];
-	});
+	const [extraPanelModels, setExtraPanelModels] = useState(() =>
+		initialComparisonPanels.map((panel) => panel.model),
+	);
+	const [extraPanelIds, setExtraPanelIds] = useState(() =>
+		initialComparisonPanels.map((_, i) => i + 1),
+	);
 	const [comparisonChatIds, setComparisonChatIds] = useState<string[]>([]);
 	const [syncedText, setSyncedText] = useState(initialPrompt ?? "");
 	const panelSubmits = useRef(new Set<PanelSubmit>());
@@ -1280,21 +1279,14 @@ export default function ChatPageClient({
 	// Chat API hooks
 	const createChat = useCreateChat({ silent: true });
 	const addMessage = useAddMessage();
-	const api = useApi();
-	const { data: chatPlanStatus } = api.useQuery(
-		"get",
-		"/chat-plans/status",
-		undefined,
-		{ enabled: !!user, staleTime: 30_000 },
-	);
-	const isChatPlanStatusLoaded = chatPlanStatus !== undefined;
-	const hasChatPlanCredits =
-		isChatPlanStatusLoaded &&
-		Number(chatPlanStatus.chatPlanCreditsRemaining) > 0;
+
+	const { data: chatPlanStatus } = useChatPlanStatus(!!user);
+
 	const updateMessage = useUpdateMessage();
 	const updateChat = useUpdateChat({ silent: true });
-	const deleteChat = useDeleteChat();
-	const deleteComparisonChat = useDeleteChat({ silent: true });
+	// Deletes only as part of another action (an empty chat whose first
+	// message failed to save, a closed comparison window), so without a toast.
+	const deleteChat = useDeleteChat({ silent: true });
 	const forkChat = useForkChat();
 	const {
 		data: currentChatData,
@@ -1713,8 +1705,8 @@ export default function ChatPageClient({
 			// Chat plan credits live on the Chat org and never fund dashboard-org
 			// requests, so only the org's own credits count here.
 			if (
-				isOrganizationAdmin(selectedOrganization.role) &&
-				Number(selectedOrganization.credits) <= 0
+				isOrganizationAdmin(billingOrganization?.role) &&
+				Number(billingOrganization?.credits) <= 0
 			) {
 				setShowTopUp(true);
 				return false;
@@ -1722,10 +1714,9 @@ export default function ChatPageClient({
 			return true;
 		}
 		if (
-			chatOrg &&
-			Number(chatOrg.credits) <= 0 &&
-			isChatPlanStatusLoaded &&
-			!hasChatPlanCredits
+			chatPlanStatus &&
+			Number(chatPlanStatus.regularCredits) <= 0 &&
+			Number(chatPlanStatus.chatPlanCreditsRemaining) <= 0
 		) {
 			// Chat plan context has no top-ups — promote the subscription plans.
 			router.push("/pricing");
@@ -2003,6 +1994,7 @@ export default function ChatPageClient({
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
+					...playgroundProjectHeaders(selectedProject?.id),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: JSON.stringify({ model: ocrModel, document }),
@@ -2526,7 +2518,7 @@ export default function ChatPageClient({
 	return (
 		<SidebarProvider>
 			<h2 className="sr-only">
-				Lounge by LLM Gateway — chat with 200+ AI models
+				Lounge by LLM Gateway — AI chat and creative studios
 			</h2>
 			<div className="flex h-svh bg-background w-full overflow-hidden">
 				{isTemporaryChat ? null : (
@@ -2641,7 +2633,7 @@ export default function ChatPageClient({
 											if (removedChatId) {
 												// Its reply has nowhere left to go.
 												discardReply(removedChatId);
-												deleteComparisonChat.mutate({
+												deleteChat.mutate({
 													params: { path: { id: removedChatId } },
 												});
 											}
@@ -2692,6 +2684,7 @@ export default function ChatPageClient({
 									</div>
 									<div className="flex-1 min-h-0">
 										<ChatUI
+											heroSuggestions={heroSuggestions}
 											messages={messages}
 											supportsImages={supportsImages}
 											supportsAudio={supportsAudio}
@@ -2731,6 +2724,7 @@ export default function ChatPageClient({
 											ocrPending={ocrPending}
 											isLoading={isLoading || isChatOpening}
 											turnPending={turnPending}
+											retrySave={retrySave}
 											interrupted={interrupted}
 											error={error}
 											finishReason={finishReason}
@@ -2759,6 +2753,7 @@ export default function ChatPageClient({
 							) : (
 								<div className="flex flex-col min-h-0 w-full">
 									<ChatUI
+										heroSuggestions={heroSuggestions}
 										messages={messages}
 										supportsImages={supportsImages}
 										supportsAudio={supportsAudio}
@@ -2802,6 +2797,7 @@ export default function ChatPageClient({
 										ocrPending={ocrPending}
 										isLoading={isLoading || isChatOpening}
 										turnPending={turnPending}
+										retrySave={retrySave}
 										interrupted={interrupted}
 										error={error}
 										finishReason={finishReason}
@@ -2830,9 +2826,13 @@ export default function ChatPageClient({
 											className="hidden md:flex flex-col h-full min-h-0"
 										>
 											<ExtraChatPanel
+												heroSuggestions={
+													initialComparisonPanels[index]?.heroSuggestions
+												}
 												turns={turns}
 												userId={user?.id}
 												organizationRole={selectedOrganization?.role}
+												billingProjectId={selectedProject?.id}
 												panelIndex={index + 2}
 												models={models}
 												providers={providers}
@@ -2938,11 +2938,14 @@ export default function ChatPageClient({
 interface ExtraChatPanelProps {
 	userId: string | undefined;
 	organizationRole?: string;
+	/** The project the primary chat bills, named on every request. */
+	billingProjectId?: string;
 	panelIndex: number;
 	models: ApiModel[];
 	providers: ApiProvider[];
 	availableModels: ComboboxModel[];
 	initialModel: string;
+	heroSuggestions?: HeroSuggestions;
 	turns: ReturnType<typeof useLoungeTurns>;
 	syncInput: boolean;
 	syncedText: string;
@@ -2968,7 +2971,9 @@ function ExtraChatPanel({
 	turns,
 	userId,
 	organizationRole,
+	billingProjectId,
 	panelIndex,
+	heroSuggestions,
 	models,
 	providers,
 	availableModels,
@@ -3142,6 +3147,7 @@ function ExtraChatPanel({
 		stopSession,
 		resumeReply,
 		resumed,
+		retrySave,
 		turnPending,
 		interrupted,
 	} = useLoungeChat({
@@ -3155,7 +3161,7 @@ function ExtraChatPanel({
 				: getErrorMessage(e);
 			toast.error(msg);
 		},
-		onFinish: async ({ result, interrupted, reply }) => {
+		onFinish: async ({ result, interrupted, reply, save }) => {
 			const { message } = result;
 			if (
 				interrupted ||
@@ -3192,16 +3198,12 @@ function ExtraChatPanel({
 				...(metadata ? { metadata } : {}),
 			};
 
-			try {
-				await addMessage.mutateAsync({
+			await save(() =>
+				addMessage.mutateAsync({
 					params: { path: { id: chatId } },
 					body: bodyToSave,
-				});
-			} catch (error) {
-				toast.error(
-					`Failed to save comparison response: ${getErrorMessage(error)}`,
-				);
-			}
+				}),
+			);
 		},
 	});
 	useEffect(
@@ -3412,6 +3414,7 @@ function ExtraChatPanel({
 				...options,
 				headers: {
 					...(options?.headers ?? {}),
+					...playgroundProjectHeaders(billingProjectId),
 					...(noFallback ? { "x-no-fallback": "true" } : {}),
 				},
 				body: {
@@ -3450,6 +3453,7 @@ function ExtraChatPanel({
 			webSearchEnabled,
 			supportsWebSearch,
 			effectiveSkills,
+			billingProjectId,
 		],
 	);
 
@@ -3717,6 +3721,7 @@ function ExtraChatPanel({
 			</div>
 			<div className="flex-1 min-h-0">
 				<ChatUI
+					heroSuggestions={heroSuggestions}
 					messages={messages}
 					supportsImages={supportsImages}
 					supportsAudio={supportsAudio}
@@ -3764,6 +3769,7 @@ function ExtraChatPanel({
 						isComparisonChatOpening
 					}
 					turnPending={turnPending}
+					retrySave={retrySave}
 					interrupted={interrupted}
 					activeSkills={
 						syncInput && syncedActiveSkills ? syncedActiveSkills : activeSkills

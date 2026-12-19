@@ -16,7 +16,10 @@ import { processPendingVideoJobs } from "worker";
 import { app } from "@/app.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
-import { readFixtureImageDataUrl } from "@/test-utils/image-fixture.js";
+import {
+	readFixtureImageDataUrl,
+	readLargeFixtureImageDataUrl,
+} from "@/test-utils/image-fixture.js";
 import {
 	getMockVideo,
 	setMockVideoStatus,
@@ -26,12 +29,19 @@ import {
 } from "@/test-utils/mock-openai-server.js";
 import { clearCache } from "@/test-utils/test-helpers.js";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { cdb, db, eq, tables } from "@llmgateway/db";
+import {
+	encryptProviderKeyForStorage,
+	recordVideoJobSpend,
+} from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
+import { cdb, db, eq, tables, pool } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
 import {
 	buildGatewayVideoLogContentUrl,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
+	spendDailyKey,
+	spendMonthlyKey,
 } from "@llmgateway/shared";
 import {
 	hashApiKeyForStorage,
@@ -321,6 +331,1057 @@ describe("videos", () => {
 		expect(res.status).toBe(400);
 		const json = await res.json();
 		expect(JSON.stringify(json)).toContain("reference_audios");
+	});
+
+	describe("AtlasCloud Kling 4.5 Preview", () => {
+		const model = "atlascloud/kling-v4-5-preview";
+		const base = "kwaivgi/kling-v4.5-preview";
+		const prompt = "A paper sailboat drifts across a pond";
+		const frame = readLargeFixtureImageDataUrl();
+
+		beforeEach(async () => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-atlascloud",
+				...encryptProviderKeyForStorage(
+					"atlascloud-test-token",
+					"provider-key-atlascloud",
+					"org-id",
+				),
+				provider: "atlascloud",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+			});
+		});
+
+		function request(body: Record<string, unknown>) {
+			return app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({ model, ...body }),
+			});
+		}
+
+		async function submit(body: Record<string, unknown>) {
+			const response = await request(body);
+			expect(response.status).toBe(200);
+			const { id } = await response.json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: id } },
+			});
+			expect(job?.usedProvider).toBe("atlascloud");
+			return job!;
+		}
+
+		test("submits the checked bytes of both remote Kling frames, not their source URLs", async () => {
+			const originalFetch = globalThis.fetch;
+			const urls = [
+				"https://frames.test/first.jpg",
+				"https://frames.test/last.jpg",
+			];
+			const bytes = Buffer.from(frame.split(",")[1], "base64");
+			const reads: string[] = [];
+			const uploaded: boolean[] = [];
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (urls.includes(url)) {
+						reads.push(url);
+						return new Response(bytes, {
+							headers: { "content-type": "image/jpeg" },
+						});
+					}
+					if (url.endsWith("/uploadMedia") && init?.body instanceof FormData) {
+						const file = init.body.get("file");
+						uploaded.push(
+							file instanceof Blob &&
+								bytes.equals(Buffer.from(await file.arrayBuffer())),
+						);
+					}
+					return await originalFetch(input, init);
+				});
+			try {
+				const job = await submit({ image: urls[0], last_frame: urls[1] });
+				expect(reads).toEqual(urls);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toMatchObject({
+					image: expect.stringContaining("/uploads/"),
+					last_image: expect.stringContaining("/uploads/"),
+				});
+				expect(uploaded).toEqual([true, true]);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
+		test.each(["neither", "key", "endpoint"])(
+			"keeps polling the original environment sources when only %s was overridden",
+			async (override) => {
+				await harness.setProjectMode("credits");
+				await harness.setOrganizationPlan("enterprise");
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "base-fixture");
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_BASE_URL",
+					override === "endpoint" ? mockServerUrl + "/base" : mockServerUrl,
+				);
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_API_KEY__ENTERPRISE",
+					override === "key" ? "original-override" : undefined,
+				);
+				vi.stubEnv(
+					"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+					override === "endpoint" ? mockServerUrl : undefined,
+				);
+				try {
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					if (override !== "key") {
+						vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "new-override");
+					}
+					if (override !== "endpoint") {
+						vi.stubEnv(
+							"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+							mockServerUrl + "/new",
+						);
+					}
+					const polling = vi.spyOn(globalThis, "fetch");
+					try {
+						await processPendingVideoJobs();
+						const poll = polling.mock.calls.find(([url]) =>
+							String(url).includes(draft.upstreamId),
+						);
+						const expected =
+							override === "key" ? "original-override" : "base-fixture";
+						expect(
+							new Headers(poll?.[1]?.headers).get("authorization") ===
+								"Bearer " + expected,
+						).toBe(true);
+					} finally {
+						polling.mockRestore();
+					}
+					const job = await db.query.videoJob.findFirst({
+						where: { id: { eq: draft.id } },
+					});
+					expect(job?.status).toBe("completed");
+					expect((await request({ draft_id: draft.id })).status).toBe(400);
+					expect(getMockVideos()).toHaveLength(1);
+				} finally {
+					vi.unstubAllEnvs();
+				}
+			},
+		);
+
+		test("does not charge for a text draft when a required recheck is unavailable", async () => {
+			const draft = await submit({ prompt, draft: true });
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			vi.stubEnv("LLM_OPENAI_API_KEY", undefined);
+			try {
+				await harness.setContentFilterSettings({
+					providerIds: ["atlascloud"],
+					enforce: true,
+					sampleRatePercent: 100,
+				});
+				expect((await request({ draft_id: draft.id })).status).toBe(503);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("accepts enterprise-only video credentials without a base token", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "enterprise-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", mockServerUrl);
+			try {
+				const job = await submit({ prompt });
+				expect(job.providerConfigIndex).toBe(0);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("preserves the original polling variant but checks current access for a paid completion", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "base-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "enterprise-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", mockServerUrl);
+			try {
+				const job = await submit({ prompt, draft: true });
+				setMockVideoStatus(job.upstreamId, "completed");
+				await harness.setOrganizationPlan("pro");
+				await clearCache();
+				await processPendingVideoJobs();
+				const polled = await db.query.videoJob.findFirst({
+					where: { id: { eq: job.id } },
+				});
+				expect(polled?.status).toBe("completed");
+				expect((await request({ draft_id: job.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("keeps a default managed draft pinned after adding an enterprise credential", async () => {
+			await harness.setProjectMode("credits");
+			await harness.setOrganizationPlan("enterprise");
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("atlas-default", 1));
+			const draft = await submit({ prompt, draft: true });
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			await cdb.insert(tables.providerKey).values({
+				...managedAtlasKey("atlas-enterprise", 0),
+				variant: "enterprise",
+			});
+			expect((await submit({ prompt })).managedProviderKeyId).toBe(
+				"atlas-enterprise",
+			);
+			expect((await submit({ draft_id: draft.id })).managedProviderKeyId).toBe(
+				"atlas-default",
+			);
+		});
+
+		test.each([false, true])(
+			"requires a successful check under the current blocking policy to reuse a Kling frame draft (logged=%s)",
+			async (logged) => {
+				const originalFetch = globalThis.fetch;
+				vi.stubEnv("LLM_OPENAI_API_KEY", "moderation-fixture");
+				const spy = vi
+					.spyOn(globalThis, "fetch")
+					.mockImplementation(async (input, init) => {
+						const url = input instanceof Request ? input.url : String(input);
+						if (url === "https://api.openai.com/v1/moderations") {
+							return Response.json({
+								id: "modr-video",
+								model: "omni-moderation-latest",
+								results: [
+									{
+										flagged: logged,
+										category_scores: { violence: logged ? 0.97 : 0.001 },
+									},
+								],
+							});
+						}
+						return await originalFetch(input, init);
+					});
+				const makeDraft = async () => {
+					const job = await submit({ image: frame, draft: true });
+					setMockVideoStatus(job.upstreamId, "completed");
+					await processPendingVideoJobs();
+					return job.id;
+				};
+				try {
+					const unverified = await makeDraft();
+					const settings = {
+						providerIds: ["atlascloud"],
+						enforce: true,
+						sampleRatePercent: 100,
+						blockGroups: ["csam" as const],
+					};
+					await harness.setContentFilterSettings(settings);
+					expect((await request({ draft_id: unverified })).status).toBe(403);
+					const approved = await makeDraft();
+					await harness.setContentFilterSettings({
+						...settings,
+						shadowClassifiers: ["internal"],
+					});
+					await submit({ draft_id: approved });
+					await harness.setContentFilterSettings({
+						...settings,
+						csamScoreThreshold: 0.005,
+					});
+					expect((await request({ draft_id: approved })).status).toBe(403);
+					expect(getMockVideos()).toHaveLength(3);
+				} finally {
+					spy.mockRestore();
+					vi.unstubAllEnvs();
+				}
+			},
+		);
+
+		test.each([true, false])(
+			"settles a durable Kling job once if gateway spend recording ran: %s",
+			async (recorded) => {
+				await harness.setProjectMode("credits");
+				await cdb
+					.insert(tables.providerKey)
+					.values(managedAtlasKey("atlas-spend", 0));
+				vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", String(recorded));
+				try {
+					const draft = await submit({ prompt, draft: true, seconds: 10 });
+					const daily = spendDailyKey("org-id", draft.createdAt.getTime());
+					const monthly = spendMonthlyKey("org-id", draft.createdAt.getTime());
+					expect(Number(await redisClient.get(daily))).toBeCloseTo(
+						recorded ? 0.6006 : 0,
+						6,
+					);
+					vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					expect(Number(await redisClient.get(daily))).toBeCloseTo(0.6006, 6);
+					await recordVideoJobSpend(draft, 0.6006);
+					expect(Number(await redisClient.get(daily))).toBeCloseTo(0.6006, 6);
+					expect(Number(await redisClient.get(monthly))).toBeCloseTo(0.6006, 6);
+				} finally {
+					vi.unstubAllEnvs();
+				}
+			},
+		);
+
+		test("settling a rejected Kling render refunds only its own spend reservation", async () => {
+			await harness.setProjectMode("credits");
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("atlas-spend", 0));
+			vi.stubEnv("GATEWAY_SPEND_CAPS_ENABLED", "true");
+			try {
+				const draft = await submit({ prompt, draft: true, seconds: 10 });
+				const daily = spendDailyKey("org-id", draft.createdAt.getTime());
+				await redisClient.incrbyfloat(daily, 0.25);
+				setMockVideoStatus(draft.upstreamId, "failed");
+				await processPendingVideoJobs();
+				expect(Number(await redisClient.get(daily))).toBeCloseTo(0.25, 6);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("accounts for accepted Kling work even when both job writes fail", async () => {
+			await cdb
+				.update(tables.providerKey)
+				.set({
+					maxRpd: 2,
+					modelRateLimits: { [canonicalModel]: { maxRpm: 1 } },
+				})
+				.where(eq(tables.providerKey.id, byokId));
+			const query = pool.query.bind(pool);
+			const spy = vi.spyOn(pool, "query").mockImplementation(((
+				...args: Parameters<typeof query>
+			) => {
+				const statement: unknown = args[0];
+				const text =
+					typeof statement === "string"
+						? statement
+						: (statement as { text?: string }).text;
+				if (text?.startsWith('insert into "video_job"')) {
+					throw new Error("Unavailable job store");
+				}
+				return query(...args);
+			}) as typeof pool.query);
+			try {
+				expect((await request({ prompt })).status).toBe(500);
+			} finally {
+				spy.mockRestore();
+			}
+			expectMinuteLimit(await request({ prompt }));
+			expect(getMockVideos()).toHaveLength(1);
+			expect(
+				await redisClient.zcard("rate_limit:provider_key:rpd:" + byokId),
+			).toBe(1);
+			expect(
+				await redisClient.zcard(
+					"rate_limit:provider_key_model:rpm:" + byokId + ":" + canonicalModel,
+				),
+			).toBe(1);
+		});
+
+		test("reserves the shared managed slot before a second Kling submission can start", async () => {
+			await limitAtlasKey("credits", "strict");
+			let started!: () => void;
+			let release!: () => void;
+			const first = new Promise<void>((resolve) => {
+				started = resolve;
+			});
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const original = globalThis.fetch;
+			let calls = 0;
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					if (String(input).endsWith("/generateVideo") && ++calls === 1) {
+						started();
+						await gate;
+					}
+					return await original(input, init);
+				});
+			const pending = request({ prompt });
+			try {
+				await Promise.race([first, pending]);
+				expectMinuteLimit(await request({ prompt }));
+				expect(calls).toBe(1);
+			} finally {
+				release();
+				await pending;
+				spy.mockRestore();
+			}
+			expect((await pending).status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+		});
+
+		test("never repeats an ambiguous paid Kling POST on another key", async () => {
+			await harness.setProjectMode("credits");
+			await cdb
+				.insert(tables.providerKey)
+				.values([
+					{ ...managedAtlasKey("first", 0), maxRpm: 1 },
+					managedAtlasKey("other", 1),
+				]);
+			const original = globalThis.fetch;
+			let calls = 0;
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					if (String(input).endsWith("/generateVideo") && ++calls === 1) {
+						await original(input, init);
+						throw new TypeError("Lost response");
+					}
+					return await original(input, init);
+				});
+			try {
+				const result = await request({ prompt });
+				expect(result.status).toBeGreaterThanOrEqual(500);
+				expect(calls).toBe(1);
+				expect(getMockVideos()).toHaveLength(1);
+				expect(
+					await redisClient.zcard("rate_limit:provider_key:rpm:first"),
+				).toBe(1);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
+		test.each(["before", "after"])(
+			"recovers a lost job write %s commit without submitting the paid render twice",
+			async (failure) => {
+				const draft = await submit({ prompt, draft: true });
+				setMockVideoStatus(draft.upstreamId, "completed");
+				await processPendingVideoJobs();
+				const query = pool.query.bind(pool);
+				let interrupted = false;
+				const spy = vi.spyOn(pool, "query").mockImplementation(((
+					...args: Parameters<typeof query>
+				) => {
+					const statement: unknown = args[0];
+					const text =
+						typeof statement === "string"
+							? statement
+							: (statement as { text?: string }).text;
+					if (interrupted || !text?.startsWith('insert into "video_job"')) {
+						return query(...args);
+					}
+					interrupted = true;
+					const disconnect = () => {
+						throw new Error("Lost database connection");
+					};
+					if (failure === "before") {
+						return disconnect();
+					}
+					return Promise.resolve(query(...args)).then(disconnect);
+				}) as typeof pool.query);
+				try {
+					const job = await submit({ draft_id: draft.id });
+					expect(interrupted).toBe(true);
+					expect(getMockVideos()).toHaveLength(2);
+					expect(getMockVideo(job.upstreamId)?.requestBody).toMatchObject({
+						draft_id: draft.upstreamId,
+					});
+					expect(
+						await db.query.videoJob.findMany({
+							where: { projectId: { eq: draft.projectId } },
+						}),
+					).toHaveLength(2);
+				} finally {
+					spy.mockRestore();
+				}
+			},
+		);
+
+		test("defaults to ten seconds of 1080p with audio and accepts all six text ratios", async () => {
+			for (const [size, ratio] of [
+				[undefined, "16:9"],
+				["1080x1920", "9:16"],
+				["1440x1440", "1:1"],
+				["1664x1248", "4:3"],
+				["1248x1664", "3:4"],
+				["2206x946", "21:9"],
+			]) {
+				const job = await submit({ model: "kling-v4-5-preview", prompt, size });
+				expect(job.usedModel).toBe(`${base}/text-to-video`);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toEqual({
+					model: job.usedModel,
+					prompt,
+					resolution: "1080p",
+					duration: 10,
+					aspect_ratio: ratio,
+				});
+			}
+		});
+
+		test("routes either frame or both without overriding the image ratio or audio", async () => {
+			for (const inputs of [
+				{ image: frame },
+				{ last_frame: frame },
+				{ image: frame, last_frame: frame, prompt },
+			]) {
+				const job = await submit({ ...inputs, seconds: 45, size: "848x480" });
+				expect(job.usedModel).toBe(`${base}/image-to-video`);
+				expect(getMockVideo(job.upstreamId)?.requestBody).toEqual({
+					model: job.usedModel,
+					resolution: "480p",
+					duration: 45,
+					...(inputs.image
+						? { image: expect.stringContaining("/uploads/") }
+						: {}),
+					...(inputs.last_frame
+						? { last_image: expect.stringContaining("/uploads/") }
+						: {}),
+					...(inputs.prompt ? { prompt } : {}),
+				});
+				expect(job.upstreamCreateResponse).toMatchObject({
+					llmgateway_video_draft: true,
+				});
+			}
+		});
+
+		test("charges the original duration separately for a draft and its pinned 1080p completion", async () => {
+			const draft = await submit({ prompt, seconds: 10, draft: true });
+			expect(getMockVideo(draft.upstreamId)?.requestBody).toEqual({
+				model: `${base}/text-to-video`,
+				prompt,
+				duration: 10,
+				resolution: "480p",
+				aspect_ratio: "16:9",
+			});
+			expect((await request({ draft_id: draft.id })).status).toBe(400);
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			for (const overrides of [
+				{ size: "3840x2160" },
+				{ size: "854x480" },
+				{ image: frame },
+				{ seconds: 3 },
+				{ prompt },
+				{ model: "seedance-2-5", size: "1920x1080" },
+			]) {
+				expect(
+					(await request({ draft_id: draft.id, ...overrides })).status,
+				).toBe(400);
+			}
+			const final = await submit({ draft_id: draft.id });
+			expect(final.providerKeyId).toBe(draft.providerKeyId);
+			expect(final.usedModel).toBe(`${base}/draft-complete`);
+			expect(getMockVideo(final.upstreamId)?.requestBody).toEqual({
+				model: final.usedModel,
+				draft_id: draft.upstreamId,
+				resolution: "1080p",
+			});
+			expect(final.upstreamCreateResponse).toMatchObject({
+				llmgateway_draft_id: draft.id,
+				llmgateway_requested_duration_seconds: 10,
+				llmgateway_requested_resolution: "1080p",
+			});
+			setMockVideoStatus(final.upstreamId, "completed");
+			await processPendingVideoJobs();
+			const logs = await db.query.log.findMany({
+				where: { usedModel: { eq: model } },
+			});
+			expect(logs.map((log) => log.videoOutputCost).sort()).toEqual([
+				0.6006, 2.2386,
+			]);
+			expect((await request({ draft_id: final.id })).status).toBe(400);
+			await db
+				.update(tables.videoJob)
+				.set({ createdAt: new Date(0) })
+				.where(eq(tables.videoJob.id, draft.id));
+			expect((await request({ draft_id: draft.id })).status).toBe(400);
+		});
+
+		test("completes a three-second image draft using its prediction id and original framing", async () => {
+			const draft = await submit({
+				last_frame: frame,
+				seconds: 3,
+				size: "854x480",
+			});
+			setMockVideoStatus(draft.upstreamId, "completed");
+			await processPendingVideoJobs();
+			const final = await submit({ draft_id: draft.id, size: "1920x1080" });
+			expect(getMockVideo(final.upstreamId)?.requestBody).toEqual({
+				model: `${base}/draft-complete`,
+				draft_id: draft.upstreamId,
+				resolution: "1080p",
+			});
+			expect(final.upstreamCreateResponse).toMatchObject({
+				llmgateway_requested_duration_seconds: 3,
+				llmgateway_requested_size: "1440x1440",
+			});
+		});
+
+		test("accepts a JPEG with metadata before the frame header larger than 256 KiB", async () => {
+			const jpeg = Buffer.from(frame.split(",")[1], "base64");
+			const comment = Buffer.alloc(65537, 0x20);
+			comment.set([0xff, 0xfe, 0xff, 0xff]);
+			const withComments = Buffer.concat([
+				jpeg.subarray(0, 2),
+				...Array<Buffer>(5).fill(comment),
+				jpeg.subarray(2),
+			]);
+			const job = await submit({
+				last_frame: "data:image/jpeg;base64," + withComments.toString("base64"),
+			});
+			expect(job.usedModel).toBe(base + "/image-to-video");
+			expect(job.upstreamCreateResponse).toMatchObject({
+				llmgateway_requested_size: "1440x1440",
+			});
+		});
+
+		function managedAtlasKey(
+			id: string,
+			sortOrder: number,
+			baseUrl = mockServerUrl,
+		) {
+			return {
+				id,
+				sortOrder,
+				provider: "atlascloud",
+				managed: true,
+				organizationId: null,
+				...encryptProviderKeyForStorage("test-" + id, id, null),
+				config: { baseUrl },
+			};
+		}
+
+		const canonicalModel = "kling-v4-5-preview";
+		const byokId = "provider-key-atlascloud";
+
+		async function limitAtlasKey(
+			mode: "api-keys" | "credits",
+			rateLimitMode: "strict" | "soft" | "lax",
+		) {
+			await harness.setProjectMode(mode);
+			const limits = {
+				rateLimitMode,
+				modelRateLimits: { [canonicalModel]: { maxRpm: 1 } },
+			};
+			if (mode === "credits") {
+				await cdb
+					.insert(tables.providerKey)
+					.values({ ...managedAtlasKey("atlas-limited", 0), ...limits });
+			} else {
+				await cdb
+					.update(tables.providerKey)
+					.set(limits)
+					.where(eq(tables.providerKey.id, byokId));
+			}
+		}
+
+		function expectMinuteLimit(response: Response) {
+			expect(response.status).toBe(429);
+			const seconds = Number(response.headers.get("Retry-After"));
+			expect(seconds).toBeGreaterThan(0);
+			expect(seconds).toBeLessThanOrEqual(60);
+		}
+
+		describe.each(["api-keys", "credits"] as const)(
+			"%s video key limits",
+			(mode) => {
+				test("returns a retryable 429 when the only eligible key reaches its model cap", async () => {
+					await limitAtlasKey(mode, "strict");
+					await submit({ prompt });
+					expectMinuteLimit(await request({ prompt }));
+					expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+					expect(getMockVideos()).toHaveLength(1);
+				});
+
+				test("returns a retryable 429 for a capped draft even with a free alternate key", async () => {
+					await limitAtlasKey(mode, "soft");
+					if (mode === "api-keys") {
+						await harness.setProjectMode("hybrid");
+					}
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					await cdb
+						.insert(tables.providerKey)
+						.values(managedAtlasKey("atlas-spare", 1));
+					expectMinuteLimit(await request({ draft_id: draft.id }));
+					const keyId = draft.providerKeyId ?? draft.managedProviderKeyId!;
+					await cdb
+						.update(tables.providerKey)
+						.set({ status: "inactive" })
+						.where(eq(tables.providerKey.id, keyId));
+					expect((await request({ draft_id: draft.id })).status).toBe(400);
+					expect(getMockVideos()).toHaveLength(1);
+				});
+
+				test("exempts only explicit video requests from lax caps, including draft completion", async () => {
+					await limitAtlasKey(mode, "lax");
+					const draft = await submit({ prompt, draft: true });
+					setMockVideoStatus(draft.upstreamId, "completed");
+					await processPendingVideoJobs();
+					expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+					expectMinuteLimit(
+						await request({ model: canonicalModel, draft_id: draft.id }),
+					);
+					const next = await submit({ prompt });
+					const final = await submit({ draft_id: draft.id });
+					for (const job of [next, final]) {
+						expect(job.usedMode).toBe(mode);
+						expect(job.providerKeyId).toBe(draft.providerKeyId);
+						expect(job.managedProviderKeyId).toBe(draft.managedProviderKeyId);
+					}
+					const id = draft.providerKeyId ?? draft.managedProviderKeyId;
+					expect(
+						await redisClient.zcard(
+							"rate_limit:provider_key_model:rpm:" + id + ":" + canonicalModel,
+						),
+					).toBe(3);
+				});
+			},
+		);
+
+		test("hybrid video key limits keep explicit lax BYOK requests off credits and return the earliest retry", async () => {
+			await limitAtlasKey("api-keys", "lax");
+			await harness.setProjectMode("hybrid");
+			await cdb
+				.insert(tables.providerKey)
+				.values({ ...managedAtlasKey("atlas-platform", 0), maxRpd: 1 });
+			expect((await submit({ prompt })).providerKeyId).toBe(byokId);
+			expect((await submit({ prompt })).providerKeyId).toBe(byokId);
+			expect(
+				(await submit({ model: canonicalModel, prompt })).managedProviderKeyId,
+			).toBe("atlas-platform");
+			expectMinuteLimit(await request({ model: canonicalModel, prompt }));
+			expect(getMockVideos()).toHaveLength(3);
+		});
+
+		test("checks model restrictions again when retrying a rejected managed key", async () => {
+			const revoked = createServer((req, res) => {
+				req.resume();
+				res.writeHead(401, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+			});
+			await new Promise<void>((resolve) =>
+				revoked.listen(0, "127.0.0.1", resolve),
+			);
+			try {
+				await harness.setProjectMode("credits");
+				const url =
+					"http://127.0.0.1:" + (revoked.address() as AddressInfo).port;
+				await cdb.insert(tables.providerKey).values([
+					{ ...managedAtlasKey("atlas-revoked", 0, url), maxRpm: 1 },
+					{
+						...managedAtlasKey("atlas-excluded", 1),
+						allowedModels: ["kling-v3-0"],
+					},
+					{
+						...managedAtlasKey("atlas-fallback", 2),
+						maxRpd: 1,
+						rateLimitMode: "lax",
+					},
+				]);
+				await redisClient.zadd(
+					"rate_limit:provider_key:rpd:atlas-fallback",
+					Date.now(),
+					"seed",
+				);
+				const job = await submit({ prompt, draft: true });
+				expect(job.managedProviderKeyId).toBe("atlas-fallback");
+				expect(
+					await redisClient.zcard("rate_limit:provider_key:rpm:atlas-revoked"),
+				).toBe(0);
+				expect(
+					job.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+				).toEqual([401, 200]);
+				expect(getMockVideos()).toHaveLength(1);
+			} finally {
+				await new Promise<void>((resolve) => revoked.close(() => resolve()));
+			}
+		});
+
+		test("skips disallowed and model-capped managed keys on submission", async () => {
+			await harness.setProjectMode("credits");
+			const modelId = "kling-v4-5-preview";
+			const capped = "atlas-model-capped";
+			await cdb.insert(tables.providerKey).values([
+				{
+					...managedAtlasKey("atlas-restricted", 0),
+					allowedModels: ["kling-v3-0"],
+				},
+				{
+					...managedAtlasKey(capped, 1),
+					modelRateLimits: { [modelId]: { maxRpm: 1 } },
+				},
+				{
+					...managedAtlasKey("atlas-eligible", 2),
+					allowedModels: [modelId],
+					modelRateLimits: { [modelId]: { maxRpm: 1 } },
+				},
+				managedAtlasKey("atlas-alternate", 3),
+			]);
+			await redisClient.zadd(
+				"rate_limit:provider_key_model:rpm:" + capped + ":" + modelId,
+				Date.now(),
+				"seed",
+			);
+			const job = await submit({ prompt, draft: true });
+			expect(job.managedProviderKeyId).toBe("atlas-eligible");
+			const next = await submit({ prompt, seconds: 5 });
+			expect(next.managedProviderKeyId).toBe("atlas-alternate");
+		});
+
+		test("does not submit a render when no managed credential allows Kling", async () => {
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				...managedAtlasKey("atlas-restricted", 0),
+				allowedModels: ["kling-v3-0"],
+			});
+			expect((await request({ prompt, draft: true })).status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+		});
+
+		test("binds environment drafts to the creating account and endpoint across key rotation", async () => {
+			await harness.setProjectMode("credits");
+			const first = "atlas-first-fixture";
+			const second = "atlas-second-fixture";
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", first);
+			try {
+				const draft = await submit({ prompt, draft: true });
+				expect(draft.providerConfigIndex).toBe(0);
+				expect(
+					JSON.stringify(draft.upstreamCreateResponse).includes(first),
+				).toBe(false);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", [second, first].join(","));
+				setMockVideoStatus(draft.upstreamId, "completed");
+				await processPendingVideoJobs();
+				const final = await submit({ draft_id: draft.id });
+				expect(final.providerConfigIndex).toBe(1);
+				expect(getMockVideo(final.upstreamId)?.requestBody).toMatchObject({
+					draft_id: draft.upstreamId,
+				});
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", second);
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY", first);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl + "/other");
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+				vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", second);
+				vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", mockServerUrl);
+				await harness.setOrganizationPlan("enterprise");
+				await clearCache();
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test.each(["managed", "byok"] as const)(
+			"blocks a replaced %s account on the same credential row",
+			async (source) => {
+				const managed = source === "managed";
+				const id = managed ? "managed-atlas-pinned" : "provider-key-atlascloud";
+				if (managed) {
+					await harness.setProjectMode("credits");
+					await cdb.insert(tables.providerKey).values(managedAtlasKey(id, 0));
+				}
+				const draft = await submit({ prompt, draft: true });
+				await db
+					.update(tables.videoJob)
+					.set({ status: "completed" })
+					.where(eq(tables.videoJob.id, draft.id));
+				const polling = await submit({ prompt });
+				setMockVideoStatus(polling.upstreamId, "completed");
+				const replacement = mockServerUrl + "/replacement";
+				await cdb
+					.update(tables.providerKey)
+					.set(
+						managed
+							? { config: { baseUrl: replacement } }
+							: { baseUrl: replacement },
+					)
+					.where(eq(tables.providerKey.id, id));
+				await clearCache();
+				const changedEndpoint = await request({ draft_id: draft.id });
+				expect(changedEndpoint.status).toBe(400);
+				expect(await changedEndpoint.text()).toContain(
+					"credential that created this draft is unavailable",
+				);
+				await cdb
+					.update(tables.providerKey)
+					.set({
+						...(managed
+							? { config: { baseUrl: mockServerUrl } }
+							: { baseUrl: mockServerUrl }),
+						...encryptProviderKeyForStorage(
+							"replacement-fixture",
+							id,
+							managed ? null : "org-id",
+						),
+					})
+					.where(eq(tables.providerKey.id, id));
+				await clearCache();
+				expect((await request({ draft_id: draft.id })).status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+				const fetchSpy = vi.spyOn(globalThis, "fetch");
+				try {
+					await processPendingVideoJobs();
+					expect(
+						fetchSpy.mock.calls.some(([input]) =>
+							String(input).includes(polling.upstreamId),
+						),
+					).toBe(false);
+				} finally {
+					fetchSpy.mockRestore();
+				}
+				const pending = await db.query.videoJob.findFirst({
+					where: { id: { eq: polling.id } },
+				});
+				expect(pending?.upstreamStatusResponse).toMatchObject({
+					llmgateway_poll_error_count: 1,
+				});
+			},
+		);
+
+		test("never polls another BYOK account when the creating key is unavailable", async () => {
+			const job = await submit({ prompt });
+			setMockVideoStatus(job.upstreamId, "completed");
+			const id = "atlas-poll-other";
+			await cdb.insert(tables.providerKey).values({
+				id,
+				provider: "atlascloud",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				...encryptProviderKeyForStorage("other-fixture", id, "org-id"),
+			});
+			await cdb
+				.update(tables.providerKey)
+				.set({ status: "inactive" })
+				.where(eq(tables.providerKey.id, job.providerKeyId!));
+			await processPendingVideoJobs();
+			const pending = await db.query.videoJob.findFirst({
+				where: { id: { eq: job.id } },
+			});
+			expect(pending?.upstreamStatusResponse).toMatchObject({
+				llmgateway_poll_error_count: 1,
+			});
+			expect(pending?.resultLoggedAt).toBeNull();
+		});
+
+		test("polls an unlicensed enterprise organization's base credential", async () => {
+			await harness.setProjectMode("credits");
+			vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "atlas-base-fixture");
+			vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", mockServerUrl);
+			vi.stubEnv(
+				"LLM_ATLASCLOUD_API_KEY__ENTERPRISE",
+				"atlas-enterprise-fixture",
+			);
+			vi.stubEnv(
+				"LLM_ATLASCLOUD_BASE_URL__ENTERPRISE",
+				mockServerUrl + "/enterprise",
+			);
+			try {
+				const job = await submit({ prompt, draft: true });
+				setMockVideoStatus(job.upstreamId, "completed");
+				await harness.setOrganizationPlan("enterprise");
+				vi.stubEnv("GATEWAY_API_KEY_HASH_SECRET", getApiKeyHashSecret());
+				vi.stubEnv("NODE_ENV", "production");
+				await processPendingVideoJobs();
+				const polled = await db.query.videoJob.findFirst({
+					where: { id: { eq: job.id } },
+				});
+				expect(polled?.status).toBe("completed");
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+
+		test("checks the pinned managed key again before spending on a draft", async () => {
+			await harness.setProjectMode("credits");
+			const id = "managed-atlas-draft";
+			await cdb.insert(tables.providerKey).values(managedAtlasKey(id, 1));
+			const draft = await submit({ prompt, draft: true });
+			expect(draft.managedProviderKeyId).toBe(id);
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed" })
+				.where(eq(tables.videoJob.id, draft.id));
+			await cdb
+				.insert(tables.providerKey)
+				.values(managedAtlasKey("managed-atlas-other", 0));
+			const final = await submit({ draft_id: draft.id });
+			expect(final.managedProviderKeyId).toBe(id);
+			for (const change of [
+				{ status: "inactive" as const },
+				{ status: "active" as const, dedicatedOrganizationIds: ["other-org"] },
+				{ dedicatedOrganizationIds: null, allowedModels: ["kling-v3-0"] },
+			]) {
+				await cdb
+					.update(tables.providerKey)
+					.set(change)
+					.where(eq(tables.providerKey.id, id));
+				const response = await request({ draft_id: draft.id });
+				expect(response.status).toBe(400);
+				expect(getMockVideos()).toHaveLength(2);
+			}
+		});
+
+		test("never sends a draft to a replacement key", async () => {
+			const draft = await submit({ prompt, draft: true });
+			await db
+				.update(tables.videoJob)
+				.set({ status: "completed", providerKeyId: null })
+				.where(eq(tables.videoJob.id, draft.id));
+			const response = await request({ draft_id: draft.id });
+			expect(response.status).toBe(400);
+			expect(await response.text()).toContain(
+				"key that created this draft is unavailable",
+			);
+			expect(getMockVideos()).toHaveLength(1);
+		});
+
+		test("rejects unsupported inputs without relaxing earlier Kling models", async () => {
+			for (const body of [
+				{},
+				{ image: "" },
+				{ image: pngHeaderDataUrl(299, 500) },
+				{ last_frame: pngHeaderDataUrl(1280, 320) },
+				{ prompt, audio: false },
+				{ prompt, seconds: 2 },
+				{ prompt, seconds: 46 },
+				{ prompt, seconds: 4.5 },
+				{ prompt, size: "1280x720" },
+				{ prompt, draft: true, size: "1920x1080" },
+				{ prompt, reference_images: [frame] },
+				{ prompt, seed: 1 },
+				{ model: "kling-v3-0", prompt, seconds: 5, last_frame: frame },
+				{ model: "kling-v3-0", image: frame, seconds: 5 },
+			]) {
+				expect((await request(body)).status).toBe(400);
+			}
+			expect((await request({ draft_id: "not-a-gateway-job" })).status).toBe(
+				404,
+			);
+			expect(getMockVideos()).toHaveLength(0);
+		});
 	});
 
 	test("/v1/videos forwards AtlasCloud text-to-video requests", async () => {
@@ -1469,6 +2530,53 @@ describe("videos", () => {
 			}))!;
 		}
 
+		test("completes a legacy Seedance environment draft without a credential fingerprint", async () => {
+			await harness.setProjectMode("credits");
+			vi.stubEnv("LLM_BYTEDANCE_API_KEY", "seedance-env-fixture");
+			const localFetch = globalThis.fetch;
+			const upstream = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation((_url, init) =>
+					localFetch(mockServerUrl + "/contents/generations/tasks", init),
+				);
+			try {
+				const job = await createCompletedDraft();
+				expect(job.providerConfigIndex).toBe(0);
+				await db
+					.update(tables.videoJob)
+					.set({
+						upstreamCreateResponse: {
+							llmgateway_video_draft: true,
+							llmgateway_requested_duration_seconds: 5,
+							llmgateway_requested_resolution: "480p",
+							llmgateway_video_token_pricing: {
+								includeAudio: false,
+								hasVideoInput: false,
+							},
+						},
+					})
+					.where(eq(tables.videoJob.id, job.id));
+				const response = await request({
+					model: "seedance-2-5",
+					draft_id: job.id,
+					size: "1920x1080",
+				});
+				expect(response.status).toBe(200);
+				const final = await response.json();
+				const rendered = await db.query.videoJob.findFirst({
+					where: { id: { eq: final.id } },
+				});
+				expect(getMockVideo(rendered!.upstreamId)?.requestBody).toEqual({
+					model: "dreamina-seedance-2-5-260628",
+					content: [{ type: "draft_task", draft_task: { id: job.upstreamId } }],
+					resolution: "1080p",
+				});
+			} finally {
+				upstream.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		});
+
 		test("renders a 480p draft, then renders it again at 4K on the same credential", async () => {
 			const draftJob = await createCompletedDraft();
 			expect(getMockVideo(draftJob.upstreamId)?.requestBody).toMatchObject({
@@ -2555,6 +3663,52 @@ describe("videos", () => {
 		});
 	}
 
+	test("Gemini Omni downloads use the creating BYOK key after its daily cap is reached", async () => {
+		const upstream = await startGeminiInteractionsMock(
+			completedOmniInteraction(5793),
+		);
+		try {
+			await cdb
+				.update(tables.providerKey)
+				.set({ maxRpd: 1 })
+				.where(eq(tables.providerKey.id, "provider-key-ai-studio"));
+			const response = await createOmniVideo({ size: "360x640", seconds: 3 });
+			expect(response.status).toBe(200);
+			const { id } = await response.json();
+			await processPendingVideoJobs();
+			const download = async () => {
+				const result = await app.request(`/v1/videos/${id}/content`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				expect(result.status).toBe(200);
+				expect(await result.text()).toBe("omni-video-bytes");
+				expect(
+					upstream.requests.at(-1)?.apiKey === upstream.requests[0]?.apiKey,
+				).toBe(true);
+			};
+			const blocked = await createOmniVideo({ size: "360x640", seconds: 3 });
+			expect(blocked.status).toBe(429);
+			expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(60);
+			await download();
+			const spare = "omni-spare";
+			await cdb.insert(tables.providerKey).values({
+				id: spare,
+				provider: "google-ai-studio",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				...encryptProviderKeyForStorage("other-fixture", spare, "org-id"),
+			});
+			await download();
+			expect(
+				await redisClient.zcard(
+					"rate_limit:provider_key:rpd:provider-key-ai-studio",
+				),
+			).toBe(1);
+		} finally {
+			await upstream.close();
+		}
+	});
+
 	test("/v1/videos runs Gemini Omni through the AI Studio Interactions API", async () => {
 		const upstream = await startGeminiInteractionsMock(
 			completedOmniInteraction(5793),
@@ -3166,6 +4320,216 @@ describe("videos", () => {
 		expect(log?.unifiedFinishReason).toBe("content_filter");
 	});
 
+	describe("meta muse video", () => {
+		async function startMetaVideoMock() {
+			const requests: Array<{
+				authorization?: string;
+				body: Record<string, unknown>;
+			}> = [];
+			const contentRequests: string[] = [];
+			const server = createServer((req, res) => {
+				let body = "";
+				req.on("data", (chunk) => {
+					body += chunk;
+				});
+				req.on("end", () => {
+					if (req.method === "POST" && req.url === "/v1/videos") {
+						const parsed = JSON.parse(body) as Record<string, unknown>;
+						requests.push({
+							authorization: req.headers.authorization,
+							body: parsed,
+						});
+						res.setHeader("Content-Type", "application/json");
+						res.end(
+							JSON.stringify({
+								id: `video_meta_${requests.length}`,
+								object: "video",
+								model: parsed.model,
+								status: "queued",
+								progress: 0,
+								seconds: String(parsed.duration),
+							}),
+						);
+						return;
+					}
+					const match = req.url?.match(/^\/v1\/videos\/video_meta_(\d+)$/);
+					if (req.method === "GET" && match) {
+						const created = requests[Number(match[1]) - 1];
+						res.setHeader("Content-Type", "application/json");
+						res.end(
+							JSON.stringify({
+								id: `video_meta_${match[1]}`,
+								object: "video",
+								status: "completed",
+								progress: 100,
+								seconds: String(created.body.duration),
+								usage: {
+									output_video_seconds: created.body.duration,
+									input_video_seconds: 0,
+									input_images: 0,
+								},
+							}),
+						);
+						return;
+					}
+					if (req.method === "GET" && req.url?.endsWith("/content")) {
+						contentRequests.push(req.headers.authorization ?? "");
+						res.setHeader("Content-Type", "video/mp4");
+						res.end("meta-video-bytes");
+						return;
+					}
+					res.statusCode = 404;
+					res.end("{}");
+				});
+			});
+			await new Promise<void>((resolve) => {
+				server.listen(0, "127.0.0.1", resolve);
+			});
+			const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-meta-video",
+				...encryptProviderKeyForStorage(
+					"meta-test-token",
+					"provider-key-meta-video",
+					"org-id",
+				),
+				provider: "meta",
+				organizationId: "org-id",
+				baseUrl: url,
+			});
+
+			return {
+				requests,
+				contentRequests,
+				close: async () =>
+					await new Promise<void>((resolve) => {
+						server.close(() => resolve());
+					}),
+			};
+		}
+
+		async function createMetaVideo(body: Record<string, unknown>) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "meta/muse-video-2.0",
+					prompt: "A paper boat drifting on a pond",
+					...body,
+				}),
+			});
+		}
+
+		test("sends duration, ratio and resolution, then bills and serves the clip", async () => {
+			const mock = await startMetaVideoMock();
+			try {
+				const res = await createMetaVideo({ size: "1680x720", seconds: 12 });
+				expect(res.status, await res.clone().text()).toBe(200);
+				const { id } = (await res.json()) as { id: string };
+				expect(mock.requests).toHaveLength(1);
+				expect(mock.requests[0].authorization).toBe("Bearer meta-test-token");
+				expect(mock.requests[0].body).toEqual({
+					model: "muse-video-2.0",
+					prompt: "A paper boat drifting on a pond",
+					duration: 12,
+					ratio: "21:9",
+					resolution: "720p",
+				});
+
+				await processPendingVideoJobs();
+				const job = await db.query.videoJob.findFirst({
+					where: { id: { eq: id } },
+				});
+				expect(job?.status).toBe("completed");
+				expect(job?.usedProvider).toBe("meta");
+				const log = await db.query.log.findFirst({
+					where: { id: { eq: job!.logId! } },
+					columns: { cost: true },
+				});
+				expect(log?.cost).toBeCloseTo(
+					new Decimal("0.08").times(12).toNumber(),
+					6,
+				);
+
+				const content = await app.request(`/v1/videos/${id}/content`, {
+					headers: { Authorization: "Bearer real-token" },
+				});
+				expect(content.status).toBe(200);
+				expect(await content.text()).toBe("meta-video-bytes");
+				expect(mock.contentRequests.at(-1)).toBe("Bearer meta-test-token");
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("sends square reference images as data URLs", async () => {
+			const mock = await startMetaVideoMock();
+			const image = readFixtureImageDataUrl();
+			try {
+				const res = await createMetaVideo({
+					size: "720x720",
+					seconds: 4,
+					reference_images: [image, image],
+				});
+				expect(res.status, await res.clone().text()).toBe(200);
+				const body = mock.requests[0].body as {
+					ratio: string;
+					reference_images: Array<{ image_url: string }>;
+				};
+				expect(body.ratio).toBe("1:1");
+				expect(body.reference_images).toHaveLength(2);
+				expect(
+					body.reference_images.every((item) =>
+						item.image_url.startsWith("data:image/png;base64,"),
+					),
+				).toBe(true);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("rejects inputs Muse Video is not wired for before calling upstream", async () => {
+			const mock = await startMetaVideoMock();
+			const image = readFixtureImageDataUrl();
+			try {
+				for (const body of [
+					{ size: "1280x720", seconds: 4, image },
+					{ size: "1280x720", seconds: 4, audio: false },
+					{ size: "1280x720", seconds: 3 },
+					{ size: "1920x1080", seconds: 4 },
+					{
+						size: "1280x720",
+						seconds: 4,
+						reference_images: Array.from({ length: 21 }, () => image),
+					},
+					{
+						size: "1280x720",
+						seconds: 4,
+						reference_images: [image],
+						reference_audios: [{ audio_url: "https://example.com/a.mp3" }],
+					},
+				]) {
+					const res = await createMetaVideo(body);
+					expect(res.status, JSON.stringify(body)).toBe(400);
+				}
+				expect(mock.requests).toHaveLength(0);
+			} finally {
+				await mock.close();
+			}
+		});
+	});
+
 	describe("alibaba wan video", () => {
 		async function startAlibabaVideoMock() {
 			const requests: Array<{
@@ -3189,6 +4553,17 @@ describe("videos", () => {
 							authorization: req.headers.authorization,
 							body: JSON.parse(body),
 						});
+						if (req.headers.authorization?.includes("blocked")) {
+							res.statusCode = 403;
+							res.end(
+								JSON.stringify({
+									code: "identifier_blocked",
+									message: "Request rejected",
+									request_id: "mock-request",
+								}),
+							);
+							return;
+						}
 						if (req.headers.authorization?.includes("revoked")) {
 							res.statusCode = 401;
 							res.end(
@@ -3434,6 +4809,40 @@ describe("videos", () => {
 					[401, false],
 					[200, true],
 				]);
+			} finally {
+				await mock.close();
+			}
+		});
+
+		test("does not retry a blocked safety identifier on the next key", async () => {
+			const mock = await startAlibabaVideoMock();
+			try {
+				await harness.setProjectMode("credits");
+				await cdb.insert(tables.providerKey).values(
+					["blocked", "live"].map((name, sortOrder) => ({
+						id: `managed-alibaba-${name}`,
+						provider: "alibaba",
+						...encryptProviderKeyForStorage(
+							`alibaba-${name}-token`,
+							`managed-alibaba-${name}`,
+							null,
+						),
+						managed: true,
+						organizationId: null,
+						region: "singapore",
+						sortOrder,
+						config: { baseUrl: mock.url },
+					})),
+				);
+
+				const res = await createVideo({
+					model: "alibaba/wan-3-0-video",
+					size: "1280x720",
+					seconds: 2,
+				});
+				expect(res.status).toBe(403);
+				expect(await res.text()).toContain("safety identifier");
+				expect(mock.requests).toHaveLength(1);
 			} finally {
 				await mock.close();
 			}
@@ -3707,7 +5116,10 @@ describe("videos", () => {
 			});
 		}
 
-		function spyModeration(release?: Promise<void>) {
+		function spyModeration(
+			release?: Promise<void>,
+			categoryScores: Record<string, number> = { violence: 0.97 },
+		) {
 			moderationInputs = [];
 			const originalFetch = globalThis.fetch;
 			return vi
@@ -3726,9 +5138,7 @@ describe("videos", () => {
 							JSON.stringify({
 								id: "modr-video",
 								model: "omni-moderation-latest",
-								results: [
-									{ flagged: true, category_scores: { violence: 0.97 } },
-								],
+								results: [{ flagged: true, category_scores: categoryScores }],
 							}),
 							{ status: 200, headers: { "Content-Type": "application/json" } },
 						);
@@ -3847,6 +5257,33 @@ describe("videos", () => {
 				});
 			} finally {
 				releaseModeration();
+				fetchSpy.mockRestore();
+				if (previousKey === undefined) {
+					delete process.env.LLM_OPENAI_API_KEY;
+				} else {
+					process.env.LLM_OPENAI_API_KEY = previousKey;
+				}
+			}
+		});
+
+		test("points a child-safety block to help resources", async () => {
+			await seedXai();
+			await harness.setContentFilterSettings({
+				providerIds: ["xai"],
+				enforce: true,
+			});
+			const previousKey = process.env.LLM_OPENAI_API_KEY;
+			process.env.LLM_OPENAI_API_KEY = "sk-openai-test";
+			const fetchSpy = spyModeration(undefined, { "sexual/minors": 0.02 });
+
+			try {
+				const res = await createVideo("video-tier-blocked-csam");
+				expect(res.status).toBe(403);
+				expect((await res.json()).error.message).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(await db.query.videoJob.findFirst()).toBeUndefined();
+			} finally {
 				fetchSpy.mockRestore();
 				if (previousKey === undefined) {
 					delete process.env.LLM_OPENAI_API_KEY;

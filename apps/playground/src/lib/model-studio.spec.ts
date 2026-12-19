@@ -46,6 +46,27 @@ describe("getModelStudio", () => {
 		expect(getModelStudio(input)).toMatchObject({ name, href });
 	});
 
+	it("routes Live-only models to no studio", () => {
+		expect(
+			getModelStudio(
+				model(
+					"gpt-live-1.2",
+					["text", "audio"],
+					[{ realtime: true, realtimeProtocol: "live" }],
+				),
+			),
+		).toBeNull();
+		expect(
+			getModelStudio(
+				model(
+					"mixed-live",
+					["text", "audio"],
+					[{ realtime: true }, { realtime: true, realtimeProtocol: "live" }],
+				),
+			),
+		).toMatchObject({ href: "/realtime?model=mixed-live" });
+	});
+
 	it("keeps chat models in chat", () => {
 		expect(getModelStudio(model("gpt-5", ["text"]))).toBeNull();
 		expect(
@@ -63,6 +84,15 @@ describe("model pickers", () => {
 		);
 		expect(isChatPickerModel(model("embed", ["embedding"]))).toBe(false);
 		expect(isChatPickerModel(model("veo", ["video"]))).toBe(true);
+		expect(
+			isChatPickerModel(
+				model(
+					"gpt-live-1.2",
+					["text", "audio"],
+					[{ realtime: true, realtimeProtocol: "live" }],
+				),
+			),
+		).toBe(false);
 	});
 
 	it("keeps group chat to text chat models", () => {

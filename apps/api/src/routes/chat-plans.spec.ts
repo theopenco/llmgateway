@@ -11,7 +11,7 @@ import {
 import { app } from "@/index.js";
 import { createTestUser } from "@/testing.js";
 
-import { db, tables } from "@llmgateway/db";
+import { db, tables, eq } from "@llmgateway/db";
 import { getChatPlanCreditsLimit } from "@llmgateway/shared";
 
 import type * as PaymentsModule from "@/routes/payments.js";
@@ -34,7 +34,7 @@ const PRICE_ENV = {
 	STRIPE_CHAT_PLAN_PRO_PRICE_ID: "price_chat_pro",
 } as const;
 
-describe("POST /chat-plans/change-tier", () => {
+describe("chat plans", () => {
 	let token: string;
 
 	beforeAll(() => {
@@ -72,6 +72,27 @@ describe("POST /chat-plans/change-tier", () => {
 		});
 		stripeMock.subscriptions.update.mockResolvedValue({ status: "active" });
 		stripeMock.invoices.list.mockResolvedValue({ data: [] });
+	});
+
+	it("keeps sub-cent membership charges visible and clamps exhausted credit to zero", async () => {
+		for (const [used, remaining] of [
+			["0.0012", "146.9988"],
+			["147.1", "0.00"],
+		] as const) {
+			await db
+				.update(tables.organization)
+				.set({ chatPlanCreditsUsed: used })
+				.where(eq(tables.organization.id, ORG_ID));
+			const res = await app.request("/chat-plans/status", {
+				headers: { Cookie: token },
+			});
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				organizationId: ORG_ID,
+				organizationUpdatedAt: expect.any(String),
+				chatPlanCreditsRemaining: remaining,
+			});
+		}
 	});
 
 	function changeTier(newTier: string) {

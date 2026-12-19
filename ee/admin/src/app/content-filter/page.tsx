@@ -266,6 +266,11 @@ export default async function ContentFilterPage({
 							Flagged payloads
 						</Link>
 					</Button>
+					<Button asChild variant="outline" size="sm">
+						<Link href="/content-filter/child-safety-review">
+							Child-safety review
+						</Link>
+					</Button>
 				</div>
 			</header>
 

@@ -127,6 +127,9 @@ describe("fal image generation", () => {
 		expect(endpoint(undefined, "recraft-v4.1-flash")).toBe(
 			"https://fal.run/recraft/v4.1/flash/text-to-image",
 		);
+		expect(endpoint(undefined, "recraft-v4.1-flash-v2")).toBe(
+			"https://fal.run/recraft/v4.1/flash/v2/text-to-image",
+		);
 	});
 
 	it("maps the default queue URL with a trailing slash to fal.run", () => {

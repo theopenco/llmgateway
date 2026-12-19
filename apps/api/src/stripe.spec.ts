@@ -7,6 +7,7 @@ import { db, eq, pool, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getDevPlanCreditsLimit } from "@llmgateway/shared";
 
+import { watchCreditChanges } from "./lib/credit-changes.js";
 import {
 	handleChargeRefunded,
 	handleInvoicePaymentSucceeded,
@@ -1162,14 +1163,24 @@ describe("handleInvoicePaymentSucceeded — chat plan upgrade invoice", () => {
 			.where(eq(tables.organization.id, ORG_ID));
 
 		const periodEnd = Math.floor(Date.now() / 1000) + SECONDS_IN_TWO_WEEKS;
-		await handleInvoicePaymentSucceeded(
-			makeInvoiceEvent({
-				billingReason: "subscription_cycle",
-				amountPaid: 900,
-				invoiceId: "in_chat_renewal_paid",
-				periodEnd,
-			}),
-		);
+		stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
+			id: SUB_ID,
+			metadata: { chatPlan: "starter" },
+		});
+		const watch = await watchCreditChanges(ORG_ID, AbortSignal.timeout(3000));
+		try {
+			await handleInvoicePaymentSucceeded(
+				makeInvoiceEvent({
+					billingReason: "subscription_cycle",
+					amountPaid: 900,
+					invoiceId: "in_chat_renewal_paid",
+					periodEnd,
+				}),
+			);
+			expect(await watch.changed).toBe(true);
+		} finally {
+			watch.close();
+		}
 
 		const org = await db.query.organization.findFirst({
 			where: { id: { eq: ORG_ID } },

@@ -215,3 +215,34 @@ test.each([
 	expect(response.status).toBe(400);
 	expect(upstream).not.toHaveBeenCalled();
 });
+test.each(["a\r\nX-Test: 1", "a\nb", "a\u0000b"])(
+	"rejects an invalid cookie parameter %j with 400",
+	async (cookie: string) => {
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("GATEWAY_URL", undefined);
+		const upstream = vi.spyOn(globalThis, "fetch");
+		const url = new URL("http://localhost/api/proxy");
+		url.searchParams.set("url", "https://docs.llmgateway.io/api/health");
+		url.searchParams.set("cookie", cookie);
+		const response = await POST(new Request(url, { method: "GET" }));
+		expect(response.status).toBe(400);
+		expect(upstream).not.toHaveBeenCalled();
+	},
+);
+test("forwards a valid cookie parameter", async () => {
+	vi.stubEnv("NODE_ENV", "production");
+	vi.stubEnv("GATEWAY_URL", undefined);
+	const upstream = vi
+		.spyOn(globalThis, "fetch")
+		.mockResolvedValue(Response.json({ ok: true }));
+	const url = new URL("http://localhost/api/proxy");
+	url.searchParams.set("url", "https://api.llmgateway.io/v1/models");
+	url.searchParams.set("cookie", "session=abc");
+	const response = await POST(new Request(url, { method: "GET" }));
+	expect(response.status).toBe(200);
+	const forwarded = upstream.mock.calls[0][0];
+	if (!(forwarded instanceof Request)) {
+		throw new Error("Expected a proxied Request");
+	}
+	expect(forwarded.headers.get("cookie")).toBe("session=abc");
+});

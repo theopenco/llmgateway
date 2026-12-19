@@ -1,3 +1,5 @@
+import { Decimal } from "decimal.js";
+
 import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 import {
@@ -38,6 +40,55 @@ export async function recordOrgSpend(
 		await pipeline.exec();
 	} catch (error) {
 		logger.error("Error recording org spend:", error as Error);
+	}
+}
+
+const VIDEO_SPEND = `
+local previous = redis.call('GET', KEYS[3])
+if previous == 'settled' or previous == ARGV[1] then return 0 end
+local change = previous == 'reserved' and ARGV[3] or ARGV[2]
+for i = 1, 2 do
+  if tonumber(change) > 0 then
+    redis.call('INCRBYFLOAT', KEYS[i], change)
+    redis.call('EXPIRE', KEYS[i], ARGV[3+i])
+  elseif tonumber(change) < 0 and redis.call('EXISTS', KEYS[i]) == 1 then
+    if tonumber(redis.call('INCRBYFLOAT', KEYS[i], change)) < 0 then
+      redis.call('SET', KEYS[i], '0', 'KEEPTTL')
+    end
+  end
+end
+redis.call('SET', KEYS[3], ARGV[1], 'EX', ARGV[5])
+return 1
+`;
+
+export async function recordVideoJobSpend(
+	job: { id: string; organizationId: string; createdAt: Date },
+	estimate: number,
+	finalCost?: number,
+): Promise<void> {
+	if (!isSpendCapEnabled()) {
+		return;
+	}
+	const cost = finalCost ?? estimate;
+	if (!Number.isFinite(cost) || !Number.isFinite(estimate)) {
+		return;
+	}
+	try {
+		const time = job.createdAt.getTime();
+		await redisClient.eval(
+			VIDEO_SPEND,
+			3,
+			spendDailyKey(job.organizationId, time),
+			spendMonthlyKey(job.organizationId, time),
+			`spend_cap:video:${job.organizationId}:${job.id}`,
+			finalCost === undefined ? "reserved" : "settled",
+			cost,
+			new Decimal(cost).minus(estimate).toFixed(6),
+			DAILY_TTL_SECONDS,
+			MONTHLY_TTL_SECONDS,
+		);
+	} catch (error) {
+		logger.error("Error recording video job spend:", error as Error);
 	}
 }
 
