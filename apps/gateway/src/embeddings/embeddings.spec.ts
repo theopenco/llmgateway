@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
@@ -12,6 +12,7 @@ import {
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { cdb, db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("embeddings", () => {
@@ -420,6 +421,72 @@ describe("embeddings", () => {
 		);
 		expect(embeddingLog?.upstreamRequest).toBeDefined();
 		expect(embeddingLog?.upstreamRequest).not.toHaveProperty("user");
+	});
+
+	test("/v1/embeddings reports a blocked safety identifier without trying another key", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id-embeddings-blocked",
+			...hashApiKeyForStorage("real-token-embeddings-blocked"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await harness.setProjectMode("credits");
+		await cdb.insert(tables.providerKey).values(
+			[0, 1].map((index) => ({
+				id: `managed-embeddings-blocked-${index}`,
+				provider: "openai",
+				...encryptProviderKeyForStorage(
+					`openai-token-${index}`,
+					`managed-embeddings-blocked-${index}`,
+					null,
+				),
+				managed: true,
+				organizationId: null,
+				sortOrder: index,
+				config: { baseUrl: `https://openai-${index}.example.com` },
+			})),
+		);
+		const attempts: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			attempts.push(
+				new URL(input instanceof Request ? input.url : input.toString())
+					.hostname,
+			);
+			return new Response(
+				JSON.stringify({
+					error: { message: "Identifier blocked", code: "identifier_blocked" },
+				}),
+				{ status: 403, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		const warn = vi.spyOn(logger, "warn");
+
+		try {
+			const res = await app.request("/v1/embeddings", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-embeddings-blocked",
+				},
+				body: JSON.stringify({
+					model: "text-embedding-3-small",
+					input: "blocked identifier input",
+				}),
+			});
+
+			expect(res.status).toBe(403);
+			expect(attempts).toHaveLength(1);
+			expect(warn).toHaveBeenCalledWith(
+				"Upstream provider blocked the organization safety identifier",
+				expect.objectContaining({
+					organizationId: "org-id",
+					usedProvider: "openai",
+				}),
+			);
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	test("/v1/embeddings returns upstream error when no alternate key is available", async () => {

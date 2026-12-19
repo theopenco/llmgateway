@@ -1,5 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 
+import { models } from "@llmgateway/models";
+
 import {
 	pollVideoJob,
 	getSupportedVideoDurationsForSelection,
@@ -16,6 +18,9 @@ import {
 	supportsVideoReferenceVideoInput,
 	supportsVideoReferenceAudioInput,
 	videoContentUrl,
+	supportsVideoEndFrameInput,
+	animeShots,
+	buildAnimePrompt,
 } from "./video-gen";
 
 import type { ApiModel, ApiModelProviderMapping } from "./fetch-models";
@@ -59,6 +64,7 @@ function makeMapping(
 		jsonOutputSchema: null,
 		webSearch: null,
 		realtime: null,
+		realtimeProtocol: null,
 		realtimeTranscription: null,
 		realtimeTranscriptionTurnDetection: null,
 		speechGenerations: null,
@@ -657,4 +663,107 @@ describe("pollVideoJob", () => {
 			vi.unstubAllGlobals();
 		}
 	});
+});
+
+test("Kling 4.5 Preview offers six ratios and 3–45 seconds with frames but no references", () => {
+	const modelId = "kling-v4-5-preview";
+	const selection = "atlascloud/kling-v4-5-preview";
+	const mapping = models.find((item) => item.id === modelId)!.providers[0];
+	const model = makeModel(
+		[
+			makeMapping({
+				modelId,
+				providerId: mapping.providerId,
+				externalId: mapping.externalId,
+				supportedVideoSizes: [...mapping.supportedVideoSizes],
+				supportedVideoDurationsSeconds: [
+					...mapping.supportedVideoDurationsSeconds,
+				],
+				supportedVideoDurationsSecondsImageToVideo: null,
+				supportsVideoWithoutAudio: mapping.supportsVideoWithoutAudio,
+			}),
+		],
+		modelId,
+	);
+	expect(supportsVideoFrameInput(modelId)).toBe(true);
+	expect(supportsVideoEndFrameInput(selection)).toBe(true);
+	expect(supportsVideoFrameInput("openai/kling-v4-5-preview")).toBe(false);
+	expect(supportsVideoReferenceInput(selection)).toBe(false);
+	for (const mode of ["none", "frames"] as const) {
+		const options = getSupportedVideoRequestOptions([model], [selection], mode);
+		expect(options.durations).toEqual(
+			Array.from({ length: 43 }, (_, index) => index + 3),
+		);
+		expect(getVideoResolutions(options.sizes)).toEqual(["480p", "1080p"]);
+		for (const resolution of ["480p", "1080p"] as const) {
+			expect(getVideoOrientations(options.sizes, resolution)).toEqual([
+				"landscape",
+				"portrait",
+				"4:3",
+				"1:1",
+				"3:4",
+				"21:9",
+			]);
+		}
+	}
+});
+
+test("anime storyboards follow the selected duration, soundtrack and frame", () => {
+	for (const shot of animeShots) {
+		const long = buildAnimePrompt(shot, 45, true, false);
+		expect(long).toContain("0–15s");
+		expect(long).toContain("30–45s");
+		expect(long).toContain(shot.sound);
+		const short = buildAnimePrompt(shot, 3, false, true);
+		expect(short).not.toContain(shot.sound);
+		expect(short).not.toContain(shot.setting);
+		expect(short).toContain("3s");
+		expect(short).toContain(shot.motion);
+	}
+});
+
+test("Muse Video 2 offers six 720p ratios and 4–30 seconds with reference images only", () => {
+	const modelId = "muse-video-2.0";
+	const selection = "meta/muse-video-2.0";
+	const mapping = models.find((item) => item.id === modelId)!.providers[0];
+	const model = makeModel(
+		[
+			makeMapping({
+				modelId,
+				providerId: mapping.providerId,
+				externalId: mapping.externalId,
+				supportedVideoSizes: [...mapping.supportedVideoSizes],
+				supportedVideoDurationsSeconds: [
+					...mapping.supportedVideoDurationsSeconds,
+				],
+				supportedVideoDurationsSecondsImageToVideo: null,
+				supportsVideoWithoutAudio: mapping.supportsVideoWithoutAudio,
+			}),
+		],
+		modelId,
+	);
+	expect(supportsVideoFrameInput(selection)).toBe(false);
+	expect(supportsVideoReferenceInput(modelId)).toBe(true);
+	expect(supportsVideoReferenceInput(selection)).toBe(true);
+	expect(supportsVideoReferenceInput("openai/muse-video-2.0")).toBe(false);
+	expect(supportsVideoReferenceVideoInput(selection)).toBe(false);
+	expect(supportsVideoReferenceAudioInput(selection)).toBe(false);
+	expect(
+		getSupportedVideoRequestOptions([model], [selection], "frames").sizes,
+	).toEqual([]);
+	for (const mode of ["none", "reference"] as const) {
+		const options = getSupportedVideoRequestOptions([model], [selection], mode);
+		expect(options.durations).toEqual(
+			Array.from({ length: 27 }, (_, index) => index + 4),
+		);
+		expect(getVideoResolutions(options.sizes)).toEqual(["720p"]);
+		expect(getVideoOrientations(options.sizes, "720p")).toEqual([
+			"landscape",
+			"portrait",
+			"4:3",
+			"1:1",
+			"3:4",
+			"21:9",
+		]);
+	}
 });

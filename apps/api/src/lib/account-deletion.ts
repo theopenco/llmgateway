@@ -5,6 +5,7 @@ import { getStripe } from "@/routes/payments.js";
 
 import { db, eq, invalidateOrganizationsCache, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
 
 /**
  * Credit balances at or above this are worth warning about before the account
@@ -110,6 +111,63 @@ export function getCancelledOrganizationPlanState(now = new Date()) {
 		chatPlanCancelled: true,
 		chatPlanExpiresAt: now,
 	};
+}
+
+export const LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE =
+	"Your account cannot be deleted at this time. Please contact support.";
+
+/**
+ * Whether any organization the user belongs to is on legal hold. Deleting the
+ * account would cascade away the user's memberships and API keys, so it is
+ * refused until every hold lapses.
+ */
+export async function hasLegalHoldMembership(
+	userId: string,
+	now = new Date(),
+	executor: Pick<typeof db, "select"> = db,
+	lock = false,
+): Promise<boolean> {
+	const query = executor
+		.select({ legalHoldUntil: tables.organization.legalHoldUntil })
+		.from(tables.organization)
+		.innerJoin(
+			tables.userOrganization,
+			eq(tables.userOrganization.organizationId, tables.organization.id),
+		)
+		.where(eq(tables.userOrganization.userId, userId));
+	const rows = lock
+		? await query.for("share", { of: tables.organization })
+		: await query;
+	return rows.some((row) => isOnLegalHold(row.legalHoldUntil, now));
+}
+
+/**
+ * Deletes the user unless one of their organizations is on legal hold.
+ * Share-locks those organization rows first, so a concurrent hold either
+ * commits before the check or waits until the delete has committed.
+ */
+/**
+ * Deletes the user unless one of their organizations is on legal hold.
+ * Locks the user row first, so a membership insert (its foreign key check
+ * takes a key-share lock on that row) either commits before the check or waits
+ * until the delete, then share-locks the organization rows so a concurrent
+ * hold either commits before the check or waits until the delete.
+ */
+export async function deleteUserUnlessLegalHold(
+	userId: string,
+): Promise<boolean> {
+	return await db.transaction(async (tx) => {
+		await tx
+			.select({ id: tables.user.id })
+			.from(tables.user)
+			.where(eq(tables.user.id, userId))
+			.for("update");
+		if (await hasLegalHoldMembership(userId, new Date(), tx, true)) {
+			return false;
+		}
+		await tx.delete(tables.user).where(eq(tables.user.id, userId));
+		return true;
+	});
 }
 
 export interface SoleMemberOrganization {

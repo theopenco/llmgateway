@@ -100,6 +100,31 @@ export async function getFlaggedPayload(id: string) {
 	return { data: data ?? null, status: response.status };
 }
 
+export type ChildSafetyReviewStatus =
+	"open" | "suspended" | "dismissed" | "restored" | "all";
+
+export async function getChildSafetyReviewCases(query: {
+	status: ChildSafetyReviewStatus;
+	limit: number;
+	offset: number;
+}) {
+	const $api = await createServerApiClient();
+	const { data, response } = await $api.GET(
+		"/admin/content-filter/child-safety-review",
+		{ params: { query } },
+	);
+	return { data: data ?? null, status: response.status };
+}
+
+export async function getChildSafetyReviewCase(id: string) {
+	const $api = await createServerApiClient();
+	const { data, response } = await $api.GET(
+		"/admin/content-filter/child-safety-review/{id}",
+		{ params: { path: { id } } },
+	);
+	return { data: data ?? null, status: response.status };
+}
+
 export async function getContentFilterFocusOrganizations(
 	window: ContentFilterViolationsWindow,
 	usedProvider: string,

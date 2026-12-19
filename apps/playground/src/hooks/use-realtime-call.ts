@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	computeRms,
 	floatToPcm16Base64,
@@ -76,6 +77,8 @@ interface UseRealtimeCallOptions {
 	model: string | null;
 	voice: string | null;
 	transcriptionModel: string | null;
+	/** The project the session bills. */
+	projectId?: string | null;
 	onCallError?: (message: string) => void;
 }
 
@@ -93,6 +96,7 @@ export function useRealtimeCall({
 	model,
 	voice,
 	transcriptionModel,
+	projectId,
 	onCallError,
 }: UseRealtimeCallOptions) {
 	const [status, setStatus] = useState<RealtimeCallStatus>("idle");
@@ -625,7 +629,10 @@ export function useRealtimeCall({
 			try {
 				const response = await fetch("/api/realtime/session", {
 					method: "POST",
-					headers: { "Content-Type": "application/json" },
+					headers: {
+						"Content-Type": "application/json",
+						...playgroundProjectHeaders(projectId),
+					},
 					body: JSON.stringify({
 						model: currentModel,
 						...(currentTranscriptionModel
@@ -753,7 +760,14 @@ export function useRealtimeCall({
 				}
 			}
 		},
-		[failCall, handleServerEvent, model, transcriptionModel, updateStatus],
+		[
+			failCall,
+			handleServerEvent,
+			model,
+			projectId,
+			transcriptionModel,
+			updateStatus,
+		],
 	);
 
 	/** Clear the finished call from view. No-op while a call is in progress. */

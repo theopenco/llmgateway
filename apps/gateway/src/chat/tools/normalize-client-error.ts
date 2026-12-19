@@ -1,4 +1,8 @@
 import {
+	blockedSafetyIdentifierErrorBody,
+	hasBlockedSafetyIdentifierError,
+} from "@/lib/safety-identifier-errors.js";
+import {
 	canonicalStatusText,
 	redactedProviderErrorText,
 	shouldRedactProviderError,
@@ -28,6 +32,12 @@ export function normalizeClientErrorBody(
 	errorResponseText: string,
 	context: ClientErrorContext,
 ): Record<string, unknown> {
+	// Gateway-authored, so it carries no upstream text and is safe for stealth
+	// providers too.
+	if (hasBlockedSafetyIdentifierError(errorResponseText)) {
+		return blockedSafetyIdentifierErrorBody(context);
+	}
+
 	// Stealth providers: never pass the raw upstream body (or its message)
 	// through to the client — only the upstream status code may be surfaced.
 	if (shouldRedactProviderError(context.usedProvider)) {

@@ -2538,6 +2538,53 @@ export async function prepareRequestBody(
 		} as unknown as ProviderRequestBody;
 	}
 
+	// Meta's Images API (Muse Image 2). Reference images switch chat.ts to the
+	// JSON /v1/images/edits endpoint; Responses API mappings (Muse Image 1) are
+	// shaped in the switch below instead.
+	if (
+		imageGenerations &&
+		usedProvider === "meta" &&
+		providerMappingForOptions?.supportsResponsesApi !== true
+	) {
+		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
+		const maxInputImages = providerMappingForOptions?.maxInputImages;
+		if (maxInputImages !== undefined && imageUrls.length > maxInputImages) {
+			throw new RequestError(
+				`${usedInternalModel} accepts at most ${maxInputImages} input images`,
+			);
+		}
+		// Meta downloads remote URLs itself and some hosts refuse it, so inline
+		// them through the SSRF-guarded fetch. Data URLs take the same path for
+		// its size limit.
+		const images = await Promise.all(
+			imageUrls.map(async (url) => {
+				const { data, mimeType } = await processImageUrl(
+					url,
+					isProd,
+					maxImageSizeMB,
+					userPlan,
+				);
+				return { image_url: `data:${mimeType};base64,${data}` };
+			}),
+		);
+		const outputFormat = image_config?.output_format;
+		// The gateway accepts 1024X1024 and 1024*1024; Meta takes only WxH.
+		const size = image_config?.image_size?.toLowerCase().replaceAll("*", "x");
+
+		return {
+			model: usedExternalId,
+			prompt,
+			...(images.length > 0 && { images }),
+			...(size && { size }),
+			...(image_config?.n && { n: image_config.n }),
+			...(outputFormat &&
+				["png", "jpeg", "jpg", "webp"].includes(outputFormat) && {
+					output_format: outputFormat,
+				}),
+			...(safety_identifier !== undefined && { safety_identifier }),
+		} as unknown as ProviderRequestBody;
+	}
+
 	// Handle Alibaba image generation models
 	if (imageGenerations && usedProvider === "alibaba") {
 		const { prompt, imageUrls } = extractLastUserPromptAndImages(messages);
@@ -2674,7 +2721,7 @@ export async function prepareRequestBody(
 		}
 		const [width, height] = imageSize.split("x").map(Number);
 		// Recraft accepts neither num_images nor output_format.
-		const isRecraft = usedInternalModel === "recraft-v4.1-flash";
+		const isRecraft = usedInternalModel.startsWith("recraft-");
 		const outputFormat = image_config?.output_format;
 		return {
 			prompt,

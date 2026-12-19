@@ -22,9 +22,11 @@ its stored secrets and signed tokens use algorithms that stay safe.
 | API key hashes and HMAC-signed tokens                 | HMAC-SHA256                                                                  | None                                                                             |
 | [Enterprise licenses](/self-host/enterprise-license)  | Ed25519 and ML-DSA-65, both required, for licenses issued from December 2026 | Replace an older license before 1 January 2028                                   |
 
-The official images run Node.js 24 with OpenSSL 3.5, which offers
-`X25519MLKEM768` first on every outgoing TLS connection. A custom image built on
-an older Node.js loses it.
+The official images run Node.js 26 with OpenSSL 3.5, which offers
+`X25519MLKEM768` first on every outgoing TLS connection. For custom images,
+use a patched Node.js LTS release with OpenSSL 3.5 or later. Verifying hybrid
+enterprise licenses requires [Node.js 24.6.0 or later](https://nodejs.org/en/blog/release/v24.6.0)
+for ML-DSA support.
 
 <Callout type="info">
 	Two parts cannot be post-quantum yet. Google signs service-account tokens and

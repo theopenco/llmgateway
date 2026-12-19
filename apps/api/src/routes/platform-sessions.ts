@@ -5,6 +5,7 @@ import { z } from "zod";
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import { publishCreditChanges } from "@llmgateway/cache";
 import { and, db, eq, shortid, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -484,6 +485,9 @@ platformSessions.openapi(creditWallet, async (c) => {
 
 		return row;
 	});
+	if (wallet.mode === "live") {
+		void publishCreditChanges([wallet.organizationId]);
+	}
 
 	return c.json(
 		{

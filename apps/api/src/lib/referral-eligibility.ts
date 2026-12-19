@@ -217,7 +217,7 @@ export async function clawBackReferralEarnings(
 	referredOrganizationId: string,
 	refundedAmountUsd: number,
 	executor: typeof db | DbTransaction = db,
-): Promise<void> {
+): Promise<string | undefined> {
 	if (!(refundedAmountUsd > 0)) {
 		return;
 	}
@@ -243,4 +243,5 @@ export async function clawBackReferralEarnings(
 			clawback,
 		});
 	}
+	return updated?.id;
 }

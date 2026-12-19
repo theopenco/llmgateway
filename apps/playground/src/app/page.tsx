@@ -1,4 +1,7 @@
-import { renderPlaygroundShell } from "./playground-shell";
+import {
+	renderPlaygroundShell,
+	type PlaygroundSearchParams,
+} from "./playground-shell";
 
 import type { Metadata } from "next";
 
@@ -17,13 +20,7 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function ChatPage({
 	searchParams,
 }: {
-	searchParams: Promise<{
-		orgId?: string;
-		projectId?: string;
-		q?: string;
-		hints?: string;
-		model?: string;
-	}>;
+	searchParams: Promise<PlaygroundSearchParams>;
 }) {
 	const params = await searchParams;
 	return await renderPlaygroundShell({ searchParams: params });
