@@ -436,13 +436,43 @@ describe("validateProviderKey model-specific probes", () => {
 
 		const result = await validateProviderKey("typesafe", "ts-test");
 
-		expect(result).toEqual({ valid: true, model: "jev-1.14.0" });
+		expect(result).toEqual({ valid: true, model: "jev-1.16.0" });
 		expect(fetchMock.mock.calls[0][0]).toBe(
 			"https://api.typesafe.ai/v1/systemone",
 		);
 		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
-			model: "jev-1.14.0",
+			model: "jev-1.16.0",
 			state: "Hello",
+			questions: {
+				greeting: { type: "noul", instructions: "Is this a greeting?" },
+			},
+		});
+	});
+
+	it("validates a key restricted to Gemini Decision with a native authenticated predicate", async () => {
+		const fetchMock = mockSuccess();
+		const token = crypto.randomUUID();
+		const result = await validateProviderKey(
+			"google-ai-studio",
+			token,
+			undefined,
+			false,
+			undefined,
+			"gemini-decision-2",
+		);
+		expect(result).toEqual({ valid: true, model: "gemini-decision-2" });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [url, init] = fetchMock.mock.calls[0];
+		expect(url).toBe(
+			"https://generativelanguage.googleapis.com/v1beta/decisions",
+		);
+		expect(new Headers(init?.headers).get("x-goog-api-key") === token).toBe(
+			true,
+		);
+		expect(init?.redirect).toBe("error");
+		expect(JSON.parse(String(init?.body))).toEqual({
+			model: "gemini-decision-2",
+			input: "Hello",
 			questions: {
 				greeting: { type: "noul", instructions: "Is this a greeting?" },
 			},

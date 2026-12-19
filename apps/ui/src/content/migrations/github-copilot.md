@@ -2,7 +2,7 @@
 id: github-copilot
 slug: github-copilot
 title: Migrate from GitHub Copilot
-description: Move your chat and agentic coding workloads off Copilot's usage-based AI Credits. Any coding agent, 200+ models, zero token markup, hard budget caps.
+description: Move your chat and agentic coding workloads off Copilot's usage-based AI Credits. Compatible coding agents, a choice of models, zero token markup, hard budget caps.
 date: 2026-07-12
 updatedAt: 2026-09-20
 fromProvider: GitHub Copilot
@@ -32,7 +32,7 @@ Copilot is an IDE product, not an API, so migration means pointing each workflow
 
 | Copilot feature            | Gateway-backed replacement                                                                            |
 | -------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Copilot Chat               | Any chat-capable agent (DevPass Code, Claude Code, Cline, Continue) with any of 200+ models           |
+| Copilot Chat               | Any chat-capable agent (DevPass Code, Claude Code, Cline, Continue) with a supported model            |
 | Agent mode                 | DevPass Code, Claude Code, Cline, or Aider routed through LLM Gateway                                 |
 | Inline completions         | Continue or Cline autocomplete — or keep a Copilot seat just for completions (they're still flat-fee) |
 | PR summaries & code review | Your CI calling the gateway's OpenAI-compatible API with any model                                    |

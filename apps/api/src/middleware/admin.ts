@@ -21,6 +21,28 @@ function emailList(value: string | undefined): string[] {
 		.filter(Boolean);
 }
 
+function allowlistedRole(email: string): AdminRole | null {
+	email = email.toLowerCase();
+	if (emailList(process.env.ADMIN_FULL_ACCESS_EMAILS).includes(email)) {
+		return "admin";
+	}
+	if (emailList(process.env.ADMIN_SUPPORT_EMAILS).includes(email)) {
+		return "support";
+	}
+	if (emailList(process.env.ADMIN_VIEWER_EMAILS).includes(email)) {
+		return "viewer";
+	}
+	return null;
+}
+
+/**
+ * Whether an email is on any admin allowlist. Self-hosted sign-ups skip
+ * auto-verification for these, since a verified allowlisted email grants admin.
+ */
+export function isAdminAllowlistedEmail(email: string): boolean {
+	return allowlistedRole(email) !== null;
+}
+
 /**
  * The admin panel role for a user. Authority is keyed on the email address, so
  * an unverified one never counts — otherwise changing your email to an
@@ -33,17 +55,7 @@ export function getAdminRole(user: {
 	if (!user.emailVerified || !user.email) {
 		return null;
 	}
-	const email = user.email.toLowerCase();
-	if (emailList(process.env.ADMIN_FULL_ACCESS_EMAILS).includes(email)) {
-		return "admin";
-	}
-	if (emailList(process.env.ADMIN_SUPPORT_EMAILS).includes(email)) {
-		return "support";
-	}
-	if (emailList(process.env.ADMIN_VIEWER_EMAILS).includes(email)) {
-		return "viewer";
-	}
-	return null;
+	return allowlistedRole(user.email);
 }
 
 // Paths are relative to the `/admin` mount.
@@ -92,9 +104,11 @@ function isStaffRedactedKey(key: string): boolean {
 }
 
 // Full-access admins only, reads included: preserved customer payloads flagged
-// by the content filter.
+// by the content filter, and public abuse reports.
 const ADMIN_ONLY_ROUTES: RegExp[] = [
 	/^\/content-filter\/flagged-payloads(\/.*)?$/,
+	/^\/content-filter\/child-safety-review(\/.*)?$/,
+	/^\/abuse-reports(\/.*)?$/,
 ];
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);

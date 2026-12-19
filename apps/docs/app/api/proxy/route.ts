@@ -6,12 +6,30 @@ import {
 	getGatewayPublicBaseUrl,
 } from "@llmgateway/shared/gateway-url";
 
+function isValidHeaderValue(value: string): boolean {
+	try {
+		new Headers().set("cookie", value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function proxy(request: Request) {
-	const target = URL.parse(new URL(request.url).searchParams.get("url") ?? "");
+	const searchParams = new URL(request.url).searchParams;
+	const target = URL.parse(searchParams.get("url") ?? "");
 	// Fetch rejects URLs with userinfo; answer 400 instead of throwing a 500.
 	if (target && (target.username || target.password)) {
 		return Response.json(
 			"[Proxy] The `url` parameter must not include credentials.",
+			{ status: 400 },
+		);
+	}
+	// Fumadocs copies `cookie` into a header; Headers.set throws on CR/LF/NUL.
+	const cookie = searchParams.get("cookie");
+	if (cookie !== null && !isValidHeaderValue(cookie)) {
+		return Response.json(
+			"[Proxy] The `cookie` parameter is not a valid header value.",
 			{ status: 400 },
 		);
 	}

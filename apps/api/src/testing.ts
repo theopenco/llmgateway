@@ -53,6 +53,7 @@ export async function deleteAll() {
 			await db.delete(tables.crmAccount);
 			await db.delete(tables.crmIntegration);
 			await db.delete(tables.enterpriseContactSubmission);
+			await db.delete(tables.abuseReport);
 			await db.delete(tables.auditLog);
 			await db.delete(tables.platformAuditLog);
 			await db.delete(tables.contentFilterHourlyApiKeyStats);
@@ -61,6 +62,8 @@ export async function deleteAll() {
 			await db.delete(tables.contentFilterHourlyScoreStats);
 			await db.delete(tables.contentFilterHourlyStats);
 			await db.delete(tables.contentFilterFlaggedPayload);
+			await db.delete(tables.childSafetyReviewHit);
+			await db.delete(tables.childSafetyReviewCase);
 			await db.delete(projectHourlyStats);
 			await db.delete(projectHourlyModelStats);
 			await db.delete(projectHourlySourceStats);

@@ -2,6 +2,11 @@ import { HTTPException } from "hono/http-exception";
 import { describe, expect, test } from "vitest";
 
 import {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+} from "@llmgateway/shared/child-safety-review";
+
+import {
 	assertOrganizationUsable,
 	getOrganizationBlockReason,
 	ORGANIZATION_DISABLED_MESSAGE,
@@ -41,6 +46,23 @@ describe("getOrganizationBlockReason", () => {
 				status: "active",
 				riskFlagged: false,
 				blockReason: "Previous block",
+			}),
+		).toBeNull();
+	});
+
+	test("blocks an organization suspended for review with a neutral 403", () => {
+		expect(
+			getOrganizationBlockReason({
+				status: "inactive",
+				riskFlagged: false,
+				blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON,
+			}),
+		).toEqual({ status: 403, message: CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE });
+		expect(
+			getOrganizationBlockReason({
+				status: "active",
+				riskFlagged: false,
+				blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON,
 			}),
 		).toBeNull();
 	});

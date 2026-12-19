@@ -3,6 +3,11 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	assertMembershipNotFrozen,
+	assertNotChildSafetyRestricted,
+	CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+} from "@/lib/child-safety-restriction.js";
+import {
 	assertEnterpriseForIpCidrRule,
 	createIamRuleSchema,
 	iamRuleStatusEnum,
@@ -677,6 +682,20 @@ team.openapi(addMember, async (c) => {
 		});
 	}
 
+	if (role === "owner" || role === "admin") {
+		const invitee = await db.query.user.findFirst({
+			where: { email: { eq: normalizedEmail } },
+			columns: { id: true },
+		});
+		if (invitee) {
+			await assertNotChildSafetyRestricted(invitee.id, "add_owner_or_admin", {
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			});
+		}
+	}
+
 	const [invite] = await db
 		.insert(tables.organizationInvite)
 		.values({
@@ -953,6 +972,26 @@ team.openapi(updateMember, async (c) => {
 		throw new HTTPException(403, {
 			message: "Only owners can grant owner role",
 		});
+	}
+
+	assertMembershipNotFrozen(userOrganization.organization);
+
+	// Only a raise to admin or owner; demotions stay allowed.
+	const isRaise =
+		(role === "owner" && targetMember.role !== "owner") ||
+		(role === "admin" &&
+			targetMember.role !== "owner" &&
+			targetMember.role !== "admin");
+	if (isRaise) {
+		await assertNotChildSafetyRestricted(
+			targetMember.userId,
+			"promote_to_owner_or_admin",
+			{
+				targetOrganizationId: organizationId,
+				actorEmail: authUser.email,
+				message: CHILD_SAFETY_RESTRICTED_MEMBER_MESSAGE,
+			},
+		);
 	}
 
 	if (targetMember.role === "owner") {
@@ -1376,6 +1415,8 @@ team.openapi(removeMember, async (c) => {
 			message: "Admins cannot remove owners",
 		});
 	}
+
+	assertMembershipNotFrozen(userOrganization.organization);
 
 	if (targetMember.role === "owner") {
 		const ownerCount = await db.query.userOrganization.findMany({

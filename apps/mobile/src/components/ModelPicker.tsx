@@ -73,7 +73,7 @@ export function ModelPicker({
 								(capability === "realtimeTranscription"
 									? supportsRealtimeTranscription(mapping)
 									: capability
-										? mapping[capability]
+										? mapping[capability] && mapping.realtimeProtocol !== "live"
 										: output === "decision" || mapping.speechGenerations) &&
 								mapping.status === "active" &&
 								(!mapping.deactivatedAt ||
