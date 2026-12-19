@@ -27,7 +27,7 @@ function toolCall(id: string, args: string) {
 	};
 }
 
-async function streamedCalls(upstream: string) {
+async function streamedEvents(upstream: string) {
 	vi.mocked(app.request).mockResolvedValue(
 		new Response(upstream + chunk({}, "tool_calls") + "data: [DONE]\n\n", {
 			headers: { "content-type": "text/event-stream" },
@@ -44,11 +44,14 @@ async function streamedCalls(upstream: string) {
 			messages: [{ role: "user", content: "Weather?" }],
 		}),
 	});
-	const events = (await response.text())
+	return (await response.text())
 		.split("\n")
 		.filter((line) => line.startsWith("data: {"))
 		.map((line) => JSON.parse(line.slice(6)));
+}
 
+async function streamedCalls(upstream: string) {
+	const events = await streamedEvents(upstream);
 	return events
 		.filter((event) => event.type === "content_block_start")
 		.map((start) => [
@@ -103,6 +106,51 @@ describe("/v1/messages streaming tool calls", () => {
 		expect(calls).toEqual([
 			["call_first", '{"city":"Rome"}'],
 			["call_second", '{"city":"Oslo"}'],
+		]);
+	});
+
+	it("keeps the buffer when a call changes its id before its name", async () => {
+		const calls = await streamedCalls(
+			chunk({
+				tool_calls: [
+					{ index: 0, id: "call_a", function: { arguments: '{"city":' } },
+				],
+			}) +
+				chunk({
+					tool_calls: [
+						{ index: 0, id: "call_b", function: { arguments: '"Rome"' } },
+					],
+				}) +
+				chunk({
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_b",
+							function: { name: "get_weather", arguments: "}" },
+						},
+					],
+				}),
+		);
+
+		expect(calls).toEqual([["call_b", '{"city":"Rome"}']]);
+	});
+
+	it("stops the previous block before a reused index starts the next", async () => {
+		const events = await streamedEvents(
+			chunk(toolCall("call_first", '{"city":"Rome"}')) +
+				chunk(toolCall("call_second", '{"city":"Oslo"}')),
+		);
+
+		expect(
+			events
+				.filter((event) => event.type.startsWith("content_block_"))
+				.filter((event) => event.type !== "content_block_delta")
+				.map((event) => `${event.type}:${event.index}`),
+		).toEqual([
+			"content_block_start:0",
+			"content_block_stop:0",
+			"content_block_start:1",
+			"content_block_stop:1",
 		]);
 	});
 });
