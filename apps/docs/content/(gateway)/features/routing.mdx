@@ -16,8 +16,8 @@ Use the canonical snapshot ID shown in the [models directory](https://llmgateway
 when you need a specific release. A provider's upstream deployment name is not a
 canonical ID. The original ID keeps naming the original release: when a provider's
 deployment moves to a newer snapshot, its mapping moves to the dated ID and the
-original ID keeps only providers still serving the original weights. Requests are
-never redirected from one canonical ID to another.
+original ID keeps only providers still serving the original weights. A request for
+one canonical ID never redirects to another unless you supply an explicit [model chain](#ordered-model-fallback).
 
 Update provider-pinned requests, dynamic routes, model allowlists, and session
 configuration before retiring mappings stop serving. Sessions do not alias one
@@ -408,36 +408,67 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Price ceilings and performance targets
 
-On `POST /v1/chat/completions`, set any of these optional fields alongside `model`:
+`POST /v1/chat/completions` accepts three optional fields. Requests without them
+route exactly as described elsewhere on this page.
 
 ```json
 {
-	"model": "auto",
+	"model": "glm-4.7",
 	"messages": [{ "role": "user", "content": "Hello!" }],
 	"max_price": { "input": 0.000001, "output": 0.000005 },
-	"preferred_max_latency": { "p90": 2 },
-	"preferred_min_throughput": { "p50": 40 }
+	"preferred_max_latency": 2,
+	"preferred_min_throughput": 40
 }
 ```
 
-`max_price` is a **hard ceiling in USD per token**, not per million tokens or per request. The example allows up to $1 per million input tokens and $5 per million output tokens. Set `input`, `output`, or both. Zero requires a known zero rate for that side. Equality is allowed.
+#### `max_price`
 
-The gateway checks published or configured rates before discounts, including regional overrides, cache and modality token rates, and the higher of standard and requested service-tier pricing. Both base token rates must be known, even if only one is capped. The gateway excludes context tiers, peak schedules, and non-token media pricing rather than estimating. The ceiling does not cover separate fees such as web searches or storage, or guarantee what a provider bills directly on your own key.
+A **hard ceiling in USD per token**, not per million tokens or per request. The
+example allows up to $1 per million input tokens and $5 per million output
+tokens. Set `input`, `output` or both, each a number of at least `0`; equality
+is allowed, and `0` requires a known zero rate.
 
-Price limits narrow the routes allowed by IAM, compliance, and your plan without changing the base rates IAM checks. They apply to `auto`, `smart`, dynamic routes, provider and region pins, session reuse, and every retry. In API keys mode, a missing key for a pinned provider takes precedence over a price error. An over-budget explicit pin or a ceiling that excludes every otherwise eligible candidate returns `400` before inference. Capped requests bypass the gateway response cache.
+The gateway compares catalogue rates (see the [models page](https://llmgateway.io/models)),
+before discounts:
 
-The gateway rechecks the ceiling after same-key backoff and before switching credentials. Retries rejected by the ceiling do not count toward provider request limits. If an alternate key fails the check, the gateway can still try another permitted provider. If no fallback remains, a price rejection returns `400` or an error event on an open stream.
+- Input covers the base input rate and every cache and modality input rate;
+  output covers the base output rate and image and audio output rates.
+- Both base rates must be known, even if only one side is capped.
+- A `priority` service tier is checked at its tier price. A `flex` request is
+  checked at standard rates, since a provider may serve it at those.
+- Routes priced by context tier, peak schedule, or per second, image, video,
+  character, audio hour or page, and routes without catalogue pricing, are
+  never eligible.
 
-Performance targets are **preferences**, not deadlines or guarantees:
+The ceiling removes routes before a provider is chosen, for `auto`, `smart`,
+dynamic routes, model IDs, provider and region pins, and session pins. Retries
+only move to providers and keys inside the ceiling. It narrows what IAM allows
+and never widens IAM pricing rules. It does not cover separate fees such as web
+search or storage, or what a provider bills directly on your own key. Requests
+with `max_price` skip the response cache.
 
-- `preferred_max_latency` measures seconds to the first content or reasoning token, whichever arrives first, using streamed attempts.
-- `preferred_min_throughput` measures output tokens per second over the successful attempt, including initial latency. The gateway can estimate the output token count when a provider omits usage.
+When no eligible route fits, or an explicit provider or region pin is over the
+ceiling, the request fails before inference with `400` and the message "No
+eligible provider has known, fixed token rates within max_price."
 
-A positive number targets the median. An object can set one or more of `p10`, `p25`, `p50`, `p75`, `p90`, `p95`, and `p99`. Each is the nearest rank in ascending order. For example, latency `p90: 2` means at least 90% of measurements took at most two seconds. Throughput `p90` measures the fast end, not a minimum met 90% of the time; use `p10` to target the slow end.
+#### `preferred_max_latency` and `preferred_min_throughput`
 
-For the chosen model, the gateway prefers routes meeting **all** targets, then uses normal scoring within each group. Explicit provider order and eligible session pins take precedence. Providers below the configured low-uptime fallback threshold get no preference. Missing or slower routes remain available for fallback. If none match, normal ranking applies. Coding plans accept `max_price` but reject performance targets with `400`.
+Positive numbers: seconds to the first token, and output tokens per second.
+They are preferences, not timeouts or guarantees. The gateway compares them
+with the recent average time to first token and throughput that routing already
+tracks for each provider and region of the model, at the request's service tier.
+A route without recent measurements does not meet a target.
 
-Measurements use the latest 128 successful platform attempts from the last five minutes per model, provider, region, and requested service tier. Each target needs at least ten measurements. To bound lookup work, elections with more than 64 provider-region candidates skip performance targeting. Failed, canceled, cached, and backpressured attempts and customer-managed credentials do not contribute.
+Routes meeting **every** target rank first, then normal scoring applies within
+each group. Explicit provider order and healthy session pins still take
+precedence, and routes below the low-uptime fallback threshold get no
+preference. Other routes stay available for fallback. If no route meets the
+targets, normal ranking applies. Coding plans reject these two fields with
+`400`.
+
+With [ordered model fallback](#ordered-model-fallback), every model in the chain
+uses these fields. A `max_price` rejection is not a provider outage, so it ends
+the chain.
 
 ### Anthropic safeguards
 
@@ -659,6 +690,61 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 </Callout>
 
 When the `X-No-Fallback` header is used, the routing metadata in logs will include `noFallback: true` to indicate that fallback was disabled for that request.
+
+## Ordered model fallback
+
+Send `models` to `POST /v1/chat/completions` to choose your own fallback order
+across models. Requests without `models` route exactly as described in the rest
+of this page.
+
+```bash
+curl https://api.llmgateway.io/v1/chat/completions \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4o-mini",
+    "models": ["gpt-4o"],
+    "messages": [{"role": "user", "content": "Summarize this conversation."}]
+  }'
+```
+
+- `models` holds 1 to 3 [model IDs](https://llmgateway.io/models) of up to 256
+  characters each, provider-prefixed IDs included. If you also send `model`, it
+  goes first, and the combined list must stay within 3 distinct IDs.
+- The request needs `messages`. It cannot be combined with `prompt`, a prompt
+  reference, `web_search`, `web_search_options` or a `web_search` tool. Any of
+  these, a duplicate or a fourth ID returns `400` with type
+  `invalid_request_error` and code `invalid_parameters`.
+- Only `/v1/chat/completions` accepts `models`. Sponsored onboarding requests
+  with `models` return `400` "Model chains require a direct chat completions
+  request".
+
+Each model runs as its own request: normal access, residency, capability and
+spending checks, then the [automatic provider fallback](#automatic-retry--fallback)
+below. A chain tries every eligible provider of a model instead of the configured
+retry count, and makes no same-key retries. When the last attempt of a model
+fails before any output, the next model starts if the failure was a timeout, a
+connection error, or an upstream `500`, `502`, `503`, `504` or `529` that is
+not a content, policy, credential, quota or rate-limit error. For JSON responses
+a connection reset counts only before the first body byte. An SSE stream that
+ends with only keepalives, lifecycle events or `[DONE]` counts as an outage.
+
+The chain stops, and the last model's error is returned, when:
+
+- the error is a client error, an access or IAM denial, a content block, a rate
+  limit (including `429`), an exhausted budget or a client disconnect;
+- a provider or key rate limit refused a retry, or a provider cap applies to the
+  model (a chain never takes the pinned-provider exemption);
+- `X-No-Fallback: true` is set, or the conversation replays provider-bound
+  reasoning (OpenAI encrypted reasoning, Gemini thought signatures);
+- streaming output has started (a stream is never restarted on another model);
+- 24 upstream attempts have been made, or the gateway deadline passed.
+
+The session ID stays the same, but provider pins are scoped to each model. The
+serving model's pricing applies; check `metadata.used_model`,
+`metadata.used_provider` and `usage` in the response or the final stream usage
+chunk. Every failed attempt is logged with `retried: true` and links to the
+serving request's log. Chains skip the response cache.
 
 ## Automatic Retry & Fallback
 

@@ -139,11 +139,11 @@ import {
 	avgEffectiveTtftSql,
 	cdb,
 	computeAirsideAdjustment,
+	countMappingHistoryOnce,
 	db,
 	desc,
 	effectiveTtftTotals,
 	eq,
-	excludeRegionalMappingRows,
 	gte,
 	inArray,
 	invalidateOrganizationsCache,
@@ -7966,7 +7966,7 @@ admin.openapi(getProviderStats, async (c) => {
 					gte(mphTs, startDate),
 					lt(mphTs, endDateExclusive),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					excludeRegionalMappingRows(mph),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.providerId)
@@ -9092,7 +9092,7 @@ admin.openapi(getModelDetail, async (c) => {
 					eq(mph.modelId, modelId),
 					gte(mphTs, startDate),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					excludeRegionalMappingRows(mph),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.providerId),
@@ -10652,15 +10652,6 @@ async function blockOrganizationById(
 
 	await invalidateOrganizationsCache([orgId]);
 
-	if (memberUserIds.length > 0) {
-		const members = await db.query.user.findMany({
-			where: { id: { in: memberUserIds } },
-			columns: { email: true, emailVerified: true },
-		});
-
-		await Promise.all(members.map((member) => deleteResendContact(member)));
-	}
-
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: adminUserId,
@@ -10685,6 +10676,18 @@ async function blockOrganizationById(
 			adminUserId,
 			blockReason,
 		);
+
+	// Last, so a slow mailing list never delays blocking the members' other
+	// organizations. One at a time: Resend rate-limits a team per second.
+	if (memberUserIds.length > 0) {
+		const members = await db.query.user.findMany({
+			where: { id: { in: memberUserIds } },
+			columns: { email: true, emailVerified: true },
+		});
+		for (const member of members) {
+			await deleteResendContact(member);
+		}
+	}
 
 	return {
 		cancelledSubscriptionIds,
@@ -11227,7 +11230,7 @@ admin.openapi(getProviderHistory, async (c) => {
 				eq(mph.providerId, providerId),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
-				excludeRegionalMappingRows(mph),
+				countMappingHistoryOnce(mph, mphTs),
 			),
 		)
 		.groupBy(mphTs)
@@ -11585,7 +11588,7 @@ admin.openapi(getMappingHistory, async (c) => {
 							),
 						),
 				)
-			: excludeRegionalMappingRows(mph);
+			: countMappingHistoryOnce(mph, mphTs);
 
 	const rows = await db
 		.select({
@@ -11887,9 +11890,7 @@ admin.openapi(getProviderDetail, async (c) => {
 					eq(mph.providerId, providerId),
 					gte(mphTs, rangeStart),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					// Grouped per model, so the mapping's regional rows would be added
-					// on top of the root row that already contains them.
-					excludeRegionalMappingRows(mph),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.modelId),
@@ -12253,6 +12254,9 @@ const getMappingDetail = createRoute({
 	},
 });
 
+// The window the worker's per-mapping rolling counters cover.
+const ROLLING_STATS_WINDOW_MS = 60 * 60 * 1000;
+
 admin.openapi(getMappingDetail, async (c) => {
 	const { providerId, modelId } = c.req.valid("param");
 	const query = c.req.valid("query");
@@ -12308,6 +12312,8 @@ admin.openapi(getMappingDetail, async (c) => {
 					: undefined,
 			),
 		)
+		// Without a region, the region-less root describes the mapping.
+		.orderBy(sql`${tables.modelProviderMapping.region} is not null`)
 		.limit(1);
 
 	if (mappingRow.length === 0) {
@@ -12379,7 +12385,15 @@ admin.openapi(getMappingDetail, async (c) => {
 		.from(mph)
 		.where(
 			and(
-				eq(mph.modelProviderMappingId, m.id),
+				// Without a region the view covers the provider's whole model, as
+				// the history chart does.
+				region !== undefined
+					? eq(mph.modelProviderMappingId, m.id)
+					: and(
+							eq(mph.providerId, providerId),
+							eq(mph.modelId, modelId),
+							countMappingHistoryOnce(mph, mphTs),
+						),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
 			),
@@ -12388,6 +12402,42 @@ admin.openapi(getMappingDetail, async (c) => {
 	// The lifetime fallback counters blend every mode, so a narrowed view
 	// reports the window's sums only.
 	const hasWindowData = mode !== "total" || Number(aggRow?.logsCount ?? 0) > 0;
+	// The fallback is derived from the same source as the per-mapping counters
+	// (the last hour of credit traffic) instead of reading them, since inactive
+	// mappings keep stale ones. Without a region it spans every mapping of the
+	// provider and model.
+	const minuteHistory = tables.modelProviderMappingHistory;
+	const [lifetime] = hasWindowData
+		? [m]
+		: await db
+				.select({
+					logsCount: sql<number>`COALESCE(SUM(${minuteHistory.logsCount}), 0)::int`,
+					errorsCount: sql<number>`COALESCE(SUM(${minuteHistory.errorsCount}), 0)::int`,
+					clientErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.clientErrorsCount}), 0)::int`,
+					gatewayErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.gatewayErrorsCount}), 0)::int`,
+					upstreamErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.upstreamErrorsCount}), 0)::int`,
+					cachedCount: sql<number>`COALESCE(SUM(${minuteHistory.cachedCount}), 0)::int`,
+				})
+				.from(minuteHistory)
+				.where(
+					and(
+						region !== undefined
+							? eq(minuteHistory.modelProviderMappingId, m.id)
+							: and(
+									eq(minuteHistory.providerId, providerId),
+									eq(minuteHistory.modelId, modelId),
+									countMappingHistoryOnce(
+										minuteHistory,
+										minuteHistory.minuteTimestamp,
+									),
+								),
+						eq(minuteHistory.usedMode, "credits"),
+						gte(
+							minuteHistory.minuteTimestamp,
+							new Date(Date.now() - ROLLING_STATS_WINDOW_MS),
+						),
+					),
+				);
 
 	return c.json({
 		mapping: {
@@ -12408,19 +12458,21 @@ admin.openapi(getMappingDetail, async (c) => {
 			contextSize: m.contextSize,
 			maxOutput: m.maxOutput,
 			streaming: m.streaming,
-			logsCount: hasWindowData ? Number(aggRow?.logsCount ?? 0) : m.logsCount,
+			logsCount: hasWindowData
+				? Number(aggRow?.logsCount ?? 0)
+				: lifetime.logsCount,
 			errorsCount: hasWindowData
 				? Number(aggRow?.errorsCount ?? 0)
-				: m.errorsCount,
+				: lifetime.errorsCount,
 			clientErrorsCount: hasWindowData
 				? Number(aggRow?.clientErrorsCount ?? 0)
-				: m.clientErrorsCount,
+				: lifetime.clientErrorsCount,
 			gatewayErrorsCount: hasWindowData
 				? Number(aggRow?.gatewayErrorsCount ?? 0)
-				: m.gatewayErrorsCount,
+				: lifetime.gatewayErrorsCount,
 			upstreamErrorsCount: hasWindowData
 				? Number(aggRow?.upstreamErrorsCount ?? 0)
-				: m.upstreamErrorsCount,
+				: lifetime.upstreamErrorsCount,
 			completedCount: Number(aggRow?.completedCount ?? 0),
 			lengthLimitCount: Number(aggRow?.lengthLimitCount ?? 0),
 			contentFilterCount: Number(aggRow?.contentFilterCount ?? 0),
@@ -12429,7 +12481,7 @@ admin.openapi(getMappingDetail, async (c) => {
 			unknownFinishCount: Number(aggRow?.unknownFinishCount ?? 0),
 			cachedCount: hasWindowData
 				? Number(aggRow?.cachedCount ?? 0)
-				: m.cachedCount,
+				: lifetime.cachedCount,
 			avgTimeToFirstToken:
 				aggRow?.avgTtft !== undefined && aggRow?.avgTtft !== null
 					? Number(aggRow.avgTtft)
@@ -14096,16 +14148,17 @@ admin.openapi(getModelProviderMappings, async (c) => {
 				)
 				.where(
 					and(
-						// Page rows may include both the synthetic root mapping and its
-						// concrete regions. Totals use the root, which already contains
-						// all regional traffic, independently of which rows are rendered.
 						searchClause,
 						gte(mappingHistory.bucket, dateRange!.startDate),
 						lt(mappingHistory.bucket, dateRange!.endDateExclusive),
 						mode === "total"
 							? undefined
 							: eq(mappingHistory.table.usedMode, mode),
-						excludeRegionalMappingRows(mappingHistory.table),
+						// Totals count each request once, whichever rows are rendered.
+						countMappingHistoryOnce(
+							mappingHistory.table,
+							mappingHistory.bucket,
+						),
 					),
 				)
 		: Promise.resolve([

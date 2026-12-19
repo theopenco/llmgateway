@@ -52,6 +52,10 @@ export default async function LoungeLeaderboardPage() {
 
 			<MyLoungeRank />
 
+			{/* Cached (revalidate above) while the rank banner is live. */}
+			<p className="mb-3 text-center text-xs text-muted-foreground">
+				Rankings refresh every 5 minutes.
+			</p>
 			<LoungeLeaderboardList entries={entries} />
 		</main>
 	);

@@ -21,7 +21,7 @@ import {
 	db,
 	effectiveTtftTotals,
 	eq,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	getEffectiveDiscount,
 	getProviderMetricsFromHistory,
 	getRoutingScoreAdjustment,
@@ -1110,9 +1110,11 @@ adminRoutingAnalytics.openapi(getRoutingAnalytics, async (c) => {
 				and(
 					eq(modelProviderMappingHistoryHourly.modelId, model.id),
 					gte(modelProviderMappingHistoryHourly.hourTimestamp, windowStart),
-					// This view reports per provider, and the region-less root row
-					// already carries the provider's regional traffic.
-					excludeRegionalMappingRows(modelProviderMappingHistoryHourly),
+					// This view reports per provider; count each request once.
+					countMappingHistoryOnce(
+						modelProviderMappingHistoryHourly,
+						modelProviderMappingHistoryHourly.hourTimestamp,
+					),
 				),
 			),
 		db

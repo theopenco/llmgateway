@@ -22,6 +22,11 @@ import {
 import { logger } from "@llmgateway/logger";
 
 import type { RealtimeMappingMatch } from "./catalog.js";
+import type {
+	LivePriceSnapshot,
+	LiveUsage,
+	LiveUsageIncrement,
+} from "./live-pricing.js";
 import type { RealtimePreflightResult } from "./preflight.js";
 import type {
 	NormalizedRealtimeUsage,
@@ -467,6 +472,89 @@ export async function recordRealtimeTranscription(
 			outputCost: costs.outputCost.toNumber(),
 			cachedInputCost: 0,
 			audioInputCost: costs.audioInputCost.toNumber(),
+			audioOutputCost: 0,
+			imageInputCost: 0,
+		},
+	});
+}
+
+export interface RecordLiveUsageInput {
+	preflight: RealtimePreflightResult;
+	sessionId: string;
+	requestedModel: string;
+	/** Cumulative usage after this charge; its total forms the idempotency key. */
+	usage: LiveUsage;
+	increment: LiveUsageIncrement;
+	/** Discounted cost of the increment. */
+	totalCost: Decimal;
+	pricingSnapshot: LivePriceSnapshot;
+	discount: number;
+	/** "reported" for provider usage, "estimated" for an unreported tail. */
+	status: "reported" | "estimated";
+	source: string | null;
+	userAgent: string | undefined;
+}
+
+/**
+ * Durably persist one increase of a GPT-Live session's cumulative billable
+ * time BEFORE the usage event is forwarded to the caller. Idempotent on
+ * (realtimeSessionId, "live:<cumulative seconds>"), so a redelivered snapshot
+ * charges nothing. Throws on database failure; the caller fails closed.
+ */
+export async function recordLiveUsage(
+	input: RecordLiveUsageInput,
+): Promise<{ inserted: boolean }> {
+	const { preflight, increment } = input;
+	const airsideRoutingSnapshot = await getAirsideRoutingSnapshot(
+		preflight.match.mapping.providerId,
+		preflight.match.modelId,
+	);
+	const billedSeconds = increment.activeSeconds + increment.pausedSeconds;
+
+	return await insertRealtimeUsageRow({
+		preflight,
+		sessionId: input.sessionId,
+		usageKey: `live:${input.usage.seconds}`,
+		totalCost: input.totalCost,
+		discount: input.discount,
+		source: input.source,
+		userAgent: input.userAgent,
+		usage: {
+			seconds: input.usage.seconds,
+			activeSeconds: input.usage.activeSeconds,
+			pausedSeconds: input.usage.pausedSeconds,
+			billedActiveSeconds: increment.activeSeconds,
+			billedPausedSeconds: increment.pausedSeconds,
+		},
+		pricingSnapshot: input.pricingSnapshot,
+		status: input.status,
+		incrementResponseCount: false,
+		duplicateMessage: "Duplicate live usage event ignored",
+		row: {
+			requestId: `${input.sessionId}:live:${input.usage.seconds}`,
+			duration: billedSeconds * 1000,
+			requestedModel: input.requestedModel,
+			requestedProvider: preflight.match.mapping.providerId,
+			usedModel: `${preflight.match.mapping.providerId}/${preflight.match.modelId}`,
+			usedModelMapping: preflight.match.mapping.externalId,
+			usedProvider: preflight.match.mapping.providerId,
+			...airsideRoutingSnapshot,
+			responseSize: 0,
+			finishReason: "completed",
+			unifiedFinishReason: UnifiedFinishReason.COMPLETED,
+			promptTokens: "0",
+			completionTokens: "0",
+			totalTokens: "0",
+			cachedTokens: "0",
+			audioInputTokens: "0",
+			audioOutputTokens: "0",
+			imageInputTokens: "0",
+			hasError: false,
+			canceled: false,
+			inputCost: 0,
+			outputCost: 0,
+			cachedInputCost: 0,
+			audioInputCost: input.totalCost.toNumber(),
 			audioOutputCost: 0,
 			imageInputCost: 0,
 		},

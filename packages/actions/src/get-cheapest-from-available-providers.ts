@@ -287,7 +287,11 @@ export interface SessionProviderStore {
 	set: (providerId: string, region?: string) => Promise<void>;
 }
 
-/** Compare provider preference before comparing scores within a provider. */
+/**
+ * Compare provider preference before comparing scores within a provider.
+ * Routes meeting a request's performance targets rank next; without targets
+ * both flags are false and only the order applies.
+ */
 export function compareProviderOrder(
 	a: string,
 	b: string,
@@ -297,16 +301,21 @@ export function compareProviderOrder(
 ): number {
 	const aIndex = order?.indexOf(a) ?? -1;
 	const bIndex = order?.indexOf(b) ?? -1;
-	const difference =
+	return (
 		(aIndex < 0 ? (order?.length ?? 0) : aIndex) -
-		(bIndex < 0 ? (order?.length ?? 0) : bIndex);
-	return difference || Number(bMeetsTargets) - Number(aMeetsTargets);
+			(bIndex < 0 ? (order?.length ?? 0) : bIndex) ||
+		Number(bMeetsTargets) - Number(aMeetsTargets)
+	);
 }
 
 export interface ProviderSelectionOptions {
 	/** Preference among eligible providers; healthy session pins still win. */
 	providerOrder?: readonly string[];
 	metricsMap?: Map<string, ProviderMetrics>;
+	/**
+	 * Metrics keys of routes meeting the request's latency/throughput
+	 * preferences. Only set when the request opts in.
+	 */
 	preferredRoutes?: ReadonlySet<string>;
 	isStreaming?: boolean;
 	videoPricing?: VideoPricingContext;
@@ -834,18 +843,16 @@ export async function getCheapestFromAvailableProviders<
 ): Promise<ProviderSelectionResult<T> | null> {
 	const metricsMap = options?.metricsMap;
 	const providerOrder = options?.providerOrder;
-	const isPreferred = (provider: T) => {
-		if (!options?.preferredRoutes) {
-			return undefined;
+	const preferredRoutes = options?.preferredRoutes;
+	// A preferred route below the low-uptime fallback threshold gets no preference.
+	const isPreferred = (providerId: string, region?: string) => {
+		if (!preferredRoutes) {
+			return false;
 		}
-		const key = metricsKey(
-			modelWithPricing.id,
-			provider.providerId,
-			provider.region,
-		);
+		const key = metricsKey(modelWithPricing.id, providerId, region);
 		const uptime = metricsMap?.get(key)?.uptime;
 		return (
-			options.preferredRoutes.has(key) &&
+			preferredRoutes.has(key) &&
 			(uptime === undefined || uptime >= cfg.retry.lowUptimeFallbackThreshold)
 		);
 	};
@@ -932,7 +939,10 @@ export async function getCheapestFromAvailableProviders<
 	if (
 		!sessionSticky &&
 		!providerOrder?.length &&
-		!stableProviders.some(isPreferred) &&
+		!(
+			preferredRoutes &&
+			stableProviders.some((p) => isPreferred(p.providerId, p.region))
+		) &&
 		!encryptedReasoning &&
 		!isTestProcess() &&
 		randomFloat() < getExplorationRate(cfg)
@@ -983,17 +993,42 @@ export async function getCheapestFromAvailableProviders<
 		};
 	}
 
-	// Without metrics or effective weights the score falls back to price alone.
-	const totalWeight = getEffectiveScoringWeights(cfg, scoringFlags).total;
-	if (!metricsMap?.size || totalWeight <= 0) {
+	// If no metrics provided, fall back to price-only selection
+	if (!metricsMap || metricsMap.size === 0) {
 		const priceOnlyResult = selectByPriceOnly(
 			stableProviders,
 			modelWithPricing,
 			videoPricing,
 			cfg,
 			providerSelectionPrices,
-			isPreferred,
 			providerOrder,
+			isPreferred,
+		);
+		return sessionSticky
+			? await applySessionSticky(
+					priceOnlyResult,
+					stableProviders,
+					sessionStore,
+					cfg,
+					modelWithPricing,
+					metricsMap,
+				)
+			: priceOnlyResult;
+	}
+
+	// If the project zeroed out every scoring weight, the weighted-score path
+	// would divide by zero. Fall back to price-only selection (still honoring
+	// per-provider priority overrides and the priority-0 disable).
+	const totalWeight = getEffectiveScoringWeights(cfg, scoringFlags).total;
+	if (totalWeight <= 0) {
+		const priceOnlyResult = selectByPriceOnly(
+			stableProviders,
+			modelWithPricing,
+			videoPricing,
+			cfg,
+			providerSelectionPrices,
+			providerOrder,
+			isPreferred,
 		);
 		return sessionSticky
 			? await applySessionSticky(
@@ -1072,8 +1107,14 @@ export async function getCheapestFromAvailableProviders<
 			providerScore.provider.providerId,
 			bestProvider.provider.providerId,
 			providerOrder,
-			isPreferred(providerScore.provider),
-			isPreferred(bestProvider.provider),
+			isPreferred(
+				providerScore.provider.providerId,
+				providerScore.provider.region,
+			),
+			isPreferred(
+				bestProvider.provider.providerId,
+				bestProvider.provider.region,
+			),
 		);
 		if (
 			preference < 0 ||
@@ -1098,7 +1139,9 @@ export async function getCheapestFromAvailableProviders<
 				providerId: p.provider.providerId,
 				region: p.provider.region,
 				score: p.score.toDecimalPlaces(3).toNumber(),
-				meetsPerformanceTargets: isPreferred(p.provider),
+				...(isPreferred(p.provider.providerId, p.provider.region) && {
+					meetsPerformanceTargets: true,
+				}),
 				uptime: p.uptime,
 				latency: p.latency,
 				throughput: p.throughput,
@@ -1139,8 +1182,8 @@ function selectByPriceOnly<T extends AvailableModelProvider>(
 		string,
 		{ price: Decimal; routingPrice: Decimal; discount: Decimal }
 	>,
-	isPreferred: (provider: T) => boolean | undefined,
 	providerOrder?: readonly string[],
+	isPreferred: (providerId: string, region?: string) => boolean = () => false,
 ): ProviderSelectionResult<T> {
 	let cheapestProvider = stableProviders[0];
 	let lowestEffectivePrice: Decimal | null = null;
@@ -1185,8 +1228,8 @@ function selectByPriceOnly<T extends AvailableModelProvider>(
 			provider.providerId,
 			cheapestProvider.providerId,
 			providerOrder,
-			isPreferred(provider),
-			isPreferred(cheapestProvider),
+			isPreferred(provider.providerId, provider.region),
+			isPreferred(cheapestProvider.providerId, cheapestProvider.region),
 		);
 		if (
 			lowestEffectivePrice === null ||
@@ -1204,11 +1247,13 @@ function selectByPriceOnly<T extends AvailableModelProvider>(
 		selectionReason: providerOrder?.length
 			? "provider-order"
 			: "price-only-no-metrics",
-		providerScores: providerPrices.map((p, i) => ({
-			meetsPerformanceTargets: isPreferred(stableProviders[i]),
+		providerScores: providerPrices.map((p) => ({
 			providerId: p.providerId,
 			region: p.region,
 			score: 0,
+			...(isPreferred(p.providerId, p.region) && {
+				meetsPerformanceTargets: true,
+			}),
 			price: p.price.toNumber(),
 			priority: p.priority,
 			discount: p.discount?.toNumber(),

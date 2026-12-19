@@ -463,6 +463,47 @@ describe("chat request building", () => {
 		expect(body.stream).toBe(false);
 	});
 
+	test("maps the reasoning setting to reasoning_effort", () => {
+		const build = (reasoning: string) =>
+			buildChatRequest({
+				options: { prompt: basePrompt, reasoning },
+				modelId: "m",
+				stream: false,
+				specVersion: 4,
+			});
+
+		expect(build("high").body.reasoning_effort).toBe("high");
+		expect(build("max").body.reasoning_effort).toBe("max");
+		expect(build("none").body.reasoning_effort).toBe("none");
+		expect(build("none").warnings).toEqual([]);
+
+		const providerDefault = build("provider-default");
+		expect(providerDefault.body).not.toHaveProperty("reasoning_effort");
+		expect(providerDefault.warnings).toEqual([]);
+
+		const unsupported = build("extreme");
+		expect(unsupported.body).not.toHaveProperty("reasoning_effort");
+		expect(unsupported.warnings).toEqual([
+			{
+				type: "unsupported",
+				feature: "reasoning",
+				details: "Unsupported reasoning effort.",
+			},
+		]);
+
+		const explicit = buildChatRequest({
+			options: {
+				prompt: basePrompt,
+				reasoning: "low",
+				providerOptions: { llmgateway: { reasoning_effort: "max" } },
+			},
+			modelId: "m",
+			stream: false,
+			specVersion: 4,
+		});
+		expect(explicit.body.reasoning_effort).toBe("max");
+	});
+
 	test("maps the AI Gateway end-user to the logged safety identifier", () => {
 		const build = (providerOptions: Record<string, Record<string, unknown>>) =>
 			buildChatRequest({
@@ -531,7 +572,10 @@ describe("non-streaming response conversion", () => {
 				input: '{"a":1}',
 			},
 		]);
-		expect(result.finishReason).toBe("tool-calls");
+		expect(result.finishReason).toEqual({
+			unified: "tool-calls",
+			raw: "tool_calls",
+		});
 		expect(result.providerMetadata).toEqual({
 			llmgateway: {
 				cost: 0.002,
@@ -539,6 +583,35 @@ describe("non-streaming response conversion", () => {
 				usedProvider: "anthropic",
 			},
 			gateway: { cost: 0.002 },
+		});
+	});
+
+	test("shapes the finish reason for the spec version", () => {
+		const finishReason = (
+			finish_reason: string | undefined,
+			specVersion: 2 | 3 | 4,
+		) =>
+			convertChatToGenerateResult({
+				response: {
+					choices: [{ message: { content: "hi" }, finish_reason }],
+				},
+				specVersion,
+				warnings: [],
+			}).finishReason;
+
+		expect(finishReason("length", 2)).toBe("length");
+		expect(finishReason(undefined, 2)).toBe("unknown");
+		expect(finishReason("length", 3)).toEqual({
+			unified: "length",
+			raw: "length",
+		});
+		expect(finishReason("pause_turn", 4)).toEqual({
+			unified: "other",
+			raw: "pause_turn",
+		});
+		expect(finishReason(undefined, 4)).toEqual({
+			unified: "other",
+			raw: undefined,
 		});
 	});
 
@@ -667,8 +740,8 @@ describe("streaming conversion", () => {
 			"finish",
 		]);
 
-		const finish = parts.at(-1) as { finishReason: string; usage: unknown };
-		expect(finish.finishReason).toBe("stop");
+		const finish = parts.at(-1) as { finishReason: unknown; usage: unknown };
+		expect(finish.finishReason).toEqual({ unified: "stop", raw: "stop" });
 		expect(finish.usage).toEqual({
 			inputTokens: {
 				total: 3,

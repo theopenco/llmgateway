@@ -6,14 +6,11 @@ const fixture = vi.hoisted(() => ({
 	apiKey: "pk-fixture" as string | undefined,
 	user: { id: "fixture-user" } as { id: string } | null,
 }));
-vi.mock("next/headers", () => ({
-	cookies: async () => ({ get: () => undefined }),
-}));
 vi.mock("@/lib/getUser", () => ({
 	getUser: async () => fixture.user,
 }));
-vi.mock("@/lib/constants", () => ({
-	getPlaygroundKeyForRequest: () => fixture.apiKey,
+vi.mock("@/lib/playground-key", () => ({
+	resolvePlaygroundKey: async () => fixture.apiKey,
 }));
 vi.mock("@llmgateway/shared/gateway-url", () => ({
 	getGatewayApiBaseUrl: () => "https://gateway.test/v1",
@@ -53,7 +50,9 @@ describe("POST /api/decisions", () => {
 
 	it("rejects a missing playground key", async () => {
 		fixture.apiKey = undefined;
-		const response = await POST(request({}));
+		const response = await POST(
+			request({ model: "m", input: "hello", questions }),
+		);
 		expect(response.status).toBe(400);
 		expect(await response.json()).toEqual({ error: "Missing API key" });
 	});

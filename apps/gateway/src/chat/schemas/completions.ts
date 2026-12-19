@@ -1,20 +1,9 @@
 import { z } from "@hono/zod-openapi";
 
-const positiveTarget = z.number().finite().positive();
-export const performanceTargetSchema = z.union([
-	positiveTarget,
-	z
-		.strictObject({
-			p10: positiveTarget.optional(),
-			p25: positiveTarget.optional(),
-			p50: positiveTarget.optional(),
-			p75: positiveTarget.optional(),
-			p90: positiveTarget.optional(),
-			p95: positiveTarget.optional(),
-			p99: positiveTarget.optional(),
-		})
-		.refine((target) => Object.keys(target).length > 0),
-]);
+export const MAX_CHAT_MODELS = 3;
+export const chatModelId = z.string().trim().min(1).max(256);
+
+export const performanceTargetSchema = z.number().finite().positive();
 
 export const maxPriceSchema = z
 	.strictObject({
@@ -53,6 +42,10 @@ export const imageMarkupSchema = z.object({ image_url: z.string().min(1) });
 export const completionsRequestSchema = z.object({
 	model: z.string().openapi({
 		example: "gpt-5",
+	}),
+	models: z.array(chatModelId).min(1).max(MAX_CHAT_MODELS).optional().openapi({
+		description:
+			"Opt-in ordered model fallback. Up to three distinct model IDs, counting model, which goes first when set. Each model uses normal provider routing; the next model is tried only after a timeout, connection error or upstream 5xx outage before any output. Requires messages; cannot be combined with prompt or web search.",
 	}),
 	messages: z.array(
 		z.object({
@@ -590,18 +583,18 @@ export const completionsRequestSchema = z.object({
 		}),
 	max_price: maxPriceSchema.optional().openapi({
 		description:
-			"Hard ceilings in USD per input or output token, before discounts. Unknown or variable rates are ineligible, including on pinned routes and retries.",
+			"Opt-in hard ceiling in USD per token (not per million) for input and/or output, checked against catalogue rates before discounts. Routes with unknown or variable rates, or rates above the ceiling, are skipped, including provider pins and retries. Returns 400 when no eligible route fits. Bypasses the response cache.",
 		example: { input: 0.000001, output: 0.000005 },
 	}),
 	preferred_max_latency: performanceTargetSchema.optional().openapi({
 		description:
-			"Prefer providers whose observed time to first token is at most this many seconds. A number targets the median. A p90 limit of 2 means at least 90% of observed first tokens arrived within two seconds. Not a timeout.",
-		example: { p90: 2 },
+			"Opt-in preference, in seconds: favor providers whose recent average time to first token is at most this value. Other providers stay available for routing and fallback. Not a timeout. Not available on coding plans.",
+		example: 2,
 	}),
 	preferred_min_throughput: performanceTargetSchema.optional().openapi({
 		description:
-			"Prefer providers generating at least this many output tokens per second. A number targets the median. A p90 threshold compares the 90th percentile in ascending speed order (fast end); use p10 for the slow end. Slower providers remain eligible.",
-		example: { p50: 40 },
+			"Opt-in preference, in output tokens per second: favor providers whose recent average throughput is at least this value. Other providers stay available for routing and fallback. Not available on coding plans.",
+		example: 40,
 	}),
 	routing: z
 		.enum(["auto", "price", "throughput", "latency"])

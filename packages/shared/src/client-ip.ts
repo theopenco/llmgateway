@@ -173,6 +173,29 @@ export function ipMatchesCidr(clientIp: string, cidr: string): boolean {
 export function anyCidrMatches(clientIp: string, cidrs: string[]): boolean {
 	return cidrs.some((cidr) => ipMatchesCidr(clientIp, cidr));
 }
+
+/**
+ * What a per-IP limit should count against. An IPv6 subscriber is handed at
+ * least a /64 and can rotate through its addresses at will, so IPv6 buckets on
+ * the /64 prefix; IPv4 (including IPv4-mapped IPv6) buckets on the address.
+ * Input that is not an IP address is returned trimmed and lowercased.
+ */
+export function getIpRateLimitBucket(ip: string): string {
+	try {
+		const addr = normalize(ipaddr.parse(ip.trim()));
+		if (addr.kind() === "ipv4") {
+			return addr.toString();
+		}
+		const prefix = (addr as ipaddr.IPv6).parts
+			.slice(0, 4)
+			.map((part) => part.toString(16))
+			.join(":");
+		return `${prefix}::/64`;
+	} catch {
+		return ip.trim().toLowerCase();
+	}
+}
+
 export function isIpAllowedByIamRule(
 	ruleType: "allow_ip_cidrs" | "deny_ip_cidrs",
 	ipCidrs: string[] | undefined,

@@ -64,6 +64,7 @@ function makeMapping(
 		jsonOutputSchema: null,
 		webSearch: null,
 		realtime: null,
+		realtimeProtocol: null,
 		realtimeTranscription: null,
 		realtimeTranscriptionTurnDetection: null,
 		speechGenerations: null,

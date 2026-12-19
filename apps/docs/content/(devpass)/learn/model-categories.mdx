@@ -75,7 +75,7 @@ DevPass plans always use the gateway's [smart routing](/features/routing): reque
 
 Both `auto` and `price` routing account for cached input costs using your project's recent model usage once enough history exists, and assume **90% cached input and a 2% output:input ratio** before then, including when choosing a provider for a short opening session prompt. This helps sessions that repeatedly reuse context choose providers with lower expected token costs. See [how routing learns your token mix](/features/routing#smart-routing-algorithm) for the sample requirements, defaults, and override behavior.
 
-Chat requests can set a [per-token price ceiling](/features/routing#price-ceilings-and-performance-targets) with `max_price`. This never relaxes the prompt-cache requirement. `preferred_max_latency` and `preferred_min_throughput` return `400` on DevPass.
+Chat requests can set a [per-token price ceiling](/features/routing#price-ceilings-and-performance-targets) with `max_price`. It never relaxes the prompt-cache requirement. `preferred_max_latency` and `preferred_min_throughput` return `400` on DevPass.
 
 <Callout type="warn">
 	**Provider pinning is not available on DevPass.** Provider-prefixed model ids

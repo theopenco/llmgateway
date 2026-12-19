@@ -1,8 +1,7 @@
 import { generateText } from "ai";
-import { cookies } from "next/headers";
 
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
+import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
@@ -106,9 +105,7 @@ export async function POST(req: Request) {
 	}
 
 	const headerApiKey = req.headers.get("x-llmgateway-key")?.trim() || undefined;
-	const cookieStore = await cookies();
-	const cookieApiKey = getPlaygroundKeyForRequest(cookieStore)?.trim();
-	const apiKey = headerApiKey || cookieApiKey;
+	const apiKey = headerApiKey || (await resolvePlaygroundKey(req));
 
 	if (!apiKey) {
 		return badRequest("Missing API key");

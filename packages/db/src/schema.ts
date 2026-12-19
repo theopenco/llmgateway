@@ -2785,6 +2785,7 @@ export interface RoutingMetadataBase {
 		providerId: string;
 		region?: string;
 		score: number;
+		meetsPerformanceTargets?: boolean;
 		uptime?: number;
 		latency?: number;
 		throughput?: number;
@@ -8280,6 +8281,7 @@ export const orgLimitHitDaily = snakeCase.table(
 				"spend_cap_monthly",
 				"topup_velocity",
 				"concurrency",
+				"inflight_spend",
 			],
 		}).notNull(),
 		// PATH_RATE_LIMITS key for rpm hits; "" for the other limit types

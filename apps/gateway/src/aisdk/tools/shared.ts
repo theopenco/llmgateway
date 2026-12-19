@@ -5,11 +5,9 @@ import type { Annotation } from "@/chat/tools/types.js";
 
 /**
  * Maps a chat-completions `finish_reason` onto the spec's finish reason.
- * `unknown` is the spec's own fallback for a provider that reported nothing.
+ * `unknown` is the v2 fallback for a provider that reported nothing.
  */
-export function mapFinishReason(
-	finishReason: string | null | undefined,
-): string {
+function mapFinishReason(finishReason: string | null | undefined): string {
 	switch (finishReason) {
 		case "stop":
 			return "stop";
@@ -25,6 +23,24 @@ export function mapFinishReason(
 		default:
 			return "unknown";
 	}
+}
+
+/**
+ * v2 reports the finish reason as a string; v3 and v4 as `{ unified, raw }`,
+ * where `other` replaces `unknown`.
+ */
+export function buildFinishReason(
+	specVersion: SpecVersion,
+	finishReason: string | null | undefined,
+): string | { unified: string; raw: string | undefined } {
+	const unified = mapFinishReason(finishReason);
+	if (specVersion === 2) {
+		return unified;
+	}
+	return {
+		unified: unified === "unknown" ? "other" : unified,
+		raw: finishReason ?? undefined,
+	};
 }
 
 export interface ChatUsage {

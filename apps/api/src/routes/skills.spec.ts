@@ -31,7 +31,7 @@ test.each([true, false])(
 					id: "chatcmpl-skill",
 					object: "chat.completion",
 					created: 1,
-					model: "openai/gpt-5-mini",
+					model: "openai/gpt-6.1-terra",
 					choices: [
 						{
 							index: 0,

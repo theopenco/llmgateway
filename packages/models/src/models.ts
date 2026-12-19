@@ -385,6 +385,12 @@ export interface ProviderModelMapping {
 	 */
 	inputTextItemPrice?: Price;
 	/**
+	 * Price per hour of standby time in USD, for realtime mappings billed on
+	 * session duration with a cheaper rate while inference is paused (OpenAI
+	 * GPT-Live). Active time bills at inputAudioHourPrice.
+	 */
+	standbyAudioHourPrice?: Price;
+	/**
 	 * Price per image output token in USD (for models with separate text/image output pricing)
 	 */
 	imageOutputPrice?: Price;
@@ -960,6 +966,13 @@ export interface ProviderModelMapping {
 	 * cachedImageInputPrice for image input).
 	 */
 	realtime?: boolean;
+	/**
+	 * Wire protocol of a realtime mapping. "live" is OpenAI's Live API, served
+	 * by the gateway's /v1/live/sessions WebSocket instead of /v1/realtime and
+	 * billed on session duration (inputAudioHourPrice active,
+	 * standbyAudioHourPrice paused). Unset means the /v1/realtime protocol.
+	 */
+	realtimeProtocol?: "live";
 	/**
 	 * Whether this mapping can transcribe input audio for realtime sessions.
 	 * When true, the gateway's /v1/realtime proxy allows this mapping as the

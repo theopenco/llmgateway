@@ -1604,8 +1604,9 @@ mockOpenAIServer.post("/v1beta/decisions", async (c) => {
 		},
 		usage: {
 			total_input_tokens: 1234,
-			total_output_tokens: 0,
-			total_tokens: 1234,
+			total_output_tokens: 12,
+			total_thought_tokens: 30,
+			total_tokens: 1276,
 		},
 	});
 });
@@ -2010,6 +2011,13 @@ mockOpenAIServer.post(
 					url: `${origin}/mock-dashscope-audio.wav${text === "TRIGGER_DELAYED_AUDIO" ? "?delay=1" : ""}`,
 				},
 				finish_reason: "stop",
+			},
+			// DashScope counts each CJK character as two billable characters.
+			usage: {
+				characters: [...text].reduce(
+					(count, char) => count + (/\p{Script=Han}/u.test(char) ? 2 : 1),
+					0,
+				),
 			},
 			request_id: "mock-dashscope-request-id",
 		});

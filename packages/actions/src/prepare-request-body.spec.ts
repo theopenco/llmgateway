@@ -3716,6 +3716,8 @@ describe("prepareRequestBody - Alibaba thinking", () => {
 describe("prepareRequestBody - MiniMax thinking", () => {
 	async function prepare(options: {
 		model: string;
+		messages?: Parameters<typeof prepareRequestBody>[4];
+		maxTokens?: number;
 		reasoningEffort?:
 			"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	}) {
@@ -3724,10 +3726,10 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 			options.model,
 			null,
 			options.model,
-			[{ role: "user", content: "Hello!" }],
+			options.messages ?? [{ role: "user", content: "Hello!" }],
 			false, // stream
 			undefined, // temperature
-			undefined, // max_tokens
+			options.maxTokens,
 			undefined, // top_p
 			undefined, // frequency_penalty
 			undefined, // presence_penalty
@@ -3790,17 +3792,68 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 		expect(requestBody.thinking).toBeUndefined();
 	});
 
-	test.each(["none", "minimal"] as const)(
-		"collapses %s onto the lowest declared tier on always-on effort models",
-		async (reasoningEffort) => {
-			const requestBody = await prepare({
-				model: "minimax-m3.1-flash",
-				reasoningEffort,
-			});
+	test.each([
+		["minimax-m3.1-flash", "none"],
+		["minimax-m3.1-flash", "minimal"],
+		["minimax-m4", "none"],
+		["minimax-m4", "minimal"],
+	] as const)(
+		"%s collapses %s onto the lowest declared tier on always-on effort models",
+		async (model, reasoningEffort) => {
+			const requestBody = await prepare({ model, reasoningEffort });
 			expect(requestBody.reasoning_effort).toBe("low");
 			expect(requestBody.thinking).toBeUndefined();
 		},
 	);
+	test.each(["low", "medium", "high", "xhigh", "max"] as const)(
+		"forwards M4 effort %s",
+		async (reasoningEffort) => {
+			const body = await prepare({ model: "minimax-m4", reasoningEffort });
+			expect(body.reasoning_effort).toBe(reasoningEffort);
+			expect(body.thinking).toBeUndefined();
+		},
+	);
+
+	test("keeps max_tokens and reasoning_split for M3.1 Flash", async () => {
+		const body = await prepare({ model: "minimax-m3.1-flash", maxTokens: 123 });
+		expect(body.max_tokens).toBe(123);
+		expect(body.max_completion_tokens).toBeUndefined();
+		expect(body.extra_body).toEqual({ reasoning_split: true });
+	});
+
+	test("uses M4's completion limit and keeps its adaptive default", async () => {
+		const body = await prepare({ model: "minimax-m4", maxTokens: 123 });
+		expect(body.max_completion_tokens).toBe(123);
+		expect(body.max_tokens).toBeUndefined();
+		expect(body.reasoning_effort).toBeUndefined();
+		expect(body.extra_body).toBeUndefined();
+	});
+
+	test("replays M4 tool reasoning only when it was returned", async () => {
+		const toolCall = {
+			id: "test-call",
+			type: "function" as const,
+			function: { name: "get_weather", arguments: "{}" },
+		};
+		const assistant = {
+			role: "assistant" as const,
+			content: "",
+			tool_calls: [toolCall],
+		};
+		const body = await prepare({
+			model: "minimax-m4",
+			messages: [
+				{ ...assistant, reasoning: "Check the forecast." },
+				{ ...assistant, reasoning: "Fallback", reasoning_content: "Original" },
+				assistant,
+			],
+		});
+		expect(body.messages).toEqual([
+			{ ...assistant, reasoning_content: "Check the forecast." },
+			{ ...assistant, reasoning_content: "Original" },
+			assistant,
+		]);
+	});
 });
 
 describe("prepareRequestBody - Xiaomi thinking", () => {
@@ -11731,6 +11784,13 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		model: string,
 		useResponsesApi = false,
 		stream = false,
+		tool: Omit<typeof strictTool, "function"> & {
+			function: Omit<typeof strictTool.function, "strict"> & {
+				strict?: boolean;
+			};
+		} = strictTool,
+		keepUnsetToolStrict = false,
+		resolvedProviderMapping?: Parameters<typeof prepareRequestBody>[36],
 	) {
 		return (await prepareRequestBody(
 			provider,
@@ -11745,7 +11805,7 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			undefined,
-			[strictTool],
+			[tool],
 			undefined,
 			undefined,
 			false,
@@ -11759,6 +11819,23 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			useResponsesApi,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			resolvedProviderMapping,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			keepUnsetToolStrict,
 		)) as unknown as Record<string, any>;
 	}
 
@@ -11784,6 +11861,52 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		expect(body.tools[0]).toMatchObject({ name: "get_weather", strict: true });
 		expect(body.tools[0]).not.toHaveProperty("allowed_callers");
 		expect(body.tools[0]).not.toHaveProperty("eager_input_streaming");
+	});
+
+	const { strict: _strict, ...unsetStrictFunction } = strictTool.function;
+	const unsetStrictTool = { ...strictTool, function: unsetStrictFunction };
+
+	test.each(["openai", "azure"] as const)(
+		"%s Responses API sends strict false when a chat tool omits it",
+		async (provider) => {
+			const body = await prepare(
+				provider,
+				"gpt-5",
+				true,
+				false,
+				unsetStrictTool,
+			);
+			expect(body.tools[0].strict).toBe(false);
+		},
+	);
+
+	test("OpenAI Responses API leaves strict unset for /v1/responses callers", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			true,
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
+	});
+
+	test("a carrier on the OpenAI Responses transport leaves strict unset", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			false,
+			{
+				providerId: "deepseek",
+				externalId: "gpt-5",
+				apiFormat: "openai-responses",
+			} as Parameters<typeof prepareRequestBody>[36],
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
 	});
 
 	test("Bedrock Converse turns eager_input_streaming into the fine-grained tool streaming beta", async () => {
@@ -12293,6 +12416,7 @@ describe("prepareRequestBody - stop and seed forwarding", () => {
 			undefined, // parallel_tool_calls
 			undefined, // webSearchFormat
 			undefined, // forwardCacheControl
+			undefined, // keepUnsetToolStrict
 			opts.stop,
 			opts.seed,
 		)) as Record<string, any>;
