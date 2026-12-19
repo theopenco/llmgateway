@@ -30,6 +30,8 @@ The graph is evaluated on every request. Once it resolves to a model, the reques
 
 A route is a JSON document with an `entry` node id and a list of nodes. Evaluation starts at `entry` and follows branches until it reaches a `model` node (route the request) or an `end` node (reject the request with a `400`).
 
+A route holds up to 100 nodes and must be acyclic; a single evaluation can pass through all of them.
+
 ```json
 {
 	"entry": "tier",
