@@ -533,6 +533,9 @@ export async function processAutoTopUp(): Promise<void> {
 			.where(
 				and(
 					eq(organization.autoTopUpEnabled, true),
+					// Deleted and inactive orgs keep their settings but must never be
+					// charged.
+					eq(organization.status, "active"),
 					// An organization flagged as high risk cannot buy credits manually, so
 					// it must not keep charging a card automatically either.
 					eq(organization.riskFlagged, false),
@@ -784,6 +787,7 @@ export async function processAutoTopUp(): Promise<void> {
 					!freshOrg ||
 					!freshOrg.autoTopUpEnabled ||
 					freshOrg.riskFlagged ||
+					freshOrg.status !== "active" ||
 					(freshOrg.kind === "devpass" && !freshOrg.devPlanPaygEnabled) ||
 					Number(freshOrg.credits || 0) >=
 						Number(freshOrg.autoTopUpThreshold ?? 10)
