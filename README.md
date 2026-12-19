@@ -14,12 +14,12 @@
   <a href="https://llmgateway.io">Website</a> ·
   <a href="https://docs.llmgateway.io">Docs</a> ·
   <a href="https://llmgateway.io/models">Models</a> ·
-  <a href="https://discord.gg/llmgateway">Discord</a>
+  <a href="https://llmgateway.io/discord">Discord</a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-0d9488"></a>
-  <a href="https://discord.gg/llmgateway"><img alt="Discord" src="https://img.shields.io/badge/chat-Discord-7c3aed"></a>
+  <a href="https://llmgateway.io/discord"><img alt="Discord" src="https://img.shields.io/badge/chat-Discord-7c3aed"></a>
   <a href="CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-4d7c0f"></a>
 </p>
 

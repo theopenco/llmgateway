@@ -14,7 +14,7 @@ By taking part you agree to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 | Fix the docs                | Edit `apps/docs/content` and open a pull request                                                          |
 | List your inference service | Register on [Airside](https://airside.llmgateway.io); we do not accept pull requests that add providers   |
 | Report a vulnerability      | Follow [SECURITY.md](SECURITY.md); never open a public issue                                              |
-| Ask a question              | Join [Discord](https://discord.gg/llmgateway) or read the [docs](https://docs.llmgateway.io)              |
+| Ask a question              | Join [Discord](https://llmgateway.io/discord) or read the [docs](https://docs.llmgateway.io)              |
 
 For anything larger than a small fix, open an issue first so we can agree on the approach before you write code.
 
