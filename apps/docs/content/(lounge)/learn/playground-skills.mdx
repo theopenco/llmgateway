@@ -1,0 +1,47 @@
+---
+title: Skills
+description: Write, generate, or import reusable instructions and select them in a Lounge chat.
+icon: ScrollText
+---
+
+import { ThemedImage } from "@/components/themed-image";
+
+Use [Skills](https://lounge.llmgateway.io/skills) to save a task you repeat, such as turning a list of changes into release notes. Choose the skill in a chat instead of pasting the instructions each time.
+
+<ThemedImage
+	alt="A saved release-notes skill with Markdown instructions in the rendered view"
+	basePath="/learn/playground-skills"
+	width={1440}
+	height={900}
+/>
+
+## Create a skill
+
+Open **New Skill** and choose how to start:
+
+| Option               | What to do                                                                                                                      |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| **Write skill**      | Enter a name, an optional description, and Markdown instructions. Choose **Create**.                                            |
+| **Generate with AI** | Describe the task. Lounge generates and saves the skill. Open **Edit** to review and refine it.                                 |
+| **Upload a skill**   | Select a `.md` file up to 50 MB. Include a name in YAML frontmatter, then review the imported fields before creating the skill. |
+
+Names can be up to 100 characters and descriptions up to 2,000. For example, save this as `release-notes.md`:
+
+```md
+---
+name: release-notes
+description: Turn a list of changes into an update for customers.
+---
+
+Start with what the reader can do now. Give one example and link to the guide.
+```
+
+## Use it in chat
+
+In the [chat composer](/learn/playground), type `@` and the start of the skill name, then select it. Check the skill above the message before sending. You can add more than one. **Remove skill** takes it off the prompt without deleting it.
+
+## Change or delete a skill
+
+Open the skill in **Skills**. Switch between **Rendered view** and **Raw view** to check the formatting and Markdown. Select **Edit** to update it or **Delete skill** to remove it permanently.
+
+For instructions that should apply automatically to a group of chats, use a [project](/learn/playground-projects).

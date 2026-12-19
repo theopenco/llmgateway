@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { db, eq, tables } from "@llmgateway/db";
 
+import { watchCreditChanges } from "./lib/credit-changes.js";
 import { stripeRoutes } from "./stripe.js";
 import { deleteAll } from "./testing.js";
 
@@ -182,7 +183,13 @@ describe("credit top-up via Stripe Checkout", () => {
 	});
 
 	test("credits the organization and reports the top-up to Discord", async () => {
-		await deliver(checkoutSessionCompletedEvent());
+		const watch = await watchCreditChanges(ORG_ID, AbortSignal.timeout(3000));
+		try {
+			await deliver(checkoutSessionCompletedEvent());
+			expect(await watch.changed).toBe(true);
+		} finally {
+			watch.close();
+		}
 
 		const org = await db.query.organization.findFirst({
 			where: { id: { eq: ORG_ID } },

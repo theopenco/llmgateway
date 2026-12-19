@@ -643,3 +643,45 @@ describe("tearDownSoleMemberOrganizations", () => {
 		expect(cancelledIds).not.toContain("sub_second");
 	});
 });
+
+describe("legal hold", () => {
+	let token: string;
+	const DAY_MS = 86_400_000;
+
+	beforeEach(async () => {
+		token = await createTestUser();
+		stripeMock.subscriptions.cancel.mockReset();
+		stripeMock.subscriptions.cancel.mockResolvedValue({ status: "canceled" });
+	});
+
+	afterEach(async () => {
+		await deleteAll();
+	});
+
+	test("refuses account deletion while an organization is on legal hold", async () => {
+		await seedOrg({
+			kind: "default",
+			legalHoldUntil: new Date(Date.now() + DAY_MS),
+		});
+		await addSecondMember();
+
+		const res = await deleteAccount(token);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("cannot be deleted");
+
+		const user = await db.query.user.findFirst({
+			where: { id: { eq: USER_ID } },
+		});
+		expect(user).toBeDefined();
+		expect(stripeMock.subscriptions.cancel).not.toHaveBeenCalled();
+	});
+
+	test("allows account deletion once the hold lapsed", async () => {
+		await seedOrg({
+			kind: "default",
+			legalHoldUntil: new Date(Date.now() - DAY_MS),
+		});
+
+		expect((await deleteAccount(token)).status).toBe(200);
+	});
+});

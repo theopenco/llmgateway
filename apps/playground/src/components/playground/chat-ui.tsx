@@ -113,9 +113,9 @@ import { useOrganization } from "@/hooks/useOrganization";
 import { useSkills, type Skill } from "@/hooks/useSkills";
 import { useAppConfig } from "@/lib/config";
 import {
-	heroSuggestionGroups,
-	sampleSuggestions,
+	getRandomHeroSuggestionGroups,
 	type HeroSuggestionGroup,
+	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
 import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
@@ -302,6 +302,7 @@ interface ChatUIProps {
 	ocrPending?: boolean;
 	isLoading?: boolean;
 	turnPending: boolean;
+	retrySave?: (() => void) | null;
 	error?: string | null;
 	interrupted?: boolean;
 	finishReason?: string | null;
@@ -312,18 +313,7 @@ interface ChatUIProps {
 	activeSkills?: Skill[];
 	onSelectSkill?: (skill: Skill) => void;
 	onRemoveSkill?: (skillId: string) => void;
-}
-
-function getRandomHeroSuggestionGroups(): Record<
-	HeroSuggestionGroup,
-	readonly string[]
-> {
-	return {
-		Create: sampleSuggestions(heroSuggestionGroups.Create, 5),
-		Explore: sampleSuggestions(heroSuggestionGroups.Explore, 5),
-		Code: sampleSuggestions(heroSuggestionGroups.Code, 5),
-		"Image gen": sampleSuggestions(heroSuggestionGroups["Image gen"], 5),
-	};
+	heroSuggestions?: HeroSuggestions;
 }
 
 // js-combine-iterations: Extract message parts in a single pass instead of multiple filter() calls
@@ -495,6 +485,14 @@ function MessageMetadataPopover({
 		["Output tokens", formatTokenCount(usage?.outputTokens)],
 		["Used model", metadata.usedModel ?? "-"],
 	] as const;
+	// Which model answered and what it cost, readable without opening the
+	// popover.
+	const summary = [
+		metadata.usedModel?.split("/").pop(),
+		usage?.totalCost === undefined ? undefined : formatCost(usage.totalCost),
+	]
+		.filter(Boolean)
+		.join(" · ");
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
@@ -502,13 +500,22 @@ function MessageMetadataPopover({
 				<TooltipTrigger asChild>
 					<PopoverTrigger asChild>
 						<Button
-							aria-label="Show response metadata"
-							className="relative size-9 p-1.5 text-muted-foreground hover:text-foreground"
+							aria-label={
+								summary
+									? `Show response metadata: ${summary}`
+									: "Show response metadata"
+							}
+							className="relative h-9 min-w-9 gap-1.5 p-1.5 text-muted-foreground hover:text-foreground"
 							size="sm"
 							type="button"
 							variant="ghost"
 						>
-							<Info className="size-3" />
+							<Info aria-hidden className="size-3" />
+							{summary ? (
+								<span className="max-w-48 truncate text-xs font-normal">
+									{summary}
+								</span>
+							) : null}
 						</Button>
 					</PopoverTrigger>
 				</TooltipTrigger>
@@ -921,7 +928,10 @@ const UserMessage = memo(
 						) : (
 							<>
 								{textParts.map((t, idx) => (
-									<div key={idx}>{t}</div>
+									// Keeps pasted code and line breaks as typed.
+									<div key={idx} className="whitespace-pre-wrap break-words">
+										{t}
+									</div>
 								))}
 							</>
 						)}
@@ -1181,6 +1191,7 @@ export const ChatUI = ({
 	ocrPending = false,
 	isLoading = false,
 	turnPending,
+	retrySave,
 	error = null,
 	interrupted = false,
 	finishReason = null,
@@ -1191,6 +1202,7 @@ export const ChatUI = ({
 	activeSkills = [],
 	onSelectSkill,
 	onRemoveSkill,
+	heroSuggestions: initialHeroSuggestions,
 }: ChatUIProps) => {
 	// Which size/quality controls a model exposes lives in getModelImageConfig,
 	// shared with the image playground so both surfaces offer the same options.
@@ -1220,11 +1232,8 @@ export const ChatUI = ({
 	) : null;
 
 	const [activeGroup, setActiveGroup] = useState<HeroSuggestionGroup>("Create");
-	const [randomizedHeroSuggestionGroups, setRandomizedHeroSuggestionGroups] =
-		useState<Record<HeroSuggestionGroup, readonly string[]> | null>(null);
-	useEffect(
-		() => setRandomizedHeroSuggestionGroups(getRandomHeroSuggestionGroups()),
-		[],
+	const [heroSuggestions] = useState(
+		() => initialHeroSuggestions ?? getRandomHeroSuggestionGroups(),
 	);
 	// Warm the lazily loaded markdown stack after hydration so the first
 	// assistant message renders without waiting for its chunk.
@@ -1347,7 +1356,8 @@ export const ChatUI = ({
 	// Centralized busy/active gates: isBusy blocks new submissions; isActive
 	// governs the Stop button which should only show while a request is in flight.
 	const isActive = status === "streaming" || status === "submitted";
-	const isBusy = isLoading || turnPending || isActive || ocrPending;
+	const isBusy =
+		isLoading || turnPending || isActive || ocrPending || !!retrySave;
 	const canEditUserMessages =
 		!isBusy && !isTemporaryChat && !!onEditUserMessage;
 
@@ -1666,39 +1676,37 @@ export const ChatUI = ({
 										))}
 									</div>
 								) : null}
-								<AnimatePresence mode="wait">
-									{randomizedHeroSuggestionGroups ? (
-										<motion.div
-											key={activeSuggestionGroup}
-											initial={{ opacity: 0 }}
-											animate={{ opacity: 1 }}
-											exit={{ opacity: 0 }}
-											transition={{ duration: 0.07, ease: "easeOut" }}
-											className="space-y-2"
-										>
-											{randomizedHeroSuggestionGroups[
-												activeSuggestionGroup
-											].map((s, index) => (
-												<motion.button
-													key={s}
-													type="button"
-													initial={{ opacity: 0, y: -6 }}
-													animate={{ opacity: 1, y: 0 }}
-													transition={{
-														duration: 0.12,
-														delay: index * 0.025,
-														ease: "easeOut",
-													}}
-													onClick={() => {
-														void handlePromptSubmit(s);
-													}}
-													className="w-full rounded-md border px-4 py-3 text-left text-sm hover:bg-muted/60"
-												>
-													{s}
-												</motion.button>
-											))}
-										</motion.div>
-									) : null}
+								<AnimatePresence mode="wait" initial={false}>
+									<motion.div
+										key={activeSuggestionGroup}
+										role="group"
+										aria-label="Prompt suggestions"
+										initial={{ opacity: 0 }}
+										animate={{ opacity: 1 }}
+										exit={{ opacity: 0 }}
+										transition={{ duration: 0.07, ease: "easeOut" }}
+										className="space-y-2"
+									>
+										{heroSuggestions[activeSuggestionGroup].map((s, index) => (
+											<motion.button
+												key={s}
+												type="button"
+												initial={{ opacity: 0, y: -6 }}
+												animate={{ opacity: 1, y: 0 }}
+												transition={{
+													duration: 0.12,
+													delay: index * 0.025,
+													ease: "easeOut",
+												}}
+												onClick={() => {
+													void handlePromptSubmit(s);
+												}}
+												className="w-full rounded-md border px-4 py-3 text-left text-sm hover:bg-muted/60"
+											>
+												{s}
+											</motion.button>
+										))}
+									</motion.div>
 								</AnimatePresence>
 							</motion.div>
 						)}
@@ -1746,7 +1754,7 @@ export const ChatUI = ({
 											: undefined
 									}
 									isForkingChat={isForkingChat}
-									onToolApproval={onToolApproval}
+									onToolApproval={retrySave ? undefined : onToolApproval}
 								/>
 							) : (
 								<VirtualUserMessageItem
@@ -1793,10 +1801,12 @@ export const ChatUI = ({
 						<span>
 							{interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error}
 						</span>
-						{interrupted && (
+						{/* Regenerate resends through chat completions, which an OCR
+						    request never went through. */}
+						{(interrupted || !isOcr) && (
 							<button
 								type="button"
-								className="ml-auto font-medium underline"
+								className="ml-auto shrink-0 font-medium underline"
 								disabled={isBusy}
 								onClick={() => regenerate()}
 							>
@@ -1826,6 +1836,22 @@ export const ChatUI = ({
 				}
 				transition={{ duration: 0.18, ease: "easeOut" }}
 			>
+				{retrySave && (
+					<div
+						role="alert"
+						className="mb-2 flex items-center gap-2 rounded-md border bg-muted px-3 py-2 text-sm"
+					>
+						<AlertTriangle className="size-4 shrink-0" />
+						<span>Reply not saved. Keep this tab open.</span>
+						<button
+							type="button"
+							className="ml-auto shrink-0 font-medium underline"
+							onClick={retrySave}
+						>
+							Retry save
+						</button>
+					</div>
+				)}
 				<PromptInput
 					key={`prompt-input-${supportsImages ? "img" : ""}${supportsAudio ? "aud" : ""}${supportsDocuments ? "doc" : ""}`}
 					className={
@@ -2228,7 +2254,11 @@ export const ChatUI = ({
 								/>
 							) : (
 								<PromptInputSubmit
-									status={turnPending || ocrPending ? "submitted" : "ready"}
+									status={
+										!retrySave && (turnPending || ocrPending)
+											? "submitted"
+											: "ready"
+									}
 									disabled={isBusy}
 								/>
 							)}

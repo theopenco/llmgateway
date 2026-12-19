@@ -17,6 +17,7 @@ export interface ReplyEnd {
 	result: ChatFinish;
 	reply: ReplyTarget | null;
 	error: Error | null;
+	save: (write: () => Promise<unknown>) => Promise<void>;
 }
 
 /** The component showing a session. */
@@ -29,6 +30,8 @@ export interface ReplyView {
 
 export interface LoungeSession {
 	readonly chat: Chat<UIMessage>;
+	getRetrySave: () => (() => void) | null;
+	subscribeSave: (listener: () => void) => () => void;
 	/** Hands the session to the view showing it; it outlives its views. */
 	bind: (view: ReplyView) => void;
 	/**
@@ -74,6 +77,54 @@ export function createLoungeSession(): LoungeSession {
 	let view: ReplyView | undefined;
 	let owner: string | undefined;
 	let stops = 0;
+	let saving = false;
+	let retrySave: (() => void) | null = null;
+	let retryTimer: ReturnType<typeof setTimeout> | undefined;
+	const listeners = new Set<() => void>();
+	const setRetrySave = (retry: (() => void) | null) => {
+		clearTimeout(retryTimer);
+		retrySave = retry;
+		listeners.forEach((listener) => listener());
+	};
+	const save: ReplyEnd["save"] = async (write) => {
+		const target = reply;
+		if (!target) {
+			return;
+		}
+		const attempt = async (automatic: boolean) => {
+			if (reply !== target || saving) {
+				return;
+			}
+			saving = true;
+			setRetrySave(null);
+			try {
+				await write();
+				if (reply === target) {
+					session.track(null);
+				}
+			} catch (error) {
+				if (reply !== target) {
+					return;
+				}
+				const retry = () => {
+					if (retrySave === retry) {
+						void attempt(false);
+					}
+				};
+				setRetrySave(retry);
+				const status =
+					error instanceof Error && "status" in error
+						? Number(error.status)
+						: 0;
+				if (automatic && (!status || status >= 500 || status === 429)) {
+					retryTimer = setTimeout(retry, 1500);
+				}
+			} finally {
+				saving = false;
+			}
+		};
+		await attempt(true);
+	};
 	const register = () => {
 		if (reply) {
 			replies.set(reply.chatId, {
@@ -95,18 +146,23 @@ export function createLoungeSession(): LoungeSession {
 				error = failure;
 			},
 			onFinish: async (result) => {
-				const end = { result, reply, error };
+				const end = { result, reply, error, save };
 				error = null;
 				try {
 					await view?.onEnd(end);
 				} finally {
 					requesting.delete(session);
-					if (reply === end.reply) {
+					if (reply === end.reply && !retrySave) {
 						session.track(null);
 					}
 				}
 			},
 		}),
+		getRetrySave: () => retrySave,
+		subscribeSave: (listener) => {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
 		bind: (next) => {
 			view = next;
 		},
@@ -116,6 +172,9 @@ export function createLoungeSession(): LoungeSession {
 				replies.delete(owed.chatId);
 			}
 			reply = next;
+			if (retrySave) {
+				setRetrySave(null);
+			}
 			owner = userId ?? owner;
 			register();
 			if (owed && !next) {
@@ -135,7 +194,7 @@ export function createLoungeSession(): LoungeSession {
 			stops += 1;
 			// With no reply streaming or being saved, only a prompt on its way is
 			// owed, and the stop cancels it.
-			if (!requesting.has(session)) {
+			if (!requesting.has(session) && !saving && !retrySave) {
 				session.track(null);
 			}
 			void session.chat.stop();

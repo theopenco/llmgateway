@@ -21,9 +21,11 @@ import {
 	resolveAzureBaseUrl,
 	getDecisionsUpstreamPath,
 	getGoogleVertexPublisherModelPath,
+	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
 	ProviderConfigError,
+	getDecisionWireFormat,
 } from "./get-provider-endpoint.js";
 import { getProviderHeaders } from "./get-provider-headers.js";
 import { prepareRequestBody } from "./prepare-request-body.js";
@@ -512,6 +514,10 @@ export async function validateProviderKey(
 				? providerMapping.apiFormat
 				: undefined,
 		);
+		const decisionWireFormat =
+			validationModel.kind === "decision"
+				? getDecisionWireFormat(provider, modelDef?.family)
+				: undefined;
 		let payload: unknown;
 		let vertexTokenType: ReturnType<typeof resolveVertexTokenType> | undefined;
 
@@ -556,27 +562,13 @@ export async function validateProviderKey(
 			} else {
 				endpoint = appendPath(
 					resolvedBaseUrl,
-					provider === "deepinfra" ? "embeddings" : "v1/embeddings",
+					provider === "deepinfra"
+						? "embeddings"
+						: `${getOpenAiV1Prefix(provider).slice(1)}/embeddings`,
 				);
 				payload = { input: "Hello", model: validationModel.externalId };
 			}
-		} else if (validationModel.kind === "decision" && provider === "openai") {
-			endpoint = appendPath(
-				getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
-				"v1/decisions",
-			);
-			payload = {
-				model: validationModel.externalId,
-				input: "Hello",
-				questions: [
-					{
-						type: "predicate",
-						name: "greeting",
-						instructions: "Is this a greeting?",
-					},
-				],
-			};
-		} else if (validationModel.kind === "decision") {
+		} else if (decisionWireFormat) {
 			const azureResource =
 				provider === "azure" && !baseUrl
 					? (providerKeyOptions?.azure_resource ??
@@ -586,14 +578,16 @@ export async function validateProviderKey(
 				azureResource && !providerKeyOptions?.env_config?.baseUrl
 					? getAzureFoundryBaseUrl(azureResource)
 					: getValidationBaseUrl(provider, baseUrl, providerKeyOptions),
-				getDecisionsUpstreamPath(provider),
+				getDecisionsUpstreamPath(provider, decisionWireFormat),
 			);
+			const instructions = "Is this a greeting?";
 			payload = {
 				model: validationModel.externalId,
-				state: "Hello",
-				questions: {
-					greeting: { type: "noul", instructions: "Is this a greeting?" },
-				},
+				[decisionWireFormat === "system-one" ? "state" : "input"]: "Hello",
+				questions:
+					decisionWireFormat === "openai"
+						? [{ type: "predicate", name: "greeting", instructions }]
+						: { greeting: { type: "noul", instructions } },
 			};
 		} else if (validationModel.kind === "ocr") {
 			endpoint = appendPath(
@@ -711,6 +705,7 @@ export async function validateProviderKey(
 		}
 
 		const headers = getProviderHeaders(requestProvider, requestToken, {
+			decisionWireFormat,
 			providerKeyOptions,
 			skipEnvVars: true,
 			tokenType: vertexTokenType,

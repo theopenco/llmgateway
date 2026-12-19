@@ -6,6 +6,7 @@ import {
 
 import { hasInvalidProviderCredentialError } from "./provider-auth-errors.js";
 import { hasExhaustedProviderAccountError } from "./provider-funding-errors.js";
+import { hasBlockedSafetyIdentifierError } from "./safety-identifier-errors.js";
 
 /**
  * In-memory API key health tracking for uptime-aware routing
@@ -368,7 +369,11 @@ function reportErrorByKey(
 ): void {
 	// The key works; it just lacks one optional feature. Blacklisting it would
 	// take every other request down with it.
-	if (hasFeatureAccessDeniedError(errorText)) {
+	if (
+		hasFeatureAccessDeniedError(errorText) ||
+		// The block targets one organization's identifier, not the key.
+		hasBlockedSafetyIdentifierError(errorText)
+	) {
 		return;
 	}
 	const health = getOrCreateHealth(scopedKey);
