@@ -32,6 +32,7 @@ export * from "./topup-velocity.js";
 export * from "./limit-hits.js";
 export * from "./org-spend.js";
 export * from "./org-activity.js";
+export * from "./decision-questions.js";
 export * from "./decision-verification.js";
 export * from "./model-verification.js";
 export * from "./provider-api-format.js";
@@ -47,5 +48,6 @@ export * from "./model-verification-target.js";
 export * from "./provider-key/region.js";
 
 export * from "./airside-verification-credential.js";
+export * from "./video-credential.js";
 
 export * from "./airside-inference-pricing.js";

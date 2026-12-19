@@ -38,19 +38,12 @@ import {
 	MIN_REQUESTS_FOR_STATS,
 	type ProviderWindowStats,
 } from "@/lib/provider-stats";
-import {
-	activeModelCounts,
-	publicProviderDefinitions,
-} from "@/lib/providers-catalog";
 
 import {
-	applyDeclaredCompliance,
 	countryCodeToFlag,
 	getProviderCountries,
-	isProviderCompliant,
-	type DeclaredCompliance,
+	isDataPolicyCompliant,
 	type ProviderCompliancePolicy,
-	type ProviderDataPolicy,
 	type ProviderId,
 } from "@llmgateway/models";
 import {
@@ -58,6 +51,8 @@ import {
 	providerLogoUrls,
 	svgDataUrlAspectRatio,
 } from "@llmgateway/shared/components";
+
+import type { DirectoryProvider } from "@/lib/providers-catalog";
 
 type SortKey = "fastest" | "slowest" | "popular" | "name" | "uptime";
 
@@ -152,49 +147,13 @@ function formatUptime(pct: number | null | undefined): string {
 	return `${pct.toFixed(2)}%`;
 }
 
-/** A DB-only provider (custom Airside carrier) appended to the static grid.
- *  Carries its own model count since the static counts don't know it, plus the
- *  carrier's self-declared Airside profile for the card badges and filters. */
-export interface ExtraGridProvider {
-	id: string;
-	name: string;
-	description: string | null;
-	modelsCount: number;
-	headquarters: string | null;
-	website: string | null;
-	dataPolicy: ProviderDataPolicy | null;
-}
-
 interface ProvidersGridProps {
-	/** When set, only providers headquartered in this ISO 3166-1 alpha-2 code are shown. */
 	countryCode?: string;
-	/** Overrides the default page heading. */
 	heading?: string;
-	/** Overrides the default page subheading. */
 	subheading?: string;
-	/** providerId → uploaded logo data URL (Airside carrier branding). */
 	uploadedLogos?: Record<string, string>;
-	/** DB-only providers (custom Airside carriers) to list alongside the
-	 *  static catalogue. */
-	extraProviders?: ExtraGridProvider[];
-	/** API-backed counts, including approved Airside listings. */
-	modelCounts?: Record<string, number>;
-	/** providerId → certifications the Airside carrier declared over the
-	 *  reviewed catalogue policy. */
-	declaredCompliance?: Record<string, DeclaredCompliance>;
-}
-
-type GridProvider =
-	(typeof publicProviderDefinitions)[number] | ExtraGridProvider;
-
-function modelsCountOf(
-	p: GridProvider,
-	modelCounts?: Record<string, number>,
-): number {
-	return (
-		modelCounts?.[p.id] ??
-		("modelsCount" in p ? p.modelsCount : activeModelCounts[p.id] || 0)
-	);
+	providers: DirectoryProvider[];
+	modelCount: number;
 }
 
 export function ProvidersGrid({
@@ -202,10 +161,9 @@ export function ProvidersGrid({
 	heading,
 	subheading,
 	uploadedLogos,
-	extraProviders,
-	modelCounts,
-	declaredCompliance,
-}: ProvidersGridProps = {}) {
+	providers: visibleProviders,
+	modelCount: totalModels,
+}: ProvidersGridProps) {
 	const router = useRouter();
 	const api = useApi();
 	const [search, setSearch] = useState("");
@@ -225,28 +183,7 @@ export function ProvidersGrid({
 		});
 	};
 
-	const visibleProviders = useMemo<GridProvider[]>(() => {
-		const listedProviders = publicProviderDefinitions
-			.filter((provider) => modelsCountOf(provider, modelCounts) > 0)
-			.map((provider) => ({
-				...provider,
-				dataPolicy: applyDeclaredCompliance(
-					provider.dataPolicy,
-					declaredCompliance?.[provider.id],
-				),
-			}));
-		const all = [...listedProviders, ...(extraProviders ?? [])];
-		if (countryCode) {
-			return all.filter((p) => p.headquarters === countryCode);
-		}
-		return all;
-	}, [countryCode, extraProviders, modelCounts, declaredCompliance]);
-
 	const totalProviders = visibleProviders.length;
-	const totalModels = visibleProviders.reduce(
-		(sum, p) => sum + modelsCountOf(p, modelCounts),
-		0,
-	);
 
 	const { data: statsData } = api.useQuery(
 		"get",
@@ -285,7 +222,6 @@ export function ProvidersGrid({
 			return {
 				...provider,
 				stats,
-				modelsCount: modelsCountOf(provider, modelCounts),
 			};
 		});
 
@@ -301,11 +237,9 @@ export function ProvidersGrid({
 		const complianceFiltered =
 			reqs.size > 0 || activeCountry
 				? enriched.filter((p) =>
-						// Custom carriers are checked against their self-declared
-						// profile; unstated attributes fail closed like the helper's
-						// missing dataPolicy.
-						isProviderCompliant(
-							p as Parameters<typeof isProviderCompliant>[0],
+						isDataPolicyCompliant(
+							p.dataPolicy,
+							p.headquarters,
 							compliancePolicy,
 						),
 					)
@@ -355,7 +289,6 @@ export function ProvidersGrid({
 		statsByProvider,
 		visibleProviders,
 		country,
-		modelCounts,
 		reqs,
 		countryCode,
 	]);
@@ -368,7 +301,7 @@ export function ProvidersGrid({
 				</h1>
 				<p className="text-xl text-muted-foreground mb-6 max-w-3xl mx-auto">
 					{subheading ??
-						`Access ${totalModels} models from ${totalProviders} leading AI providers through our unified API`}
+						`Access ${totalModels} distinct models from ${totalProviders} AI providers through our unified API`}
 				</p>
 				<div className="flex justify-center gap-8 text-sm text-muted-foreground">
 					<div className="flex items-center gap-2">

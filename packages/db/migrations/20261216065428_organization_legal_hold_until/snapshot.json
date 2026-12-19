@@ -1,0 +1,47 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
+  "prevIds": [
+    "d9a5f20c-bf8f-4787-8432-1628df8591e4"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "legal_hold_until"
+      ],
+      "writes": [
+        "s|col|public.organization.legal_hold_until",
+        "n|col|public.organization.legal_hold_until",
+        "e|col|public.organization.legal_hold_until"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "legal_hold_until",
+        "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

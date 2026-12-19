@@ -105,7 +105,15 @@ For external monitoring, `/health/deep` checks Postgres and Redis and returns
 ## Admin dashboard access
 
 Grant admin dashboard access with comma-separated email lists on the API service.
-Only verified email addresses count.
+Only verified email addresses count. Self-hosted sign-ups are verified
+automatically, except for addresses on these lists. Sign up with the address
+yourself, note your user `id` from `GET /user/me` on the API, then mark that
+exact account verified, for example
+`UPDATE "user" SET email_verified = true WHERE id = '<id>' AND lower(email) = lower('<address>');`.
+If it updates no row, the account changed: check it before retrying.
+If the address already had an account you did not create, delete that account
+first. Installs upgraded from an earlier version should check that every
+verified account on these lists belongs to its intended owner.
 
 | Variable                   | Role    | Access                                         |
 | -------------------------- | ------- | ---------------------------------------------- |
@@ -120,6 +128,17 @@ including Airside carrier margins and routing adjustments — are removed from
 every response. A subscriber's plan margin stays visible, since it is the plan
 price minus usage support already sees. Request payloads in logs are shown
 unmodified.
+
+## Abuse reports
+
+The UI's public `/report-abuse` page stores each report and lists it under
+**Abuse Reports** in the admin dashboard (which needs an
+[Enterprise license](/self-host/enterprise-license)), child safety reports
+first. Only
+full-access admins can open the queue, and every list, view, and status or notes
+change is written to the platform audit log. Set `ABUSE_REPORT_EMAIL` on the API
+service to the inbox that is emailed about every new report; without it, reports
+are still stored and the API logs an error.
 
 ## Gateway during database outages
 

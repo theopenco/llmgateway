@@ -19,10 +19,12 @@ import { resolveSignupMethod } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
@@ -50,6 +52,22 @@ import {
 	getClientIpHeaderName,
 } from "@llmgateway/shared/client-ip";
 import { hasOrganizationEnterpriseFeature } from "@llmgateway/shared/enterprise-license";
+
+// True when the request body carries one of `fields` with a value that is
+// present but not a string (absent and null are fine).
+export function hasNonStringBodyField(
+	body: unknown,
+	fields: readonly string[],
+): boolean {
+	if (!body || typeof body !== "object") {
+		return false;
+	}
+	const record = body as Record<string, unknown>;
+	return fields.some((field) => {
+		const value = record[field];
+		return value !== undefined && value !== null && typeof value !== "string";
+	});
+}
 
 const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
@@ -999,6 +1017,22 @@ The LLM Gateway Team`.trim();
 					},
 			hooks: {
 				before: createAuthMiddleware(async (ctx) => {
+					// This hook runs before Better Auth validates the body, so a
+					// non-string `email`/`domain` (e.g. an array or object) would crash
+					// the string handling below with a 500. Reject it as a bad request.
+					if (hasNonStringBodyField(ctx.body, ["email", "domain"])) {
+						return new Response(
+							JSON.stringify({
+								error: "invalid_request",
+								message: "Invalid request body.",
+							}),
+							{
+								status: 400,
+								headers: { "Content-Type": "application/json" },
+							},
+						);
+					}
+
 					if (
 						ctx.path === "/change-password" &&
 						ctx.body &&
@@ -1454,13 +1488,13 @@ The LLM Gateway Team`.trim();
 					// Auto-accept pending team invites once the email is trustworthy:
 					// verified (email/social flows), asserted by the IdP on one of the
 					// connection's verified domains (SSO callback paths), or self-hosted
-					// (emails are auto-verified below). Runs before the default-org
-					// logic so invited users join their team's org instead of getting a
-					// personal default org.
+					// (emails are auto-verified below, except admin-allowlisted ones).
+					// Runs before the default-org logic so invited users join their
+					// team's org instead of getting a personal default org.
 					if (
 						newSession.user.emailVerified ||
 						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
-						!isHosted
+						(!isHosted && !isAdminAllowlistedEmail(newSession.user.email))
 					) {
 						await acceptPendingInvitesForUser({
 							id: userId,
@@ -1551,10 +1585,12 @@ The LLM Gateway Team`.trim();
 						isCodeAppOrigin(ctx.context.responseHeaders?.get("location"));
 
 					if (isCodeAppSignup) {
-						await getOrCreatePersonalOrg({
-							id: userId,
-							email: newSession.user.email,
-						});
+						await skipIfChildSafetyRestricted(
+							getOrCreatePersonalOrg({
+								id: userId,
+								email: newSession.user.email,
+							}),
+						);
 						if (
 							hasActivePersonalOrganization ||
 							hadActiveDashboardOrganization
@@ -1569,17 +1605,19 @@ The LLM Gateway Team`.trim();
 						if (!autoJoinedOrgId) {
 							const cookieHeader = ctx.request?.headers.get("cookie") ?? "";
 
-							await getOrCreateDefaultOrganization(
-								{
-									id: userId,
-									email: newSession.user.email,
-								},
-								{
-									referralOrganizationId: parseReferralCookie(cookieHeader),
-									referralIpAddress:
-										newSession.session.ipAddress ||
-										getClientIpFromHeaders(ctx.headers),
-								},
+							await skipIfChildSafetyRestricted(
+								getOrCreateDefaultOrganization(
+									{
+										id: userId,
+										email: newSession.user.email,
+									},
+									{
+										referralOrganizationId: parseReferralCookie(cookieHeader),
+										referralIpAddress:
+											newSession.session.ipAddress ||
+											getClientIpFromHeaders(ctx.headers),
+									},
+								),
 							);
 						}
 
@@ -1588,16 +1626,25 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					// For self-hosted installations, automatically verify the user's email
+					// For self-hosted installations, automatically verify the user's email.
+					// Never for admin-allowlisted emails: a verified one grants admin, so
+					// anyone signing up first with that address would take it over.
 					if (!isHosted) {
-						await db
-							.update(tables.user)
-							.set({ emailVerified: true })
-							.where(eq(tables.user.id, userId));
+						if (isAdminAllowlistedEmail(newSession.user.email)) {
+							logger.warn(
+								"Skipped email auto-verification for admin-allowlisted self-hosted user",
+								{ userId },
+							);
+						} else {
+							await db
+								.update(tables.user)
+								.set({ emailVerified: true })
+								.where(eq(tables.user.id, userId));
 
-						logger.info("Automatically verified email for self-hosted user", {
-							userId,
-						});
+							logger.info("Automatically verified email for self-hosted user", {
+								userId,
+							});
+						}
 					}
 
 					// Only brand-new users reach this point (everyone else returned

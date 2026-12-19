@@ -1,8 +1,10 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 
-import { useApi } from "@/lib/fetch-client";
+import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { getErrorMessage } from "@/lib/utils";
+
+import type { paths } from "@/lib/api/v1";
 
 export interface Chat {
 	id: string;
@@ -323,7 +325,36 @@ export function useAddMessage() {
 	const queryClient = useQueryClient();
 	const api = useApi();
 
-	return api.useMutation("post", "/chats/{id}/messages", {
+	const client = useFetchClient();
+	type Post = paths["/chats/{id}/messages"]["post"];
+	return useMutation({
+		mutationKey: ["post", "/chats/{id}/messages"],
+		mutationFn: async (input: {
+			params: Post["parameters"];
+			body: Post["requestBody"]["content"]["application/json"];
+		}) => {
+			const { data, response, error } = await client.POST(
+				"/chats/{id}/messages",
+				input,
+			);
+			const saved = data?.message;
+			if (
+				!response.ok ||
+				!saved?.id ||
+				saved.role !== input.body.role ||
+				(input.body.role === "assistant" &&
+					input.body.id &&
+					saved.id !== input.body.id)
+			) {
+				throw Object.assign(
+					new Error(
+						error ? getErrorMessage(error) : "Message save was not confirmed",
+					),
+					{ status: response.status },
+				);
+			}
+			return { message: saved };
+		},
 		onSuccess: (_data, variables) => {
 			// Invalidate the chats list
 			const chatsQueryKey = api.queryOptions("get", "/chats").queryKey;
@@ -345,8 +376,10 @@ export function useAddMessage() {
 			).queryKey;
 			void queryClient.invalidateQueries({ queryKey: pointsQueryKey });
 		},
-		onError: (error) => {
-			toast.error(getErrorMessage(error));
+		onError: (error, input) => {
+			if (input.body.role !== "assistant") {
+				toast.error(getErrorMessage(error));
+			}
 		},
 	});
 }

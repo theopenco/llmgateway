@@ -42,3 +42,7 @@ export {
 export * from "./models-directory/pricing-schedule";
 export * from "./models-directory/use-case-filters";
 export { RoutingMetadataExpired } from "./routing-metadata-expired.js";
+export {
+	isPublicDirectoryProvider,
+	isVisibleMapping,
+} from "./models-directory/status-filters";

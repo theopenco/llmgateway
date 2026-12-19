@@ -7,17 +7,7 @@ icon: Stamp
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-<Callout type="info" title="Plan changes from October 15, 2026">
-	DevPass subscription prices stay the same, but included usage decreases. Daily
-	and premium weekly caps and Reset Pass benefits change on October 15; existing
-	monthly allowances change at the first renewal on or after that date. New
-	subscriptions from that date start with the new allowance. Review
-	the&nbsp;[dated plan-change
-	notice](https://devpass.llmgateway.io/legal/terms#october-2026-plan-changes)
-	before subscribing.
-</Callout>
-
-DevPass plans include a [weekly fair-use allowance](/learn/model-categories) for premium frontier models. A **Reset Pass** restores that full allowance the moment you redeem it — no waiting for the rolling 7-day window — and a fresh window starts with your next premium request. The pass card lives on the DevPass dashboard directly under the premium allowance meter, styled as a stamped visa extension: each pass you hold appears as a stamp.
+DevPass plans include a [weekly fair-use allowance](/learn/model-categories) for premium frontier models. A **Reset Pass** restores that full allowance the moment you redeem it — no waiting for the 7-day window to end — and a fresh window starts the next time premium usage draws from your plan allowance. The pass card lives on the DevPass dashboard directly under the premium allowance meter, styled as a stamped visa extension: each pass you hold appears as a stamp.
 
 <ThemedImage
 	alt="DevPass usage page with the premium allowance meter and the Reset Pass visa-extension card holding an included and a purchased pass"
@@ -27,14 +17,15 @@ DevPass plans include a [weekly fair-use allowance](/learn/model-categories) for
 />
 
 <Callout type="warn">
-	A Reset Pass removes the weekly limit — it does **not** add credits. Premium
-	usage after a reset draws from your plan's monthly credit allowance exactly as
-	before; the pass just lets you keep using premium models now instead of
-	waiting for the window. With [pay-as-you-go overflow](/learn/payg-overflow)
-	enabled, premium usage past the cap bills your credits balance at provider
-	rates instead — a pass is what brings that spend back inside the plan
-	allowance you already paid for. And once the monthly allowance itself is
-	exhausted, overflow is what keeps requests flowing, not a pass.
+	A Reset Pass restores the weekly allowance — it does **not** add credits.
+	Premium usage after a reset draws from your plan's monthly credit allowance
+	exactly as before; the pass just lets you keep using premium models now
+	instead of waiting for the window. With [pay-as-you-go
+	overflow](/learn/payg-overflow) enabled, premium usage past the cap bills your
+	credits balance at provider rates instead — a pass is what brings that spend
+	back inside the plan allowance you already paid for. And once the monthly
+	allowance itself is exhausted, overflow is what keeps requests flowing, not a
+	pass.
 </Callout>
 
 <Callout type="info">
@@ -57,7 +48,7 @@ Two kinds of stamps appear on the card:
 
 ## Redeeming a pass
 
-Click **Use a pass** on the card. Your premium usage for the week is zeroed immediately and the 7-day window restarts with your next premium request. Redemption is deliberately explicit — a pass is never consumed automatically, and it is rejected while your allowance is untouched. Once you've used more than 90% of your monthly credit allowance, the dashboard also asks you to confirm: a reset restores the weekly cap, but only the remaining monthly allowance is available to spend. Once the monthly allowance is fully used, Reset Passes cannot be redeemed.
+Click **Use a pass** on the card. Your premium usage for the week is zeroed immediately and the 7-day window restarts with your next premium request billed to the plan. Redemption is deliberately explicit — a pass is never consumed automatically, and it is rejected while your allowance is untouched. Once you've used more than 90% of your monthly credit allowance, the dashboard also asks you to confirm: a reset restores the weekly cap, but only the remaining monthly allowance is available to spend. Once the monthly allowance is fully used, Reset Passes cannot be redeemed.
 
 Standard models are unaffected either way: they never count against the weekly cap.
 
@@ -70,9 +61,9 @@ The weekly window does not carry over between billing cycles — every monthly r
 
 An immediate tier upgrade restarts your billing cycle and performs the same full reset.
 
-Between renewals the window is **rolling, not on a fixed schedule**. When a 7-day window ends, the next one starts with your next premium request — and a redeemed pass clears the window entirely, so your next premium request starts a fresh 7 days. There is no weekly reset schedule that redeeming late (or early) can shift into the next cycle.
+Between renewals, a window that expires normally can restart on the next plan-funded request, even on a standard model. Redeeming a pass clears the window start instead, so the next 7 days begin only when premium usage draws from the plan. Requests paid entirely from [pay-as-you-go overflow](/learn/payg-overflow) do not start a window.
 
-In practice, a 30-day cycle of steady premium usage fits about five weekly windows (starting around days 0, 7, 14, 21, and 28) before any passes. On Max, whose weekly cap is 15% of the monthly allowance, those five windows plus the two included passes already unlock more than the entire monthly credit pool — so even spending exclusively on premium models needs no front-loaded pass redemptions or timing strategy. Redeem when you actually hit the cap. (The [daily pacing allowance](/learn/model-categories#daily-pacing-allowance-devpass-only) still applies; a pass resets the weekly window only.)
+For example, a 30-day cycle with steady usage can have windows starting on days 1, 8, 15, 22, and 29. On Max, each window covers up to 15% of the monthly allowance. The last window ends at renewal, even if seven days haven’t passed. A pass restores the weekly allowance, but neither the [daily cap](/learn/model-categories#daily-pacing-allowance-devpass-only) nor the monthly balance changes.
 
 If you hit the cap from a coding agent, the gateway's `402` response points here:
 
@@ -88,7 +79,7 @@ If you hit the cap from a coding agent, the gateway's `402` response points here
 
 ## Buying and billing
 
-**Buy a pass** shows a confirmation dialog, then charges the payment method saved on your DevPass — no checkout redirect, no subscription change, no proration. Each purchase emails a PDF invoice and appears in the DevPass billing history alongside plan charges. Purchases are paused once you've used more than 95% of your monthly credit allowance — a pass would give you almost nothing to use at that point — and open up again when your credits renew.
+**Buy a pass** shows a confirmation dialog, then charges the payment method saved on your DevPass without changing your subscription. Your bank may ask you to confirm the payment. Each purchase emails a PDF invoice and appears in the DevPass billing history alongside plan charges. Purchases are paused once you've used more than 95% of your monthly credit allowance — a pass would give you almost nothing to use at that point — and open up again when your credits renew.
 
 An unused pass can be returned: for 7 days after purchase, a purchased pass that hasn't been redeemed can be self-refunded from the billing history. The refund goes back to your payment method, the pass is removed from your passport, and your DevPass plan itself is unaffected.
 

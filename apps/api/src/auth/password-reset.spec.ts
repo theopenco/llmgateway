@@ -30,7 +30,7 @@ describe("password reset recipient limit", () => {
 
 	beforeEach(async () => {
 		await createTestUser();
-		vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue(undefined);
+		vi.spyOn(email, "sendTransactionalEmail").mockResolvedValue(true);
 	});
 
 	afterEach(async () => {

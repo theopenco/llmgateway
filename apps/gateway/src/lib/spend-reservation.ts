@@ -638,10 +638,12 @@ export async function assertSpendHold(
 		return;
 	}
 	const scope = getCurrentInflightScope();
+	const resolveTier = scope?.resolveTier;
 	// Pay-as-you-go orgs only: Dev and Chat plans spend a fixed plan pool with
 	// its own caps, and enterprise is exempt.
 	if (
 		!scope ||
+		!resolveTier ||
 		scope.planClass !== "regular" ||
 		scope.isEnterprise ||
 		scope.closed ||
@@ -654,7 +656,7 @@ export async function assertSpendHold(
 	let result: SpendHoldResult;
 	let estimateUsd: number | null;
 	try {
-		const tier = await scope.resolveTier();
+		const tier = await resolveTier();
 		if (tier.tier > getSpendHoldMaxTier()) {
 			return;
 		}

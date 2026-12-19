@@ -1,0 +1,49 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "ca5e81ba-5d1c-4725-8b53-1551dbea56a1",
+  "prevIds": [
+    "bf0d6a4b-e262-4c35-816e-6a13f7ceb373",
+    "c5fffceb-2f70-4d3f-a967-9b82b0e34dcf",
+    "c6fa83d6-55cd-4d14-ade4-cde8b2e85301"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "organization",
+        "content_filter_exempt"
+      ],
+      "writes": [
+        "s|col|public.organization.content_filter_exempt",
+        "n|col|public.organization.content_filter_exempt",
+        "e|col|public.organization.content_filter_exempt"
+      ],
+      "reads": [
+        "n|tbl|public.organization",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "organization",
+        "name": "content_filter_exempt",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "false",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

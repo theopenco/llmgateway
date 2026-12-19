@@ -59,6 +59,17 @@ deployment rejects a capability the catalogue claims, fix that mapping's flag in
 `packages/models` (e.g. `vision: false`). If asked for a broad reclassification,
 raise the misclassification risk and confirm first.
 
+A blocked safety identifier (`hasBlockedSafetyIdentifierError`) is a
+`client_error` ahead of every status rule and never degrades key health: the
+identifier is per organization, so another key or provider would only evade the
+block. `reportBlockedSafetyIdentifier` queues a child-safety review case (review
+only, never a suspension) only when the attempt sent the organization's
+identifier (platform credential, forwarding on, `forwardsSafetyIdentifier`
+provider): a BYOK or custom endpoint can fake the error. A Redis window keeps it
+to about one hit per organization per hour fleet-wide (a write that outlives its
+60-second claim can add one more), so content-filter evidence stays in the case
+view.
+
 ## Content filter
 
 The self-hosted classifier (`LLM_CONTENT_FILTER_INTERNAL_URL`) is stateless and
@@ -90,6 +101,20 @@ dropped first) in `content_filter_flagged_payload`, never in
 `startTieredContentFilter` caller passes an `origin`. Only full-access admins
 read the table, through `/admin/content-filter/flagged-payloads`, and each
 access writes `platform_audit_log`.
+
+`chat/tools/child-safety-review.ts` checks the full outcome (shadows included) for a
+high-confidence child-safety hit (`childSafetyReview` setting, on by default
+only with `HOSTED=true`) and, detached,
+calls `openChildSafetyReviewCase` (`packages/db`), which groups hits into one
+open case per organization and may suspend young, low-spend organizations
+(`status: "inactive"`, `blockReason: "child_safety_review"`, rejected by
+`getOrganizationBlockReason`). Other detectors call the same helper.
+
+`chat/tools/low-trust-sexual-images.ts` (`lowTrustSexualImages` setting) gates
+low-trust organizations' image requests: `resolveTieredContentFilterPlan` gets
+the request's image input/output, moderates them on every provider and awaits
+the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
+(`lowTrustImageBlock`). Callers with image inputs pass the `imageRequest` argument.
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists, logging retried attempts

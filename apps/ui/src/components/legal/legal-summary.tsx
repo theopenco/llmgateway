@@ -68,8 +68,8 @@ const privacyCards: SummaryCard[] = [
 			<>
 				When we route a request to a provider, it is forwarded without your
 				account details. On our own provider credentials it may carry an opaque
-				per-API-key identifier for abuse reports, which only we can map back to
-				your key.
+				per-organization identifier for abuse reports, which only we can map
+				back to your organization.
 			</>
 		),
 	},

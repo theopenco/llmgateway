@@ -54,9 +54,10 @@ type ProviderKey = InferSelectModel<typeof tables.providerKey>;
  * What the session does: "realtime" is a speech-to-speech session on a
  * `realtime` mapping; "transcription" is a transcription-only session
  * (`intent=transcription`) whose sole model is a `realtimeTranscription`
- * mapping.
+ * mapping; "live" is an OpenAI Live session (`/v1/live/sessions`) on a
+ * `realtimeProtocol: "live"` mapping.
  */
-export type RealtimeSessionType = "realtime" | "transcription";
+export type RealtimeSessionType = "realtime" | "transcription" | "live";
 
 export interface RealtimePreflightInput {
 	token: string | undefined;
@@ -68,6 +69,8 @@ export interface RealtimePreflightInput {
 	 * works without the extra parameter.
 	 */
 	intent?: string;
+	/** The connection targets `/v1/live/sessions`: resolve OpenAI Live mappings only. */
+	live?: boolean;
 	clientIp?: string;
 	/** The caller's end-user identifier, only logged as params.safety_identifier. */
 	clientSafetyIdentifier?: string;
@@ -182,7 +185,10 @@ async function runRealtimePreflightInner(
 			"Unauthorized: No API key provided. Expected 'Authorization: Bearer your-api-token' header.",
 		);
 	}
-	if (input.intent !== undefined && input.intent !== "transcription") {
+	if (
+		input.intent !== undefined &&
+		(input.live || input.intent !== "transcription")
+	) {
 		throw new RealtimeConnectError(
 			400,
 			"invalid_intent",
@@ -194,9 +200,11 @@ async function runRealtimePreflightInner(
 		throw new RealtimeConnectError(
 			400,
 			"missing_model",
-			transcriptionIntent
-				? "Missing required 'model' query parameter, e.g. /v1/realtime?intent=transcription&model=gpt-live-transcribe. The gateway pins the transcription model at connection time."
-				: "Missing required 'model' query parameter, e.g. /v1/realtime?model=gpt-realtime.",
+			input.live
+				? "Missing required 'model' query parameter, e.g. /v1/live/sessions?model=gpt-live-1.2. The gateway pins the model at connection time."
+				: transcriptionIntent
+					? "Missing required 'model' query parameter, e.g. /v1/realtime?intent=transcription&model=gpt-live-transcribe. The gateway pins the transcription model at connection time."
+					: "Missing required 'model' query parameter, e.g. /v1/realtime?model=gpt-realtime.",
 		);
 	}
 
@@ -218,23 +226,40 @@ async function runRealtimePreflightInner(
 		);
 	}
 
-	let sessionType: RealtimeSessionType = "realtime";
+	let sessionType: RealtimeSessionType = input.live ? "live" : "realtime";
 	let match = transcriptionIntent
 		? null
-		: findRealtimeMapping(input.requestedModel);
-	if (!match) {
+		: findRealtimeMapping(
+				input.requestedModel,
+				undefined,
+				input.live ? "live" : undefined,
+			);
+	if (!match && !input.live) {
 		match = findTranscriptionSessionMapping(input.requestedModel);
 		if (match) {
 			sessionType = "transcription";
 		}
 	}
+	if (
+		!match &&
+		!input.live &&
+		findRealtimeMapping(input.requestedModel, undefined, "live")
+	) {
+		throw new RealtimeConnectError(
+			400,
+			"model_not_found",
+			`${input.requestedModel} speaks the OpenAI Live protocol. Connect to /v1/live/sessions?model=${encodeURIComponent(input.requestedModel)} instead.`,
+		);
+	}
 	if (!match) {
 		throw new RealtimeConnectError(
 			400,
 			"model_not_found",
-			transcriptionIntent
-				? `Realtime transcription model not found: ${input.requestedModel}`
-				: `Realtime model not found: ${input.requestedModel}`,
+			input.live
+				? `Live model not found: ${input.requestedModel}`
+				: transcriptionIntent
+					? `Realtime transcription model not found: ${input.requestedModel}`
+					: `Realtime model not found: ${input.requestedModel}`,
 		);
 	}
 	// Transcription sessions speak the OpenAI realtime protocol end to end
@@ -370,7 +395,7 @@ async function runRealtimePreflightInner(
 	const compliancePolicy = getActiveCompliancePolicy(organization, apiKey);
 	const allowedTranscriptionModelIds: string[] =
 		sessionType === "transcription" ? [match.modelId] : [];
-	for (const candidate of sessionType === "transcription"
+	for (const candidate of sessionType !== "realtime"
 		? []
 		: listRealtimeTranscriptionMappings(providerId)) {
 		const validation = await validateRequestModelAccess({

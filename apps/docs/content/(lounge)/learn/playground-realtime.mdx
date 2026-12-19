@@ -1,17 +1,39 @@
 ---
 title: Voice Calls
-description: Have a live speech-to-speech conversation in Lounge on the web or iOS
+description: Start a voice call or transcribe live audio on the web or iOS with a pay-as-you-go workspace.
 icon: Phone
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-Voice Calls turns Lounge into a phone line to a model. Pick a realtime model and a voice, start the call, and talk — the model listens, answers out loud, and the transcript builds as you go. Every call runs over the same [Realtime API](/features/realtime) your own apps can use.
+Open [Voice](https://lounge.llmgateway.io/realtime) to talk to a model or turn live speech into text. **Call** gives you spoken replies. **Transcribe** listens without generating a reply. Both modes use the [Realtime API](/features/realtime).
 
 <ThemedImage
 	alt="Voice Calls"
 	basePath="/learn/playground-realtime"
+	width={1440}
+	height={900}
+/>
+
+<Callout type="info">
+	Choose a regular pay-as-you-go organization for live sessions. Lounge
+	membership and DevPass workspaces cannot start voice calls or live
+	transcription. Generating speech in [Audio Studio](/learn/playground-audio) is
+	a separate feature.
+</Callout>
+
+## Live transcription on the web
+
+1. Open **Voice**, select **Transcribe**, and choose a transcription model.
+2. Under **Turns**, choose how to finish each segment. **Server VAD** detects pauses automatically. **Manual** lets you decide when to send a turn. Some models support only Manual.
+3. Choose **Start transcribing** and allow microphone access. In Manual mode, select **Commit turn** after speaking to finalize the audio since your last commit. Each finished turn is transcribed and billed.
+4. **Mute** pauses microphone input without ending the session. In a live Manual session, **Stop** releases the microphone, tries to submit pending audio, and waits up to five seconds for text. Select **Stop** again to end the wait early. The last segment may be incomplete, especially if you speak again while a previous commit is still being acknowledged.
+5. After stopping, choose **Copy transcript** before leaving. Live transcriptions are not saved to call history.
+
+<ThemedImage
+	alt="Transcribe mode with Turns set to Manual and the Start transcribing button"
+	basePath="/learn/playground-realtime-transcribe"
 	width={1440}
 	height={900}
 />
@@ -36,7 +58,7 @@ Use **Copy transcript** before leaving the screen. Transcription sessions are no
 
 ## Starting a Call
 
-1. Pick a model from the selector — only models with an active realtime mapping appear, newest first
+1. Select **Call** and choose a realtime model.
 2. Pick a **Voice** — the voice list comes from the selected model, so it changes when you switch models
 3. If the model needs a separate transcription model, pick one under **Transcription**. It turns your speech into the transcript and is billed separately, at the price shown next to each option. Models that transcribe speech themselves show no picker
 4. Click **Start call** and allow microphone access when the browser asks
@@ -56,13 +78,6 @@ The model uses semantic voice activity detection, so there is no push-to-talk: s
 | Voice activity indicator | Shows who currently has the floor, and your mute state      |
 
 Below the controls, a usage line totals the call: how many responses it took, input and output tokens, and how many of those were audio tokens.
-
-<Callout type="info">
-	Voice calls are billed to a pay-as-you-go organization with credits, so the
-	organization switcher on this page only lists those — DevPass and Lounge
-	membership workspaces can't place calls. Without one selected, the page asks
-	you to create one in the dashboard first.
-</Callout>
 
 ## Call History
 

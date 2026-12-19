@@ -12,6 +12,7 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import {
 	acquireMediaSlot,
 	createInflightScope,
+	type InflightScope,
 	releaseInflightScope,
 	renderConcurrencyLimit,
 	runInInflightScope,
@@ -29,6 +30,7 @@ import {
 	isOrgRateLimitEnabled,
 	resolveOrganizationIdForToken,
 	resolvePathRateLimit,
+	type PlanClass,
 	type ResolvedSpendTier,
 } from "@/lib/org-rate-limit.js";
 import { getRateLimitHeaders } from "@/lib/rate-limit-headers.js";
@@ -108,16 +110,6 @@ export async function orgRateLimitMiddleware(
 	const isEnterprise = organization.plan === "enterprise";
 	const planClass = getPlanClass(organization);
 
-	// One lazy, memoised trust-tier lookup per request, shared by the RPM
-	// multiplier, the concurrency ceiling and the spend hold.
-	let tierPromise: Promise<ResolvedSpendTier> | undefined;
-	const resolveTier = async () => {
-		tierPromise ??= getOrganizationLifetimeSpend(organizationId).then(
-			(lifetimeSpend) => getOrgSpendTier(organization, lifetimeSpend),
-		);
-		return await tierPromise;
-	};
-
 	// Enterprise organizations are excluded from the per-path RPM limits, but
 	// still get the (elevated) in-flight concurrency check below — unbounded
 	// concurrency from a single tenant can exhaust shared gateway capacity
@@ -133,7 +125,9 @@ export async function orgRateLimitMiddleware(
 				if (planClass !== "regular") {
 					return 1;
 				}
-				return (await resolveTier()).rpmMultiplier;
+				const lifetimeSpend =
+					await getOrganizationLifetimeSpend(organizationId);
+				return getOrgSpendTier(organization, lifetimeSpend).rpmMultiplier;
 			},
 		);
 
@@ -193,13 +187,12 @@ export async function orgRateLimitMiddleware(
 	// the tier-0 base; dev/chat/enterprise stay flat.
 	if (c.req.method === "POST" && INFLIGHT_LIMITED_KEYS.has(config.key)) {
 		const mediaClass = getMediaInflightClass(config.key);
-		const scope = createInflightScope({
+		const { scope, resolveTier } = createOrgInflightScope(
 			organizationId,
-			endpointKey: config.key,
+			organization,
 			planClass,
-			isEnterprise,
-			resolveTier,
-		});
+			config.key,
+		);
 
 		const baseLimit = getOrgInflightLimit(planClass, isEnterprise);
 		const acquisition = await acquireOrgInflightSlot(
@@ -245,3 +238,37 @@ export async function orgRateLimitMiddleware(
 
 	return await next();
 }
+
+/**
+ * Built outside `orgRateLimitMiddleware` on purpose: the scope lives in
+ * AsyncLocalStorage, so sockets and timers opened during the request keep it
+ * reachable after the response ends. A closure created inside the middleware
+ * would share its context with `next`, which reaches the whole Hono context,
+ * and pin every request body that way.
+ */
+function createOrgInflightScope(
+	organizationId: string,
+	organization: CachedOrganization,
+	planClass: PlanClass,
+	endpointKey: string,
+): { scope: InflightScope; resolveTier: () => Promise<ResolvedSpendTier> } {
+	let tierPromise: Promise<ResolvedSpendTier> | undefined;
+	const resolveTier = async () => {
+		tierPromise ??= getOrganizationLifetimeSpend(organizationId).then(
+			(lifetimeSpend) => getOrgSpendTier(organization, lifetimeSpend),
+		);
+		return await tierPromise;
+	};
+	const scope = createInflightScope({
+		organizationId,
+		endpointKey,
+		planClass,
+		isEnterprise: organization.plan === "enterprise",
+		resolveTier,
+	});
+	return { scope, resolveTier };
+}
+
+type CachedOrganization = NonNullable<
+	Awaited<ReturnType<typeof findOrganizationCachedById>>
+>;

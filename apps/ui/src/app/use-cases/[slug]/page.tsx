@@ -10,6 +10,8 @@ import { Button } from "@/lib/components/button";
 import { pageTitle } from "@/lib/page-title";
 import { getMarkdownOptions } from "@/lib/utils/markdown";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import { allUseCases } from "content-collections";
 
 import type { UseCase } from "content-collections";
@@ -204,8 +206,8 @@ export default async function UseCasePage({ params }: UseCasePageProps) {
 								One API for every model
 							</h2>
 							<p className="mx-auto mt-3 max-w-xl text-muted-foreground">
-								Route across 200+ models with fallback, caching and per-request
-								cost analytics. Start free in minutes.
+								Route across {MARKETING_STATS.models} models with fallback,
+								caching and per-request cost analytics. Start free in minutes.
 							</p>
 							<div className="mt-6 flex justify-center">
 								<Button asChild size="lg">
