@@ -58,7 +58,7 @@ const client = new OpenAI({
 });
 ```
 
-Anthropic clients work too through [`/v1/messages`](https://docs.llmgateway.io/features/anthropic-endpoint). More languages are in the [quickstart](https://docs.llmgateway.io/quick-start).
+Self-hosting? Use `http://localhost:4001/v1` instead. Anthropic clients work too through [`/v1/messages`](https://docs.llmgateway.io/features/anthropic-endpoint). More languages are in the [quickstart](https://docs.llmgateway.io/quick-start).
 
 ## Features
 
@@ -114,6 +114,7 @@ For production, use [Docker Compose or Kubernetes](https://docs.llmgateway.io/se
 You need Node.js, pnpm and Docker.
 
 ```bash
+cp .env.example .env       # local configuration
 pnpm i && pnpm run setup   # install, start Postgres and Redis, create and seed the database
 pnpm dev                   # start every app and service
 ```

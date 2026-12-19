@@ -23,6 +23,7 @@ For anything larger than a small fix, open an issue first so we can agree on the
 You need [Node.js and pnpm](.tool-versions) at the pinned versions, and Docker.
 
 ```bash
+cp .env.example .env   # local configuration
 pnpm install
 pnpm run setup   # starts Postgres and Redis, creates and seeds the database
 pnpm dev         # starts every app and service
