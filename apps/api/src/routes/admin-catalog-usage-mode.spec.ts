@@ -423,6 +423,18 @@ describe("admin catalog usage mode", () => {
 			logsCount: 4,
 			region: "eu",
 		});
+
+		// An empty window falls back to the lifetime counters of every mapping.
+		await db
+			.delete(tables.modelProviderMappingHistory)
+			.where(eq(tables.modelProviderMappingHistory.modelId, MODEL_ID));
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ logsCount: 5 })
+			.where(eq(tables.modelProviderMapping.modelId, MODEL_ID));
+		expect(await fetchDetailStats(path, "total")).toMatchObject({
+			logsCount: 10,
+		});
 	});
 
 	it("rejects narrowed project-scoped model detail", async () => {

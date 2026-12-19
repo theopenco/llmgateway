@@ -12387,6 +12387,23 @@ admin.openapi(getMappingDetail, async (c) => {
 	// The lifetime fallback counters blend every mode, so a narrowed view
 	// reports the window's sums only.
 	const hasWindowData = mode !== "total" || Number(aggRow?.logsCount ?? 0) > 0;
+	// Each request is counted on one mapping, so without a region the lifetime
+	// counters also span every mapping of the provider and model.
+	const mpm = tables.modelProviderMapping;
+	const [lifetime] =
+		hasWindowData || region !== undefined
+			? [m]
+			: await db
+					.select({
+						logsCount: sql<number>`COALESCE(SUM(${mpm.logsCount}), 0)::int`,
+						errorsCount: sql<number>`COALESCE(SUM(${mpm.errorsCount}), 0)::int`,
+						clientErrorsCount: sql<number>`COALESCE(SUM(${mpm.clientErrorsCount}), 0)::int`,
+						gatewayErrorsCount: sql<number>`COALESCE(SUM(${mpm.gatewayErrorsCount}), 0)::int`,
+						upstreamErrorsCount: sql<number>`COALESCE(SUM(${mpm.upstreamErrorsCount}), 0)::int`,
+						cachedCount: sql<number>`COALESCE(SUM(${mpm.cachedCount}), 0)::int`,
+					})
+					.from(mpm)
+					.where(and(eq(mpm.providerId, providerId), eq(mpm.modelId, modelId)));
 
 	return c.json({
 		mapping: {
@@ -12407,19 +12424,21 @@ admin.openapi(getMappingDetail, async (c) => {
 			contextSize: m.contextSize,
 			maxOutput: m.maxOutput,
 			streaming: m.streaming,
-			logsCount: hasWindowData ? Number(aggRow?.logsCount ?? 0) : m.logsCount,
+			logsCount: hasWindowData
+				? Number(aggRow?.logsCount ?? 0)
+				: lifetime.logsCount,
 			errorsCount: hasWindowData
 				? Number(aggRow?.errorsCount ?? 0)
-				: m.errorsCount,
+				: lifetime.errorsCount,
 			clientErrorsCount: hasWindowData
 				? Number(aggRow?.clientErrorsCount ?? 0)
-				: m.clientErrorsCount,
+				: lifetime.clientErrorsCount,
 			gatewayErrorsCount: hasWindowData
 				? Number(aggRow?.gatewayErrorsCount ?? 0)
-				: m.gatewayErrorsCount,
+				: lifetime.gatewayErrorsCount,
 			upstreamErrorsCount: hasWindowData
 				? Number(aggRow?.upstreamErrorsCount ?? 0)
-				: m.upstreamErrorsCount,
+				: lifetime.upstreamErrorsCount,
 			completedCount: Number(aggRow?.completedCount ?? 0),
 			lengthLimitCount: Number(aggRow?.lengthLimitCount ?? 0),
 			contentFilterCount: Number(aggRow?.contentFilterCount ?? 0),
@@ -12428,7 +12447,7 @@ admin.openapi(getMappingDetail, async (c) => {
 			unknownFinishCount: Number(aggRow?.unknownFinishCount ?? 0),
 			cachedCount: hasWindowData
 				? Number(aggRow?.cachedCount ?? 0)
-				: m.cachedCount,
+				: lifetime.cachedCount,
 			avgTimeToFirstToken:
 				aggRow?.avgTtft !== undefined && aggRow?.avgTtft !== null
 					? Number(aggRow.avgTtft)
