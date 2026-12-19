@@ -132,12 +132,11 @@ export async function dispatchModelFallback(
 	body: ModelChainBody,
 	requestId: string,
 ): Promise<Response> {
-	const rest = { ...body };
-	delete rest.models;
+	const { models, ...rest } = body;
 	const chain = [
 		...new Set([
 			...(typeof rest.model === "string" ? [rest.model] : []),
-			...body.models,
+			...models,
 		]),
 	];
 	const dispatch = gatewayRoundDispatcher(

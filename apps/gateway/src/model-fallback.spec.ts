@@ -20,9 +20,9 @@ function sseChunk(model: string, delta: object, finish: string | null) {
 		created: 1,
 		model,
 		choices: [{ index: 0, delta, finish_reason: finish }],
-		...(finish && {
-			usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
-		}),
+		...(finish
+			? { usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } }
+			: {}),
 	})}\n\n`;
 }
 
