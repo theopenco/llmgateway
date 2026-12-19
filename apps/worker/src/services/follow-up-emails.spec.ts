@@ -22,9 +22,11 @@ import {
 import type * as EmailModule from "@llmgateway/shared/email";
 
 const sendEmail = vi.hoisted(() => vi.fn());
+const resend = vi.hoisted(() => ({ configured: true }));
 vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
 	...(await importOriginal<typeof EmailModule>()),
-	getResendClient: () => ({ emails: { send: sendEmail } }),
+	getResendClient: () =>
+		resend.configured ? { emails: { send: sendEmail } } : null,
 }));
 
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
@@ -405,6 +407,19 @@ describe("processNoPurchaseEmails opt-outs", () => {
 		} finally {
 			vi.unstubAllEnvs();
 			sendEmail.mockReset();
+		}
+	});
+
+	it("releases the claim when Resend is not configured", async () => {
+		await seedEligibleOrg("unconfigured@example.com");
+		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
+		resend.configured = false;
+		try {
+			await processNoPurchaseEmails();
+			expect(await db.select().from(followUpEmail)).toHaveLength(0);
+		} finally {
+			resend.configured = true;
+			vi.unstubAllEnvs();
 		}
 	});
 

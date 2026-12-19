@@ -85,14 +85,12 @@ async function sendFollowUpEmail(opts: {
 	idempotencyKey?: string;
 }): Promise<void> {
 	const client = getResendClient();
+	// Throw so callers release their claim or skip their dedup record instead
+	// of treating an unsent email as sent.
 	if (!client) {
-		logger.error(
-			"RESEND_API_KEY is not configured. Follow-up email will not be sent.",
-			new Error(
-				`Resend not configured for email to ${opts.to} with subject: ${opts.subject}`,
-			),
+		throw new Error(
+			`RESEND_API_KEY is not configured; email with subject "${opts.subject}" was not sent`,
 		);
-		return;
 	}
 
 	const { data, error } = await client.emails.send(
@@ -197,6 +195,24 @@ export async function canSendFollowUp(
 	return !(await isEmailSuppressed(recipientEmail, category));
 }
 
+/**
+ * A retry after an ambiguous failure (Resend accepted, then timed out) must not
+ * deliver the once-ever nudge twice. The key covers the recipient, so a changed
+ * recipient sends a fresh request instead of conflicting with the old payload.
+ * no_purchase is deduplicated per recipient, so its retry may come from
+ * another org sharing that address and omits the org.
+ */
+function followUpIdempotencyKey(
+	emailType: FollowUpEmailType,
+	organizationId: string,
+	recipientEmail: string,
+): string {
+	const recipient = createHash("sha256").update(recipientEmail).digest("hex");
+	return emailType === "no_purchase"
+		? `follow-up/${emailType}/${recipient}`
+		: `follow-up/${emailType}/${organizationId}/${recipient}`;
+}
+
 async function sendAndRecord(
 	organizationId: string,
 	emailType: FollowUpEmailType,
@@ -243,15 +259,11 @@ async function sendAndRecord(
 				subject,
 				text,
 				category,
-				// A retry after an ambiguous failure (Resend accepted, then timed
-				// out) must not deliver the once-ever nudge twice. no_purchase is
-				// deduplicated per recipient, so its retry may come from another
-				// org sharing that address.
-				idempotencyKey: `follow-up/${emailType}/${
-					emailType === "no_purchase"
-						? createHash("sha256").update(recipientEmail).digest("hex")
-						: organizationId
-				}`,
+				idempotencyKey: followUpIdempotencyKey(
+					emailType,
+					organizationId,
+					recipientEmail,
+				),
 			});
 		} catch (error) {
 			await db
