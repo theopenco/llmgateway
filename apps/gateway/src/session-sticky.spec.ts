@@ -14,10 +14,12 @@ import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { deriveConversationAffinityKey } from "./lib/preferred-provider.js";
 import * as rateLimitWindows from "./lib/rate-limit-windows.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { resetFailOnceCounter } from "./test-utils/mock-openai-server.js";
 import { overrideProviderPriorities } from "./test-utils/routing-priority.js";
+import { waitForLogs } from "./test-utils/test-helpers.js";
 
 // Regression tests for https://github.com/theopenco/llmgateway/issues/3347:
 // switching service tiers mid-session must not break session stickiness.
@@ -137,6 +139,97 @@ describe("session stickiness across candidate changes", () => {
 		// endpoint, so the request then falls back to openai — which is fine,
 		// the control only cares about the first pick.
 		expect(routing[0].provider).toBe("azure");
+	});
+
+	// Long enough to clear the cache-relevance threshold (5000 prompt tokens),
+	// below which a conversation pin is not worth a Redis write.
+	const LONG_SYSTEM_PROMPT = Array.from(
+		{ length: 2500 },
+		(_, i) => `Reference line ${i}: cacheable shared context.`,
+	).join("\n");
+
+	function conversationPinKey(messages: Array<Record<string, unknown>>) {
+		const key = deriveConversationAffinityKey(messages);
+		expect(key).toBeDefined();
+		return `session_provider:org-id:${MODEL}:conversation:${key}`;
+	}
+
+	test("a conversation without a session id stays on the provider of its previous turn", async () => {
+		const token = await seedApiAndProviderKeys("conversation-pin");
+		const opening = [
+			{ role: "system", content: LONG_SYSTEM_PROMPT },
+			{ role: "user", content: "first question of this chat" },
+		];
+		const pinKey = conversationPinKey(opening);
+
+		// The previous turn of this chat ran on openai, so its prompt cache is
+		// warm there; azure is the natural winner (see the control test).
+		await redisClient.set(
+			pinKey,
+			JSON.stringify({ providerId: "openai" }),
+			"EX",
+			3600,
+		);
+
+		const res = await chatCompletion(token, {
+			model: MODEL,
+			messages: [
+				...opening,
+				{ role: "assistant", content: "first answer" },
+				{ role: "user", content: "second question" },
+			],
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.metadata?.used_provider).toBe("openai");
+		for (const attempt of json.metadata?.routing ?? []) {
+			expect(attempt.provider).toBe("openai");
+		}
+		const [log] = await waitForLogs(1);
+		expect(log.routingMetadata?.selectionReason).toBe("conversation-sticky");
+		// The pin's TTL was refreshed by this turn.
+		expect(await redisClient.ttl(pinKey)).toBeGreaterThan(3500);
+	});
+
+	test("a new conversation without a session id is pinned to the provider it was routed to", async () => {
+		const token = await seedApiAndProviderKeys("conversation-new");
+		const messages = [
+			{ role: "system", content: LONG_SYSTEM_PROMPT },
+			{ role: "user", content: "a brand new chat" },
+		];
+
+		const res = await chatCompletion(token, { model: MODEL, messages });
+
+		// Azure wins the election, so the conversation's next turn goes back
+		// there for its warm prompt cache.
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.metadata?.routing?.[0]?.provider).toBe("azure");
+
+		const pin = await redisClient.get(conversationPinKey(messages));
+		expect(pin ? JSON.parse(pin) : null).toMatchObject({
+			providerId: "azure",
+		});
+	});
+
+	test("short prompts write no conversation pin", async () => {
+		const token = await seedApiAndProviderKeys("conversation-short");
+
+		const res = await chatCompletion(token, {
+			model: MODEL,
+			messages: [{ role: "user", content: "tiny prompt" }],
+		});
+
+		expect(res.status).toBe(200);
+		const [, keys] = await redisClient.scan(
+			"0",
+			"MATCH",
+			"session_provider:*",
+			"COUNT",
+			1000,
+		);
+		expect(keys).toEqual([]);
 	});
 
 	test("session started on flex tier stays on the tier provider after the tier is disabled", async () => {

@@ -127,8 +127,11 @@ import { isSponsoredOnboardingRequest } from "@/lib/onboarding-sponsorship.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { streamSSE, trackPendingWork } from "@/lib/pending-work.js";
 import {
+	createConversationProviderStore,
 	createSessionProviderStore,
+	deriveConversationAffinityKey,
 	getPreferredProvider,
+	resolveConversationProvider,
 	resolvePreferredProvider,
 	setPreferredProvider,
 } from "@/lib/preferred-provider.js";
@@ -2305,6 +2308,12 @@ chat.openapi(completions, async (c) => {
 		// tool is left to call.
 		tool_choice,
 	} = validationResult.data;
+	// Routing-only stand-in for a session id: identifies the conversation from
+	// its opening messages so its turns stay on one provider's prompt cache.
+	// Derived before any gateway-side message rewriting.
+	const conversationAffinityKey = sessionId
+		? undefined
+		: deriveConversationAffinityKey(messages);
 
 	// Debug: Log tools received from the AI SDK (development only)
 	if (process.env.NODE_ENV !== "production" && tools && tools.length > 0) {
@@ -6884,7 +6893,37 @@ chat.openapi(completions, async (c) => {
 						reasoningPinFor(modelWithPricing.id)?.provider ===
 						cheapestResult.provider.providerId;
 
-					if (
+					// A conversation sent without a session id stays on the
+					// provider that served its previous turn, so the upstream
+					// implicit prompt cache built there keeps hitting. Only worth a
+					// pin when the prompt is large enough to be cached at all.
+					const conversationStore =
+						conversationAffinityKey &&
+						routingCfg.sticky.enabled &&
+						!sessionStickyEnabled &&
+						!reasoningPinApplied &&
+						routingPromptTokens >= routingCfg.thresholds.cachePromptTokens
+							? createConversationProviderStore(
+									project.organizationId,
+									modelWithPricing.id,
+									conversationAffinityKey,
+									routingCfg.sticky.ttlSeconds,
+								)
+							: undefined;
+					const conversationPin = await conversationStore?.get();
+					const conversationCandidate = conversationPin
+						? resolveConversationProvider(
+								conversationPin,
+								providerAgnosticCandidates,
+								cheapestResult.metadata.providerScores,
+								routingCfg.sticky,
+							)
+						: null;
+
+					if (conversationCandidate) {
+						selectedProvider = conversationCandidate;
+						hysteresisSelectionReason = "conversation-sticky";
+					} else if (
 						hysteresisSelectionReason !== "random-exploration" &&
 						routingCfg.sticky.enabled &&
 						!sessionStickyEnabled &&
@@ -6923,6 +6962,15 @@ chat.openapi(completions, async (c) => {
 								routingCfg.sticky,
 							);
 						}
+					}
+
+					// (Re)pin on every turn so the TTL tracks the conversation's
+					// activity rather than its start.
+					if (conversationStore) {
+						void conversationStore.set(
+							selectedProvider.providerId,
+							selectedProvider.region,
+						);
 					}
 
 					usedProvider = selectedProvider.providerId;
