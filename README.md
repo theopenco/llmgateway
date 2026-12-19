@@ -1,29 +1,77 @@
-# LLM Gateway
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/ui/public/brand/logo-with-name-white.svg">
+    <img alt="LLM Gateway" src="apps/ui/public/brand/logo-with-name-black.svg" width="320">
+  </picture>
+</p>
 
-LLM Gateway is an open-source API gateway for Large Language Models (LLMs). It acts as a middleware between your applications and various LLM providers, allowing you to:
+<p align="center">
+  <b>One API for every LLM.</b><br>
+  Open-source gateway to route, fall back, and track the cost of every model request.
+</p>
 
-- Route requests to multiple LLM providers (OpenAI, Anthropic, Google Vertex AI, and others)
-- Manage API keys for different providers in one place
-- Track token usage and costs across all your LLM interactions
-- Analyze performance metrics to optimize your LLM usage
+<p align="center">
+  <a href="https://llmgateway.io">Website</a> ·
+  <a href="https://docs.llmgateway.io">Docs</a> ·
+  <a href="https://llmgateway.io/models">Models</a> ·
+  <a href="https://discord.gg/llmgateway">Discord</a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-0d9488"></a>
+  <a href="https://discord.gg/llmgateway"><img alt="Discord" src="https://img.shields.io/badge/chat-Discord-7c3aed"></a>
+  <a href="CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-4d7c0f"></a>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/hero-dark.svg">
+  <img alt="Your app sends OpenAI or Anthropic style requests to LLM Gateway, which routes them to chat, image, video, audio and embedding models" src=".github/assets/readme/hero-light.svg">
+</picture>
+
+## Quick start
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/quickstart-dark.svg">
+  <img alt="Get an API key, point your SDK at the gateway, pick any model" src=".github/assets/readme/quickstart-light.svg">
+</picture>
+
+Use the [hosted version](https://llmgateway.io) or [self-host](#self-host) it. Then send a request:
+
+```bash
+curl https://api.llmgateway.io/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -d '{
+    "model": "gpt-4o",
+    "messages": [{ "role": "user", "content": "Hello!" }]
+  }'
+```
+
+Already using the OpenAI SDK? Change the base URL:
+
+```ts
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "https://api.llmgateway.io/v1",
+  apiKey: process.env.LLM_GATEWAY_API_KEY,
+});
+```
+
+Self-hosting? Use `http://localhost:4001/v1` instead. Anthropic clients work too through [`/v1/messages`](https://docs.llmgateway.io/features/anthropic-endpoint). More languages are in the [quickstart](https://docs.llmgateway.io/quick-start).
 
 ## Features
 
-- **Unified API Interface**: Compatible with the OpenAI API format for seamless migration
-- **Usage Analytics**: Track requests, tokens used, response times, and costs
-- **Multi-provider Support**: Connect to various LLM providers through a single gateway
-- **Performance Monitoring**: Compare different models' performance and cost-effectiveness
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/features-dark.svg">
+  <img alt="Drop-in compatible API, automatic fallback, cost on every response, usage analytics, budgets and limits, self-hostable" src=".github/assets/readme/features-light.svg">
+</picture>
 
-## Getting Started
+See every feature in the [docs](https://docs.llmgateway.io).
 
-You can use LLM Gateway in two ways:
+## Self-host
 
-- **Hosted Version**: For immediate use without setup, visit [llmgateway.io](https://llmgateway.io) to create an account and get an API key.
-- **Self-Hosted**: Deploy LLM Gateway on your own infrastructure for complete control over your data and configuration.
-
-### Self-Hosted With Docker
-
-Use Docker-managed volumes for the unified image. Do not bind-mount a host directory directly to `/var/lib/postgresql/data`, because PostgreSQL initialization inside the container needs to set permissions on that directory and that can fail depending on the host filesystem and ownership.
+Run the whole stack (UI, API, gateway, PostgreSQL and Redis) in one container:
 
 ```bash
 export LLM_GATEWAY_SECRET="$(openssl rand -base64 32 | tr -d '\n')"
@@ -31,7 +79,10 @@ export GATEWAY_API_KEY_HASH_SECRET="$(openssl rand -base64 32 | tr -d '\n')"
 ./scripts/run-unified-container.sh
 ```
 
-If you prefer a one-off `docker run`, use named volumes instead of `~/some-host-dir`:
+<details>
+<summary>Prefer a plain <code>docker run</code>?</summary>
+
+Use Docker named volumes. Do not bind-mount a host directory to `/var/lib/postgresql/data`: PostgreSQL needs to set permissions on it, which fails on some host filesystems.
 
 ```bash
 docker volume create llmgateway_postgres
@@ -54,69 +105,62 @@ docker run -d \
   ghcr.io/theopenco/llmgateway-unified:latest
 ```
 
-### Using LLM Gateway API
+</details>
+
+For production, use [Docker Compose or Kubernetes](https://docs.llmgateway.io/self-host).
+
+## Develop locally
+
+You need Node.js, pnpm and Docker.
 
 ```bash
-curl -X POST https://api.llmgateway.io/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
-  -d '{
-  "model": "gpt-4o",
-  "messages": [
-    {"role": "user", "content": "Hello, how are you?"}
-  ]
-}'
+cp .env.example .env       # local configuration
+pnpm i && pnpm run setup   # install, start Postgres and Redis, create and seed the database
+pnpm dev                   # start every app and service
 ```
 
-## Development Setup
+On WSL2, enable Docker Desktop's WSL integration first.
 
-1. Install dependencies and set up the development environment:
+## Repository map
 
-   ```bash
-   pnpm i && pnpm run setup
-   ```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/architecture-dark.svg">
+  <img alt="Repository map: Next.js apps call the API, client apps call the Gateway, the Worker runs background jobs, all backed by PostgreSQL and Redis" src=".github/assets/readme/architecture-light.svg">
+</picture>
 
-   This will install all dependencies, start Docker services, sync the database schema, and seed initial data.
+<details>
+<summary>Folder list</summary>
 
-   **Note for WSL2 users**: Ensure Docker Desktop is running with WSL integration enabled.
+| Path              | What it is                                 |
+| ----------------- | ------------------------------------------ |
+| `apps/gateway`    | API gateway that routes LLM requests       |
+| `apps/api`        | Hono backend for the dashboards            |
+| `apps/worker`     | Background jobs: billing, stats, retention |
+| `apps/ui`         | Dashboard                                  |
+| `apps/playground` | Lounge, the AI chat app                    |
+| `apps/code`       | DevPass: coding plans and dashboard        |
+| `apps/airside`    | Airside, the self-serve provider portal    |
+| `apps/docs`       | Documentation site                         |
+| `ee/admin`        | Internal admin dashboard                   |
+| `packages/db`     | Drizzle ORM schema and migrations          |
+| `packages/models` | Model and provider definitions             |
+| `packages/shared` | Shared UI, types and utilities             |
 
-2. Start development servers:
+</details>
 
-   ```bash
-   pnpm dev
-   ```
+## Contributing
 
-3. Build for production:
-   ```bash
-   pnpm build
-   ```
+Contributions are welcome. Read the [contributing guide](CONTRIBUTING.md) and our [code of conduct](CODE_OF_CONDUCT.md) first. Report security issues privately as described in [SECURITY.md](SECURITY.md).
 
-## Folder Structure
-
-- `apps/ui`: Next.js dashboard frontend
-- `apps/playground`: Lounge — consumer AI chat app (Next.js)
-- `apps/code`: Next.js Dev Plans + coding tools landing & dashboard
-- `apps/airside`: Airside — self-serve provider portal (Next.js)
-- `apps/api`: Hono backend
-- `apps/gateway`: API gateway for routing LLM requests
-- `apps/docs`: Documentation site
-- `ee/admin`: Internal admin dashboard
-- `packages/db`: Drizzle ORM schema and migrations
-- `packages/models`: Model and provider definitions
-- `packages/shared`: Shared types and utilities
-
-## Adding a provider
-
-We do not accept pull requests that add new providers. Inference providers onboard through [Airside](https://airside.llmgateway.io), our self-serve provider portal, where you register and manage your model listings.
+We do not accept pull requests that add new providers. Inference providers onboard through [Airside](https://airside.llmgateway.io), our self-serve provider portal.
 
 ## License
 
-LLMGateway is available under a dual license:
+- **Open source**: core functionality is licensed under [AGPLv3](LICENSE).
+- **Enterprise**: features in `ee/` require an Enterprise license; multi-organization administration requires a white-label license. See [ee/LICENSE](ee/LICENSE).
 
-- **Open Source**: Core functionality is licensed under AGPLv3 - see the [LICENSE](LICENSE) file for details.
-- **Enterprise**: Commercial features in the `ee/` directory require an Enterprise license; multi-organization administration requires a white-label license. See [ee/LICENSE](ee/LICENSE) for details.
-
-### Enterprise features include:
+<details>
+<summary>Enterprise features</summary>
 
 - Advanced billing and subscription management
 - Full request and response payload retention (Retain All Data); other plans are metadata only
@@ -124,6 +168,7 @@ LLMGateway is available under a dual license:
 - Shared sessions between coding agents
 - Team and organization management
 - Priority support
-- And more to be defined
 
-For enterprise licensing, please contact us at contact@llmgateway.io
+</details>
+
+For enterprise licensing, contact contact@llmgateway.io.
