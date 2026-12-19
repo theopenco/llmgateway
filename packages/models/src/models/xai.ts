@@ -1146,6 +1146,7 @@ export const xaiModels = [
 			{
 				providerId: "atlascloud",
 				externalId: "xai/grok-4.5",
+				deactivatedAt: new Date("2026-12-18T09:30:00Z"),
 				inputPrice: "2.0e-6",
 				cachedInputPrice: "0.3e-6",
 				outputPrice: "6.0e-6",

@@ -17,6 +17,12 @@ const QWEN_AUDIO_TTS_FLASH_VOICES = [
 	"loongeva_v3.6",
 	"loongjohn",
 ];
+const QWEN_AUDIO_3_1_TTS_PLUS_VOICES = [
+	"longanlingxin_v3.1",
+	"xunanchuan_v3.1",
+	"longanhuan_v3.1",
+	"longanfengyue_v3.1",
+];
 
 export const alibabaModels = [
 	{
@@ -2342,6 +2348,35 @@ export const alibabaModels = [
 					"response_format",
 					"reasoning_effort",
 				],
+			},
+			{
+				providerId: "deepinfra",
+				externalId: "Qwen/Qwen4-35B-A3B",
+				inputPrice: "0.06e-6",
+				cachedInputPrice: "0.003e-6",
+				outputPrice: "0.36e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 1048576,
+				quantization: "fp4",
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: [
+					"none",
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto", "none", "required", "function"],
+				jsonOutput: true,
+				// Thinks by default without seeing the schema, so schema-valid
+				// json_schema output carries wrong values (e.g. "name": "bash").
+				jsonOutputSchema: false,
 			},
 		],
 	},
@@ -5705,6 +5740,32 @@ export const alibabaModels = [
 				jsonOutput: false,
 				speechGenerations: true,
 				supportedVoices: QWEN_AUDIO_TTS_PLUS_VOICES,
+			},
+		],
+	},
+	{
+		id: "qwen-audio-3.1-tts-plus",
+		name: "Qwen-Audio-3.1-TTS Plus",
+		description:
+			"Alibaba's high-quality Qwen-Audio-3.1 text-to-speech model for premium voices and content creation. Generates speech via the /v1/audio/speech endpoint.",
+		family: "alibaba",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-23"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "qwen-audio-3.1-tts-plus",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "30e-6",
+				requestPrice: "0",
+				contextSize: 20000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: QWEN_AUDIO_3_1_TTS_PLUS_VOICES,
 			},
 		],
 	},

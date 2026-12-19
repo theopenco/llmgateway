@@ -223,11 +223,11 @@ const modelSchema = z.object({
 			}),
 			supports_video_end_frame: z.boolean().optional().openapi({
 				description:
-					"Whether `last_frame` (an ending frame) is accepted alongside `image`.",
+					"Whether `last_frame` is accepted. Kling 4.5 Preview also accepts it without `image`.",
 			}),
 			supports_video_draft: z.boolean().optional().openapi({
 				description:
-					"Whether `draft: true` renders a 480p draft that `draft_id` can render again at 1080p or 4K.",
+					"Whether `draft: true` renders a 480p draft for later completion with `draft_id`. Final resolutions depend on the model.",
 			}),
 			supported_image_sizes: z.array(z.string()).optional().openapi({
 				description:
@@ -286,7 +286,11 @@ const modelSchema = z.object({
 			document: z.boolean().optional(),
 			realtime: z.boolean().optional().openapi({
 				description:
-					"Whether this mapping is served via the /v1/realtime WebSocket endpoint instead of /v1/chat/completions.",
+					"Whether this mapping is served via a realtime WebSocket endpoint instead of /v1/chat/completions.",
+			}),
+			realtime_protocol: z.literal("live").optional().openapi({
+				description:
+					'Realtime wire protocol. "live" mappings are served via the /v1/live/sessions WebSocket (OpenAI Live API); otherwise /v1/realtime.',
 			}),
 			cancellation: z.boolean(),
 			tools: z.boolean(),
@@ -931,6 +935,7 @@ function serializeProviderMapping(
 		audio: provider.audio,
 		document: provider.document,
 		realtime: provider.realtime === true ? true : undefined,
+		realtime_protocol: provider.realtimeProtocol,
 		cancellation: providerDef?.cancellation ?? false,
 		tools: provider.tools ?? false,
 		parallelToolCalls: provider.parallelToolCalls ?? false,

@@ -221,6 +221,7 @@ export interface ProviderContextOptions {
 	clientRequestedServiceTier?: "flex" | "priority" | null;
 	verbosity?: "low" | "medium" | "high";
 	parallel_tool_calls?: boolean;
+	keepUnsetToolStrict?: boolean;
 	stop?: string | string[];
 	seed?: number;
 }
@@ -1161,6 +1162,7 @@ export async function resolveProviderContext(
 		options.parallel_tool_calls,
 		providerMappingForSelected?.webSearchFormat,
 		providerKey?.forwardCacheControl,
+		options.keepUnsetToolStrict,
 		options.stop,
 		options.seed,
 	);

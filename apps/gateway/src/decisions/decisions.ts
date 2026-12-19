@@ -21,8 +21,11 @@ import { loadDecisionImage } from "./load-decision-image.js";
 import {
 	decisionInputHasPart,
 	fromTypeSafeResponse,
+	loadPerplexityImages,
 	loadTypeSafeAssets,
+	planPerplexityImages,
 	planTypeSafeImages,
+	toPerplexityDecisionRequest,
 	toTypeSafeRequest,
 	typeSafeRequestHeaders,
 } from "./typesafe-translation.js";
@@ -227,9 +230,16 @@ function readUsage(
 			? (upstream.usage as Record<string, unknown>)
 			: {};
 	if (wireFormat === "gemini") {
+		// Gemini reports thinking apart from output; both count as output.
+		const output = tokenCount(usage.total_output_tokens);
+		const reasoningTokens = tokenCount(usage.total_thought_tokens);
 		return {
 			inputTokens: geminiDecisionInputTokens(usage),
-			outputTokens: 0,
+			outputTokens:
+				output === null && reasoningTokens === null
+					? null
+					: (output ?? 0) + (reasoningTokens ?? 0),
+			reasoningTokens,
 		};
 	}
 	const details =
@@ -382,6 +392,32 @@ decisions.openapi(createDecision, async (c): Promise<any> => {
 							? { safety_identifier: safetyIdentifier }
 							: {}),
 					},
+				};
+			}
+			if (providerId === "perplexity") {
+				const imageUrls = planPerplexityImages(request.input);
+				return {
+					path,
+					body: toPerplexityDecisionRequest(upstreamModel, request, imageUrls),
+					...(imageUrls.length > 0
+						? {
+								// Perplexity takes images only as inline data URLs.
+								loadBody: async (signal) => {
+									const dataUrls = await loadPerplexityImages(
+										imageUrls,
+										(url, maxSizeMB) =>
+											loadDecisionImage(url, maxSizeMB, signal),
+									);
+									return {
+										state: toPerplexityDecisionRequest(
+											upstreamModel,
+											request,
+											dataUrls,
+										).state,
+									};
+								},
+							}
+						: {}),
 				};
 			}
 			const images = planTypeSafeImages(request.input);

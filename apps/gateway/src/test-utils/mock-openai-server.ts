@@ -598,42 +598,9 @@ function delay(ms: number): Promise<void> {
 	});
 }
 
-// Azure AI Foundry serves the OpenAI-compatible endpoints under an /openai
-// prefix. Rewrite those paths to the plain handlers below so azure provider
-// keys pointing at the mock server can complete requests.
-function stripAzureOpenaiPrefix(c: Context): Response | Promise<Response> {
-	const url = new URL(c.req.url);
-	url.pathname = url.pathname.replace(/^\/openai/, "");
-	return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-}
-mockOpenAIServer.post("/openai/v1/responses", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/chat/completions", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/embeddings", stripAzureOpenaiPrefix);
-mockOpenAIServer.post("/openai/v1/audio/speech", stripAzureOpenaiPrefix);
-
-// The legacy Azure deployment-based surface, where the model lives in the path
-// and the api-version in the query string. Rewrite it to the plain handler so
-// `azure_deployment_type: "openai"` keys can complete requests too.
-mockOpenAIServer.post(
-	"/openai/deployments/:deployment/chat/completions",
-	(c) => {
-		const url = new URL(c.req.url);
-		url.pathname = "/v1/chat/completions";
-		url.search = "";
-		return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-	},
-);
-
-// Providers whose base URL already ends in the API version (Novita, among
-// others) call `/chat/completions` on it directly.
-mockOpenAIServer.post("/chat/completions", (c) => {
-	const url = new URL(c.req.url);
-	url.pathname = "/v1/chat/completions";
-	return mockOpenAIServer.fetch(new Request(url, c.req.raw));
-});
-
 // Handle OpenAI Responses API endpoint (for gpt-5 and other models with supportsResponsesApi)
-mockOpenAIServer.post("/v1/responses", async (c) => {
+const responsePaths = ["/v1/responses", "/openai/v1/responses"];
+mockOpenAIServer.on("POST", responsePaths, async (c) => {
 	const body = await c.req.json();
 
 	// Get the user's message to include in the response. Used for both the error
@@ -936,7 +903,13 @@ mockOpenAIServer.post("/v1/messages", anthropicMessagesHandler);
 mockOpenAIServer.post("/anthropic/v1/messages", anthropicMessagesHandler);
 
 // Handle chat completions endpoint
-mockOpenAIServer.post("/v1/chat/completions", async (c) => {
+const chatCompletionPaths = [
+	"/v1/chat/completions",
+	"/openai/v1/chat/completions",
+	"/openai/deployments/:deployment/chat/completions",
+	"/chat/completions",
+];
+mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 	const body = await c.req.json();
 	const chatMessages = getMockChatMessages(body.messages);
 
@@ -1502,6 +1475,15 @@ mockOpenAIServer.post("/v1/chat/completions", async (c) => {
 					? `${assistantContent} (variant ${index + 1})`
 					: assistantContent,
 			...(shouldReturnReasoning && { reasoning: reasoningContent }),
+			// A few random bytes standing in for a generated image.
+			...(userMessage.includes("TRIGGER_IMAGE_OUTPUT") && {
+				images: [
+					{
+						type: "image_url",
+						image_url: { url: "data:image/png;base64,AQIDBA==" },
+					},
+				],
+			}),
 		},
 	}));
 
@@ -1622,8 +1604,9 @@ mockOpenAIServer.post("/v1beta/decisions", async (c) => {
 		},
 		usage: {
 			total_input_tokens: 1234,
-			total_output_tokens: 0,
-			total_tokens: 1234,
+			total_output_tokens: 12,
+			total_thought_tokens: 30,
+			total_tokens: 1276,
 		},
 	});
 });
@@ -1771,6 +1754,36 @@ mockOpenAIServer.post("/openai/v1/decisions", async (c) => {
 // TypeSafe shape so specs prove the gateway translated the request.
 mockOpenAIServer.post("/v1/decisions", async (c) => {
 	const body = await c.req.json();
+	// Perplexity takes the System One body here: images only as inline
+	// data-URL image_url parts in `state`, and no `assets` or TypeSafe headers.
+	if (body.state !== undefined && !Array.isArray(body.questions)) {
+		const imageUrls = (Array.isArray(body.state) ? body.state : [])
+			.filter(
+				(item: unknown): item is { image_url: { url: string } } =>
+					typeof item === "object" &&
+					item !== null &&
+					(item as { type?: unknown }).type === "image_url",
+			)
+			.map((item: { image_url: { url: string } }) => item.image_url.url);
+		if (
+			body.assets !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Images") !== undefined ||
+			c.req.header("TypeSafe-Danger-Zone-Long-Context") !== undefined ||
+			imageUrls.some((url: string) => !url.startsWith("data:image/"))
+		) {
+			c.status(400);
+			return c.json({
+				error: { message: "Unsupported request", type: "invalid_request" },
+			});
+		}
+		return await mockOpenAIServer.fetch(
+			new Request(new URL("/v1/systemone", c.req.url), {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			}),
+		);
+	}
 	if (
 		!Array.isArray(body.questions) ||
 		(typeof body.input !== "string" && !Array.isArray(body.input))
@@ -1922,7 +1935,8 @@ mockOpenAIServer.post("/v1/ocr", async (c) => {
 	});
 });
 
-mockOpenAIServer.post("/v1/audio/speech", async (c) => {
+const speechPaths = ["/v1/audio/speech", "/openai/v1/audio/speech"];
+mockOpenAIServer.on("POST", speechPaths, async (c) => {
 	const body = await c.req.json();
 	const input = typeof body.input === "string" ? body.input : "";
 
@@ -1997,6 +2011,13 @@ mockOpenAIServer.post(
 					url: `${origin}/mock-dashscope-audio.wav${text === "TRIGGER_DELAYED_AUDIO" ? "?delay=1" : ""}`,
 				},
 				finish_reason: "stop",
+			},
+			// DashScope counts each CJK character as two billable characters.
+			usage: {
+				characters: [...text].reduce(
+					(count, char) => count + (/\p{Script=Han}/u.test(char) ? 2 : 1),
+					0,
+				),
 			},
 			request_id: "mock-dashscope-request-id",
 		});
@@ -2256,7 +2277,33 @@ mockOpenAIServer.post("/v1/inference/:owner/:model", async (c) => {
 	});
 });
 
-mockOpenAIServer.post("/v1/embeddings", async (c) => {
+// Cohere rerank: POST /v1/rerank returns ranked results and, for token-billed
+// models, the billed input tokens in meta.billed_units.
+mockOpenAIServer.post("/v1/rerank", async (c) => {
+	const body = await c.req.json();
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const combinedInput = [body.query, ...documents].join(" ");
+	return c.json({
+		id: "mock-cohere-rerank",
+		results: documents.map((text, index) => {
+			const penalty = index * 0.1;
+			return {
+				index,
+				relevance_score: 1 - penalty,
+				...(body.return_documents ? { document: { text } } : {}),
+			};
+		}),
+		meta: {
+			api_version: { version: "1" },
+			billed_units: { input_tokens: combinedInput.length },
+		},
+	});
+});
+
+const embeddingPaths = ["/v1/embeddings", "/openai/v1/embeddings"];
+mockOpenAIServer.on("POST", embeddingPaths, async (c) => {
 	const body = await c.req.json();
 	const inputs = Array.isArray(body.input) ? body.input : [body.input];
 	const combinedInput = inputs

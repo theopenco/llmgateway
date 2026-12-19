@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { interruptibleSleep, isStopRequested } from "@/shutdown.js";
 
 import {
@@ -80,25 +82,27 @@ async function sendFollowUpEmail(opts: {
 	subject: string;
 	text: string;
 	category: EmailCategory;
+	idempotencyKey?: string;
 }): Promise<void> {
 	const client = getResendClient();
+	// Throw so callers release their claim or skip their dedup record instead
+	// of treating an unsent email as sent.
 	if (!client) {
-		logger.error(
-			"RESEND_API_KEY is not configured. Follow-up email will not be sent.",
-			new Error(
-				`Resend not configured for email to ${opts.to} with subject: ${opts.subject}`,
-			),
+		throw new Error(
+			`RESEND_API_KEY is not configured; email with subject "${opts.subject}" was not sent`,
 		);
-		return;
 	}
 
-	const { data, error } = await client.emails.send({
-		from: fromEmail,
-		to: [opts.to],
-		replyTo: replyToEmail,
-		subject: opts.subject,
-		...composeFollowUpBody(opts.to, opts.text, opts.category),
-	});
+	const { data, error } = await client.emails.send(
+		{
+			from: fromEmail,
+			to: [opts.to],
+			replyTo: replyToEmail,
+			subject: opts.subject,
+			...composeFollowUpBody(opts.to, opts.text, opts.category),
+		},
+		opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined,
+	);
 
 	if (error) {
 		throw new Error(`Resend API error: ${error.message}`);
@@ -191,6 +195,24 @@ export async function canSendFollowUp(
 	return !(await isEmailSuppressed(recipientEmail, category));
 }
 
+/**
+ * A retry after an ambiguous failure (Resend accepted, then timed out) must not
+ * deliver the once-ever nudge twice. The key covers the recipient, so a changed
+ * recipient sends a fresh request instead of conflicting with the old payload.
+ * no_purchase is deduplicated per recipient, so its retry may come from
+ * another org sharing that address and omits the org.
+ */
+function followUpIdempotencyKey(
+	emailType: FollowUpEmailType,
+	organizationId: string,
+	recipientEmail: string,
+): string {
+	const recipient = createHash("sha256").update(recipientEmail).digest("hex");
+	return emailType === "no_purchase"
+		? `follow-up/${emailType}/${recipient}`
+		: `follow-up/${emailType}/${organizationId}/${recipient}`;
+}
+
 async function sendAndRecord(
 	organizationId: string,
 	emailType: FollowUpEmailType,
@@ -210,6 +232,9 @@ async function sendAndRecord(
 		return;
 	}
 
+	// The unique (org, type) insert is the claim that keeps replicas from
+	// double-sending; it is released below if the send fails so the next run
+	// retries.
 	const result = await db
 		.insert(followUpEmail)
 		.values({
@@ -228,7 +253,29 @@ async function sendAndRecord(
 	}
 
 	if (process.env.EMAIL_FOLLOW_UPS === "true") {
-		await sendFollowUpEmail({ to: recipientEmail, subject, text, category });
+		try {
+			await sendFollowUpEmail({
+				to: recipientEmail,
+				subject,
+				text,
+				category,
+				idempotencyKey: followUpIdempotencyKey(
+					emailType,
+					organizationId,
+					recipientEmail,
+				),
+			});
+		} catch (error) {
+			await db
+				.delete(followUpEmail)
+				.where(
+					and(
+						eq(followUpEmail.organizationId, organizationId),
+						eq(followUpEmail.emailType, emailType),
+					),
+				);
+			throw error;
+		}
 		await interruptibleSleep(1000);
 	} else {
 		logger.info("Follow-up email (dry run)", {

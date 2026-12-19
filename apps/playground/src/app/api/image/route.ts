@@ -1,9 +1,8 @@
 import { generateImage } from "ai";
-import { cookies } from "next/headers";
 
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
 import { describeImageGenerationError } from "@/lib/image-gen";
+import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
@@ -86,10 +85,9 @@ export async function POST(req: Request) {
 	const headerApiKey = req.headers.get("x-llmgateway-key") ?? undefined;
 	const noFallbackHeader = req.headers.get("x-no-fallback") ?? undefined;
 
-	const cookieStore = await cookies();
-	const cookieApiKey = getPlaygroundKeyForRequest(cookieStore);
 	const bodyApiKey = typeof apiKey === "string" ? apiKey.trim() : "";
-	const finalApiKey = bodyApiKey || headerApiKey || cookieApiKey;
+	const finalApiKey =
+		bodyApiKey || headerApiKey || (await resolvePlaygroundKey(req));
 	if (!finalApiKey) {
 		return new Response(JSON.stringify({ error: "Missing API key" }), {
 			status: 400,

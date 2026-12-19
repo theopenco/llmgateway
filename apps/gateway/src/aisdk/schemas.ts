@@ -81,6 +81,7 @@ export const languageModelCallOptionsSchema = z
 			})
 			.optional(),
 		seed: z.number().optional(),
+		reasoning: z.string().optional(),
 		tools: z.array(toolSchema).optional(),
 		toolChoice: z
 			.object({

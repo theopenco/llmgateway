@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import { defaultChildSafetyReviewSettings } from "./child-safety-review.js";
 import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
+	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
@@ -36,7 +37,11 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
@@ -72,7 +77,11 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
+			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
@@ -124,6 +133,8 @@ describe("EU content filter settings", () => {
 		moderateImages: false,
 		preserveFlaggedPayloads: false,
 		preserveFlaggedPayloadsEnterprise: false,
+		preserveFlaggedImages: false,
+		hashFlaggedPayloadImages: false,
 	};
 
 	test("defaults to off with the internal classifier only", () => {
@@ -227,6 +238,14 @@ describe("isContentFilterErrorText", () => {
 		expect(
 			isContentFilterErrorText(
 				'{"code":"imagine:content-moderated","error":"Generated video rejected by content moderation."}',
+			),
+		).toBe(true);
+	});
+
+	test("detects Meta Muse image and video content policy blocks", () => {
+		expect(
+			isContentFilterErrorText(
+				'{"error":{"code":"content_policy_violation","message":"The request was blocked by the content policy.","type":"invalid_request_error"}}',
 			),
 		).toBe(true);
 	});

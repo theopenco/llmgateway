@@ -9,6 +9,8 @@ import { randomInt } from "@llmgateway/shared/random";
 
 import {
 	apiAuth,
+	checkAndRecordSignupAttempt,
+	hasNonStringBodyField,
 	isClientAuthError,
 	isClientJsonError,
 	redisClient,
@@ -858,6 +860,46 @@ describe("Auth rate limiting", () => {
 	});
 });
 
+describe("non-string email in auth request bodies", () => {
+	test("hasNonStringBodyField flags only present non-string values", () => {
+		expect(hasNonStringBodyField({ email: "a@b.co" }, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({}, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({ email: null }, ["email"])).toBe(false);
+		expect(hasNonStringBodyField(undefined, ["email"])).toBe(false);
+		expect(hasNonStringBodyField({ email: ["a@b.co"] }, ["email"])).toBe(true);
+		expect(hasNonStringBodyField({ email: { a: 1 } }, ["email"])).toBe(true);
+		expect(hasNonStringBodyField({ domain: 42 }, ["email", "domain"])).toBe(
+			true,
+		);
+	});
+
+	test.each([
+		["/sign-in/email", { email: ["a@example.com"], password: "Password123!" }],
+		["/sign-in/email", { email: { $ne: "" }, password: "Password123!" }],
+		["/sign-up/email", { email: 123, password: "Password123!", name: "X" }],
+		["/sign-in/sso", { email: ["a@example.com"], callbackURL: "/" }],
+		["/sign-in/sso", { domain: ["example.com"], callbackURL: "/" }],
+	])(
+		"rejects %s with a non-string field as 400, not 500",
+		async (path, body) => {
+			const error = vi.spyOn(logger, "error");
+			try {
+				const response = await apiAuth.handler(
+					new Request(`http://localhost:4002/auth${path}`, {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify(body),
+					}),
+				);
+				expect(response.status).toBe(400);
+				expect(error).not.toHaveBeenCalled();
+			} finally {
+				error.mockRestore();
+			}
+		},
+	);
+});
+
 describe("Signup country blocking", () => {
 	const blockedIp = "5.6.7.8";
 	const allowedIp = "5.6.7.9";
@@ -1055,5 +1097,50 @@ describe("Email sign-in daily IP limit", () => {
 		const response = await signIn();
 
 		expect(response.status).toBe(401);
+	});
+});
+
+describe("Signup attempt backoff", () => {
+	let ip = "";
+	let keys: [string, string] = ["", ""];
+
+	beforeEach(() => {
+		ip = `198.51.100.${randomInt(0, 255)}`;
+		keys = [`signup_rate_limit:${ip}`, `signup_rate_limit_attempts:${ip}`];
+	});
+
+	afterEach(async () => {
+		await redisClient.del(...keys);
+	});
+
+	test("admits only one of many concurrent attempts per IP", async () => {
+		const before = Date.now();
+
+		const attempts = await Promise.all(
+			Array.from({ length: 12 }, () => checkAndRecordSignupAttempt(ip)),
+		);
+
+		expect(attempts.filter((attempt) => attempt.allowed)).toHaveLength(1);
+		for (const attempt of attempts) {
+			expect(attempt.remaining).toBe(0);
+			expect(attempt.resetTime).toBeGreaterThanOrEqual(before + 60_000);
+			expect(attempt.resetTime).toBeLessThanOrEqual(Date.now() + 60_000);
+		}
+		expect(await redisClient.get(keys[1])).toBe("1");
+		expect(await redisClient.ttl(keys[1])).toBeGreaterThan(23 * 60 * 60);
+	});
+
+	test("doubles the delay once the previous one has passed", async () => {
+		await redisClient.set(keys[0], String(Date.now() - 61_000), "EX", 3600);
+		await redisClient.set(keys[1], "1", "EX", 3600);
+		const before = Date.now();
+
+		const result = await checkAndRecordSignupAttempt(ip);
+
+		expect(result.allowed).toBe(true);
+		expect(result.resetTime).toBeGreaterThanOrEqual(before + 120_000);
+		expect(result.resetTime).toBeLessThanOrEqual(Date.now() + 120_000);
+		expect(await redisClient.get(keys[1])).toBe("2");
+		expect((await checkAndRecordSignupAttempt(ip)).allowed).toBe(false);
 	});
 });

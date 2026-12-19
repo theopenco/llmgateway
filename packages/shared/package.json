@@ -140,6 +140,11 @@
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
 		},
+		"./parse-env-list": {
+			"types": "./dist/parse-env-list.d.ts",
+			"import": "./dist/parse-env-list.js",
+			"default": "./dist/parse-env-list.js"
+		},
 		"./provider-issue-alerts": {
 			"types": "./dist/provider-issue-alerts.d.ts",
 			"import": "./dist/provider-issue-alerts.js",
@@ -169,6 +174,11 @@
 			"types": "./dist/flagged-payload.d.ts",
 			"import": "./dist/flagged-payload.js",
 			"default": "./dist/flagged-payload.js"
+		},
+		"./pdq": {
+			"types": "./dist/pdq.d.ts",
+			"import": "./dist/pdq.js",
+			"default": "./dist/pdq.js"
 		},
 		"./flagged-payload-crypto": {
 			"types": "./dist/flagged-payload-crypto.d.ts",

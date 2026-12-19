@@ -86,10 +86,13 @@ IDs; no provider prefix is needed. An incompatible saved session pin is replaced
 and requests with no compatible provider are rejected instead of silently routing
 to one that would drop the review.
 
-Check `/status` for **Auto mode server: Enabled**. Availability still depends on
-the upstream model and credentials. Set `CLAUDE_CODE_AUTO_MODE_SERVER=0` before
-launch to opt out and allow broader routing with billed client-side classifier
-requests. See [auto mode safeguards](/features/anthropic-endpoint#auto-mode-safeguard-review).
+The review runs on Claude through Anthropic, Amazon Bedrock, Google Vertex AI
+and Microsoft Foundry. Check `/status` for **Auto mode server: Enabled**.
+Availability still depends on the upstream model and credentials. Until
+February 16, 2027, `CLAUDE_CODE_AUTO_MODE_SERVER=0` before launch opts out and
+allows broader routing with billed client-side classifier requests; after that
+date Claude Code no longer sends those requests, so auto mode needs the
+server-side review. See [auto mode safeguards](/features/anthropic-endpoint#auto-mode-safeguard-review).
 
 ## Troubleshooting
 

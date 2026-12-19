@@ -21,6 +21,7 @@ import {
 	useSaveDecisionHistory,
 } from "@/hooks/usePlaygroundHistory";
 import { useUser } from "@/hooks/useUser";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
@@ -573,6 +574,7 @@ export default function DecisionsPageClient({
 						method: "POST",
 						headers: {
 							"Content-Type": "application/json",
+							...playgroundProjectHeaders(selectedProject?.id),
 							...(noFallback ? { "x-no-fallback": "true" } : {}),
 						},
 						body: JSON.stringify({
@@ -666,6 +668,7 @@ export default function DecisionsPageClient({
 		comparisonMode,
 		posthog,
 		selectedOrganization,
+		selectedProject?.id,
 		getModelName,
 		isChatPlanContext,
 		chatPlanSubscribed,
@@ -782,6 +785,15 @@ export default function DecisionsPageClient({
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	// With nothing left the plans replace the results, so a run would fail out
+	// of sight. A low balance can still pay.
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "decisions"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -853,7 +865,7 @@ export default function DecisionsPageClient({
 							selectedModels={selectedModels}
 							isGenerating={isGenerating}
 							isRestoring={isRestoring}
-							onGenerate={runDecision}
+							onGenerate={planExhausted ? explainPlanRequired : runDecision}
 							onLoadScenario={handleLoadScenario}
 						/>
 						<div className="p-4">

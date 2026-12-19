@@ -134,8 +134,8 @@ describe("complete gateway route inventory", () => {
 				[...server.matchAll(/["'](\/[^"'\s]*)["']/g)].map((match) => match[1]),
 			),
 		];
-		// Root is the URL parsing base; realtime is the only accepted upgrade.
-		expect(upgrades).toEqual(["/", "/v1/realtime"]);
+		// Root is the URL parsing base; realtime and Live are the accepted upgrades.
+		expect(upgrades).toEqual(["/", "/v1/live/sessions", "/v1/realtime"]);
 		expect(
 			metricsApp.routes.map((route) => `${route.method} ${route.path}`),
 		).toEqual(["GET /metrics"]);

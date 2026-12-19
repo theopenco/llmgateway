@@ -777,7 +777,7 @@ describe("speech", () => {
 		expect(log?.finishReason).toBe("stop");
 		// eleven-multilingual-v2 bills $110 / 1M input characters.
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 110e-6, 12);
-		expect(getLastElevenLabsVoiceId()).toBe("EXAVITQu4vr4xnSDxMaL");
+		expect(getLastElevenLabsVoiceId()).toBe("OZ0L6eISlOejga3XjDFt");
 	});
 
 	test("/v1/audio/speech forwards a raw ElevenLabs voice library id", async () => {
@@ -951,6 +951,35 @@ describe("speech", () => {
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 20e-6, 12);
 		// The org retains payloads, so the audio summary survives insertLog.
 		expect(log?.content).toBeTruthy();
+	});
+
+	test("Qwen TTS bills DashScope's reported character count", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-cjk",
+			"token-id-speech-qwen-cjk",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-cjk",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-plus",
+				input: "你好 TTS",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "alibaba/qwen-audio-3.1-tts-plus",
+		);
+		// Two CJK characters count double: 2 × 2 + 4 = 8 billable characters
+		// at $30.00 / 1M.
+		expect(Number(log?.inputCost)).toBeCloseTo(8 * 30e-6, 12);
 	});
 
 	test("preserves a speech HTTP 400 when the error body breaks", async () => {

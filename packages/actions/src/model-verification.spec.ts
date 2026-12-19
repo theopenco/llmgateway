@@ -531,9 +531,10 @@ describe("model verification", () => {
 			expect(result.passed).toBe(true);
 			const [toolEndpoint, toolRequest] = fetchImplementation.mock.calls[1];
 			expect(toolEndpoint).toBe(endpoint);
-			expect(JSON.parse(String(toolRequest?.body)).tools).toMatchObject(
-				expectTools,
-			);
+			const { tools } = JSON.parse(String(toolRequest?.body));
+			expect(tools).toMatchObject(expectTools);
+			// Carriers keep tool `strict` unset, as the gateway serves them.
+			expect(tools[0]).not.toHaveProperty("strict");
 		},
 	);
 
