@@ -78,27 +78,26 @@ export default async function DevPassModelsPage() {
 							<div className="max-w-3xl space-y-3 text-muted-foreground">
 								<p>
 									<Gem className="mr-1 inline h-4 w-4 text-amber-500" />
-									<strong className="text-foreground">Premium</strong> is a
-									pricing classification, not a marketing tag: a model is
-									premium when any provider charges ${PREMIUM_INPUT_PER_M}+ per
-									million input tokens or ${PREMIUM_OUTPUT_PER_M}+ per million
-									output tokens. Premium usage is covered by a weekly fair-use
-									allowance on top of your plan credits:{" "}
+									<strong className="text-foreground">Premium</strong> models
+									cost at least ${PREMIUM_INPUT_PER_M} per million input tokens
+									or ${PREMIUM_OUTPUT_PER_M} per million output tokens on at
+									least one provider after public discounts. Premium usage draws
+									from your monthly credits and has a weekly cap:{" "}
 									{Math.round(DEV_PLAN_PREMIUM_WEEKLY_PERCENT.lite * 100)}% of
 									monthly credits on Lite,{" "}
 									{Math.round(DEV_PLAN_PREMIUM_WEEKLY_PERCENT.pro * 100)}% on
 									Pro, and{" "}
 									{Math.round(DEV_PLAN_PREMIUM_WEEKLY_PERCENT.max * 100)}% on
-									Max. The allowance works on a fixed 7-day window that opens
-									with your first premium request and fully resets when it ends.
+									Max. Each seven-day window resets in full. Renewal starts a
+									new window, and a Reset Pass restores the weekly allowance
+									without adding credits.
 								</p>
 								<p>
 									<Zap className="mr-1 inline h-4 w-4 text-emerald-500" />
 									<strong className="text-foreground">Standard</strong> models
-									have no weekly cap — use them as much as your plan credits
-									allow. Use the Pricing Tier filter above to see exactly which
-									models fall on each side; premium models are also marked with
-									a gem icon.
+									have no weekly cap. Both tiers share your daily limit and
+									monthly allowance. Use the Pricing Tier filter to compare
+									models, or look for the gem next to premium models.
 								</p>
 							</div>
 						</section>

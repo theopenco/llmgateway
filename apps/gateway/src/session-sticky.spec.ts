@@ -14,6 +14,7 @@ import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import * as rateLimitWindows from "./lib/rate-limit-windows.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { resetFailOnceCounter } from "./test-utils/mock-openai-server.js";
 import { overrideProviderPriorities } from "./test-utils/routing-priority.js";
@@ -656,20 +657,21 @@ describe("session stickiness across candidate changes", () => {
 				mode: "lax",
 			});
 			const key = `rate_limit:provider_cap:rpm:org-id:azure:${MODEL}`;
-			const original = redisClient.zcard.bind(redisClient);
+			const readWindow = rateLimitWindows.readRequestWindow;
 			let filled = false;
 			const spy = vi
-				.spyOn(redisClient, "zcard")
+				.spyOn(rateLimitWindows, "readRequestWindow")
 				.mockImplementation(async (...args) => {
-					const count = await original(...args);
+					const snapshot = await readWindow(...args);
 					if (args[0] === key && !filled) {
 						filled = true;
 						await redisClient.zadd(key, Date.now(), "concurrent-request");
 					}
-					return count;
+					return snapshot;
 				});
 			try {
 				const result = await send(token, "lax-race-new");
+				expect(filled).toBe(true);
 				expect(result.status).toBe(429);
 				expect(await redisClient.zcard(key)).toBe(1);
 			} finally {

@@ -14,6 +14,7 @@ import {
 	checkAndReserveTopUp,
 	releaseTopUpReservation,
 } from "@llmgateway/actions";
+import { publishCreditChanges } from "@llmgateway/cache";
 import {
 	and,
 	db,
@@ -1481,6 +1482,7 @@ async function handleCheckoutSessionCompleted(
 					`Chat plan already activated for subscription ${subscriptionId}; not resetting usage on redelivered checkout`,
 				);
 			} else {
+				void publishCreditChanges([organizationId]);
 				logger.info(
 					`Successfully activated chat plan ${chatPlanTier} for organization ${organizationId} with ${creditsLimit} credits`,
 				);
@@ -2190,6 +2192,7 @@ async function recordCreditTopUp({
 		);
 		return null;
 	}
+	void publishCreditChanges([organizationId]);
 	const { row: completedTransaction, granted } = result;
 	const { bonusAmount, bonusType } = granted;
 
@@ -2806,6 +2809,9 @@ export async function handleEndUserTopUpSucceeded(
 		bonusApplied,
 		ledgerId: topUpLedgerId,
 	} = txResult;
+	if (bonusApplied > 0) {
+		void publishCreditChanges([wallet.organizationId]);
+	}
 
 	logger.info(
 		`Credited ${netCredited} to end-user wallet ${walletId} (margin ${developerMargin}, platform fee ${platformFee}, bonus ${bonusApplied}, balance now ${newBalance})`,
@@ -3009,6 +3015,7 @@ export async function handleEndUserTopUpRefunded(
 	let reversal: {
 		amount: Decimal;
 		reversalId: string | null;
+		bonusRestored?: boolean;
 		mode: "live" | "test" | null;
 	};
 	try {
@@ -3156,7 +3163,12 @@ export async function handleEndUserTopUpRefunded(
 				});
 			}
 
-			return { amount, reversalId: reversalRow.id, mode: wallet.mode };
+			return {
+				amount,
+				reversalId: reversalRow.id,
+				mode: wallet.mode,
+				bonusRestored: bonusReversed.gt(0),
+			};
 		});
 	} catch (err) {
 		const code =
@@ -3173,6 +3185,9 @@ export async function handleEndUserTopUpRefunded(
 
 	if (!reversal.reversalId) {
 		return;
+	}
+	if (reversal.bonusRestored) {
+		void publishCreditChanges([topUp.organizationId]);
 	}
 
 	logger.info(
@@ -4192,6 +4207,7 @@ export async function handleChargeRefunded(
 		// The refund row, the credit deduction and the referral clawback commit
 		// together, and only when this delivery inserted the row: the Stripe
 		// refund id is unique, so a retried or concurrent delivery books nothing.
+		const changedOrgIds: string[] = [];
 		const refundTransaction = await db.transaction(async (tx) => {
 			const [inserted] = await tx
 				.insert(tables.transaction)
@@ -4229,17 +4245,21 @@ export async function handleChargeRefunded(
 					.where(
 						eq(tables.organization.id, originalTransaction.organizationId),
 					);
+				changedOrgIds.push(originalTransaction.organizationId);
 			}
 
 			// The referrer earned 1% on usage this payment funded; a refund means
 			// that usage was never paid for, so take the matching earnings back. An
 			// enterprise license fee funds no usage, so there is nothing to take.
 			if (!isEnterpriseFee) {
-				await clawBackReferralEarnings(
+				const referrerId = await clawBackReferralEarnings(
 					originalTransaction.organizationId,
 					refundAmount.toNumber(),
 					tx,
 				);
+				if (referrerId) {
+					changedOrgIds.push(referrerId);
+				}
 			}
 
 			return inserted;
@@ -4251,6 +4271,7 @@ export async function handleChargeRefunded(
 			);
 			continue;
 		}
+		void publishCreditChanges(changedOrgIds);
 		booked.push({
 			refund,
 			refundTransaction,
@@ -5240,6 +5261,7 @@ export async function handleInvoicePaymentSucceeded(event: {
 			return created;
 		});
 
+		void publishCreditChanges([organizationId]);
 		logger.info(
 			`Chat plan ${organization.chatPlan} renewed for organization ${organizationId}, credits reset to 0/${creditsLimit}`,
 		);
@@ -5661,6 +5683,9 @@ export async function handleInvoicePaymentSucceeded(event: {
 		});
 
 		if (upgradeTransaction) {
+			if (organization.chatPlan !== toTier) {
+				void publishCreditChanges([organizationId]);
+			}
 			try {
 				const billingDetails =
 					await resolveChatPlanBillingDetails(organization);
@@ -6373,6 +6398,7 @@ export async function handleSubscriptionDeleted(
 			})
 			.where(eq(tables.organization.id, organizationId));
 
+		void publishCreditChanges([organizationId]);
 		await sendTransactionalEmail({
 			to: organization.billingEmail,
 			organizationId: organization.id,

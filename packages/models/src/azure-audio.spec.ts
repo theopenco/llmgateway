@@ -17,10 +17,12 @@ function capabilities(mapping: ProviderModelMapping) {
 	};
 }
 
+// GPT-Live (the Live API) is not served on Azure.
 const audioModels = (models as readonly ModelDefinition[]).filter((model) =>
 	model.providers.some(
 		(mapping) =>
 			mapping.providerId === "openai" &&
+			mapping.realtimeProtocol !== "live" &&
 			(mapping.realtime ||
 				mapping.realtimeTranscription ||
 				mapping.speechGenerations),

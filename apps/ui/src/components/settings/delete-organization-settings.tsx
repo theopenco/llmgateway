@@ -81,6 +81,7 @@ export function DeleteOrganizationSettings() {
 
 	const blockedByCredits = eligibility?.blockingCredits ?? false;
 	const blockedByUsage = eligibility?.recentActivity ?? false;
+	const blockedByLegalHold = eligibility?.legalHold ?? false;
 	const idleDays = eligibility?.idleDays ?? 30;
 	const maxCredits = eligibility?.maxCredits ?? 5;
 	const canDelete = eligibility?.canDelete ?? false;
@@ -127,6 +128,20 @@ export function DeleteOrganizationSettings() {
 						</ul>
 					</div>
 				</div>
+
+				{blockedByLegalHold && (
+					<p className="text-sm text-muted-foreground">
+						This organization cannot be deleted at this time. Please contact
+						support at{" "}
+						<a
+							href="mailto:contact@llmgateway.io"
+							className="font-medium underline underline-offset-2 whitespace-nowrap"
+						>
+							contact@llmgateway.io
+						</a>
+						.
+					</p>
+				)}
 
 				{blockedByCredits && (
 					<p className="text-sm text-muted-foreground">

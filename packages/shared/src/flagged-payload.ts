@@ -31,6 +31,25 @@ export function getReportedFlaggedPayloadExpiry(
 	return reported > currentExpiresAt ? reported : currentExpiresAt;
 }
 
+/**
+ * End of the legal hold a report places on the reporting organization; never
+ * earlier than the current hold.
+ */
+export function getReportedLegalHoldUntil(
+	reportedAt: Date,
+	currentHoldUntil: Date | null,
+): Date {
+	const hold = new Date(reportedAt.getTime() + REPORTED_RETENTION_MS);
+	return currentHoldUntil && currentHoldUntil > hold ? currentHoldUntil : hold;
+}
+
+export function isOnLegalHold(
+	legalHoldUntil: Date | null | undefined,
+	now = new Date(),
+): boolean {
+	return !!legalHoldUntil && legalHoldUntil > now;
+}
+
 export interface FlaggedPayloadImage {
 	type: "image";
 	/** Remote URL without credentials, query or fragment; unset for inline images. */
@@ -69,6 +88,40 @@ export interface FlaggedPayloadMessage {
 	name?: string;
 	content: string | FlaggedPayloadPart[];
 	toolCalls?: { name: string; arguments: string }[];
+}
+
+/** Newest images whose hashes one flagged payload records; older ones are only counted. */
+export const MAX_FLAGGED_PAYLOAD_IMAGES = 8;
+
+/** Cap on the image bytes one flagged payload keeps; older images keep only hashes. */
+export const MAX_FLAGGED_PAYLOAD_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/** Why a flagged image has no PDQ hash or kept bytes. */
+export type FlaggedPayloadImageError =
+	"fetch_failed" | "decode_failed" | "over_size_cap" | "skipped_busy";
+
+/** One entry of `content_filter_flagged_payload.image_hashes`; never content. */
+export interface FlaggedPayloadImageHash {
+	/** Position among the request's images, in message order. */
+	index: number;
+	/** SHA-256 of the image bytes. */
+	sha256?: string;
+	/** SHA-256 of the remote URL as sent; unset for inline images. */
+	urlSha256?: string;
+	mimeType?: string;
+	bytes?: number;
+	/** PDQ perceptual hash (64 hex digits) and its quality (0-100). */
+	pdq?: string;
+	pdqQuality?: number;
+	/** The bytes are kept in `images_ciphertext`. */
+	stored: boolean;
+	error?: FlaggedPayloadImageError;
+}
+
+/** Decrypted shape of `content_filter_flagged_payload.images_ciphertext`. */
+export interface FlaggedPayloadImages {
+	version: 1;
+	images: { index: number; mimeType: string; data: string }[];
 }
 
 /** Decrypted shape of `content_filter_flagged_payload.payload_ciphertext`. */

@@ -139,7 +139,7 @@ import {
 	PRICE_UNIT_FIELDS,
 } from "./pricing-schedule";
 import { normalizeSearchText } from "./search-normalize";
-import { isVisibleMapping } from "./status-filters";
+import { isVisibleMapping, isPublicDirectoryProvider } from "./status-filters";
 import {
 	applyUseCaseFilter,
 	getExcludedCapabilityKeys,
@@ -1611,36 +1611,58 @@ export function AllModels({
 		[updateUrlWithFilters],
 	);
 
-	// Calculate total counts (excluding deprecated and deactivated models)
-	const { totalModelCount, totalProviderCount } = useMemo(() => {
+	const { totalModelCount, visibleProviderIds } = useMemo(() => {
 		const now = new Date();
-
-		// Count models that have at least one visible mapping
-		const visibleModelCount = models.filter((model) =>
-			model.mappings.some((mapping) =>
-				isVisibleMapping(
-					mapping,
-					{
-						status: filters.status,
-						showDeactivated: filters.showDeactivated,
-						eligibleOnly: filters.eligibleOnly,
-					},
-					now,
-				),
+		const ids = new Set<string>();
+		let totalModelCount = 0;
+		for (const model of models) {
+			let visible = false;
+			for (const mapping of model.mappings) {
+				if (
+					!isVisibleMapping(
+						mapping,
+						{
+							status: filters.status,
+							showDeactivated: filters.showDeactivated,
+							eligibleOnly: filters.eligibleOnly,
+						},
+						now,
+					)
+				) {
+					continue;
+				}
+				if (mapping.providerId !== "llmgateway") {
+					visible = true;
+				}
+				if (
+					(model.source === "custom" || mapping.status === "active") &&
+					(mapping.providerId === "llmgateway" ||
+						isPublicDirectoryProvider(mapping.providerId))
+				) {
+					ids.add(mapping.providerId);
+				}
+			}
+			if (visible) {
+				totalModelCount++;
+			}
+		}
+		return { totalModelCount, visibleProviderIds: ids };
+	}, [models, filters.status, filters.showDeactivated, filters.eligibleOnly]);
+	const selectableProviders = useMemo(
+		() =>
+			providers.filter(
+				(provider) =>
+					provider.status === "active" && visibleProviderIds.has(provider.id),
 			),
-		).length;
-
-		return {
-			totalModelCount: visibleModelCount,
-			totalProviderCount: providers.length,
-		};
-	}, [
-		models,
-		providers,
-		filters.status,
-		filters.showDeactivated,
-		filters.eligibleOnly,
-	]);
+		[providers, visibleProviderIds],
+	);
+	const visibleProviders = useMemo(
+		() =>
+			selectableProviders.filter((provider) =>
+				isPublicDirectoryProvider(provider.id),
+			),
+		[selectableProviders],
+	);
 
 	const modelsWithProviders: ModelWithProviders[] = useMemo(() => {
 		const now = new Date();
@@ -1968,22 +1990,30 @@ export function AllModels({
 		categoryFilter,
 	]);
 
-	// Calculate unique filtered providers
 	const filteredProviderCount = useMemo(() => {
-		const uniqueProviders = new Set(
+		const ids = new Set(
 			modelsWithProviders.flatMap((model) =>
-				model.providerDetails.map((p) => p.provider.providerId),
+				model.providerDetails.map(({ provider }) => provider.providerId),
 			),
 		);
-		return uniqueProviders.size;
-	}, [modelsWithProviders]);
+		return visibleProviders.filter((provider) => ids.has(provider.id)).length;
+	}, [modelsWithProviders, visibleProviders]);
 
 	// Stat card counts in one pass instead of three filters per render.
 	const statCounts = useMemo(() => {
 		let vision = 0;
 		let tools = 0;
 		let free = 0;
+		let routes = 0;
 		for (const model of modelsWithProviders) {
+			if (
+				model.providerDetails.every(
+					({ provider }) => provider.providerId === "llmgateway",
+				)
+			) {
+				routes++;
+				continue;
+			}
 			if (model.providerDetails.some((p) => p.provider.vision)) {
 				vision += 1;
 			}
@@ -1994,7 +2024,13 @@ export function AllModels({
 				free += 1;
 			}
 		}
-		return { vision, tools, free };
+		return {
+			vision,
+			tools,
+			free,
+			routes,
+			modelCount: modelsWithProviders.length - routes,
+		};
 	}, [modelsWithProviders]);
 
 	// Flattened rows for table view (one row per provider-model combination)
@@ -2753,7 +2789,7 @@ export function AllModels({
 							</SelectTrigger>
 							<SelectContent>
 								<SelectItem value="all">All providers</SelectItem>
-								{providers.map((provider) => {
+								{selectableProviders.map((provider) => {
 									const ProviderIcon = getProviderIcon(provider.id);
 									return (
 										<SelectItem
@@ -3422,18 +3458,22 @@ export function AllModels({
 									<CardContent>
 										<div className="text-2xl font-bold">
 											{hasActiveFilters
-												? `${modelsWithProviders.length}/${totalModelCount}`
-												: modelsWithProviders.length}
+												? `${statCounts.modelCount}/${totalModelCount}`
+												: statCounts.modelCount}
 										</div>
-										<div className="text-sm text-muted-foreground">Models</div>
+										<div className="text-sm text-muted-foreground">
+											Models
+											{statCounts.routes > 0 &&
+												` (+${statCounts.routes} routing ${statCounts.routes === 1 ? "ID" : "IDs"})`}
+										</div>
 									</CardContent>
 								</Card>
 								<Card>
 									<CardContent>
 										<div className="text-2xl font-bold">
 											{hasActiveFilters
-												? `${filteredProviderCount}/${totalProviderCount}`
-												: totalProviderCount}
+												? `${filteredProviderCount}/${visibleProviders.length}`
+												: filteredProviderCount}
 										</div>
 										<div className="text-sm text-muted-foreground">
 											Providers

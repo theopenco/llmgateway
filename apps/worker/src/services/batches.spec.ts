@@ -1142,6 +1142,37 @@ describe("batch worker", () => {
 		expect(files).toEqual([]);
 	});
 
+	test("keeps expired data of an organization on legal hold", async () => {
+		await createBatch([line("a", "ok")]);
+		await db
+			.update(tables.organization)
+			.set({ legalHoldUntil: new Date(Date.now() + 86_400_000) })
+			.where(eq(tables.organization.id, organizationId));
+		await db
+			.update(tables.batchFile)
+			.set({ expiresAt: new Date(Date.now() - 1000) })
+			.where(eq(tables.batchFile.id, fileId));
+		await db
+			.update(tables.batch)
+			.set({ status: "completed" })
+			.where(eq(tables.batch.id, batchId));
+		await db.execute(
+			sql`update batch set updated_at = now() - interval '31 days' where id = ${batchId}`,
+		);
+
+		expect(await cleanupExpiredBatchData()).toMatchObject({
+			files: 0,
+			batches: 0,
+		});
+
+		expect(await loadBatch()).toBeDefined();
+		const files = await db
+			.select({ id: tables.batchFile.id })
+			.from(tables.batchFile)
+			.where(eq(tables.batchFile.id, fileId));
+		expect(files).toHaveLength(1);
+	});
+
 	test("cleans up in chunks until no expired data is left", async () => {
 		const expired = new Date(Date.now() - 1000);
 		await db.insert(tables.batchFile).values(

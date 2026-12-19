@@ -89,6 +89,7 @@ async function eligibility(token: string) {
 		canDelete: boolean;
 		blockingCredits: boolean;
 		recentActivity: boolean;
+		legalHold: boolean;
 		idleDays: number;
 		maxCredits: number;
 	};
@@ -253,6 +254,7 @@ describe("DELETE /orgs/{id}", () => {
 			canDelete: false,
 			blockingCredits: true,
 			recentActivity: true,
+			legalHold: false,
 			idleDays: 30,
 			maxCredits: 5,
 		});
@@ -268,8 +270,30 @@ describe("DELETE /orgs/{id}", () => {
 			canDelete: true,
 			blockingCredits: false,
 			recentActivity: false,
+			legalHold: false,
 			idleDays: 30,
 			maxCredits: 5,
 		});
+	});
+
+	it("refuses an organization on legal hold until the hold lapses", async () => {
+		const DAY_MS = 86_400_000;
+		await seedOrg({ legalHoldUntil: new Date(Date.now() + DAY_MS) });
+
+		expect(await eligibility(token)).toMatchObject({
+			canDelete: false,
+			legalHold: true,
+		});
+		const res = await deleteOrg(token);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("cannot be deleted");
+		expect((await getOrg())?.status).toBe("active");
+		expect(stripeMock.subscriptions.cancel).not.toHaveBeenCalled();
+
+		await db
+			.update(tables.organization)
+			.set({ legalHoldUntil: new Date(Date.now() - DAY_MS) })
+			.where(eq(tables.organization.id, ORG_ID));
+		expect((await deleteOrg(token)).status).toBe(200);
 	});
 });
