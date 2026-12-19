@@ -31,6 +31,7 @@ import {
 	db,
 	desc,
 	eq,
+	countMappingHistoryOnce,
 	gte,
 	ilike,
 	inArray,
@@ -390,7 +391,11 @@ function mappingHistorySource(scope: LoadScope): LoadSource {
 				? sql<string>`${mph.modelId}`
 				: sql<string>`${mph.providerId} || '/' || ${mph.modelId}`;
 
-	const filters = [gte(mphTs, rangeStart)];
+	const filters = [
+		gte(mphTs, rangeStart),
+		// Legacy rows hold regional traffic on both the root and the region.
+		countMappingHistoryOnce(mph, mphTs),
+	];
 	if (scope.mode !== "total") {
 		filters.push(eq(mph.usedMode, scope.mode));
 	}

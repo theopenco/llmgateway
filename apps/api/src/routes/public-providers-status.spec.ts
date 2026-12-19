@@ -5,7 +5,12 @@ import { resetLocalPublicResponseCache } from "@/lib/public-response-cache.js";
 import { deleteAll } from "@/testing.js";
 
 import { redisClient } from "@llmgateway/cache";
-import { db, eq, tables } from "@llmgateway/db";
+import {
+	db,
+	eq,
+	MAPPING_HISTORY_CUTOVER_SETTING_ID,
+	tables,
+} from "@llmgateway/db";
 import { isStealthProvider, providers } from "@llmgateway/models";
 
 import { STATUS_HISTORY_DAYS } from "./public-providers-status.js";
@@ -341,7 +346,7 @@ describe("public providers status", () => {
 		).toMatchObject({ requestCount: 200, errorsCount: 50, uptime: 75 });
 	});
 
-	test("counts regional mapping rows once", async () => {
+	test("does not double count regional mapping rows", async () => {
 		await db
 			.insert(tables.provider)
 			.values({ id: PROVIDER_ID, name: "Anthropic", description: "test" })
@@ -359,10 +364,10 @@ describe("public providers status", () => {
 			region: "eu",
 		});
 		try {
-			await seedHour(1, { logsCount: 60 }, {});
+			await seedHour(1, { logsCount: 100 }, {});
 			await seedAt(
 				new Date((Math.floor(Date.now() / HOUR_MS) - 1) * HOUR_MS),
-				{ logsCount: 40 },
+				{ logsCount: 100 },
 				"status-test-regional",
 			);
 
@@ -371,6 +376,54 @@ describe("public providers status", () => {
 
 			expect(measured.last24h.requestCount).toBe(100);
 		} finally {
+			await db
+				.delete(tables.modelProviderMapping)
+				.where(eq(tables.modelProviderMapping.id, "status-test-regional"));
+			await db
+				.delete(tables.model)
+				.where(eq(tables.model.id, "status-test-model"));
+		}
+	});
+
+	test("counts each request once across the history layout cutover", async () => {
+		await db
+			.insert(tables.provider)
+			.values({ id: PROVIDER_ID, name: "Anthropic", description: "test" })
+			.onConflictDoNothing();
+		await db.insert(tables.model).values({
+			id: "status-test-model",
+			name: "Status test model",
+			family: "test",
+		});
+		await db.insert(tables.modelProviderMapping).values({
+			id: "status-test-regional",
+			modelId: "status-test-model",
+			providerId: PROVIDER_ID,
+			externalId: "status-test-model",
+			region: "eu",
+		});
+		const cutover = new Date((Math.floor(Date.now() / HOUR_MS) - 1) * HOUR_MS);
+		const legacyHour = new Date(cutover.getTime() - HOUR_MS);
+		await db.insert(tables.systemSetting).values({
+			id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+			enabled: true,
+			value: cutover.toISOString(),
+		});
+		try {
+			// Before the cutover the root row also holds the 40 regional requests.
+			await seedAt(legacyHour, { logsCount: 100 }, "status-test-root");
+			await seedAt(legacyHour, { logsCount: 40 }, "status-test-regional");
+			await seedAt(cutover, { logsCount: 60 }, "status-test-root");
+			await seedAt(cutover, { logsCount: 40 }, "status-test-regional");
+
+			const res = await app.request(`/public/providers/status/${PROVIDER_ID}`);
+			const { measured } = await res.json();
+
+			expect(measured.last24h.requestCount).toBe(200);
+		} finally {
+			await db
+				.delete(tables.systemSetting)
+				.where(eq(tables.systemSetting.id, MAPPING_HISTORY_CUTOVER_SETTING_ID));
 			await db
 				.delete(tables.modelProviderMapping)
 				.where(eq(tables.modelProviderMapping.id, "status-test-regional"));

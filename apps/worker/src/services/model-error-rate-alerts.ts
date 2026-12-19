@@ -2,11 +2,13 @@ import { redisClient } from "@llmgateway/cache";
 import {
 	aliasedTable,
 	and,
+	countMappingHistoryOnce,
 	db,
 	eq,
 	gt,
 	gte,
 	isNull,
+	not,
 	modelProviderMapping,
 	modelProviderMappingHistory,
 	or,
@@ -134,9 +136,15 @@ export function buildAlertPayload(
 	};
 }
 
+type CountField = Exclude<
+	keyof MappingErrorCounts,
+	"mappingId" | "modelId" | "providerId" | "region"
+>;
+
 /**
  * Credit-traffic error counts over the last `windowMinutes`, per active
- * mapping, or per provider and model when `rollUpRegions` is set.
+ * mapping, or per provider and model when `rollUpRegions` is set. Each
+ * request is counted once, in either history layout.
  */
 export async function queryMappingErrorCounts(
 	windowMinutes: number,
@@ -173,13 +181,14 @@ export async function queryMappingErrorCounts(
 		// BYOK failures are usually the customer's key, not an incident.
 		eq(mph.usedMode, "credits"),
 	);
+	const countedOnce = countMappingHistoryOnce(mph, mph.minuteTimestamp);
 	const mappingJoin = and(
 		eq(modelProviderMapping.id, mph.modelProviderMappingId),
 		inService(modelProviderMapping),
 	);
 	const rows = rollUpRegions
-		? // Each request is stored on exactly one mapping, so a provider's
-			// regional mappings are summed onto its region-less root.
+		? // A provider's rows are summed onto its region-less root, counting
+			// each request once.
 			await db
 				.select({
 					mappingId: rootMapping.id,
@@ -200,7 +209,7 @@ export async function queryMappingErrorCounts(
 						inService(rootMapping),
 					),
 				)
-				.where(inWindow)
+				.where(and(inWindow, countedOnce))
 				.groupBy(rootMapping.id, mph.modelId, mph.providerId)
 		: await db
 				.select({
@@ -220,19 +229,39 @@ export async function queryMappingErrorCounts(
 					modelProviderMapping.region,
 				);
 
-	return rows.map((row) => ({
-		mappingId: row.mappingId,
-		modelId: row.modelId,
-		providerId: row.providerId,
-		region: row.region,
-		logsCount: Number(row.logsCount),
-		cachedCount: Number(row.cachedCount),
-		clientErrorsCount: Number(row.clientErrorsCount),
-		gatewayErrorsCount: Number(row.gatewayErrorsCount),
-		upstreamErrorsCount: Number(row.upstreamErrorsCount),
-		retriedGatewayErrorsCount: Number(row.retriedGatewayErrorsCount),
-		retriedUpstreamErrorsCount: Number(row.retriedUpstreamErrorsCount),
-	}));
+	// Legacy root rows also hold their regions' traffic: per mapping, subtract
+	// it again, including regions taken out of service since.
+	const legacyRegional = rollUpRegions
+		? []
+		: await db
+				.select({ modelId: mph.modelId, providerId: mph.providerId, ...counts })
+				.from(mph)
+				.where(and(inWindow, not(countedOnce)))
+				.groupBy(mph.modelId, mph.providerId);
+	const legacyByProvider = new Map(
+		legacyRegional.map((row) => [`${row.modelId}|${row.providerId}`, row]),
+	);
+
+	return rows.map((row) => {
+		const legacy = row.region
+			? undefined
+			: legacyByProvider.get(`${row.modelId}|${row.providerId}`);
+		const count = (field: CountField) =>
+			Math.max(Number(row[field]) - Number(legacy?.[field] ?? 0), 0);
+		return {
+			mappingId: row.mappingId,
+			modelId: row.modelId,
+			providerId: row.providerId,
+			region: row.region,
+			logsCount: count("logsCount"),
+			cachedCount: count("cachedCount"),
+			clientErrorsCount: count("clientErrorsCount"),
+			gatewayErrorsCount: count("gatewayErrorsCount"),
+			upstreamErrorsCount: count("upstreamErrorsCount"),
+			retriedGatewayErrorsCount: count("retriedGatewayErrorsCount"),
+			retriedUpstreamErrorsCount: count("retriedUpstreamErrorsCount"),
+		};
+	});
 }
 
 export function cooldownKey(ruleId: string, mappingId: string): string {

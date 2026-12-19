@@ -571,8 +571,10 @@ describe("admin routing analytics endpoint", () => {
 
 	it("counts a mapping's regional traffic once", async () => {
 		const hour = currentHourStart();
-		// Each request is stored on exactly one mapping, so the provider total is
-		// the root row plus its regional rows.
+		// A mapping with regions is stored as a region-less root row plus one row
+		// per region, and the minute aggregator merges the regional traffic into
+		// the root row. Summing every row of the provider therefore reports double
+		// the requests that were actually served.
 		await db
 			.insert(tables.provider)
 			.values({ id: providerA, name: providerA, description: providerA })
@@ -603,8 +605,8 @@ describe("admin routing analytics endpoint", () => {
 				providerId: providerA,
 				modelProviderMappingId: "routing-analytics-region-root",
 				hourTimestamp: hour,
-				logsCount: 4,
-				serviceTierExplicitCount: 1,
+				logsCount: 12,
+				serviceTierExplicitCount: 4,
 			},
 			{
 				id: "routing-analytics-region-east-hour",
@@ -612,8 +614,8 @@ describe("admin routing analytics endpoint", () => {
 				providerId: providerA,
 				modelProviderMappingId: "routing-analytics-region-east",
 				hourTimestamp: hour,
-				logsCount: 8,
-				serviceTierExplicitCount: 3,
+				logsCount: 12,
+				serviceTierExplicitCount: 4,
 			},
 		]);
 

@@ -139,6 +139,7 @@ import {
 	avgEffectiveTtftSql,
 	cdb,
 	computeAirsideAdjustment,
+	countMappingHistoryOnce,
 	db,
 	desc,
 	effectiveTtftTotals,
@@ -7965,6 +7966,7 @@ admin.openapi(getProviderStats, async (c) => {
 					gte(mphTs, startDate),
 					lt(mphTs, endDateExclusive),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.providerId)
@@ -9090,6 +9092,7 @@ admin.openapi(getModelDetail, async (c) => {
 					eq(mph.modelId, modelId),
 					gte(mphTs, startDate),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.providerId),
@@ -11224,6 +11227,7 @@ admin.openapi(getProviderHistory, async (c) => {
 				eq(mph.providerId, providerId),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
+				countMappingHistoryOnce(mph, mphTs),
 			),
 		)
 		.groupBy(mphTs)
@@ -11581,7 +11585,7 @@ admin.openapi(getMappingHistory, async (c) => {
 							),
 						),
 				)
-			: undefined;
+			: countMappingHistoryOnce(mph, mphTs);
 
 	const rows = await db
 		.select({
@@ -11883,6 +11887,7 @@ admin.openapi(getProviderDetail, async (c) => {
 					eq(mph.providerId, providerId),
 					gte(mphTs, rangeStart),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
+					countMappingHistoryOnce(mph, mphTs),
 				),
 			)
 			.groupBy(mph.modelId),
@@ -12378,10 +12383,14 @@ admin.openapi(getMappingDetail, async (c) => {
 		.where(
 			and(
 				// Without a region the view covers the provider's whole model, as
-				// the history chart does: every request sits on exactly one mapping.
+				// the history chart does.
 				region !== undefined
 					? eq(mph.modelProviderMappingId, m.id)
-					: and(eq(mph.providerId, providerId), eq(mph.modelId, modelId)),
+					: and(
+							eq(mph.providerId, providerId),
+							eq(mph.modelId, modelId),
+							countMappingHistoryOnce(mph, mphTs),
+						),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
 			),
@@ -12392,8 +12401,8 @@ admin.openapi(getMappingDetail, async (c) => {
 	const hasWindowData = mode !== "total" || Number(aggRow?.logsCount ?? 0) > 0;
 	// The fallback is derived from the same source as the per-mapping counters
 	// (the last hour of credit traffic) instead of reading them, since inactive
-	// mappings keep stale ones. Each request is counted on one mapping, so
-	// without a region it spans every mapping of the provider and model.
+	// mappings keep stale ones. Without a region it spans every mapping of the
+	// provider and model.
 	const minuteHistory = tables.modelProviderMappingHistory;
 	const [lifetime] = hasWindowData
 		? [m]
@@ -12414,6 +12423,10 @@ admin.openapi(getMappingDetail, async (c) => {
 							: and(
 									eq(minuteHistory.providerId, providerId),
 									eq(minuteHistory.modelId, modelId),
+									countMappingHistoryOnce(
+										minuteHistory,
+										minuteHistory.minuteTimestamp,
+									),
 								),
 						eq(minuteHistory.usedMode, "credits"),
 						gte(
@@ -14138,6 +14151,11 @@ admin.openapi(getModelProviderMappings, async (c) => {
 						mode === "total"
 							? undefined
 							: eq(mappingHistory.table.usedMode, mode),
+						// Totals count each request once, whichever rows are rendered.
+						countMappingHistoryOnce(
+							mappingHistory.table,
+							mappingHistory.bucket,
+						),
 					),
 				)
 		: Promise.resolve([

@@ -4,7 +4,14 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { setAirsideModelServing } from "@llmgateway/actions";
-import { and, db, eq, gt, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	gt,
+	MAPPING_HISTORY_CUTOVER_SETTING_ID,
+	tables,
+} from "@llmgateway/db";
 
 const MODEL_ID = "catalog-mode-model";
 const PROVIDER_ID = "catalog-mode-provider";
@@ -26,6 +33,9 @@ interface CatalogResponse {
 }
 
 async function clearFixtures() {
+	await db
+		.delete(tables.systemSetting)
+		.where(eq(tables.systemSetting.id, MAPPING_HISTORY_CUTOVER_SETTING_ID));
 	await db
 		.delete(tables.providerCompany)
 		.where(eq(tables.providerCompany.id, "history-company"));
@@ -394,6 +404,12 @@ describe("admin catalog usage mode", () => {
 	});
 
 	it("reports a root mapping's detail across its regional mappings", async () => {
+		// Exact layout: each request is stored on one mapping.
+		await db.insert(tables.systemSetting).values({
+			id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+			enabled: true,
+			value: new Date(BUCKET.getTime() - ONE_HOUR_MS).toISOString(),
+		});
 		await db.insert(tables.modelProviderMapping).values({
 			id: `${MAPPING_ID}-eu`,
 			modelId: MODEL_ID,

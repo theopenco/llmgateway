@@ -2,6 +2,7 @@ import {
 	and,
 	db,
 	eq,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	isNull,
@@ -112,6 +113,7 @@ export async function loadModelPerformance(modelId: string) {
 					gte(history.hourTimestamp, new Date(since)),
 					lte(history.hourTimestamp, now),
 					eq(history.usedMode, "credits"),
+					countMappingHistoryOnce(history, history.hourTimestamp),
 				),
 			),
 	]);

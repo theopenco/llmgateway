@@ -4,6 +4,7 @@ import { redisClient } from "@llmgateway/cache";
 import {
 	db,
 	eq,
+	MAPPING_HISTORY_CUTOVER_SETTING_ID,
 	modelProviderMappingHistory,
 	systemSetting,
 	tables,
@@ -18,8 +19,10 @@ import {
 	checkModelErrorRateAlerts,
 	cooldownKey,
 	findMappingsOverThreshold,
+	queryMappingErrorCounts,
 } from "./model-error-rate-alerts.js";
 
+import type { MappingErrorCounts } from "./model-error-rate-alerts.js";
 import type { ModelErrorRateAlertRule } from "@llmgateway/shared";
 
 const shortRule = DEFAULT_MODEL_ERROR_RATE_ALERT_RULES[0];
@@ -257,6 +260,12 @@ describe("checkModelErrorRateAlerts", () => {
 		try {
 			const now = new Date();
 			now.setSeconds(0, 0);
+			// Exact layout: the root row holds only its own 40 requests.
+			await db.insert(systemSetting).values({
+				id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+				enabled: true,
+				value: new Date(now.getTime() - 3_600_000).toISOString(),
+			});
 			await db.insert(modelProviderMappingHistory).values({
 				modelId,
 				providerId,
@@ -319,5 +328,95 @@ describe("checkModelErrorRateAlerts", () => {
 		]);
 		await checkModelErrorRateAlerts();
 		expect(fetchMock).not.toHaveBeenCalled();
+	});
+});
+
+describe("queryMappingErrorCounts across the layout cutover", () => {
+	const modelId = "mer-layout-model";
+	const providerId = "mer-layout-provider";
+	const rootId = "mer-layout-root";
+	const regionalId = "mer-layout-eu";
+
+	beforeEach(async () => {
+		await db
+			.insert(tables.provider)
+			.values({ id: providerId, name: "Layout Provider", description: "Test" })
+			.onConflictDoNothing();
+		await db
+			.insert(tables.model)
+			.values({ id: modelId, name: "Layout Model", family: "test" })
+			.onConflictDoNothing();
+		await db.insert(tables.modelProviderMapping).values([
+			{ id: rootId, modelId, providerId, externalId: modelId },
+			{
+				id: regionalId,
+				modelId,
+				providerId,
+				externalId: modelId,
+				region: "eu",
+			},
+		]);
+	});
+
+	afterEach(async () => {
+		await db.delete(systemSetting);
+		await db
+			.delete(modelProviderMappingHistory)
+			.where(eq(modelProviderMappingHistory.modelId, modelId));
+		await db.delete(tables.model).where(eq(tables.model.id, modelId));
+		await db.delete(tables.provider).where(eq(tables.provider.id, providerId));
+	});
+
+	it("counts each request once in a window spanning the cutover", async () => {
+		const now = new Date();
+		now.setSeconds(0, 0);
+		const before = new Date(now.getTime() - 120_000);
+		await db.insert(systemSetting).values({
+			id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+			enabled: true,
+			value: now.toISOString(),
+		});
+		const row = (
+			mappingId: string,
+			minuteTimestamp: Date,
+			logsCount: number,
+			upstreamErrorsCount: number,
+		) => ({
+			modelId,
+			providerId,
+			modelProviderMappingId: mappingId,
+			usedMode: "credits" as const,
+			minuteTimestamp,
+			logsCount,
+			upstreamErrorsCount,
+		});
+		await db.insert(modelProviderMappingHistory).values([
+			// Legacy: the root also holds the 60 regional requests.
+			row(rootId, before, 100, 40),
+			row(regionalId, before, 60, 40),
+			// Exact: each request on one row.
+			row(rootId, now, 10, 0),
+			row(regionalId, now, 10, 10),
+		]);
+
+		const pick = (rows: MappingErrorCounts[], id: string) =>
+			rows.find((counted) => counted.mappingId === id);
+		const rolledUp = await queryMappingErrorCounts(5, { now });
+		expect(pick(rolledUp, rootId)).toMatchObject({
+			logsCount: 120,
+			upstreamErrorsCount: 50,
+		});
+		const perMapping = await queryMappingErrorCounts(5, {
+			now,
+			rollUpRegions: false,
+		});
+		expect(pick(perMapping, rootId)).toMatchObject({
+			logsCount: 50,
+			upstreamErrorsCount: 0,
+		});
+		expect(pick(perMapping, regionalId)).toMatchObject({
+			logsCount: 70,
+			upstreamErrorsCount: 50,
+		});
 	});
 });

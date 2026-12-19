@@ -76,6 +76,7 @@ import {
 	count,
 	db,
 	eq,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	inArray,
@@ -2234,6 +2235,7 @@ async function getCarrierTrafficSeries(
 				// this lets the planner use the partial active-rows index instead
 				// of reading every row in the window from the heap.
 				gt(history.logsCount, 0),
+				countMappingHistoryOnce(history, history.hourTimestamp),
 			),
 		)
 		.groupBy(history.providerId, bucketExpr);

@@ -4982,21 +4982,21 @@ describe("airside provider portal", () => {
 				providerId: "mistral",
 				modelProviderMappingId: rootId,
 				hourTimestamp: recentHour,
-				logsCount: 4,
+				logsCount: 10,
 				errorsCount: 3,
 				clientErrorsCount: 1,
 				upstreamErrorsCount: 2,
-				totalCost: 1.5,
+				totalCost: 4,
 			},
-			// Each request is stored on one mapping; the carrier sums both rows.
+			// Regional rows are already merged into the root row.
 			{
 				id: historyIds[1],
 				modelId,
 				providerId: "mistral",
 				modelProviderMappingId: regionalId,
 				hourTimestamp: recentHour,
-				logsCount: 6,
-				totalCost: 2.5,
+				logsCount: 10,
+				totalCost: 4,
 			},
 			{
 				id: historyIds[2],

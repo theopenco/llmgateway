@@ -18,6 +18,7 @@ export * from "./rate-limit-helpers.js";
 export * from "./schema.js";
 export * from "./log-payloads.js";
 export * from "./log-filters.js";
+export * from "./mapping-history-layout.js";
 export * from "./batch.js";
 export * from "./log-retention.js";
 export * from "./legal-hold.js";

@@ -21,6 +21,7 @@ import {
 	db,
 	effectiveTtftTotals,
 	eq,
+	countMappingHistoryOnce,
 	getEffectiveDiscount,
 	getProviderMetricsFromHistory,
 	getRoutingScoreAdjustment,
@@ -1109,6 +1110,11 @@ adminRoutingAnalytics.openapi(getRoutingAnalytics, async (c) => {
 				and(
 					eq(modelProviderMappingHistoryHourly.modelId, model.id),
 					gte(modelProviderMappingHistoryHourly.hourTimestamp, windowStart),
+					// This view reports per provider; count each request once.
+					countMappingHistoryOnce(
+						modelProviderMappingHistoryHourly,
+						modelProviderMappingHistoryHourly.hourTimestamp,
+					),
 				),
 			),
 		db

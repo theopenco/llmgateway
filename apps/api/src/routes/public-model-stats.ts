@@ -7,6 +7,7 @@ import { createRoute } from "@/utils/create-route.js";
 import {
 	and,
 	db,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	inArray,
@@ -158,7 +159,15 @@ async function loadModelStats(window: string) {
 			totalRequests: sql<string>`COALESCE(SUM(${mph.logsCount}), 0)`,
 		})
 		.from(mph)
-		.where(and(gte(mphTs, startDate), lt(mphTs, endDate), gt(mph.logsCount, 0)))
+		// Summed per provider, so each request must be counted once.
+		.where(
+			and(
+				gte(mphTs, startDate),
+				lt(mphTs, endDate),
+				gt(mph.logsCount, 0),
+				countMappingHistoryOnce(mph, mphTs),
+			),
+		)
 		.groupBy(mph.providerId);
 
 	// Only catalogue models are public; traffic recorded for anything else

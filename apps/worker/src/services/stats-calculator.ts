@@ -15,6 +15,10 @@ import {
 	log,
 	sql,
 	asc,
+	systemSetting,
+	getMappingHistoryCutover,
+	MAPPING_HISTORY_CUTOVER_SETTING_ID,
+	countMappingHistoryOnce,
 	eq,
 	ne,
 	or,
@@ -238,6 +242,186 @@ interface MappingMinuteStats extends Record<
 	serviceTierImplicitCount: number;
 	serviceTierServedCount: number;
 	serviceTierUnconfirmedCount: number;
+}
+
+function createEmptyMappingMinuteStats(
+	modelId: string,
+	providerId: string,
+	usedMode: HistoryUsageMode,
+): MappingMinuteStats {
+	return {
+		modelId,
+		providerId,
+		region: null,
+		usedMode,
+		logsCount: 0,
+		errorsCount: 0,
+		clientErrorsCount: 0,
+		gatewayErrorsCount: 0,
+		upstreamErrorsCount: 0,
+		retriedGatewayErrorsCount: 0,
+		retriedUpstreamErrorsCount: 0,
+		completedCount: 0,
+		lengthLimitCount: 0,
+		contentFilterCount: 0,
+		toolCallsCount: 0,
+		canceledCount: 0,
+		unknownFinishCount: 0,
+		cachedCount: 0,
+		totalInputTokens: 0,
+		totalOutputTokens: 0,
+		totalTokens: 0,
+		totalReasoningTokens: 0,
+		totalCachedTokens: 0,
+		totalCacheWriteTokens: 0,
+		totalDuration: 0,
+		totalTimeToFirstToken: 0,
+		totalTimeToFirstReasoningToken: 0,
+		timeToFirstTokenCount: 0,
+		timeToFirstReasoningTokenCount: 0,
+		totalCost: 0,
+		totalInputCost: 0,
+		totalOutputCost: 0,
+		totalCachedInputCost: 0,
+		totalCacheWriteInputCost: 0,
+		serviceTierExplicitCount: 0,
+		serviceTierImplicitCount: 0,
+		serviceTierServedCount: 0,
+		serviceTierUnconfirmedCount: 0,
+		performanceRequestCount: 0,
+		performanceGatewayErrors: 0,
+		performanceUpstreamErrors: 0,
+		effectiveTtftMs: 0,
+		effectiveTtftCount: 0,
+		responseDurationMs: 0,
+		responseCount: 0,
+		throughputDurationMs: 0,
+		throughputOutputTokens: 0,
+		...emptyTierRoutingMetrics(),
+	};
+}
+
+function mergeMappingMinuteStats(
+	target: MappingMinuteStats,
+	source: MappingMinuteStats,
+): MappingMinuteStats {
+	target.logsCount += source.logsCount;
+	target.errorsCount += source.errorsCount;
+	target.clientErrorsCount += source.clientErrorsCount;
+	target.gatewayErrorsCount += source.gatewayErrorsCount;
+	target.upstreamErrorsCount += source.upstreamErrorsCount;
+	target.retriedGatewayErrorsCount += source.retriedGatewayErrorsCount;
+	target.retriedUpstreamErrorsCount += source.retriedUpstreamErrorsCount;
+	target.completedCount += source.completedCount;
+	target.lengthLimitCount += source.lengthLimitCount;
+	target.contentFilterCount += source.contentFilterCount;
+	target.toolCallsCount += source.toolCallsCount;
+	target.canceledCount += source.canceledCount;
+	target.unknownFinishCount += source.unknownFinishCount;
+	target.cachedCount += source.cachedCount;
+	target.totalInputTokens += source.totalInputTokens;
+	target.totalOutputTokens += source.totalOutputTokens;
+	target.totalTokens += source.totalTokens;
+	target.totalReasoningTokens += source.totalReasoningTokens;
+	target.totalCachedTokens += source.totalCachedTokens;
+	target.totalCacheWriteTokens += source.totalCacheWriteTokens;
+	target.totalDuration += source.totalDuration;
+	target.totalTimeToFirstToken += source.totalTimeToFirstToken;
+	target.totalTimeToFirstReasoningToken +=
+		source.totalTimeToFirstReasoningToken;
+	target.timeToFirstTokenCount += source.timeToFirstTokenCount;
+	target.timeToFirstReasoningTokenCount +=
+		source.timeToFirstReasoningTokenCount;
+	target.totalCost += source.totalCost;
+	target.totalInputCost += source.totalInputCost;
+	target.totalOutputCost += source.totalOutputCost;
+	target.totalCachedInputCost += source.totalCachedInputCost;
+	target.totalCacheWriteInputCost += source.totalCacheWriteInputCost;
+	target.serviceTierExplicitCount += source.serviceTierExplicitCount;
+	target.serviceTierImplicitCount += source.serviceTierImplicitCount;
+	target.serviceTierServedCount += source.serviceTierServedCount;
+	target.serviceTierUnconfirmedCount += source.serviceTierUnconfirmedCount;
+	for (const column of PERFORMANCE_COLUMNS) {
+		target[column] += source[column];
+	}
+	for (const column of TIER_ROUTING_METRIC_COLUMNS) {
+		target[column] += source[column];
+	}
+	return target;
+}
+
+/**
+ * Legacy layout, written for minutes before the cutover (see
+ * MAPPING_HISTORY_CUTOVER_SETTING_ID): each region-less root row also carries
+ * its regional mappings' traffic. Both worker versions write it until then, so
+ * they can overlap during a deploy without mixing layouts within a bucket.
+ */
+function mergeRegionalStatsIntoRoots(
+	allMappings: Array<{
+		modelId: string;
+		providerId: string;
+		region: string | null;
+	}>,
+	activeMappingsMap: Map<string, MappingMinuteStats>,
+) {
+	const regionalMappingsByRootKey = new Map<
+		string,
+		Array<{ modelId: string; providerId: string; region: string }>
+	>();
+	for (const mapping of allMappings) {
+		if (!mapping.region) {
+			continue;
+		}
+
+		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
+		const regionalMappings = regionalMappingsByRootKey.get(rootKey) ?? [];
+		regionalMappings.push({
+			modelId: mapping.modelId,
+			providerId: mapping.providerId,
+			region: mapping.region,
+		});
+		regionalMappingsByRootKey.set(rootKey, regionalMappings);
+	}
+
+	for (const mapping of allMappings) {
+		if (mapping.region) {
+			continue;
+		}
+
+		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
+		const regionalMappings = regionalMappingsByRootKey.get(rootKey);
+		if (!regionalMappings || regionalMappings.length === 0) {
+			continue;
+		}
+
+		for (const usedMode of HISTORY_USAGE_MODES) {
+			const modeRootKey = `${rootKey}-${usedMode}`;
+			const existingRootStat = activeMappingsMap.get(modeRootKey);
+			let aggregateStat = existingRootStat
+				? { ...existingRootStat, region: null }
+				: createEmptyMappingMinuteStats(
+						mapping.modelId,
+						mapping.providerId,
+						usedMode,
+					);
+
+			let hasRegionalTraffic = false;
+			for (const regionalMapping of regionalMappings) {
+				const regionalKey = `${regionalMapping.modelId}-${regionalMapping.providerId}-${regionalMapping.region}-${usedMode}`;
+				const regionalStat = activeMappingsMap.get(regionalKey);
+				if (!regionalStat) {
+					continue;
+				}
+
+				aggregateStat = mergeMappingMinuteStats(aggregateStat, regionalStat);
+				hasRegionalTraffic = true;
+			}
+
+			if (existingRootStat || hasRegionalTraffic) {
+				activeMappingsMap.set(modeRootKey, aggregateStat);
+			}
+		}
+	}
 }
 
 // Metrics shared by minute and hourly history upserts.
@@ -990,15 +1174,20 @@ async function calculateHistoryForMinute(
 		.from(modelProviderMapping)
 		.where(eq(modelProviderMapping.status, "active"));
 
-	// Each log lands on exactly one mapping: the regional one when it names a
-	// region, the region-less root otherwise. Regional traffic is never merged
-	// into the root, so summing a provider's rows reproduces the log count.
+	// Create a map of active mappings that had logs
 	const activeMappingsMap = new Map<string, MappingMinuteStats>();
 	for (const stat of mappingStats) {
 		if (stat.modelId && stat.providerId) {
 			const key = `${stat.modelId}-${stat.providerId}-${stat.region ?? ""}-${stat.usedMode}`;
 			activeMappingsMap.set(key, stat);
 		}
+	}
+
+	// From the cutover on, each log lands on exactly one mapping: the regional
+	// one when it names a region, the region-less root otherwise.
+	const cutover = await getMappingHistoryCutover();
+	if (!cutover || roundedTargetMinute < cutover) {
+		mergeRegionalStatsIntoRoots(allMappings, activeMappingsMap);
 	}
 
 	// Process all model-provider mappings
@@ -1283,7 +1472,33 @@ async function refreshMinute(minute: Date, incremental = false) {
 
 // Persist the discovery boundary before starting live writers. A pending boundary
 // survives a failed/capped recovery and cannot be advanced by current-bucket work.
+// Long enough for every pre-cutover worker pod to have stopped, so no pod of
+// either version writes a bucket after the cutover in the legacy layout.
+const MAPPING_HISTORY_CUTOVER_DELAY_MS = 2 * ONE_HOUR_MS;
+
+/**
+ * Records the exact-layout cutover once: the first hour boundary at least
+ * MAPPING_HISTORY_CUTOVER_DELAY_MS ahead. On an hour boundary, every hourly
+ * rollup holds a single layout too.
+ */
+export async function ensureMappingHistoryCutover(now = new Date()) {
+	const cutover = new Date(
+		Math.ceil(
+			(now.getTime() + MAPPING_HISTORY_CUTOVER_DELAY_MS) / ONE_HOUR_MS,
+		) * ONE_HOUR_MS,
+	);
+	await db
+		.insert(systemSetting)
+		.values({
+			id: MAPPING_HISTORY_CUTOVER_SETTING_ID,
+			enabled: true,
+			value: cutover.toISOString(),
+		})
+		.onConflictDoNothing();
+}
+
 export async function initializeMinuteRecovery() {
+	await ensureMappingHistoryCutover();
 	const cutoff = new Date(
 		Math.ceil(
 			Math.max(
@@ -2124,6 +2339,14 @@ export async function calculateAggregatedStatistics() {
 		const minuteMs = 60 * 1000;
 		const windowMs = STATS_ROLLUP_WINDOW_MINUTES * minuteMs;
 		const oneHourAgo = new Date(now.getTime() - windowMs);
+		// Provider and model totals sum across mappings, so they skip rows whose
+		// requests a legacy root row also counts; per-mapping totals keep them.
+		const countedOnce = countMappingHistoryOnce(
+			modelProviderMappingHistory,
+			modelProviderMappingHistory.minuteTimestamp,
+		);
+		const sumOnce = (column: Column) =>
+			sql<number>`coalesce(sum(case when ${countedOnce} then ${column} else 0 end), 0)::bigint`;
 
 		const mappingAggregates = await database
 			.select({
@@ -2154,6 +2377,24 @@ export async function calculateAggregatedStatistics() {
 					sql<number>`coalesce(sum(${modelProviderMappingHistory.cachedCount}), 0)::bigint`.as(
 						"total_cached",
 					),
+				onceLogs: sumOnce(modelProviderMappingHistory.logsCount).as(
+					"once_logs",
+				),
+				onceErrors: sumOnce(modelProviderMappingHistory.errorsCount).as(
+					"once_errors",
+				),
+				onceClientErrors: sumOnce(
+					modelProviderMappingHistory.clientErrorsCount,
+				).as("once_client_errors"),
+				onceGatewayErrors: sumOnce(
+					modelProviderMappingHistory.gatewayErrorsCount,
+				).as("once_gateway_errors"),
+				onceUpstreamErrors: sumOnce(
+					modelProviderMappingHistory.upstreamErrorsCount,
+				).as("once_upstream_errors"),
+				onceCached: sumOnce(modelProviderMappingHistory.cachedCount).as(
+					"once_cached",
+				),
 			})
 			.from(modelProviderMappingHistory)
 			.where(
@@ -2208,12 +2449,12 @@ export async function calculateAggregatedStatistics() {
 		};
 
 		for (const row of mappingAggregates) {
-			const totalLogs = Number(row.totalLogs ?? 0);
-			const totalErrors = Number(row.totalErrors ?? 0);
-			const totalClientErrors = Number(row.totalClientErrors ?? 0);
-			const totalGatewayErrors = Number(row.totalGatewayErrors ?? 0);
-			const totalUpstreamErrors = Number(row.totalUpstreamErrors ?? 0);
-			const totalCached = Number(row.totalCached ?? 0);
+			const totalLogs = Number(row.onceLogs ?? 0);
+			const totalErrors = Number(row.onceErrors ?? 0);
+			const totalClientErrors = Number(row.onceClientErrors ?? 0);
+			const totalGatewayErrors = Number(row.onceGatewayErrors ?? 0);
+			const totalUpstreamErrors = Number(row.onceUpstreamErrors ?? 0);
+			const totalCached = Number(row.onceCached ?? 0);
 
 			if (row.providerId) {
 				addToRollup(
