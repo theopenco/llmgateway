@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
 import {
@@ -220,4 +222,140 @@ export function resolvePreferredProvider<
 	}
 
 	return preferredCandidate;
+}
+
+// Implicit prompt caches (Gemini, OpenAI, DeepSeek, …) are per upstream
+// account, so a conversation only gets cache hits while its turns keep landing
+// on the provider that served the previous turn. Requests without a session id
+// get no session pin, and the org-wide hysteresis above may move a running
+// conversation to another provider (or simply expire), which turns the whole
+// prefix into a full-price miss. The conversation's opening messages identify
+// it across turns, so they key a pin of their own.
+const CONVERSATION_KEY_PREFIX_CHARS = 32_768;
+
+interface ConversationMessage {
+	role?: unknown;
+	content?: unknown;
+	name?: unknown;
+}
+
+/**
+ * JSON-like serialization that stops after `limit` characters, so the cost
+ * stays bounded however large the value is. Only used for hashing, so it
+ * just needs to be deterministic and unambiguous within the budget.
+ */
+export function serializeBounded(value: unknown, limit: number): string {
+	let out = "";
+	const append = (text: string): boolean => {
+		out += text.slice(0, limit - out.length);
+		return out.length < limit;
+	};
+	const walk = (node: unknown): boolean => {
+		if (typeof node === "string") {
+			// Escape only the part that can still fit in the budget.
+			return append(JSON.stringify(node.slice(0, limit - out.length)));
+		}
+		if (node === null || typeof node !== "object") {
+			return append(JSON.stringify(node) ?? "null");
+		}
+		if (Array.isArray(node)) {
+			if (!append("[")) {
+				return false;
+			}
+			for (let i = 0; i < node.length; i++) {
+				if ((i > 0 && !append(",")) || !walk(node[i])) {
+					return false;
+				}
+			}
+			return append("]");
+		}
+		if (!append("{")) {
+			return false;
+		}
+		let first = true;
+		for (const [key, child] of Object.entries(node)) {
+			if (child === undefined) {
+				continue;
+			}
+			if (
+				(!first && !append(",")) ||
+				!append(`${JSON.stringify(key)}:`) ||
+				!walk(child)
+			) {
+				return false;
+			}
+			first = false;
+		}
+		return append("}");
+	};
+	walk(value);
+	return out;
+}
+
+/**
+ * Derive a stable routing key for a conversation sent without a session id:
+ * a hash over its leading system/developer messages and first user message,
+ * which every later turn of the same chat repeats verbatim. Returns undefined
+ * when there is no user message to anchor on.
+ */
+export function deriveConversationAffinityKey(
+	messages: readonly ConversationMessage[] | undefined,
+): string | undefined {
+	if (!messages?.length) {
+		return undefined;
+	}
+	const firstUser = messages.findIndex((message) => message.role === "user");
+	if (firstUser === -1) {
+		return undefined;
+	}
+	const opening = messages
+		.slice(0, firstUser + 1)
+		.map((message) => [message.role, message.name ?? null, message.content]);
+	// Only the prefix matters (it is what the upstream cache keys on), and
+	// serializing at most that much keeps huge system prompts and inline
+	// base64 images from being copied on every request.
+	const serialized = serializeBounded(opening, CONVERSATION_KEY_PREFIX_CHARS);
+	return createHash("sha256").update(serialized).digest("hex").slice(0, 32);
+}
+
+/**
+ * Provider store for a conversation identified by
+ * {@link deriveConversationAffinityKey}. Kept apart from explicit session pins
+ * so it never disables cross-provider fallback the way a session pin does.
+ */
+export function createConversationProviderStore(
+	orgId: string,
+	modelId: string,
+	conversationKey: string,
+	ttlSeconds: number,
+): SessionProviderStore {
+	return createSessionProviderStore(
+		orgId,
+		modelId,
+		`conversation:${conversationKey}`,
+		ttlSeconds,
+	);
+}
+
+/**
+ * Returns the candidate a conversation is pinned to while it is still routable
+ * and healthy. Unlike {@link resolvePreferredProvider} there is no score
+ * margin: leaving the provider that holds the conversation's warm prompt cache
+ * bills the whole prefix again, which outweighs a small score difference.
+ */
+export function resolveConversationProvider<
+	T extends { providerId: string; region?: string },
+>(
+	pinned: PreferredProviderEntry,
+	candidates: T[],
+	providerScores: ProviderScoreForHysteresis[],
+	cfg?: StickyCfg,
+): T | null {
+	return resolvePreferredProvider(pinned, candidates, providerScores, {
+		...(cfg ?? {
+			...DEFAULT_ROUTING_STICKY,
+			uptimeThreshold: getUptimeThreshold(),
+		}),
+		scoreMargin: Number.POSITIVE_INFINITY,
+	});
 }
