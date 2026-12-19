@@ -166,6 +166,28 @@ describe("lounge sessions", () => {
 		expect(session.sending()()).toBe(true);
 	});
 
+	it("never retries a failed save after its chat is discarded", async () => {
+		const stream = openStream();
+		const session = createLoungeSession();
+		const write = vi.fn().mockRejectedValue(new Error("unavailable"));
+		session.bind({ onIdle: vi.fn(), onEnd: ({ save }) => save(write) });
+		session.track({ chatId: "chat-unsaved", isNewChat: false }, userId);
+		ask(session);
+		stream.finish("Hello");
+		await vi.waitFor(() =>
+			expect(session.getRetrySave()).toBeTypeOf("function"),
+		);
+		const retry = session.getRetrySave();
+		session.stop();
+		expect(findLiveReply("chat-unsaved", userId)).toBe(session);
+		expect(findLiveReply("chat-unsaved", "someone-else")).toBeUndefined();
+		discardReply("chat-unsaved");
+		retry?.();
+		expect(write).toHaveBeenCalledOnce();
+		expect(session.getRetrySave()).toBeNull();
+		expect(findLiveReply("chat-unsaved", userId)).toBeUndefined();
+	});
+
 	it("keep a reply being saved when stopped", async () => {
 		const stream = openStream();
 		const session = createLoungeSession();

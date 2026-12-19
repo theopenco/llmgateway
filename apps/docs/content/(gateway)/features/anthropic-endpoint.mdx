@@ -1,89 +1,29 @@
 ---
 title: Anthropic API Compatibility
-description: Use the Anthropic-compatible endpoint to access any LLM model through the familiar Anthropic API format.
+description: Send requests to supported chat models using the Anthropic Messages API format.
 icon: MessageCircle
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-LLMGateway provides a native Anthropic-compatible endpoint at `/v1/messages` that allows you to use any model in our catalog while maintaining the familiar Anthropic API format
-This is especially useful for applications designed for Claude that you want to extend to use other models.
-
-## Overview
-
-The Anthropic endpoint transforms requests from Anthropic's message format to the OpenAI-compatible format used by LLMGateway, then transforms the responses back to Anthropic's format. This means you can:
-
-- Use **any model** available in LLMGateway with Anthropic's API format
-- Maintain existing code that uses Anthropic's SDK or API format
-- Access models from OpenAI, Google, xAI, and other providers through the Anthropic interface
-- Leverage LLMGateway's routing, caching, and cost optimization features
-
-## Basic Usage
+Use `POST /v1/messages` with an Anthropic-compatible client to call a supported chat model through LLM Gateway. The gateway translates requests and responses. Tool use, streaming, and reasoning support depend on the selected model and provider.
 
 ## Configuration for Claude Code
 
-This endpoint is perfect for configuring Claude Code to use any model available in LLMGateway:
+Choose a model with tool calling and streaming in the [model directory](https://llmgateway.io/models). DevPass keys require a model in the [coding catalog](https://devpass.llmgateway.io/models).
 
 ```bash
 export ANTHROPIC_BASE_URL=https://api.llmgateway.io
-export ANTHROPIC_AUTH_TOKEN=llmgtwy_your_api_key_here
-# optional: specify a model, otherwise it uses the default Claude model
-export ANTHROPIC_MODEL=gpt-5  # or any model from our catalog
-
-# now run claude!
+export ANTHROPIC_AUTH_TOKEN="$LLM_GATEWAY_API_KEY"
+export ANTHROPIC_MODEL=claude-sonnet-5
 claude
 ```
 
 <Callout type="info">
-	Environment variables are read once at startup. The `/model` picker lists
-	Claude models only, so non-Claude models are selected with `ANTHROPIC_MODEL`
-	or `--model`. See the [Claude Code guide](/guides/claude-code) for the
-	settings-file options and gateway model discovery.
+	Set `ANTHROPIC_MODEL` before starting Claude Code, or use `--model` for one
+	session. The client chooses its own default when you omit the model. See the
+	[Claude Code guide](/guides/claude-code) for settings and model discovery.
 </Callout>
-
-### Choosing Models
-
-You can use any model from the [models page](https://llmgateway.io/models). Popular options for Claude Code include:
-
-```bash
-# Use OpenAI's latest model
-export ANTHROPIC_MODEL=gpt-5
-
-# Use a cost-effective alternative
-export ANTHROPIC_MODEL=gpt-5-mini
-
-# Use Google's Gemini
-export ANTHROPIC_MODEL=gemini-3.1-pro-preview
-
-# Use Anthropic's actual Claude models
-export ANTHROPIC_MODEL=claude-sonnet-4-6
-```
-
-## Environment Variables
-
-When configuring Claude Code or other Anthropic-compatible applications, you can use these environment variables:
-
-### ANTHROPIC_MODEL
-
-Specifies the main model to use for primary requests.
-
-- **Default**: `claude-sonnet-4-20250514`
-- **Example**: `export ANTHROPIC_MODEL=gpt-5`
-
-### ANTHROPIC_SMALL_FAST_MODEL
-
-Specifies a smaller, faster model used for background functionality and internal operations.
-
-- **Default**: `claude-3-5-haiku-20241022`
-- **Example**: `export ANTHROPIC_SMALL_FAST_MODEL=gpt-5-nano`
-
-```bash
-# Example configuration
-export ANTHROPIC_BASE_URL=https://api.llmgateway.io
-export ANTHROPIC_AUTH_TOKEN=llmgtwy_your_api_key_here
-export ANTHROPIC_MODEL=gpt-5
-export ANTHROPIC_SMALL_FAST_MODEL=gpt-5-nano
-```
 
 ## Advanced Features
 

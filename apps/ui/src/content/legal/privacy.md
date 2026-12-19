@@ -1,7 +1,7 @@
 ---
 id: "2"
 slug: "privacy"
-date: "2026-12-09"
+date: "2026-12-16"
 title: "Privacy Policy"
 description: "How LLM Gateway collects, uses, shares, and protects your data: controller and processor roles, AI provider routing, GDPR and CCPA rights, and retention."
 ---
@@ -9,7 +9,7 @@ description: "How LLM Gateway collects, uses, shares, and protects your data: co
 # Privacy Policy
 
 **Effective Date:** October 21, 2025  
-**Last Updated:** December 9, 2026
+**Last Updated:** December 16, 2026
 
 LLM Gateway (“we”, “our”, or “us”) provides a unified AI gateway platform that enables users to connect, manage, and analyze AI models across multiple providers. This Privacy Policy explains how we collect, use, share, and protect personal information when you use our website, APIs, SDKs, dashboards, and related services (collectively, the “Service”).
 
@@ -55,7 +55,7 @@ Enterprise organizations can configure this under **Settings → Policies** in t
 Independently of the retention setting:
 
 - **Content screening.** Requests may be screened by automated content classifiers — our own self-hosted models, or a third-party moderation service (see [Data Sharing](#5-data-sharing)) — to detect content that violates our [Terms of Use](https://llmgateway.io/terms), such as child sexual exploitation, sexual content, cyber abuse, violence, self-harm, hate and harassment, and fraud. Classifier verdicts (policy categories and scores, not request content) are stored with request metadata.
-- **Flagged content.** When the classifier that decides a request's outcome flags it for abuse, such as child sexual exploitation, sexual content, or cyber abuse, we may store an encrypted copy of the request, whether or not it was blocked. We decide at our discretion which categories of flagged content we keep. This does not apply to organizations on the Enterprise plan unless their agreement provides for it. We keep its text and tool calls, and image URLs without their query string; for images, audio, and files sent inline we keep only a cryptographic hash, type, size, and file name, never the media itself. While a zero-data-retention policy is active, only requests flagged for child sexual exploitation are kept. Only a limited set of authorized staff with full administrative access can review these copies, and every access is logged.
+- **Flagged content.** When the classifier that decides a request's outcome flags it for abuse, such as child sexual exploitation, sexual content, or cyber abuse, we may store an encrypted copy of the request, whether or not it was blocked. We decide at our discretion which categories of flagged content we keep. This does not apply to organizations on the Enterprise plan unless their agreement provides for it. We keep its text and tool calls, and image URLs without their query string; for images, audio, and files we keep a cryptographic hash, type, size, and file name, and for images also a perceptual hash (a compact fingerprint used to recognize known abusive images). When a request that contains images shows signs of sexual content involving a minor to any of our classifiers, we keep an encrypted copy of it even if the classifier that decides its outcome did not flag it, together with the images themselves, including images it links to, up to a size limit, so that we can review it and report it where the law requires. While a zero-data-retention policy is active, only requests flagged for child sexual exploitation are kept. Only a limited set of authorized staff with full administrative access can review these copies, and every access is logged.
 - **Response caching.** If you enable gateway response caching for a project, responses are cached for the duration you configure (up to one year) so identical requests can be answered from the cache.
 
 ### d. Payment Information
@@ -192,7 +192,7 @@ Enterprise organizations can restrict routing using the complete provider compli
 
 ### Abuse-attribution identifiers
 
-When a request is served with LLM Gateway's own provider credentials, providers that support abuse attribution may receive an opaque, random identifier that we generate once per API key. It contains no personal data or API key secret; it lets a provider's abuse report be traced back to the API key so we can investigate. It is not sent when you use your own provider key. An identifier you send in `safety_identifier` or a similar request field is stored with request metadata but is not forwarded as the provider's safety identifier.
+When a request is served with LLM Gateway's own provider credentials, providers that support abuse attribution may receive an opaque, random identifier that we generate once per organization. It is not your organization ID and contains no personal data or API key secret; it lets a provider's abuse report be traced back to your organization so we can investigate. It is not sent when you use your own provider key. An identifier you send in `safety_identifier` or a similar request field is stored with request metadata but is not forwarded as the provider's safety identifier.
 
 ### Stealth and Undisclosed Providers
 
@@ -225,6 +225,8 @@ We may update this Privacy Policy periodically. The latest version will always b
 ---
 
 ## 14. Contact Us
+
+To report abuse of the Service, use our [Report Abuse page](https://llmgateway.io/report-abuse). We store what you submit, any email address you choose to give, and your IP address and browser user agent, to investigate the report and prevent spam.
 
 If you have any questions about this Privacy Policy or your data, or wish to exercise your rights, contact us at:  
 📧 **[contact@llmgateway.io](mailto:contact@llmgateway.io)**  

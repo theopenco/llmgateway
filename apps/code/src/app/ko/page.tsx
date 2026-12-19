@@ -27,8 +27,8 @@ import {
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
-const title = "AI 코딩 구독 DevPass | 요금제 하나로 모든 모델";
-const description = `Claude, GPT, Gemini를 비롯한 모든 모델을 지금 쓰는 코딩 에이전트에서 그대로. 월 $${DEV_PLAN_PRICES.lite}부터 시작하는 정액제 AI 코딩 구독 DevPass.`;
+const title = "AI 코딩 구독 DevPass | 키 하나로 여러 코딩 모델 사용";
+const description = `월 $${DEV_PLAN_PRICES.lite}부터 시작하는 정액제 AI 코딩 구독 DevPass. 지금 쓰는 코딩 에이전트에서 키 하나로 여러 코딩 모델을 사용하세요.`;
 
 export const metadata: Metadata = {
 	title: { absolute: title },
@@ -97,8 +97,7 @@ const steps = [
 	{
 		step: "03",
 		title: "원하는 모델로 코딩합니다",
-		description:
-			"Claude, GPT, Gemini를 비롯한 모든 모델을 같은 키로 자유롭게 바꿔 가며 씁니다.",
+		description: "키 하나로 DevPass에서 지원하는 코딩 모델을 바꿔 가며 씁니다.",
 	},
 ] as const;
 
@@ -111,8 +110,8 @@ const directItems = [
 
 const devpassItems = [
 	{
-		label: "모든 모델",
-		value: `모델 100개 이상, 제공사 ${koreanCount(MARKETING_STATS.providers)}곳 이상`,
+		label: "지원하는 코딩 모델",
+		value: `모델 ${koreanCount(MARKETING_STATS.codingModels)}개 이상, 제공사 ${koreanCount(MARKETING_STATS.codingProviders)}곳 이상`,
 	},
 	{ label: "정액 요금", value: `월 $${DEV_PLAN_PRICES.lite}부터` },
 	{ label: "사용량 측정", value: "제공사 공식 요금 그대로" },
@@ -130,7 +129,7 @@ const faqItems: { question: string; answer: string }[] = [
 	{
 		question: "어떤 모델이 포함되나요?",
 		answer:
-			"모든 요금제에 Claude, GPT, Gemini를 비롯한 전체 모델 카탈로그가 포함됩니다. 요금제마다 다른 것은 월 사용 한도, 일일 사용 한도, 프리미엄 프런티어 모델의 주간 공정 사용 한도입니다.",
+			"세 요금제에서 지원하는 코딩 모델은 같습니다. 월별·일별 사용 한도, 프리미엄 모델의 주간 한도와 리셋 패스 혜택은 요금제마다 다릅니다.",
 	},
 	{
 		question: "원화로 결제할 수 있나요?",
@@ -152,7 +151,7 @@ const faqItems: { question: string; answer: string }[] = [
 	},
 	{
 		question: "첫 달 환불 보장은 무엇인가요?",
-		answer: `DevPass가 맞지 않고 월 한도의 ${SELF_REFUND_USAGE_PERCENT}% 미만을 썼다면, 구매 후 ${SELF_REFUND_WINDOW_DAYS}일 안에 대시보드의 Billing(결제) 메뉴에서 직접 환불할 수 있습니다. 첫 달 요금을 전액 돌려받고, 환불하면 요금제는 바로 종료되며 해지 수수료는 없습니다.`,
+		answer: `DevPass가 맞지 않고 월 한도의 ${SELF_REFUND_USAGE_PERCENT}% 미만을 썼다면, 구매 후 ${SELF_REFUND_WINDOW_DAYS}일 안에 대시보드의 Billing(결제) 메뉴에서 직접 환불할 수 있습니다. 전액 환불 후 구독 해지가 요청됩니다. 결제 메뉴에서 해지 여부를 확인하세요.`,
 	},
 	{
 		question: "인보이스를 받을 수 있나요?",
@@ -245,13 +244,13 @@ export default function KoreanLandingPage() {
 								AI 코딩 구독 하나로
 								<br />
 								<span className="text-muted-foreground">
-									모든 모델, 모든 에이전트
+									여러 코딩 모델을 사용하세요
 								</span>
 							</h1>
 							<p className="mx-auto mb-8 max-w-xl text-lg leading-relaxed text-muted-foreground">
-								Claude, GPT, Gemini를 비롯한 모든 모델을 지금 쓰는 코딩
-								에이전트에서 그대로 쓰세요. 결제한 금액의 {usageRatio}만큼
-								모델을 쓸 수 있습니다.
+								지금 쓰는 에이전트에서 DevPass가 지원하는 코딩 모델을
+								선택하세요. 결제 금액의 {usageRatio}만큼 모델을 사용할 수
+								있습니다.
 							</p>
 							<div className="flex flex-col items-center gap-4 sm:flex-row sm:justify-center">
 								<GetDevPassButton
@@ -318,7 +317,7 @@ export default function KoreanLandingPage() {
 						<div className="mb-14 text-center">
 							<SectionLabel>사용 방법</SectionLabel>
 							<h2 className="font-display text-3xl font-bold tracking-tight sm:text-4xl">
-								몇 분이면 모든 모델로 코딩합니다
+								몇 분 만에 코딩을 시작하세요
 							</h2>
 						</div>
 						<div className="grid gap-10 md:grid-cols-3 md:gap-6">
@@ -415,12 +414,11 @@ export default function KoreanLandingPage() {
 						<div className="mx-auto mb-14 max-w-2xl text-center">
 							<SectionLabel>요금제</SectionLabel>
 							<h2 className="font-display mb-4 text-3xl font-bold tracking-tight text-balance sm:text-5xl">
-								정액 요금제 세 가지, 모델은 전부
+								세 가지 요금제, 같은 코딩 모델
 							</h2>
 							<p className="text-muted-foreground">
-								모든 요금제에 전체 모델 카탈로그가 포함됩니다. 달라지는 것은 월
-								사용 한도, 일일 사용 한도, 프리미엄 모델의 주간 공정 사용
-								한도뿐입니다.
+								모든 요금제에서 같은 코딩 모델을 쓸 수 있습니다. 월별·일별 사용
+								한도, 프리미엄 모델의 주간 한도와 리셋 패스 혜택을 비교하세요.
 							</p>
 						</div>
 						<PricingPlans
@@ -471,7 +469,7 @@ export default function KoreanLandingPage() {
 					/>
 					<div className="container relative mx-auto max-w-2xl text-center">
 						<h2 className="font-display mb-4 text-4xl font-bold tracking-tight sm:text-5xl">
-							구독 하나, 모든 모델
+							구독 하나로 여러 코딩 모델을
 						</h2>
 						<p className="mb-9 text-lg text-muted-foreground">
 							요금제를 고르고 키를 넣은 다음, 다시 개발에 집중하세요.

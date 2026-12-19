@@ -33,6 +33,7 @@ const LIMIT_HIT_TYPE_LABELS: Record<string, string> = {
 	spend_cap_daily: "Daily spend cap",
 	spend_cap_monthly: "Monthly spend cap",
 	topup_velocity: "Top-up velocity",
+	inflight_spend: "In-flight spend",
 };
 
 function formatDate(dateString: string) {

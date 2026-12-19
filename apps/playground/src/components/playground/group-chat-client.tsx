@@ -13,7 +13,7 @@ import { SidebarProvider } from "@/components/ui/sidebar";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
-import { useFetchClient } from "@/lib/fetch-client";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
@@ -52,7 +52,6 @@ export default function GroupChatClient({
 	const { user, isLoading: isUserLoading } = useUser();
 	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
-	const fetchClient = useFetchClient();
 	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
@@ -183,13 +182,14 @@ export default function GroupChatClient({
 		});
 
 		try {
-			const { data, error: keyError } = await fetchClient.POST(
-				"/playground/ensure-key",
-				{
-					body: { projectId: selectedProject.id },
-				},
-			);
-			if (keyError || !data) {
+			// Refreshes this project's key when another browser rotated it; the
+			// server keeps the key and every seat below names the project.
+			const ensured = await fetch("/api/ensure-playground-key", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ projectId: selectedProject.id }),
+			});
+			if (!ensured.ok) {
 				throw new Error(
 					"Could not prepare this organization for chat. Please try again.",
 				);
@@ -237,14 +237,13 @@ export default function GroupChatClient({
 						parts: [{ type: "text", text: instruction }],
 					},
 					{
-						headers: shouldDisableFallback(currentModel)
-							? { "x-no-fallback": "true" }
-							: {},
-						body: {
-							model: currentModel,
-							apiKey: data.token,
-							project_id: selectedProject.id,
+						headers: {
+							...playgroundProjectHeaders(selectedProject.id),
+							...(shouldDisableFallback(currentModel)
+								? { "x-no-fallback": "true" }
+								: {}),
 						},
+						body: { model: currentModel },
 					},
 				);
 				turnCounterRef.current += 1;
