@@ -408,12 +408,29 @@ function decodeGatewayCompaction(item: unknown): string | undefined {
 
 function serializeFunctionCallOutput(
 	output: string | Array<Record<string, unknown>>,
-): string {
+): string | Array<Record<string, unknown>> {
 	if (typeof output === "string") {
 		return output;
 	}
 
-	return JSON.stringify(output);
+	// A screenshot has to stay an image part, otherwise the model gets its
+	// base64 as text. Other arrays keep the stringified form, and so do parts a
+	// tool message cannot carry (files, file_id-only images), as text parts.
+	if (!output.some(hasImageUrl)) {
+		return JSON.stringify(output);
+	}
+	return output.map((part) =>
+		part.type === "input_text" || hasImageUrl(part)
+			? convertContentPart(part)
+			: { type: "text", text: JSON.stringify(part) },
+	);
+}
+
+function hasImageUrl(part: Record<string, unknown>): boolean {
+	const url = part.image_url ?? part.url;
+	return (
+		part.type === "input_image" && typeof url === "string" && url.length > 0
+	);
 }
 
 /**
@@ -460,72 +477,76 @@ function convertContent(
 		return content;
 	}
 
-	return content.map((item) => {
-		// Carry OpenAI explicit prompt cache breakpoints (GPT-5.6+) through the
-		// content-type rewrite; the chat pipeline strips them for unsupported
-		// provider/model pairs.
-		const breakpoint =
-			item.prompt_cache_breakpoint !== undefined
-				? { prompt_cache_breakpoint: item.prompt_cache_breakpoint }
+	return content.map(convertContentPart);
+}
+
+function convertContentPart(
+	item: Record<string, unknown>,
+): Record<string, unknown> {
+	// Carry OpenAI explicit prompt cache breakpoints (GPT-5.6+) through the
+	// content-type rewrite; the chat pipeline strips them for unsupported
+	// provider/model pairs.
+	const breakpoint =
+		item.prompt_cache_breakpoint !== undefined
+			? { prompt_cache_breakpoint: item.prompt_cache_breakpoint }
+			: undefined;
+	if (
+		item.type === "input_text" ||
+		item.type === "output_text" ||
+		item.type === "text"
+	) {
+		return {
+			type: "text",
+			text: item.text,
+			...(item.extra_content ? { extra_content: item.extra_content } : {}),
+			...breakpoint,
+		};
+	}
+	if (item.type === "input_image") {
+		const url = item.image_url ?? item.url;
+		if (typeof url !== "string" || url.length === 0) {
+			throw new HTTPException(400, {
+				message:
+					"input_image.file_id is not supported; send input_image.image_url",
+			});
+		}
+		const detail = item.detail === "original" ? "high" : item.detail;
+		return {
+			type: "image_url",
+			image_url: {
+				url,
+				...(detail ? { detail } : {}),
+			},
+			...breakpoint,
+		};
+	}
+	if (item.type === "input_file") {
+		const fileData =
+			typeof item.file_data === "string" && item.file_data.length > 0
+				? item.file_data
 				: undefined;
-		if (
-			item.type === "input_text" ||
-			item.type === "output_text" ||
-			item.type === "text"
-		) {
-			return {
-				type: "text",
-				text: item.text,
-				...(item.extra_content ? { extra_content: item.extra_content } : {}),
-				...breakpoint,
-			};
+		const fileId =
+			typeof item.file_id === "string" && item.file_id.length > 0
+				? item.file_id
+				: undefined;
+		if (!fileData && !fileId) {
+			throw new HTTPException(400, {
+				message:
+					"input_file requires file_data or file_id; file_url is not supported",
+			});
 		}
-		if (item.type === "input_image") {
-			const url = item.image_url ?? item.url;
-			if (typeof url !== "string" || url.length === 0) {
-				throw new HTTPException(400, {
-					message:
-						"input_image.file_id is not supported; send input_image.image_url",
-				});
-			}
-			const detail = item.detail === "original" ? "high" : item.detail;
-			return {
-				type: "image_url",
-				image_url: {
-					url,
-					...(detail ? { detail } : {}),
-				},
-				...breakpoint,
-			};
-		}
-		if (item.type === "input_file") {
-			const fileData =
-				typeof item.file_data === "string" && item.file_data.length > 0
-					? item.file_data
-					: undefined;
-			const fileId =
-				typeof item.file_id === "string" && item.file_id.length > 0
-					? item.file_id
-					: undefined;
-			if (!fileData && !fileId) {
-				throw new HTTPException(400, {
-					message:
-						"input_file requires file_data or file_id; file_url is not supported",
-				});
-			}
-			return {
-				type: "file",
-				file: {
-					...(typeof item.filename === "string"
-						? { filename: item.filename }
-						: {}),
-					...(fileData ? { file_data: fileData } : {}),
-					...(fileId ? { file_id: fileId } : {}),
-				},
-				...breakpoint,
-			};
-		}
-		// Pass through unknown types
-		return item;
-	});
+		return {
+			type: "file",
+			file: {
+				...(typeof item.filename === "string"
+					? { filename: item.filename }
+					: {}),
+				...(fileData ? { file_data: fileData } : {}),
+				...(fileId ? { file_id: fileId } : {}),
+			},
+			...breakpoint,
+		};
+	}
+	// Pass through unknown types
+	return item;
 }
