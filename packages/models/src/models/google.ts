@@ -1885,6 +1885,7 @@ export const googleModels = [
 				dataPolicy: { promptLogging: true, retentionPeriod: "30 days" },
 				serviceTiers: ["priority"],
 				serviceTierRegions: ["global"],
+				regions: [{ id: "global" }],
 				inputPrice: "1.5e-6",
 				outputPrice: "7.5e-6",
 				cachedInputPrice: "0.075e-6",
