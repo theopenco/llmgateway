@@ -12246,6 +12246,9 @@ const getMappingDetail = createRoute({
 	},
 });
 
+// The window the worker's per-mapping rolling counters cover.
+const ROLLING_STATS_WINDOW_MS = 60 * 60 * 1000;
+
 admin.openapi(getMappingDetail, async (c) => {
 	const { providerId, modelId } = c.req.valid("param");
 	const query = c.req.valid("query");
@@ -12387,23 +12390,35 @@ admin.openapi(getMappingDetail, async (c) => {
 	// The lifetime fallback counters blend every mode, so a narrowed view
 	// reports the window's sums only.
 	const hasWindowData = mode !== "total" || Number(aggRow?.logsCount ?? 0) > 0;
-	// Each request is counted on one mapping, so without a region the lifetime
-	// counters also span every mapping of the provider and model.
-	const mpm = tables.modelProviderMapping;
+	// Each request is counted on one mapping, so without a region the fallback
+	// spans every mapping of the provider and model. It is derived from the
+	// same source as the per-mapping counters (the last hour of credit
+	// traffic) rather than summing them, since inactive mappings keep stale ones.
+	const minuteHistory = tables.modelProviderMappingHistory;
 	const [lifetime] =
 		hasWindowData || region !== undefined
 			? [m]
 			: await db
 					.select({
-						logsCount: sql<number>`COALESCE(SUM(${mpm.logsCount}), 0)::int`,
-						errorsCount: sql<number>`COALESCE(SUM(${mpm.errorsCount}), 0)::int`,
-						clientErrorsCount: sql<number>`COALESCE(SUM(${mpm.clientErrorsCount}), 0)::int`,
-						gatewayErrorsCount: sql<number>`COALESCE(SUM(${mpm.gatewayErrorsCount}), 0)::int`,
-						upstreamErrorsCount: sql<number>`COALESCE(SUM(${mpm.upstreamErrorsCount}), 0)::int`,
-						cachedCount: sql<number>`COALESCE(SUM(${mpm.cachedCount}), 0)::int`,
+						logsCount: sql<number>`COALESCE(SUM(${minuteHistory.logsCount}), 0)::int`,
+						errorsCount: sql<number>`COALESCE(SUM(${minuteHistory.errorsCount}), 0)::int`,
+						clientErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.clientErrorsCount}), 0)::int`,
+						gatewayErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.gatewayErrorsCount}), 0)::int`,
+						upstreamErrorsCount: sql<number>`COALESCE(SUM(${minuteHistory.upstreamErrorsCount}), 0)::int`,
+						cachedCount: sql<number>`COALESCE(SUM(${minuteHistory.cachedCount}), 0)::int`,
 					})
-					.from(mpm)
-					.where(and(eq(mpm.providerId, providerId), eq(mpm.modelId, modelId)));
+					.from(minuteHistory)
+					.where(
+						and(
+							eq(minuteHistory.providerId, providerId),
+							eq(minuteHistory.modelId, modelId),
+							eq(minuteHistory.usedMode, "credits"),
+							gte(
+								minuteHistory.minuteTimestamp,
+								new Date(Date.now() - ROLLING_STATS_WINDOW_MS),
+							),
+						),
+					);
 
 	return c.json({
 		mapping: {

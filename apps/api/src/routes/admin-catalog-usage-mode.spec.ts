@@ -424,16 +424,16 @@ describe("admin catalog usage mode", () => {
 			region: "eu",
 		});
 
-		// An empty window falls back to the lifetime counters of every mapping.
+		// An empty window must not pick up an inactive mapping's stale counters.
 		await db
 			.delete(tables.modelProviderMappingHistory)
 			.where(eq(tables.modelProviderMappingHistory.modelId, MODEL_ID));
 		await db
 			.update(tables.modelProviderMapping)
-			.set({ logsCount: 5 })
-			.where(eq(tables.modelProviderMapping.modelId, MODEL_ID));
+			.set({ status: "inactive", logsCount: 5 })
+			.where(eq(tables.modelProviderMapping.id, `${MAPPING_ID}-eu`));
 		expect(await fetchDetailStats(path, "total")).toMatchObject({
-			logsCount: 10,
+			logsCount: 0,
 		});
 	});
 
