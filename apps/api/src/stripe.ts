@@ -4320,16 +4320,31 @@ export async function handleChargeRefunded(
 
 	// A refund can fail between the list read above and the insert. If its
 	// refund.failed event was handled before the row existed, nothing else
-	// reverses it, so check the live status once the rows are committed.
+	// reverses it, so check the live status once the rows are committed. The
+	// rows are already booked, so a failed read only logs: the side effects
+	// below must still run, and they would be skipped on a redelivery.
+	let liveRefunds: Stripe.Refund[] | undefined;
 	if (booked.length > 0) {
-		const live = new Map(
-			(await listChargeRefunds(charge.id)).map((r) => [r.id, r]),
-		);
+		try {
+			liveRefunds = await listChargeRefunds(charge.id);
+		} catch (error) {
+			logger.error(
+				`Could not re-check refunds on charge ${charge.id} after booking them`,
+				error as Error,
+			);
+		}
+	}
+	let liveActiveMinorUnits: number | undefined;
+	if (liveRefunds) {
+		const live = new Map(liveRefunds.map((r) => [r.id, r]));
 		for (let i = booked.length - 1; i >= 0; i--) {
 			const current = live.get(booked[i].refund.id);
 			if (current?.status === "failed" || current?.status === "canceled") {
 				await reverseFailedRefund(current);
 				booked.splice(i, 1);
+				liveActiveMinorUnits = liveRefunds
+					.filter((r) => r.status !== "failed" && r.status !== "canceled")
+					.reduce((sum, r) => sum + r.amount, 0);
 			}
 		}
 	}
@@ -4340,14 +4355,17 @@ export async function handleChargeRefunded(
 
 	// Full-refund side effects run once: in the delivery that booked the newest
 	// refund, judged by the refunds on the charge now rather than the event's
-	// possibly stale snapshot.
+	// possibly stale snapshot. When a booked refund just failed, only the live
+	// refunds count.
 	const refundedMinorUnits = activeRefunds.reduce(
 		(sum, refund) => sum + refund.amount,
 		0,
 	);
 	const fullyRefunded =
 		booked.some(({ refund }) => refund.id === newestRefund.id) &&
-		(charge.refunded || refundedMinorUnits >= charge.amount_captured);
+		(liveActiveMinorUnits === undefined
+			? charge.refunded || refundedMinorUnits >= charge.amount_captured
+			: liveActiveMinorUnits >= charge.amount_captured);
 
 	// A full refund of a Reset Pass claws back one unredeemed pass from the
 	// tier-bound inventory the purchase granted, clamped at zero when the pass

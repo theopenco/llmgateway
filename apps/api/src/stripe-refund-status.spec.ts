@@ -213,6 +213,19 @@ describe("credit top-up refund status", () => {
 		expect((await org())?.credits).toBe("25");
 	});
 
+	test("a failed re-check after booking still finishes the delivery", async () => {
+		await seedTopUp("completed");
+		stripeMock.refunds.list
+			.mockResolvedValueOnce(listedRefund("succeeded"))
+			.mockRejectedValueOnce(new Error("Stripe unavailable"));
+
+		await handleChargeRefunded(chargeRefunded());
+
+		const [refund] = await refundRows();
+		expect(refund?.status).toBe("completed");
+		expect((await org())?.credits).toBe("0");
+	});
+
 	test("a failed refund gives back the referrer's clawed-back earnings", async () => {
 		await db.insert(tables.organization).values({
 			id: REFERRER_ID,
