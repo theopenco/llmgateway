@@ -12,12 +12,11 @@ export function ReliabilityFailover() {
 							</span>
 						</div>
 						<h2 className="mb-4 text-3xl font-bold tracking-tight text-balance sm:text-4xl lg:text-5xl">
-							Automatic failover in milliseconds.
+							How a request recovers.
 						</h2>
 						<p className="mx-auto max-w-3xl text-lg leading-relaxed text-muted-foreground text-balance">
-							Every request is health-checked in real time. The moment a
-							provider starts failing, returning 5xx, or timing out, traffic is
-							diverted to the next healthy one — on the same request.
+							With fallback enabled, an eligible error can trigger another
+							attempt before the response reaches your application.
 						</p>
 					</div>
 
@@ -36,11 +35,10 @@ export function ReliabilityFailover() {
 							<div className="mb-4 flex h-10 w-10 items-center justify-center rounded-lg bg-blue-500/10 text-blue-500">
 								<Zap className="h-5 w-5" />
 							</div>
-							<h3 className="mb-2 text-lg font-semibold">Instant re-route</h3>
+							<h3 className="mb-2 text-lg font-semibold">Try another route</h3>
 							<p className="text-sm text-muted-foreground">
-								The Gateway automatically retries the same prompt against the
-								next healthy provider for that model, so your app does not
-								experience additional latency.
+								The gateway can retry the same prompt on another permitted
+								provider for that model. Retries add latency.
 							</p>
 						</div>
 						<div className="rounded-xl border border-border bg-card p-6">
@@ -49,16 +47,15 @@ export function ReliabilityFailover() {
 							</div>
 							<h3 className="mb-2 text-lg font-semibold">Response delivered</h3>
 							<p className="text-sm text-muted-foreground">
-								Your user gets their answer. Our status dashboard records the
-								incident for you — your service stays up even when providers
-								don&apos;t.
+								If a retry succeeds, your app gets the response. If no eligible
+								route succeeds, the gateway returns an error.
 							</p>
 						</div>
 					</div>
 
 					<div className="mt-10 flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-muted/30 p-6 sm:flex-row">
 						<span className="text-sm font-medium text-muted-foreground">
-							Works with every request
+							Example request
 						</span>
 						<ArrowRight className="hidden h-4 w-4 text-muted-foreground sm:block" />
 						<code className="rounded-md bg-background px-3 py-1 font-mono text-xs">
@@ -66,7 +63,7 @@ export function ReliabilityFailover() {
 						</code>
 						<ArrowRight className="hidden h-4 w-4 text-muted-foreground sm:block" />
 						<span className="text-sm font-medium text-foreground">
-							No SDK changes. No config.
+							Use your existing SDK.
 						</span>
 					</div>
 				</div>

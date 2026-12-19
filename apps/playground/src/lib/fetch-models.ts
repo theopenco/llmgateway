@@ -1,6 +1,9 @@
 import { cache } from "react";
 
-import { fetchModelsResponseFromApi } from "@llmgateway/shared/components";
+import {
+	fetchModelsResponseFromApi,
+	pickKeys,
+} from "@llmgateway/shared/components";
 
 export interface ApiProvider {
 	id: string;
@@ -54,6 +57,7 @@ export interface ApiModelProviderMapping {
 	jsonOutputSchema: boolean | null;
 	webSearch: boolean | null;
 	realtime: boolean | null;
+	realtimeProtocol: "live" | null;
 	realtimeTranscription: boolean | null;
 	realtimeTranscriptionTurnDetection: boolean | null;
 	speechGenerations: boolean | null;
@@ -90,6 +94,78 @@ export interface ApiModel {
 	mappings: ApiModelProviderMapping[];
 }
 
+const API_MODEL_KEYS = {
+	id: true,
+	createdAt: true,
+	releasedAt: true,
+	name: true,
+	aliases: true,
+	description: true,
+	family: true,
+	free: true,
+	output: true,
+	imageInputRequired: true,
+	stability: true,
+	status: true,
+	mappings: true,
+} satisfies Record<keyof ApiModel, true>;
+
+const API_MAPPING_KEYS = {
+	id: true,
+	createdAt: true,
+	modelId: true,
+	providerId: true,
+	externalId: true,
+	region: true,
+	inputPrice: true,
+	outputPrice: true,
+	cachedInputPrice: true,
+	cacheWriteInputPrice: true,
+	cacheWriteInputPrice1h: true,
+	imageInputPrice: true,
+	imageOutputPrice: true,
+	imageInputTokensByResolution: true,
+	imageOutputTokensByResolution: true,
+	inputAudioPrice: true,
+	cachedInputAudioPrice: true,
+	outputAudioPrice: true,
+	requestPrice: true,
+	inputAudioHourPrice: true,
+	contextSize: true,
+	maxOutput: true,
+	streaming: true,
+	vision: true,
+	audio: true,
+	document: true,
+	reasoning: true,
+	reasoningEfforts: true,
+	reasoningOutput: true,
+	tools: true,
+	jsonOutput: true,
+	jsonOutputSchema: true,
+	webSearch: true,
+	realtime: true,
+	realtimeProtocol: true,
+	realtimeTranscription: true,
+	realtimeTranscriptionTurnDetection: true,
+	speechGenerations: true,
+	supportedVoices: true,
+	discount: true,
+	stability: true,
+	supportedParameters: true,
+	supportedVideoSizes: true,
+	supportedVideoDurationsSeconds: true,
+	supportedVideoDurationsSecondsImageToVideo: true,
+	supportsVideoAudio: true,
+	supportsVideoWithoutAudio: true,
+	perSecondPrice: true,
+	perImagePrice: true,
+	serviceTiers: true,
+	deprecatedAt: true,
+	deactivatedAt: true,
+	status: true,
+} satisfies Record<keyof ApiModelProviderMapping, true>;
+
 const API_URL =
 	process.env.API_BACKEND_URL ?? process.env.API_URL ?? "http://localhost:4002";
 
@@ -112,7 +188,12 @@ export const fetchModels = cache(async (): Promise<ApiModel[]> => {
 			return modelsMemo?.data ?? [];
 		}
 		const data = await response.json();
-		const models = (data.models ?? []) as ApiModel[];
+		const models = ((data.models ?? []) as ApiModel[]).map((model) => ({
+			...pickKeys(model, API_MODEL_KEYS),
+			mappings: model.mappings.map((mapping) =>
+				pickKeys(mapping, API_MAPPING_KEYS),
+			),
+		}));
 		modelsMemo = { data: models, fetchedAt: Date.now() };
 		return models;
 	} catch (error) {

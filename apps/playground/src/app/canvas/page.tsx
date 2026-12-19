@@ -68,6 +68,7 @@ export default async function CanvasPage({
 				<LastUsedProjectTracker
 					orgId={selectedOrganization.id}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization.kind === "default"}
 				/>
 			) : null}
 			<CanvasPageClient

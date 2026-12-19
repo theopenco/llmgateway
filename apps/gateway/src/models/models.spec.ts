@@ -167,6 +167,34 @@ describe("Models API", () => {
 		expect(sonnet.pricing.prompt).toBe(sonnet.providers[0].pricing.prompt);
 	});
 
+	test.each([
+		["", "gemini-decision-2"],
+		["?mapped=true", "google-ai-studio/gemini-decision-2"],
+	])(
+		"GET /v1/models%s lists Gemini Decision media and decision output",
+		async (query, id) => {
+			const res = await app.request(`/v1/models${query}`);
+			const { data } = (await res.json()) as ListModelsResponse;
+			const model = data.find((entry) => entry.id === id);
+			expect(model?.architecture.input_modalities).toEqual([
+				"text",
+				"image",
+				"audio",
+				"video",
+			]);
+			expect(model?.architecture.output_modalities).toEqual(["decision"]);
+			expect(model?.supported_parameters).toEqual(["input", "questions"]);
+			expect(model?.providers[0].supported_parameters).toEqual(
+				model?.supported_parameters,
+			);
+			expect(model?.providers[0]).toMatchObject({
+				document: true,
+				streaming: false,
+				context_length: 262144,
+			});
+		},
+	);
+
 	test("GET /v1/models exposes min_cacheable_tokens on provider mappings that define it", async () => {
 		const res = await app.request("/v1/models");
 		expect(res.status).toBe(200);
@@ -992,6 +1020,32 @@ describe("Models API", () => {
 				"image",
 			]);
 		}
+	});
+
+	test("GET /v1/models exposes Kling 4.5 Preview frame, draft and audio constraints", async () => {
+		const res = await app.request("/v1/models");
+		expect(res.status).toBe(200);
+		const { data } = (await res.json()) as ListModelsResponse;
+		expect(
+			data.find((model) => model.id === "kling-v4-5-preview"),
+		).toMatchObject({
+			architecture: {
+				input_modalities: ["text", "image"],
+				output_modalities: ["video"],
+			},
+			per_request_limits: { max_video_duration_seconds: "45" },
+			providers: [
+				{
+					providerId: "atlascloud",
+					supports_video_start_frame: true,
+					supports_video_end_frame: true,
+					supports_video_draft: true,
+					supportsVideoAudio: true,
+					supportsVideoWithoutAudio: false,
+					max_input_images: 0,
+				},
+			],
+		});
 	});
 
 	test("GET /v1/models should include proper output modalities for Veo 3.1 preview models", async () => {

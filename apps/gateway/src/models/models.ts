@@ -223,11 +223,11 @@ const modelSchema = z.object({
 			}),
 			supports_video_end_frame: z.boolean().optional().openapi({
 				description:
-					"Whether `last_frame` (an ending frame) is accepted alongside `image`.",
+					"Whether `last_frame` is accepted. Kling 4.5 Preview also accepts it without `image`.",
 			}),
 			supports_video_draft: z.boolean().optional().openapi({
 				description:
-					"Whether `draft: true` renders a 480p draft that `draft_id` can render again at 1080p or 4K.",
+					"Whether `draft: true` renders a 480p draft for later completion with `draft_id`. Final resolutions depend on the model.",
 			}),
 			supported_image_sizes: z.array(z.string()).optional().openapi({
 				description:
@@ -286,7 +286,11 @@ const modelSchema = z.object({
 			document: z.boolean().optional(),
 			realtime: z.boolean().optional().openapi({
 				description:
-					"Whether this mapping is served via the /v1/realtime WebSocket endpoint instead of /v1/chat/completions.",
+					"Whether this mapping is served via a realtime WebSocket endpoint instead of /v1/chat/completions.",
+			}),
+			realtime_protocol: z.literal("live").optional().openapi({
+				description:
+					'Realtime wire protocol. "live" mappings are served via the /v1/live/sessions WebSocket (OpenAI Live API); otherwise /v1/realtime.',
 			}),
 			cancellation: z.boolean(),
 			tools: z.boolean(),
@@ -369,6 +373,20 @@ const listModelsResponseSchema = z.object({
 });
 
 export type ListModelsResponse = z.infer<typeof listModelsResponseSchema>;
+
+function inputModalitiesFor(providers: readonly ProviderModelMapping[]) {
+	const modalities: ("text" | "image" | "audio" | "video")[] = ["text"];
+	if (providers.some((p) => p.vision)) {
+		modalities.push("image");
+	}
+	if (providers.some((p) => p.audio)) {
+		modalities.push("audio");
+	}
+	if (providers.some((p) => p.videoInput)) {
+		modalities.push("video");
+	}
+	return modalities;
+}
 
 const modelsSecurity: RouteConfig["security"] = [{}, { bearerAuth: [] }];
 
@@ -621,16 +639,6 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 						const limits = getModelLevelLimits([provider], currentDate);
 						const name = `${model.name ?? model.id} (${providerDef?.name ?? provider.providerId})`;
 
-						const inputModalities: (
-							"text" | "image" | "video" | "embedding" | "audio"
-						)[] = ["text"];
-						if (provider.vision) {
-							inputModalities.push("image");
-						}
-						if (provider.audio) {
-							inputModalities.push("audio");
-						}
-
 						const outputModalities: (
 							| "text"
 							| "image"
@@ -662,7 +670,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 								`${model.id} served by ${provider.providerId}`,
 							family: model.family,
 							architecture: {
-								input_modalities: inputModalities,
+								input_modalities: inputModalitiesFor([provider]),
 								output_modalities: outputModalities,
 								tokenizer: "GPT",
 							},
@@ -700,21 +708,6 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 		}
 
 		const modelData = filteredModels.flatMap((model: ModelDefinition) => {
-			// Determine input modalities (if model supports images)
-			const inputModalities: (
-				"text" | "image" | "video" | "embedding" | "audio"
-			)[] = ["text"];
-
-			// Check if any provider has vision support
-			if (model.providers.some((p) => p.vision)) {
-				inputModalities.push("image");
-			}
-
-			// Models that accept input_audio content (including realtime models)
-			if (model.providers.some((p) => p.audio)) {
-				inputModalities.push("audio");
-			}
-
 			// Determine output modalities from the model definition or default to
 			// text only. These mirror the model catalog 1:1 (including "ocr") so
 			// third-party clients can reference the same modality taxonomy.
@@ -756,7 +749,7 @@ modelsApi.openapi(listModels, async (c): Promise<any> => {
 					`${model.id} provided by ${model.providers.map((p) => p.providerId).join(", ")}`,
 				family: model.family,
 				architecture: {
-					input_modalities: inputModalities,
+					input_modalities: inputModalitiesFor(model.providers),
 					output_modalities: outputModalities,
 					tokenizer: "GPT", // TODO: Should come from model definitions when available
 				},
@@ -942,6 +935,7 @@ function serializeProviderMapping(
 		audio: provider.audio,
 		document: provider.document,
 		realtime: provider.realtime === true ? true : undefined,
+		realtime_protocol: provider.realtimeProtocol,
 		cancellation: providerDef?.cancellation ?? false,
 		tools: provider.tools ?? false,
 		parallelToolCalls: provider.parallelToolCalls ?? false,

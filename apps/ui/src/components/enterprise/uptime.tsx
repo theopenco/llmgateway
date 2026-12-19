@@ -11,7 +11,7 @@ import { NumberTicker } from "@/lib/components/number-ticker";
 // this demonstrates that when one provider is down, others are up.
 const providers = [
 	{
-		name: "Anthropic",
+		name: "Provider A",
 		outages: [
 			[8, 10],
 			[42, 44],
@@ -19,7 +19,7 @@ const providers = [
 		] as [number, number][],
 	},
 	{
-		name: "AWS Bedrock",
+		name: "Provider B",
 		outages: [
 			[3, 5],
 			[30, 32],
@@ -27,7 +27,7 @@ const providers = [
 		] as [number, number][],
 	},
 	{
-		name: "Google Vertex",
+		name: "Provider C",
 		outages: [
 			[18, 20],
 			[50, 52],
@@ -35,7 +35,7 @@ const providers = [
 		] as [number, number][],
 	},
 	{
-		name: "Azure OpenAI",
+		name: "Provider D",
 		outages: [
 			[13, 15],
 			[37, 39],
@@ -43,7 +43,7 @@ const providers = [
 		] as [number, number][],
 	},
 	{
-		name: "Fireworks AI",
+		name: "Provider E",
 		outages: [
 			[23, 25],
 			[55, 57],
@@ -99,15 +99,14 @@ export function UptimeVisualization({
 							</div>
 						)}
 						<h2 className="mb-4 text-3xl font-bold tracking-tight text-balance sm:text-4xl lg:text-5xl">
-							Never go down.{" "}
+							How failover works{" "}
 							<span className="text-muted-foreground">
-								Even when your providers do.
+								when a provider goes down.
 							</span>
 						</h2>
 						<p className="mx-auto max-w-3xl text-lg leading-relaxed text-muted-foreground text-balance">
-							LLM Gateway automatically routes requests to healthy providers in
-							real-time. When one goes down, your traffic seamlessly fails
-							over—your users never notice.
+							In this example, five providers serve the same model. Their
+							outages never overlap, so at least one route is always available.
 						</p>
 					</div>
 
@@ -115,7 +114,7 @@ export function UptimeVisualization({
 					<div
 						className="rounded-2xl border border-border bg-card p-4 sm:p-8"
 						role="img"
-						aria-label="Visualization showing individual provider uptime at 94% each, combining to 99.9999% through automatic failover"
+						aria-label="Example of five providers with non-overlapping outages. At least one provider is available throughout."
 					>
 						<div className="space-y-2.5 sm:space-y-3">
 							{providers.map((provider, index) => {
@@ -215,7 +214,7 @@ export function UptimeVisualization({
 							</div>
 							<div className="w-12 shrink-0 text-right sm:w-20">
 								<span className="text-xs font-mono font-bold text-emerald-700 sm:text-sm dark:text-emerald-400">
-									99.9999%
+									100%
 								</span>
 							</div>
 						</div>
@@ -226,20 +225,20 @@ export function UptimeVisualization({
 						{/* Without */}
 						<div className="rounded-xl border border-red-500/20 bg-red-500/[0.03] p-5 sm:p-6">
 							<div className="mb-3 text-xs font-mono tracking-wider text-red-700 dark:text-red-400">
-								WITHOUT LLM GATEWAY
+								ONE PROVIDER
 							</div>
 							<div className="font-mono text-3xl font-bold sm:text-4xl">
 								94%
 							</div>
 							<div className="mt-1 text-sm text-muted-foreground">
-								uptime per provider
+								availability in this example
 							</div>
 							<div className="mt-4 border-t border-red-500/10 pt-4">
 								<div className="font-mono text-lg font-bold text-red-700 dark:text-red-400">
 									~22 days
 								</div>
 								<div className="text-sm text-muted-foreground">
-									of downtime per year
+									of downtime in a 365-day year
 								</div>
 							</div>
 						</div>
@@ -247,27 +246,27 @@ export function UptimeVisualization({
 						{/* With */}
 						<div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.03] p-5 sm:p-6">
 							<div className="mb-3 text-xs font-mono tracking-wider text-emerald-700 dark:text-emerald-400">
-								WITH LLM GATEWAY
+								WITH ALTERNATIVE ROUTES
 							</div>
 							<div className="font-mono text-3xl font-bold text-emerald-600 sm:text-4xl dark:text-emerald-400">
 								<NumberTicker
-									value={99.9999}
+									value={100}
 									startValue={94}
-									decimalPlaces={4}
+									decimalPlaces={0}
 									delay={1.5}
 									className="!text-emerald-600 dark:!text-emerald-400"
 								/>
 								%
 							</div>
 							<div className="mt-1 text-sm text-muted-foreground">
-								combined uptime across providers
+								of the example with a route available
 							</div>
 							<div className="mt-4 border-t border-emerald-500/10 pt-4">
 								<div className="font-mono text-lg font-bold text-emerald-700 dark:text-emerald-400">
-									&lt;32 seconds
+									0 days
 								</div>
 								<div className="text-sm text-muted-foreground">
-									of downtime per year
+									with all five providers down
 								</div>
 							</div>
 						</div>
@@ -275,9 +274,9 @@ export function UptimeVisualization({
 
 					{/* Math explanation */}
 					<p className="mx-auto mt-6 max-w-2xl text-center text-sm leading-relaxed text-muted-foreground">
-						Each provider averages ~94% uptime independently. With automatic
-						failover across multiple providers, the probability of simultaneous
-						downtime drops to near zero—giving you effective uptime of 99.9999%.
+						This illustrates coverage, not measured uptime or a guarantee.
+						Providers can share infrastructure, fail at the same time, or be
+						excluded by your routing policy. A retry also takes time.
 					</p>
 				</div>
 			</div>

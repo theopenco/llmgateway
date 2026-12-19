@@ -100,12 +100,12 @@ export function TokenCostCalculatorClient() {
 						</span>
 					</div>
 					<h1 className="mb-6 text-4xl font-bold tracking-tight text-balance sm:text-5xl lg:text-6xl">
-						Count your tokens. Compare every model&apos;s cost.
+						Count tokens. Compare estimated costs.
 					</h1>
 					<p className="text-lg text-muted-foreground text-balance leading-relaxed max-w-2xl mx-auto">
-						Paste any prompt to get its exact token count, then see what it
-						costs on GPT-5, Claude, Gemini, and 200+ models — priced at each
-						provider&apos;s cheapest live rate with zero platform markup.
+						Paste a prompt to count tokens with o200k_base, then compare
+						estimated costs at published rates. Other tokenizers can return
+						different counts.
 					</p>
 					<div className="mt-8 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-muted-foreground">
 						<span className="flex items-center gap-1.5">
@@ -114,7 +114,7 @@ export function TokenCostCalculatorClient() {
 						</span>
 						<span className="flex items-center gap-1.5">
 							<Check className="h-4 w-4 text-green-500" />
-							200+ models
+							Compare model prices
 						</span>
 						<span className="flex items-center gap-1.5">
 							<Check className="h-4 w-4 text-green-500" />
@@ -816,8 +816,7 @@ function ResultsPanel({
 					<div>
 						<p className="text-sm font-medium">Smart Routing</p>
 						<p className="text-xs text-muted-foreground mt-0.5">
-							Automatically routes to the cheapest available provider for each
-							model
+							Choose routing based on price, performance, and availability
 						</p>
 					</div>
 				</div>
@@ -864,8 +863,8 @@ function ResultsPanel({
 					<div>
 						<p className="text-sm font-medium">Automatic Failover</p>
 						<p className="text-xs text-muted-foreground mt-0.5">
-							If one provider is down, requests automatically route to the next
-							cheapest
+							Eligible requests can retry on another provider when fallback is
+							enabled
 						</p>
 					</div>
 				</div>

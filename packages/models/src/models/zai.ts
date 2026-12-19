@@ -950,6 +950,8 @@ export const zaiModels = [
 			{
 				providerId: "baidu",
 				externalId: "glm-5.2",
+				deprecatedAt: new Date("2026-12-17"),
+				deactivatedAt: new Date("2026-12-30T16:00:00Z"),
 				inputPrice: "1.4e-6",
 				cachedInputPrice: "0.26e-6",
 				outputPrice: "4.4e-6",
@@ -1115,6 +1117,8 @@ export const zaiModels = [
 			{
 				providerId: "baidu",
 				externalId: "glm-5.1",
+				deprecatedAt: new Date("2026-12-17"),
+				deactivatedAt: new Date("2026-12-30T16:00:00Z"),
 				inputPrice: "1.4e-6",
 				cachedInputPrice: "0.26e-6",
 				outputPrice: "4.4e-6",

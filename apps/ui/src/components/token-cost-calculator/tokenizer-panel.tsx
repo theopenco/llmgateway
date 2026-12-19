@@ -258,7 +258,7 @@ export function TokenizerPanel() {
 					id="tokenizer-input"
 					value={text}
 					onChange={(e) => updateText(e.target.value)}
-					placeholder="Type or paste text here to count its exact tokens and see what it costs on every major model…"
+					placeholder="Type or paste text to count tokens and compare estimated costs…"
 					className="mt-3 min-h-[160px] font-mono text-sm leading-relaxed resize-y"
 					spellCheck={false}
 				/>
@@ -500,12 +500,11 @@ export function TokenizerPanel() {
 					{/* CTA */}
 					<Card className="p-6 sm:p-8 border-blue-500/30 bg-gradient-to-br from-blue-500/5 to-blue-600/5 text-center">
 						<h3 className="text-xl sm:text-2xl font-bold mb-2 text-balance">
-							Pay the cheapest price automatically
+							Choose how your requests are routed
 						</h3>
 						<p className="text-sm text-muted-foreground mb-5 text-balance leading-relaxed max-w-xl mx-auto">
-							LLM Gateway routes every request to the lowest-priced provider for
-							your model through one OpenAI-compatible API — no markup, no code
-							changes.
+							Compare prices and route by cost or performance. The provider that
+							handles your request determines the actual rate.
 						</p>
 						<Button size="lg" asChild>
 							<Link href="/signup">

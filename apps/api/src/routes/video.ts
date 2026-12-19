@@ -7,10 +7,15 @@ import { createRoute } from "@/utils/create-route.js";
 
 import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { models } from "@llmgateway/models";
 import {
 	buildSignedGatewayVideoLogContentUrl,
 	buildSignedGatewayVideoJobContentUrl,
 } from "@llmgateway/shared/video-access";
+import {
+	KLING_DRAFT_TTL_MS,
+	estimateVideoCostUsd,
+} from "@llmgateway/shared/video-generation-config";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -25,6 +30,43 @@ const RESULT_LOG_GRACE_MS = 2 * 60 * 1000;
 
 function toUnixTimestamp(date: Date | null): number | null {
 	return date ? Math.floor(date.getTime() / 1000) : null;
+}
+
+function getDraftQuote(job: {
+	projectId: string;
+	model: string;
+	usedProvider: string;
+	createdAt: Date;
+	upstreamCreateResponse: unknown;
+}) {
+	if (
+		job.model !== "kling-v4-5-preview" ||
+		job.usedProvider !== "atlascloud" ||
+		Date.now() - job.createdAt.getTime() >= KLING_DRAFT_TTL_MS
+	) {
+		return undefined;
+	}
+	const metadata = job.upstreamCreateResponse as Record<string, unknown> | null;
+	const seconds = metadata?.llmgateway_requested_duration_seconds;
+	const mapping = models
+		.find((model) => model.id === "kling-v4-5-preview")
+		?.providers.find((provider) => provider.providerId === job.usedProvider);
+	if (
+		!mapping ||
+		metadata?.llmgateway_video_draft !== true ||
+		metadata.llmgateway_requested_resolution !== "480p" ||
+		typeof seconds !== "number" ||
+		!(mapping.supportedVideoDurationsSeconds as readonly number[]).includes(
+			seconds,
+		)
+	) {
+		return undefined;
+	}
+	return {
+		projectId: job.projectId,
+		seconds,
+		estimatedCostUsd: estimateVideoCostUsd(mapping, "1080p", seconds, 0),
+	};
 }
 
 const videoJobResponseSchema = z.object({
@@ -43,6 +85,13 @@ const videoJobResponseSchema = z.object({
 	created_at: z.number(),
 	completed_at: z.number().nullable(),
 	expires_at: z.number().nullable(),
+	draft: z
+		.object({
+			projectId: z.string(),
+			seconds: z.number(),
+			estimatedCostUsd: z.number(),
+		})
+		.optional(),
 	error: z
 		.object({
 			code: z.string().optional(),
@@ -165,6 +214,10 @@ video.openapi(getVideoStatus, async (c) => {
 			created_at: Math.floor(job.createdAt.getTime() / 1000),
 			completed_at: awaitingResultLog ? null : toUnixTimestamp(job.completedAt),
 			expires_at: toUnixTimestamp(job.expiresAt),
+			draft:
+				job.status === "completed" && !awaitingResultLog
+					? getDraftQuote(job)
+					: undefined,
 			error: job.error ?? null,
 			content,
 		},
