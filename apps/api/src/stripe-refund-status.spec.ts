@@ -640,7 +640,7 @@ describe("credit top-up refund status", () => {
 			},
 		);
 
-		test("the margin claw-back's credit note shows the original top-up", async () => {
+		test("the margin claw-back's credit note shows the accrued margin", async () => {
 			await seedWalletTopUp("live");
 			stripeMock.refunds.list.mockResolvedValue(walletRefundList("succeeded"));
 			await handleChargeRefunded(walletChargeRefunded());
@@ -668,12 +668,14 @@ describe("credit top-up refund status", () => {
 				original,
 			);
 
+			// A full refund takes back all $2 of the margin the top-up accrued.
 			expect(note.documentType).toBe("credit_note");
-			expect(note.originalAmount).toBe(12);
+			expect(note.originalAmount).toBe(2);
+			expect(note.refundPercentage).toBe(100);
 			expect(note.lineItems).toEqual([
 				{
 					description:
-						"Refund — End-user credit top-up (wallet refund-status-wallet)",
+						"Refund — End-user top-up margin (wallet refund-status-wallet)",
 					amount: -2,
 				},
 			]);

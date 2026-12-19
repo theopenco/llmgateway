@@ -3155,15 +3155,14 @@ export async function handleEndUserTopUpRefunded(
 					})
 					.where(eq(tables.organization.id, topUp.organizationId));
 
-				// Its credit note shows the top-up it was part of.
-				const [originalTopUp] = await tx
+				// Its credit note shows the margin the top-up accrued.
+				const [marginAccrual] = await tx
 					.select({ id: tables.transaction.id })
 					.from(tables.transaction)
 					.where(
 						and(
 							eq(tables.transaction.stripePaymentIntentId, paymentIntentId),
-							eq(tables.transaction.type, "end_user_topup"),
-							sql`${tables.transaction.amount} > 0`,
+							eq(tables.transaction.type, "end_user_margin_accrual"),
 						),
 					)
 					.limit(1);
@@ -3174,7 +3173,7 @@ export async function handleEndUserTopUpRefunded(
 					creditAmount: marginShare.toString(),
 					status: "completed",
 					stripePaymentIntentId: paymentIntentId,
-					relatedTransactionId: originalTopUp?.id ?? null,
+					relatedTransactionId: marginAccrual?.id ?? null,
 					description: `End-user top-up refund margin claw-back (wallet ${topUp.walletId})`,
 				});
 			}
