@@ -202,8 +202,16 @@ export async function executeAdminRefund({
 	// Keyed on how much had already been refunded when the request came in, so a
 	// double-click returns the first refund instead of issuing a second one,
 	// while a deliberate follow-up partial refund (after the webhook recorded the
-	// previous one) gets a key of its own.
-	const idempotencyKey = `admin-refund-${transaction.id}-${refundedAmount.toFixed(2)}-${refundAmount.toFixed(2)}`;
+	// previous one) gets a key of its own. A failed refund lowers the refunded
+	// total again, so the failure count keeps a retry from replaying it.
+	const failedRefunds = await db.$count(
+		tables.transaction,
+		and(
+			eq(tables.transaction.relatedTransactionId, transaction.id),
+			eq(tables.transaction.status, "failed"),
+		),
+	);
+	const idempotencyKey = `admin-refund-${transaction.id}-${refundedAmount.toFixed(2)}-${refundAmount.toFixed(2)}${failedRefunds > 0 ? `-f${failedRefunds}` : ""}`;
 
 	const refund = await stripe.refunds.create(
 		{

@@ -47,10 +47,11 @@ function chargeRefunded(): Stripe.ChargeRefundedEvent {
 function refundUpdated(
 	status: Stripe.Refund["status"],
 	failureReason?: string,
+	type: "charge.refund.updated" | "refund.failed" = "charge.refund.updated",
 ): Stripe.ChargeRefundUpdatedEvent {
 	return {
 		id: "evt_refund_updated",
-		type: "charge.refund.updated",
+		type,
 		data: {
 			object: {
 				id: "re_refund_status",
@@ -124,9 +125,9 @@ describe("credit top-up refund status", () => {
 		await handleChargeRefundUpdated(
 			refundUpdated("failed", "expired_or_canceled_card"),
 		);
-		// A redelivery must not restore the credits twice.
+		// refund.failed reports the same change; it must not restore twice.
 		await handleChargeRefundUpdated(
-			refundUpdated("failed", "expired_or_canceled_card"),
+			refundUpdated("failed", "expired_or_canceled_card", "refund.failed"),
 		);
 
 		const [refund] = await refundRows();

@@ -496,6 +496,8 @@ stripeRoutes.openapi(webhookHandler, async (c) => {
 				await handleChargeRefunded(event);
 				break;
 			case "charge.refund.updated":
+			case "refund.updated":
+			case "refund.failed":
 				await handleChargeRefundUpdated(event);
 				break;
 			default:
@@ -4117,19 +4119,20 @@ export async function handleChargeRefunded(
 		// A top-up can be refunded before its purchase webhook is booked (a
 		// delayed or retried checkout.session.completed). Throw so Stripe retries
 		// this event once the purchase exists; returning would drop the refund.
-		// A top-up row that exists but never completed stays a logged skip.
-		const topUp = await db.query.transaction.findFirst({
+		// A top-up booked since the first lookup is used; one that exists but
+		// never completed stays a logged skip.
+		const topUps = await db.query.transaction.findMany({
 			where: {
 				stripePaymentIntentId: { eq: payment_intent as string },
 				type: { eq: "credit_topup" },
 			},
-			columns: { id: true },
 		});
-		if (!topUp) {
+		if (topUps.length === 0) {
 			throw new Error(
 				`Credit top-up for payment intent ${payment_intent} is not booked yet; retry the refund later`,
 			);
 		}
+		originalTransaction = topUps.find((t) => t.status === "completed");
 	}
 
 	if (!originalTransaction) {
@@ -4473,10 +4476,15 @@ export async function handleChargeRefunded(
 /**
  * `charge.refunded` books a refund as soon as Stripe accepts it, but a refund
  * can still fail or be canceled later. Then no money went back, so mark the
- * booked refund failed and return the credits it took.
+ * booked refund failed and return the credits it took. Stripe sends
+ * `charge.refund.updated`, `refund.updated` and `refund.failed` for the same
+ * change; the guarded update makes the repeats no-ops.
  */
 export async function handleChargeRefundUpdated(
-	event: Stripe.ChargeRefundUpdatedEvent,
+	event:
+		| Stripe.ChargeRefundUpdatedEvent
+		| Stripe.RefundUpdatedEvent
+		| Stripe.RefundFailedEvent,
 ) {
 	const refund = event.data.object;
 	if (refund.status !== "failed" && refund.status !== "canceled") {

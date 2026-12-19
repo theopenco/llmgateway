@@ -214,6 +214,35 @@ describe("admin refund execution", () => {
 		);
 	});
 
+	test("a retry after a failed refund gets a new idempotency key", async () => {
+		const payment = await seedTransaction();
+		const organization = (await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		}))!;
+		const refund = async () =>
+			await executeAdminRefund({
+				organization,
+				transaction: payment,
+				adminUserId: "test-user-id",
+				refundedAmount: new Decimal(0),
+				reason: "requested_by_customer",
+			});
+
+		await refund();
+		await seedTransaction({
+			type: "credit_refund",
+			amount: "100",
+			status: "failed",
+			relatedTransactionId: payment.id,
+		});
+		await refund();
+
+		const [first, retry] = stripeMock.refunds.create.mock.calls.map(
+			(call) => (call[1] as { idempotencyKey: string }).idempotencyKey,
+		);
+		expect(retry).not.toBe(first);
+	});
+
 	test("rejects an amount above what is left to refund", async () => {
 		const payment = await seedTransaction();
 		const organization = (await db.query.organization.findFirst({
