@@ -18,6 +18,7 @@ const REASONING_EFFORTS = new Set([
 	"medium",
 	"high",
 	"xhigh",
+	"max",
 ]);
 
 /**

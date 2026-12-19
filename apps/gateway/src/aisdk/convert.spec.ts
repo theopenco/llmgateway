@@ -473,6 +473,7 @@ describe("chat request building", () => {
 			});
 
 		expect(build("high").body.reasoning_effort).toBe("high");
+		expect(build("max").body.reasoning_effort).toBe("max");
 		expect(build("none").body.reasoning_effort).toBe("none");
 		expect(build("none").warnings).toEqual([]);
 
