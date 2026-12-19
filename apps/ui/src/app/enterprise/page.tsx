@@ -16,10 +16,7 @@ import { SupportEnterprise } from "@/components/enterprise/support";
 import { TrustBarEnterprise } from "@/components/enterprise/trust-bar";
 import Footer from "@/components/landing/footer";
 import { HeroRSC } from "@/components/landing/hero-rsc";
-import {
-	Testimonials,
-	TestimonialsFallback,
-} from "@/components/landing/testimonials";
+import { Testimonials } from "@/components/landing/testimonials";
 import { CommittedUse } from "@/components/pricing/committed-use";
 import { pageTitle } from "@/lib/page-title";
 import { fetchServerData } from "@/lib/server-api";
@@ -104,9 +101,7 @@ export default function EnterprisePage() {
 			<FeaturesEnterprise />
 			<ProductShowcase />
 			<AdminDashboardEnterprise />
-			<Suspense fallback={<TestimonialsFallback />}>
-				<Testimonials />
-			</Suspense>
+			<Testimonials />
 			<EnterpriseInlineCTA
 				location="enterprise_after_testimonials"
 				title="Start with a 30-Day Production Pilot"

@@ -213,6 +213,8 @@ export const heroSuggestionGroups = {
 
 export type HeroSuggestionGroup = keyof typeof heroSuggestionGroups;
 
+export type HeroSuggestions = Record<HeroSuggestionGroup, readonly string[]>;
+
 export const videoStudioSuggestions = [
 	"A cinematic drone shot flying through a neon-lit futuristic city at night",
 	"A serene timelapse of clouds moving over mountain peaks at sunset",
@@ -306,4 +308,13 @@ export function sampleSuggestions(
 	}
 
 	return shuffled.slice(0, count);
+}
+
+export function getRandomHeroSuggestionGroups(): HeroSuggestions {
+	return {
+		Create: sampleSuggestions(heroSuggestionGroups.Create, 5),
+		Explore: sampleSuggestions(heroSuggestionGroups.Explore, 5),
+		Code: sampleSuggestions(heroSuggestionGroups.Code, 5),
+		"Image gen": sampleSuggestions(heroSuggestionGroups["Image gen"], 5),
+	};
 }

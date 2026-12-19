@@ -318,7 +318,10 @@ const API_MAPPING_KEYS = {
 	blockedReasons: true,
 } satisfies Record<keyof ApiModelProviderMapping, true>;
 
-function pickKeys<T extends object>(row: T, keys: Record<keyof T, true>): T {
+export function pickKeys<T extends object>(
+	row: T,
+	keys: Record<keyof T, true>,
+): T {
 	const picked: Partial<T> = {};
 	for (const key of Object.keys(keys) as (keyof T)[]) {
 		if (key in row) {

@@ -134,7 +134,7 @@ export function EscapeSidebar({
 				<div className="group-data-[collapsible=icon]:hidden">
 					<CreditsDisplay
 						organization={selectedOrganization}
-						isLoading={false}
+						isChatPlanOrg={selectedOrganization?.kind === "chat"}
 					/>
 				</div>
 				{user ? (

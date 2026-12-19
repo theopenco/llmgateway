@@ -6,6 +6,21 @@
 	"sideEffects": false,
 	"type": "module",
 	"exports": {
+		"./marketing": {
+			"types": "./dist/marketing.d.ts",
+			"import": "./dist/marketing.js",
+			"default": "./dist/marketing.js"
+		},
+		"./child-safety-review": {
+			"types": "./dist/child-safety-review.d.ts",
+			"import": "./dist/child-safety-review.js",
+			"default": "./dist/child-safety-review.js"
+		},
+		"./abuse-report": {
+			"types": "./dist/abuse-report.d.ts",
+			"import": "./dist/abuse-report.js",
+			"default": "./dist/abuse-report.js"
+		},
 		"./account-block": {
 			"types": "./dist/account-block.d.ts",
 			"import": "./dist/account-block.js",
@@ -154,6 +169,11 @@
 			"types": "./dist/flagged-payload.d.ts",
 			"import": "./dist/flagged-payload.js",
 			"default": "./dist/flagged-payload.js"
+		},
+		"./pdq": {
+			"types": "./dist/pdq.d.ts",
+			"import": "./dist/pdq.js",
+			"default": "./dist/pdq.js"
 		},
 		"./flagged-payload-crypto": {
 			"types": "./dist/flagged-payload-crypto.d.ts",

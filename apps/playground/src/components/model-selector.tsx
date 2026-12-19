@@ -1330,6 +1330,13 @@ export function ModelSelector({
 		setFocusedIndex(-1);
 	}, [open, searchQuery]);
 
+	// Each opening starts a new search.
+	React.useEffect(() => {
+		if (!open) {
+			setSearchQuery("");
+		}
+	}, [open]);
+
 	const handleInputKeyDown = React.useCallback(
 		(e: React.KeyboardEvent<HTMLInputElement>) => {
 			if (e.key === "ArrowDown") {
@@ -1349,9 +1356,24 @@ export function ModelSelector({
 					?.firstElementChild as HTMLElement | null;
 				scrollEl?.scrollTo({ top: prev * ROW_HEIGHT });
 			} else if (e.key === "Enter") {
+				// Enter that confirms an IME composition is not a selection.
+				if (e.nativeEvent.isComposing || e.keyCode === 229) {
+					return;
+				}
 				e.preventDefault();
 				e.stopPropagation();
-				const entry = filteredEntries[focusedIndex];
+				// Enter right after typing a search picks the top match, once the
+				// deferred list has caught up with the query. With no search,
+				// Enter without a focused row selects nothing.
+				let index = focusedIndex;
+				if (
+					index < 0 &&
+					searchQuery.trim() !== "" &&
+					deferredSearch === searchQuery
+				) {
+					index = 0;
+				}
+				const entry = filteredEntries[index];
 				if (!entry) {
 					return;
 				}
@@ -1369,7 +1391,14 @@ export function ModelSelector({
 				setOpen(false);
 			}
 		},
-		[focusedIndex, filteredEntries, isOptionDisabled, onValueChange],
+		[
+			focusedIndex,
+			filteredEntries,
+			deferredSearch,
+			searchQuery,
+			isOptionDisabled,
+			onValueChange,
+		],
 	);
 
 	const rowProps = React.useMemo(

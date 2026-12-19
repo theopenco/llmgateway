@@ -130,6 +130,7 @@ import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
 
 import { getOrgTierQualifyingSpendUsd } from "@llmgateway/actions";
 import { logAuditEvent } from "@llmgateway/audit";
+import { publishCreditChanges } from "@llmgateway/cache";
 import {
 	aliasedTable,
 	and,
@@ -189,8 +190,13 @@ import {
 	CONTENT_FILTER_CLASSIFIERS,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
+	CHILD_SAFETY_MIN_THRESHOLD,
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
+	lowTrustSexualImagesSettingsSchema,
 	euContentFilterSettingsInputSchema,
+	imageSafetySettingsSchema,
 	DAILY_VERIFICATION_CATALOGUE_SETTING_ID,
 	getOrgContentFilterTier,
 	getOrgSpendTier,
@@ -623,6 +629,8 @@ const organizationSchema = z.object({
 	// verification: no credit purchases and no inference until an admin
 	// activates the account under "Flagged Accounts".
 	riskFlagged: z.boolean().optional(),
+	// Legal hold end after a child-safety report; past or null = no hold.
+	legalHoldUntil: z.string().nullable().optional(),
 	referralBonusEnabled: z.boolean().optional(),
 	referralBonusPercent: z.number().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
@@ -3729,6 +3737,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			createdAt: org.createdAt.toISOString(),
 			status: org.status,
 			riskFlagged: org.riskFlagged,
+			legalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
 			referralBonusEnabled: org.referralBonusEnabled,
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
 			dataStreamsEnabled: org.dataStreamsEnabled,
@@ -6687,6 +6696,12 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
+		preserveFlaggedImages: z.boolean(),
+		preserveImagesMinorsThreshold: z.number(),
+		hashFlaggedPayloadImages: z.boolean(),
+		childSafetyReview: childSafetyReviewSettingsSchema,
+		imageSafety: imageSafetySettingsSchema,
+		lowTrustSexualImages: lowTrustSexualImagesSettingsSchema,
 		providers: z.array(
 			z.object({
 				id: z.string(),
@@ -6730,6 +6745,16 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 							.optional(),
+						preserveFlaggedImages: z.boolean().optional(),
+						hashFlaggedPayloadImages: z.boolean().optional(),
+						preserveImagesMinorsThreshold: z
+							.number()
+							.min(CHILD_SAFETY_MIN_THRESHOLD)
+							.max(1)
+							.optional(),
+						childSafetyReview: childSafetyReviewSettingsSchema.optional(),
+						imageSafety: imageSafetySettingsSchema.optional(),
+						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
 					}),
 				},
 			},
@@ -6764,6 +6789,12 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups: settings.preserveFlaggedGroups,
+		preserveFlaggedImages: settings.preserveFlaggedImages,
+		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
+		childSafetyReview: settings.childSafetyReview,
+		imageSafety: settings.imageSafety,
+		lowTrustSexualImages: settings.lowTrustSexualImages,
 		providers: listContentFilterProviders(settings),
 	};
 }
@@ -6787,6 +6818,17 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			stored.preserveFlaggedPayloadsEnterprise,
 		preserveFlaggedGroups:
 			input.preserveFlaggedGroups ?? stored.preserveFlaggedGroups,
+		preserveFlaggedImages:
+			input.preserveFlaggedImages ?? stored.preserveFlaggedImages,
+		preserveImagesMinorsThreshold:
+			input.preserveImagesMinorsThreshold ??
+			stored.preserveImagesMinorsThreshold,
+		hashFlaggedPayloadImages:
+			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
+		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
+		imageSafety: input.imageSafety ?? stored.imageSafety,
+		lowTrustSexualImages:
+			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
 	});
 	return c.json(contentFilterSettingsResponse(settings));
 });
@@ -9295,6 +9337,7 @@ admin.openapi(giftCreditsRoute, async (c) => {
 		};
 	});
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
@@ -9422,6 +9465,7 @@ admin.openapi(manualCreditsRoute, async (c) => {
 	});
 	const transactionId = txn.id;
 
+	void publishCreditChanges([orgId]);
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
@@ -9930,6 +9974,8 @@ const manageOrganizationRoute = createRoute({
 							.optional(),
 						// Omitted leaves the current value unchanged.
 						contentFilterLogOnly: z.boolean().optional(),
+						// Omitted leaves the current value unchanged.
+						contentFilterExempt: z.boolean().optional(),
 						// Null clears the plan term (open-ended plan).
 						planExpiresAt: planTermDateSchema,
 						planStartedAt: planTermDateSchema,
@@ -9961,6 +10007,7 @@ const manageOrganizationRoute = createRoute({
 						trustTierOverride: z.number().int().nullable(),
 						contentFilterTierOverride: z.number().int().nullable(),
 						contentFilterLogOnly: z.boolean(),
+						contentFilterExempt: z.boolean(),
 						planExpiresAt: z.string().nullable(),
 						planStartedAt: z.string().nullable(),
 						isTrialActive: z.boolean(),
@@ -9997,6 +10044,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		trustTierOverride,
 		contentFilterTierOverride,
 		contentFilterLogOnly,
+		contentFilterExempt,
 		planExpiresAt,
 		planStartedAt,
 		isTrialActive,
@@ -10086,6 +10134,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				trustTierOverride,
 				contentFilterTierOverride,
 				contentFilterLogOnly,
+				contentFilterExempt,
 				planExpiresAt: expiresAt,
 				planStartedAt: startedAt,
 				isTrialActive,
@@ -10139,6 +10188,11 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 		"contentFilterLogOnly",
 		previous.contentFilterLogOnly,
 		contentFilterLogOnly,
+	);
+	recordChange(
+		"contentFilterExempt",
+		previous.contentFilterExempt,
+		contentFilterExempt,
 	);
 	recordChange(
 		"planStartedAt",
@@ -10197,6 +10251,7 @@ admin.openapi(manageOrganizationRoute, async (c) => {
 				? org.contentFilterTierOverride
 				: contentFilterTierOverride,
 		contentFilterLogOnly: contentFilterLogOnly ?? org.contentFilterLogOnly,
+		contentFilterExempt: contentFilterExempt ?? previous.contentFilterExempt,
 		planExpiresAt: expiresAt?.toISOString() ?? null,
 		planStartedAt: startedAt?.toISOString() ?? null,
 		isTrialActive,
@@ -10304,6 +10359,16 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
+	}
+	// Lifted only through the review queue, which audits the decision.
+	if (
+		status === "active" &&
+		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		throw new HTTPException(409, {
+			message:
+				"Organization is suspended pending child-safety review; restore it from the review queue",
+		});
 	}
 
 	const cancelledSubscriptionIds =

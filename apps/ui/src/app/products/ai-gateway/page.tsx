@@ -23,7 +23,7 @@ import { MARKETING_STATS } from "@llmgateway/shared";
 
 import type { Metadata } from "next";
 
-const title = "LLM API Gateway — Open-Source AI Gateway for 250+ Models";
+const title = `LLM API Gateway — Open-Source AI Gateway for ${MARKETING_STATS.models} Models`;
 const description = `Route requests to ${MARKETING_STATS.models} models across ${MARKETING_STATS.providers} providers through one OpenAI-compatible endpoint — with smart routing, automatic fallback, caching, and guardrails.`;
 
 export const metadata: Metadata = {

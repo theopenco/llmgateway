@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
+import * as creditChanges from "@/lib/credit-changes.js";
 import {
 	aggregateLogsForTesting,
 	createTestUser,
@@ -12,6 +13,7 @@ import {
 	redisClient,
 	swrWrap,
 	waitForSwrMirrorWrites,
+	publishCreditChanges,
 } from "@llmgateway/cache";
 import {
 	cdb,
@@ -47,6 +49,7 @@ const internalOrganizationFields = [
 	"trustTierOverride",
 	"contentFilterTierOverride",
 	"contentFilterLogOnly",
+	"contentFilterExempt",
 	"providerAccessRestriction",
 	"devPlanStripeSubscriptionId",
 	"devPlanCancelled",
@@ -62,6 +65,7 @@ const internalOrganizationFields = [
 	"stripeConnectOnboarded",
 	"safetyIdentifier",
 	"riskFlagged",
+	"legalHoldUntil",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",
 	// GET /orgs returns the effective list instead.
@@ -118,6 +122,79 @@ describe("organization route", () => {
 	afterEach(async () => {
 		vi.unstubAllEnvs();
 		await deleteAll();
+	});
+
+	test("credit changes still check access and the balance version when Redis cannot subscribe", async () => {
+		const request = (since: string) =>
+			app.request(
+				`/orgs/test-org-id/credit-changes?since=${encodeURIComponent(since)}`,
+				{ headers: { Cookie: token } },
+			);
+		const org = await db.query.organization.findFirst({
+			where: { id: "test-org-id" },
+		});
+		const since = org!.updatedAt.toISOString();
+		const failed = vi
+			.spyOn(creditChanges, "watchCreditChanges")
+			.mockRejectedValue(new Error("subscription unavailable"));
+		try {
+			const current = await request(since);
+			expect(current.status).toBe(200);
+			expect(await current.json()).toEqual({ changed: false, polling: true });
+			await db
+				.update(tables.organization)
+				.set({ credits: "1.25" })
+				.where(eq(tables.organization.id, "test-org-id"));
+			const changed = await request(since);
+			expect(changed.status).toBe(200);
+			expect(await changed.json()).toMatchObject({ changed: true });
+			await db
+				.update(tables.userOrganization)
+				.set({ role: "developer" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"));
+			expect((await request(since)).status).toBe(403);
+		} finally {
+			failed.mockRestore();
+		}
+	});
+
+	test("credit watchers only wake for their own organization and stop on abort", async () => {
+		const { watchCreditChanges } = creditChanges;
+		const request = new AbortController();
+		const first = await watchCreditChanges("test-org-id", request.signal);
+		const second = await watchCreditChanges("test-org-id", request.signal);
+		const other = await watchCreditChanges("another-org-id", request.signal);
+		try {
+			await publishCreditChanges(["test-org-id"]);
+			expect(await first.changed).toBe(true);
+			expect(await second.changed).toBe(true);
+			request.abort();
+			expect(await other.changed).toBe(false);
+		} finally {
+			first.close();
+			second.close();
+			other.close();
+		}
+	});
+
+	test("credit changes require an admin of the current organization", async () => {
+		const path =
+			"/orgs/test-org-id/credit-changes?since=2020-01-01T00:00:00.000Z";
+		const headers = { Cookie: token };
+		expect((await app.request(path)).status).toBe(401);
+		expect(
+			(await app.request(path.replace("test-org-id", "other-org"), { headers }))
+				.status,
+		).toBe(403);
+		const missed = await app.request(path, { headers });
+		expect(missed.status).toBe(200);
+		expect(await missed.json()).toEqual({ changed: true });
+		expect(missed.headers.get("Cache-Control")).toContain("no-store");
+		await db
+			.update(tables.userOrganization)
+			.set({ role: "developer" })
+			.where(eq(tables.userOrganization.organizationId, "test-org-id"));
+		expect((await app.request(path, { headers })).status).toBe(403);
 	});
 
 	test.each([

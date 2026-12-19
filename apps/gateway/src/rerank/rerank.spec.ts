@@ -89,6 +89,56 @@ describe("rerank", () => {
 		expect(log?.messages).toBeNull();
 	});
 
+	test("/v1/rerank bills Cohere-compatible billed input tokens", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id-rerank-cohere",
+			...hashApiKeyForStorage("real-token-rerank-cohere"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-cohere-rerank",
+			...encryptProviderKeyForStorage(
+				"cohere-test-key",
+				"provider-key-cohere-rerank",
+				"org-id",
+			),
+			provider: "cohere",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+
+		const query = "secret rerank query";
+		const documents = ["first document", "second document"];
+		const res = await app.request("/v1/rerank", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-rerank-cohere",
+			},
+			body: JSON.stringify({
+				model: "cohere/rerank-v5.0-fast",
+				query,
+				documents,
+				return_documents: true,
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.results).toHaveLength(2);
+		expect(json.model).toBe("cohere/rerank-v5.0-fast");
+		expect(json.results[0].document).toBe("first document");
+
+		const billedTokens = [query, ...documents].join(" ").length;
+		const logs = await waitForLogs(1);
+		const log = logs.find((l) => l.usedModel === "cohere/rerank-v5.0-fast");
+		expect(log?.hasError).toBe(false);
+		expect(Number(log?.promptTokens)).toBe(billedTokens);
+		expect(Number(log?.cost)).toBeCloseTo(billedTokens * 0.02e-6, 12);
+	});
+
 	test("/v1/rerank returns 402 when the dev-plan allowance is exhausted and PAYG overflow is off", async () => {
 		await seedKeys(
 			"real-token-rerank-devplan-exhausted",
