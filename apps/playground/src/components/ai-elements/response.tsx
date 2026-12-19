@@ -3,11 +3,13 @@
 import { cjk } from "@streamdown/cjk";
 import { createCodePlugin } from "@streamdown/code";
 import { math } from "@streamdown/math";
+import "katex/contrib/mhchem";
 import "katex/dist/katex.min.css";
 import { type ComponentProps, memo } from "react";
 import { Streamdown } from "streamdown";
 
 import { lazyMermaid } from "@/components/ai-elements/lazy-mermaid";
+import { normalizeMathDelimiters } from "@/lib/math-delimiters";
 import { cn } from "@/lib/utils";
 
 import type { BundledTheme } from "shiki";
@@ -48,7 +50,7 @@ const isTrustedLink = (url: string): boolean => {
 };
 
 export const Response = memo(
-	({ className, isStreaming = false, ...props }: ResponseProps) => (
+	({ className, isStreaming = false, children, ...props }: ResponseProps) => (
 		<Streamdown
 			className={cn(
 				"size-full wrap-break-word [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_ul]:pl-5 [&_ol]:pl-5",
@@ -59,7 +61,9 @@ export const Response = memo(
 			shikiTheme={shikiTheme}
 			linkSafety={{ enabled: true, onLinkCheck: isTrustedLink }}
 			{...props}
-		/>
+		>
+			{children && normalizeMathDelimiters(children, isStreaming)}
+		</Streamdown>
 	),
 );
 

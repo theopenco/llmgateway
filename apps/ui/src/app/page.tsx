@@ -3,10 +3,7 @@ import { Suspense } from "react";
 
 import { HeroRSC } from "@/components/landing/hero-rsc";
 import { LandingHero } from "@/components/landing/landing-hero";
-import {
-	Testimonials,
-	TestimonialsFallback,
-} from "@/components/landing/testimonials";
+import { Testimonials } from "@/components/landing/testimonials";
 
 import { allMigrations } from "content-collections";
 
@@ -94,9 +91,7 @@ export default function Home() {
 				<Suspense>
 					<Uptime showEyebrow={false} />
 				</Suspense>
-				<Suspense fallback={<TestimonialsFallback />}>
-					<Testimonials />
-				</Suspense>
+				<Testimonials />
 				<Suspense>
 					<Faq />
 				</Suspense>

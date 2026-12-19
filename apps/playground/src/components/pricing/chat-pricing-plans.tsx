@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, ShieldCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -8,6 +8,8 @@ import { toast } from "sonner";
 
 import { OrganizationCreditsNotice } from "@/components/pricing/organization-credits-notice";
 import { Button } from "@/components/ui/button";
+import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
+import { useCreditChanges } from "@/hooks/useRefreshCredits";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
 import { formatCredits } from "@/lib/format-credits";
 
@@ -38,10 +40,10 @@ const plans: PlanContent[] = [
 		name: "Starter",
 		tier: "starter",
 		description: "Everyday chat on fast, capable models",
-		tagline: "All the fast models, one bill",
+		tagline: "For everyday conversations",
 		frontierIncluded: false,
 		features: [
-			"Claude Sonnet plus fast models like Haiku & Gemini Flash",
+			"Access to the Starter chat catalog",
 			"Chat, image, video & audio studios",
 			"Real-time usage and per-message cost",
 			"Upgrade to frontier models anytime — takes effect instantly",
@@ -50,12 +52,12 @@ const plans: PlanContent[] = [
 	{
 		name: "Plus",
 		tier: "plus",
-		description: "Every frontier model in one place",
-		tagline: "Replaces ChatGPT Plus + Claude Pro + Gemini",
+		description: "Everyday and frontier chat models",
+		tagline: "More models and monthly credits",
 		popular: true,
 		frontierIncluded: true,
 		features: [
-			"Claude Opus, GPT-5, Gemini Pro & Grok 4 — every frontier model",
+			"Everything in Starter, plus frontier chat models",
 			"Chat, image, video & audio studios",
 			"Headroom for long daily sessions",
 			"Email support",
@@ -69,7 +71,7 @@ const plans: PlanContent[] = [
 		frontierIncluded: true,
 		features: [
 			"Everything in Plus, with the most headroom",
-			"Best 3× credit rate — lowest cost per message",
+			"Largest monthly credit allowance",
 			"Priority support",
 		],
 	},
@@ -112,11 +114,14 @@ export function ChatPricingPlans({
 		posthog.capture("chat_pricing_viewed", { source: viewSource });
 	}, [posthog, viewSource]);
 
-	const statusQuery = useQuery({
-		...api.queryOptions("get", "/chat-plans/status"),
-		enabled: isAuthenticated,
-	});
+	const statusQuery = useChatPlanStatus(isAuthenticated);
 	const status = statusQuery.data;
+	const awaitingStatus = isAuthenticated && !status;
+	useCreditChanges(
+		isAuthenticated ? status?.organizationId : null,
+		status?.organizationUpdatedAt,
+		"/chat-plans/status",
+	);
 	const activeTier =
 		status && status.chatPlan !== "none" ? status.chatPlan : null;
 
@@ -238,7 +243,10 @@ export function ChatPricingPlans({
 
 	return (
 		<div className="@container">
-			{isAuthenticated && <OrganizationCreditsNotice />}
+			{/* The paywall shows the notice above its own headline. */}
+			{isAuthenticated && viewSource !== "paywall" && (
+				<OrganizationCreditsNotice />
+			)}
 			{activeTier && status && (
 				<div className="mx-auto mb-8 max-w-2xl rounded-xl border bg-card p-5 shadow-sm">
 					<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -394,7 +402,7 @@ export function ChatPricingPlans({
 											<span className="font-semibold text-foreground tabular-nums">
 												{formatCount(estimate.frontier)}
 											</span>{" "}
-											on Claude Sonnet
+											at the higher example rate
 										</>
 									)}
 								</div>
@@ -422,14 +430,20 @@ export function ChatPricingPlans({
 									className="w-full"
 									size="lg"
 									variant={plan.popular && !isCurrent ? "default" : "outline"}
-									disabled={isPending || isCurrent}
+									disabled={awaitingStatus || isPending || isCurrent}
 									onClick={() =>
 										isChangeTarget
 											? handleChangeTier(plan.tier)
 											: handleSubscribe(plan.tier)
 									}
 								>
-									{isPending ? (
+									{awaitingStatus ? (
+										statusQuery.isError ? (
+											"Retrying…"
+										) : (
+											"Checking membership…"
+										)
+									) : isPending ? (
 										<>
 											<Loader2 className="mr-2 h-4 w-4 animate-spin" />
 											{isChangeTarget ? "Switching…" : "Redirecting…"}

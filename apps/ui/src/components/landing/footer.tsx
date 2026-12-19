@@ -486,6 +486,14 @@ export default function Footer() {
 										Contact Us
 									</Link>
 								</li>
+								<li>
+									<Link
+										href="/report-abuse"
+										className="text-sm hover:underline underline-offset-4 hover:text-foreground"
+									>
+										Report Abuse
+									</Link>
+								</li>
 							</ul>
 						</div>
 

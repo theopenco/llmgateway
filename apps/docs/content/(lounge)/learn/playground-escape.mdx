@@ -1,0 +1,39 @@
+---
+title: Sandbox Escape
+description: Watch a model solve a maze, inspect each move, and share a replay.
+icon: Gamepad2
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+import { ThemedImage } from "@/components/themed-image";
+
+In [Sandbox Escape](https://lounge.llmgateway.io/escape), a model collects key fragments and reaches the exit while avoiding daemons. Try the same level with different models to compare how they use a limited number of steps.
+
+<ThemedImage
+	alt="Sandbox Escape showing a level, the model trace, step budget, and usage counters"
+	basePath="/learn/playground-escape"
+	width={1440}
+	height={900}
+/>
+
+## Run a level
+
+1. Sign in, choose a workspace, then select a level and model.
+2. Choose **One step** to inspect a single move in **Model trace**, or **Run the model** to play continuously.
+3. Watch the remaining steps, key fragments, tokens, and cost below the board. Choose **Pause** and **Resume** to control the run, or **Reset** to start over.
+
+<Callout type="info">
+	Each step makes one model request billed to the selected workspace. Resetting
+	the board does not undo that usage. Escape uses low reasoning effort when the
+	model and provider support it.
+</Callout>
+
+## Compare and share
+
+After the run finishes and saves, choose **Share result** to copy a replay link. Watching a replay does not make new model requests. The Escape leaderboard tracks model performance across all levels or a single level. The [member leaderboard](/learn/playground-leaderboard) ranks people by Lounge points instead.
+
+## Account API
+
+Authenticated clients can call `POST /escape/move` with `projectId`, `levelId`, `moves`, and `model`. The API checks project access, reconstructs the board, and returns the next state and usage. It rejects finished runs and does not retry model requests automatically. An unparseable reply consumes a wait turn.
+
+Save completed runs with `POST /escape/runs`. List saved runs with `GET /escape/runs` and optional `organizationId`, `limit`, and `offset` filters.

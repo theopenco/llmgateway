@@ -17,6 +17,7 @@ import {
 	cleanupExpiredModelHistory,
 	processAutoTopUp,
 	releaseLease,
+	resetLogRetentionCursor,
 	touchLease,
 	enforceRetentionPlanGating,
 	LeaseLostError,
@@ -116,6 +117,7 @@ describe("worker", () => {
 	};
 
 	beforeEach(async () => {
+		resetLogRetentionCursor();
 		await cleanupWorkerTestData();
 		await cleanupRetentionTestData();
 	});
@@ -888,6 +890,95 @@ describe("worker", () => {
 			});
 			expect(recentLog?.routingMetadata).toEqual(expiredLog.routingMetadata);
 			expect(recentLog?.dataRetentionCleanedUp).toBe(false);
+		});
+
+		test("skips organizations on legal hold until the hold lapses", async () => {
+			process.env.ENABLE_DATA_RETENTION_CLEANUP = "true";
+			const DAY_MS = 24 * 60 * 60 * 1000;
+			const now = Date.now();
+
+			await db.insert(tables.organization).values([
+				{
+					id: "retention-held-org",
+					name: "Held Org",
+					billingEmail: "held@example.com",
+					legalHoldUntil: new Date(now + DAY_MS),
+				},
+				{
+					id: "retention-lapsed-org",
+					name: "Lapsed Org",
+					billingEmail: "lapsed@example.com",
+					legalHoldUntil: new Date(now - DAY_MS),
+				},
+			]);
+
+			const RETENTION_PASSED_MS = 31 * DAY_MS;
+			const oldCreatedAt = new Date(now - RETENTION_PASSED_MS);
+			const base = {
+				createdAt: oldCreatedAt,
+				updatedAt: oldCreatedAt,
+				projectId: "retention-hold-project",
+				apiKeyId: "retention-hold-key",
+				duration: 100,
+				requestedModel: "openai/gpt-4o-mini",
+				usedModel: "gpt-4o-mini",
+				usedProvider: "openai",
+				responseSize: 100,
+				content: "response content",
+				messages: [{ role: "user", content: "hello" }],
+				mode: "credits" as const,
+				usedMode: "credits" as const,
+			};
+			await db.insert(tables.log).values([
+				{
+					...base,
+					id: "retention-held-log",
+					requestId: "retention-held-request",
+					organizationId: "retention-held-org",
+				},
+				{
+					...base,
+					id: "retention-lapsed-log",
+					requestId: "retention-lapsed-request",
+					organizationId: "retention-lapsed-org",
+				},
+			]);
+
+			await cleanupExpiredLogData();
+
+			const held = await db.query.log.findFirst({
+				where: { id: { eq: "retention-held-log" } },
+			});
+			expect(held?.content).toBe("response content");
+			expect(held?.messages).toEqual(base.messages);
+			expect(held?.dataRetentionCleanedUp).toBe(false);
+
+			const lapsed = await db.query.log.findFirst({
+				where: { id: { eq: "retention-lapsed-log" } },
+			});
+			expect(lapsed?.content).toBeNull();
+			expect(lapsed?.messages).toBeNull();
+			expect(lapsed?.dataRetentionCleanedUp).toBe(true);
+
+			// The next run starts from the cursor and still cleans newer rows.
+			const newerCreatedAt = new Date(oldCreatedAt.getTime() + DAY_MS);
+			await db.insert(tables.log).values({
+				...base,
+				createdAt: newerCreatedAt,
+				updatedAt: newerCreatedAt,
+				id: "retention-newer-log",
+				requestId: "retention-newer-request",
+				organizationId: "retention-lapsed-org",
+			});
+			await cleanupExpiredLogData();
+			const newer = await db.query.log.findFirst({
+				where: { id: { eq: "retention-newer-log" } },
+			});
+			expect(newer?.dataRetentionCleanedUp).toBe(true);
+			const stillHeld = await db.query.log.findFirst({
+				where: { id: { eq: "retention-held-log" } },
+			});
+			expect(stillHeld?.content).toBe("response content");
 		});
 	});
 

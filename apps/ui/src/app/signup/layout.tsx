@@ -1,12 +1,13 @@
 import { AuthBrandPanel } from "@/components/auth/auth-brand-panel";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
 export const metadata: Metadata = {
 	title: "Sign Up",
-	description:
-		"Create your free LLM Gateway account. Get instant access to 200+ AI models from OpenAI, Anthropic, Google, and more through one API key.",
+	description: `Create your free LLM Gateway account. Explore ${MARKETING_STATS.models} AI models and manage access through one API key.`,
 	robots: { index: false, follow: false },
 };
 

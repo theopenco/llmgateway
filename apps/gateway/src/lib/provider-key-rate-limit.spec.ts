@@ -10,9 +10,7 @@ import {
 
 vi.mock("@llmgateway/cache", () => ({
 	redisClient: {
-		zremrangebyscore: vi.fn(),
-		zcard: vi.fn(),
-		zrange: vi.fn(),
+		eval: vi.fn(),
 		zadd: vi.fn(),
 		expire: vi.fn(),
 		hgetall: vi.fn(),
@@ -48,8 +46,7 @@ describe("provider key rate limits", () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
 		vi.spyOn(Date, "now").mockReturnValue(now);
-		vi.mocked(redis.zcard).mockResolvedValue(0);
-		vi.mocked(redis.zrange).mockResolvedValue([]);
+		vi.mocked(redis.eval).mockResolvedValue([0]);
 		vi.mocked(redis.hgetall).mockResolvedValue({});
 	});
 
@@ -63,14 +60,14 @@ describe("provider key rate limits", () => {
 		]);
 
 		expect(limited.size).toBe(0);
-		expect(redis.zcard).not.toHaveBeenCalled();
+		expect(redis.eval).not.toHaveBeenCalled();
 		expect(redis.hgetall).not.toHaveBeenCalled();
 	});
 
 	it("flags keys at a request or token cap", async () => {
-		vi.mocked(redis.zcard).mockImplementation(async (key) =>
+		vi.mocked(redis.eval).mockImplementation(async (_script, _count, key) => [
 			key === "rate_limit:provider_key:rpm:key-rpm" ? 5 : 0,
-		);
+		]);
 		vi.mocked(redis.hgetall).mockImplementation(async (key) =>
 			key === "rate_limit:provider_key:tpd:key-tpd"
 				? { [String(now - 60_000)]: "1000" }
@@ -86,10 +83,17 @@ describe("provider key rate limits", () => {
 		expect([...limited].sort()).toEqual(["key-rpm", "key-tpd"]);
 	});
 
+	it("waits for all excess lax requests to age out before retrying", async () => {
+		vi.mocked(redis.eval).mockResolvedValue([3, String(now - 10_000)]);
+		const limited = await getRateLimitedProviderKeys([
+			{ ...uncapped, id: "key-lax", maxRpm: 2, rateLimitMode: "lax" },
+		]);
+		expect(limited.get("key-lax")).toBe(50);
+	});
+
 	it("reports when each capped key frees up and the earliest across keys", async () => {
-		vi.mocked(redis.zcard).mockResolvedValue(1);
-		vi.mocked(redis.zrange).mockImplementation(async (key) => [
-			"member",
+		vi.mocked(redis.eval).mockImplementation(async (_script, _count, key) => [
+			1,
 			String(
 				key === "rate_limit:provider_key:rpm:key-a"
 					? now - 50_000
@@ -123,7 +127,7 @@ describe("provider key rate limits", () => {
 	] as const)(
 		"treats a capped %s key with exemption %o as capped: %s",
 		async (rateLimitMode, exemption, capped) => {
-			vi.mocked(redis.zcard).mockResolvedValue(1);
+			vi.mocked(redis.eval).mockResolvedValue([1]);
 			const keys = [
 				{ id: "key-1", ...uncapped, maxRpm: 1, rateLimitMode },
 				{
@@ -146,7 +150,7 @@ describe("provider key rate limits", () => {
 	);
 
 	it("fails open when Redis errors", async () => {
-		vi.mocked(redis.zremrangebyscore).mockRejectedValue(new Error("down"));
+		vi.mocked(redis.eval).mockRejectedValue(new Error("down"));
 
 		const limited = await getRateLimitedProviderKeyIds([
 			{ id: "key-1", ...uncapped, maxRpm: 1 },
@@ -173,9 +177,9 @@ describe("provider key rate limits", () => {
 	});
 
 	it("caps a key for a model only when that model's window is full", async () => {
-		vi.mocked(redis.zcard).mockImplementation(async (key) =>
+		vi.mocked(redis.eval).mockImplementation(async (_script, _count, key) => [
 			key === "rate_limit:provider_key_model:rpm:key-1:gpt-image-2" ? 12 : 0,
-		);
+		]);
 		const keys = [{ id: "key-1", ...imageCapped }];
 
 		expect(
@@ -191,9 +195,9 @@ describe("provider key rate limits", () => {
 	});
 
 	it("caps a key for every model when a key-wide window is full", async () => {
-		vi.mocked(redis.zcard).mockImplementation(async (key) =>
+		vi.mocked(redis.eval).mockImplementation(async (_script, _count, key) => [
 			key === "rate_limit:provider_key:rpm:key-1" ? 100 : 0,
-		);
+		]);
 
 		const limited = await getRateLimitedProviderKeyIds(
 			[{ id: "key-1", ...imageCapped, maxRpm: 100 }],
@@ -205,7 +209,7 @@ describe("provider key rate limits", () => {
 	});
 
 	it("adds model-capped keys to a key-wide result without re-reading key-wide windows", async () => {
-		vi.mocked(redis.zcard).mockResolvedValue(12);
+		vi.mocked(redis.eval).mockResolvedValue([12]);
 		const keys = [
 			{ id: "key-wide", ...uncapped, maxRpm: 1 },
 			{ id: "key-model", ...imageCapped, maxRpm: 1000 },
@@ -219,13 +223,13 @@ describe("provider key rate limits", () => {
 		);
 
 		expect([...limited].sort()).toEqual(["key-model", "key-wide"]);
-		expect(vi.mocked(redis.zcard).mock.calls.map(([key]) => key)).toEqual([
+		expect(vi.mocked(redis.eval).mock.calls.map(([, , key]) => key)).toEqual([
 			"rate_limit:provider_key_model:rpm:key-model:gpt-image-2",
 		]);
 	});
 
 	it("exempts a soft key's model caps for a pinned session", async () => {
-		vi.mocked(redis.zcard).mockResolvedValue(12);
+		vi.mocked(redis.eval).mockResolvedValue([12]);
 
 		const limited = await getRateLimitedProviderKeyIds(
 			[{ id: "key-1", ...imageCapped, rateLimitMode: "soft" }],

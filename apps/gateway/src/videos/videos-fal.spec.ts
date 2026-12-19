@@ -27,6 +27,8 @@ describe("native fal video queue", () => {
 	let statusCode: number;
 	let resultCode: number;
 	let result: Record<string, unknown>;
+	let submitFailure:
+		{ code: number; body: Record<string, unknown> } | undefined;
 	let requests: Array<{
 		path: string;
 		method: string;
@@ -55,7 +57,10 @@ describe("native fal video queue", () => {
 			hasAuth: Boolean(req.headers.authorization),
 		});
 		res.setHeader("Content-Type", "application/json");
-		if (req.method === "POST") {
+		if (req.method === "POST" && submitFailure) {
+			res.statusCode = submitFailure.code;
+			res.end(JSON.stringify(submitFailure.body));
+		} else if (req.method === "POST") {
 			res.end(
 				JSON.stringify({
 					status: "IN_QUEUE",
@@ -99,6 +104,7 @@ describe("native fal video queue", () => {
 	});
 	beforeEach(async () => {
 		requests = [];
+		submitFailure = undefined;
 		queueStatus = "IN_QUEUE";
 		statusCode = 200;
 		resultCode = 200;
@@ -313,6 +319,35 @@ describe("native fal video queue", () => {
 				.every((request) => !request.path.includes("other-account")),
 		).toBe(true);
 	});
+
+	test.each([
+		{ code: "identifier_blocked", posts: 1 },
+		{ code: "forbidden", posts: 2 },
+	])(
+		"a 403 $code submission tries $posts fal key(s)",
+		async ({ code, posts }) => {
+			await db.insert(tables.providerKey).values({
+				id: "other-fal-key",
+				...encryptProviderKeyForStorage(
+					"other-fal-mock-key",
+					"other-fal-key",
+					"org-id",
+				),
+				provider: "fal-ai",
+				organizationId: "org-id",
+				baseUrl: `${baseUrl}/other-account`,
+			});
+			submitFailure = {
+				code: 403,
+				body: { error: { code, message: "Request rejected" } },
+			};
+			const response = await submit();
+			expect(response.status).toBe(403);
+			expect(
+				requests.filter((request) => request.method === "POST"),
+			).toHaveLength(posts);
+		},
+	);
 
 	test.each([
 		{

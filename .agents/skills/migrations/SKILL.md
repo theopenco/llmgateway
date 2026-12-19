@@ -57,6 +57,7 @@ migrations created since the lint was added:
 
 - Every `CREATE INDEX` uses `IF NOT EXISTS` and every `DROP INDEX` uses `IF EXISTS`, on new tables too; never `CONCURRENTLY` in `migration.sql` (it runs in a transaction). An index prebuilt `CONCURRENTLY` then makes the statement a no-op, and an install that skipped that step (self-hosted, dev, CI) still builds it inline.
 - With `MIGRATIONS_REQUIRE_PREBUILT_INDEXES=true` (production) the deploy refuses until each index change on an existing table was built or dropped `CONCURRENTLY`, and prints the commands. List them under "Manual steps" in the PR and run them before merging (see Editing generated migrations). `-- migrate:allow-blocking-index` above a statement opts out for a small table.
+- Schema only: no backfills or one-time data fixes in `migration.sql`. A data `UPDATE` runs under the `ALTER`'s ACCESS EXCLUSIVE until commit, its scan cost depends on each deployment's data, and every install (self-hosted included) runs it. Backfill from application code or a batched script.
 - Flagged unless acknowledged: altering more than one existing table in one migration, `ALTER COLUMN ... TYPE`, `SET NOT NULL`, a `FOREIGN KEY` without `NOT VALID`, and `ADD COLUMN` with a volatile default. Prefer expand/contract (add, backfill in batches, then constrain in a later PR). Otherwise acknowledge with `-- migrate:reviewed <why this is safe or the manual step>` above the statement (anywhere in the file for the multi-table rule).
 
 ## Backward compatibility

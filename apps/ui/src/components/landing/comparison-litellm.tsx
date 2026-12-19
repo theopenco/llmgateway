@@ -5,6 +5,8 @@ import { AuthLink } from "@/components/shared/auth-link";
 import { Badge } from "@/lib/components/badge";
 import { Button } from "@/lib/components/button";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 const comparisonData = [
 	{
 		category: "Deployment & Infrastructure",
@@ -82,7 +84,7 @@ const comparisonData = [
 		features: [
 			{
 				title: "One balance for every provider",
-				description: "Prepaid credits for 200+ models, no provider accounts",
+				description: `Prepaid credits for ${MARKETING_STATS.models} models, no provider accounts`,
 				llmgateway: true,
 				litellm: "Bring your own provider accounts",
 			},
@@ -257,7 +259,7 @@ const reasons = [
 	},
 	{
 		title: "One balance",
-		detail: "for 200+ models, or BYOK with no platform fee",
+		detail: `for ${MARKETING_STATS.models} models, or BYOK with no platform fee`,
 	},
 	{
 		title: "Advanced analytics",

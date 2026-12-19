@@ -5,12 +5,12 @@ export {
 	ogSize as size,
 	ogContentType as contentType,
 } from "@llmgateway/shared/social-card";
-export const alt = `LLM Gateway: ${MARKETING_STATS.effectiveUptime} effective uptime`;
+export const alt = `LLM Gateway: ${MARKETING_STATS.uptimeSla} Enterprise Cloud uptime SLA`;
 
 export default function Image() {
 	return socialCard({
 		eyebrow: "Reliability",
-		title: `${MARKETING_STATS.effectiveUptime}`,
-		accent: "effective uptime",
+		title: MARKETING_STATS.uptimeSla,
+		accent: "Enterprise Cloud uptime SLA",
 	});
 }

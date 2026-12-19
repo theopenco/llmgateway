@@ -30,6 +30,9 @@ const authErrorMessages: Record<string, string> = {
 	no_callback_url:
 		"Sign-in failed due to a misconfiguration. Please try again.",
 	invalid_callback_request: "Sign-in failed. Please try again.",
+	// The API's per-IP cap on new accounts, raised while creating the user.
+	signup_ip_limit:
+		"Too many accounts have been created from your network recently. Please try again later or contact support.",
 	// Missing or unreadable OAuth state: an expired, replayed, or
 	// cross-browser callback.
 	state_not_found: "Your sign-in link expired. Please sign in again.",
@@ -70,6 +73,7 @@ export function useAuthErrorToast(ignoredCodes: string[] = []): void {
 			variant: "destructive",
 		});
 		params.delete("error");
+		params.delete("error_description");
 		const query = params.toString();
 		router.replace(window.location.pathname + (query ? `?${query}` : ""));
 		// eslint-disable-next-line react-hooks/exhaustive-deps
