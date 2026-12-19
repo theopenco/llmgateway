@@ -136,6 +136,14 @@ describe("redactSecrets", () => {
 		);
 	});
 
+	it("keeps redacting past an END line whose label does not match", () => {
+		const rsa = pem("RSA ", ["MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo"]);
+		const ec = pem("EC ", ["MHcCAQEEIBkg4LVWM9nuwNSk3yByxZpYRTBn"]);
+		const mismatched = `${rsa.slice(0, rsa.indexOf("-----END"))}${ec.slice(ec.indexOf("-----END"))}\nrestOfTheRsaKeyBody`;
+		const { redacted } = redactSecrets(`key:\n${mismatched}`);
+		expect(redacted).toBe("key:\n[SECRET_REDACTED]");
+	});
+
 	it("redacts an unquoted value without touching the key", () => {
 		expect(redactSecrets("password=Tr0ub4dor3xyz").redacted).toBe(
 			"password=[SECRET_REDACTED]",

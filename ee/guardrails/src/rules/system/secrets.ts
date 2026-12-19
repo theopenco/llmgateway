@@ -58,10 +58,11 @@ const SECRET_DETECTORS: Detector[] = [
 		id: "private_key",
 		label: "Private Key",
 		replacement: SECRET_REPLACEMENT,
-		// The whole PEM block, BEGIN through END: the body is the secret. A block
-		// with no END line (truncated paste) is redacted to the end of the content.
+		// The whole PEM block, BEGIN through the END with the same label: the
+		// body is the secret. A block without that END line (truncated paste,
+		// mismatched footer) is redacted to the end of the content.
 		pattern:
-			/-----BEGIN\s+(?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)\s+)?PRIVATE\s+KEY(?:\s+BLOCK)?-----[\s\S]*?(?:-----END\s+(?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)\s+)?PRIVATE\s+KEY(?:\s+BLOCK)?-----|$)/,
+			/-----BEGIN\s+((?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED)\s+)?PRIVATE\s+KEY(?:\s+BLOCK)?)-----[\s\S]*?(?:-----END\s+\1-----|$)/,
 	},
 	{
 		id: "aws_access_key_id",
