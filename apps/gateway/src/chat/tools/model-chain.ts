@@ -16,6 +16,11 @@ import type { Context } from "hono";
 
 const MAX_CHAIN_ATTEMPTS = 24;
 
+// Whether a retry after the current failed attempt still fits the budget.
+export function chainHasAttemptBudget(hop: ModelChainHop) {
+	return hop.attempts.length + 1 < MAX_CHAIN_ATTEMPTS;
+}
+
 // Checked before every upstream dispatch of a hop: credential, provider and
 // model attempts share one budget.
 export function chainAttemptBudgetSpent(hop: ModelChainHop) {

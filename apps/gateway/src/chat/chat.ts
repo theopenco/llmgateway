@@ -457,6 +457,7 @@ import { messagesEndWithAssistant } from "./tools/messages-end-with-assistant.js
 import {
 	canRetryChainAttempt,
 	chainAttemptBudgetSpent,
+	chainHasAttemptBudget,
 	getModelChainHop,
 	runModelChain,
 	streamModelAttempt,
@@ -10462,6 +10463,10 @@ chat.openapi(completions, async (c) => {
 	const maxProviderRetries = modelChain
 		? (routingMetadata?.providerScores.length ?? 0)
 		: routingCfg.retry.maxRetries;
+	// The last attempt a chain's budget allows is terminal, so its log row is
+	// the final one rather than a retried attempt.
+	const providerRetryLimit = () =>
+		modelChain && !chainHasAttemptBudget(modelChain) ? 0 : maxProviderRetries;
 
 	// Whether a failure that ends this model's attempts moves to the next model
 	// of a chain. Always false without `models`.
@@ -10974,6 +10979,10 @@ chat.openapi(completions, async (c) => {
 						if (!nextProvider) {
 							break;
 						}
+						if (modelChain && chainAttemptBudgetSpent(modelChain)) {
+							res = undefined;
+							break;
+						}
 
 						// Check and consume a rate-limit slot for the fallback candidate.
 						// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
@@ -11218,7 +11227,7 @@ chat.openapi(completions, async (c) => {
 									failedProviderIds.size -
 									1,
 								usedProvider,
-								maxRetries: maxProviderRetries,
+								maxRetries: providerRetryLimit(),
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
@@ -11430,7 +11439,7 @@ chat.openapi(completions, async (c) => {
 									failedProviderIds.size -
 									1,
 								usedProvider,
-								maxRetries: maxProviderRetries,
+								maxRetries: providerRetryLimit(),
 							});
 							const willRetrySameProvider = sameProviderRetryContext !== null;
 							const willRetrySameKey =
@@ -11735,7 +11744,7 @@ chat.openapi(completions, async (c) => {
 								failedProviderIds.size -
 								1,
 							usedProvider,
-							maxRetries: maxProviderRetries,
+							maxRetries: providerRetryLimit(),
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
@@ -12129,7 +12138,7 @@ chat.openapi(completions, async (c) => {
 								failedProviderIds.size -
 								1,
 							usedProvider,
-							maxRetries: maxProviderRetries,
+							maxRetries: providerRetryLimit(),
 						});
 						const willRetrySameProvider = sameProviderRetryContext !== null;
 						const willRetrySameKey =
@@ -15504,6 +15513,10 @@ chat.openapi(completions, async (c) => {
 			if (!nextProvider) {
 				break;
 			}
+			if (modelChain && chainAttemptBudgetSpent(modelChain)) {
+				res = undefined;
+				break;
+			}
 
 			// Check and consume a rate-limit slot for the fallback candidate.
 			// Using checkProviderRateLimit (not peek) so RPM/RPD counters include
@@ -15765,7 +15778,7 @@ chat.openapi(completions, async (c) => {
 					failedProviderIds.size -
 					1,
 				usedProvider,
-				maxRetries: maxProviderRetries,
+				maxRetries: providerRetryLimit(),
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
@@ -16068,7 +16081,7 @@ chat.openapi(completions, async (c) => {
 					failedProviderIds.size -
 					1,
 				usedProvider,
-				maxRetries: maxProviderRetries,
+				maxRetries: providerRetryLimit(),
 			});
 			const willRetrySameProvider = sameProviderRetryContext !== null;
 			const willRetrySameKey =
