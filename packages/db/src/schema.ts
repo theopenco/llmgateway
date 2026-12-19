@@ -749,6 +749,9 @@ export const transaction = snakeCase.table(
 		description: text(),
 		relatedTransactionId: text(),
 		refundReason: text(),
+		// Referral earnings this refund took back from the referrer, so a refund
+		// that fails later can return exactly that amount.
+		referralClawback: decimal(),
 		// Payment channel, set on `credit_manual_payment` and
 		// `enterprise_license_fee` rows so revenue can be reconciled per channel.
 		// `card` marks an enterprise fee charged to a saved card through a Stripe

@@ -1,0 +1,48 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "a5056eb6-7db0-4598-a8ab-008d4a178b36",
+  "prevIds": [
+    "ca5e81ba-5d1c-4725-8b53-1551dbea56a1",
+    "acbccca8-1ea9-468a-bb41-9042e61a6827"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "transaction",
+        "referral_clawback"
+      ],
+      "writes": [
+        "s|col|public.transaction.referral_clawback",
+        "n|col|public.transaction.referral_clawback",
+        "e|col|public.transaction.referral_clawback"
+      ],
+      "reads": [
+        "n|tbl|public.transaction",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "transaction",
+        "name": "referral_clawback",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

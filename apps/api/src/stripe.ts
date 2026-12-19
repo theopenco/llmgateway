@@ -390,7 +390,8 @@ function constructWebhookEvent(
  * org billing handlers (credit top-ups, subscriptions, invoices) — even if the
  * test webhook endpoint is configured to forward broader event types. The
  * `payment_intent.*` handlers already gate on `kind === "end_user_topup"`, and
- * `charge.refunded` is restricted to end-user top-up refunds here.
+ * `charge.refunded` and the refund update events are restricted to end-user
+ * top-up refunds here.
  */
 async function handleTestModeWebhookEvent(event: Stripe.Event): Promise<void> {
 	switch (event.type) {
@@ -415,6 +416,11 @@ async function handleTestModeWebhookEvent(event: Stripe.Event): Promise<void> {
 		}
 		case "charge.refunded":
 			await handleChargeRefunded(event, { endUserOnly: true });
+			break;
+		case "charge.refund.updated":
+		case "refund.updated":
+		case "refund.failed":
+			await handleChargeRefundUpdated(event, { endUserOnly: true });
 			break;
 		default:
 			logger.info(`Ignoring test-mode event: ${event.type}`);
@@ -4116,23 +4122,23 @@ export async function handleChargeRefunded(
 	}
 
 	if (!originalTransaction && charge.metadata?.type === "credit_topup") {
-		// A top-up can be refunded before its purchase webhook is booked (a
-		// delayed or retried checkout.session.completed). Throw so Stripe retries
-		// this event once the purchase exists; returning would drop the refund.
-		// A top-up booked since the first lookup is used; one that exists but
-		// never completed stays a logged skip.
-		const topUps = await db.query.transaction.findMany({
+		// Stripe only refunds a charge that succeeded, so a top-up without a
+		// completed row (none yet, an auto top-up still pending, or a declined
+		// attempt on the same PaymentIntent) has not been booked yet: a delayed or
+		// retried purchase webhook. Throw so Stripe retries this event; returning
+		// would drop the refund. Re-read in case it was booked since the lookup.
+		originalTransaction = await db.query.transaction.findFirst({
 			where: {
 				stripePaymentIntentId: { eq: payment_intent as string },
 				type: { eq: "credit_topup" },
+				status: { eq: "completed" },
 			},
 		});
-		if (topUps.length === 0) {
+		if (!originalTransaction) {
 			throw new Error(
 				`Credit top-up for payment intent ${payment_intent} is not booked yet; retry the refund later`,
 			);
 		}
-		originalTransaction = topUps.find((t) => t.status === "completed");
 	}
 
 	if (!originalTransaction) {
@@ -4276,14 +4282,20 @@ export async function handleChargeRefunded(
 			// The referrer earned 1% on usage this payment funded; a refund means
 			// that usage was never paid for, so take the matching earnings back. An
 			// enterprise license fee funds no usage, so there is nothing to take.
+			// Its amount is stored on the refund row so a refund that fails later
+			// can give it back.
 			if (!isEnterpriseFee) {
-				const referrerId = await clawBackReferralEarnings(
+				const clawback = await clawBackReferralEarnings(
 					originalTransaction.organizationId,
 					refundAmount.toNumber(),
 					tx,
 				);
-				if (referrerId) {
-					changedOrgIds.push(referrerId);
+				if (clawback) {
+					await tx
+						.update(tables.transaction)
+						.set({ referralClawback: clawback.amount.toString() })
+						.where(eq(tables.transaction.id, inserted.id));
+					changedOrgIds.push(clawback.referrerId);
 				}
 			}
 
@@ -4304,6 +4316,22 @@ export async function handleChargeRefunded(
 			refundRatio,
 			creditRefundAmount,
 		});
+	}
+
+	// A refund can fail between the list read above and the insert. If its
+	// refund.failed event was handled before the row existed, nothing else
+	// reverses it, so check the live status once the rows are committed.
+	if (booked.length > 0) {
+		const live = new Map(
+			(await listChargeRefunds(charge.id)).map((r) => [r.id, r]),
+		);
+		for (let i = booked.length - 1; i >= 0; i--) {
+			const current = live.get(booked[i].refund.id);
+			if (current?.status === "failed" || current?.status === "canceled") {
+				await reverseFailedRefund(current);
+				booked.splice(i, 1);
+			}
+		}
 	}
 
 	if (booked.length === 0) {
@@ -4485,9 +4513,46 @@ export async function handleChargeRefundUpdated(
 		| Stripe.ChargeRefundUpdatedEvent
 		| Stripe.RefundUpdatedEvent
 		| Stripe.RefundFailedEvent,
+	options: { endUserOnly?: boolean } = {},
 ) {
 	const refund = event.data.object;
 	if (refund.status !== "failed" && refund.status !== "canceled") {
+		return;
+	}
+	await reverseFailedRefund(refund, options);
+}
+
+async function reverseFailedRefund(
+	refund: Stripe.Refund,
+	options: { endUserOnly?: boolean } = {},
+) {
+	// An end-user wallet reversal is clamped to the balance and margin left at
+	// the time, so it cannot be undone exactly from the ledger. Flag it.
+	const walletReversal = await db.query.walletLedger.findFirst({
+		where: { stripeRefundId: { eq: refund.id }, type: { eq: "reversal" } },
+	});
+	if (walletReversal) {
+		const wallet = await db.query.wallet.findFirst({
+			where: { id: { eq: walletReversal.walletId } },
+			columns: { mode: true },
+		});
+		if (wallet?.mode === (options.endUserOnly ? "test" : "live")) {
+			logger.error(
+				"End-user wallet refund failed in Stripe; its wallet reversal was not undone, adjust the wallet manually",
+				{
+					refundId: refund.id,
+					refundStatus: refund.status,
+					failureReason: refund.failure_reason,
+					walletId: walletReversal.walletId,
+					reversalId: walletReversal.id,
+					organizationId: walletReversal.organizationId,
+				},
+			);
+		}
+		return;
+	}
+	// Sandbox events only ever touch end-user wallets.
+	if (options.endUserOnly) {
 		return;
 	}
 
@@ -4518,7 +4583,8 @@ export async function handleChargeRefundUpdated(
 
 	// creditAmount on a refund row is negative: the credits it deducted.
 	const restoredCredits = new Decimal(booked.creditAmount ?? 0).neg();
-	const reverted = await db.transaction(async (tx) => {
+	const referralClawback = new Decimal(booked.referralClawback ?? 0);
+	const changedOrgIds = await db.transaction(async (tx) => {
 		const [updated] = await tx
 			.update(tables.transaction)
 			.set({ status: "failed" })
@@ -4530,8 +4596,9 @@ export async function handleChargeRefundUpdated(
 			)
 			.returning({ id: tables.transaction.id });
 		if (!updated) {
-			return false;
+			return undefined;
 		}
+		const changed: string[] = [];
 		if (restoredCredits.gt(0)) {
 			await tx
 				.update(tables.organization)
@@ -4539,24 +4606,59 @@ export async function handleChargeRefundUpdated(
 					credits: sql`${tables.organization.credits} + ${restoredCredits.toString()}::numeric`,
 				})
 				.where(eq(tables.organization.id, booked.organizationId));
+			changed.push(booked.organizationId);
 		}
-		return true;
+		// Give the referrer back exactly the earnings the refund took.
+		if (referralClawback.gt(0)) {
+			const referral = await tx.query.referral.findFirst({
+				where: { referredOrganizationId: { eq: booked.organizationId } },
+			});
+			if (referral) {
+				await tx
+					.update(tables.organization)
+					.set({
+						credits: sql`${tables.organization.credits} + ${referralClawback.toString()}::numeric`,
+						referralEarnings: sql`${tables.organization.referralEarnings} + ${referralClawback.toString()}::numeric`,
+					})
+					.where(eq(tables.organization.id, referral.referrerOrganizationId));
+				changed.push(referral.referrerOrganizationId);
+			}
+		}
+		return changed;
 	});
-	if (!reverted) {
+	if (!changedOrgIds) {
 		return;
 	}
-	if (restoredCredits.gt(0)) {
-		void publishCreditChanges([booked.organizationId]);
-	}
+	void publishCreditChanges(changedOrgIds);
 
-	logger.warn("Refund failed in Stripe; marked failed and credits restored", {
+	const details = {
 		refundId: refund.id,
 		refundStatus: refund.status,
 		failureReason: refund.failure_reason,
 		transactionId: booked.id,
 		organizationId: booked.organizationId,
 		restoredCredits: restoredCredits.toString(),
-	});
+		restoredReferralEarnings: referralClawback.toString(),
+	};
+	const original = booked.relatedTransactionId
+		? await db.query.transaction.findFirst({
+				where: { id: { eq: booked.relatedTransactionId } },
+				columns: { type: true },
+			})
+		: undefined;
+	// A full plan or Reset Pass refund already cancelled the subscription or
+	// clawed back the pass, and nothing undoes that automatically.
+	if (original && original.type !== "credit_topup") {
+		logger.error(
+			"Plan refund failed in Stripe after its side effects ran; check the subscription or Reset Pass and settle with the customer",
+			{ ...details, originalType: original.type },
+		);
+		return;
+	}
+	logger.warn(
+		"Refund failed in Stripe; marked failed and credits restored",
+		details,
+	);
 }
 
 async function handleSetupIntentSucceeded(

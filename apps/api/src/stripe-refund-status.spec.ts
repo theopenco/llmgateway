@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { db, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
-import { handleChargeRefunded, handleChargeRefundUpdated } from "./stripe.js";
+import {
+	handleChargeRefunded,
+	handleChargeRefundUpdated,
+	stripeRoutes,
+} from "./stripe.js";
 import { deleteAll } from "./testing.js";
 
 import type * as PaymentsModule from "./routes/payments.js";
@@ -11,6 +16,7 @@ import type Stripe from "stripe";
 const stripeMock = vi.hoisted(() => ({
 	refunds: { list: vi.fn() },
 	invoicePayments: { list: vi.fn() },
+	webhooks: { constructEvent: vi.fn() },
 }));
 
 vi.mock("./routes/payments.js", async (importOriginal) => {
@@ -23,7 +29,12 @@ vi.mock("./posthog.js", () => ({
 }));
 
 const ORG_ID = "refund-status-org";
+const REFERRER_ID = "refund-status-referrer";
 const PI = "pi_refund_status";
+const REFUND_ID = "re_refund_status";
+
+type RefundUpdateType =
+	"charge.refund.updated" | "refund.updated" | "refund.failed";
 
 function chargeRefunded(): Stripe.ChargeRefundedEvent {
 	return {
@@ -47,14 +58,14 @@ function chargeRefunded(): Stripe.ChargeRefundedEvent {
 function refundUpdated(
 	status: Stripe.Refund["status"],
 	failureReason?: string,
-	type: "charge.refund.updated" | "refund.failed" = "charge.refund.updated",
+	type: RefundUpdateType = "charge.refund.updated",
 ): Stripe.ChargeRefundUpdatedEvent {
 	return {
-		id: "evt_refund_updated",
+		id: `evt_${type}`,
 		type,
 		data: {
 			object: {
-				id: "re_refund_status",
+				id: REFUND_ID,
 				status,
 				failure_reason: failureReason ?? null,
 			},
@@ -62,29 +73,48 @@ function refundUpdated(
 	} as unknown as Stripe.ChargeRefundUpdatedEvent;
 }
 
-async function seedTopUp() {
+function listedRefund(status: Stripe.Refund["status"]) {
+	return {
+		data: [
+			{
+				id: REFUND_ID,
+				amount: 2625,
+				currency: "usd",
+				reason: "requested_by_customer",
+				status,
+			},
+		],
+		has_more: false,
+	};
+}
+
+async function seedTopUp(status: "completed" | "pending" | "failed") {
 	await db.insert(tables.transaction).values({
 		organizationId: ORG_ID,
 		type: "credit_topup",
 		amount: "26.25",
 		creditAmount: "25",
 		currency: "USD",
-		status: "completed",
+		status,
 		stripePaymentIntentId: PI,
 	});
 }
 
-async function credits(): Promise<string | undefined> {
-	const org = await db.query.organization.findFirst({
-		where: { id: { eq: ORG_ID } },
-	});
-	return org?.credits;
+async function org(id = ORG_ID) {
+	return await db.query.organization.findFirst({ where: { id: { eq: id } } });
 }
 
 async function refundRows() {
 	return await db.query.transaction.findMany({
 		where: { organizationId: { eq: ORG_ID }, type: { eq: "credit_refund" } },
 	});
+}
+
+// Book the refund through charge.refunded, as Stripe would first.
+async function bookRefund() {
+	await seedTopUp("completed");
+	await handleChargeRefunded(chargeRefunded());
+	expect((await org())?.credits).toBe("0");
 }
 
 describe("credit top-up refund status", () => {
@@ -98,46 +128,53 @@ describe("credit top-up refund status", () => {
 			credits: "25",
 		});
 		stripeMock.invoicePayments.list.mockResolvedValue({ data: [] });
-		stripeMock.refunds.list.mockResolvedValue({
-			data: [
-				{
-					id: "re_refund_status",
-					amount: 2625,
-					currency: "usd",
-					reason: "requested_by_customer",
-					status: "pending",
-				},
-			],
-			has_more: false,
-		});
+		stripeMock.refunds.list.mockResolvedValue(listedRefund("pending"));
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		await db.delete(tables.transaction);
 		await deleteAll();
 	});
 
-	test("a refund that fails later is marked failed and its credits come back", async () => {
-		await seedTopUp();
-		await handleChargeRefunded(chargeRefunded());
-		expect(await credits()).toBe("0");
+	test.each(["failed", "canceled"] as const)(
+		"a refund that is %s later is marked failed and its credits come back",
+		async (status) => {
+			await bookRefund();
 
-		await handleChargeRefundUpdated(
-			refundUpdated("failed", "expired_or_canceled_card"),
-		);
-		// refund.failed reports the same change; it must not restore twice.
-		await handleChargeRefundUpdated(
-			refundUpdated("failed", "expired_or_canceled_card", "refund.failed"),
+			await handleChargeRefundUpdated(
+				refundUpdated(status, "expired_or_canceled_card"),
+			);
+			// refund.failed reports the same change; it must not restore twice.
+			await handleChargeRefundUpdated(
+				refundUpdated(status, "expired_or_canceled_card", "refund.failed"),
+			);
+
+			const [refund] = await refundRows();
+			expect(refund?.status).toBe("failed");
+			expect((await org())?.credits).toBe("25");
+		},
+	);
+
+	test("concurrent deliveries of the failure restore the credits once", async () => {
+		await bookRefund();
+
+		await Promise.all(
+			(
+				["charge.refund.updated", "refund.updated", "refund.failed"] as const
+			).map((type) =>
+				handleChargeRefundUpdated(
+					refundUpdated("failed", "lost_or_stolen_card", type),
+				),
+			),
 		);
 
-		const [refund] = await refundRows();
-		expect(refund?.status).toBe("failed");
-		expect(await credits()).toBe("25");
+		expect((await org())?.credits).toBe("25");
 	});
 
 	test("a refund failed by a dispute stays booked for manual settlement", async () => {
-		await seedTopUp();
-		await handleChargeRefunded(chargeRefunded());
+		await bookRefund();
 
 		await handleChargeRefundUpdated(
 			refundUpdated("failed", "charge_for_pending_refund_disputed"),
@@ -145,18 +182,138 @@ describe("credit top-up refund status", () => {
 
 		const [refund] = await refundRows();
 		expect(refund?.status).toBe("completed");
-		expect(await credits()).toBe("0");
+		expect((await org())?.credits).toBe("0");
 	});
 
 	test("a succeeded refund update changes nothing", async () => {
-		await seedTopUp();
-		await handleChargeRefunded(chargeRefunded());
+		await bookRefund();
 
 		await handleChargeRefundUpdated(refundUpdated("succeeded"));
 
 		const [refund] = await refundRows();
 		expect(refund?.status).toBe("completed");
-		expect(await credits()).toBe("0");
+		expect((await org())?.credits).toBe("0");
+	});
+
+	test("a refund that fails while charge.refunded is booking it is reversed", async () => {
+		await seedTopUp("completed");
+		// Pending when the handler reads the refunds; failed by the time the
+		// row is committed, after refund.failed found nothing to reverse.
+		stripeMock.refunds.list
+			.mockResolvedValueOnce(listedRefund("pending"))
+			.mockResolvedValueOnce(listedRefund("failed"));
+		await handleChargeRefundUpdated(
+			refundUpdated("failed", "expired_or_canceled_card", "refund.failed"),
+		);
+
+		await handleChargeRefunded(chargeRefunded());
+
+		const [refund] = await refundRows();
+		expect(refund?.status).toBe("failed");
+		expect((await org())?.credits).toBe("25");
+	});
+
+	test("a failed refund gives back the referrer's clawed-back earnings", async () => {
+		await db.insert(tables.organization).values({
+			id: REFERRER_ID,
+			name: "Referrer",
+			billingEmail: "referrer@refund.test",
+			credits: "10",
+			referralEarnings: "1",
+		});
+		await db.insert(tables.referral).values({
+			referrerOrganizationId: REFERRER_ID,
+			referredOrganizationId: ORG_ID,
+		});
+
+		await bookRefund();
+		const [booked] = await refundRows();
+		expect(Number(booked?.referralClawback)).toBe(0.2625);
+		expect(Number((await org(REFERRER_ID))?.credits)).toBe(9.7375);
+
+		await handleChargeRefundUpdated(refundUpdated("failed", "declined"));
+		await handleChargeRefundUpdated(
+			refundUpdated("failed", "declined", "refund.failed"),
+		);
+
+		const referrer = await org(REFERRER_ID);
+		expect(Number(referrer?.credits)).toBe(10);
+		expect(Number(referrer?.referralEarnings)).toBe(1);
+	});
+
+	test("a failed DevPass refund raises an alert after the side effects ran", async () => {
+		const errorSpy = vi.spyOn(logger, "error");
+		const [plan] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "dev_plan_start",
+				amount: "79",
+				currency: "USD",
+				status: "completed",
+			})
+			.returning();
+		await db.insert(tables.transaction).values({
+			organizationId: ORG_ID,
+			type: "credit_refund",
+			amount: "79",
+			creditAmount: "0",
+			currency: "USD",
+			status: "completed",
+			stripeRefundId: REFUND_ID,
+			relatedTransactionId: plan.id,
+		});
+
+		await handleChargeRefundUpdated(refundUpdated("failed", "declined"));
+
+		const [refund] = await refundRows();
+		expect(refund?.status).toBe("failed");
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining("Plan refund failed"),
+			expect.objectContaining({ originalType: "dev_plan_start" }),
+		);
+	});
+
+	test("a failed end-user wallet refund raises an alert", async () => {
+		const errorSpy = vi.spyOn(logger, "error");
+		await db.insert(tables.project).values({
+			id: "refund-status-project",
+			name: "Wallet Project",
+			organizationId: ORG_ID,
+			endUserEnabled: true,
+		});
+		await db.insert(tables.endCustomer).values({
+			id: "refund-status-customer",
+			organizationId: ORG_ID,
+			projectId: "refund-status-project",
+			externalId: "ext-refund",
+			mode: "live",
+		});
+		await db.insert(tables.wallet).values({
+			id: "refund-status-wallet",
+			endCustomerId: "refund-status-customer",
+			projectId: "refund-status-project",
+			organizationId: ORG_ID,
+			mode: "live",
+			balance: "0",
+		});
+		await db.insert(tables.walletLedger).values({
+			walletId: "refund-status-wallet",
+			endCustomerId: "refund-status-customer",
+			organizationId: ORG_ID,
+			type: "reversal",
+			amount: "-10",
+			balanceAfter: "0",
+			stripePaymentIntentId: PI,
+			stripeRefundId: REFUND_ID,
+		});
+
+		await handleChargeRefundUpdated(refundUpdated("failed", "declined"));
+
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining("End-user wallet refund failed"),
+			expect.objectContaining({ walletId: "refund-status-wallet" }),
+		);
 	});
 
 	test("a dashboard refund that beats the top-up webhook is booked on retry", async () => {
@@ -167,29 +324,77 @@ describe("credit top-up refund status", () => {
 		);
 		expect(await refundRows()).toHaveLength(0);
 
-		await seedTopUp();
+		await seedTopUp("completed");
 		await handleChargeRefunded(chargeRefunded());
 
 		const [refund] = await refundRows();
-		expect(refund?.stripeRefundId).toBe("re_refund_status");
+		expect(refund?.stripeRefundId).toBe(REFUND_ID);
 		expect(refund?.creditAmount).toBe("-25");
-		expect(await credits()).toBe("0");
+		expect((await org())?.credits).toBe("0");
 	});
 
-	test("a refund on a top-up that never completed is skipped, not retried", async () => {
-		await db.insert(tables.transaction).values({
-			organizationId: ORG_ID,
-			type: "credit_topup",
-			amount: "26.25",
-			creditAmount: "25",
-			currency: "USD",
-			status: "failed",
-			stripePaymentIntentId: PI,
+	test.each(["pending", "failed"] as const)(
+		"a refund while the top-up row is still %s is retried, not dropped",
+		async (status) => {
+			// An auto top-up row stays pending until payment_intent.succeeded,
+			// and a declined attempt on the same PaymentIntent leaves a failed one.
+			await seedTopUp(status);
+
+			await expect(handleChargeRefunded(chargeRefunded())).rejects.toThrow(
+				"not booked yet",
+			);
+			expect(await refundRows()).toHaveLength(0);
+		},
+	);
+
+	describe("webhook routing", () => {
+		const header = `t=1,v1=${"a".repeat(64)}`;
+
+		function routeAs(mode: "live" | "test", event: unknown) {
+			vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_live");
+			vi.stubEnv("STRIPE_WEBHOOK_SECRET_TEST", "whsec_test");
+			stripeMock.webhooks.constructEvent.mockImplementation(
+				(_body: string, _sig: string, secret: string) => {
+					if (secret !== `whsec_${mode}`) {
+						throw new Error("wrong secret");
+					}
+					return event;
+				},
+			);
+		}
+
+		async function deliver() {
+			return await stripeRoutes.request("/webhook", {
+				method: "POST",
+				headers: { "stripe-signature": header },
+				body: "{}",
+			});
+		}
+
+		test.each([
+			"charge.refund.updated",
+			"refund.updated",
+			"refund.failed",
+		] as const)("a live %s event reverses the failed refund", async (type) => {
+			await bookRefund();
+			routeAs("live", refundUpdated("failed", "declined", type));
+
+			expect((await deliver()).status).toBe(200);
+
+			const [refund] = await refundRows();
+			expect(refund?.status).toBe("failed");
+			expect((await org())?.credits).toBe("25");
 		});
 
-		await handleChargeRefunded(chargeRefunded());
+		test("a test-mode refund.failed never touches live org refunds", async () => {
+			await bookRefund();
+			routeAs("test", refundUpdated("failed", "declined", "refund.failed"));
 
-		expect(await refundRows()).toHaveLength(0);
-		expect(await credits()).toBe("25");
+			expect((await deliver()).status).toBe(200);
+
+			const [refund] = await refundRows();
+			expect(refund?.status).toBe("completed");
+			expect((await org())?.credits).toBe("0");
+		});
 	});
 });
