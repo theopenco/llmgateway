@@ -1,6 +1,9 @@
 import { describe, expect, test } from "vitest";
 
-import { mapFinishReasonToOpenai } from "./map-finish-reason-to-openai.js";
+import {
+	finishReasonForLog,
+	mapFinishReasonToOpenai,
+} from "./map-finish-reason-to-openai.js";
 
 describe("mapFinishReasonToOpenai", () => {
 	test.each([
@@ -28,5 +31,20 @@ describe("mapFinishReasonToOpenai", () => {
 		["novita", "sensitive", "content_filter"],
 	])("maps %s %s to %s", (provider, raw, expected) => {
 		expect(mapFinishReasonToOpenai(raw, provider)).toBe(expected);
+	});
+});
+
+describe("finishReasonForLog", () => {
+	test.each([
+		["length", "model_length", "model_length"],
+		["content_filter", "sensitive", "sensitive"],
+		["upstream_error", "sensitive", "upstream_error"],
+		["upstream_error", "model_length", "upstream_error"],
+		["tool_calls", "tool_use", "tool_calls"],
+		["stop", "stop", "stop"],
+		["length", null, "length"],
+		[null, undefined, null],
+	])("logs %s (raw %s) as %s", (finishReason, raw, expected) => {
+		expect(finishReasonForLog(finishReason, raw)).toBe(expected);
 	});
 });

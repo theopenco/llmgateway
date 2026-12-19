@@ -136,3 +136,22 @@ export function mapFinishReasonToOpenai(
 			return finishReason;
 	}
 }
+
+/**
+ * Finish reason stored on a non-streaming log row. Clients get the canonical
+ * value, but the log keeps Mistral's `model_length` and Z.ai/Novita's
+ * `sensitive`, as streaming rows do, so exact finish-reason filters still
+ * match. Every other value is stored as is.
+ */
+export function finishReasonForLog(
+	finishReason: string | null,
+	rawFinishReason: string | null | undefined,
+): string | null {
+	if (
+		(rawFinishReason === "model_length" || rawFinishReason === "sensitive") &&
+		finishReason === mapFinishReasonToOpenai(rawFinishReason, null)
+	) {
+		return rawFinishReason;
+	}
+	return finishReason;
+}
