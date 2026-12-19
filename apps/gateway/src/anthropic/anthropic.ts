@@ -2185,7 +2185,7 @@ anthropic.openapi(messages, async (c) => {
 											toolCall.id !== upstreamId;
 										if (
 											toolCall.id &&
-											(reusesIndex || blockIndex === undefined)
+											(reusesIndex || blockIndex === undefined || !upstreamId)
 										) {
 											toolCallUpstreamId.set(toolCall.index, toolCall.id);
 										}

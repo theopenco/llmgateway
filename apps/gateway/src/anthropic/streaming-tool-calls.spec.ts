@@ -153,4 +153,25 @@ describe("/v1/messages streaming tool calls", () => {
 			"content_block_stop:1",
 		]);
 	});
+
+	it("splits a reused index when the first call's id arrived late", async () => {
+		const calls = await streamedCalls(
+			chunk({
+				tool_calls: [
+					{ index: 0, function: { name: "get_weather", arguments: "{" } },
+				],
+			}) +
+				chunk({
+					tool_calls: [
+						{ index: 0, id: "call_a", function: { arguments: "}" } },
+					],
+				}) +
+				chunk(toolCall("call_b", "{}")),
+		);
+
+		expect(calls).toEqual([
+			["tool_0", "{}"],
+			["call_b", "{}"],
+		]);
+	});
 });
