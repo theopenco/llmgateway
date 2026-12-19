@@ -495,6 +495,9 @@ stripeRoutes.openapi(webhookHandler, async (c) => {
 			case "charge.refunded":
 				await handleChargeRefunded(event);
 				break;
+			case "charge.refund.updated":
+				await handleChargeRefundUpdated(event);
+				break;
 			default:
 				logger.warn(`Unhandled event type: ${event.type}`);
 		}
@@ -4110,6 +4113,25 @@ export async function handleChargeRefunded(
 		}
 	}
 
+	if (!originalTransaction && charge.metadata?.type === "credit_topup") {
+		// A top-up can be refunded before its purchase webhook is booked (a
+		// delayed or retried checkout.session.completed). Throw so Stripe retries
+		// this event once the purchase exists; returning would drop the refund.
+		// A top-up row that exists but never completed stays a logged skip.
+		const topUp = await db.query.transaction.findFirst({
+			where: {
+				stripePaymentIntentId: { eq: payment_intent as string },
+				type: { eq: "credit_topup" },
+			},
+			columns: { id: true },
+		});
+		if (!topUp) {
+			throw new Error(
+				`Credit top-up for payment intent ${payment_intent} is not booked yet; retry the refund later`,
+			);
+		}
+	}
+
 	if (!originalTransaction) {
 		logger.error(
 			`Original transaction not found for payment intent: ${payment_intent}${
@@ -4446,6 +4468,87 @@ export async function handleChargeRefunded(
 					: ""),
 		);
 	}
+}
+
+/**
+ * `charge.refunded` books a refund as soon as Stripe accepts it, but a refund
+ * can still fail or be canceled later. Then no money went back, so mark the
+ * booked refund failed and return the credits it took.
+ */
+export async function handleChargeRefundUpdated(
+	event: Stripe.ChargeRefundUpdatedEvent,
+) {
+	const refund = event.data.object;
+	if (refund.status !== "failed" && refund.status !== "canceled") {
+		return;
+	}
+
+	const booked = await db.query.transaction.findFirst({
+		where: {
+			stripeRefundId: { eq: refund.id },
+			status: { eq: "completed" },
+		},
+	});
+	if (!booked) {
+		return;
+	}
+
+	// A dispute on the charge fails the pending refund, and the dispute then
+	// decides whether the cardholder gets the money back. Leave the refund
+	// booked for a person to settle against the dispute outcome.
+	if (refund.failure_reason === "charge_for_pending_refund_disputed") {
+		logger.error(
+			"Refund failed because the charge is disputed; left booked, settle it against the dispute outcome",
+			{
+				refundId: refund.id,
+				transactionId: booked.id,
+				organizationId: booked.organizationId,
+			},
+		);
+		return;
+	}
+
+	// creditAmount on a refund row is negative: the credits it deducted.
+	const restoredCredits = new Decimal(booked.creditAmount ?? 0).neg();
+	const reverted = await db.transaction(async (tx) => {
+		const [updated] = await tx
+			.update(tables.transaction)
+			.set({ status: "failed" })
+			.where(
+				and(
+					eq(tables.transaction.id, booked.id),
+					eq(tables.transaction.status, "completed"),
+				),
+			)
+			.returning({ id: tables.transaction.id });
+		if (!updated) {
+			return false;
+		}
+		if (restoredCredits.gt(0)) {
+			await tx
+				.update(tables.organization)
+				.set({
+					credits: sql`${tables.organization.credits} + ${restoredCredits.toString()}::numeric`,
+				})
+				.where(eq(tables.organization.id, booked.organizationId));
+		}
+		return true;
+	});
+	if (!reverted) {
+		return;
+	}
+	if (restoredCredits.gt(0)) {
+		void publishCreditChanges([booked.organizationId]);
+	}
+
+	logger.warn("Refund failed in Stripe; marked failed and credits restored", {
+		refundId: refund.id,
+		refundStatus: refund.status,
+		failureReason: refund.failure_reason,
+		transactionId: booked.id,
+		organizationId: booked.organizationId,
+		restoredCredits: restoredCredits.toString(),
+	});
 }
 
 async function handleSetupIntentSucceeded(
