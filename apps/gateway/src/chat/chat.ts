@@ -5908,7 +5908,9 @@ chat.openapi(completions, async (c) => {
 	// Price ceiling: drop routes whose catalogue token rates are unknown,
 	// variable or above max_price before any provider is chosen, so routing,
 	// session pins and retries only see affordable routes.
+	let uncappedExpandedProviders: ProviderModelMapping[] | undefined;
 	if (max_price && usedInternalModel !== "custom") {
+		uncappedExpandedProviders = expandedIamFilteredModelProviders;
 		const affordable = (mappings: ProviderModelMapping[]) =>
 			mappings.filter((mapping) => withinMaxPrice(mapping, modelInfo.id));
 		const affordableRegions = affordable(expandedIamFilteredModelProviders);
@@ -6908,6 +6910,22 @@ chat.openapi(completions, async (c) => {
 			);
 
 			if (availableModelProviders.length === 0) {
+				// The ceiling, not keys or capabilities, emptied the pool.
+				if (
+					max_price &&
+					uncappedExpandedProviders &&
+					filterEligibleModelProviders(
+						preferConcreteRegionalMappings(
+							applyPinnedDefaultRegions(uncappedExpandedProviders, {
+								explicitLocks: providerLockedRegions,
+								requestedRegion,
+							}),
+						),
+						{ ...eligibilityOptions, n, stream },
+					).length > 0
+				) {
+					await rejectRoute(maxPriceRejection);
+				}
 				const audience =
 					project.mode === "api-keys" ? "configured" : "available";
 				// When an n-specific constraint (the upstream cap or streaming)

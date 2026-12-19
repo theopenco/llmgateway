@@ -131,6 +131,20 @@ describe("chat routing targets", () => {
 		expect(metadata.used_region).toBe("cn-beijing");
 	});
 
+	test("a key locked to an over-cap region returns the price error", async () => {
+		await harness.setProjectMode("api-keys");
+		await db
+			.update(tables.providerKey)
+			.set({ options: { alibaba_region: "singapore" } })
+			.where(eq(tables.providerKey.id, "alibaba"));
+		const response = await chat({
+			model: "qwen3.8-27b",
+			max_price: { output: 2e-6 },
+		});
+		expect(response.status).toBe(400);
+		expect(await response.text()).toContain("max_price");
+	});
+
 	test("a provider pin can still use a cheaper concrete region", async () => {
 		const response = await chat({
 			model: "alibaba/qwen3.8-27b",
