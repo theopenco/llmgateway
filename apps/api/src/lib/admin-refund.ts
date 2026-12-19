@@ -155,13 +155,23 @@ export type AdminRefundReason = (typeof ADMIN_REFUND_REASONS)[number];
 export async function countFailedRefunds(
 	paymentIntentId: string,
 ): Promise<number> {
-	const refunds = await getStripe().refunds.list({
-		payment_intent: paymentIntentId,
-		limit: 100,
-	});
-	return refunds.data.filter(
-		(refund) => refund.status === "failed" || refund.status === "canceled",
-	).length;
+	let count = 0;
+	let startingAfter: string | undefined;
+	for (;;) {
+		const page = await getStripe().refunds.list({
+			payment_intent: paymentIntentId,
+			limit: 100,
+			...(startingAfter ? { starting_after: startingAfter } : {}),
+		});
+		count += page.data.filter(
+			(refund) => refund.status === "failed" || refund.status === "canceled",
+		).length;
+		const last = page.data.at(-1);
+		if (!page.has_more || !last) {
+			return count;
+		}
+		startingAfter = last.id;
+	}
 }
 
 export async function executeAdminRefund({
