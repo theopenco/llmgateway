@@ -86,6 +86,7 @@ import {
 	getLicensedOrganizationPlan,
 	hasOrganizationEnterpriseFeature,
 } from "@/lib/enterprise.js";
+import { INTERNAL_STREAM_ERROR_STATUS_FIELD } from "@/lib/error-response.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
 import {
@@ -11773,9 +11774,25 @@ chat.openapi(completions, async (c) => {
 								};
 							}
 
+							// Tell /v1/messages the 4xx status this error would carry on
+							// a non-streaming request, so it can return it as one.
+							const clientErrorStatus = documentErr
+								? 400
+								: finishReason === "client_error" &&
+									  res.status >= 400 &&
+									  res.status < 500
+									? res.status
+									: undefined;
 							await writeSSEAndCache({
 								event: "error",
-								data: JSON.stringify(errorData),
+								data: JSON.stringify(
+									apiOrigin === "messages" && clientErrorStatus !== undefined
+										? {
+												...errorData,
+												[INTERNAL_STREAM_ERROR_STATUS_FIELD]: clientErrorStatus,
+											}
+										: errorData,
+								),
 								id: String(eventId++),
 							});
 							await writeSSEAndCache({
@@ -12054,6 +12071,12 @@ chat.openapi(completions, async (c) => {
 														? redactedProviderErrorText(inferredStatusCode)
 														: errorResponseText,
 												},
+									...(apiOrigin === "messages" &&
+										errorType === "client_error" &&
+										inferredStatusCode >= 400 &&
+										inferredStatusCode < 500 && {
+											[INTERNAL_STREAM_ERROR_STATUS_FIELD]: inferredStatusCode,
+										}),
 								}),
 								id: String(eventId++),
 							});
