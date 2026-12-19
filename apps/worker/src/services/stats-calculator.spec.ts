@@ -1039,7 +1039,9 @@ describe("stats-calculator", () => {
 			},
 		);
 
-		it("rebuilds minutes a pre-change worker wrote after the cutover", async () => {
+		// One root and two regional requests, written in the legacy layout by a
+		// pre-change worker, before the cutover is moved behind that minute.
+		async function seedLegacyMinuteAfterCutover() {
 			const minute = new Date("2024-01-01T12:29:00.000Z");
 			await db.insert(provider).values({
 				id: "alibaba",
@@ -1121,6 +1123,29 @@ describe("stats-calculator", () => {
 				.update(systemSetting)
 				.set({ value: "2024-01-01T12:00:00.000Z" })
 				.where(eq(systemSetting.id, MAPPING_HISTORY_CUTOVER_SETTING_ID));
+			return { minute, rootLogs };
+		}
+
+		const minuteProgress = (minute: Date) =>
+			and(
+				eq(aggregationProgress.job, "minute-usage"),
+				eq(aggregationProgress.bucketTimestamp, minute),
+			);
+		const progressAt = async (job: string, minute: Date) =>
+			(
+				await db
+					.select({ refreshedAt: aggregationProgress.refreshedAt })
+					.from(aggregationProgress)
+					.where(
+						and(
+							eq(aggregationProgress.job, job),
+							eq(aggregationProgress.bucketTimestamp, minute),
+						),
+					)
+			)[0]?.refreshedAt?.toISOString();
+
+		it("rebuilds minutes a pre-change worker wrote after the cutover", async () => {
+			const { minute, rootLogs } = await seedLegacyMinuteAfterCutover();
 
 			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
 			expect(await rootLogs()).toBe(1);
@@ -1132,29 +1157,67 @@ describe("stats-calculator", () => {
 			await db
 				.update(aggregationProgress)
 				.set({ refreshedAt: new Date() })
-				.where(
-					and(
-						eq(aggregationProgress.job, "minute-usage"),
-						eq(aggregationProgress.bucketTimestamp, minute),
-					),
-				);
+				.where(minuteProgress(minute));
+			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
+		});
+
+		it("rewrites a root mapping deactivated since the legacy write", async () => {
+			const { rootLogs } = await seedLegacyMinuteAfterCutover();
+			await db
+				.update(modelProviderMapping)
+				.set({ status: "inactive" })
+				.where(eq(modelProviderMapping.id, "mapping-qwen-base"));
+
 			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
 
-			// A legacy write that lands while this version refreshes the minute
-			// stays newer than the marker, which is stamped with the refresh start.
-			const markMinuteWritten = async (at: string) =>
-				await db
-					.update(aggregationProgress)
-					.set({ refreshedAt: new Date(at) })
-					.where(
-						and(
-							eq(aggregationProgress.job, "minute-usage"),
-							eq(aggregationProgress.bucketTimestamp, minute),
-						),
-					);
-			await markMinuteWritten("2024-01-01T12:31:30.000Z");
+			expect(await rootLogs()).toBe(1);
+			const rows = await db
+				.select({ logsCount: modelProviderMappingHistory.logsCount })
+				.from(modelProviderMappingHistory)
+				.where(eq(modelProviderMappingHistory.modelId, "qwen3-vl-plus"));
+			expect(rows.reduce((sum, row) => sum + row.logsCount, 0)).toBe(3);
+		});
+
+		it("keeps a legacy write that lands during a refresh visible", async () => {
+			const { minute } = await seedLegacyMinuteAfterCutover();
+			const refreshStart = new Date("2024-01-01T12:31:00.000Z");
+			const legacyWrite = new Date("2024-01-01T12:31:10.000Z");
+			vi.setSystemTime(refreshStart);
+
+			// While the repair writes the minute's history, a pre-change worker
+			// writes the same minute and the refresh runs on past it.
+			const insert = db.insert.bind(db);
+			let legacyWriteDone: Promise<unknown> | undefined;
+			const spy = vi.spyOn(db, "insert").mockImplementation(((
+				table: Parameters<typeof db.insert>[0],
+			) => {
+				if (table === modelProviderMappingHistory && !legacyWriteDone) {
+					vi.setSystemTime(new Date("2024-01-01T12:31:20.000Z"));
+					// Started now, not awaited: it runs alongside the refresh.
+					legacyWriteDone = db
+						.update(aggregationProgress)
+						.set({ refreshedAt: legacyWrite })
+						.where(minuteProgress(minute))
+						.execute();
+				}
+				return insert(table);
+			}) as typeof db.insert);
+			try {
+				expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
+				await legacyWriteDone;
+			} finally {
+				spy.mockRestore();
+			}
+
+			// The marker keeps the refresh start, so the legacy write stays newer.
+			expect(await progressAt("minute-usage", minute)).toBe(
+				legacyWrite.toISOString(),
+			);
+			expect(await progressAt("mapping-exact-layout", minute)).toBe(
+				refreshStart.toISOString(),
+			);
 			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
-			expect(await repairLegacyMinutesAfterCutover(10)).toBe(1);
+			expect(await repairLegacyMinutesAfterCutover(10)).toBe(0);
 		});
 
 		it("records the cutover once, on an hour boundary two hours ahead", async () => {

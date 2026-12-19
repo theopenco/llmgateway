@@ -1170,16 +1170,45 @@ async function calculateHistoryForMinute(
 		)
 		.groupBy(usedBaseModelSql, log.usedProvider, usedRegionSql, log.usedMode);
 
-	// Only active catalogue mappings receive usage history.
+	// From the cutover on, each log lands on exactly one mapping: the regional
+	// one when it names a region, the region-less root otherwise.
+	const cutover = await getMappingHistoryCutover();
+	const exactLayout = cutover !== null && roundedTargetMinute >= cutover;
+
+	// Only active catalogue mappings receive usage history. A full rewrite in
+	// the exact layout also covers mappings deactivated since the minute was
+	// last written, so a legacy row of theirs (a root still holding its
+	// regions' traffic) is rewritten or removed instead of left behind.
+	const mappingFields = {
+		id: modelProviderMapping.id, // The mapping ID
+		modelId: modelProviderMapping.modelId, // LLMGateway model name
+		providerId: modelProviderMapping.providerId,
+		region: modelProviderMapping.region,
+	};
 	const allMappings = await database
-		.select({
-			id: modelProviderMapping.id, // The mapping ID
-			modelId: modelProviderMapping.modelId, // LLMGateway model name
-			providerId: modelProviderMapping.providerId,
-			region: modelProviderMapping.region,
-		})
+		.select(mappingFields)
 		.from(modelProviderMapping)
-		.where(eq(modelProviderMapping.status, "active"));
+		.where(
+			exactLayout && !options.incremental
+				? or(
+						eq(modelProviderMapping.status, "active"),
+						inArray(
+							modelProviderMapping.id,
+							database
+								.selectDistinct({
+									id: modelProviderMappingHistory.modelProviderMappingId,
+								})
+								.from(modelProviderMappingHistory)
+								.where(
+									eq(
+										modelProviderMappingHistory.minuteTimestamp,
+										roundedTargetMinute,
+									),
+								),
+						),
+					)
+				: eq(modelProviderMapping.status, "active"),
+		);
 
 	// Create a map of active mappings that had logs
 	const activeMappingsMap = new Map<string, MappingMinuteStats>();
@@ -1190,10 +1219,6 @@ async function calculateHistoryForMinute(
 		}
 	}
 
-	// From the cutover on, each log lands on exactly one mapping: the regional
-	// one when it names a region, the region-less root otherwise.
-	const cutover = await getMappingHistoryCutover();
-	const exactLayout = cutover !== null && roundedTargetMinute >= cutover;
 	if (!exactLayout) {
 		mergeRegionalStatsIntoRoots(allMappings, activeMappingsMap);
 	}
@@ -1632,7 +1657,9 @@ export async function backfillHistoryIfNeeded(maxBuckets = 1440) {
  * writes there gets an exact-layout marker stamped with the start of the
  * write, so a minute whose progress is newer than its marker (or has none) was
  * also written by an older worker since; rebuilding it is safe either way. Hours holding a repaired minute are reopened and re-rolled
- * by the hourly backfill. Minutes past log retention can no longer be rebuilt.
+ * by the hourly backfill. Only whole hours inside log retention are rebuilt:
+ * older minutes, and those of the hour that straddles the retention edge, are
+ * left as written.
  * Returns how many minutes it repaired, at most `maxBuckets`.
  */
 export async function repairLegacyMinutesAfterCutover(maxBuckets: number) {
@@ -1640,9 +1667,10 @@ export async function repairLegacyMinutesAfterCutover(maxBuckets: number) {
 	if (!cutover) {
 		return 0;
 	}
+	// Whole hours only: rebuilding a minute reopens its hour, and an hour whose
+	// first minutes are already pruned would be re-rolled from the rest.
 	const retained =
-		Math.ceil(getLogRetentionCutoff().getTime() / ONE_MINUTE_MS) *
-		ONE_MINUTE_MS;
+		Math.ceil(getLogRetentionCutoff().getTime() / ONE_HOUR_MS) * ONE_HOUR_MS;
 	const from = new Date(Math.max(cutover.getTime(), retained));
 	await db
 		.delete(aggregationProgress)
