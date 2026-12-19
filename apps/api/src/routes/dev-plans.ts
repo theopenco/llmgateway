@@ -130,6 +130,10 @@ export const devPlans = new OpenAPIHono<ServerTypes>();
 // lease this old cannot still have an upgrade charge in flight.
 const STALE_TIER_CHANGE_CLAIM_MS = 15 * 60 * 1000;
 
+// How long a top-up's velocity gate marker stays "pending"; the gate itself
+// takes well under this, and "passed" then extends it to the reservation TTL.
+const DEVPASS_GATE_PENDING_TTL_SECONDS = 30;
+
 // Plan charges that prove the org was (or still is) a paying DevPass
 // subscriber, used to keep the billing page reachable after a plan ends.
 const DEV_PLAN_INVOICE_TYPES = [
@@ -4434,7 +4438,8 @@ devPlans.openapi(topUpCredits, async (c) => {
 	// and "passed" once it reserved, and only a passed marker lets a retry skip
 	// the gate (the original attempt's reservation still covers the amount).
 	// A rejected attempt clears its marker, and on a later failure the marker
-	// is cleared with the reservation, so a fresh retry re-gates.
+	// is cleared with the reservation, so a fresh retry re-gates. A short
+	// pending TTL frees the purchaseId if this request dies mid-gate.
 	const gateMarkerKey = devPassTopUpGateKey(personalOrg.id, purchaseId);
 	let firstGateAttempt = true;
 	try {
@@ -4443,7 +4448,7 @@ devPlans.openapi(topUpCredits, async (c) => {
 				gateMarkerKey,
 				"pending",
 				"EX",
-				TOPUP_VELOCITY_RESERVATION_TTL_SECONDS,
+				DEVPASS_GATE_PENDING_TTL_SECONDS,
 				"NX",
 			)) === "OK";
 	} catch {
