@@ -224,6 +224,7 @@ interface DashScopeTtsResponse {
 	};
 	message?: string;
 	code?: string;
+	usage?: { characters?: number };
 }
 
 async function downloadDashScopeAudio(
@@ -2071,7 +2072,8 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// Alibaba (DashScope): the non-streaming TTS response carries a
 			// short-lived URL to the synthesized WAV file, which the gateway
 			// downloads and returns as binary. Billed by input characters like the
-			// other character-priced TTS models.
+			// other character-priced TTS models, using DashScope's reported count:
+			// it counts each CJK character as two and excludes SSML tags.
 			if (dashScope) {
 				const {
 					out,
@@ -2177,7 +2179,13 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					);
 				}
 
-				const characters = request.input.length;
+				const reportedCharacters = dashScopeJson.usage?.characters;
+				const characters =
+					typeof reportedCharacters === "number" &&
+					Number.isInteger(reportedCharacters) &&
+					reportedCharacters >= 0
+						? reportedCharacters
+						: request.input.length;
 				const inputCostDecimal = new Decimal(characters).mul(
 					mapping.inputCharacterPrice ?? "0",
 				);
