@@ -70,6 +70,8 @@ Keep scratch files (PR bodies, logs, reports) under the worktree's `.context/` a
 
 Production domain mapping (counterintuitive): `api.llmgateway.io` serves `apps/gateway`, and `internal.llmgateway.io` serves `apps/api`. Production runs entirely on GCP; see the `infrastructure` skill.
 
+**Credit settlement** bills each log once: the transaction that inserts its `log_settlement` row applies its charges. Logs reach it from the `processed_at IS NULL` scan or, with `BILLING_QUEUE_ENABLED=true`, from the Redis billing queue (`apps/worker/src/services/billing-queue.ts`), whose rows carry the `BILLING_QUEUED_AT` sentinel instead of a NULL `processed_at`.
+
 **Worker jobs** (`apps/worker/src/worker.ts`): each periodic job runs in a `while (!isStopRequested())` loop (SIGTERM graceful shutdown) and calls `acquireLock(<key>)` (TTL `LOCK_DURATION_MINUTES` = 5) first, returning when it is false so replicas never double-bill or double-email. Passes that can outlast the TTL use `acquireLease`, then `touchLease(id)` (throw when it returns false) and `releaseLease(id)`; see `processDataStreams`. Isolate per-item failures with try/catch and `logger.error`. Put heavy logic in `apps/worker/src/services/<name>.ts` with a sibling `.spec.ts`; take the lock in `worker.ts` or inject `acquireLock` as a dependency.
 
 Stack: Hono, PostgreSQL with Drizzle ORM, Redis, Better Auth (with passkeys), Zod, Next.js 16.5 App Router with TanStack Query, Radix UI and Tailwind, Turbo with pnpm workspaces, Vitest, ESLint, Prettier.
