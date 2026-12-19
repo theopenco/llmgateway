@@ -28,6 +28,17 @@ vi.mock("./routes/payments.js", async (importOriginal) => {
 	return { ...original, getStripe: () => stripeMock };
 });
 
+// Importing the app loads payments.js through other module paths that the
+// mock above does not reliably intercept; mocking the `stripe` package hands
+// every real getStripe() this client too.
+vi.mock("stripe", () => ({
+	default: function MockStripe() {
+		return stripeMock;
+	},
+}));
+process.env.STRIPE_SECRET_KEY ||= "sk_test_mock";
+process.env.STRIPE_SECRET_KEY_TEST ||= "sk_test_mock";
+
 vi.mock("./posthog.js", () => ({
 	posthog: { capture: vi.fn(), groupIdentify: vi.fn() },
 }));
