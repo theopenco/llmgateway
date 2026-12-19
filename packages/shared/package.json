@@ -140,6 +140,11 @@
 			"import": "./dist/api-key-hash.js",
 			"default": "./dist/api-key-hash.js"
 		},
+		"./parse-env-list": {
+			"types": "./dist/parse-env-list.d.ts",
+			"import": "./dist/parse-env-list.js",
+			"default": "./dist/parse-env-list.js"
+		},
 		"./provider-issue-alerts": {
 			"types": "./dist/provider-issue-alerts.d.ts",
 			"import": "./dist/provider-issue-alerts.js",
