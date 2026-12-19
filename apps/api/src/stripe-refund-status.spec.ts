@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { db, tables } from "@llmgateway/db";
+import { db, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 import {
 	handleChargeRefunded,
 	handleChargeRefundUpdated,
+	handleEndUserTopUpSucceeded,
 	stripeRoutes,
 } from "./stripe.js";
 import { deleteAll } from "./testing.js";
@@ -287,7 +288,7 @@ describe("credit top-up refund status", () => {
 		);
 	});
 
-	test("a failed end-user wallet refund raises an alert", async () => {
+	test("a failed wallet refund booked before clawback amounts were stored raises an alert", async () => {
 		const errorSpy = vi.spyOn(logger, "error");
 		await db.insert(tables.project).values({
 			id: "refund-status-project",
@@ -324,7 +325,7 @@ describe("credit top-up refund status", () => {
 		await handleChargeRefundUpdated(refundUpdated("failed", "declined"));
 
 		expect(errorSpy).toHaveBeenCalledWith(
-			expect.stringContaining("End-user wallet refund failed"),
+			expect.stringContaining("predates stored clawback amounts"),
 			expect.objectContaining({ walletId: "refund-status-wallet" }),
 		);
 	});
@@ -359,6 +360,182 @@ describe("credit top-up refund status", () => {
 			expect(await refundRows()).toHaveLength(0);
 		},
 	);
+
+	describe("end-user wallet refunds", () => {
+		const WALLET_PI = "pi_wallet_refund";
+
+		function walletChargeRefunded(): Stripe.ChargeRefundedEvent {
+			return {
+				id: "evt_wallet_refunded",
+				type: "charge.refunded",
+				data: {
+					object: {
+						id: "ch_wallet_refund",
+						payment_intent: WALLET_PI,
+						amount: 1200,
+						amount_refunded: 1200,
+						currency: "usd",
+					},
+				},
+			} as unknown as Stripe.ChargeRefundedEvent;
+		}
+
+		function walletRefundList(status: Stripe.Refund["status"]) {
+			return {
+				data: [{ id: REFUND_ID, amount: 1200, currency: "usd", status }],
+				has_more: false,
+			};
+		}
+
+		// Top up $10 (+$2 margin, +$5 developer-funded bonus), then spend $3 of
+		// the $15, so the refund's reversal is clamped.
+		async function seedWalletTopUp(mode: "live" | "test") {
+			await db.insert(tables.project).values({
+				id: "refund-status-project",
+				name: "Wallet Project",
+				organizationId: ORG_ID,
+				endUserEnabled: true,
+				endUserTopUpBonusPercent: "50",
+			});
+			await db.insert(tables.endCustomer).values({
+				id: "refund-status-customer",
+				organizationId: ORG_ID,
+				projectId: "refund-status-project",
+				externalId: "ext-refund",
+				mode,
+			});
+			await db.insert(tables.wallet).values({
+				id: "refund-status-wallet",
+				endCustomerId: "refund-status-customer",
+				projectId: "refund-status-project",
+				organizationId: ORG_ID,
+				mode,
+				balance: "0",
+			});
+			await handleEndUserTopUpSucceeded(
+				{
+					id: WALLET_PI,
+					amount: 1200,
+					metadata: {
+						kind: "end_user_topup",
+						walletId: "refund-status-wallet",
+						netCredited: "10",
+						developerMargin: "2",
+						bonusCredited: "5",
+					},
+				} as unknown as Stripe.PaymentIntent,
+				mode,
+			);
+			await db
+				.update(tables.wallet)
+				.set({ balance: sql`${tables.wallet.balance} - 3` });
+		}
+
+		// Every balance and ledger total the refund and its undo touch.
+		async function snapshot() {
+			const [wallet] = await db.select().from(tables.wallet);
+			const owner = await org();
+			const rows = await db.query.transaction.findMany({
+				where: { organizationId: { eq: ORG_ID } },
+			});
+			const total = (type: string) =>
+				rows
+					.filter((t) => t.type === type && t.status === "completed")
+					.reduce((sum, t) => sum + Number(t.amount), 0)
+					.toFixed(6);
+			return {
+				wallet: Number(wallet.balance),
+				credits: Number(owner?.credits),
+				margin: Number(owner?.endUserMarginBalance),
+				topups: total("end_user_topup"),
+				marginRefunds: total("end_user_refund"),
+				bonuses: total("end_user_bonus"),
+			};
+		}
+
+		test.each(["live", "test"] as const)(
+			"a failed %s wallet refund is undone exactly once",
+			async (mode) => {
+				await seedWalletTopUp(mode);
+				const before = await snapshot();
+				const endUserOnly = mode === "test";
+				stripeMock.refunds.list.mockResolvedValue(
+					walletRefundList("succeeded"),
+				);
+
+				await handleChargeRefunded(walletChargeRefunded(), { endUserOnly });
+				const [reversal] = await db.query.walletLedger.findMany({
+					where: { type: { eq: "reversal" } },
+				});
+				// Live: $12 left, all $10 paid plus $2 of the $5 bonus. Sandbox
+				// top-ups get no bonus, so $7 is left.
+				expect(Number(reversal?.amount)).toBe(endUserOnly ? -7 : -12);
+				expect(Number(reversal?.bonusClawback)).toBe(endUserOnly ? 0 : 2);
+				expect(Number(reversal?.marginClawback)).toBe(endUserOnly ? 0 : 2);
+				expect(await snapshot()).not.toEqual(before);
+
+				await Promise.all(
+					(["charge.refund.updated", "refund.failed"] as const).map((type) =>
+						handleChargeRefundUpdated(
+							refundUpdated("failed", "declined", type),
+							{ endUserOnly },
+						),
+					),
+				);
+				await handleChargeRefundUpdated(
+					refundUpdated("failed", "declined", "refund.updated"),
+					{ endUserOnly },
+				);
+
+				expect(await snapshot()).toEqual(before);
+				const adjustments = await db.query.walletLedger.findMany({
+					where: { type: { eq: "adjustment" } },
+				});
+				expect(adjustments).toHaveLength(1);
+			},
+		);
+
+		test("a live refund.failed never undoes a sandbox wallet reversal", async () => {
+			await seedWalletTopUp("test");
+			stripeMock.refunds.list.mockResolvedValue(walletRefundList("succeeded"));
+			await handleChargeRefunded(walletChargeRefunded(), { endUserOnly: true });
+			const reversed = await snapshot();
+
+			await handleChargeRefundUpdated(refundUpdated("failed", "declined"));
+
+			expect(await snapshot()).toEqual(reversed);
+		});
+
+		test("a wallet refund that fails while it is being reversed is undone", async () => {
+			await seedWalletTopUp("live");
+			const before = await snapshot();
+			// Succeeded when the handler reads the refunds; failed by the time the
+			// reversal is committed, after refund.failed found nothing to undo.
+			stripeMock.refunds.list
+				.mockResolvedValueOnce(walletRefundList("succeeded"))
+				.mockResolvedValueOnce(walletRefundList("failed"));
+			await handleChargeRefundUpdated(
+				refundUpdated("failed", "declined", "refund.failed"),
+			);
+
+			await handleChargeRefunded(walletChargeRefunded());
+
+			expect(await snapshot()).toEqual(before);
+		});
+
+		test("a wallet refund failed by a dispute stays reversed", async () => {
+			await seedWalletTopUp("live");
+			stripeMock.refunds.list.mockResolvedValue(walletRefundList("succeeded"));
+			await handleChargeRefunded(walletChargeRefunded());
+			const reversed = await snapshot();
+
+			await handleChargeRefundUpdated(
+				refundUpdated("failed", "charge_for_pending_refund_disputed"),
+			);
+
+			expect(await snapshot()).toEqual(reversed);
+		});
+	});
 
 	describe("webhook routing", () => {
 		const header = `t=1,v1=${"a".repeat(64)}`;

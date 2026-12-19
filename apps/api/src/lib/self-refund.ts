@@ -6,7 +6,7 @@ import { getStripe } from "@/routes/payments.js";
 import { getPaymentIntentFromInvoicePayments } from "@/stripe.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { db, tables } from "@llmgateway/db";
+import { and, db, eq, tables } from "@llmgateway/db";
 import {
 	DEV_PLAN_RESET_PASS_PRICES,
 	isRefundFeedbackComplete,
@@ -313,7 +313,12 @@ function checkResetPassEligibility(
 
 	const refundedIds = new Set(
 		transactions
-			.filter((t) => t.type === "credit_refund" && t.relatedTransactionId)
+			.filter(
+				(t) =>
+					t.type === "credit_refund" &&
+					t.status !== "failed" &&
+					t.relatedTransactionId,
+			)
 			.map((t) => t.relatedTransactionId),
 	);
 	const tierPrice = dec(DEV_PLAN_RESET_PASS_PRICES[tier]);
@@ -363,10 +368,13 @@ export function computeSelfRefundEligibility({
 	) {
 		return ineligible("unsupported_type");
 	}
+	// A refund that failed in Stripe returned nothing, so it can be retried.
 	if (
 		transactions.some(
 			(t) =>
-				t.type === "credit_refund" && t.relatedTransactionId === transaction.id,
+				t.type === "credit_refund" &&
+				t.status !== "failed" &&
+				t.relatedTransactionId === transaction.id,
 		)
 	) {
 		return ineligible("already_refunded");
@@ -475,13 +483,23 @@ export async function executeSelfRefund({
 	}
 
 	// The idempotency key makes double-clicks and races return the same refund
-	// instead of issuing a second one.
+	// instead of issuing a second one. The failure count gives a retry after a
+	// failed refund its own key, so Stripe doesn't replay the failed one.
+	const failedRefunds = await db.$count(
+		tables.transaction,
+		and(
+			eq(tables.transaction.relatedTransactionId, transaction.id),
+			eq(tables.transaction.status, "failed"),
+		),
+	);
 	const refund = await stripe.refunds.create(
 		{
 			payment_intent: paymentIntentId,
 			reason: "requested_by_customer",
 		},
-		{ idempotencyKey: `self-refund-${transaction.id}` },
+		{
+			idempotencyKey: `self-refund-${transaction.id}${failedRefunds > 0 ? `-f${failedRefunds}` : ""}`,
+		},
 	);
 
 	await logAuditEvent({

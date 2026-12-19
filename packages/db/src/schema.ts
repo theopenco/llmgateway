@@ -2068,6 +2068,11 @@ export const walletLedger = snakeCase.table(
 		// The Stripe refund a `reversal` row books. Null on reversals written
 		// before partial refunds were supported, which reversed the whole top-up.
 		stripeRefundId: text(),
+		// On a `reversal` row: the developer margin and the bonus this refund
+		// actually took back (after clamping), so a refund that fails later can
+		// return exactly those amounts. Null on reversals written before.
+		marginClawback: decimal(),
+		bonusClawback: decimal(),
 		gatewayLogId: text(),
 		description: text(),
 	},

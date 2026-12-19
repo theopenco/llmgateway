@@ -1,1 +1,0 @@
-ALTER TABLE "transaction" ADD COLUMN "referral_clawback" numeric;

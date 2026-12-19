@@ -839,6 +839,35 @@ describe("self-refund endpoints", () => {
 		await deleteAll();
 	});
 
+	test("a top-up whose earlier refund failed can be refunded again", async () => {
+		await seedOrg({ credits: "100" });
+		const tx = await seedTransaction();
+		await seedTransaction({
+			type: "credit_refund",
+			amount: "100",
+			creditAmount: "-100",
+			status: "failed",
+			stripeRefundId: "re_test_failed",
+			relatedTransactionId: tx.id,
+		});
+
+		const response = await app.request(
+			`/orgs/${ORG_ID}/transactions/${tx.id}/refund`,
+			{
+				method: "POST",
+				headers: { Cookie: token, "Content-Type": "application/json" },
+				body: JSON.stringify({ reason: "too_expensive", comments: "retry" }),
+			},
+		);
+
+		expect(response.status).toBe(200);
+		// Its own key, so Stripe doesn't replay the failed refund.
+		expect(stripeMock.refunds.create).toHaveBeenCalledWith(
+			{ payment_intent: "pi_test_1", reason: "requested_by_customer" },
+			{ idempotencyKey: `self-refund-${tx.id}-f1` },
+		);
+	});
+
 	test("refunds an eligible credit top-up without touching subscriptions", async () => {
 		await seedOrg({ credits: "100" });
 		const tx = await seedTransaction();

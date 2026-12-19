@@ -3031,16 +3031,21 @@ export async function handleEndUserTopUpRefunded(
 	};
 	try {
 		reversal = await db.transaction(async (tx) => {
-			// When restoring org credits for a bonus claw-back, lock the org row
-			// before the wallet to match the worker's org→wallet lock order and the
-			// top-up path above, avoiding a deadlock with a concurrent usage-debit.
-			if (bonusShare.gt(0)) {
-				await tx
-					.select({ id: tables.organization.id })
+			// When restoring org credits for a bonus claw-back or taking back
+			// margin, lock the org row before the wallet to match the worker's
+			// org→wallet lock order and the top-up path above, avoiding a deadlock
+			// with a concurrent usage-debit.
+			let marginBalance = new Decimal(0);
+			if (bonusShare.gt(0) || marginShare.gt(0)) {
+				const [lockedOrg] = await tx
+					.select({
+						endUserMarginBalance: tables.organization.endUserMarginBalance,
+					})
 					.from(tables.organization)
 					.where(eq(tables.organization.id, topUp.organizationId))
 					.for("update")
 					.limit(1);
+				marginBalance = new Decimal(lockedOrg?.endUserMarginBalance ?? 0);
 			}
 
 			const [wallet] = await tx
@@ -3085,6 +3090,11 @@ export async function handleEndUserTopUpRefunded(
 				currentBalance.minus(topupReversed),
 			);
 			const amount = topupReversed.plus(bonusReversed);
+			// The margin balance never goes below zero, so this is what is taken.
+			const marginTaken = Decimal.min(
+				marginShare,
+				Decimal.max(marginBalance, 0),
+			);
 
 			const [updated] = await tx
 				.update(tables.wallet)
@@ -3114,6 +3124,8 @@ export async function handleEndUserTopUpRefunded(
 					platformFee: platformFeeShare.toString(),
 					developerMargin: marginShare.toString(),
 					netCredited: creditedShare.toString(),
+					marginClawback: marginTaken.toString(),
+					bonusClawback: bonusReversed.toString(),
 					description: bonusReversed.gt(0)
 						? `${description} (incl. bonus claw-back)`
 						: description,
@@ -3139,7 +3151,7 @@ export async function handleEndUserTopUpRefunded(
 				await tx
 					.update(tables.organization)
 					.set({
-						endUserMarginBalance: sql`GREATEST(${tables.organization.endUserMarginBalance} - ${marginShare.toString()}::numeric, 0)`,
+						endUserMarginBalance: sql`${tables.organization.endUserMarginBalance} - ${marginTaken.toString()}::numeric`,
 					})
 					.where(eq(tables.organization.id, topUp.organizationId));
 
@@ -3998,6 +4010,29 @@ export async function handleChargeRefunded(
 			});
 			previouslyRefunded = previouslyRefunded.plus(amount);
 		}
+		// A refund can fail between the list read and its reversal. If its
+		// refund.failed event was handled before the reversal existed, nothing
+		// else undoes it, so check the live status once the reversals are written.
+		let liveRefunds: Stripe.Refund[] | undefined;
+		try {
+			liveRefunds = await listChargeRefunds(charge.id, eventMode);
+		} catch (error) {
+			logger.error(
+				`Could not re-check refunds on charge ${charge.id} after reversing them`,
+				error as Error,
+			);
+		}
+		const bookedIds = new Set(activeRefunds.map((refund) => refund.id));
+		for (const current of liveRefunds ?? []) {
+			if (
+				bookedIds.has(current.id) &&
+				(current.status === "failed" || current.status === "canceled")
+			) {
+				await reverseFailedRefund(current, {
+					endUserOnly: eventMode === "test",
+				});
+			}
+		}
 		return;
 	}
 
@@ -4540,12 +4575,166 @@ export async function handleChargeRefundUpdated(
 	await reverseFailedRefund(refund, options);
 }
 
+/**
+ * Undo an end-user wallet reversal whose refund failed: credit the wallet back,
+ * re-book the top-up revenue, return the margin and move the bonus back, each
+ * by the exact amount the reversal recorded. Runs once per refund: an
+ * `adjustment` row with the refund id is written under the wallet lock.
+ */
+async function undoWalletReversal(
+	reversal: typeof tables.walletLedger.$inferSelect,
+	refund: Stripe.Refund,
+) {
+	const details = {
+		refundId: refund.id,
+		refundStatus: refund.status,
+		failureReason: refund.failure_reason,
+		walletId: reversal.walletId,
+		reversalId: reversal.id,
+		organizationId: reversal.organizationId,
+	};
+	// The dispute decides where the money goes; leave it for a person.
+	if (refund.failure_reason === "charge_for_pending_refund_disputed") {
+		logger.error(
+			"Wallet refund failed because the charge is disputed; left booked, settle it against the dispute outcome",
+			details,
+		);
+		return;
+	}
+	// Reversals written before the clawback amounts were stored can't be
+	// undone exactly.
+	if (reversal.marginClawback === null || reversal.bonusClawback === null) {
+		logger.error(
+			"Wallet refund failed in Stripe; its reversal predates stored clawback amounts, adjust the wallet manually",
+			details,
+		);
+		return;
+	}
+
+	const walletCredit = new Decimal(reversal.amount).neg();
+	const grossShare = new Decimal(reversal.grossPaid ?? 0);
+	const creditedShare = new Decimal(reversal.netCredited ?? 0);
+	const marginShare = new Decimal(reversal.developerMargin ?? 0);
+	const marginTaken = new Decimal(reversal.marginClawback);
+	const bonusTaken = new Decimal(reversal.bonusClawback);
+	const paymentIntentId = reversal.stripePaymentIntentId;
+
+	const undone = await db.transaction(async (tx) => {
+		// Org before wallet, the same lock order as the refund and usage paths.
+		await tx
+			.select({ id: tables.organization.id })
+			.from(tables.organization)
+			.where(eq(tables.organization.id, reversal.organizationId))
+			.for("update")
+			.limit(1);
+		const [wallet] = await tx
+			.select()
+			.from(tables.wallet)
+			.where(eq(tables.wallet.id, reversal.walletId))
+			.for("update")
+			.limit(1);
+		if (!wallet) {
+			return false;
+		}
+		const [alreadyUndone] = await tx
+			.select({ id: tables.walletLedger.id })
+			.from(tables.walletLedger)
+			.where(
+				and(
+					eq(tables.walletLedger.stripeRefundId, refund.id),
+					eq(tables.walletLedger.type, "adjustment"),
+				),
+			)
+			.limit(1);
+		if (alreadyUndone) {
+			return false;
+		}
+
+		const [updated] = await tx
+			.update(tables.wallet)
+			.set({
+				balance: sql`${tables.wallet.balance} + ${walletCredit.toString()}::numeric`,
+			})
+			.where(eq(tables.wallet.id, reversal.walletId))
+			.returning();
+		await tx.insert(tables.walletLedger).values({
+			walletId: reversal.walletId,
+			endCustomerId: reversal.endCustomerId,
+			organizationId: reversal.organizationId,
+			type: "adjustment",
+			amount: walletCredit.toString(),
+			balanceAfter: updated.balance,
+			stripePaymentIntentId: paymentIntentId,
+			stripeRefundId: refund.id,
+			description: "End-user top-up refund failed; reversal undone",
+		});
+
+		// Mirror each row the refund wrote, with the opposite sign.
+		if (wallet.mode !== "test" && (creditedShare.gt(0) || grossShare.gt(0))) {
+			await tx.insert(tables.transaction).values({
+				organizationId: reversal.organizationId,
+				type: "end_user_topup",
+				amount: grossShare.toString(),
+				creditAmount: creditedShare.toString(),
+				status: "completed",
+				stripePaymentIntentId: paymentIntentId,
+				description: `End-user top-up refund failed; revenue reversal undone (wallet ${reversal.walletId})`,
+			});
+		}
+		if (marginShare.gt(0)) {
+			await tx
+				.update(tables.organization)
+				.set({
+					endUserMarginBalance: sql`${tables.organization.endUserMarginBalance} + ${marginTaken.toString()}::numeric`,
+				})
+				.where(eq(tables.organization.id, reversal.organizationId));
+			await tx.insert(tables.transaction).values({
+				organizationId: reversal.organizationId,
+				type: "end_user_refund",
+				amount: marginShare.neg().toString(),
+				creditAmount: marginShare.neg().toString(),
+				status: "completed",
+				stripePaymentIntentId: paymentIntentId,
+				description: `End-user top-up refund failed; margin claw-back undone (wallet ${reversal.walletId})`,
+			});
+		}
+		if (bonusTaken.gt(0)) {
+			await tx
+				.update(tables.organization)
+				.set({
+					credits: sql`${tables.organization.credits} - ${bonusTaken.toString()}::numeric`,
+				})
+				.where(eq(tables.organization.id, reversal.organizationId));
+			await tx.insert(tables.transaction).values({
+				organizationId: reversal.organizationId,
+				type: "end_user_bonus",
+				amount: bonusTaken.neg().toString(),
+				creditAmount: bonusTaken.neg().toString(),
+				status: "completed",
+				stripePaymentIntentId: paymentIntentId,
+				description: `End-user top-up refund failed; bonus claw-back undone (wallet ${reversal.walletId})`,
+			});
+		}
+		return true;
+	});
+	if (!undone) {
+		return;
+	}
+	if (bonusTaken.gt(0)) {
+		void publishCreditChanges([reversal.organizationId]);
+	}
+	logger.warn("Wallet refund failed in Stripe; reversal undone", {
+		...details,
+		walletCredit: walletCredit.toString(),
+		marginRestored: marginTaken.toString(),
+		bonusReturned: bonusTaken.toString(),
+	});
+}
+
 async function reverseFailedRefund(
 	refund: Stripe.Refund,
 	options: { endUserOnly?: boolean } = {},
 ) {
-	// An end-user wallet reversal is clamped to the balance and margin left at
-	// the time, so it cannot be undone exactly from the ledger. Flag it.
 	const walletReversal = await db.query.walletLedger.findFirst({
 		where: { stripeRefundId: { eq: refund.id }, type: { eq: "reversal" } },
 	});
@@ -4554,18 +4743,9 @@ async function reverseFailedRefund(
 			where: { id: { eq: walletReversal.walletId } },
 			columns: { mode: true },
 		});
+		// Sandbox refunds may only touch sandbox wallets, and live ones live.
 		if (wallet?.mode === (options.endUserOnly ? "test" : "live")) {
-			logger.error(
-				"End-user wallet refund failed in Stripe; its wallet reversal was not undone, adjust the wallet manually",
-				{
-					refundId: refund.id,
-					refundStatus: refund.status,
-					failureReason: refund.failure_reason,
-					walletId: walletReversal.walletId,
-					reversalId: walletReversal.id,
-					organizationId: walletReversal.organizationId,
-				},
-			);
+			await undoWalletReversal(walletReversal, refund);
 		}
 		return;
 	}
