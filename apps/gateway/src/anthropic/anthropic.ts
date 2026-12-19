@@ -283,6 +283,9 @@ const anthropicRequestSchema = z.object({
 		description: "Sampling temperature between 0 and 1",
 		example: 0.7,
 	}),
+	top_p: z.number().min(0).max(1).optional().openapi({
+		description: "Nucleus sampling threshold between 0 and 1",
+	}),
 	stop_sequences: z.array(z.string()).optional().openapi({
 		description: "Custom text sequences that stop generation",
 	}),
@@ -1298,6 +1301,7 @@ anthropic.openapi(messages, async (c) => {
 		messages: openaiMessages,
 		max_tokens: anthropicRequest.max_tokens,
 		temperature: anthropicRequest.temperature,
+		top_p: anthropicRequest.top_p,
 		stream: anthropicRequest.stream,
 	};
 
