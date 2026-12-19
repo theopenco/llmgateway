@@ -666,7 +666,7 @@ describe("stats-calculator", () => {
 			expect(modelRecord?.timeToFirstTokenCount).toBe(1);
 		});
 
-		it("pairs timing and token samples before rolling up regions and hours", async () => {
+		it("pairs timing and token samples per mapping and across hours", async () => {
 			await db.insert(modelProviderMapping).values({
 				id: "regional",
 				modelId: "gpt-4",
@@ -732,40 +732,52 @@ describe("stats-calculator", () => {
 				expect(
 					rows.find((row) => row.modelProviderMappingId === "mapping-1"),
 				).toMatchObject({
-					logsCount: 15,
-					totalDuration: 16500,
-					performanceRequestCount: 10,
+					logsCount: 14,
+					totalDuration: 15500,
+					performanceRequestCount: 9,
 					performanceGatewayErrors: 1,
 					performanceUpstreamErrors: 1,
-					effectiveTtftMs: 750,
-					effectiveTtftCount: 4,
-					responseDurationMs: 7000,
-					responseCount: 6,
-					throughputDurationMs: 6000,
-					throughputOutputTokens: 72,
+					effectiveTtftMs: 700,
+					effectiveTtftCount: 3,
+					responseDurationMs: 6000,
+					responseCount: 5,
+					throughputDurationMs: 5000,
+					throughputOutputTokens: 60,
 				});
+				// The regional sample is stored on its own mapping only.
 				expect(
 					rows.find((row) => row.modelProviderMappingId === "regional"),
-				).toMatchObject({ effectiveTtftMs: 50, effectiveTtftCount: 1 });
+				).toMatchObject({
+					logsCount: 1,
+					totalDuration: 1000,
+					performanceRequestCount: 1,
+					effectiveTtftMs: 50,
+					effectiveTtftCount: 1,
+					responseDurationMs: 1000,
+					responseCount: 1,
+					throughputDurationMs: 1000,
+					throughputOutputTokens: 12,
+				});
 			}
 			await db
 				.update(log)
 				.set({ streamed: false })
 				.where(eq(log.requestId, "request-1"));
 			await refresh();
-			const [root] = await db
+			const [regional] = await db
 				.select()
 				.from(modelProviderMappingHistoryHourly)
 				.where(
 					eq(
 						modelProviderMappingHistoryHourly.modelProviderMappingId,
-						"mapping-1",
+						"regional",
 					),
 				);
-			expect(root).toMatchObject({
+			expect(regional).toMatchObject({
 				hourTimestamp: new Date("2024-01-01T12:00:00Z"),
-				effectiveTtftMs: 700,
-				effectiveTtftCount: 3,
+				logsCount: 1,
+				effectiveTtftMs: 0,
+				effectiveTtftCount: 0,
 			});
 		});
 
@@ -892,11 +904,8 @@ describe("stats-calculator", () => {
 					record.usedMode === "api-keys",
 			);
 
-			expect(aggregateHistory).toBeTruthy();
-			expect(aggregateHistory?.logsCount).toBe(2);
-			expect(aggregateHistory?.totalInputTokens).toBe(220);
-			expect(aggregateHistory?.totalOutputTokens).toBe(170);
-			expect(aggregateHistory?.totalCost).toBeCloseTo(0.33);
+			// Every request named a region, so the root mapping has no row.
+			expect(aggregateHistory).toBeUndefined();
 
 			expect(singaporeHistory).toBeTruthy();
 			expect(singaporeHistory?.logsCount).toBe(1);
@@ -909,6 +918,93 @@ describe("stats-calculator", () => {
 			expect(beijingHistory?.totalInputTokens).toBe(120);
 			expect(beijingHistory?.totalOutputTokens).toBe(90);
 			expect(beijingHistory?.totalCost).toBeCloseTo(0.21);
+		});
+
+		it("counts each request toward exactly one of a base and a regional mapping", async () => {
+			const minute = new Date("2024-01-01T12:29:00.000Z");
+			await db.insert(provider).values({
+				id: "alibaba",
+				name: "Alibaba",
+				description: "Alibaba provider",
+				cancellation: false,
+				color: "#ff6a00",
+				website: "https://www.alibabacloud.com",
+				status: "active",
+			});
+			await db.insert(model).values({
+				id: "qwen3-vl-plus",
+				name: "Qwen3 VL Plus",
+				family: "qwen",
+				status: "active",
+			});
+			await db.insert(modelProviderMapping).values([
+				{
+					id: "mapping-qwen-base",
+					modelId: "qwen3-vl-plus",
+					providerId: "alibaba",
+					externalId: "qwen3-vl-plus",
+					status: "active",
+				},
+				{
+					id: "mapping-qwen-beijing",
+					modelId: "qwen3-vl-plus",
+					providerId: "alibaba",
+					externalId: "qwen3-vl-plus:cn-beijing",
+					region: "cn-beijing",
+					status: "active",
+				},
+			]);
+			const requests = [
+				{ usedModel: "alibaba/qwen3-vl-plus", hasError: false },
+				{ usedModel: "alibaba/qwen3-vl-plus", hasError: true },
+				{ usedModel: "alibaba/qwen3-vl-plus:cn-beijing", hasError: false },
+				{ usedModel: "alibaba/qwen3-vl-plus:cn-beijing", hasError: true },
+				{ usedModel: "alibaba/qwen3-vl-plus:cn-beijing", hasError: true },
+			];
+			await db.insert(log).values(
+				requests.map(({ usedModel, hasError }, i) => ({
+					id: `log-qwen-${i}`,
+					requestId: `req-qwen-${i}`,
+					organizationId: "org-1",
+					projectId: "proj-1",
+					apiKeyId: "key-1",
+					duration: 1000,
+					requestedModel: "qwen3-vl-plus",
+					usedModel,
+					usedProvider: "alibaba",
+					responseSize: 10,
+					hasError,
+					unifiedFinishReason: hasError ? "upstream_error" : "completed",
+					mode: "credits" as const,
+					usedMode: "credits" as const,
+					createdAt: new Date(new Date(minute).setUTCSeconds(i + 1)),
+				})),
+			);
+
+			await calculateMinutelyHistory();
+			await calculateHourlyHistory();
+
+			for (const table of [
+				modelProviderMappingHistory,
+				modelProviderMappingHistoryHourly,
+			]) {
+				const rows = (await db.select().from(table)).filter(
+					(row) => row.modelId === "qwen3-vl-plus",
+				);
+				const byMapping = (id: string) =>
+					rows.find((row) => row.modelProviderMappingId === id);
+				expect(byMapping("mapping-qwen-base")).toMatchObject({
+					logsCount: 2,
+					errorsCount: 1,
+				});
+				expect(byMapping("mapping-qwen-beijing")).toMatchObject({
+					logsCount: 3,
+					errorsCount: 2,
+				});
+				// Summing a provider's rows must reproduce the log table.
+				expect(rows.reduce((sum, row) => sum + row.logsCount, 0)).toBe(5);
+				expect(rows.reduce((sum, row) => sum + row.errorsCount, 0)).toBe(3);
+			}
 		});
 
 		it("should exclude same-provider recovered retries from health stats", async () => {
@@ -1174,8 +1270,7 @@ describe("stats-calculator", () => {
 					record.usedMode === "api-keys",
 			);
 
-			expect(aggregateHistory?.logsCount).toBe(2);
-			expect(aggregateHistory?.errorsCount).toBe(1);
+			expect(aggregateHistory).toBeUndefined();
 			expect(singaporeHistory?.logsCount).toBe(1);
 			expect(singaporeHistory?.errorsCount).toBe(1);
 			expect(beijingHistory?.logsCount).toBe(1);

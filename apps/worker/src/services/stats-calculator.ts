@@ -240,112 +240,6 @@ interface MappingMinuteStats extends Record<
 	serviceTierUnconfirmedCount: number;
 }
 
-function createEmptyMappingMinuteStats(
-	modelId: string,
-	providerId: string,
-	usedMode: HistoryUsageMode,
-): MappingMinuteStats {
-	return {
-		modelId,
-		providerId,
-		region: null,
-		usedMode,
-		logsCount: 0,
-		errorsCount: 0,
-		clientErrorsCount: 0,
-		gatewayErrorsCount: 0,
-		upstreamErrorsCount: 0,
-		retriedGatewayErrorsCount: 0,
-		retriedUpstreamErrorsCount: 0,
-		completedCount: 0,
-		lengthLimitCount: 0,
-		contentFilterCount: 0,
-		toolCallsCount: 0,
-		canceledCount: 0,
-		unknownFinishCount: 0,
-		cachedCount: 0,
-		totalInputTokens: 0,
-		totalOutputTokens: 0,
-		totalTokens: 0,
-		totalReasoningTokens: 0,
-		totalCachedTokens: 0,
-		totalCacheWriteTokens: 0,
-		totalDuration: 0,
-		totalTimeToFirstToken: 0,
-		totalTimeToFirstReasoningToken: 0,
-		timeToFirstTokenCount: 0,
-		timeToFirstReasoningTokenCount: 0,
-		totalCost: 0,
-		totalInputCost: 0,
-		totalOutputCost: 0,
-		totalCachedInputCost: 0,
-		totalCacheWriteInputCost: 0,
-		serviceTierExplicitCount: 0,
-		serviceTierImplicitCount: 0,
-		serviceTierServedCount: 0,
-		serviceTierUnconfirmedCount: 0,
-		performanceRequestCount: 0,
-		performanceGatewayErrors: 0,
-		performanceUpstreamErrors: 0,
-		effectiveTtftMs: 0,
-		effectiveTtftCount: 0,
-		responseDurationMs: 0,
-		responseCount: 0,
-		throughputDurationMs: 0,
-		throughputOutputTokens: 0,
-		...emptyTierRoutingMetrics(),
-	};
-}
-
-function mergeMappingMinuteStats(
-	target: MappingMinuteStats,
-	source: MappingMinuteStats,
-): MappingMinuteStats {
-	target.logsCount += source.logsCount;
-	target.errorsCount += source.errorsCount;
-	target.clientErrorsCount += source.clientErrorsCount;
-	target.gatewayErrorsCount += source.gatewayErrorsCount;
-	target.upstreamErrorsCount += source.upstreamErrorsCount;
-	target.retriedGatewayErrorsCount += source.retriedGatewayErrorsCount;
-	target.retriedUpstreamErrorsCount += source.retriedUpstreamErrorsCount;
-	target.completedCount += source.completedCount;
-	target.lengthLimitCount += source.lengthLimitCount;
-	target.contentFilterCount += source.contentFilterCount;
-	target.toolCallsCount += source.toolCallsCount;
-	target.canceledCount += source.canceledCount;
-	target.unknownFinishCount += source.unknownFinishCount;
-	target.cachedCount += source.cachedCount;
-	target.totalInputTokens += source.totalInputTokens;
-	target.totalOutputTokens += source.totalOutputTokens;
-	target.totalTokens += source.totalTokens;
-	target.totalReasoningTokens += source.totalReasoningTokens;
-	target.totalCachedTokens += source.totalCachedTokens;
-	target.totalCacheWriteTokens += source.totalCacheWriteTokens;
-	target.totalDuration += source.totalDuration;
-	target.totalTimeToFirstToken += source.totalTimeToFirstToken;
-	target.totalTimeToFirstReasoningToken +=
-		source.totalTimeToFirstReasoningToken;
-	target.timeToFirstTokenCount += source.timeToFirstTokenCount;
-	target.timeToFirstReasoningTokenCount +=
-		source.timeToFirstReasoningTokenCount;
-	target.totalCost += source.totalCost;
-	target.totalInputCost += source.totalInputCost;
-	target.totalOutputCost += source.totalOutputCost;
-	target.totalCachedInputCost += source.totalCachedInputCost;
-	target.totalCacheWriteInputCost += source.totalCacheWriteInputCost;
-	target.serviceTierExplicitCount += source.serviceTierExplicitCount;
-	target.serviceTierImplicitCount += source.serviceTierImplicitCount;
-	target.serviceTierServedCount += source.serviceTierServedCount;
-	target.serviceTierUnconfirmedCount += source.serviceTierUnconfirmedCount;
-	for (const column of PERFORMANCE_COLUMNS) {
-		target[column] += source[column];
-	}
-	for (const column of TIER_ROUTING_METRIC_COLUMNS) {
-		target[column] += source[column];
-	}
-	return target;
-}
-
 // Metrics shared by minute and hourly history upserts.
 const HISTORY_METRIC_COLUMNS = [
 	"logsCount",
@@ -1096,71 +990,14 @@ async function calculateHistoryForMinute(
 		.from(modelProviderMapping)
 		.where(eq(modelProviderMapping.status, "active"));
 
-	// Create a map of active mappings that had logs
+	// Each log lands on exactly one mapping: the regional one when it names a
+	// region, the region-less root otherwise. Regional traffic is never merged
+	// into the root, so summing a provider's rows reproduces the log count.
 	const activeMappingsMap = new Map<string, MappingMinuteStats>();
 	for (const stat of mappingStats) {
 		if (stat.modelId && stat.providerId) {
 			const key = `${stat.modelId}-${stat.providerId}-${stat.region ?? ""}-${stat.usedMode}`;
 			activeMappingsMap.set(key, stat);
-		}
-	}
-
-	const regionalMappingsByRootKey = new Map<
-		string,
-		Array<{ modelId: string; providerId: string; region: string }>
-	>();
-	for (const mapping of allMappings) {
-		if (!mapping.region) {
-			continue;
-		}
-
-		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
-		const regionalMappings = regionalMappingsByRootKey.get(rootKey) ?? [];
-		regionalMappings.push({
-			modelId: mapping.modelId,
-			providerId: mapping.providerId,
-			region: mapping.region,
-		});
-		regionalMappingsByRootKey.set(rootKey, regionalMappings);
-	}
-
-	for (const mapping of allMappings) {
-		if (mapping.region) {
-			continue;
-		}
-
-		const rootKey = `${mapping.modelId}-${mapping.providerId}-`;
-		const regionalMappings = regionalMappingsByRootKey.get(rootKey);
-		if (!regionalMappings || regionalMappings.length === 0) {
-			continue;
-		}
-
-		for (const usedMode of HISTORY_USAGE_MODES) {
-			const modeRootKey = `${rootKey}-${usedMode}`;
-			const existingRootStat = activeMappingsMap.get(modeRootKey);
-			let aggregateStat = existingRootStat
-				? { ...existingRootStat, region: null }
-				: createEmptyMappingMinuteStats(
-						mapping.modelId,
-						mapping.providerId,
-						usedMode,
-					);
-
-			let hasRegionalTraffic = false;
-			for (const regionalMapping of regionalMappings) {
-				const regionalKey = `${regionalMapping.modelId}-${regionalMapping.providerId}-${regionalMapping.region}-${usedMode}`;
-				const regionalStat = activeMappingsMap.get(regionalKey);
-				if (!regionalStat) {
-					continue;
-				}
-
-				aggregateStat = mergeMappingMinuteStats(aggregateStat, regionalStat);
-				hasRegionalTraffic = true;
-			}
-
-			if (existingRootStat || hasRegionalTraffic) {
-				activeMappingsMap.set(modeRootKey, aggregateStat);
-			}
 		}
 	}
 

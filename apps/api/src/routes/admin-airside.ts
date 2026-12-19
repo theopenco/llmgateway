@@ -76,7 +76,6 @@ import {
 	count,
 	db,
 	eq,
-	excludeRegionalMappingRows,
 	gt,
 	gte,
 	inArray,
@@ -2235,7 +2234,6 @@ async function getCarrierTrafficSeries(
 				// this lets the planner use the partial active-rows index instead
 				// of reading every row in the window from the heap.
 				gt(history.logsCount, 0),
-				excludeRegionalMappingRows(history),
 			),
 		)
 		.groupBy(history.providerId, bucketExpr);

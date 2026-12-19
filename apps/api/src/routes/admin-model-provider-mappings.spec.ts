@@ -147,15 +147,8 @@ describe("admin model-provider mapping totals", () => {
 			totalCost: 5,
 			upstreamErrorsCount: 5,
 		};
+		// All traffic was regional, so it is stored on the regional rows only.
 		await db.insert(tables.modelProviderMappingHistoryHourly).values([
-			{
-				id: `${BEDROCK_MODEL}-root-hour`,
-				modelId: BEDROCK_MODEL,
-				providerId: "aws-bedrock",
-				modelProviderMappingId: `${BEDROCK_MODEL}-root`,
-				hourTimestamp: hour,
-				...bedrockStats,
-			},
 			{
 				id: `${BEDROCK_MODEL}-region-hour`,
 				modelId: BEDROCK_MODEL,
@@ -163,14 +156,6 @@ describe("admin model-provider mapping totals", () => {
 				modelProviderMappingId: `${BEDROCK_MODEL}-region`,
 				hourTimestamp: hour,
 				...bedrockStats,
-			},
-			{
-				id: `${MANTLE_MODEL}-root-hour`,
-				modelId: MANTLE_MODEL,
-				providerId: "aws-mantle",
-				modelProviderMappingId: `${MANTLE_MODEL}-root`,
-				hourTimestamp: hour,
-				...mantleStats,
 			},
 			{
 				id: `${MANTLE_MODEL}-region-hour`,

@@ -206,7 +206,7 @@ describe("admin — gateway load", () => {
 				modelProviderMappingId: ROOT_MAPPING_ID,
 				usedMode: "credits",
 				minuteTimestamp: closedMinute,
-				logsCount: 120,
+				logsCount: 30,
 				errorsCount: 12,
 				clientErrorsCount: 2,
 				gatewayErrorsCount: 2,
@@ -223,8 +223,8 @@ describe("admin — gateway load", () => {
 				minuteTimestamp: currentMinute,
 				logsCount: 30,
 			},
-			// The aggregator already merged this regional row's traffic into the
-			// root row above; counting it again doubles the provider.
+			// Each request lands on one mapping, so the provider's closed minute is
+			// the root and regional rows together: 30 + 90 requests.
 			{
 				modelId: MODEL_ID,
 				providerId: PROVIDER_ID,
@@ -470,7 +470,7 @@ describe("admin — gateway load", () => {
 					modelProviderMappingId: ROOT_MAPPING_ID,
 					usedMode: "credits",
 					hourTimestamp: spikeHour,
-					logsCount: 7200,
+					logsCount: 3600,
 					totalDuration: 7200 * 800,
 				},
 				{
@@ -495,7 +495,7 @@ describe("admin — gateway load", () => {
 					modelProviderMappingId: REGIONAL_MAPPING_ID,
 					usedMode: "credits",
 					hourTimestamp: spikeHour,
-					logsCount: 7200,
+					logsCount: 3600,
 				},
 				{
 					modelId: MODEL_ID,

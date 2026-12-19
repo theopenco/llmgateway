@@ -341,7 +341,7 @@ describe("public providers status", () => {
 		).toMatchObject({ requestCount: 200, errorsCount: 50, uptime: 75 });
 	});
 
-	test("does not double count regional mapping rows", async () => {
+	test("counts regional mapping rows once", async () => {
 		await db
 			.insert(tables.provider)
 			.values({ id: PROVIDER_ID, name: "Anthropic", description: "test" })
@@ -359,10 +359,10 @@ describe("public providers status", () => {
 			region: "eu",
 		});
 		try {
-			await seedHour(1, { logsCount: 100 }, {});
+			await seedHour(1, { logsCount: 60 }, {});
 			await seedAt(
 				new Date((Math.floor(Date.now() / HOUR_MS) - 1) * HOUR_MS),
-				{ logsCount: 100 },
+				{ logsCount: 40 },
 				"status-test-regional",
 			);
 

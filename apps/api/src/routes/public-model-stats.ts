@@ -7,7 +7,6 @@ import { createRoute } from "@/utils/create-route.js";
 import {
 	and,
 	db,
-	excludeRegionalMappingRows,
 	gt,
 	gte,
 	inArray,
@@ -159,16 +158,7 @@ async function loadModelStats(window: string) {
 			totalRequests: sql<string>`COALESCE(SUM(${mph.logsCount}), 0)`,
 		})
 		.from(mph)
-		// The region-less root row already carries a mapping's regional traffic,
-		// so summing every row per provider would count it twice.
-		.where(
-			and(
-				gte(mphTs, startDate),
-				lt(mphTs, endDate),
-				gt(mph.logsCount, 0),
-				excludeRegionalMappingRows(mph),
-			),
-		)
+		.where(and(gte(mphTs, startDate), lt(mphTs, endDate), gt(mph.logsCount, 0)))
 		.groupBy(mph.providerId);
 
 	// Only catalogue models are public; traffic recorded for anything else

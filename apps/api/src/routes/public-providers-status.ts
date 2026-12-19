@@ -11,16 +11,7 @@ import {
 import { cachedPublicResponse } from "@/lib/public-response-cache.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import {
-	and,
-	db,
-	eq,
-	excludeRegionalMappingRows,
-	gt,
-	gte,
-	sql,
-	tables,
-} from "@llmgateway/db";
+import { and, db, eq, gt, gte, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
 	isStealthProvider,
@@ -234,7 +225,6 @@ export async function loadMeasuredHistory(providerId: string, now: Date) {
 				gte(mph.hourTimestamp, from),
 				gt(mph.logsCount, 0),
 				eq(mph.usedMode, "credits"),
-				excludeRegionalMappingRows(mph),
 			),
 		)
 		.groupBy(day);
@@ -312,7 +302,6 @@ async function loadLast24hByProvider(now: Date) {
 				gte(mph.hourTimestamp, last24hStart(now)),
 				gt(mph.logsCount, 0),
 				eq(mph.usedMode, "credits"),
-				excludeRegionalMappingRows(mph),
 			),
 		)
 		.groupBy(mph.providerId);

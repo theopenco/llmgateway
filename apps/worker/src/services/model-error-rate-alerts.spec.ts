@@ -243,6 +243,45 @@ describe("checkModelErrorRateAlerts", () => {
 		expect(body.embeds[0].fields[0].value).toContain("**50.0%** · 20/40");
 	});
 
+	it("sums regional mappings onto their region-less root", async () => {
+		const regionalId = "mer-alert-mapping-eu";
+		await db.insert(tables.modelProviderMapping).values({
+			id: regionalId,
+			modelId,
+			providerId,
+			externalId: modelId,
+			region: "eu",
+		});
+		try {
+			const now = new Date();
+			now.setSeconds(0, 0);
+			await db.insert(modelProviderMappingHistory).values({
+				modelId: "gpt-test",
+				providerId: "openai",
+				modelProviderMappingId: regionalId,
+				usedMode: "credits",
+				minuteTimestamp: now,
+				logsCount: 60,
+				upstreamErrorsCount: 40,
+			});
+			await saveSetting(true);
+			await checkModelErrorRateAlerts();
+
+			expect(fetchMock).toHaveBeenCalledOnce();
+			const [, init] = fetchMock.mock.calls[0] as unknown as [
+				string,
+				RequestInit,
+			];
+			const { fields } = JSON.parse(String(init.body)).embeds[0];
+			expect(fields).toHaveLength(1);
+			expect(fields[0].value).toContain("**60.0%** · 60/100");
+		} finally {
+			await db
+				.delete(tables.modelProviderMapping)
+				.where(eq(tables.modelProviderMapping.id, regionalId));
+		}
+	});
+
 	it("releases the cooldown when delivery fails", async () => {
 		await saveSetting(true);
 		fetchMock.mockResolvedValueOnce(new Response("nope", { status: 500 }));

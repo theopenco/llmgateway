@@ -143,7 +143,6 @@ import {
 	desc,
 	effectiveTtftTotals,
 	eq,
-	excludeRegionalMappingRows,
 	gte,
 	inArray,
 	invalidateOrganizationsCache,
@@ -7966,7 +7965,6 @@ admin.openapi(getProviderStats, async (c) => {
 					gte(mphTs, startDate),
 					lt(mphTs, endDateExclusive),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					excludeRegionalMappingRows(mph),
 				),
 			)
 			.groupBy(mph.providerId)
@@ -9092,7 +9090,6 @@ admin.openapi(getModelDetail, async (c) => {
 					eq(mph.modelId, modelId),
 					gte(mphTs, startDate),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					excludeRegionalMappingRows(mph),
 				),
 			)
 			.groupBy(mph.providerId),
@@ -11227,7 +11224,6 @@ admin.openapi(getProviderHistory, async (c) => {
 				eq(mph.providerId, providerId),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
-				excludeRegionalMappingRows(mph),
 			),
 		)
 		.groupBy(mphTs)
@@ -11585,7 +11581,7 @@ admin.openapi(getMappingHistory, async (c) => {
 							),
 						),
 				)
-			: excludeRegionalMappingRows(mph);
+			: undefined;
 
 	const rows = await db
 		.select({
@@ -11887,9 +11883,6 @@ admin.openapi(getProviderDetail, async (c) => {
 					eq(mph.providerId, providerId),
 					gte(mphTs, rangeStart),
 					mode === "total" ? undefined : eq(mph.usedMode, mode),
-					// Grouped per model, so the mapping's regional rows would be added
-					// on top of the root row that already contains them.
-					excludeRegionalMappingRows(mph),
 				),
 			)
 			.groupBy(mph.modelId),
@@ -14096,16 +14089,12 @@ admin.openapi(getModelProviderMappings, async (c) => {
 				)
 				.where(
 					and(
-						// Page rows may include both the synthetic root mapping and its
-						// concrete regions. Totals use the root, which already contains
-						// all regional traffic, independently of which rows are rendered.
 						searchClause,
 						gte(mappingHistory.bucket, dateRange!.startDate),
 						lt(mappingHistory.bucket, dateRange!.endDateExclusive),
 						mode === "total"
 							? undefined
 							: eq(mappingHistory.table.usedMode, mode),
-						excludeRegionalMappingRows(mappingHistory.table),
 					),
 				)
 		: Promise.resolve([

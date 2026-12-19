@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { createRoute } from "@/utils/create-route.js";
 
-import { db, excludeRegionalMappingRows, sql, tables } from "@llmgateway/db";
+import { db, sql, tables } from "@llmgateway/db";
 import { getProviderDefinition } from "@llmgateway/models";
 
 import type { ServerTypes } from "@/vars.js";
@@ -121,7 +121,6 @@ export function tokenCapacityUsageQuery(
 			WHERE ${hourly.hourTimestamp} >= ${firstHour}::timestamp
 				AND ${hourly.hourTimestamp} < ${lastHour}::timestamp
 				AND ${h.hasTokens}
-				AND ${excludeRegionalMappingRows(hourly)}
 				${query.mode === "total" ? sql`` : sql`AND ${hourly.usedMode} = ${query.mode}`}
 			UNION ALL
 			SELECT ${m.key} AS key, ${minute.minuteTimestamp} AS ts, ${m.tokens} AS tokens, ${m.split}
@@ -131,7 +130,6 @@ export function tokenCapacityUsageQuery(
 				AND (${minute.minuteTimestamp} < ${firstHour}::timestamp
 					OR ${minute.minuteTimestamp} >= ${lastHour}::timestamp)
 				AND ${m.hasTokens}
-				AND ${excludeRegionalMappingRows(minute)}
 				${query.mode === "total" ? sql`` : sql`AND ${minute.usedMode} = ${query.mode}`}
 		), bucketed AS (
 			SELECT key, ${trunc} AS bucket, SUM(tokens)::float8 AS tokens,
@@ -168,7 +166,6 @@ export function tokenCapacityPeakQuery(
 			WHERE ${minute.minuteTimestamp} >= ${start.toISOString()}::timestamp
 				AND ${minute.minuteTimestamp} < ${end.toISOString()}::timestamp
 				AND ${tokens} > 0
-				AND ${excludeRegionalMappingRows(minute)}
 				${query.mode === "total" ? sql`` : sql`AND ${minute.usedMode} = ${query.mode}`}
 			GROUP BY GROUPING SETS ((${minute.minuteTimestamp}, ${key}), (${minute.minuteTimestamp}))
 			HAVING GROUPING(${key}) = 1 OR ${key} IN (${selectedKeys})

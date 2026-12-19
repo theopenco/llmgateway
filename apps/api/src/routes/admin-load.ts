@@ -31,7 +31,6 @@ import {
 	db,
 	desc,
 	eq,
-	excludeRegionalMappingRows,
 	gte,
 	ilike,
 	inArray,
@@ -391,12 +390,7 @@ function mappingHistorySource(scope: LoadScope): LoadSource {
 				? sql<string>`${mph.modelId}`
 				: sql<string>`${mph.providerId} || '/' || ${mph.modelId}`;
 
-	const filters = [
-		gte(mphTs, rangeStart),
-		// Regional rows are already merged into their region-less root row, so
-		// summing both double-counts a provider whose traffic is all regional.
-		excludeRegionalMappingRows(mph),
-	];
+	const filters = [gte(mphTs, rangeStart)];
 	if (scope.mode !== "total") {
 		filters.push(eq(mph.usedMode, scope.mode));
 	}

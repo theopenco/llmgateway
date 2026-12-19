@@ -8,7 +8,6 @@ import { createRoute } from "@/utils/create-route.js";
 import {
 	and,
 	db,
-	excludeRegionalMappingRows,
 	gt,
 	gte,
 	inArray,
@@ -178,14 +177,12 @@ export async function loadUsageReport(
 			totalRequests: sql<string>`COALESCE(SUM(${mph.logsCount}), 0)`,
 		})
 		.from(mph)
-		// The region-less root row already carries a mapping's regional traffic.
 		.where(
 			and(
 				gte(mph.hourTimestamp, from),
 				lt(mph.hourTimestamp, to),
 				gt(mph.logsCount, 0),
 				inArray(mph.modelId, [...familyByModel.keys()]),
-				excludeRegionalMappingRows(mph),
 			),
 		)
 		.groupBy(mph.providerId);

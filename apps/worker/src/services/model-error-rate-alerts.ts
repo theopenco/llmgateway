@@ -1,5 +1,6 @@
 import { redisClient } from "@llmgateway/cache";
 import {
+	aliasedTable,
 	and,
 	db,
 	eq,
@@ -134,64 +135,89 @@ export function buildAlertPayload(
 }
 
 /**
- * Credit-traffic error counts per active mapping over the last
- * `windowMinutes`. `baseOnly` drops regional mappings.
+ * Credit-traffic error counts over the last `windowMinutes`, per active
+ * mapping, or per provider and model when `rollUpRegions` is set.
  */
 export async function queryMappingErrorCounts(
 	windowMinutes: number,
 	{
 		now = new Date(),
-		baseOnly = true,
-	}: { now?: Date; baseOnly?: boolean } = {},
+		rollUpRegions = true,
+	}: { now?: Date; rollUpRegions?: boolean } = {},
 ): Promise<MappingErrorCounts[]> {
 	const mph = modelProviderMappingHistory;
+	const rootMapping = aliasedTable(modelProviderMapping, "root_mapping");
+	// None already taken out of service: the window can still hold the
+	// failures that led to the deactivation.
+	const inService = (mapping: typeof modelProviderMapping) =>
+		and(
+			eq(mapping.status, "active"),
+			or(isNull(mapping.deactivatedAt), gt(mapping.deactivatedAt, now)),
+		);
 	// Start on a minute boundary so the bucket holding the window's first
 	// requests is included rather than dropped.
 	const windowMs = windowMinutes * MINUTE_MS;
 	const start = now.getTime() - windowMs;
 	const windowStart = new Date(start - (start % MINUTE_MS));
-	const rows = await db
-		.select({
-			mappingId: mph.modelProviderMappingId,
-			modelId: mph.modelId,
-			providerId: mph.providerId,
-			region: modelProviderMapping.region,
-			logsCount: sql<string>`coalesce(sum(${mph.logsCount}), 0)::bigint`,
-			cachedCount: sql<string>`coalesce(sum(${mph.cachedCount}), 0)::bigint`,
-			clientErrorsCount: sql<string>`coalesce(sum(${mph.clientErrorsCount}), 0)::bigint`,
-			gatewayErrorsCount: sql<string>`coalesce(sum(${mph.gatewayErrorsCount}), 0)::bigint`,
-			upstreamErrorsCount: sql<string>`coalesce(sum(${mph.upstreamErrorsCount}), 0)::bigint`,
-			retriedGatewayErrorsCount: sql<string>`coalesce(sum(${mph.retriedGatewayErrorsCount}), 0)::bigint`,
-			retriedUpstreamErrorsCount: sql<string>`coalesce(sum(${mph.retriedUpstreamErrorsCount}), 0)::bigint`,
-		})
-		.from(mph)
-		// None already taken out of service: the window can still hold the
-		// failures that led to the deactivation.
-		.innerJoin(
-			modelProviderMapping,
-			and(
-				eq(modelProviderMapping.id, mph.modelProviderMappingId),
-				eq(modelProviderMapping.status, "active"),
-				baseOnly ? isNull(modelProviderMapping.region) : undefined,
-				or(
-					isNull(modelProviderMapping.deactivatedAt),
-					gt(modelProviderMapping.deactivatedAt, now),
-				),
-			),
-		)
-		.where(
-			and(
-				gte(mph.minuteTimestamp, windowStart),
-				// BYOK failures are usually the customer's key, not an incident.
-				eq(mph.usedMode, "credits"),
-			),
-		)
-		.groupBy(
-			mph.modelProviderMappingId,
-			mph.modelId,
-			mph.providerId,
-			modelProviderMapping.region,
-		);
+	const counts = {
+		logsCount: sql<string>`coalesce(sum(${mph.logsCount}), 0)::bigint`,
+		cachedCount: sql<string>`coalesce(sum(${mph.cachedCount}), 0)::bigint`,
+		clientErrorsCount: sql<string>`coalesce(sum(${mph.clientErrorsCount}), 0)::bigint`,
+		gatewayErrorsCount: sql<string>`coalesce(sum(${mph.gatewayErrorsCount}), 0)::bigint`,
+		upstreamErrorsCount: sql<string>`coalesce(sum(${mph.upstreamErrorsCount}), 0)::bigint`,
+		retriedGatewayErrorsCount: sql<string>`coalesce(sum(${mph.retriedGatewayErrorsCount}), 0)::bigint`,
+		retriedUpstreamErrorsCount: sql<string>`coalesce(sum(${mph.retriedUpstreamErrorsCount}), 0)::bigint`,
+	};
+	const inWindow = and(
+		gte(mph.minuteTimestamp, windowStart),
+		// BYOK failures are usually the customer's key, not an incident.
+		eq(mph.usedMode, "credits"),
+	);
+	const mappingJoin = and(
+		eq(modelProviderMapping.id, mph.modelProviderMappingId),
+		inService(modelProviderMapping),
+	);
+	const rows = rollUpRegions
+		? // Each request is stored on exactly one mapping, so a provider's
+			// regional mappings are summed onto its region-less root.
+			await db
+				.select({
+					mappingId: rootMapping.id,
+					modelId: mph.modelId,
+					providerId: mph.providerId,
+					region: sql<string | null>`null`,
+					...counts,
+				})
+				.from(mph)
+				.innerJoin(modelProviderMapping, mappingJoin)
+				.innerJoin(
+					rootMapping,
+					and(
+						eq(rootMapping.modelId, modelProviderMapping.modelId),
+						eq(rootMapping.providerId, modelProviderMapping.providerId),
+						isNull(rootMapping.region),
+						inService(rootMapping),
+					),
+				)
+				.where(inWindow)
+				.groupBy(rootMapping.id, mph.modelId, mph.providerId)
+		: await db
+				.select({
+					mappingId: mph.modelProviderMappingId,
+					modelId: mph.modelId,
+					providerId: mph.providerId,
+					region: modelProviderMapping.region,
+					...counts,
+				})
+				.from(mph)
+				.innerJoin(modelProviderMapping, mappingJoin)
+				.where(inWindow)
+				.groupBy(
+					mph.modelProviderMappingId,
+					mph.modelId,
+					mph.providerId,
+					modelProviderMapping.region,
+				);
 
 	return rows.map((row) => ({
 		mappingId: row.mappingId,

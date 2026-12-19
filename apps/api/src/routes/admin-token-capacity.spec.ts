@@ -219,7 +219,7 @@ describe("admin token capacity", () => {
 		);
 	});
 
-	test("excludes regional copies from both rollup sources and peaks", async () => {
+	test("adds regional mapping rows to both rollup sources and peaks", async () => {
 		await db.insert(tables.provider).values({
 			id: "capacity-provider",
 			name: "Capacity provider",
@@ -243,7 +243,7 @@ describe("admin token capacity", () => {
 				providerId: "capacity-provider",
 				modelProviderMappingId: "capacity-region",
 				minuteTimestamp: new Date("2026-10-02T05:00:00Z"),
-				totalTokens: 100,
+				totalTokens: 50,
 				usedMode: "credits",
 			});
 			await db.insert(tables.modelProviderMappingHistoryHourly).values({
@@ -251,12 +251,12 @@ describe("admin token capacity", () => {
 				providerId: "capacity-provider",
 				modelProviderMappingId: "capacity-region",
 				hourTimestamp: new Date("2026-10-02T05:00:00Z"),
-				totalTokens: 100,
+				totalTokens: 50,
 				usedMode: "credits",
 			});
 			const result = await fetchCapacity();
-			expect(result.summary.totalTokens).toBe(100);
-			expect(result.summary.peakTpm).toBe(100);
+			expect(result.summary.totalTokens).toBe(150);
+			expect(result.summary.peakTpm).toBe(150);
 		} finally {
 			await clearHistory();
 			await db
