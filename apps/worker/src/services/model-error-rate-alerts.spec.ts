@@ -175,8 +175,8 @@ describe("checkModelErrorRateAlerts", () => {
 		now.setSeconds(0, 0);
 		await db.insert(modelProviderMappingHistory).values([
 			{
-				modelId: "gpt-test",
-				providerId: "openai",
+				modelId,
+				providerId,
 				modelProviderMappingId: mappingId,
 				usedMode: "credits",
 				minuteTimestamp: now,
@@ -185,8 +185,8 @@ describe("checkModelErrorRateAlerts", () => {
 			},
 			// BYOK traffic never counts.
 			{
-				modelId: "gpt-test",
-				providerId: "openai",
+				modelId,
+				providerId,
 				modelProviderMappingId: mappingId,
 				usedMode: "api-keys",
 				minuteTimestamp: now,
@@ -238,26 +238,28 @@ describe("checkModelErrorRateAlerts", () => {
 		const body = JSON.parse(String(init.body));
 		expect(body.embeds[0].title).toBe(`High error rate: ${shortRule.label}`);
 		expect(body.embeds[0].fields[0]).toMatchObject({
-			name: "gpt-test / openai",
+			name: `${modelId} / ${providerId}`,
 		});
 		expect(body.embeds[0].fields[0].value).toContain("**50.0%** · 20/40");
 	});
 
 	it("sums regional mappings onto their region-less root", async () => {
 		const regionalId = "mer-alert-mapping-eu";
+		// Deactivated inside the window: its traffic still belongs to the root.
 		await db.insert(tables.modelProviderMapping).values({
 			id: regionalId,
 			modelId,
 			providerId,
 			externalId: modelId,
 			region: "eu",
+			status: "inactive",
 		});
 		try {
 			const now = new Date();
 			now.setSeconds(0, 0);
 			await db.insert(modelProviderMappingHistory).values({
-				modelId: "gpt-test",
-				providerId: "openai",
+				modelId,
+				providerId,
 				modelProviderMappingId: regionalId,
 				usedMode: "credits",
 				minuteTimestamp: now,

@@ -12301,6 +12301,8 @@ admin.openapi(getMappingDetail, async (c) => {
 					: undefined,
 			),
 		)
+		// Without a region, the region-less root describes the mapping.
+		.orderBy(sql`${tables.modelProviderMapping.region} is not null`)
 		.limit(1);
 
 	if (mappingRow.length === 0) {
@@ -12372,7 +12374,11 @@ admin.openapi(getMappingDetail, async (c) => {
 		.from(mph)
 		.where(
 			and(
-				eq(mph.modelProviderMappingId, m.id),
+				// Without a region the view covers the provider's whole model, as
+				// the history chart does: every request sits on exactly one mapping.
+				region !== undefined
+					? eq(mph.modelProviderMappingId, m.id)
+					: and(eq(mph.providerId, providerId), eq(mph.modelId, modelId)),
 				gte(mphTs, rangeStart),
 				mode === "total" ? undefined : eq(mph.usedMode, mode),
 			),

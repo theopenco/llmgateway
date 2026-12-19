@@ -37,7 +37,7 @@ async function clearFixtures() {
 		.where(eq(tables.modelHistory.modelId, MODEL_ID));
 	await db
 		.delete(tables.modelProviderMapping)
-		.where(eq(tables.modelProviderMapping.id, MAPPING_ID));
+		.where(eq(tables.modelProviderMapping.modelId, MODEL_ID));
 	await db.delete(tables.model).where(eq(tables.model.id, MODEL_ID));
 	await db.delete(tables.provider).where(eq(tables.provider.id, PROVIDER_ID));
 }
@@ -391,6 +391,38 @@ describe("admin catalog usage mode", () => {
 				avgTimeToFirstToken: null,
 			});
 		}
+	});
+
+	it("reports a root mapping's detail across its regional mappings", async () => {
+		await db.insert(tables.modelProviderMapping).values({
+			id: `${MAPPING_ID}-eu`,
+			modelId: MODEL_ID,
+			providerId: PROVIDER_ID,
+			externalId: MODEL_ID,
+			region: "eu",
+		});
+		await db.insert(tables.modelProviderMappingHistory).values({
+			modelId: MODEL_ID,
+			providerId: PROVIDER_ID,
+			modelProviderMappingId: `${MAPPING_ID}-eu`,
+			minuteTimestamp: BUCKET,
+			usedMode: "credits",
+			logsCount: 4,
+		});
+		const path = `providers/${PROVIDER_ID}/models/${MODEL_ID}`;
+		expect(await fetchDetailStats(path, "credits")).toMatchObject({
+			logsCount: 7,
+			region: null,
+		});
+		const response = await app.request(
+			`/admin/${path}?window=24h&mode=credits&region=eu`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(response.status).toBe(200);
+		expect((await response.json()).mapping).toMatchObject({
+			logsCount: 4,
+			region: "eu",
+		});
 	});
 
 	it("rejects narrowed project-scoped model detail", async () => {

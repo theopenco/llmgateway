@@ -189,12 +189,13 @@ export async function queryMappingErrorCounts(
 					...counts,
 				})
 				.from(mph)
-				.innerJoin(modelProviderMapping, mappingJoin)
+				// Matched on the row's own model and provider, so a region removed
+				// or deactivated inside the window still counts toward its root.
 				.innerJoin(
 					rootMapping,
 					and(
-						eq(rootMapping.modelId, modelProviderMapping.modelId),
-						eq(rootMapping.providerId, modelProviderMapping.providerId),
+						eq(rootMapping.modelId, mph.modelId),
+						eq(rootMapping.providerId, mph.providerId),
 						isNull(rootMapping.region),
 						inService(rootMapping),
 					),
