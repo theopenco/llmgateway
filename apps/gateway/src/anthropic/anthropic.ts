@@ -51,6 +51,7 @@ import {
 	anthropicCustomToolSchema,
 	lowerMidConversationBlocks,
 } from "./content-blocks.js";
+import { readLeadingStreamError } from "./leading-stream-error.js";
 import {
 	buildOpenAiRequestRejectionMessage,
 	detectOpenAiChatCompletionsFields,
@@ -1456,12 +1457,10 @@ anthropic.openapi(messages, async (c) => {
 		// the API stops accepting its fallback auto mode classifier requests).
 		const innerDetails = extractAnthropicErrorDetails(parsedError);
 
-		// Keep safeguard preflight rejections as HTTP 400s, including for
-		// streaming clients: no successful stream without the requested review.
-		if (
-			anthropicRequest.stream &&
-			!(anthropicSafeguards && response.status === 400)
-		) {
+		// A 4xx (including safeguard preflight rejections) stays a plain HTTP
+		// error for streaming clients too, as on Anthropic: nothing has been
+		// streamed yet. Only server-side failures become an `error` event.
+		if (anthropicRequest.stream && response.status >= 500) {
 			// Derive the Anthropic error type from the HTTP status so streamed
 			// errors match the non-streaming path.
 			const errorEvent = buildAnthropicErrorEvent({
@@ -1507,14 +1506,32 @@ anthropic.openapi(messages, async (c) => {
 
 	// Handle streaming response
 	if (anthropicRequest.stream) {
+		// An upstream 4xx shows up as the inner stream's first event; answer it
+		// with that status instead of opening a stream, as Anthropic does.
+		const leading = response.body
+			? await readLeadingStreamError(response.body)
+			: undefined;
+		if (leading?.kind === "error") {
+			const errorEvent = buildAnthropicErrorEvent(leading.event);
+			return c.json(
+				buildAnthropicErrorBody({
+					message: errorEvent.error.message,
+					status: leading.status,
+					details: errorEvent.error.details,
+				}),
+				leading.status as 400 | 401 | 402 | 403 | 404 | 413 | 429,
+			);
+		}
+		const streamBody = leading?.body;
+
 		return streamSSE(
 			c,
 			async (stream) => {
-				if (!response.body) {
+				if (!streamBody) {
 					throw new HTTPException(500, { message: "No response body" });
 				}
 
-				const reader = response.body.getReader();
+				const reader = streamBody.getReader();
 				const decoder = new TextDecoder();
 
 				// SSE keepalive to prevent proxy/load balancer and client idle

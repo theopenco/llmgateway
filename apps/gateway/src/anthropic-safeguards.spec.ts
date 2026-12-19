@@ -1325,24 +1325,20 @@ describe("/v1/messages Claude Code auto mode safeguards", () => {
 				});
 				// The request with the key reached the upstream unrejected.
 				expect(seen.body).not.toBeNull();
-				let error: any;
-				if (stream) {
-					// Streamed upstream errors arrive as the Anthropic `error` event.
-					const events = (await res.text())
-						.split("\n")
-						.filter((line) => line.startsWith("data: "))
-						.map((line) => JSON.parse(line.slice(6)));
-					error = events.find((e) => e.type === "error")?.error;
-				} else {
-					expect(res.status).toBe(400);
-					const json = await res.json();
-					expect(json.type).toBe("error");
-					error = json.error;
-				}
-				expect(error.type).toBe("invalid_request_error");
-				expect(error.details).toEqual({
+				// Streaming or not, the upstream 400 comes back as a plain HTTP 400
+				// before any stream starts, as on Anthropic.
+				expect(res.status).toBe(400);
+				expect(res.headers.get("content-type")).toContain("application/json");
+				const json = await res.json();
+				expect(json.type).toBe("error");
+				expect(json.error.type).toBe("invalid_request_error");
+				expect(json.error.message).toBe(
+					"Auto mode classifier requests through a gateway are no longer accepted.",
+				);
+				expect(json.error.details).toEqual({
 					error_code: "auto_mode_gateway_check_retired",
 				});
+				expect(json).not.toHaveProperty("llmgateway_http_status");
 			} finally {
 				spy.mockRestore();
 			}

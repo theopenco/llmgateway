@@ -43,6 +43,14 @@ export interface AnthropicErrorBody {
 }
 
 /**
+ * Field on a streamed `error` event of the internal /v1/chat/completions hop
+ * that carries the upstream 4xx status. /v1/messages reads it to answer with
+ * that status before its own stream starts, as Anthropic does. Only set when
+ * the hop comes from /v1/messages; the Anthropic error event drops it.
+ */
+export const INTERNAL_STREAM_ERROR_STATUS_FIELD = "llmgateway_http_status";
+
+/**
  * `error.details` from an Anthropic-style error body (`{ error: { details } }`),
  * when it is a plain object. Anthropic puts machine-readable codes there.
  */
