@@ -31,6 +31,16 @@ export const completionsRequestSchema = z.object({
 	model: z.string().openapi({
 		example: "gpt-5",
 	}),
+	models: z
+		.array(z.string().min(1))
+		.min(1)
+		.max(3)
+		.optional()
+		.openapi({
+			description:
+				"Ordered fallback models, tried after `model` when it is set. The next model runs only when the previous one failed on every provider before any output was sent. The response's `model` is the one that served the request.",
+			example: ["gpt-5", "claude-sonnet-4-5"],
+		}),
 	messages: z.array(
 		z.object({
 			role: z

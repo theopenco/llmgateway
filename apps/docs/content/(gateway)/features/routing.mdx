@@ -777,6 +777,24 @@ Each provider attempt creates its own log entry. Failed attempts that were retri
 
 This allows you to distinguish between unrecovered failures and failures that were transparently recovered via retry. In the dashboard, retried logs display a "Retried" badge with a link to the successful log.
 
+### Ordered Model Fallback
+
+Provider retry keeps the same model. To fall back to a different model, list up to three model IDs in `models` on `/v1/chat/completions`, as on OpenRouter:
+
+```json
+{
+	"model": "gpt-4o",
+	"models": ["claude-sonnet-4-5", "gemini-2.5-pro"],
+	"messages": [{ "role": "user", "content": "Hello" }]
+}
+```
+
+- `model` is optional when `models` is set; when present it is tried first.
+- Each model first goes through the full provider retry above. The next model is tried only when that ended in a `429` or `5xx` (streaming: an upstream error event) before any output reached the client. Client errors such as a `400` are returned as they are.
+- Once a stream has sent output, a later error ends it; there is no fallback.
+- Each model attempt is a separate request with its own log entry and cost. The first uses your `x-request-id`; later ones append `-m1`, `-m2`.
+- The response's `model` field names the model that served the request.
+
 ### Impact on Provider Health
 
 Failed attempts still count against the provider's uptime score, even when the request was successfully retried on another provider. This means:

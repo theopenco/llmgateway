@@ -7,6 +7,10 @@ import {
 	createSseLineNormalizer,
 	getStreamError,
 } from "@/chat/tools/extract-sse-event-data.js";
+import {
+	dispatchModelFallback,
+	parseModelChain,
+} from "@/chat/tools/model-fallback.js";
 import { applyPinnedDefaultRegions } from "@/chat/tools/pin-default-regions.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
@@ -1870,10 +1874,11 @@ const completionsRouteBodySchema = completionsRequestSchema
 		(body) =>
 			body.prompt !== undefined ||
 			parsePromptModelReference(body.model) !== undefined ||
-			(body.model !== undefined && body.messages !== undefined),
+			((body.model !== undefined || body.models !== undefined) &&
+				body.messages !== undefined),
 		{
 			message:
-				"model and messages are required unless prompt is set or model references a prompt",
+				"model (or models) and messages are required unless prompt is set or model references a prompt",
 		},
 	);
 
@@ -2132,6 +2137,11 @@ chat.openapi(completions, async (c) => {
 			},
 			400,
 		);
+	}
+
+	const modelChain = parseModelChain(rawBody);
+	if (modelChain) {
+		return await dispatchModelFallback(c, modelChain, requestId);
 	}
 
 	const promptExpansion = await applyPromptReference(
