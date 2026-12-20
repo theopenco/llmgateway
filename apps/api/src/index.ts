@@ -21,6 +21,7 @@ import {
 	getClientIpFromContext,
 	getClientIpHeaderName,
 } from "@llmgateway/shared/client-ip";
+import { SIGN_IN_CHALLENGE_HEADER } from "@llmgateway/shared/sign-in-challenge";
 
 import { redisClient } from "./auth/config.js";
 import { authHandler } from "./auth/handler.js";
@@ -135,6 +136,7 @@ app.use(
 			"Authorization",
 			"Cache-Control",
 			"x-api-key",
+			SIGN_IN_CHALLENGE_HEADER,
 		],
 		allowMethods: ["POST", "GET", "OPTIONS", "PUT", "PATCH", "DELETE"],
 		exposeHeaders: ["Content-Length"],

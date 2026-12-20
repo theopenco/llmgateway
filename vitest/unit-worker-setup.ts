@@ -24,3 +24,6 @@ process.env.DATABASE_POOL_MIN ??= "1";
 process.env.RESEND_API_KEY = "";
 process.env.RESEND_NEWSLETTER_TOPIC_ID = "";
 process.env.RESEND_NEWSLETTER_SEGMENT_ID = "";
+// The sign-in brake engages on failed sign-ins across all accounts, which
+// specs in one worker add up to; sign-in-protection specs switch it back on.
+process.env.SIGN_IN_BRAKE ??= "off";

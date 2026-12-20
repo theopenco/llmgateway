@@ -4,6 +4,15 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	ACCOUNT_LIMIT_MODES,
+	BRAKE_MODES,
+	getSignInProtectionEnvOverrides,
+	getStoredSignInProtection,
+	setSignInProtection,
+	VERIFICATION_MODES,
+} from "@/auth/sign-in-protection-settings.js";
+import { getReservedSignupDomains } from "@/auth/signup-domain-guard.js";
+import {
 	cancelOrganizationSubscriptions,
 	getCancelledOrganizationPlanState,
 	isTerminalSubscriptionError,
@@ -7098,6 +7107,85 @@ admin.openapi(updateForceThreeDSecure, async (c) => {
 	await setForcedThreeDSecureMode(mode);
 
 	return c.json(await forceThreeDSecureState());
+});
+
+// --- Sign-in protection ---
+
+const signInProtectionModesSchema = z.object({
+	accountLimit: z.enum(ACCOUNT_LIMIT_MODES),
+	brake: z.enum(BRAKE_MODES),
+	verification: z.enum(VERIFICATION_MODES),
+	newDeviceAlerts: z.boolean(),
+});
+
+const signInProtectionSchema = z
+	.object({
+		// The stored admin setting.
+		stored: signInProtectionModesSchema.extend({
+			verificationSince: z.string().nullable(),
+		}),
+		// Env variables that override the stored setting, per measure.
+		envOverrides: signInProtectionModesSchema.partial(),
+		// Email verification needs the hosted mail setup; self-hosted ignores it.
+		hosted: z.boolean(),
+		reservedSignupDomains: z.array(z.string()),
+	})
+	.openapi({});
+
+async function signInProtectionState() {
+	const { verificationSince: _since, ...envOverrides } =
+		getSignInProtectionEnvOverrides();
+	return {
+		stored: await getStoredSignInProtection(),
+		envOverrides,
+		hosted: process.env.HOSTED === "true",
+		reservedSignupDomains: getReservedSignupDomains(),
+	};
+}
+
+const getSignInProtectionRoute = createRoute({
+	method: "get",
+	path: "/settings/sign-in-protection",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Sign-in protection measures and their modes.",
+		},
+	},
+});
+
+const updateSignInProtectionRoute = createRoute({
+	method: "put",
+	path: "/settings/sign-in-protection",
+	request: {
+		body: {
+			content: {
+				"application/json": {
+					schema: signInProtectionModesSchema.partial().openapi({}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Updated sign-in protection.",
+		},
+	},
+});
+
+admin.openapi(getSignInProtectionRoute, async (c) => {
+	return c.json(await signInProtectionState());
+});
+
+admin.openapi(updateSignInProtectionRoute, async (c) => {
+	await setSignInProtection(c.req.valid("json"));
+	return c.json(await signInProtectionState());
 });
 
 // --- Model error-rate Discord alerts ---

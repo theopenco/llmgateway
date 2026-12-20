@@ -16,6 +16,10 @@ import {
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
 import {
+	clearAccountAttempts,
+	signInProtection,
+} from "@/auth/sign-in-protection.js";
+import {
 	resolveSignupMethod,
 	isSelfServeSignupMethod,
 } from "@/auth/signup-method.js";
@@ -447,6 +451,21 @@ function readEnvNumber(name: string): number | undefined {
 /** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
 export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
 
+// The OAuth callback is a browser navigation: Better Auth redirects to the page
+// that started the flow with `?error=<code>` only when the error carries a
+// code, and answers with bare JSON on the API host otherwise.
+function accountCreationLimitError(retryAfterSeconds: number): APIError {
+	return new APIError(
+		"TOO_MANY_REQUESTS",
+		{
+			code: SIGNUP_IP_LIMIT_ERROR_CODE,
+			message:
+				"Too many accounts have been created from your network recently. Please try again later or contact support.",
+		},
+		{ "Retry-After": String(retryAfterSeconds) },
+	);
+}
+
 /**
  * Count one self-serve account creation for `ipAddress` in a fixed window and
  * report whether it is within the per-IP limit. Unlike the exponential sign-up
@@ -875,19 +894,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 									path: ctx?.path,
 									retryAfterSeconds: result.retryAfterSeconds,
 								});
-								// The OAuth callback is a browser navigation: Better Auth
-								// redirects to the page that started the flow with
-								// `?error=<code>` only when the error carries a code, and
-								// answers with bare JSON on the API host otherwise.
-								throw new APIError(
-									"TOO_MANY_REQUESTS",
-									{
-										code: SIGNUP_IP_LIMIT_ERROR_CODE,
-										message:
-											"Too many accounts have been created from your network recently. Please try again later or contact support.",
-									},
-									{ "Retry-After": String(result.retryAfterSeconds) },
-								);
+								throw accountCreationLimitError(result.retryAfterSeconds);
 							}
 						},
 						// Counted here, not in the browser: the client event is lost
@@ -1000,10 +1007,25 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					// instead of using the plugin's DNS-TXT verification flow.
 					domainVerification: { enabled: true },
 				}),
+				// Registered last so its hooks run after the app's own.
+				signInProtection({
+					redis: redisClient,
+					isHosted,
+					uiUrl,
+					cookieDomain,
+					secureCookies: (apiUrl || "").startsWith("https://"),
+					consumeAccountCreationSlot: recordAccountCreationForIp,
+					accountCreationLimitError,
+				}),
 			],
 			emailAndPassword: {
 				enabled: true,
 				revokeSessionsOnPasswordReset: true,
+				// A reset proves the mailbox, so the owner is not left waiting out
+				// a backoff an attacker caused.
+				onPasswordReset: async ({ user }: { user: { email: string } }) => {
+					await clearAccountAttempts(redisClient, user.email);
+				},
 				// Enforced on sign-up/reset/change/set-password only, never on
 				// sign-in, so existing accounts with shorter passwords keep working.
 				minPasswordLength: MIN_PASSWORD_LENGTH,
@@ -1251,7 +1273,13 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					if (ctx.path.startsWith("/sign-in")) {
+					// Email sign-in checks the status only once the password is
+					// right (the `after` hook below), so a wrong password cannot
+					// tell a deactivated account from a missing one.
+					if (
+						ctx.path.startsWith("/sign-in") &&
+						ctx.path !== "/sign-in/email"
+					) {
 						const body = ctx.body as { email?: string } | undefined;
 						const email = body?.email?.trim().toLowerCase();
 						if (email) {

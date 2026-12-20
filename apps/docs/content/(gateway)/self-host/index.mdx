@@ -253,6 +253,36 @@ Raise or disable the limit when many users sign up from one shared address, such
 as an office network. The client IP comes from the header named by
 [`CLIENT_IP_HEADER`](/self-host/split-deployment#client-ip-trust).
 
+## Sign-in protection
+
+Defences against credential stuffing on email and password sign-in. A device or
+address that has signed in to an account before is never slowed or blocked by
+them: the browser keeps a signed `llmgw_known_device` cookie, and an address
+counts as known for 90 days after a sign-in or while it owns a live session.
+Each measure is switched in **Admin → Settings → Sign-in protection**; the
+variables below override the admin setting.
+
+| Variable                     | Default   | Values and effect                                                                                                                                                                                 |
+| ---------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SIGN_IN_BRAKE`              | `auto`    | `auto` asks unknown clients for a proof of work while failed sign-ins across all accounts reach `SIGN_IN_BRAKE_THRESHOLD` (default `20`) in 10 minutes; `always` asks every unknown client; `off` |
+| `SIGN_IN_ACCOUNT_LIMIT`      | `monitor` | `enforce` backs off unknown clients after 5 attempts on one email in 24 hours (1 minute, doubling to 1 hour); `monitor` only logs it; `off`                                                       |
+| `SIGN_IN_EMAIL_VERIFICATION` | `off`     | Hosted only. `new` or `all`: password sign-in to an unverified account (`new`: created after the switch) mails a verification link instead of a session, and sign-up no longer signs in           |
+| `SIGN_IN_NEW_DEVICE_ALERTS`  | `false`   | `true` mails the owner of a verified account on a sign-in from an unknown device and network, once per network per day                                                                            |
+
+The proof of work is built in and needs no third-party service; the dashboard,
+DevPass, Playground, Airside and Lounge apps solve it automatically.
+`SIGN_IN_CHALLENGE_DIFFICULTY` (default `18` leading zero bits) sets its cost. A
+password reset lifts the per-account backoff. Users can sign out of every
+session in **Settings → Security**.
+
+### Reserved sign-up domains
+
+`SIGNUP_RESERVED_EMAIL_DOMAINS` is a comma-separated list of email domains, and
+their subdomains, that email sign-up refuses unless the address is on an admin
+allowlist or holds a pending team invite. Social sign-up is unaffected. Unset,
+it is empty on a self-hosted deployment and the `COOKIE_DOMAIN` with
+`HOSTED=true`; `none` disables it.
+
 ## Provider base URL overrides
 
 A [provider key](/learn/provider-keys) may carry a base URL that replaces the

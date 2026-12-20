@@ -1,0 +1,379 @@
+import { hashPassword } from "better-auth/crypto";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { redisClient } from "@/auth/config.js";
+import {
+	SIGN_IN_PROTECTION_SETTING_ID,
+	setSignInProtection,
+} from "@/auth/sign-in-protection-settings.js";
+import { KNOWN_DEVICE_COOKIE } from "@/auth/sign-in-protection.js";
+import {
+	getReservedSignupDomains,
+	isReservedDomain,
+} from "@/auth/signup-domain-guard.js";
+import { app } from "@/index.js";
+import { sendTransactionalEmail } from "@/utils/email.js";
+
+import { db, eq, inArray, tables } from "@llmgateway/db";
+import { randomInt } from "@llmgateway/shared/random";
+
+// Hoisted above the imports: the auth config reads both at module load.
+vi.hoisted(() => {
+	process.env.CLIENT_IP_HEADER = "X-Client-Ip";
+	process.env.HOSTED = "true";
+});
+
+// No mail leaves the test; the calls are asserted instead.
+vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
+	...(await importOriginal()),
+	sendTransactionalEmail: vi.fn(async () => true),
+}));
+
+const password = "Password123!";
+const MONTH_MS = 30 * 24 * 60 * 60 * 1000;
+const run = `${Date.now()}-${randomInt(1, 1_000_000)}`;
+const createdEmails: string[] = [];
+let ipCounter = 0;
+
+function freshIp(): string {
+	ipCounter++;
+	return `198.19.${Math.floor(ipCounter / 250)}.${(ipCounter % 250) + 1}`;
+}
+
+function emailFor(label: string) {
+	const email = `sign-in-verification-${label}-${run}@example.com`;
+	createdEmails.push(email);
+	return email;
+}
+
+async function createUser(
+	label: string,
+	{ verified, createdAt }: { verified: boolean; createdAt: Date },
+): Promise<{ id: string; email: string }> {
+	const email = emailFor(label);
+	const id = `siv-${label}-${run}`;
+	await db.insert(tables.user).values({
+		id,
+		email,
+		name: "Test User",
+		emailVerified: verified,
+		createdAt,
+		updatedAt: createdAt,
+	});
+	await db.insert(tables.account).values({
+		id: `${id}-credential`,
+		accountId: id,
+		providerId: "credential",
+		userId: id,
+		password: await hashPassword(password),
+	});
+	return { id, email };
+}
+
+const monthAgo = () => new Date(Date.now() - MONTH_MS);
+
+function post(
+	path: string,
+	body: Record<string, unknown>,
+	ip: string,
+	headers: Record<string, string> = {},
+) {
+	return app.request(path, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			"X-Client-Ip": ip,
+			...headers,
+		},
+		body: JSON.stringify(body),
+	});
+}
+
+async function sessionCount(userId: string) {
+	return (
+		await db.query.session.findMany({ where: { userId: { eq: userId } } })
+	).length;
+}
+
+function sentSubjects(): string[] {
+	return vi
+		.mocked(sendTransactionalEmail)
+		.mock.calls.map(([options]) => options.subject);
+}
+
+beforeEach(async () => {
+	vi.mocked(sendTransactionalEmail).mockClear();
+	vi.stubEnv("SIGN_IN_BRAKE", "off");
+	const keys = await redisClient.keys("auth:sign-in:*");
+	if (keys.length > 0) {
+		await redisClient.del(...keys);
+	}
+	const signupKeys = await redisClient.keys("signup_*");
+	if (signupKeys.length > 0) {
+		await redisClient.del(...signupKeys);
+	}
+});
+
+afterEach(async () => {
+	vi.unstubAllEnvs();
+	await db
+		.delete(tables.systemSetting)
+		.where(eq(tables.systemSetting.id, SIGN_IN_PROTECTION_SETTING_ID));
+	if (createdEmails.length > 0) {
+		await db
+			.delete(tables.user)
+			.where(inArray(tables.user.email, createdEmails.splice(0)));
+	}
+});
+
+describe("email verification at sign-in", () => {
+	test("off by default: an unverified account signs in as today", async () => {
+		const user = await createUser("default", {
+			verified: false,
+			createdAt: monthAgo(),
+		});
+		expect(
+			(
+				await post(
+					"/auth/sign-in/email",
+					{ email: user.email, password },
+					freshIp(),
+				)
+			).status,
+		).toBe(200);
+	});
+
+	test("`all` sends a link instead of a session to an unverified account", async () => {
+		vi.stubEnv("SIGN_IN_EMAIL_VERIFICATION", "all");
+		const user = await createUser("all", {
+			verified: false,
+			createdAt: monthAgo(),
+		});
+
+		const response = await post(
+			"/auth/sign-in/email",
+			{ email: user.email, password },
+			freshIp(),
+		);
+		expect(response.status).toBe(403);
+		expect(((await response.json()) as { code: string }).code).toBe(
+			"EMAIL_NOT_VERIFIED",
+		);
+		expect(await sessionCount(user.id)).toBe(0);
+		expect(sentSubjects()).toEqual([
+			"Welcome to LLM Gateway — verify your email",
+		]);
+
+		// A wrong password learns nothing and mails nothing.
+		vi.mocked(sendTransactionalEmail).mockClear();
+		expect(
+			(
+				await post(
+					"/auth/sign-in/email",
+					{ email: user.email, password: "wrong-password" },
+					freshIp(),
+				)
+			).status,
+		).toBe(401);
+		expect(sentSubjects()).toEqual([]);
+
+		const verified = await createUser("all-verified", {
+			verified: true,
+			createdAt: monthAgo(),
+		});
+		expect(
+			(
+				await post(
+					"/auth/sign-in/email",
+					{ email: verified.email, password },
+					freshIp(),
+				)
+			).status,
+		).toBe(200);
+	});
+
+	test("`new` leaves accounts created before it was switched on alone", async () => {
+		await setSignInProtection({ verification: "new" });
+		const old = await createUser("old", {
+			verified: false,
+			createdAt: monthAgo(),
+		});
+		const fresh = await createUser("fresh", {
+			verified: false,
+			createdAt: new Date(Date.now() + 1000),
+		});
+
+		expect(
+			(
+				await post(
+					"/auth/sign-in/email",
+					{ email: old.email, password },
+					freshIp(),
+				)
+			).status,
+		).toBe(200);
+		expect(
+			(
+				await post(
+					"/auth/sign-in/email",
+					{ email: fresh.email, password },
+					freshIp(),
+				)
+			).status,
+		).toBe(403);
+	});
+});
+
+describe("sign-up while verification is required", () => {
+	test("issues no session and answers an existing email like a new one", async () => {
+		vi.stubEnv("SIGN_IN_EMAIL_VERIFICATION", "all");
+		const existing = await createUser("taken", {
+			verified: true,
+			createdAt: monthAgo(),
+		});
+		const newEmail = emailFor("new-signup");
+
+		const created = await post(
+			"/auth/sign-up/email",
+			{ email: newEmail, password, name: "New User" },
+			freshIp(),
+		);
+		const duplicate = await post(
+			"/auth/sign-up/email",
+			{ email: existing.email, password, name: "New User" },
+			freshIp(),
+		);
+
+		expect(created.status).toBe(200);
+		expect(duplicate.status).toBe(200);
+		const createdBody = (await created.json()) as {
+			token: unknown;
+			user: Record<string, unknown>;
+		};
+		const duplicateBody = (await duplicate.json()) as typeof createdBody;
+		expect(createdBody.token).toBeNull();
+		expect(duplicateBody.token).toBeNull();
+		expect(Object.keys(duplicateBody.user).sort()).toEqual(
+			Object.keys(createdBody.user).sort(),
+		);
+		expect(created.headers.getSetCookie().join(";")).not.toMatch(
+			/session_token=[^;]+/,
+		);
+
+		const user = await db.query.user.findFirst({
+			where: { email: { eq: newEmail } },
+		});
+		expect(user).toBeDefined();
+		expect(await sessionCount(user!.id)).toBe(0);
+	});
+
+	test("off: an existing email is still told apart (the remaining leak)", async () => {
+		const existing = await createUser("taken-off", {
+			verified: true,
+			createdAt: monthAgo(),
+		});
+		const duplicate = await post(
+			"/auth/sign-up/email",
+			{ email: existing.email, password, name: "New User" },
+			freshIp(),
+		);
+		expect(duplicate.status).toBe(422);
+	});
+});
+
+describe("own-domain sign-up", () => {
+	test("refuses the reserved domain unless the address is staff", async () => {
+		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "reserved-domain.test");
+		const outsider = `outsider-${run}@reserved-domain.test`;
+		const staff = `staff-${run}@mail.reserved-domain.test`;
+		createdEmails.push(outsider, staff);
+
+		const refused = await post(
+			"/auth/sign-up/email",
+			{ email: outsider, password, name: "Outsider" },
+			freshIp(),
+		);
+		expect(refused.status).toBe(403);
+		expect(
+			await db.query.user.findFirst({ where: { email: { eq: outsider } } }),
+		).toBeUndefined();
+
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", staff);
+		expect(
+			(
+				await post(
+					"/auth/sign-up/email",
+					{ email: staff, password, name: "Staff" },
+					freshIp(),
+				)
+			).status,
+		).toBe(200);
+	});
+
+	test("defaults to the hosted cookie domain and can be switched off", () => {
+		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "");
+		vi.stubEnv("COOKIE_DOMAIN", ".example-gateway.test");
+		expect(getReservedSignupDomains()).toEqual(["example-gateway.test"]);
+		vi.stubEnv("HOSTED", "false");
+		expect(getReservedSignupDomains()).toEqual([]);
+		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "none");
+		vi.stubEnv("HOSTED", "true");
+		expect(getReservedSignupDomains()).toEqual([]);
+		expect(isReservedDomain("a@sub.example.test", ["example.test"])).toBe(true);
+		expect(isReservedDomain("a@notexample.test", ["example.test"])).toBe(false);
+	});
+});
+
+describe("new-device sign-in alerts", () => {
+	test("mail the owner once per new network, never for a known device", async () => {
+		vi.stubEnv("SIGN_IN_NEW_DEVICE_ALERTS", "true");
+		const user = await createUser("alerts", {
+			verified: true,
+			createdAt: monthAgo(),
+		});
+		const alertSubject = "New sign-in to your LLM Gateway account";
+		const homeIp = freshIp();
+
+		const first = await post(
+			"/auth/sign-in/email",
+			{ email: user.email, password },
+			homeIp,
+		);
+		expect(first.status).toBe(200);
+		expect(sentSubjects()).toEqual([alertSubject]);
+		const cookie = first.headers
+			.getSetCookie()
+			.find((value) => value.startsWith(`${KNOWN_DEVICE_COOKIE}=`))!
+			.split(";")[0]!;
+
+		vi.mocked(sendTransactionalEmail).mockClear();
+		await post("/auth/sign-in/email", { email: user.email, password }, homeIp);
+		await post(
+			"/auth/sign-in/email",
+			{ email: user.email, password },
+			freshIp(),
+			{ Cookie: cookie },
+		);
+		expect(sentSubjects()).toEqual([]);
+
+		await post(
+			"/auth/sign-in/email",
+			{ email: user.email, password },
+			freshIp(),
+		);
+		expect(sentSubjects()).toEqual([alertSubject]);
+	});
+
+	test("are off by default", async () => {
+		const user = await createUser("alerts-off", {
+			verified: true,
+			createdAt: monthAgo(),
+		});
+		await post(
+			"/auth/sign-in/email",
+			{ email: user.email, password },
+			freshIp(),
+		);
+		expect(sentSubjects()).toEqual([]);
+	});
+});
