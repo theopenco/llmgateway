@@ -661,11 +661,17 @@ const createVideoRequestSchema = z
 				image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
 			},
 		}),
-		seconds: z.number().int().min(1).optional().openapi({
-			description:
-				"Output duration in seconds. Required unless draft_id is set or the model is Kling 4.5 Preview (default 10).",
-			example: 8,
-		}),
+		seconds: z
+			.number()
+			.int()
+			.min(-1)
+			.refine((seconds) => seconds !== 0, "seconds must be -1 or at least 1")
+			.optional()
+			.openapi({
+				description:
+					"Output duration in seconds. Required unless draft_id is set or the model is Kling 4.5 Preview (default 10). -1 lets the model pick the length (it follows the source video on edits); only ByteDance Seedance 2.5 and 2.6 accept it, and credits are reserved for the model's maximum duration.",
+				example: 8,
+			}),
 		draft: z.boolean().optional().openapi({
 			description:
 				"LLMGateway extension. Render a 480p draft for later completion at 1080p (Kling 4.5 Preview) or 1080p or 4K (Seedance 2.5).",
@@ -693,7 +699,7 @@ const createVideoRequestSchema = z
 		image: videoImageInputSchema.optional(),
 		reference_images: videoReferenceImagesSchema.optional().openapi({
 			description:
-				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 and 2.6 accept up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
+				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 and 2.6 accept up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash, 2.6 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
 			example: [
 				{
 					image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
@@ -702,7 +708,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_videos: videoReferenceVideosSchema.optional().openapi({
 			description:
-				"Reference videos (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash, 3 on the 2.0 series) and Gemini Omni (up to 3) and can be combined with reference_images.",
+				"Reference videos (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash and 2.6 Flash, 3 on the 2.0 series) and Gemini Omni (up to 3) and can be combined with reference_images.",
 			example: [
 				{
 					video_url: "https://example.com/reference-motion.mp4",
@@ -717,7 +723,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_audios: videoReferenceAudiosSchema.optional().openapi({
 			description:
-				"Reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash, 3 on the 2.0 series, which also need a reference image or video), where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
+				"Reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash and 2.6 Flash, 3 on the 2.0 series, which also need a reference image or video), where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
 			example: [
 				{
 					audio_url: "https://example.com/reference-track.mp3",
@@ -1587,6 +1593,7 @@ function isBytedanceSeedance2Model(externalId: string): boolean {
 function isBytedanceSeedance25Model(externalId: string): boolean {
 	return (
 		externalId === "dreamina-seedance-2-6-261215" ||
+		externalId === "dreamina-seedance-2-6-flash-261215" ||
 		externalId === "dreamina-seedance-2-5-260628" ||
 		externalId === "dreamina-seedance-2-5-flash-261115"
 	);
@@ -1600,7 +1607,10 @@ function getSeedanceMaxReferenceMedia(externalId: string): number {
 	) {
 		return 10;
 	}
-	if (externalId === "dreamina-seedance-2-5-flash-261115") {
+	if (
+		externalId === "dreamina-seedance-2-6-flash-261215" ||
+		externalId === "dreamina-seedance-2-5-flash-261115"
+	) {
 		return 5;
 	}
 	return 3;
@@ -1691,7 +1701,13 @@ function getVideoProviderConstraintReasons(
 		);
 	}
 
-	if (
+	if (videoDurationSeconds === VIDEO_AUTO_DURATION_SECONDS) {
+		if (!provider.supportsVideoAutoDuration) {
+			reasons.push(
+				"seconds -1 (model-picked length) is unsupported; send a duration",
+			);
+		}
+	} else if (
 		provider.supportedVideoDurationsSeconds?.length &&
 		!provider.supportedVideoDurationsSeconds.includes(videoDurationSeconds)
 	) {
@@ -1840,7 +1856,7 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6)",
+					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6, seedance-2-6-flash)",
 				);
 			}
 		} else if (isAtlasCloudVideoProvider(provider.providerId)) {
@@ -1940,7 +1956,7 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6)",
+					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6, seedance-2-6-flash)",
 				);
 				return reasons;
 			}
@@ -2807,7 +2823,10 @@ async function resolveVideoExecution(
 	const providerRoutingScoreMultiplierResolver =
 		createProviderRoutingScoreMultiplierResolver();
 	const videoPricing: VideoPricingContext = {
-		durationSeconds: videoDurationSeconds,
+		durationSeconds:
+			videoDurationSeconds === VIDEO_AUTO_DURATION_SECONDS
+				? (modelInfo.maxVideoDurationSeconds ?? 0)
+				: videoDurationSeconds,
 		includeAudio,
 		resolution:
 			videoSize.resolution === "4k"
@@ -3017,10 +3036,26 @@ function appendQueryParam(url: string, key: string, value: string): string {
 	return resolvedUrl.toString();
 }
 
+/** `seconds: -1`: the provider picks the output length. */
+const VIDEO_AUTO_DURATION_SECONDS = -1;
+
 function getVideoDurationSeconds(
 	modelInfo: ModelDefinition,
 	seconds: number,
 ): number {
+	if (seconds === VIDEO_AUTO_DURATION_SECONDS) {
+		if (
+			!modelInfo.providers.some(
+				(provider) =>
+					(provider as ProviderModelMapping).supportsVideoAutoDuration,
+			)
+		) {
+			throw new HTTPException(400, {
+				message: `seconds -1 (model-picked length) is not supported by model ${modelInfo.id}`,
+			});
+		}
+		return seconds;
+	}
 	if (
 		modelInfo.maxVideoDurationSeconds !== undefined &&
 		seconds > modelInfo.maxVideoDurationSeconds
@@ -6534,12 +6569,15 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			(provider) =>
 				(provider as ProviderModelMapping).videoDurationFollowsAudio,
 		);
-	const estimatedDurationSeconds = outputLengthFollowsInput
-		? Math.max(
-				videoDurationSeconds,
-				(modelInfo as ModelDefinition).maxVideoDurationSeconds ?? 0,
-			)
-		: videoDurationSeconds;
+	const estimatedDurationSeconds =
+		videoDurationSeconds === VIDEO_AUTO_DURATION_SECONDS
+			? ((modelInfo as ModelDefinition).maxVideoDurationSeconds ?? 0)
+			: outputLengthFollowsInput
+				? Math.max(
+						videoDurationSeconds,
+						(modelInfo as ModelDefinition).maxVideoDurationSeconds ?? 0,
+					)
+				: videoDurationSeconds;
 
 	const iamValidation = await validateRequestModelAccess({
 		apiKey,

@@ -272,6 +272,20 @@ const bytedanceVideoCases =
 					const portrait = sizes.find((size) => size === "720x1280");
 					return [
 						{ model: modelId, mapping, size: landscape, audio: false },
+						// seconds -1 needs ModelArk itself; a proxy at a custom base URL
+						// may not take it.
+						...(mapping.supportsVideoAutoDuration &&
+						!process.env.LLM_BYTEDANCE_BASE_URL
+							? [
+									{
+										model: modelId,
+										mapping,
+										size: landscape,
+										audio: false,
+										autoDuration: true,
+									},
+								]
+							: []),
 						...(portrait
 							? [{ model: modelId, mapping, size: portrait, audio: true }]
 							: []),
@@ -457,9 +471,17 @@ describe.runIf(bytedanceVideoCases.length > 0)(
 		beforeEach(beforeEachHook);
 
 		test.each(bytedanceVideoCases)(
-			"$model $size audio=$audio image=$image reference=$reference",
+			"$model $size audio=$audio image=$image reference=$reference autoDuration=$autoDuration",
 			{ timeout: 660_000, retry: 0 },
-			async ({ model, mapping, size, audio, image, reference }) => {
+			async ({
+				model,
+				mapping,
+				size,
+				audio,
+				image,
+				reference,
+				autoDuration,
+			}) => {
 				const fixture = readLargeFixtureImageDataUrl();
 				const response = await app.request("/v1/videos", {
 					method: "POST",
@@ -470,9 +492,11 @@ describe.runIf(bytedanceVideoCases.length > 0)(
 							? "The object from image 1 slowly rotates on a plain table. A slow steady shot."
 							: image
 								? "The colorful light shifts gently across this abstract scene. A slow steady shot."
-								: "A blue paper boat floats across a calm pond in a single steady shot. No people or text.",
+								: autoDuration
+									? "A short four second shot: a blue paper boat floats across a calm pond. No people or text."
+									: "A blue paper boat floats across a calm pond in a single steady shot. No people or text.",
 						size,
-						seconds: 4,
+						seconds: autoDuration ? -1 : 4,
 						audio,
 						...(image && { image: fixture }),
 						...(reference && { reference_images: [fixture] }),
