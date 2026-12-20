@@ -6870,7 +6870,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				provider: selectedProviderContext.providerId,
 				signal: c.req.raw.signal,
 			});
-	// Source and reference videos are screened only with `sendVideos` on.
+	// Source and reference videos are screened only with video safety on.
 	const inputVideoUrls = [
 		...(sourceVideoInput ? [sourceVideoInput.url] : []),
 		...referenceVideoInputs,
