@@ -198,8 +198,9 @@ export default function PrivacyPage() {
 					<strong>Request payloads</strong> — not retained; prompts and
 					responses are discarded once the request completes. The exceptions are
 					the Responses API described in Section&nbsp;1b, whose stored responses
-					are kept for up to 30 days and then deleted, and flagged content, kept
-					as described in Section&nbsp;1b and the Base Policy
+					are kept for up to 30 days and then deleted, flagged content, kept as
+					described in Section&nbsp;1b and the Base Policy, and image hashes
+					(never the images), kept for 30 days as described in the Base Policy
 				</li>
 				<li>
 					<strong>Logs and audit trails</strong> — kept for security and

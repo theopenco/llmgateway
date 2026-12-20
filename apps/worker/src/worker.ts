@@ -108,6 +108,7 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import { cleanupExpiredImageHashRecords } from "./services/image-hash-record-retention.js";
 import { scheduleInferencePilot } from "./services/inference-pilot.js";
 import {
 	excludeLegalHoldOrganizations,
@@ -3375,6 +3376,14 @@ async function runDataRetentionLoop() {
 				} catch (error) {
 					logger.error(
 						"Error deleting expired flagged content filter payloads",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
+					await cleanupExpiredImageHashRecords(new Date(), isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error deleting expired image hash records",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}

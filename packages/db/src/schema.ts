@@ -5246,6 +5246,43 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 	],
 );
 
+// Hashes of one image a request sent or generated, with "store image hashes"
+// on, so hash lists can be matched against it later. Never content or a URL;
+// nothing checks it when written. One row per image. The worker deletes rows
+// 30 days after `createdAt`. Ids are soft references, like the flagged store.
+export const imageHashRecord = snakeCase.table(
+	"image_hash_record",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		requestId: text().notNull(),
+		organizationId: text().notNull(),
+		projectId: text().notNull(),
+		apiKeyId: text().notNull(),
+		// Gateway endpoint family: chat or videos.
+		endpoint: text().notNull(),
+		// "input" or "output" (generated).
+		direction: text().notNull(),
+		// Position among the request's images, in message order.
+		imageIndex: integer().notNull(),
+		// SHA-256 and MD5 of the image bytes; null without bytes (a remote
+		// image, which is never fetched for this).
+		sha256: text(),
+		md5: text(),
+		// PDQ (64 hex digits) and its quality (0-100); null when not computed.
+		pdq: text(),
+		pdqQuality: integer(),
+		// SHA-256 of a remote image's URL as sent.
+		urlSha256: text(),
+		mimeType: text(),
+		bytes: integer(),
+		// Why a hash is missing: "remote", "too_large", "skipped_busy",
+		// "pdq_busy" or "decode_failed".
+		skipped: text(),
+	},
+	(table) => [index("image_hash_record_created_at_idx").on(table.createdAt)],
+);
+
 export const childSafetyReviewCaseStatuses = [
 	// Awaiting a reviewer; the organization may be suspended already.
 	"open",

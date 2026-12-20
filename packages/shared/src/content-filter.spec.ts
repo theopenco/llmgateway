@@ -41,6 +41,7 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
+			storeImageHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
@@ -82,6 +83,7 @@ describe("parseContentFilterSettings", () => {
 			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
+			storeImageHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
@@ -188,6 +190,7 @@ describe("EU content filter settings", () => {
 		preserveFlaggedPayloadsEnterprise: false,
 		preserveFlaggedImages: false,
 		hashFlaggedPayloadImages: false,
+		storeImageHashes: false,
 	};
 
 	test("defaults to off with the internal classifier only", () => {
