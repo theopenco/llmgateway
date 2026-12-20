@@ -1,7 +1,8 @@
 "use client";
 
-import { AlertCircle, Download, Film } from "lucide-react";
-import { memo, useEffect, useState, useCallback, useRef } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { AlertCircle, Download, Film, Loader2, RotateCw } from "lucide-react";
+import { memo, useEffect, useState } from "react";
 
 import {
 	VideoDraftAction,
@@ -15,15 +16,7 @@ import { downloadVideo, isKling45Preview } from "@/lib/video-gen";
 
 import type { VideoGalleryItem } from "@/lib/video-gen";
 
-const VIDEO_EXPIRY_MS = 24 * 60 * 60 * 1000;
 const EXPIRY_WARN_THRESHOLD_S = 60 * 60;
-
-function isExpiredByTime(expiresAt: number | null, timestamp: number): boolean {
-	if (expiresAt !== null) {
-		return Math.floor(Date.now() / 1000) > expiresAt;
-	}
-	return Date.now() - timestamp > VIDEO_EXPIRY_MS;
-}
 
 function isExpiringSoon(expiresAt: number | null): boolean {
 	if (expiresAt === null) {
@@ -52,106 +45,154 @@ interface VideoGalleryProps {
 	onRender: (draft: DraftRender) => void;
 }
 
-// A job that just finished in this session can take a moment to become
-// playable, so its failed load is retried a few times before the video is
-// reported unavailable. Saved results fail straight away.
 const LOAD_RETRY_DELAYS_MS = [1_000, 3_000, 6_000];
 
-function withRetryParam(url: string, attempt: number): string {
-	if (attempt === 0) {
-		return url;
+async function loadVideoFile(url: string, signal: AbortSignal) {
+	const response = await fetch(url, {
+		signal,
+		mode: "same-origin",
+		redirect: "error",
+		cache: "no-store",
+	});
+	if (response.status !== 200) {
+		throw new Error(`Failed to load video (HTTP ${response.status})`);
 	}
-	return `${url}${url.includes("?") ? "&" : "?"}retry=${attempt}`;
+	const file = await response.blob();
+	if (
+		!file.size ||
+		!(
+			file.type.startsWith("video/") || file.type === "application/octet-stream"
+		)
+	) {
+		throw new Error("Expected a video file");
+	}
+	return file.type === "application/octet-stream"
+		? file.slice(0, file.size, "video/mp4")
+		: file;
 }
 
-const VideoPlayer = memo(
-	({
-		url,
-		modelId,
-		modelName,
-		expiresAt,
-		retryOnError,
-		onLoadError,
-	}: {
-		url: string;
-		modelId: string;
-		modelName?: string;
-		expiresAt?: number | null;
-		retryOnError: boolean;
-		onLoadError: (modelId: string) => void;
-	}) => {
-		const [attempt, setAttempt] = useState(0);
-		const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+const VideoPlayer = memo(function VideoPlayer({
+	url,
+	expiresAt,
+	retryOnError,
+}: {
+	url: string;
+	expiresAt: number | null;
+	retryOnError: boolean;
+}) {
+	const [streamFailed, setStreamFailed] = useState(false);
+	const [fileUrl, setFileUrl] = useState<string>();
+	const [failedUrl, setFailedUrl] = useState<string>();
+	const {
+		data: file,
+		isFetching,
+		isError,
+		refetch,
+	} = useQuery({
+		queryKey: ["video-file", url],
+		queryFn: ({ signal }) => loadVideoFile(url, signal),
+		enabled: streamFailed,
+		gcTime: 0,
+		staleTime: Infinity,
+		retry: retryOnError ? LOAD_RETRY_DELAYS_MS.length : false,
+		retryDelay: (attempt) => LOAD_RETRY_DELAYS_MS[attempt] ?? 0,
+	});
 
-		useEffect(() => {
-			setAttempt(0);
-			return () => {
-				if (retryTimerRef.current) {
-					clearTimeout(retryTimerRef.current);
-				}
-			};
-		}, [url]);
+	useEffect(() => {
+		if (!file) {
+			return;
+		}
+		const src = URL.createObjectURL(file);
+		setFileUrl(src);
+		return () => URL.revokeObjectURL(src);
+	}, [file]);
 
-		const handleError = useCallback(() => {
-			const delay = retryOnError ? LOAD_RETRY_DELAYS_MS[attempt] : undefined;
-			if (delay === undefined) {
-				onLoadError(modelId);
-				return;
-			}
-			retryTimerRef.current = setTimeout(
-				() => setAttempt((current) => current + 1),
-				delay,
-			);
-		}, [attempt, retryOnError, onLoadError, modelId]);
-
-		const expiringSoon = isExpiringSoon(expiresAt ?? null);
-
+	if (expiresAt !== null && Math.floor(Date.now() / 1000) >= expiresAt) {
 		return (
-			<div className="group relative overflow-hidden rounded-lg border">
-				<video
-					key={attempt}
-					src={withRetryParam(url, attempt)}
-					controls
-					autoPlay
-					loop
-					playsInline
-					className="w-full rounded-lg"
-					onError={handleError}
-				/>
-				<div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity">
-					<Button
-						variant="secondary"
-						size="icon"
-						className="h-8 w-8 bg-background/80 backdrop-blur-sm"
-						onClick={() => downloadVideo(url)}
-					>
-						<Download className="h-4 w-4" />
-					</Button>
-				</div>
-				{modelName && (
-					<div className="absolute bottom-2 left-2 opacity-0 group-hover:opacity-100 transition-opacity">
-						<Badge
-							variant="secondary"
-							className="bg-background/80 backdrop-blur-sm text-xs"
-						>
-							{modelName}
-						</Badge>
-					</div>
-				)}
-				{expiringSoon && expiresAt && (
-					<div className="absolute top-2 left-2">
-						<Badge
-							variant="secondary"
-							className="bg-amber-500/90 text-white text-xs backdrop-blur-sm"
-						>
-							Expires in {formatTimeUntilExpiry(expiresAt)}
-						</Badge>
-					</div>
-				)}
+			<div className="flex items-center justify-center h-32 rounded-lg border bg-muted/30 text-sm text-muted-foreground">
+				Video expired
 			</div>
 		);
-	},
-);
+	}
+
+	const failed = isError || (fileUrl && fileUrl === failedUrl);
+	const loading = streamFailed && (isFetching || (!fileUrl && !isError));
+	const download = (
+		<Button
+			type="button"
+			variant="outline"
+			size="sm"
+			aria-label="Download video"
+			onClick={() => downloadVideo(fileUrl ?? url)}
+		>
+			<Download className="size-4" />
+			Download
+		</Button>
+	);
+
+	if (loading) {
+		return (
+			<div
+				role="status"
+				className="flex h-32 items-center justify-center gap-2 rounded-lg border bg-muted/30 text-sm text-muted-foreground"
+			>
+				<Loader2 className="size-4 animate-spin" /> Loading video...
+			</div>
+		);
+	}
+
+	if (failed) {
+		return (
+			<div className="flex flex-col items-center gap-3 rounded-lg border bg-muted/30 p-4 text-center">
+				<div className="space-y-1" role="status">
+					<p className="text-sm font-medium">Couldn’t play the video</p>
+					<p className="text-xs text-muted-foreground">
+						Retrying playback won’t start a new generation.
+					</p>
+				</div>
+				<div className="flex flex-wrap justify-center gap-2">
+					<Button
+						type="button"
+						variant="outline"
+						size="sm"
+						onClick={() => void refetch()}
+					>
+						<RotateCw className="size-4" /> Retry playback
+					</Button>
+					{fileUrl && download}
+				</div>
+			</div>
+		);
+	}
+
+	return (
+		<div className="space-y-2">
+			<video
+				key={fileUrl ?? url}
+				src={fileUrl ?? url}
+				controls
+				autoPlay
+				loop
+				playsInline
+				className="w-full rounded-lg border"
+				onError={() =>
+					fileUrl ? setFailedUrl(fileUrl) : setStreamFailed(true)
+				}
+			/>
+			<div className="flex items-center justify-end gap-2">
+				{expiresAt && isExpiringSoon(expiresAt) ? (
+					<Badge
+						variant="secondary"
+						className="bg-amber-500/90 text-white text-xs"
+					>
+						Expires in {formatTimeUntilExpiry(expiresAt)}
+					</Badge>
+				) : null}
+				{download}
+			</div>
+		</div>
+	);
+});
 
 function formatElapsed(seconds: number): string {
 	const minutes = Math.floor(seconds / 60);
@@ -234,15 +275,10 @@ function VideoInputThumbnails({ item }: { item: VideoGalleryItem }) {
 
 function SingleModeItem({ item }: { item: VideoGalleryItem }) {
 	const model = item.models[0];
-	const [loadError, setLoadError] = useState(false);
-	const handleLoadError = useCallback(() => setLoadError(true), []);
 
 	if (!model) {
 		return null;
 	}
-
-	const expired = isExpiredByTime(model.expiresAt, item.timestamp);
-	const unavailable = loadError && !expired;
 
 	return (
 		<div className="space-y-2">
@@ -272,26 +308,12 @@ function SingleModeItem({ item }: { item: VideoGalleryItem }) {
 				<Skeleton className="h-64 max-w-lg rounded-lg" />
 			) : model.videoUrl ? (
 				<div className="max-w-lg">
-					{expired ? (
-						<div className="flex items-center justify-center h-32 rounded-lg border bg-muted/30 text-sm text-muted-foreground">
-							Video expired
-						</div>
-					) : unavailable ? (
-						<div className="flex flex-col items-center justify-center h-32 rounded-lg border bg-muted/30 gap-1">
-							<p className="text-sm text-muted-foreground">Video unavailable</p>
-							<p className="text-xs text-muted-foreground/70">
-								The video may no longer be available from the provider
-							</p>
-						</div>
-					) : (
-						<VideoPlayer
-							url={model.videoUrl}
-							modelId={model.modelId}
-							expiresAt={model.expiresAt}
-							retryOnError={model.job !== null}
-							onLoadError={handleLoadError}
-						/>
-					)}
+					<VideoPlayer
+						key={model.videoUrl}
+						url={model.videoUrl}
+						expiresAt={model.expiresAt}
+						retryOnError={model.job !== null}
+					/>
 				</div>
 			) : null}
 		</div>
@@ -299,14 +321,6 @@ function SingleModeItem({ item }: { item: VideoGalleryItem }) {
 }
 
 function ComparisonModeItem({ item }: { item: VideoGalleryItem }) {
-	const [loadErrorModels, setLoadErrorModels] = useState<Set<string>>(
-		new Set(),
-	);
-
-	const handleLoadError = useCallback((modelId: string) => {
-		setLoadErrorModels((prev) => new Set(Array.from(prev).concat(modelId)));
-	}, []);
-
 	return (
 		<div className="space-y-2">
 			<div className="flex items-center gap-2">
@@ -328,8 +342,6 @@ function ComparisonModeItem({ item }: { item: VideoGalleryItem }) {
 				}`}
 			>
 				{item.models.map((model) => {
-					const expired = isExpiredByTime(model.expiresAt, item.timestamp);
-					const unavailable = loadErrorModels.has(model.modelId) && !expired;
 					return (
 						<div key={model.modelId} className="space-y-2">
 							<Badge variant="outline" className="text-xs">
@@ -349,29 +361,12 @@ function ComparisonModeItem({ item }: { item: VideoGalleryItem }) {
 							) : model.isLoading ? (
 								<Skeleton className="h-64 rounded-lg" />
 							) : model.videoUrl ? (
-								expired ? (
-									<div className="flex items-center justify-center h-32 rounded-lg border bg-muted/30 text-sm text-muted-foreground">
-										Video expired
-									</div>
-								) : unavailable ? (
-									<div className="flex flex-col items-center justify-center h-32 rounded-lg border bg-muted/30 gap-1">
-										<p className="text-sm text-muted-foreground">
-											Video unavailable
-										</p>
-										<p className="text-xs text-muted-foreground/70">
-											The video may no longer be available from the provider
-										</p>
-									</div>
-								) : (
-									<VideoPlayer
-										url={model.videoUrl}
-										modelId={model.modelId}
-										modelName={model.modelName}
-										expiresAt={model.expiresAt}
-										retryOnError={model.job !== null}
-										onLoadError={handleLoadError}
-									/>
-								)
+								<VideoPlayer
+									key={model.videoUrl}
+									url={model.videoUrl}
+									expiresAt={model.expiresAt}
+									retryOnError={model.job !== null}
+								/>
 							) : null}
 						</div>
 					);
@@ -391,7 +386,10 @@ export function VideoGallery({
 	return (
 		<div className="space-y-8">
 			{items.map((item) => (
-				<div key={item.id} id={`gallery-${item.id}`}>
+				<div
+					key={item.models[0]?.job?.id ?? item.models[0]?.jobId ?? item.id}
+					id={`gallery-${item.id}`}
+				>
 					{comparisonMode ? (
 						<ComparisonModeItem item={item} />
 					) : (

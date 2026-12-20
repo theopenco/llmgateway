@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { expect, test } from "@playwright/test";
@@ -163,4 +164,108 @@ test("anime shots adapt to the clip and completing a saved draft submits only it
 	await expect.poll(() => bodies.length).toBe(2);
 	expect(bodies[1]).toEqual({ model, draft_id: "shot-draft" });
 	await expect(prompt).toHaveValue("A separate idea");
+});
+
+test("recovers a saved clip when the player cannot stream it without generating again", async ({
+	page,
+}) => {
+	const clip = await readFile(
+		resolve(__dirname, "../../mobile/e2e/fixtures/test-video.mp4"),
+	);
+	const modelId = "muse-video-2.0";
+	const jobId = "saved-clip";
+	const videoUrl = `/api/video/${jobId}/content`;
+	let generations = 0;
+	let fullReads = 0;
+	let available = true;
+	await page.route("**/api/video", async (route) => {
+		generations++;
+		await route.abort();
+	});
+	const twoDaysMs = 48 * 60 * 60 * 1000;
+	const saved = {
+		id: "saved-shot",
+		prompt: "A paper boat on a pond",
+		createdAt: new Date(Date.now() - twoDaysMs).toISOString(),
+		models: [
+			{ modelId, modelName: "Muse Video 2", jobId, videoUrl, expiresAt: null },
+		],
+	};
+	await page.route("**/playground/video-history?*", (route) =>
+		route.fulfill({ json: { items: [saved] } }),
+	);
+	await page.route(`**${videoUrl}*`, (route) => {
+		if (
+			route.request().headers().range ||
+			route.request().resourceType() === "media"
+		) {
+			return route.fulfill({ status: 502 });
+		}
+		fullReads++;
+		return available
+			? route.fulfill({ body: clip, contentType: "video/mp4" })
+			: route.fulfill({ status: 404, json: { error: "Not ready" } });
+	});
+	await page.goto(`/video?orgId=test-org-id&id=saved-shot&model=${modelId}`);
+	const player = page.locator("video");
+	await expect(player).toHaveJSProperty("videoWidth", 640);
+	const downloaded = page.waitForEvent("download");
+	await page.getByRole("button", { name: "Download video" }).click();
+	expect(await readFile(await (await downloaded).path())).toEqual(clip);
+	expect(fullReads).toBe(1);
+	available = false;
+	await page.reload();
+	const retry = page.getByRole("button", { name: "Retry playback" });
+	await expect(retry).toBeVisible({ timeout: 20_000 });
+	available = true;
+	await retry.click();
+	await expect(player).toHaveJSProperty("videoWidth", 640);
+	expect(generations).toBe(0);
+});
+
+test("saving a completed generation keeps its playing video mounted", async ({
+	page,
+}) => {
+	const id = "muse-handoff";
+	const modelId = "muse-video-2.0";
+	const job = {
+		id,
+		model: modelId,
+		object: "video",
+		created_at: Math.floor(Date.now() / 1000),
+		expires_at: null,
+		error: null,
+	};
+	await page.route("**/api/video", (route) =>
+		route.fulfill({ json: { ...job, status: "queued", progress: 0 } }),
+	);
+	await page.route(`**/video/${id}`, (route) =>
+		route.fulfill({ json: { ...job, status: "completed", progress: 100 } }),
+	);
+	await page.route(`**/api/video/${id}/content*`, (route) =>
+		route.fulfill({
+			path: resolve(__dirname, "../../mobile/e2e/fixtures/test-video.mp4"),
+			contentType: "video/mp4",
+		}),
+	);
+	const player = page.locator("video");
+	await page.route("**/playground/video-history/*", async (route) => {
+		if (route.request().method() === "PATCH") {
+			await player.evaluate((element) => {
+				element.dataset.playing = "yes";
+			});
+		}
+		await route.continue();
+	});
+	await page.goto(`/video?orgId=test-org-id&model=${modelId}`);
+	await page
+		.getByRole("textbox", { name: "Video prompt" })
+		.fill("A blue paper boat");
+	await page.getByRole("button", { name: "Generate", exact: true }).click();
+	await expect(page).toHaveURL(/[?&]id=/);
+	const savedId = new URL(page.url()).searchParams.get("id");
+	await expect(page.locator(`#gallery-${savedId} video`)).toHaveAttribute(
+		"data-playing",
+		"yes",
+	);
 });
