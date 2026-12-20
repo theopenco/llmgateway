@@ -2198,6 +2198,69 @@ mockOpenAIServer.post("/v1beta/interactions", async (c) => {
 	});
 });
 
+// Alibaba Qwen-Audio-ASR: POST /api/v1/services/aigc/multimodal-generation/
+// generation with an input_audio message returns the transcript, word
+// timestamps in milliseconds and token usage. Diarization adds speaker ids.
+let lastDashScopeTranscriptionRequest:
+	{ authorization: string | undefined; body: Record<string, any> } | undefined;
+
+export function getLastDashScopeTranscriptionRequest() {
+	return lastDashScopeTranscriptionRequest;
+}
+
+mockOpenAIServer.post(
+	"/api/v1/services/aigc/multimodal-generation/generation",
+	async (c) => {
+		const body = await c.req.json();
+		lastDashScopeTranscriptionRequest = {
+			authorization: c.req.header("Authorization"),
+			body,
+		};
+		const diarize = body.parameters?.speaker_diarization_enabled === true;
+		const sentence = {
+			sentence_id: 1,
+			begin_time: 100,
+			end_time: 1200,
+			text: "Hello world. ",
+			channel_id: 0,
+			sentence_end: true,
+			...(diarize ? { speaker_id: 0 } : {}),
+			words: [
+				{
+					begin_time: 100,
+					end_time: 500,
+					text: "Hello",
+					punctuation: "",
+					fixed: true,
+					speaker_id: diarize ? 0 : null,
+				},
+				{
+					begin_time: 600,
+					end_time: 1200,
+					text: " world",
+					punctuation: ". ",
+					fixed: true,
+					speaker_id: diarize ? 1 : null,
+				},
+			],
+		};
+		return c.json({
+			output: {
+				sentence,
+				text: "Hello world. ",
+				...(diarize ? { sentences: [sentence] } : {}),
+			},
+			usage: {
+				duration: 2,
+				input_tokens: 40,
+				output_tokens: 12,
+				total_tokens: 52,
+			},
+			request_id: "mock-dashscope-asr-request-id",
+		});
+	},
+);
+
 // ElevenLabs text-to-speech: POST /v1/text-to-speech/{voice_id}?output_format=…
 // Returns the audio already encoded; the content type is derived from the
 // requested output_format query param.
