@@ -350,7 +350,7 @@ describe("own-domain sign-up", () => {
 				{ email, password: "short", name: "Someone" },
 				freshIp(),
 			);
-			return { status: response.status, body: await response.json() };
+			return { ...answerShape(response), body: await response.json() };
 		};
 		const refusedShort = await tooShort(
 			`outsider-2-${run}@reserved-domain.test`,

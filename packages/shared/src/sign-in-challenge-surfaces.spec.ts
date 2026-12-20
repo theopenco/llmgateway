@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as ts from "typescript";
 import { describe, expect, test } from "vitest";
 
 // Every password sign-in of ours must solve the API's sign-in challenge, or it
@@ -50,41 +51,112 @@ function clientSurfaces(): string[] {
 		.sort();
 }
 
-/** The source of `withSignInChallenge(...)` calls: from the name to the closing paren. */
-function challengeWrappers(source: string): { start: number; end: number }[] {
-	const wrappers: { start: number; end: number }[] = [];
-	for (const match of Array.from(source.matchAll(/withSignInChallenge\(/g))) {
-		let depth = 0;
-		for (let i = match.index + match[0].length - 1; i < source.length; i++) {
-			if (source[i] === "(") {
-				depth++;
-			} else if (source[i] === ")" && --depth === 0) {
-				wrappers.push({ start: match.index, end: i });
-				break;
+/** `withSignInChallenge((headers) => …)`: the call whose callback receives the challenge headers. */
+function isChallengeWrapper(node: ts.Node): node is ts.CallExpression {
+	if (
+		!ts.isCallExpression(node) ||
+		!ts.isIdentifier(node.expression) ||
+		node.expression.text !== "withSignInChallenge"
+	) {
+		return false;
+	}
+	const callback = node.arguments[0];
+	const param =
+		callback && ts.isArrowFunction(callback)
+			? callback.parameters[0]
+			: undefined;
+	return (
+		!!param && ts.isIdentifier(param.name) && param.name.text === "headers"
+	);
+}
+
+function isSignInCall(node: ts.Node): node is ts.CallExpression {
+	return (
+		ts.isCallExpression(node) &&
+		ts.isPropertyAccessExpression(node.expression) &&
+		node.expression.name.text === "email" &&
+		/(^|\.)signIn$/.test(node.expression.expression.getText())
+	);
+}
+
+/** Whether an argument passes the callback's `headers` binding on as `headers`. */
+function forwardsHeaders(call: ts.CallExpression): boolean {
+	return call.arguments.some(
+		(argument) =>
+			ts.isObjectLiteralExpression(argument) &&
+			argument.properties.some(
+				(property) =>
+					(ts.isShorthandPropertyAssignment(property) &&
+						property.name.text === "headers") ||
+					(ts.isPropertyAssignment(property) &&
+						property.name.getText() === "headers" &&
+						ts.isIdentifier(property.initializer) &&
+						property.initializer.text === "headers"),
+			),
+	);
+}
+
+/** The `b` of `headers ? a : b`: the branch taken when there are no headers. */
+function isNoHeadersBranch(call: ts.CallExpression): boolean {
+	const parent = call.parent;
+	return (
+		ts.isConditionalExpression(parent) &&
+		parent.whenFalse === call &&
+		ts.isIdentifier(parent.condition) &&
+		parent.condition.text === "headers"
+	);
+}
+
+function signInProblems(file: string): string[] {
+	const source = ts.createSourceFile(
+		file,
+		readFileSync(join(ROOT, file), "utf8"),
+		ts.ScriptTarget.Latest,
+		true,
+		file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+	);
+	const problems: string[] = [];
+	const forwardingWrappers = new Set<ts.Node>();
+	const wrappers: ts.Node[] = [];
+	let calls = 0;
+	const visit = (node: ts.Node) => {
+		if (isChallengeWrapper(node)) {
+			wrappers.push(node);
+		}
+		if (isSignInCall(node)) {
+			calls++;
+			const line =
+				source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+			let wrapper: ts.Node | undefined = node.parent;
+			while (wrapper && !isChallengeWrapper(wrapper)) {
+				wrapper = wrapper.parent;
+			}
+			if (!wrapper) {
+				problems.push(
+					`line ${line}: signIn.email outside withSignInChallenge((headers) => …)`,
+				);
+			} else if (forwardsHeaders(node)) {
+				forwardingWrappers.add(wrapper);
+			} else if (!isNoHeadersBranch(node)) {
+				problems.push(`line ${line}: signIn.email drops the challenge headers`);
 			}
 		}
+		ts.forEachChild(node, visit);
+	};
+	visit(source);
+	if (calls === 0) {
+		problems.push("no signIn.email call");
 	}
-	return wrappers;
-}
-
-/** The argument list of the call whose `(` is at `open`. */
-function callArguments(source: string, open: number): string {
-	let depth = 0;
-	for (let i = open; i < source.length; i++) {
-		if (source[i] === "(") {
-			depth++;
-		} else if (source[i] === ")" && --depth === 0) {
-			return source.slice(open + 1, i);
+	for (const wrapper of wrappers) {
+		if (!forwardingWrappers.has(wrapper)) {
+			const line =
+				source.getLineAndCharacterOfPosition(wrapper.getStart()).line + 1;
+			problems.push(
+				`line ${line}: no call in the wrapper forwards the headers`,
+			);
 		}
 	}
-	return "";
-}
-
-/** Whether call arguments pass the callback's `headers` binding on as `headers`. */
-function forwardsHeaders(args: string): boolean {
-	return (
-		/[{,]\s*headers\s*[,}]/.test(args) || /\bheaders\s*:\s*headers\b/.test(args)
-	);
+	return problems;
 }
 
 describe("sign-in challenge on every login surface", () => {
@@ -93,40 +165,6 @@ describe("sign-in challenge on every login surface", () => {
 	});
 
 	test.each(LOGIN_SURFACES)("%s solves the challenge", (file) => {
-		const source = readFileSync(join(ROOT, file), "utf8");
-		const wrappers = challengeWrappers(source);
-		const calls = Array.from(source.matchAll(SIGN_IN_CALL));
-		expect(calls.length).toBeGreaterThan(0);
-		for (const call of calls) {
-			// Inside a wrapper whose callback takes the challenge headers...
-			const wrapper = wrappers.find(
-				({ start, end }) => start < call.index && call.index < end,
-			);
-			expect(wrapper, `unwrapped signIn.email at ${call.index}`).toBeDefined();
-			const wrapped = source.slice(wrapper!.start, wrapper!.end);
-			expect(wrapped).toMatch(
-				/^withSignInChallenge\(\s*(async\s*)?\(headers\)\s*=>/,
-			);
-			// ...and forwards them, or is the branch taken when there are none.
-			const args = callArguments(source, call.index + call[0].length - 1);
-			const before = source.slice(wrapper!.start, call.index);
-			expect(
-				forwardsHeaders(args) || /headers\s*\?[^:]*:\s*[\w.]*$/.test(before),
-				`signIn.email at ${call.index} drops the challenge headers`,
-			).toBe(true);
-		}
-		// Every wrapper has a call that forwards the headers when they are set.
-		for (const wrapper of wrappers) {
-			const wrapped = calls.filter(
-				(call) => wrapper.start < call.index && call.index < wrapper.end,
-			);
-			expect(
-				wrapped.some((call) =>
-					forwardsHeaders(
-						callArguments(source, call.index + call[0].length - 1),
-					),
-				),
-			).toBe(true);
-		}
+		expect(signInProblems(file)).toEqual([]);
 	});
 });
