@@ -177,7 +177,7 @@ export function getPreservedFlaggedGroups(
 	);
 }
 
-function sha256(bytes: Buffer): string {
+export function sha256(bytes: Buffer): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 

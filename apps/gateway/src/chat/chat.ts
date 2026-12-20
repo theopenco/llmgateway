@@ -426,6 +426,7 @@ import {
 	platformCredentialCoversRegion,
 	preferProvidersWithKeys,
 } from "./tools/hybrid-provider-routing.js";
+import { recordImageHashes } from "./tools/image-hash-store.js";
 import {
 	isImageSafetyActive,
 	redactImages,
@@ -6240,6 +6241,18 @@ chat.openapi(completions, async (c) => {
 					provider: usedProvider,
 					signal: c.req.raw.signal,
 				});
+	// Hashes only, recorded in the background; nothing checks them.
+	if (!webSearchLoopRound?.followUp) {
+		recordImageHashes({
+			messages: imageSafetyMessages,
+			direction: "input",
+			endpoint: "chat",
+			settings: imageSafetySettings,
+			organization,
+			context: contentFilterContext,
+			zeroDataRetention: zeroDataRetentionEnabled,
+		});
+	}
 	// Videos (base64 `file` parts) are screened only with `sendVideos` on,
 	// alongside the images.
 	const requestVideos = listRequestVideos(messages as BaseMessage[]);
@@ -17374,6 +17387,15 @@ chat.openapi(completions, async (c) => {
 	// Billing counts what the provider generated, withheld or not.
 	const generatedImageCount = convertedImages?.length ?? 0;
 	if (convertedImages && convertedImages.length > 0) {
+		recordImageHashes({
+			messages: [{ role: "assistant", content: convertedImages }],
+			direction: "output",
+			endpoint: "chat",
+			settings: outputImageSafetySettings ?? imageSafetySettings,
+			organization,
+			context: contentFilterContext,
+			zeroDataRetention: zeroDataRetentionEnabled,
+		});
 		const outputScan = startImageSafetyScan({
 			messages: [{ role: "assistant", content: convertedImages }],
 			direction: "output",
