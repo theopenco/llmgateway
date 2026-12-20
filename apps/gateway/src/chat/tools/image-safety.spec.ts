@@ -5,16 +5,21 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 
 import { db, eq, tables } from "@llmgateway/db";
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import {
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	defaultChildSafetyReviewSettings,
+} from "@llmgateway/shared";
 import { decryptFlaggedPayloadImages } from "@llmgateway/shared/flagged-payload-crypto";
 
 import { listRequestImages } from "./flagged-payload.js";
 import {
 	isImageSafetyActive,
+	openImageSafetyCase,
 	redactImages,
 	startImageSafetyScan,
 } from "./image-safety.js";
 
+import type { ImageSafetyOutcome } from "./image-safety.js";
 import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
 import type { BaseMessage } from "@llmgateway/models";
 import type { ContentFilterSettings } from "@llmgateway/shared";
@@ -187,6 +192,7 @@ describe("startImageSafetyScan", () => {
 				verdict: "match",
 				category: "csam",
 				matchType: "near",
+				confirmedCsam: true,
 				signals: [{ source: "hash:test", verdict: "match" }],
 			}),
 		);
@@ -233,6 +239,20 @@ describe("startImageSafetyScan", () => {
 			),
 		) as { images: { data: string }[] };
 		expect(kept.images[0]?.data).toBe(IMAGE_BYTES.toString("base64"));
+	});
+
+	test("a match the service does not confirm opens an unconfirmed-match case", async () => {
+		// Older pods send no confirmedCsam: that reads as unconfirmed.
+		mockService(() => verdict("block", { verdict: "match", category: "csam" }));
+		expect((await start(settings())!.outcome).action).toBe("blocked");
+		const { cases } = await rows();
+		const hits = await db.query.childSafetyReviewHit.findMany({
+			where: { caseId: { eq: cases[0]!.id } },
+		});
+		expect(hits[0]).toMatchObject({
+			trigger: "image_unconfirmed_match",
+			score: 1,
+		});
 	});
 
 	test("keeps no image unless image keeping is on", async () => {
@@ -580,5 +600,111 @@ describe("redactImages", () => {
 				],
 			},
 		]);
+	});
+});
+
+// Only a match the service confirms as CSAM may lead to auto-suspension;
+// other matches only open a case.
+describe("image safety case severity", () => {
+	const SUSPEND_ORG = "image-safety-suspend-org";
+	const review = {
+		...defaultChildSafetyReviewSettings(),
+		enabled: true,
+		autoSuspend: true,
+		autoSuspendMinHits: 2,
+	};
+
+	beforeEach(async () => {
+		await db.insert(tables.organization).values({
+			id: SUSPEND_ORG,
+			name: "Test Organization",
+			billingEmail: "admin@example.com",
+			plan: "pro",
+		});
+	});
+
+	afterEach(async () => {
+		await waitForPendingWork(10_000);
+		await db
+			.delete(tables.childSafetyReviewHit)
+			.where(eq(tables.childSafetyReviewHit.organizationId, SUSPEND_ORG));
+		await db
+			.delete(tables.childSafetyReviewCase)
+			.where(eq(tables.childSafetyReviewCase.organizationId, SUSPEND_ORG));
+		await db
+			.delete(tables.organization)
+			.where(eq(tables.organization.id, SUSPEND_ORG));
+	});
+
+	function match(confirmedCsam: boolean): ImageSafetyOutcome {
+		return {
+			action: "blocked",
+			flagged: true,
+			incomplete: false,
+			durationMs: 0,
+			images: [
+				{
+					index: 0,
+					verdict: "match",
+					category: "csam",
+					score: 1,
+					matchType: "exact",
+					confirmedCsam,
+				},
+			],
+		};
+	}
+
+	async function hit(...confirmed: boolean[]) {
+		for (const [i, confirmedCsam] of confirmed.entries()) {
+			const requestId = `severity-${i}`;
+			await openImageSafetyCase(
+				match(confirmedCsam),
+				{
+					context: { ...CONTEXT, organizationId: SUSPEND_ORG, requestId },
+					origin: {
+						endpoint: "chat",
+						model: "test-model",
+						zeroDataRetention: false,
+					},
+					provider: "test-provider",
+				},
+				review,
+			);
+		}
+		const [reviewCase] = await db.query.childSafetyReviewCase.findMany({
+			where: { organizationId: { eq: SUSPEND_ORG } },
+		});
+		const hits = await db.query.childSafetyReviewHit.findMany({
+			where: { organizationId: { eq: SUSPEND_ORG } },
+		});
+		return { reviewCase, triggers: hits.map((hit) => hit.trigger).sort() };
+	}
+
+	test("a confirmed CSAM match can auto-suspend", async () => {
+		const { reviewCase, triggers } = await hit(true, true);
+		expect(triggers).toEqual(["image_csam_match", "image_csam_match"]);
+		expect(reviewCase).toMatchObject({ autoSuspended: true, hitCount: 2 });
+	});
+
+	test("an unconfirmed match opens a case but never auto-suspends", async () => {
+		const { reviewCase, triggers } = await hit(false, false);
+		expect(triggers).toEqual([
+			"image_unconfirmed_match",
+			"image_unconfirmed_match",
+		]);
+		expect(reviewCase).toMatchObject({ autoSuspended: false, hitCount: 2 });
+	});
+
+	test("an unconfirmed hit never counts toward the suspension threshold", async () => {
+		// Threshold 2: one unconfirmed, then one confirmed hit does not suspend,
+		// but the case still shows both.
+		const { reviewCase, triggers } = await hit(false, true);
+		expect(triggers).toEqual(["image_csam_match", "image_unconfirmed_match"]);
+		expect(reviewCase).toMatchObject({ autoSuspended: false, hitCount: 2 });
+		const organization = await db.query.organization.findFirst({
+			where: { id: { eq: SUSPEND_ORG } },
+		});
+		expect(organization?.status).toBe("active");
 	});
 });

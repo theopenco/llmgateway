@@ -59,6 +59,9 @@ const imageVerdictSchema = z.object({
 				: null,
 		),
 	matchType: z.string().nullish(),
+	// The service confirms the match as CSAM. A service without the field sends
+	// none, which reads as unconfirmed: review without auto-suspension.
+	confirmedCsam: z.boolean().default(false),
 	signals: z
 		.array(
 			z.object({
@@ -506,12 +509,21 @@ export function startImageSafetyScan(options: {
 
 export type SafetyMediaKind = "image" | "video";
 
+/**
+ * `*_csam_match`: a match the service confirms as CSAM.
+ * `*_unconfirmed_match`: any other match: block and review, never
+ * auto-suspend. `*_csam_classifier`: a classifier suspicion.
+ */
 export function findingTrigger(
 	result: ImageSafetyOutcome,
 	kind: SafetyMediaKind = "image",
 ) {
-	return result.images.some((image) => image.verdict === "match")
-		? `${kind}_csam_match`
+	const matches = result.images.filter((image) => image.verdict === "match");
+	if (matches.some((image) => image.confirmedCsam)) {
+		return `${kind}_csam_match`;
+	}
+	return matches.length > 0
+		? `${kind}_unconfirmed_match`
 		: `${kind}_csam_classifier`;
 }
 
@@ -664,9 +676,13 @@ export async function openImageSafetyCase(
 ): Promise<void> {
 	const { context, origin } = options;
 	// Suspension before review follows the existing pattern rules (young,
-	// low-spend organization, repeated hits). Video findings only open a case.
+	// low-spend organization, repeated hits), and only for a confirmed CSAM
+	// match or a classifier hit. Unconfirmed matches and video findings only
+	// open a case.
+	const trigger = findingTrigger(result, kind);
 	const autoSuspend =
 		kind === "image" &&
+		trigger !== "image_unconfirmed_match" &&
 		(await isAutoSuspendEligible(context.organizationId, review))
 			? review
 			: false;
@@ -679,7 +695,7 @@ export async function openImageSafetyCase(
 				options.direction === "output"
 					? `${kind}_safety_output`
 					: `${kind}_safety`,
-			trigger: findingTrigger(result, kind),
+			trigger,
 			requestId: context.requestId,
 			projectId: context.projectId,
 			apiKeyId: context.apiKeyId,
@@ -707,7 +723,7 @@ export async function openImageSafetyCase(
 	logger.warn("child_safety_review_hit", {
 		requestId: context.requestId,
 		organizationId: context.organizationId,
-		trigger: findingTrigger(result, kind),
+		trigger,
 		caseId: result_.caseId,
 		caseCreated: result_.created,
 		suspended: result_.suspended,
