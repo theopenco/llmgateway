@@ -13,6 +13,7 @@ import {
 	tables,
 	REFUND_TRANSACTION_TYPES,
 } from "@llmgateway/db";
+import { buildRefundDescription } from "@llmgateway/shared";
 
 type OrganizationRow = typeof tables.organization.$inferSelect;
 type TransactionRow = typeof tables.transaction.$inferSelect;
@@ -137,6 +138,99 @@ export async function sumRefundsByTransaction(
 	}
 
 	return totals;
+}
+
+interface RefundOriginal {
+	amount: string | null;
+	description: string | null;
+}
+
+/**
+ * The purchases that refund rows point at, keyed by transaction id, so
+ * a refund row can be described by what it refunded. Only the originals missing
+ * from `transactions` are fetched — the history queries already carry most of
+ * them.
+ */
+export async function loadRefundOriginals(
+	transactions: Array<{
+		id: string;
+		type: string;
+		amount: string | null;
+		description: string | null;
+		relatedTransactionId: string | null;
+	}>,
+	organizationId: string,
+): Promise<Map<string, RefundOriginal>> {
+	const known = new Map<string, RefundOriginal>(
+		transactions.map((t) => [
+			t.id,
+			{ amount: t.amount, description: t.description },
+		]),
+	);
+	const missing = [
+		...new Set(
+			transactions
+				.filter(
+					(t) =>
+						(t.type === "credit_refund" || t.type === "subscription_refund") &&
+						t.relatedTransactionId &&
+						!known.has(t.relatedTransactionId),
+				)
+				.map((t) => t.relatedTransactionId as string),
+		),
+	];
+	if (missing.length === 0) {
+		return known;
+	}
+
+	const rows = await db
+		.select({
+			id: tables.transaction.id,
+			amount: tables.transaction.amount,
+			description: tables.transaction.description,
+		})
+		.from(tables.transaction)
+		.where(
+			and(
+				eq(tables.transaction.organizationId, organizationId),
+				inArray(tables.transaction.id, missing),
+			),
+		);
+
+	for (const row of rows) {
+		known.set(row.id, { amount: row.amount, description: row.description });
+	}
+	return known;
+}
+
+/**
+ * Description to display for a transaction. Refund rows are named after the
+ * purchase they reverse — rows stored before `buildRefundDescription` existed
+ * carry the generic "Credit refund: …" wording whatever was refunded, so the
+ * text is rebuilt here instead of being trusted.
+ */
+export function describeTransaction(
+	transaction: {
+		type: string;
+		amount: string | null;
+		description: string | null;
+		relatedTransactionId: string | null;
+	},
+	refundOriginals: Map<string, RefundOriginal>,
+): string | null {
+	if (
+		transaction.type !== "credit_refund" &&
+		transaction.type !== "subscription_refund"
+	) {
+		return transaction.description ?? null;
+	}
+	return buildRefundDescription(
+		transaction.amount ?? "0",
+		transaction.relatedTransactionId
+			? refundOriginals.get(transaction.relatedTransactionId)
+			: null,
+		transaction.description,
+	);
 }
 
 export const ADMIN_REFUND_REASONS = [

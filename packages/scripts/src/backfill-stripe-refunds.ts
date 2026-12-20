@@ -35,6 +35,7 @@ import { Decimal } from "decimal.js";
 import Stripe from "stripe";
 
 import { and, db, eq, inArray, isNull, or, tables, sql } from "@llmgateway/db";
+import { buildRefundDescription } from "@llmgateway/shared";
 
 const STRIPE_API_VERSION = "2025-04-30.basil" as const;
 const DEV_PLAN_TX_TYPES = [
@@ -57,16 +58,13 @@ function subscriptionRefundRow(args: {
 	createdAt: Date;
 	organizationId: string;
 	refundDollars: Decimal;
-	originalAmount: Decimal;
+	original: { amount: string | null; description: string | null } | null;
 	currency: string | null;
 	paymentIntentId: string;
 	refundId: string;
 	relatedTransactionId: string | null;
 	reason: string | null;
 }): typeof tables.transaction.$inferInsert {
-	const ratio = args.originalAmount.gt(0)
-		? args.refundDollars.div(args.originalAmount)
-		: new Decimal(0);
 	return {
 		createdAt: args.createdAt,
 		updatedAt: args.createdAt,
@@ -80,7 +78,7 @@ function subscriptionRefundRow(args: {
 		stripeRefundId: args.refundId,
 		relatedTransactionId: args.relatedTransactionId,
 		refundReason: args.reason,
-		description: `Subscription refund: $${args.refundDollars.toFixed(2)} (${ratio.mul(100).toFixed(1)}% of original purchase) [backfilled]`,
+		description: `${buildRefundDescription(args.refundDollars.toString(), args.original)} [backfilled]`,
 	};
 }
 
@@ -168,7 +166,10 @@ export async function legacyPass(
 	}
 
 	const devpassRows: typeof legacyRows = [];
-	const originalAmountByRefundId = new Map<string, Decimal>();
+	const originalByRefundId = new Map<
+		string,
+		{ amount: string | null; description: string | null }
+	>();
 	let nonDevpassRows = 0;
 	for (const row of legacyRows) {
 		if (!row.relatedTransactionId) {
@@ -233,7 +234,10 @@ export async function legacyPass(
 		}
 
 		devpassRows.push(row);
-		originalAmountByRefundId.set(row.id, new Decimal(original.amount ?? "0"));
+		originalByRefundId.set(row.id, {
+			amount: original.amount,
+			description: original.description,
+		});
 	}
 
 	if (nonDevpassRows > 0) {
@@ -353,8 +357,9 @@ export async function legacyPass(
 		const stripeTotal = refunds
 			.reduce((s, r) => s.plus(r.amount), new Decimal(0))
 			.div(100);
-		const purchaseAmount =
-			originalAmountByRefundId.get(rows[0].id) ?? new Decimal(0);
+		const purchaseAmount = new Decimal(
+			originalByRefundId.get(rows[0].id)?.amount ?? 0,
+		);
 		if (
 			new Set(refunds.map((refund) => refund.id)).size !== refunds.length ||
 			refunds.some(
@@ -425,12 +430,28 @@ export async function legacyPass(
 		}
 
 		const sample = rows[0];
-		const originalAmount =
-			originalAmountByRefundId.get(sample.id) ?? new Decimal(0);
+		const original = originalByRefundId.get(sample.id) ?? null;
 
 		console.log(
-			`  Plan: delete ${rows.length} legacy row(s), insert ${toInsert.length} correct row(s) — net change to refund total: $${stripeTotal.minus(legacyTotal).toFixed(2)}`,
+			`  Plan: delete ${rows.length} legacy row(s), insert ${toInsert.length} correct row(s) — net change to refund total: ${stripeTotal.minus(legacyTotal).toFixed(2)}`,
 		);
+
+		// Spell out every row that would be written so a dry run can be reviewed
+		// (and diffed against the deleted rows above) before committing.
+		if (toInsert.length > 0) {
+			console.log(`  Rows that would be inserted:`);
+			for (const r of toInsert) {
+				const refundDollars = new Decimal(r.amount).div(100);
+				console.log(
+					`    + amount=${refundDollars.toFixed(2)} refundId=${r.id} created=${new Date(r.created * 1000).toISOString()} reason=${r.reason ?? "—"}`,
+				);
+				console.log(
+					`      related=${sample.relatedTransactionId} description=${JSON.stringify(
+						`${buildRefundDescription(refundDollars.toString(), original)} [backfilled]`,
+					)}`,
+				);
+			}
+		}
 
 		if (commit) {
 			await db.transaction(async (tx) => {
@@ -514,7 +535,7 @@ export async function legacyPass(
 								createdAt: new Date(r.created * 1000),
 								organizationId: sample.organizationId,
 								refundDollars: new Decimal(r.amount).div(100),
-								originalAmount,
+								original,
 								currency: sample.currency,
 								paymentIntentId: pi,
 								refundId: r.id,
@@ -804,7 +825,10 @@ export async function sweepPass(
 						createdAt: created,
 						organizationId: original.organizationId,
 						refundDollars,
-						originalAmount: new Decimal(original.amount ?? "0"),
+						original: {
+							amount: original.amount,
+							description: original.description,
+						},
 						currency: original.currency,
 						paymentIntentId: pi,
 						refundId: refund.id,

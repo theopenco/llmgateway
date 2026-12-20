@@ -29,6 +29,7 @@ import {
 import { logger } from "@llmgateway/logger";
 import {
 	DEV_PLAN_RESET_PASS_PRICES,
+	buildRefundDescription,
 	getChatPlanCreditsLimit,
 	getDevPlanCreditsLimit,
 	getDevPlanRenewalCredits,
@@ -4272,11 +4273,6 @@ export async function handleChargeRefunded(
 	// Enterprise license fees are not plans; their refunds stay credit_refund.
 	const refundType =
 		isCreditTopup || isEnterpriseFee ? "credit_refund" : "subscription_refund";
-	const refundLabel = isEnterpriseFee
-		? "Enterprise license fee refund"
-		: isCreditTopup
-			? "Credit refund"
-			: "Subscription refund";
 
 	// A delayed or retried event can arrive after later refunds on the same
 	// charge, so book every refund not yet recorded, oldest first, not only the
@@ -4321,7 +4317,14 @@ export async function handleChargeRefunded(
 					stripeRefundId: refund.id,
 					relatedTransactionId: originalTransaction.id,
 					refundReason: refund.reason ?? null,
-					description: `${refundLabel}: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
+					// Named after the refunded purchase; enterprise fees keep their own
+					// wording, which also carries a non-USD currency.
+					description: isEnterpriseFee
+						? `Enterprise license fee refund: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`
+						: buildRefundDescription(
+								refundAmount.toString(),
+								originalTransaction,
+							),
 				})
 				.onConflictDoNothing({
 					target: tables.transaction.stripeRefundId,

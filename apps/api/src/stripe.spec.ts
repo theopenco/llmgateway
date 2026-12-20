@@ -3106,6 +3106,7 @@ describe("handleChargeRefunded — credit top-up after a declined attempt", () =
 			currency: "USD",
 			status: "completed",
 			stripePaymentIntentId: "pi_topup_partial",
+			description: "Credit purchase",
 		});
 		stripeMock.refunds.list.mockResolvedValue({
 			data: [
@@ -3128,8 +3129,8 @@ describe("handleChargeRefunded — credit top-up after a declined attempt", () =
 		expect(
 			refunds.map((r) => [r.stripeRefundId, r.description]).sort(),
 		).toEqual([
-			["re_topup_a", "Credit refund: $20.00 (20.0% of original purchase)"],
-			["re_topup_b", "Credit refund: $30.00 (30.0% of original purchase)"],
+			["re_topup_a", "Partial refund (20.0%): Credit purchase"],
+			["re_topup_b", "Partial refund (30.0%): Credit purchase"],
 		]);
 		const org = await db.query.organization.findFirst({
 			where: { id: { eq: ORG_ID } },
