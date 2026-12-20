@@ -11,6 +11,7 @@ import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
 import {
 	isImageHashStoreActive,
 	MAX_QUEUED_REQUESTS,
+	MAX_SYNC_HASH_BYTES,
 	recordImageHashes,
 	settleImageHashStore,
 	type ImageHashRecordOptions,
@@ -215,7 +216,9 @@ describe("image hash store", () => {
 		});
 	});
 
-	test("records images without hashes rather than queue past the cap", async () => {
+	test("keeps SHA-256 and MD5 of every inline image past the queue cap", async () => {
+		const sha256 = createHash("sha256").update(png).digest("hex");
+		const md5 = createHash("md5").update(png).digest("hex");
 		for (let i = 0; i <= MAX_QUEUED_REQUESTS + 1; i++) {
 			recordImageHashes(options());
 		}
@@ -223,7 +226,34 @@ describe("image hash store", () => {
 		const busy = stored.filter((row) => row.skipped === "skipped_busy");
 		expect(busy.length).toBeGreaterThan(0);
 		for (const row of busy) {
-			expect(row).toMatchObject({ sha256: null, md5: null, pdq: null });
+			// Hashed when recorded; only PDQ was skipped.
+			expect(row).toMatchObject({ sha256, md5, pdq: null });
+		}
+		for (const row of stored.filter((r) => r.skipped === "remote")) {
+			expect(row).toMatchObject({ sha256: null, md5: null });
+		}
+	});
+
+	test("hashes images past the per-request budget in the queue", async () => {
+		const big = Buffer.alloc(3 * 1024 * 1024, 7);
+		const part = {
+			type: "image" as const,
+			source: {
+				type: "base64" as const,
+				media_type: "image/png",
+				data: big.toString("base64"),
+			},
+		};
+		// 3 × 3 MiB: the second and third are past MAX_SYNC_HASH_BYTES and are deferred.
+		expect(3 * big.length).toBeGreaterThan(MAX_SYNC_HASH_BYTES);
+		recordImageHashes(
+			options({ messages: [{ role: "user", content: [part, part, part] }] }),
+		);
+		const stored = await rows();
+		const sha256 = createHash("sha256").update(big).digest("hex");
+		expect(stored).toHaveLength(3);
+		for (const row of stored) {
+			expect(row).toMatchObject({ sha256, bytes: big.length });
 		}
 	});
 });

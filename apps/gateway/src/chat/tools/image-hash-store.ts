@@ -23,9 +23,9 @@ import type { ContentFilterSettings } from "@llmgateway/shared";
 
 /** Larger images get no hashes (`too_large`): hashing would stall the loop. */
 export const MAX_HASHED_IMAGE_BYTES = 20 * 1024 * 1024;
-/** Requests waiting to be hashed; more are recorded without hashes. */
+/** Requests waiting in the queue; more keep only what was hashed already. */
 export const MAX_QUEUED_REQUESTS = 64;
-/** Base64 characters the queue may hold; more are recorded without hashes. */
+/** Bytes (or base64 characters, not yet decoded) the queue may hold. */
 export const MAX_QUEUED_CHARS = 64 * 1024 * 1024;
 /** Rows waiting to be written; more are dropped and counted. */
 export const MAX_BUFFERED_ROWS = 5_000;
@@ -75,8 +75,22 @@ export function isImageHashStoreActive(
 	);
 }
 
+/**
+ * Inline bytes per request whose SHA-256 and MD5 are computed when the request
+ * is recorded (about 2–3 ms per MB, base64 decode included, on the event loop). Images past it are hashed
+ * in the queue, so one request cannot stall the loop for long.
+ */
+export const MAX_SYNC_HASH_BYTES = 4 * 1024 * 1024;
+
+/** An image waiting for the queue: hashed already (`bytes` kept for PDQ) or not yet. */
+interface Item {
+	image: RequestImage;
+	row?: Row;
+	bytes?: Buffer;
+}
+
 interface Job {
-	images: RequestImage[];
+	items: Item[];
 	chars: number;
 	base: Omit<Row, "imageIndex">;
 }
@@ -88,10 +102,13 @@ let buffer: Row[] = [];
 let flushScheduled = false;
 
 /**
- * Records SHA-256, MD5 and PDQ of a request's images in the background. Never
- * delays or fails the request: hashing runs after it, a backlog records the
- * images without hashes, PDQ decodes only on a free slot (`background`), and
- * a remote image is never fetched for this. Nothing reads or sends the rows.
+ * Records SHA-256, MD5 and PDQ of a request's images. SHA-256 and MD5 are
+ * computed right away for up to {@link MAX_SYNC_HASH_BYTES} of inline images,
+ * so a backlog never costs them; PDQ, and images past that budget, are done in
+ * the background. Never fails the request: past the queue cap an image keeps
+ * what was hashed already (`skipped_busy`), PDQ decodes only on a free slot
+ * (`background`), and a remote image is never fetched for this. Nothing reads
+ * or sends the rows.
  */
 export function recordImageHashes(options: ImageHashRecordOptions): void {
 	if (!isImageHashStoreActive(options)) {
@@ -109,17 +126,39 @@ export function recordImageHashes(options: ImageHashRecordOptions): void {
 		endpoint: options.endpoint,
 		direction: options.direction,
 	};
-	const chars = images.reduce((sum, image) => sum + inlineChars(image), 0);
+	let budget = MAX_SYNC_HASH_BYTES;
+	const items: Item[] = [];
+	for (const image of images) {
+		const item = prepareImage(base, image, budget);
+		if (item.row && !item.bytes) {
+			// Final: remote, too large or undecodable.
+			enqueueRow(item.row);
+			continue;
+		}
+		budget -= item.bytes?.length ?? 0;
+		items.push(item);
+	}
+	if (items.length === 0) {
+		return;
+	}
+	const chars = items.reduce(
+		(sum, item) => sum + (item.bytes?.length ?? inlineChars(item.image)),
+		0,
+	);
 	if (
 		queue.length >= MAX_QUEUED_REQUESTS ||
 		queuedChars + chars > MAX_QUEUED_CHARS
 	) {
-		for (const image of images) {
-			enqueueRow(unhashed(base, image, "skipped_busy"));
+		for (const item of items) {
+			enqueueRow(
+				item.row
+					? skippedPdq(item.row, "skipped_busy")
+					: unhashed(base, item.image, "skipped_busy"),
+			);
 		}
 		return;
 	}
-	queue.push({ images, chars, base });
+	queue.push({ items, chars, base });
 	queuedChars += chars;
 	imageHashQueueDepth.set(queue.length);
 	if (!draining) {
@@ -135,15 +174,69 @@ function inlineChars(image: RequestImage): number {
 	return DATA_URL.test(image.url) ? image.url.length : 0;
 }
 
+const BASE64_DATA_URL = /^\s*data:([^;,]*)(?:;[^;,]*)*;base64,/i;
+
+/** Bytes of an inline image without awaiting; null for anything else. */
+function decodeInline(
+	image: RequestImage,
+): { bytes: Buffer; mimeType?: string } | null {
+	if ("base64" in image) {
+		return {
+			bytes: Buffer.from(image.base64, "base64"),
+			mimeType: image.mimeType,
+		};
+	}
+	const match = BASE64_DATA_URL.exec(image.url);
+	if (!match) {
+		return null;
+	}
+	return {
+		bytes: Buffer.from(image.url.slice(match[0].length), "base64"),
+		mimeType: match[1] || undefined,
+	};
+}
+
+/** Hashes an inline image now when it fits `budget`; otherwise defers it. */
+function prepareImage(
+	base: Job["base"],
+	image: RequestImage,
+	budget: number,
+): Item {
+	// Remote images are never fetched for this: no bytes, only the URL hash.
+	if ("url" in image && !DATA_URL.test(image.url)) {
+		return { image, row: unhashed(base, image, "remote") };
+	}
+	// Base64 is 4 characters per 3 bytes.
+	const approxBytes = (inlineChars(image) * 3) / 4;
+	if (approxBytes > MAX_HASHED_IMAGE_BYTES * 1.01) {
+		return { image, row: unhashed(base, image, "too_large") };
+	}
+	if (approxBytes > budget) {
+		return { image };
+	}
+	const loaded = decodeInline(image);
+	if (!loaded) {
+		return { image };
+	}
+	if (loaded.bytes.length > MAX_HASHED_IMAGE_BYTES) {
+		return { image, row: unhashed(base, image, "too_large") };
+	}
+	return { image, bytes: loaded.bytes, row: hashedRow(base, image, loaded) };
+}
+
 async function drain(): Promise<void> {
 	try {
 		for (let job = queue.shift(); job; job = queue.shift()) {
 			imageHashQueueDepth.set(queue.length);
 			try {
-				for (const image of job.images) {
+				for (const item of job.items) {
 					// Hashing is synchronous: yield so requests keep the loop.
 					await new Promise((resolve) => setImmediate(resolve));
-					enqueueRow(await hashImage(job.base, image));
+					enqueueRow(
+						item.row && item.bytes
+							? await addPdq(item.row, item.bytes)
+							: await hashImage(job.base, item.image),
+					);
 				}
 			} finally {
 				queuedChars -= job.chars;
@@ -170,15 +263,44 @@ function unhashed(
 	};
 }
 
+function hashedRow(
+	base: Job["base"],
+	image: RequestImage,
+	loaded: { bytes: Buffer; mimeType?: string },
+): Row {
+	return {
+		...base,
+		imageIndex: image.index,
+		sha256: sha256(loaded.bytes),
+		md5: md5(loaded.bytes),
+		bytes: loaded.bytes.length,
+		mimeType: loaded.mimeType ?? null,
+	};
+}
+
+function skippedPdq(row: Row, skipped: Skipped): Row {
+	row.skipped = skipped;
+	imageHashImagesTotal.inc({ outcome: skipped });
+	return row;
+}
+
+async function addPdq(row: Row, bytes: Buffer): Promise<Row> {
+	try {
+		const pdq = await computeImagePdq(bytes, { background: true });
+		row.pdq = pdq.hash;
+		row.pdqQuality = pdq.quality;
+		imageHashImagesTotal.inc({ outcome: "hashed" });
+		return row;
+	} catch (error) {
+		return skippedPdq(
+			row,
+			error instanceof PdqBusyError ? "pdq_busy" : "decode_failed",
+		);
+	}
+}
+
+/** Hashes an image deferred past the per-request budget. */
 async function hashImage(base: Job["base"], image: RequestImage): Promise<Row> {
-	// Remote images are never fetched for this: no bytes, only the URL hash.
-	if ("url" in image && !DATA_URL.test(image.url)) {
-		return unhashed(base, image, "remote");
-	}
-	// Base64 is 4 characters per 3 bytes.
-	if ((inlineChars(image) * 3) / 4 > MAX_HASHED_IMAGE_BYTES * 1.01) {
-		return unhashed(base, image, "too_large");
-	}
 	let loaded: { bytes: Buffer; mimeType?: string };
 	try {
 		// Inline images only: decoded in place, never fetched.
@@ -189,24 +311,7 @@ async function hashImage(base: Job["base"], image: RequestImage): Promise<Row> {
 	if (loaded.bytes.length > MAX_HASHED_IMAGE_BYTES) {
 		return unhashed(base, image, "too_large");
 	}
-	const row: Row = {
-		...base,
-		imageIndex: image.index,
-		sha256: sha256(loaded.bytes),
-		md5: md5(loaded.bytes),
-		bytes: loaded.bytes.length,
-		mimeType: loaded.mimeType ?? null,
-	};
-	try {
-		const pdq = await computeImagePdq(loaded.bytes, { background: true });
-		row.pdq = pdq.hash;
-		row.pdqQuality = pdq.quality;
-		imageHashImagesTotal.inc({ outcome: "hashed" });
-	} catch (error) {
-		row.skipped = error instanceof PdqBusyError ? "pdq_busy" : "decode_failed";
-		imageHashImagesTotal.inc({ outcome: row.skipped });
-	}
-	return row;
+	return await addPdq(hashedRow(base, image, loaded), loaded.bytes);
 }
 
 function enqueueRow(row: Row): void {
