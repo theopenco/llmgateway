@@ -834,7 +834,7 @@ export default function DecisionsPageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&

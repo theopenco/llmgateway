@@ -1,5 +1,6 @@
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
+import { toast } from "sonner";
 
 import type { ChatOnFinishCallback, UIMessage } from "ai";
 
@@ -137,9 +138,15 @@ export function createLoungeSession(): LoungeSession {
 	const session: LoungeSession = {
 		chat: new Chat<UIMessage>({
 			transport: new DefaultChatTransport({
-				fetch: (input, init) => {
+				fetch: async (input, init) => {
 					requesting.add(session);
-					return fetch(input, init);
+					const response = await fetch(input, init);
+					if (response.headers.get("x-lounge-connectors") === "unavailable") {
+						toast.warning(
+							"Replying without connectors. Open Connectors to check your connections.",
+						);
+					}
+					return response;
 				},
 			}),
 			onError: (failure) => {

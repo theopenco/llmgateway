@@ -1,3 +1,5 @@
+import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
+
 import type { ApiModel } from "@/lib/fetch-models";
 
 const MODEL_PREFERENCE_COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
@@ -75,5 +77,41 @@ export function isRetiredModelPreference(
 				mapping.deactivatedAt !== null &&
 				new Date(mapping.deactivatedAt) <= now,
 		)
+	);
+}
+
+export const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-5-5";
+
+export function resolveCanvasModel(
+	stored: string | null | undefined,
+	models: ApiModel[],
+): string {
+	for (const value of [stored, DEFAULT_CANVAS_MODEL]) {
+		if (!value) {
+			continue;
+		}
+		const [target, region] = value.split(":");
+		const [provider, id] = target.includes("/")
+			? target.split("/")
+			: [undefined, target];
+		const model = models.find((entry) => entry.id === id);
+		if (
+			model?.mappings.some(
+				(mapping) =>
+					(!provider || provider === mapping.providerId) &&
+					(!region || region === mapping.region) &&
+					mapping.status === "active" &&
+					!isMappingDeactivated(mapping),
+			)
+		) {
+			return value;
+		}
+	}
+	return (
+		models.find((model) =>
+			model.mappings.some(
+				(m) => m.status === "active" && !isMappingDeactivated(m),
+			),
+		)?.id ?? DEFAULT_CANVAS_MODEL
 	);
 }

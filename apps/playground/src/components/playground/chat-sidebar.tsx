@@ -238,11 +238,11 @@ function ChatHistoryItem({
 }: ChatHistoryItemProps) {
 	const isEditing = editingId === chat.id;
 	const isActive = currentChatId === chat.id;
-	const isActionFocusable = isActive && isMobile ? undefined : -1;
+	const isActionFocusable = isActive || !isMobile ? undefined : -1;
 
 	return (
 		<div className="relative h-full px-2 pb-1">
-			<div className="group/chat-row relative h-full">
+			<div className="group/chat-row relative h-full [&:focus-within_button]:opacity-100 [&:focus-within_button]:pointer-events-auto [&:focus-within_button]:flex">
 				{isEditing ? (
 					<div className="flex h-full w-full items-center rounded-md px-2 pr-8 text-left text-sm ring-sidebar-ring bg-sidebar-accent text-sidebar-accent-foreground">
 						<EditChatTitleInput
@@ -258,16 +258,21 @@ function ChatHistoryItem({
 				) : (
 					<SidebarMenuButton
 						isActive={isActive}
+						title={chat.title}
+						aria-current={isActive ? "page" : undefined}
 						onClick={() => onChatSelect?.(chat.id)}
 						className={[
-							"h-full! w-full justify-start group relative pr-2 !transition-none group-hover/chat-row:pr-[4.5rem]",
+							"h-full! w-full justify-start group relative pr-2 !transition-none group-hover/chat-row:pr-[4.5rem] group-focus-within/chat-row:pr-[4.5rem]",
 							isActive ? "max-md:pr-[4.5rem]" : "",
 						].join(" ")}
 						type="button"
 						disabled={isPageLoading}
 					>
 						<div className="flex-1 min-w-0">
-							<div className="truncate text-sm font-medium mb-0.5">
+							<div
+								id={`title-${chat.id}`}
+								className="truncate text-sm font-medium mb-0.5"
+							>
 								{chat.title}
 							</div>
 							<div className="text-xs text-muted-foreground">
@@ -283,6 +288,7 @@ function ChatHistoryItem({
 						<button
 							type="button"
 							aria-label={chat.pinned ? "Unpin chat" : "Pin chat"}
+							aria-describedby={`title-${chat.id}`}
 							title={chat.pinned ? "Unpin chat" : "Pin chat"}
 							tabIndex={isActionFocusable}
 							onClick={(e) => {
@@ -304,6 +310,8 @@ function ChatHistoryItem({
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>
 								<SidebarMenuAction
+									aria-label="Chat actions"
+									aria-describedby={`title-${chat.id}`}
 									type="button"
 									tabIndex={isActionFocusable}
 									onClick={(e) => {

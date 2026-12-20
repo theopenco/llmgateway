@@ -199,6 +199,7 @@ const createMessageSchema = z
 
 const updateMessageSchema = z
 	.object({
+		preserveHistory: z.boolean().optional(),
 		content: z.string().optional(),
 		images: z.string().optional(),
 		audios: z.string().optional(),
@@ -207,13 +208,16 @@ const updateMessageSchema = z
 		message: "Either content, images, or audios must be provided",
 	});
 
-async function enforceActiveChatLimit(userId: string) {
-	const isUnlimited = await hasActiveApiKey(userId);
+async function enforceActiveChatLimit(
+	userId: string,
+	database: Pick<typeof db, "select"> = db,
+) {
+	const isUnlimited = await hasActiveApiKey(userId, database);
 	if (isUnlimited) {
 		return;
 	}
 
-	const chatCount = await db
+	const chatCount = await database
 		.select({ count: count() })
 		.from(tables.chat)
 		.where(
@@ -575,6 +579,7 @@ chats.openapi(createChat, async (c) => {
 		}
 	}
 
+	let organizationId = body.organizationId ?? null;
 	if (body.parentChatId) {
 		const parentChat = await db.query.chat.findFirst({
 			where: {
@@ -589,7 +594,7 @@ chats.openapi(createChat, async (c) => {
 		if (parentChat.parentChatId !== null) {
 			throw new HTTPException(400, { message: "Invalid parentChatId" });
 		}
-
+		organizationId = parentChat.organizationId;
 		const [childCount] = await db
 			.select({ count: count() })
 			.from(tables.chat)
@@ -620,7 +625,7 @@ chats.openapi(createChat, async (c) => {
 			title: body.title,
 			model: body.model,
 			userId: user.id,
-			organizationId: body.organizationId ?? null,
+			organizationId,
 			webSearch: body.webSearch ?? false,
 			comparisonEnabled: body.comparisonEnabled ?? false,
 			parentChatId: body.parentChatId ?? null,
@@ -860,19 +865,11 @@ chats.openapi(updateChat, async (c) => {
 		await enforceActiveChatLimit(user.id);
 	}
 
-	const isPinOnlyUpdate =
-		body.pinned !== undefined &&
-		body.title === undefined &&
-		body.model === undefined &&
-		body.webSearch === undefined &&
-		body.status === undefined;
-
-	const updateValues = isPinOnlyUpdate
-		? body
-		: {
-				...body,
-				updatedAt: new Date(),
-			};
+	const updateValues = {
+		...body,
+		updatedAt:
+			body.status === undefined ? sql`${tables.chat.updatedAt}` : new Date(),
+	};
 
 	const [updatedChat] = await db
 		.update(tables.chat)
@@ -1621,6 +1618,55 @@ const forkChat = createRoute({
 	},
 });
 
+type ChatForkSource = Pick<
+	typeof tables.chat.$inferSelect,
+	"id" | "title" | "model" | "webSearch" | "organizationId" | "projectId"
+>;
+async function copyConversation(
+	tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	chat: ChatForkSource,
+	userId: string,
+) {
+	const messages = await tx
+		.select({
+			role: tables.message.role,
+			content: tables.message.content,
+			images: tables.message.images,
+			audios: tables.message.audios,
+			documents: tables.message.documents,
+			reasoning: tables.message.reasoning,
+			tools: tables.message.tools,
+			sources: tables.message.sources,
+			metadata: tables.message.metadata,
+			sequence: tables.message.sequence,
+		})
+		.from(tables.message)
+		.where(eq(tables.message.chatId, chat.id))
+		.orderBy(asc(tables.message.sequence));
+
+	const [createdChat] = await tx
+		.insert(tables.chat)
+		.values({
+			title: getForkedChatTitle(chat.title),
+			organizationId: chat.organizationId,
+			model: chat.model,
+			userId,
+			webSearch: chat.webSearch ?? false,
+			projectId: chat.projectId,
+		})
+		.returning();
+
+	if (messages.length > 0) {
+		await tx
+			.insert(tables.message)
+			.values(
+				messages.map((message) => ({ ...message, chatId: createdChat.id })),
+			);
+	}
+
+	return createdChat;
+}
+
 chats.openapi(forkChat, async (c) => {
 	const user = c.get("user");
 	if (!user) {
@@ -1634,6 +1680,7 @@ chats.openapi(forkChat, async (c) => {
 			title: tables.chat.title,
 			model: tables.chat.model,
 			webSearch: tables.chat.webSearch,
+			organizationId: tables.chat.organizationId,
 			projectId: tables.chat.projectId,
 		})
 		.from(tables.chat)
@@ -1652,55 +1699,9 @@ chats.openapi(forkChat, async (c) => {
 
 	await enforceActiveChatLimit(user.id);
 
-	const messages = await db
-		.select({
-			role: tables.message.role,
-			content: tables.message.content,
-			images: tables.message.images,
-			audios: tables.message.audios,
-			documents: tables.message.documents,
-			reasoning: tables.message.reasoning,
-			tools: tables.message.tools,
-			sources: tables.message.sources,
-			metadata: tables.message.metadata,
-			sequence: tables.message.sequence,
-		})
-		.from(tables.message)
-		.where(eq(tables.message.chatId, chat.id))
-		.orderBy(asc(tables.message.sequence));
-
-	const newChat = await db.transaction(async (tx) => {
-		const [createdChat] = await tx
-			.insert(tables.chat)
-			.values({
-				title: getForkedChatTitle(chat.title),
-				model: chat.model,
-				userId: user.id,
-				webSearch: chat.webSearch ?? false,
-				projectId: chat.projectId,
-			})
-			.returning();
-
-		if (messages.length > 0) {
-			await tx.insert(tables.message).values(
-				messages.map((message) => ({
-					chatId: createdChat.id,
-					role: message.role,
-					content: message.content,
-					images: message.images,
-					audios: message.audios ?? null,
-					documents: message.documents ?? null,
-					reasoning: message.reasoning,
-					tools: message.tools,
-					sources: message.sources ?? null,
-					metadata: message.metadata ?? null,
-					sequence: message.sequence,
-				})),
-			);
-		}
-
-		return createdChat;
-	});
+	const newChat = await db.transaction(
+		async (tx) => await copyConversation(tx, chat, user.id),
+	);
 
 	return c.json(
 		{
@@ -1995,6 +1996,7 @@ const updateMessage = createRoute({
 				"application/json": {
 					schema: z.object({
 						message: messageSchema,
+						previousChatId: z.string().optional(),
 					}),
 				},
 			},
@@ -2012,68 +2014,83 @@ chats.openapi(updateMessage, async (c) => {
 	const { id, messageId } = c.req.valid("param");
 	const body = c.req.valid("json");
 
-	const updatedMessage = await db.transaction(async (tx) => {
-		const [message] = await tx
-			.select({
-				id: tables.message.id,
-				role: tables.message.role,
-				sequence: tables.message.sequence,
-			})
-			.from(tables.message)
-			.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
-			.where(
-				and(
-					eq(tables.chat.id, id),
-					eq(tables.chat.userId, user.id),
-					eq(tables.chat.status, "active"),
-					eq(tables.message.id, messageId),
-				),
-			)
-			.limit(1);
+	const { updatedMessage, previousChatId } = await db.transaction(
+		async (tx) => {
+			const [message] = await tx
+				.select({
+					id: tables.message.id,
+					role: tables.message.role,
+					sequence: tables.message.sequence,
+					chat: tables.chat,
+				})
+				.from(tables.message)
+				.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
+				.where(
+					and(
+						eq(tables.chat.id, id),
+						eq(tables.chat.userId, user.id),
+						eq(tables.chat.status, "active"),
+						eq(tables.message.id, messageId),
+					),
+				)
+				.limit(1)
+				.for("update");
 
-		if (!message) {
-			throw new HTTPException(404, { message: "Message not found" });
-		}
+			if (!message) {
+				throw new HTTPException(404, { message: "Message not found" });
+			}
 
-		if (message.role !== "user") {
-			throw new HTTPException(400, {
-				message: "Only user messages can be edited",
-			});
-		}
+			if (message.role !== "user") {
+				throw new HTTPException(400, {
+					message: "Only user messages can be edited",
+				});
+			}
 
-		await tx
-			.delete(tables.message)
-			.where(
-				and(
-					eq(tables.message.chatId, id),
-					gt(tables.message.sequence, message.sequence),
-				),
+			const later = and(
+				eq(tables.message.chatId, id),
+				gt(tables.message.sequence, message.sequence),
 			);
+			let previousChatId: string | undefined;
+			if (body.preserveHistory) {
+				const [reply] = await tx
+					.select({ id: tables.message.id })
+					.from(tables.message)
+					.where(later)
+					.limit(1);
+				if (reply) {
+					await enforceActiveChatLimit(user.id, tx);
+					previousChatId = (await copyConversation(tx, message.chat, user.id))
+						.id;
+				}
+			}
+			await tx.delete(tables.message).where(later);
 
-		const [updated] = await tx
-			.update(tables.message)
-			.set({
-				content: body.content ?? null,
-				images: body.images ?? null,
-				audios: body.audios ?? null,
-				reasoning: null,
-				tools: null,
-				sources: null,
-				metadata: null,
-				updatedAt: new Date(),
-			})
-			.where(eq(tables.message.id, messageId))
-			.returning();
+			const [updated] = await tx
+				.update(tables.message)
+				.set({
+					content: body.content ?? null,
+					images: body.images ?? null,
+					audios: body.audios ?? null,
+					reasoning: null,
+					tools: null,
+					sources: null,
+					metadata: null,
+					updatedAt: new Date(),
+				})
+				.where(eq(tables.message.id, messageId))
+				.returning();
 
-		await tx
-			.update(tables.chat)
-			.set({ updatedAt: new Date() })
-			.where(eq(tables.chat.id, id));
+			await tx
+				.update(tables.chat)
+				.set({ updatedAt: new Date() })
+				.where(eq(tables.chat.id, id));
 
-		return updated;
-	});
+			return { updatedMessage: updated, previousChatId };
+		},
+	);
 
 	return c.json({
+		previousChatId,
 		message: {
 			id: updatedMessage.id,
 			role: updatedMessage.role as "user" | "assistant" | "system",

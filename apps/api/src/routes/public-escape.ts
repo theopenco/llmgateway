@@ -2,9 +2,10 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { escapeModels } from "@/lib/escape-models.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { and, db, eq, sql, tables } from "@llmgateway/db";
+import { and, db, eq, sql, tables, inArray } from "@llmgateway/db";
 import { getLevel, isValidLevelId } from "@llmgateway/shared/sandbox-escape";
 
 import type { ServerTypes } from "@/vars.js";
@@ -73,9 +74,12 @@ publicEscape.openapi(getLeaderboard, async (c) => {
 		})
 		.from(runs)
 		.where(
-			levelId !== undefined && isValidLevelId(levelId)
-				? eq(runs.levelId, levelId)
-				: undefined,
+			and(
+				inArray(runs.model, [...escapeModels]),
+				levelId !== undefined && isValidLevelId(levelId)
+					? eq(runs.levelId, levelId)
+					: undefined,
+			),
 		)
 		.groupBy(runs.model)
 		// Mean score already folds success rate and efficiency together: a failed

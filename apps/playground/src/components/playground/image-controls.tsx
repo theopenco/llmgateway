@@ -40,6 +40,8 @@ interface InputImage {
 }
 
 interface ImageControlsProps {
+	balance?: string;
+	rate: string | null;
 	prompt: string;
 	setPrompt: (prompt: string) => void;
 	selectedModels: string[];
@@ -89,6 +91,8 @@ const aspectRatios: AspectRatio[] = [
 ];
 
 export function ImageControls({
+	balance,
+	rate,
 	prompt,
 	setPrompt,
 	selectedModels,
@@ -369,7 +373,11 @@ export function ImageControls({
 								value={imageAspectRatio}
 								onValueChange={(val) => setImageAspectRatio(val as AspectRatio)}
 							>
-								<SelectTrigger size="sm" className="min-w-[110px]">
+								<SelectTrigger
+									aria-label="Aspect ratio"
+									size="sm"
+									className="min-w-[110px]"
+								>
 									<SelectValue placeholder="Aspect ratio" />
 								</SelectTrigger>
 								<SelectContent>
@@ -384,7 +392,11 @@ export function ImageControls({
 								</SelectContent>
 							</Select>
 							<Select value={imageSize} onValueChange={setImageSize}>
-								<SelectTrigger size="sm" className="min-w-[80px]">
+								<SelectTrigger
+									aria-label="Resolution"
+									size="sm"
+									className="min-w-[80px]"
+								>
 									<SelectValue placeholder="Resolution" />
 								</SelectTrigger>
 								<SelectContent>
@@ -402,7 +414,11 @@ export function ImageControls({
 							value={alibabaImageSize}
 							onValueChange={setAlibabaImageSize}
 						>
-							<SelectTrigger size="sm" className="min-w-[130px]">
+							<SelectTrigger
+								aria-label="Image dimensions"
+								size="sm"
+								className="min-w-[130px]"
+							>
 								<SelectValue placeholder="Resolution" />
 							</SelectTrigger>
 							<SelectContent>
@@ -419,7 +435,11 @@ export function ImageControls({
 							value={alibabaImageSize}
 							onValueChange={setAlibabaImageSize}
 						>
-							<SelectTrigger size="sm" className="min-w-[130px]">
+							<SelectTrigger
+								aria-label="Image dimensions"
+								size="sm"
+								className="min-w-[130px]"
+							>
 								<SelectValue placeholder="Image Size" />
 							</SelectTrigger>
 							<SelectContent>
@@ -433,7 +453,11 @@ export function ImageControls({
 					)}
 					{config.supportsQuality && (
 						<Select value={imageQuality} onValueChange={setImageQuality}>
-							<SelectTrigger size="sm" className="min-w-[100px]">
+							<SelectTrigger
+								aria-label="Quality"
+								size="sm"
+								className="min-w-[100px]"
+							>
 								<SelectValue placeholder="Quality" />
 							</SelectTrigger>
 							<SelectContent>
@@ -447,7 +471,11 @@ export function ImageControls({
 					)}
 					{config.supportsModeration && (
 						<Select value={imageModeration} onValueChange={setImageModeration}>
-							<SelectTrigger size="sm" className="min-w-[150px]">
+							<SelectTrigger
+								aria-label="Moderation"
+								size="sm"
+								className="min-w-[150px]"
+							>
 								<SelectValue placeholder="Moderation" />
 							</SelectTrigger>
 							<SelectContent>
@@ -485,6 +513,7 @@ export function ImageControls({
 						<SelectTrigger
 							size="sm"
 							className="min-w-[90px]"
+							aria-label="Number of images"
 							title={svgSelected ? "SVG output returns one image" : undefined}
 						>
 							<SelectValue placeholder="Count" />
@@ -531,6 +560,11 @@ export function ImageControls({
 						</TooltipProvider>
 					)}
 					<div className="flex-1" />
+					<span className="text-xs text-muted-foreground">
+						{balance}
+						{balance && " · "}
+						{rate ? `Output from ${rate} (estimate)` : "Usage-based cost"}
+					</span>
 					<Button
 						onClick={onGenerate}
 						disabled={isGenerating || !canGenerate}

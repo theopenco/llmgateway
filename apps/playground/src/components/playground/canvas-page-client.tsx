@@ -71,11 +71,13 @@ import { rememberChatPlanChoice } from "@/lib/billing-context";
 import { registry } from "@/lib/canvas/registry-web";
 import { readCanvasStream } from "@/lib/canvas-stream";
 import { playgroundProjectHeaders } from "@/lib/constants";
+import { downloadText } from "@/lib/download-text";
 import { canvasSuggestions, sampleSuggestions } from "@/lib/hero-suggestions";
 import {
 	CANVAS_MODEL_COOKIE,
 	getModelPreferenceCookie,
 	setModelPreferenceCookie,
+	resolveCanvasModel,
 } from "@/lib/model-preferences";
 import { getErrorMessage } from "@/lib/utils";
 
@@ -113,8 +115,6 @@ function isRenderableSpec(value: unknown): value is Spec {
 		Object.keys(elements).length > 0
 	);
 }
-
-const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-5-5";
 
 const EMPTY_SPEC_JSON = JSON.stringify(emptySpec, null, 2);
 const EMPTY_SPEC_COMPACT_JSON = JSON.stringify(emptySpec);
@@ -376,14 +376,15 @@ export default function CanvasPageClient({
 	const [selectedModel, setSelectedModel] = useState<string>(() => {
 		const stored =
 			getModelPreferenceCookie(CANVAS_MODEL_COOKIE) ?? initialModelPreference;
-		if (stored) {
-			return stored;
-		}
-		return DEFAULT_CANVAS_MODEL;
+		return resolveCanvasModel(stored, models);
 	});
 
 	const [spec, setSpec] = useState<Spec>(emptySpec);
 	const [editorValue, setEditorValue] = useState(EMPTY_SPEC_JSON);
+	const [failure, setFailure] = useState<{
+		message: string;
+		prompt: string;
+	} | null>(null);
 	const [parseError, setParseError] = useState<string | null>(null);
 	const [selectedTemplateName, setSelectedTemplateName] = useState<string>("");
 	const [showResetDialog, setShowResetDialog] = useState(false);
@@ -519,6 +520,7 @@ export default function CanvasPageClient({
 			}
 
 			const controller = new AbortController();
+			setFailure(null);
 			setIsGenerating(true);
 			setParseError(null);
 			setSelectedTemplateName("");
@@ -626,7 +628,10 @@ export default function CanvasPageClient({
 				if (err instanceof DOMException && err.name === "AbortError") {
 					return;
 				}
-				toast.error(err instanceof Error ? err.message : "Generation failed");
+				setFailure({
+					message: err instanceof Error ? err.message : "Generation failed",
+					prompt,
+				});
 			} finally {
 				if (abortRef.current === controller) {
 					setIsGenerating(false);
@@ -658,6 +663,7 @@ export default function CanvasPageClient({
 			setSpec(template.spec);
 			setParseError(null);
 			setSelectedTemplateName(templateName);
+			setFailure(null);
 		}
 	}, []);
 
@@ -740,6 +746,7 @@ export default function CanvasPageClient({
 		setParseError(null);
 		setHasStreamingSpec(false);
 		setSelectedTemplateName("");
+		setFailure(null);
 		setPromptResetKey((key) => key + 1);
 		setShowResetDialog(false);
 		setTimeout(() => promptRef.current?.focus(), 50);
@@ -811,7 +818,13 @@ export default function CanvasPageClient({
 									<DropdownMenuTrigger asChild>
 										<Button
 											variant="outline"
-											disabled={exporting !== null || !hasSpec}
+											aria-label="Export"
+											disabled={
+												exporting !== null ||
+												isGenerating ||
+												!hasSpec ||
+												isDefaultSpec
+											}
 										>
 											<Download className="h-4 w-4 sm:mr-2" />
 											<span className="hidden sm:inline">Export</span>
@@ -821,6 +834,18 @@ export default function CanvasPageClient({
 										<DropdownMenuItem onClick={() => handleExport("pdf")}>
 											<FileText className="mr-2 h-4 w-4" />
 											Export as PDF
+										</DropdownMenuItem>
+										<DropdownMenuItem
+											onClick={() => {
+												downloadText(
+													JSON.stringify(spec, null, 2),
+													"canvas.json",
+													"application/json",
+												);
+											}}
+										>
+											<Code className="mr-2 size-4" />
+											Export as JSON
 										</DropdownMenuItem>
 										<DropdownMenuItem onClick={() => handleExport("png")}>
 											<FileImage className="mr-2 h-4 w-4" />
@@ -898,6 +923,7 @@ export default function CanvasPageClient({
 										<Button
 											variant={showEditor ? "secondary" : "ghost"}
 											size="sm"
+											aria-label={showEditor ? "Hide JSON" : "Show JSON"}
 											onClick={() => setShowEditor(!showEditor)}
 										>
 											<Code className="h-3.5 w-3.5 sm:mr-1.5" />
@@ -925,7 +951,22 @@ export default function CanvasPageClient({
 									</div>
 								</div>
 
-								{/* Rendered preview */}
+								{failure && (
+									<div
+										role="alert"
+										className="flex items-center justify-between gap-3 border-b px-4 py-2 text-sm text-destructive"
+									>
+										<span>{failure.message}</span>
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={!generationReady || isGenerating}
+											onClick={() => void handleGenerate(failure.prompt)}
+										>
+											Retry
+										</Button>
+									</div>
+								)}
 								<div ref={previewRef} className="flex-1 overflow-auto p-6">
 									{showGenerationLoading ? (
 										<CanvasPreviewSkeleton />

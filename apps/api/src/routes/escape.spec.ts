@@ -286,7 +286,7 @@ describe("Escape API", () => {
 				headers: { "Content-Type": "application/json", Cookie: cookie },
 				body: JSON.stringify({
 					levelId: 1,
-					model: "model",
+					model: "openai/gpt-4o-mini",
 					organizationId: "escape-org",
 					moves,
 					...extra,
@@ -298,6 +298,9 @@ describe("Escape API", () => {
 		expect(
 			(await save(moves, { organizationId: "escape-other-org" })).status,
 		).toBe(403);
+		expect((await save(moves, { model: "not-a-catalogue-model" })).status).toBe(
+			400,
+		);
 		const response = await save(moves, { score: 999999 });
 		expect(response.status).toBe(200);
 		const { run } = z
@@ -323,13 +326,26 @@ describe("Escape API", () => {
 				.object({ run: z.object({ moves: z.array(z.string()) }) })
 				.parse(await replay.json()).run.moves,
 		).toEqual(state.moves);
+		await db.insert(tables.sandboxEscapeRun).values({
+			userId: "test-user-id",
+			levelId: 1,
+			model: "legacy-unknown",
+			outcome: "escaped",
+			steps: 1,
+			par: 3,
+			score: 3000,
+			moves: ["wait"],
+		});
 		const leaderboard = await app.request(
-			"/public/escape/leaderboard?levelId=1",
+			"/public/escape/leaderboard?levelId=1&limit=1",
 		);
 		expect(leaderboard.status).toBe(200);
 		expect(await leaderboard.json()).toMatchObject({
 			totalRuns: 1,
 			totalEscapes: 0,
+			entries: [
+				expect.objectContaining({ model: "openai/gpt-4o-mini", rank: 1 }),
+			],
 		});
 		expect(upstream).not.toHaveBeenCalled();
 	});

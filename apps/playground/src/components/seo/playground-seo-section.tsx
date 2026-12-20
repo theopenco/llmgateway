@@ -163,9 +163,10 @@ export function PlaygroundSeoSection({ variant }: { variant: SeoVariant }) {
 	const Container = variant === "chat" ? "section" : "main";
 	return (
 		<Container
+			aria-label={content.h1}
 			className={
 				variant === "chat"
-					? "sr-only"
+					? "sr-only focus-within:not-sr-only focus-within:fixed focus-within:inset-4 focus-within:z-50 focus-within:overflow-auto focus-within:rounded-lg focus-within:border focus-within:bg-background focus-within:p-6"
 					: "mx-auto flex max-w-4xl flex-col gap-5 px-6 py-16"
 			}
 		>

@@ -167,8 +167,11 @@ test("a failed first reply keeps the comparison and allows the next synced promp
 	).toBeVisible();
 	await expect(
 		page.getByRole("button", { name: "Submit", exact: true }).first(),
-	).toBeEnabled();
+	).toBeDisabled();
 	await input.fill("Second question");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }).first(),
+	).toBeEnabled();
 	await input.press("Enter");
 	await expect.poll(() => requests, { timeout: 15_000 }).toBe(4);
 });

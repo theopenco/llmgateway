@@ -17,6 +17,7 @@ import {
 import type { AudioGalleryItem, GeneratedAudio } from "@/lib/audio-gen";
 
 interface AudioGalleryProps {
+	music?: boolean;
 	items: AudioGalleryItem[];
 	comparisonMode: boolean;
 	onSuggestionClick?: (prompt: string) => void;
@@ -52,15 +53,27 @@ function LoadingSkeleton() {
 
 function EmptyState({
 	onSuggestionClick,
+	music,
 }: {
+	music?: boolean;
 	onSuggestionClick?: (prompt: string) => void;
 }) {
 	const [suggestions, setSuggestions] = useState<readonly string[] | null>(
 		null,
 	);
 	useEffect(
-		() => setSuggestions(sampleSuggestions(audioStudioSuggestions, 6)),
-		[],
+		() =>
+			setSuggestions(
+				music
+					? [
+							"Warm piano and upright bass, slow jazz at 70 BPM",
+							"Bright funk bass, handclaps and a brass chorus",
+							"Soft ambient synth pads, no percussion",
+							"A short acoustic guitar theme for a travel podcast",
+						]
+					: sampleSuggestions(audioStudioSuggestions, 6),
+			),
+		[music],
 	);
 
 	return (
@@ -68,7 +81,9 @@ function EmptyState({
 			<AudioLines className="h-16 w-16 text-muted-foreground/30 mb-6" />
 			<h3 className="text-lg font-medium mb-2">No audio yet</h3>
 			<p className="text-sm text-muted-foreground mb-8 max-w-md">
-				Enter the text you want to hear and click Generate to get started.
+				{music
+					? "Describe a track or start with a music idea."
+					: "Enter the text you want to hear and click Generate to get started."}
 			</p>
 			<AnimatePresence>
 				{suggestions ? (
@@ -190,11 +205,12 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 
 export function AudioGallery({
 	items,
+	music,
 	comparisonMode,
 	onSuggestionClick,
 }: AudioGalleryProps) {
 	if (items.length === 0) {
-		return <EmptyState onSuggestionClick={onSuggestionClick} />;
+		return <EmptyState music={music} onSuggestionClick={onSuggestionClick} />;
 	}
 
 	return (

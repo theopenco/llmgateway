@@ -96,7 +96,7 @@ const GalleryImageTile = memo(
 							className={
 								isSvg
 									? "h-64 w-full object-contain p-6"
-									: "h-full w-full object-cover"
+									: "h-full w-full object-contain"
 							}
 						/>
 					</ImageZoom>
@@ -111,7 +111,7 @@ const GalleryImageTile = memo(
 						SVG
 					</Badge>
 				)}
-				<div className="absolute top-2 right-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+				<div className="absolute top-2 right-2">
 					<Button
 						variant="secondary"
 						size="icon"

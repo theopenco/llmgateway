@@ -106,6 +106,88 @@ describe("chat sharing permissions", () => {
 			.values({ organizationId: "share-org", userId: "test-user-id" });
 	}
 
+	test("forks stay in the original organization and pinning keeps the conversation date", async () => {
+		await organization();
+		const date = new Date("2025-01-02T03:04:05.000Z");
+		await db
+			.update(tables.chat)
+			.set({ organizationId: "share-org", updatedAt: date })
+			.where(eq(tables.chat.id, chatId));
+		const headers = { Cookie: token, "Content-Type": "application/json" };
+		const forked = await app.request(`/chats/${chatId}/fork`, {
+			method: "POST",
+			headers,
+		});
+		expect(forked.status).toBe(201);
+		const { chat } = (await forked.json()) as { chat: { id: string } };
+		const listed = await app.request("/chats?organizationId=share-org", {
+			headers,
+		});
+		expect(await listed.json()).toMatchObject({
+			chats: expect.arrayContaining([expect.objectContaining({ id: chat.id })]),
+		});
+		for (const pinned of [true, false]) {
+			const patch = await app.request(`/chats/${chatId}`, {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ pinned }),
+			});
+			expect(await patch.json()).toMatchObject({
+				chat: { pinned, updatedAt: date.toISOString() },
+			});
+		}
+	});
+
+	test("an edit preserves the original and its replies in the same workspace", async () => {
+		await organization();
+		await db
+			.update(tables.chat)
+			.set({ organizationId: "share-org" })
+			.where(eq(tables.chat.id, chatId));
+		const [original] = await db
+			.select()
+			.from(tables.message)
+			.where(eq(tables.message.chatId, chatId));
+		await db
+			.insert(tables.message)
+			.values({ chatId, role: "assistant", content: "An answer", sequence: 1 });
+		const result = await app.request(
+			"/chats/" + chatId + "/messages/" + original.id,
+			{
+				method: "PATCH",
+				headers: { Cookie: token, "Content-Type": "application/json" },
+				body: JSON.stringify({ content: "An edit", preserveHistory: true }),
+			},
+		);
+		expect(result.status).toBe(200);
+		const { previousChatId } = (await result.json()) as {
+			previousChatId: string;
+		};
+		expect(previousChatId).toBeTruthy();
+		const previous = await db.query.chat.findFirst({
+			where: { id: previousChatId },
+		});
+		expect(previous).toMatchObject({
+			organizationId: "share-org",
+			title: "Test conversation v2",
+			userId: "test-user-id",
+		});
+		const rows = await db
+			.select()
+			.from(tables.message)
+			.where(eq(tables.message.chatId, previousChatId))
+			.orderBy(tables.message.sequence);
+		expect(rows.map((row) => row.content)).toEqual([
+			original.content,
+			"An answer",
+		]);
+		const edited = await db
+			.select()
+			.from(tables.message)
+			.where(eq(tables.message.chatId, chatId));
+		expect(edited.map((row) => row.content)).toEqual(["An edit"]);
+	});
+
 	test("rejects a missing request body", async () => {
 		const response = await app.request(`/chats/${chatId}/share`, {
 			method: "POST",

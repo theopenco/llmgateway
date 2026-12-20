@@ -1,0 +1,108 @@
+import Decimal from "decimal.js";
+
+import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
+
+import type { ApiModel, ApiModelProviderMapping } from "@/lib/fetch-models";
+
+export function estimateImageCost(
+	mapping: ApiModelProviderMapping | undefined,
+	size = "1K",
+) {
+	if (
+		!mapping ||
+		mapping.status !== "active" ||
+		isMappingDeactivated(mapping)
+	) {
+		return null;
+	}
+	const tier = mapping.perImagePrice?.[size] ?? mapping.perImagePrice?.default;
+	const tokens = mapping.imageOutputTokensByResolution;
+	const output =
+		tokens?.[size] ??
+		(size === "1K" ? tokens?.["1024x1024"] : undefined) ??
+		tokens?.default;
+	const base = tier
+		? new Decimal(tier)
+		: new Decimal(mapping.requestPrice ?? 0).plus(
+				new Decimal(mapping.imageOutputPrice ?? 0).mul(output ?? 0),
+			);
+	if (!base.isFinite() || base.lte(0)) {
+		return null;
+	}
+	return {
+		base: base.toNumber(),
+		discounted: base
+			.mul(new Decimal(1).minus(mapping.discount ?? 0))
+			.toNumber(),
+	};
+}
+
+export function getMinImageCostEstimate(
+	mappings: ApiModelProviderMapping[],
+	size?: string,
+): { base: number; discounted: number } | null {
+	let best: { base: number; discounted: number } | null = null;
+	for (const m of mappings) {
+		const est = estimateImageCost(m, size);
+		if (!est) {
+			continue;
+		}
+		if (!best || est.discounted < best.discounted) {
+			best = est;
+		}
+	}
+	return best;
+}
+
+export function formatImageCost(cost: number): string {
+	if (cost >= 0.01) {
+		return `$${cost.toFixed(3)}`;
+	}
+	if (cost >= 0.001) {
+		return `$${cost.toFixed(4)}`;
+	}
+	return `$${cost.toFixed(5)}`;
+}
+export function studioRate(
+	models: ApiModel[],
+	selected: string[],
+	size?: string,
+	count = 1,
+) {
+	let total = new Decimal(0);
+	for (const selection of selected) {
+		const [provider, id] = selection.includes("/")
+			? selection.split("/")
+			: [undefined, selection];
+		const mappings =
+			models
+				.find((model) => model.id === id)
+				?.mappings.filter(
+					(m) =>
+						(!provider || m.providerId === provider) &&
+						m.status === "active" &&
+						!isMappingDeactivated(m),
+				) ?? [];
+		if (!mappings.length) {
+			return null;
+		}
+		if (size) {
+			const rate = getMinImageCostEstimate(mappings, size);
+			if (!rate) {
+				return null;
+			}
+			total = total.plus(new Decimal(rate.discounted).mul(count));
+		} else {
+			const prices = mappings.map((m) =>
+				new Decimal(m.requestPrice ?? 0).mul(
+					new Decimal(1).minus(m.discount ?? 0),
+				),
+			);
+			if (prices.some((n) => n.lte(0))) {
+				return null;
+			}
+			total = total.plus(Decimal.min(...prices));
+		}
+	}
+	return total.gt(0) ? formatImageCost(total.toNumber()) : null;
+}

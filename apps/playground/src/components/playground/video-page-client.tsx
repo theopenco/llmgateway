@@ -733,9 +733,11 @@ export default function VideoPageClient({
 				videoDuration,
 				inputImageCount,
 				referenceVideos.length,
+				getAudioForModel,
 			),
 		[
 			comparisonMode,
+			getAudioForModel,
 			inputImageCount,
 			referenceVideos.length,
 			selectedModels,
@@ -1438,7 +1440,7 @@ export default function VideoPageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -1489,6 +1491,11 @@ export default function VideoPageClient({
 							supportedVideoSizes={supportedVideoRequestOptions.sizes}
 							supportedVideoDurations={supportedVideoRequestOptions.durations}
 							estimatedCostUsd={estimatedCostUsd}
+							balanceLabel={
+								selectedOrganization?.kind === "chat"
+									? "Chat plan"
+									: selectedOrganization?.name
+							}
 							isGenerating={isGenerating}
 							onGenerate={
 								planExhausted

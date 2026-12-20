@@ -398,11 +398,7 @@ export function ChatPricingPlans({
 											<span className="font-semibold text-foreground tabular-nums">
 												{formatCount(estimate.fast)}
 											</span>{" "}
-											messages/mo on fast models —{" "}
-											<span className="font-semibold text-foreground tabular-nums">
-												{formatCount(estimate.frontier)}
-											</span>{" "}
-											at the higher example rate
+											messages/mo on fast models. Longer chats use more credits.
 										</>
 									)}
 								</div>

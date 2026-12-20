@@ -413,8 +413,12 @@ export function validateDecisionQuestions(
 		names.add(name);
 		if (question.type === "choice") {
 			const values = question.choices.map((choice) => choice.value.trim());
-			if (values.length < 2 || values.some((value) => !value)) {
+			if (values.filter(Boolean).length < 2) {
 				return `${position} needs at least two named options.`;
+			}
+			const blank = values.indexOf("");
+			if (blank !== -1) {
+				return `${position}: name or remove option ${blank + 1}.`;
 			}
 			if (values.length > MAX_DECISION_CHOICES) {
 				return `${position} can have at most ${MAX_DECISION_CHOICES} options.`;

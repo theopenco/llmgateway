@@ -1,5 +1,9 @@
 export interface PlaygroundMessageMetadata extends Record<string, unknown> {
 	usedModel?: string;
+	firstTextMs?: number;
+	durationMs?: number;
+	stopped?: boolean;
+	connectorsUnavailable?: boolean;
 	requestId?: string;
 	discount?: number;
 	logId?: string;
@@ -46,6 +50,12 @@ export function parsePlaygroundMessageMetadata(
 
 	const metadata: PlaygroundMessageMetadata = {
 		usedModel: readString(value.usedModel),
+		firstTextMs: readNumber(value.firstTextMs),
+		durationMs: readNumber(value.durationMs),
+		...(value.stopped === true ? { stopped: true } : {}),
+		...(value.connectorsUnavailable === true
+			? { connectorsUnavailable: true }
+			: {}),
 		requestId: readString(value.requestId),
 		discount: readNumber(value.discount),
 		logId: readString(value.logId) ?? readString(value.log_id),
@@ -58,7 +68,13 @@ export function parsePlaygroundMessageMetadata(
 			: {}),
 	};
 
-	if (!metadata.usedModel && !metadata.usage) {
+	if (
+		!metadata.usedModel &&
+		!metadata.usage &&
+		!metadata.stopped &&
+		!metadata.connectorsUnavailable &&
+		metadata.durationMs === undefined
+	) {
 		return undefined;
 	}
 

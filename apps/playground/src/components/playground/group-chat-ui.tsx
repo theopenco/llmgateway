@@ -24,6 +24,7 @@ import { Message, MessageContent } from "@/components/ai-elements/message";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { downloadText } from "@/lib/download-text";
 
 import type { ComboboxModel } from "@/lib/types";
 
@@ -284,7 +285,7 @@ export const GroupChatUI = ({
 														className={`w-2 h-2 rounded-full ${getModelColor(message.model)}`}
 													/>
 													<span className="text-xs font-medium text-muted-foreground">
-														{getModelLabel(message.model)}
+														Turn {item.index} · {getModelLabel(message.model)}
 													</span>
 												</div>
 												<Response isStreaming={isStreaming && isLastMessage}>
@@ -316,8 +317,8 @@ export const GroupChatUI = ({
 								className="text-center text-xs text-muted-foreground"
 							>
 								{isStreaming
-									? "The council is discussing your topic…"
-									: "Round paused. Continue for five more turns or bring a new topic."}
+									? `Turn ${messages.length - 1} · Next: ${getModelLabel(selectedModels[(messages.length - 1) % selectedModels.length])}`
+									: "Paused. Continue for five more turns or download the discussion before leaving."}
 							</p>
 							<div className="flex flex-wrap gap-2">
 								{isStreaming ? (
@@ -338,6 +339,23 @@ export const GroupChatUI = ({
 										>
 											<Play className="size-4 mr-2" />
 											Continue discussion
+										</Button>
+										<Button
+											variant="outline"
+											onClick={() =>
+												downloadText(
+													messages
+														.map(
+															(message) =>
+																`${message.role === "user" ? "Topic" : getModelLabel(message.model)}\n${message.content}`,
+														)
+														.join("\n\n"),
+													"discussion.txt",
+													"text/plain",
+												)
+											}
+										>
+											Download discussion
 										</Button>
 										<Button onClick={onClear} variant="outline">
 											<RotateCcw className="size-4 mr-2" />

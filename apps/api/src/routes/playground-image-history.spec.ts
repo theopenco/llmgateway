@@ -48,6 +48,7 @@ describe("playground image history binary routes", () => {
 					{
 						modelId: "gemini-3-pro-image",
 						modelName: "Gemini 3 Pro Image",
+						imageSize: "2K",
 						images: [
 							{ base64: original.toString("base64"), mediaType: "image/png" },
 						],
@@ -78,6 +79,7 @@ describe("playground image history binary routes", () => {
 				{
 					modelId: "gemini-3-pro-image",
 					imageCount: 1,
+					imageSize: "2K",
 					mediaTypes: ["image/png"],
 				},
 			],

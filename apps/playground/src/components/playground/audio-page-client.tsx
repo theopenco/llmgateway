@@ -35,6 +35,7 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { studioRate } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
@@ -720,7 +721,7 @@ export default function AudioPageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -739,6 +740,15 @@ export default function AudioPageClient({
 							</div>
 						)}
 					<AudioControls
+						balance={
+							selectedOrganization?.kind === "chat"
+								? "Chat plan"
+								: selectedOrganization?.name
+						}
+						rate={studioRate(
+							audioGenModels,
+							comparisonMode ? selectedModels : selectedModels.slice(0, 1),
+						)}
 						prompt={prompt}
 						setPrompt={setPrompt}
 						selectedModels={selectedModels}
@@ -763,6 +773,7 @@ export default function AudioPageClient({
 						) : (
 							<div className="max-w-6xl mx-auto">
 								<AudioGallery
+									music={getModelAudioConfig(selectedModels[0] ?? "").music}
 									items={displayItems}
 									comparisonMode={comparisonMode}
 									onSuggestionClick={handleSuggestionClick}

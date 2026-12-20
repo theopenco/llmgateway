@@ -50,15 +50,14 @@ export default async function PricingPage() {
 					<span aria-hidden className="h-px w-8 bg-lounge-gold/50" />
 				</p>
 				<h1 className="font-display text-4xl font-semibold tracking-tight sm:text-6xl">
-					Three ways to chat.
-					<br />
-					One credit balance.
+					Lounge memberships
 				</h1>
 				<p className="mx-auto mt-5 max-w-2xl text-base text-muted-foreground sm:text-lg">
 					Starter includes everyday chat models and the media studios for $
 					{CHAT_PLAN_PRICES.starter} a month. Plus adds frontier chat models for
 					${CHAT_PLAN_PRICES.plus}. Pro covers the same models as Plus with a
-					larger allowance.
+					larger allowance. You can also use your organization’s pay-as-you-go
+					credits without a membership.
 				</p>
 			</header>
 
@@ -98,6 +97,22 @@ export default async function PricingPage() {
 			</section>
 
 			{user && <ChatBillingHistory />}
+			<section className="mx-auto mt-10 max-w-3xl rounded-xl border p-5 text-sm">
+				<h2 className="text-lg font-semibold">Using Lounge with a team?</h2>
+				<p className="mt-2 text-muted-foreground">
+					Memberships are individual. Pay-as-you-go top-ups don’t expire.
+					Organization credits are shared with API usage. Depending on your
+					organization’s log settings, members with activity log access may see
+					prompts and replies.
+				</p>
+				<div className="mt-3 flex flex-wrap gap-4 underline underline-offset-4">
+					<a href="https://llmgateway.io/dashboard">Manage your organization</a>
+					<a href="https://llmgateway.io/enterprise">Enterprise and SSO</a>
+					<a href="https://llmgateway.io/legal/privacy">Privacy</a>
+					<a href="https://llmgateway.io/legal/terms">Terms</a>
+					<a href="https://docs.llmgateway.io/lounge">Help</a>
+				</div>
+			</section>
 		</main>
 	);
 }

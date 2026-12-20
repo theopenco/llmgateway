@@ -117,9 +117,7 @@ test("a run answers every question with a probability and lands in history", asy
 	const firstOption = page.getByLabel("Option 1").first();
 	await firstOption.fill("");
 	await expect(page.getByRole("button", { name: "Decide" })).toBeDisabled();
-	await expect(
-		page.getByText(/needs at least two named options/),
-	).toBeVisible();
+	await expect(page.getByText(/name or remove option 1/)).toBeVisible();
 	await firstOption.fill("billing");
 	await expect(page.getByRole("button", { name: "Decide" })).toBeEnabled();
 

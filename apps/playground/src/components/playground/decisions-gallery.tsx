@@ -225,11 +225,18 @@ function AnswerCard({
 					</div>
 					{answer.confidence !== undefined && (
 						<div className="text-[11px] text-muted-foreground">
-							{formatProbability(answer.confidence)} confident
+							Model confidence: {formatProbability(answer.confidence)}
 						</div>
 					)}
 				</div>
 			</div>
+			{answer.confidence !== undefined && (
+				<p className="text-xs text-muted-foreground">
+					Confidence describes the model’s certainty in its answer. The bars
+					show the probabilities it assigned to the options, not a guarantee of
+					the outcome.
+				</p>
+			)}
 			{answer.type === "predicate" && <PredicateAnswer answer={answer} />}
 			{answer.type === "choice" && (
 				<ChoiceAnswer answer={answer} question={question} />

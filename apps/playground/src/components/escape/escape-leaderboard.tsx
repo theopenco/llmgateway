@@ -142,7 +142,8 @@ export function EscapeLeaderboard({ className }: EscapeLeaderboardProps) {
 			<p className="border-t border-emerald-500/10 px-4 py-3 font-mono text-[9px] leading-relaxed text-emerald-500/35">
 				Score is 1000 × par ÷ steps, and a failed run scores zero — so the
 				ranking rewards escaping often and escaping fast. Every run is replayed
-				server-side before it counts.
+				server-side to check the moves. Costs and model choices are reported by
+				the player.
 			</p>
 		</section>
 	);

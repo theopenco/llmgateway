@@ -1,8 +1,15 @@
 "use client";
 
 import { Plus, Loader2, MessageSquare, Search, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { List, type RowComponentProps } from "react-window";
+import {
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+	useId,
+} from "react";
+import { List, type RowComponentProps, useListRef } from "react-window";
 
 import {
 	Dialog,
@@ -51,6 +58,8 @@ interface ChatSearchDialogProps {
 
 interface SearchRowProps {
 	rows: SearchRow[];
+	active: number;
+	listId: string;
 	now: Date;
 	onNewChat: () => void;
 	onChatSelect: (chatId: string) => void;
@@ -91,10 +100,11 @@ function getSearchRowHeight(index: number, { rows }: SearchRowProps) {
 }
 
 function SearchRowComponent({
-	ariaAttributes,
 	index,
 	style,
 	rows,
+	active,
+	listId,
 	now,
 	onNewChat,
 	onChatSelect,
@@ -107,12 +117,16 @@ function SearchRowComponent({
 
 	if (row.type === "action") {
 		return (
-			<div {...ariaAttributes} style={style}>
+			<div style={style} role="presentation">
 				<div className="px-2">
 					<button
+						role="option"
+						id={`${listId}-${index}`}
+						aria-selected={active === index}
+						tabIndex={-1}
 						type="button"
 						onClick={onNewChat}
-						className="flex h-11 w-full items-center gap-3 rounded-md px-4 text-left text-sm font-semibold text-foreground transition-colors hover:bg-muted/60"
+						className="flex h-11 w-full items-center gap-3 rounded-md px-4 text-left text-sm font-semibold text-foreground transition-colors hover:bg-muted/60 aria-selected:bg-accent"
 					>
 						<Plus className="size-4 shrink-0" />
 						<span>New chat</span>
@@ -124,7 +138,7 @@ function SearchRowComponent({
 
 	if (row.type === "header") {
 		return (
-			<div {...ariaAttributes} style={style}>
+			<div style={style} role="presentation">
 				<div className="flex h-full items-end px-6 pb-2 text-xs font-medium text-muted-foreground">
 					{row.title}
 				</div>
@@ -134,7 +148,7 @@ function SearchRowComponent({
 
 	if (row.type === "loader") {
 		return (
-			<div {...ariaAttributes} style={style}>
+			<div style={style} role="presentation">
 				<div className="flex h-full items-center justify-center text-sm text-muted-foreground">
 					<Loader2 className="mr-2 size-4 animate-spin" />
 					{row.message}
@@ -145,7 +159,7 @@ function SearchRowComponent({
 
 	if (row.type === "empty") {
 		return (
-			<div {...ariaAttributes} style={style}>
+			<div style={style} role="presentation">
 				<div className="flex h-full flex-col items-center justify-center px-6 text-center text-sm text-muted-foreground">
 					<MessageSquare className="mb-3 size-8 opacity-60" />
 					{row.message}
@@ -155,12 +169,17 @@ function SearchRowComponent({
 	}
 
 	return (
-		<div {...ariaAttributes} style={style}>
+		<div style={style} role="presentation">
 			<div className="px-4">
 				<button
+					role="option"
+					id={`${listId}-${index}`}
+					aria-selected={active === index}
+					tabIndex={-1}
 					type="button"
+					title={row.chat.title}
 					onClick={() => onChatSelect(row.chat.id)}
-					className="flex h-11 w-full items-center gap-3 rounded-md px-2 text-left text-sm transition-colors hover:bg-muted/60"
+					className="flex h-11 w-full items-center gap-3 rounded-md px-2 text-left text-sm transition-colors hover:bg-muted/60 aria-selected:bg-accent"
 				>
 					<MessageSquare className="size-4 shrink-0 text-muted-foreground" />
 					<span className="min-w-0 flex-1 truncate font-medium">
@@ -185,12 +204,16 @@ export function ChatSearchDialog({
 	const api = useApi();
 	const inputRef = useRef<HTMLInputElement | null>(null);
 	const [query, setQuery] = useState("");
+	const listId = useId();
+	const listRef = useListRef(null);
+	const [active, setActive] = useState(-1);
 	const debouncedQuery = useDebouncedValue(query, 250);
 
 	const now = useChatClock();
 	useEffect(() => {
 		if (!open) {
 			setQuery("");
+			setActive(-1);
 		}
 	}, [open]);
 
@@ -239,6 +262,11 @@ export function ChatSearchDialog({
 	);
 
 	const rows = useMemo<SearchRow[]>(() => {
+		if (query !== debouncedQuery) {
+			return [
+				{ type: "loader", key: "searching", message: "Searching chats..." },
+			];
+		}
 		const groups = groupByDate(chats, now);
 		const nextRows: SearchRow[] = [];
 
@@ -280,7 +308,7 @@ export function ChatSearchDialog({
 		}
 
 		return nextRows;
-	}, [chats, debouncedQuery, hasNextPage, isLoading, now]);
+	}, [chats, debouncedQuery, hasNextPage, isLoading, now, query]);
 
 	// Fix: delay navigation until after the dialog close animation completes,
 	// preventing the dialog from flashing back open during the route transition.
@@ -302,14 +330,48 @@ export function ChatSearchDialog({
 		[onChatSelect, onOpenChange],
 	);
 
+	const navigate = (event: React.KeyboardEvent<HTMLInputElement>) => {
+		if (
+			event.nativeEvent.isComposing ||
+			event.keyCode === 229 ||
+			query !== debouncedQuery
+		) {
+			return;
+		}
+		if (event.key === "Enter") {
+			const row =
+				active >= 0 ? rows[active] : rows.find((item) => item.type === "chat");
+			if (row?.type === "action") {
+				closeAndNewChat();
+			} else if (row?.type === "chat") {
+				closeAndSelectChat(row.chat.id);
+			}
+			return;
+		}
+		if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+			return;
+		}
+		event.preventDefault();
+		const step = event.key === "ArrowDown" ? 1 : -1;
+		let next = active < 0 && step < 0 ? rows.length : active;
+		for (next += step; next >= 0 && next < rows.length; next += step) {
+			if (rows[next].type === "action" || rows[next].type === "chat") {
+				setActive(next);
+				listRef.current?.scrollToRow({ index: next, align: "auto" });
+				return;
+			}
+		}
+	};
 	const rowProps = useMemo<SearchRowProps>(
 		() => ({
 			rows,
+			active,
+			listId,
 			now,
 			onNewChat: closeAndNewChat,
 			onChatSelect: closeAndSelectChat,
 		}),
-		[closeAndNewChat, closeAndSelectChat, rows, now],
+		[closeAndNewChat, closeAndSelectChat, rows, now, active, listId],
 	);
 
 	// Fix: use a ref latch to prevent duplicate fetchNextPage calls that could
@@ -353,7 +415,18 @@ export function ChatSearchDialog({
 					<Input
 						ref={inputRef}
 						value={query}
-						onChange={(event) => setQuery(event.target.value)}
+						role="combobox"
+						aria-label="Search chats"
+						aria-controls={listId}
+						aria-expanded={open}
+						aria-activedescendant={
+							active >= 0 && rows[active] ? `${listId}-${active}` : undefined
+						}
+						onKeyDown={navigate}
+						onChange={(event) => {
+							setActive(-1);
+							setQuery(event.target.value);
+						}}
 						placeholder="Search chats..."
 						className="h-full border-0 bg-transparent! px-0 text-base shadow-none focus-visible:ring-0"
 					/>
@@ -368,6 +441,10 @@ export function ChatSearchDialog({
 				</div>
 				<div className="min-h-0 flex-1 py-2">
 					<List
+						role="listbox"
+						aria-label="Chats"
+						id={listId}
+						listRef={listRef}
 						className={cn("h-full min-h-0 w-full")}
 						style={{ height: "100%", width: "100%" }}
 						rowComponent={SearchRowComponent}
