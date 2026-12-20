@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
-import { airsideInferenceUsage } from "@/internal/airside-inference.js";
+import {
+	airsideInferenceUsage,
+	dispatchProofAttempt,
+} from "@/internal/airside-inference.js";
 import * as logs from "@/lib/logs.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -213,6 +216,20 @@ describe("signed exact Airside inference", () => {
 						operatorToken,
 					),
 				);
+			const cancelledSend = vi.fn<() => Promise<Response>>();
+			expect(
+				await dispatchProofAttempt(
+					{
+						runId: payload.runId,
+						target: { ...payload.target },
+						headers,
+						proofMappingId: mapping.id,
+					},
+					AbortSignal.abort(),
+					cancelledSend,
+				),
+			).toBeNull();
+			expect(cancelledSend).not.toHaveBeenCalled();
 			expect((await probe(false)).status).toBe(409);
 			const result = await probe();
 			expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(

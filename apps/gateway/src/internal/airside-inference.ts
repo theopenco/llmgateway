@@ -74,6 +74,7 @@ import {
 	gte,
 	lt,
 } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
 	estimateTokensFromText,
@@ -386,10 +387,19 @@ function upstreamFailureBody(signal: AbortSignal): string {
 
 export const airsideInference = new OpenAPIHono<ServerTypes>();
 
-async function claimProofAttempt(
-	{ proofMappingId, runId, headers, target }: z.infer<typeof payloadSchema>,
+export async function dispatchProofAttempt(
+	{
+		proofMappingId,
+		runId,
+		headers,
+		target,
+	}: Pick<
+		z.infer<typeof payloadSchema>,
+		"proofMappingId" | "runId" | "headers" | "target"
+	>,
 	signal: AbortSignal,
-) {
+	start: () => Promise<Response>,
+): Promise<Response | null> {
 	const rawIndex = headers["x-llmgateway-proof-index"];
 	const index = Number(rawIndex);
 	const { startsAt, endsAt, size } = airsideProofWindow(Date.now());
@@ -400,61 +410,79 @@ async function claimProofAttempt(
 		index < 0 ||
 		index >= size
 	) {
-		return false;
+		return null;
 	}
 	const {
 		providerInferenceProof: proof,
 		providerDraftModel: listing,
 		modelProviderMapping: mapping,
 	} = tables;
-	const [claim] = await db
-		.update(proof)
-		.set({ probeCount: index + 1 })
-		.from(listing)
-		.innerJoin(
-			mapping,
-			and(
-				eq(mapping.id, proofMappingId),
-				eq(mapping.providerId, listing.providerId),
-				eq(mapping.modelId, listing.modelName),
-				eq(mapping.externalId, listing.externalId),
-			),
-		)
-		.where(
-			and(
-				eq(proof.draftModelId, listing.id),
-				eq(proof.id, runId),
-				eq(proof.status, "pending"),
-				eq(proof.probeCount, index),
-				gte(proof.createdAt, new Date(startsAt)),
-				lt(proof.createdAt, new Date(endsAt)),
-				eq(listing.status, "active"),
-				isNull(listing.pausedAt),
-				eq(listing.providerId, target.providerId),
-				eq(listing.modelName, target.modelName),
-				eq(listing.externalId, target.externalId),
-				eq(mapping.source, "airside"),
-				eq(mapping.status, "active"),
-				isNull(mapping.region),
-				or(
-					isNull(mapping.deactivatedAt),
-					gt(mapping.deactivatedAt, new Date()),
-				),
-			),
-		)
-		.returning({ id: proof.id });
-	if (!claim) {
-		return false;
+	const closed = new Error("Probe window closed");
+	let pending: Promise<Response> | undefined;
+	try {
+		await db.transaction(async (tx) => {
+			const [claim] = await tx
+				.update(proof)
+				.set({ probeCount: index + 1 })
+				.from(listing)
+				.innerJoin(
+					mapping,
+					and(
+						eq(mapping.id, proofMappingId),
+						eq(mapping.providerId, listing.providerId),
+						eq(mapping.modelId, listing.modelName),
+						eq(mapping.externalId, listing.externalId),
+					),
+				)
+				.where(
+					and(
+						eq(proof.draftModelId, listing.id),
+						eq(proof.id, runId),
+						eq(proof.status, "pending"),
+						eq(proof.probeCount, index),
+						gte(proof.createdAt, new Date(startsAt)),
+						lt(proof.createdAt, new Date(endsAt)),
+						eq(listing.status, "active"),
+						isNull(listing.pausedAt),
+						eq(listing.providerId, target.providerId),
+						eq(listing.modelName, target.modelName),
+						eq(listing.externalId, target.externalId),
+						eq(mapping.source, "airside"),
+						eq(mapping.status, "active"),
+						isNull(mapping.region),
+						or(
+							isNull(mapping.deactivatedAt),
+							gt(mapping.deactivatedAt, new Date()),
+						),
+					),
+				)
+				.returning({ id: proof.id });
+
+			if (!claim) {
+				return;
+			}
+			const at = Date.now();
+			if (signal.aborted || at < startsAt || at >= endsAt) {
+				throw closed;
+			}
+			// Start the attempt before committing the counter, but never hold the row lock waiting for the provider.
+			pending = start();
+			void pending.catch(() => undefined);
+		});
+	} catch (error) {
+		if (error === closed) {
+			return null;
+		}
+		if (!pending) {
+			throw error;
+		}
+		logger.error(
+			"Airside probe count commit failed after dispatch",
+			error instanceof Error ? error : new Error("Database failure"),
+			{ runId, index },
+		);
 	}
-	const at = Date.now();
-	if (!signal.aborted && at >= startsAt && at < endsAt) {
-		return true;
-	}
-	await db
-		.update(proof)
-		.set({ probeCount: index })
-		.where(and(eq(proof.id, claim.id), eq(proof.probeCount, index + 1)));
-	return false;
+	return await (pending ?? null);
 }
 async function handleAirsideInference(c: Context<ServerTypes>) {
 	const startedAt = Date.now();
@@ -773,25 +801,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		);
 		signal.throwIfAborted();
 		const headers = new Headers(payload.headers);
-		isProbe = headers.get("x-llmgateway-prove") === "1";
-		if (
-			isProbe ||
-			payload.proofMappingId ||
-			payload.responseFormat === "airside-proof-token-ids"
-		) {
-			if (
-				!isProbe ||
-				payload.responseFormat !== "airside-proof-token-ids" ||
-				!/^[a-f0-9]{64}$/.test(headers.get("x-llmgateway-proof-seed") ?? "") ||
-				!(await claimProofAttempt(payload, signal))
-			) {
-				return Response.json(
-					{ error: { message: "Inactive proof target" } },
-					{ status: 409 },
-				);
-			}
-			signal.throwIfAborted();
-		}
+
 		for (const name of [
 			"host",
 			"connection",
@@ -803,22 +813,48 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		]) {
 			headers.delete(name);
 		}
-		attempted = true;
-		response = await raceClientAbort(
-			fetchProvider(
-				payload.endpoint,
-				{
-					method: "POST",
-					headers,
-					body: payload.body,
-					redirect: "error",
-					signal,
-				},
-				payload.endpoint,
-			),
-			signal,
-			controller,
-		);
+		const send = () => {
+			attempted = true;
+			return raceClientAbort(
+				fetchProvider(
+					payload.endpoint,
+					{
+						method: "POST",
+						headers,
+						body: payload.body,
+						redirect: "error",
+						signal,
+					},
+					payload.endpoint,
+				),
+				signal,
+				controller,
+			);
+		};
+		isProbe = headers.get("x-llmgateway-prove") === "1";
+		if (
+			isProbe ||
+			payload.proofMappingId ||
+			payload.responseFormat === "airside-proof-token-ids"
+		) {
+			const valid =
+				isProbe &&
+				payload.responseFormat === "airside-proof-token-ids" &&
+				/^[a-f0-9]{64}$/.test(headers.get("x-llmgateway-proof-seed") ?? "");
+			const result = valid
+				? await dispatchProofAttempt(payload, signal, send)
+				: null;
+			if (!result) {
+				return Response.json(
+					{ error: { message: "Inactive proof target" } },
+					{ status: 409 },
+				);
+			}
+			response = result;
+		} else {
+			response = await send();
+		}
+
 		status = response.status;
 	} catch (error) {
 		status = signal.aborted ? 504 : 502;
