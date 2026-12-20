@@ -9,6 +9,11 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
+		},
+		"./crm": {
+			"types": "./dist/crm.d.ts",
+			"import": "./dist/crm.js",
+			"default": "./dist/crm.js"
 		}
 	},
 	"module": "./dist/index.js",

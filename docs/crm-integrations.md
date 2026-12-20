@@ -30,23 +30,24 @@ activity feed (`crm_activity.external_ref` keeps them idempotent).
 
 Every email to a known contact (CRM mail, Growth sends, contact-form replies,
 admin `/send-email`) passes `apps/api/src/lib/outreach-guard.ts` first, under
-a per-contact and per-account advisory lock so two sends cannot both pass. It
-refuses with a 409 (`Send blocked: …`) when:
+a per-contact and per-account advisory lock: a second send to the same
+contact meanwhile gets a 409. It refuses with a 409 (`Send blocked: …`) when:
 
-- any CRM account the address belongs to (a prospect's own account and the
-  one its address resolves to) is `lost`, or a `customer` and the email starts
-  a new thread;
-- the account has mail (in Gmail, the CRM feed or Growth touches) newer than
-  the draft: the compose view's server-signed `draftToken`, else our last
-  email;
-- the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) or
-  anyone at the company was emailed in the last
-  `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they answered since;
+- any CRM account an address belongs to (a prospect's own account, the one
+  the address resolves to, any account listing it as a contact) is `lost`, or
+  a `customer` and the email starts a new thread;
+- there is mail (in Gmail, the CRM feed or Growth touches) newer than what
+  the compose view showed. Its `draftToken` signs the newest message, touch or
+  inquiry it displayed; a view that showed none, or could not read every
+  mailbox, gets no token, and the basis is our last email;
+- the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
+  emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
+  answered since; for new outreach, anyone at the company counts;
 - a connected mailbox could not be checked.
 
 `override: { reason }` sends anyway; it is logged and noted on the account.
-Outreach to an address on the marketing suppression list is refused even
-with an override.
+Outreach to an address whose mailbox is on the marketing suppression list is
+refused even with an override; replies and account email are not.
 
 Growth outreach to a company already in the CRM goes out from a CRM mailbox
 (the shared one matching `GROWTH_REPLY_TO` by default) with the same
@@ -55,14 +56,17 @@ unsubscribe footer and `List-Unsubscribe` headers, and counts against
 Resend only mails cold prospects. Contact-form replies go out from the shared
 inbox. `/send-email` refuses leads and Growth prospects in either category;
 only customers' account email goes through it. The bulk scripts in
-`packages/scripts` skip anyone sales is talking to.
+`packages/scripts` skip anyone sales is talking to, read from the same book
+the CRM shows (`loadCrmBook` in `@llmgateway/actions/crm`).
 
 Outreach replies land in `GROWTH_REPLY_TO`. `POST /admin/growth/replies/sync`
 (run when the outreach page opens and before every Growth send) matches them
 to contacted prospects by sender or by the Gmail thread of a CRM send, marks
 the prospect replied, clears its follow-up and logs a `gmail-in:` activity on
 its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
-are skipped; a bounce marks the prospect bounced.
+(`Auto-Submitted`, `X-Autoreply`, `X-Autorespond`, `Precedence: auto_reply`
+or an out-of-office subject) are noted on the prospect, not counted; a bounce
+marks the prospect bounced.
 
 ## Google Calendar and call briefings
 

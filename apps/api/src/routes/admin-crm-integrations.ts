@@ -19,9 +19,8 @@ import {
 	upsertMeetingActivity,
 } from "@/lib/crm-integrations.js";
 import { canUseMailbox, logCrmMail } from "@/lib/crm-mail.js";
-import { isFreeMailDomain, loadAccountPeople, loadCrmBook } from "@/lib/crm.js";
 import {
-	draftedAtFromToken,
+	draftSeenAtFromToken,
 	enforceSendGuard,
 	issueDraftToken,
 	type OutreachAccount,
@@ -33,6 +32,11 @@ import {
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import {
+	isFreeMailDomain,
+	loadAccountPeople,
+	loadCrmBook,
+} from "@llmgateway/actions/crm";
 import {
 	CRM_INTEGRATION_PROVIDERS,
 	db,
@@ -385,8 +389,9 @@ const listAccountMail = createRoute({
 						.object({
 							threads: z.array(threadSummarySchema),
 							mailboxes: z.array(mailboxSchema),
-							// Marks when this view loaded; pass it back on send.
-							draftToken: z.string(),
+							// Vouches for the newest thread shown; pass it back on
+							// send. Null when no thread loaded or a mailbox failed.
+							draftToken: z.string().nullable(),
 							errors: z.array(
 								z.object({ mailbox: z.string(), message: z.string() }),
 							),
@@ -429,7 +434,11 @@ adminCrmIntegrations.openapi(listAccountMail, async (c) => {
 		.sort((a, b) => b.lastAt.localeCompare(a.lastAt));
 	return c.json({
 		threads,
-		draftToken: issueDraftToken(`crm:${id}`),
+		// Mail a failed mailbox holds was never shown, so nothing is vouched for.
+		draftToken:
+			errors.length > 0
+				? null
+				: issueDraftToken(`crm:${id}`, threads[0]?.lastAt),
 		mailboxes: integrations.map((row) => ({
 			id: row.id,
 			email: row.accountEmail,
@@ -467,8 +476,9 @@ const getThread = createRoute({
 						.object({
 							mailbox: z.string(),
 							messages: z.array(messageSchema),
-							// Marks when this thread loaded; pass it back on reply.
-							draftToken: z.string(),
+							// Vouches for the thread's newest message; pass it back
+							// on reply.
+							draftToken: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -490,7 +500,13 @@ adminCrmIntegrations.openapi(getThread, async (c) => {
 	return c.json({
 		mailbox: row.accountEmail,
 		messages,
-		draftToken: issueDraftToken(`crm-thread:${integrationId}:${threadId}`),
+		draftToken: issueDraftToken(
+			`crm-thread:${integrationId}:${threadId}`,
+			messages.reduce<string | null>(
+				(latest, m) => (!latest || m.date > latest ? m.date : latest),
+				null,
+			),
+		),
 	});
 });
 
@@ -595,7 +611,7 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	}
 	const guard = {
 		purpose: body.threadId ? ("reply" as const) : ("outreach" as const),
-		draftedAt: draftedAtFromToken(body.draftToken, [
+		seenAt: draftSeenAtFromToken(body.draftToken, [
 			`crm:${entry.id}`,
 			...(body.threadId ? [`crm-thread:${row.id}:${body.threadId}`] : []),
 		]),
@@ -603,24 +619,41 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 		actorEmail: user.email,
 		channel: `CRM mail from ${row.accountEmail}`,
 	};
-	// Recipients from other CRM accounts get those accounts' checks too, as a
-	// new conversation: they are new to this account's thread.
-	const others = recipients.filter((email) => !known.has(mailboxKey(email)));
-	const book = others.length > 0 ? await loadCrmBook() : undefined;
+	// Every account a recipient belongs to is checked. A recipient this
+	// account knows brings its other accounts into this send's check; one it
+	// does not know is new to the thread, so its accounts are checked as a new
+	// conversation.
+	const book = await loadCrmBook();
+	const alsoKnownAt: OutreachAccount[] = [];
 	const otherChecks: { email: string; accounts: OutreachAccount[] }[] = [];
-	for (const email of others) {
+	for (const email of recipients) {
 		const accounts = (
 			await resolveOutreachAccounts(email, null, new Date(), book)
 		).filter((a) => a.id !== entry.id);
-		if (accounts.length > 0) {
+		if (accounts.length === 0) {
+			continue;
+		}
+		if (known.has(mailboxKey(email))) {
+			alsoKnownAt.push(
+				...accounts.filter((a) => !alsoKnownAt.some((b) => b.id === a.id)),
+			);
+		} else {
 			otherChecks.push({ email, accounts });
 		}
 	}
 	const { sent, activity } = await withOutreachLock(
 		recipients,
-		[entry.id, ...otherChecks.flatMap((o) => o.accounts.map((a) => a.id))],
+		[
+			entry.id,
+			...alsoKnownAt.map((a) => a.id),
+			...otherChecks.flatMap((o) => o.accounts.map((a) => a.id)),
+		],
 		async () => {
-			await enforceSendGuard({ ...guard, recipients, accounts: [account] });
+			await enforceSendGuard({
+				...guard,
+				recipients,
+				accounts: [account, ...alsoKnownAt],
+			});
 			for (const other of otherChecks) {
 				await enforceSendGuard({
 					...guard,

@@ -5,12 +5,12 @@ import {
 	isOwnAddress,
 	searchGmailMessages,
 } from "@/lib/crm-integrations.js";
+
 import {
 	corporateDomain,
 	loadCrmBook,
 	resolveAccountIdForEmail,
-} from "@/lib/crm.js";
-
+} from "@llmgateway/actions/crm";
 import {
 	and,
 	db,
@@ -112,6 +112,7 @@ export interface ReplySyncResult {
 	checked: number;
 	matched: number;
 	bounced: number;
+	autoReplies: number;
 	errors: { mailbox: string; message: string }[];
 }
 
@@ -130,7 +131,7 @@ export async function syncGrowthReplies(
 		where: { provider: "gmail" },
 	});
 	if (integrations.length === 0) {
-		return { checked: 0, matched: 0, bounced: 0, errors: [] };
+		return { checked: 0, matched: 0, bounced: 0, autoReplies: 0, errors: [] };
 	}
 	const prospects = await db
 		.select()
@@ -150,7 +151,7 @@ export async function syncGrowthReplies(
 		)
 		.orderBy(desc(tables.growthProspect.lastContactedAt));
 	if (prospects.length === 0) {
-		return { checked: 0, matched: 0, bounced: 0, errors: [] };
+		return { checked: 0, matched: 0, bounced: 0, autoReplies: 0, errors: [] };
 	}
 	const byId = new Map(prospects.map((p) => [p.id, p]));
 	const byEmail = new Map<string, ProspectRow[]>();
@@ -175,18 +176,26 @@ export async function syncGrowthReplies(
 		integrations.map((row) => row.accountEmail.toLowerCase()),
 	);
 	const matches = new Map<string, ReplyMatch>();
+	const autoReplies = new Map<string, ReplyMatch>();
 	const consider = (
 		prospect: ProspectRow,
 		message: CrmMailHeaders,
 		mailbox: string,
 		by: ReplyMatch["by"],
 	) => {
-		// An out-of-office or other auto-reply is not an answer; a bounce is
-		// recorded as one, but marks the prospect bounced.
-		if (
-			new Date(message.date) <= prospect.lastContactedAt! ||
-			(message.automatic && !message.bounce)
-		) {
+		if (new Date(message.date) <= prospect.lastContactedAt!) {
+			return;
+		}
+		// An out-of-office or other auto-reply is not an answer, but is noted
+		// on the prospect so a misjudged one is visible. A bounce marks the
+		// prospect bounced.
+		if (message.automatic && !message.bounce) {
+			autoReplies.set(`${prospect.id}:${message.id}`, {
+				prospect,
+				message,
+				mailbox,
+				by,
+			});
 			return;
 		}
 		const current = matches.get(prospect.id);
@@ -239,6 +248,12 @@ export async function syncGrowthReplies(
 	}
 	let matched = 0;
 	let bounced = 0;
+	let autoReplied = 0;
+	for (const match of autoReplies.values()) {
+		if (await recordAutoReply(match)) {
+			autoReplied += 1;
+		}
+	}
 	const book = matches.size > 0 ? await loadCrmBook() : null;
 	for (const match of matches.values()) {
 		// Skip a match the prospect no longer fits before any CRM write;
@@ -270,7 +285,38 @@ export async function syncGrowthReplies(
 			matched += 1;
 		}
 	}
-	return { checked: prospects.length, matched, bounced, errors };
+	return {
+		checked: prospects.length,
+		matched,
+		bounced,
+		autoReplies: autoReplied,
+		errors,
+	};
+}
+
+/** Notes a skipped auto-reply on the prospect; the status stays. */
+async function recordAutoReply(match: ReplyMatch): Promise<boolean> {
+	const from = match.message.from?.email ?? "unknown sender";
+	logger.info("Growth reply sync skipped an auto-reply", {
+		prospectId: match.prospect.id,
+		messageId: match.message.id,
+		from,
+	});
+	const [touch] = await db
+		.insert(tables.growthTouch)
+		.values({
+			prospectId: match.prospect.id,
+			kind: "note",
+			subject: `Auto-reply skipped: ${match.message.subject || "(no subject)"}`,
+			body: `An automatic reply from ${from} in ${match.mailbox} was not counted as a reply. If a person wrote it, mark the target replied.`,
+			createdAt: new Date(match.message.date),
+			eventId: `gmail-reply:${match.prospect.id}:${match.message.id}`,
+			mailbox: match.mailbox,
+			threadId: match.message.threadId,
+		})
+		.onConflictDoNothing()
+		.returning({ id: tables.growthTouch.id });
+	return !!touch;
 }
 
 /** A delivery failure in a send's thread: the address does not work. */

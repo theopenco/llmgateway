@@ -6,7 +6,7 @@ import {
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
 
-import { salesContactReason } from "./sales-contacts.js";
+import { loadSalesAudience, salesContactReason } from "./sales-contacts.js";
 
 import type { Resend } from "resend";
 
@@ -35,13 +35,14 @@ export async function sendMarketingBatch(
 	delayMs = 600,
 ): Promise<BatchResult> {
 	const result: BatchResult = { sent: 0, failed: 0, skipped: 0 };
+	const audience = await loadSalesAudience();
 	for (const email of emails) {
 		if (await isEmailSuppressed(email.to, "marketing")) {
 			result.skipped++;
 			console.log(`Skipped ${email.to}: unsubscribed from marketing`);
 			continue;
 		}
-		const reason = await salesContactReason(email.to);
+		const reason = salesContactReason(email.to, audience);
 		if (reason) {
 			result.skipped++;
 			console.log(`Skipped ${email.to}: ${reason}`);

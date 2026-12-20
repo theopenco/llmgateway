@@ -1,5 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 
+import { mailboxDomains, mailboxKey } from "@llmgateway/shared/email-address";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
 
 import { db } from "./db.js";
@@ -79,17 +80,29 @@ export async function resolveVerifiedOrgRecipient(
 }
 
 /**
- * True when the address has unsubscribed from this category. Address-keyed
- * because org recipients are often `billingEmail`, which need not be a user.
+ * True when the address, or another address for the same mailbox (`+tag`,
+ * case, Gmail dots; see mailboxKey), has unsubscribed from this category.
+ * Address-keyed because org recipients are often `billingEmail`, which need
+ * not be a user.
  */
 export async function isEmailSuppressed(
 	email: string,
 	category: EmailCategory,
 ): Promise<boolean> {
-	const row = await db.query.emailUnsubscribe.findFirst({
-		where: { email: { eq: normalizeEmail(email) }, category: { eq: category } },
-	});
-	return Boolean(row);
+	const key = mailboxKey(email);
+	const rows = await db
+		.select({ email: emailUnsubscribe.email })
+		.from(emailUnsubscribe)
+		.where(
+			and(
+				eq(emailUnsubscribe.category, category),
+				inArray(
+					sql`split_part(${emailUnsubscribe.email}, '@', 2)`,
+					mailboxDomains(key),
+				),
+			),
+		);
+	return rows.some((row) => mailboxKey(row.email) === key);
 }
 
 /** Every category this address has unsubscribed from. */

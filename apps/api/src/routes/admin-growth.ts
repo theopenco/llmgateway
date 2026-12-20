@@ -40,7 +40,7 @@ import {
 	measureTrafficBaseline,
 } from "@/lib/growth-traffic.js";
 import {
-	draftedAtFromToken,
+	draftSeenAtFromToken,
 	enforceSendGuard,
 	issueDraftToken,
 	type OutreachAccount,
@@ -1098,8 +1098,9 @@ const getProspect = createRoute({
 							// Where a send goes: a CRM mailbox for companies already
 							// in the CRM, Growth Resend for cold prospects.
 							sendsFrom: z.enum(["crm", "resend"]),
-							// Marks when this panel was opened; pass it back on send.
-							draftToken: z.string(),
+							// Vouches for the newest email this panel shows (its
+							// touches); pass it back on send. Null when it shows none.
+							draftToken: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -1150,7 +1151,10 @@ adminGrowth.openapi(getProspect, async (c) => {
 		prospect: serializeProspect(prospect),
 		pendingSend: !!pending,
 		sendsFrom: accounts.length > 0 ? "crm" : "resend",
-		draftToken: issueDraftToken(`growth:${id}`),
+		draftToken: issueDraftToken(
+			`growth:${id}`,
+			touches.find((t) => t.kind === "sent" || t.kind === "reply")?.createdAt,
+		),
 		touches: touches.map((touch) => ({
 			id: touch.id,
 			messageId: touch.messageId,
@@ -1866,7 +1870,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 		now,
 	);
 	const account = accounts[0] ?? null;
-	const draftedAt = draftedAtFromToken(body.draftToken, [`growth:${id}`]);
+	const seenAt = draftSeenAtFromToken(body.draftToken, [`growth:${id}`]);
 	// Locked per contact and account, so two sends to one person cannot both
 	// pass the guard before either is recorded.
 	const { sent, result } = await withOutreachLock(
@@ -1877,7 +1881,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 				recipients: [contactEmail],
 				accounts,
 				purpose: "outreach",
-				draftedAt,
+				seenAt,
 				override: body.override,
 				actorEmail: user?.email ?? null,
 				channel: account
@@ -2099,6 +2103,8 @@ const syncReplies = createRoute({
 							checked: z.number(),
 							matched: z.number(),
 							bounced: z.number(),
+							// Auto-replies noted on their prospects, not counted.
+							autoReplies: z.number(),
 							errors: z.array(
 								z.object({ mailbox: z.string(), message: z.string() }),
 							),

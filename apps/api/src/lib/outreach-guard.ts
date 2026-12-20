@@ -8,6 +8,7 @@ import {
 	isOwnAddress,
 	listGmailThreads,
 } from "@/lib/crm-integrations.js";
+
 import {
 	type CrmAccountPerson,
 	type CrmAccountRow,
@@ -19,8 +20,7 @@ import {
 	loadCrmBook,
 	resolveAccountIdForEmail,
 	segmentOf,
-} from "@/lib/crm.js";
-
+} from "@llmgateway/actions/crm";
 import {
 	and,
 	type CrmStage,
@@ -53,10 +53,10 @@ export const SEND_BLOCKED_PREFIX = "Send blocked:";
 
 /** Request fields every guarded send route accepts. */
 export const sendGuardFields = {
-	// Issued by the server when the compose view loaded (issueDraftToken), so
-	// the draft's time cannot be moved forward past newer mail. Without it,
-	// the draft counts as based on our latest email.
-	draftToken: z.string().max(200).optional(),
+	// Issued by the server with the compose view (issueDraftToken): the
+	// newest mail that view showed, signed. Without it, the draft counts as
+	// based on our latest email.
+	draftToken: z.string().max(200).nullish(),
 	// Sends despite the guard; the reason is logged and noted on the account.
 	override: z.object({ reason: z.string().trim().min(3).max(500) }).optional(),
 };
@@ -65,36 +65,58 @@ export interface SendGuardOverride {
 	reason: string;
 }
 
-function draftSignature(scope: string, issuedAt: number): Buffer {
+function draftSignature(
+	scope: string,
+	issuedAt: number,
+	seenAt: number,
+): Buffer {
 	return createHmac("sha256", getApiKeyHashSecret())
-		.update(`outreach-draft:${scope}:${issuedAt}`)
+		.update(`outreach-draft:${scope}:${issuedAt}:${seenAt}`)
 		.digest();
 }
 
-/** A signed timestamp for a compose view, bound to what it shows (`scope`). */
-export function issueDraftToken(scope: string, now: Date = new Date()): string {
+/**
+ * A signed token for a compose view, bound to what it shows (`scope`), that
+ * vouches for mail up to `seenAt`: the newest message, touch or inquiry the
+ * view displayed. A view that showed no mail, or could not load all of it,
+ * gets no token, so the guard falls back to our last email.
+ */
+export function issueDraftToken(
+	scope: string,
+	seenAt: Date | string | null | undefined,
+	now: Date = new Date(),
+): string | null {
+	const seen = seenAt ? new Date(seenAt).getTime() : Number.NaN;
+	if (!Number.isFinite(seen)) {
+		return null;
+	}
 	const issuedAt = now.getTime();
-	return `${issuedAt}.${draftSignature(scope, issuedAt).toString("base64url")}`;
+	const shown = Math.min(seen, issuedAt);
+	const signature = draftSignature(scope, issuedAt, shown);
+	return `${issuedAt}.${shown}.${signature.toString("base64url")}`;
 }
 
-/** When the draft was started, from a token issued for one of `scopes`. */
-export function draftedAtFromToken(
-	token: string | undefined,
+/** The newest mail a draft's view showed, from a token for one of `scopes`. */
+export function draftSeenAtFromToken(
+	token: string | null | undefined,
 	scopes: string[],
 	now: Date = new Date(),
 ): Date | null {
 	if (!token) {
 		return null;
 	}
-	const [rawIssuedAt, signature] = token.split(".");
+	const [rawIssuedAt, rawSeenAt, signature] = token.split(".");
 	const issuedAt = Number(rawIssuedAt);
+	const seenAt = Number(rawSeenAt);
 	const given = Buffer.from(signature ?? "", "base64url");
 	const valid =
 		Number.isSafeInteger(issuedAt) &&
+		Number.isSafeInteger(seenAt) &&
+		seenAt <= issuedAt &&
 		issuedAt <= now.getTime() + CLOCK_SLACK_MS &&
 		now.getTime() - issuedAt <= DRAFT_TOKEN_TTL_MS &&
 		scopes.some((scope) => {
-			const expected = draftSignature(scope, issuedAt);
+			const expected = draftSignature(scope, issuedAt, seenAt);
 			return (
 				given.length === expected.length && timingSafeEqual(given, expected)
 			);
@@ -105,7 +127,7 @@ export function draftedAtFromToken(
 				"This draft is too old or was not opened for this recipient. Reload and redraft.",
 		});
 	}
-	return new Date(issuedAt);
+	return new Date(seenAt);
 }
 
 /** Days after any email to a contact before the next one may go out. */
@@ -424,8 +446,8 @@ export interface SendGuardInput {
 	recipients: string[];
 	accounts: OutreachAccount[];
 	purpose: SendPurpose;
-	// When the draft was started (see draftedAtFromToken).
-	draftedAt?: Date | null;
+	// The newest mail the draft's view showed (see draftSeenAtFromToken).
+	seenAt?: Date | null;
 	now?: Date;
 }
 
@@ -487,22 +509,31 @@ export async function sendGuardBlocks(
 	const { events, problems } = await loadMailEvents(recipients, accounts);
 	soft.push(...problems);
 	const basis =
-		input.draftedAt ??
+		input.seenAt ??
 		newest(events.filter((e) => e.direction === "out"))?.at ??
 		null;
+	// A reply or account email answers its recipients: our own newer email to
+	// a colleague does not change what they asked. Anything they or anyone at
+	// the company wrote still does.
+	const relevant = (e: MailEvent) =>
+		input.purpose === "outreach" ||
+		e.direction === "in" ||
+		e.contacts.some((c) => recipientKeys.includes(c));
 	const later = newest(
-		events.filter((e) =>
-			basis
-				? e.at.getTime() > basis.getTime() + CLOCK_SLACK_MS
-				: e.direction === "in",
+		events.filter(
+			(e) =>
+				relevant(e) &&
+				(basis
+					? e.at.getTime() > basis.getTime() + CLOCK_SLACK_MS
+					: e.direction === "in"),
 		),
 	);
 	if (later) {
 		const when = later.at.toISOString();
 		soft.push(
 			later.direction === "in"
-				? `${who(later, recipientKeys)} wrote on ${when} (${later.where}), after this draft was started. Read it and redraft.`
-				: `${who(later, recipientKeys)} was emailed on ${when} (${later.where}), after this draft was started. Read it and redraft.`,
+				? `${who(later, recipientKeys)} wrote on ${when} (${later.where}), which this draft's view did not show. Read it and redraft.`
+				: `${who(later, recipientKeys)} was emailed on ${when} (${later.where}), which this draft's view did not show. Read it and redraft.`,
 		);
 	}
 	const days = recentContactDays();
@@ -524,9 +555,13 @@ export async function sendGuardBlocks(
 			);
 		}
 	}
-	// Anyone at the company counts: two colleagues of one lead are not two
-	// separate first touches.
-	const lastAtAccount = accounts.length > 0 ? newest(events) : undefined;
+	// For new outreach anyone at the company counts: two colleagues of one
+	// lead are not two separate first touches. Replies and account email
+	// answer someone, so only that person's own window applies.
+	const lastAtAccount =
+		accounts.length > 0 && input.purpose === "outreach"
+			? newest(events)
+			: undefined;
 	if (recent(lastAtAccount) && !reported.has(lastAtAccount)) {
 		soft.push(
 			`${who(lastAtAccount, recipientKeys)} at ${accounts.map((a) => a.name).join(", ")} was emailed on ${lastAtAccount.at.toISOString()} (${lastAtAccount.where}); wait ${days} days between emails to one company.`,
@@ -588,7 +623,8 @@ export async function enforceSendGuard(
 /**
  * Runs a send with every recipient mailbox and account locked, so two sends
  * to one contact cannot both pass the guard before either is recorded. The
- * locks are transaction advisory locks, held until `send` settles.
+ * locks are transaction advisory locks, held until `send` settles; a send
+ * that finds one taken is refused with a 409 rather than queued.
  */
 export async function withOutreachLock<T>(
 	recipients: string[],
@@ -603,7 +639,14 @@ export async function withOutreachLock<T>(
 	].sort();
 	return await db.transaction(async (tx) => {
 		for (const key of keys) {
-			await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+			const { rows } = await tx.execute<{ locked: boolean }>(
+				sql`SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked`,
+			);
+			if (!rows[0]?.locked) {
+				throw new HTTPException(409, {
+					message: `${SEND_BLOCKED_PREFIX} Another email to ${key.slice(key.indexOf(":") + 1)} is being sent right now. Reload in a minute and check it before sending again.`,
+				});
+			}
 		}
 		return await send();
 	});

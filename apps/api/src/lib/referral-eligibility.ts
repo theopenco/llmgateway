@@ -1,7 +1,6 @@
 import { Decimal } from "decimal.js";
 
-import { emailDomain, isFreeMailDomain } from "@/lib/crm.js";
-
+import { emailDomain, isFreeMailDomain } from "@llmgateway/actions/crm";
 import { and, db, eq, gte, inArray, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 

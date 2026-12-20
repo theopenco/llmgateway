@@ -34,7 +34,6 @@ import {
 } from "@/lib/credit-purchase-guard.js";
 import { RESEND_SENT_REF, sendGmail } from "@/lib/crm-integrations.js";
 import { defaultSalesMailbox, logCrmMail } from "@/lib/crm-mail.js";
-import { corporateDomain } from "@/lib/crm.js";
 import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatsForActivation,
@@ -73,7 +72,7 @@ import {
 	organizationTimeseriesSchema,
 } from "@/lib/organization-timeseries.js";
 import {
-	draftedAtFromToken,
+	draftSeenAtFromToken,
 	enforceSendGuard,
 	growthProspectsFor,
 	issueDraftToken,
@@ -141,6 +140,7 @@ import { resolveInvoiceBillingDetails } from "@/utils/plan-billing.js";
 import { scrubMessagesBase64 } from "@/utils/scrub-messages-base64.js";
 
 import { getOrgTierQualifyingSpendUsd } from "@llmgateway/actions";
+import { corporateDomain } from "@llmgateway/actions/crm";
 import { logAuditEvent } from "@llmgateway/audit";
 import { publishCreditChanges } from "@llmgateway/cache";
 import {
@@ -15197,8 +15197,9 @@ const getContactSubmission = createRoute({
 			content: {
 				"application/json": {
 					schema: contactSubmissionSchema
-						// Marks when the reply form loaded; pass it back on reply.
-						.extend({ draftToken: z.string() })
+						// Vouches for the inquiry this page shows, and nothing
+						// newer; pass it back on reply.
+						.extend({ draftToken: z.string().nullable() })
 						.openapi({}),
 				},
 			},
@@ -15242,7 +15243,7 @@ admin.openapi(getContactSubmission, async (c) => {
 		...submission,
 		createdAt: submission.createdAt.toISOString(),
 		archivedAt: submission.archivedAt?.toISOString() ?? null,
-		draftToken: issueDraftToken(`lead:${submission.id}`),
+		draftToken: issueDraftToken(`lead:${submission.id}`, submission.createdAt),
 	});
 });
 
@@ -15312,7 +15313,7 @@ admin.openapi(replyContactSubmission, async (c) => {
 				"Share a Gmail mailbox in CRM settings first: replies to leads go out through it, never account email.",
 		});
 	}
-	const draftedAt = draftedAtFromToken(draftToken, [`lead:${id}`]);
+	const seenAt = draftSeenAtFromToken(draftToken, [`lead:${id}`]);
 	const accounts = await resolveOutreachAccounts(email);
 	const accountId =
 		accounts[0]?.id ?? corporateDomain(email) ?? `lead:${email}`;
@@ -15325,7 +15326,7 @@ admin.openapi(replyContactSubmission, async (c) => {
 				accounts,
 				// It answers the lead's own inquiry.
 				purpose: "reply",
-				draftedAt,
+				seenAt,
 				override,
 				actorEmail,
 				channel: `contact form reply from ${mailbox.accountEmail}`,

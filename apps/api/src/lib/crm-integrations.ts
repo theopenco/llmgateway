@@ -654,6 +654,9 @@ function mailHeaders(message: GmailMessage): CrmMailHeaders {
 	const from = parseAddresses(header(message, "From"))[0] ?? null;
 	const subject = header(message, "Subject");
 	const autoSubmitted = header(message, "Auto-Submitted").trim().toLowerCase();
+	// "list", "bulk" and "junk" also mark mail sent through a group address
+	// (sales@, team@), which a person may well reply from; only auto_reply
+	// says a machine answered.
 	const precedence = header(message, "Precedence").trim().toLowerCase();
 	return {
 		id: message.id,
@@ -668,7 +671,7 @@ function mailHeaders(message: GmailMessage): CrmMailHeaders {
 			(autoSubmitted !== "" && autoSubmitted !== "no") ||
 			header(message, "X-Autoreply") !== "" ||
 			header(message, "X-Autorespond") !== "" ||
-			["auto_reply", "bulk", "junk", "list"].includes(precedence) ||
+			precedence === "auto_reply" ||
 			AUTO_REPLY_SUBJECT.test(subject),
 	};
 }

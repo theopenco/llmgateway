@@ -4,13 +4,16 @@ import { app } from "@/index.js";
 import { sealCredentials } from "@/lib/crm-integrations.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, sql, tables } from "@llmgateway/db";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 const TWO_HOURS = 2 * HOUR;
 const TWO_DAYS = 2 * DAY;
 const SIX_DAYS = 6 * DAY;
+const FOUR_DAYS = 4 * DAY;
+const FIVE_DAYS = 5 * DAY;
+const TEN_DAYS = 10 * DAY;
 const originalAdmins = process.env.ADMIN_FULL_ACCESS_EMAILS;
 const GMAIL_PREFIX = "/gmail/v1/users/me";
 
@@ -259,6 +262,17 @@ describe("outreach send guard", () => {
 		(await (
 			await call(cookie, `/crm/integrations/gmail-contact/threads/${threadId}`)
 		).json()) as { draftToken: string };
+
+	const crmMail = async (account: string, body: Record<string, unknown>) =>
+		await call(cookie, `/crm/accounts/${account}/mail`, {
+			method: "POST",
+			body: {
+				integrationId: "gmail-contact",
+				subject: "Following up",
+				text: "Hi",
+				...body,
+			},
+		});
 
 	it("blocks a batch email to a lead who said no after the draft was written", async () => {
 		await seedSharedInbox();
@@ -627,12 +641,26 @@ describe("outreach send guard", () => {
 		});
 		const stale = await reply(opened);
 		expect(stale.status).toBe(409);
-		expect(await messageOf(stale)).toContain("after this draft was started");
-		// A client cannot claim a later draft time.
-		const [issuedAt, signature] = opened.split(".");
-		const forged = `${Number(issuedAt) + DAY}.${signature}`;
-		expect((await reply(forged)).status).toBe(400);
+		expect(await messageOf(stale)).toContain(
+			"which this draft's view did not show",
+		);
+		// A client cannot claim it saw later mail.
+		const [issuedAt, seenAt, signature] = opened.split(".");
+		for (const forged of [
+			`${issuedAt}.${Number(seenAt) + DAY}.${signature}`,
+			`${Number(issuedAt) + DAY}.${Number(seenAt) + DAY}.${signature}`,
+		]) {
+			expect((await reply(forged)).status).toBe(400);
+		}
 		// Nor reuse a token from another thread's view.
+		messages.push({
+			id: "x1",
+			threadId: "t-unrelated",
+			from: "someone@elsewhere.example",
+			to: "contact@llmgateway.io",
+			subject: "Unrelated",
+			date: Date.now() - DAY,
+		});
 		const elsewhere = (await threadView("t-unrelated")).draftToken;
 		expect((await reply(elsewhere)).status).toBe(400);
 		expect(mail.sent).toHaveLength(0);
@@ -923,8 +951,16 @@ describe("outreach send guard", () => {
 		expect(await res.json()).toMatchObject({
 			matched: 2,
 			bounced: 1,
+			autoReplies: 1,
 			errors: [],
 		});
+		// The skipped auto-reply is noted on its prospect.
+		const note = await db.query.growthTouch.findFirst({
+			where: { prospectId: away.id, kind: "note" },
+		});
+		expect(note?.subject).toBe(
+			"Auto-reply skipped: Out of office: back Monday",
+		);
 		for (const id of [replied.id, lead.id]) {
 			const row = await db.query.growthProspect.findFirst({ where: { id } });
 			expect(row).toMatchObject({ status: "replied", nextFollowUpAt: null });
@@ -949,9 +985,284 @@ describe("outreach send guard", () => {
 		const again = await call(cookie, "/growth/replies/sync", {
 			method: "POST",
 		});
-		expect(await again.json()).toMatchObject({ matched: 0, bounced: 0 });
+		expect(await again.json()).toMatchObject({
+			matched: 0,
+			bounced: 0,
+			autoReplies: 0,
+		});
 		const next = await growthSend(replied.id, { step: 2 });
 		expect(next.status).toBe(409);
 		expect(mail.sent).toHaveLength(1);
+	});
+	it("refuses a Growth send to a lead who said no in Gmail before the panel opened", async () => {
+		await seedSharedInbox();
+		await seedAccount({
+			id: "hooli.example",
+			name: "Hooli",
+			stage: "lead",
+			contact: "cto@hooli.example",
+		});
+		const mail = fakeGmail([
+			{
+				id: "first",
+				threadId: "t-hooli",
+				from: "contact@llmgateway.io",
+				to: "cto@hooli.example",
+				subject: "LLM Gateway",
+				date: Date.now() - SIX_DAYS,
+			},
+			{
+				id: "no-thanks",
+				threadId: "t-hooli",
+				from: "cto@hooli.example",
+				to: "contact@llmgateway.io",
+				subject: "Re: LLM Gateway",
+				date: Date.now() - DAY,
+			},
+		]);
+		const target = await prospect("cto@hooli.example", "Hooli");
+		const { draftToken } = await panel(target.id);
+		const res = await growthSend(target.id, { draftToken });
+		expect(res.status).toBe(409);
+		expect(await messageOf(res)).toContain("cto@hooli.example wrote on");
+		expect(mail.sent).toHaveLength(0);
+		// The panel shows no email to or from Hooli, so it vouches for none.
+		expect(draftToken).toBeNull();
+	});
+
+	it("refuses a contact-form reply when a newer Gmail thread with the lead exists", async () => {
+		await seedSharedInbox();
+		const [lead] = await db
+			.insert(tables.enterpriseContactSubmission)
+			.values({
+				name: "Ada",
+				email: "ada@lead.example",
+				country: "DE",
+				size: "50-200",
+				message: "Pricing?",
+				createdAt: new Date(Date.now() - TEN_DAYS),
+			})
+			.returning();
+		const mail = fakeGmail([
+			{
+				id: "ours",
+				threadId: "t-ada",
+				from: "contact@llmgateway.io",
+				to: "ada@lead.example",
+				subject: "Re: Pricing",
+				date: Date.now() - FIVE_DAYS,
+			},
+			{
+				id: "hers",
+				threadId: "t-ada",
+				from: "ada@lead.example",
+				to: "contact@llmgateway.io",
+				subject: "Re: Pricing",
+				date: Date.now() - FOUR_DAYS,
+			},
+		]);
+		const detail = (await (
+			await call(cookie, `/contact-submissions/${lead!.id}`)
+		).json()) as { draftToken: string | null };
+		const res = await call(cookie, `/contact-submissions/${lead!.id}/reply`, {
+			method: "POST",
+			body: {
+				subject: "Re: Pricing",
+				body: "Here you go.",
+				draftToken: detail.draftToken,
+			},
+		});
+		expect(res.status).toBe(409);
+		expect(await messageOf(res)).toContain("ada@lead.example wrote on");
+		expect(mail.sent).toHaveLength(0);
+	});
+
+	it("issues no draft token when a mailbox could not be read", async () => {
+		await seedSharedInbox();
+		const admin = await db.query.user.findFirst({
+			where: { email: "admin@example.com" },
+		});
+		await db.insert(tables.crmIntegration).values({
+			id: "gmail-broken",
+			provider: "gmail",
+			userId: admin!.id,
+			accountEmail: "sales@llmgateway.io",
+			credentials: sealCredentials("gmail-broken", {
+				accessToken: "broken-fixture",
+				refreshToken: "refresh-fixture",
+				expiresAt: Date.now() + HOUR,
+			}),
+			shared: true,
+		});
+		await seedAccount({
+			id: "globex.dev",
+			name: "Globex",
+			stage: "lead",
+			contact: "vp@globex.dev",
+		});
+		fakeGmail([
+			{
+				id: "g1",
+				threadId: "t-globex",
+				from: "vp@globex.dev",
+				to: "contact@llmgateway.io",
+				subject: "Hello",
+				date: Date.now() - DAY,
+			},
+		]);
+		const spy = vi.mocked(globalThis.fetch);
+		const working = spy.getMockImplementation()!;
+		spy.mockImplementation(async (input, init) => {
+			const auth = new Headers(init?.headers).get("authorization") ?? "";
+			return auth.includes("broken-fixture")
+				? Response.json(
+						{ error: { message: "backend error" } },
+						{ status: 500 },
+					)
+				: await working(input, init);
+		});
+		const view = async () =>
+			(await (await call(cookie, "/crm/accounts/globex.dev/mail")).json()) as {
+				draftToken: string | null;
+				errors: unknown[];
+				threads: unknown[];
+			};
+		const failed = await view();
+		expect(failed.errors).toHaveLength(1);
+		expect(failed.threads).toHaveLength(1);
+		expect(failed.draftToken).toBeNull();
+
+		await db
+			.delete(tables.crmIntegration)
+			.where(eq(tables.crmIntegration.id, "gmail-broken"));
+		expect((await view()).draftToken).toEqual(expect.any(String));
+	});
+
+	it("checks every account a known recipient belongs to", async () => {
+		await seedSharedInbox();
+		await seedAccount({
+			id: "umbrella.example",
+			name: "Umbrella",
+			stage: "lead",
+			contact: "jane.doe@gmail.com",
+		});
+		await seedAccount({
+			id: "soylent.example",
+			name: "Soylent",
+			stage: "lost",
+			contact: "jane.doe@gmail.com",
+		});
+		const mail = fakeGmail([]);
+		const res = await crmMail("umbrella.example", {
+			to: ["jane.doe@gmail.com"],
+		});
+		expect(res.status).toBe(409);
+		expect(await messageOf(res)).toContain(
+			"Soylent is marked lost in the CRM.",
+		);
+		expect(mail.sent).toHaveLength(0);
+	});
+
+	it("applies the per-company window to new outreach only", async () => {
+		await seedSharedInbox();
+		await seedAccount({
+			id: "vandelay.example",
+			name: "Vandelay",
+			stage: "lead",
+			contact: "a@vandelay.example",
+		});
+		await db
+			.insert(tables.crmContact)
+			.values({ accountId: "vandelay.example", email: "b@vandelay.example" });
+		const mail = fakeGmail([
+			{
+				id: "from-b",
+				threadId: "t-b",
+				from: "b@vandelay.example",
+				to: "contact@llmgateway.io",
+				subject: "Question",
+				date: Date.now() - TWO_DAYS,
+			},
+			{
+				id: "to-a",
+				threadId: "t-a",
+				from: "contact@llmgateway.io",
+				to: "a@vandelay.example",
+				subject: "Intro",
+				date: Date.now() - DAY,
+			},
+		]);
+		// A new email to b, a day after a colleague was emailed, waits.
+		const outreach = await crmMail("vandelay.example", {
+			to: ["b@vandelay.example"],
+		});
+		expect(outreach.status).toBe(409);
+		expect(await messageOf(outreach)).toContain(
+			"wait 3 days between emails to one company",
+		);
+		// Answering b in b's own thread does not.
+		const reply = await crmMail("vandelay.example", {
+			to: ["b@vandelay.example"],
+			subject: "Re: Question",
+			threadId: "t-b",
+			draftToken: (await threadView("t-b")).draftToken,
+		});
+		expect(reply.status).toBe(200);
+		expect(mail.sent).toHaveLength(1);
+	});
+
+	it("refuses a send that finds the contact locked by another send, with a 409", async () => {
+		fakeGmail([]);
+		const target = await prospect("cto@initech.dev", "Initech");
+		await db.transaction(async (tx) => {
+			await tx.execute(
+				sql`SELECT pg_advisory_xact_lock(hashtext(${"outreach-contact:cto@initech.dev"}))`,
+			);
+			const res = await growthSend(target.id);
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain(
+				"Another email to cto@initech.dev is being sent right now.",
+			);
+		});
+	});
+
+	it("treats an unsubscribe as covering +tag variants of the address", async () => {
+		fakeGmail([]);
+		await db
+			.insert(tables.emailUnsubscribe)
+			.values({ email: "jane@initech.dev", category: "marketing" });
+		const target = await prospect("Jane+promo@initech.dev", "Initech");
+		const res = await growthSend(target.id);
+		expect(res.status).toBe(409);
+		expect(await messageOf(res)).toContain("unsubscribed");
+	});
+
+	it("counts a reply sent through a group address as a reply", async () => {
+		await seedSharedInbox();
+		const messages: FakeMessage[] = [];
+		fakeGmail(messages);
+		const target = await prospect("sales@acme.io", "Acme", "https://acme.io");
+		await db
+			.update(tables.growthProspect)
+			.set({
+				status: "contacted",
+				sequenceStep: 1,
+				lastContactedAt: new Date(Date.now() - TWO_DAYS),
+			})
+			.where(eq(tables.growthProspect.id, target.id));
+		messages.push({
+			id: "group-reply",
+			threadId: "t-acme",
+			from: "sales@acme.io",
+			to: "contact@llmgateway.io",
+			subject: "Re: Routing every model",
+			date: Date.now() - DAY,
+			headers: { Precedence: "list", "List-Id": "<sales.acme.io>" },
+		});
+		const res = await call(cookie, "/growth/replies/sync", { method: "POST" });
+		expect(await res.json()).toMatchObject({ matched: 1, autoReplies: 0 });
+		expect(
+			await db.query.growthProspect.findFirst({ where: { id: target.id } }),
+		).toMatchObject({ status: "replied" });
 	});
 });

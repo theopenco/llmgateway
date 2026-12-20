@@ -121,9 +121,9 @@ function ComposeForm({
 	accountId: string;
 	people: Person[];
 	mailboxes: Mailbox[];
-	// From the view the draft was started in; the API refuses the send if
-	// mail arrived or went out after that.
-	draftToken?: string;
+	// From the view the draft was started in: vouches for the newest mail it
+	// showed, so the API refuses the send if there is newer mail.
+	draftToken?: string | null;
 	reply?: {
 		integrationId: string;
 		threadId: string;
@@ -132,7 +132,7 @@ function ComposeForm({
 		cc: string[];
 		inReplyTo: string;
 		references: string;
-		draftToken: string;
+		draftToken: string | null;
 	};
 	onDone: (threadId: string) => void;
 	onCancel?: () => void;
@@ -204,7 +204,7 @@ function ComposeForm({
 					threadId: reply?.threadId,
 					inReplyTo: reply?.inReplyTo || undefined,
 					references: reply?.references || undefined,
-					draftToken: draftedIn,
+					draftToken: draftedIn ?? undefined,
 					override: override ? { reason: override } : undefined,
 				},
 			},

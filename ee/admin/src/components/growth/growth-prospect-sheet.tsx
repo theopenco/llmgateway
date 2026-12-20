@@ -100,6 +100,16 @@ function Composer({
 	// both the override and force.
 	const [overrideReason, setOverrideReason] = useState<string | null>(null);
 	const openNextAfterSend = useRef(false);
+	// The token from when this step's draft started: a refused send refetches
+	// the prospect, and a newer token must not clear the draft it refused.
+	const [pinned, setPinned] = useState({
+		step: prospect.sequenceStep,
+		token: detail.draftToken,
+	});
+	if (pinned.step !== prospect.sequenceStep) {
+		setPinned({ step: prospect.sequenceStep, token: detail.draftToken });
+	}
+	const draftToken = pinned.token ?? undefined;
 	const sequence = campaign?.sequence ?? [];
 	const step = sequence[prospect.sequenceStep];
 	const context = {
@@ -181,7 +191,7 @@ function Composer({
 				subject,
 				body,
 				step: prospect.sequenceStep + 1,
-				draftToken: detail.draftToken,
+				draftToken,
 			},
 		});
 	};
@@ -308,7 +318,7 @@ function Composer({
 								subject,
 								body,
 								step: prospect.sequenceStep + 1,
-								draftToken: detail.draftToken,
+								draftToken,
 								override: { reason },
 							},
 						});
@@ -332,7 +342,7 @@ function Composer({
 									subject,
 									body,
 									step: prospect.sequenceStep + 1,
-									draftToken: detail.draftToken,
+									draftToken,
 									force: true,
 									override: overrideReason
 										? { reason: overrideReason }

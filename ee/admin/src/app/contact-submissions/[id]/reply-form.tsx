@@ -23,7 +23,7 @@ interface ReplyFormProps {
 	message: string;
 	// Issued when this page loaded; the API refuses the reply if mail
 	// arrived or went out after that.
-	draftToken: string;
+	draftToken: string | null;
 }
 
 export function ReplyForm({
@@ -94,7 +94,7 @@ export function ReplyForm({
 					body: {
 						subject,
 						body,
-						draftToken,
+						draftToken: draftToken ?? undefined,
 						override: override ? { reason: override } : undefined,
 					},
 				},
