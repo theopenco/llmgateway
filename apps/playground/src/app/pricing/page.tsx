@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { BackToChatLink } from "@/components/back-to-chat-link";
 import { ChatBillingHistory } from "@/components/pricing/chat-billing-history";
 import { ChatPricingPlans } from "@/components/pricing/chat-pricing-plans";
+import { getConfig } from "@/lib/config-server";
 import { getUser } from "@/lib/getUser";
 
 import {
@@ -33,6 +34,7 @@ export const metadata: Metadata = {
 export default async function PricingPage() {
 	// Without a session cookie /user/me is a guaranteed 401, so signed-out
 	// visitors and crawlers skip that round trip before this static page.
+	const { uiUrl, docsUrl } = getConfig();
 	const cookieStore = await cookies();
 	const hasSessionCookie =
 		cookieStore.has("better-auth.session_token") ||
@@ -106,11 +108,11 @@ export default async function PricingPage() {
 					prompts and replies.
 				</p>
 				<div className="mt-3 flex flex-wrap gap-4 underline underline-offset-4">
-					<a href="https://llmgateway.io/dashboard">Manage your organization</a>
-					<a href="https://llmgateway.io/enterprise">Enterprise and SSO</a>
-					<a href="https://llmgateway.io/legal/privacy">Privacy</a>
-					<a href="https://llmgateway.io/legal/terms">Terms</a>
-					<a href="https://docs.llmgateway.io/lounge">Help</a>
+					<a href={`${uiUrl}/dashboard`}>Manage your organization</a>
+					<a href={`${uiUrl}/enterprise`}>Enterprise and SSO</a>
+					<a href={`${uiUrl}/legal/privacy`}>Privacy</a>
+					<a href={`${uiUrl}/legal/terms`}>Terms</a>
+					<a href={`${docsUrl}/lounge`}>Help</a>
 				</div>
 			</section>
 		</main>

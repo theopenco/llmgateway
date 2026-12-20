@@ -22,7 +22,7 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { List, type RowComponentProps } from "react-window";
+import { List, type RowComponentProps, useListRef } from "react-window";
 
 import { CreditsDisplay } from "@/components/credits/credits-display";
 import { SidebarLoungePoints } from "@/components/lounge/sidebar-points";
@@ -447,13 +447,11 @@ export const ChatSidebar = function ChatSidebar({
 	selectedOrganization,
 	onSelectOrganization,
 }: ChatSidebarProps & { ref?: React.RefObject<ChatSidebarHandle | null> }) {
-	const listContainerRef = useRef<HTMLDivElement | null>(null);
+	const historyList = useListRef(null);
 
 	useImperativeHandle(ref, () => ({
 		scrollToTop: () => {
-			const scrollEl = listContainerRef.current
-				?.firstElementChild as HTMLElement | null;
-			scrollEl?.scrollTo({ top: 0, behavior: "smooth" });
+			historyList.current?.element?.scrollTo({ top: 0 });
 		},
 	}));
 
@@ -684,6 +682,14 @@ export const ChatSidebar = function ChatSidebar({
 		],
 	);
 
+	const activeIndex = historyRows.findIndex(
+		(row) => row.type === "chat" && row.chat.id === currentChatId,
+	);
+	useEffect(() => {
+		if (activeIndex >= 0 && !isHistoryCollapsed) {
+			historyList.current?.scrollToRow({ index: activeIndex, align: "auto" });
+		}
+	}, [activeIndex, historyList, isHistoryCollapsed]);
 	const isAuthenticated = !!user;
 	const isHistoryHidden = sidebarState === "collapsed" && !isMobile;
 
@@ -725,7 +731,12 @@ export const ChatSidebar = function ChatSidebar({
 	}
 
 	return (
-		<Sidebar collapsible="icon" className={className + " max-md:hidden"}>
+		<Sidebar
+			role="complementary"
+			aria-label="Lounge sidebar"
+			collapsible="icon"
+			className={className + " max-md:hidden"}
+		>
 			<SidebarHeader>
 				<SidebarMenu>
 					<SidebarMenuItem>
@@ -746,7 +757,7 @@ export const ChatSidebar = function ChatSidebar({
 				<StudioNav />
 			</SidebarHeader>
 
-			<SidebarContent className="overflow-hidden pb-2">
+			<SidebarContent className="overflow-hidden pb-2 [@media(max-height:640px)]:min-h-64">
 				{/* <SidebarMenu>
 					<SidebarMenuItem>
 						<OrganizationSwitcher
@@ -787,7 +798,8 @@ export const ChatSidebar = function ChatSidebar({
 					) : null}
 				</div>
 				<div
-					ref={listContainerRef}
+					role="region"
+					aria-label="Chat history"
 					aria-hidden={isHistoryHidden}
 					className="flex min-h-0 flex-1 flex-col transition-opacity duration-200 ease-linear group-data-[collapsible=icon]:pointer-events-none group-data-[collapsible=icon]:opacity-0"
 				>
@@ -865,6 +877,7 @@ export const ChatSidebar = function ChatSidebar({
 									)}
 									{historyRows.length > 0 && (
 										<List
+											listRef={historyList}
 											className="min-h-0 w-full flex-1"
 											style={{ width: "100%" }}
 											rowComponent={ChatHistoryRowComponent}

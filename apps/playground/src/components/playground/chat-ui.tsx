@@ -1344,6 +1344,7 @@ export const ChatUI = ({
 		: visibleHeroSuggestionGroups.includes(activeGroup)
 			? activeGroup
 			: "Create";
+	const { uiUrl } = useAppConfig();
 	const priorReplies = useMemo(() => {
 		const previous = new Map<string, string[]>();
 		let alternatives: string[] = [];
@@ -2431,7 +2432,7 @@ export const ChatUI = ({
 							This chat won’t appear in Lounge history. Billing, organization
 							activity logs and safety retention may still apply.{" "}
 							<a
-								href="https://llmgateway.io/legal/privacy"
+								href={`${uiUrl}/legal/privacy`}
 								target="_blank"
 								rel="noopener noreferrer"
 								className="underline underline-offset-2"
