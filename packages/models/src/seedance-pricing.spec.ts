@@ -16,6 +16,17 @@ function mapping(id: string): ProviderModelMapping {
 describe("Seedance pricing", () => {
 	test.each([
 		[
+			"seedance-2-6",
+			{
+				default_without_video: "11.7e-6",
+				default_with_video: "7e-6",
+				"1080p_without_video": "12.8e-6",
+				"1080p_with_video": "7.7e-6",
+				"4k_without_video": "5.2e-6",
+				"4k_with_video": "3.2e-6",
+			},
+		],
+		[
 			"seedance-2-5",
 			{
 				default_without_video: "10.7e-6",
@@ -55,6 +66,15 @@ describe("Seedance pricing", () => {
 	});
 
 	test("keeps per-second figures as unrounded no-video estimates", () => {
+		// Tokens per second at 24 fps: 1280x720, 1920x1080, 3840x2160 / 1024.
+		expect(mapping("seedance-2-6").perSecondPrice).toEqual({
+			default_audio: "0.25272",
+			default_video: "0.25272",
+			"1080p_audio": "0.62208",
+			"1080p_video": "0.62208",
+			"4k_audio": "1.01088",
+			"4k_video": "1.01088",
+		});
 		expect(mapping("seedance-2-5").perSecondPrice).toMatchObject({
 			default_audio: "0.23112",
 			"480p_audio": "0.10280025",
@@ -91,6 +111,7 @@ describe("Seedance pricing", () => {
 // BytePlus Seedance 2.x limits: resolutions per model, six ratios each.
 describe("Seedance 2.x capabilities", () => {
 	test.each([
+		["seedance-2-6", 30, ["720p", "1080p", "4k"]],
 		["seedance-2-5", 30, ["480p", "720p", "1080p", "4k"]],
 		["seedance-2-5-flash", 10, ["480p", "720p"]],
 		["seedance-2-0", 9, ["480p", "720p", "1080p", "4k"]],
