@@ -236,6 +236,7 @@ export default async function FlaggedPayloadPage({
 									{image.error ? ` · ${image.error}` : ""}
 								</div>
 								{image.sha256 ? <div>sha256 {image.sha256}</div> : null}
+								{image.md5 ? <div>md5 {image.md5}</div> : null}
 								{image.urlSha256 ? (
 									<div>url sha256 {image.urlSha256}</div>
 								) : null}

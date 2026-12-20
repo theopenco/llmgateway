@@ -181,6 +181,11 @@ function sha256(bytes: Buffer): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 
+/** MD5 of image bytes, for hash lists that only carry MD5. */
+export function md5(bytes: Buffer): string {
+	return createHash("md5").update(bytes).digest("hex");
+}
+
 /** Hash and size of a base64 payload; the bytes themselves are discarded. */
 function describeBase64(data: string): { sha256: string; bytes: number } {
 	const bytes = Buffer.from(data, "base64");
@@ -482,7 +487,7 @@ async function withImageHashingSlot<T>(
 }
 
 /**
- * With `hash`, SHA-256 and PDQ of a flagged request's newest images (up to
+ * With `hash`, SHA-256, MD5 and PDQ of a flagged request's newest images (up to
  * {@link MAX_FLAGGED_PAYLOAD_IMAGES}), and with `keepBytes` the bytes
  * themselves, up to {@link MAX_FLAGGED_PAYLOAD_IMAGE_BYTES} in total. Images
  * are handled one at a time to bound memory.
@@ -585,6 +590,7 @@ async function hashImages(
 		// Hashing off: the image is never hashed or decoded.
 		if (hash) {
 			entry.sha256 = sha256(loaded.bytes);
+			entry.md5 = md5(loaded.bytes);
 			try {
 				const pdq = await computeImagePdq(loaded.bytes, { signal });
 				entry.pdq = pdq.hash;
