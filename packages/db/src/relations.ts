@@ -824,6 +824,10 @@ export const relations = defineRelations(schema, (r) => ({
 			from: r.providerDraftModel.id,
 			to: r.providerPriceFiling.draftModelId,
 		}),
+		inferenceProofs: r.many.providerInferenceProof({
+			from: r.providerDraftModel.id,
+			to: r.providerInferenceProof.draftModelId,
+		}),
 		modelVerifications: r.many.providerModelVerification({
 			from: r.providerDraftModel.id,
 			to: r.providerModelVerification.draftModelId,

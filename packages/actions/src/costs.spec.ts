@@ -2520,6 +2520,12 @@ describe("calculateCosts", () => {
 		["recraft-v4.1-flash", "2048x2048", 1, 0.007],
 		["recraft-v4.1-flash-v2", undefined, 1, 0.007],
 		["recraft-v4.1-flash-v2", "2048x2048", 1, 0.007],
+		["flux-3.1-image", undefined, 1, 0.03],
+		["flux-3.1-image", "2K", 1, 0.06],
+		["flux-3.1-image", "4k", 1, 0.28],
+		["flux-3.1-image", "1536x1024", 1, 0.03],
+		["flux-3.1-image", "2048x2048", 1, 0.06],
+		["flux-3.1-image", "4096x4096", 1, 0.28],
 	] as const)(
 		"bills fal %s at %s per megapixel tier",
 		async (model, size, images, expected) => {

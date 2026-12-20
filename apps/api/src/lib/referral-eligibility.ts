@@ -71,7 +71,12 @@ export async function checkReferrerEligibility(
 > {
 	const referrer = await db.query.organization.findFirst({
 		where: { id: { eq: referrerOrganizationId } },
-		columns: { id: true, status: true, riskFlagged: true },
+		columns: {
+			id: true,
+			status: true,
+			riskFlagged: true,
+			referralUnlocked: true,
+		},
 	});
 	if (!referrer) {
 		return { eligible: false, reason: "referrer_not_found" };
@@ -81,6 +86,10 @@ export async function checkReferrerEligibility(
 	}
 	if (referrer.riskFlagged) {
 		return { eligible: false, reason: "referrer_risk_flagged" };
+	}
+	// An admin may unlock referrals for one org without the paid minimum.
+	if (referrer.referralUnlocked) {
+		return { eligible: true };
 	}
 	const netPaid = await getNetPaidTopUps(referrerOrganizationId);
 	if (netPaid.lessThan(REFERRAL_MIN_NET_TOP_UPS_USD)) {

@@ -70,6 +70,29 @@ inferences are logged and billed to LLM Gateway's operator project for
 
 The **Incidents** link on a listing includes its regional mappings as well as the base mapping.
 
+## Inference proofs
+
+For listings enrolled in the FlashProve research preview, expand **Inference proof**
+to see the reference checkpoint and commitment, the latest synthetic probe group,
+time to proof and how many groups passed in the last 24 hours. Preflight checks
+API capabilities separately. No proof row means no recent check to show.
+
+| Result                  | Meaning                                                                  |
+| ----------------------- | ------------------------------------------------------------------------ |
+| Consistent              | The verifier accepted the proof and the group's scores met its criteria. |
+| Outside limits          | The group did not pass the score, length or completeness checks.         |
+| High divergence         | The verifier raised an alarm about the group's scores.                   |
+| Proof rejected          | The verifier rejected the proof.                                         |
+| Checking / Inconclusive | Evidence is pending or too limited to judge.                             |
+| Timed out / Unavailable | The proof missed its deadline or the check could not run.                |
+
+Only completed groups for the same reference count toward the total. If the
+worker stops without recording an outcome, the group becomes **Unavailable**
+after 70 minutes and stays out of that total. A result applies to marked test requests, not
+customer traffic. It cannot certify exact weights or quantization and does not
+change routing. Enrollment requires a compatible provider endpoint and an
+independently trusted reference. [Read about the pilot](https://llmgateway.io/blog/flashprove-inference-verification).
+
 ## Changing a price
 
 Pricing is never edited in place. **File fare** opens a tariff filing with the

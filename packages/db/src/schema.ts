@@ -391,6 +391,10 @@ export const organization = snakeCase.table(
 		referralBonusEnabled: boolean().notNull().default(false),
 		// Percentage bonus applied to the referred org's first top-up (e.g. 50 = 50%).
 		referralBonusPercent: decimal().notNull().default("50"),
+		// Lets an organization refer others without the usual minimum of net
+		// paid top-ups (REFERRAL_MIN_NET_TOP_UPS_USD). Active and risk checks
+		// still apply. Set only by a platform admin.
+		referralUnlocked: boolean().notNull().default(false),
 		// Data streams (SIEM forwarding and log export) are opened per
 		// organization by a platform admin, and request-log export separately:
 		// it reads the `log` table on a schedule, so each org is sized first.
@@ -650,6 +654,17 @@ export const referral = snakeCase.table(
 	],
 );
 
+/**
+ * Every transaction type that records money going back to a customer.
+ * `credit_refund` is a credit top-up refund (and every refund recorded before
+ * `subscription_refund` existed); `subscription_refund` is a plan refund. Any
+ * query that nets or aggregates refunds must match both.
+ */
+export const REFUND_TRANSACTION_TYPES = [
+	"credit_refund",
+	"subscription_refund",
+] as const;
+
 // Channels a `transaction.paymentMethod` can record. Plain text column, so
 // adding a value needs no migration.
 export const transactionPaymentMethods = [
@@ -682,6 +697,10 @@ export const transaction = snakeCase.table(
 				"subscription_end",
 				"credit_topup",
 				"credit_refund",
+				// Refund of a plan/subscription charge (dev plan, chat plan, legacy
+				// subscription) — recorded for revenue reporting only; never touches
+				// organization.credits, unlike credit_refund.
+				"subscription_refund",
 				"credit_gift",
 				// Credits granted by an administrator against a payment that was
 				// received outside Stripe (wire transfer, crypto, …). Unlike
@@ -6975,6 +6994,43 @@ export const providerModelVerification = snakeCase.table(
 			.where(
 				sql`model_provider_mapping_id IS NOT NULL AND status IN ('queued', 'running')`,
 			),
+	],
+);
+
+export const INFERENCE_PROOF_STATUSES = [
+	"pending",
+	"passed",
+	"not_passed",
+	"rejected",
+	"alarm",
+	"inconclusive",
+	"unavailable",
+	"expired",
+] as const;
+
+export const providerInferenceProof = snakeCase.table(
+	"provider_inference_proof",
+	{
+		id: text().primaryKey(),
+		draftModelId: text()
+			.notNull()
+			.references(() => providerDraftModel.id, { onDelete: "cascade" }),
+		createdAt: timestamp().notNull().defaultNow(),
+		completedAt: timestamp(),
+		checkpoint: text().notNull(),
+		commitment: text().notNull(),
+		probeCount: integer().notNull(),
+		status: text({ enum: INFERENCE_PROOF_STATUSES })
+			.notNull()
+			.default("pending"),
+		proofLatencyMs: integer(),
+		verdict: text(),
+	},
+	(table) => [
+		index("provider_inference_proof_draft_idx").on(
+			table.draftModelId,
+			table.createdAt,
+		),
 	],
 );
 

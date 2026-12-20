@@ -1155,6 +1155,27 @@ function getRequestedVideoDurationSeconds(job: VideoJobRecord): number | null {
 	return null;
 }
 
+/**
+ * A `seconds: -1` job whose provider reported no duration falls back to the
+ * model's maximum, which is what its reservation covered.
+ */
+function getAutoVideoDurationFallbackSeconds(
+	job: VideoJobRecord,
+): number | null {
+	const requested =
+		job.upstreamCreateResponse && typeof job.upstreamCreateResponse === "object"
+			? (job.upstreamCreateResponse as Record<string, unknown>)
+					.llmgateway_requested_duration_seconds
+			: undefined;
+	if (requested !== -1) {
+		return null;
+	}
+	return (
+		(models as readonly ModelDefinition[]).find((item) => item.id === job.model)
+			?.maxVideoDurationSeconds ?? null
+	);
+}
+
 function addRequestedVideoMetadata(
 	job: VideoJobRecord,
 	body: Record<string, unknown>,
@@ -1185,7 +1206,9 @@ function addRequestedVideoMetadata(
 		duration:
 			typeof body.duration === "number" && Number.isFinite(body.duration)
 				? body.duration
-				: (getRequestedVideoDurationSeconds(job) ?? 8),
+				: (getRequestedVideoDurationSeconds(job) ??
+					getAutoVideoDurationFallbackSeconds(job) ??
+					8),
 	};
 }
 
@@ -2384,6 +2407,9 @@ async function fetchBytedanceStatus(
 		...body,
 		status: rawStatus,
 		resolution: data.resolution,
+		// A wrapped `data.duration` must win over the requested-duration
+		// default, which a `seconds: -1` job cannot supply.
+		duration: data.duration,
 		progress:
 			rawStatus === "succeeded" || rawStatus === "completed"
 				? 100

@@ -16,7 +16,9 @@ import {
 import {
 	ADMIN_REFUND_REASONS,
 	computeAdminRefundability,
+	describeTransaction,
 	executeAdminRefund,
+	loadRefundOriginals,
 	sumRefundsByTransaction,
 } from "@/lib/admin-refund.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
@@ -186,6 +188,7 @@ import {
 	globalProviderKeyModelStats,
 	globalSourceStats,
 	rootModelIdSql,
+	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
 } from "@llmgateway/db";
@@ -649,6 +652,7 @@ const organizationSchema = z.object({
 	legalHoldUntil: z.string().nullable().optional(),
 	referralBonusEnabled: z.boolean().optional(),
 	referralBonusPercent: z.number().optional(),
+	referralUnlocked: z.boolean().optional(),
 	dataStreamsEnabled: z.boolean().optional(),
 	requestLogExportEnabled: z.boolean().optional(),
 	ownerUserId: z.string().nullable().optional(),
@@ -1396,11 +1400,11 @@ admin.openapi(getMetrics, async (c) => {
 			),
 			totalRefunds: sumTransactionWhere(
 				tables.transaction.amount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			refundedCredits: sumTransactionWhere(
 				tables.transaction.creditAmount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			grossCreditsRevenue: sumTransactionWhere(
 				tables.transaction.amount,
@@ -1801,11 +1805,11 @@ admin.openapi(getTimeseries, async (c) => {
 			),
 			refunds: sumTransactionWhere(
 				tables.transaction.amount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			refundedCredits: sumTransactionWhere(
 				tables.transaction.creditAmount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			devpassRevenue: sumTransactionWhere(
 				tables.transaction.amount,
@@ -1820,7 +1824,7 @@ admin.openapi(getTimeseries, async (c) => {
 			devpassRefunds: sumTransactionWhere(
 				tables.transaction.amount,
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.organization.kind, "devpass"),
 					sql`original.type IN (${sql.join(
 						[...DEV_PLAN_TX_TYPES, ...LEGACY_DEV_PLAN_TX_TYPES].map(
@@ -1839,7 +1843,7 @@ admin.openapi(getTimeseries, async (c) => {
 		.leftJoin(
 			sql`${tables.transaction} original`,
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				sql`original.id = ${tables.transaction.relatedTransactionId}`,
 			),
 		)
@@ -3033,7 +3037,10 @@ admin.openapi(getOrganizations, async (c) => {
 			.select({
 				organizationId: tables.transaction.organizationId,
 				total:
-					sql<string>`COALESCE(SUM(CASE WHEN ${tables.transaction.type} = 'credit_refund' THEN -CAST(${tables.transaction.amount} AS NUMERIC) ELSE CAST(${tables.transaction.amount} AS NUMERIC) END), 0)`.as(
+					sql<string>`COALESCE(SUM(CASE WHEN ${tables.transaction.type} IN (${sql.join(
+						REFUND_TRANSACTION_TYPES.map((t) => sql`${t}`),
+						sql`, `,
+					)}) THEN -CAST(${tables.transaction.amount} AS NUMERIC) ELSE CAST(${tables.transaction.amount} AS NUMERIC) END), 0)`.as(
 						"total",
 					),
 			})
@@ -3062,7 +3069,7 @@ admin.openapi(getOrganizations, async (c) => {
 							firstRowPerInvoiceFilter(subscriptionPaymentTypes),
 						),
 						and(
-							eq(tables.transaction.type, "credit_refund"),
+							inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 							subscriptionPaymentFilter(subscriptionRefundOriginalTx),
 						),
 					),
@@ -3489,7 +3496,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(refundedTopUp.organizationId, orgId),
 				eq(refundedTopUp.status, "completed"),
@@ -3756,6 +3763,7 @@ admin.openapi(getOrganizationTransactions, async (c) => {
 			legalHoldUntil: org.legalHoldUntil?.toISOString() ?? null,
 			referralBonusEnabled: org.referralBonusEnabled,
 			referralBonusPercent: parseReferralBonusPercent(org.referralBonusPercent),
+			referralUnlocked: org.referralUnlocked,
 			dataStreamsEnabled: org.dataStreamsEnabled,
 			requestLogExportEnabled: org.requestLogExportEnabled,
 		},
@@ -9751,6 +9759,9 @@ const updateReferralBonusRoute = createRoute({
 					schema: z.object({
 						enabled: z.boolean(),
 						percent: z.number().min(0).max(1000),
+						// Waives the minimum paid top-ups for referring others. Omit to
+						// keep the current value.
+						unlocked: z.boolean().optional(),
 					}),
 				},
 			},
@@ -9764,6 +9775,7 @@ const updateReferralBonusRoute = createRoute({
 						message: z.string(),
 						referralBonusEnabled: z.boolean(),
 						referralBonusPercent: z.number(),
+						referralUnlocked: z.boolean(),
 					}),
 				},
 			},
@@ -9785,27 +9797,45 @@ const updateReferralBonusRoute = createRoute({
 admin.openapi(updateReferralBonusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { enabled, percent } = c.req.valid("json");
+	const { enabled, percent, unlocked } = c.req.valid("json");
 
-	const org = await db.query.organization.findFirst({
-		where: {
-			id: { eq: orgId },
+	// The unlock transition is audited from the locked row, so a concurrent
+	// save cannot make the recorded "from" value stale.
+	const { previousUnlocked, referralUnlocked } = await db.transaction(
+		async (tx) => {
+			const [org] = await tx
+				.select({
+					status: tables.organization.status,
+					referralUnlocked: tables.organization.referralUnlocked,
+				})
+				.from(tables.organization)
+				.where(eq(tables.organization.id, orgId))
+				.for("update")
+				.$withCache(false);
+
+			if (!org || org.status === "deleted") {
+				throw new HTTPException(404, {
+					message: "Organization not found",
+				});
+			}
+
+			const [updated] = await tx
+				.update(tables.organization)
+				.set({
+					referralBonusEnabled: enabled,
+					referralBonusPercent: percent.toString(),
+					// Omitted means unchanged: never write the flag back.
+					...(unlocked !== undefined && { referralUnlocked: unlocked }),
+				})
+				.where(eq(tables.organization.id, orgId))
+				.returning({ referralUnlocked: tables.organization.referralUnlocked });
+
+			return {
+				previousUnlocked: org.referralUnlocked,
+				referralUnlocked: updated.referralUnlocked,
+			};
 		},
-	});
-
-	if (!org || org.status === "deleted") {
-		throw new HTTPException(404, {
-			message: "Organization not found",
-		});
-	}
-
-	await db
-		.update(tables.organization)
-		.set({
-			referralBonusEnabled: enabled,
-			referralBonusPercent: percent.toString(),
-		})
-		.where(eq(tables.organization.id, orgId));
+	);
 
 	await logAuditEvent({
 		organizationId: orgId,
@@ -9816,6 +9846,9 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		metadata: {
 			enabled,
 			percent,
+			...(referralUnlocked !== previousUnlocked && {
+				referralUnlocked: { from: previousUnlocked, to: referralUnlocked },
+			}),
 		},
 	});
 
@@ -9823,6 +9856,7 @@ admin.openapi(updateReferralBonusRoute, async (c) => {
 		message: "Referral bonus updated successfully",
 		referralBonusEnabled: enabled,
 		referralBonusPercent: percent,
+		referralUnlocked,
 	});
 });
 
@@ -10452,7 +10486,13 @@ const blockOrganizationRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({ reason: z.string().trim().max(1000).optional() }),
+					schema: z.object({
+						reason: z.string().trim().max(1000).optional(),
+						// Second admin confirmation: the balance the admin agreed to
+						// forfeit. Blocks an organization with credits only when it
+						// still matches the current balance.
+						confirmForfeitCredits: z.string().trim().max(64).optional(),
+					}),
 				},
 			},
 		},
@@ -10493,7 +10533,8 @@ const blockOrganizationRoute = createRoute({
 					}),
 				},
 			},
-			description: "Organization still has a positive credit balance.",
+			description:
+				"Organization still has a positive credit balance and confirmForfeitCredits does not match it.",
 		},
 	},
 });
@@ -10620,6 +10661,7 @@ async function blockOrganizationById(
 	orgId: string,
 	adminUserId: string,
 	reason?: string,
+	{ confirmForfeitCredits }: { confirmForfeitCredits?: string } = {},
 ): Promise<BlockOrganizationOutcome> {
 	const blockReason = reason?.trim() || null;
 	const org = await db.query.organization.findFirst({
@@ -10631,8 +10673,21 @@ async function blockOrganizationById(
 	}
 
 	// Checked before any Stripe call so a paying organization is refused without
-	// its subscriptions being cancelled first.
-	assertOrganizationDeletable(org);
+	// its subscriptions being cancelled first. An admin who confirmed forfeiting
+	// exactly the current balance blocks it anyway.
+	const balance = Number(org.credits ?? "0");
+	const forfeitConfirmed =
+		confirmForfeitCredits !== undefined &&
+		Number.isFinite(balance) &&
+		Number(confirmForfeitCredits) === balance;
+	if (!forfeitConfirmed) {
+		if (confirmForfeitCredits !== undefined && !(balance <= 0)) {
+			throw new HTTPException(409, {
+				message: `"${org.name}" now holds ${org.credits ?? "0"} in credits, not the ${confirmForfeitCredits} you confirmed. Review the balance and confirm again.`,
+			});
+		}
+		assertOrganizationDeletable(org);
+	}
 
 	// Cancel every Stripe subscription the org holds (dashboard plan, DevPass and
 	// Chat plan alike) before mutating local state.
@@ -10644,15 +10699,17 @@ async function blockOrganizationById(
 	});
 	const memberUserIds = memberLinks.map((m) => m.userId);
 
-	await db.transaction(async (tx) => {
-		await tx
+	// The balance at the moment of deletion, recorded as forfeited.
+	const creditsAtBlock = await db.transaction(async (tx) => {
+		const [blocked] = await tx
 			.update(tables.organization)
 			.set({
 				status: "deleted",
 				blockReason,
 				...getCancelledOrganizationPlanState(),
 			})
-			.where(eq(tables.organization.id, orgId));
+			.where(eq(tables.organization.id, orgId))
+			.returning({ credits: tables.organization.credits });
 
 		if (memberUserIds.length > 0) {
 			await tx
@@ -10664,6 +10721,8 @@ async function blockOrganizationById(
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
+
+		return blocked?.credits ?? org.credits;
 	});
 
 	await invalidateOrganizationsCache([orgId]);
@@ -10681,6 +10740,9 @@ async function blockOrganizationById(
 			cancelledSubscriptionIds,
 			memberCount: memberUserIds.length,
 			deactivatedUserCount: memberUserIds.length,
+			...(Number(creditsAtBlock ?? "0") > 0
+				? { forfeitedCredits: creditsAtBlock }
+				: {}),
 			source: "admin",
 		},
 	});
@@ -10717,13 +10779,15 @@ async function blockOrganizationById(
 admin.openapi(blockOrganizationRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { reason } = c.req.valid("json");
+	const { reason, confirmForfeitCredits } = c.req.valid("json");
 
 	const {
 		cancelledSubscriptionIds,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
-	} = await blockOrganizationById(orgId, user!.id, reason);
+	} = await blockOrganizationById(orgId, user!.id, reason, {
+		confirmForfeitCredits,
+	});
 
 	const extra = [
 		alsoBlockedOrganizationIds.length > 0
@@ -17760,7 +17824,7 @@ admin.openapi(getDevpassSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				or(
 					inArray(allTimeRefundOriginalTx.type, [
@@ -18222,7 +18286,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 		)
 		.where(
 			and(
-				eq(subscriberRefundTx.type, "credit_refund"),
+				inArray(subscriberRefundTx.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(subscriberRefundTx.status, "completed"),
 				isNotNull(subscriberRefundTx.amount),
 				sql`CAST(${subscriberRefundTx.amount} AS NUMERIC) > 0`,
@@ -18345,7 +18409,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 				),
 			),
 		// Refunds this month for DevPass transactions. Mirrors the timeseries
-		// refund query (joins credit_refund rows to their original tx and filters
+		// refund query (joins refund rows to their original tx and filters
 		// to dev plan types, plus legacy subscription_* rows on DevPass orgs) but
 		// aggregates to a single month total so the KPI strip reflects refund
 		// activity that the snapshot-based MRR cards can't show.
@@ -18365,7 +18429,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					gte(tables.transaction.createdAt, monthStart),
 					eq(tables.organization.kind, "devpass"),
@@ -18417,7 +18481,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					eq(tables.organization.kind, "devpass"),
 					eq(resetPassRefundOriginalTx.type, "dev_plan_reset_pass"),
@@ -18493,7 +18557,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					eq(tables.organization.kind, "devpass"),
 					refundsCountedTopupFilter(
@@ -18701,7 +18765,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		.groupBy(sql`DATE(${tables.transaction.createdAt})`)
 		.orderBy(asc(sql`DATE(${tables.transaction.createdAt})`));
 
-	// Refunds per day for DevPass transactions. `credit_refund` rows store the
+	// Refunds per day for DevPass transactions. Refund rows store the
 	// refunded amount as a positive `amount` and link back via
 	// `relatedTransactionId`. Net them out of revenue when the refunded
 	// transaction was a dev plan or (legacy + personal org) subscription row.
@@ -18725,7 +18789,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, startDate),
 				lte(tables.transaction.createdAt, endDate),
@@ -18789,7 +18853,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, startDate),
 				lte(tables.transaction.createdAt, endDate),
@@ -19105,7 +19169,7 @@ admin.openapi(getDevpassPaygStats, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(tables.organization.kind, "devpass"),
 				refundsCountedTopupFilter(tables.transaction, paygRefundOriginalTx),
@@ -19469,7 +19533,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				or(
 					inArray(detailRefundOriginalTx.type, allTimeRevenueTypes),
@@ -19523,6 +19587,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 					// the refund exists only as a badge on the original row — and
 					// gifted or manually paid credits appear from nowhere.
 					"credit_refund",
+					"subscription_refund",
 					"credit_gift",
 					"credit_manual_payment",
 					// Legacy types — pre dev_plan_* rename, still in DB for older
@@ -19688,6 +19753,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		orgId,
 		transactions.map((t) => t.id),
 	);
+	const refundOriginalsById = await loadRefundOriginals(transactions, orgId);
 
 	return c.json({
 		subscriber,
@@ -19716,7 +19782,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 				creditAmount: t.creditAmount ?? null,
 				currency: t.currency,
 				status: t.status,
-				description: t.description ?? null,
+				description: describeTransaction(t, refundOriginalsById),
 				relatedTransactionId: t.relatedTransactionId ?? null,
 				refundable: refundability.refundable,
 				refundIneligibleReason: refundability.reason,
@@ -20373,7 +20439,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				inArray(allTimeRefundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
 			),
@@ -20664,7 +20730,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, monthStart),
 				eq(tables.organization.kind, "chat"),
@@ -20961,7 +21027,7 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(tables.organization.kind, "chat"),
 				gte(tables.transaction.createdAt, startDate),
@@ -21371,7 +21437,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				inArray(detailRefundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
 			),
@@ -21394,20 +21460,42 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			currency: tables.transaction.currency,
 			status: tables.transaction.status,
 			description: tables.transaction.description,
+			relatedTransactionId: tables.transaction.relatedTransactionId,
 		})
 		.from(tables.transaction)
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				inArray(tables.transaction.type, [
-					"chat_plan_start",
-					"chat_plan_upgrade",
-					"chat_plan_downgrade",
-					"chat_plan_cancel",
-					"chat_plan_resume",
-					"chat_plan_end",
-					"chat_plan_renewal",
-				]),
+				or(
+					inArray(tables.transaction.type, [
+						"chat_plan_start",
+						"chat_plan_upgrade",
+						"chat_plan_downgrade",
+						"chat_plan_cancel",
+						"chat_plan_resume",
+						"chat_plan_end",
+						"chat_plan_renewal",
+					]),
+					// Money going back out. Without the refund rows a refunded plan
+					// payment reads as a charge that was never reversed. Only refunds
+					// of Lounge plan payments — a top-up or DevPass refund in the same
+					// org is not part of this history.
+					and(
+						inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
+						inArray(
+							tables.transaction.relatedTransactionId,
+							db
+								.select({ id: tables.transaction.id })
+								.from(tables.transaction)
+								.where(
+									and(
+										eq(tables.transaction.organizationId, orgId),
+										inArray(tables.transaction.type, [...CHAT_PLAN_TX_TYPES]),
+									),
+								),
+						),
+					),
+				),
 			),
 		)
 		.orderBy(desc(tables.transaction.createdAt))
@@ -21531,6 +21619,8 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		createdAt: org.createdAt.toISOString(),
 	};
 
+	const refundOriginalsById = await loadRefundOriginals(transactions, orgId);
+
 	return c.json({
 		subscriber,
 		transactions: transactions.map((t) => ({
@@ -21541,7 +21631,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 			creditAmount: t.creditAmount ?? null,
 			currency: t.currency,
 			status: t.status,
-			description: t.description ?? null,
+			description: describeTransaction(t, refundOriginalsById),
 		})),
 		paymentFailures: paymentFailures.map((p) => ({
 			id: p.id,

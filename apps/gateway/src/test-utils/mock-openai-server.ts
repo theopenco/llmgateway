@@ -1984,6 +1984,13 @@ mockOpenAIServer.on("POST", speechPaths, async (c) => {
 	});
 });
 
+let lastDashScopeSpeechInput: Record<string, unknown> | undefined;
+
+export function getLastDashScopeSpeechInput():
+	Record<string, unknown> | undefined {
+	return lastDashScopeSpeechInput;
+}
+
 // Alibaba DashScope non-streaming TTS (SpeechSynthesizer): the response
 // carries a short-lived URL to the synthesized WAV file rather than inline
 // audio, so the mock points the URL back at this server's
@@ -1992,7 +1999,13 @@ mockOpenAIServer.post(
 	"/api/v1/services/audio/tts/SpeechSynthesizer",
 	async (c) => {
 		const body = await c.req.json();
-		const text = typeof body.input?.text === "string" ? body.input.text : "";
+		lastDashScopeSpeechInput = body.input;
+		const text =
+			typeof body.input?.text === "string"
+				? body.input.text
+				: typeof body.input?.text_prompt === "string"
+					? body.input.text_prompt
+					: "";
 
 		const statusTrigger = extractStatusCodeTrigger(text);
 		if (statusTrigger) {
@@ -2012,12 +2025,17 @@ mockOpenAIServer.post(
 				},
 				finish_reason: "stop",
 			},
-			// DashScope counts each CJK character as two billable characters.
+			// DashScope counts each CJK character as two billable characters and
+			// reports token usage alongside; TRIGGER_NO_TOKEN_USAGE drops the
+			// token counts.
 			usage: {
 				characters: [...text].reduce(
 					(count, char) => count + (/\p{Script=Han}/u.test(char) ? 2 : 1),
 					0,
 				),
+				...(text.includes("TRIGGER_NO_TOKEN_USAGE")
+					? {}
+					: { input_tokens: 12, output_tokens: 345 }),
 			},
 			request_id: "mock-dashscope-request-id",
 		});
@@ -2198,6 +2216,69 @@ mockOpenAIServer.post("/v1beta/interactions", async (c) => {
 	});
 });
 
+// Alibaba Qwen-Audio-ASR: POST /api/v1/services/aigc/multimodal-generation/
+// generation with an input_audio message returns the transcript, word
+// timestamps in milliseconds and token usage. Diarization adds speaker ids.
+let lastDashScopeTranscriptionRequest:
+	{ authorization: string | undefined; body: Record<string, any> } | undefined;
+
+export function getLastDashScopeTranscriptionRequest() {
+	return lastDashScopeTranscriptionRequest;
+}
+
+mockOpenAIServer.post(
+	"/api/v1/services/aigc/multimodal-generation/generation",
+	async (c) => {
+		const body = await c.req.json();
+		lastDashScopeTranscriptionRequest = {
+			authorization: c.req.header("Authorization"),
+			body,
+		};
+		const diarize = body.parameters?.speaker_diarization_enabled === true;
+		const sentence = {
+			sentence_id: 1,
+			begin_time: 100,
+			end_time: 1200,
+			text: "Hello world. ",
+			channel_id: 0,
+			sentence_end: true,
+			...(diarize ? { speaker_id: 0 } : {}),
+			words: [
+				{
+					begin_time: 100,
+					end_time: 500,
+					text: "Hello",
+					punctuation: "",
+					fixed: true,
+					speaker_id: diarize ? 0 : null,
+				},
+				{
+					begin_time: 600,
+					end_time: 1200,
+					text: " world",
+					punctuation: ". ",
+					fixed: true,
+					speaker_id: diarize ? 1 : null,
+				},
+			],
+		};
+		return c.json({
+			output: {
+				sentence,
+				text: "Hello world. ",
+				...(diarize ? { sentences: [sentence] } : {}),
+			},
+			usage: {
+				duration: 2,
+				input_tokens: 40,
+				output_tokens: 12,
+				total_tokens: 52,
+			},
+			request_id: "mock-dashscope-asr-request-id",
+		});
+	},
+);
+
 // ElevenLabs text-to-speech: POST /v1/text-to-speech/{voice_id}?output_format=…
 // Returns the audio already encoded; the content type is derived from the
 // requested output_format query param.
@@ -2302,6 +2383,31 @@ mockOpenAIServer.post("/v1/rerank", async (c) => {
 	});
 });
 
+// Bedrock rerank (InvokeModel): only query, documents and top_n; any other
+// key is a 400, and the response carries no usage.
+mockOpenAIServer.post("/model/:model/invoke", async (c) => {
+	const body = await c.req.json();
+	const extraneous = Object.keys(body).find(
+		(key) => !["query", "documents", "top_n"].includes(key),
+	);
+	if (extraneous) {
+		c.status(400);
+		return c.json({
+			message: `Malformed input request: #: extraneous key [${extraneous}] is not permitted`,
+		});
+	}
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const results = documents
+		.map((_, index) => {
+			const penalty = index * 0.1;
+			return { index, relevance_score: 1 - penalty };
+		})
+		.slice(0, typeof body.top_n === "number" ? body.top_n : undefined);
+	return c.json({ results });
+});
+
 const embeddingPaths = ["/v1/embeddings", "/openai/v1/embeddings"];
 mockOpenAIServer.on("POST", embeddingPaths, async (c) => {
 	const body = await c.req.json();
@@ -2360,6 +2466,32 @@ mockOpenAIServer.on("POST", embeddingPaths, async (c) => {
 		body.input.every((item: unknown) => typeof item === "number");
 	const items =
 		Array.isArray(body.input) && !isTokenArray ? body.input.length : 1;
+	// Perplexity returns base64 signed int8 vectors (1024 dims by default).
+	if (body.encoding_format === "base64_int8") {
+		const dims =
+			typeof body.dimensions === "number" && body.dimensions > 0
+				? body.dimensions
+				: 1024;
+		const promptTokens = combinedInput.length || 1;
+		return c.json({
+			object: "list",
+			data: Array.from({ length: items }, (_, index) => ({
+				object: "embedding",
+				index,
+				embedding: Buffer.from(
+					Int8Array.from({ length: dims }, (__, dim) =>
+						dim % 2 === 0 ? 100 - index : -50,
+					).buffer,
+				).toString("base64"),
+			})),
+			model: body.model,
+			usage: {
+				prompt_tokens: promptTokens,
+				total_tokens: promptTokens,
+				cost: { currency: "USD", input_cost: 0, total_cost: 0 },
+			},
+		});
+	}
 	const data = Array.from({ length: items }, (_, index) => ({
 		object: "embedding",
 		index,
@@ -2863,10 +2995,12 @@ mockOpenAIServer.post("/contents/generations/tasks", async (c) => {
 		return c.json(statusTrigger.errorResponse);
 	}
 
-	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5 first frame.
+	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5/2.6 first
+	// frame.
 	if (
 		typeof body.model === "string" &&
-		body.model.startsWith("dreamina-seedance-2-5") &&
+		(body.model.startsWith("dreamina-seedance-2-5") ||
+			body.model.startsWith("dreamina-seedance-2-6")) &&
 		body.ratio !== "adaptive" &&
 		content.some(
 			(entry: unknown) =>

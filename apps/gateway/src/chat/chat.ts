@@ -131,8 +131,11 @@ import { isSponsoredOnboardingRequest } from "@/lib/onboarding-sponsorship.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { streamSSE, trackPendingWork } from "@/lib/pending-work.js";
 import {
+	createConversationProviderStore,
 	createSessionProviderStore,
+	deriveConversationAffinityKey,
 	getPreferredProvider,
+	resolveConversationProvider,
 	resolvePreferredProvider,
 	setPreferredProvider,
 } from "@/lib/preferred-provider.js";
@@ -2428,6 +2431,12 @@ chat.openapi(completions, async (c) => {
 		// tool is left to call.
 		tool_choice,
 	} = validationResult.data;
+	// Routing-only stand-in for a session id: identifies the conversation from
+	// its opening messages so its turns stay on one provider's prompt cache.
+	// Derived before any gateway-side message rewriting.
+	const conversationAffinityKey = sessionId
+		? undefined
+		: deriveConversationAffinityKey(messages);
 
 	// Debug: Log tools received from the AI SDK (development only)
 	if (process.env.NODE_ENV !== "production" && tools && tools.length > 0) {
@@ -3634,6 +3643,10 @@ chat.openapi(completions, async (c) => {
 		ReturnType<typeof createSessionProviderStore>
 	>();
 	const pendingSessionPins = new Set<string>();
+	// Set when scored routing pinned a session-less conversation, so a
+	// successful fallback can move the pin to the provider that served it.
+	let conversationPinStore:
+		ReturnType<typeof createConversationProviderStore> | undefined;
 	// Replayed provider-bound reasoning only verifies where it was produced, so
 	// the provider recorded for it outranks the session pin, and pins requests
 	// without a session id too. The key is pinned at credential selection.
@@ -7149,7 +7162,52 @@ chat.openapi(completions, async (c) => {
 						reasoningPinFor(modelWithPricing.id)?.provider ===
 						cheapestResult.provider.providerId;
 
-					if (
+					// A conversation sent without a session id stays on the
+					// provider that served its previous turn, so the upstream
+					// implicit prompt cache built there keeps hitting. Only worth a
+					// pin when the prompt is large enough to be cached at all.
+					const conversationStore =
+						conversationAffinityKey &&
+						routingCfg.sticky.enabled &&
+						!sessionStickyEnabled &&
+						!reasoningPinApplied &&
+						routingPromptTokens >= routingCfg.thresholds.cachePromptTokens
+							? createConversationProviderStore(
+									project.organizationId,
+									modelWithPricing.id,
+									conversationAffinityKey,
+									routingCfg.sticky.ttlSeconds,
+								)
+							: undefined;
+					conversationPinStore = conversationStore;
+					const conversationPin = await conversationStore?.get();
+					// Match the pinned region among all regional candidates: the
+					// collapsed list only keeps each provider's best region right
+					// now, which may not be the one holding the warm cache.
+					const conversationCandidate = conversationPin
+						? resolveConversationProvider(
+								conversationPin,
+								routingCandidates,
+								routingCandidates.map((candidate) => ({
+									providerId: candidate.providerId,
+									region: candidate.region,
+									score: 0,
+									uptime: metricsMap.get(
+										metricsKey(
+											modelWithPricing.id,
+											candidate.providerId,
+											candidate.region,
+										),
+									)?.uptime,
+								})),
+								routingCfg.sticky,
+							)
+						: null;
+
+					if (conversationCandidate) {
+						selectedProvider = conversationCandidate;
+						hysteresisSelectionReason = "conversation-sticky";
+					} else if (
 						hysteresisSelectionReason !== "random-exploration" &&
 						routingCfg.sticky.enabled &&
 						!max_price &&
@@ -7192,6 +7250,15 @@ chat.openapi(completions, async (c) => {
 								routingCfg.sticky,
 							);
 						}
+					}
+
+					// (Re)pin on every turn so the TTL tracks the conversation's
+					// activity rather than its start.
+					if (conversationStore) {
+						void conversationStore.set(
+							selectedProvider.providerId,
+							selectedProvider.region,
+						);
 					}
 
 					usedProvider = selectedProvider.providerId;
@@ -10355,8 +10422,6 @@ chat.openapi(completions, async (c) => {
 		canceled?: boolean;
 	}): Promise<void> {
 		if (
-			!sessionStickyEnabled ||
-			!sessionId ||
 			!usedProvider ||
 			options.failedProviders.size === 0 ||
 			options.hasError ||
@@ -10365,6 +10430,12 @@ chat.openapi(completions, async (c) => {
 				getUnifiedFinishReason(options.finishReason, transportProvider),
 			)
 		) {
+			return;
+		}
+		if (!sessionStickyEnabled || !sessionId) {
+			// A session-less conversation follows the provider that served it,
+			// whose prompt cache now holds its prefix.
+			await conversationPinStore?.set(usedProvider, usedRegion);
 			return;
 		}
 		await rememberDroppedReasoning(

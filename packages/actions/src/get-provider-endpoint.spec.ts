@@ -974,6 +974,34 @@ describe("getProviderEndpoint", () => {
 				),
 			).toThrow("LLM_VERTEX_OPENAI_PROJECT");
 		});
+
+		it("sends Responses API mappings to the model's publisher", () => {
+			delete process.env.LLM_VERTEX_OPENAI_PROJECT;
+			delete process.env.LLM_VERTEX_OPENAI_REGION;
+
+			const endpoint = getProviderEndpoint(
+				"vertex-openai",
+				undefined,
+				"muse-wonder-1.0",
+				JSON.stringify({ project_id: "sa-project" }),
+				true,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"global",
+				undefined,
+				"muse-wonder-1.0",
+				undefined,
+				undefined,
+				"openai-responses",
+			);
+
+			expect(endpoint).toBe(
+				"https://aiplatform.googleapis.com/v1/projects/sa-project/locations/global/publishers/meta/v1/responses",
+			);
+		});
 	});
 
 	describe("skipEnvVars (BYOK mode)", () => {

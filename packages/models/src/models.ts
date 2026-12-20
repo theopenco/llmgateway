@@ -27,6 +27,7 @@ import { nvidiaModels } from "./models/nvidia.js";
 import { openaiModels } from "./models/openai.js";
 import { openbmbModels } from "./models/openbmb.js";
 import { perplexityModels } from "./models/perplexity.js";
+import { primeIntellectModels } from "./models/prime-intellect.js";
 import { recraftModels } from "./models/recraft.js";
 import { reflectionModels } from "./models/reflection.js";
 import { sakanaModels } from "./models/sakana.js";
@@ -364,6 +365,8 @@ export interface ProviderModelMapping {
 	 * Price per input character in USD. Used by speech generation models that
 	 * bill on input characters rather than tokens (e.g. OpenAI `tts-1`), since
 	 * the OpenAI speech endpoint returns audio bytes without token usage.
+	 * Alibaba speech mappings without it bill DashScope's reported input and
+	 * output tokens (`inputPrice`, `outputAudioPrice` or `outputPrice`).
 	 */
 	inputCharacterPrice?: Price;
 	/**
@@ -468,6 +471,12 @@ export interface ProviderModelMapping {
 	 * Price per request in USD
 	 */
 	requestPrice?: Price;
+	/**
+	 * Unit `requestPrice` is charged per. `search_unit` (rerank): one query
+	 * against up to 100 document chunks, where a document longer than 512
+	 * tokens together with the query counts as several chunks.
+	 */
+	requestPriceUnit?: "request" | "search_unit";
 	/**
 	 * Price per page processed in USD for OCR models. Billed against the
 	 * `usage_info.pages_processed` count returned by the /v1/ocr endpoint.
@@ -1043,6 +1052,13 @@ export interface ProviderModelMapping {
 	 */
 	speechStyleMetadata?: boolean;
 	/**
+	 * Prompt-driven DashScope audio generation models (qwen-audio-3.1-tts-next)
+	 * that take one `text_prompt` instead of text plus a preset voice. Speech
+	 * requests send `input` as the prompt, or wrap it with `instructions` as
+	 * the voice description; `voice` is rejected.
+	 */
+	speechTextPrompt?: boolean;
+	/**
 	 * Geographic region for this provider mapping.
 	 * Set automatically when a mapping with `regions` is expanded into flat entries.
 	 * When absent (undefined), the provider uses a single global endpoint.
@@ -1109,6 +1125,12 @@ export interface ProviderModelMapping {
 	 * renders it again at 1080p or 4K from the same seed and inputs.
 	 */
 	supportsVideoDraft?: boolean;
+	/**
+	 * `seconds: -1` lets the provider pick the output length. Credits are
+	 * reserved for the model's maximum duration
+	 * and billing uses the provider's reported usage.
+	 */
+	supportsVideoAutoDuration?: boolean;
 }
 
 export type StabilityLevel = "stable" | "beta" | "unstable" | "experimental";
@@ -1245,4 +1267,5 @@ export const models = [
 	...reflectionModels,
 	...amazonModels,
 	...cohereModels,
+	...primeIntellectModels,
 ] as const satisfies ModelDefinition[];

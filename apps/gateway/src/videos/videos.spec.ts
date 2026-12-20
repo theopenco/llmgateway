@@ -2359,6 +2359,9 @@ describe("videos", () => {
 		});
 
 		test.each([
+			["seedance-2-6", "1280x720", "16:9", "720p"],
+			["seedance-2-6", "1080x1920", "9:16", "1080p"],
+			["seedance-2-6", "2880x2880", "1:1", "4k"],
 			["seedance-2-5", "4398x1886", "21:9", "4k"],
 			["seedance-2-5", "1440x1440", "1:1", "1080p"],
 			["seedance-2-5-flash", "1112x834", "4:3", "720p"],
@@ -2369,6 +2372,42 @@ describe("videos", () => {
 		])("%s renders %s as ratio %s at %s", async (model, size, ratio, res) => {
 			const body = await upstreamBody(await request({ model, size }));
 			expect(body).toMatchObject({ ratio, resolution: res });
+		});
+
+		test("forwards seconds -1 only where ModelArk picks the length", async () => {
+			for (const model of [
+				"seedance-2-6",
+				"seedance-2-6-flash",
+				"seedance-2-5",
+				"seedance-2-5-flash",
+			]) {
+				const body = await upstreamBody(
+					await request({ model, size: "1280x720", seconds: -1 }),
+				);
+				expect(body.duration).toBe(-1);
+			}
+
+			const unsupported = await request({ model: "seedance-2-0", seconds: -1 });
+			expect(unsupported.status).toBe(400);
+			expect(await unsupported.text()).toContain("seconds -1");
+			const zero = await request({ model: "seedance-2-6", seconds: 0 });
+			expect(zero.status).toBe(400);
+			const belowAuto = await request({ model: "seedance-2-6", seconds: -2 });
+			expect(belowAuto.status).toBe(400);
+		});
+
+		test("renders Seedance 2.6 Flash at 720p and 1080p only", async () => {
+			const body = await upstreamBody(
+				await request({ model: "seedance-2-6-flash", size: "1920x1080" }),
+			);
+			expect(body).toMatchObject({
+				model: "dreamina-seedance-2-6-flash-261215",
+				resolution: "1080p",
+			});
+			for (const size of ["854x480", "3840x2160"]) {
+				const rejected = await request({ model: "seedance-2-6-flash", size });
+				expect(rejected.status).toBe(400);
+			}
 		});
 
 		test("forwards seed and rejects it where ModelArk has none", async () => {
@@ -6996,6 +7035,59 @@ describe("Seedance pricing regressions", () => {
 			expect(getMockVideo(job!.upstreamId)?.referenceVideoUrls).toEqual(
 				referenceVideos,
 			);
+		},
+	);
+
+	test.each([
+		{ model: "seedance-2-6", size: "1920x1080", resolution: "1080p" },
+		{ model: "seedance-2-6-flash", size: "1280x720", resolution: "720p" },
+		{ model: "seedance-2-5-flash", size: "1280x720", resolution: "720p" },
+	])(
+		"reserves the 30-second maximum for $model with seconds -1",
+		async ({ model, size, resolution }) => {
+			const mapping = models
+				.find((entry) => entry.id === model)!
+				.providers.find(
+					(entry) => entry.providerId === "bytedance",
+				)! as ProviderModelMapping;
+			const expected = new Decimal(
+				mapping.perSecondPrice![`${resolution}_video`] ??
+					mapping.perSecondPrice!.default_video,
+			)
+				.mul(30)
+				.toNumber();
+			const body = {
+				model: `bytedance/${model}`,
+				seconds: -1,
+				size,
+				audio: false,
+			};
+
+			await harness.setOrganizationCredits(
+				new Decimal(expected).minus("0.01").toString(),
+			);
+			const blocked = await submit(body);
+			expect(blocked.status).toBe(402);
+			expect(getMockVideos()).toHaveLength(0);
+
+			await harness.setOrganizationCredits("100");
+			await clearCache();
+			const accepted = await submit(body);
+			expect(accepted.status).toBe(200);
+			const created = await accepted.json();
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id } },
+			});
+			expect(
+				Number(
+					(job?.upstreamCreateResponse as Record<string, unknown> | null)
+						?.llmgateway_reserved_spend_usd,
+				),
+			).toBeCloseTo(expected);
+			expect(getMockVideo(job!.upstreamId)?.requestBody).toMatchObject({
+				duration: -1,
+				resolution,
+			});
 		},
 	);
 });

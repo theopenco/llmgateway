@@ -54,7 +54,6 @@ import {
 	buildLogModelOptions,
 	buildLogProviderOptions,
 } from "@/lib/log-filter-options";
-import { getOrgDeletionBlockedReason } from "@/lib/org-deletion";
 import { requireSession } from "@/lib/require-session";
 import { createServerApiClient } from "@/lib/server-api";
 import { stripeSearchUrl, stripeTransactionUrl } from "@/lib/stripe-dashboard";
@@ -639,6 +638,7 @@ export default async function OrganizationPage({
 											orgName={org.name}
 											enabled={org.referralBonusEnabled ?? false}
 											percent={org.referralBonusPercent ?? 50}
+											unlocked={org.referralUnlocked ?? false}
 										/>
 										<DataStreamsDialog
 											orgId={orgId}
@@ -683,12 +683,7 @@ export default async function OrganizationPage({
 											orgId={orgId}
 											orgName={org.name}
 											variant="full"
-											disabled={
-												getOrgDeletionBlockedReason(org.credits) !== null
-											}
-											disabledReason={
-												getOrgDeletionBlockedReason(org.credits) ?? undefined
-											}
+											credits={org.credits}
 										/>
 										<LegalHoldDialog
 											orgId={orgId}

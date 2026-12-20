@@ -258,4 +258,28 @@ export const nvidiaModels = [
 			},
 		],
 	},
+	{
+		id: "nemotron-3.5-decision-8b",
+		name: "Nemotron 3.5 Decision 8B",
+		description:
+			"NVIDIA's open 8B decision model. Reads text and returns calibrated yes/no, choice and score answers with probabilities instead of generated text, for agent gating, routing and classification. Served via the /v1/decisions endpoint.",
+		family: "nvidia",
+		output: ["decision"],
+		openWeights: true,
+		releasedAt: new Date("2026-12-15"),
+		providers: [
+			{
+				providerId: "deepinfra",
+				externalId: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+				inputPrice: "0.042e-6",
+				outputPrice: "0",
+				contextSize: 131072,
+				streaming: false,
+				vision: false,
+				tools: false,
+				jsonOutput: false,
+				decisions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];

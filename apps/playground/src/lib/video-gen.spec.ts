@@ -376,6 +376,21 @@ describe("Seedance 2.0 reference capabilities", () => {
 		).toBe(true);
 	});
 
+	test("Seedance 2.6 gets the Seedance 2.x reference/frame capabilities", () => {
+		expect(supportsVideoFrameInput("bytedance/seedance-2-6")).toBe(true);
+		expect(supportsVideoFrameInput("bytedance/seedance-2-6-flash")).toBe(true);
+		expect(supportsVideoReferenceInput("bytedance/seedance-2-6-flash")).toBe(
+			true,
+		);
+		expect(supportsVideoReferenceInput("bytedance/seedance-2-6")).toBe(true);
+		expect(supportsVideoReferenceVideoInput("bytedance/seedance-2-6")).toBe(
+			true,
+		);
+		expect(supportsVideoReferenceAudioInput("bytedance/seedance-2-6")).toBe(
+			true,
+		);
+	});
+
 	test("Seedance 2.5 offers 480p and durations beyond 15s", () => {
 		const model = makeModel(
 			[

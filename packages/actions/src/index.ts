@@ -1,5 +1,6 @@
 export * from "./airside-catalogue.js";
 export * from "./airside-gateway-inference.js";
+export * from "./airside-proof-deployment.js";
 export * from "./anthropic-thinking.js";
 export * from "./anthropic-tool-search.js";
 export * from "./transform-anthropic-messages.js";

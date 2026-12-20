@@ -1858,6 +1858,7 @@ export function transformStreamingToOpenai(
 		case "atlascloud":
 		case "cloudflare":
 		case "hetzner":
+		case "prime-intellect":
 		case "xiaomi":
 		case "vertex-openai":
 		case "llmgateway": {

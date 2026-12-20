@@ -215,7 +215,9 @@ interface GeminiResponse {
 
 /**
  * Minimal shape of the Alibaba DashScope non-streaming TTS response. The
- * synthesized audio is returned as a short-lived (24h) download URL.
+ * synthesized audio is returned as a short-lived (24h) download URL. Usage
+ * carries `characters` for character-billed models and input/output token
+ * counts for token-billed ones (qwen-audio-3.1-tts-flash, -tts-next).
  */
 interface DashScopeTtsResponse {
 	output?: {
@@ -224,7 +226,18 @@ interface DashScopeTtsResponse {
 	};
 	message?: string;
 	code?: string;
-	usage?: { characters?: number };
+	usage?: {
+		characters?: number;
+		input_tokens?: number;
+		output_tokens?: number;
+	};
+}
+
+/** A DashScope usage count, or null when missing or malformed. */
+function usageCount(value: unknown): number | null {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0
+		? value
+		: null;
 }
 
 async function downloadDashScopeAudio(
@@ -298,6 +311,7 @@ const PROVIDER_BASE_URL_DEFAULTS: Partial<Record<string, string>> = {
 	elevenlabs: "https://api.elevenlabs.io",
 	groq: "https://api.groq.com/openai",
 	alibaba: "https://dashscope-intl.aliyuncs.com",
+	"together-ai": "https://api.together.ai",
 };
 
 const SUPPORTED_PROVIDERS = new Set([
@@ -308,6 +322,7 @@ const SUPPORTED_PROVIDERS = new Set([
 	"elevenlabs",
 	"alibaba",
 	"groq",
+	"together-ai",
 ]);
 
 // Response formats Gemini can satisfy. Gemini emits raw PCM, so the gateway can
@@ -356,6 +371,9 @@ const ALIBABA_RESPONSE_FORMATS = new Set(["wav"]);
 
 // Groq serves OpenAI's speech API, but its Orpheus models only emit WAV.
 const GROQ_RESPONSE_FORMATS = new Set(["wav"]);
+
+// Together serves OpenAI's speech API; its TTS models emit MP3, WAV and raw PCM.
+const TOGETHER_RESPONSE_FORMATS = new Set(["mp3", "wav", "pcm"]);
 
 /**
  * Wrap raw signed 16-bit little-endian PCM samples in a minimal WAV container
@@ -657,9 +675,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
-	// Azure and Groq serve OpenAI's speech API.
+	// Azure, Groq and Together serve OpenAI's speech API.
 	const isGroq = providerId === "groq";
-	const isOpenAI = providerId === "openai" || providerId === "azure" || isGroq;
+	const isTogether = providerId === "together-ai";
+	const isOpenAI =
+		providerId === "openai" || providerId === "azure" || isGroq || isTogether;
 	const isElevenLabs = providerId === "elevenlabs";
 	const isAlibaba = providerId === "alibaba";
 	const isGoogleVertex = providerId === "google-vertex";
@@ -706,13 +726,15 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		? new Set([musicFormat])
 		: isGroq
 			? GROQ_RESPONSE_FORMATS
-			: isOpenAI
-				? OPENAI_RESPONSE_FORMATS
-				: isElevenLabs
-					? ELEVENLABS_RESPONSE_FORMATS
-					: isAlibaba
-						? ALIBABA_RESPONSE_FORMATS
-						: GOOGLE_RESPONSE_FORMATS;
+			: isTogether
+				? TOGETHER_RESPONSE_FORMATS
+				: isOpenAI
+					? OPENAI_RESPONSE_FORMATS
+					: isElevenLabs
+						? ELEVENLABS_RESPONSE_FORMATS
+						: isAlibaba
+							? ALIBABA_RESPONSE_FORMATS
+							: GOOGLE_RESPONSE_FORMATS;
 	if (!allowedFormats.has(responseFormat)) {
 		return c.json(
 			{
@@ -721,16 +743,35 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						? `Unsupported response_format '${responseFormat}'. ${modelDefId} only supports '${musicFormat}'.`
 						: isGroq
 							? `Unsupported response_format '${responseFormat}'. Groq speech models only support 'wav'.`
-							: isOpenAI
-								? `Unsupported response_format '${responseFormat}'.`
-								: isElevenLabs
-									? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
-									: isAlibaba
-										? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
-										: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
+							: isTogether
+								? `Unsupported response_format '${responseFormat}'. Together speech models support 'mp3', 'wav' and 'pcm'.`
+								: isOpenAI
+									? `Unsupported response_format '${responseFormat}'.`
+									: isElevenLabs
+										? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
+										: isAlibaba
+											? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
+											: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
 					type: "invalid_request_error",
 					param: "response_format",
 					code: "unsupported_response_format",
+				},
+			} satisfies SpeechErrorBody,
+			400,
+		);
+	}
+
+	// Prompt-driven models take no preset voice: the voice is described in
+	// `instructions`, which becomes part of the upstream prompt. An empty
+	// `voice` counts as omitted.
+	if (mapping.speechTextPrompt && request.voice) {
+		return c.json(
+			{
+				error: {
+					message: `Model ${modelDefId} has no preset voices. Describe the voice in 'instructions' instead.`,
+					type: "invalid_request_error",
+					param: "voice",
+					code: "unsupported_voice",
 				},
 			} satisfies SpeechErrorBody,
 			400,
@@ -930,19 +971,36 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						: {}),
 				}
 			: isAlibaba
-				? {
-						// DashScope SpeechSynthesizer shape: format and sample rate live
-						// inside `input`. Language is auto-detected; `instructions` and
-						// `speed` have no upstream equivalent on Qwen-Audio-TTS, matching
-						// the tts-1 behavior of forwarding only what the model accepts.
-						model: upstreamModel,
-						input: {
-							text: request.input,
-							voice,
-							format: responseFormat,
-							sample_rate: 24000,
-						},
-					}
+				? mapping.speechTextPrompt
+					? {
+							// DashScope audio generation (qwen-audio-3.1-tts-next): a single
+							// `text_prompt` describes the voice and carries the lines; it
+							// rejects `voice` and `text`. Without `instructions` the input is
+							// the whole prompt (plain text is read verbatim), so callers can
+							// also write scene or multi-speaker prompts.
+							model: upstreamModel,
+							input: {
+								text_prompt: request.instructions
+									? `Speaker: ${request.instructions}. Lines: "${request.input}"`
+									: request.input,
+								format: responseFormat,
+								sample_rate: 24000,
+								channels: 1,
+							},
+						}
+					: {
+							// DashScope SpeechSynthesizer shape: format and sample rate live
+							// inside `input`. Language is auto-detected; `instructions` and
+							// `speed` have no upstream equivalent on Qwen-Audio-TTS, matching
+							// the tts-1 behavior of forwarding only what the model accepts.
+							model: upstreamModel,
+							input: {
+								text: request.input,
+								voice,
+								format: responseFormat,
+								sample_rate: 24000,
+							},
+						}
 				: musicFormat
 					? buildMusicRequestBody(
 							isGoogleVertex,
@@ -2071,9 +2129,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 			// Alibaba (DashScope): the non-streaming TTS response carries a
 			// short-lived URL to the synthesized WAV file, which the gateway
-			// downloads and returns as binary. Billed by input characters like the
-			// other character-priced TTS models, using DashScope's reported count:
-			// it counts each CJK character as two and excludes SSML tags.
+			// downloads and returns as binary. Character-priced models bill
+			// DashScope's reported character count (each CJK character counts as
+			// two, SSML tags are excluded); token-priced models bill its reported
+			// input and output tokens.
 			if (dashScope) {
 				const {
 					out,
@@ -2179,20 +2238,34 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					);
 				}
 
-				const reportedCharacters = dashScopeJson.usage?.characters;
+				const billByTokens = mapping.inputCharacterPrice === undefined;
+				const usage = dashScopeJson.usage;
 				const characters =
-					typeof reportedCharacters === "number" &&
-					Number.isInteger(reportedCharacters) &&
-					reportedCharacters >= 0
-						? reportedCharacters
-						: request.input.length;
-				const inputCostDecimal = new Decimal(characters).mul(
-					mapping.inputCharacterPrice ?? "0",
+					usageCount(usage?.characters) ?? request.input.length;
+				const inputTokens = billByTokens
+					? usageCount(usage?.input_tokens)
+					: null;
+				const outputTokens = billByTokens
+					? usageCount(usage?.output_tokens)
+					: null;
+				const totalTokens =
+					inputTokens !== null || outputTokens !== null
+						? (inputTokens ?? 0) + (outputTokens ?? 0)
+						: null;
+				const inputCostDecimal = billByTokens
+					? new Decimal(inputTokens ?? 0).mul(mapping.inputPrice ?? "0")
+					: new Decimal(characters).mul(mapping.inputCharacterPrice ?? "0");
+				const outputCostDecimal = new Decimal(outputTokens ?? 0).mul(
+					mapping.outputAudioPrice ?? mapping.outputPrice ?? "0",
 				);
 				const requestCostDecimal = new Decimal(mapping.requestPrice ?? "0");
 				const inputCost = inputCostDecimal.toNumber();
+				const outputCost = outputCostDecimal.toNumber();
 				const requestCost = requestCostDecimal.toNumber();
-				const cost = inputCostDecimal.plus(requestCostDecimal).toNumber();
+				const cost = inputCostDecimal
+					.plus(outputCostDecimal)
+					.plus(requestCostDecimal)
+					.toNumber();
 
 				routingAttempts.push(
 					buildRoutingAttempt(
@@ -2228,9 +2301,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						content: `[audio: ${out.length} bytes, audio/wav]`,
 						reasoningContent: null,
 						finishReason: "stop",
-						promptTokens: null,
-						completionTokens: null,
-						totalTokens: null,
+						promptTokens: inputTokens?.toString() ?? null,
+						completionTokens: outputTokens?.toString() ?? null,
+						totalTokens: totalTokens?.toString() ?? null,
 						reasoningTokens: null,
 						cachedTokens: null,
 						hasError: false,
@@ -2238,7 +2311,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						canceled: false,
 						errorDetails: null,
 						inputCost,
-						outputCost: 0,
+						outputCost,
 						cachedInputCost: 0,
 						requestCost,
 						webSearchCost: 0,
@@ -2247,13 +2320,14 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						imageInputCost: null,
 						imageOutputCost: null,
 						cost,
-						estimatedCost: false,
+						estimatedCost:
+							billByTokens && (inputTokens === null || outputTokens === null),
 						discount: null,
 						pricingTier: null,
 						dataStorageCost: calculateDataStorageCost(
+							inputTokens,
 							null,
-							null,
-							null,
+							outputTokens,
 							null,
 							retentionLevel,
 						),
@@ -2264,13 +2338,29 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				);
 
 				if (clientSse) {
-					return speechEventsResponse(c, out, requestId, {
-						input_characters: characters,
-						...usageCost(cost, {
-							input_cost: inputCost,
-							request_cost: requestCost,
-						}),
-					});
+					return speechEventsResponse(
+						c,
+						out,
+						requestId,
+						billByTokens
+							? {
+									input_tokens: inputTokens,
+									output_tokens: outputTokens,
+									total_tokens: totalTokens,
+									...usageCost(cost, {
+										input_cost: inputCost,
+										output_cost: outputCost,
+										request_cost: requestCost,
+									}),
+								}
+							: {
+									input_characters: characters,
+									...usageCost(cost, {
+										input_cost: inputCost,
+										request_cost: requestCost,
+									}),
+								},
+					);
 				}
 				return c.body(toArrayBuffer(out), 200, {
 					"Content-Type": "audio/wav",

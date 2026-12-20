@@ -1263,6 +1263,34 @@ export function mapXaiImageResolution(imageSize: string): string | undefined {
 	return undefined;
 }
 
+const MEGAPIXEL = 1024 * 1024;
+const FAL_1K_MAX_PIXELS = 2 * MEGAPIXEL;
+const FAL_2K_MAX_PIXELS = 8 * MEGAPIXEL;
+
+/**
+ * Maps `image_config.image_size` to the `1K`/`2K`/`4K` tier of fal models
+ * sized by resolution (FLUX 3.1 Image). Tiers are ~1, 4 and 16 MP, so a
+ * `WIDTHxHEIGHT` size picks the nearest tier by area. Undefined for other
+ * values.
+ */
+export function mapFalImageResolution(imageSize: string): string | undefined {
+	const normalized = imageSize.trim().toUpperCase();
+	if (normalized === "1K" || normalized === "2K" || normalized === "4K") {
+		return normalized;
+	}
+
+	const dimensions = normalized.match(/^(\d+)\s*[X*]\s*(\d+)$/);
+	if (dimensions) {
+		const pixels = Number(dimensions[1]) * Number(dimensions[2]);
+		if (pixels <= FAL_1K_MAX_PIXELS) {
+			return "1K";
+		}
+		return pixels <= FAL_2K_MAX_PIXELS ? "2K" : "4K";
+	}
+
+	return undefined;
+}
+
 /**
  * xAI's image models accept `quality` as a strict enum and 422 on anything
  * outside it, so the unified `auto` (meaning "let the provider decide") is
@@ -1994,6 +2022,26 @@ function claudeThinkingMaxTokensFloor(
 	return maxOutput === undefined ? floor : Math.min(floor, maxOutput);
 }
 
+// The Images API derives a ratio from pixel sizes ("3840x2160" → "3840:2160");
+// reduce it ("16:9") so it matches the supported list.
+function reduceAspectRatio(ratio: string | undefined): string | undefined {
+	const match = ratio?.match(/^(\d+):(\d+)$/);
+	if (!match) {
+		return ratio;
+	}
+	const width = Number(match[1]);
+	const height = Number(match[2]);
+	if (width === 0 || height === 0) {
+		return ratio;
+	}
+	let a = width;
+	let b = height;
+	while (b) {
+		[a, b] = [b, a % b];
+	}
+	return `${width / a}:${height / a}`;
+}
+
 export async function prepareRequestBody(
 	usedProvider: ProviderId,
 	usedInternalModel: string,
@@ -2161,10 +2209,16 @@ export async function prepareRequestBody(
 	const awsBedrockMessages =
 		usedProvider === "anthropic" &&
 		resolvedProviderMapping?.providerId === "aws-bedrock";
+	// Meta Muse on Vertex rides the OpenAI Responses transport.
+	const vertexResponses =
+		usedProvider === "openai" &&
+		resolvedProviderMapping?.providerId === "vertex-openai" &&
+		resolvedProviderMapping.apiFormat === "openai-responses";
 	const optionsProvider =
 		resolvedProviderMapping &&
 		((webSearchTool && resolvedProviderMapping.webSearchApiFormat) ||
-			awsBedrockMessages)
+			awsBedrockMessages ||
+			vertexResponses)
 			? (resolvedProviderMapping.providerId as ProviderId)
 			: usedProvider;
 	const providerMappingForOptions = getProviderMapping(
@@ -2716,6 +2770,47 @@ export async function prepareRequestBody(
 	// Handle fal text-to-image models (synchronous fal.run API)
 	if (imageGenerations && usedProvider === "fal-ai") {
 		const { prompt } = extractLastUserPromptAndImages(messages);
+		// FLUX 3.1 Image takes a resolution tier and an aspect ratio instead of
+		// pixel dimensions, and ignores num_images and seed.
+		const resolutions = providerMappingForOptions?.supportedImageResolutions;
+		if (resolutions?.length) {
+			const requestedSize =
+				image_config?.image_size && image_config.image_size !== "auto"
+					? image_config.image_size
+					: "1K";
+			const resolution = mapFalImageResolution(requestedSize);
+			if (!resolution || !resolutions.includes(resolution)) {
+				throw new RequestError(
+					`Unsupported image_size "${requestedSize}". Supported sizes: ${resolutions.join(", ")}, or WIDTHxHEIGHT`,
+				);
+			}
+			const requestedCount = image_config?.n ?? 1;
+			if (requestedCount > 1) {
+				throw new RequestError(
+					`${usedInternalModel} generates one image per request; n=${requestedCount} is not supported`,
+				);
+			}
+			const aspectRatio = reduceAspectRatio(image_config?.aspect_ratio);
+			const aspectRatios = providerMappingForOptions?.supportedAspectRatios;
+			if (
+				aspectRatio !== undefined &&
+				aspectRatios?.length &&
+				!aspectRatios.includes(aspectRatio)
+			) {
+				throw new RequestError(
+					`Unsupported aspect_ratio "${aspectRatio}". Supported aspect ratios: ${aspectRatios.join(", ")}`,
+				);
+			}
+			const format = image_config?.output_format;
+			return {
+				prompt,
+				resolution: resolution.toLowerCase(),
+				...(aspectRatio !== undefined && { aspect_ratio: aspectRatio }),
+				...((format === "png" || format === "jpeg") && {
+					output_format: format,
+				}),
+			} as unknown as ProviderRequestBody;
+		}
 		// Always send a size: fal's defaults differ per model, and billing keys
 		// on the requested size, so only priced presets are accepted.
 		const imageSize = image_config?.image_size ?? "1024x1024";
@@ -3348,7 +3443,8 @@ export async function prepareRequestBody(
 	if (
 		(modelDef?.family === "openai" ||
 			usedProvider === "meta" ||
-			usedProvider === "meta-contributor") &&
+			usedProvider === "meta-contributor" ||
+			vertexResponses) &&
 		max_tokens !== undefined &&
 		max_tokens < 16
 	) {
@@ -3446,7 +3542,9 @@ export async function prepareRequestBody(
 					model: usedExternalId,
 					input: transformedMessages,
 					reasoning:
-						usedProvider === "meta" || usedProvider === "meta-contributor"
+						usedProvider === "meta" ||
+						usedProvider === "meta-contributor" ||
+						vertexResponses
 							? {
 									...(reasoning_effort !== undefined && {
 										effort: reasoning_effort,
@@ -3516,9 +3614,9 @@ export async function prepareRequestBody(
 				// OpenAI, Azure (v1 surface — the Responses API path is always v1),
 				// Bedrock Mantle, and Meta support it. Sakana does not document the
 				// field. Prefer the caller's explicit key, then the salted hash of
-				// the caller's session id, then (Meta only, where the key is
-				// required for hits at all) a key derived from the conversation
-				// prefix.
+				// the caller's session id, then (Meta Muse only, where Meta's API
+				// needs the key for hits at all and Vertex routes on it) a key
+				// derived from the conversation prefix.
 				if (
 					allowProviderCacheWrites &&
 					(usedProvider === "openai" ||
@@ -3530,7 +3628,9 @@ export async function prepareRequestBody(
 					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
 						prompt_cache_key,
 						session_id,
-						usedProvider === "meta" || usedProvider === "meta-contributor"
+						usedProvider === "meta" ||
+							usedProvider === "meta-contributor" ||
+							vertexResponses
 							? processedMessages
 							: undefined,
 					);
