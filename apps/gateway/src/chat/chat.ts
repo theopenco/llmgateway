@@ -593,6 +593,10 @@ import {
 import { validateFreeModelUsage } from "./tools/validate-free-model-usage.js";
 import { validateModelCapabilities } from "./tools/validate-model-capabilities.js";
 import {
+	listRequestVideos,
+	startVideoSafetyScan,
+} from "./tools/video-safety.js";
+import {
 	gatewayRoundDispatcher,
 	runWebSearchLoop,
 	takeWebSearchLoopRound,
@@ -6236,9 +6240,49 @@ chat.openapi(completions, async (c) => {
 					provider: usedProvider,
 					signal: c.req.raw.signal,
 				});
-	const imageSafety = imageSafetyScan?.blocking
-		? await imageSafetyScan.outcome
-		: null;
+	// Videos (base64 `file` parts) are screened only with `sendVideos` on,
+	// alongside the images.
+	const requestVideos = listRequestVideos(messages as BaseMessage[]);
+	const videoSafetySettings =
+		requestVideos.length > 0
+			? (imageSafetySettings ?? (await getContentFilterSettings()))
+			: null;
+	const videoSafetyScan =
+		webSearchLoopRound?.followUp || !videoSafetySettings
+			? null
+			: startVideoSafetyScan({
+					videos: requestVideos,
+					settings: videoSafetySettings,
+					organization,
+					context: contentFilterContext,
+					origin: {
+						endpoint: "chat",
+						model: usedInternalModel,
+						zeroDataRetention: zeroDataRetentionEnabled,
+					},
+					provider: usedProvider,
+					signal: c.req.raw.signal,
+				});
+	const [imageSafety, videoSafety] = await Promise.all([
+		imageSafetyScan?.blocking ? imageSafetyScan.outcome : null,
+		videoSafetyScan?.blocking ? videoSafetyScan.outcome : null,
+	]);
+	if (
+		videoSafety?.action === "failed_closed" &&
+		imageSafety?.action !== "blocked"
+	) {
+		const message =
+			"Video screening is temporarily unavailable. Please retry shortly.";
+		await logGatewayRejection({
+			message,
+			statusCode: 503,
+			statusText: "Service Unavailable",
+			cause: "video_safety_unavailable",
+			responseText: JSON.stringify({ message }),
+			redactImages: true,
+		});
+		throw new HTTPException(503, { message });
+	}
 	if (imageSafety?.action === "failed_closed") {
 		const message =
 			"Image screening is temporarily unavailable. Please retry shortly.";
@@ -6253,7 +6297,8 @@ chat.openapi(completions, async (c) => {
 		});
 		throw new HTTPException(503, { message });
 	}
-	const imageSafetyBlocked = imageSafety?.action === "blocked";
+	const imageSafetyBlocked =
+		imageSafety?.action === "blocked" || videoSafety?.action === "blocked";
 	// A scan-only verdict can still be pending (or flagged) when a later
 	// rejection is logged, so those logs never keep the images either.
 	redactRejectedImages =

@@ -15,6 +15,7 @@ export interface ImageSafetySettings {
 	enabled: boolean;
 	enforce: boolean;
 	sendImages: boolean;
+	sendVideos: boolean;
 	timeoutMs: number;
 	failMode: "open" | "closed_low_trust" | "closed";
 	allowInEu: boolean;
@@ -24,7 +25,8 @@ export interface ImageSafetySettings {
 export const DEFAULT_IMAGE_SAFETY: ImageSafetySettings = {
 	enabled: false,
 	enforce: false,
-	sendImages: true,
+	sendImages: false,
+	sendVideos: false,
 	timeoutMs: 1500,
 	failMode: "open",
 	allowInEu: false,
@@ -61,10 +63,12 @@ export function ImageSafetySettingsFields({
 		<fieldset className="flex flex-col gap-4 rounded-md border p-4">
 			<legend className="px-1 text-sm font-medium">Image safety</legend>
 			<p className="text-xs text-muted-foreground">
-				Images are hashed in the gateway and screened by the internal moderation
-				service before any other classifier or the provider sees them. Which
-				hash lists and classifiers it consults is configured in the service.
-				Needs <code>LLM_MODERATION_URL</code> on the gateway; off otherwise.
+				Images are screened by the internal moderation service before any other
+				classifier or the provider sees them: as hashes computed in the gateway,
+				or as bytes the service hashes itself. Videos are screened only when
+				their bytes are sent. Which hash lists and classifiers it consults is
+				configured in the service. Needs <code>LLM_MODERATION_URL</code> on the
+				gateway; off otherwise.
 			</p>
 
 			{eu && (
@@ -102,7 +106,16 @@ export function ImageSafetySettingsFields({
 				disabled={off}
 				onChange={(sendImages) => set({ sendImages })}
 				label="Send image bytes"
-				description="Classifiers need the image; hash lists need only the PDQ and SHA-256 hashes, which are always sent."
+				description="The service hashes the bytes itself, and classifiers need them. Off sends only hashes computed in the gateway, which is all hash lists need."
+			/>
+
+			<SwitchRow
+				id={fieldId("image-safety-send-videos")}
+				checked={value.sendVideos}
+				disabled={off}
+				onChange={(sendVideos) => set({ sendVideos })}
+				label="Send video bytes"
+				description="Request videos (up to 64 MiB) and generated videos go to the service, which matches the file and its keyframes against hash lists only. Off: videos are not screened."
 			/>
 
 			<div className="flex flex-wrap gap-4">

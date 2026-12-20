@@ -296,9 +296,10 @@ export function ContentFilterSettingsForm({
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
-	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
-		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
-	);
+	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>({
+		...DEFAULT_IMAGE_SAFETY,
+		...settings.imageSafety,
+	});
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,
 	);

@@ -128,20 +128,24 @@ export const IMAGE_SAFETY_FAIL_MODES = [
 export type ImageSafetyFailMode = (typeof IMAGE_SAFETY_FAIL_MODES)[number];
 
 /**
- * Image safety: images are hashed (SHA-256, PDQ) in the gateway and screened
- * by the internal moderation service (`LLM_MODERATION_URL`) before any other
- * classifier or the provider sees them. Which hash lists and classifiers the
- * service consults is configured there. Off unless enabled here and the
- * service is configured.
+ * Image safety: images are screened by the internal moderation service
+ * (`LLM_MODERATION_URL`) before any other classifier or the provider sees
+ * them. Without their bytes the gateway sends hashes (SHA-256, MD5, PDQ); with
+ * them the service hashes them itself. Videos are screened only with
+ * `sendVideos`. Which hash lists and classifiers the service consults is
+ * configured there. Off unless enabled here and the service is configured.
  */
 export const imageSafetySettingsSchema = z.object({
 	enabled: z.boolean().default(false),
 	// Block on the service's decision, awaited before the provider call. Off
 	// scans in the background and only records what it finds.
 	enforce: z.boolean().default(false),
-	// Send the image bytes as well as their hashes. The service's classifiers
-	// need them; its hash lists do not.
-	sendImages: z.boolean().default(true),
+	// Send the image bytes instead of gateway-computed hashes; the service
+	// hashes them itself. Its classifiers need them; its hash lists do not.
+	sendImages: z.boolean().default(false),
+	// Send request and generated videos (bytes) for keyframe hash matching.
+	// Off: videos are not screened.
+	sendVideos: z.boolean().default(false),
 	timeoutMs: z.number().int().min(200).max(10_000).default(1500),
 	failMode: z.enum(IMAGE_SAFETY_FAIL_MODES).default("open"),
 	// The EU gateway calls the service only with this on.

@@ -70,6 +70,7 @@ export interface ContentFilterSettingsInput {
 		enabled: boolean;
 		enforce: boolean;
 		sendImages: boolean;
+		sendVideos: boolean;
 		timeoutMs: number;
 		failMode: "open" | "closed_low_trust" | "closed";
 		allowInEu: boolean;

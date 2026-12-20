@@ -1,0 +1,250 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { waitForPendingWork } from "@/lib/pending-work.js";
+
+import { db, eq, tables } from "@llmgateway/db";
+import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+
+import {
+	isVideoSafetyActive,
+	listRequestVideos,
+	loadVideoBytes,
+	startVideoSafetyScan,
+	type RequestVideo,
+} from "./video-safety.js";
+
+import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
+import type { BaseMessage } from "@llmgateway/models";
+import type { ContentFilterSettings } from "@llmgateway/shared";
+
+// Mock service responses only: the "video" is a few random bytes.
+const ORG_ID = "video-safety-org";
+const SERVICE_URL = "http://moderation.test";
+const VIDEO_BYTES = Buffer.from([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+const VIDEO_URL = `data:video/mp4;base64,${VIDEO_BYTES.toString("base64")}`;
+
+const CONTEXT = {
+	requestId: "req-video-safety",
+	organizationId: ORG_ID,
+	projectId: "project-video-safety",
+	apiKeyId: "key-video-safety",
+};
+
+const ORGANIZATION: TieredContentFilterOrg & { plan: string | null } = {
+	id: ORG_ID,
+	plan: "pro",
+	kind: "default",
+	createdAt: new Date(),
+	trustTierOverride: null,
+	contentFilterExempt: false,
+	contentFilterTierOverride: null,
+	contentFilterLogOnly: false,
+};
+
+function settings(
+	imageSafety: Partial<ContentFilterSettings["imageSafety"]> = {},
+): ContentFilterSettings {
+	return {
+		...DEFAULT_CONTENT_FILTER_SETTINGS,
+		childSafetyReview: {
+			...DEFAULT_CONTENT_FILTER_SETTINGS.childSafetyReview,
+			enabled: true,
+		},
+		imageSafety: {
+			...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
+			enabled: true,
+			enforce: true,
+			sendVideos: true,
+			...imageSafety,
+		},
+	};
+}
+
+function start(
+	contentFilterSettings: ContentFilterSettings,
+	videos: RequestVideo[] = [{ index: 0, url: VIDEO_URL }],
+	direction: "input" | "output" = "input",
+) {
+	return startVideoSafetyScan({
+		videos,
+		direction,
+		settings: contentFilterSettings,
+		organization: ORGANIZATION,
+		context: CONTEXT,
+		origin: {
+			endpoint: "videos",
+			model: "test-model",
+			zeroDataRetention: false,
+		},
+		provider: "test-provider",
+		signal: new AbortController().signal,
+	});
+}
+
+function mockService(handler: (body: Record<string, unknown>) => Response) {
+	const calls: { url: string; body: Record<string, unknown> }[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+		const url = String(input instanceof Request ? input.url : input);
+		if (new URL(url).origin !== SERVICE_URL) {
+			throw new Error(`unexpected fetch ${url}`);
+		}
+		const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		calls.push({ url, body });
+		return handler(body);
+	});
+	return calls;
+}
+
+function verdict(decision: "allow" | "block", video: Record<string, unknown>) {
+	return Response.json({
+		decision,
+		videos: [
+			{
+				index: 0,
+				frames: { extracted: 3, scanned: 3, complete: true },
+				hits: [],
+				...video,
+			},
+		],
+		incomplete: false,
+	});
+}
+
+describe("video safety", () => {
+	beforeEach(() => {
+		vi.stubEnv("LLM_MODERATION_URL", SERVICE_URL);
+		vi.stubEnv("GATEWAY_REGION", "");
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		await waitForPendingWork(10_000);
+		await db
+			.delete(tables.childSafetyReviewHit)
+			.where(eq(tables.childSafetyReviewHit.organizationId, ORG_ID));
+		await db
+			.delete(tables.childSafetyReviewCase)
+			.where(eq(tables.childSafetyReviewCase.organizationId, ORG_ID));
+	});
+
+	test("is off unless video bytes are sent", () => {
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendVideos).toBe(false);
+		expect(start(DEFAULT_CONTENT_FILTER_SETTINGS)).toBeNull();
+		expect(start(settings({ sendVideos: false }))).toBeNull();
+		expect(isVideoSafetyActive(settings({ sendVideos: false }))).toBe(false);
+		expect(start(settings(), [])).toBeNull();
+		vi.stubEnv("LLM_MODERATION_URL", "");
+		expect(start(settings())).toBeNull();
+	});
+
+	test("sends the video bytes to the video endpoint", async () => {
+		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
+		const outcome = await start(settings())!.outcome;
+		expect(outcome).toMatchObject({ action: "passed", flagged: false });
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.url).toBe(`${SERVICE_URL}/v1/videos/scan`);
+		expect(calls[0]!.body).toMatchObject({
+			requestId: CONTEXT.requestId,
+			direction: "input",
+			videos: [
+				{
+					index: 0,
+					mimeType: "video/mp4",
+					bytes: VIDEO_BYTES.length,
+					data: VIDEO_BYTES.toString("base64"),
+				},
+			],
+		});
+	});
+
+	test("a match blocks and opens a review case without suspension", async () => {
+		mockService(() =>
+			verdict("block", {
+				verdict: "match",
+				category: "csam",
+				matchType: "near",
+				signals: [{ source: "hash:test", verdict: "match" }],
+			}),
+		);
+		const scan = start(settings(), undefined, "output")!;
+		expect(scan.blocking).toBe(true);
+		expect(await scan.outcome).toMatchObject({
+			action: "blocked",
+			flagged: true,
+		});
+		await waitForPendingWork(10_000);
+		const cases = await db.query.childSafetyReviewCase.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(cases).toHaveLength(1);
+		const hits = await db.query.childSafetyReviewHit.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(hits[0]).toMatchObject({
+			source: "video_safety_output",
+			trigger: "video_csam_match",
+		});
+		const organization = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(organization?.status ?? null).not.toBe("suspended");
+	});
+
+	test("an unknown verdict is no all-clear", async () => {
+		mockService(() =>
+			Response.json({
+				decision: "allow",
+				videos: [{ index: 0, verdict: "unknown" }],
+				incomplete: true,
+			}),
+		);
+		expect(
+			(await start(settings({ failMode: "closed" }))!.outcome).action,
+		).toBe("failed_closed");
+	});
+
+	test("a video over the byte cap fails the scan", async () => {
+		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
+		const outcome = await start(settings({ failMode: "closed" }), [
+			{
+				index: 0,
+				load: async (maxBytes) =>
+					await Promise.resolve({
+						bytes: Buffer.alloc(maxBytes + 1),
+						mimeType: "video/mp4",
+					}),
+			},
+		])!.outcome;
+		expect(outcome.action).toBe("failed_closed");
+		expect(calls).toHaveLength(0);
+	});
+
+	test("refuses to read more than the cap", async () => {
+		await expect(
+			loadVideoBytes(
+				{ index: 0, url: VIDEO_URL },
+				4,
+				AbortSignal.timeout(1000),
+			),
+		).rejects.toThrow("too large");
+	});
+
+	test("lists base64 video file parts of a chat request", () => {
+		const messages: BaseMessage[] = [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "what happens here?" },
+					{ type: "file", file: { file_data: VIDEO_URL } },
+					{
+						type: "file",
+						file: { file_data: "data:application/pdf;base64,AAAA" },
+					},
+					{ type: "file", file: { file_id: "file-123" } },
+				],
+			},
+		];
+		expect(listRequestVideos(messages)).toEqual([{ index: 0, url: VIDEO_URL }]);
+	});
+});
