@@ -595,6 +595,30 @@ export function getMockWebhookDeliveries(name?: string): MockWebhookDelivery[] {
 /** Refusal text the mock returns for TRIGGER_REFUSAL. */
 export const MOCK_REFUSAL = "I'm sorry, but I can't help with that request.";
 
+/** Text the mock sends beside the refusal for TRIGGER_MIXED_*. */
+export const MOCK_MIXED_TEXT = "Here is what I can share.";
+
+type MockMessagePart =
+	| { type: "refusal"; refusal: string }
+	| { type: "output_text"; text: string; annotations: unknown[] };
+
+// Responses API message parts for a refusal trigger, in the model's order.
+function mockRefusalParts(userMessage: string): MockMessagePart[] | null {
+	const refusal: MockMessagePart = { type: "refusal", refusal: MOCK_REFUSAL };
+	const text: MockMessagePart = {
+		type: "output_text",
+		text: MOCK_MIXED_TEXT,
+		annotations: [],
+	};
+	if (userMessage.includes("TRIGGER_MIXED_REFUSAL_FIRST")) {
+		return [refusal, text];
+	}
+	if (userMessage.includes("TRIGGER_MIXED_TEXT_FIRST")) {
+		return [text, refusal];
+	}
+	return userMessage.includes("TRIGGER_REFUSAL") ? [refusal] : null;
+}
+
 // Splits the refusal into two deltas so tests see it reassembled.
 function splitMockRefusal(): [string, string] {
 	const middle = Math.floor(MOCK_REFUSAL.length / 2);
@@ -704,7 +728,7 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 		"TRIGGER_RESPONSES_DONE_BEFORE_COMPLETED",
 	);
 	const assistantContent = `Hello! I received your message: "${userMessage}". This is a mock response from the test server.`;
-	const shouldRefuse = userMessage.includes("TRIGGER_REFUSAL");
+	const refusalParts = mockRefusalParts(userMessage);
 
 	if (body.stream === true) {
 		return streamSSE(c, async (stream) => {
@@ -731,8 +755,40 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 			});
 
 			// A model refusal streams as refusal deltas, never output_text.
-			if (shouldRefuse) {
-				const [first, second] = splitMockRefusal();
+			if (refusalParts) {
+				const partEvents = refusalParts.flatMap(
+					(part, contentIndex): Array<Record<string, unknown>> => {
+						const at = {
+							item_id: "msg_123",
+							output_index: 0,
+							content_index: contentIndex,
+						};
+						if (part.type === "output_text") {
+							return [
+								{
+									type: "response.content_part.added",
+									...at,
+									part: { ...part, text: "" },
+								},
+								{ type: "response.output_text.delta", ...at, delta: part.text },
+								{ type: "response.output_text.done", ...at, text: part.text },
+								{ type: "response.content_part.done", ...at, part },
+							];
+						}
+						const [first, second] = splitMockRefusal();
+						return [
+							{
+								type: "response.content_part.added",
+								...at,
+								part: { type: "refusal", refusal: "" },
+							},
+							{ type: "response.refusal.delta", ...at, delta: first },
+							{ type: "response.refusal.delta", ...at, delta: second },
+							{ type: "response.refusal.done", ...at, refusal: part.refusal },
+							{ type: "response.content_part.done", ...at, part },
+						];
+					},
+				);
 				const refusalEvents = [
 					{
 						type: "response.output_item.added",
@@ -745,41 +801,7 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 							status: "in_progress",
 						},
 					},
-					{
-						type: "response.content_part.added",
-						item_id: "msg_123",
-						output_index: 0,
-						content_index: 0,
-						part: { type: "refusal", refusal: "" },
-					},
-					{
-						type: "response.refusal.delta",
-						item_id: "msg_123",
-						output_index: 0,
-						content_index: 0,
-						delta: first,
-					},
-					{
-						type: "response.refusal.delta",
-						item_id: "msg_123",
-						output_index: 0,
-						content_index: 0,
-						delta: second,
-					},
-					{
-						type: "response.refusal.done",
-						item_id: "msg_123",
-						output_index: 0,
-						content_index: 0,
-						refusal: MOCK_REFUSAL,
-					},
-					{
-						type: "response.content_part.done",
-						item_id: "msg_123",
-						output_index: 0,
-						content_index: 0,
-						part: { type: "refusal", refusal: MOCK_REFUSAL },
-					},
+					...partEvents,
 					{
 						type: "response.output_item.done",
 						output_index: 0,
@@ -787,7 +809,7 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 							type: "message",
 							id: "msg_123",
 							role: "assistant",
-							content: [{ type: "refusal", refusal: MOCK_REFUSAL }],
+							content: refusalParts,
 							status: "completed",
 						},
 					},
@@ -948,13 +970,11 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 			{
 				type: "message",
 				role: "assistant",
-				content: [
-					shouldRefuse
-						? { type: "refusal", refusal: MOCK_REFUSAL }
-						: {
-								type: "output_text",
-								text: assistantContent,
-							},
+				content: refusalParts ?? [
+					{
+						type: "output_text",
+						text: assistantContent,
+					},
 				],
 			},
 		],

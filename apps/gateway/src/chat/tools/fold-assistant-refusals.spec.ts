@@ -15,14 +15,26 @@ describe("foldAssistantRefusals", () => {
 		]);
 	});
 
-	it("keeps existing content and drops the refusal field", () => {
+	it("keeps both text and refusal and drops the refusal field", () => {
 		expect(
 			foldAssistantRefusals([
-				{ role: "assistant", content: "Answer", refusal: "ignored" },
+				{ role: "assistant", content: "Answer", refusal: "No." },
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "Part" }],
+					refusal: "No.",
+				},
 				{ role: "assistant", content: "Other", refusal: null },
 			]),
 		).toEqual([
-			{ role: "assistant", content: "Answer" },
+			{ role: "assistant", content: "Answer\n\nNo." },
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: "Part" },
+					{ type: "text", text: "No." },
+				],
+			},
 			{ role: "assistant", content: "Other" },
 		]);
 	});

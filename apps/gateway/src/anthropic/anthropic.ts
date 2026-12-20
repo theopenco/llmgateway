@@ -2469,14 +2469,20 @@ anthropic.openapi(messages, async (c) => {
 	const responseRefusal = openaiResponse.choices?.[0]?.message?.refusal;
 	const refused =
 		typeof responseRefusal === "string" && responseRefusal.trim() !== "";
+	// Anthropic has no refusal block; the refusal is the turn's text, in the
+	// model's order.
+	const refusalFirst =
+		openaiResponse.choices?.[0]?.message?.refusal_before_content === true;
+	if (refused && refusalFirst) {
+		content.push({ type: "text", text: responseRefusal });
+	}
 	if (openaiResponse.choices?.[0]?.message?.content) {
 		content.push({
 			type: "text",
 			text: openaiResponse.choices[0].message.content,
 		});
 	}
-	if (refused) {
-		// Anthropic has no refusal block; the refusal is the turn's text.
+	if (refused && !refusalFirst) {
 		content.push({ type: "text", text: responseRefusal });
 	}
 

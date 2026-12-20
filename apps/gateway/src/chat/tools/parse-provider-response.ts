@@ -135,6 +135,8 @@ export function parseProviderResponse(
 	let content = null;
 	// A model refusal (`message.refusal`), kept apart from `content`.
 	let refusal: string | null = null;
+	// The first refusal part came before the first text part.
+	let refusalBeforeContent = false;
 	let reasoningContent = null;
 	let reasoningDetails: ReasoningDetail[] | null = null;
 	let messagePhase: string | null = null;
@@ -1281,6 +1283,8 @@ export function parseProviderResponse(
 				// (how many calls precede each message), so the original
 				// interleaving can be reconstructed item-for-item.
 				const refusalParts: string[] = [];
+				let textSeen = false;
+				let refusalFirst = false;
 				for (const item of json.output) {
 					if (item?.type === "message" && Array.isArray(item.content)) {
 						for (const part of item.content) {
@@ -1288,13 +1292,17 @@ export function parseProviderResponse(
 								part?.type === "refusal" &&
 								typeof part.refusal === "string"
 							) {
+								refusalFirst ||= !textSeen && part.refusal !== "";
 								refusalParts.push(part.refusal);
+							} else if (typeof part?.text === "string" && part.text !== "") {
+								textSeen = true;
 							}
 						}
 					}
 				}
 				if (refusalParts.join("").length > 0) {
 					refusal = refusalParts.join("");
+					refusalBeforeContent = refusalFirst && textSeen;
 				}
 
 				let functionCallsSeen = 0;
@@ -1739,6 +1747,7 @@ export function parseProviderResponse(
 	return {
 		content,
 		refusal,
+		refusalBeforeContent,
 		reasoningContent,
 		reasoningDetails,
 		messagePhase,

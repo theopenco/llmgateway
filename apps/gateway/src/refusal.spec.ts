@@ -8,7 +8,10 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
-import { MOCK_REFUSAL } from "./test-utils/mock-openai-server.js";
+import {
+	MOCK_MIXED_TEXT,
+	MOCK_REFUSAL,
+} from "./test-utils/mock-openai-server.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
 // gpt-5.5 is served over the Responses API, gpt-4o-mini over chat completions.
@@ -377,5 +380,138 @@ describe("model refusals", () => {
 		);
 		expect(JSON.stringify(assistant?.content)).toContain(MOCK_REFUSAL);
 		expect(assistant).not.toHaveProperty("refusal");
+	});
+
+	// The Responses API orders a message's parts; both modes keep that order.
+	describe.each([
+		["TRIGGER_MIXED_REFUSAL_FIRST", ["refusal", "output_text"]],
+		["TRIGGER_MIXED_TEXT_FIRST", ["output_text", "refusal"]],
+	] as const)("%s", (trigger, order) => {
+		const texts = order.map((type) =>
+			type === "refusal" ? MOCK_REFUSAL : MOCK_MIXED_TEXT,
+		);
+		const prompt = () => `${trigger} ${randomUUID()}`;
+		const messageParts = (output: any[]) =>
+			output
+				.filter((item) => item.type === "message")
+				.flatMap((item) => item.content)
+				.map((part: any) => part.type);
+
+		test.each([false, true])(
+			"/v1/responses keeps the order (stream: %s)",
+			async (stream) => {
+				const res = await post("/v1/responses", {
+					model: "openai/gpt-5.5",
+					stream,
+					input: prompt(),
+				});
+				expect(res.status).toBe(200);
+				const response = stream
+					? (await readSse(res)).find(
+							(e) => e.data?.type === "response.completed",
+						)?.data.response
+					: await res.json();
+				expect(messageParts(response.output)).toEqual(order);
+				const logs = await waitForLogs(1);
+				expect(logs[0].content).toContain(`${MOCK_MIXED_TEXT}\n\n`);
+			},
+		);
+
+		test.each([false, true])(
+			"/v1/messages keeps the order (stream: %s)",
+			async (stream) => {
+				const res = await post("/v1/messages", {
+					model: "openai/gpt-5.5",
+					max_tokens: 256,
+					stream,
+					messages: [{ role: "user", content: prompt() }],
+				});
+				expect(res.status).toBe(200);
+				const text = stream
+					? (await readSse(res))
+							.filter(
+								(e) =>
+									e.data?.type === "content_block_delta" &&
+									e.data.delta?.type === "text_delta",
+							)
+							.map((e) => e.data.delta.text)
+							.join("")
+					: (await res.json()).content
+							.map((block: { text: string }) => block.text)
+							.join("");
+				expect(text.indexOf(texts[0])).toBeLessThan(text.indexOf(texts[1]));
+				expect(text.indexOf(texts[0])).toBeGreaterThanOrEqual(0);
+			},
+		);
+	});
+
+	test("a tool-call-only answer logs null content", async () => {
+		const originalFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const url =
+					typeof input === "string"
+						? input
+						: input instanceof URL
+							? input.toString()
+							: input.url;
+				if (!url.startsWith(harness.mockServerUrl)) {
+					return await originalFetch(input as RequestInfo | URL, init);
+				}
+				return new Response(
+					JSON.stringify({
+						id: "chatcmpl-tool",
+						object: "chat.completion",
+						created: Math.floor(Date.now() / 1000),
+						model: "gpt-4o-mini",
+						choices: [
+							{
+								index: 0,
+								message: {
+									role: "assistant",
+									content: null,
+									tool_calls: [
+										{
+											id: "call_1",
+											type: "function",
+											function: { name: "get_weather", arguments: "{}" },
+										},
+									],
+								},
+								finish_reason: "tool_calls",
+							},
+						],
+						usage: {
+							prompt_tokens: 10,
+							completion_tokens: 5,
+							total_tokens: 15,
+						},
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+		try {
+			const res = await post("/v1/chat/completions", {
+				model: "openai/gpt-4o-mini",
+				messages: [{ role: "user", content: `Weather? ${randomUUID()}` }],
+				tools: [
+					{
+						type: "function",
+						function: {
+							name: "get_weather",
+							parameters: { type: "object", properties: {} },
+						},
+					},
+				],
+			});
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(json.choices[0].message.tool_calls).toHaveLength(1);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+		const logs = await waitForLogs(1);
+		expect(logs[0].content).toBeNull();
 	});
 });

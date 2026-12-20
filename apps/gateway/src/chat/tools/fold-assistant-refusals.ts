@@ -25,12 +25,20 @@ export function foldAssistantRefusals<T extends RefusalMessage>(
 				: Array.isArray(rest.content) && rest.content.length > 0;
 		if (
 			rest.role !== "assistant" ||
-			hasContent ||
 			typeof refusal !== "string" ||
 			refusal.trim() === ""
 		) {
 			return rest as T;
 		}
-		return { ...rest, content: refusal } as T;
+		if (!hasContent) {
+			return { ...rest, content: refusal } as T;
+		}
+		// Text and a refusal: keep both, as /v1/responses input does.
+		return {
+			...rest,
+			content: Array.isArray(rest.content)
+				? [...rest.content, { type: "text", text: refusal }]
+				: `${rest.content as string}\n\n${refusal}`,
+		} as T;
 	});
 }

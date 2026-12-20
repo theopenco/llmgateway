@@ -44,6 +44,7 @@ interface ChatCompletionsResponse {
 				preceding_tool_calls?: number;
 			}>;
 			refusal?: string | null;
+			refusal_before_content?: boolean;
 			annotations?: Array<Record<string, unknown>>;
 		};
 		finish_reason?: string | null;
@@ -513,6 +514,7 @@ export function convertChatResponseToResponses(
 	});
 
 	// Interleave messages and function calls back into their original order.
+	const messagesStart = output.length;
 	let nextMessage = 0;
 	const emitMessagesUpTo = (callsEmitted: number) => {
 		while (
@@ -547,13 +549,24 @@ export function convertChatResponseToResponses(
 	// A model refusal arrives as `refusal` instead of `content`; surface it as
 	// the Responses API `refusal` content part rather than an empty output.
 	if (typeof message?.refusal === "string" && message.refusal.trim() !== "") {
-		output.push({
+		const refusalItem: ResponsesApiOutput = {
 			type: "message",
 			id: `msg_${shortid(24)}`,
 			role: "assistant",
 			content: [{ type: "refusal", refusal: message.refusal }],
 			status: "completed",
-		});
+		};
+		// A refusal the model sent ahead of its text goes before the text.
+		const firstMessage = message.refusal_before_content
+			? output.findIndex(
+					(item, index) => index >= messagesStart && item.type === "message",
+				)
+			: -1;
+		if (firstMessage === -1) {
+			output.push(refusalItem);
+		} else {
+			output.splice(firstMessage, 0, refusalItem);
+		}
 	}
 
 	for (const image of message?.images ?? []) {

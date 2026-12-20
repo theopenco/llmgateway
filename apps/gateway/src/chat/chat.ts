@@ -9621,10 +9621,7 @@ chat.openapi(completions, async (c) => {
 					timeToFirstToken: null, // Not applicable for cached response
 					timeToFirstReasoningToken: null, // Not applicable for cached response
 					responseSize: estimatedCachedSize,
-					content:
-						cachedContent !== null || cachedRefusal !== null
-							? withRefusal(cachedContent, cachedRefusal)
-							: null,
+					content: withRefusal(cachedContent, cachedRefusal),
 					reasoningContent: cachedReasoningContent ?? null,
 					finishReason: cachedResponse.choices?.[0]?.finish_reason ?? null,
 					// Non-streaming responses are cached in OpenAI format, so the
@@ -17698,6 +17695,14 @@ chat.openapi(completions, async (c) => {
 	) {
 		transformedResponse.choices[0].message.content_before_tool_calls = true;
 	}
+	// Mark a refusal the model sent ahead of its text, so the Responses and
+	// Messages layers keep that order.
+	if (
+		parsedResponse.refusalBeforeContent &&
+		transformedResponse.choices?.[0]?.message
+	) {
+		transformedResponse.choices[0].message.refusal_before_content = true;
+	}
 	// Surface separate phased assistant message items (e.g. commentary and
 	// final_answer) so the Responses layer can rebuild every original item.
 	if (
@@ -17824,7 +17829,7 @@ chat.openapi(completions, async (c) => {
 	const logContent =
 		base64Images.length > 0
 			? base64Images.map((img) => img.image_url.url).join("\n")
-			: withRefusal(content, refusal);
+			: withRefusal(content, refusal) || null;
 
 	await pinSuccessfulFallback({
 		failedProviders: failedProviderIds,
