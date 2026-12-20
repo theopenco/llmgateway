@@ -33,6 +33,7 @@ const pilot = z.object({
 	baseUrl: z.url({ protocol: /^https$/ }),
 	checkpoint: z.string().min(1).max(200),
 	commitment: digest,
+	verifierImage: z.string().regex(/^sha256:[a-f0-9]{64}$/),
 });
 type Pilot = z.infer<typeof pilot>;
 
@@ -187,6 +188,7 @@ export async function scheduleInferencePilot(directory: string) {
 			const gateway = createAirsideGatewayFetch({
 				runId: id,
 				providerKeyId: key.id,
+				proofMappingId: config.mappingId,
 				pricing,
 				target,
 			});
@@ -200,7 +202,7 @@ export async function scheduleInferencePilot(directory: string) {
 				}
 			};
 			return await checkBatch({
-				dir,
+				verifierImage: config.verifierImage,
 				prompts,
 				stops,
 				baseUrl,

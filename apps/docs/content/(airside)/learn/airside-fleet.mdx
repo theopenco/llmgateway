@@ -86,8 +86,9 @@ API capabilities separately. No proof row means no recent check to show.
 | Checking / Inconclusive | Evidence is pending or too limited to judge.                             |
 | Timed out / Unavailable | The proof missed its deadline or the check could not run.                |
 
-Only completed groups for the same reference count toward the total, including
-those without a usable proof. A result applies to marked test requests, not
+Only completed groups for the same reference count toward the total. If the
+worker stops without recording an outcome, the group becomes **Unavailable**
+after 70 minutes and stays out of that total. A result applies to marked test requests, not
 customer traffic. It cannot certify exact weights or quantization and does not
 change routing. Enrollment requires a compatible provider endpoint and an
 independently trusted reference. [Read about the pilot](https://llmgateway.io/blog/flashprove-inference-verification).

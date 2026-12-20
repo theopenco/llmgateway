@@ -404,7 +404,9 @@ export default function FleetPage() {
 						model.latestVerification?.status === "running",
 				)
 					? 1_000
-					: query.state.data?.models.some((model) => model.inferenceProof)
+					: query.state.data?.models.some(
+								(model) => model.status === "active" && !model.pausedAt,
+						  )
 						? 60_000
 						: false,
 		},

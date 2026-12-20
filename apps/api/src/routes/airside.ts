@@ -756,12 +756,7 @@ function summarizeInferenceProofs(
 	proofs: (typeof tables.providerInferenceProof.$inferSelect)[] = [],
 ) {
 	const cutoff = Date.now() - 4_200_000;
-	const groupsInWindow = proofs.map((proof) =>
-		proof.status === "pending" && proof.createdAt.getTime() < cutoff
-			? { ...proof, status: "expired" as const }
-			: proof,
-	);
-	const latest = groupsInWindow[0];
+	const latest = proofs[0];
 	if (!latest) {
 		return null;
 	}
@@ -773,14 +768,18 @@ function summarizeInferenceProofs(
 		createdAt,
 		proofLatencyMs,
 	} = latest;
-	const groups = groupsInWindow.filter(
+	const groups = proofs.filter(
 		(p) =>
 			p.commitment === commitment &&
 			p.checkpoint === checkpoint &&
-			p.status !== "pending",
+			p.status !== "pending" &&
+			p.completedAt !== null,
 	);
 	return {
-		status,
+		status:
+			status === "pending" && createdAt.getTime() < cutoff
+				? ("unavailable" as const)
+				: status,
 		checkpoint,
 		commitment,
 		probeCount,

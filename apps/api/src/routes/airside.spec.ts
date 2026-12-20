@@ -2118,6 +2118,7 @@ describe("airside provider portal", () => {
 					checkpoint: "fixture@v1",
 					commitment: (i === 2 ? "b" : "a").repeat(64),
 					createdAt: new Date(time - [0, 1000, 2000, 90_000_000][i]),
+					completedAt: new Date(time),
 					status,
 					probeCount: 31,
 					verdict: "only for the operator",
@@ -2138,6 +2139,23 @@ describe("airside provider portal", () => {
 			probeCount: 31,
 		});
 		expect(models[0].inferenceProof).not.toHaveProperty("verdict");
+		await db
+			.update(tables.providerInferenceProof)
+			.set({
+				status: "pending",
+				completedAt: null,
+				createdAt: new Date(time - 5_000_000),
+			})
+			.where(eq(tables.providerInferenceProof.draftModelId, draft.id));
+		const interrupted = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await interrupted.json()).models[0].inferenceProof).toMatchObject({
+			status: "unavailable",
+			passed: 0,
+			total: 0,
+		});
 	});
 
 	it("scopes company resources to members", async () => {

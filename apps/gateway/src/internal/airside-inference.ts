@@ -61,7 +61,7 @@ import {
 	isEuResidentUpstreamRequest,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { db, shortid } from "@llmgateway/db";
+import { db, shortid, and, eq, gt, isNull, or, tables } from "@llmgateway/db";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
 	estimateTokensFromText,
@@ -96,6 +96,7 @@ const tierPeakSchema = z.object({
 const payloadSchema = z.object({
 	runId: z.string().min(1).max(200),
 	providerKeyId: z.string().min(1).optional(),
+	proofMappingId: z.string().min(1).optional(),
 	target: z
 		.object({
 			providerId: z.string().min(1),
@@ -356,6 +357,52 @@ function upstreamFailureBody(signal: AbortSignal): string {
 
 export const airsideInference = new OpenAPIHono<ServerTypes>();
 
+async function activeProofTarget({
+	proofMappingId,
+	runId,
+	target,
+}: z.infer<typeof payloadSchema>) {
+	if (!proofMappingId) {
+		return false;
+	}
+	const {
+		providerInferenceProof: proof,
+		providerDraftModel: listing,
+		modelProviderMapping: mapping,
+	} = tables;
+	const [live] = await db
+		.select({ id: listing.id })
+		.from(proof)
+		.innerJoin(listing, eq(proof.draftModelId, listing.id))
+		.innerJoin(
+			mapping,
+			and(
+				eq(mapping.id, proofMappingId),
+				eq(mapping.providerId, listing.providerId),
+				eq(mapping.modelId, listing.modelName),
+				eq(mapping.externalId, listing.externalId),
+			),
+		)
+		.where(
+			and(
+				eq(proof.id, runId),
+				eq(proof.status, "pending"),
+				eq(listing.status, "active"),
+				isNull(listing.pausedAt),
+				eq(listing.providerId, target.providerId),
+				eq(listing.modelName, target.modelName),
+				eq(listing.externalId, target.externalId),
+				eq(mapping.source, "airside"),
+				eq(mapping.status, "active"),
+				isNull(mapping.region),
+				or(
+					isNull(mapping.deactivatedAt),
+					gt(mapping.deactivatedAt, new Date()),
+				),
+			),
+		);
+	return !!live;
+}
 async function handleAirsideInference(c: Context<ServerTypes>) {
 	const startedAt = Date.now();
 	const token = extractApiToken(c);
@@ -672,6 +719,18 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		);
 		signal.throwIfAborted();
 		const headers = new Headers(payload.headers);
+		if (headers.get("x-llmgateway-prove") === "1") {
+			if (
+				!/^[a-f0-9]{64}$/.test(headers.get("x-llmgateway-proof-seed") ?? "") ||
+				!(await activeProofTarget(payload))
+			) {
+				return Response.json(
+					{ error: { message: "Inactive proof target" } },
+					{ status: 409 },
+				);
+			}
+			signal.throwIfAborted();
+		}
 		for (const name of [
 			"host",
 			"connection",
@@ -759,10 +818,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		}
 		await recordResult();
 		const proof =
-			response.ok &&
-			!failed &&
-			payload.headers["x-llmgateway-prove"] === "1" &&
-			/^[a-f0-9]{64}$/.test(payload.headers["x-llmgateway-proof-seed"] ?? "")
+			response.ok && !failed && payload.headers["x-llmgateway-prove"] === "1"
 				? Array.from(response.headers).find(
 						([name, id]) =>
 							/^x-[a-z0-9-]+-proof-id$/.test(name) &&

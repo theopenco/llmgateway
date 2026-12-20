@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,7 +25,7 @@ const completion = z.object({
 	]),
 });
 interface Batch {
-	dir: string;
+	verifierImage: string;
 	externalId: string;
 	baseUrl: string;
 	pins: {
@@ -72,33 +72,45 @@ export function verifierStatus(
 }
 
 async function runVerifier(
-	dir: string,
+	image: string,
 	work: string,
 	signal: AbortSignal,
 ): Promise<Verdict> {
-	const batch = join(work, "batch");
-	await cp(join(dir, "keep"), join(batch, "keep"), { recursive: true });
 	return await new Promise((resolve) => {
 		execFile(
-			"python3",
+			"docker",
 			[
-				"-I",
-				join(dir, "FlashProve/check.py"),
-				join(dir, "vk"),
-				join(work, "pins"),
-				batch,
-				"--requests",
-				join(work, "requests"),
-				"--text",
-				join(dir, "text"),
-				"--kept",
-				"--listed",
-				"--seconds",
-				"120",
+				"run",
+				"--rm",
+				"--pull=never",
+				"--network=none",
+				"--read-only",
+				"--cap-drop=ALL",
+				"--security-opt=no-new-privileges",
+				"--user=65534:65534",
+				"--pids-limit=256",
+				"--cpus=4",
+				"--memory=8g",
+				"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=3g,uid=65534,gid=65534,mode=0700",
+				"--env=HOME=/tmp",
+				"--workdir=/tmp",
+				"--mount",
+				"type=bind,src=" + work + ",dst=/input,readonly",
+				"--entrypoint=/usr/bin/timeout",
+				image,
+				"--kill-after=5s",
+				"240s",
+				"/bin/sh",
+				"-ec",
+				"umask 077; cp /input/pins /input/requests .; cp -R /input/batch .; cp -R /opt/keep batch/keep; exec python3 -I /opt/FlashProve/check.py /opt/vk pins batch --requests requests --text /opt/text --kept --listed --seconds 120",
 			],
 			{
 				cwd: work,
-				env: { PATH: process.env.PATH, HOME: process.env.HOME },
+				env: {
+					PATH: process.env.PATH,
+					HOME: process.env.HOME,
+					DOCKER_HOST: process.env.DOCKER_HOST,
+				},
 				timeout: 300000,
 				signal,
 				maxBuffer: 1024 * 1024,
@@ -268,9 +280,10 @@ export async function checkBatch(
 	if (!bundle || proofLatencyMs >= HOUR) {
 		return { status: "expired", proofLatencyMs: null };
 	}
-	const work = await mkdtemp(join(tmpdir(), "airside-proof-"));
+	const root = await mkdtemp(join(tmpdir(), "airside-proof-"));
+	const work = join(root, "input");
 	try {
-		await mkdir(join(work, "batch"));
+		await mkdir(join(work, "batch"), { recursive: true });
 		await writeFile(join(work, "pins"), JSON.stringify(options.pins));
 		await writeFile(join(work, "requests"), requests.join("\n") + "\n");
 		for (const name of ["proof", "receipts", "layout"] as const) {
@@ -282,8 +295,11 @@ export async function checkBatch(
 				);
 			}
 		}
-		return { ...(await verify(options.dir, work, signal)), proofLatencyMs };
+		return {
+			...(await verify(options.verifierImage, work, signal)),
+			proofLatencyMs,
+		};
 	} finally {
-		await rm(work, { recursive: true, force: true });
+		await rm(root, { recursive: true, force: true });
 	}
 }

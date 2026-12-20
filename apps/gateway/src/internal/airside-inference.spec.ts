@@ -145,14 +145,81 @@ describe("signed exact Airside inference", () => {
 			"x-llmgateway-prove": "1",
 			"x-llmgateway-proof-seed": "a".repeat(64),
 		};
-		const result = await request(
-			sealAirsideInference({ ...payload, headers }, operatorToken),
-		);
-		expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(
-			"a".repeat(64),
-		);
-		expect(result.headers.get("x-llmgateway-proof-id")).toBe("batch_2");
-		expect(result.headers.has("x-private")).toBe(false);
+		const [company] = await db
+			.insert(tables.providerCompany)
+			.values({ name: "Pilot fixture" })
+			.returning();
+		const [draft] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: payload.target.providerId,
+				modelName: payload.target.modelName,
+				externalId: payload.target.externalId,
+				status: "active",
+			})
+			.returning();
+		await db.insert(tables.providerInferenceProof).values({
+			id: payload.runId,
+			draftModelId: draft.id,
+			checkpoint: "fixture",
+			commitment: "a".repeat(64),
+			probeCount: 31,
+		});
+		await db
+			.update(tables.providerKey)
+			.set({ status: "active" })
+			.where(eq(tables.providerKey.id, payload.providerKeyId!));
+		await db
+			.insert(tables.provider)
+			.values({
+				id: payload.target.providerId,
+				name: "Test provider",
+				description: "Test provider",
+			})
+			.onConflictDoNothing();
+		await db.insert(tables.model).values({
+			id: payload.target.modelName,
+			name: "Proof fixture",
+			family: "test",
+		});
+		try {
+			const [mapping] = await db
+				.insert(tables.modelProviderMapping)
+				.values({
+					providerId: payload.target.providerId,
+					modelId: payload.target.modelName,
+					externalId: payload.target.externalId,
+					source: "airside",
+				})
+				.returning();
+			const probe = () =>
+				request(
+					sealAirsideInference(
+						{ ...payload, headers, proofMappingId: mapping.id },
+						operatorToken,
+					),
+				);
+			const result = await probe();
+			expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(
+				"a".repeat(64),
+			);
+			expect(result.headers.get("x-llmgateway-proof-id")).toBe("batch_2");
+			expect(result.headers.has("x-private")).toBe(false);
+			await db
+				.update(tables.providerDraftModel)
+				.set({ pausedAt: new Date() })
+				.where(eq(tables.providerDraftModel.id, draft.id));
+			expect((await probe()).status).toBe(409);
+			expect(upstream).toHaveLength(2);
+		} finally {
+			await db
+				.delete(tables.providerCompany)
+				.where(eq(tables.providerCompany.id, company.id));
+			await db
+				.delete(tables.model)
+				.where(eq(tables.model.id, payload.target.modelName));
+		}
 	});
 
 	test("logs and bills the operator project with exact pending target and credential, no cache", async () => {

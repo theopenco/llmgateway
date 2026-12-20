@@ -238,6 +238,7 @@ describe("Airside inference proof window", () => {
 			providerId: mapping.providerId,
 			baseUrl: "https://provider.example.com",
 			checkpoint: "fixture@v1",
+			verifierImage: "sha256:" + "f".repeat(64),
 			commitment: "a".repeat(64),
 			start: now.toISOString().slice(0, 10),
 		};

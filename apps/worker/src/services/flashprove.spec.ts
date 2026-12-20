@@ -25,7 +25,7 @@ const options = {
 		safeguards: "e".repeat(64),
 		vouched: "nobody",
 	},
-	dir: "/trusted",
+	verifierImage: "sha256:" + "f".repeat(64),
 	token: "fixture",
 	prompts,
 	stops: [2],

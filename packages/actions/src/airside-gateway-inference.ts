@@ -45,6 +45,7 @@ export interface AirsideInferencePricing extends Pick<
 export interface AirsideGatewayFetchOptions {
 	runId: string;
 	providerKeyId?: string;
+	proofMappingId?: string;
 	target: ProviderModelVerificationTarget;
 	pricing: AirsideInferencePricing;
 	incomingHeaders?: HeadersInit;
@@ -201,6 +202,7 @@ export function createAirsideGatewayFetch(
 					target: options.target,
 					pricing: options.pricing,
 					responseFormat: options.responseFormat,
+					proofMappingId: options.proofMappingId,
 					endpoint: String(input),
 					headers: Object.fromEntries(new Headers(init.headers)),
 					body: init.body,
