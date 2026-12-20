@@ -531,7 +531,7 @@ const SEEDANCE_2_MAX_REFERENCE_IMAGES = 9;
 const DEFAULT_MAX_REFERENCE_IMAGES = 3;
 const ALIBABA_WAN3_MAX_REFERENCE_IMAGES = 10;
 const META_MAX_REFERENCE_IMAGES = 20;
-// Seedance 2.5 takes 30 reference images and 10 videos and 10 audio clips.
+// Seedance 2.5 and 2.6 take 30 reference images, 10 videos and 10 audio clips.
 // Per-provider checks enforce lower limits.
 const MAX_REFERENCE_IMAGES = 30;
 const MAX_REFERENCE_MEDIA = 10;
@@ -693,7 +693,7 @@ const createVideoRequestSchema = z
 		image: videoImageInputSchema.optional(),
 		reference_images: videoReferenceImagesSchema.optional().openapi({
 			description:
-				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 accepts up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
+				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 and 2.6 accept up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
 			example: [
 				{
 					image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
@@ -702,7 +702,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_videos: videoReferenceVideosSchema.optional().openapi({
 			description:
-				"Reference videos (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x (up to 10 on Seedance 2.5, 5 on 2.5 Flash, 3 on the 2.0 series) and Gemini Omni (up to 3) and can be combined with reference_images.",
+				"Reference videos (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash, 3 on the 2.0 series) and Gemini Omni (up to 3) and can be combined with reference_images.",
 			example: [
 				{
 					video_url: "https://example.com/reference-motion.mp4",
@@ -717,7 +717,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_audios: videoReferenceAudiosSchema.optional().openapi({
 			description:
-				"Reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models (up to 10 on Seedance 2.5, 5 on 2.5 Flash, 3 on the 2.0 series, which also need a reference image or video), where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
+				"Reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash, 3 on the 2.0 series, which also need a reference image or video), where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
 			example: [
 				{
 					audio_url: "https://example.com/reference-track.mp3",
@@ -1582,10 +1582,11 @@ function isBytedanceSeedance2Model(externalId: string): boolean {
 	);
 }
 
-// Seedance 2.5 series: only ratio "adaptive" with a first frame, more
-// references, and reference audio without an image or video.
+// Seedance 2.6 and the 2.5 series: only ratio "adaptive" with a first frame,
+// more references, and reference audio without an image or video.
 function isBytedanceSeedance25Model(externalId: string): boolean {
 	return (
+		externalId === "dreamina-seedance-2-6-261215" ||
 		externalId === "dreamina-seedance-2-5-260628" ||
 		externalId === "dreamina-seedance-2-5-flash-261115"
 	);
@@ -1593,7 +1594,10 @@ function isBytedanceSeedance25Model(externalId: string): boolean {
 
 // BytePlus caps reference videos and audio clips separately per model.
 function getSeedanceMaxReferenceMedia(externalId: string): number {
-	if (externalId === "dreamina-seedance-2-5-260628") {
+	if (
+		externalId === "dreamina-seedance-2-6-261215" ||
+		externalId === "dreamina-seedance-2-5-260628"
+	) {
 		return 10;
 	}
 	if (externalId === "dreamina-seedance-2-5-flash-261115") {
@@ -1836,7 +1840,7 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
+					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6)",
 				);
 			}
 		} else if (isAtlasCloudVideoProvider(provider.providerId)) {
@@ -1936,7 +1940,7 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
+					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6)",
 				);
 				return reasons;
 			}
@@ -5072,8 +5076,8 @@ async function createBytedanceVideoJob(
 		});
 	}
 
-	// The 2.0 series crops a first frame to the requested ratio. Seedance 2.5
-	// and 2.5 Flash reject every ratio but "adaptive" with a first frame and
+	// The 2.0 series crops a first frame to the requested ratio. Seedance 2.6,
+	// 2.5 and 2.5 Flash reject every ratio but "adaptive" with a first frame and
 	// follow the frame's shape, so the job records the frame's ratio and size.
 	const followsFirstFrame =
 		processedFirstFrame !== null &&

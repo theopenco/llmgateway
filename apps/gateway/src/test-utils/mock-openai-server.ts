@@ -2995,10 +2995,12 @@ mockOpenAIServer.post("/contents/generations/tasks", async (c) => {
 		return c.json(statusTrigger.errorResponse);
 	}
 
-	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5 first frame.
+	// ModelArk rejects any ratio but "adaptive" with a Seedance 2.5/2.6 first
+	// frame.
 	if (
 		typeof body.model === "string" &&
-		body.model.startsWith("dreamina-seedance-2-5") &&
+		(body.model.startsWith("dreamina-seedance-2-5") ||
+			body.model.startsWith("dreamina-seedance-2-6")) &&
 		body.ratio !== "adaptive" &&
 		content.some(
 			(entry: unknown) =>
