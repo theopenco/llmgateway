@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
@@ -25,11 +27,14 @@ import {
 	db,
 	eq,
 	inArray,
+	isEmailSuppressed,
 	or,
 	sql,
 	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+import { mailboxDomains, mailboxKey } from "@llmgateway/shared/email-address";
 
 /**
  * Send guard: checks run before any outreach or CRM email to a known contact,
@@ -42,20 +47,65 @@ const DEFAULT_RECENT_CONTACT_DAYS = 3;
 // Timestamps from Gmail and Postgres differ in precision.
 const CLOCK_SLACK_MS = 1000;
 const GMAIL_THREADS_CHECKED = 10;
+const DRAFT_TOKEN_TTL_MS = 14 * DAY_MS;
 
 export const SEND_BLOCKED_PREFIX = "Send blocked:";
 
 /** Request fields every guarded send route accepts. */
 export const sendGuardFields = {
-	// When the newest message the draft was written against was sent or
-	// received. Without it, the draft counts as based on our latest email.
-	basedOnAt: z.string().datetime({ offset: true }).optional(),
+	// Issued by the server when the compose view loaded (issueDraftToken), so
+	// the draft's time cannot be moved forward past newer mail. Without it,
+	// the draft counts as based on our latest email.
+	draftToken: z.string().max(200).optional(),
 	// Sends despite the guard; the reason is logged and noted on the account.
 	override: z.object({ reason: z.string().trim().min(3).max(500) }).optional(),
 };
 
 export interface SendGuardOverride {
 	reason: string;
+}
+
+function draftSignature(scope: string, issuedAt: number): Buffer {
+	return createHmac("sha256", getApiKeyHashSecret())
+		.update(`outreach-draft:${scope}:${issuedAt}`)
+		.digest();
+}
+
+/** A signed timestamp for a compose view, bound to what it shows (`scope`). */
+export function issueDraftToken(scope: string, now: Date = new Date()): string {
+	const issuedAt = now.getTime();
+	return `${issuedAt}.${draftSignature(scope, issuedAt).toString("base64url")}`;
+}
+
+/** When the draft was started, from a token issued for one of `scopes`. */
+export function draftedAtFromToken(
+	token: string | undefined,
+	scopes: string[],
+	now: Date = new Date(),
+): Date | null {
+	if (!token) {
+		return null;
+	}
+	const [rawIssuedAt, signature] = token.split(".");
+	const issuedAt = Number(rawIssuedAt);
+	const given = Buffer.from(signature ?? "", "base64url");
+	const valid =
+		Number.isSafeInteger(issuedAt) &&
+		issuedAt <= now.getTime() + CLOCK_SLACK_MS &&
+		now.getTime() - issuedAt <= DRAFT_TOKEN_TTL_MS &&
+		scopes.some((scope) => {
+			const expected = draftSignature(scope, issuedAt);
+			return (
+				given.length === expected.length && timingSafeEqual(given, expected)
+			);
+		});
+	if (!valid) {
+		throw new HTTPException(400, {
+			message:
+				"This draft is too old or was not opened for this recipient. Reload and redraft.",
+		});
+	}
+	return new Date(issuedAt);
 }
 
 /** Days after any email to a contact before the next one may go out. */
@@ -95,48 +145,28 @@ export function outreachAccountFromEntry(
 	};
 }
 
-/**
- * The CRM account an address belongs to when sales already knows the company,
- * including accounts that dropped out of the active book (a lost deal, a
- * lapsed contract): sales has a history with those too.
- */
-export async function resolveOutreachAccount(
-	email: string,
-	hintId?: string | null,
-	now: Date = new Date(),
-	loadedBook?: CrmBook,
+export type CrmBook = Awaited<ReturnType<typeof loadCrmBook>>;
+
+type EmailColumn =
+	| typeof tables.crmContact.email
+	| typeof tables.crmActivity.contactEmail
+	| typeof tables.growthProspect.contactEmail;
+
+const emailDomain = (column: EmailColumn) =>
+	sql`split_part(lower(${column}), '@', 2)`;
+
+async function accountFromId(
+	id: string,
+	book: CrmBook,
+	now: Date,
 ): Promise<OutreachAccount | null> {
-	const normalized = email.trim().toLowerCase();
-	const book = loadedBook ?? (await loadCrmBook(now));
-	const bookId =
-		hintId && book.has(hintId)
-			? hintId
-			: await resolveAccountIdForEmail(normalized, book);
-	if (bookId) {
-		const entry = book.get(bookId)!;
-		const account = outreachAccountFromEntry(
-			entry,
-			await loadAccountPeople(entry),
-			now,
-		);
-		return {
-			...account,
-			emails: [...new Set([normalized, ...account.emails])],
-		};
+	const entry = book.get(id);
+	if (entry) {
+		return outreachAccountFromEntry(entry, await loadAccountPeople(entry), now);
 	}
-	const contact = await db.query.crmContact.findFirst({
-		where: { email: normalized },
-		columns: { accountId: true },
+	const row: CrmAccountRow | undefined = await db.query.crmAccount.findFirst({
+		where: { id },
 	});
-	let row: CrmAccountRow | undefined;
-	for (const id of [hintId, contact?.accountId, corporateDomain(normalized)]) {
-		if (id) {
-			row = await db.query.crmAccount.findFirst({ where: { id } });
-			if (row) {
-				break;
-			}
-		}
-	}
 	if (!row) {
 		return null;
 	}
@@ -148,14 +178,64 @@ export async function resolveOutreachAccount(
 		id: row.id,
 		name: row.displayName ?? row.id,
 		stage: row.stage,
-		emails: [
-			...new Set([normalized, ...contacts.map((c) => c.email.toLowerCase())]),
-		],
+		emails: contacts.map((c) => c.email.toLowerCase()),
 		domain: domainOfKey(row.id),
 	};
 }
 
-export type CrmBook = Awaited<ReturnType<typeof loadCrmBook>>;
+/**
+ * Every CRM account an address belongs to: the hinted account (a prospect's
+ * promoted account), the account the address resolves to, accounts with the
+ * same mailbox as a contact (`jane+x@` is `jane@`), and accounts that dropped
+ * out of the active book (a lost deal, a lapsed contract).
+ */
+export async function resolveOutreachAccounts(
+	email: string,
+	hintId?: string | null,
+	now: Date = new Date(),
+	loadedBook?: CrmBook,
+): Promise<OutreachAccount[]> {
+	const address = email.trim().toLowerCase();
+	const key = mailboxKey(address);
+	const book = loadedBook ?? (await loadCrmBook(now));
+	const ids = new Set<string>();
+	if (hintId) {
+		ids.add(hintId);
+	}
+	for (const candidate of new Set([address, key])) {
+		const id = await resolveAccountIdForEmail(candidate, book);
+		if (id) {
+			ids.add(id);
+		}
+	}
+	const contacts = await db
+		.select({
+			accountId: tables.crmContact.accountId,
+			email: tables.crmContact.email,
+		})
+		.from(tables.crmContact)
+		.where(inArray(emailDomain(tables.crmContact.email), mailboxDomains(key)));
+	for (const contact of contacts) {
+		if (mailboxKey(contact.email) === key) {
+			ids.add(contact.accountId);
+		}
+	}
+	const domain = corporateDomain(address);
+	if (domain) {
+		ids.add(domain);
+	}
+	const accounts: OutreachAccount[] = [];
+	for (const id of ids) {
+		const account = await accountFromId(id, book, now);
+		if (account) {
+			accounts.push({
+				...account,
+				emails: [...new Set([address, ...account.emails])],
+			});
+		}
+	}
+	return accounts;
+}
 
 // Gmail search takes this many addresses per query (see gmailQueryFor).
 const ADDRESSES_PER_GMAIL_SEARCH = 25;
@@ -164,18 +244,22 @@ const THREADS_PER_RECIPIENT = 5;
 interface MailEvent {
 	at: Date;
 	direction: "in" | "out";
-	// The other party's addresses.
+	// Mailbox keys of the other party.
 	contacts: string[];
 	where: string;
 }
 
 async function loadMailEvents(
 	recipients: string[],
-	account: OutreachAccount | null,
+	accounts: OutreachAccount[],
 ): Promise<{ events: MailEvent[]; problems: string[] }> {
-	const addresses = [...new Set([...recipients, ...(account?.emails ?? [])])];
-	const contactEmail = sql`lower(${tables.growthProspect.contactEmail})`;
-	const activityEmail = sql`lower(${tables.crmActivity.contactEmail})`;
+	const recipientKeys = new Set(recipients.map(mailboxKey));
+	const keys = new Set([
+		...recipientKeys,
+		...accounts.flatMap((a) => a.emails.map(mailboxKey)),
+	]);
+	const domains = [...new Set([...keys].flatMap(mailboxDomains))];
+	const accountIds = accounts.map((a) => a.id);
 	const [touches, activities, integrations] = await Promise.all([
 		db
 			.select({
@@ -191,7 +275,7 @@ async function loadMailEvents(
 			.where(
 				and(
 					inArray(tables.growthTouch.kind, ["sent", "reply"]),
-					inArray(contactEmail, addresses),
+					inArray(emailDomain(tables.growthProspect.contactEmail), domains),
 				),
 			),
 		db
@@ -199,58 +283,79 @@ async function loadMailEvents(
 				at: tables.crmActivity.createdAt,
 				ref: tables.crmActivity.externalRef,
 				email: tables.crmActivity.contactEmail,
+				accountId: tables.crmActivity.accountId,
 			})
 			.from(tables.crmActivity)
 			.where(
 				and(
 					eq(tables.crmActivity.kind, "email"),
-					account
+					accountIds.length > 0
 						? or(
-								eq(tables.crmActivity.accountId, account.id),
-								inArray(activityEmail, recipients),
+								inArray(tables.crmActivity.accountId, accountIds),
+								inArray(emailDomain(tables.crmActivity.contactEmail), domains),
 							)
-						: inArray(activityEmail, recipients),
+						: inArray(emailDomain(tables.crmActivity.contactEmail), domains),
 				),
 			),
 		db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),
 	]);
-	const events: MailEvent[] = [
-		...touches.map((t): MailEvent => ({
-			at: t.at,
-			direction: t.kind === "reply" ? "in" : "out",
-			contacts: t.email ? [t.email.toLowerCase()] : [],
-			where: "Growth outreach",
-		})),
-		...activities.map((a): MailEvent => ({
-			at: a.at,
-			direction: a.ref?.startsWith(GMAIL_INBOUND_REF) ? "in" : "out",
-			contacts: a.email ? [a.email.toLowerCase()] : [],
-			where: "the CRM feed",
-		})),
-	];
+	const events: MailEvent[] = [];
+	for (const t of touches) {
+		const contact = t.email ? mailboxKey(t.email) : null;
+		if (contact && keys.has(contact)) {
+			events.push({
+				at: t.at,
+				direction: t.kind === "reply" ? "in" : "out",
+				contacts: [contact],
+				where: "Growth outreach",
+			});
+		}
+	}
+	for (const a of activities) {
+		const contact = a.email ? mailboxKey(a.email) : null;
+		if (
+			accountIds.includes(a.accountId) ||
+			(contact !== null && recipientKeys.has(contact))
+		) {
+			events.push({
+				at: a.at,
+				direction: a.ref?.startsWith(GMAIL_INBOUND_REF) ? "in" : "out",
+				contacts: contact ? [contact] : [],
+				where: "the CRM feed",
+			});
+		}
+	}
 	const problems: string[] = [];
 	const mailboxes = new Set(
 		integrations.map((row) => row.accountEmail.toLowerCase()),
+	);
+	const others = [...new Set(accounts.flatMap((a) => a.emails))].filter(
+		(email) => !recipientKeys.has(mailboxKey(email)),
 	);
 	await Promise.all(
 		integrations.map(async (row) => {
 			try {
 				const seen = new Set<string>();
-				// Each recipient alone, so their latest threads are never crowded
-				// out; then the rest of the account and its domain.
+				// Each recipient alone (with its mailbox key), so its latest threads
+				// are never crowded out; then the rest of the accounts and domains.
 				const searches: [string[], string | null, number][] = recipients.map(
-					(email) => [[email], null, THREADS_PER_RECIPIENT],
+					(email) => [
+						[...new Set([email, mailboxKey(email)])],
+						null,
+						THREADS_PER_RECIPIENT,
+					],
 				);
-				const rest = addresses.filter((email) => !recipients.includes(email));
-				for (let i = 0; i < rest.length; i += ADDRESSES_PER_GMAIL_SEARCH) {
+				for (let i = 0; i < others.length; i += ADDRESSES_PER_GMAIL_SEARCH) {
 					searches.push([
-						rest.slice(i, i + ADDRESSES_PER_GMAIL_SEARCH),
+						others.slice(i, i + ADDRESSES_PER_GMAIL_SEARCH),
 						null,
 						GMAIL_THREADS_CHECKED,
 					]);
 				}
-				if (account?.domain) {
-					searches.push([[], account.domain, GMAIL_THREADS_CHECKED]);
+				for (const domain of new Set(accounts.map((a) => a.domain))) {
+					if (domain) {
+						searches.push([[], domain, GMAIL_THREADS_CHECKED]);
+					}
 				}
 				const found = await Promise.all(
 					searches.map(([emails, domain, max]) =>
@@ -264,17 +369,18 @@ async function loadMailEvents(
 					seen.add(thread.threadId);
 					const outbound =
 						!!thread.lastFrom && isOwnAddress(thread.lastFrom.email, mailboxes);
+					// A reply counts for its sender only; our email for everyone on
+					// the thread.
+					const contacts =
+						outbound || !thread.lastFrom
+							? thread.participants
+									.map((p) => p.email)
+									.filter((email) => !isOwnAddress(email, mailboxes))
+							: [thread.lastFrom.email];
 					events.push({
 						at: new Date(thread.lastAt),
 						direction: outbound ? "out" : "in",
-						// A reply counts for its sender only; our email for everyone
-						// on the thread.
-						contacts:
-							outbound || !thread.lastFrom
-								? thread.participants
-										.map((p) => p.email)
-										.filter((email) => !isOwnAddress(email, mailboxes))
-								: [thread.lastFrom.email],
+						contacts: contacts.map(mailboxKey),
 						where: row.accountEmail,
 					});
 				}
@@ -302,9 +408,9 @@ function newest(events: MailEvent[]): MailEvent | undefined {
 	);
 }
 
-function who(event: MailEvent, recipients: string[]): string {
+function who(event: MailEvent, recipientKeys: string[]): string {
 	return (
-		event.contacts.find((c) => recipients.includes(c)) ??
+		event.contacts.find((c) => recipientKeys.includes(c)) ??
 		event.contacts[0] ??
 		"this account"
 	);
@@ -316,32 +422,74 @@ export type SendPurpose = "outreach" | "reply" | "transactional";
 
 export interface SendGuardInput {
 	recipients: string[];
-	account: OutreachAccount | null;
+	accounts: OutreachAccount[];
 	purpose: SendPurpose;
-	basedOnAt?: string;
+	// When the draft was started (see draftedAtFromToken).
+	draftedAt?: Date | null;
 	now?: Date;
 }
 
-/** Why a send must not go out; empty when it may. */
+/** Growth prospects with the same mailbox as an address, in any campaign. */
+export async function growthProspectsFor(
+	email: string,
+): Promise<{ id: string; name: string; status: string }[]> {
+	const key = mailboxKey(email);
+	const rows = await db
+		.select({
+			id: tables.growthProspect.id,
+			name: tables.growthProspect.name,
+			status: tables.growthProspect.status,
+			email: tables.growthProspect.contactEmail,
+		})
+		.from(tables.growthProspect)
+		.where(
+			inArray(
+				emailDomain(tables.growthProspect.contactEmail),
+				mailboxDomains(key),
+			),
+		);
+	return rows.filter((r) => !!r.email && mailboxKey(r.email) === key);
+}
+
+export interface SendGuardResult {
+	// Never sent, override or not: the recipient opted out.
+	hard: string[];
+	// Sent only with an override.
+	soft: string[];
+}
+
+/** Why a send must not go out; both lists empty when it may. */
 export async function sendGuardBlocks(
 	input: SendGuardInput,
-): Promise<string[]> {
+): Promise<SendGuardResult> {
 	const now = input.now ?? new Date();
 	const recipients = input.recipients.map((e) => e.trim().toLowerCase());
-	const { account } = input;
-	const blocks: string[] = [];
-	if (account?.stage === "lost") {
-		blocks.push(`${account.name} is marked lost in the CRM.`);
-	} else if (account?.stage === "customer" && input.purpose === "outreach") {
-		blocks.push(
-			`${account.name} is already a customer; answer them in their existing thread.`,
-		);
+	const recipientKeys = recipients.map(mailboxKey);
+	const { accounts } = input;
+	const hard: string[] = [];
+	if (input.purpose === "outreach") {
+		for (const recipient of recipients) {
+			if (await isEmailSuppressed(recipient, "marketing")) {
+				hard.push(`${recipient} unsubscribed from marketing email.`);
+			}
+		}
 	}
-	const { events, problems } = await loadMailEvents(recipients, account);
-	blocks.push(...problems);
-	const basis = input.basedOnAt
-		? new Date(input.basedOnAt)
-		: (newest(events.filter((e) => e.direction === "out"))?.at ?? null);
+	const soft: string[] = [];
+	for (const account of accounts) {
+		if (account.stage === "lost") {
+			soft.push(`${account.name} is marked lost in the CRM.`);
+		} else if (account.stage === "customer" && input.purpose === "outreach") {
+			soft.push(
+				`${account.name} is already a customer; answer them in their existing thread.`,
+			);
+		}
+	}
+	const { events, problems } = await loadMailEvents(recipients, accounts);
+	soft.push(...problems);
+	const basis =
+		input.draftedAt ??
+		newest(events.filter((e) => e.direction === "out"))?.at ??
+		null;
 	const later = newest(
 		events.filter((e) =>
 			basis
@@ -351,33 +499,45 @@ export async function sendGuardBlocks(
 	);
 	if (later) {
 		const when = later.at.toISOString();
-		blocks.push(
+		soft.push(
 			later.direction === "in"
-				? `${who(later, recipients)} wrote on ${when} (${later.where}), after the message this draft is based on. Read it and redraft.`
-				: `${who(later, recipients)} was emailed on ${when} (${later.where}), after the message this draft is based on. Read it and redraft.`,
+				? `${who(later, recipientKeys)} wrote on ${when} (${later.where}), after this draft was started. Read it and redraft.`
+				: `${who(later, recipientKeys)} was emailed on ${when} (${later.where}), after this draft was started. Read it and redraft.`,
 		);
 	}
 	const days = recentContactDays();
 	const windowMs = days * DAY_MS;
-	for (const recipient of days > 0 ? recipients : []) {
-		const last = newest(events.filter((e) => e.contacts.includes(recipient)));
+	const recent = (e: MailEvent | undefined): e is MailEvent =>
+		days > 0 &&
+		!!e &&
+		e.direction === "out" &&
+		e !== later &&
+		now.getTime() - e.at.getTime() < windowMs;
+	const reported = new Set<MailEvent>();
+	for (const [i, key] of recipientKeys.entries()) {
+		const last = newest(events.filter((e) => e.contacts.includes(key)));
 		// A contact who answered our last email may get a reply right away.
-		if (
-			last?.direction === "out" &&
-			last !== later &&
-			now.getTime() - last.at.getTime() < windowMs
-		) {
-			blocks.push(
-				`${recipient} was emailed on ${last.at.toISOString()} (${last.where}); wait ${days} days between emails.`,
+		if (recent(last)) {
+			reported.add(last);
+			soft.push(
+				`${recipients[i]} was emailed on ${last.at.toISOString()} (${last.where}); wait ${days} days between emails.`,
 			);
 		}
 	}
-	return blocks;
+	// Anyone at the company counts: two colleagues of one lead are not two
+	// separate first touches.
+	const lastAtAccount = accounts.length > 0 ? newest(events) : undefined;
+	if (recent(lastAtAccount) && !reported.has(lastAtAccount)) {
+		soft.push(
+			`${who(lastAtAccount, recipientKeys)} at ${accounts.map((a) => a.name).join(", ")} was emailed on ${lastAtAccount.at.toISOString()} (${lastAtAccount.where}); wait ${days} days between emails to one company.`,
+		);
+	}
+	return { hard, soft };
 }
 
 /**
- * Throws a 409 naming every reason a send is blocked. An override lets it
- * through and is logged, and noted on the CRM account when there is one.
+ * Throws a 409 naming every reason a send is blocked. An override lets the
+ * soft ones through and is logged, and noted on each CRM account.
  */
 export async function enforceSendGuard(
 	input: SendGuardInput & {
@@ -386,25 +546,30 @@ export async function enforceSendGuard(
 		channel: string;
 	},
 ): Promise<void> {
-	const blocks = await sendGuardBlocks(input);
-	if (blocks.length === 0) {
+	const { hard, soft } = await sendGuardBlocks(input);
+	if (hard.length > 0) {
+		throw new HTTPException(409, {
+			message: `${SEND_BLOCKED_PREFIX} ${[...hard, ...soft].join(" ")} An unsubscribe cannot be overridden.`,
+		});
+	}
+	if (soft.length === 0) {
 		return;
 	}
 	if (!input.override) {
 		throw new HTTPException(409, {
-			message: `${SEND_BLOCKED_PREFIX} ${blocks.join(" ")} Send anyway only with an override and a reason.`,
+			message: `${SEND_BLOCKED_PREFIX} ${soft.join(" ")} Send anyway only with an override and a reason.`,
 		});
 	}
-	const { account, override, actorEmail, channel, recipients } = input;
+	const { accounts, override, actorEmail, channel, recipients } = input;
 	logger.warn("Outreach send guard overridden", {
 		channel,
 		actorEmail,
 		recipients,
-		accountId: account?.id ?? null,
-		blocks,
+		accountIds: accounts.map((a) => a.id),
+		blocks: soft,
 		reason: override.reason,
 	});
-	if (account) {
+	for (const account of accounts) {
 		await db
 			.insert(tables.crmAccount)
 			.values({ id: account.id })
@@ -413,9 +578,33 @@ export async function enforceSendGuard(
 			accountId: account.id,
 			kind: "note",
 			subject: "Send guard overridden",
-			body: `${actorEmail ?? "An admin"} overrode the send guard for an email to ${recipients.join(", ")} (${channel}).\n\nBlocked because:\n${blocks.map((b) => `- ${b}`).join("\n")}\n\nReason: ${override.reason}`,
+			body: `${actorEmail ?? "An admin"} overrode the send guard for an email to ${recipients.join(", ")} (${channel}).\n\nBlocked because:\n${soft.map((b) => `- ${b}`).join("\n")}\n\nReason: ${override.reason}`,
 			contactEmail: recipients[0]?.toLowerCase() ?? null,
 			authorEmail: actorEmail,
 		});
 	}
+}
+
+/**
+ * Runs a send with every recipient mailbox and account locked, so two sends
+ * to one contact cannot both pass the guard before either is recorded. The
+ * locks are transaction advisory locks, held until `send` settles.
+ */
+export async function withOutreachLock<T>(
+	recipients: string[],
+	accountIds: string[],
+	send: () => Promise<T>,
+): Promise<T> {
+	const keys = [
+		...new Set([
+			...recipients.map((r) => `outreach-contact:${mailboxKey(r)}`),
+			...accountIds.map((id) => `outreach-account:${id}`),
+		]),
+	].sort();
+	return await db.transaction(async (tx) => {
+		for (const key of keys) {
+			await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
+		}
+		return await send();
+	});
 }

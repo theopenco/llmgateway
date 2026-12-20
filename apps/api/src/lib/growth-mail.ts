@@ -73,6 +73,26 @@ export function outreachFooter(unsubscribeUrl: string): string {
 	return `\n\n--\nNot the right person or not interested? Reply and I will not follow up, or unsubscribe here: ${unsubscribeUrl}\nLLM Gateway, ${POSTAL_ADDRESS}`;
 }
 
+/**
+ * The opt-out every outreach email carries, whichever route sends it: a
+ * footer with the unsubscribe link and postal address, and the matching
+ * List-Unsubscribe headers. Unsubscribing fills the marketing suppression
+ * list that every outreach route checks.
+ */
+export function outreachOptOut(to: string): {
+	footer: string;
+	headers: Record<string, string>;
+} {
+	const token = signUnsubscribeToken({
+		email: to,
+		category: OUTREACH_EMAIL_CATEGORY,
+	});
+	return {
+		footer: outreachFooter(buildUnsubscribeUrl(token)),
+		headers: buildUnsubscribeHeaders(token),
+	};
+}
+
 export interface OutreachSend {
 	to: string;
 	subject: string;
@@ -135,11 +155,8 @@ export async function sendOutreachEmail(
 			400,
 		);
 	}
-	const token = signUnsubscribeToken({
-		email: send.to,
-		category: OUTREACH_EMAIL_CATEGORY,
-	});
-	const text = `${send.text.trimEnd()}${outreachFooter(buildUnsubscribeUrl(token))}`;
+	const optOut = outreachOptOut(send.to);
+	const text = `${send.text.trimEnd()}${optOut.footer}`;
 	if (config.mode === "dry_run") {
 		logger.info("Outreach email recorded without sending (dry run)", {
 			prospectId: send.prospectId,
@@ -155,7 +172,7 @@ export async function sendOutreachEmail(
 				replyTo: config.replyTo ?? send.replyTo,
 				subject: send.subject,
 				text,
-				headers: buildUnsubscribeHeaders(token),
+				headers: optOut.headers,
 				tags: [
 					{ name: "source", value: "growth" },
 					{ name: "prospect", value: send.prospectId },

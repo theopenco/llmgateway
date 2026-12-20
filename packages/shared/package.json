@@ -150,6 +150,11 @@
 			"import": "./dist/provider-issue-alerts.js",
 			"default": "./dist/provider-issue-alerts.js"
 		},
+		"./email-address": {
+			"types": "./dist/email-address.d.ts",
+			"import": "./dist/email-address.js",
+			"default": "./dist/email-address.js"
+		},
 		"./email-unsubscribe": {
 			"types": "./dist/email-unsubscribe.d.ts",
 			"import": "./dist/email-unsubscribe.js",

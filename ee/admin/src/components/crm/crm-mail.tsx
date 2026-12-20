@@ -114,16 +114,16 @@ function ComposeForm({
 	people,
 	mailboxes,
 	reply,
-	basedOnAt,
+	draftToken,
 	onDone,
 	onCancel,
 }: {
 	accountId: string;
 	people: Person[];
 	mailboxes: Mailbox[];
-	// Newest message the admin saw; the API refuses the send if mail arrived
-	// or went out after it.
-	basedOnAt?: string;
+	// From the view the draft was started in; the API refuses the send if
+	// mail arrived or went out after that.
+	draftToken?: string;
 	reply?: {
 		integrationId: string;
 		threadId: string;
@@ -132,7 +132,7 @@ function ComposeForm({
 		cc: string[];
 		inReplyTo: string;
 		references: string;
-		basedOnAt: string;
+		draftToken: string;
 	};
 	onDone: (threadId: string) => void;
 	onCancel?: () => void;
@@ -156,7 +156,7 @@ function ComposeForm({
 	const [blocked, setBlocked] = useState<string | null>(null);
 	// What the admin had seen when the draft was started; a refresh while
 	// drafting must not move it past mail the draft never answered.
-	const [draftBasedOn] = useState(reply?.basedOnAt ?? basedOnAt);
+	const [draftedIn] = useState(reply?.draftToken ?? draftToken);
 
 	if (!usable.length) {
 		return (
@@ -204,7 +204,7 @@ function ComposeForm({
 					threadId: reply?.threadId,
 					inReplyTo: reply?.inReplyTo || undefined,
 					references: reply?.references || undefined,
-					basedOnAt: draftBasedOn,
+					draftToken: draftedIn,
 					override: override ? { reason: override } : undefined,
 				},
 			},
@@ -462,7 +462,7 @@ function ThreadView({
 			{data?.messages.map((msg) => (
 				<MessageCard key={msg.id} message={msg} mailbox={data.mailbox} />
 			))}
-			{replying && last ? (
+			{replying && last && data ? (
 				<ComposeForm
 					accountId={accountId}
 					people={people}
@@ -477,7 +477,7 @@ function ThreadView({
 						cc: last.cc.filter(external).map((a) => a.email),
 						inReplyTo: last.messageId,
 						references: references ?? "",
-						basedOnAt: last.date,
+						draftToken: data.draftToken,
 					}}
 					onDone={() => setReplying(false)}
 					onCancel={() => setReplying(false)}
@@ -575,7 +575,7 @@ export function MailPanel({
 					accountId={accountId}
 					people={people}
 					mailboxes={data.mailboxes}
-					basedOnAt={data.threads[0]?.lastAt}
+					draftToken={data.draftToken}
 					onDone={() => setComposing(false)}
 					onCancel={() => setComposing(false)}
 				/>

@@ -119,7 +119,6 @@ function Composer({
 	const viaCrm = detail.sendsFrom === "crm";
 	const limitReached =
 		config?.mode === "live" &&
-		!viaCrm &&
 		config.sentToday >= config.dailyLimit &&
 		!detail.pendingSend;
 	const sendBlocker = !prospect.contactEmail
@@ -178,7 +177,12 @@ function Composer({
 		openNextAfterSend.current = next;
 		send.mutate({
 			params: { path: { id: prospect.id } },
-			body: { subject, body, step: prospect.sequenceStep + 1 },
+			body: {
+				subject,
+				body,
+				step: prospect.sequenceStep + 1,
+				draftToken: detail.draftToken,
+			},
 		});
 	};
 	// The send guard refused: it names why, and an admin may override.
@@ -304,6 +308,7 @@ function Composer({
 								subject,
 								body,
 								step: prospect.sequenceStep + 1,
+								draftToken: detail.draftToken,
 								override: { reason },
 							},
 						});
@@ -327,6 +332,7 @@ function Composer({
 									subject,
 									body,
 									step: prospect.sequenceStep + 1,
+									draftToken: detail.draftToken,
 									force: true,
 									override: overrideReason
 										? { reason: overrideReason }

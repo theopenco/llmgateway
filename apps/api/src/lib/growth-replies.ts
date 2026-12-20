@@ -111,6 +111,7 @@ interface ReplyMatch {
 export interface ReplySyncResult {
 	checked: number;
 	matched: number;
+	bounced: number;
 	errors: { mailbox: string; message: string }[];
 }
 
@@ -129,7 +130,7 @@ export async function syncGrowthReplies(
 		where: { provider: "gmail" },
 	});
 	if (integrations.length === 0) {
-		return { checked: 0, matched: 0, errors: [] };
+		return { checked: 0, matched: 0, bounced: 0, errors: [] };
 	}
 	const prospects = await db
 		.select()
@@ -149,7 +150,7 @@ export async function syncGrowthReplies(
 		)
 		.orderBy(desc(tables.growthProspect.lastContactedAt));
 	if (prospects.length === 0) {
-		return { checked: 0, matched: 0, errors: [] };
+		return { checked: 0, matched: 0, bounced: 0, errors: [] };
 	}
 	const byId = new Map(prospects.map((p) => [p.id, p]));
 	const byEmail = new Map<string, ProspectRow[]>();
@@ -180,7 +181,12 @@ export async function syncGrowthReplies(
 		mailbox: string,
 		by: ReplyMatch["by"],
 	) => {
-		if (new Date(message.date) <= prospect.lastContactedAt!) {
+		// An out-of-office or other auto-reply is not an answer; a bounce is
+		// recorded as one, but marks the prospect bounced.
+		if (
+			new Date(message.date) <= prospect.lastContactedAt! ||
+			(message.automatic && !message.bounce)
+		) {
 			return;
 		}
 		const current = matches.get(prospect.id);
@@ -232,11 +238,18 @@ export async function syncGrowthReplies(
 		}
 	}
 	let matched = 0;
+	let bounced = 0;
 	const book = matches.size > 0 ? await loadCrmBook() : null;
 	for (const match of matches.values()) {
 		// Skip a match the prospect no longer fits before any CRM write;
 		// recordReply checks again under the row lock.
 		if (!(await stillMatches(match))) {
+			continue;
+		}
+		if (match.message.bounce) {
+			if (await recordBounce(match)) {
+				bounced += 1;
+			}
 			continue;
 		}
 		// The CRM note first: it is idempotent, so a failure leaves the
@@ -257,7 +270,43 @@ export async function syncGrowthReplies(
 			matched += 1;
 		}
 	}
-	return { checked: prospects.length, matched, errors };
+	return { checked: prospects.length, matched, bounced, errors };
+}
+
+/** A delivery failure in a send's thread: the address does not work. */
+async function recordBounce(match: ReplyMatch): Promise<boolean> {
+	return await db.transaction(async (tx) => {
+		const [current] = await tx
+			.select()
+			.from(tables.growthProspect)
+			.where(eq(tables.growthProspect.id, match.prospect.id))
+			.for("update");
+		if (!fits(current, match)) {
+			return false;
+		}
+		const [touch] = await tx
+			.insert(tables.growthTouch)
+			.values({
+				prospectId: current.id,
+				kind: "status",
+				subject: `${current.status} → bounced`,
+				body: `Delivery failure from ${match.message.from?.email ?? "the mail server"} in ${match.mailbox}.`,
+				createdAt: new Date(match.message.date),
+				eventId: `gmail-reply:${current.id}:${match.message.id}`,
+				mailbox: match.mailbox,
+				threadId: match.message.threadId,
+			})
+			.onConflictDoNothing()
+			.returning({ id: tables.growthTouch.id });
+		if (!touch) {
+			return false;
+		}
+		await tx
+			.update(tables.growthProspect)
+			.set({ status: "bounced", nextFollowUpAt: null })
+			.where(eq(tables.growthProspect.id, current.id));
+		return true;
+	});
 }
 
 function fits(

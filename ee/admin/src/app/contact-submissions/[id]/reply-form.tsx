@@ -4,6 +4,10 @@ import { Loader2, Send, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
+import {
+	SendGuardOverride,
+	sendBlockedReason,
+} from "@/components/send-guard-override";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -17,6 +21,9 @@ interface ReplyFormProps {
 	country: string;
 	size: string;
 	message: string;
+	// Issued when this page loaded; the API refuses the reply if mail
+	// arrived or went out after that.
+	draftToken: string;
 }
 
 export function ReplyForm({
@@ -26,11 +33,13 @@ export function ReplyForm({
 	country,
 	size,
 	message,
+	draftToken,
 }: ReplyFormProps) {
 	const [subject, setSubject] = useState("");
 	const [body, setBody] = useState("");
 	const [context, setContext] = useState("");
 	const [sending, setSending] = useState(false);
+	const [blocked, setBlocked] = useState<string | null>(null);
 	const [generating, setGenerating] = useState(false);
 	const fetchClient = useFetchClient();
 
@@ -69,22 +78,33 @@ export function ReplyForm({
 		}
 	};
 
-	const handleSend = async () => {
+	const handleSend = async (override?: string) => {
 		if (!subject.trim() || !body.trim()) {
 			toast.error("Subject and body are required");
 			return;
 		}
 
 		setSending(true);
+		setBlocked(null);
 		try {
 			const { data, error } = await fetchClient.POST(
 				"/admin/contact-submissions/{id}/reply",
 				{
 					params: { path: { id: submissionId } },
-					body: { subject, body },
+					body: {
+						subject,
+						body,
+						draftToken,
+						override: override ? { reason: override } : undefined,
+					},
 				},
 			);
 
+			const reason = sendBlockedReason(error);
+			if (reason) {
+				setBlocked(reason);
+				return;
+			}
 			if (error) {
 				const msg =
 					typeof error === "object" && "message" in error
@@ -112,7 +132,8 @@ export function ReplyForm({
 		<div className="rounded-lg border border-border/60 bg-card p-6">
 			<h2 className="mb-4 text-lg font-medium">Reply to {name}</h2>
 			<p className="mb-4 text-sm text-muted-foreground">
-				Send a reply to {email} from contact@llmgateway.io
+				Send a reply to {email} from the shared CRM inbox; it is logged on the
+				lead&apos;s CRM account.
 			</p>
 
 			<div className="flex flex-col gap-4">
@@ -164,8 +185,16 @@ export function ReplyForm({
 					/>
 				</div>
 
+				{blocked ? (
+					<SendGuardOverride
+						reason={blocked}
+						pending={sending}
+						onOverride={(reason) => void handleSend(reason)}
+					/>
+				) : null}
+
 				<Button
-					onClick={handleSend}
+					onClick={() => void handleSend()}
 					disabled={sending || !subject.trim() || !body.trim()}
 				>
 					{sending ? (

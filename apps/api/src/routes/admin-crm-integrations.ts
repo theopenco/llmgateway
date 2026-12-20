@@ -21,10 +21,14 @@ import {
 import { canUseMailbox, logCrmMail } from "@/lib/crm-mail.js";
 import { isFreeMailDomain, loadAccountPeople, loadCrmBook } from "@/lib/crm.js";
 import {
+	draftedAtFromToken,
 	enforceSendGuard,
+	issueDraftToken,
+	type OutreachAccount,
 	outreachAccountFromEntry,
-	resolveOutreachAccount,
+	resolveOutreachAccounts,
 	sendGuardFields,
+	withOutreachLock,
 } from "@/lib/outreach-guard.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -38,6 +42,7 @@ import {
 	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { mailboxKey } from "@llmgateway/shared/email-address";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -380,6 +385,8 @@ const listAccountMail = createRoute({
 						.object({
 							threads: z.array(threadSummarySchema),
 							mailboxes: z.array(mailboxSchema),
+							// Marks when this view loaded; pass it back on send.
+							draftToken: z.string(),
 							errors: z.array(
 								z.object({ mailbox: z.string(), message: z.string() }),
 							),
@@ -422,6 +429,7 @@ adminCrmIntegrations.openapi(listAccountMail, async (c) => {
 		.sort((a, b) => b.lastAt.localeCompare(a.lastAt));
 	return c.json({
 		threads,
+		draftToken: issueDraftToken(`crm:${id}`),
 		mailboxes: integrations.map((row) => ({
 			id: row.id,
 			email: row.accountEmail,
@@ -456,7 +464,12 @@ const getThread = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ mailbox: z.string(), messages: z.array(messageSchema) })
+						.object({
+							mailbox: z.string(),
+							messages: z.array(messageSchema),
+							// Marks when this thread loaded; pass it back on reply.
+							draftToken: z.string(),
+						})
 						.openapi({}),
 				},
 			},
@@ -474,7 +487,11 @@ adminCrmIntegrations.openapi(getThread, async (c) => {
 		throw new HTTPException(404, { message: "Mailbox not found" });
 	}
 	const messages = await getGmailThread(row, threadId);
-	return c.json({ mailbox: row.accountEmail, messages });
+	return c.json({
+		mailbox: row.accountEmail,
+		messages,
+		draftToken: issueDraftToken(`crm-thread:${integrationId}:${threadId}`),
+	});
 });
 
 const activitySchema = z.object({
@@ -558,54 +575,83 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	const to = body.to.map(named);
 	const cc = (body.cc ?? []).map(named);
 	const recipients = [...to, ...cc].map((a) => a.email);
+	const account = outreachAccountFromEntry(entry, people);
+	const known = new Set(people.map((p) => mailboxKey(p.email)));
+	// A reply must be in a thread with this account's people, or any thread id
+	// would turn new outreach into a "reply".
+	if (body.threadId) {
+		const messages = await getGmailThread(row, body.threadId);
+		const ofAccount = (email: string) =>
+			known.has(mailboxKey(email)) ||
+			(!!account.domain && email.toLowerCase().endsWith(`@${account.domain}`));
+		const inThread = messages.some((m) =>
+			[m.from, ...m.to, ...m.cc].some((a) => !!a && ofAccount(a.email)),
+		);
+		if (!inThread) {
+			throw new HTTPException(409, {
+				message: `This thread is not with ${account.name}. Reply from the account the thread belongs to, or start a new email.`,
+			});
+		}
+	}
 	const guard = {
 		purpose: body.threadId ? ("reply" as const) : ("outreach" as const),
-		basedOnAt: body.basedOnAt,
+		draftedAt: draftedAtFromToken(body.draftToken, [
+			`crm:${entry.id}`,
+			...(body.threadId ? [`crm-thread:${row.id}:${body.threadId}`] : []),
+		]),
 		override: body.override,
 		actorEmail: user.email,
 		channel: `CRM mail from ${row.accountEmail}`,
 	};
-	await enforceSendGuard({
-		...guard,
-		recipients,
-		account: outreachAccountFromEntry(entry, people),
-	});
-	// Recipients from other CRM accounts get those accounts' checks too.
-	const known = new Set(people.map((p) => p.email));
-	const others = recipients.filter((email) => !known.has(email));
+	// Recipients from other CRM accounts get those accounts' checks too, as a
+	// new conversation: they are new to this account's thread.
+	const others = recipients.filter((email) => !known.has(mailboxKey(email)));
 	const book = others.length > 0 ? await loadCrmBook() : undefined;
+	const otherChecks: { email: string; accounts: OutreachAccount[] }[] = [];
 	for (const email of others) {
-		const other = await resolveOutreachAccount(email, null, new Date(), book);
-		if (other && other.id !== entry.id) {
-			// New to this account's thread, so treated as a new conversation.
-			await enforceSendGuard({
-				...guard,
-				purpose: "outreach",
-				recipients: [email],
-				account: other,
-			});
+		const accounts = (
+			await resolveOutreachAccounts(email, null, new Date(), book)
+		).filter((a) => a.id !== entry.id);
+		if (accounts.length > 0) {
+			otherChecks.push({ email, accounts });
 		}
 	}
-	const sent = await sendGmail(row, {
-		from: { email: row.accountEmail, name: row.displayName },
-		to,
-		cc,
-		subject: body.subject,
-		text: body.text,
-		threadId: body.threadId,
-		inReplyTo: body.inReplyTo,
-		references: body.references,
-	});
-	const activity = await logCrmMail({
-		accountId: entry.id,
-		mailbox: row.accountEmail,
-		messageId: sent.id,
-		to,
-		subject: body.subject,
-		text: body.text,
-		reply: !!body.threadId,
-		authorEmail: user.email,
-	});
+	const { sent, activity } = await withOutreachLock(
+		recipients,
+		[entry.id, ...otherChecks.flatMap((o) => o.accounts.map((a) => a.id))],
+		async () => {
+			await enforceSendGuard({ ...guard, recipients, accounts: [account] });
+			for (const other of otherChecks) {
+				await enforceSendGuard({
+					...guard,
+					purpose: "outreach",
+					recipients: [other.email],
+					accounts: other.accounts,
+				});
+			}
+			const sent = await sendGmail(row, {
+				from: { email: row.accountEmail, name: row.displayName },
+				to,
+				cc,
+				subject: body.subject,
+				text: body.text,
+				threadId: body.threadId,
+				inReplyTo: body.inReplyTo,
+				references: body.references,
+			});
+			const activity = await logCrmMail({
+				accountId: entry.id,
+				mailbox: row.accountEmail,
+				messageId: sent.id,
+				to,
+				subject: body.subject,
+				text: body.text,
+				reply: !!body.threadId,
+				authorEmail: user.email,
+			});
+			return { sent, activity };
+		},
+	);
 	return c.json({
 		threadId: sent.threadId,
 		messageId: sent.id,

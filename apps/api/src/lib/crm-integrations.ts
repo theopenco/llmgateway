@@ -526,7 +526,19 @@ export interface CrmMailThreadSummary {
 	unread: boolean;
 }
 
-const METADATA_HEADERS = ["Subject", "From", "To", "Cc", "Date", "Message-ID"];
+const METADATA_HEADERS = [
+	"Subject",
+	"From",
+	"To",
+	"Cc",
+	"Date",
+	"Message-ID",
+	"Auto-Submitted",
+	"X-Autoreply",
+	"X-Autorespond",
+	"Precedence",
+	"Content-Type",
+];
 
 /**
  * Gmail search for everything exchanged with an account: every known address
@@ -628,15 +640,36 @@ export interface CrmMailHeaders {
 	from: MailAddress | null;
 	subject: string;
 	date: string;
+	// A delivery failure report (mailer-daemon, postmaster, DSN).
+	bounce: boolean;
+	// Sent by a machine on the person's behalf: out-of-office, auto-reply.
+	automatic: boolean;
 }
 
+const BOUNCE_SENDERS = /^(mailer-daemon|postmaster|mail-daemon)@/i;
+const AUTO_REPLY_SUBJECT =
+	/^(auto(matic)?[ -]?(reply|response)|out of (the )?office|abwesenheit|autoreply|auto:)/i;
+
 function mailHeaders(message: GmailMessage): CrmMailHeaders {
+	const from = parseAddresses(header(message, "From"))[0] ?? null;
+	const subject = header(message, "Subject");
+	const autoSubmitted = header(message, "Auto-Submitted").trim().toLowerCase();
+	const precedence = header(message, "Precedence").trim().toLowerCase();
 	return {
 		id: message.id,
 		threadId: message.threadId,
-		from: parseAddresses(header(message, "From"))[0] ?? null,
-		subject: header(message, "Subject"),
+		from,
+		subject,
 		date: new Date(Number(message.internalDate ?? 0)).toISOString(),
+		bounce:
+			(!!from && BOUNCE_SENDERS.test(from.email)) ||
+			/report-type="?delivery-status/i.test(header(message, "Content-Type")),
+		automatic:
+			(autoSubmitted !== "" && autoSubmitted !== "no") ||
+			header(message, "X-Autoreply") !== "" ||
+			header(message, "X-Autorespond") !== "" ||
+			["auto_reply", "bulk", "junk", "list"].includes(precedence) ||
+			AUTO_REPLY_SUBJECT.test(subject),
 	};
 }
 
@@ -733,6 +766,8 @@ export interface OutgoingMail {
 	threadId?: string;
 	inReplyTo?: string;
 	references?: string;
+	// Extra headers, such as List-Unsubscribe on outreach.
+	headers?: Record<string, string>;
 }
 
 export function buildRawMessage(mail: OutgoingMail): string {
@@ -743,6 +778,9 @@ export function buildRawMessage(mail: OutgoingMail): string {
 		`Subject: ${encodeHeaderValue(mail.subject)}`,
 		...(mail.inReplyTo ? [`In-Reply-To: ${singleLine(mail.inReplyTo)}`] : []),
 		...(mail.references ? [`References: ${singleLine(mail.references)}`] : []),
+		...Object.entries(mail.headers ?? {}).map(
+			([name, value]) => `${singleLine(name)}: ${singleLine(value)}`,
+		),
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=UTF-8",
 		"Content-Transfer-Encoding: base64",

@@ -28,30 +28,41 @@ activity feed (`crm_activity.external_ref` keeps them idempotent).
 
 ## Send guard and outreach routing
 
-Every email to a known contact (CRM mail, Growth sends, admin `/send-email`)
-passes `apps/api/src/lib/outreach-guard.ts` first. It refuses with a 409
-(`Send blocked: …`) when:
+Every email to a known contact (CRM mail, Growth sends, contact-form replies,
+admin `/send-email`) passes `apps/api/src/lib/outreach-guard.ts` first, under
+a per-contact and per-account advisory lock so two sends cannot both pass. It
+refuses with a 409 (`Send blocked: …`) when:
 
-- the CRM account is `lost`, or a `customer` and the email starts a new thread;
+- any CRM account the address belongs to (a prospect's own account and the
+  one its address resolves to) is `lost`, or a `customer` and the email starts
+  a new thread;
 - the account has mail (in Gmail, the CRM feed or Growth touches) newer than
-  the `basedOnAt` the draft was written against; without `basedOnAt`, any
-  reply after our last email;
-- anyone emailed the contact in the last `OUTREACH_RECENT_CONTACT_DAYS`
-  (default 3), unless the contact answered since;
+  the draft: the compose view's server-signed `draftToken`, else our last
+  email;
+- the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) or
+  anyone at the company was emailed in the last
+  `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they answered since;
 - a connected mailbox could not be checked.
 
 `override: { reason }` sends anyway; it is logged and noted on the account.
+Outreach to an address on the marketing suppression list is refused even
+with an override.
 
 Growth outreach to a company already in the CRM goes out from a CRM mailbox
-(the shared one matching `GROWTH_REPLY_TO` by default), so Sent copies and
-threads stay in Gmail; Growth Resend only mails cold prospects.
-`/send-email` refuses marketing mail to CRM contacts outright.
+(the shared one matching `GROWTH_REPLY_TO` by default) with the same
+unsubscribe footer and `List-Unsubscribe` headers, and counts against
+`GROWTH_DAILY_SEND_LIMIT`; dry-run mode sends nothing on any route. Growth
+Resend only mails cold prospects. Contact-form replies go out from the shared
+inbox. `/send-email` refuses leads and Growth prospects in either category;
+only customers' account email goes through it. The bulk scripts in
+`packages/scripts` skip anyone sales is talking to.
 
 Outreach replies land in `GROWTH_REPLY_TO`. `POST /admin/growth/replies/sync`
 (run when the outreach page opens and before every Growth send) matches them
 to contacted prospects by sender or by the Gmail thread of a CRM send, marks
 the prospect replied, clears its follow-up and logs a `gmail-in:` activity on
-its CRM account, adding a cold prospect to the CRM as a lead.
+its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
+are skipped; a bounce marks the prospect bounced.
 
 ## Google Calendar and call briefings
 

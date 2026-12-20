@@ -1,9 +1,12 @@
 /* eslint-disable no-console */
+import { isEmailSuppressed } from "@llmgateway/db";
 import {
 	buildUnsubscribeHeaders,
 	renderFooterText,
 	signUnsubscribeToken,
 } from "@llmgateway/shared/email-unsubscribe";
+
+import { salesContactReason } from "./sales-contacts.js";
 
 import type { Resend } from "resend";
 
@@ -14,6 +17,47 @@ export interface MarketingEmail {
 	to: string;
 	subject: string;
 	text: string;
+}
+
+export interface BatchResult {
+	sent: number;
+	failed: number;
+	skipped: number;
+}
+
+/**
+ * Sends one email per recipient, skipping addresses that unsubscribed from
+ * marketing and addresses sales is talking to (see salesContactReason).
+ */
+export async function sendMarketingBatch(
+	resend: Resend,
+	emails: MarketingEmail[],
+	delayMs = 600,
+): Promise<BatchResult> {
+	const result: BatchResult = { sent: 0, failed: 0, skipped: 0 };
+	for (const email of emails) {
+		if (await isEmailSuppressed(email.to, "marketing")) {
+			result.skipped++;
+			console.log(`Skipped ${email.to}: unsubscribed from marketing`);
+			continue;
+		}
+		const reason = await salesContactReason(email.to);
+		if (reason) {
+			result.skipped++;
+			console.log(`Skipped ${email.to}: ${reason}`);
+			continue;
+		}
+		const sent = await sendMarketingEmail(resend, email);
+		if (sent.success) {
+			result.sent++;
+			console.log(`Sent to ${email.to}:`, sent.id);
+		} else {
+			result.failed++;
+			console.error(`Failed to send to ${email.to}:`, sent.error);
+		}
+		await sleep(delayMs);
+	}
+	return result;
 }
 
 export async function sleep(ms: number) {

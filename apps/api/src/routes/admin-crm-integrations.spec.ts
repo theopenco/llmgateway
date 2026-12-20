@@ -439,6 +439,23 @@ describe("CRM integrations", () => {
 			if (u.pathname.endsWith("/users/me/threads")) {
 				return Response.json({ threads: [] });
 			}
+			// The reply's thread, which must be with the account.
+			if (u.pathname.endsWith("/users/me/threads/t1")) {
+				return Response.json({
+					id: "t1",
+					messages: [
+						gmailMessage({
+							id: "m1",
+							threadId: "t1",
+							from: "Jane Doe <jane@acme-corp.com>",
+							to: "contact@llmgateway.io",
+							subject: "Pricing",
+							date: Date.now() - 3_600_000,
+							text: "When can we talk?",
+						}),
+					],
+				});
+			}
 			return undefined;
 		});
 		const forbidden = await call(
