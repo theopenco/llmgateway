@@ -41,6 +41,17 @@ export function extractContent(data: any, provider: Provider): string {
 /**
  * Extracts `delta.refusal` text from an OpenAI-format streaming chunk.
  */
+/**
+ * Text and refusal together, for token estimates and logs; the API keeps
+ * them in separate fields.
+ */
+export function withRefusal(
+	content: string | null | undefined,
+	refusal: string | null | undefined,
+): string {
+	return (content ?? "") + (refusal ?? "");
+}
+
 export function extractRefusal(data: unknown): string {
 	const choices = (data as { choices?: unknown } | null)?.choices;
 	if (!Array.isArray(choices)) {

@@ -3090,6 +3090,47 @@ describe("model refusals in Responses output", () => {
 		).toEqual(["output_text", "refusal"]);
 	});
 
+	it("attaches a mixed chunk's citations to its text item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								content: "Partial.",
+								refusal: "I can't.",
+								annotations: [
+									{
+										type: "url_citation",
+										url_citation: { url: "https://example.com" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const textItemId = parsed.find(
+			(e) => e.type === "response.output_text.delta",
+		).item_id;
+		const added = parsed.filter(
+			(e) => e.type === "response.output_text.annotation.added",
+		);
+		expect(added.map((e) => e.item_id)).toEqual([textItemId]);
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output[0].content[0].annotations).toHaveLength(1);
+	});
+
 	it("emits no text annotation for a late annotation on a refusal item", () => {
 		const state = createStreamingState("gpt-4o-mini");
 		const events = [

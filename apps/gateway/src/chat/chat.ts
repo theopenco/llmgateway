@@ -406,7 +406,11 @@ import {
 	extractAwsBedrockHttpError,
 	extractAwsBedrockStreamError,
 } from "./tools/extract-aws-bedrock-error.js";
-import { extractContent, extractRefusal } from "./tools/extract-content.js";
+import {
+	extractContent,
+	extractRefusal,
+	withRefusal,
+} from "./tools/extract-content.js";
 import { extractCustomHeaders } from "./tools/extract-custom-headers.js";
 import { extractErrorCause } from "./tools/extract-error-cause.js";
 import { isGoogleOutputImagePart } from "./tools/extract-images.js";
@@ -9304,7 +9308,7 @@ chat.openapi(completions, async (c) => {
 					timeToFirstToken: null, // Not applicable for cached response
 					timeToFirstReasoningToken: null, // Not applicable for cached response
 					responseSize: cachedResponseSize,
-					content: fullContent || fullRefusal || null,
+					content: withRefusal(fullContent, fullRefusal) || null,
 					reasoningContent: fullReasoningContent || null,
 					finishReason: cachedStreamingResponse.metadata.finishReason,
 					promptTokens:
@@ -9617,7 +9621,10 @@ chat.openapi(completions, async (c) => {
 					timeToFirstToken: null, // Not applicable for cached response
 					timeToFirstReasoningToken: null, // Not applicable for cached response
 					responseSize: estimatedCachedSize,
-					content: cachedContent ?? cachedRefusal ?? null,
+					content:
+						cachedContent !== null || cachedRefusal !== null
+							? withRefusal(cachedContent, cachedRefusal)
+							: null,
 					reasoningContent: cachedReasoningContent ?? null,
 					finishReason: cachedResponse.choices?.[0]?.finish_reason ?? null,
 					// Non-streaming responses are cached in OpenAI format, so the
@@ -13078,7 +13085,7 @@ chat.openapi(completions, async (c) => {
 
 								if (finalCompletionTokens === null) {
 									const textTokens = estimateTokensFromContent(
-										fullContent || fullRefusal,
+										withRefusal(fullContent, fullRefusal),
 									);
 									// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 									// This is based on Google's image token calculation
@@ -13113,7 +13120,7 @@ chat.openapi(completions, async (c) => {
 											prompt: messages
 												.map((m) => messageContentToString(m.content))
 												.join("\n"),
-											completion: fullContent || fullRefusal,
+											completion: withRefusal(fullContent, fullRefusal),
 											toolResults: streamingToolCalls ?? undefined,
 										},
 										reasoningTokens,
@@ -14228,7 +14235,7 @@ chat.openapi(completions, async (c) => {
 								const usage = extractTokenUsage(
 									data,
 									streamFormatProvider,
-									fullContent || fullRefusal,
+									withRefusal(fullContent, fullRefusal),
 									imageByteSize,
 								);
 								if (usage.promptTokens !== null) {
@@ -14294,7 +14301,7 @@ chat.openapi(completions, async (c) => {
 
 									if (!completionTokens) {
 										const textTokens = estimateTokensFromContent(
-											fullContent || fullRefusal,
+											withRefusal(fullContent, fullRefusal),
 										);
 										// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 										let imageTokens = 0;
@@ -14564,7 +14571,7 @@ chat.openapi(completions, async (c) => {
 							calculatedPromptTokens = encodeChatMessages(messages);
 						}
 
-						const completionText = fullContent || fullRefusal;
+						const completionText = withRefusal(fullContent, fullRefusal);
 						if (estimateCompletion && (completionText || imageByteSize > 0)) {
 							// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 							let imageTokens = 0;
@@ -14789,7 +14796,7 @@ chat.openapi(completions, async (c) => {
 								prompt: messages
 									.map((m) => messageContentToString(m.content))
 									.join("\n"),
-								completion: fullContent || fullRefusal,
+								completion: withRefusal(fullContent, fullRefusal),
 								toolResults: streamingToolCalls ?? undefined,
 							},
 							reasoningTokens,
@@ -15458,8 +15465,8 @@ chat.openapi(completions, async (c) => {
 						timeToFirstReasoningToken: streamTiming.backpressured
 							? null
 							: timeToFirstReasoningToken,
-						responseSize: (fullContent || fullRefusal).length,
-						content: fullContent || fullRefusal,
+						responseSize: withRefusal(fullContent, fullRefusal).length,
+						content: withRefusal(fullContent, fullRefusal),
 						reasoningContent: fullReasoningContent || null,
 						finishReason: canceled ? "canceled" : finishReason,
 						unifiedFinishReason,
@@ -17442,7 +17449,7 @@ chat.openapi(completions, async (c) => {
 	const estimatedTokens = estimateTokens(
 		transportProvider,
 		messages,
-		content || refusal,
+		withRefusal(content, refusal),
 		promptTokens,
 		completionTokens,
 	);
@@ -17475,7 +17482,7 @@ chat.openapi(completions, async (c) => {
 		cachedTokens,
 		{
 			prompt: messages.map((m) => messageContentToString(m.content)).join("\n"),
-			completion: content || refusal,
+			completion: withRefusal(content, refusal),
 			toolResults: toolResults,
 		},
 		reasoningTokens,
@@ -17817,7 +17824,7 @@ chat.openapi(completions, async (c) => {
 	const logContent =
 		base64Images.length > 0
 			? base64Images.map((img) => img.image_url.url).join("\n")
-			: content || refusal;
+			: withRefusal(content, refusal);
 
 	await pinSuccessfulFallback({
 		failedProviders: failedProviderIds,

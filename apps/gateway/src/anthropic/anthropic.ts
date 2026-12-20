@@ -2474,7 +2474,8 @@ anthropic.openapi(messages, async (c) => {
 			type: "text",
 			text: openaiResponse.choices[0].message.content,
 		});
-	} else if (refused) {
+	}
+	if (refused) {
 		// Anthropic has no refusal block; the refusal is the turn's text.
 		content.push({ type: "text", text: responseRefusal });
 	}

@@ -680,7 +680,12 @@ export function processStreamChunk(
 	// attach to the message item currently receiving content, or wait for the
 	// first one.
 	if (delta.annotations?.length) {
-		const current = state.messageItems[state.messageItems.length - 1];
+		// A chunk with text and a refusal opens the text item, then the
+		// refusal item; its citations belong to the text.
+		const last = state.messageItems[state.messageItems.length - 1];
+		const previous = state.messageItems[state.messageItems.length - 2];
+		const current =
+			last?.refusal && previous && !previous.refusal ? previous : last;
 		for (const url of webSearchSourceUrls(
 			normalizeAnnotationsToResponses(delta.annotations),
 		)) {
