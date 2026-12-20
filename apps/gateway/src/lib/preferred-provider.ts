@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 
 import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 import {
 	DEFAULT_ROUTING_STICKY,
 	type RoutingStickyConfig,
@@ -232,6 +233,10 @@ export function resolvePreferredProvider<
 // prefix into a full-price miss. The conversation's opening messages identify
 // it across turns, so they key a pin of their own.
 const CONVERSATION_KEY_PREFIX_CHARS = 32_768;
+// The digest is derived from prompt content, so it is keyed with the
+// deployment secret (domain-separated) and a Redis key dump cannot be matched
+// against guessed prompts.
+const CONVERSATION_KEY_HMAC_DOMAIN = "llmgw:conversation-affinity:v1:";
 
 interface ConversationMessage {
 	role?: unknown;
@@ -315,7 +320,11 @@ export function deriveConversationAffinityKey(
 	// serializing at most that much keeps huge system prompts and inline
 	// base64 images from being copied on every request.
 	const serialized = serializeBounded(opening, CONVERSATION_KEY_PREFIX_CHARS);
-	return createHash("sha256").update(serialized).digest("hex").slice(0, 32);
+	return createHmac("sha256", getApiKeyHashSecret())
+		.update(CONVERSATION_KEY_HMAC_DOMAIN)
+		.update(serialized)
+		.digest("hex")
+		.slice(0, 32);
 }
 
 /**
