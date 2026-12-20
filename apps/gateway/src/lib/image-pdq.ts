@@ -53,6 +53,30 @@ function sampleNearest(
  * keep both in step so they compute the same hashes.
  */
 export async function computeImagePdq(bytes: Buffer): Promise<PdqHash> {
+	const { pixels, width, height, grey } = await oneDecodeAtATime(
+		async () => await decodeAndSample(bytes),
+	);
+	return grey
+		? pdqHashFromLuma(Float32Array.from(pixels), height, width)
+		: pdqHashFromRgb(pixels, width, height, 3);
+}
+
+// Decodes run one at a time per process, whoever calls: each holds the full
+// image (up to 150 MB) until it is sampled down.
+let decodeQueue: Promise<void> = Promise.resolve();
+
+async function oneDecodeAtATime<T>(work: () => Promise<T>): Promise<T> {
+	const run = decodeQueue.then(work);
+	// The next decode waits for this one to settle; its error stays with
+	// `run`'s caller.
+	decodeQueue = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	return await run;
+}
+
+async function decodeAndSample(bytes: Buffer) {
 	const options = { limitInputPixels: MAX_INPUT_PIXELS, animated: false };
 	const { space } = await sharp(bytes, options).metadata();
 	// Greyscale stays one channel: the reference hashes its value as luma.
@@ -67,14 +91,19 @@ export async function computeImagePdq(bytes: Buffer): Promise<PdqHash> {
 	if (info.channels !== channels) {
 		throw new Error(`Unexpected channel count ${info.channels}`);
 	}
-	let { width, height } = info;
-	let pixels: Buffer = data;
-	if (width > REFERENCE_SIDE || height > REFERENCE_SIDE) {
-		pixels = sampleNearest(data, width, height, channels, REFERENCE_SIDE);
-		width = REFERENCE_SIDE;
-		height = REFERENCE_SIDE;
+	if (info.width <= REFERENCE_SIDE && info.height <= REFERENCE_SIDE) {
+		return { pixels: data, width: info.width, height: info.height, grey };
 	}
-	return grey
-		? pdqHashFromLuma(Float32Array.from(pixels), height, width)
-		: pdqHashFromRgb(pixels, width, height, 3);
+	return {
+		pixels: sampleNearest(
+			data,
+			info.width,
+			info.height,
+			channels,
+			REFERENCE_SIDE,
+		),
+		width: REFERENCE_SIDE,
+		height: REFERENCE_SIDE,
+		grey,
+	};
 }

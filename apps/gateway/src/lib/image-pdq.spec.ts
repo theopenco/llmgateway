@@ -1,7 +1,9 @@
 import sharp from "sharp";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { computeImagePdq } from "./image-pdq.js";
+
+import type { Sharp } from "sharp";
 
 // Synthetic noise only. Expected hashes come from Meta's reference hasher
 // (ThreatExchange `pdq/cpp` `pdq-photo-hasher`, built without floating-point
@@ -51,6 +53,39 @@ describe("computeImagePdq", () => {
 			hash: "9545664d6581eaad048dcf2552c5cd8d3ac90a8d7129a02db0a8fff07d65fff0",
 			quality: 100,
 		});
+	});
+
+	test("decodes concurrent calls one at a time, and a failure does not block the next", async () => {
+		let active = 0;
+		let peak = 0;
+		type ToBuffer = (this: Sharp, ...args: unknown[]) => Promise<unknown>;
+		const prototype = sharp.prototype as unknown as { toBuffer: ToBuffer };
+		const original = prototype.toBuffer;
+		const spy = vi
+			.spyOn(prototype, "toBuffer")
+			.mockImplementation(async function (this: Sharp, ...args: unknown[]) {
+				peak = Math.max(peak, ++active);
+				try {
+					return await original.apply(this, args);
+				} finally {
+					active--;
+				}
+			});
+		const png = await raw(1200, 900).png().toBuffer();
+		const results = await Promise.allSettled([
+			computeImagePdq(png),
+			computeImagePdq(Buffer.from("not an image")),
+			computeImagePdq(png),
+			computeImagePdq(png),
+		]);
+		spy.mockRestore();
+		expect(results.map((result) => result.status)).toEqual([
+			"fulfilled",
+			"rejected",
+			"fulfilled",
+			"fulfilled",
+		]);
+		expect(peak).toBe(1);
 	});
 
 	test("throws on bytes that are not an image", async () => {
