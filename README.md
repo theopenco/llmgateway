@@ -23,6 +23,8 @@
   <a href="CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-4d7c0f"></a>
 </p>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-theopenco-llmgateway-b0f8b4b0/badge.svg)](https://www.tensorblock.co/mcp/servers/github-theopenco-llmgateway-b0f8b4b0)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/hero-dark.svg">
   <img alt="Your app sends OpenAI or Anthropic style requests to LLM Gateway, which routes them to chat, image, video, audio and embedding models" src=".github/assets/readme/hero-light.svg">
