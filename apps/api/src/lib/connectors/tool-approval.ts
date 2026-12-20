@@ -198,3 +198,25 @@ export function preserveAnsweredToolCalls(
 	}
 	return JSON.stringify(next);
 }
+
+export function copyToolHistory(tools: string | null) {
+	if (!tools) {
+		return tools;
+	}
+	const parts = readParts(tools);
+	if (!parts) {
+		return tools;
+	}
+	for (const part of parts) {
+		if (
+			part.state === "approval-requested" ||
+			part.state === "approval-responded"
+		) {
+			part.state = "output-error";
+			part.errorText =
+				"This action belongs to the original conversation. Check that chat before trying it again.";
+			delete part.approval;
+		}
+	}
+	return JSON.stringify(parts);
+}

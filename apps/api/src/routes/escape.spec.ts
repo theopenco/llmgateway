@@ -180,6 +180,12 @@ describe("Escape API", () => {
 		).toBe(400);
 		expect(upstream).not.toHaveBeenCalled();
 	});
+	it("allows an unlisted in-progress run to finish without admitting a new one", async () => {
+		const model = "legacy-unknown";
+		expect((await request({ model })).status).toBe(400);
+		expect((await request({ model, moves: ["wait"] })).status).toBe(200);
+		expect(upstream).toHaveBeenCalledTimes(1);
+	});
 	it("replays history, bills the selected project and returns the next board with usage", async () => {
 		const response = await request({ moves: ["wait"] });
 		expect(response.status).toBe(200);
@@ -299,13 +305,12 @@ describe("Escape API", () => {
 		expect(
 			(await save(moves, { organizationId: "escape-other-org" })).status,
 		).toBe(403);
-		expect((await save(moves, { model: "not-a-catalogue-model" })).status).toBe(
-			400,
-		);
+		const unlisted = await save(moves, { model: "legacy-unknown" });
+		expect(unlisted.status).toBe(200);
+		const legacy = await unlisted.json();
 		expect(
-			(await save(moves, { model: "aws-bedrock/claude-sonnet-5-5:unknown" }))
-				.status,
-		).toBe(400);
+			(await app.request(`/public/escape/runs/${legacy.run.id}`)).status,
+		).toBe(200);
 		const model = "aws-bedrock/claude-sonnet-5-5:eu";
 		const response = await save(moves, { model, score: 999999 });
 		expect(response.status).toBe(200);
@@ -343,7 +348,7 @@ describe("Escape API", () => {
 			moves: ["wait"],
 		});
 		const leaderboard = await app.request(
-			"/public/escape/leaderboard?levelId=1&limit=1",
+			"/public/escape/leaderboard?levelId=1&limit=10",
 		);
 		expect(leaderboard.status).toBe(200);
 		expect(await leaderboard.json()).toMatchObject({

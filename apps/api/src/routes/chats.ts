@@ -1,7 +1,10 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
-import { preserveAnsweredToolCalls } from "@/lib/connectors/tool-approval.js";
+import {
+	preserveAnsweredToolCalls,
+	copyToolHistory,
+} from "@/lib/connectors/tool-approval.js";
 import { hasActiveApiKey } from "@/lib/hasActiveApiKey.js";
 import { userHasOrganizationAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -22,6 +25,8 @@ import {
 	sql,
 	or,
 	ilike,
+	lt,
+	lte,
 } from "@llmgateway/db";
 
 import type { ServerTypes } from "@/vars.js";
@@ -1648,6 +1653,7 @@ async function copyConversation(
 	tx: ChatTransaction,
 	chat: ChatForkSource,
 	userId: string,
+	throughSequence?: number,
 ) {
 	const messages = await tx
 		.select({
@@ -1663,8 +1669,16 @@ async function copyConversation(
 			sequence: tables.message.sequence,
 		})
 		.from(tables.message)
-		.where(eq(tables.message.chatId, chat.id))
-		.orderBy(asc(tables.message.sequence));
+		.where(
+			and(
+				eq(tables.message.chatId, chat.id),
+				throughSequence === undefined
+					? undefined
+					: lte(tables.message.sequence, throughSequence),
+			),
+		)
+		.orderBy(asc(tables.message.sequence))
+		.for("update");
 
 	const [createdChat] = await tx
 		.insert(tables.chat)
@@ -1679,11 +1693,13 @@ async function copyConversation(
 		.returning();
 
 	if (messages.length > 0) {
-		await tx
-			.insert(tables.message)
-			.values(
-				messages.map((message) => ({ ...message, chatId: createdChat.id })),
-			);
+		await tx.insert(tables.message).values(
+			messages.map((message) => ({
+				...message,
+				tools: copyToolHistory(message.tools),
+				chatId: createdChat.id,
+			})),
+		);
 	}
 
 	return createdChat;
@@ -1851,33 +1867,48 @@ chats.openapi(addMessage, async (c) => {
 			throw new HTTPException(404, { message: "Chat not found" });
 		}
 
-		if (body.role === "assistant" && body.replyToId) {
-			const [prompt] = await tx
-				.select({ id: tables.message.id })
-				.from(tables.message)
-				.where(
-					and(eq(tables.message.chatId, id), eq(tables.message.role, "user")),
-				)
-				.orderBy(desc(tables.message.sequence))
-				.limit(1);
-			if (prompt?.id !== body.replyToId) {
-				throw new HTTPException(409, {
-					message: "The prompt changed before the reply was saved",
-				});
+		if (body.role === "assistant") {
+			const [existing] = body.id
+				? await tx
+						.select({
+							id: tables.message.id,
+							sequence: tables.message.sequence,
+							tools: tables.message.tools,
+						})
+						.from(tables.message)
+						.where(
+							and(
+								eq(tables.message.id, body.id),
+								eq(tables.message.chatId, id),
+								eq(tables.message.role, "assistant"),
+							),
+						)
+						.for("update")
+				: [];
+			if (body.replyToId || !existing) {
+				const [prompt] = await tx
+					.select({ id: tables.message.id })
+					.from(tables.message)
+					.where(
+						and(
+							eq(tables.message.chatId, id),
+							eq(tables.message.role, "user"),
+							existing
+								? lt(tables.message.sequence, existing.sequence)
+								: undefined,
+							body.replyToId
+								? undefined
+								: sql`${tables.message.metadata} ->> 'revisedPrompt' = 'true'`,
+						),
+					)
+					.orderBy(desc(tables.message.sequence))
+					.limit(1);
+				if (prompt?.id !== body.replyToId) {
+					throw new HTTPException(409, {
+						message: "The prompt changed before the reply was saved",
+					});
+				}
 			}
-		}
-
-		if (body.id && body.role === "assistant") {
-			const [existing] = await tx
-				.select({ tools: tables.message.tools })
-				.from(tables.message)
-				.where(
-					and(
-						eq(tables.message.id, body.id),
-						eq(tables.message.chatId, id),
-						eq(tables.message.role, "assistant"),
-					),
-				);
 			if (existing) {
 				const [saved] = await tx
 					.update(tables.message)
@@ -1891,7 +1922,7 @@ chats.openapi(addMessage, async (c) => {
 						sources: body.sources,
 						metadata: body.metadata,
 					})
-					.where(eq(tables.message.id, body.id))
+					.where(eq(tables.message.id, existing.id))
 					.returning();
 				return saved;
 			}
@@ -2062,11 +2093,17 @@ chats.openapi(updateMessage, async (c) => {
 					.limit(1);
 				if (reply) {
 					await enforceActiveChatLimit(user.id, tx);
-					previousChatId = (await copyConversation(tx, message.chat, user.id))
-						.id;
+					previousChatId = (
+						await copyConversation(tx, message.chat, user.id, message.sequence)
+					).id;
+					await tx
+						.update(tables.message)
+						.set({ chatId: previousChatId })
+						.where(later);
 				}
+			} else {
+				await tx.delete(tables.message).where(later);
 			}
-			await tx.delete(tables.message).where(later);
 
 			const [updated] = await tx
 				.update(tables.message)
@@ -2078,7 +2115,7 @@ chats.openapi(updateMessage, async (c) => {
 					reasoning: null,
 					tools: null,
 					sources: null,
-					metadata: null,
+					metadata: "revision" in input ? { revisedPrompt: true } : undefined,
 					updatedAt: new Date(),
 				})
 				.where(eq(tables.message.id, messageId))

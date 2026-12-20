@@ -179,7 +179,7 @@ publicEscape.openapi(getRun, async (c) => {
 				levelId: run.levelId,
 				levelName: level.name,
 				levelSlug: level.slug,
-				model: run.model,
+				model: escapeModels.has(run.model) ? run.model : "Unlisted model",
 				usedModel: run.usedModel,
 				usedProvider: run.usedProvider,
 				outcome: run.outcome,

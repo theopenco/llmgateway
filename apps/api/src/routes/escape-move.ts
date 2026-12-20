@@ -3,7 +3,7 @@ import { APICallError, generateText } from "ai";
 import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 
-import { escapeModelSchema } from "@/lib/escape-models.js";
+import { escapeModelSchema, escapeModels } from "@/lib/escape-models.js";
 import { userHasProjectAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 import {
@@ -142,6 +142,11 @@ escapeMove.openapi(
 	async (c) => {
 		const user = c.get("user")!;
 		const body = c.req.valid("json");
+		if (body.moves.length === 0 && !escapeModels.has(body.model)) {
+			throw new HTTPException(400, {
+				message: "Choose a model from the Lounge catalogue.",
+			});
+		}
 		const state = replayGame(body.levelId, body.moves);
 		if (state.outcome !== "running") {
 			throw new HTTPException(400, {

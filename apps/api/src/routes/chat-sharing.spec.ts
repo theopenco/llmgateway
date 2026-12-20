@@ -148,9 +148,21 @@ describe("chat sharing permissions", () => {
 			.select()
 			.from(tables.message)
 			.where(eq(tables.message.chatId, chatId));
-		await db
-			.insert(tables.message)
-			.values({ chatId, role: "assistant", content: "An answer", sequence: 1 });
+		await db.insert(tables.message).values({
+			id: "pending-tool-reply",
+			chatId,
+			role: "assistant",
+			content: "An answer",
+			sequence: 1,
+			tools: JSON.stringify([
+				{
+					type: "dynamic-tool",
+					toolCallId: "action",
+					state: "approval-requested",
+					approval: { id: "approval" },
+				},
+			]),
+		});
 		const result = await app.request(
 			"/chats/" + chatId + "/messages/" + original.id,
 			{
@@ -186,7 +198,7 @@ describe("chat sharing permissions", () => {
 			.from(tables.message)
 			.where(eq(tables.message.chatId, chatId));
 		expect(edited.map((row) => row.content)).toEqual(["An edit"]);
-		const answer = (replyToId: string) =>
+		const answer = (replyToId?: string) =>
 			app.request(`/chats/${chatId}/messages`, {
 				method: "POST",
 				headers: { Cookie: token, "Content-Type": "application/json" },
@@ -196,6 +208,9 @@ describe("chat sharing permissions", () => {
 					replyToId,
 				}),
 			});
+		expect(rows[1].id).toBe("pending-tool-reply");
+		expect(rows[1].tools).toContain("approval-requested");
+		expect((await answer()).status).toBe(409);
 		expect((await answer(original.id)).status).toBe(409);
 		expect((await answer(edited[0].id)).status).toBe(201);
 	});

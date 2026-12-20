@@ -137,6 +137,58 @@ describe("chat assistant message ids", () => {
 		).toBe(201);
 	});
 
+	test("resumes an earlier answer only against its own prompt", async () => {
+		await db.insert(tables.message).values([
+			{ id: "before", chatId, role: "user", content: "Original", sequence: 1 },
+			{
+				id: "in-progress",
+				chatId,
+				role: "assistant",
+				content: "Partial",
+				sequence: 2,
+			},
+			{
+				id: "after",
+				chatId,
+				role: "user",
+				content: "Another prompt",
+				sequence: 3,
+			},
+		]);
+		const complete = (replyToId: string) =>
+			post(chatId, { id: "in-progress", replyToId, content: "Finished" });
+		expect((await complete("after")).status).toBe(409);
+		expect((await complete("before")).status).toBe(201);
+	});
+
+	test("forking a pending tool does not copy an actionable approval", async () => {
+		const tools = JSON.stringify([
+			{
+				type: "dynamic-tool",
+				state: "approval-requested",
+				toolCallId: "action",
+				approval: { id: "approval", signature: "only-in-the-original" },
+			},
+		]);
+		await db
+			.insert(tables.message)
+			.values({ chatId, role: "assistant", sequence: 1, tools });
+		const response = await app.request(`/chats/${chatId}/fork`, {
+			method: "POST",
+			headers: { Cookie: token },
+		});
+		expect(response.status).toBe(201);
+		const { chat } = await response.json();
+		const fork = await db.query.message.findFirst({
+			where: { chatId: chat.id },
+		});
+		expect(fork?.tools).toContain("output-error");
+		expect(fork?.tools).not.toContain("only-in-the-original");
+		expect(
+			(await db.query.message.findFirst({ where: { chatId } }))?.tools,
+		).toBe(tools);
+	});
+
 	test("rejects a reply with only empty fields", async () => {
 		const response = await post(chatId, {
 			content: "",
