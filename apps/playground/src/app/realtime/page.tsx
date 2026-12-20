@@ -143,6 +143,7 @@ export default async function RealtimePage({
 				<LastUsedProjectTracker
 					orgId={selectedOrganization.id}
 					projectId={selectedProject.id}
+					rememberOrg={selectedOrganization.kind === "default"}
 				/>
 			) : null}
 			<RealtimePageClient

@@ -615,4 +615,105 @@ describe("embeddings", () => {
 			getApiKeyFingerprint(healthyToken),
 		);
 	});
+
+	describe("perplexity", () => {
+		const setupPerplexity = async () => {
+			await db.insert(tables.apiKey).values({
+				id: "token-id-embeddings-perplexity",
+				...hashApiKeyForStorage("real-token-embeddings-perplexity"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-perplexity-embeddings",
+				...encryptProviderKeyForStorage(
+					"perplexity-token",
+					"provider-key-perplexity-embeddings",
+					"org-id",
+				),
+				provider: "perplexity",
+				organizationId: "org-id",
+				baseUrl: harness.mockServerUrl,
+			});
+		};
+
+		const embed = (body: Record<string, unknown>) =>
+			app.request("/v1/embeddings", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-embeddings-perplexity",
+				},
+				body: JSON.stringify(body),
+			});
+
+		test("decodes int8 vectors and defaults input_type to document", async () => {
+			await setupPerplexity();
+
+			const res = await embed({
+				model: "perplexity/pplx-embed-v2-context-0.6b",
+				input: ["first document", "second document"],
+			});
+
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(json.model).toBe("perplexity/pplx-embed-v2-context-0.6b");
+			expect(json.data).toHaveLength(2);
+			expect(json.data[0].embedding).toHaveLength(1024);
+			expect(json.data[0].embedding.slice(0, 2)).toEqual([100, -50]);
+			expect(json.data[1].embedding.slice(0, 2)).toEqual([99, -50]);
+
+			const logs = await waitForLogs(1);
+			const log = logs.find(
+				(l) => l.usedModel === "perplexity/pplx-embed-v2-context-0.6b",
+			);
+			expect(log?.upstreamRequest).toMatchObject({
+				model: "pplx-embed-v2-context-0.6b",
+				input_type: "document",
+				encoding_format: "base64_int8",
+			});
+			const promptTokens = json.usage.prompt_tokens;
+			expect(promptTokens).toBeGreaterThan(0);
+			expect(Number(log?.cost)).toBeCloseTo(promptTokens * 0.02e-6, 12);
+		});
+
+		test("forwards input_type and returns float32 base64 on request", async () => {
+			await setupPerplexity();
+
+			const res = await embed({
+				model: "perplexity/pplx-embed-v2-context-9b",
+				input: "what is a contextual embedding?",
+				input_type: "query",
+				encoding_format: "base64",
+				dimensions: 1024,
+			});
+
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			const bytes = Buffer.from(json.data[0].embedding, "base64");
+			expect(bytes.length).toBe(1024 * 4);
+			expect(bytes.readFloatLE(0)).toBe(100);
+			expect(bytes.readFloatLE(4)).toBe(-50);
+
+			const logs = await waitForLogs(1);
+			expect(logs[0]?.upstreamRequest).toMatchObject({
+				input_type: "query",
+				encoding_format: "base64_int8",
+				dimensions: 1024,
+			});
+		});
+
+		test("rejects token-ID input", async () => {
+			await setupPerplexity();
+
+			const res = await embed({
+				model: "perplexity/pplx-embed-v2-context-0.6b",
+				input: [1, 2, 3],
+			});
+
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.code).toBe("unsupported_input");
+		});
+	});
 });

@@ -28,15 +28,15 @@ Browse all speech generation models, with up-to-date pricing, on the
 
 ## Parameters
 
-| Parameter         | Type   | Default  | Description                                                                                                                                                                            |
-| ----------------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`           | string | required | The speech model to use                                                                                                                                                                |
-| `input`           | string | required | The text to synthesize into speech                                                                                                                                                     |
-| `voice`           | string | model    | A prebuilt voice. Defaults to `Kore` (Gemini), `alloy` (OpenAI), `Sarah` (ElevenLabs), or the model's first voice on Qwen (`longanlingxin` on Plus, `longanhuan_v3.6` on Flash)        |
-| `response_format` | string | model    | Audio format. OpenAI: `mp3` (default), `opus`, `aac`, `flac`, `wav`, `pcm`. ElevenLabs: `mp3` (default), `wav`, `pcm`, `opus`. Gemini: `wav` (default), `pcm`. Qwen and Orpheus: `wav` |
-| `stream_format`   | string | `audio`  | Binary `audio`, or `sse` events ending with usage and cost; see Streaming below                                                                                                        |
-| `instructions`    | string | —        | Optional delivery style, such as `"Say cheerfully"`. Gemini 3.8 sends this as style metadata. Support varies by model.                                                                 |
-| `speed`           | number | —        | The gateway accepts 0.25–4 and forwards it to OpenAI, Azure and ElevenLabs. Provider limits may be narrower. Gemini, Qwen and Orpheus ignore it.                                       |
+| Parameter         | Type   | Default  | Description                                                                                                                                                                                                                                                   |
+| ----------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`           | string | required | The speech model to use                                                                                                                                                                                                                                       |
+| `input`           | string | required | The text to synthesize into speech                                                                                                                                                                                                                            |
+| `voice`           | string | model    | A prebuilt voice. Defaults to `Kore` (Gemini), `alloy` (OpenAI), `Sarah` (ElevenLabs), or the model's first voice on Qwen (`longanlingxin` on 3.0 Plus, `longanhuan_v3.6` on 3.0 Flash, `longanlingxin_v3.1` on 3.1 Plus and Flash). Qwen 3.1 Next takes none |
+| `response_format` | string | model    | Audio format. OpenAI: `mp3` (default), `opus`, `aac`, `flac`, `wav`, `pcm`. ElevenLabs: `mp3` (default), `wav`, `pcm`, `opus`. Gemini: `wav` (default), `pcm`. Qwen and Orpheus: `wav`                                                                        |
+| `stream_format`   | string | `audio`  | Binary `audio`, or `sse` events ending with usage and cost; see Streaming below                                                                                                                                                                               |
+| `instructions`    | string | —        | Optional delivery style, such as `"Say cheerfully"`. Gemini 3.8 sends this as style metadata. Support varies by model.                                                                                                                                        |
+| `speed`           | number | —        | The gateway accepts 0.25–4 and forwards it to OpenAI, Azure and ElevenLabs. Provider limits may be narrower. Gemini, Qwen and Orpheus ignore it.                                                                                                              |
 
 <Callout type="info">
 	Gemini speech defaults to WAV. Request `response_format: "pcm"` for raw audio
@@ -159,14 +159,30 @@ OpenAI model, `alloy` is used.
 
 ElevenLabs models accept 20 named voices, including `Sarah`, `Aria`, `Roger`,
 `Laura`, `Charlie`, `George`, `Charlotte`, `Jessica`, `Brian`, and `Lily`. When
-`voice` is omitted on an ElevenLabs model, `Sarah` is used. Any raw ElevenLabs
-voice id, including voice library voices, is also accepted directly; voices
-your ElevenLabs plan cannot use fail upstream.
+`voice` is omitted on an ElevenLabs model, `Sarah` is used. ElevenLabs retires
+its original default voices on December 31, 2026, so all names except `Aria`
+and `Charlotte` now use ElevenLabs' Infinity replacement voices (`Sarah` uses
+Talia) and can sound different from before. Any raw ElevenLabs voice id,
+including voice library voices, is also accepted directly; voices your
+ElevenLabs plan cannot use fail upstream.
+ElevenLabs offers voice library voices through its API only on paid plans.
 
 Qwen-Audio-3.0-TTS voices are model-specific and cannot be mixed between
 models: `longanlingxin` and `longanlufeng` on Plus (default `longanlingxin`),
 and `longanhuan_v3.6`, `longjielidou_v3.6`, `loongeva_v3.6`, and `loongjohn` on
-Flash (default `longanhuan_v3.6`).
+Flash (default `longanhuan_v3.6`). Qwen-Audio-3.1-TTS Plus accepts
+`longanlingxin_v3.1` (default), `xunanchuan_v3.1`, `longanhuan_v3.1`, and
+`longanfengyue_v3.1`. Qwen-Audio-3.1-TTS Flash accepts those four plus the
+English voices `Emily_v3.1`, `Luna_v3.1`, `Eric_v3.1`, `Luca_v3.1`,
+`Abby_v3.1`, `Annie_v3.1`, `Ava_v3.1`, `Beth_v3.1`, `Betty_v3.1`, `Cally_v3.1`,
+`Cindy_v3.1`, `Donna_v3.1`, `Andy_v3.1`, `Brian_v3.1`, and `David_v3.1`, and is
+billed per input and output token.
+
+Qwen-Audio-3.1-TTS Next has no preset voices and rejects `voice`. Describe the
+speaker in `instructions` (for example `"a calm, warm female narrator"`) and
+`input` is read in that voice. Without `instructions`, `input` is sent as the
+whole audio prompt, so it can also describe a scene, several speakers, or
+sound effects. It is billed per input and output token.
 
 Orpheus V1 English offers six voices: `troy` (default), `autumn`, `diana`,
 `hannah`, `austin`, and `daniel`, and follows bracketed vocal directions in

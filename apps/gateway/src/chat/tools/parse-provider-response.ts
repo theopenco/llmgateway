@@ -809,6 +809,10 @@ export function parseProviderResponse(
 				finishReason = "upstream_error";
 			} else if (finishReason === "tool_use") {
 				finishReason = "tool_calls";
+			} else if (finishReason === "model_length") {
+				finishReason = "length";
+			} else if (finishReason === "sensitive") {
+				finishReason = "content_filter";
 			}
 
 			// Extract tool calls from Mistral/Novita format (same as OpenAI)
@@ -1054,10 +1058,12 @@ export function parseProviderResponse(
 					(promptTokens ?? 0) + (completionTokens ?? 0);
 				break;
 			}
-			// Check if this is an OpenAI / Azure image generation response (e.g. gpt-image-2)
+			// Check if this is an OpenAI / Azure / Meta Images API response (e.g. gpt-image-2)
 			// Format: { created: number, data: [{ b64_json?: string, url?: string, revised_prompt?: string }], usage?: {...} }
 			if (
-				(usedProvider === "openai" || usedProvider === "azure") &&
+				(usedProvider === "openai" ||
+					usedProvider === "azure" ||
+					usedProvider === "meta") &&
 				json.data &&
 				Array.isArray(json.data) &&
 				json.data.length > 0 &&
@@ -1555,6 +1561,10 @@ export function parseProviderResponse(
 					finishReason = "upstream_error";
 				} else if (finishReason === "tool_use") {
 					finishReason = "tool_calls";
+				} else if (finishReason === "model_length") {
+					finishReason = "length";
+				} else if (finishReason === "sensitive") {
+					finishReason = "content_filter";
 				}
 
 				// ZAI-specific fix for incorrect finish_reason in tool response scenarios

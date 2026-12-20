@@ -1,36 +1,34 @@
 import type { ModelDefinition } from "@/models.js";
 
 /**
- * Built-in ElevenLabs voices, mapped from a friendly name to the upstream
- * voice id used in the `/v1/text-to-speech/{voice_id}` path. The first entry
- * ("Sarah") is the default when the caller omits `voice`; it is a "premade"
- * voice available on every plan tier (including free), so the default never
- * fails for an arbitrary key. "Aria" and "Charlotte" are library voices that
- * require a paid ElevenLabs subscription, so they are offered but not the
- * default. The gateway resolves the friendly name to the id at request time,
- * and also accepts a raw voice id directly.
+ * When callers omit `voice`, the gateway uses the first alias, "Sarah",
+ * which maps to Talia. Using Voice Library voices via the ElevenLabs API
+ * requires a paid plan. Callers can set `voice` to the raw ID of another
+ * voice their API key can access. Callum uses ElevenLabs' Infinity "Callum -
+ * Conversational and Warm": the replacement ID in ElevenLabs' retirement
+ * table (fs2OqxduwXgp9foh2xjK) returns voice_not_found.
  */
 export const ELEVENLABS_VOICE_IDS: Record<string, string> = {
-	Sarah: "EXAVITQu4vr4xnSDxMaL",
+	Sarah: "OZ0L6eISlOejga3XjDFt",
 	Aria: "9BWtsMINqrJLrRacOk9x",
-	Roger: "CwhRBWXzGAHq8TQ4Fs17",
-	Laura: "FGY2WhTYpPnrIDTdsKH5",
-	Charlie: "IKne3meq5aSn9XLyUdCD",
-	George: "JBFqnCBsd6RMkjVDRZzb",
-	Callum: "N2lVS1w4EtoT3dr4eOWO",
-	River: "SAz9YHcvj6GT2YYXdXww",
-	Liam: "TX3LPaxmHKxFdv7VOQHJ",
+	Roger: "gOupLcAkjEnguROwi4oS",
+	Laura: "WQP7cQUF5aAS6Axh5yaa",
+	Charlie: "jSuBIjxMKhqIfb0wCK1F",
+	George: "6WwXjDDEMyNmFG95zycZ",
+	Callum: "wNrcUqZN35sbTl2vAQU2",
+	River: "dvbL7qkNGZY1IqPGZAjM",
+	Liam: "ktkP7Nsj67dw2zcplQYt",
 	Charlotte: "XB0fDUnXU5powFXDhCwa",
-	Alice: "Xb7hH8MSUJpSbSDYk0k2",
-	Matilda: "XrExE9yKIg1WjnnlVkGX",
-	Will: "bIHbv24MWmeRgasZH58o",
-	Jessica: "cgSgspJ2msm6clMCkdW9",
-	Eric: "cjVigY5qzO86Huf0OWal",
-	Chris: "iP95p4xoKVk53GoZ742B",
-	Brian: "nPczCjzI2devNBz1zQrb",
-	Daniel: "onwK4e9ZLuTAKqWW03F9",
-	Lily: "pFZP5JQG7iQjIQuC4Bku",
-	Bill: "pqHfZKP75CvOlQylNhV4",
+	Alice: "BFd5oBc2DDna33pSi4Gf",
+	Matilda: "QtY3JBOUKEB5xzrRfOKc",
+	Will: "7QN34D2r3hCNwbOYIeK0",
+	Jessica: "g7LVvkPWALzPxOQbF6OE",
+	Eric: "l7kNoIfnJKPg7779LI2t",
+	Chris: "AaOhDHYJ1XLZk74lXhdE",
+	Brian: "8dEUmyPMdDdK91vboYih",
+	Daniel: "fnYMz3F5gMEDGMWcH1ex",
+	Lily: "22N9cF8z0o7y23njdyaY",
+	Bill: "FrS6cKLB1wg4WYgPa9GW",
 };
 
 const ELEVENLABS_VOICES = Object.keys(ELEVENLABS_VOICE_IDS);
@@ -53,6 +51,31 @@ export const elevenlabsModels = [
 				inputCharacterPrice: "110e-6",
 				requestPrice: "0",
 				contextSize: 10000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: ELEVENLABS_VOICES,
+			},
+		],
+	},
+	{
+		id: "eleven-v4",
+		name: "Eleven v4",
+		description:
+			"ElevenLabs' most emotive text-to-speech model with audio tags for fine-grained control across 90+ languages. Generates speech via the /v1/audio/speech endpoint.",
+		family: "elevenlabs",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-28"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "eleven_v4",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "80e-6",
+				requestPrice: "0",
+				contextSize: 100000,
 				streaming: false,
 				tools: false,
 				jsonOutput: false,
@@ -137,6 +160,31 @@ export const elevenlabsModels = [
 		],
 	},
 	{
+		id: "eleven-v4-turbo",
+		name: "Eleven v4 Turbo",
+		description:
+			"ElevenLabs' low-latency Eleven v4 text-to-speech model for real-time use, with v4 expressiveness across 90+ languages. Generates speech via the /v1/audio/speech endpoint.",
+		family: "elevenlabs",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-28"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "eleven_v4_turbo",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "40e-6",
+				requestPrice: "0",
+				contextSize: 100000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: ELEVENLABS_VOICES,
+			},
+		],
+	},
+	{
 		id: "scribe-v3",
 		name: "Scribe v3",
 		description:
@@ -183,6 +231,29 @@ export const elevenlabsModels = [
 				realtimeTranscription: true,
 				realtimeTranscriptionTurnDetection: true,
 				test: "skip",
+			},
+		],
+	},
+	{
+		id: "scribe-v2",
+		name: "Scribe v2",
+		description:
+			"ElevenLabs' speech-to-text model for batch transcription, subtitling and captioning, with word-level timestamps, speaker diarization and audio event tagging across 90+ languages. Transcribes via the /v1/audio/transcriptions endpoint.",
+		family: "elevenlabs",
+		output: ["transcription"],
+		releasedAt: new Date("2026-01-09"),
+		providers: [
+			{
+				providerId: "elevenlabs",
+				externalId: "scribe_v2",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputAudioHourPrice: "0.20",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
 			},
 		],
 	},

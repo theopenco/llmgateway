@@ -211,7 +211,11 @@ export default function RealtimePageClient({
 
 	const realtimeModels = useMemo(
 		() =>
-			restrictToSessionModels(models, (mapping) => mapping.realtime === true),
+			restrictToSessionModels(
+				models,
+				(mapping) =>
+					mapping.realtime === true && mapping.realtimeProtocol !== "live",
+			),
 		[models],
 	);
 	const transcriptionModels = useMemo(
@@ -360,6 +364,7 @@ export default function RealtimePageClient({
 		// mapping is the provider the gateway will pin the session to.
 		provider: selectedMapping?.providerId ?? null,
 		transcriptionModel: callTranscriptionModel,
+		projectId: selectedProject?.id,
 		onCallError,
 	});
 	const {
@@ -378,6 +383,7 @@ export default function RealtimePageClient({
 	} = useTranscriptionSession({
 		model: transcriptionModel || null,
 		turnDetection: effectiveTurnDetection,
+		projectId: selectedProject?.id,
 		onError: onCallError,
 	});
 

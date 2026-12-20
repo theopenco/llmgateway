@@ -2535,6 +2535,10 @@ export async function prepareProviderModelVerificationRequest(
 	};
 	requestOptions[40] =
 		options.target.webSearchFormat ?? catalogueMapping?.webSearchFormat;
+	// Slot [36] carries the transport id, so a carrier on another provider's
+	// transport opts out of the OpenAI/Azure tool `strict` default here, as
+	// the gateway does for it.
+	requestOptions[42] = transportProvider !== provider;
 	let payload = await prepareRequestBody(...requestOptions);
 	// The OpenAI Responses body always carries a reasoning block (every OpenAI
 	// model on that surface reasons). A carrier listing that declares no

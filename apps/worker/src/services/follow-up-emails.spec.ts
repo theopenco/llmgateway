@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
 	db,
@@ -18,6 +18,16 @@ import {
 	processNoPurchaseEmails,
 	processNoRepurchaseEmails,
 } from "./follow-up-emails.js";
+
+import type * as EmailModule from "@llmgateway/shared/email";
+
+const sendEmail = vi.hoisted(() => vi.fn());
+const resend = vi.hoisted(() => ({ configured: true }));
+vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
+	...(await importOriginal<typeof EmailModule>()),
+	getResendClient: () =>
+		resend.configured ? { emails: { send: sendEmail } } : null,
+}));
 
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 const TWO_DAYS_AGO = new Date(Date.now() - TWO_DAYS_MS);
@@ -373,6 +383,82 @@ describe("processNoPurchaseEmails opt-outs", () => {
 		// No ledger row: recording one would burn this org's once-ever slot, so a
 		// later resubscribe could never be honoured.
 		expect(await db.select().from(followUpEmail)).toHaveLength(0);
+	});
+
+	it("releases the claim when the send fails so the next run retries", async () => {
+		await seedEligibleOrg("retry@example.com");
+		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
+		try {
+			sendEmail.mockResolvedValueOnce({
+				data: null,
+				error: { message: "Temporary failure" },
+			});
+			await processNoPurchaseEmails();
+			expect(await db.select().from(followUpEmail)).toHaveLength(0);
+
+			sendEmail.mockResolvedValueOnce({ data: { id: "sent" }, error: null });
+			await processNoPurchaseEmails();
+			expect(await db.select().from(followUpEmail)).toHaveLength(1);
+
+			expect(sendEmail).toHaveBeenCalledTimes(2);
+			const [first, second] = sendEmail.mock.calls.map((call) => call[1]);
+			expect(first).toEqual({ idempotencyKey: expect.any(String) });
+			expect(second).toEqual(first);
+		} finally {
+			vi.unstubAllEnvs();
+			sendEmail.mockReset();
+		}
+	});
+
+	it("releases the claim when Resend is not configured", async () => {
+		await seedEligibleOrg("unconfigured@example.com");
+		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
+		resend.configured = false;
+		try {
+			await processNoPurchaseEmails();
+			expect(await db.select().from(followUpEmail)).toHaveLength(0);
+		} finally {
+			resend.configured = true;
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("reuses the idempotency key when a shared recipient is retried via another org", async () => {
+		const org = await seedEligibleOrg("shared-retry@example.com");
+		const [otherOrg] = await db
+			.insert(organization)
+			.values({
+				name: "Other",
+				status: "active",
+				devPlan: "none",
+				billingEmail: "shared-retry@example.com",
+				createdAt: TWO_DAYS_AGO,
+			})
+			.returning();
+		const [owner] = await db
+			.select()
+			.from(userOrganization)
+			.where(eq(userOrganization.organizationId, org.id));
+		await db.insert(userOrganization).values({
+			userId: owner.userId,
+			organizationId: otherOrg.id,
+			role: "owner",
+		});
+		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
+		try {
+			sendEmail
+				.mockResolvedValueOnce({ data: null, error: { message: "Timeout" } })
+				.mockResolvedValueOnce({ data: { id: "sent" }, error: null });
+			await processNoPurchaseEmails();
+
+			expect(await db.select().from(followUpEmail)).toHaveLength(1);
+			expect(sendEmail).toHaveBeenCalledTimes(2);
+			const [first, second] = sendEmail.mock.calls.map((call) => call[1]);
+			expect(second).toEqual(first);
+		} finally {
+			vi.unstubAllEnvs();
+			sendEmail.mockReset();
+		}
 	});
 
 	it("resumes nudging after the recipient resubscribes", async () => {

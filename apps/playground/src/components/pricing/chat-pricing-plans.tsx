@@ -243,7 +243,10 @@ export function ChatPricingPlans({
 
 	return (
 		<div className="@container">
-			{isAuthenticated && <OrganizationCreditsNotice />}
+			{/* The paywall shows the notice above its own headline. */}
+			{isAuthenticated && viewSource !== "paywall" && (
+				<OrganizationCreditsNotice />
+			)}
 			{activeTier && status && (
 				<div className="mx-auto mb-8 max-w-2xl rounded-xl border bg-card p-5 shadow-sm">
 					<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

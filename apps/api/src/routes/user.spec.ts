@@ -258,6 +258,14 @@ describe("user account deletion", () => {
 			});
 		});
 
+		it("removes the contact once a rate-limited list answers again", async () => {
+			list.failure = "rate-limited";
+			list.failures = 1;
+
+			expect((await deleteAccount()).status).toBe(200);
+			expect(list.contacts.size).toBe(0);
+		});
+
 		it("deletes the account while the list is down", async () => {
 			list.failure = "down";
 

@@ -406,6 +406,37 @@ describe("processImageUrl data URLs", () => {
 		expect((error as Error).message).toBe("Invalid image data URL format");
 	});
 
+	it.each([
+		[
+			"application/octet-stream",
+			Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+			"image/jpeg",
+		],
+		[
+			"binary/octet-stream",
+			Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+			"image/png",
+		],
+	])(
+		"identifies a %s data URL image by its bytes",
+		async (mediaType, bytes, mimeType) => {
+			await expect(
+				processImageUrl(`data:${mediaType};base64,${bytes.toString("base64")}`),
+			).resolves.toEqual({ data: bytes.toString("base64"), mimeType });
+		},
+	);
+
+	it.each([
+		["a non-image", Buffer.from("%PDF-1.7")],
+		["an SVG", Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')],
+	])("rejects %s in an application/octet-stream data URL", async (_, bytes) => {
+		await expect(
+			processImageUrl(
+				`data:application/octet-stream;base64,${bytes.toString("base64")}`,
+			),
+		).rejects.toThrow("Data URL must contain an image");
+	});
+
 	it("accepts a data URL decoding to exactly the limit", async () => {
 		// 1MB encodes to a padded string, so measuring the base64 length without
 		// subtracting the padding puts this image 2 bytes over its own cap.

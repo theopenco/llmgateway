@@ -309,7 +309,8 @@ export function getDecisionWireFormat(
  * OpenAI-compatible Decisions API is `/v1/decisions`, which Azure serves for
  * its OpenAI models under `/openai`. System One: Azure serves
  * Microsoft-Decision-1 on the Foundry resource behind a TypeSafe-compatible
- * route; TypeSafe serves it at the root.
+ * route; TypeSafe serves it at the root; Perplexity takes the System One body
+ * on `/v1/decisions`.
  */
 export function getDecisionsUpstreamPath(
 	provider: string,
@@ -320,6 +321,9 @@ export function getDecisionsUpstreamPath(
 	}
 	if (wireFormat === "openai") {
 		return provider === "azure" ? "/openai/v1/decisions" : "/v1/decisions";
+	}
+	if (provider === "perplexity") {
+		return "/v1/decisions";
 	}
 	return provider === "azure"
 		? "/providers/microsoft/v1/systemone"
@@ -351,10 +355,14 @@ export function getAzureOpenAiBaseUrl(resource: string): string {
 
 /**
  * Path prefix of the OpenAI v1 API on a provider's base URL, for endpoints
- * that build their own URL. Azure serves it under /openai/v1.
+ * that build their own URL. Azure serves it under /openai/v1, Cohere under
+ * /compatibility/v1 (its native /v1 is a different API).
  */
 export function getOpenAiV1Prefix(provider: ProviderId): string {
-	return provider === "azure" ? "/openai/v1" : "/v1";
+	if (provider === "azure") {
+		return "/openai/v1";
+	}
+	return provider === "cohere" ? "/compatibility/v1" : "/v1";
 }
 
 /**
@@ -1233,6 +1241,10 @@ function resolveProviderEndpoint(
 			// Responses API — Chat Completions redacts reasoning_content entirely.
 			if (model && providerMapping?.supportsResponsesApi === true) {
 				return `${url}/v1/responses`;
+			}
+			// Muse Image 2 is served only by the Images API.
+			if (imageGenerations) {
+				return `${url}/v1/images/generations`;
 			}
 			return `${url}/v1/chat/completions`;
 		}

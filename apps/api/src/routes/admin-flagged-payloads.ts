@@ -26,7 +26,10 @@ import {
 	getReportedFlaggedPayloadExpiry,
 	getReportedLegalHoldUntil,
 } from "@llmgateway/shared/flagged-payload";
-import { decryptFlaggedPayload } from "@llmgateway/shared/flagged-payload-crypto";
+import {
+	decryptFlaggedPayload,
+	decryptFlaggedPayloadImages,
+} from "@llmgateway/shared/flagged-payload-crypto";
 
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
@@ -82,6 +85,25 @@ const flaggedPayloadSchema = z.object({
 	payloadBytes: z.number(),
 	payloadTruncated: z.boolean(),
 	imageCount: z.number(),
+	// SHA-256 and PDQ of each image; null on rows flagged before they were
+	// recorded.
+	imageHashes: z
+		.array(
+			z.object({
+				index: z.number(),
+				sha256: z.string().optional(),
+				urlSha256: z.string().optional(),
+				mimeType: z.string().optional(),
+				bytes: z.number().optional(),
+				pdq: z.string().optional(),
+				pdqQuality: z.number().optional(),
+				stored: z.boolean(),
+				error: z.string().optional(),
+			}),
+		)
+		.nullable(),
+	// The image bytes are kept, encrypted (the request fired a minor signal).
+	imagesStored: z.boolean(),
 	expiresAt: z.string(),
 	reportedAt: z.string().nullable(),
 	reportReference: z.string().nullable(),
@@ -145,6 +167,8 @@ const metadataColumns = {
 	payloadBytes: payload.payloadBytes,
 	payloadTruncated: payload.payloadTruncated,
 	imageCount: payload.imageCount,
+	imageHashes: payload.imageHashes,
+	imagesStored: sql<boolean>`${payload.imagesCiphertext} is not null`,
 	expiresAt: payload.expiresAt,
 	reportedAt: payload.reportedAt,
 	reportReference: payload.reportReference,
@@ -328,6 +352,81 @@ adminFlaggedPayloads.openapi(getFlaggedPayload, async (c) => {
 
 	c.header("Cache-Control", "no-store");
 	return c.json({ item: serialize(item), payload: decrypted });
+});
+
+const flaggedPayloadImagesSchema = z.object({
+	version: z.number(),
+	images: z.array(
+		z.object({ index: z.number(), mimeType: z.string(), data: z.string() }),
+	),
+});
+
+const getFlaggedPayloadImage = createRoute({
+	method: "get",
+	path: "/content-filter/flagged-payloads/{id}/images/{index}",
+	request: {
+		params: z.object({
+			id: z.string(),
+			index: z.coerce.number().int().min(0),
+		}),
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						index: z.number(),
+						mimeType: z.string(),
+						// Base64 image bytes.
+						data: z.string(),
+					}),
+				},
+			},
+			description: "One preserved image, decrypted. Audit-logged.",
+		},
+		404: { description: "Flagged payload or image not found." },
+	},
+});
+
+adminFlaggedPayloads.openapi(getFlaggedPayloadImage, async (c) => {
+	const user = requireFullAccessAdmin(c);
+	const { id, index } = c.req.valid("param");
+	const item = await findMetadata(id);
+
+	await logPlatformAuditEvent({
+		userId: user.id,
+		action: "content_filter_flagged_payload.view_image",
+		resourceType: RESOURCE_TYPE,
+		resourceId: id,
+		metadata: {
+			actorEmail: user.email,
+			organizationId: item.organizationId,
+			imageIndex: index,
+		},
+	});
+
+	const [row] = await db
+		.select({ ciphertext: payload.imagesCiphertext })
+		.from(payload)
+		.where(eq(payload.id, id))
+		.limit(1);
+	if (!row?.ciphertext) {
+		throw new HTTPException(404, {
+			message: "No images kept for this payload",
+		});
+	}
+	const { images } = flaggedPayloadImagesSchema.parse(
+		JSON.parse(
+			decryptFlaggedPayloadImages(row.ciphertext, id, item.organizationId),
+		),
+	);
+	const image = images.find((candidate) => candidate.index === index);
+	if (!image) {
+		throw new HTTPException(404, { message: "Image not kept" });
+	}
+
+	c.header("Cache-Control", "no-store");
+	return c.json(image);
 });
 
 const reportFlaggedPayload = createRoute({

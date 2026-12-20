@@ -410,6 +410,9 @@ export default async function OrganizationPage({
 									contentFilterLogOnly={
 										settingsData?.organization.contentFilterLogOnly
 									}
+									contentFilterExempt={
+										settingsData?.organization.contentFilterExempt
+									}
 									planExpiresAt={org.planExpiresAt ?? null}
 									planStartedAt={org.planStartedAt ?? null}
 									isTrialActive={org.isTrialActive ?? false}
@@ -636,6 +639,7 @@ export default async function OrganizationPage({
 											orgName={org.name}
 											enabled={org.referralBonusEnabled ?? false}
 											percent={org.referralBonusPercent ?? 50}
+											unlocked={org.referralUnlocked ?? false}
 										/>
 										<DataStreamsDialog
 											orgId={orgId}

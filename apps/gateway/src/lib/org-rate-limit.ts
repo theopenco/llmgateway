@@ -7,10 +7,12 @@ import {
 	cdb,
 	eq,
 	getTableName,
+	inArray,
 	sql,
 	project as projectTable,
 	projectHourlyStats,
 	transaction as transactionTable,
+	REFUND_TRANSACTION_TYPES,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -189,7 +191,10 @@ export async function loadOrganizationLifetimeSpend(
 						autoInvalidate: false,
 						config: { ex: ttl },
 					}),
-				// `credit_refund.amount` is the positive gross USD given back.
+				// Refund `amount` is the positive gross USD given back. Both refund
+				// types count: plan usage is served on platform credentials, so it
+				// lands in `creditsCost` above and raises the tier just like a
+				// top-up, and a refunded plan must give that tier back.
 				cdb
 					.select({
 						total: sql<string>`COALESCE(SUM(CAST(${transactionTable.amount} AS NUMERIC)), 0)`,
@@ -198,7 +203,7 @@ export async function loadOrganizationLifetimeSpend(
 					.where(
 						and(
 							eq(transactionTable.organizationId, organizationId),
-							eq(transactionTable.type, "credit_refund"),
+							inArray(transactionTable.type, [...REFUND_TRANSACTION_TYPES]),
 							eq(transactionTable.status, "completed"),
 						),
 					)

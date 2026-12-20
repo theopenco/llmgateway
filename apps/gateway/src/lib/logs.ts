@@ -394,6 +394,21 @@ export function rootModelIdFromUsedModel(usedModel: string): string {
 	return withoutProvider.split(":")[0];
 }
 
+export async function recordProviderKeyUsageById(
+	id: string,
+	tokens: number,
+	model?: string,
+) {
+	try {
+		const limits = await findProviderKeyRateLimits(id);
+		if (limits) {
+			await recordProviderKeyUsage(limits, tokens, model);
+		}
+	} catch (error) {
+		logger.error("Error loading provider key rate limits:", error as Error);
+	}
+}
+
 /**
  * Count a logged request against the token windows of its provider/model caps
  * and against its provider key's own caps. Cached responses never reached the
@@ -417,20 +432,13 @@ async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
 	}
 
 	if (logData.providerKeyId) {
-		try {
-			const keyLimits = await findProviderKeyRateLimits(logData.providerKeyId);
-			if (keyLimits) {
-				await recordProviderKeyUsage(
-					keyLimits,
-					tokens,
-					logData.usedModel
-						? rootModelIdFromUsedModel(logData.usedModel)
-						: undefined,
-				);
-			}
-		} catch (error) {
-			logger.error("Error loading provider key rate limits:", error as Error);
-		}
+		await recordProviderKeyUsageById(
+			logData.providerKeyId,
+			tokens,
+			logData.usedModel
+				? rootModelIdFromUsedModel(logData.usedModel)
+				: undefined,
+		);
 	}
 }
 
@@ -609,7 +617,7 @@ export async function insertLog(
 		recordUnpublishedHopLog(queued);
 		throw error;
 	}
-	markRequestLogged();
+	markRequestLogged(queued.id);
 	// Published, so the worker bills it: a background response records its
 	// hop's billed usage from this row (see hop-log.ts).
 	recordHopLog(queued);

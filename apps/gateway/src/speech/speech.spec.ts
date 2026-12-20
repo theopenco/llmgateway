@@ -4,6 +4,7 @@ import { app } from "@/app.js";
 import { isTrackedKeyHealthy } from "@/lib/api-key-health.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
+	getLastDashScopeSpeechInput,
 	getLastElevenLabsVoiceId,
 	getLastGoogleSpeechPart,
 } from "@/test-utils/mock-openai-server.js";
@@ -777,7 +778,7 @@ describe("speech", () => {
 		expect(log?.finishReason).toBe("stop");
 		// eleven-multilingual-v2 bills $110 / 1M input characters.
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 110e-6, 12);
-		expect(getLastElevenLabsVoiceId()).toBe("EXAVITQu4vr4xnSDxMaL");
+		expect(getLastElevenLabsVoiceId()).toBe("OZ0L6eISlOejga3XjDFt");
 	});
 
 	test("/v1/audio/speech forwards a raw ElevenLabs voice library id", async () => {
@@ -951,6 +952,219 @@ describe("speech", () => {
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 20e-6, 12);
 		// The org retains payloads, so the audio summary survives insertLog.
 		expect(log?.content).toBeTruthy();
+	});
+
+	test("Qwen TTS bills DashScope's reported character count", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-cjk",
+			"token-id-speech-qwen-cjk",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-cjk",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-plus",
+				input: "你好 TTS",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "alibaba/qwen-audio-3.1-tts-plus",
+		);
+		// Two CJK characters count double: 2 × 2 + 4 = 8 billable characters
+		// at $30.00 / 1M.
+		expect(Number(log?.inputCost)).toBeCloseTo(8 * 30e-6, 12);
+		// DashScope also reports tokens, but character-priced models ignore them.
+		expect(Number(log?.outputCost)).toBe(0);
+		expect(log?.promptTokens).toBeNull();
+		expect(Number(log?.cost)).toBeCloseTo(8 * 30e-6, 12);
+	});
+
+	test("token-priced Qwen TTS bills DashScope's reported tokens", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-flash",
+			"token-id-speech-qwen-flash",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-flash",
+			},
+			body: JSON.stringify({
+				model: "alibaba/qwen-audio-3.1-tts-flash",
+				input: "Hello from Qwen TTS Flash",
+				stream_format: "sse",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		expect(getLastDashScopeSpeechInput()).toMatchObject({
+			text: "Hello from Qwen TTS Flash",
+			voice: "longanlingxin_v3.1",
+		});
+		const done = (await res.text())
+			.split("\n\n")
+			.map((frame) => frame.replace(/^data: /, ""))
+			.filter((data) => data.startsWith("{"))
+			.map((data) => JSON.parse(data))
+			.find((event) => event.type === "speech.audio.done");
+		// The mock reports 12 input and 345 output tokens; Flash bills
+		// $0.23 / 1M input and $1.87 / 1M output tokens.
+		const inputCost = 12 * 0.23e-6;
+		const outputCost = 345 * 1.87e-6;
+		const expectedCost = inputCost + outputCost;
+		expect(done.usage).toMatchObject({
+			input_tokens: 12,
+			output_tokens: 345,
+			total_tokens: 357,
+		});
+		expect(done.usage.cost).toBeCloseTo(expectedCost, 12);
+
+		const [log] = await waitForLogs(1);
+		expect(log).toMatchObject({
+			usedModel: "alibaba/qwen-audio-3.1-tts-flash",
+			hasError: false,
+			promptTokens: "12",
+			completionTokens: "345",
+			totalTokens: "357",
+			estimatedCost: false,
+		});
+		expect(Number(log.inputCost)).toBeCloseTo(12 * 0.23e-6, 12);
+		expect(Number(log.outputCost)).toBeCloseTo(345 * 1.87e-6, 12);
+		expect(Number(log.cost)).toBeCloseTo(expectedCost, 12);
+	});
+
+	test("token-priced Qwen TTS without token usage is an estimated cost", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-nousage",
+			"token-id-speech-qwen-nousage",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-nousage",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-flash",
+				input: "TRIGGER_NO_TOKEN_USAGE",
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const [log] = await waitForLogs(1);
+		expect(log).toMatchObject({
+			hasError: false,
+			promptTokens: null,
+			completionTokens: null,
+			estimatedCost: true,
+		});
+	});
+
+	test.each([
+		{
+			name: "sends the input as the whole prompt",
+			instructions: undefined,
+			textPrompt: "Hello from Qwen TTS Next",
+		},
+		{
+			name: "describes the voice from instructions",
+			instructions: "a calm, warm female narrator",
+			textPrompt:
+				'Speaker: a calm, warm female narrator. Lines: "Hello from Qwen TTS Next"',
+		},
+	])(
+		"Qwen TTS Next $name in text_prompt",
+		async ({ instructions, textPrompt }) => {
+			await seedKeys(
+				"real-token-speech-qwen-next",
+				"token-id-speech-qwen-next",
+				"alibaba",
+			);
+
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-qwen-next",
+				},
+				body: JSON.stringify({
+					model: "qwen-audio-3.1-tts-next",
+					input: "Hello from Qwen TTS Next",
+					instructions,
+				}),
+			});
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("audio/wav");
+			// DashScope audio generation rejects `voice` and `text`.
+			expect(getLastDashScopeSpeechInput()).toStrictEqual({
+				text_prompt: textPrompt,
+				format: "wav",
+				sample_rate: 24000,
+				channels: 1,
+			});
+			const [log] = await waitForLogs(1);
+			// $0.93 / 1M input and $1.87 / 1M output tokens.
+			const inputCost = 12 * 0.93e-6;
+			const outputCost = 345 * 1.87e-6;
+			expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
+		},
+	);
+
+	test("Qwen TTS Next rejects a preset voice", async () => {
+		await seedKeys(
+			"real-token-speech-qwen-next-voice",
+			"token-id-speech-qwen-next-voice",
+			"alibaba",
+		);
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-next-voice",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-next",
+				input: "Hello",
+				voice: "longanlingxin_v3.1",
+			}),
+		});
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error).toMatchObject({
+			param: "voice",
+			code: "unsupported_voice",
+		});
+
+		// Clients without a voice picker may send an empty voice.
+		const empty = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-next-voice",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-next",
+				input: "Hello",
+				voice: "",
+			}),
+		});
+		expect(empty.status).toBe(200);
+		expect(getLastDashScopeSpeechInput()).not.toHaveProperty("voice");
 	});
 
 	test("preserves a speech HTTP 400 when the error body breaks", async () => {

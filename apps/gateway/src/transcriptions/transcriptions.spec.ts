@@ -2,7 +2,10 @@ import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
-import { getLastGeminiTranscriptionRequest } from "@/test-utils/mock-openai-server.js";
+import {
+	getLastDashScopeTranscriptionRequest,
+	getLastGeminiTranscriptionRequest,
+} from "@/test-utils/mock-openai-server.js";
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
@@ -61,6 +64,20 @@ describe("transcriptions", () => {
 				"org-id",
 			),
 			provider: "google-ai-studio",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+	}
+
+	async function seedAlibabaKey(apiKeyId: string) {
+		await db.insert(tables.providerKey).values({
+			id: `provider-key-alibaba-${apiKeyId}`,
+			...encryptProviderKeyForStorage(
+				"alibaba-test-key",
+				`provider-key-alibaba-${apiKeyId}`,
+				"org-id",
+			),
+			provider: "alibaba",
 			organizationId: "org-id",
 			baseUrl: harness.mockServerUrl,
 		});
@@ -234,6 +251,142 @@ describe("transcriptions", () => {
 		},
 	);
 
+	async function seedProviderKey(provider: string, apiKeyId: string) {
+		await db.insert(tables.providerKey).values({
+			id: `provider-key-${provider}-${apiKeyId}`,
+			...encryptProviderKeyForStorage(
+				`${provider}-test-key`,
+				`provider-key-${provider}-${apiKeyId}`,
+				"org-id",
+			),
+			provider,
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+	}
+
+	test.each([
+		{
+			provider: "groq",
+			externalId: "whisper-large-v3-turbo",
+			path: "/v1/audio/transcriptions",
+			duration: 2.5,
+			// Groq bills at least 10 seconds per request at $0.04/hour.
+			expectedCost: (10 / 3600) * 0.04,
+		},
+		{
+			provider: "deepinfra",
+			externalId: "openai/whisper-large-v3-turbo",
+			path: "/audio/transcriptions",
+			duration: 2.5,
+			expectedCost: (2.5 / 3600) * 0.012,
+		},
+	])(
+		"/v1/audio/transcriptions maps Whisper on $provider",
+		async ({ provider, externalId, path, duration, expectedCost }) => {
+			await seedKeys(`real-token-whisper-${provider}`, `token-${provider}`);
+			await seedProviderKey(provider, `token-${provider}`);
+			const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+				Response.json({
+					task: "transcribe",
+					language: "en",
+					duration,
+					text: " Hello world.",
+					words: [
+						{ word: " Hello", start: 0.1, end: 0.5 },
+						{ word: " world.", start: 0.6, end: 1.2 },
+					],
+					segments: null,
+				}),
+			);
+			try {
+				const res = await app.request("/v1/audio/transcriptions", {
+					method: "POST",
+					headers: { Authorization: `Bearer real-token-whisper-${provider}` },
+					body: buildForm(`${provider}/whisper-large-v3-turbo`),
+				});
+
+				expect(res.status).toBe(200);
+				expect(await res.json()).toMatchObject({
+					text: "Hello world.",
+					language: "en",
+					duration,
+					words: [
+						{ text: "Hello", start: 0.1, end: 0.5 },
+						{ text: "world.", start: 0.6, end: 1.2 },
+					],
+				});
+
+				const [url, init] = spy.mock.calls[0] ?? [];
+				expect(String(url)).toBe(`${harness.mockServerUrl}${path}`);
+				const sent = init?.body as FormData;
+				expect(sent.get("model")).toBe(externalId);
+				expect(sent.get("response_format")).toBe("verbose_json");
+				expect(sent.get("timestamp_granularities[]")).toBe("word");
+				expect(sent.get("language")).toBe("en");
+				expect(sent.get("file")).toBeInstanceOf(File);
+
+				const logs = await waitForLogs(1);
+				const log = logs.find(
+					(l) => l.usedModel === `${provider}/whisper-large-v3-turbo`,
+				);
+				expect(log?.hasError).toBe(false);
+				expect(Number(log?.cost)).toBeCloseTo(expectedCost, 10);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		{ provider: "groq", field: "diarize", value: "true" },
+		{ provider: "groq", field: "filler_words", value: "true" },
+		{ provider: "groq", field: "keyterm", value: "LLM Gateway" },
+		{ provider: "deepinfra", field: "url", value: "https://example.com/a.wav" },
+	])(
+		"/v1/audio/transcriptions rejects $field for Whisper on $provider",
+		async ({ provider, field, value }) => {
+			await seedKeys(`real-token-whisper-rej-${provider}`, `token-rej`);
+			const form = new FormData();
+			form.append("model", `${provider}/whisper-large-v3-turbo`);
+			if (field !== "url") {
+				form.append(
+					"file",
+					new File([Buffer.from("MOCK_AUDIO_BYTES")], "a.mp3", {
+						type: "audio/mpeg",
+					}),
+				);
+			}
+			form.append(field, value);
+			const res = await app.request("/v1/audio/transcriptions", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer real-token-whisper-rej-${provider}`,
+				},
+				body: form,
+			});
+			expect(res.status).toBe(400);
+			const json = await res.json();
+			expect(json.error.code).toBe("unsupported_parameter");
+			expect(json.error.param).toBe(field);
+		},
+	);
+
+	test("buildTranscriptionForm forwards a Groq Whisper url", () => {
+		const form = buildTranscriptionForm("groq", "whisper-large-v3-turbo", {
+			diarize: false,
+			fillerWords: false,
+			keyterms: [],
+			url: "https://example.com/a.mp3",
+		});
+		expect(Object.fromEntries(form.entries())).toEqual({
+			model: "whisper-large-v3-turbo",
+			response_format: "verbose_json",
+			"timestamp_granularities[]": "word",
+			url: "https://example.com/a.mp3",
+		});
+	});
+
 	test("/v1/audio/transcriptions maps Gemini Transcribe requests and bills tokens", async () => {
 		await seedKeys("real-token-gemini-stt", "token-id-gemini-stt");
 		await seedGeminiKey("token-id-gemini-stt");
@@ -308,6 +461,96 @@ describe("transcriptions", () => {
 		expect(Number(log?.outputCost)).toBeCloseTo(outputCost, 12);
 		expect(Number(log?.cost)).toBeCloseTo(expected, 12);
 		expect(json.usage.cost).toBeCloseTo(expected, 12);
+	});
+
+	test("/v1/audio/transcriptions maps Qwen-Audio-ASR requests and bills tokens", async () => {
+		await seedKeys("real-token-qwen-asr", "token-id-qwen-asr");
+		await seedAlibabaKey("token-id-qwen-asr");
+
+		const form = buildForm("alibaba/qwen-audio-3.1-asr-flash");
+		form.append("diarize", "true");
+		form.append("keyterm", "LLM Gateway");
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: { Authorization: "Bearer real-token-qwen-asr" },
+			body: form,
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.text).toBe("Hello world.");
+		expect(json.duration).toBe(2);
+		expect(json.words).toEqual([
+			{ text: "Hello", start: 0.1, end: 0.5, speaker: 0 },
+			{ text: "world", start: 0.6, end: 1.2, speaker: 1 },
+		]);
+		expect(json.usage).toMatchObject({
+			type: "tokens",
+			input_tokens: 40,
+			output_tokens: 12,
+			total_tokens: 52,
+		});
+
+		const upstream = getLastDashScopeTranscriptionRequest();
+		expect(upstream?.authorization).toBe("Bearer alibaba-test-key");
+		expect(upstream?.body).toEqual({
+			model: "qwen-audio-3.1-asr-flash",
+			input: {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "input_audio",
+								input_audio: {
+									data: `data:audio/mpeg;base64,${Buffer.from("MOCK_AUDIO_BYTES").toString("base64")}`,
+								},
+							},
+						],
+					},
+				],
+			},
+			parameters: {
+				format: "mp3",
+				language_hints: ["en"],
+				speaker_diarization_enabled: true,
+				vocabulary: { "LLM Gateway": 5 },
+			},
+		});
+
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "alibaba/qwen-audio-3.1-asr-flash",
+		);
+		expect(log?.hasError).toBe(false);
+		expect(log?.estimatedCost).toBe(false);
+		expect(log?.promptTokens).toBe("40");
+		expect(log?.completionTokens).toBe("12");
+		// $0.15/M input, $0.47/M output.
+		const inputCost = 40 * 0.15e-6;
+		const outputCost = 12 * 0.47e-6;
+		expect(Number(log?.inputCost)).toBeCloseTo(inputCost, 12);
+		expect(Number(log?.outputCost)).toBeCloseTo(outputCost, 12);
+		expect(Number(log?.cost)).toBeCloseTo(inputCost + outputCost, 12);
+	});
+
+	test("/v1/audio/transcriptions rejects filler_words for Qwen-Audio-ASR", async () => {
+		await seedKeys("real-token-qwen-asr-fw", "token-id-qwen-asr-fw");
+		await seedAlibabaKey("token-id-qwen-asr-fw");
+
+		const form = buildForm("qwen-audio-3.1-asr-flash");
+		form.append("filler_words", "true");
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: { Authorization: "Bearer real-token-qwen-asr-fw" },
+			body: form,
+		});
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error).toMatchObject({
+			param: "filler_words",
+			code: "unsupported_parameter",
+		});
 	});
 
 	test("/v1/audio/transcriptions refuses internal audio URLs", async () => {

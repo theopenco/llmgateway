@@ -1,8 +1,9 @@
 import { streamText } from "ai";
-import { cookies } from "next/headers";
 
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
+import { canvasStreamFailure } from "@/lib/canvas-stream";
+import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
+import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { createLLMGateway } from "@llmgateway/ai-sdk-provider";
@@ -48,9 +49,7 @@ export async function POST(req: Request) {
 
 	const headerApiKey = req.headers.get("x-llmgateway-key")?.trim() || undefined;
 
-	const cookieStore = await cookies();
-	const cookieApiKey = getPlaygroundKeyForRequest(cookieStore)?.trim();
-	const finalApiKey = headerApiKey || cookieApiKey;
+	const finalApiKey = headerApiKey || (await resolvePlaygroundKey(req));
 
 	if (!finalApiKey) {
 		return new Response(JSON.stringify({ error: "Missing API key" }), {
@@ -76,7 +75,71 @@ export async function POST(req: Request) {
 		),
 		instructions: systemPrompt,
 		messages: [{ role: "user", content: prompt }],
+		abortSignal: req.signal,
 	});
 
-	return result.toTextStreamResponse();
+	// A plain text stream has no error channel, so a failed generation used to
+	// arrive as an empty 200. Wait for the first text: a failure before it is
+	// answered with its status and message, and no text at all is an error.
+	const parts = result.fullStream[Symbol.asyncIterator]();
+	let firstText = "";
+	while (!firstText) {
+		const { done, value } = await parts.next();
+		if (done) {
+			return Response.json(
+				{
+					error:
+						"The model returned an empty canvas. Try again or pick another model.",
+				},
+				{ status: 502 },
+			);
+		}
+		if (value.type === "error") {
+			const { message, status } = describeGatewayError(
+				value.error,
+				"Canvas generation failed",
+			);
+			return Response.json({ error: message }, { status });
+		}
+		if (value.type === "text-delta") {
+			firstText = value.text;
+		}
+	}
+
+	const encoder = new TextEncoder();
+	return new Response(
+		new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encoder.encode(firstText));
+			},
+			async pull(controller) {
+				for (;;) {
+					const { done, value } = await parts.next();
+					if (done) {
+						controller.close();
+						return;
+					}
+					// A later failure must not read as a complete spec, and the
+					// status is already sent, so the message ends the stream.
+					if (value.type === "error") {
+						const { message } = describeGatewayError(
+							value.error,
+							"Canvas generation failed",
+						);
+						controller.enqueue(encoder.encode(canvasStreamFailure(message)));
+						controller.close();
+						return;
+					}
+					if (value.type === "text-delta") {
+						controller.enqueue(encoder.encode(value.text));
+						return;
+					}
+				}
+			},
+			async cancel() {
+				await parts.return?.();
+			},
+		}),
+		{ headers: { "Content-Type": "text/plain; charset=utf-8" } },
+	);
 }

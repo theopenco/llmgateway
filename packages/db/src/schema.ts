@@ -49,6 +49,7 @@ import type {
 	EmailCategory,
 	NotificationCategory,
 } from "@llmgateway/shared/email-unsubscribe";
+import type { FlaggedPayloadImageHash } from "@llmgateway/shared/flagged-payload";
 import type { AlertAudience } from "@llmgateway/shared/organization-roles";
 import type { SharedSessionsConfig } from "@llmgateway/shared/shared-sessions";
 import type { SmartRoutingConfig } from "@llmgateway/shared/smart-routing";
@@ -390,6 +391,10 @@ export const organization = snakeCase.table(
 		referralBonusEnabled: boolean().notNull().default(false),
 		// Percentage bonus applied to the referred org's first top-up (e.g. 50 = 50%).
 		referralBonusPercent: decimal().notNull().default("50"),
+		// Lets an organization refer others without the usual minimum of net
+		// paid top-ups (REFERRAL_MIN_NET_TOP_UPS_USD). Active and risk checks
+		// still apply. Set only by a platform admin.
+		referralUnlocked: boolean().notNull().default(false),
 		// Data streams (SIEM forwarding and log export) are opened per
 		// organization by a platform admin, and request-log export separately:
 		// it reads the `log` table on a schedule, so each org is sized first.
@@ -417,6 +422,10 @@ export const organization = snakeCase.table(
 		// When true the gateway content filter still samples and logs this org's
 		// requests but never blocks them.
 		contentFilterLogOnly: boolean().notNull().default(false),
+		// When true the gateway runs no content filter at all for this org: no
+		// moderation call, verdict, flagged payload or child-safety review. For
+		// organizations covered by a provider zero-data-retention agreement.
+		contentFilterExempt: boolean().notNull().default(false),
 		// Organization kind:
 		// - "default": regular dashboard/team org.
 		// - "devpass": per-user personal org backing the Dev Plans (DevPass) product.
@@ -645,6 +654,17 @@ export const referral = snakeCase.table(
 	],
 );
 
+/**
+ * Every transaction type that records money going back to a customer.
+ * `credit_refund` is a credit top-up refund (and every refund recorded before
+ * `subscription_refund` existed); `subscription_refund` is a plan refund. Any
+ * query that nets or aggregates refunds must match both.
+ */
+export const REFUND_TRANSACTION_TYPES = [
+	"credit_refund",
+	"subscription_refund",
+] as const;
+
 // Channels a `transaction.paymentMethod` can record. Plain text column, so
 // adding a value needs no migration.
 export const transactionPaymentMethods = [
@@ -677,6 +697,10 @@ export const transaction = snakeCase.table(
 				"subscription_end",
 				"credit_topup",
 				"credit_refund",
+				// Refund of a plan/subscription charge (dev plan, chat plan, legacy
+				// subscription) — recorded for revenue reporting only; never touches
+				// organization.credits, unlike credit_refund.
+				"subscription_refund",
 				"credit_gift",
 				// Credits granted by an administrator against a payment that was
 				// received outside Stripe (wire transfer, crypto, …). Unlike
@@ -744,6 +768,9 @@ export const transaction = snakeCase.table(
 		description: text(),
 		relatedTransactionId: text(),
 		refundReason: text(),
+		// Referral earnings this refund took back from the referrer, so a refund
+		// that fails later can return exactly that amount.
+		referralClawback: decimal(),
 		// Payment channel, set on `credit_manual_payment` and
 		// `enterprise_license_fee` rows so revenue can be reconciled per channel.
 		// `card` marks an enterprise fee charged to a saved card through a Stripe
@@ -2060,6 +2087,11 @@ export const walletLedger = snakeCase.table(
 		// The Stripe refund a `reversal` row books. Null on reversals written
 		// before partial refunds were supported, which reversed the whole top-up.
 		stripeRefundId: text(),
+		// On a `reversal` row: the developer margin and the bonus this refund
+		// actually took back (after clamping), so a refund that fails later can
+		// return exactly those amounts. Null on reversals written before.
+		marginClawback: decimal(),
+		bonusClawback: decimal(),
 		gatewayLogId: text(),
 		description: text(),
 	},
@@ -2780,6 +2812,7 @@ export interface RoutingMetadataBase {
 		providerId: string;
 		region?: string;
 		score: number;
+		meetsPerformanceTargets?: boolean;
 		uptime?: number;
 		latency?: number;
 		throughput?: number;
@@ -5191,6 +5224,12 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		payloadBytes: integer().notNull(),
 		payloadTruncated: boolean().notNull().default(false),
 		imageCount: integer().notNull().default(0),
+		// SHA-256 and PDQ perceptual hash of each image, kept outside the
+		// ciphertext so hash lists can be re-matched later; never content.
+		imageHashes: jsonb().$type<FlaggedPayloadImageHash[]>(),
+		// AES-256-GCM over the FlaggedPayloadImages JSON: the image bytes,
+		// kept only when the request fired a minor signal.
+		imagesCiphertext: text(),
 		expiresAt: timestamp().notNull(),
 		reportedAt: timestamp(),
 		reportReference: text(),
@@ -5611,6 +5650,7 @@ export const platformAuditLogActions = [
 	// Trust & safety access to preserved content filter payloads.
 	"content_filter_flagged_payload.list",
 	"content_filter_flagged_payload.view",
+	"content_filter_flagged_payload.view_image",
 	"content_filter_flagged_payload.report",
 	// Child-safety review cases: opened by the gateway, decided by reviewers.
 	"child_safety_review.case_opened",
@@ -5651,6 +5691,8 @@ export interface FlaggedPayloadAuditMetadata {
 	reportReference?: string;
 	/** Legal hold end the report placed or kept on the organization. */
 	legalHoldUntil?: string;
+	/** Image viewed, by its position among the request's images. */
+	imageIndex?: number;
 }
 
 /** Metadata of an `organization.legal_hold.extend` entry. */
@@ -8266,6 +8308,7 @@ export const orgLimitHitDaily = snakeCase.table(
 				"spend_cap_monthly",
 				"topup_velocity",
 				"concurrency",
+				"inflight_spend",
 			],
 		}).notNull(),
 		// PATH_RATE_LIMITS key for rpm hits; "" for the other limit types

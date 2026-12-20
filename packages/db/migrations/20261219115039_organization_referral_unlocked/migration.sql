@@ -1,0 +1,1 @@
+ALTER TABLE "organization" ADD COLUMN "referral_unlocked" boolean DEFAULT false NOT NULL;

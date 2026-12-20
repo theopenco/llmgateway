@@ -38,15 +38,17 @@ export async function generateSpeech(
 		const format = config.availableFormats.includes(settings.format)
 			? settings.format
 			: config.defaultFormat;
+		const voice = config.voices.includes(settings.voice)
+			? settings.voice
+			: config.defaultVoice;
 		const gateway = await gatewayClient(projectId, model);
 		const { data, response } = await gateway.POST("/v1/audio/speech", {
 			parseAs: "blob",
 			body: {
 				model,
 				input: input.trim(),
-				voice: config.voices.includes(settings.voice)
-					? settings.voice
-					: config.defaultVoice,
+				// Models without preset voices (music, Qwen TTS Next) get none.
+				...(voice ? { voice } : {}),
 				response_format: format,
 				...(config.supportsSpeed &&
 				config.availableSpeeds.includes(settings.speed)

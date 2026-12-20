@@ -3,6 +3,7 @@ import { ShieldAlert } from "lucide-react";
 import Link from "next/link";
 
 import { FlaggedPayloadAccessDenied } from "@/components/flagged-payload-access-denied";
+import { FlaggedPayloadImage } from "@/components/flagged-payload-image";
 import { FlaggedPayloadReportForm } from "@/components/flagged-payload-report-form";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,8 +34,9 @@ function stringify(value: unknown): string {
 	return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
-// Media is never rendered or fetched: only its hash, type and size were kept,
-// and remote URLs are shown as inert text.
+// Media in the payload is never rendered or fetched: only its hash, type and
+// size are in it, and remote URLs are shown as inert text. Kept images are
+// listed separately and fetched one at a time on request.
 function PartView({ part }: { part: Part }) {
 	switch (part.type) {
 		case "text":
@@ -210,6 +212,46 @@ export default async function FlaggedPayloadPage({
 					</div>
 				</CardContent>
 			</Card>
+
+			{item.imageHashes?.length ? (
+				<Card>
+					<CardHeader>
+						<CardTitle>Images</CardTitle>
+						<CardDescription>
+							{item.imagesStored
+								? "Kept encrypted because the request raised a minor signal. Each reveal is audited."
+								: "Hashes only; the images were not kept."}
+						</CardDescription>
+					</CardHeader>
+					<CardContent className="flex flex-col gap-4">
+						{item.imageHashes.map((image) => (
+							<div
+								key={image.index}
+								className="flex flex-col gap-2 break-all rounded-md border border-dashed p-2 font-mono text-xs"
+							>
+								<div>
+									image {image.index}
+									{image.mimeType ? ` · ${image.mimeType}` : ""}
+									{image.bytes !== undefined ? ` · ${image.bytes} bytes` : ""}
+									{image.error ? ` · ${image.error}` : ""}
+								</div>
+								{image.sha256 ? <div>sha256 {image.sha256}</div> : null}
+								{image.urlSha256 ? (
+									<div>url sha256 {image.urlSha256}</div>
+								) : null}
+								{image.pdq ? (
+									<div className="break-all">
+										pdq {image.pdq} (quality {image.pdqQuality ?? "—"})
+									</div>
+								) : null}
+								{image.stored ? (
+									<FlaggedPayloadImage id={item.id} index={image.index} />
+								) : null}
+							</div>
+						))}
+					</CardContent>
+				</Card>
+			) : null}
 
 			<Card>
 				<CardHeader>

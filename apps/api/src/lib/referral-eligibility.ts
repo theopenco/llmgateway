@@ -72,7 +72,12 @@ export async function checkReferrerEligibility(
 > {
 	const referrer = await db.query.organization.findFirst({
 		where: { id: { eq: referrerOrganizationId } },
-		columns: { id: true, status: true, riskFlagged: true },
+		columns: {
+			id: true,
+			status: true,
+			riskFlagged: true,
+			referralUnlocked: true,
+		},
 	});
 	if (!referrer) {
 		return { eligible: false, reason: "referrer_not_found" };
@@ -82,6 +87,10 @@ export async function checkReferrerEligibility(
 	}
 	if (referrer.riskFlagged) {
 		return { eligible: false, reason: "referrer_risk_flagged" };
+	}
+	// An admin may unlock referrals for one org without the paid minimum.
+	if (referrer.referralUnlocked) {
+		return { eligible: true };
 	}
 	const netPaid = await getNetPaidTopUps(referrerOrganizationId);
 	if (netPaid.lessThan(REFERRAL_MIN_NET_TOP_UPS_USD)) {
@@ -217,7 +226,7 @@ export async function clawBackReferralEarnings(
 	referredOrganizationId: string,
 	refundedAmountUsd: number,
 	executor: typeof db | DbTransaction = db,
-): Promise<string | undefined> {
+): Promise<{ referrerId: string; amount: Decimal } | undefined> {
 	if (!(refundedAmountUsd > 0)) {
 		return;
 	}
@@ -227,21 +236,38 @@ export async function clawBackReferralEarnings(
 	if (!referral) {
 		return;
 	}
-	const clawback = new Decimal(refundedAmountUsd).times(0.01).toString();
-	const [updated] = await executor
+	const [referrer] = await executor
+		.select({ referralEarnings: tables.organization.referralEarnings })
+		.from(tables.organization)
+		.where(eq(tables.organization.id, referral.referrerOrganizationId))
+		.for("update")
+		.limit(1);
+	if (!referrer) {
+		return;
+	}
+	// Clamped to what the referrer has earned, so the returned amount is what
+	// was actually taken and can be given back exactly.
+	const amount = Decimal.max(
+		Decimal.min(
+			new Decimal(refundedAmountUsd).times(0.01),
+			new Decimal(referrer.referralEarnings ?? 0),
+		),
+		0,
+	);
+	if (amount.isZero()) {
+		return;
+	}
+	await executor
 		.update(tables.organization)
 		.set({
-			credits: sql`${tables.organization.credits} - LEAST(${clawback}::numeric, ${tables.organization.referralEarnings})`,
-			referralEarnings: sql`GREATEST(${tables.organization.referralEarnings} - ${clawback}::numeric, 0)`,
+			credits: sql`${tables.organization.credits} - ${amount.toString()}::numeric`,
+			referralEarnings: sql`${tables.organization.referralEarnings} - ${amount.toString()}::numeric`,
 		})
-		.where(eq(tables.organization.id, referral.referrerOrganizationId))
-		.returning({ id: tables.organization.id });
-	if (updated) {
-		logger.info("Clawed back referral earnings after refund", {
-			referrerOrgId: referral.referrerOrganizationId,
-			referredOrgId: referredOrganizationId,
-			clawback,
-		});
-	}
-	return updated?.id;
+		.where(eq(tables.organization.id, referral.referrerOrganizationId));
+	logger.info("Clawed back referral earnings after refund", {
+		referrerOrgId: referral.referrerOrganizationId,
+		referredOrgId: referredOrganizationId,
+		clawback: amount.toString(),
+	});
+	return { referrerId: referral.referrerOrganizationId, amount };
 }

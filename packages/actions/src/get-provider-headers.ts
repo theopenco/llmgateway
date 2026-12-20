@@ -143,12 +143,17 @@ export function getProviderHeaders(
 				...requestIdHeader,
 				"xi-api-key": token,
 			};
+		case "perplexity":
+			return {
+				...requestIdHeader,
+				Authorization: `Bearer ${token}`,
+				"X-Pplx-Integration": "llmgateway",
+			};
 		case "openai":
 		case "inference.net":
 		case "xai":
 		case "groq":
 		case "deepseek":
-		case "perplexity":
 		case "novita":
 		case "moonshot":
 		case "meta":
@@ -161,6 +166,7 @@ export function getProviderHeaders(
 		case "atria":
 		case "cloudflare":
 		case "hetzner":
+		case "cohere":
 		case "deepinfra":
 		case "custom":
 		default:

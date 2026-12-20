@@ -14,6 +14,7 @@ import {
 	logMode,
 	transcriptionModels,
 } from "@/chat-helpers.e2e.js";
+import { waitForLogByRequestId } from "@/test-utils/test-helpers.js";
 
 import { app } from "./app.js";
 
@@ -24,6 +25,26 @@ const FIXTURE_AUDIO_PATH = path.join(
 	"test-audio.wav",
 );
 
+// FULL_MODE adds Qwen-Audio-ASR's diarization and hotword (keyterm) options.
+const transcriptionCases = transcriptionModels.flatMap((entry) => [
+	{ ...entry, capability: "file", params: [] as [string, string][] },
+	...(process.env.FULL_MODE === "true" &&
+	entry.provider.providerId === "alibaba"
+		? [
+				{
+					...entry,
+					capability: "diarize",
+					params: [["diarize", "true"]] as [string, string][],
+				},
+				{
+					...entry,
+					capability: "keyterm",
+					params: [["keyterm", "fox"]] as [string, string][],
+				},
+			]
+		: []),
+]);
+
 describe("e2e transcriptions", getConcurrentTestOptions(), () => {
 	beforeAll(beforeAllHook);
 	beforeEach(beforeEachHook);
@@ -32,14 +53,17 @@ describe("e2e transcriptions", getConcurrentTestOptions(), () => {
 		expect(true).toBe(true);
 	});
 
-	test.each(transcriptionModels)(
-		"transcription $model",
+	test.each(transcriptionCases)(
+		"transcription $model $capability",
 		getTestOptions(),
-		async ({ model }) => {
+		async ({ model, provider, params }) => {
 			const requestId = generateTestRequestId();
 			const form = new FormData();
 			form.append("model", model);
 			form.append("language", "en");
+			for (const [key, value] of params) {
+				form.append(key, value);
+			}
 			form.append(
 				"file",
 				new File([fs.readFileSync(FIXTURE_AUDIO_PATH)], "test-audio.wav", {
@@ -76,6 +100,21 @@ describe("e2e transcriptions", getConcurrentTestOptions(), () => {
 			expect(json.text.toLowerCase()).toContain("fox");
 			expect(typeof json.duration).toBe("number");
 			expect(json.duration).toBeGreaterThan(0);
+			if (provider.providerId === "alibaba") {
+				// Qwen-Audio-ASR bills DashScope's reported token usage.
+				const log = await waitForLogByRequestId(requestId);
+				const promptTokens = Number(log.promptTokens);
+				const completionTokens = Number(log.completionTokens);
+				expect(promptTokens).toBeGreaterThan(0);
+				expect(completionTokens).toBeGreaterThan(0);
+				const inputCost = promptTokens * Number(provider.inputPrice);
+				const outputCost = completionTokens * Number(provider.outputPrice);
+				expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
+				if (params.some(([key]) => key === "diarize")) {
+					expect(json.words.length).toBeGreaterThan(0);
+					expect(typeof json.words[0].speaker).toBe("number");
+				}
+			}
 		},
 	);
 });

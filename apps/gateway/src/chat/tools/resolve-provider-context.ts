@@ -221,6 +221,7 @@ export interface ProviderContextOptions {
 	clientRequestedServiceTier?: "flex" | "priority" | null;
 	verbosity?: "low" | "medium" | "high";
 	parallel_tool_calls?: boolean;
+	keepUnsetToolStrict?: boolean;
 	stop?: string | string[];
 	seed?: number;
 }
@@ -654,6 +655,12 @@ export async function resolveEligibleProviderKeys(args: {
 	return keys.map((key) => ({ id: key.id, label: providerKeyLabel(key) }));
 }
 
+export class MissingProviderKeyError extends HTTPException {
+	public constructor(provider: string) {
+		super(400, { message: `No API key set for provider: ${provider}` });
+	}
+}
+
 /**
  * Resolves all provider-dependent context needed to make a fetch request.
  * This includes token resolution, URL building, parameter stripping,
@@ -768,9 +775,7 @@ export async function resolveProviderContext(
 					model: usedInternalModel,
 				},
 			);
-			throw new HTTPException(400, {
-				message: `No API key set for provider: ${usedProvider}`,
-			});
+			throw new MissingProviderKeyError(usedProvider);
 		}
 
 		usedToken = readProviderKey(providerKey);
@@ -1157,6 +1162,7 @@ export async function resolveProviderContext(
 		options.parallel_tool_calls,
 		providerMappingForSelected?.webSearchFormat,
 		providerKey?.forwardCacheControl,
+		options.keepUnsetToolStrict,
 		options.stop,
 		options.seed,
 	);
