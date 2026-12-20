@@ -599,6 +599,7 @@ function isSeedance2ReferenceModel(canonicalModelId: string): boolean {
 		canonicalModelId === "seedance-2-0-fast" ||
 		canonicalModelId === "seedance-2-0-mini" ||
 		canonicalModelId === "seedance-2-6" ||
+		canonicalModelId === "seedance-2-6-flash" ||
 		canonicalModelId === "seedance-2-5" ||
 		canonicalModelId === "seedance-2-5-flash"
 	);
