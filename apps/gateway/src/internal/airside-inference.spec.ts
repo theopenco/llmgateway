@@ -19,6 +19,7 @@ import {
 	AirsideGatewayInfrastructureError,
 	createAirsideGatewayFetch,
 	sealAirsideInference,
+	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { resolvePathRateLimit } from "@llmgateway/shared";
@@ -229,11 +230,23 @@ describe("signed exact Airside inference", () => {
 					source: "airside",
 				})
 				.returning();
+			const [servingKey] = await db
+				.select()
+				.from(tables.providerKey)
+				.where(eq(tables.providerKey.id, payload.providerKeyId!));
+			const target = {
+				...payload.target,
+				credentialFingerprint: providerVerificationCredentialFingerprint(
+					servingKey,
+					carrier.customBaseUrl,
+				),
+			};
 			const probe = (versioned = true, signal?: AbortSignal) =>
 				request(
 					sealAirsideInference(
 						{
 							...payload,
+							target,
 							headers,
 							proofMappingId: mapping.id,
 							responseFormat: versioned ? "airside-proof-token-ids" : undefined,
@@ -256,7 +269,7 @@ describe("signed exact Airside inference", () => {
 					{
 						runId: payload.runId,
 						providerKeyId: payload.providerKeyId,
-						target: { ...payload.target },
+						target,
 						headers,
 						proofMappingId: mapping.id,
 					},
@@ -266,6 +279,45 @@ describe("signed exact Airside inference", () => {
 			).toBeNull();
 			expect(cancelledSend).not.toHaveBeenCalled();
 			expect((await probe(false)).status).toBe(409);
+			const keyWhere = eq(tables.providerKey.id, servingKey.id);
+			await db
+				.update(tables.providerKey)
+				.set({
+					tokenCiphertext: encryptProviderKey(
+						"replacement",
+						servingKey.id,
+						"managed",
+					),
+				})
+				.where(keyWhere);
+			expect((await probe()).status).toBe(409);
+			await db
+				.update(tables.providerKey)
+				.set({
+					tokenCiphertext: servingKey.tokenCiphertext,
+					allowedModels: [target.modelName],
+				})
+				.where(keyWhere);
+			expect((await probe()).status).toBe(409);
+			const [restricted] = await db
+				.update(tables.providerKey)
+				.set({ allowedModels: ["another-model"] })
+				.where(keyWhere)
+				.returning();
+			target.credentialFingerprint = providerVerificationCredentialFingerprint(
+				restricted,
+				carrier.customBaseUrl,
+			);
+			expect((await probe()).status).toBe(409);
+			await db
+				.update(tables.providerKey)
+				.set({ allowedModels: servingKey.allowedModels })
+				.where(keyWhere);
+			target.credentialFingerprint = providerVerificationCredentialFingerprint(
+				servingKey,
+				carrier.customBaseUrl,
+			);
+			expect(upstream).toHaveLength(1);
 			const result = await probe(true, cutoff.signal);
 			expect(cutoff.signal.aborted).toBe(true);
 			expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(
@@ -310,7 +362,7 @@ describe("signed exact Airside inference", () => {
 					{
 						runId: payload.runId,
 						providerKeyId: payload.providerKeyId,
-						target: { ...payload.target },
+						target,
 						headers,
 						proofMappingId: mapping.id,
 					},

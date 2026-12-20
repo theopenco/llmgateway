@@ -60,6 +60,7 @@ import {
 	billedServerToolUseCount,
 	isEuResidentUpstreamRequest,
 	airsideProofWindow,
+	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import {
@@ -74,6 +75,7 @@ import {
 	gte,
 	lt,
 	sql,
+	providerKeyAllowsModel,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
@@ -114,6 +116,7 @@ const payloadSchema = z.object({
 	target: z
 		.object({
 			providerId: z.string().min(1),
+			credentialFingerprint: z.string().optional(),
 			modelName: z.string().min(1),
 			externalId: z.string().min(1),
 			// Catalogue mappings include Claude on Bedrock's Messages API.
@@ -408,6 +411,7 @@ export async function dispatchProofAttempt(
 	if (
 		!proofMappingId ||
 		!providerKeyId ||
+		!target.credentialFingerprint ||
 		!Number.isInteger(index) ||
 		String(index) !== rawIndex ||
 		index < 0 ||
@@ -427,29 +431,40 @@ export async function dispatchProofAttempt(
 	let recorded = true;
 	try {
 		await db.transaction(async (tx) => {
-			const [claim] = await tx
-				.update(proof)
-				.set({ probeCount: index + 1 })
-				.from(listing)
-				.innerJoin(
-					carrier,
-					and(
-						eq(carrier.providerCompanyId, listing.providerCompanyId),
-						eq(carrier.providerId, listing.providerId),
-						eq(carrier.status, "active"),
-						eq(carrier.providerKeyId, providerKeyId),
-					),
-				)
-				.innerJoin(
+			const [current] = await tx
+				.select({
 					key,
+					companyId: carrier.providerCompanyId,
+					baseUrl: carrier.customBaseUrl,
+				})
+				.from(carrier)
+				.innerJoin(key, eq(key.id, carrier.providerKeyId))
+				.where(
 					and(
-						eq(key.id, carrier.providerKeyId),
-						eq(key.provider, listing.providerId),
+						eq(carrier.providerId, target.providerId),
+						eq(carrier.status, "active"),
+						eq(key.id, providerKeyId),
+						eq(key.provider, target.providerId),
 						eq(key.status, "active"),
 						eq(key.managed, true),
 						isNull(key.organizationId),
 					),
 				)
+				.for("share");
+			if (
+				!current ||
+				!providerKeyAllowsModel(current.key.allowedModels, target.modelName) ||
+				providerVerificationCredentialFingerprint(
+					current.key,
+					current.baseUrl,
+				) !== target.credentialFingerprint
+			) {
+				return;
+			}
+			const [claim] = await tx
+				.update(proof)
+				.set({ probeCount: index + 1 })
+				.from(listing)
 				.innerJoin(
 					mapping,
 					and(
@@ -462,6 +477,7 @@ export async function dispatchProofAttempt(
 				.where(
 					and(
 						eq(proof.draftModelId, listing.id),
+						eq(listing.providerCompanyId, current.companyId),
 						eq(proof.id, runId),
 						eq(proof.status, "pending"),
 						eq(proof.probeCount, index),

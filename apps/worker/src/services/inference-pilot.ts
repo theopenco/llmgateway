@@ -22,8 +22,8 @@ import {
 import {
 	checkBatch,
 	tokenId,
-	checkVerifierRoom,
 	probePrompt,
+	preflightVerifier,
 } from "./flashprove.js";
 
 import type { ProofResult } from "./flashprove.js";
@@ -188,7 +188,7 @@ export async function scheduleInferencePilot(directory: string) {
 			throw new Error("Duplicate probe prompt");
 		}
 		const signal = getStopSignal();
-		await checkVerifierRoom(config.verifierImage, prompts, signal);
+		await preflightVerifier(config.verifierImage, pins, prompts, signal);
 		const { key, pricing, target } = deployment;
 		const gateway = createAirsideGatewayFetch({
 			runId: id,
@@ -196,7 +196,7 @@ export async function scheduleInferencePilot(directory: string) {
 			proofMappingId: config.mappingId,
 			responseFormat: "airside-proof-token-ids",
 			pricing,
-			target,
+			target: { ...target, credentialFingerprint: deployment.fingerprint },
 		});
 		const stillActive = async () => {
 			const current = await activeDeployment(config);

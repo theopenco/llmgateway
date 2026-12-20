@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
-import { checkBatch, verifierStatus, probeRoom } from "./flashprove.js";
+import {
+	checkBatch,
+	verifierStatus,
+	probeRoom,
+	preflightStatus,
+} from "./flashprove.js";
 
 vi.mock("@llmgateway/shared/url-safety-node", () => ({
 	fetchSafeUserUrl: vi.fn(),
@@ -58,11 +63,30 @@ describe("FlashProve client", () => {
 		expect(() => probeRoom(facts, [1024, 1025])).toThrow("scoring bands");
 		expect(() => probeRoom({ most: 1024 }, [1024])).toThrow();
 		expect(() =>
+			probeRoom({ rooms: { to1K: 1024, to2K: 2048 } }, [1200]),
+		).toThrow();
+		expect(() =>
 			probeRoom({ rooms: { to1K: 1024, to2K: 1999 } }, [1872]),
 		).toThrow();
 		expect(() => probeRoom(facts, [800, 1200])).toThrow();
 	});
 
+	it("requires a qualified commitment verdict and never treats it as an inference result", () => {
+		const accepted =
+			"PASSED (the commit proofs alone, without Lean, with the proved verifier on all proofs, its programs taken on trust)";
+		expect(preflightStatus(0, accepted)).toBe(true);
+		expect(verifierStatus(0, accepted)).toBe("unavailable");
+		for (const line of [
+			"PASSED (the commit proofs alone, without the proved verifier)",
+			"PASSED (with the proved verifier on all proofs)",
+			accepted.replace("without Lean", "toys allowed"),
+			"NO VERDICT: missing length key",
+			"",
+		]) {
+			expect(preflightStatus(0, line)).toBe(false);
+		}
+		expect(preflightStatus(3, accepted)).toBe(false);
+	});
 	it("uses gateway-observed token IDs and unique gateway seeds, never the carrier's account of a request", async () => {
 		const seeds = new Set<string>();
 		const infer = vi.fn<typeof fetch>(async (input, init) => {
@@ -201,6 +225,22 @@ describe("FlashProve client", () => {
 		}
 		expect(verifierStatus(1, "NO: invalid")).toBe("rejected");
 		expect(verifierStatus(2, "NOT PASSED")).toBe("not_passed");
+		expect(
+			verifierStatus(2, "NOT PASSED (with the proved verifier on each yes)"),
+		).toBe("not_passed");
+		for (const code of [1, 2, 4, 6]) {
+			for (const line of [
+				"",
+				"python3: can't open file 'check.py'",
+				"NO VERDICT: missing programs",
+				"PASSED (with the proved verifier on all proofs)",
+			]) {
+				expect(verifierStatus(code, line)).toBe("unavailable");
+			}
+		}
+		expect(verifierStatus(2, "NOT PASSED: unknown error")).toBe("unavailable");
+		expect(verifierStatus(4, "NOT PASSED")).toBe("unavailable");
+		expect(verifierStatus(6, "ALARM")).toBe("unavailable");
 		expect(verifierStatus(4, "ALARM")).toBe("alarm");
 		expect(verifierStatus(6, "CONSISTENT, too few to judge")).toBe(
 			"inconclusive",

@@ -47,8 +47,16 @@ function dockerEnv() {
 }
 
 export function probeRoom(facts: unknown, lengths: number[]) {
+	const capacity = z.int().positive();
 	const { rooms } = z
-		.object({ rooms: z.record(z.string(), z.int().positive()) })
+		.object({
+			rooms: z.strictObject({
+				to1K: capacity,
+				to2K: capacity,
+				to4K: capacity,
+				to8K: capacity,
+			}),
+		})
 		.parse(facts);
 	if (
 		lengths.some((length) => length <= 1024) &&
@@ -66,8 +74,9 @@ export function probeRoom(facts: unknown, lengths: number[]) {
 	return ROOM;
 }
 
-export async function checkVerifierRoom(
+export async function preflightVerifier(
 	image: string,
+	pins: Batch["pins"],
 	prompts: number[][],
 	signal: AbortSignal,
 ) {
@@ -80,6 +89,13 @@ export async function checkVerifierRoom(
 		JSON.parse(stdout),
 		prompts.map((prompt) => prompt.length),
 	);
+	const { code, line } = await withVerifierInputs(
+		pins,
+		async (work) => await invokeVerifier(image, work, signal, "commitments"),
+	);
+	if (!preflightStatus(code, line)) {
+		throw new Error("FlashProve programs or commitments unavailable");
+	}
 }
 const HOUR = 60 * 60 * 1000;
 const MAX_BUNDLE_BYTES = 48 * 1024 * 1024;
@@ -108,39 +124,92 @@ interface Batch {
 	stillActive?: () => Promise<void>;
 }
 
+function qualifiedPass(code: number | null, line: string) {
+	return (
+		code === 0 &&
+		/^PASSED \(.*with the proved verifier on all proofs.*\)$/.test(line) &&
+		!/toys allowed|not shown sound|without the proved verifier|the key has no spec/.test(
+			line,
+		)
+	);
+}
+
+export function preflightStatus(code: number | null, line: string) {
+	return qualifiedPass(code, line) && line.includes("the commit proofs alone");
+}
+
 export function verifierStatus(
 	code: number | null,
 	line: string,
 ): Proof["status"] {
-	if (
-		code === 0 &&
-		/^PASSED \(.*with the proved verifier on all proofs.*\)$/.test(line) &&
-		!/toys allowed|not shown sound|without the proved verifier|the commit proofs alone|the key has no spec/.test(
-			line,
-		)
-	) {
+	if (qualifiedPass(code, line) && !line.includes("the commit proofs alone")) {
 		return "passed";
 	}
-	if (code === 1 && line.startsWith("NO:")) {
+	if (code === 1 && /^NO: .+/.test(line)) {
 		return "rejected";
 	}
-	if (code === 2) {
+	if (code === 2 && /^NOT PASSED(?: \(.+\))?$/.test(line)) {
 		return "not_passed";
 	}
-	if (code === 4) {
+	if (code === 4 && /^ALARM(?: \(.+\))?$/.test(line)) {
 		return "alarm";
 	}
-	if (code === 6) {
+	if (
+		code === 6 &&
+		/^CONSISTENT, (?:too few to judge|without texts)(?: \(.+\))?$/.test(line)
+	) {
 		return "inconclusive";
 	}
 	return "unavailable";
 }
 
-async function runVerifier(
+async function withVerifierInputs<T>(
+	pins: Batch["pins"],
+	run: (
+		work: string,
+		writeInput: (name: string, data: string | Buffer) => Promise<void>,
+	) => Promise<T>,
+): Promise<T> {
+	const root = await mkdtemp(join(tmpdir(), "airside-proof-"));
+	const work = join(root, "input");
+	try {
+		await mkdir(join(work, "batch"), { recursive: true });
+		// Only the read-only mount is shared with the verifier UID; its parent stays private.
+		await chmod(work, 0o755);
+		await chmod(join(work, "batch"), 0o755);
+		const writeInput = async (name: string, data: string | Buffer) => {
+			const path = join(work, name);
+			await writeFile(path, data);
+			await chmod(path, 0o644);
+		};
+
+		await writeInput("pins", JSON.stringify(pins));
+		return await run(work, writeInput);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+}
+async function invokeVerifier(
 	image: string,
 	work: string,
 	signal: AbortSignal,
-): Promise<Verdict> {
+	phase: "commitments" | "batch",
+): Promise<{ code: number | null; line: string }> {
+	const setup =
+		phase === "commitments"
+			? "mkdir batch"
+			: "cp /input/requests .; cp -R /input/batch .";
+	const flags = phase === "commitments" ? "--once" : "--requests requests";
+	const command = [
+		"umask 077",
+		"cp /input/pins .",
+		setup,
+		"cp -R /opt/keep batch/keep",
+		"python3 -I /opt/FlashProve/run/lean.py accept /opt/vk /opt/public >&2 || exit 3",
+		"exec python3 -I /opt/FlashProve/check.py /opt/vk pins batch " +
+			flags +
+			" --text /opt/text --kept --listed --seconds 120",
+	].join("; ");
 	return await new Promise((resolve) => {
 		execFile(
 			"docker",
@@ -157,7 +226,7 @@ async function runVerifier(
 				"240s",
 				"/bin/sh",
 				"-ec",
-				"umask 077; cp /input/pins /input/requests .; cp -R /input/batch .; cp -R /opt/keep batch/keep; exec python3 -I /opt/FlashProve/check.py /opt/vk pins batch --requests requests --text /opt/text --kept --listed --seconds 120",
+				command,
 			],
 			{
 				cwd: work,
@@ -174,13 +243,19 @@ async function runVerifier(
 						? error.code
 						: null
 					: 0;
-				resolve({
-					status: verifierStatus(code, line),
-					verdict: line.slice(0, 2000),
-				});
+				resolve({ code, line });
 			},
 		);
 	});
+}
+
+async function runVerifier(
+	image: string,
+	work: string,
+	signal: AbortSignal,
+): Promise<Verdict> {
+	const { code, line } = await invokeVerifier(image, work, signal, "batch");
+	return { status: verifierStatus(code, line), verdict: line.slice(0, 2000) };
 }
 
 async function boundedJson(
@@ -341,20 +416,8 @@ export async function checkBatch(
 	if (!bundle || proofLatencyMs >= HOUR) {
 		return { status: "expired", proofLatencyMs: null };
 	}
-	const root = await mkdtemp(join(tmpdir(), "airside-proof-"));
-	const work = join(root, "input");
-	try {
-		await mkdir(join(work, "batch"), { recursive: true });
-		// Only the read-only mount is shared with the verifier UID; its parent stays private.
-		await chmod(work, 0o755);
-		await chmod(join(work, "batch"), 0o755);
-		const writeInput = async (name: string, data: string | Buffer) => {
-			const path = join(work, name);
-			await writeFile(path, data);
-			await chmod(path, 0o644);
-		};
+	return await withVerifierInputs(options.pins, async (work, writeInput) => {
 		await writeInput("batch/room", ROOM + "\n");
-		await writeInput("pins", JSON.stringify(options.pins));
 		await writeInput("requests", requests.join("\n") + "\n");
 		for (const name of ["proof", "receipts", "layout"] as const) {
 			const bytes = bundle[name];
@@ -366,7 +429,5 @@ export async function checkBatch(
 			...(await verify(options.verifierImage, work, signal)),
 			proofLatencyMs,
 		};
-	} finally {
-		await rm(root, { recursive: true, force: true });
-	}
+	});
 }

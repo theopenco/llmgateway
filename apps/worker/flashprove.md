@@ -5,10 +5,37 @@ Off by default. This is a **consistency check for marked token completions** on 
 ## Enroll one mapping
 
 1. Agree on a public checkpoint revision, the **fastest multi-length** variant (`--spec fastest --length-keys all`, whole slots, no classifier) with `to2K` open, greedy decoding and the wire contract below. The serving key must support both completions and proof retrieval at the exact approved HTTPS base URL. Keep the existing Airside operator key and gateway URL configured. The gateway bills synthetic inference to the operator project; agree separately on prover capacity and cost. Deploy the gateway before enabling the pilot. Its signed `airside-proof-token-ids` response format makes older gateways reject probes before dispatch. Use staging first.
-2. Use a dedicated Linux worker with a private **rootless** Docker runtime. Never mount a privileged host Docker socket. Require cgroup v2 with the `cpu`, `memory` and `pids` controllers delegated to the worker user’s systemd session. As that user, run `docker run --rm --pull=never --network=none --memory=8g --cpus=4 --pids-limit=256 "$VERIFIER_IMAGE" true` against the pinned image before enrollment. An error or warning about unsupported limits blocks enrollment. Set `AIRSIDE_FLASHPROVE_DIR` only on this worker, to a read-only directory managed by the operator. Build the [pinned 0.20.0 client](https://github.com/anthropics/FlashProve/tree/c0b901329435f3060a9b98720529ef1d5575ae69) with `./build.sh fetch` and `python3 start.py build client`. Package it at `/opt/FlashProve` in a trusted, locally loaded image with Python and its dependencies on PATH, GNU coreutils and no credentials. Keep the unpacked verifier key (including `facts` and `to2K.facts`), tokenizer and commitment proofs at `/opt/vk`, `/opt/text` and `/opt/keep` in that image, readable by UID 65534. The worker starts one offline, read-only container per group with bounded memory, CPU, processes and time. Only its synthetic inputs are bind-mounted. Neither the worker filesystem nor environment belongs in this image.
-3. Follow the [client trust setup](https://github.com/anthropics/FlashProve/blob/c0b901329435f3060a9b98720529ef1d5575ae69/guide/client.md). Pin the independent verifier key in `vk/`, tokenizer in `text/` and commitment proofs in `keep/`. The local `pins` JSON must include the 64-character lowercase hex digests `model`, `vk`, `text` and `safeguards`. Commitments normally use fresh randomness. For public weights independently reproduce a published commitment using the same conversion and key, or require an independent witness to setup. Record the witness in `vouched`; use `nobody` when unvouched (only exact greedy replies can pass). Never copy the provider's claimed digests as trust anchors. Run `python3 -I /opt/FlashProve/check.py /opt/vk /input/pins /opt --once --listed --kept` in isolation with `pins` mounted read-only and review the full verdict before enabling traffic. Never enable toy or unkept keys.
+2. Use a dedicated Linux worker with a private **rootless** Docker runtime. Never mount a privileged host Docker socket. Require cgroup v2 with the `cpu`, `memory` and `pids` controllers delegated to the worker user’s systemd session. As that user, run `docker run --rm --pull=never --network=none --memory=8g --cpus=4 --pids-limit=256 "$VERIFIER_IMAGE" true` against the pinned image before enrollment. An error or warning about unsupported limits blocks enrollment. Set `AIRSIDE_FLASHPROVE_DIR` only on this worker, to a read-only directory managed by the operator.
+3. Follow the [client trust setup](https://github.com/anthropics/FlashProve/blob/c0b901329435f3060a9b98720529ef1d5575ae69/guide/client.md). Package the [offline verifier](#provision-the-offline-verifier) below. The operator’s local `pins` JSON must include the 64-character lowercase hex digests `model`, `vk`, `text` and `safeguards`. Commitments normally use fresh randomness. For public weights independently reproduce a published commitment using the same conversion and key, or require an independent witness to setup. Record the witness in `vouched`; use `nobody` when unvouched (only exact greedy replies can pass). Never copy the provider's claimed digests as trust anchors.
 4. Store `pilot.json` with string fields `verifierImage` (local immutable image ID `sha256:` followed by 64 lowercase hex digits), `mappingId`, `providerId`, `externalId`, `baseUrl` (the exact configured URL), `checkpoint` (public name and revision), `commitment` (the model digest above) and `start` (YYYY-MM-DD, UTC). Do not put credentials here. Pause the pilot before changing a reference. Use a new directory per reference.
 5. Prepare `prompts/0.json` through `prompts/15.json` using the pinned tokenizer. Each file has `prompts`, an array of distinct synthetic token-ID arrays, and `stops`, the checkpoint's end token IDs. Include any start token and template in the input. Supply 32 prompts for slots 0, 4, 8 and 12 and 31 for the others. Each input must be 1,024–1,872 tokens; reserve 128 for the reply. Use prompts that elicit at least 64 tokens. Before sending a group, the worker reads `/opt/vk/facts` from the pinned image and checks that every prompt plus 128 books `to2K`. The default single 1K key cannot run this pilot. Use one prompt scoring band per group: either all inputs exactly 1,024 tokens or all 1,025–1,872. Vary tasks and language and use no logs or customer inputs. Maintain this fixed evaluation set for day-to-day comparisons. The worker sends a new 32-byte seed on every probe.
+
+## Provision the offline verifier
+
+Build the [pinned 0.20.0 client](https://github.com/anthropics/FlashProve/tree/c0b901329435f3060a9b98720529ef1d5575ae69) with `./build.sh fetch` and `python3 start.py build client`. That build alone does **not** supply the multi-length verifier programs. Request the complete `PUBLIC/lean` directory from the matching provider setup (`python3 run/lean.py offer PK PUBLIC` after lowering all length keys). It must include the compressed, digest-named plans and their program files for **every** key in the set: `to1K`, `to2K`, `to4K` and `to8K`, not just the room serving probes. Keep the client's own `proved/programs.sums`, `SUMS` and sources unchanged.
+
+Use a trusted client image with the built tree at `/opt/FlashProve`, Python dependencies on PATH, GNU coreutils and no credentials. From a separate, vetted build context, add only these plain, UID-65534-readable reference files. Never copy provider code or a provider cache into the image.
+
+```dockerfile
+COPY vk/ /opt/vk/
+COPY text/ /opt/text/
+COPY keep/ /opt/keep/
+COPY public/lean/ /opt/public/lean/
+```
+
+The unpacked verifier key includes `facts` and each room's facts. Check program availability and commitments in a **fresh** offline container as UID 65534 with a private writable `HOME`, the operator's `pins` mounted read-only and an empty working directory:
+
+```sh
+set -eu
+umask 077
+cp /input/pins .
+mkdir batch
+cp -R /opt/keep batch/keep
+python3 -I /opt/FlashProve/run/lean.py accept /opt/vk /opt/public
+python3 -I /opt/FlashProve/check.py /opt/vk pins batch --once --text /opt/text --kept --listed --seconds 120
+```
+
+Require exit 0 and a final `PASSED` for the commit proofs alone, with the proved verifier on all proofs. Inspect all qualifications. Never enable toy or unkept keys. The worker runs this preflight before each paid group. An incomplete offer, unlisted program, pin mismatch or missing verifier leaves the group **Unavailable** with zero dispatches. Each isolated batch check runs `accept` again in its own empty cache, then checks the recorded requests instead of using `--once`. No cache survives between containers.
 
 ## Provider contract
 
