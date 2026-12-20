@@ -709,7 +709,8 @@ export default async function OrganizationPage({
 
 			<OrgContentFilterActivity orgId={orgId} />
 
-			<ChildSafetyTiers orgId={orgId} />
+			{/* The stats route serves full-access admins only. */}
+			{isAdmin ? <ChildSafetyTiers orgId={orgId} /> : null}
 
 			{projects.length > 0 && (
 				<section className="space-y-4">
