@@ -124,6 +124,47 @@ describe("parseContentFilterSettings", () => {
 			parseContentFilterSettings(JSON.stringify({ sampleRatePercent: 250 })),
 		).toEqual(DEFAULT_CONTENT_FILTER_SETTINGS);
 	});
+
+	test("an image safety record stored before sendVideos keeps its settings", () => {
+		// Shapes saved by the admin form before video screening existed.
+		const stored = [
+			{
+				enabled: true,
+				enforce: true,
+				timeoutMs: 1500,
+				failMode: "open",
+				allowInEu: false,
+			},
+			{
+				enabled: true,
+				enforce: false,
+				sendImages: true,
+				timeoutMs: 2000,
+				failMode: "closed",
+				allowInEu: true,
+			},
+			{
+				enabled: true,
+				enforce: true,
+				sendImages: false,
+				timeoutMs: 1500,
+				failMode: "closed_low_trust",
+				allowInEu: false,
+			},
+		];
+		for (const imageSafety of stored) {
+			const parsed = parseContentFilterSettings(
+				JSON.stringify({ imageSafety }),
+			).imageSafety;
+			expect(parsed).toEqual({
+				// Bytes go only where the record turned them on.
+				sendImages: false,
+				...imageSafety,
+				// Video screening is new: off until someone turns it on.
+				sendVideos: false,
+			});
+		}
+	});
 });
 
 describe("EU content filter settings", () => {
