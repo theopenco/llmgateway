@@ -62,6 +62,7 @@ interface Transaction {
 	createdAt: string;
 	type:
 		| "credit_refund"
+		| "subscription_refund"
 		| "credit_topup"
 		| "credit_gift"
 		| "credit_manual_payment"
@@ -292,7 +293,7 @@ function isInvoiceable(transaction: Transaction): boolean {
 }
 
 function isRefund(type: Transaction["type"]): boolean {
-	return type === "credit_refund";
+	return type === "credit_refund" || type === "subscription_refund";
 }
 
 // Refunds move money back to the customer, so show the paid amount as negative
@@ -379,6 +380,7 @@ function InvoiceDownloadButton({
 const TRANSACTION_TYPE_LABELS: Partial<Record<Transaction["type"], string>> = {
 	credit_topup: "Credit Top-up",
 	credit_refund: "Credit Refund",
+	subscription_refund: "Subscription Refund",
 	credit_gift: "Credit Gift",
 	credit_manual_payment: "Credits Added",
 	subscription_start: "Subscription Start",

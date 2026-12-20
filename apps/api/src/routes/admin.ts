@@ -170,6 +170,7 @@ import {
 	globalProviderKeyModelStats,
 	globalSourceStats,
 	rootModelIdSql,
+	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
 } from "@llmgateway/db";
@@ -1380,11 +1381,11 @@ admin.openapi(getMetrics, async (c) => {
 			),
 			totalRefunds: sumTransactionWhere(
 				tables.transaction.amount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			refundedCredits: sumTransactionWhere(
 				tables.transaction.creditAmount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			grossCreditsRevenue: sumTransactionWhere(
 				tables.transaction.amount,
@@ -1785,11 +1786,11 @@ admin.openapi(getTimeseries, async (c) => {
 			),
 			refunds: sumTransactionWhere(
 				tables.transaction.amount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			refundedCredits: sumTransactionWhere(
 				tables.transaction.creditAmount,
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 			),
 			devpassRevenue: sumTransactionWhere(
 				tables.transaction.amount,
@@ -1804,7 +1805,7 @@ admin.openapi(getTimeseries, async (c) => {
 			devpassRefunds: sumTransactionWhere(
 				tables.transaction.amount,
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.organization.kind, "devpass"),
 					sql`original.type IN (${sql.join(
 						[...DEV_PLAN_TX_TYPES, ...LEGACY_DEV_PLAN_TX_TYPES].map(
@@ -1823,7 +1824,7 @@ admin.openapi(getTimeseries, async (c) => {
 		.leftJoin(
 			sql`${tables.transaction} original`,
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				sql`original.id = ${tables.transaction.relatedTransactionId}`,
 			),
 		)
@@ -3017,7 +3018,10 @@ admin.openapi(getOrganizations, async (c) => {
 			.select({
 				organizationId: tables.transaction.organizationId,
 				total:
-					sql<string>`COALESCE(SUM(CASE WHEN ${tables.transaction.type} = 'credit_refund' THEN -CAST(${tables.transaction.amount} AS NUMERIC) ELSE CAST(${tables.transaction.amount} AS NUMERIC) END), 0)`.as(
+					sql<string>`COALESCE(SUM(CASE WHEN ${tables.transaction.type} IN (${sql.join(
+						REFUND_TRANSACTION_TYPES.map((t) => sql`${t}`),
+						sql`, `,
+					)}) THEN -CAST(${tables.transaction.amount} AS NUMERIC) ELSE CAST(${tables.transaction.amount} AS NUMERIC) END), 0)`.as(
 						"total",
 					),
 			})
@@ -3046,7 +3050,7 @@ admin.openapi(getOrganizations, async (c) => {
 							firstRowPerInvoiceFilter(subscriptionPaymentTypes),
 						),
 						and(
-							eq(tables.transaction.type, "credit_refund"),
+							inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 							subscriptionPaymentFilter(subscriptionRefundOriginalTx),
 						),
 					),
@@ -3473,7 +3477,7 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(refundedTopUp.organizationId, orgId),
 				eq(refundedTopUp.status, "completed"),
@@ -17580,7 +17584,7 @@ admin.openapi(getDevpassSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				or(
 					inArray(allTimeRefundOriginalTx.type, [
@@ -18042,7 +18046,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 		)
 		.where(
 			and(
-				eq(subscriberRefundTx.type, "credit_refund"),
+				inArray(subscriberRefundTx.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(subscriberRefundTx.status, "completed"),
 				isNotNull(subscriberRefundTx.amount),
 				sql`CAST(${subscriberRefundTx.amount} AS NUMERIC) > 0`,
@@ -18165,7 +18169,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 				),
 			),
 		// Refunds this month for DevPass transactions. Mirrors the timeseries
-		// refund query (joins credit_refund rows to their original tx and filters
+		// refund query (joins refund rows to their original tx and filters
 		// to dev plan types, plus legacy subscription_* rows on DevPass orgs) but
 		// aggregates to a single month total so the KPI strip reflects refund
 		// activity that the snapshot-based MRR cards can't show.
@@ -18185,7 +18189,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					gte(tables.transaction.createdAt, monthStart),
 					eq(tables.organization.kind, "devpass"),
@@ -18237,7 +18241,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					eq(tables.organization.kind, "devpass"),
 					eq(resetPassRefundOriginalTx.type, "dev_plan_reset_pass"),
@@ -18313,7 +18317,7 @@ admin.openapi(getDevpassKpis, async (c) => {
 			)
 			.where(
 				and(
-					eq(tables.transaction.type, "credit_refund"),
+					inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 					eq(tables.transaction.status, "completed"),
 					eq(tables.organization.kind, "devpass"),
 					refundsCountedTopupFilter(
@@ -18521,7 +18525,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		.groupBy(sql`DATE(${tables.transaction.createdAt})`)
 		.orderBy(asc(sql`DATE(${tables.transaction.createdAt})`));
 
-	// Refunds per day for DevPass transactions. `credit_refund` rows store the
+	// Refunds per day for DevPass transactions. Refund rows store the
 	// refunded amount as a positive `amount` and link back via
 	// `relatedTransactionId`. Net them out of revenue when the refunded
 	// transaction was a dev plan or (legacy + personal org) subscription row.
@@ -18545,7 +18549,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, startDate),
 				lte(tables.transaction.createdAt, endDate),
@@ -18609,7 +18613,7 @@ admin.openapi(getDevpassTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, startDate),
 				lte(tables.transaction.createdAt, endDate),
@@ -18925,7 +18929,7 @@ admin.openapi(getDevpassPaygStats, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(tables.organization.kind, "devpass"),
 				refundsCountedTopupFilter(tables.transaction, paygRefundOriginalTx),
@@ -19289,7 +19293,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				or(
 					inArray(detailRefundOriginalTx.type, allTimeRevenueTypes),
@@ -19343,6 +19347,7 @@ admin.openapi(getDevpassSubscriber, async (c) => {
 					// the refund exists only as a badge on the original row — and
 					// gifted or manually paid credits appear from nowhere.
 					"credit_refund",
+					"subscription_refund",
 					"credit_gift",
 					"credit_manual_payment",
 					// Legacy types — pre dev_plan_* rename, still in DB for older
@@ -20193,7 +20198,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				inArray(allTimeRefundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
 			),
@@ -20484,7 +20489,7 @@ admin.openapi(getChatPlansSubscribers, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				gte(tables.transaction.createdAt, monthStart),
 				eq(tables.organization.kind, "chat"),
@@ -20781,7 +20786,7 @@ admin.openapi(getChatPlansTimeseries, async (c) => {
 		)
 		.where(
 			and(
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				eq(tables.organization.kind, "chat"),
 				gte(tables.transaction.createdAt, startDate),
@@ -21191,7 +21196,7 @@ admin.openapi(getChatPlansSubscriber, async (c) => {
 		.where(
 			and(
 				eq(tables.transaction.organizationId, orgId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				inArray(detailRefundOriginalTx.type, [...CHAT_PLAN_TX_TYPES]),
 			),
