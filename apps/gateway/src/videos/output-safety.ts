@@ -9,6 +9,7 @@ import {
 	findOrganizationCachedById,
 	getContentFilterSettings,
 } from "@/lib/cached-queries.js";
+import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { redisClient } from "@llmgateway/cache";
 import { logger, toError } from "@llmgateway/logger";
@@ -44,6 +45,8 @@ const DAY_SECONDS = 24 * 60 * 60;
 /** How long a decision is kept; a failed-open scan is retried sooner. */
 const RESULT_TTL_SECONDS = 30 * DAY_SECONDS;
 const FAILED_OPEN_TTL_SECONDS = 5 * 60;
+/** Longest a request waits on Redis for a kept decision. */
+const REDIS_TIMEOUT_MS = 500;
 
 const inFlight = new Map<string, Promise<ScreeningResult>>();
 
@@ -68,9 +71,27 @@ function toResult(outcome: ImageSafetyOutcome): ScreeningResult {
 	}
 }
 
+/** Bounds a Redis call: the client has no command timeout of its own. */
+async function withRedisTimeout<T>(command: Promise<T>): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			command,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(
+					() => reject(new Error("Redis did not answer in time")),
+					REDIS_TIMEOUT_MS,
+				);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function readResult(jobId: string): Promise<Verdict | null> {
 	try {
-		const value = await redisClient.get(resultKey(jobId));
+		const value = await withRedisTimeout(redisClient.get(resultKey(jobId)));
 		return value && VERDICTS.has(value) ? (value as Verdict) : null;
 	} catch (error) {
 		// Unknown counts as not screened yet: the scan runs again.
@@ -93,7 +114,9 @@ async function storeResult(
 	const ttl =
 		result === "failed_open" ? FAILED_OPEN_TTL_SECONDS : RESULT_TTL_SECONDS;
 	try {
-		await redisClient.set(resultKey(jobId), result, "EX", ttl);
+		await withRedisTimeout(
+			redisClient.set(resultKey(jobId), result, "EX", ttl),
+		);
 	} catch (error) {
 		logger.warn("Failed to store a generated video's screening result", {
 			videoJobId: jobId,
@@ -209,19 +232,31 @@ export async function screenGeneratedVideo(
 		return;
 	}
 	const { settings, organization } = policy;
+	if (!settings.videoSafety.enforce) {
+		// Scan-only mode never holds the request, not even for Redis.
+		void trackPendingWork(
+			(async () => {
+				if ((await readResult(job.id)) === null && !inFlight.has(job.id)) {
+					await startScreening(job, settings, organization, loadContent);
+				}
+			})(),
+		);
+		return;
+	}
 	let result: ScreeningResult | null = await readResult(job.id);
+	// A kept failure is no decision: where the fail mode can now refuse,
+	// screen again rather than serve on an earlier fail-open.
+	if (result === "failed_open" && settings.videoSafety.failMode !== "open") {
+		result = null;
+	}
 	if (result === null) {
 		const pending =
 			inFlight.get(job.id) ??
 			startScreening(job, settings, organization, loadContent);
-		// Scan-only mode never holds the request.
-		if (!pending || !settings.videoSafety.enforce) {
+		if (!pending) {
 			return;
 		}
 		result = await pending;
-	}
-	if (!settings.videoSafety.enforce) {
-		return;
 	}
 	if (result === "block") {
 		throw new HTTPException(403, {

@@ -167,6 +167,52 @@ describe("generated video screening", () => {
 		await redisClient.del(`video-safety:output:${screened.id}`);
 	});
 
+	test("scan-only mode does not wait on a stalled Redis", async () => {
+		currentSettings = settings({ enforce: false });
+		const calls = mockService("allow", "clear");
+		vi.spyOn(redisClient, "get").mockReturnValue(new Promise(() => {}));
+		const screened = job();
+		const started = performance.now();
+		await screenGeneratedVideo(screened, content());
+		expect(performance.now() - started).toBeLessThan(100);
+		// The scan still runs once the read gives up.
+		await waitForPendingWork(10_000);
+		expect(calls).toHaveLength(1);
+		await redisClient.del(`video-safety:output:${screened.id}`);
+	});
+
+	test("blocking mode bounds a stalled Redis read and still screens", async () => {
+		currentSettings = settings();
+		const calls = mockService("block", "match");
+		vi.spyOn(redisClient, "get").mockReturnValue(new Promise(() => {}));
+		const screened = job();
+		await expect(
+			screenGeneratedVideo(screened, content()),
+		).rejects.toMatchObject({ status: 403 });
+		expect(calls).toHaveLength(1);
+		vi.restoreAllMocks();
+		await redisClient.del(`video-safety:output:${screened.id}`);
+	});
+
+	test("a kept fail-open is screened again once the fail mode can refuse", async () => {
+		const screened = job();
+		const key = `video-safety:output:${screened.id}`;
+		await redisClient.set(key, "failed_open", "EX", 60);
+		const calls = mockService("block", "match");
+
+		// Fail-open mode reuses it: no new scan.
+		currentSettings = settings({ failMode: "open" });
+		await screenGeneratedVideo(screened, content());
+		expect(calls).toHaveLength(0);
+
+		currentSettings = settings({ failMode: "closed" });
+		await expect(
+			screenGeneratedVideo(screened, content()),
+		).rejects.toMatchObject({ status: 403 });
+		expect(calls).toHaveLength(1);
+		await redisClient.del(key);
+	});
+
 	test("a failed download fails closed when configured", async () => {
 		currentSettings = settings({ failMode: "closed" });
 		mockService("allow", "clear");
