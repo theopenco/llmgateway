@@ -33,17 +33,16 @@ vi.mock("@/lib/cached-queries.js", () => ({
 }));
 
 function settings(
-	imageSafety: Partial<ContentFilterSettings["imageSafety"]> = {},
+	videoSafety: Partial<ContentFilterSettings["videoSafety"]> = {},
 ): ContentFilterSettings {
 	return {
 		...DEFAULT_CONTENT_FILTER_SETTINGS,
-		imageSafety: {
-			...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
+		videoSafety: {
+			...DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety,
 			enabled: true,
 			enforce: true,
-			sendVideos: true,
 			failMode: "open",
-			...imageSafety,
+			...videoSafety,
 		},
 	};
 }
@@ -107,7 +106,7 @@ describe("generated video screening", () => {
 	});
 
 	test("does nothing unless video bytes are sent", async () => {
-		currentSettings = settings({ sendVideos: false });
+		currentSettings = settings({ enabled: false });
 		const load = content();
 		await screenGeneratedVideo(job(), load);
 		expect(load).not.toHaveBeenCalled();

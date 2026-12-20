@@ -227,7 +227,8 @@ export interface MediaScan {
 export interface ScanOptions {
 	media: MediaScan;
 	direction: "input" | "output";
-	settings: ImageSafetySettings;
+	/** Image or video safety settings: what a failed or blocking scan does. */
+	settings: Pick<ImageSafetySettings, "enforce" | "failMode">;
 	organization: TieredContentFilterOrg;
 	context: GatewayContentFilterContext;
 	zeroDataRetention: boolean;

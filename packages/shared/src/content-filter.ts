@@ -130,8 +130,8 @@ export type ImageSafetyFailMode = (typeof IMAGE_SAFETY_FAIL_MODES)[number];
 /**
  * Image safety: images are hashed (SHA-256, MD5, PDQ) in the gateway and
  * screened by the internal moderation service (`LLM_MODERATION_URL`) before
- * any other classifier or the provider sees them. Videos are screened only
- * with `sendVideos`. How content is checked is configured in the service. Off unless enabled here and the service is configured.
+ * any other classifier or the provider sees them. Videos have their own
+ * settings (`videoSafety`). How content is checked is configured in the service. Off unless enabled here and the service is configured.
  */
 export const imageSafetySettingsSchema = z.object({
 	enabled: z.boolean().default(false),
@@ -141,9 +141,6 @@ export const imageSafetySettingsSchema = z.object({
 	// Send the image bytes as well as their hashes. Off, checks in the service
 	// that need the image itself cannot run.
 	sendImages: z.boolean().default(false),
-	// Send request and generated videos (the files) to the service.
-	// Off: videos are not screened.
-	sendVideos: z.boolean().default(false),
 	timeoutMs: z.number().int().min(200).max(10_000).default(1500),
 	failMode: z.enum(IMAGE_SAFETY_FAIL_MODES).default("open"),
 	// The EU gateway calls the service only with this on.
@@ -154,6 +151,28 @@ export type ImageSafetySettings = z.infer<typeof imageSafetySettingsSchema>;
 
 export const DEFAULT_IMAGE_SAFETY_SETTINGS: ImageSafetySettings =
 	imageSafetySettingsSchema.parse({});
+
+/**
+ * Video safety, independent of image safety: request and generated videos are
+ * sent (as files) to the internal moderation service. Off unless enabled here
+ * and the service is configured; off, videos are not screened.
+ */
+export const videoSafetySettingsSchema = z.object({
+	enabled: z.boolean().default(false),
+	// Block on the service's decision. Off screens in the background and
+	// only records what it finds.
+	enforce: z.boolean().default(false),
+	// Covers downloading the video and the service's check.
+	timeoutMs: z.number().int().min(1000).max(30_000).default(20_000),
+	failMode: z.enum(IMAGE_SAFETY_FAIL_MODES).default("open"),
+	// The EU gateway calls the service only with this on.
+	allowInEu: z.boolean().default(false),
+});
+
+export type VideoSafetySettings = z.infer<typeof videoSafetySettingsSchema>;
+
+export const DEFAULT_VIDEO_SAFETY_SETTINGS: VideoSafetySettings =
+	videoSafetySettingsSchema.parse({});
 
 export const contentFilterSettingsSchema = z.object({
 	// Master switch for sampling requests through the moderation API.
@@ -226,6 +245,9 @@ export const contentFilterSettingsSchema = z.object({
 	),
 	imageSafety: imageSafetySettingsSchema.default(() => ({
 		...DEFAULT_IMAGE_SAFETY_SETTINGS,
+	})),
+	videoSafety: videoSafetySettingsSchema.default(() => ({
+		...DEFAULT_VIDEO_SAFETY_SETTINGS,
 	})),
 	// Low-trust organizations cannot send, generate or edit sexual images.
 	lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.default(
@@ -318,6 +340,7 @@ export const euContentFilterSettingsInputSchema = z
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
 		imageSafety: imageSafetySettingsSchema,
+		videoSafety: videoSafetySettingsSchema,
 	})
 	.partial();
 

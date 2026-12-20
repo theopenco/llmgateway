@@ -329,6 +329,9 @@ export {
 	imageSafetySettingsSchema,
 	type ImageSafetyFailMode,
 	type ImageSafetySettings,
+	DEFAULT_VIDEO_SAFETY_SETTINGS,
+	videoSafetySettingsSchema,
+	type VideoSafetySettings,
 } from "./content-filter.js";
 
 export {

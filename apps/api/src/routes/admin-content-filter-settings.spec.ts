@@ -11,6 +11,7 @@ import { db } from "@llmgateway/db";
 import { providers } from "@llmgateway/models";
 import {
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
+	DEFAULT_VIDEO_SAFETY_SETTINGS,
 	defaultChildSafetyReviewSettings,
 	defaultLowTrustSexualImagesSettings,
 	EU_CONTENT_FILTER_SETTING_ID,
@@ -125,6 +126,7 @@ describe("admin content filter settings", () => {
 			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
@@ -165,6 +167,18 @@ describe("admin content filter settings", () => {
 		expect((await save({ imageSafety })).status).toBe(200);
 		expect((await save({})).status).toBe(200);
 		expect((await getContentFilterSettings()).imageSafety).toEqual(imageSafety);
+		// Video safety is saved on its own; image safety is untouched.
+		const videoSafety = {
+			...DEFAULT_VIDEO_SAFETY_SETTINGS,
+			enabled: true,
+			failMode: "closed",
+		};
+		expect((await save({ videoSafety })).status).toBe(200);
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject({
+			videoSafety,
+			imageSafety,
+		});
 		// Floored like the child-safety thresholds.
 		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
 			400,

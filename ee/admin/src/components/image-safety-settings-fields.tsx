@@ -15,7 +15,6 @@ export interface ImageSafetySettings {
 	enabled: boolean;
 	enforce: boolean;
 	sendImages: boolean;
-	sendVideos: boolean;
 	timeoutMs: number;
 	failMode: "open" | "closed_low_trust" | "closed";
 	allowInEu: boolean;
@@ -26,17 +25,17 @@ export const DEFAULT_IMAGE_SAFETY: ImageSafetySettings = {
 	enabled: false,
 	enforce: false,
 	sendImages: false,
-	sendVideos: false,
 	timeoutMs: 1500,
 	failMode: "open",
 	allowInEu: false,
 };
 
-const FAIL_MODE_LABELS: Record<ImageSafetySettings["failMode"], string> = {
-	open: "Let the request through",
-	closed_low_trust: "Refuse for strict-level organizations",
-	closed: "Refuse every request",
-};
+export const FAIL_MODE_LABELS: Record<ImageSafetySettings["failMode"], string> =
+	{
+		open: "Let the request through",
+		closed_low_trust: "Refuse for strict-level organizations",
+		closed: "Refuse every request",
+	};
 
 /**
  * Image safety settings: hashing in the gateway, screening by the internal
@@ -65,9 +64,9 @@ export function ImageSafetySettingsFields({
 			<p className="text-xs text-muted-foreground">
 				Images are hashed in the gateway and screened by the internal moderation
 				service before any other classifier or the provider sees them. Videos
-				are screened only when their bytes are sent. How content is checked is
-				configured in the service. Needs <code>LLM_MODERATION_URL</code> on the
-				gateway; off otherwise.
+				have their own section below. How content is checked is configured in
+				the service. Needs <code>LLM_MODERATION_URL</code> on the gateway; off
+				otherwise.
 			</p>
 
 			{eu && (
@@ -106,15 +105,6 @@ export function ImageSafetySettingsFields({
 				onChange={(sendImages) => set({ sendImages })}
 				label="Send image bytes"
 				description="Image hashes are always sent. On, the image goes too; some checks in the service need it and cannot run without it."
-			/>
-
-			<SwitchRow
-				id={fieldId("image-safety-send-videos")}
-				checked={value.sendVideos}
-				disabled={off}
-				onChange={(sendVideos) => set({ sendVideos })}
-				label="Send video bytes"
-				description="Request videos (up to 64 MiB) and generated videos go to the service as files. Off: videos are not screened."
 			/>
 
 			<div className="flex flex-wrap gap-4">
@@ -167,7 +157,7 @@ export function ImageSafetySettingsFields({
 	);
 }
 
-function SwitchRow({
+export function SwitchRow({
 	id,
 	checked,
 	disabled,

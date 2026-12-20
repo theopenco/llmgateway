@@ -8,7 +8,7 @@ import {
 	CASE_RETRY_DELAY_MS,
 	findingScore,
 	findingTrigger,
-	isImageSafetyActive,
+	getServiceConfig,
 	openImageSafetyCase,
 	scan,
 	sleep,
@@ -24,18 +24,16 @@ import type { BaseMessage } from "@llmgateway/models";
 import type { ContentFilterSettings } from "@llmgateway/shared";
 
 /**
- * Video safety: with `imageSafety.sendVideos` on, request and generated
- * videos go (as bytes) to the internal moderation service, which decides how
- * to check them. Off, videos are not screened.
- * Shares image safety's settings, fail mode and review cases.
+ * Video safety: with `videoSafety.enabled` on, request and generated videos
+ * go (as bytes) to the internal moderation service, which decides how to
+ * check them. Off, videos are not screened. Independent of image safety's
+ * settings; shares its scan client and review cases.
  */
 
 /** Videos screened per scan; more fail the scan (the fail mode decides). */
 const MAX_SCANNED_VIDEOS = 8;
 /** Video bytes per scan, the service's default cap; larger fails the scan. */
 export const MAX_SENT_VIDEO_BYTES = 64 * 1024 * 1024;
-/** Covers the download and the service's check. */
-export const VIDEO_SCAN_TIMEOUT_MS = 20_000;
 
 export interface LoadedVideo {
 	bytes: Buffer;
@@ -57,14 +55,21 @@ export interface StartedVideoSafetyScan {
 	outcome: Promise<ImageSafetyOutcome>;
 }
 
-/** Image safety is active and videos are sent. */
+/**
+ * Whether video safety screens this request: on in the settings, the service
+ * configured, allowed in this region, and the organization not exempt from
+ * the content filter. Image safety's switches play no part.
+ */
 export function isVideoSafetyActive(
 	settings: ContentFilterSettings,
 	organization?: { contentFilterExempt?: boolean | null },
 ): boolean {
+	const videoSafety = settings.videoSafety;
 	return (
-		isImageSafetyActive(settings, organization) &&
-		settings.imageSafety.sendVideos
+		organization?.contentFilterExempt !== true &&
+		videoSafety.enabled &&
+		getServiceConfig() !== null &&
+		(!isEuGatewayMode() || videoSafety.allowInEu)
 	);
 }
 
@@ -188,11 +193,15 @@ export async function loadVideoBytes(
 	return { bytes: await readVideoBody(response, maxBytes, signal), mimeType };
 }
 
-function videoMediaScan(videos: RequestVideo[], overflow: boolean): MediaScan {
+function videoMediaScan(
+	videos: RequestVideo[],
+	overflow: boolean,
+	timeoutMs: number,
+): MediaScan {
 	return {
 		path: "/v1/videos/scan",
 		field: "videos",
-		timeoutMs: VIDEO_SCAN_TIMEOUT_MS,
+		timeoutMs,
 		prepare: async (signal) => {
 			if (overflow) {
 				throw new Error("More videos than one scan screens");
@@ -245,18 +254,22 @@ export function startVideoSafetyScan(
 	) {
 		return null;
 	}
-	const imageSafety = settings.imageSafety;
+	const videoSafety = settings.videoSafety;
 	const selected = videos.slice(0, MAX_SCANNED_VIDEOS);
 	const outcome = trackPendingWork(
 		scan({
-			media: videoMediaScan(selected, videos.length > selected.length),
+			media: videoMediaScan(
+				selected,
+				videos.length > selected.length,
+				videoSafety.timeoutMs,
+			),
 			direction: options.direction ?? "input",
-			settings: imageSafety,
+			settings: videoSafety,
 			organization: options.organization,
 			context: options.context,
 			zeroDataRetention: options.origin.zeroDataRetention,
 			// A background scan outlives a client hang-up.
-			...(imageSafety.enforce ? { signal: options.signal } : {}),
+			...(videoSafety.enforce ? { signal: options.signal } : {}),
 		}).then((result) => {
 			if (result.flagged) {
 				recordVideoSafetyFinding(result, options);
@@ -264,7 +277,7 @@ export function startVideoSafetyScan(
 			return result;
 		}),
 	);
-	return { blocking: imageSafety.enforce, outcome };
+	return { blocking: videoSafety.enforce, outcome };
 }
 
 /**

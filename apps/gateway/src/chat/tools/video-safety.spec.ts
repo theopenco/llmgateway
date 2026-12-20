@@ -43,7 +43,7 @@ const ORGANIZATION: TieredContentFilterOrg & { plan: string | null } = {
 };
 
 function settings(
-	imageSafety: Partial<ContentFilterSettings["imageSafety"]> = {},
+	videoSafety: Partial<ContentFilterSettings["videoSafety"]> = {},
 ): ContentFilterSettings {
 	return {
 		...DEFAULT_CONTENT_FILTER_SETTINGS,
@@ -51,12 +51,12 @@ function settings(
 			...DEFAULT_CONTENT_FILTER_SETTINGS.childSafetyReview,
 			enabled: true,
 		},
-		imageSafety: {
-			...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
+		// Image safety stays at its defaults (off): the switches are independent.
+		videoSafety: {
+			...DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety,
 			enabled: true,
 			enforce: true,
-			sendVideos: true,
-			...imageSafety,
+			...videoSafety,
 		},
 	};
 }
@@ -127,11 +127,27 @@ describe("video safety", () => {
 			.where(eq(tables.childSafetyReviewCase.organizationId, ORG_ID));
 	});
 
-	test("is off unless video bytes are sent", () => {
-		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendVideos).toBe(false);
+	test("is off by default and independent of image safety", () => {
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety.enabled).toBe(false);
 		expect(start(DEFAULT_CONTENT_FILTER_SETTINGS)).toBeNull();
-		expect(start(settings({ sendVideos: false }))).toBeNull();
-		expect(isVideoSafetyActive(settings({ sendVideos: false }))).toBe(false);
+		expect(start(settings({ enabled: false }))).toBeNull();
+		// Image safety on (with bytes) never turns video screening on.
+		expect(
+			isVideoSafetyActive({
+				...DEFAULT_CONTENT_FILTER_SETTINGS,
+				imageSafety: {
+					...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
+					enabled: true,
+					sendImages: true,
+				},
+			}),
+		).toBe(false);
+		// Video screening needs no image safety.
+		expect(settings().imageSafety.enabled).toBe(false);
+		expect(isVideoSafetyActive(settings())).toBe(true);
+		expect(isVideoSafetyActive(settings(), { contentFilterExempt: true })).toBe(
+			false,
+		);
 		expect(start(settings(), [])).toBeNull();
 		vi.stubEnv("LLM_MODERATION_URL", "");
 		expect(start(settings())).toBeNull();

@@ -126,7 +126,7 @@ export async function isGeneratedVideoBlocked(
 	job: ScreenedVideoJob,
 ): Promise<boolean> {
 	const policy = await screeningPolicy(job);
-	if (!policy?.settings.imageSafety.enforce) {
+	if (!policy?.settings.videoSafety.enforce) {
 		return false;
 	}
 	return (await readResult(job.id)) === "block";
@@ -215,12 +215,12 @@ export async function screenGeneratedVideo(
 			inFlight.get(job.id) ??
 			startScreening(job, settings, organization, loadContent);
 		// Scan-only mode never holds the request.
-		if (!pending || !settings.imageSafety.enforce) {
+		if (!pending || !settings.videoSafety.enforce) {
 			return;
 		}
 		result = await pending;
 	}
-	if (!settings.imageSafety.enforce) {
+	if (!settings.videoSafety.enforce) {
 		return;
 	}
 	if (result === "block") {
