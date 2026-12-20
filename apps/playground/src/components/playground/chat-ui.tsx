@@ -1904,7 +1904,11 @@ export const ChatUI = ({
 								<AssistantMessage
 									message={m}
 									previous={priorReplies.get(m.id)}
-									error={isLastMessage && !interrupted ? error : null}
+									error={
+										isLastMessage && status === "error" && !interrupted
+											? error
+											: null
+									}
 									modelNames={modelNames}
 
 									isLastMessage={isLastMessage}
