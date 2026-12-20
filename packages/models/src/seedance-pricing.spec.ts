@@ -27,6 +27,15 @@ describe("Seedance pricing", () => {
 			},
 		],
 		[
+			"seedance-2-6-flash",
+			{
+				default_without_video: "4.7e-6",
+				default_with_video: "2.8e-6",
+				"1080p_without_video": "4.2e-6",
+				"1080p_with_video": "2.5e-6",
+			},
+		],
+		[
 			"seedance-2-5",
 			{
 				default_without_video: "10.7e-6",
@@ -75,6 +84,12 @@ describe("Seedance pricing", () => {
 			"4k_audio": "1.01088",
 			"4k_video": "1.01088",
 		});
+		expect(mapping("seedance-2-6-flash").perSecondPrice).toEqual({
+			default_audio: "0.10152",
+			default_video: "0.10152",
+			"1080p_audio": "0.20412",
+			"1080p_video": "0.20412",
+		});
 		expect(mapping("seedance-2-5").perSecondPrice).toMatchObject({
 			default_audio: "0.23112",
 			"480p_audio": "0.10280025",
@@ -112,6 +127,7 @@ describe("Seedance pricing", () => {
 describe("Seedance 2.x capabilities", () => {
 	test.each([
 		["seedance-2-6", 30, ["720p", "1080p", "4k"]],
+		["seedance-2-6-flash", 10, ["720p", "1080p"]],
 		["seedance-2-5", 30, ["480p", "720p", "1080p", "4k"]],
 		["seedance-2-5-flash", 10, ["480p", "720p"]],
 		["seedance-2-0", 9, ["480p", "720p", "1080p", "4k"]],
