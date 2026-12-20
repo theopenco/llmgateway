@@ -11,7 +11,6 @@ import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
 import {
 	isImageHashStoreActive,
 	MAX_QUEUED_REQUESTS,
-	MAX_SYNC_HASH_BYTES,
 	recordImageHashes,
 	settleImageHashStore,
 	type ImageHashRecordOptions,
@@ -234,26 +233,30 @@ describe("image hash store", () => {
 		}
 	});
 
-	test("hashes images past the per-request budget in the queue", async () => {
-		const big = Buffer.alloc(3 * 1024 * 1024, 7);
+	test("hashes large images in slices, and keeps SHA-256 and MD5 past the cap", async () => {
+		// Two 4.5 MiB "photos" per request: over a slice and over the old
+		// per-request budget. Past the cap they still get both hashes.
+		const big = Buffer.alloc(Math.round(4.5 * 1024 * 1024), 7);
 		const part = {
 			type: "image" as const,
 			source: {
 				type: "base64" as const,
-				media_type: "image/png",
+				media_type: "image/jpeg",
 				data: big.toString("base64"),
 			},
 		};
-		// 3 × 3 MiB: the second and third are past MAX_SYNC_HASH_BYTES and are deferred.
-		expect(3 * big.length).toBeGreaterThan(MAX_SYNC_HASH_BYTES);
-		recordImageHashes(
-			options({ messages: [{ role: "user", content: [part, part, part] }] }),
-		);
+		for (let i = 0; i <= MAX_QUEUED_REQUESTS + 1; i++) {
+			recordImageHashes(
+				options({ messages: [{ role: "user", content: [part, part] }] }),
+			);
+		}
 		const stored = await rows();
 		const sha256 = createHash("sha256").update(big).digest("hex");
-		expect(stored).toHaveLength(3);
+		const md5 = createHash("md5").update(big).digest("hex");
+		expect(stored).toHaveLength(2 * (MAX_QUEUED_REQUESTS + 2));
 		for (const row of stored) {
-			expect(row).toMatchObject({ sha256, bytes: big.length });
+			expect(row).toMatchObject({ sha256, md5, bytes: big.length });
 		}
+		expect(stored.some((row) => row.skipped === "skipped_busy")).toBe(true);
 	});
 });
