@@ -130,6 +130,27 @@ describe("mediaChildSafetyStats", () => {
 		expect(stats).toEqual([
 			expect.objectContaining({ tier: "hash_csam", confirmed: true }),
 		]);
+		// A list signal on a weaker record still counts as log-only evidence.
+		const split = mediaChildSafetyStats(
+			outcome(
+				[
+					{
+						...match,
+						verdict: "clear",
+						confirmedCsam: false,
+						signals: [{ source: "list-a", verdict: "match" }],
+					},
+					{ ...match, verdict: "suspected", confirmedCsam: false },
+				],
+				"logged",
+			),
+			"org",
+			"image",
+		);
+		expect(split).toEqual([
+			expect.objectContaining({ tier: "media_classifier" }),
+			expect.objectContaining({ tier: "hash_log_only", source: "list-a" }),
+		]);
 	});
 });
 

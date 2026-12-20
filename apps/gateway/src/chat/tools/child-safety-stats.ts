@@ -39,21 +39,28 @@ export function mediaChildSafetyStats(
 ): ChildSafetyStat[] {
 	const action = result.action === "blocked" ? "blocked" : "logged";
 	const stats: ChildSafetyStat[] = [];
-	// One verdict per screened item, the strongest, should the service
-	// repeat an index.
+	// Should the service repeat an index, the item counts once: by its
+	// strongest verdict, with a list signal from any of its records.
 	const rank = (verdict: string) =>
 		verdict === "match" ? 2 : verdict === "suspected" ? 1 : 0;
-	const byIndex = new Map<number, (typeof result.images)[number]>();
+	const byIndex = new Map<
+		number,
+		{ item: (typeof result.images)[number]; listHit?: string }
+	>();
 	for (const item of result.images) {
-		const kept = byIndex.get(item.index);
-		if (!kept || rank(item.verdict) > rank(kept.verdict)) {
-			byIndex.set(item.index, item);
-		}
-	}
-	for (const item of byIndex.values()) {
-		const listHit = item.signals?.find(
+		const source = item.signals?.find(
 			(signal) => signal.verdict === "match",
 		)?.source;
+		const kept = byIndex.get(item.index);
+		if (!kept) {
+			byIndex.set(item.index, { item, listHit: source });
+		} else if (rank(item.verdict) > rank(kept.item.verdict)) {
+			byIndex.set(item.index, { item, listHit: source ?? kept.listHit });
+		} else {
+			kept.listHit ??= source;
+		}
+	}
+	for (const { item, listHit } of byIndex.values()) {
 		if (item.verdict === "match") {
 			const csam =
 				item.confirmedCsam ||
