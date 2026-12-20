@@ -183,13 +183,18 @@ test("recovers a saved clip when the player cannot stream it without generating 
 		await route.abort();
 	});
 	const twoDaysMs = 48 * 60 * 60 * 1000;
+	const result = {
+		modelId,
+		modelName: "Muse Video 2",
+		jobId,
+		videoUrl,
+		expiresAt: null as number | null,
+	};
 	const saved = {
 		id: "saved-shot",
 		prompt: "A paper boat on a pond",
 		createdAt: new Date(Date.now() - twoDaysMs).toISOString(),
-		models: [
-			{ modelId, modelName: "Muse Video 2", jobId, videoUrl, expiresAt: null },
-		],
+		models: [result],
 	};
 	await page.route("**/playground/video-history?*", (route) =>
 		route.fulfill({ json: { items: [saved] } }),
@@ -220,52 +225,69 @@ test("recovers a saved clip when the player cannot stream it without generating 
 	available = true;
 	await retry.click();
 	await expect(player).toHaveJSProperty("videoWidth", 640);
+
+	available = false;
+	const now = Date.now();
+	await page.clock.setFixedTime(new Date(now));
+	result.expiresAt = Math.floor(now / 1000) + 60;
+	await page.reload();
+	await expect(retry).toBeVisible();
+	const readsBeforeExpiry = fullReads;
+	await page.clock.setFixedTime(new Date(now + 61_000));
+	await retry.click();
+	await expect(page.getByText("Video expired", { exact: true })).toBeVisible();
+	expect(fullReads).toBe(readsBeforeExpiry);
 	expect(generations).toBe(0);
 });
 
-test("saving a completed generation keeps its playing video mounted", async ({
+test("a delayed comparison job and the history handoff keep the first playable clip mounted", async ({
 	page,
 }) => {
-	const id = "muse-handoff";
-	const modelId = "muse-video-2.0";
-	const job = {
+	const job = (id: string, model: string) => ({
 		id,
-		model: modelId,
+		model,
 		object: "video",
 		created_at: Math.floor(Date.now() / 1000),
 		expires_at: null,
 		error: null,
-	};
-	await page.route("**/api/video", (route) =>
-		route.fulfill({ json: { ...job, status: "queued", progress: 0 } }),
-	);
-	await page.route(`**/video/${id}`, (route) =>
-		route.fulfill({ json: { ...job, status: "completed", progress: 100 } }),
-	);
-	await page.route(`**/api/video/${id}/content*`, (route) =>
+	});
+	const slow = job("handoff-slow", "sora-2");
+	const fast = job("handoff-fast", "muse-video-2.0");
+	await page.route("**/api/video", async (route) => {
+		const request = route.request().postDataJSON() as { model: string };
+		const current = request.model === slow.model ? slow : fast;
+		if (current === slow) {
+			await page.locator("video").evaluate((element) => {
+				element.dataset.playing = "yes";
+			});
+		}
+		await route.fulfill({
+			json: { ...current, status: "queued", progress: 0 },
+		});
+	});
+	for (const current of [slow, fast]) {
+		await page.route(`**/video/${current.id}`, (route) =>
+			route.fulfill({
+				json: { ...current, status: "completed", progress: 100 },
+			}),
+		);
+	}
+	await page.route("**/api/video/handoff-*/content*", (route) =>
 		route.fulfill({
 			path: resolve(__dirname, "../../mobile/e2e/fixtures/test-video.mp4"),
 			contentType: "video/mp4",
 		}),
 	);
-	const player = page.locator("video");
-	await page.route("**/playground/video-history/*", async (route) => {
-		if (route.request().method() === "PATCH") {
-			await player.evaluate((element) => {
-				element.dataset.playing = "yes";
-			});
-		}
-		await route.continue();
-	});
-	await page.goto(`/video?orgId=test-org-id&model=${modelId}`);
+	await page.goto(
+		`/video?orgId=test-org-id&model=${slow.model}%2C${fast.model}&compare=1`,
+	);
 	await page
 		.getByRole("textbox", { name: "Video prompt" })
 		.fill("A blue paper boat");
 	await page.getByRole("button", { name: "Generate", exact: true }).click();
-	await expect(page).toHaveURL(/[?&]id=/);
+	await page.waitForURL(/[?&]id=/);
 	const savedId = new URL(page.url()).searchParams.get("id");
-	await expect(page.locator(`#gallery-${savedId} video`)).toHaveAttribute(
-		"data-playing",
-		"yes",
-	);
+	const players = page.locator(`#gallery-${savedId} video`);
+	await expect(players).toHaveCount(2);
+	await expect(players.nth(1)).toHaveAttribute("data-playing", "yes");
 });

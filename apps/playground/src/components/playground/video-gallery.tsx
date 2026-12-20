@@ -38,7 +38,7 @@ function formatTimeUntilExpiry(expiresAt: number): string {
 }
 
 interface VideoGalleryProps {
-	items: VideoGalleryItem[];
+	items: (VideoGalleryItem & { playbackKey?: string })[];
 	comparisonMode: boolean;
 	projectId?: string;
 	busy: boolean;
@@ -47,7 +47,18 @@ interface VideoGalleryProps {
 
 const LOAD_RETRY_DELAYS_MS = [1_000, 3_000, 6_000];
 
-async function loadVideoFile(url: string, signal: AbortSignal) {
+function isVideoExpired(expiresAt: number | null) {
+	return expiresAt !== null && Date.now() >= expiresAt * 1000;
+}
+
+async function loadVideoFile(
+	url: string,
+	expiresAt: number | null,
+	signal: AbortSignal,
+) {
+	if (isVideoExpired(expiresAt)) {
+		return null;
+	}
 	const response = await fetch(url, {
 		signal,
 		mode: "same-origin",
@@ -58,17 +69,11 @@ async function loadVideoFile(url: string, signal: AbortSignal) {
 		throw new Error(`Failed to load video (HTTP ${response.status})`);
 	}
 	const file = await response.blob();
-	if (
-		!file.size ||
-		!(
-			file.type.startsWith("video/") || file.type === "application/octet-stream"
-		)
-	) {
+	const binary = file.type === "application/octet-stream";
+	if (!file.size || (!file.type.startsWith("video/") && !binary)) {
 		throw new Error("Expected a video file");
 	}
-	return file.type === "application/octet-stream"
-		? file.slice(0, file.size, "video/mp4")
-		: file;
+	return binary ? file.slice(0, file.size, "video/mp4") : file;
 }
 
 const VideoPlayer = memo(function VideoPlayer({
@@ -80,6 +85,7 @@ const VideoPlayer = memo(function VideoPlayer({
 	expiresAt: number | null;
 	retryOnError: boolean;
 }) {
+	const expired = isVideoExpired(expiresAt);
 	const [streamFailed, setStreamFailed] = useState(false);
 	const [fileUrl, setFileUrl] = useState<string>();
 	const [failedUrl, setFailedUrl] = useState<string>();
@@ -89,12 +95,15 @@ const VideoPlayer = memo(function VideoPlayer({
 		isError,
 		refetch,
 	} = useQuery({
-		queryKey: ["video-file", url],
-		queryFn: ({ signal }) => loadVideoFile(url, signal),
-		enabled: streamFailed,
+		queryKey: ["video-file", url, expiresAt],
+		queryFn: ({ signal }) => loadVideoFile(url, expiresAt, signal),
+		enabled: streamFailed && !expired,
 		gcTime: 0,
 		staleTime: Infinity,
-		retry: retryOnError ? LOAD_RETRY_DELAYS_MS.length : false,
+		retry: (attempt) =>
+			retryOnError &&
+			attempt < LOAD_RETRY_DELAYS_MS.length &&
+			!isVideoExpired(expiresAt),
 		retryDelay: (attempt) => LOAD_RETRY_DELAYS_MS[attempt] ?? 0,
 	});
 
@@ -107,7 +116,7 @@ const VideoPlayer = memo(function VideoPlayer({
 		return () => URL.revokeObjectURL(src);
 	}, [file]);
 
-	if (expiresAt !== null && Math.floor(Date.now() / 1000) >= expiresAt) {
+	if (expired || file === null) {
 		return (
 			<div className="flex items-center justify-center h-32 rounded-lg border bg-muted/30 text-sm text-muted-foreground">
 				Video expired
@@ -134,9 +143,10 @@ const VideoPlayer = memo(function VideoPlayer({
 		return (
 			<div
 				role="status"
-				className="flex h-32 items-center justify-center gap-2 rounded-lg border bg-muted/30 text-sm text-muted-foreground"
+				className="flex h-32 flex-wrap items-center justify-center gap-2 rounded-lg border bg-muted/30 text-sm text-muted-foreground"
 			>
 				<Loader2 className="size-4 animate-spin" /> Loading video...
+				{fileUrl && download}
 			</div>
 		);
 	}
@@ -386,10 +396,7 @@ export function VideoGallery({
 	return (
 		<div className="space-y-8">
 			{items.map((item) => (
-				<div
-					key={item.models[0]?.job?.id ?? item.models[0]?.jobId ?? item.id}
-					id={`gallery-${item.id}`}
-				>
+				<div key={item.playbackKey ?? item.id} id={`gallery-${item.id}`}>
 					{comparisonMode ? (
 						<ComparisonModeItem item={item} />
 					) : (
