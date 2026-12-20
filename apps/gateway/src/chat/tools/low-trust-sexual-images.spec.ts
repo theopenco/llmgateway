@@ -183,6 +183,23 @@ describe("applyLowTrustImageGate", () => {
 		});
 	});
 
+	it("drops the below-block-bar mark when the gate blocks", () => {
+		const outcome = applyLowTrustImageGate(
+			{
+				evaluation: {
+					...evaluation,
+					violation: true,
+					action: "logged",
+					belowCsamBlockBar: true,
+				},
+				results: [check("openai", [image({ sexual: 0.6 })])],
+			},
+			gate,
+		);
+		expect(outcome.evaluation.action).toBe("blocked");
+		expect(outcome.evaluation).not.toHaveProperty("belowCsamBlockBar");
+	});
+
 	it("leaves a passing outcome untouched", () => {
 		const outcome = {
 			evaluation,
@@ -265,6 +282,24 @@ describe("resolveLowTrustImageGate", () => {
 			minorsThreshold: 0.05,
 			checkPrompt: true,
 		});
+	});
+
+	it("reads the flag bar unless its own minors bar is set", async () => {
+		const request = { hasImageInput: true, generatesImages: false };
+		expect(
+			(await resolveLowTrustImageGate(young, settings, request, spend))
+				?.minorsThreshold,
+		).toBe(0.05);
+		expect(
+			(
+				await resolveLowTrustImageGate(
+					young,
+					{ ...settings, lowTrustImageMinorsThreshold: 0.3 },
+					request,
+					spend,
+				)
+			)?.minorsThreshold,
+		).toBe(0.3);
 	});
 
 	it("skips text-only requests, disabled settings, exempt organizations and the EU gateway", async () => {

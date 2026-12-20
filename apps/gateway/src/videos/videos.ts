@@ -6177,6 +6177,11 @@ function videoDraftPolicyFingerprint(
 					scoreThreshold:
 						plan.level === "strict" ? thresholds.strict : thresholds.lenient,
 					csamScoreThreshold: plan.csamScoreThreshold,
+					// Only when set apart, so existing fingerprints stay valid.
+					...(plan.csamBlockScoreThreshold !== undefined &&
+					plan.csamBlockScoreThreshold !== plan.csamScoreThreshold
+						? { csamBlockScoreThreshold: plan.csamBlockScoreThreshold }
+						: {}),
 					groups: plan.blockGroups ? [...plan.blockGroups].sort() : null,
 				}
 			: null,

@@ -60,6 +60,8 @@ export interface ContentFilterSettingsInput {
 	moderateEmbeddings: boolean;
 	blockGroups: ("csam" | "sexual" | "cyber")[] | null;
 	csamScoreThreshold: number;
+	csamBlockScoreThreshold?: number | null;
+	lowTrustImageMinorsThreshold?: number | null;
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedPayloadsEnterprise: boolean;
 	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];

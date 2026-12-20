@@ -186,6 +186,46 @@ describe("admin content filter settings", () => {
 		);
 	});
 
+	test("sets, keeps and clears the child-safety block and image gate bars", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					...extra,
+				}),
+			});
+
+		const unset = await save({});
+		expect(await unset.json()).toMatchObject({
+			csamBlockScoreThreshold: null,
+			lowTrustImageMinorsThreshold: null,
+		});
+		const set = await save({
+			csamBlockScoreThreshold: 0.2,
+			lowTrustImageMinorsThreshold: 0.3,
+		});
+		expect(await set.json()).toMatchObject({
+			csamBlockScoreThreshold: 0.2,
+			lowTrustImageMinorsThreshold: 0.3,
+		});
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject({
+			csamBlockScoreThreshold: 0.2,
+			lowTrustImageMinorsThreshold: 0.3,
+		});
+		expect((await save({ csamBlockScoreThreshold: null })).status).toBe(200);
+		const cleared = await getContentFilterSettings();
+		expect(cleared.csamBlockScoreThreshold).toBeUndefined();
+		expect(cleared.lowTrustImageMinorsThreshold).toBe(0.3);
+		expect((await save({ csamBlockScoreThreshold: 1.5 })).status).toBe(400);
+	});
+
 	test("stores the low-trust sexual image policy and keeps it when a save omits it", async () => {
 		const save = (extra: Record<string, unknown>) =>
 			app.request("/admin/settings/content-filter", {
