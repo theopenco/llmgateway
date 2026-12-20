@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -255,7 +255,7 @@ describe("refund description backfill CLI", () => {
 			.set({ description: "Purchase ".repeat(20000) })
 			.where(eq(tables.transaction.id, "backfill-original"));
 		const report = runBackfill();
-		expect(report.changes).toHaveLength(2);
+		expect(report.changes).toHaveLength(3);
 		expect(report.changes.every((change) => change.after.length > 100000)).toBe(
 			true,
 		);
@@ -272,7 +272,8 @@ describe("refund description backfill CLI", () => {
 			.where(eq(tables.transaction.id, "backfill-cross-org"));
 		const blockNetwork =
 			'import https from "node:https"; https.request = () => { throw new Error("Network forbidden in refund fixture"); };';
-		const output = execFileSync(
+		// Pass 2 lists every Stripe refund, so only pass 1 must finish offline.
+		const { stdout } = spawnSync(
 			process.execPath,
 			[
 				"--import",
@@ -291,7 +292,9 @@ describe("refund description backfill CLI", () => {
 				},
 			},
 		);
-		expect(output).toContain("No DevPass refund rows to backfill.");
+		const [pass1, pass2] = stdout.split("=== Pass 2");
+		expect(pass1).toContain("No DevPass refund rows to backfill.");
+		expect(pass2).toBeDefined();
 	}, 60000);
 
 	it("caps examined rows", () => {

@@ -1327,7 +1327,7 @@ describe("reset pass lifecycle and status", () => {
 		const body = await res.json();
 
 		const refundRow = body.invoices.find(
-			(i: { type: string }) => i.type === "credit_refund",
+			(i: { type: string }) => i.type === "subscription_refund",
 		);
 		expect(refundRow).toBeDefined();
 		expect(refundRow.description).toBe("Refund: DevPass Reset Pass (PRO)");
