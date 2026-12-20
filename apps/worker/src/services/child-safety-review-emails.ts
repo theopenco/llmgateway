@@ -100,7 +100,7 @@ async function alertReviewers(
 				to: reviewers,
 				subject: `[Priority] Child-safety review case ${item.id}`,
 				text: [
-					"A high-confidence child-safety hit opened a review case.",
+					"A high-confidence child-safety hit opened or joined a review case.",
 					"",
 					`Case: ${item.id}`,
 					`Organization: ${item.organizationId}`,
@@ -110,10 +110,17 @@ async function alertReviewers(
 					`Review: ${adminCaseUrl(item.id)}`,
 				].join("\n"),
 			});
+			// Only the hits this email covered: a hit that arrived (and reset the
+			// alert) meanwhile is alerted on the next pass.
 			await db
 				.update(childSafetyReviewCase)
 				.set({ reviewersAlertedAt: now })
-				.where(eq(childSafetyReviewCase.id, item.id));
+				.where(
+					and(
+						eq(childSafetyReviewCase.id, item.id),
+						eq(childSafetyReviewCase.hitCount, item.hitCount),
+					),
+				);
 		} catch (error) {
 			logger.error(
 				"Failed to alert child-safety reviewers",

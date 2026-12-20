@@ -259,6 +259,11 @@ describe("startImageSafetyScan", () => {
 	});
 
 	test("a hash match is counted and alerts reviewers again on an open case", async () => {
+		// Both scans land in one hour bucket; only Date is frozen.
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: new Date("2026-12-01T10:15:00Z"),
+		});
 		mockService(() =>
 			verdict("block", {
 				verdict: "match",
@@ -291,6 +296,7 @@ describe("startImageSafetyScan", () => {
 				count: 2,
 			}),
 		]);
+		vi.useRealTimers();
 	});
 
 	test("keeps no image unless image keeping is on", async () => {

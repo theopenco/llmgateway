@@ -275,11 +275,13 @@ interface HashMatches {
 		organizationId: string;
 		organizationName: string | null;
 		trigger: string;
-		confirmed: boolean;
 		caseId: string;
 		caseStatus: string;
-		lists: string[];
-		matchTypes: string[];
+		matches: {
+			lists: string[];
+			matchType: string | null;
+			confirmed: boolean | null;
+		}[];
 		flaggedPayloadId: string | null;
 		viewed: boolean;
 		reportedAt: string | null;
@@ -340,11 +342,21 @@ function HashTrack({ hashMatches }: { hashMatches: HashMatches }) {
 									</Link>
 								</TableCell>
 								<TableCell className="text-xs">
-									{item.lists.join(", ") || "—"}
+									{item.matches.map((match, index) => (
+										<div key={index}>{match.lists.join(", ") || "—"}</div>
+									))}
 								</TableCell>
 								<TableCell className="text-xs">
-									{item.matchTypes.join(", ") || "—"} ·{" "}
-									{item.confirmed ? "confirmed" : "unconfirmed"}
+									{item.matches.map((match, index) => (
+										<div key={index}>
+											{match.matchType ?? "—"} ·{" "}
+											{match.confirmed === null
+												? "not recorded"
+												: match.confirmed
+													? "confirmed"
+													: "unconfirmed"}
+										</div>
+									))}
 								</TableCell>
 								<TableCell className="text-xs">
 									<Link

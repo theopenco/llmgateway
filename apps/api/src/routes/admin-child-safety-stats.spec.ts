@@ -142,13 +142,80 @@ describe("admin child-safety stats", () => {
 			organizationId: HASH_ORG,
 			caseId,
 			caseStatus: "open",
-			confirmed: true,
-			lists: ["list-a"],
-			matchTypes: ["near"],
+			matches: [{ lists: ["list-a"], matchType: "near", confirmed: true }],
 			flaggedPayloadId: null,
 			viewed: false,
 			reportedAt: null,
 		});
+	});
+
+	test("summaries count every match, and payloads are matched per organization", async () => {
+		for (const [org, requestId] of [
+			[HASH_ORG, "shared-request"],
+			[TEXT_ORG, "shared-request"],
+		] as const) {
+			await openChildSafetyReviewCase({
+				organizationId: org,
+				source: "image_safety",
+				trigger: "image_unconfirmed_match",
+				requestId,
+				score: 1,
+				details: {
+					images: [
+						{
+							index: 0,
+							verdict: "match",
+							confirmedCsam: false,
+							sources: ["list-b"],
+						},
+						{
+							index: 1,
+							verdict: "match",
+							confirmedCsam: false,
+							sources: ["list-c"],
+						},
+					],
+				},
+			});
+		}
+		// Only the other organization's copy of the same request id is reported.
+		await db.insert(tables.contentFilterFlaggedPayload).values({
+			requestId: "shared-request",
+			organizationId: TEXT_ORG,
+			projectId: "project",
+			apiKeyId: "key",
+			endpoint: "chat",
+			provider: "openai",
+			classifier: "image_safety",
+			tier: 1,
+			level: "standard",
+			action: "blocked",
+			matchedGroups: ["csam"],
+			matchedCategories: [],
+			categoryScores: {},
+			payloadCiphertext: "x",
+			payloadBytes: 1,
+			expiresAt: new Date("2027-03-01T00:00:00Z"),
+			reportedAt: new Date(),
+		});
+		const body = await (
+			await request(`${BASE}?orgId=${HASH_ORG}`, { Cookie: cookie })
+		).json();
+		expect(body.hashMatches).toMatchObject({
+			total: 1,
+			unreviewed: 1,
+			unreported: 1,
+		});
+		expect(body.hashMatches.items[0]).toMatchObject({
+			flaggedPayloadId: null,
+			reportedAt: null,
+			matches: [
+				{ lists: ["list-b"], confirmed: false },
+				{ lists: ["list-c"], confirmed: false },
+			],
+		});
+		const all = await (await request(BASE, { Cookie: cookie })).json();
+		expect(all.hashMatches).toMatchObject({ total: 2, unreported: 1 });
 	});
 
 	test("is admin only: no session is refused, a customer is refused", async () => {

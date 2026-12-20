@@ -230,7 +230,10 @@ export async function computeChildSafetyBackfill(
 		const images = Array.isArray(details?.images) ? details.images : [];
 		const media = hit.trigger.startsWith("video_") ? "video" : "image";
 		const action = details?.action === "blocked" ? "blocked" : "logged";
-		const confirmed = hit.trigger.endsWith("_csam_match");
+		const confirmedHit = hit.trigger.endsWith("_csam_match");
+		const matchedImages = images.filter(
+			(value) => record(value)?.verdict === "match",
+		).length;
 		for (const value of images) {
 			const image = record(value);
 			const category =
@@ -244,6 +247,12 @@ export async function computeChildSafetyBackfill(
 			} as const;
 			if (image?.verdict === "match") {
 				const sources = Array.isArray(image.sources) ? image.sources : [];
+				// Hits record per-image confirmation; older ones only the hit's
+				// trigger, which says which image only when one matched.
+				const confirmed =
+					typeof image.confirmedCsam === "boolean"
+						? image.confirmedCsam
+						: confirmedHit && matchedImages === 1;
 				rows.push({
 					...base,
 					tier:

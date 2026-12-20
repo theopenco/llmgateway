@@ -92,6 +92,30 @@ describe("processChildSafetyReviewEmails", () => {
 		);
 	});
 
+	test("a hit that arrives while an alert is sent is alerted again", async () => {
+		const { caseId } = await openChildSafetyReviewCase(evidence);
+		let raced = false;
+		await processChildSafetyReviewEmails(async (email) => {
+			sent.push(email);
+			if (!raced) {
+				raced = true;
+				// A list match joins the case and resets the alert meanwhile.
+				await openChildSafetyReviewCase(
+					{ ...evidence, requestId: "req-email-2" },
+					{ realert: true },
+				);
+			}
+		});
+		const [row] = await db
+			.select()
+			.from(tables.childSafetyReviewCase)
+			.where(eq(tables.childSafetyReviewCase.id, caseId));
+		expect(row.reviewersAlertedAt).toBeNull();
+		await processChildSafetyReviewEmails(send);
+		expect(sent).toHaveLength(2);
+		expect(sent[1].text).toContain("Hits so far: 2");
+	});
+
 	test("keeps a case pending when no reviewer address is configured", async () => {
 		vi.stubEnv("CHILD_SAFETY_REVIEW_ALERT_EMAILS", "");
 		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");

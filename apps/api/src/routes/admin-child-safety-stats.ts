@@ -66,11 +66,16 @@ const hashMatchSchema = z.object({
 	organizationId: z.string(),
 	organizationName: z.string().nullable(),
 	trigger: z.string(),
-	confirmed: z.boolean(),
 	caseId: z.string(),
 	caseStatus: z.string(),
-	lists: z.array(z.string()),
-	matchTypes: z.array(z.string()),
+	matches: z.array(
+		z.object({
+			lists: z.array(z.string()),
+			matchType: z.string().nullable(),
+			// Null on older hits that did not record it per image.
+			confirmed: z.boolean().nullable(),
+		}),
+	),
 	flaggedPayloadId: z.string().nullable(),
 	viewed: z.boolean(),
 	reportedAt: z.string().nullable(),
@@ -112,6 +117,7 @@ const getStats = createRoute({
 interface HitImage {
 	verdict?: unknown;
 	matchType?: unknown;
+	confirmedCsam?: unknown;
 	sources?: unknown;
 }
 
@@ -196,6 +202,28 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 		.orderBy(desc(hashCsam), desc(hashOther), desc(sql`sum(${stats.count})`))
 		.limit(50);
 
+	const hitWhere = and(
+		inArray(hit.trigger, [...HASH_MATCH_TRIGGERS]),
+		gte(hit.createdAt, from),
+		query.orgId ? eq(hit.organizationId, query.orgId) : undefined,
+	);
+	// Summaries cover every match in the window; only the list is capped.
+	const reported = sql`exists (select 1 from ${payload} where ${payload.requestId} = ${hit.requestId} and ${payload.organizationId} = ${hit.organizationId} and ${payload.reportedAt} is not null)`;
+	const open = sql`${reviewCase.status} = 'open'`;
+	const [summary] = await db
+		.select({
+			total: sql<number>`count(*)::int`,
+			unreviewed: sql<number>`(count(*) filter (where ${open}))::int`,
+			unreported: sql<number>`(count(*) filter (where not ${reported}))::int`,
+			// UTC ISO text: the column has no zone.
+			oldestUnreviewedAt: sql<
+				string | null
+			>`to_char(min(${hit.createdAt}) filter (where ${open}), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`,
+		})
+		.from(hit)
+		.innerJoin(reviewCase, eq(reviewCase.id, hit.caseId))
+		.where(hitWhere);
+
 	const hits = await db
 		.select({
 			hitId: hit.id,
@@ -214,16 +242,13 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 			tables.organization,
 			eq(tables.organization.id, hit.organizationId),
 		)
-		.where(
-			and(
-				inArray(hit.trigger, [...HASH_MATCH_TRIGGERS]),
-				gte(hit.createdAt, from),
-				query.orgId ? eq(hit.organizationId, query.orgId) : undefined,
-			),
-		)
+		.where(hitWhere)
 		.orderBy(desc(hit.createdAt))
-		.limit(500);
+		.limit(100);
 
+	// Request ids come from callers: key preserved payloads by organization too.
+	const payloadKey = (organizationId: string, requestId: string) =>
+		JSON.stringify([organizationId, requestId]);
 	const requestIds = unique(hits.map((row) => row.requestId));
 	const payloads =
 		requestIds.length === 0
@@ -231,6 +256,7 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 			: await db
 					.select({
 						id: payload.id,
+						organizationId: payload.organizationId,
 						requestId: payload.requestId,
 						reportedAt: payload.reportedAt,
 						createdAt: payload.createdAt,
@@ -248,10 +274,11 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 					.orderBy(desc(payload.createdAt));
 	const payloadByRequest = new Map<string, (typeof payloads)[number]>();
 	for (const row of payloads) {
-		const known = payloadByRequest.get(row.requestId);
+		const key = payloadKey(row.organizationId, row.requestId);
+		const known = payloadByRequest.get(key);
 		// A reported copy wins; otherwise the newest.
 		if (!known || (!known.reportedAt && row.reportedAt)) {
-			payloadByRequest.set(row.requestId, row);
+			payloadByRequest.set(key, row);
 		}
 	}
 	const payloadIds = [...payloadByRequest.values()].map((row) => row.id);
@@ -276,37 +303,42 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 		const matched = hitImages(row.details).filter(
 			(image) => image.verdict === "match",
 		);
-		const preserved = payloadByRequest.get(row.requestId) ?? null;
+		const confirmedHit = row.trigger.endsWith("_csam_match");
+		const preserved =
+			payloadByRequest.get(payloadKey(row.organizationId, row.requestId)) ??
+			null;
 		return {
 			hitId: row.hitId,
 			createdAt: row.createdAt.toISOString(),
 			organizationId: row.organizationId,
 			organizationName: row.organizationName ?? null,
 			trigger: row.trigger,
-			confirmed: row.trigger.endsWith("_csam_match"),
 			caseId: row.caseId,
 			caseStatus: row.caseStatus,
-			lists: unique(
-				matched.flatMap((image) =>
-					Array.isArray(image.sources)
-						? image.sources.filter(
+			matches: matched.map((image) => ({
+				lists: Array.isArray(image.sources)
+					? unique(
+							image.sources.filter(
 								(source): source is string => typeof source === "string",
-							)
-						: [],
-				),
-			),
-			matchTypes: unique(
-				matched.flatMap((image) =>
-					typeof image.matchType === "string" ? [image.matchType] : [],
-				),
-			),
+							),
+						)
+					: [],
+				matchType: typeof image.matchType === "string" ? image.matchType : null,
+				// Per image when recorded; older hits only say it for a lone match.
+				confirmed:
+					typeof image.confirmedCsam === "boolean"
+						? image.confirmedCsam
+						: !confirmedHit
+							? false
+							: matched.length === 1
+								? true
+								: null,
+			})),
 			flaggedPayloadId: preserved?.id ?? null,
 			viewed: preserved ? viewed.has(preserved.id) : false,
 			reportedAt: preserved?.reportedAt?.toISOString() ?? null,
 		};
 	});
-	const unreviewed = items.filter((item) => item.caseStatus === "open");
-	const oldest = unreviewed.at(-1)?.createdAt ?? null;
 
 	return c.json({
 		from: from.toISOString(),
@@ -317,11 +349,11 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 			organizationName: row.organizationName ?? null,
 		})),
 		hashMatches: {
-			total: items.length,
-			unreviewed: unreviewed.length,
-			unreported: items.filter((item) => !item.reportedAt).length,
-			oldestUnreviewedAt: oldest,
-			items: items.slice(0, 100),
+			total: summary?.total ?? 0,
+			unreviewed: summary?.unreviewed ?? 0,
+			unreported: summary?.unreported ?? 0,
+			oldestUnreviewedAt: summary?.oldestUnreviewedAt ?? null,
+			items,
 		},
 	});
 });

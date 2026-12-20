@@ -716,6 +716,7 @@ export async function openImageSafetyCase(
 						category: image.category ?? null,
 						score: image.score ?? null,
 						matchType: image.matchType ?? null,
+						confirmedCsam: image.confirmedCsam,
 						sources: (image.signals ?? []).map((signal) => signal.source),
 					})),
 			},
