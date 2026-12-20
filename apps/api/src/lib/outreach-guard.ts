@@ -690,8 +690,17 @@ export async function withOutreachLock<T>(
 		}
 		return await send();
 	} finally {
+		// A failed release must not turn a sent email into an error; the lock
+		// then expires with its TTL.
 		for (const key of held) {
-			await redisClient.eval(RELEASE_LOCK, 1, `outreach-lock:${key}`, owner);
+			try {
+				await redisClient.eval(RELEASE_LOCK, 1, `outreach-lock:${key}`, owner);
+			} catch (error) {
+				logger.error("Outreach lock could not be released", {
+					key,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
 		}
 	}
 }

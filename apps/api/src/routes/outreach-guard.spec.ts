@@ -1236,8 +1236,14 @@ describe("outreach send guard", () => {
 		} finally {
 			await redisClient.del(key);
 		}
-		// Once it is released, the send goes through.
+		// Once it is released, the send goes through, even if releasing its
+		// own lock afterwards fails.
+		const release = vi
+			.spyOn(redisClient, "eval")
+			.mockRejectedValue(new Error("redis down"));
 		expect((await growthSend(target.id)).status).toBe(200);
+		release.mockRestore();
+		await redisClient.del(key);
 	});
 
 	it("treats an unsubscribe as covering +tag variants of the address", async () => {
