@@ -133,6 +133,7 @@ import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-str
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ReasoningEffortOption, ApiModel } from "@/lib/fetch-models";
+import type { RetrySave } from "@/lib/lounge-replies";
 import type { PropsWithChildren } from "react";
 
 const REASONING_EFFORT_LABELS: Record<ReasoningEffortOption, string> = {
@@ -307,7 +308,7 @@ interface ChatUIProps {
 	ocrPending?: boolean;
 	isLoading?: boolean;
 	turnPending: boolean;
-	retrySave?: (() => void) | null;
+	retrySave?: RetrySave;
 	error?: string | null;
 	interrupted?: boolean;
 	finishReason?: string | null;
@@ -640,6 +641,7 @@ const AssistantMessage = memo(
 		busy,
 		isOcr,
 		finishReason,
+		error,
 		forkChat,
 		isForkingChat,
 		onToolApproval,
@@ -653,6 +655,7 @@ const AssistantMessage = memo(
 		busy?: boolean;
 		isOcr?: boolean;
 		finishReason?: string | null;
+		error?: string | null;
 		forkChat?: () => void | Promise<void>;
 		isForkingChat?: boolean;
 		onToolApproval?: ToolApprovalHandler;
@@ -788,13 +791,15 @@ const AssistantMessage = memo(
 				{metadata?.stopped && !finishReason && (
 					<p className="text-xs text-muted-foreground">Stopped</p>
 				)}
-				{isLastMessage && finishReason && (
+				{isLastMessage && (error || finishReason) && (
 					<div
 						role="alert"
 						className="mt-2 flex items-center gap-2 rounded-md border border-yellow-200 bg-yellow-50 px-3 py-2 text-xs text-yellow-800 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-200"
 					>
 						<AlertTriangle className="size-3.5 shrink-0" />
-						<span>{getFinishReasonLabel(finishReason)}</span>
+						<span>
+							{error || (finishReason && getFinishReasonLabel(finishReason))}
+						</span>
 					</div>
 				)}
 
@@ -1899,6 +1904,7 @@ export const ChatUI = ({
 								<AssistantMessage
 									message={m}
 									previous={priorReplies.get(m.id)}
+									error={isLastMessage && !interrupted ? error : null}
 									modelNames={modelNames}
 
 									isLastMessage={isLastMessage}
@@ -2007,14 +2013,23 @@ export const ChatUI = ({
 						className="mb-2 flex items-center gap-2 rounded-md border bg-muted px-3 py-2 text-sm"
 					>
 						<AlertTriangle className="size-4 shrink-0" />
-						<span>Reply not saved. Keep this tab open.</span>
-						<button
-							type="button"
-							className="ml-auto shrink-0 font-medium underline"
-							onClick={retrySave}
-						>
-							Retry save
-						</button>
+						{retrySave === "conflict" ? (
+							<span>
+								This chat changed in another tab. Copy this reply, then reload
+								the page.
+							</span>
+						) : (
+							<>
+								<span>Reply not saved. Keep this tab open.</span>
+								<button
+									type="button"
+									className="ml-auto shrink-0 font-medium underline"
+									onClick={retrySave}
+								>
+									Retry save
+								</button>
+							</>
+						)}
 					</div>
 				)}
 				<PromptInput

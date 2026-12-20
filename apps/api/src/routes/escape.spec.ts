@@ -142,6 +142,7 @@ describe("Escape API", () => {
 		{ moves: ["teleport"] },
 		{ moves: Array(ESCAPE_MAX_MOVES + 1).fill("wait") },
 		{ model: " " },
+		{ model: "not-a-catalogue-model" },
 		{ projectId: "" },
 		{ state: { outcome: "escaped" } },
 	])("rejects invalid input without calling the model: %j", async (body) => {
@@ -255,7 +256,7 @@ describe("Escape API", () => {
 					{ status },
 				),
 			);
-			const response = await request({ model: "fixture" });
+			const response = await request();
 			expect(response.status).toBe(400);
 			expect(await response.text()).toContain(
 				"Requested model fixture not supported",

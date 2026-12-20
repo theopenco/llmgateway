@@ -186,6 +186,18 @@ describe("chat sharing permissions", () => {
 			.from(tables.message)
 			.where(eq(tables.message.chatId, chatId));
 		expect(edited.map((row) => row.content)).toEqual(["An edit"]);
+		const answer = (replyToId: string) =>
+			app.request(`/chats/${chatId}/messages`, {
+				method: "POST",
+				headers: { Cookie: token, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					role: "assistant",
+					content: "New answer",
+					replyToId,
+				}),
+			});
+		expect((await answer(original.id)).status).toBe(409);
+		expect((await answer(edited[0].id)).status).toBe(201);
 	});
 
 	test("rejects a missing request body", async () => {

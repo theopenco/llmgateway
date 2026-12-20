@@ -1,7 +1,7 @@
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 
-import { escapeModels } from "@/lib/escape-models.js";
+import { escapeModelSchema } from "@/lib/escape-models.js";
 import { userHasOrganizationAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 import { awardLoungePoints } from "@/utils/lounge-points.js";
@@ -108,14 +108,7 @@ const postRun = createRoute({
 				"application/json": {
 					schema: z.object({
 						levelId: z.number().int(),
-						model: z
-							.string()
-							.min(1)
-							.max(200)
-							.refine(
-								(value) => escapeModels.has(value),
-								"Choose a model from the Lounge catalogue.",
-							),
+						model: escapeModelSchema,
 						moves: z
 							.array(z.enum(ESCAPE_DIRECTIONS))
 							.min(1)

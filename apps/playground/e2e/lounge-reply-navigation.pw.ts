@@ -707,6 +707,33 @@ test("comparison panels resume their replies too", async ({ page }) => {
 	await expect(page.getByRole("log").getByText(answer)).toHaveCount(2);
 });
 
+test("a delayed answer cannot attach to a prompt edited in another tab", async ({
+	page,
+}) => {
+	const saved = page.waitForResponse((response) =>
+		isPromptSave(response.request()),
+	);
+	const { release } = await sendHeld(page);
+	const prompt = await saved;
+	const { message } = await prompt.json();
+	const edit = await page.request.patch(prompt.url() + "/" + message.id, {
+		data: { revision: { content: "Revised in another tab" } },
+	});
+	expect(edit.ok()).toBe(true);
+	const stale = page.waitForResponse(isSavedReply);
+	release();
+	expect((await stale).status()).toBe(409);
+	await expect(
+		page.getByText(/This chat changed in another tab/),
+	).toBeVisible();
+	await expect(page.getByRole("log").getByText(answer)).toBeVisible();
+	await page.reload();
+	await expect(
+		page.getByRole("log").getByText("Revised in another tab"),
+	).toBeVisible();
+	await expect(page.getByRole("log").getByText(answer)).toHaveCount(0);
+});
+
 test("provider errors remain visible when the chat view has closed", async ({
 	page,
 }) => {

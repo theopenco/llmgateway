@@ -172,6 +172,7 @@ const forkChatResponseSchema = z.object({
 const createMessageSchema = z
 	.object({
 		id: z.string().min(1).max(128).optional(),
+		replyToId: z.string().min(1).max(128).optional(),
 		role: z.enum(["user", "assistant", "system"]),
 		content: z.string().optional(),
 		images: z.string().optional(), // JSON string
@@ -1806,6 +1807,12 @@ const addMessage = createRoute({
 		},
 	},
 	responses: {
+		409: {
+			description: "The prompt changed or the message id is unavailable",
+			content: {
+				"application/json": { schema: z.object({ message: z.string() }) },
+			},
+		},
 		201: {
 			content: {
 				"application/json": {
@@ -1828,147 +1835,121 @@ chats.openapi(addMessage, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 
-	// Verify chat ownership
-	const [chat] = await db
-		.select()
-		.from(tables.chat)
-		.where(
-			and(
-				eq(tables.chat.id, id),
-				eq(tables.chat.userId, user.id),
-				eq(tables.chat.status, "active"),
-			),
-		);
+	const newMessage = await withChatLock(user.id, async (tx) => {
+		const [chat] = await tx
+			.update(tables.chat)
+			.set({ updatedAt: new Date() })
+			.where(
+				and(
+					eq(tables.chat.id, id),
+					eq(tables.chat.userId, user.id),
+					eq(tables.chat.status, "active"),
+				),
+			)
+			.returning({ id: tables.chat.id });
+		if (!chat) {
+			throw new HTTPException(404, { message: "Chat not found" });
+		}
 
-	if (!chat) {
-		throw new HTTPException(404, { message: "Chat not found" });
-	}
+		if (body.role === "assistant" && body.replyToId) {
+			const [prompt] = await tx
+				.select({ id: tables.message.id })
+				.from(tables.message)
+				.where(
+					and(eq(tables.message.chatId, id), eq(tables.message.role, "user")),
+				)
+				.orderBy(desc(tables.message.sequence))
+				.limit(1);
+			if (prompt?.id !== body.replyToId) {
+				throw new HTTPException(409, {
+					message: "The prompt changed before the reply was saved",
+				});
+			}
+		}
 
-	// A resumed assistant message (tool approval, reconnect) is sent again
-	// under the id the client already holds, so it replaces the stored row
-	// instead of appending a duplicate.
-	const resumeAssistantMessage = async (messageId: string) => {
-		const updated = await withChatLock(user.id, async (tx) => {
+		if (body.id && body.role === "assistant") {
 			const [existing] = await tx
-				.select()
+				.select({ tools: tables.message.tools })
 				.from(tables.message)
 				.where(
 					and(
-						eq(tables.message.id, messageId),
+						eq(tables.message.id, body.id),
 						eq(tables.message.chatId, id),
 						eq(tables.message.role, "assistant"),
 					),
-				)
-				.for("update");
-			if (!existing) {
-				return undefined;
+				);
+			if (existing) {
+				const [saved] = await tx
+					.update(tables.message)
+					.set({
+						content: body.content,
+						images: body.images,
+						audios: body.audios,
+						documents: body.documents,
+						reasoning: body.reasoning,
+						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
+						sources: body.sources,
+						metadata: body.metadata,
+					})
+					.where(eq(tables.message.id, body.id))
+					.returning();
+				return saved;
 			}
-			const [saved] = await tx
-				.update(tables.message)
-				.set({
-					content: body.content,
-					images: body.images,
-					audios: body.audios,
-					documents: body.documents,
-					reasoning: body.reasoning,
-					tools: preserveAnsweredToolCalls(existing.tools, body.tools),
-					sources: body.sources,
-					metadata: body.metadata,
-				})
-				.where(eq(tables.message.id, messageId))
-				.returning();
-			return saved;
-		});
-		if (!updated) {
+		}
+
+		// Check if user has unlimited access via API key
+		const isUnlimited = await hasActiveApiKey(user.id, tx);
+
+		// For free users, enforce the 1 prompt/answer limit per chat
+		if (!isUnlimited) {
+			const messageCount = await tx
+				.select({ count: count() })
+				.from(tables.message)
+				.where(eq(tables.message.chatId, id));
+
+			// If there are already 2 messages (1 user + 1 assistant), don't allow more
+			if (messageCount[0].count >= 2) {
+				throw new HTTPException(400, {
+					message: "MESSAGE_LIMIT_REACHED",
+				});
+			}
+		}
+
+		// Get next sequence number
+		const lastMessage = await tx
+			.select({ sequence: tables.message.sequence })
+			.from(tables.message)
+			.where(eq(tables.message.chatId, id))
+			.orderBy(desc(tables.message.sequence))
+			.limit(1);
+
+		const nextSequence = (lastMessage[0]?.sequence ?? 0) + 1;
+
+		const [inserted] = await tx
+			.insert(tables.message)
+			.values({
+				id: body.role === "assistant" ? body.id : undefined,
+				chatId: id,
+				role: body.role,
+				content: body.content ?? null,
+				images: body.images ?? null,
+				audios: body.audios ?? null,
+				documents: body.documents ?? null,
+				reasoning: body.reasoning ?? null,
+				tools: body.tools ?? null,
+				sources: body.sources ?? null,
+				metadata: body.metadata ?? null,
+				sequence: nextSequence,
+			})
+			.onConflictDoNothing({ target: tables.message.id })
+			.returning();
+		if (!inserted) {
 			throw new HTTPException(409, {
 				message: "Message id belongs to another chat",
 			});
 		}
-		await db
-			.update(tables.chat)
-			.set({ updatedAt: new Date() })
-			.where(eq(tables.chat.id, id));
-		return c.json(
-			{
-				message: {
-					...updated,
-					role: "assistant" as const,
-					createdAt: updated.createdAt.toISOString(),
-				},
-			},
-			201,
-		);
-	};
-
-	if (body.id && body.role === "assistant") {
-		// Message ids are global, so an id from another chat must not reach
-		// the insert and surface as a unique-constraint error.
-		const existing = await db.query.message.findFirst({
-			where: { id: body.id },
-		});
-		if (existing) {
-			return await resumeAssistantMessage(existing.id);
-		}
-	}
-
-	// Check if user has unlimited access via API key
-	const isUnlimited = await hasActiveApiKey(user.id);
-
-	// For free users, enforce the 1 prompt/answer limit per chat
-	if (!isUnlimited) {
-		const messageCount = await db
-			.select({ count: count() })
-			.from(tables.message)
-			.where(eq(tables.message.chatId, id));
-
-		// If there are already 2 messages (1 user + 1 assistant), don't allow more
-		if (messageCount[0].count >= 2) {
-			throw new HTTPException(400, {
-				message: "MESSAGE_LIMIT_REACHED",
-			});
-		}
-	}
-
-	// Get next sequence number
-	const lastMessage = await db
-		.select({ sequence: tables.message.sequence })
-		.from(tables.message)
-		.where(eq(tables.message.chatId, id))
-		.orderBy(desc(tables.message.sequence))
-		.limit(1);
-
-	const nextSequence = (lastMessage[0]?.sequence ?? 0) + 1;
-
-	const [newMessage] = await db
-		.insert(tables.message)
-		.values({
-			id: body.role === "assistant" ? body.id : undefined,
-			chatId: id,
-			role: body.role,
-			content: body.content ?? null,
-			images: body.images ?? null,
-			audios: body.audios ?? null,
-			documents: body.documents ?? null,
-			reasoning: body.reasoning ?? null,
-			tools: body.tools ?? null,
-			sources: body.sources ?? null,
-			metadata: body.metadata ?? null,
-			sequence: nextSequence,
-		})
-		.onConflictDoNothing({ target: tables.message.id })
-		.returning();
-
-	// Two simultaneous resumes of the same id can both miss the lookup above;
-	// the one that loses the insert race updates the row the winner created.
-	if (!newMessage && body.id) {
-		return await resumeAssistantMessage(body.id);
-	}
-
-	// Update chat's updatedAt
-	await db
-		.update(tables.chat)
-		.set({ updatedAt: new Date() })
-		.where(eq(tables.chat.id, id));
+		return inserted;
+	});
 
 	if (body.role === "user") {
 		await awardLoungePoints(user.id, "chat_message");
@@ -2090,6 +2071,7 @@ chats.openapi(updateMessage, async (c) => {
 			const [updated] = await tx
 				.update(tables.message)
 				.set({
+					...("revision" in input ? { id: crypto.randomUUID() } : {}),
 					content: body.content ?? null,
 					images: body.images ?? null,
 					audios: body.audios ?? null,

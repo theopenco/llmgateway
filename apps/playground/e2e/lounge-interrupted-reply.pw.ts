@@ -89,6 +89,26 @@ test("keeps the chat when the connection drops", async ({ page }) => {
 	await expectChatKept(page, prompt);
 });
 
+test("shows a provider error even after partial output", async ({ page }) => {
+	await page.route("**/api/chat", (route) =>
+		streamChunks(route, [
+			{ type: "start" },
+			{ type: "text-start", id: "answer" },
+			{ type: "text-delta", id: "answer", delta: "Only half an answer" },
+			{ type: "error", errorText: "The provider stopped responding" },
+		]),
+	);
+	await send(page);
+	const log = page.getByRole("log");
+	await expect(log.getByText("Only half an answer")).toBeVisible();
+	await expect(log.getByRole("alert")).toContainText(
+		"The provider stopped responding",
+	);
+	await expect(
+		log.getByRole("button", { name: "Retry", exact: true }),
+	).toHaveCount(1);
+});
+
 test("keeps a new chat whose reply failed before any output", async ({
 	page,
 }) => {

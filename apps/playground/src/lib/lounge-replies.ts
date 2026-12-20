@@ -29,9 +29,11 @@ export interface ReplyView {
 	onIdle: () => void;
 }
 
+export type RetrySave = (() => void) | "conflict" | null;
+
 export interface LoungeSession {
 	readonly chat: Chat<UIMessage>;
-	getRetrySave: () => (() => void) | null;
+	getRetrySave: () => RetrySave;
 	subscribeSave: (listener: () => void) => () => void;
 	/** Hands the session to the view showing it; it outlives its views. */
 	bind: (view: ReplyView) => void;
@@ -79,10 +81,10 @@ export function createLoungeSession(): LoungeSession {
 	let owner: string | undefined;
 	let stops = 0;
 	let saving = false;
-	let retrySave: (() => void) | null = null;
+	let retrySave: RetrySave = null;
 	let retryTimer: ReturnType<typeof setTimeout> | undefined;
 	const listeners = new Set<() => void>();
-	const setRetrySave = (retry: (() => void) | null) => {
+	const setRetrySave = (retry: RetrySave) => {
 		clearTimeout(retryTimer);
 		retrySave = retry;
 		listeners.forEach((listener) => listener());
@@ -112,11 +114,11 @@ export function createLoungeSession(): LoungeSession {
 						void attempt(false);
 					}
 				};
-				setRetrySave(retry);
 				const status =
 					error instanceof Error && "status" in error
 						? Number(error.status)
 						: 0;
+				setRetrySave(status === 409 ? "conflict" : retry);
 				if (automatic && (!status || status >= 500 || status === 429)) {
 					retryTimer = setTimeout(retry, 1500);
 				}

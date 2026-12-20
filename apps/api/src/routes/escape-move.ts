@@ -3,6 +3,7 @@ import { APICallError, generateText } from "ai";
 import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 
+import { escapeModelSchema } from "@/lib/escape-models.js";
 import { userHasProjectAccess } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 import {
@@ -100,7 +101,7 @@ escapeMove.openapi(
 									.int()
 									.refine(isValidLevelId, "Unknown level"),
 								moves: z.array(z.enum(ESCAPE_DIRECTIONS)).max(ESCAPE_MAX_MOVES),
-								model: z.string().trim().min(1).max(255),
+								model: escapeModelSchema,
 							})
 							.strict(),
 					},

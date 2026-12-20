@@ -952,6 +952,7 @@ export default function ChatPageClient({
 
 			const bodyToSave = {
 				id: message.id,
+				replyToId: result.messages.findLast((item) => item.role === "user")?.id,
 				role: "assistant" as const,
 				content: textContent || undefined,
 				images: images.length > 0 ? JSON.stringify(images) : undefined,
@@ -2085,7 +2086,7 @@ export default function ChatPageClient({
 				try {
 					await addMessage.mutateAsync({
 						params: { path: { id: chatId } },
-						body: { role: "assistant", content },
+						body: { role: "assistant", content, replyToId: userMessage.id },
 					});
 				} catch (error) {
 					toast.error(`Failed to save OCR response: ${getErrorMessage(error)}`);
@@ -2178,16 +2179,17 @@ export default function ChatPageClient({
 		try {
 			const images = getImagesForStorage(message);
 			const audios = getAudiosForStorage(message);
-			const { previousChatId } = await updateMessage.mutateAsync({
-				params: { path: { id: chatId, messageId: message.id } },
-				body: {
-					revision: {
-						...(content.trim() ? { content } : {}),
-						...(images.length ? { images: JSON.stringify(images) } : {}),
-						...(audios.length ? { audios: JSON.stringify(audios) } : {}),
+			const { previousChatId, message: revision } =
+				await updateMessage.mutateAsync({
+					params: { path: { id: chatId, messageId: message.id } },
+					body: {
+						revision: {
+							...(content.trim() ? { content } : {}),
+							...(images.length ? { images: JSON.stringify(images) } : {}),
+							...(audios.length ? { audios: JSON.stringify(audios) } : {}),
+						},
 					},
-				},
-			});
+				});
 			if (chatIdRef.current !== chatId || !live()) {
 				endTurn();
 				trackReply(null);
@@ -2204,6 +2206,7 @@ export default function ChatPageClient({
 			persistChatSettings(chatId);
 			void sendMessageWithHeaders({
 				...editedMessage,
+				id: revision.id,
 				messageId: message.id,
 			}).catch(fail);
 			return true;
@@ -3284,6 +3287,7 @@ function ExtraChatPanel({
 
 			const bodyToSave = {
 				id: message.id,
+				replyToId: result.messages.findLast((item) => item.role === "user")?.id,
 				role: "assistant" as const,
 				content: textContent || undefined,
 				reasoning: reasoningContent || undefined,
