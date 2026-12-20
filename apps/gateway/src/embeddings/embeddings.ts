@@ -151,6 +151,11 @@ const embeddingRequestSchema = z.object({
 			"Number of dimensions for the output embeddings. Only supported by models that allow shortening output (e.g. `text-embedding-3-*`, `gemini-embedding-*`, `qwen3-embedding-8b`).",
 		example: 1536,
 	}),
+	input_type: z.enum(["query", "document"]).optional().openapi({
+		description:
+			"Whether the inputs are search queries or documents to index. Used by models that embed the two differently (Perplexity `pplx-embed-v2-*`, default `document`); ignored by other models.",
+		example: "document",
+	}),
 	user: z.string().optional().openapi({
 		description:
 			"Opaque end-user identifier stored in log params.safety_identifier (up to 128 characters). Credits requests use LLM Gateway's fixed per-organization identifier upstream; BYOK requests omit it.",
@@ -261,6 +266,18 @@ function getResponseContent(responseJson: unknown): string | null {
 		}
 	}
 	return JSON.stringify(summary);
+}
+
+/** Decodes a base64 string of signed int8 values (one per dimension). */
+function decodeInt8Base64(value: unknown): number[] | null {
+	if (typeof value !== "string") {
+		return null;
+	}
+	const bytes = decodeBase64(value);
+	if (!bytes || bytes.length === 0) {
+		return null;
+	}
+	return Array.from(bytes, (_, i) => bytes.readInt8(i));
 }
 
 function packFloat32Base64(values: number[]): string {
@@ -468,6 +485,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 		model: requestedModel,
 		encoding_format,
 		dimensions,
+		input_type,
 	} = validationResult.data;
 
 	// Authenticate before model resolution so unauthenticated callers get a
@@ -529,7 +547,9 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 
 	if (
 		isTokenIdInput &&
-		(providerId === "google-ai-studio" || providerId === "google-vertex")
+		(providerId === "google-ai-studio" ||
+			providerId === "google-vertex" ||
+			providerId === "perplexity")
 	) {
 		return c.json(
 			{
@@ -685,6 +705,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	const isGoogleAiStudio = providerId === "google-ai-studio";
 	const isGoogleVertex = providerId === "google-vertex";
 	const isDeepInfra = providerId === "deepinfra";
+	const isPerplexity = providerId === "perplexity";
 	const googleInputs: string[] =
 		isGoogleAiStudio || isGoogleVertex
 			? Array.isArray(input)
@@ -962,6 +983,19 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 			if (encoding_format !== undefined) {
 				requestBody.encoding_format = encoding_format;
 			}
+			if (dimensions !== undefined) {
+				requestBody.dimensions = dimensions;
+			}
+		} else if (isPerplexity) {
+			// Perplexity v2 embeddings require input_type and return only base64
+			// int8 (or binary); the response is decoded back to OpenAI's shape.
+			upstreamUrl = `${resolvedBaseUrl}/v1/embeddings`;
+			requestBody = {
+				input,
+				model: upstreamModel,
+				input_type: input_type ?? "document",
+				encoding_format: "base64_int8",
+			};
 			if (dimensions !== undefined) {
 				requestBody.dimensions = dimensions;
 			}
@@ -1309,6 +1343,19 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 						Array.isArray(input) && typeof input[0] !== "number"
 							? input.length
 							: 1;
+					if (isPerplexity) {
+						return (
+							Array.isArray(body.data) &&
+							body.data.length === expected &&
+							body.data.every((item) => {
+								const values = decodeInt8Base64(item?.embedding);
+								return (
+									values !== null &&
+									(dimensions === undefined || values.length === dimensions)
+								);
+							})
+						);
+					}
 					return (
 						expected > 0 &&
 						Array.isArray(body.data) &&
@@ -1760,6 +1807,47 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					estimatedUsage = true;
 				} else {
 					promptTokens = upstreamTokenSum;
+				}
+				totalTokens = promptTokens;
+				normalizedResponse = {
+					object: "list",
+					data,
+					model: responseModel,
+					usage: {
+						prompt_tokens: promptTokens,
+						total_tokens: totalTokens,
+					},
+				};
+			} else if (isPerplexity) {
+				const upstream =
+					upstreamJson && typeof upstreamJson === "object"
+						? (upstreamJson as Record<string, unknown>)
+						: {};
+				const items = Array.isArray(upstream.data)
+					? (upstream.data as Array<Record<string, unknown>>)
+					: [];
+				const wantsBase64 = encoding_format === "base64";
+				const data = items.map((item, index) => {
+					const values = decodeInt8Base64(item.embedding) ?? [];
+					return {
+						object: "embedding" as const,
+						index: typeof item.index === "number" ? item.index : index,
+						embedding: wantsBase64 ? packFloat32Base64(values) : values,
+					};
+				});
+				const usage =
+					upstream.usage && typeof upstream.usage === "object"
+						? (upstream.usage as Record<string, unknown>)
+						: undefined;
+				if (typeof usage?.prompt_tokens === "number") {
+					promptTokens = usage.prompt_tokens;
+				} else {
+					promptTokens = normalizedMessages.reduce(
+						(sum, message) =>
+							sum + Math.max(1, Math.ceil(message.content.length / 4)),
+						0,
+					);
+					estimatedUsage = true;
 				}
 				totalTokens = promptTokens;
 				normalizedResponse = {

@@ -161,4 +161,52 @@ export const perplexityModels = [
 			},
 		],
 	},
+	{
+		id: "pplx-embed-v2-context-0.6b",
+		name: "pplx-embed v2 Context 0.6B",
+		description:
+			"Perplexity's compact contextual embedding model for retrieval. 1024-dim output, shared embedding space with the 9B model at 1024 dims. Pass input_type `query` for search queries; inputs default to `document`.",
+		family: "perplexity",
+		output: ["embedding"],
+		openWeights: true,
+		releasedAt: new Date("2026-11-20"),
+		providers: [
+			{
+				providerId: "perplexity",
+				externalId: "pplx-embed-v2-context-0.6b",
+				inputPrice: "0.02e-6",
+				outputPrice: "0",
+				requestPrice: "0",
+				contextSize: 32768,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				embeddings: true,
+			},
+		],
+	},
+	{
+		id: "pplx-embed-v2-context-9b",
+		name: "pplx-embed v2 Context 9B",
+		description:
+			"Perplexity's highest-quality contextual embedding model for retrieval. 2048-dim output by default, 1024 via dimensions (shared space with the 0.6B model). Pass input_type `query` for search queries; inputs default to `document`.",
+		family: "perplexity",
+		output: ["embedding"],
+		openWeights: true,
+		releasedAt: new Date("2026-11-20"),
+		providers: [
+			{
+				providerId: "perplexity",
+				externalId: "pplx-embed-v2-context-9b",
+				inputPrice: "0.12e-6",
+				outputPrice: "0",
+				requestPrice: "0",
+				contextSize: 32768,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				embeddings: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];
