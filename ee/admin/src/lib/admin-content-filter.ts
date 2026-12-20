@@ -80,6 +80,7 @@ export async function getFlaggedPayloads(query: {
 	group?: "csam" | "sexual" | "cyber";
 	provider?: string;
 	model?: string;
+	source?: "text_only" | "image_attached" | "image" | "not_recorded";
 	limit: number;
 	offset: number;
 }) {

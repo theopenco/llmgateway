@@ -3,6 +3,7 @@ import { trackPendingWork } from "@/lib/pending-work.js";
 import { logger, toError } from "@llmgateway/logger";
 
 import { reviewChildSafetyHit } from "./child-safety-review.js";
+import { recordTextChildSafetyStat } from "./child-safety-stats.js";
 import {
 	evaluateContentFilterWithClassifiers,
 	isDecidingClassifierAvailable,
@@ -142,6 +143,20 @@ export async function startTieredContentFilter(
 				} catch (error) {
 					logger.error(
 						"Failed to preserve flagged content filter payload",
+						toError(error),
+						{ requestId: context.requestId },
+					);
+				}
+				try {
+					recordTextChildSafetyStat({
+						evaluation: outcome.evaluation,
+						messages: options.messages,
+						context,
+						origin: options.origin,
+					});
+				} catch (error) {
+					logger.error(
+						"Failed to count a child-safety text flag",
 						toError(error),
 						{ requestId: context.requestId },
 					);

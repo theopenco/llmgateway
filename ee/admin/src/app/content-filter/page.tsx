@@ -1,6 +1,7 @@
 import { ShieldCheck } from "lucide-react";
 import Link from "next/link";
 
+import { ChildSafetyTiers } from "@/components/child-safety-tiers";
 import { ContentFilterSettingsForm } from "@/components/content-filter-settings-form";
 import { InternalClassifierCheckExport } from "@/components/internal-classifier-check-export";
 import { SignInPrompt } from "@/components/sign-in-prompt";
@@ -319,6 +320,8 @@ export default async function ContentFilterPage({
 					</Tabs>
 				</CardContent>
 			</Card>
+
+			<ChildSafetyTiers />
 
 			<Card>
 				<CardHeader>

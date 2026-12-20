@@ -181,7 +181,7 @@ export default async function FlaggedPayloadPage({
 					<div>
 						Flagged from:{" "}
 						<span className="font-medium">
-							{describeFlagSource(item.matchedInputTypes)}
+							{describeFlagSource(item.matchedInputTypes, item.imageCount)}
 						</span>
 						{item.matchedInputTypes === null ? (
 							<span className="text-xs text-muted-foreground">

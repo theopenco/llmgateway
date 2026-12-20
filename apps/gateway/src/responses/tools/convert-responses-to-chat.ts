@@ -451,12 +451,12 @@ function extractTextFromContent(content: unknown): string {
 	}
 	const parts: string[] = [];
 	for (const part of content) {
-		if (
-			part &&
-			typeof part === "object" &&
-			typeof (part as { text?: unknown }).text === "string"
-		) {
-			parts.push((part as { text: string }).text);
+		if (part && typeof part === "object") {
+			const { text, refusal } = part as { text?: unknown; refusal?: unknown };
+			const value = text ?? refusal;
+			if (typeof value === "string") {
+				parts.push(value);
+			}
 		}
 	}
 	return parts.join("");
@@ -501,6 +501,11 @@ function convertContentPart(
 			...(item.extra_content ? { extra_content: item.extra_content } : {}),
 			...breakpoint,
 		};
+	}
+	// Chat completions messages have no refusal content part; replay the refusal
+	// as the assistant's text so the turn stays in the conversation.
+	if (item.type === "refusal") {
+		return { type: "text", text: item.refusal, ...breakpoint };
 	}
 	if (item.type === "input_image") {
 		const url = item.image_url ?? item.url;

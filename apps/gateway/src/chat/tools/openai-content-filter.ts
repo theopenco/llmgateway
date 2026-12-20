@@ -36,6 +36,11 @@ export interface GatewayContentFilterContext {
 	organizationId: string;
 	projectId: string;
 	apiKeyId: string;
+	/**
+	 * Child-safety stats already counted for this request, shared by the hops
+	 * of a model fallback chain.
+	 */
+	childSafetyCounted?: Set<string>;
 }
 
 interface OpenAIModerationImagePart {

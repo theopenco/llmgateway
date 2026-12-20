@@ -592,6 +592,39 @@ export function getMockWebhookDeliveries(name?: string): MockWebhookDelivery[] {
 }
 
 // Helper to delay response
+/** Refusal text the mock returns for TRIGGER_REFUSAL. */
+export const MOCK_REFUSAL = "I'm sorry, but I can't help with that request.";
+
+/** Text the mock sends beside the refusal for TRIGGER_MIXED_*. */
+export const MOCK_MIXED_TEXT = "Here is what I can share.";
+
+type MockMessagePart =
+	| { type: "refusal"; refusal: string }
+	| { type: "output_text"; text: string; annotations: unknown[] };
+
+// Responses API message parts for a refusal trigger, in the model's order.
+function mockRefusalParts(userMessage: string): MockMessagePart[] | null {
+	const refusal: MockMessagePart = { type: "refusal", refusal: MOCK_REFUSAL };
+	const text: MockMessagePart = {
+		type: "output_text",
+		text: MOCK_MIXED_TEXT,
+		annotations: [],
+	};
+	if (userMessage.includes("TRIGGER_MIXED_REFUSAL_FIRST")) {
+		return [refusal, text];
+	}
+	if (userMessage.includes("TRIGGER_MIXED_TEXT_FIRST")) {
+		return [text, refusal];
+	}
+	return userMessage.includes("TRIGGER_REFUSAL") ? [refusal] : null;
+}
+
+// Splits the refusal into two deltas so tests see it reassembled.
+function splitMockRefusal(): [string, string] {
+	const middle = Math.floor(MOCK_REFUSAL.length / 2);
+	return [MOCK_REFUSAL.slice(0, middle), MOCK_REFUSAL.slice(middle)];
+}
+
 function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => {
 		setTimeout(resolve, ms);
@@ -695,6 +728,7 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 		"TRIGGER_RESPONSES_DONE_BEFORE_COMPLETED",
 	);
 	const assistantContent = `Hello! I received your message: "${userMessage}". This is a mock response from the test server.`;
+	const refusalParts = mockRefusalParts(userMessage);
 
 	if (body.stream === true) {
 		return streamSSE(c, async (stream) => {
@@ -719,6 +753,87 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 				}),
 				id: String(eventId++),
 			});
+
+			// A model refusal streams as refusal deltas, never output_text.
+			if (refusalParts) {
+				const partEvents = refusalParts.flatMap(
+					(part, contentIndex): Array<Record<string, unknown>> => {
+						const at = {
+							item_id: "msg_123",
+							output_index: 0,
+							content_index: contentIndex,
+						};
+						if (part.type === "output_text") {
+							return [
+								{
+									type: "response.content_part.added",
+									...at,
+									part: { ...part, text: "" },
+								},
+								{ type: "response.output_text.delta", ...at, delta: part.text },
+								{ type: "response.output_text.done", ...at, text: part.text },
+								{ type: "response.content_part.done", ...at, part },
+							];
+						}
+						const [first, second] = splitMockRefusal();
+						return [
+							{
+								type: "response.content_part.added",
+								...at,
+								part: { type: "refusal", refusal: "" },
+							},
+							{ type: "response.refusal.delta", ...at, delta: first },
+							{ type: "response.refusal.delta", ...at, delta: second },
+							{ type: "response.refusal.done", ...at, refusal: part.refusal },
+							{ type: "response.content_part.done", ...at, part },
+						];
+					},
+				);
+				const refusalEvents = [
+					{
+						type: "response.output_item.added",
+						output_index: 0,
+						item: {
+							type: "message",
+							id: "msg_123",
+							role: "assistant",
+							content: [],
+							status: "in_progress",
+						},
+					},
+					...partEvents,
+					{
+						type: "response.output_item.done",
+						output_index: 0,
+						item: {
+							type: "message",
+							id: "msg_123",
+							role: "assistant",
+							content: refusalParts,
+							status: "completed",
+						},
+					},
+					{
+						type: "response.completed",
+						response: {
+							...responseBase,
+							usage: {
+								input_tokens: 10,
+								output_tokens: 20,
+								total_tokens: 30,
+							},
+							status: "completed",
+						},
+					},
+				];
+				for (const [index, event] of refusalEvents.entries()) {
+					await stream.writeSSE({
+						data: JSON.stringify({ ...event, sequence_number: index + 1 }),
+						id: String(eventId++),
+					});
+				}
+				return;
+			}
 
 			if (reasoning) {
 				await stream.writeSSE({
@@ -855,7 +970,7 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 			{
 				type: "message",
 				role: "assistant",
-				content: [
+				content: refusalParts ?? [
 					{
 						type: "output_text",
 						text: assistantContent,
@@ -1067,6 +1182,8 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 	);
 	const shouldFailOnceWithImmediateStreamServerErrorWithoutStatus =
 		hasUserMessageTrigger(chatMessages, "TRIGGER_STREAM_FAIL_ONCE_NO_STATUS");
+	// A model refusal: `refusal` set, `content` null, finish_reason "stop".
+	const shouldRefuse = hasUserMessageTrigger(chatMessages, "TRIGGER_REFUSAL");
 
 	const assistantContent = `Hello! I received your message: "${userMessage}". This is a mock response from the test server.`;
 
@@ -1271,22 +1388,27 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 					requestedN > 1
 						? `${assistantContent} (variant ${index + 1})`
 						: assistantContent;
-				await stream.writeSSE({
-					data: JSON.stringify({
-						id: "chatcmpl-123",
-						object: "chat.completion.chunk",
-						created: Math.floor(Date.now() / 1000),
-						model: body.model ?? "gpt-4o-mini",
-						choices: [
-							{
-								index,
-								delta: { content: choiceContent },
-								finish_reason: null,
-							},
-						],
-					}),
-					id: String(eventId++),
-				});
+				const deltas = shouldRefuse
+					? splitMockRefusal().map((refusal) => ({ refusal }))
+					: [{ content: choiceContent }];
+				for (const delta of deltas) {
+					await stream.writeSSE({
+						data: JSON.stringify({
+							id: "chatcmpl-123",
+							object: "chat.completion.chunk",
+							created: Math.floor(Date.now() / 1000),
+							model: body.model ?? "gpt-4o-mini",
+							choices: [
+								{
+									index,
+									delta,
+									finish_reason: null,
+								},
+							],
+						}),
+						id: String(eventId++),
+					});
+				}
 			}
 
 			if (hasUserMessageTrigger(chatMessages, "TRIGGER_HOLD_AFTER_FAILURE")) {
@@ -1470,10 +1592,12 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 		finish_reason: finishReason,
 		message: {
 			role: "assistant",
-			content:
-				requestedN > 1
+			content: shouldRefuse
+				? null
+				: requestedN > 1
 					? `${assistantContent} (variant ${index + 1})`
 					: assistantContent,
+			...(shouldRefuse && { refusal: MOCK_REFUSAL }),
 			...(shouldReturnReasoning && { reasoning: reasoningContent }),
 			// A few random bytes standing in for a generated image.
 			...(userMessage.includes("TRIGGER_IMAGE_OUTPUT") && {
