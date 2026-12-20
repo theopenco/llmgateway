@@ -1,0 +1,375 @@
+{
+	"type": "diff",
+	"version": "9",
+	"dialect": "postgres",
+	"id": "7613fe9b-0e4e-4c2c-a88e-fd09e94ccc2b",
+	"prevIds": [
+		"86dd6c73-4a07-4365-84b8-0d4d9cd7bde5",
+		"ca9524c5-520a-4e73-aeb9-f494426fb74e",
+		"12be6fe4-4575-44cb-8e6e-7c123df2b776"
+	],
+	"footprints": [
+		{
+			"statementType": "create_table",
+			"statementTarget": ["table", "public", "child_safety_hourly_stats"],
+			"writes": [
+				"s|tbl|public.child_safety_hourly_stats",
+				"n|tbl|public.child_safety_hourly_stats",
+				"e|tbl|public.child_safety_hourly_stats",
+				"n|rel|public.child_safety_hourly_stats",
+				"n|type|public.child_safety_hourly_stats",
+				"n|rel|public.child_safety_hourly_stats_pkey",
+				"n|rel|public.child_safety_hourly_stats_bucket_unique"
+			],
+			"reads": ["n|sch|public"]
+		},
+		{
+			"statementType": "create_index",
+			"statementTarget": [
+				"index",
+				"public",
+				"child_safety_hourly_stats",
+				"child_safety_hourly_stats_ts_idx"
+			],
+			"writes": [
+				"s|idx|public.child_safety_hourly_stats_ts_idx",
+				"n|idx|public.child_safety_hourly_stats_ts_idx",
+				"e|idx|public.child_safety_hourly_stats_ts_idx",
+				"n|rel|public.child_safety_hourly_stats_ts_idx"
+			],
+			"reads": [
+				"n|tbl|public.child_safety_hourly_stats",
+				"n|sch|public",
+				"n|col|public.child_safety_hourly_stats.hour_timestamp"
+			]
+		},
+		{
+			"statementType": "create_index",
+			"statementTarget": [
+				"index",
+				"public",
+				"child_safety_hourly_stats",
+				"child_safety_hourly_stats_org_ts_idx"
+			],
+			"writes": [
+				"s|idx|public.child_safety_hourly_stats_org_ts_idx",
+				"n|idx|public.child_safety_hourly_stats_org_ts_idx",
+				"e|idx|public.child_safety_hourly_stats_org_ts_idx",
+				"n|rel|public.child_safety_hourly_stats_org_ts_idx"
+			],
+			"reads": [
+				"n|tbl|public.child_safety_hourly_stats",
+				"n|sch|public",
+				"n|col|public.child_safety_hourly_stats.organization_id",
+				"n|col|public.child_safety_hourly_stats.hour_timestamp"
+			]
+		}
+	],
+	"deltas": [
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"name": "child_safety_hourly_stats",
+				"isRlsEnabled": false,
+				"entityType": "tables"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "id",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": null,
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "created_at",
+				"type": "timestamp",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "now()",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "updated_at",
+				"type": "timestamp",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "now()",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "hour_timestamp",
+				"type": "timestamp",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": null,
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "organization_id",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": null,
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "tier",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": null,
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "media",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "''",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "kind",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "''",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "source",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "''",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "match_type",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "''",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "confirmed",
+				"type": "boolean",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "false",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "action",
+				"type": "text",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": null,
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "count",
+				"type": "integer",
+				"typeSchema": null,
+				"notNull": true,
+				"dimensions": 0,
+				"default": "0",
+				"generated": null,
+				"identity": null,
+				"entityType": "columns"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "child_safety_hourly_stats_ts_idx",
+				"nameExplicit": true,
+				"columns": [
+					{
+						"value": "hour_timestamp",
+						"isExpression": false,
+						"asc": true,
+						"nullsFirst": false,
+						"opclass": null
+					}
+				],
+				"isUnique": false,
+				"where": null,
+				"with": "",
+				"method": "btree",
+				"concurrently": false,
+				"entityType": "indexes"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "child_safety_hourly_stats_org_ts_idx",
+				"nameExplicit": true,
+				"columns": [
+					{
+						"value": "organization_id",
+						"isExpression": false,
+						"asc": true,
+						"nullsFirst": false,
+						"opclass": null
+					},
+					{
+						"value": "hour_timestamp",
+						"isExpression": false,
+						"asc": true,
+						"nullsFirst": false,
+						"opclass": null
+					}
+				],
+				"isUnique": false,
+				"where": null,
+				"with": "",
+				"method": "btree",
+				"concurrently": false,
+				"entityType": "indexes"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "child_safety_hourly_stats_pkey",
+				"columns": ["id"],
+				"nameExplicit": false,
+				"entityType": "pks"
+			}
+		},
+		{
+			"op": "create",
+			"row": {
+				"schema": "public",
+				"table": "child_safety_hourly_stats",
+				"name": "child_safety_hourly_stats_bucket_unique",
+				"nameExplicit": true,
+				"columns": [
+					"hour_timestamp",
+					"organization_id",
+					"tier",
+					"media",
+					"kind",
+					"source",
+					"match_type",
+					"confirmed",
+					"action"
+				],
+				"nullsNotDistinct": false,
+				"entityType": "uniques"
+			}
+		}
+	]
+}

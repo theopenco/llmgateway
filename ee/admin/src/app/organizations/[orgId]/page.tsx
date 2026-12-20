@@ -23,6 +23,7 @@ import { notFound } from "next/navigation";
 
 import { AccountRiskAlert } from "@/components/account-risk-alert";
 import { BlockOrgButton } from "@/components/block-org-button";
+import { ChildSafetyTiers } from "@/components/child-safety-tiers";
 import { EnterpriseDealDialog } from "@/components/enterprise-deal-dialog";
 import { GiftCreditsDialog } from "@/components/gift-credits-dialog";
 import { LogsSection } from "@/components/logs-section";
@@ -707,6 +708,8 @@ export default async function OrganizationPage({
 			<OrgCostByModelTimeseries orgId={orgId} />
 
 			<OrgContentFilterActivity orgId={orgId} />
+
+			<ChildSafetyTiers orgId={orgId} />
 
 			{projects.length > 0 && (
 				<section className="space-y-4">

@@ -12,6 +12,7 @@ import { logger, toError } from "@llmgateway/logger";
 import { getOrgContentFilterTier } from "@llmgateway/shared";
 
 import { isAutoSuspendEligible } from "./child-safety-review.js";
+import { recordMediaChildSafetyStats } from "./child-safety-stats.js";
 import {
 	listRequestImages,
 	loadImageBytes,
@@ -477,6 +478,7 @@ export function startImageSafetyScan(options: {
 			// A background scan outlives a client hang-up.
 			...(imageSafety.enforce ? { signal: options.signal } : {}),
 		}).then((result) => {
+			recordMediaChildSafetyStats(result, options.context, "image");
 			if (result.flagged) {
 				recordImageSafetyFinding(result, options);
 			}
@@ -718,7 +720,11 @@ export async function openImageSafetyCase(
 					})),
 			},
 		},
-		{ autoSuspend },
+		{
+			autoSuspend,
+			// A list match reaches a reviewer at once, also on an open case.
+			realert: result.images.some((image) => image.verdict === "match"),
+		},
 	);
 	logger.warn("child_safety_review_hit", {
 		requestId: context.requestId,

@@ -42,6 +42,14 @@ const RESOURCE_TYPE = "child_safety_review_case";
  * Hits a reviewer sees in the case but that never count toward the
  * auto-suspension pattern: matches the screening service did not confirm.
  */
+/** Hits from a list match: confirmed CSAM first, then unconfirmed. */
+export const HASH_MATCH_TRIGGERS = [
+	"image_csam_match",
+	"video_csam_match",
+	"image_unconfirmed_match",
+	"video_unconfirmed_match",
+] as const;
+
 export const REVIEW_ONLY_TRIGGERS = [
 	"image_unconfirmed_match",
 	"video_unconfirmed_match",
@@ -329,6 +337,11 @@ export async function openChildSafetyReviewCase(
 	evidence: ChildSafetyReviewEvidence,
 	options: {
 		autoSuspend?: boolean | ChildSafetyHitPatternRule;
+		/**
+		 * Alert reviewers again even when the case is already open: every hash
+		 * match is brought to a reviewer at once.
+		 */
+		realert?: boolean;
 		now?: Date;
 	} = {},
 ): Promise<OpenChildSafetyReviewCaseResult> {
@@ -356,6 +369,7 @@ export async function openChildSafetyReviewCase(
 					lastSeenAt: sql`greatest(${c.lastSeenAt}, excluded.last_seen_at)`,
 					maxScore: sql`greatest(${c.maxScore}, excluded.max_score)`,
 					topRequestId: sql`case when ${c.maxScore} is null or excluded.max_score > ${c.maxScore} then excluded.top_request_id else ${c.topRequestId} end`,
+					...(options.realert ? { reviewersAlertedAt: null } : {}),
 					updatedAt: now,
 				},
 			})

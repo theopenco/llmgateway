@@ -12,10 +12,12 @@ import {
 	db,
 	desc,
 	eq,
+	gt,
 	invalidateOrganizationsCache,
 	isNotNull,
 	isNull,
 	lt,
+	not,
 	or,
 	sql,
 	tables,
@@ -205,6 +207,41 @@ async function findMetadata(id: string) {
 	return row;
 }
 
+/**
+ * - text_only: matched on text, no image in the request.
+ * - image_attached: matched on text, an image attached but not matched.
+ * - image: matched on an image.
+ * - not_recorded: rows from before input types were recorded.
+ */
+const FLAG_SOURCES = [
+	"text_only",
+	"image_attached",
+	"image",
+	"not_recorded",
+] as const;
+
+function flagSourceCondition(source: (typeof FLAG_SOURCES)[number]): SQL {
+	const matchedImage = sql`${payload.matchedInputTypes} @> '["image"]'::jsonb`;
+	switch (source) {
+		case "image":
+			return matchedImage;
+		case "not_recorded":
+			return isNull(payload.matchedInputTypes);
+		case "image_attached":
+			return and(
+				isNotNull(payload.matchedInputTypes),
+				not(matchedImage),
+				gt(payload.imageCount, 0),
+			)!;
+		case "text_only":
+			return and(
+				isNotNull(payload.matchedInputTypes),
+				not(matchedImage),
+				eq(payload.imageCount, 0),
+			)!;
+	}
+}
+
 const listFlaggedPayloads = createRoute({
 	method: "get",
 	path: "/content-filter/flagged-payloads",
@@ -215,6 +252,8 @@ const listFlaggedPayloads = createRoute({
 			group: z.enum(CONTENT_FILTER_BLOCK_GROUPS).optional(),
 			provider: z.string().trim().min(1).optional(),
 			model: z.string().trim().min(1).optional(),
+			// What the deciding classifier matched on (see FLAG_SOURCES).
+			source: z.enum(FLAG_SOURCES).optional(),
 			limit: z.coerce.number().int().min(1).max(100).default(50).optional(),
 			offset: z.coerce.number().int().min(0).default(0).optional(),
 		}),
@@ -262,6 +301,9 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 	if (query.model) {
 		conditions.push(eq(payload.model, query.model));
 	}
+	if (query.source) {
+		conditions.push(flagSourceCondition(query.source));
+	}
 	const where = conditions.length > 0 ? and(...conditions) : undefined;
 
 	await logPlatformAuditEvent({
@@ -278,6 +320,7 @@ adminFlaggedPayloads.openapi(listFlaggedPayloads, async (c) => {
 				...(query.group ? { group: query.group } : {}),
 				...(query.provider ? { provider: query.provider } : {}),
 				...(query.model ? { model: query.model } : {}),
+				...(query.source ? { source: query.source } : {}),
 			},
 		},
 	});

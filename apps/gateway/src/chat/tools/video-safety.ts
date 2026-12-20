@@ -4,6 +4,7 @@ import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
+import { recordMediaChildSafetyStats } from "./child-safety-stats.js";
 import {
 	CASE_RETRY_DELAY_MS,
 	findingScore,
@@ -271,6 +272,7 @@ export function startVideoSafetyScan(
 			// A background scan outlives a client hang-up.
 			...(videoSafety.enforce ? { signal: options.signal } : {}),
 		}).then((result) => {
+			recordMediaChildSafetyStats(result, options.context, "video");
 			if (result.flagged) {
 				recordVideoSafetyFinding(result, options);
 			}

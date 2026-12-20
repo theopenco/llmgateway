@@ -127,6 +127,23 @@ describe("admin flagged payloads", () => {
 		expect(JSON.stringify(await platformAudit())).toContain('"group":"cyber"');
 	});
 
+	test("filters by what the classifier matched on", async () => {
+		const total = async (source: string) =>
+			(await (await request(`${BASE}?source=${source}`)).json()).total;
+		expect(await total("not_recorded")).toBe(1);
+		expect(await total("text_only")).toBe(0);
+		await db
+			.update(tables.contentFilterFlaggedPayload)
+			.set({ matchedInputTypes: ["text"], imageCount: 1 })
+			.where(eq(tables.contentFilterFlaggedPayload.id, ROW_ID));
+		expect(await total("image_attached")).toBe(1);
+		expect(await total("text_only")).toBe(0);
+		expect(await total("image")).toBe(0);
+		expect(JSON.stringify(await platformAudit())).toContain(
+			'"source":"image_attached"',
+		);
+	});
+
 	test("filters by provider and model and returns the billing email", async () => {
 		const all = await (await request(BASE)).json();
 		expect(all.items[0].organizationBillingEmail).toBe("flagged@test.example");

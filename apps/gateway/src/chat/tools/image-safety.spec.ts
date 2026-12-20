@@ -163,6 +163,9 @@ describe("startImageSafetyScan", () => {
 		await db
 			.delete(tables.contentFilterFlaggedPayload)
 			.where(eq(tables.contentFilterFlaggedPayload.organizationId, ORG_ID));
+		await db
+			.delete(tables.childSafetyHourlyStats)
+			.where(eq(tables.childSafetyHourlyStats.organizationId, ORG_ID));
 	});
 
 	test("is off by default, without the service, or without images", () => {
@@ -253,6 +256,41 @@ describe("startImageSafetyScan", () => {
 			trigger: "image_unconfirmed_match",
 			score: 1,
 		});
+	});
+
+	test("a hash match is counted and alerts reviewers again on an open case", async () => {
+		mockService(() =>
+			verdict("block", {
+				verdict: "match",
+				category: "csam",
+				matchType: "exact",
+				confirmedCsam: true,
+				signals: [{ source: "list-a", verdict: "match" }],
+			}),
+		);
+		await start(settings())!.outcome;
+		const { cases } = await rows();
+		await db
+			.update(tables.childSafetyReviewCase)
+			.set({ reviewersAlertedAt: new Date() })
+			.where(eq(tables.childSafetyReviewCase.id, cases[0]!.id));
+		await start(settings())!.outcome;
+		const [after] = (await rows()).cases;
+		expect(after).toMatchObject({ hitCount: 2, reviewersAlertedAt: null });
+		const stats = await db.query.childSafetyHourlyStats.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(stats).toEqual([
+			expect.objectContaining({
+				tier: "hash_csam",
+				media: "image",
+				source: "list-a",
+				matchType: "exact",
+				confirmed: true,
+				action: "blocked",
+				count: 2,
+			}),
+		]);
 	});
 
 	test("keeps no image unless image keeping is on", async () => {
