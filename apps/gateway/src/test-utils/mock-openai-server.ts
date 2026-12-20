@@ -2360,6 +2360,32 @@ mockOpenAIServer.on("POST", embeddingPaths, async (c) => {
 		body.input.every((item: unknown) => typeof item === "number");
 	const items =
 		Array.isArray(body.input) && !isTokenArray ? body.input.length : 1;
+	// Perplexity returns base64 signed int8 vectors (1024 dims by default).
+	if (body.encoding_format === "base64_int8") {
+		const dims =
+			typeof body.dimensions === "number" && body.dimensions > 0
+				? body.dimensions
+				: 1024;
+		const promptTokens = combinedInput.length || 1;
+		return c.json({
+			object: "list",
+			data: Array.from({ length: items }, (_, index) => ({
+				object: "embedding",
+				index,
+				embedding: Buffer.from(
+					Int8Array.from({ length: dims }, (__, dim) =>
+						dim % 2 === 0 ? 100 - index : -50,
+					).buffer,
+				).toString("base64"),
+			})),
+			model: body.model,
+			usage: {
+				prompt_tokens: promptTokens,
+				total_tokens: promptTokens,
+				cost: { currency: "USD", input_cost: 0, total_cost: 0 },
+			},
+		});
+	}
 	const data = Array.from({ length: items }, (_, index) => ({
 		object: "embedding",
 		index,
