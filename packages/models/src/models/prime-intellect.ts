@@ -23,6 +23,9 @@ export const primeIntellectModels = [
 				streaming: true,
 				reasoning: true,
 				reasoningEfforts: ["low", "high", "max"],
+				// Reasoning is always on, but the model can go straight to a tool
+				// call without emitting any reasoning.
+				reasoningOutput: "omit",
 				vision: false,
 				tools: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],
