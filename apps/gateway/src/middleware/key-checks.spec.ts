@@ -107,6 +107,35 @@ describe("key check limits and access log", () => {
 		}
 	});
 
+	test("parallel invalid keys from one address cannot pass the limit together", async () => {
+		vi.stubEnv("GATEWAY_KEY_STATUS_RPM_PER_KEY", "0");
+		vi.stubEnv("GATEWAY_KEY_STATUS_FAILED_PER_IP", "2");
+		const statuses = await Promise.all(
+			Array.from({ length: 10 }, async (_, i) => {
+				const response = await get("/v1/key", `parallel-${i}`);
+				return response.status;
+			}),
+		);
+		expect(statuses.filter((status) => status === 401)).toHaveLength(2);
+		expect(statuses.filter((status) => status === 429)).toHaveLength(8);
+	});
+
+	test("fails open when Redis does not answer", async () => {
+		vi.stubEnv("GATEWAY_KEY_STATUS_RPM_PER_KEY", "1");
+		vi.stubEnv("GATEWAY_KEY_STATUS_FAILED_PER_IP", "1");
+		const evaluate = redisClient.eval.bind(redisClient) as (
+			...args: unknown[]
+		) => Promise<unknown>;
+		vi.spyOn(redisClient, "eval").mockImplementation(((...args: unknown[]) =>
+			String(args[2]).startsWith("rate_limit:key_status:")
+				? new Promise(() => {})
+				: evaluate(...args)) as typeof redisClient.eval);
+
+		for (let i = 0; i < 3; i++) {
+			expect((await get("/v1/key", `hung-${i}`)).status).toBe(401);
+		}
+	});
+
 	test("monitor, the default, logs and never refuses", async () => {
 		vi.stubEnv("GATEWAY_KEY_CHECK_LIMITS", "");
 		vi.stubEnv("GATEWAY_KEY_STATUS_RPM_PER_KEY", "1");

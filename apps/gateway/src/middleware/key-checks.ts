@@ -10,7 +10,6 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import { checkAndAddSlidingWindow } from "@/lib/rate-limit-windows.js";
 import { getInferenceApiOrigin } from "@/middleware/rejection-log.js";
 
-import { redisClient } from "@llmgateway/cache";
 import { logger, toError } from "@llmgateway/logger";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 import {
@@ -22,7 +21,6 @@ import type { ServerTypes } from "@/vars.js";
 import type { MiddlewareHandler } from "hono";
 
 const WINDOW_SECONDS = 60;
-const WINDOW_MS = WINDOW_SECONDS * 1000;
 
 /** Endpoints that only report whether a key works and what it may spend. */
 export function isKeyStatusPath(path: string): boolean {
@@ -68,8 +66,8 @@ function readLimit(name: string, fallback: number): number {
 
 /**
  * Per minute: requests per API key on the status endpoints and `/v1/models`,
- * and rejected keys (401/403) per client IP, per /64 for IPv6, on every
- * key-checking request. `0` disables a limit.
+ * and keys that do not resolve to an active key per client IP, per /64 for
+ * IPv6, on every key-checking request. `0` disables a limit.
  */
 export function getKeyCheckLimits(): { perKey: number; failedPerIp: number } {
 	return {
@@ -83,10 +81,26 @@ function tokenFingerprint(token: string): string {
 	return getApiKeyFingerprint(token).slice(0, 16);
 }
 
-async function isActiveKey(token: string | null): Promise<boolean> {
-	if (!token) {
-		return false;
+const REDIS_TIMEOUT_MS = 250;
+
+/** Rejects when Redis does not answer in time, so the caller fails open. */
+async function bounded<T>(promise: Promise<T>): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() => reject(new Error(`Redis did not answer in ${REDIS_TIMEOUT_MS}ms`)),
+			REDIS_TIMEOUT_MS,
+		);
+		timer.unref();
+	});
+	try {
+		return await Promise.race([promise, timeout]);
+	} finally {
+		clearTimeout(timer);
 	}
+}
+
+async function isActiveKey(token: string): Promise<boolean> {
 	try {
 		return (await findApiKeyByToken(token))?.status === "active";
 	} catch (error) {
@@ -97,26 +111,28 @@ async function isActiveKey(token: string | null): Promise<boolean> {
 }
 
 /**
- * Bounds key checking. An address that had too many keys rejected is refused
- * further invalid keys; a valid key always passes, so users behind one office
+ * Bounds key checking. Each key that does not resolve to an active key takes a
+ * slot in its address's window, atomically, so parallel requests cannot pass
+ * the limit together; past it, the address is refused further invalid keys. A
+ * valid key never takes a slot and always passes, so users behind one office
  * address never count against each other. One key polled from many IPs hits
  * the per-key limit. `monitor` logs what `enforce` would refuse. Fails open
- * on Redis errors.
+ * on Redis errors and timeouts.
  */
 export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 	ServerTypes
 > = async (c, next) => {
 	const mode = getKeyCheckLimitMode();
-	if (mode === "off" || !isKeyCheckingRequest(c.req.path, c.req.method)) {
+	const token = parseApiToken(c);
+	if (
+		mode === "off" ||
+		!token ||
+		!isKeyCheckingRequest(c.req.path, c.req.method)
+	) {
 		return await next();
 	}
 	const { perKey, failedPerIp } = getKeyCheckLimits();
-	const token = parseApiToken(c);
 	const ip = getClientIpFromContext(c);
-	const failedKey =
-		ip && failedPerIp > 0
-			? `rate_limit:key_status:failed_ip:${getIpRateLimitBucket(ip)}`
-			: null;
 	// Returns a 429 in `enforce`, or null after logging in `monitor`.
 	const refuse = (scope: "ip" | "key", retryAfter: number) => {
 		logger.warn("Key check limit exceeded", {
@@ -125,7 +141,7 @@ export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 			method: c.req.method,
 			path: c.req.path,
 			clientIp: ip,
-			...(token && { keyFingerprint: tokenFingerprint(token) }),
+			keyFingerprint: tokenFingerprint(token),
 		});
 		if (mode !== "enforce") {
 			return null;
@@ -140,12 +156,19 @@ export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 	};
 
 	const now = Date.now();
-	const windowStart = now - WINDOW_MS;
-	if (failedKey) {
+	if (ip && failedPerIp > 0 && !(await isActiveKey(token))) {
 		try {
-			const failures = await redisClient.zcount(failedKey, windowStart, "+inf");
-			if (failures >= failedPerIp && !(await isActiveKey(token))) {
-				const refused = refuse("ip", WINDOW_SECONDS);
+			const result = await bounded(
+				checkAndAddSlidingWindow(
+					`rate_limit:key_status:failed_ip:${getIpRateLimitBucket(ip)}`,
+					WINDOW_SECONDS,
+					failedPerIp,
+					now,
+					`${now}:${randomUUID()}`,
+				),
+			);
+			if (!result.allowed) {
+				const refused = refuse("ip", result.retryAfter ?? WINDOW_SECONDS);
 				if (refused) {
 					return refused;
 				}
@@ -154,14 +177,16 @@ export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 			logger.error("Key check IP limit failed", toError(error));
 		}
 	}
-	if (token && perKey > 0 && hasPerKeyLimit(c.req.path)) {
+	if (perKey > 0 && hasPerKeyLimit(c.req.path)) {
 		try {
-			const result = await checkAndAddSlidingWindow(
-				`rate_limit:key_status:key:${getApiKeyFingerprint(token)}`,
-				WINDOW_SECONDS,
-				perKey,
-				now,
-				`${now}:${randomUUID()}`,
+			const result = await bounded(
+				checkAndAddSlidingWindow(
+					`rate_limit:key_status:key:${getApiKeyFingerprint(token)}`,
+					WINDOW_SECONDS,
+					perKey,
+					now,
+					`${now}:${randomUUID()}`,
+				),
 			);
 			if (!result.allowed) {
 				const refused = refuse("key", result.retryAfter ?? WINDOW_SECONDS);
@@ -174,20 +199,7 @@ export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 		}
 	}
 
-	await next();
-
-	if (failedKey && (c.res.status === 401 || c.res.status === 403)) {
-		try {
-			await redisClient
-				.pipeline()
-				.zremrangebyscore(failedKey, 0, windowStart)
-				.zadd(failedKey, now, `${now}:${randomUUID()}`)
-				.expire(failedKey, WINDOW_SECONDS * 2)
-				.exec();
-		} catch (error) {
-			logger.error("Failed to record a rejected key", toError(error));
-		}
-	}
+	return await next();
 };
 
 /**
@@ -214,9 +226,14 @@ export const apiAccessLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 	if (!isKeyStatusPath(path) && status !== 401 && status !== 403) {
 		return;
 	}
+	const token = parseApiToken(c);
+	let key: Awaited<ReturnType<typeof findApiKeyByToken>>;
 	try {
-		const token = parseApiToken(c);
-		const key = token ? await findApiKeyByToken(token) : undefined;
+		key = token ? await findApiKeyByToken(token) : undefined;
+	} catch (error) {
+		logger.warn("Access log key lookup failed", { err: toError(error) });
+	}
+	try {
 		logger.info("Gateway API request", {
 			method: c.req.method,
 			path,

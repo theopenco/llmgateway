@@ -72,6 +72,7 @@ import {
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
 import { rateLimitHeaders } from "@/lib/error-schemas.js";
 import { standardErrorResponses } from "@/lib/error-schemas.js";
+import { parseApiToken } from "@/lib/extract-api-token.js";
 import { fetchProvider, fetchProviderIssuedUrl } from "@/lib/fetch-provider.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
@@ -1389,19 +1390,11 @@ function isNoFallbackEnabled(c: Context): boolean {
 	);
 }
 
+// The shared parser, so this and the read-access check select the same key.
 function extractToken(c: Context): string {
-	const auth = c.req.header("Authorization");
-	const xApiKey = c.req.header("x-api-key");
-
-	if (auth) {
-		const split = auth.split("Bearer ");
-		if (split.length === 2 && split[1]) {
-			return split[1];
-		}
-	}
-
-	if (xApiKey) {
-		return xApiKey;
+	const token = parseApiToken(c);
+	if (token) {
+		return token;
 	}
 
 	throw new HTTPException(401, {

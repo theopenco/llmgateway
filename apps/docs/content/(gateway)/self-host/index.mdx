@@ -216,10 +216,10 @@ row (`/v1/key`, `/v1/credits`, `/v*/ai/credits` and every `/v1` request
 but inference, such as `/v1/models`, `/v1/batches` and `/v1/files`) have two
 limits, switched by `GATEWAY_KEY_CHECK_LIMITS`:
 
-- 30 rejected keys (`401` or `403`) per minute per client IP address (per /64
-  for IPv6). Past that, the address gets `429` for further invalid keys until
-  the oldest rejection leaves the window. A valid key always passes, so users
-  behind one office address are unaffected.
+- 30 keys per minute per client IP address (per /64 for IPv6) that do not
+  resolve to an active API key. Past that, the address gets `429` for further
+  invalid keys until the oldest leaves the window. A valid key never counts and
+  always passes, so users behind one office address are unaffected.
 - 300 requests per minute per API key on the status endpoints and
   `/v1/models`. Batch and file routes are left out, since their own
   integrations can burst.
