@@ -404,7 +404,9 @@ async function recordReply(match: ReplyMatch): Promise<boolean> {
 				eventId: `gmail-reply:${current.id}:${match.message.id}`,
 				mailbox: match.mailbox,
 				threadId: match.message.threadId,
-				contactEmail: current.contactEmail,
+				// Whoever wrote it: a colleague answering in the thread is not the
+				// prospect, and a view listing this reply vouches only for them.
+				contactEmail: match.message.from?.email ?? current.contactEmail,
 			})
 			.onConflictDoNothing()
 			.returning({ id: tables.growthTouch.id });

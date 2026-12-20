@@ -11,7 +11,6 @@ import {
 	gmailAuthorizeUrl,
 	gmailConfigured,
 	hasCalendarAccess,
-	isOwnAddress,
 	listCalendarMeetings,
 	listGmailThreads,
 	readOAuthState,
@@ -28,6 +27,7 @@ import {
 	resolveOutreachAccounts,
 	type SendGuardInput,
 	sendGuardFields,
+	shownSenders,
 	withOutreachLock,
 } from "@/lib/outreach-guard.js";
 import { adminMiddleware } from "@/middleware/admin.js";
@@ -349,6 +349,8 @@ const threadSummarySchema = z.object({
 	snippet: z.string(),
 	lastAt: z.string(),
 	lastFrom: addressSchema.nullable(),
+	// The last message is an auto-reply or bounce.
+	lastAutomated: z.boolean(),
 	participants: z.array(addressSchema),
 	messageCount: z.number(),
 	unread: z.boolean(),
@@ -444,10 +446,13 @@ adminCrmIntegrations.openapi(listAccountMail, async (c) => {
 			errors.length > 0
 				? null
 				: issueDraftToken(
-						threads.flatMap((t) =>
-							t.lastFrom && !isOwnAddress(t.lastFrom.email, ownMailboxes)
-								? [[t.lastFrom.email, t.lastAt] as const]
-								: [],
+						shownSenders(
+							threads.map((t) => ({
+								from: t.lastFrom,
+								date: t.lastAt,
+								automated: t.lastAutomated,
+							})),
+							ownMailboxes,
 						),
 					),
 		mailboxes: integrations.map((row) => ({
@@ -471,6 +476,8 @@ const messageSchema = z.object({
 	text: z.string(),
 	unread: z.boolean(),
 	attachments: z.array(z.string()),
+	// An auto-reply or bounce, not a person writing.
+	automated: z.boolean(),
 });
 
 const getThread = createRoute({
@@ -518,13 +525,7 @@ adminCrmIntegrations.openapi(getThread, async (c) => {
 		mailbox: row.accountEmail,
 		messages,
 		// Vouches for each sender's newest message in this thread, nothing else.
-		draftToken: issueDraftToken(
-			messages.flatMap((m) =>
-				m.from && !isOwnAddress(m.from.email, ownMailboxes)
-					? [[m.from.email, m.date] as const]
-					: [],
-			),
-		),
+		draftToken: issueDraftToken(shownSenders(messages, ownMailboxes)),
 	});
 });
 

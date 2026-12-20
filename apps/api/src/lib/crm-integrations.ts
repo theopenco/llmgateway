@@ -496,9 +496,12 @@ export interface CrmMailMessage {
 	text: string;
 	unread: boolean;
 	attachments: string[];
+	// An auto-reply or bounce (see machineMail): not a person writing.
+	automated: boolean;
 }
 
 function serializeMessage(message: GmailMessage): CrmMailMessage {
+	const machine = machineMail(message);
 	return {
 		id: message.id,
 		messageId: header(message, "Message-ID"),
@@ -511,6 +514,7 @@ function serializeMessage(message: GmailMessage): CrmMailMessage {
 		text: partText(message.payload) ?? "",
 		unread: message.labelIds?.includes("UNREAD") ?? false,
 		attachments: attachments(message.payload),
+		automated: machine.automatic || machine.bounce,
 	};
 }
 
@@ -522,6 +526,8 @@ export interface CrmMailThreadSummary {
 	snippet: string;
 	lastAt: string;
 	lastFrom: MailAddress | null;
+	// The last message is an auto-reply or bounce.
+	lastAutomated: boolean;
 	participants: MailAddress[];
 	messageCount: number;
 	unread: boolean;
@@ -539,6 +545,7 @@ const METADATA_HEADERS = [
 	"X-Autorespond",
 	"Precedence",
 	"Content-Type",
+	"Return-Path",
 ];
 
 /**
@@ -614,6 +621,7 @@ export async function listGmailThreads(
 				snippet: last.snippet,
 				lastAt: last.date,
 				lastFrom: last.from,
+				lastAutomated: last.automated,
 				participants: [...participants.values()],
 				messageCount: messages.length,
 				unread: messages.some((m) => m.unread),
@@ -645,26 +653,29 @@ export interface CrmMailHeaders {
 	bounce: boolean;
 	// Sent by a machine on the person's behalf: out-of-office, auto-reply.
 	automatic: boolean;
+	// Either of the two: not a person writing.
+	automated: boolean;
 }
 
 const BOUNCE_SENDERS = /^(mailer-daemon|postmaster|mail-daemon)@/i;
-const AUTO_REPLY_SUBJECT =
-	/^(auto(matic)?[ -]?(reply|response)|out of (the )?office|abwesenheit|autoreply|auto:)/i;
 
-function mailHeaders(message: GmailMessage): CrmMailHeaders {
+/**
+ * Whether a machine sent a message: the one test for auto-replies and
+ * bounces everywhere (reply matching, draft tokens, the send guard). It reads
+ * headers only; a subject like "Out of office" proves nothing, and anything
+ * unsure counts as a person writing.
+ */
+function machineMail(message: GmailMessage): {
+	automatic: boolean;
+	bounce: boolean;
+} {
 	const from = parseAddresses(header(message, "From"))[0] ?? null;
-	const subject = header(message, "Subject");
 	const autoSubmitted = header(message, "Auto-Submitted").trim().toLowerCase();
 	// "list", "bulk" and "junk" also mark mail sent through a group address
 	// (sales@, team@), which a person may well reply from; only auto_reply
 	// says a machine answered.
 	const precedence = header(message, "Precedence").trim().toLowerCase();
 	return {
-		id: message.id,
-		threadId: message.threadId,
-		from,
-		subject,
-		date: new Date(Number(message.internalDate ?? 0)).toISOString(),
 		bounce:
 			(!!from && BOUNCE_SENDERS.test(from.email)) ||
 			/report-type="?delivery-status/i.test(header(message, "Content-Type")),
@@ -673,7 +684,21 @@ function mailHeaders(message: GmailMessage): CrmMailHeaders {
 			header(message, "X-Autoreply") !== "" ||
 			header(message, "X-Autorespond") !== "" ||
 			precedence === "auto_reply" ||
-			AUTO_REPLY_SUBJECT.test(subject),
+			// A null return path marks auto-responses and delivery reports.
+			header(message, "Return-Path").trim() === "<>",
+	};
+}
+
+function mailHeaders(message: GmailMessage): CrmMailHeaders {
+	const machine = machineMail(message);
+	return {
+		id: message.id,
+		threadId: message.threadId,
+		from: parseAddresses(header(message, "From"))[0] ?? null,
+		subject: header(message, "Subject"),
+		date: new Date(Number(message.internalDate ?? 0)).toISOString(),
+		...machine,
+		automated: machine.automatic || machine.bounce,
 	};
 }
 
@@ -691,16 +716,27 @@ export async function searchGmailMessages(
 	q: string,
 	max = 100,
 ): Promise<CrmMailHeaders[]> {
+	return (await searchGmailMessagePage(row, q, max)).messages;
+}
+
+/** One page of a Gmail search, newest first, and the next page's token. */
+export async function searchGmailMessagePage(
+	row: CrmIntegrationRow,
+	q: string,
+	max: number,
+	pageToken?: string,
+): Promise<{ messages: CrmMailHeaders[]; nextPageToken: string | null }> {
 	const token = await gmailAccessToken(row);
+	const query = new URLSearchParams({ q, maxResults: String(max) });
+	if (pageToken) {
+		query.set("pageToken", pageToken);
+	}
 	const list = z
 		.object({
 			messages: z.array(z.object({ id: z.string() })).optional(),
+			nextPageToken: z.string().optional(),
 		})
-		.parse(
-			await gmailRequest(token, "/messages", {
-				query: new URLSearchParams({ q, maxResults: String(max) }),
-			}),
-		);
+		.parse(await gmailRequest(token, "/messages", { query }));
 	const messages = await Promise.all(
 		(list.messages ?? []).map(
 			async (m) =>
@@ -709,7 +745,10 @@ export async function searchGmailMessages(
 				})) as GmailMessage,
 		),
 	);
-	return messages.map(mailHeaders);
+	return {
+		messages: messages.map(mailHeaders),
+		nextPageToken: list.nextPageToken ?? null,
+	};
 }
 
 /** Headers of every message in a thread. */

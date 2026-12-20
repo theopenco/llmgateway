@@ -44,8 +44,11 @@ with a 409 (`Send blocked: …`) when:
   that the compose view did not show. The view's `draftToken` lists, per
   person, the newest message it displayed: a thread view its senders, the
   account mail view each thread's last sender, the Growth panel the replies it
-  lists, the contact-form page that inquiry. Account email (`/send-email`) has
-  no compose view and skips this rule;
+  lists (under whoever wrote each), the contact-form page that inquiry.
+  Auto-replies and bounces never count, on either side; the guard pages back
+  through up to 100 of them per mailbox to find a person's own message, and
+  refuses if it cannot. Account email (`/send-email`) has no compose view and
+  skips this rule;
 - for new outreach, anyone at the company wrote after our last email to it;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
@@ -73,9 +76,9 @@ Outreach replies land in `GROWTH_REPLY_TO`. `POST /admin/growth/replies/sync`
 to contacted prospects by sender or by the Gmail thread of a CRM send, marks
 the prospect replied, clears its follow-up and logs a `gmail-in:` activity on
 its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
-(`Auto-Submitted`, `X-Autoreply`, `X-Autorespond`, `Precedence: auto_reply`
-or an out-of-office subject) are noted on the prospect, not counted; a bounce
-marks the prospect bounced.
+(by header only: `Auto-Submitted`, `X-Autoreply`, `X-Autorespond`,
+`Precedence: auto_reply` or a null `Return-Path`; a subject proves nothing)
+are noted on the prospect, not counted; a bounce marks the prospect bounced.
 
 ## Google Calendar and call briefings
 

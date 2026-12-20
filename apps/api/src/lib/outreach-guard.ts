@@ -7,7 +7,7 @@ import {
 	GMAIL_INBOUND_REF,
 	isOwnAddress,
 	listGmailThreads,
-	searchGmailMessages,
+	searchGmailMessagePage,
 } from "@/lib/crm-integrations.js";
 
 import {
@@ -50,6 +50,9 @@ const DEFAULT_RECENT_CONTACT_DAYS = 3;
 // Timestamps from Gmail and Postgres differ in precision.
 const CLOCK_SLACK_MS = 1000;
 const GMAIL_THREADS_CHECKED = 10;
+// How far back the guard looks for a person's newest own message per mailbox.
+const GMAIL_PAGE_SIZE = 20;
+const GMAIL_PAGES_CHECKED = 5;
 const DRAFT_TOKEN_TTL_MS = 14 * DAY_MS;
 
 export const SEND_BLOCKED_PREFIX = "Send blocked:";
@@ -69,6 +72,35 @@ export interface SendGuardOverride {
 
 /** Per person (mailbox key), the newest message from them a view showed. */
 export type DraftShown = Map<string, number>;
+
+/**
+ * What a view vouches for: each sender's newest message it displayed. Our
+ * own mail, auto-replies and bounces are left out, the same messages the
+ * guard skips when it looks for a person's newest message.
+ */
+export function shownSenders(
+	messages: MailFromSomeone[],
+	ownMailboxes: Set<string>,
+): (readonly [string, string])[] {
+	return messages.flatMap((m) =>
+		fromPerson(m) && !isOwnAddress(m.from.email, ownMailboxes)
+			? [[m.from.email, m.date] as const]
+			: [],
+	);
+}
+
+interface MailFromSomeone {
+	from: { email: string } | null;
+	date: string;
+	automated: boolean;
+}
+
+/** A message a person wrote: not an auto-reply or bounce (see machineMail). */
+function fromPerson(
+	m: MailFromSomeone,
+): m is MailFromSomeone & { from: { email: string } } {
+	return !!m.from && !m.automated;
+}
 
 function draftSignature(payload: string): Buffer {
 	return createHmac("sha256", getApiKeyHashSecret())
@@ -457,6 +489,21 @@ function who(event: MailEvent, recipientKeys: string[]): string {
 // "transactional" is account email from the admin dashboard.
 export type SendPurpose = "outreach" | "reply" | "transactional";
 
+// Which purposes each mail rule applies to, so a product decision on either
+// is a one-word change. Account email has no compose view to show a
+// person's newest message; a reply answers someone who wrote, whatever a
+// colleague said.
+const NEWEST_MESSAGE_RULE: Record<SendPurpose, boolean> = {
+	outreach: true,
+	reply: true,
+	transactional: false,
+};
+const COMPANY_ANSWERED_RULE: Record<SendPurpose, boolean> = {
+	outreach: true,
+	reply: false,
+	transactional: false,
+};
+
 /** One recipient's check; a send runs one per recipient (enforceSendGuards). */
 export interface SendGuardInput {
 	recipients: string[];
@@ -558,45 +605,68 @@ async function newestInbound(
 	for (const i of inquiries) {
 		note(i.email, i.at, "the contact form");
 	}
-	// Every address we have seen for these mailboxes, so a +tag or Gmail-dot
+	// Every address we have seen for each mailbox, so a +tag or Gmail-dot
 	// variant is searched too.
-	const variants = [
-		...new Set(
-			[
-				...recipients,
-				...keys,
-				...contacts.map((c) => c.email),
-				...prospects.map((p) => p.email),
-				...activities.map((a) => a.email),
-				...inquiries.map((i) => i.email),
-			]
-				.filter((e): e is string => !!e && keys.has(mailboxKey(e)))
-				.map((e) => e.trim().toLowerCase()),
-		),
-	];
+	const variants = new Map<string, Set<string>>();
+	for (const email of [
+		...recipients,
+		...keys,
+		...contacts.map((c) => c.email),
+		...prospects.map((p) => p.email),
+		...activities.map((a) => a.email),
+		...inquiries.map((i) => i.email),
+	]) {
+		const key = email ? mailboxKey(email) : null;
+		if (email && key && keys.has(key)) {
+			variants.set(
+				key,
+				(variants.get(key) ?? new Set()).add(email.trim().toLowerCase()),
+			);
+		}
+	}
 	const problems: string[] = [];
 	await Promise.all(
-		integrations.map(async (row) => {
-			try {
-				const q = `{${variants.map((v) => `from:${v}`).join(" ")}} -in:spam -in:trash`;
-				for (const m of await searchGmailMessages(row, q, 20)) {
-					if (m.from && !m.automatic && !m.bounce) {
-						note(m.from.email, new Date(m.date), row.accountEmail);
+		integrations.flatMap((row) =>
+			[...variants].map(async ([key, addresses]) => {
+				try {
+					const q = `{${[...addresses].map((v) => `from:${v}`).join(" ")}} -in:spam -in:trash`;
+					// Newest first; auto-replies and bounces don't count, so keep
+					// paging until a person's own message turns up.
+					let pageToken: string | undefined;
+					for (let page = 0; page < GMAIL_PAGES_CHECKED; page++) {
+						const result = await searchGmailMessagePage(
+							row,
+							q,
+							GMAIL_PAGE_SIZE,
+							pageToken,
+						);
+						const person = result.messages.find((m) => fromPerson(m));
+						if (person?.from) {
+							note(person.from.email, new Date(person.date), row.accountEmail);
+							return;
+						}
+						if (!result.nextPageToken) {
+							return;
+						}
+						pageToken = result.nextPageToken;
 					}
+					problems.push(
+						`${key}'s newest message in ${row.accountEmail} is past their latest ${GMAIL_PAGES_CHECKED * GMAIL_PAGE_SIZE} automatic ones; open it by hand.`,
+					);
+				} catch (error) {
+					// Unchecked mail could hide a reply, so it blocks the send.
+					const message =
+						error instanceof Error ? error.message : "Gmail request failed";
+					logger.warn("Send guard could not check a CRM mailbox", {
+						mailbox: row.accountEmail,
+						error: message,
+					});
+					problems.push(
+						`Could not check ${row.accountEmail} for recent mail (${message}).`,
+					);
 				}
-			} catch (error) {
-				// Unchecked mail could hide a reply, so it blocks the send.
-				const message =
-					error instanceof Error ? error.message : "Gmail request failed";
-				logger.warn("Send guard could not check a CRM mailbox", {
-					mailbox: row.accountEmail,
-					error: message,
-				});
-				problems.push(
-					`Could not check ${row.accountEmail} for recent mail (${message}).`,
-				);
-			}
-		}),
+			}),
+		),
 	);
 	return { newest, problems };
 }
@@ -658,9 +728,9 @@ export async function sendGuardBlocks(
 	}
 	const [{ events, problems }, inbound] = await Promise.all([
 		loadMailEvents(recipients, accounts),
-		purpose === "transactional"
-			? { newest: new Map<string, InboundMessage>(), problems: [] }
-			: newestInbound(recipients),
+		NEWEST_MESSAGE_RULE[purpose]
+			? newestInbound(recipients)
+			: { newest: new Map<string, InboundMessage>(), problems: [] },
 	]);
 	soft.push(...new Set([...problems, ...inbound.problems]));
 	// Default deny: a draft may answer a person only if its view showed their
@@ -680,20 +750,23 @@ export async function sendGuardBlocks(
 	const lastOut = newest(events.filter((e) => e.direction === "out"));
 	// New outreach waits until anyone at the company who wrote since our last
 	// email to it has been answered.
-	const unanswered =
-		purpose === "outreach"
-			? newest(
-					events.filter(
-						(e) =>
-							e.direction === "in" &&
-							(!lastOut ||
-								e.at.getTime() > lastOut.at.getTime() + CLOCK_SLACK_MS),
-					),
-				)
-			: undefined;
+	const unanswered = COMPANY_ANSWERED_RULE[purpose]
+		? newest(
+				events.filter(
+					(e) =>
+						e.direction === "in" &&
+						// A reply answers its recipients' own messages; only a
+						// colleague's would still be unanswered.
+						(purpose === "outreach" ||
+							!e.contacts.some((c) => recipientKeys.includes(c))) &&
+						(!lastOut ||
+							e.at.getTime() > lastOut.at.getTime() + CLOCK_SLACK_MS),
+				),
+			)
+		: undefined;
 	if (unanswered) {
 		soft.push(
-			`${who(unanswered, recipientKeys)} wrote on ${unanswered.at.toISOString()} (${unanswered.where}) after our last email; answer them instead of starting new outreach.`,
+			`${who(unanswered, recipientKeys)} wrote on ${unanswered.at.toISOString()} (${unanswered.where}) after our last email; answer them first.`,
 		);
 	}
 	const days = recentContactDays();

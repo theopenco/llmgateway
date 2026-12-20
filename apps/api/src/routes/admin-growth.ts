@@ -1151,11 +1151,12 @@ adminGrowth.openapi(getProspect, async (c) => {
 		prospect: serializeProspect(prospect),
 		pendingSend: !!pending,
 		sendsFrom: accounts.length > 0 ? "crm" : "resend",
-		// Vouches for the replies this panel lists, nothing else.
+		// Vouches for the replies this panel lists, under the address that
+		// wrote each one, nothing else.
 		draftToken: issueDraftToken(
 			touches.flatMap((t) =>
-				t.kind === "reply" && (t.contactEmail ?? prospect.contactEmail)
-					? [[(t.contactEmail ?? prospect.contactEmail)!, t.createdAt] as const]
+				t.kind === "reply" && t.contactEmail
+					? [[t.contactEmail, t.createdAt] as const]
 					: [],
 			),
 		),

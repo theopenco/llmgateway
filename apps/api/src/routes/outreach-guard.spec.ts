@@ -122,10 +122,16 @@ function fakeGmail(messages: FakeMessage[]) {
 			});
 		}
 		if (path === "/messages") {
+			// Newest first, one page at a time, like Gmail.
+			const found = messages
+				.filter((m) => q.includes(`from:${m.from}`))
+				.sort((a, b) => b.date - a.date);
+			const max = Number(url.searchParams.get("maxResults") ?? 100);
+			const offset = Number(url.searchParams.get("pageToken") ?? 0);
+			const next = offset + max;
 			return Response.json({
-				messages: messages
-					.filter((m) => q.includes(`from:${m.from}`))
-					.map((m) => ({ id: m.id })),
+				messages: found.slice(offset, next).map((m) => ({ id: m.id })),
+				...(next < found.length ? { nextPageToken: String(next) } : {}),
 			});
 		}
 		if (path.startsWith("/messages/")) {
@@ -989,6 +995,14 @@ describe("outreach send guard", () => {
 			where: { accountId: "acme.io", externalRef: "gmail-in:acme-reply" },
 		});
 		expect(acme?.contactEmail).toBe("cto@acme.io");
+		// A colleague's reply is recorded under the colleague, so the panel's
+		// token vouches for them, not for the prospect.
+		const { draftToken } = await panel(lead.id);
+		const [payload] = draftToken.split(".");
+		const claims = JSON.parse(
+			Buffer.from(payload!, "base64url").toString("utf8"),
+		) as { p: Record<string, number> };
+		expect(Object.keys(claims.p)).toEqual(["bob@globex.dev"]);
 
 		// Running again changes nothing, and the next step is refused.
 		const again = await call(cookie, "/growth/replies/sync", {
@@ -1599,14 +1613,18 @@ describe("outreach send guard", () => {
 			name: string;
 			to: string[];
 			cc?: string[];
-			// The thread being replied in, and whose view issued the token.
+			// The thread being replied in, and whose view issued the token: that
+			// thread's (the default) or the account's mail view.
 			thread: string;
+			view?: "account";
 			// Messages that exist when the view loads, besides the base thread.
 			before?: FakeMessage[];
 			// Messages that arrive after the view loaded.
 			after?: FakeMessage[];
 			// Who the refusal names; omitted when the send must pass.
 			refused?: string;
+			// The refusal's wording, when not "<who> wrote on".
+			refusedWith?: string;
 		}
 
 		const inbound = (
@@ -1622,6 +1640,19 @@ describe("outreach send guard", () => {
 			subject: `Message ${id}`,
 			date,
 		});
+
+		// One a minute from a day ago, all newer than anything else in a row.
+		const autoReplies = (from: string, count: number): FakeMessage[] => {
+			const since = Date.now() - DAY;
+			return Array.from({ length: count }, (_, i) => {
+				const offset = i * 60_000;
+				return {
+					...inbound(`ooo-${i}`, `t-ooo-${i}`, from, since + offset),
+					subject: "Automatic reply",
+					headers: { "Auto-Submitted": "auto-replied" },
+				};
+			});
+		};
 
 		const rows: Row[] = [
 			{
@@ -1731,6 +1762,144 @@ describe("outreach send guard", () => {
 				refused: "dana@gmail.com",
 			},
 			{
+				// "Please stop" in one thread, which we answered; then our email in
+				// another and an out-of-office a minute later.
+				name: "reviewer's auto-reply probe, thread-view token",
+				to: ["bob@acme.example"],
+				thread: "t7",
+				before: [
+					{
+						...inbound(
+							"t2-stop",
+							"t2",
+							"bob@acme.example",
+							Date.now() - FIVE_DAYS - HOUR,
+						),
+						subject: "Please stop emailing me",
+					},
+					{
+						id: "t2-ours",
+						threadId: "t2",
+						from: "contact@llmgateway.io",
+						to: "bob@acme.example",
+						subject: "Re: Please stop emailing me",
+						date: Date.now() - FIVE_DAYS,
+					},
+					{
+						id: "t7-ours",
+						threadId: "t7",
+						from: "contact@llmgateway.io",
+						to: "bob@acme.example",
+						subject: "Pricing",
+						date: Date.now() - TWO_HOURS,
+					},
+					{
+						...inbound(
+							"t7-ooo",
+							"t7",
+							"bob@acme.example",
+							Date.now() - TWO_HOURS + 60_000,
+						),
+						subject: "Automatic reply: Pricing",
+						headers: { "Auto-Submitted": "auto-replied" },
+					},
+				],
+				refused: "bob@acme.example",
+			},
+			{
+				name: "reviewer's auto-reply probe, account-view token",
+				view: "account",
+				to: ["bob@acme.example"],
+				thread: "t7",
+				before: [
+					{
+						...inbound(
+							"t2-stop",
+							"t2",
+							"bob@acme.example",
+							Date.now() - FIVE_DAYS - HOUR,
+						),
+						subject: "Please stop emailing me",
+					},
+					{
+						id: "t2-ours",
+						threadId: "t2",
+						from: "contact@llmgateway.io",
+						to: "bob@acme.example",
+						subject: "Re: Please stop emailing me",
+						date: Date.now() - FIVE_DAYS,
+					},
+					{
+						id: "t7-ours",
+						threadId: "t7",
+						from: "contact@llmgateway.io",
+						to: "bob@acme.example",
+						subject: "Pricing",
+						date: Date.now() - TWO_HOURS,
+					},
+					{
+						...inbound(
+							"t7-ooo",
+							"t7",
+							"bob@acme.example",
+							Date.now() - TWO_HOURS + 60_000,
+						),
+						subject: "Automatic reply: Pricing",
+						headers: { "Auto-Submitted": "auto-replied" },
+					},
+				],
+				refused: "bob@acme.example",
+			},
+			{
+				name: "an auto-reply after the message shown does not block",
+				to: ["ann@acme.example"],
+				thread: "t1",
+				before: [
+					{
+						...inbound("t8-ooo", "t8", "ann@acme.example", Date.now() - HOUR),
+						subject: "Automatic reply",
+						headers: { "Auto-Submitted": "auto-replied" },
+					},
+				],
+			},
+			{
+				name: "a real message behind more auto-replies than one page",
+				to: ["ann@acme.example"],
+				cc: ["bob@acme.example"],
+				thread: "t1",
+				before: [
+					inbound("t2-stop", "t2", "bob@acme.example", Date.now() - TWO_DAYS),
+					...autoReplies("bob@acme.example", 25),
+				],
+				refused: "bob@acme.example",
+			},
+			{
+				name: "a real message behind more auto-replies than the guard reads",
+				to: ["ann@acme.example"],
+				cc: ["bob@acme.example"],
+				thread: "t1",
+				before: [
+					inbound("t2-stop", "t2", "bob@acme.example", Date.now() - TWO_DAYS),
+					...autoReplies("bob@acme.example", 101),
+				],
+				refused: "bob@acme.example",
+				refusedWith:
+					"bob@acme.example's newest message in contact@llmgateway.io is past their latest 100 automatic ones",
+			},
+			{
+				name: 'a real message whose subject starts "Out of office"',
+				to: ["ann@acme.example"],
+				cc: ["bob@acme.example"],
+				thread: "t1",
+				before: [
+					{
+						...inbound("t2-real", "t2", "bob@acme.example", Date.now() - DAY),
+						subject: "Out of office from Monday - and please stop emailing me",
+					},
+				],
+				refused: "bob@acme.example",
+			},
+			{
 				name: "colleague on the account who wrote elsewhere, as Cc",
 				to: ["ann@acme.example"],
 				cc: ["bob@acme.example"],
@@ -1773,7 +1942,12 @@ describe("outreach send guard", () => {
 				...(row.before ?? []),
 			];
 			const mail = fakeGmail(messages);
-			const { draftToken } = await threadView(row.thread);
+			const { draftToken } =
+				row.view === "account"
+					? ((await (
+							await call(cookie, "/crm/accounts/acme.example/mail")
+						).json()) as { draftToken: string })
+					: await threadView(row.thread);
 			messages.push(...(row.after ?? []));
 			const res = await crmMail("acme.example", {
 				to: row.to,
@@ -1784,7 +1958,9 @@ describe("outreach send guard", () => {
 			});
 			if (row.refused) {
 				expect(res.status).toBe(409);
-				expect(await messageOf(res)).toContain(`${row.refused} wrote on`);
+				expect(await messageOf(res)).toContain(
+					row.refusedWith ?? `${row.refused} wrote on`,
+				);
 				expect(mail.sent).toHaveLength(0);
 			} else {
 				expect(res.status).toBe(200);
