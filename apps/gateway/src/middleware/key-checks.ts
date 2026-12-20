@@ -29,6 +29,34 @@ export function isKeyStatusPath(path: string): boolean {
 	return path === "/v1/key" || /^\/v[1-4](?:\/ai)?\/credits$/.test(path);
 }
 
+/**
+ * Requests that tell a working key from a broken one without writing a log
+ * row: the status endpoints and every `/v1` request but inference (models,
+ * batches, files and the rest).
+ */
+export function isKeyCheckingRequest(path: string, method: string): boolean {
+	return (
+		isKeyStatusPath(path) ||
+		(path.startsWith("/v1/") && !getInferenceApiOrigin(path, method))
+	);
+}
+
+/** Paths whose per-key limit applies; batch and file work can burst legitimately. */
+function hasPerKeyLimit(path: string): boolean {
+	return isKeyStatusPath(path) || path === "/v1/models";
+}
+
+const KEY_CHECK_LIMIT_MODES = ["off", "monitor", "enforce"] as const;
+export type KeyCheckLimitMode = (typeof KEY_CHECK_LIMIT_MODES)[number];
+
+/** `GATEWAY_KEY_CHECK_LIMITS`: `monitor` (default) only logs, `enforce` refuses. */
+export function getKeyCheckLimitMode(): KeyCheckLimitMode {
+	const value = process.env.GATEWAY_KEY_CHECK_LIMITS?.trim().toLowerCase();
+	return (KEY_CHECK_LIMIT_MODES as readonly string[]).includes(value ?? "")
+		? (value as KeyCheckLimitMode)
+		: "monitor";
+}
+
 function readLimit(name: string, fallback: number): number {
 	const value = process.env[name]?.trim();
 	if (!value) {
@@ -39,10 +67,11 @@ function readLimit(name: string, fallback: number): number {
 }
 
 /**
- * Per minute on the key status endpoints: requests per API key, and rejected
- * keys (401/403) per client IP, per /64 for IPv6. `0` disables a limit.
+ * Per minute: requests per API key on the status endpoints and `/v1/models`,
+ * and rejected keys (401/403) per client IP, per /64 for IPv6, on every
+ * key-checking request. `0` disables a limit.
  */
-export function getKeyStatusLimits(): { perKey: number; failedPerIp: number } {
+export function getKeyCheckLimits(): { perKey: number; failedPerIp: number } {
 	return {
 		perKey: readLimit("GATEWAY_KEY_STATUS_RPM_PER_KEY", 300),
 		failedPerIp: readLimit("GATEWAY_KEY_STATUS_FAILED_PER_IP", 30),
@@ -54,37 +83,58 @@ function tokenFingerprint(token: string): string {
 	return getApiKeyFingerprint(token).slice(0, 16);
 }
 
+async function isActiveKey(token: string | null): Promise<boolean> {
+	if (!token) {
+		return false;
+	}
+	try {
+		return (await findApiKeyByToken(token))?.status === "active";
+	} catch (error) {
+		logger.error("Key check lookup failed", toError(error));
+		// Fail open: a lookup outage must not refuse valid keys.
+		return true;
+	}
+}
+
 /**
- * Bounds key checking on `/v1/key` and `/v1/credits`. One IP trying many keys
- * is refused once too many of them were rejected, so valid keys from a shared
- * office address never count against each other; one key polled from many IPs
- * hits the per-key limit. Fails open on Redis errors.
+ * Bounds key checking. An address that had too many keys rejected is refused
+ * further invalid keys; a valid key always passes, so users behind one office
+ * address never count against each other. One key polled from many IPs hits
+ * the per-key limit. `monitor` logs what `enforce` would refuse. Fails open
+ * on Redis errors.
  */
 export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 	ServerTypes
 > = async (c, next) => {
-	if (!isKeyStatusPath(c.req.path)) {
+	const mode = getKeyCheckLimitMode();
+	if (mode === "off" || !isKeyCheckingRequest(c.req.path, c.req.method)) {
 		return await next();
 	}
-	const { perKey, failedPerIp } = getKeyStatusLimits();
+	const { perKey, failedPerIp } = getKeyCheckLimits();
 	const token = parseApiToken(c);
 	const ip = getClientIpFromContext(c);
 	const failedKey =
 		ip && failedPerIp > 0
 			? `rate_limit:key_status:failed_ip:${getIpRateLimitBucket(ip)}`
 			: null;
+	// Returns a 429 in `enforce`, or null after logging in `monitor`.
 	const refuse = (scope: "ip" | "key", retryAfter: number) => {
-		logger.warn("Key status rate limit exceeded", {
+		logger.warn("Key check limit exceeded", {
 			scope,
+			mode,
+			method: c.req.method,
 			path: c.req.path,
 			clientIp: ip,
 			...(token && { keyFingerprint: tokenFingerprint(token) }),
 		});
+		if (mode !== "enforce") {
+			return null;
+		}
 		c.header("Retry-After", String(retryAfter));
 		return renderGatewayError(
 			c,
 			429,
-			"Too many key status requests. Please retry later.",
+			"Too many requests with rejected API keys. Please retry later.",
 			"rate_limit_exceeded",
 		);
 	};
@@ -94,14 +144,17 @@ export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 	if (failedKey) {
 		try {
 			const failures = await redisClient.zcount(failedKey, windowStart, "+inf");
-			if (failures >= failedPerIp) {
-				return refuse("ip", WINDOW_SECONDS);
+			if (failures >= failedPerIp && !(await isActiveKey(token))) {
+				const refused = refuse("ip", WINDOW_SECONDS);
+				if (refused) {
+					return refused;
+				}
 			}
 		} catch (error) {
-			logger.error("Key status IP limit check failed", toError(error));
+			logger.error("Key check IP limit failed", toError(error));
 		}
 	}
-	if (token && perKey > 0) {
+	if (token && perKey > 0 && hasPerKeyLimit(c.req.path)) {
 		try {
 			const result = await checkAndAddSlidingWindow(
 				`rate_limit:key_status:key:${getApiKeyFingerprint(token)}`,
@@ -111,10 +164,13 @@ export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 				`${now}:${randomUUID()}`,
 			);
 			if (!result.allowed) {
-				return refuse("key", result.retryAfter ?? WINDOW_SECONDS);
+				const refused = refuse("key", result.retryAfter ?? WINDOW_SECONDS);
+				if (refused) {
+					return refused;
+				}
 			}
 		} catch (error) {
-			logger.error("Key status key limit check failed", toError(error));
+			logger.error("Key check per-key limit failed", toError(error));
 		}
 	}
 
@@ -129,26 +185,24 @@ export const keyStatusRateLimitMiddleware: MiddlewareHandler<
 				.expire(failedKey, WINDOW_SECONDS * 2)
 				.exec();
 		} catch (error) {
-			logger.error(
-				"Failed to record a rejected key status request",
-				toError(error),
-			);
+			logger.error("Failed to record a rejected key", toError(error));
 		}
 	}
 };
 
 /**
- * One log line per `/v1` request that writes no log row: everything but
- * inference, plus inference rejected for its credentials. Carries the API key
- * id, or a keyed fingerprint of an unknown token, so key checking can be
- * traced. `GATEWAY_API_ACCESS_LOG=false` turns it off.
+ * One log line per `/v1` request rejected for its API key (401/403), and per
+ * key status request, which write no log row. Carries the API key id, or a
+ * keyed fingerprint of an unknown token, so key checking can be traced.
+ * `GATEWAY_API_ACCESS_LOG=false` turns it off.
  */
 export const apiAccessLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
 	next,
 ) => {
+	const path = c.req.path;
 	if (
-		!c.req.path.startsWith("/v1/") ||
+		!(path.startsWith("/v1/") || isKeyStatusPath(path)) ||
 		process.env.GATEWAY_API_ACCESS_LOG === "false" ||
 		(isInternalApiOrigin(c) && !isDetachedInternalRequest(c))
 	) {
@@ -157,11 +211,7 @@ export const apiAccessLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 	const startedAt = Date.now();
 	await next();
 	const status = c.res.status;
-	if (
-		getInferenceApiOrigin(c.req.path, c.req.method) &&
-		status !== 401 &&
-		status !== 403
-	) {
+	if (!isKeyStatusPath(path) && status !== 401 && status !== 403) {
 		return;
 	}
 	try {
@@ -169,7 +219,7 @@ export const apiAccessLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 		const key = token ? await findApiKeyByToken(token) : undefined;
 		logger.info("Gateway API request", {
 			method: c.req.method,
-			path: c.req.path,
+			path,
 			status,
 			durationMs: Date.now() - startedAt,
 			apiKeyId: key?.id ?? null,

@@ -52,15 +52,6 @@ The default limits (requests per minute, per organization) are:
 	us](mailto:contact@llmgateway.io) about enterprise plans.
 </Callout>
 
-### Key status endpoints
-
-`/v1/key`, `/v1/credits` and the AI SDK credits route (`/v*/ai/credits`) also have two limits that apply to every plan, Enterprise included:
-
-- 300 requests per minute per API key.
-- 30 rejected keys (`401` or `403`) per minute per client IP address (per /64 for IPv6). Past that, the address gets `429` on these endpoints until the oldest rejection leaves the window. Valid keys never count against it, so many users behind one office address are unaffected.
-
-Self-hosted deployments change them with `GATEWAY_KEY_STATUS_RPM_PER_KEY` and `GATEWAY_KEY_STATUS_FAILED_PER_IP`; `0` disables one.
-
 ### Trust Tiers (account age or spend)
 
 For regular (pay-as-you-go) organizations, limits scale with a **trust tier**. An organization qualifies for a tier when its account is old enough, **or** when its lifetime usage spend is high enough **and** the account meets the tier's minimum age. The tier raises the per-endpoint RPM limits, the [concurrent-request ceiling](#concurrent-request-limits), **and** the daily/monthly USD spend caps below.
