@@ -1181,6 +1181,7 @@ export function transformStreamingToOpenai(
 					case "response.output_item.done":
 					case "response.content_part.done":
 					case "response.output_text.done":
+					case "response.refusal.done":
 					case "response.reasoning_summary_text.done":
 					case "response.reasoning_summary_part.done":
 					case "response.reasoning_text.done":
@@ -1314,9 +1315,8 @@ export function transformStreamingToOpenai(
 						};
 						break;
 
-					case "response.content_part.added":
-					case "response.output_text.delta":
-					case "response.text.delta":
+					case "response.refusal.delta":
+						// A refusal goes to `delta.refusal`, never `delta.content`.
 						transformedData = {
 							id: data.response?.id ?? `chatcmpl-${Date.now()}`,
 							object: "chat.completion.chunk",
@@ -1328,7 +1328,7 @@ export function transformStreamingToOpenai(
 									index: 0,
 									delta: {
 										role: "assistant",
-										content: data.delta ?? data.part?.text ?? "",
+										refusal: typeof data.delta === "string" ? data.delta : "",
 									},
 									finish_reason: null,
 								},
@@ -1336,6 +1336,42 @@ export function transformStreamingToOpenai(
 							usage: null,
 						};
 						break;
+
+					case "response.content_part.added":
+					case "response.output_text.delta":
+					case "response.text.delta": {
+						const refusalPart =
+							data.type === "response.content_part.added" &&
+							data.part?.type === "refusal";
+						const partRefusal =
+							refusalPart && typeof data.part.refusal === "string"
+								? data.part.refusal
+								: "";
+						transformedData = {
+							id: data.response?.id ?? `chatcmpl-${Date.now()}`,
+							object: "chat.completion.chunk",
+							created:
+								data.response?.created_at ?? Math.floor(Date.now() / 1000),
+							model: usedModel,
+							choices: [
+								{
+									index: 0,
+									delta: refusalPart
+										? {
+												role: "assistant",
+												...(partRefusal && { refusal: partRefusal }),
+											}
+										: {
+												role: "assistant",
+												content: data.delta ?? data.part?.text ?? "",
+											},
+									finish_reason: null,
+								},
+							],
+							usage: null,
+						};
+						break;
+					}
 
 					case "response.function_call_arguments.delta":
 						// Streaming function call arguments from Responses API

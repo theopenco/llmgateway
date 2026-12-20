@@ -438,11 +438,16 @@ export function transformResponseToOpenai(
 	cacheCreation1hTokens: number | null = null,
 	audioInputTokens: number | null = null,
 	serviceTier?: string,
-	options?: { cacheThoughtSignatures?: boolean },
+	options?: {
+		cacheThoughtSignatures?: boolean;
+		/** Model refusal; emitted as `message.refusal`, `content` stays null. */
+		refusal?: string | null;
+	},
 	responseProvider: Provider = usedProvider,
 	searchResults: SearchResult[] | null = null,
 ) {
 	let transformedResponse = json;
+	const refusal = options?.refusal ?? null;
 	annotations = annotations ? toOpenAiAnnotations(annotations) : null;
 
 	const displayModel = () =>
@@ -793,6 +798,7 @@ export function transformResponseToOpenai(
 				choices: singleChoice(
 					{
 						content,
+						...(refusal && { refusal }),
 						...(reasoningContent !== null && {
 							reasoning: reasoningContent,
 						}),
@@ -852,6 +858,7 @@ export function transformResponseToOpenai(
 					choices: singleChoice(
 						{
 							content,
+							...(refusal && { refusal }),
 							...(images && images.length > 0 && { images }),
 							...(reasoningContent !== null && {
 								reasoning: reasoningContent,

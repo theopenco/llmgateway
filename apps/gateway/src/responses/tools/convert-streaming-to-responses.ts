@@ -566,14 +566,21 @@ export function processStreamChunk(
 		}
 	}
 
-	// Handle content delta
-	if (delta.content || delta.refusal) {
-		const isRefusal = !delta.content;
-		const deltaText = (delta.content || delta.refusal) as string;
-		// A refusal and output text never share a message item.
+	// Handle content and refusal deltas; a chunk may carry both, and they never
+	// share a message item.
+	for (const [deltaText, isRefusal] of [
+		[delta.content, false],
+		[delta.refusal, true],
+	] as const) {
+		if (!deltaText) {
+			continue;
+		}
+		const lastMessage = state.pendingNewMessage
+			? undefined
+			: state.messageItems[state.messageItems.length - 1];
 		let current =
-			openMessage && !!openMessage.refusal === isRefusal
-				? openMessage
+			lastMessage && !!lastMessage.refusal === isRefusal
+				? lastMessage
 				: undefined;
 		// Start a new message item on first content, or when a boundary marker
 		// (or differing phase) announced that a new message item begins.
@@ -696,7 +703,7 @@ export function processStreamChunk(
 			)) {
 				const annotationIndex = current.annotations.length;
 				current.annotations.push(annotation);
-				if (current.contentPartStarted) {
+				if (current.contentPartStarted && !current.refusal) {
 					events.push(
 						emitEvent(state, "response.output_text.annotation.added", {
 							type: "response.output_text.annotation.added",
