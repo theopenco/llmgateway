@@ -5,12 +5,15 @@ import type { Context } from "hono";
 const MISSING_API_TOKEN_MESSAGE =
 	"Unauthorized: No API key provided. Expected 'Authorization: Bearer your-api-token' header or 'x-api-key: your-api-token' header";
 
-/** The token of an `Authorization: Bearer <token>` header; the scheme is case-insensitive. */
+/**
+ * The token of an `Authorization: Bearer <token>` header. The scheme is
+ * case-insensitive; a header with anything after the token is malformed and
+ * yields nothing, so it can never pick a different key than x-api-key.
+ */
 export function parseBearerToken(
 	authorization: string | null | undefined,
 ): string | null {
-	const match = /^bearer\s+(.+)$/i.exec(authorization?.trim() ?? "");
-	return match?.[1]?.trim() || null;
+	return /^bearer +(\S+)$/i.exec(authorization?.trim() ?? "")?.[1] ?? null;
 }
 
 /**
