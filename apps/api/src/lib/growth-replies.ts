@@ -36,7 +36,7 @@ type ProspectRow = typeof tables.growthProspect.$inferSelect;
 const AWAITING_STATUSES = ["contacted", "unresponsive"] as const;
 const ADDRESSES_PER_SEARCH = 20;
 // Prospects contacted longer ago than this are no longer waiting for a reply.
-const REPLY_WINDOW_MS = 90 * 86_400_000;
+const REPLY_WINDOW_MS = 365 * 86_400_000;
 
 // A company's own site only: a URL with a path (a subreddit, a GitHub org,
 // a listing page) belongs to another company's domain.
@@ -234,6 +234,11 @@ export async function syncGrowthReplies(
 	let matched = 0;
 	const book = matches.size > 0 ? await loadCrmBook() : null;
 	for (const match of matches.values()) {
+		// Skip a match the prospect no longer fits before any CRM write;
+		// recordReply checks again under the row lock.
+		if (!(await stillMatches(match))) {
+			continue;
+		}
 		// The CRM note first: it is idempotent, so a failure leaves the
 		// prospect awaiting and the next sync retries both.
 		try {
@@ -255,6 +260,27 @@ export async function syncGrowthReplies(
 	return { checked: prospects.length, matched, errors };
 }
 
+function fits(
+	current: ProspectRow | undefined,
+	match: ReplyMatch,
+): current is ProspectRow {
+	return (
+		!!current &&
+		(AWAITING_STATUSES as readonly string[]).includes(current.status) &&
+		current.contactEmail?.toLowerCase() ===
+			match.prospect.contactEmail?.toLowerCase() &&
+		!!current.lastContactedAt &&
+		new Date(match.message.date) > current.lastContactedAt
+	);
+}
+
+async function stillMatches(match: ReplyMatch): Promise<boolean> {
+	const current = await db.query.growthProspect.findFirst({
+		where: { id: match.prospect.id },
+	});
+	return fits(current, match);
+}
+
 async function recordReply(match: ReplyMatch): Promise<boolean> {
 	const at = new Date(match.message.date);
 	const from = match.message.from?.email ?? "unknown sender";
@@ -267,14 +293,7 @@ async function recordReply(match: ReplyMatch): Promise<boolean> {
 			.for("update");
 		// Still awaiting, still the same contact, and the reply still came
 		// after our last email: an edit during the Gmail requests wins.
-		if (
-			!current ||
-			!(AWAITING_STATUSES as readonly string[]).includes(current.status) ||
-			current.contactEmail?.toLowerCase() !==
-				match.prospect.contactEmail?.toLowerCase() ||
-			!current.lastContactedAt ||
-			at <= current.lastContactedAt
-		) {
+		if (!fits(current, match)) {
 			return false;
 		}
 		const [touch] = await tx

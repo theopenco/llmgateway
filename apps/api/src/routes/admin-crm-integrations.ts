@@ -577,7 +577,13 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	for (const email of others) {
 		const other = await resolveOutreachAccount(email, null, new Date(), book);
 		if (other && other.id !== entry.id) {
-			await enforceSendGuard({ ...guard, recipients: [email], account: other });
+			// New to this account's thread, so treated as a new conversation.
+			await enforceSendGuard({
+				...guard,
+				purpose: "outreach",
+				recipients: [email],
+				account: other,
+			});
 		}
 	}
 	const sent = await sendGmail(row, {

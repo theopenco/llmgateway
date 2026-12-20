@@ -96,6 +96,9 @@ function Composer({
 		null,
 	);
 	const [confirming, setConfirming] = useState<"send" | "next" | null>(null);
+	// Kept for a follow-up "send anyway" after a stale attempt, which needs
+	// both the override and force.
+	const [overrideReason, setOverrideReason] = useState<string | null>(null);
 	const openNextAfterSend = useRef(false);
 	const sequence = campaign?.sequence ?? [];
 	const step = sequence[prospect.sequenceStep];
@@ -145,6 +148,7 @@ function Composer({
 			await Promise.all([invalidate(), mail.refetch()]);
 			setPersonalization("");
 			setDraft(null);
+			setOverrideReason(null);
 			toast.success(
 				result.mode === "dry_run"
 					? "Dry run: recorded as sent, no email went out."
@@ -292,7 +296,8 @@ function Composer({
 				<SendGuardOverride
 					reason={blocked}
 					pending={send.isPending}
-					onOverride={(reason) =>
+					onOverride={(reason) => {
+						setOverrideReason(reason);
 						send.mutate({
 							params: { path: { id: prospect.id } },
 							body: {
@@ -301,15 +306,16 @@ function Composer({
 								step: prospect.sequenceStep + 1,
 								override: { reason },
 							},
-						})
-					}
+						});
+					}}
 				/>
 			) : null}
 			{staleAttempt ? (
 				<div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
 					<span className="min-w-0 flex-1">
-						An earlier attempt at this step, over a day ago, may have gone out.
-						Check the Resend logs before sending it again.
+						An earlier attempt at this step may have gone out. Check the{" "}
+						{viaCrm ? "CRM inbox's Sent folder" : "Resend logs"} before sending
+						it again.
 					</span>
 					<Button
 						size="sm"
@@ -323,6 +329,9 @@ function Composer({
 									body,
 									step: prospect.sequenceStep + 1,
 									force: true,
+									override: overrideReason
+										? { reason: overrideReason }
+										: undefined,
 								},
 							})
 						}

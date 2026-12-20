@@ -159,6 +159,7 @@ export type CrmBook = Awaited<ReturnType<typeof loadCrmBook>>;
 
 // Gmail search takes this many addresses per query (see gmailQueryFor).
 const ADDRESSES_PER_GMAIL_SEARCH = 25;
+const THREADS_PER_RECIPIENT = 5;
 
 interface MailEvent {
 	at: Date;
@@ -235,18 +236,25 @@ async function loadMailEvents(
 		integrations.map(async (row) => {
 			try {
 				const seen = new Set<string>();
-				const batches: string[][] = [];
-				for (let i = 0; i < addresses.length; i += ADDRESSES_PER_GMAIL_SEARCH) {
-					batches.push(addresses.slice(i, i + ADDRESSES_PER_GMAIL_SEARCH));
+				// Each recipient alone, so their latest threads are never crowded
+				// out; then the rest of the account and its domain.
+				const searches: [string[], string | null, number][] = recipients.map(
+					(email) => [[email], null, THREADS_PER_RECIPIENT],
+				);
+				const rest = addresses.filter((email) => !recipients.includes(email));
+				for (let i = 0; i < rest.length; i += ADDRESSES_PER_GMAIL_SEARCH) {
+					searches.push([
+						rest.slice(i, i + ADDRESSES_PER_GMAIL_SEARCH),
+						null,
+						GMAIL_THREADS_CHECKED,
+					]);
+				}
+				if (account?.domain) {
+					searches.push([[], account.domain, GMAIL_THREADS_CHECKED]);
 				}
 				const found = await Promise.all(
-					batches.map((batch) =>
-						listGmailThreads(
-							row,
-							batch,
-							account?.domain ?? null,
-							GMAIL_THREADS_CHECKED,
-						),
+					searches.map(([emails, domain, max]) =>
+						listGmailThreads(row, emails, domain, max),
 					),
 				);
 				for (const thread of found.flat()) {
@@ -254,15 +262,19 @@ async function loadMailEvents(
 						continue;
 					}
 					seen.add(thread.threadId);
+					const outbound =
+						!!thread.lastFrom && isOwnAddress(thread.lastFrom.email, mailboxes);
 					events.push({
 						at: new Date(thread.lastAt),
-						direction:
-							thread.lastFrom && isOwnAddress(thread.lastFrom.email, mailboxes)
-								? "out"
-								: "in",
-						contacts: thread.participants
-							.map((p) => p.email)
-							.filter((email) => !isOwnAddress(email, mailboxes)),
+						direction: outbound ? "out" : "in",
+						// A reply counts for its sender only; our email for everyone
+						// on the thread.
+						contacts:
+							outbound || !thread.lastFrom
+								? thread.participants
+										.map((p) => p.email)
+										.filter((email) => !isOwnAddress(email, mailboxes))
+								: [thread.lastFrom.email],
 						where: row.accountEmail,
 					});
 				}

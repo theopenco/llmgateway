@@ -1682,8 +1682,19 @@ async function deliverViaGmail(
 		[reserved] = await reserve();
 	}
 	if (!reserved) {
-		throw new HTTPException(409, {
-			message: `This step was already sent or attempted. If ${mailbox.accountEmail} has no Sent copy, send anyway.`,
+		const existing = await db.query.growthSend.findFirst({
+			where: { idempotencyKey: { eq: input.idempotencyKey } },
+		});
+		if (existing?.messageId) {
+			throw new HTTPException(409, { message: "This step was already sent." });
+		}
+		if (input.force) {
+			throw new HTTPException(409, {
+				message: "A send at this step is in progress. Reload in a minute.",
+			});
+		}
+		throw new HTTPException(428, {
+			message: `An earlier send at this step was not confirmed. Check the Sent folder of ${mailbox.accountEmail}: if it went out, use Mark as sent elsewhere; if not, send anyway.`,
 		});
 	}
 	try {
