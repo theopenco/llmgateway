@@ -1,11 +1,23 @@
 import { Decimal } from "decimal.js";
 import Stripe from "stripe";
 
+import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
 import { getStripe } from "@/routes/payments.js";
 
-import { db, eq, invalidateOrganizationsCache, tables } from "@llmgateway/db";
+import {
+	db,
+	eq,
+	invalidateOrganizationsCache,
+	sql,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
+
+// An org holds at most three subscriptions, so teardown waits on Stripe for at
+// most 3 × TEARDOWN_STRIPE_TIMEOUT_MS while its transaction is idle.
+const TEARDOWN_STRIPE_TIMEOUT_MS = 20_000;
+const TEARDOWN_IDLE_TIMEOUT_MS = 90_000;
 
 /**
  * Credit balances at or above this are worth warning about before the account
@@ -64,15 +76,20 @@ export function isTerminalSubscriptionError(
  */
 export async function cancelOrganizationSubscriptions(
 	org: OrganizationSubscriptionRefs,
+	requestOptions?: Stripe.RequestOptions,
 ): Promise<string[]> {
 	const cancelled: string[] = [];
+	const params = { invoice_now: false, prorate: false };
 
 	for (const subscriptionId of getOrganizationSubscriptionIds(org)) {
 		try {
-			await getStripe().subscriptions.cancel(subscriptionId, {
-				invoice_now: false,
-				prorate: false,
-			});
+			await (requestOptions
+				? getStripe().subscriptions.cancel(
+						subscriptionId,
+						params,
+						requestOptions,
+					)
+				: getStripe().subscriptions.cancel(subscriptionId, params));
 			cancelled.push(subscriptionId);
 		} catch (error) {
 			if (isTerminalSubscriptionError(error)) {
@@ -281,26 +298,60 @@ export async function tearDownSoleMemberOrganizations(
 	}
 
 	const now = new Date();
+	const closed: SoleMemberOrganization[] = [];
 
 	for (const org of organizations) {
-		const cancelled = await cancelOrganizationSubscriptions(org.subscriptions);
+		// Under the membership lock a concurrent join either committed before the
+		// re-check below (the org is no longer sole-member and survives) or waits
+		// and then sees the org deleted.
+		const deleted = await db.transaction(async (tx) => {
+			await lockOrganizationMembership(tx, org.id);
+			const current = await tx.query.organization.findFirst({
+				where: { id: { eq: org.id } },
+			});
+			if (!current || current.status === "deleted") {
+				return false;
+			}
+			const members = await tx.query.userOrganization.findMany({
+				where: { organizationId: { eq: org.id } },
+				columns: { userId: true },
+			});
+			if (members.some((member) => member.userId !== userId)) {
+				return false;
+			}
 
-		if (cancelled.length > 0) {
-			logger.info(
-				`Cancelled Stripe subscriptions for organization ${org.id} on account deletion of user ${userId}: ${cancelled.join(", ")}`,
+			// The transaction sits idle while Stripe runs: bound every call and
+			// keep the idle timeout above the worst case, so the lock and the
+			// update below never outlive a cancellation that succeeded.
+			await tx.execute(
+				sql`SELECT set_config('idle_in_transaction_session_timeout', ${String(TEARDOWN_IDLE_TIMEOUT_MS)}, true)`,
 			);
-		}
+			const cancelled = await cancelOrganizationSubscriptions(current, {
+				timeout: TEARDOWN_STRIPE_TIMEOUT_MS,
+				maxNetworkRetries: 0,
+			});
+			if (cancelled.length > 0) {
+				logger.info(
+					`Cancelled Stripe subscriptions for organization ${org.id} on account deletion of user ${userId}: ${cancelled.join(", ")}`,
+				);
+			}
 
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				...getCancelledOrganizationPlanState(now),
-			})
-			.where(eq(tables.organization.id, org.id));
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					...getCancelledOrganizationPlanState(now),
+				})
+				.where(eq(tables.organization.id, org.id));
+			return true;
+		});
+		if (!deleted) {
+			continue;
+		}
 		// Evict per org so a later Stripe failure cannot leave this one cached.
 		await invalidateOrganizationsCache([org.id]);
+		closed.push(org);
 	}
 
-	return organizations;
+	return closed;
 }

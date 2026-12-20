@@ -23,6 +23,7 @@ import {
 } from "@/hooks/usePlaygroundHistory";
 import { useUser } from "@/hooks/useUser";
 import { useAppConfig } from "@/lib/config";
+import { playgroundProjectHeaders } from "@/lib/constants";
 import {
 	chatPlanCreditErrorMessage,
 	isInsufficientCreditsError,
@@ -204,6 +205,10 @@ export default function VideoPageClient({
 	}, []);
 	const promptRef = useRef<HTMLTextAreaElement>(null);
 	const [activeItems, setActiveItems] = useState<VideoGalleryItem[]>([]);
+	const [savedPlayback, setSavedPlayback] = useState<{
+		id: string;
+		key: string;
+	}>();
 	const videoIdFromUrl = searchParams.get("id");
 	const [selectedItemId, setSelectedItemId] = useState<string | null>(
 		videoIdFromUrl,
@@ -301,16 +306,19 @@ export default function VideoPageClient({
 		];
 	}, [activeItems, dbIdByLocalId, historyData, config.apiUrl]);
 
-	const displayItems = useMemo<VideoGalleryItem[]>(() => {
+	const displayItems = useMemo(() => {
 		if (activeItems.length > 0) {
 			return activeItems;
 		}
 		if (selectedItemId) {
 			const item = galleryItems.find((i) => i.id === selectedItemId);
+			if (item && savedPlayback?.id === item.id) {
+				return [{ ...item, playbackKey: savedPlayback.key }];
+			}
 			return item ? [item] : [];
 		}
 		return [];
-	}, [activeItems, selectedItemId, galleryItems]);
+	}, [activeItems, selectedItemId, galleryItems, savedPlayback]);
 
 	const canUseFrameInputs = useMemo(
 		() =>
@@ -1065,6 +1073,7 @@ export default function VideoPageClient({
 						setDbIdByLocalId((prev) =>
 							new Map(prev).set(itemId, saved.item.id),
 						);
+						setSavedPlayback({ id: saved.item.id, key: itemId });
 						setSelectedItemId(saved.item.id);
 						const params = new URLSearchParams(window.location.search);
 						params.set("id", saved.item.id);
@@ -1095,6 +1104,7 @@ export default function VideoPageClient({
 						method: "POST",
 						headers: {
 							"Content-Type": "application/json",
+							...playgroundProjectHeaders(selectedProject?.id),
 							...(noFallback ? { "x-no-fallback": "true" } : {}),
 						},
 						body: JSON.stringify(
@@ -1248,6 +1258,7 @@ export default function VideoPageClient({
 			someModelsRequireImage,
 			selectedOrganization?.id,
 			selectedOrganization?.role,
+			selectedProject?.id,
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,
@@ -1380,6 +1391,15 @@ export default function VideoPageClient({
 	// In the Chat plan context an out-of-credits state upsells the plans inline
 	// instead of a top-up banner.
 	const showPlanUpsell = isChatPlanContext && isLowCredits;
+	// With nothing left the plans replace the results, so a run would fail out
+	// of sight and take the prompt with it. A low balance can still pay.
+	const planExhausted =
+		isChatPlanContext &&
+		!!chatPlanStatus &&
+		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const explainPlanRequired = () => {
+		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "videos"));
+	};
 
 	const handleSelectOrganization = useCallback(
 		(org: Organization | null) => {
@@ -1470,7 +1490,11 @@ export default function VideoPageClient({
 							supportedVideoDurations={supportedVideoRequestOptions.durations}
 							estimatedCostUsd={estimatedCostUsd}
 							isGenerating={isGenerating}
-							onGenerate={() => void generateVideos()}
+							onGenerate={
+								planExhausted
+									? explainPlanRequired
+									: () => void generateVideos()
+							}
 							imageInputRequired={someModelsRequireImage}
 						/>
 						<div className="p-4">

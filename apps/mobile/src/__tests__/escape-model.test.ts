@@ -18,7 +18,7 @@ jest.mock("react-native-keychain", () => ({
 beforeEach(() => jest.resetAllMocks());
 test("uses the Escape default and its own preference independently of Canvas", async () => {
 	jest.mocked(Keychain.getGenericPassword).mockResolvedValue(false);
-	expect(await loadEscapeModel()).toBe("openai/gpt-5-mini");
+	expect(await loadEscapeModel()).toBe("openai/gpt-6.1-terra");
 	jest.mocked(Keychain.setGenericPassword).mockResolvedValue({
 		service: "escape",
 		storage: Keychain.STORAGE_TYPE.AES_GCM_NO_AUTH,

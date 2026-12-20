@@ -1858,6 +1858,7 @@ export function transformStreamingToOpenai(
 		case "atlascloud":
 		case "cloudflare":
 		case "hetzner":
+		case "prime-intellect":
 		case "xiaomi":
 		case "vertex-openai":
 		case "llmgateway": {
@@ -1961,6 +1962,12 @@ export function transformStreamingToOpenai(
 				transformedData.choices[0].finish_reason = "upstream_error";
 			} else if (transformedData?.choices?.[0]?.finish_reason === "tool_use") {
 				transformedData.choices[0].finish_reason = "tool_calls";
+			} else if (
+				transformedData?.choices?.[0]?.finish_reason === "model_length"
+			) {
+				transformedData.choices[0].finish_reason = "length";
+			} else if (transformedData?.choices?.[0]?.finish_reason === "sensitive") {
+				transformedData.choices[0].finish_reason = "content_filter";
 			}
 			break;
 		}

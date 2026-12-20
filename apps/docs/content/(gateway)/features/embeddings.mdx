@@ -49,6 +49,24 @@ const response = await client.embeddings.create({
 console.log(response.data[0].embedding);
 ```
 
+## Queries and documents
+
+Some models, such as Perplexity's contextual embedding models, embed search
+queries and indexed documents differently. Pass `input_type: "query"` when
+embedding the text a user searches with; inputs default to `"document"`. Other
+models ignore the field.
+
+```json
+{
+	"model": "perplexity/pplx-embed-v2-context-0.6b",
+	"input": "how do contextual embeddings work?",
+	"input_type": "query"
+}
+```
+
+These models return quantized int8 vectors upstream; the gateway decodes them,
+so `encoding_format` works as with any other model.
+
 <Callout type="info">
 	Embedding models are billed only for input tokens. There are no output tokens
 	since embeddings are fixed-size vectors.

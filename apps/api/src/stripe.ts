@@ -29,6 +29,7 @@ import {
 import { logger } from "@llmgateway/logger";
 import {
 	DEV_PLAN_RESET_PASS_PRICES,
+	buildRefundDescription,
 	getChatPlanCreditsLimit,
 	getDevPlanCreditsLimit,
 	getDevPlanRenewalCredits,
@@ -390,7 +391,8 @@ function constructWebhookEvent(
  * org billing handlers (credit top-ups, subscriptions, invoices) — even if the
  * test webhook endpoint is configured to forward broader event types. The
  * `payment_intent.*` handlers already gate on `kind === "end_user_topup"`, and
- * `charge.refunded` is restricted to end-user top-up refunds here.
+ * `charge.refunded` and the refund update events are restricted to end-user
+ * top-up refunds here.
  */
 async function handleTestModeWebhookEvent(event: Stripe.Event): Promise<void> {
 	switch (event.type) {
@@ -415,6 +417,11 @@ async function handleTestModeWebhookEvent(event: Stripe.Event): Promise<void> {
 		}
 		case "charge.refunded":
 			await handleChargeRefunded(event, { endUserOnly: true });
+			break;
+		case "charge.refund.updated":
+		case "refund.updated":
+		case "refund.failed":
+			await handleChargeRefundUpdated(event, { endUserOnly: true });
 			break;
 		default:
 			logger.info(`Ignoring test-mode event: ${event.type}`);
@@ -494,6 +501,11 @@ stripeRoutes.openapi(webhookHandler, async (c) => {
 				break;
 			case "charge.refunded":
 				await handleChargeRefunded(event);
+				break;
+			case "charge.refund.updated":
+			case "refund.updated":
+			case "refund.failed":
+				await handleChargeRefundUpdated(event);
 				break;
 			default:
 				logger.warn(`Unhandled event type: ${event.type}`);
@@ -3020,16 +3032,21 @@ export async function handleEndUserTopUpRefunded(
 	};
 	try {
 		reversal = await db.transaction(async (tx) => {
-			// When restoring org credits for a bonus claw-back, lock the org row
-			// before the wallet to match the worker's org→wallet lock order and the
-			// top-up path above, avoiding a deadlock with a concurrent usage-debit.
-			if (bonusShare.gt(0)) {
-				await tx
-					.select({ id: tables.organization.id })
+			// When restoring org credits for a bonus claw-back or taking back
+			// margin, lock the org row before the wallet to match the worker's
+			// org→wallet lock order and the top-up path above, avoiding a deadlock
+			// with a concurrent usage-debit.
+			let marginBalance = new Decimal(0);
+			if (bonusShare.gt(0) || marginShare.gt(0)) {
+				const [lockedOrg] = await tx
+					.select({
+						endUserMarginBalance: tables.organization.endUserMarginBalance,
+					})
 					.from(tables.organization)
 					.where(eq(tables.organization.id, topUp.organizationId))
 					.for("update")
 					.limit(1);
+				marginBalance = new Decimal(lockedOrg?.endUserMarginBalance ?? 0);
 			}
 
 			const [wallet] = await tx
@@ -3074,6 +3091,11 @@ export async function handleEndUserTopUpRefunded(
 				currentBalance.minus(topupReversed),
 			);
 			const amount = topupReversed.plus(bonusReversed);
+			// The margin balance never goes below zero, so this is what is taken.
+			const marginTaken = Decimal.min(
+				marginShare,
+				Decimal.max(marginBalance, 0),
+			);
 
 			const [updated] = await tx
 				.update(tables.wallet)
@@ -3103,6 +3125,8 @@ export async function handleEndUserTopUpRefunded(
 					platformFee: platformFeeShare.toString(),
 					developerMargin: marginShare.toString(),
 					netCredited: creditedShare.toString(),
+					marginClawback: marginTaken.toString(),
+					bonusClawback: bonusReversed.toString(),
 					description: bonusReversed.gt(0)
 						? `${description} (incl. bonus claw-back)`
 						: description,
@@ -3128,10 +3152,21 @@ export async function handleEndUserTopUpRefunded(
 				await tx
 					.update(tables.organization)
 					.set({
-						endUserMarginBalance: sql`GREATEST(${tables.organization.endUserMarginBalance} - ${marginShare.toString()}::numeric, 0)`,
+						endUserMarginBalance: sql`${tables.organization.endUserMarginBalance} - ${marginTaken.toString()}::numeric`,
 					})
 					.where(eq(tables.organization.id, topUp.organizationId));
 
+				// Its credit note shows the margin the top-up accrued.
+				const [marginAccrual] = await tx
+					.select({ id: tables.transaction.id })
+					.from(tables.transaction)
+					.where(
+						and(
+							eq(tables.transaction.stripePaymentIntentId, paymentIntentId),
+							eq(tables.transaction.type, "end_user_margin_accrual"),
+						),
+					)
+					.limit(1);
 				await tx.insert(tables.transaction).values({
 					organizationId: topUp.organizationId,
 					type: "end_user_refund",
@@ -3139,6 +3174,7 @@ export async function handleEndUserTopUpRefunded(
 					creditAmount: marginShare.toString(),
 					status: "completed",
 					stripePaymentIntentId: paymentIntentId,
+					relatedTransactionId: marginAccrual?.id ?? null,
 					description: `End-user top-up refund margin claw-back (wallet ${topUp.walletId})`,
 				});
 			}
@@ -3963,15 +3999,25 @@ export async function handleChargeRefunded(
 		// retried event can arrive after later refunds, so book every refund on
 		// the charge, oldest first. Each reverses only its own share of the
 		// top-up; already-booked refunds are skipped by their Stripe refund id.
-		const activeRefunds = (
-			await listChargeRefunds(charge.id, eventMode)
-		).filter(
+		const chargeRefunds = await listChargeRefunds(charge.id, eventMode);
+		// Any delivery also settles refunds that failed after an earlier one
+		// reversed them; the undo runs once per refund.
+		for (const refund of chargeRefunds) {
+			if (refund.status === "failed" || refund.status === "canceled") {
+				await reverseFailedRefund(refund, {
+					endUserOnly: eventMode === "test",
+				});
+			}
+		}
+		const activeRefunds = chargeRefunds.filter(
 			(refund) => refund.status !== "failed" && refund.status !== "canceled",
 		);
 		if (activeRefunds.length === 0) {
-			logger.error(
-				`No refund data found for charge ${charge.id} despite charge.refunded event`,
-			);
+			if (chargeRefunds.length === 0) {
+				logger.error(
+					`No refund data found for charge ${charge.id} despite charge.refunded event`,
+				);
+			}
 			return;
 		}
 		let previouslyRefunded = new Decimal(0);
@@ -3986,6 +4032,23 @@ export async function handleChargeRefunded(
 				previouslyRefunded,
 			});
 			previouslyRefunded = previouslyRefunded.plus(amount);
+		}
+		// A refund can fail between the list read and its reversal. If its
+		// refund.failed event was handled before the reversal existed, nothing
+		// else undoes it, so check the live status once the reversals are written.
+		// A failed read throws so Stripe redelivers, and the redelivery settles
+		// it above.
+		const liveRefunds = await listChargeRefunds(charge.id, eventMode);
+		const bookedIds = new Set(activeRefunds.map((refund) => refund.id));
+		for (const current of liveRefunds) {
+			if (
+				bookedIds.has(current.id) &&
+				(current.status === "failed" || current.status === "canceled")
+			) {
+				await reverseFailedRefund(current, {
+					endUserOnly: eventMode === "test",
+				});
+			}
 		}
 		return;
 	}
@@ -4110,6 +4173,26 @@ export async function handleChargeRefunded(
 		}
 	}
 
+	if (!originalTransaction && charge.metadata?.type === "credit_topup") {
+		// Stripe only refunds a charge that succeeded, so a top-up without a
+		// completed row (none yet, an auto top-up still pending, or a declined
+		// attempt on the same PaymentIntent) has not been booked yet: a delayed or
+		// retried purchase webhook. Throw so Stripe retries this event; returning
+		// would drop the refund. Re-read in case it was booked since the lookup.
+		originalTransaction = await db.query.transaction.findFirst({
+			where: {
+				stripePaymentIntentId: { eq: payment_intent as string },
+				type: { eq: "credit_topup" },
+				status: { eq: "completed" },
+			},
+		});
+		if (!originalTransaction) {
+			throw new Error(
+				`Credit top-up for payment intent ${payment_intent} is not booked yet; retry the refund later`,
+			);
+		}
+	}
+
 	if (!originalTransaction) {
 		logger.error(
 			`Original transaction not found for payment intent: ${payment_intent}${
@@ -4134,6 +4217,13 @@ export async function handleChargeRefunded(
 	}
 
 	const refunds = await listChargeRefunds(charge.id);
+	// Any delivery also settles refunds that failed after an earlier one booked
+	// them; the reversal runs once per refund.
+	for (const refund of refunds) {
+		if (refund.status === "failed" || refund.status === "canceled") {
+			await reverseFailedRefund(refund);
+		}
+	}
 	// Failed and canceled refunds returned no money.
 	const activeRefunds = refunds.filter(
 		(refund) => refund.status !== "failed" && refund.status !== "canceled",
@@ -4152,7 +4242,8 @@ export async function handleChargeRefunded(
 	const legacyRefund = await db.query.transaction.findFirst({
 		where: {
 			stripePaymentIntentId: { eq: payment_intent as string },
-			type: { eq: "credit_refund" },
+			// Backfills may have reclassified these as subscription_refund.
+			type: { in: ["credit_refund", "subscription_refund"] },
 			stripeRefundId: { isNull: true },
 		},
 		orderBy: { createdAt: "desc" },
@@ -4172,12 +4263,16 @@ export async function handleChargeRefunded(
 	);
 
 	// Only credit_topup purchases add to organization.credits, so only those
-	// refunds should deduct credits back. Dev plan, chat plan, and subscription
-	// refunds are recorded for revenue reporting only — those plans use virtual
+	// refunds should deduct credits back and be recorded as credit_refund. Dev
+	// plan, chat plan, and legacy subscription refunds are recorded as
+	// subscription_refund for revenue reporting only — those plans use virtual
 	// plan credits, and the subscription cancel/end webhooks handle the plan
 	// state changes separately.
 	const isCreditTopup = originalTransaction.type === "credit_topup";
 	const isEnterpriseFee = originalTransaction.type === "enterprise_license_fee";
+	// Enterprise license fees are not plans; their refunds stay credit_refund.
+	const refundType =
+		isCreditTopup || isEnterpriseFee ? "credit_refund" : "subscription_refund";
 
 	// A delayed or retried event can arrive after later refunds on the same
 	// charge, so book every refund not yet recorded, oldest first, not only the
@@ -4213,7 +4308,7 @@ export async function handleChargeRefunded(
 				.insert(tables.transaction)
 				.values({
 					organizationId: originalTransaction.organizationId,
-					type: "credit_refund",
+					type: refundType,
 					amount: refundAmount.toString(),
 					creditAmount: creditRefundAmount.neg().toString(),
 					currency: originalTransaction.currency,
@@ -4222,7 +4317,14 @@ export async function handleChargeRefunded(
 					stripeRefundId: refund.id,
 					relatedTransactionId: originalTransaction.id,
 					refundReason: refund.reason ?? null,
-					description: `${isEnterpriseFee ? "Enterprise license fee refund" : "Credit refund"}: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`,
+					// Named after the refunded purchase; enterprise fees keep their own
+					// wording, which also carries a non-USD currency.
+					description: isEnterpriseFee
+						? `Enterprise license fee refund: ${originalTransaction.currency === "USD" ? `$${refundAmount.toFixed(2)}` : `${refundAmount.toString()} ${originalTransaction.currency}`} (${refundRatio.times(100).toFixed(1)}% of original purchase)`
+						: buildRefundDescription(
+								refundAmount.toString(),
+								originalTransaction,
+							),
 				})
 				.onConflictDoNothing({
 					target: tables.transaction.stripeRefundId,
@@ -4251,14 +4353,20 @@ export async function handleChargeRefunded(
 			// The referrer earned 1% on usage this payment funded; a refund means
 			// that usage was never paid for, so take the matching earnings back. An
 			// enterprise license fee funds no usage, so there is nothing to take.
+			// Its amount is stored on the refund row so a refund that fails later
+			// can give it back.
 			if (!isEnterpriseFee) {
-				const referrerId = await clawBackReferralEarnings(
+				const clawback = await clawBackReferralEarnings(
 					originalTransaction.organizationId,
 					refundAmount.toNumber(),
 					tx,
 				);
-				if (referrerId) {
-					changedOrgIds.push(referrerId);
+				if (clawback) {
+					await tx
+						.update(tables.transaction)
+						.set({ referralClawback: clawback.amount.toString() })
+						.where(eq(tables.transaction.id, inserted.id));
+					changedOrgIds.push(clawback.referrerId);
 				}
 			}
 
@@ -4281,20 +4389,55 @@ export async function handleChargeRefunded(
 		});
 	}
 
+	// A refund can fail between the list read above and the insert. If its
+	// refund.failed event was handled before the row existed, nothing else
+	// reverses it, so check the live status once the rows are committed. The
+	// rows are already booked, so a failed read only logs: the side effects
+	// below must still run, and they would be skipped on a redelivery.
+	let liveRefunds: Stripe.Refund[] | undefined;
+	if (booked.length > 0) {
+		try {
+			liveRefunds = await listChargeRefunds(charge.id);
+		} catch (error) {
+			logger.error(
+				`Could not re-check refunds on charge ${charge.id} after booking them`,
+				error as Error,
+			);
+		}
+	}
+	const isTerminal = (refund: Stripe.Refund) =>
+		refund.status === "failed" || refund.status === "canceled";
+	if (liveRefunds) {
+		const live = new Map(liveRefunds.map((r) => [r.id, r]));
+		for (let i = booked.length - 1; i >= 0; i--) {
+			const current = live.get(booked[i].refund.id);
+			if (current && isTerminal(current)) {
+				await reverseFailedRefund(current);
+				booked.splice(i, 1);
+			}
+		}
+	}
+
 	if (booked.length === 0) {
 		return;
 	}
 
 	// Full-refund side effects run once: in the delivery that booked the newest
 	// refund, judged by the refunds on the charge now rather than the event's
-	// possibly stale snapshot.
-	const refundedMinorUnits = activeRefunds.reduce(
-		(sum, refund) => sum + refund.amount,
-		0,
-	);
+	// possibly stale snapshot. The event's `refunded` flag can count a refund
+	// that failed since, so once any refund on the charge failed, only the
+	// refunds still standing decide.
+	const currentRefunds = liveRefunds ?? refunds;
+	const refundedMinorUnits = currentRefunds
+		.filter((refund) => !isTerminal(refund))
+		.reduce((sum, refund) => sum + refund.amount, 0);
+	const anyRefundFailed =
+		refunds.some(isTerminal) || currentRefunds.some(isTerminal);
 	const fullyRefunded =
 		booked.some(({ refund }) => refund.id === newestRefund.id) &&
-		(charge.refunded || refundedMinorUnits >= charge.amount_captured);
+		(anyRefundFailed
+			? refundedMinorUnits >= charge.amount_captured
+			: charge.refunded || refundedMinorUnits >= charge.amount_captured);
 
 	// A full refund of a Reset Pass claws back one unredeemed pass from the
 	// tier-bound inventory the purchase granted, clamped at zero when the pass
@@ -4446,6 +4589,320 @@ export async function handleChargeRefunded(
 					: ""),
 		);
 	}
+}
+
+/**
+ * `charge.refunded` books a refund as soon as Stripe accepts it, but a refund
+ * can still fail or be canceled later. Then no money went back, so mark the
+ * booked refund failed and return the credits it took. Stripe sends
+ * `charge.refund.updated`, `refund.updated` and `refund.failed` for the same
+ * change; the guarded update makes the repeats no-ops.
+ */
+export async function handleChargeRefundUpdated(
+	event:
+		| Stripe.ChargeRefundUpdatedEvent
+		| Stripe.RefundUpdatedEvent
+		| Stripe.RefundFailedEvent,
+	options: { endUserOnly?: boolean } = {},
+) {
+	const refund = event.data.object;
+	if (refund.status !== "failed" && refund.status !== "canceled") {
+		return;
+	}
+	await reverseFailedRefund(refund, options);
+}
+
+/**
+ * Undo an end-user wallet reversal whose refund failed: credit the wallet back,
+ * re-book the top-up revenue, return the margin and move the bonus back, each
+ * by the exact amount the reversal recorded. Runs once per refund: an
+ * `adjustment` row with the refund id is written under the wallet lock.
+ */
+async function undoWalletReversal(
+	reversal: typeof tables.walletLedger.$inferSelect,
+	refund: Stripe.Refund,
+) {
+	const details = {
+		refundId: refund.id,
+		refundStatus: refund.status,
+		failureReason: refund.failure_reason,
+		walletId: reversal.walletId,
+		reversalId: reversal.id,
+		organizationId: reversal.organizationId,
+	};
+	// The dispute decides where the money goes; leave it for a person.
+	if (refund.failure_reason === "charge_for_pending_refund_disputed") {
+		logger.error(
+			"Wallet refund failed because the charge is disputed; left booked, settle it against the dispute outcome",
+			details,
+		);
+		return;
+	}
+	// Reversals written before the clawback amounts were stored can't be
+	// undone exactly.
+	if (reversal.marginClawback === null || reversal.bonusClawback === null) {
+		logger.error(
+			"Wallet refund failed in Stripe; its reversal predates stored clawback amounts, adjust the wallet manually",
+			details,
+		);
+		return;
+	}
+
+	const walletCredit = new Decimal(reversal.amount).neg();
+	const marginShare = new Decimal(reversal.developerMargin ?? 0);
+	const marginTaken = new Decimal(reversal.marginClawback);
+	const bonusTaken = new Decimal(reversal.bonusClawback);
+	const paymentIntentId = reversal.stripePaymentIntentId;
+
+	const undone = await db.transaction(async (tx) => {
+		// Org before wallet, the same lock order as the refund and usage paths.
+		await tx
+			.select({ id: tables.organization.id })
+			.from(tables.organization)
+			.where(eq(tables.organization.id, reversal.organizationId))
+			.for("update")
+			.limit(1);
+		const [wallet] = await tx
+			.select()
+			.from(tables.wallet)
+			.where(eq(tables.wallet.id, reversal.walletId))
+			.for("update")
+			.limit(1);
+		if (!wallet) {
+			return false;
+		}
+		const [alreadyUndone] = await tx
+			.select({ id: tables.walletLedger.id })
+			.from(tables.walletLedger)
+			.where(
+				and(
+					eq(tables.walletLedger.stripeRefundId, refund.id),
+					eq(tables.walletLedger.type, "adjustment"),
+				),
+			)
+			.limit(1);
+		if (alreadyUndone) {
+			return false;
+		}
+
+		const [updated] = await tx
+			.update(tables.wallet)
+			.set({
+				balance: sql`${tables.wallet.balance} + ${walletCredit.toString()}::numeric`,
+			})
+			.where(eq(tables.wallet.id, reversal.walletId))
+			.returning();
+		await tx.insert(tables.walletLedger).values({
+			walletId: reversal.walletId,
+			endCustomerId: reversal.endCustomerId,
+			organizationId: reversal.organizationId,
+			type: "adjustment",
+			amount: walletCredit.toString(),
+			balanceAfter: updated.balance,
+			stripePaymentIntentId: paymentIntentId,
+			stripeRefundId: refund.id,
+			description: "End-user top-up refund failed; reversal undone",
+		});
+
+		// Mark the revenue, margin and bonus rows the refund wrote failed, so no
+		// total counts them and no gross figure gains a second top-up. They were
+		// written in the reversal's own database transaction, so they share its
+		// created_at (now() is the transaction start time); the top-up itself
+		// was written in another one.
+		if (paymentIntentId) {
+			await tx
+				.update(tables.transaction)
+				.set({ status: "failed" })
+				.where(
+					and(
+						eq(tables.transaction.organizationId, reversal.organizationId),
+						eq(tables.transaction.stripePaymentIntentId, paymentIntentId),
+						inArray(tables.transaction.type, [
+							"end_user_topup",
+							"end_user_refund",
+							"end_user_bonus",
+						]),
+						eq(tables.transaction.status, "completed"),
+						sql`${tables.transaction.createdAt} = (SELECT created_at FROM ${tables.walletLedger} WHERE id = ${reversal.id})`,
+					),
+				);
+		}
+		if (marginShare.gt(0)) {
+			await tx
+				.update(tables.organization)
+				.set({
+					endUserMarginBalance: sql`${tables.organization.endUserMarginBalance} + ${marginTaken.toString()}::numeric`,
+				})
+				.where(eq(tables.organization.id, reversal.organizationId));
+		}
+		if (bonusTaken.gt(0)) {
+			await tx
+				.update(tables.organization)
+				.set({
+					credits: sql`${tables.organization.credits} - ${bonusTaken.toString()}::numeric`,
+				})
+				.where(eq(tables.organization.id, reversal.organizationId));
+		}
+		return true;
+	});
+	if (!undone) {
+		return;
+	}
+	if (bonusTaken.gt(0)) {
+		void publishCreditChanges([reversal.organizationId]);
+	}
+	// Another refund of the same top-up may have been clamped to the balance
+	// this one left; its reversal is not recomputed, so flag it.
+	const otherReversal = paymentIntentId
+		? await db.query.walletLedger.findFirst({
+				where: {
+					stripePaymentIntentId: { eq: paymentIntentId },
+					type: { eq: "reversal" },
+					id: { ne: reversal.id },
+				},
+				columns: { id: true },
+			})
+		: undefined;
+	if (otherReversal) {
+		logger.error(
+			"Wallet refund undone next to another refund of the same top-up; check that refund's reversal against the wallet",
+			{ ...details, otherReversalId: otherReversal.id },
+		);
+	}
+	logger.warn("Wallet refund failed in Stripe; reversal undone", {
+		...details,
+		walletCredit: walletCredit.toString(),
+		marginRestored: marginTaken.toString(),
+		bonusReturned: bonusTaken.toString(),
+	});
+}
+
+async function reverseFailedRefund(
+	refund: Stripe.Refund,
+	options: { endUserOnly?: boolean } = {},
+) {
+	const walletReversal = await db.query.walletLedger.findFirst({
+		where: { stripeRefundId: { eq: refund.id }, type: { eq: "reversal" } },
+	});
+	if (walletReversal) {
+		const wallet = await db.query.wallet.findFirst({
+			where: { id: { eq: walletReversal.walletId } },
+			columns: { mode: true },
+		});
+		// Sandbox refunds may only touch sandbox wallets, and live ones live.
+		if (wallet?.mode === (options.endUserOnly ? "test" : "live")) {
+			await undoWalletReversal(walletReversal, refund);
+		}
+		return;
+	}
+	// Sandbox events only ever touch end-user wallets.
+	if (options.endUserOnly) {
+		return;
+	}
+
+	const booked = await db.query.transaction.findFirst({
+		where: {
+			stripeRefundId: { eq: refund.id },
+			status: { eq: "completed" },
+		},
+	});
+	if (!booked) {
+		return;
+	}
+
+	// A dispute on the charge fails the pending refund, and the dispute then
+	// decides whether the cardholder gets the money back. Leave the refund
+	// booked for a person to settle against the dispute outcome.
+	if (refund.failure_reason === "charge_for_pending_refund_disputed") {
+		logger.error(
+			"Refund failed because the charge is disputed; left booked, settle it against the dispute outcome",
+			{
+				refundId: refund.id,
+				transactionId: booked.id,
+				organizationId: booked.organizationId,
+			},
+		);
+		return;
+	}
+
+	// creditAmount on a refund row is negative: the credits it deducted.
+	const restoredCredits = new Decimal(booked.creditAmount ?? 0).neg();
+	const referralClawback = new Decimal(booked.referralClawback ?? 0);
+	const changedOrgIds = await db.transaction(async (tx) => {
+		const [updated] = await tx
+			.update(tables.transaction)
+			.set({ status: "failed" })
+			.where(
+				and(
+					eq(tables.transaction.id, booked.id),
+					eq(tables.transaction.status, "completed"),
+				),
+			)
+			.returning({ id: tables.transaction.id });
+		if (!updated) {
+			return undefined;
+		}
+		const changed: string[] = [];
+		if (restoredCredits.gt(0)) {
+			await tx
+				.update(tables.organization)
+				.set({
+					credits: sql`${tables.organization.credits} + ${restoredCredits.toString()}::numeric`,
+				})
+				.where(eq(tables.organization.id, booked.organizationId));
+			changed.push(booked.organizationId);
+		}
+		// Give the referrer back exactly the earnings the refund took.
+		if (referralClawback.gt(0)) {
+			const referral = await tx.query.referral.findFirst({
+				where: { referredOrganizationId: { eq: booked.organizationId } },
+			});
+			if (referral) {
+				await tx
+					.update(tables.organization)
+					.set({
+						credits: sql`${tables.organization.credits} + ${referralClawback.toString()}::numeric`,
+						referralEarnings: sql`${tables.organization.referralEarnings} + ${referralClawback.toString()}::numeric`,
+					})
+					.where(eq(tables.organization.id, referral.referrerOrganizationId));
+				changed.push(referral.referrerOrganizationId);
+			}
+		}
+		return changed;
+	});
+	if (!changedOrgIds) {
+		return;
+	}
+	void publishCreditChanges(changedOrgIds);
+
+	const details = {
+		refundId: refund.id,
+		refundStatus: refund.status,
+		failureReason: refund.failure_reason,
+		transactionId: booked.id,
+		organizationId: booked.organizationId,
+		restoredCredits: restoredCredits.toString(),
+		restoredReferralEarnings: referralClawback.toString(),
+	};
+	const original = booked.relatedTransactionId
+		? await db.query.transaction.findFirst({
+				where: { id: { eq: booked.relatedTransactionId } },
+				columns: { type: true },
+			})
+		: undefined;
+	// A full plan or Reset Pass refund already cancelled the subscription or
+	// clawed back the pass, and nothing undoes that automatically.
+	if (original && original.type !== "credit_topup") {
+		logger.error(
+			"Plan refund failed in Stripe after its side effects ran; check the subscription or Reset Pass and settle with the customer",
+			{ ...details, originalType: original.type },
+		);
+		return;
+	}
+	logger.warn(
+		"Refund failed in Stripe; marked failed and credits restored",
+		details,
+	);
 }
 
 async function handleSetupIntentSucceeded(
@@ -5244,22 +5701,35 @@ export async function handleInvoicePaymentSucceeded(event: {
 					stripeInvoiceId: invoice.id,
 					description: `Lounge ${organization.chatPlan?.toUpperCase()} membership renewed`,
 				})
+				.onConflictDoNothing({
+					target: tables.transaction.stripeInvoiceId,
+					where: sql`${tables.transaction.stripeInvoiceId} IS NOT NULL`,
+				})
 				.returning();
 
-			await tx
-				.update(tables.organization)
-				.set({
-					chatPlanCreditsLimit: creditsLimit.toString(),
-					chatPlanCreditsUsed: "0",
-					chatPlanBillingCycleStart: new Date(),
-					chatPlanExpiresAt: renewedPeriodEnd ?? undefined,
-					chatPlanCancelled: false,
-					subscriptionPaymentStatus: "current",
-				})
-				.where(eq(tables.organization.id, organizationId));
+			if (created) {
+				await tx
+					.update(tables.organization)
+					.set({
+						chatPlanCreditsLimit: creditsLimit.toString(),
+						chatPlanCreditsUsed: "0",
+						chatPlanBillingCycleStart: new Date(),
+						chatPlanExpiresAt: renewedPeriodEnd ?? undefined,
+						chatPlanCancelled: false,
+						subscriptionPaymentStatus: "current",
+					})
+					.where(eq(tables.organization.id, organizationId));
+			}
 
 			return created;
 		});
+
+		if (!renewalTransaction) {
+			logger.info(
+				`Skipping chat plan renewal for invoice ${invoice.id}: a concurrent delivery already recorded it`,
+			);
+			return;
+		}
 
 		void publishCreditChanges([organizationId]);
 		logger.info(
@@ -5380,8 +5850,12 @@ export async function handleInvoicePaymentSucceeded(event: {
 		// Record the renewal and apply it in one transaction. The invoice-id marker
 		// makes `handleInvoicePaymentSucceeded` return early on a Stripe retry, so
 		// committing the marker without the state update would strand the org
-		// `past_due` with a stale expiry, permanently — the
+		// `past_due` with a stale expiry and un-reset credits, permanently — the
 		// `subscription.updated` recovery that used to unstick it is gone.
+		// onConflictDoNothing on the unique stripeInvoiceId index makes the pair
+		// idempotent when Stripe's duplicate `invoice.paid` /
+		// `invoice.payment_succeeded` deliveries race past that early-return guard:
+		// only the insert winner applies the reset.
 		const renewal = await db.transaction(async (tx) => {
 			// The carry-over comes from the row as it is now, locked until the
 			// reset below: usage settled after the event's org snapshot, or between
@@ -5414,37 +5888,56 @@ export async function handleInvoicePaymentSucceeded(event: {
 					stripeInvoiceId: invoice.id,
 					description: `Dev Plan ${effectiveTier.toUpperCase()} renewed`,
 				})
+				.onConflictDoNothing({
+					target: tables.transaction.stripeInvoiceId,
+					where: sql`${tables.transaction.stripeInvoiceId} IS NOT NULL`,
+				})
 				.returning();
 
-			// Reset credits used and update billing cycle start. The limit becomes
-			// the tier's full allotment plus the capped carry-over, recomputed here
-			// from what the ended cycle left, so an earlier carry-over or upgrade
-			// rollover never outlives this renewal on its own. Persist the
-			// effective tier; a pending change is cleared when this renewal applied
-			// it, and kept when the invoice billed the old tier (it applies at the
-			// next renewal instead).
-			await tx
-				.update(tables.organization)
-				.set({
-					devPlan: effectiveTier,
-					devPlanPendingTier: remainingPendingTier,
-					devPlanCreditsLimit: creditsLimit.toString(),
-					devPlanCreditsUsed: "0",
-					devPlanPremiumCreditsUsed: "0",
-					devPlanPremiumWeekStart: new Date(),
-					devPlanDailyCreditsUsed: "0",
-					devPlanDayStart: null,
-					devPlanIncludedResetPassesUsed: 0,
-					devPlanBillingCycleStart: new Date(),
-					devPlanExpiresAt: renewedPeriodEnd ?? undefined,
-					devPlanCancelled: false,
-					subscriptionPaymentStatus: "current",
-				})
-				.where(eq(tables.organization.id, organizationId));
+			if (created) {
+				// Reset credits used and update billing cycle start. The limit
+				// becomes the tier's full allotment plus the capped carry-over,
+				// recomputed here from what the ended cycle left, so an earlier
+				// carry-over or upgrade rollover never outlives this renewal on its
+				// own. Persist the effective tier; a pending change is cleared when
+				// this renewal applied it, and kept when the invoice billed the old
+				// tier (it applies at the next renewal instead).
+				await tx
+					.update(tables.organization)
+					.set({
+						devPlan: effectiveTier,
+						devPlanPendingTier: remainingPendingTier,
+						devPlanCreditsLimit: creditsLimit.toString(),
+						devPlanCreditsUsed: "0",
+						devPlanPremiumCreditsUsed: "0",
+						devPlanPremiumWeekStart: new Date(),
+						devPlanDailyCreditsUsed: "0",
+						devPlanDayStart: null,
+						devPlanIncludedResetPassesUsed: 0,
+						devPlanBillingCycleStart: new Date(),
+						devPlanExpiresAt: renewedPeriodEnd ?? undefined,
+						devPlanCancelled: false,
+						subscriptionPaymentStatus: "current",
+					})
+					.where(eq(tables.organization.id, organizationId));
+			}
 
 			return { transaction: created, creditsLimit, rolloverCredits };
 		});
-		const { creditsLimit, rolloverCredits } = renewal;
+		const {
+			transaction: renewalTransaction,
+			creditsLimit,
+			rolloverCredits,
+		} = renewal;
+
+		// Row already existed (concurrent/duplicate event won the insert): the
+		// winning path reconciled state and emailed, so bail out here.
+		if (!renewalTransaction) {
+			logger.info(
+				`Skipping dev plan renewal for invoice ${invoice.id}: a concurrent delivery already recorded it`,
+			);
+			return;
+		}
 
 		logger.info(
 			`Dev plan ${effectiveTier} renewed for organization ${organizationId}, credits reset to 0/${creditsLimit} (${rolloverCredits} carried over)`,
@@ -5454,7 +5947,7 @@ export async function handleInvoicePaymentSucceeded(event: {
 			const billingDetails = await resolveDevPassBillingDetails(organization);
 			await generateAndEmailInvoice({
 				organizationId: organization.id,
-				invoiceNumber: renewal.transaction.id,
+				invoiceNumber: renewalTransaction.id,
 				invoiceDate: new Date(),
 				organizationName: organization.name,
 				...billingDetails,

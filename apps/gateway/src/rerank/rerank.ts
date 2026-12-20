@@ -1,4 +1,5 @@
 import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
 import { buildRoutingAttempt } from "@/chat/tools/build-routing-attempt.js";
@@ -78,7 +79,12 @@ import {
 	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
-import { models as modelDefinitions, type Provider } from "@llmgateway/models";
+import {
+	expandProviderRegions,
+	getProviderDefinition,
+	models as modelDefinitions,
+	type Provider,
+} from "@llmgateway/models";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -189,9 +195,23 @@ function findRerankMapping(modelId: string): {
 			if (requestedProvider && candidate.providerId !== requestedProvider) {
 				continue;
 			}
+			let deployment: ProviderModelMapping | undefined;
 			if (model.id === modelKey) {
+				// A regional mapping's root is an aggregate, not a deployment: serve
+				// its first region (e.g. a Bedrock model offered in one region only).
+				deployment =
+					candidate.regions?.length && !candidate.routableRoot
+						? expandProviderRegions(candidate)[1]
+						: candidate;
+			} else if (modelKey.startsWith(`${model.id}:`) && candidate.regions) {
+				const region = modelKey.slice(model.id.length + 1);
+				deployment = expandProviderRegions(candidate).find(
+					(regional) => regional.region === region,
+				);
+			}
+			if (deployment) {
 				return {
-					mapping: candidate,
+					mapping: deployment,
 					modelDef: model,
 					modelDefId: model.id,
 					explicitProvider: requestedProvider !== undefined,
@@ -200,6 +220,34 @@ function findRerankMapping(modelId: string): {
 		}
 	}
 	return null;
+}
+
+const SEARCH_UNIT_DOCUMENT_CHUNKS = 100;
+const SEARCH_UNIT_CHUNK_TOKENS = 512;
+
+/**
+ * Search units a rerank request bills under per-query pricing: one per 100
+ * document chunks, where a document longer than 512 tokens together with the
+ * query counts as several chunks. Tokens are estimated at four characters each.
+ */
+export function countRerankSearchUnits(
+	query: string,
+	documents: string[],
+): number {
+	const queryChars = query.length;
+	const chunks = documents.reduce(
+		(sum, document) =>
+			sum +
+			Math.max(
+				1,
+				Math.ceil(
+					Math.ceil((queryChars + document.length) / 4) /
+						SEARCH_UNIT_CHUNK_TOKENS,
+				),
+			),
+		0,
+	);
+	return Math.max(1, Math.ceil(chunks / SEARCH_UNIT_DOCUMENT_CHUNKS));
 }
 
 async function assertCreditsAvailableForRerank(
@@ -483,6 +531,12 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 	});
 
 	const isDeepInfra = providerId === "deepinfra";
+	const isBedrock = providerId === "aws-bedrock";
+	const regionBaseUrl = rerankMapping.region
+		? getProviderDefinition(providerId)?.regionConfig?.endpointMap[
+				rerankMapping.region
+			]
+		: undefined;
 
 	interface RerankAttempt {
 		providerKey: InferSelectModel<typeof tables.providerKey> | undefined;
@@ -610,6 +664,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					{ providerKey: providerKeyInner, managedKey: managedKeyInner },
 					{ configIndex, variant: envVariant },
 				) ??
+				regionBaseUrl ??
 				getProviderDefaultBaseUrl(providerId),
 		);
 		if (!resolvedBaseUrl) {
@@ -633,6 +688,15 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 				queries: [query],
 				documents,
 			};
+		} else if (isBedrock) {
+			// Bedrock InvokeModel takes only query, documents and top_n; any other
+			// key is a 400. The gateway attaches the documents to the results.
+			upstreamUrl = `${resolvedBaseUrl}/model/${upstreamModel}/invoke`;
+			requestBody = {
+				query,
+				documents,
+				...(top_n !== undefined ? { top_n } : {}),
+			};
 		} else {
 			// Generic provider: assume a Cohere-compatible rerank endpoint
 			upstreamUrl = `${resolvedBaseUrl}/v1/rerank`;
@@ -644,11 +708,13 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			};
 		}
 
-		if (return_documents !== undefined) {
-			requestBody.return_documents = return_documents;
-		}
-		if (max_chunks_per_doc !== undefined) {
-			requestBody.max_chunks_per_doc = max_chunks_per_doc;
+		if (!isBedrock) {
+			if (return_documents !== undefined) {
+				requestBody.return_documents = return_documents;
+			}
+			if (max_chunks_per_doc !== undefined) {
+				requestBody.max_chunks_per_doc = max_chunks_per_doc;
+			}
 		}
 
 		return {
@@ -1156,6 +1222,18 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 						},
 					);
 				}
+				if (
+					isBedrock &&
+					return_documents &&
+					Array.isArray(normalizedResponse.results)
+				) {
+					normalizedResponse.results = normalizedResponse.results.map(
+						(item: Record<string, unknown>) =>
+							typeof item?.index === "number"
+								? { ...item, document: documents[item.index] }
+								: item,
+					);
+				}
 				// Token-billed rerankers (Cohere Rerank 5) report the billed
 				// tokens in meta.billed_units.input_tokens.
 				const meta = normalizedResponse.meta as
@@ -1171,7 +1249,14 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 			// Calculate cost from input tokens
 			const inputPrice = Number(rerankMapping.inputPrice ?? "0");
 			const inputCost = promptTokens !== null ? inputPrice * promptTokens : 0;
-			const requestCostNum = Number(rerankMapping.requestPrice ?? "0");
+			// Per-query pricing (Bedrock) charges requestPrice per search unit.
+			const searchUnits =
+				rerankMapping.requestPriceUnit === "search_unit"
+					? countRerankSearchUnits(query, documents)
+					: undefined;
+			const requestCostNum = new Decimal(rerankMapping.requestPrice ?? "0")
+				.mul(searchUnits ?? 1)
+				.toNumber();
 			const cost = inputCost + requestCostNum;
 
 			routingAttempts.push(
@@ -1226,7 +1311,7 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					imageInputCost: null,
 					imageOutputCost: null,
 					cost,
-					estimatedCost: promptTokens === null,
+					estimatedCost: promptTokens === null && searchUnits === undefined,
 					discount: null,
 					pricingTier: null,
 					dataStorageCost: calculateDataStorageCost(
@@ -1247,9 +1332,12 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 					normalizedResponse,
 					cost,
 					{ input_cost: inputCost, request_cost: requestCostNum },
-					promptTokens !== null
-						? { input_tokens: promptTokens, total_tokens: totalTokens }
-						: {},
+					{
+						...(promptTokens !== null
+							? { input_tokens: promptTokens, total_tokens: totalTokens }
+							: {}),
+						...(searchUnits !== undefined ? { search_units: searchUnits } : {}),
+					},
 				),
 			);
 		}

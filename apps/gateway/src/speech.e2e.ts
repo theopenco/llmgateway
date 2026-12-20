@@ -80,6 +80,23 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 				expect(log.hasError).toBe(false);
 				expect(Number(log.cost)).toBeCloseTo(Number(provider.requestPrice), 6);
 			}
+			if (
+				provider.providerId === "alibaba" &&
+				provider.inputCharacterPrice === undefined
+			) {
+				// Token-priced Qwen TTS bills DashScope's reported token usage.
+				const log = await waitForLogByRequestId(requestId);
+				const promptTokens = Number(log.promptTokens);
+				const completionTokens = Number(log.completionTokens);
+				expect(promptTokens).toBeGreaterThan(0);
+				expect(completionTokens).toBeGreaterThan(0);
+				expect(log.estimatedCost).toBe(false);
+				const inputCost = promptTokens * Number(provider.inputPrice);
+				const outputCost =
+					completionTokens *
+					Number(provider.outputAudioPrice ?? provider.outputPrice);
+				expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
+			}
 		},
 	);
 });
@@ -90,35 +107,48 @@ const openaiSpeechModels = speechModels.filter(
 );
 const speechCapabilityCases =
 	process.env.FULL_MODE === "true"
-		? openaiSpeechModels.flatMap((entry) => [
-				...(entry.provider.supportedVoices ?? []).map((voice) => ({
-					...entry,
-					capability: voice,
-					params: { voice, response_format: "wav" },
-				})),
-				...["mp3", "opus", "aac", "flac", "pcm"].map((response_format) => ({
-					...entry,
-					capability: response_format,
-					params: { response_format },
-				})),
-				...[0.25, 4].map((speed) => ({
-					...entry,
-					capability: "speed " + speed,
-					params: { speed, response_format: "wav" },
-				})),
-				...(entry.provider.inputCharacterPrice === undefined
-					? [
-							{
-								...entry,
-								capability: "instructions",
-								params: {
-									instructions: "Speak cheerfully.",
-									response_format: "wav",
+		? openaiSpeechModels
+				.flatMap((entry) => [
+					...(entry.provider.supportedVoices ?? []).map((voice) => ({
+						...entry,
+						capability: voice,
+						params: { voice, response_format: "wav" },
+					})),
+					...["mp3", "opus", "aac", "flac", "pcm"].map((response_format) => ({
+						...entry,
+						capability: response_format,
+						params: { response_format },
+					})),
+					...[0.25, 4].map((speed) => ({
+						...entry,
+						capability: "speed " + speed,
+						params: { speed, response_format: "wav" },
+					})),
+					...(entry.provider.inputCharacterPrice === undefined
+						? [
+								{
+									...entry,
+									capability: "instructions",
+									params: {
+										instructions: "Speak cheerfully.",
+										response_format: "wav",
+									},
 								},
+							]
+						: []),
+				])
+				.concat(
+					speechModels
+						.filter(({ provider }) => provider.speechTextPrompt)
+						.map((entry) => ({
+							...entry,
+							capability: "instructions",
+							params: {
+								instructions: "a calm, warm female narrator",
+								response_format: "wav",
 							},
-						]
-					: []),
-			])
+						})),
+				)
 		: [];
 describe.skipIf(speechCapabilityCases.length === 0)(
 	"e2e OpenAI-compatible speech capabilities",

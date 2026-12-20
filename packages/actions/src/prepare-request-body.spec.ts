@@ -5,6 +5,7 @@ import { models } from "@llmgateway/models";
 import {
 	hashPromptCacheKey,
 	hashSessionCacheKey,
+	mapFalImageResolution,
 	prepareRequestBody,
 	RequestError,
 } from "./prepare-request-body.js";
@@ -3716,6 +3717,8 @@ describe("prepareRequestBody - Alibaba thinking", () => {
 describe("prepareRequestBody - MiniMax thinking", () => {
 	async function prepare(options: {
 		model: string;
+		messages?: Parameters<typeof prepareRequestBody>[4];
+		maxTokens?: number;
 		reasoningEffort?:
 			"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	}) {
@@ -3724,10 +3727,10 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 			options.model,
 			null,
 			options.model,
-			[{ role: "user", content: "Hello!" }],
+			options.messages ?? [{ role: "user", content: "Hello!" }],
 			false, // stream
 			undefined, // temperature
-			undefined, // max_tokens
+			options.maxTokens,
 			undefined, // top_p
 			undefined, // frequency_penalty
 			undefined, // presence_penalty
@@ -3790,17 +3793,68 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 		expect(requestBody.thinking).toBeUndefined();
 	});
 
-	test.each(["none", "minimal"] as const)(
-		"collapses %s onto the lowest declared tier on always-on effort models",
-		async (reasoningEffort) => {
-			const requestBody = await prepare({
-				model: "minimax-m3.1-flash",
-				reasoningEffort,
-			});
+	test.each([
+		["minimax-m3.1-flash", "none"],
+		["minimax-m3.1-flash", "minimal"],
+		["minimax-m4", "none"],
+		["minimax-m4", "minimal"],
+	] as const)(
+		"%s collapses %s onto the lowest declared tier on always-on effort models",
+		async (model, reasoningEffort) => {
+			const requestBody = await prepare({ model, reasoningEffort });
 			expect(requestBody.reasoning_effort).toBe("low");
 			expect(requestBody.thinking).toBeUndefined();
 		},
 	);
+	test.each(["low", "medium", "high", "xhigh", "max"] as const)(
+		"forwards M4 effort %s",
+		async (reasoningEffort) => {
+			const body = await prepare({ model: "minimax-m4", reasoningEffort });
+			expect(body.reasoning_effort).toBe(reasoningEffort);
+			expect(body.thinking).toBeUndefined();
+		},
+	);
+
+	test("keeps max_tokens and reasoning_split for M3.1 Flash", async () => {
+		const body = await prepare({ model: "minimax-m3.1-flash", maxTokens: 123 });
+		expect(body.max_tokens).toBe(123);
+		expect(body.max_completion_tokens).toBeUndefined();
+		expect(body.extra_body).toEqual({ reasoning_split: true });
+	});
+
+	test("uses M4's completion limit and keeps its adaptive default", async () => {
+		const body = await prepare({ model: "minimax-m4", maxTokens: 123 });
+		expect(body.max_completion_tokens).toBe(123);
+		expect(body.max_tokens).toBeUndefined();
+		expect(body.reasoning_effort).toBeUndefined();
+		expect(body.extra_body).toBeUndefined();
+	});
+
+	test("replays M4 tool reasoning only when it was returned", async () => {
+		const toolCall = {
+			id: "test-call",
+			type: "function" as const,
+			function: { name: "get_weather", arguments: "{}" },
+		};
+		const assistant = {
+			role: "assistant" as const,
+			content: "",
+			tool_calls: [toolCall],
+		};
+		const body = await prepare({
+			model: "minimax-m4",
+			messages: [
+				{ ...assistant, reasoning: "Check the forecast." },
+				{ ...assistant, reasoning: "Fallback", reasoning_content: "Original" },
+				assistant,
+			],
+		});
+		expect(body.messages).toEqual([
+			{ ...assistant, reasoning_content: "Check the forecast." },
+			{ ...assistant, reasoning_content: "Original" },
+			assistant,
+		]);
+	});
 });
 
 describe("prepareRequestBody - Xiaomi thinking", () => {
@@ -9775,6 +9829,71 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			expect(requestBody.max_output_tokens).toBe(32);
 		});
 	});
+
+	describe("Meta Muse on Vertex", () => {
+		const vertexMapping = models
+			.find((m) => m.id === "muse-wonder-1.0")!
+			.providers.find((p) => p.providerId === "vertex-openai")!;
+
+		async function prepareVertexMuse(reasoningEffort?: "low") {
+			return (await prepareRequestBody(
+				"openai", // transport of the openai-responses apiFormat
+				"muse-wonder-1.0",
+				"global",
+				"muse-wonder-1.0",
+				[{ role: "user", content: "Hello!" }],
+				false, // stream
+				undefined, // temperature
+				8, // max_tokens
+				undefined, // top_p
+				undefined, // frequency_penalty
+				undefined, // presence_penalty
+				undefined, // response_format
+				undefined, // tools
+				undefined, // tool_choice
+				reasoningEffort,
+				true, // supportsReasoning
+				false, // isProd
+				20, // maxImageSizeMB
+				null, // userPlan
+				undefined, // sensitive_word_check
+				undefined, // image_config
+				undefined, // effort
+				undefined, // imageGenerations
+				undefined, // webSearchTool
+				undefined, // reasoning_max_tokens
+				true, // useResponsesApi
+				undefined, // prompt_cache_key
+				undefined, // prompt_cache_retention
+				"auto", // providerCacheControlMode
+				undefined, // n
+				undefined, // service_tier
+				undefined, // verbosity
+				undefined, // prompt_cache_options
+				undefined, // session_id
+				undefined, // reasoning_context
+				undefined, // safety_identifier
+				vertexMapping,
+			)) as OpenAIResponsesRequestBody;
+		}
+
+		test("sends the bare model id and lets Muse pick its own effort", async () => {
+			const requestBody = await prepareVertexMuse();
+
+			expect(requestBody.model).toBe("muse-wonder-1.0");
+			expect(requestBody.reasoning?.effort).toBeUndefined();
+			expect(requestBody.store).toBe(false);
+			expect(requestBody.max_output_tokens).toBe(16);
+			// Vertex routes cache hits on the key, as Meta's API does.
+			expect(requestBody.prompt_cache_key).toEqual(expect.any(String));
+		});
+
+		test("forwards an explicit effort", async () => {
+			const requestBody = await prepareVertexMuse("low");
+
+			expect(requestBody.reasoning?.effort).toBe("low");
+		});
+	});
 });
 
 describe("prepareRequestBody - upstream prompt_cache_key", () => {
@@ -11405,6 +11524,7 @@ describe("prepareRequestBody - fal image generation", () => {
 		externalId: string,
 		imageConfig?: {
 			image_size?: string;
+			aspect_ratio?: string;
 			n?: number;
 			seed?: number;
 			output_format?: string;
@@ -11501,6 +11621,84 @@ describe("prepareRequestBody - fal image generation", () => {
 				},
 			),
 		).rejects.toBeInstanceOf(RequestError);
+	});
+
+	test("sends FLUX 3.1 Image a resolution tier and aspect ratio", async () => {
+		const externalId = "blackforestlabs/flux-3.1/text-to-image";
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "2K",
+				aspect_ratio: "16:9",
+				n: 1,
+				seed: 7,
+				output_format: "png",
+			}),
+		).toEqual({
+			prompt: "A lighthouse at dusk",
+			resolution: "2k",
+			aspect_ratio: "16:9",
+			output_format: "png",
+		});
+		expect(await prepareFalImageRequest("flux-3.1-image", externalId)).toEqual({
+			prompt: "A lighthouse at dusk",
+			resolution: "1k",
+		});
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "auto",
+			}),
+		).toEqual({ prompt: "A lighthouse at dusk", resolution: "1k" });
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "4096x4096",
+				output_format: "webp",
+			}),
+		).toEqual({ prompt: "A lighthouse at dusk", resolution: "4k" });
+		// The Images API derives "3840:2160" from a 3840x2160 size.
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "3840x2160",
+				aspect_ratio: "3840:2160",
+			}),
+		).toEqual({
+			prompt: "A lighthouse at dusk",
+			resolution: "2k",
+			aspect_ratio: "16:9",
+		});
+	});
+
+	test("rejects FLUX 3.1 Image sizes and ratios it does not accept", async () => {
+		const externalId = "blackforestlabs/flux-3.1/text-to-image";
+		await expect(
+			prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "8K",
+			}),
+		).rejects.toBeInstanceOf(RequestError);
+		await expect(
+			prepareFalImageRequest("flux-3.1-image", externalId, {
+				aspect_ratio: "1:4",
+			}),
+		).rejects.toBeInstanceOf(RequestError);
+		// One image per request: a larger n would be billed but not returned.
+		await expect(
+			prepareFalImageRequest("flux-3.1-image", externalId, { n: 2 }),
+		).rejects.toBeInstanceOf(RequestError);
+	});
+});
+
+describe("mapFalImageResolution", () => {
+	test.each([
+		["1k", "1K"],
+		["4K", "4K"],
+		["1024x1024", "1K"],
+		["1536x1024", "1K"],
+		["2048x2048", "2K"],
+		["3840x2160", "2K"],
+		["4096x4096", "4K"],
+		["8K", undefined],
+		["auto", undefined],
+	])("maps %s to %s", (size, tier) => {
+		expect(mapFalImageResolution(size)).toBe(tier);
 	});
 });
 
@@ -11731,6 +11929,13 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		model: string,
 		useResponsesApi = false,
 		stream = false,
+		tool: Omit<typeof strictTool, "function"> & {
+			function: Omit<typeof strictTool.function, "strict"> & {
+				strict?: boolean;
+			};
+		} = strictTool,
+		keepUnsetToolStrict = false,
+		resolvedProviderMapping?: Parameters<typeof prepareRequestBody>[36],
 	) {
 		return (await prepareRequestBody(
 			provider,
@@ -11745,7 +11950,7 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			undefined,
-			[strictTool],
+			[tool],
 			undefined,
 			undefined,
 			false,
@@ -11759,6 +11964,23 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			useResponsesApi,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			resolvedProviderMapping,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			keepUnsetToolStrict,
 		)) as unknown as Record<string, any>;
 	}
 
@@ -11784,6 +12006,52 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		expect(body.tools[0]).toMatchObject({ name: "get_weather", strict: true });
 		expect(body.tools[0]).not.toHaveProperty("allowed_callers");
 		expect(body.tools[0]).not.toHaveProperty("eager_input_streaming");
+	});
+
+	const { strict: _strict, ...unsetStrictFunction } = strictTool.function;
+	const unsetStrictTool = { ...strictTool, function: unsetStrictFunction };
+
+	test.each(["openai", "azure"] as const)(
+		"%s Responses API sends strict false when a chat tool omits it",
+		async (provider) => {
+			const body = await prepare(
+				provider,
+				"gpt-5",
+				true,
+				false,
+				unsetStrictTool,
+			);
+			expect(body.tools[0].strict).toBe(false);
+		},
+	);
+
+	test("OpenAI Responses API leaves strict unset for /v1/responses callers", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			true,
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
+	});
+
+	test("a carrier on the OpenAI Responses transport leaves strict unset", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			false,
+			{
+				providerId: "deepseek",
+				externalId: "gpt-5",
+				apiFormat: "openai-responses",
+			} as Parameters<typeof prepareRequestBody>[36],
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
 	});
 
 	test("Bedrock Converse turns eager_input_streaming into the fine-grained tool streaming beta", async () => {
@@ -12293,6 +12561,7 @@ describe("prepareRequestBody - stop and seed forwarding", () => {
 			undefined, // parallel_tool_calls
 			undefined, // webSearchFormat
 			undefined, // forwardCacheControl
+			undefined, // keepUnsetToolStrict
 			opts.stop,
 			opts.seed,
 		)) as Record<string, any>;

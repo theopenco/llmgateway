@@ -36,12 +36,28 @@ describe("getModelImageConfig", () => {
 		}
 		expect(isFalImageModel("flux-3-max")).toBe(false);
 	});
+	it("offers FLUX 3.1 Image resolution tiers and its aspect ratios", () => {
+		const config = getModelImageConfig("fal-ai/flux-3.1-image");
+		expect(isFalImageModel("fal-ai/flux-3.1-image")).toBe(false);
+		expect(config.usesPixelDimensions).toBe(false);
+		expect(config.availableSizes).toEqual(["1K", "2K", "4K"]);
+		expect(config.defaultSize).toBe("1K");
+		const mapping = models
+			.find((model) => model.id === "flux-3.1-image")
+			?.providers.find((p) => p.providerId === "fal-ai") as
+			ProviderModelMapping | undefined;
+		expect(mapping?.supportedImageResolutions).toEqual(config.availableSizes);
+		expect([...(config.supportedAspectRatios ?? [])].sort()).toEqual(
+			[...(mapping?.supportedAspectRatios ?? [])].sort(),
+		);
+	});
 	it("prices every fal size preset in the catalogue", () => {
 		const falImageModels = models.filter((model) =>
 			model.providers.some(
 				(p) =>
 					p.providerId === "fal-ai" &&
-					(p as ProviderModelMapping).imageGenerations === true,
+					(p as ProviderModelMapping).imageGenerations === true &&
+					!(p as ProviderModelMapping).supportedImageResolutions,
 			),
 		);
 		expect(falImageModels.map((model) => model.id).sort()).toEqual([

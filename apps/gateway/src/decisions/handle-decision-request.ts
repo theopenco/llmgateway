@@ -367,7 +367,10 @@ export interface NormalizedDecisionResponse {
 	/** Body returned to the client. */
 	body: Record<string, unknown>;
 	inputTokens: number | null;
+	/** Output tokens, reasoning included. */
 	outputTokens: number | null;
+	/** Reasoning tokens, part of `outputTokens`. */
+	reasoningTokens?: number | null;
 	/** Input tokens read from the prompt cache, part of `inputTokens`. */
 	cachedTokens?: number | null;
 	/** Input tokens written to the prompt cache, part of `inputTokens`. */
@@ -824,6 +827,13 @@ export async function handleDecisionRequest(
 				message: `No base URL set for provider: ${providerId}`,
 			});
 		}
+		const trimmedBaseUrl = resolvedBaseUrl.replace(/\/+$/, "");
+		// DeepInfra's base URL is its OpenAI-compatible surface (`/v1/openai`);
+		// System One is served beside it at the host root.
+		const decisionsBaseUrl =
+			providerId === "deepinfra"
+				? trimmedBaseUrl.replace(/\/v1\/openai$/, "")
+				: trimmedBaseUrl;
 
 		return {
 			providerKey: providerKeyInner,
@@ -831,7 +841,7 @@ export async function handleDecisionRequest(
 			usedToken,
 			configIndex,
 			envVarName,
-			upstreamUrl: `${resolvedBaseUrl.replace(/\/+$/, "")}${upstreamRequest.path}`,
+			upstreamUrl: `${decisionsBaseUrl}${upstreamRequest.path}`,
 			tenantBaseUrl: providerKeyInner?.baseUrl ?? airsideBaseUrl ?? null,
 			requestBody: bodyForCredential(managedKeyInner),
 		};
@@ -1414,7 +1424,7 @@ export async function handleDecisionRequest(
 					completionTokens:
 						outputTokens !== null ? outputTokens.toString() : null,
 					totalTokens: (inputTokens + (outputTokens ?? 0)).toString(),
-					reasoningTokens: null,
+					reasoningTokens: normalized.reasoningTokens?.toString() ?? null,
 					cachedTokens: cachedTokens > 0 ? cachedTokens.toString() : null,
 					hasError: false,
 					streamed: false,
@@ -1458,8 +1468,8 @@ export async function handleDecisionRequest(
 					wireFormat === "gemini"
 						? {
 								input_tokens: inputTokens,
-								output_tokens: 0,
-								total_tokens: inputTokens,
+								output_tokens: outputTokens ?? 0,
+								total_tokens: inputTokens + (outputTokens ?? 0),
 							}
 						: undefined,
 				),

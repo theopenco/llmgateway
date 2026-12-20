@@ -92,6 +92,7 @@ export const rejectionLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 			await logGatewayClientError(c, {
 				apiOrigin,
 				rawBody,
+				modelChain: requestLogContext.getStore()?.modelChain,
 				message: error.message,
 				cause:
 					"code" in error && typeof error.code === "string"

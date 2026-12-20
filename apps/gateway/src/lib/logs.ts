@@ -617,7 +617,7 @@ export async function insertLog(
 		recordUnpublishedHopLog(queued);
 		throw error;
 	}
-	markRequestLogged();
+	markRequestLogged(queued.id);
 	// Published, so the worker bills it: a background response records its
 	// hop's billed usage from this row (see hop-log.ts).
 	recordHopLog(queued);

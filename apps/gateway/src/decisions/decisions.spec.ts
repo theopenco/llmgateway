@@ -358,15 +358,19 @@ describe("decisions", () => {
 			label: "10",
 			probability: 0.5,
 		});
+		// Output and thought tokens are counted; only input is billed.
 		expect(json.usage).toMatchObject({
 			input_tokens: 1234,
-			output_tokens: 0,
-			total_tokens: 1234,
+			output_tokens: 42,
+			total_tokens: 1276,
 			cost: 0.0001234,
 		});
 		const [log] = await waitForLogs(1);
 		expect(log.promptTokens).toBe("1234");
-		expect(log.completionTokens).toBe("0");
+		expect(log.completionTokens).toBe("42");
+		expect(log.reasoningTokens).toBe("30");
+		expect(log.totalTokens).toBe("1276");
+		expect(Number(log.outputCost)).toBe(0);
 		expect(log.estimatedCost).toBe(false);
 		expect(Number(log.cost)).toBe(json.usage.cost);
 		expect(JSON.stringify(log.messages)).not.toContain("base64");
@@ -497,6 +501,50 @@ describe("decisions", () => {
 			model: "Decision-1",
 			state: "Checkout is down for all EU customers since 09:00.",
 		});
+		expect(Number(log?.cost)).toBeCloseTo(441 * 0.042e-6, 12);
+	});
+
+	test("/v1/decisions serves Nemotron Decision on DeepInfra's System One route", async () => {
+		await seedApiKey("decisions-deepinfra");
+		// DeepInfra's base URL is its OpenAI-compatible surface; System One
+		// lives at the host root.
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-decisions-deepinfra",
+			...encryptProviderKeyForStorage(
+				"deepinfra-token",
+				"provider-key-decisions-deepinfra",
+				"org-id",
+			),
+			provider: "deepinfra",
+			organizationId: "org-id",
+			baseUrl: `${harness.mockServerUrl}/v1/openai`,
+		});
+
+		const res = await postDecision("decisions-deepinfra", {
+			model: "deepinfra/nemotron-3.5-decision-8b",
+			input: "Checkout is down for all EU customers since 09:00.",
+			questions: QUESTIONS,
+		});
+
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.model).toBe("deepinfra/nemotron-3.5-decision-8b");
+		expect(json.answers).toEqual([
+			expect.objectContaining({ type: "choice", choice: "billing" }),
+			{ type: "predicate", name: "urgency", probability: 0.01 },
+			expect.objectContaining({ type: "score", score: 2 }),
+		]);
+
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "deepinfra/nemotron-3.5-decision-8b",
+		);
+		expect(log?.hasError).toBe(false);
+		expect(log?.upstreamRequest).toMatchObject({
+			model: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+			state: "Checkout is down for all EU customers since 09:00.",
+		});
+		// Input tokens only; DeepInfra does not bill output tokens.
 		expect(Number(log?.cost)).toBeCloseTo(441 * 0.042e-6, 12);
 	});
 

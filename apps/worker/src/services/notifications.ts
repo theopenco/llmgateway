@@ -75,46 +75,18 @@ export function isNearBudget(
 	);
 }
 
-const COUNT_FIELDS = [
-	"logsCount",
-	"cachedCount",
-	"clientErrorsCount",
-	"gatewayErrorsCount",
-	"upstreamErrorsCount",
-	"retriedGatewayErrorsCount",
-	"retriedUpstreamErrorsCount",
-] as const;
-
 /**
- * Counts that reached each mapping's provider. A regionless mapping's history
- * also sums its regions' traffic, so those are subtracted; response-cache hits
- * never reached the provider and are dropped.
+ * Counts that reached each mapping's provider: response-cache hits never did,
+ * so they are dropped.
  */
 export function providerIssueCounts(
 	rows: MappingErrorCounts[],
 ): MappingErrorCounts[] {
-	const regionsOf = (row: MappingErrorCounts) =>
-		rows.filter(
-			(other) =>
-				other.region &&
-				other.modelId === row.modelId &&
-				other.providerId === row.providerId,
-		);
-	return rows.map((row) => {
-		const own = { ...row };
-		if (!row.region) {
-			for (const regional of regionsOf(row)) {
-				for (const field of COUNT_FIELDS) {
-					own[field] = Math.max(own[field] - regional[field], 0);
-				}
-			}
-		}
-		return {
-			...own,
-			logsCount: Math.max(own.logsCount - own.cachedCount, 0),
-			cachedCount: 0,
-		};
-	});
+	return rows.map((row) => ({
+		...row,
+		logsCount: Math.max(row.logsCount - row.cachedCount, 0),
+		cachedCount: 0,
+	}));
 }
 
 async function recordEvent(
@@ -163,7 +135,7 @@ export async function processNotifications(now = new Date()): Promise<void> {
 			if (!counts) {
 				counts = queryMappingErrorCounts(windowMinutes, {
 					now,
-					baseOnly: false,
+					rollUpRegions: false,
 				})
 					.then(providerIssueCounts)
 					.catch((error: unknown) => {

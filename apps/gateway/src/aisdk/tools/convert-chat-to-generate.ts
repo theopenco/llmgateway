@@ -5,9 +5,9 @@ import {
 	buildProviderMetadata,
 	buildWebSearchToolCall,
 	buildWebSearchToolResult,
-	mapFinishReason,
 	usageFromChat,
 	type ChatUsage,
+	buildFinishReason,
 } from "./shared.js";
 
 import type { SpecVersion, SpecWarning } from "@/aisdk/spec.js";
@@ -105,7 +105,7 @@ export function convertChatToGenerateResult({
 
 	return {
 		content,
-		finishReason: mapFinishReason(choice?.finish_reason),
+		finishReason: buildFinishReason(specVersion, choice?.finish_reason),
 		usage: usageFromChat(specVersion, response.usage),
 		...(providerMetadata && { providerMetadata }),
 		warnings,

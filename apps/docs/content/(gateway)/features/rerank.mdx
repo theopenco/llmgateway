@@ -103,11 +103,17 @@ const topDocuments = results.map((r) => candidates[r.index]);
 ```
 
 <Callout type="info">
-	Rerank models are billed on input tokens only — the query and every document
-	you send are scored as input. There are no output tokens, since the response
-	is a list of scores rather than generated text. Sending 100 long documents
-	costs real money, so keep the first-stage candidate set tight.
+	Most rerank models are billed on input tokens only — the query and every
+	document you send are scored as input. There are no output tokens, since the
+	response is a list of scores rather than generated text. Sending 100 long
+	documents costs real money, so keep the first-stage candidate set tight.
 </Callout>
+
+Some rerank models are billed per **search unit** instead (`request_unit:
+"search_unit"` in the model's pricing): one query against up to 100 document
+chunks, where a document that together with the query exceeds 512 tokens counts
+as several chunks. A request with 150 short documents costs two search units.
+The response's `usage.search_units` reports the count billed.
 
 <Callout type="warn">
 	Rerank models only work on `/v1/rerank`. Requesting one on

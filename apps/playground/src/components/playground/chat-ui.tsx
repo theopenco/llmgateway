@@ -485,6 +485,14 @@ function MessageMetadataPopover({
 		["Output tokens", formatTokenCount(usage?.outputTokens)],
 		["Used model", metadata.usedModel ?? "-"],
 	] as const;
+	// Which model answered and what it cost, readable without opening the
+	// popover.
+	const summary = [
+		metadata.usedModel?.split("/").pop(),
+		usage?.totalCost === undefined ? undefined : formatCost(usage.totalCost),
+	]
+		.filter(Boolean)
+		.join(" · ");
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
@@ -492,13 +500,22 @@ function MessageMetadataPopover({
 				<TooltipTrigger asChild>
 					<PopoverTrigger asChild>
 						<Button
-							aria-label="Show response metadata"
-							className="relative size-9 p-1.5 text-muted-foreground hover:text-foreground"
+							aria-label={
+								summary
+									? `Show response metadata: ${summary}`
+									: "Show response metadata"
+							}
+							className="relative h-9 min-w-9 gap-1.5 p-1.5 text-muted-foreground hover:text-foreground"
 							size="sm"
 							type="button"
 							variant="ghost"
 						>
-							<Info className="size-3" />
+							<Info aria-hidden className="size-3" />
+							{summary ? (
+								<span className="max-w-48 truncate text-xs font-normal">
+									{summary}
+								</span>
+							) : null}
 						</Button>
 					</PopoverTrigger>
 				</TooltipTrigger>
@@ -911,7 +928,10 @@ const UserMessage = memo(
 						) : (
 							<>
 								{textParts.map((t, idx) => (
-									<div key={idx}>{t}</div>
+									// Keeps pasted code and line breaks as typed.
+									<div key={idx} className="whitespace-pre-wrap break-words">
+										{t}
+									</div>
 								))}
 							</>
 						)}
@@ -1781,10 +1801,12 @@ export const ChatUI = ({
 						<span>
 							{interrupted ? LOUNGE_STREAM_INTERRUPTED_MESSAGE : error}
 						</span>
-						{interrupted && (
+						{/* Regenerate resends through chat completions, which an OCR
+						    request never went through. */}
+						{(interrupted || !isOcr) && (
 							<button
 								type="button"
-								className="ml-auto font-medium underline"
+								className="ml-auto shrink-0 font-medium underline"
 								disabled={isBusy}
 								onClick={() => regenerate()}
 							>

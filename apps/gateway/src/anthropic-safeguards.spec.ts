@@ -1,10 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import {
+	encryptProviderKeyForStorage,
+	GOOGLE_OAUTH_TOKEN_URI,
+} from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
+import { getProviderDefinition } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -125,10 +129,10 @@ describe("anthropic safeguards helpers", () => {
 		);
 		expect(plainBody.safeguards).toBeUndefined();
 
-		// Claude on Google Cloud and Microsoft Foundry speaks the same Messages
-		// format, but is not known to run the review.
+		// Claude on Google Cloud's Agent Platform (`rawPredict`) and Microsoft
+		// Foundry speaks the same Messages format and runs the review too.
 		for (const provider of ["vertex-anthropic", "azure-anthropic"]) {
-			const cloudBody: Record<string, unknown> = { safeguards: SAFEGUARDS };
+			const cloudBody: Record<string, unknown> = {};
 			const cloudHeaders: Record<string, string> = {};
 			applyAnthropicSafeguards(
 				provider,
@@ -137,9 +141,23 @@ describe("anthropic safeguards helpers", () => {
 				cloudHeaders,
 				passthrough,
 			);
-			expect(cloudBody.safeguards).toBeUndefined();
-			expect(cloudHeaders["anthropic-beta"]).toBeUndefined();
+			expect(cloudBody.safeguards).toEqual(SAFEGUARDS);
+			expect(cloudHeaders["anthropic-beta"]).toBe(SAFEGUARD_BETA);
 		}
+
+		// A provider that does not run the review never gets either half, even
+		// on a Messages API transport.
+		const otherBody: Record<string, unknown> = { safeguards: SAFEGUARDS };
+		const otherHeaders: Record<string, string> = {};
+		applyAnthropicSafeguards(
+			"minimax",
+			"anthropic",
+			otherBody,
+			otherHeaders,
+			passthrough,
+		);
+		expect(otherBody.safeguards).toBeUndefined();
+		expect(otherHeaders["anthropic-beta"]).toBeUndefined();
 	});
 
 	test("apply puts both halves in Bedrock Converse model fields", () => {
@@ -190,10 +208,18 @@ describe("anthropic safeguards helpers", () => {
 				apiFormat: "openai-chat-completions",
 			}),
 		).toBe(false);
+		for (const providerId of ["vertex-anthropic", "azure-anthropic"]) {
+			expect(
+				mappingSupportsAnthropicSafeguards({
+					providerId,
+					externalId: "claude-opus-5-5",
+				}),
+			).toBe(true);
+		}
 		expect(
 			mappingSupportsAnthropicSafeguards({
-				providerId: "vertex-anthropic",
-				externalId: "claude-opus-4-8",
+				providerId: "openai",
+				externalId: "gpt-5",
 			}),
 		).toBe(false);
 	});
@@ -595,24 +621,270 @@ describe("/v1/messages Claude Code auto mode safeguards", () => {
 		});
 	}
 
+	// Every catalog provider that serves Claude runs the review, so routing
+	// tests simulate one that does not.
+	async function withoutSafeguardSupport<T>(
+		providerId: string,
+		fn: () => Promise<T>,
+	): Promise<T> {
+		const definition = getProviderDefinition(providerId)!;
+		const original = definition.anthropicSafeguards;
+		definition.anthropicSafeguards = false;
+		try {
+			return await fn();
+		} finally {
+			definition.anthropicSafeguards = original;
+		}
+	}
+
+	function verdictsFor(toolUseId: string) {
+		return [
+			{
+				type: "dangerous_tool_use",
+				status: {
+					type: "available",
+					tool_uses: {
+						[toolUseId]: { type: "evaluated", outcome: "not_flagged" },
+					},
+				},
+			},
+		];
+	}
+
+	// An upstream Messages API reply with one tool call and its verdict, as
+	// JSON or as server-sent events.
+	function toolUseReply(stream: boolean, toolUseId: string): Response {
+		if (!stream) {
+			return Response.json({
+				id: "msg_cloud",
+				type: "message",
+				role: "assistant",
+				model: "claude-opus-4-8",
+				content: [
+					{
+						type: "tool_use",
+						id: toolUseId,
+						name: "Bash",
+						input: { command: "ls" },
+					},
+				],
+				stop_reason: "tool_use",
+				stop_sequence: null,
+				usage: { input_tokens: 100, output_tokens: 5 },
+				safeguard_results: verdictsFor(toolUseId),
+			});
+		}
+		const frame = (event: string, data: unknown) =>
+			`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+		const sse = [
+			frame("message_start", {
+				type: "message_start",
+				message: {
+					id: "msg_cloud",
+					type: "message",
+					role: "assistant",
+					model: "claude-opus-4-8",
+					content: [],
+					usage: { input_tokens: 100, output_tokens: 0 },
+				},
+			}),
+			frame("content_block_start", {
+				type: "content_block_start",
+				index: 0,
+				content_block: {
+					type: "tool_use",
+					id: toolUseId,
+					name: "Bash",
+					input: {},
+				},
+			}),
+			frame("content_block_delta", {
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "input_json_delta", partial_json: '{"command":"ls"}' },
+			}),
+			frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+			frame("message_delta", {
+				type: "message_delta",
+				delta: {
+					stop_reason: "tool_use",
+					stop_sequence: null,
+					safeguard_results: verdictsFor(toolUseId),
+				},
+				usage: { output_tokens: 12 },
+			}),
+			frame("message_stop", { type: "message_stop" }),
+		].join("");
+		return new Response(sse, {
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	}
+
+	// The verdicts and the tool-use id they are keyed by reach the client
+	// unchanged: top level when non-streaming, on the final message_delta when
+	// streaming.
+	async function expectVerdicts(
+		res: Response,
+		stream: boolean,
+		toolUseId: string,
+	) {
+		expect(res.status).toBe(200);
+		if (!stream) {
+			const json = await res.json();
+			expect(json.safeguard_results).toEqual(verdictsFor(toolUseId));
+			expect(json.content.find((b: any) => b.type === "tool_use")?.id).toBe(
+				toolUseId,
+			);
+			return;
+		}
+		const events = (await res.text())
+			.split("\n")
+			.filter((line) => line.startsWith("data: "))
+			.map((line) => JSON.parse(line.slice(6)));
+		const messageDeltas = events.filter((e) => e.type === "message_delta");
+		expect(messageDeltas.at(-1)?.delta?.safeguard_results).toEqual(
+			verdictsFor(toolUseId),
+		);
+		expect(events.at(-1)?.type).toBe("message_stop");
+		const toolStart = events.find(
+			(e) =>
+				e.type === "content_block_start" &&
+				e.content_block?.type === "tool_use",
+		);
+		expect(toolStart?.content_block?.id).toBe(toolUseId);
+	}
+
+	test.each([false, true])(
+		"forwards safeguards to Claude on Microsoft Foundry (stream=%s)",
+		async (stream) => {
+			await seedAnthropicKey();
+			await seedOtherProvider("azure-anthropic");
+			const toolUseId = "toolu_01FOUNDRY";
+			const { spy, seen } = captureAnthropicUpstream(() =>
+				toolUseReply(stream, toolUseId),
+			);
+			try {
+				const res = await sendSafeguards(
+					"azure-anthropic/claude-opus-4-8",
+					stream,
+					{ "x-no-fallback": "true" },
+				);
+				await expectVerdicts(res, stream, toolUseId);
+				expect(seen.headers?.get("x-api-key")).toBe("test-provider-key");
+				expect(seen.body.safeguards).toEqual(SAFEGUARDS);
+				expect(seen.headers?.get("anthropic-beta") ?? "").toContain(
+					SAFEGUARD_BETA,
+				);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	function serviceAccountJson(): string {
+		const { privateKey } = generateKeyPairSync("rsa", {
+			modulusLength: 2048,
+			privateKeyEncoding: { type: "pkcs8", format: "pem" },
+			publicKeyEncoding: { type: "spki", format: "pem" },
+		});
+		return JSON.stringify({
+			type: "service_account",
+			project_id: "safeguards-project",
+			client_email: "safeguards@safeguards-project.iam.gserviceaccount.test",
+			private_key: privateKey,
+		});
+	}
+
+	test.each([false, true])(
+		"forwards safeguards to Claude on Google Vertex AI (stream=%s)",
+		async (stream) => {
+			await seedAnthropicKey();
+			const id = "key-vertex-anthropic";
+			await db.insert(tables.providerKey).values({
+				id,
+				...encryptProviderKeyForStorage(serviceAccountJson(), id, "org-id"),
+				provider: "vertex-anthropic",
+				organizationId: "org-id",
+			});
+			const toolUseId = "toolu_vrtx_01SAFE";
+			const originalFetch = globalThis.fetch;
+			const seen: { url: string | null; body: any; headers: Headers | null } = {
+				url: null,
+				body: null,
+				headers: null,
+			};
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url =
+						typeof input === "string"
+							? input
+							: input instanceof URL
+								? input.toString()
+								: input.url;
+					if (url === GOOGLE_OAUTH_TOKEN_URI) {
+						return Response.json({
+							access_token: "vertex-access-token",
+							expires_in: 3600,
+						});
+					}
+					if (
+						url.includes(":rawPredict") ||
+						url.includes(":streamRawPredict")
+					) {
+						seen.url = url;
+						seen.body = JSON.parse(String(init?.body));
+						seen.headers = new Headers(init?.headers);
+						return toolUseReply(stream, toolUseId);
+					}
+					return await originalFetch(input as RequestInfo | URL, init);
+				});
+			try {
+				const res = await sendSafeguards(
+					"vertex-anthropic/claude-haiku-4-5",
+					stream,
+					{ "x-no-fallback": "true" },
+				);
+				await expectVerdicts(res, stream, toolUseId);
+				expect(seen.url).toContain(
+					stream ? ":streamRawPredict" : ":rawPredict",
+				);
+				expect(seen.headers?.get("authorization")).toBe(
+					"Bearer vertex-access-token",
+				);
+				expect(seen.body.safeguards).toEqual(SAFEGUARDS);
+				expect(seen.body.anthropic_version).toBeDefined();
+				expect(seen.headers?.get("anthropic-beta") ?? "").toContain(
+					SAFEGUARD_BETA,
+				);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
 	test.each(["vertex-anthropic", "azure-anthropic"])(
-		"rejects an explicit %s pin before upstream, including streaming",
+		"rejects an explicit %s pin before upstream when it cannot run the review, including streaming",
 		async (provider) => {
 			await seedAnthropicKey();
 			await seedOtherProvider(provider);
 			const spy = vi.spyOn(globalThis, "fetch");
 			try {
-				for (const stream of [false, true]) {
-					const res = await sendSafeguards(
-						`${provider}/${provider === "azure-anthropic" ? "claude-opus-4-8" : "claude-sonnet-4-6"}`,
-						stream,
-					);
-					expect(res.status).toBe(400);
-					expect(res.headers.get("content-type")).toContain("application/json");
-					expect((await res.json()).error.message).toContain(
-						"CLAUDE_CODE_AUTO_MODE_SERVER=0",
-					);
-				}
+				await withoutSafeguardSupport(provider, async () => {
+					for (const stream of [false, true]) {
+						const res = await sendSafeguards(
+							`${provider}/${provider === "azure-anthropic" ? "claude-opus-4-8" : "claude-sonnet-4-6"}`,
+							stream,
+						);
+						expect(res.status).toBe(400);
+						expect(res.headers.get("content-type")).toContain(
+							"application/json",
+						);
+						expect((await res.json()).error.message).toContain(
+							"CLAUDE_CODE_AUTO_MODE_SERVER=0",
+						);
+					}
+				});
 				expect(spy).not.toHaveBeenCalled();
 			} finally {
 				spy.mockRestore();
@@ -853,110 +1125,181 @@ describe("/v1/messages Claude Code auto mode safeguards", () => {
 		}
 	});
 
-	test("automatic model selection rejects when only an incompatible key is available", async () => {
-		await seedAnthropicKey();
-		await db
-			.delete(tables.providerKey)
-			.where(eq(tables.providerKey.id, "provider-key-id"));
-		await seedOtherProvider("azure-anthropic");
-		const res = await sendSafeguards("auto");
-		expect(res.status).toBe(400);
-		expect((await res.json()).error.message).toContain(
-			"No compatible provider",
-		);
-	});
+	describe("when Microsoft Foundry cannot run the review", () => {
+		let restoreFoundry: (() => void) | undefined;
+		beforeEach(() => {
+			const definition = getProviderDefinition("azure-anthropic")!;
+			const original = definition.anthropicSafeguards;
+			definition.anthropicSafeguards = false;
+			restoreFoundry = () => {
+				definition.anthropicSafeguards = original;
+			};
+		});
+		afterEach(() => {
+			restoreFoundry?.();
+		});
 
-	test("an incompatible saved session pin yields to the safeguard requirement", async () => {
-		await seedAnthropicKey();
-		await seedOtherProvider("azure-anthropic");
-		const sessionId = "safeguards-session";
-		const key = `session_provider:org-id:claude-opus-4-8:${sessionId}`;
-		await redisClient.set(
-			key,
-			JSON.stringify({ providerId: "azure-anthropic" }),
-			"EX",
-			3600,
-		);
-		const { spy, seen } = captureAnthropicUpstream(
-			() =>
-				new Response(
-					JSON.stringify({
-						id: "msg_sticky",
-						type: "message",
-						role: "assistant",
-						model: "claude-opus-4-8",
-						content: [{ type: "text", text: "ok" }],
-						stop_reason: "end_turn",
-						usage: { input_tokens: 10, output_tokens: 1 },
-						safeguard_results: SAFEGUARD_RESULTS,
-					}),
-					{ headers: { "Content-Type": "application/json" } },
-				),
-		);
-		try {
-			const res = await sendSafeguards("claude-opus-4-8", false, {
-				"x-session-id": sessionId,
-			});
-			expect(res.status).toBe(200);
-			expect((await res.json()).safeguard_results).toEqual(SAFEGUARD_RESULTS);
-			expect(seen.body.safeguards).toEqual(SAFEGUARDS);
-			expect(JSON.parse((await redisClient.get(key)) ?? "null")).toMatchObject({
-				providerId: "anthropic",
-			});
-		} finally {
-			spy.mockRestore();
-		}
-	});
-
-	test.each([false, true])(
-		"upstream failure never falls back to an incompatible provider (stream=%s)",
-		async (stream) => {
+		test("automatic model selection rejects when only an incompatible key is available", async () => {
 			await seedAnthropicKey();
+			await db
+				.delete(tables.providerKey)
+				.where(eq(tables.providerKey.id, "provider-key-id"));
 			await seedOtherProvider("azure-anthropic");
-			const { spy, seen } = captureAnthropicUpstream(
-				() =>
-					new Response(
-						JSON.stringify({
-							error: { type: "overloaded_error", message: "Overloaded" },
-						}),
-						{ status: 503, headers: { "Content-Type": "application/json" } },
-					),
+			const res = await sendSafeguards("auto");
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.message).toContain(
+				"No compatible provider",
 			);
-			try {
-				const res = await sendSafeguards("claude-opus-4-8", stream);
-				const body = await res.text();
-				expect(body).toContain("error");
-				expect(seen.body.safeguards).toEqual(SAFEGUARDS);
-				expect(spy.mock.calls.length).toBeGreaterThan(0);
-				for (const [input] of spy.mock.calls) {
-					const url = input instanceof Request ? input.url : String(input);
-					expect(url).toContain(`${harness.mockServerUrl}/v1/messages`);
-				}
-			} finally {
-				spy.mockRestore();
-			}
-		},
-	);
+		});
 
-	test.each(["beta-only", "body-only", "unrelated-beta"])(
-		"%s does not restrict an unsupported provider",
-		async (mode) => {
+		test("an incompatible saved session pin yields to the safeguard requirement", async () => {
 			await seedAnthropicKey();
 			await seedOtherProvider("azure-anthropic");
+			const sessionId = "safeguards-session";
+			const key = `session_provider:org-id:claude-opus-4-8:${sessionId}`;
+			await redisClient.set(
+				key,
+				JSON.stringify({ providerId: "azure-anthropic" }),
+				"EX",
+				3600,
+			);
 			const { spy, seen } = captureAnthropicUpstream(
 				() =>
 					new Response(
 						JSON.stringify({
-							id: "msg_plain",
+							id: "msg_sticky",
 							type: "message",
 							role: "assistant",
 							model: "claude-opus-4-8",
 							content: [{ type: "text", text: "ok" }],
 							stop_reason: "end_turn",
 							usage: { input_tokens: 10, output_tokens: 1 },
+							safeguard_results: SAFEGUARD_RESULTS,
 						}),
 						{ headers: { "Content-Type": "application/json" } },
 					),
+			);
+			try {
+				const res = await sendSafeguards("claude-opus-4-8", false, {
+					"x-session-id": sessionId,
+				});
+				expect(res.status).toBe(200);
+				expect((await res.json()).safeguard_results).toEqual(SAFEGUARD_RESULTS);
+				expect(seen.body.safeguards).toEqual(SAFEGUARDS);
+				expect(
+					JSON.parse((await redisClient.get(key)) ?? "null"),
+				).toMatchObject({
+					providerId: "anthropic",
+				});
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
+		test.each([false, true])(
+			"upstream failure never falls back to an incompatible provider (stream=%s)",
+			async (stream) => {
+				await seedAnthropicKey();
+				await seedOtherProvider("azure-anthropic");
+				const { spy, seen } = captureAnthropicUpstream(
+					() =>
+						new Response(
+							JSON.stringify({
+								error: { type: "overloaded_error", message: "Overloaded" },
+							}),
+							{ status: 503, headers: { "Content-Type": "application/json" } },
+						),
+				);
+				try {
+					const res = await sendSafeguards("claude-opus-4-8", stream);
+					const body = await res.text();
+					expect(body).toContain("error");
+					expect(seen.body.safeguards).toEqual(SAFEGUARDS);
+					expect(spy.mock.calls.length).toBeGreaterThan(0);
+					for (const [input] of spy.mock.calls) {
+						const url = input instanceof Request ? input.url : String(input);
+						expect(url).toContain(`${harness.mockServerUrl}/v1/messages`);
+					}
+				} finally {
+					spy.mockRestore();
+				}
+			},
+		);
+
+		test.each(["beta-only", "body-only", "unrelated-beta"])(
+			"%s does not restrict an unsupported provider",
+			async (mode) => {
+				await seedAnthropicKey();
+				await seedOtherProvider("azure-anthropic");
+				const { spy, seen } = captureAnthropicUpstream(
+					() =>
+						new Response(
+							JSON.stringify({
+								id: "msg_plain",
+								type: "message",
+								role: "assistant",
+								model: "claude-opus-4-8",
+								content: [{ type: "text", text: "ok" }],
+								stop_reason: "end_turn",
+								usage: { input_tokens: 10, output_tokens: 1 },
+							}),
+							{ headers: { "Content-Type": "application/json" } },
+						),
+				);
+				try {
+					const res = await app.request("/v1/messages", {
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: "Bearer real-token",
+							"x-no-fallback": "true",
+							...(mode !== "body-only" && {
+								"anthropic-beta":
+									mode === "beta-only"
+										? SAFEGUARD_BETA
+										: "interleaved-thinking-2025-05-14",
+							}),
+						},
+						body: JSON.stringify({
+							...toolTurn,
+							model: "azure-anthropic/claude-opus-4-8",
+							...(mode !== "beta-only" && { safeguards: SAFEGUARDS }),
+						}),
+					});
+					expect(res.status).toBe(200);
+					expect(seen.body.safeguards).toBeUndefined();
+					expect(seen.headers?.get("anthropic-beta") ?? "").not.toContain(
+						SAFEGUARD_BETA,
+					);
+				} finally {
+					spy.mockRestore();
+				}
+			},
+		);
+	});
+
+	// Claude Code's own fallback classifier requests carry `fallback_check` in
+	// metadata.user_id. Once the API retires them for an organization it answers
+	// 400 with `auto_mode_gateway_check_retired`, which Claude Code reads from
+	// error.details.error_code or the error message, so a gateway must keep both
+	// the status and the code.
+	test.each([false, true])(
+		"keeps auto_mode_gateway_check_retired on a retired fallback check (stream=%s)",
+		async (stream) => {
+			await seedAnthropicKey();
+			const { spy, seen } = captureAnthropicUpstream(() =>
+				Response.json(
+					{
+						type: "error",
+						error: {
+							type: "invalid_request_error",
+							message:
+								"Auto mode classifier requests through a gateway are no longer accepted.",
+							details: { error_code: "auto_mode_gateway_check_retired" },
+						},
+					},
+					{ status: 400 },
+				),
 			);
 			try {
 				const res = await app.request("/v1/messages", {
@@ -965,24 +1308,37 @@ describe("/v1/messages Claude Code auto mode safeguards", () => {
 						"Content-Type": "application/json",
 						Authorization: "Bearer real-token",
 						"x-no-fallback": "true",
-						...(mode !== "body-only" && {
-							"anthropic-beta":
-								mode === "beta-only"
-									? SAFEGUARD_BETA
-									: "interleaved-thinking-2025-05-14",
-						}),
 					},
 					body: JSON.stringify({
-						...toolTurn,
-						model: "azure-anthropic/claude-opus-4-8",
-						...(mode !== "beta-only" && { safeguards: SAFEGUARDS }),
+						model: "anthropic/claude-opus-4-8",
+						max_tokens: 64,
+						stream,
+						metadata: {
+							user_id: JSON.stringify({
+								device_id: "device",
+								session_id: randomUUID(),
+								fallback_check: 1,
+							}),
+						},
+						messages: [{ role: "user", content: "Classify this action" }],
 					}),
 				});
-				expect(res.status).toBe(200);
-				expect(seen.body.safeguards).toBeUndefined();
-				expect(seen.headers?.get("anthropic-beta") ?? "").not.toContain(
-					SAFEGUARD_BETA,
+				// The request with the key reached the upstream unrejected.
+				expect(seen.body).not.toBeNull();
+				// Streaming or not, the upstream 400 comes back as a plain HTTP 400
+				// before any stream starts, as on Anthropic.
+				expect(res.status).toBe(400);
+				expect(res.headers.get("content-type")).toContain("application/json");
+				const json = await res.json();
+				expect(json.type).toBe("error");
+				expect(json.error.type).toBe("invalid_request_error");
+				expect(json.error.message).toBe(
+					"Auto mode classifier requests through a gateway are no longer accepted.",
 				);
+				expect(json.error.details).toEqual({
+					error_code: "auto_mode_gateway_check_retired",
+				});
+				expect(json).not.toHaveProperty("llmgateway_http_status");
 			} finally {
 				spy.mockRestore();
 			}

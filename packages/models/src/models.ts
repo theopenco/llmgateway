@@ -27,6 +27,7 @@ import { nvidiaModels } from "./models/nvidia.js";
 import { openaiModels } from "./models/openai.js";
 import { openbmbModels } from "./models/openbmb.js";
 import { perplexityModels } from "./models/perplexity.js";
+import { primeIntellectModels } from "./models/prime-intellect.js";
 import { recraftModels } from "./models/recraft.js";
 import { reflectionModels } from "./models/reflection.js";
 import { sakanaModels } from "./models/sakana.js";
@@ -364,6 +365,8 @@ export interface ProviderModelMapping {
 	 * Price per input character in USD. Used by speech generation models that
 	 * bill on input characters rather than tokens (e.g. OpenAI `tts-1`), since
 	 * the OpenAI speech endpoint returns audio bytes without token usage.
+	 * Alibaba speech mappings without it bill DashScope's reported input and
+	 * output tokens (`inputPrice`, `outputAudioPrice` or `outputPrice`).
 	 */
 	inputCharacterPrice?: Price;
 	/**
@@ -384,6 +387,12 @@ export interface ProviderModelMapping {
 	 * message the caller adds to the conversation (e.g. xAI Grok Voice).
 	 */
 	inputTextItemPrice?: Price;
+	/**
+	 * Price per hour of standby time in USD, for realtime mappings billed on
+	 * session duration with a cheaper rate while inference is paused (OpenAI
+	 * GPT-Live). Active time bills at inputAudioHourPrice.
+	 */
+	standbyAudioHourPrice?: Price;
 	/**
 	 * Price per image output token in USD (for models with separate text/image output pricing)
 	 */
@@ -462,6 +471,12 @@ export interface ProviderModelMapping {
 	 * Price per request in USD
 	 */
 	requestPrice?: Price;
+	/**
+	 * Unit `requestPrice` is charged per. `search_unit` (rerank): one query
+	 * against up to 100 document chunks, where a document longer than 512
+	 * tokens together with the query counts as several chunks.
+	 */
+	requestPriceUnit?: "request" | "search_unit";
 	/**
 	 * Price per page processed in USD for OCR models. Billed against the
 	 * `usage_info.pages_processed` count returned by the /v1/ocr endpoint.
@@ -961,6 +976,13 @@ export interface ProviderModelMapping {
 	 */
 	realtime?: boolean;
 	/**
+	 * Wire protocol of a realtime mapping. "live" is OpenAI's Live API, served
+	 * by the gateway's /v1/live/sessions WebSocket instead of /v1/realtime and
+	 * billed on session duration (inputAudioHourPrice active,
+	 * standbyAudioHourPrice paused). Unset means the /v1/realtime protocol.
+	 */
+	realtimeProtocol?: "live";
+	/**
 	 * Whether this mapping can transcribe input audio for realtime sessions.
 	 * When true, the gateway's /v1/realtime proxy allows this mapping as the
 	 * `input_audio_transcription.model` of a realtime session and bills each
@@ -1029,6 +1051,13 @@ export interface ProviderModelMapping {
 	 * as `speechMetadata.style` instead of being prefixed to the input.
 	 */
 	speechStyleMetadata?: boolean;
+	/**
+	 * Prompt-driven DashScope audio generation models (qwen-audio-3.1-tts-next)
+	 * that take one `text_prompt` instead of text plus a preset voice. Speech
+	 * requests send `input` as the prompt, or wrap it with `instructions` as
+	 * the voice description; `voice` is rejected.
+	 */
+	speechTextPrompt?: boolean;
 	/**
 	 * Geographic region for this provider mapping.
 	 * Set automatically when a mapping with `regions` is expanded into flat entries.
@@ -1232,4 +1261,5 @@ export const models = [
 	...reflectionModels,
 	...amazonModels,
 	...cohereModels,
+	...primeIntellectModels,
 ] as const satisfies ModelDefinition[];

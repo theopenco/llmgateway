@@ -72,7 +72,7 @@
 		"zod-openapi": "^6.0.2"
 	},
 	"devDependencies": {
-		"@types/react": "19.3.3",
+		"@types/react": "19.3.4",
 		"hyparquet-writer": "0.16.12"
 	}
 }

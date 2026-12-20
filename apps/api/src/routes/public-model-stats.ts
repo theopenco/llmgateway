@@ -7,7 +7,7 @@ import { createRoute } from "@/utils/create-route.js";
 import {
 	and,
 	db,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	inArray,
@@ -159,14 +159,13 @@ async function loadModelStats(window: string) {
 			totalRequests: sql<string>`COALESCE(SUM(${mph.logsCount}), 0)`,
 		})
 		.from(mph)
-		// The region-less root row already carries a mapping's regional traffic,
-		// so summing every row per provider would count it twice.
+		// Summed per provider, so each request must be counted once.
 		.where(
 			and(
 				gte(mphTs, startDate),
 				lt(mphTs, endDate),
 				gt(mph.logsCount, 0),
-				excludeRegionalMappingRows(mph),
+				countMappingHistoryOnce(mph, mphTs),
 			),
 		)
 		.groupBy(mph.providerId);

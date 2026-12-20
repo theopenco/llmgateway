@@ -6,6 +6,7 @@ import { HTTPException } from "hono/http-exception";
 import { isContentFilterClassifierCompliant } from "@/chat/tools/content-filter-classifier.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
 import { getProviderEnv } from "@/chat/tools/get-provider-env.js";
+import { startImageSafetyScan } from "@/chat/tools/image-safety.js";
 import { assertProviderKeysNotRateLimited } from "@/chat/tools/provider-key-rate-limit-error.js";
 import {
 	getCredentialSetting,
@@ -166,6 +167,7 @@ import {
 import {
 	buildVideoUsage,
 	type ContentFilterClassifier,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	getVideoProxyRedisKey,
 	isContentFilterErrorText,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
@@ -529,7 +531,7 @@ const SEEDANCE_2_MAX_REFERENCE_IMAGES = 9;
 const DEFAULT_MAX_REFERENCE_IMAGES = 3;
 const ALIBABA_WAN3_MAX_REFERENCE_IMAGES = 10;
 const META_MAX_REFERENCE_IMAGES = 20;
-// Seedance 2.5 takes 30 reference images and 10 videos and 10 audio clips.
+// Seedance 2.5 and 2.6 take 30 reference images, 10 videos and 10 audio clips.
 // Per-provider checks enforce lower limits.
 const MAX_REFERENCE_IMAGES = 30;
 const MAX_REFERENCE_MEDIA = 10;
@@ -691,7 +693,7 @@ const createVideoRequestSchema = z
 		image: videoImageInputSchema.optional(),
 		reference_images: videoReferenceImagesSchema.optional().openapi({
 			description:
-				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 accepts up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
+				"Reference images for provider-specific asset or material-guided video generation. ByteDance Seedance 2.5 and 2.6 accept up to 30, Meta Muse Video 2 up to 20, Seedance 2.5 Flash and Alibaba Wan 3.0 up to 10, the Seedance 2.0 series up to 9; other providers accept up to 3.",
 			example: [
 				{
 					image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
@@ -700,7 +702,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_videos: videoReferenceVideosSchema.optional().openapi({
 			description:
-				"Reference videos (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x (up to 10 on Seedance 2.5, 5 on 2.5 Flash, 3 on the 2.0 series) and Gemini Omni (up to 3) and can be combined with reference_images.",
+				"Reference videos (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash, 3 on the 2.0 series) and Gemini Omni (up to 3) and can be combined with reference_images.",
 			example: [
 				{
 					video_url: "https://example.com/reference-motion.mp4",
@@ -715,7 +717,7 @@ const createVideoRequestSchema = z
 		}),
 		reference_audios: videoReferenceAudiosSchema.optional().openapi({
 			description:
-				"Reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models (up to 10 on Seedance 2.5, 5 on 2.5 Flash, 3 on the 2.0 series, which also need a reference image or video), where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
+				"Reference audio clips (HTTPS URLs) for omni-reference video generation. Supported on ByteDance Seedance 2.x models (up to 10 on Seedance 2.5 and 2.6, 5 on 2.5 Flash, 3 on the 2.0 series, which also need a reference image or video), where they can be combined with reference_images and reference_videos, and on VEED Fabric models, which take exactly one clip as the speech to lip-sync to one input_reference image.",
 			example: [
 				{
 					audio_url: "https://example.com/reference-track.mp3",
@@ -1580,10 +1582,11 @@ function isBytedanceSeedance2Model(externalId: string): boolean {
 	);
 }
 
-// Seedance 2.5 series: only ratio "adaptive" with a first frame, more
-// references, and reference audio without an image or video.
+// Seedance 2.6 and the 2.5 series: only ratio "adaptive" with a first frame,
+// more references, and reference audio without an image or video.
 function isBytedanceSeedance25Model(externalId: string): boolean {
 	return (
+		externalId === "dreamina-seedance-2-6-261215" ||
 		externalId === "dreamina-seedance-2-5-260628" ||
 		externalId === "dreamina-seedance-2-5-flash-261115"
 	);
@@ -1591,7 +1594,10 @@ function isBytedanceSeedance25Model(externalId: string): boolean {
 
 // BytePlus caps reference videos and audio clips separately per model.
 function getSeedanceMaxReferenceMedia(externalId: string): number {
-	if (externalId === "dreamina-seedance-2-5-260628") {
+	if (
+		externalId === "dreamina-seedance-2-6-261215" ||
+		externalId === "dreamina-seedance-2-5-260628"
+	) {
 		return 10;
 	}
 	if (externalId === "dreamina-seedance-2-5-flash-261115") {
@@ -1834,7 +1840,7 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
+					"frame inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6)",
 				);
 			}
 		} else if (isAtlasCloudVideoProvider(provider.providerId)) {
@@ -1934,7 +1940,7 @@ function getVideoProviderConstraintReasons(
 		if (provider.providerId === "bytedance") {
 			if (!isBytedanceSeedance2Model(provider.externalId)) {
 				reasons.push(
-					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash)",
+					"reference inputs are currently only supported on bytedance Seedance 2.x (seedance-2-0, seedance-2-0-fast, seedance-2-0-mini, seedance-2-5, seedance-2-5-flash, seedance-2-6)",
 				);
 				return reasons;
 			}
@@ -5070,8 +5076,8 @@ async function createBytedanceVideoJob(
 		});
 	}
 
-	// The 2.0 series crops a first frame to the requested ratio. Seedance 2.5
-	// and 2.5 Flash reject every ratio but "adaptive" with a first frame and
+	// The 2.0 series crops a first frame to the requested ratio. Seedance 2.6,
+	// 2.5 and 2.5 Flash reject every ratio but "adaptive" with a first frame and
 	// follow the frame's shape, so the job records the frame's ratio and size.
 	const followsFirstFrame =
 		processedFirstFrame !== null &&
@@ -6766,13 +6772,88 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		processedLastFrameInput,
 		...processedReferenceImages,
 	];
+	const videoContentFilterSettings = await getContentFilterSettings();
+	const videoModerationMessages = buildVideoModerationMessages(
+		request.prompt,
+		moderationImages,
+	);
+	const videoContentFilterContext = {
+		requestId,
+		organizationId: organization.id,
+		projectId: project.id,
+		apiKeyId: apiKey.id,
+	};
+	// Image safety screens the frames before any classifier or the provider
+	// sees them, like chat inputs. A draft rendered again reuses inputs that
+	// were screened with the draft.
+	const videoImageSafety = videoDraft
+		? null
+		: startImageSafetyScan({
+				messages: videoModerationMessages,
+				settings: videoContentFilterSettings,
+				organization,
+				context: videoContentFilterContext,
+				// Zero data retention rejects video requests before this point.
+				origin: {
+					endpoint: "videos",
+					model: normalizedModel,
+					zeroDataRetention: false,
+				},
+				provider: selectedProviderContext.providerId,
+				signal: c.req.raw.signal,
+			});
+	const videoImageSafetyOutcome = videoImageSafety?.blocking
+		? await videoImageSafety.outcome
+		: null;
+	if (
+		videoImageSafetyOutcome?.action === "blocked" ||
+		videoImageSafetyOutcome?.action === "failed_closed"
+	) {
+		const blocked = videoImageSafetyOutcome.action === "blocked";
+		const message = blocked
+			? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+			: "Image screening is temporarily unavailable. Please retry shortly.";
+		const status = blocked ? 403 : 503;
+		// The screening answer never depends on the log write.
+		await insertVideoClientErrorLog({
+			request,
+			requestId,
+			apiKey,
+			project,
+			organization,
+			normalizedModel,
+			requestedProvider,
+			providerContext: selectedProviderContext,
+			upstreamModelName: selectedUpstreamModelName,
+			routingMetadata: enrichedRoutingMetadata,
+			statusCode: status,
+			message,
+			startedAt,
+			...(blocked
+				? {
+						outcome: {
+							finishReason: "llmgateway_content_filter",
+							unifiedFinishReason: UnifiedFinishReason.CONTENT_FILTER,
+							hasError: false,
+							internalContentFilter: true,
+							gatewayContentFilterEvaluation: null,
+						},
+					}
+				: {}),
+		}).catch((error: unknown) => {
+			logger.error("Failed to log an image-safety rejection", toError(error), {
+				requestId,
+			});
+		});
+		throw new HTTPException(status, { message });
+	}
 	const contentFilterPlan =
 		videoDraft && !klingPreview
 			? null
 			: await resolveTieredContentFilterPlan(
 					organization,
 					selectedProviderContext.providerId,
-					await getContentFilterSettings(),
+					videoContentFilterSettings,
 					undefined,
 					{
 						hasImageInput:
@@ -6808,16 +6889,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 			isContentFilterClassifierCompliant(classifier, videoCompliancePolicy);
 		const started = await startTieredContentFilter({
 			plan: contentFilterPlan,
-			messages: buildVideoModerationMessages(request.prompt, moderationImages),
-			context: {
-				requestId,
-				organizationId: organization.id,
-				projectId: project.id,
-				apiKeyId: apiKey.id,
-			},
+			messages: videoModerationMessages,
+			context: videoContentFilterContext,
 			signal: c.req.raw.signal,
 			imagesAllowed: classifierAllowed("openai"),
 			classifierAllowed,
+			imagesCleared: videoImageSafety?.imagesCleared,
 			// Zero data retention rejects video requests before this point.
 			origin: {
 				endpoint: "videos",

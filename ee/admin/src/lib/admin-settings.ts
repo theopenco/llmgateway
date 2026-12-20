@@ -63,6 +63,17 @@ export interface ContentFilterSettingsInput {
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedPayloadsEnterprise: boolean;
 	preserveFlaggedGroups: ("csam" | "sexual" | "cyber")[];
+	preserveFlaggedImages: boolean;
+	preserveImagesMinorsThreshold: number;
+	hashFlaggedPayloadImages: boolean;
+	imageSafety: {
+		enabled: boolean;
+		enforce: boolean;
+		sendImages: boolean;
+		timeoutMs: number;
+		failMode: "open" | "closed_low_trust" | "closed";
+		allowInEu: boolean;
+	};
 }
 
 export async function getContentFilterSettings() {
