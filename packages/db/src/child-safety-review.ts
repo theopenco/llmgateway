@@ -432,10 +432,13 @@ export async function openChildSafetyReviewCase(
 		const c = childSafetyReviewCase;
 		let realert = false;
 		let previousAlertAt: Date | null = null;
-		if (alertKeys.length > 0) {
-			// The organization row serializes competing matches, also before any
-			// case exists to lock.
+		if (alertKeys.length > 0 || options.autoSuspend) {
+			// Organization before case, as in every case writer. It serializes
+			// competing matches, also before any case exists to lock, and lets
+			// auto-suspension see a dismiss or restore in flight.
 			await lockOrganization(tx, evidence.organizationId);
+		}
+		if (alertKeys.length > 0) {
 			const [open] = await tx
 				.select({ id: c.id, reviewersAlertedAt: c.reviewersAlertedAt })
 				.from(c)
@@ -459,9 +462,24 @@ export async function openChildSafetyReviewCase(
 							sql`jsonb_typeof(${h.details}->'alertKeys') = 'array'`,
 						),
 					);
+				// List matches from before alert keys existed count as unconfirmed.
+				const [legacy] = await tx
+					.select({ id: h.id })
+					.from(h)
+					.where(
+						and(
+							eq(h.caseId, open.id),
+							inArray(h.trigger, [...HASH_MATCH_TRIGGERS]),
+							sql`${h.details}->'alertKeys' is null`,
+						),
+					)
+					.limit(1);
 				realert = shouldRealertChildSafetyCase({
 					keys: alertKeys,
-					priorKeys: new Set(prior.map((row) => row.key)),
+					priorKeys: new Set([
+						...prior.map((row) => row.key),
+						...(legacy ? ["unconfirmed:legacy:legacy"] : []),
+					]),
 					reviewersAlertedAt: open.reviewersAlertedAt,
 					now,
 				});
@@ -538,10 +556,6 @@ export async function openChildSafetyReviewCase(
 		}
 
 		let suspended = false;
-		if (options.autoSuspend) {
-			// Locked first, so a dismiss or restore in flight is seen.
-			await lockOrganization(tx, evidence.organizationId);
-		}
 		if (
 			options.autoSuspend &&
 			!(await wasRecentlyCleared(tx, evidence.organizationId, now)) &&
@@ -620,6 +634,14 @@ export async function decideChildSafetyReviewCase(
 	const rule = DECISIONS[decision];
 	const result = await db.transaction(async (tx) => {
 		const c = childSafetyReviewCase;
+		// Organization before case, as in every case writer.
+		const [owner] = await tx
+			.select({ organizationId: c.organizationId })
+			.from(c)
+			.where(eq(c.id, caseId));
+		if (owner) {
+			await lockOrganization(tx, owner.organizationId);
+		}
 		const [existing] = await tx
 			.select({
 				organizationId: c.organizationId,
@@ -638,7 +660,6 @@ export async function decideChildSafetyReviewCase(
 				`Case is ${existing.status}, expected ${rule.from}`,
 			);
 		}
-		await lockOrganization(tx, existing.organizationId);
 		// Lift only a suspension this case set, and only when no other case
 		// holds one.
 		let organizationChanged = false;

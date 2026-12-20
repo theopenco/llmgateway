@@ -112,6 +112,25 @@ describe("mediaChildSafetyStats", () => {
 			action: "logged",
 		});
 	});
+
+	test("a repeated index counts once, by its strongest verdict", () => {
+		const match = {
+			index: 0,
+			verdict: "match" as const,
+			category: "csam",
+			score: 1,
+			matchType: "exact",
+			confirmedCsam: true,
+		};
+		const stats = mediaChildSafetyStats(
+			outcome([{ ...match, verdict: "suspected" }, match, match]),
+			"org",
+			"image",
+		);
+		expect(stats).toEqual([
+			expect.objectContaining({ tier: "hash_csam", confirmed: true }),
+		]);
+	});
 });
 
 describe("recordMediaChildSafetyStats", () => {

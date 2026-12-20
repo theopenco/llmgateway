@@ -120,16 +120,24 @@ async function alertReviewers(
 				].join("\n"),
 			});
 			// A hit that asked for a new alert meanwhile is alerted on the next
-			// pass; any other hit is covered by this email.
-			await db
-				.update(childSafetyReviewCase)
-				.set({ reviewersAlertedAt: now })
-				.where(
-					and(
-						eq(childSafetyReviewCase.id, item.id),
-						eq(childSafetyCaseAlertGeneration, item.alertGeneration),
-					),
-				);
+			// pass; any other hit is covered by this email. The row lock comes
+			// first, so the generation check sees a hit that held it.
+			await db.transaction(async (tx) => {
+				await tx
+					.select({ id: childSafetyReviewCase.id })
+					.from(childSafetyReviewCase)
+					.where(eq(childSafetyReviewCase.id, item.id))
+					.for("update");
+				await tx
+					.update(childSafetyReviewCase)
+					.set({ reviewersAlertedAt: now })
+					.where(
+						and(
+							eq(childSafetyReviewCase.id, item.id),
+							eq(childSafetyCaseAlertGeneration, item.alertGeneration),
+						),
+					);
+			});
 		} catch (error) {
 			logger.error(
 				"Failed to alert child-safety reviewers",

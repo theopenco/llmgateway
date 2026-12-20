@@ -172,6 +172,21 @@ describe("processChildSafetyReviewEmails", () => {
 		);
 	});
 
+	test("a list match from before alert keys counts: an unconfirmed one sends no second email", async () => {
+		await openChildSafetyReviewCase({
+			...evidence,
+			trigger: "image_csam_match",
+			requestId: "req-legacy",
+		});
+		await processChildSafetyReviewEmails(send);
+		await openChildSafetyReviewCase(
+			{ ...evidence, trigger: "image_unconfirmed_match", requestId: "req-new" },
+			{ matchAlertKeys: ["unconfirmed:image-1:list-a"] },
+		);
+		await processChildSafetyReviewEmails(send);
+		expect(sent).toHaveLength(1);
+	});
+
 	test("keeps a case pending when no reviewer address is configured", async () => {
 		vi.stubEnv("CHILD_SAFETY_REVIEW_ALERT_EMAILS", "");
 		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");

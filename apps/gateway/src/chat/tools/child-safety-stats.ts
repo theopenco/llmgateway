@@ -39,7 +39,18 @@ export function mediaChildSafetyStats(
 ): ChildSafetyStat[] {
 	const action = result.action === "blocked" ? "blocked" : "logged";
 	const stats: ChildSafetyStat[] = [];
+	// One verdict per screened item, the strongest, should the service
+	// repeat an index.
+	const rank = (verdict: string) =>
+		verdict === "match" ? 2 : verdict === "suspected" ? 1 : 0;
+	const byIndex = new Map<number, (typeof result.images)[number]>();
 	for (const item of result.images) {
+		const kept = byIndex.get(item.index);
+		if (!kept || rank(item.verdict) > rank(kept.verdict)) {
+			byIndex.set(item.index, item);
+		}
+	}
+	for (const item of byIndex.values()) {
 		const listHit = item.signals?.find(
 			(signal) => signal.verdict === "match",
 		)?.source;
