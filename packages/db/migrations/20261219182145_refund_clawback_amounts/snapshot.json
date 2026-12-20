@@ -1,0 +1,116 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "ca9524c5-520a-4e73-aeb9-f494426fb74e",
+  "prevIds": [
+    "ca5e81ba-5d1c-4725-8b53-1551dbea56a1",
+    "acbccca8-1ea9-468a-bb41-9042e61a6827"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "transaction",
+        "referral_clawback"
+      ],
+      "writes": [
+        "s|col|public.transaction.referral_clawback",
+        "n|col|public.transaction.referral_clawback",
+        "e|col|public.transaction.referral_clawback"
+      ],
+      "reads": [
+        "n|tbl|public.transaction",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "wallet_ledger",
+        "margin_clawback"
+      ],
+      "writes": [
+        "s|col|public.wallet_ledger.margin_clawback",
+        "n|col|public.wallet_ledger.margin_clawback",
+        "e|col|public.wallet_ledger.margin_clawback"
+      ],
+      "reads": [
+        "n|tbl|public.wallet_ledger",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "wallet_ledger",
+        "bonus_clawback"
+      ],
+      "writes": [
+        "s|col|public.wallet_ledger.bonus_clawback",
+        "n|col|public.wallet_ledger.bonus_clawback",
+        "e|col|public.wallet_ledger.bonus_clawback"
+      ],
+      "reads": [
+        "n|tbl|public.wallet_ledger",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "transaction",
+        "name": "referral_clawback",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "wallet_ledger",
+        "name": "margin_clawback",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "wallet_ledger",
+        "name": "bonus_clawback",
+        "type": "numeric",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

@@ -67,7 +67,13 @@ function reversalTotals() {
 		})
 		.from(ledger)
 		.where(
-			and(eq(ledger.type, "reversal"), isNotNull(ledger.stripePaymentIntentId)),
+			and(
+				eq(ledger.type, "reversal"),
+				isNotNull(ledger.stripePaymentIntentId),
+				// A refund that failed in Stripe was undone by an adjustment with
+				// its refund id; it returned nothing.
+				sql`NOT EXISTS (SELECT 1 FROM ${ledger} AS undo WHERE undo.type = 'adjustment' AND undo.stripe_refund_id = ${ledger.stripeRefundId})`,
+			),
 		)
 		.groupBy(ledger.stripePaymentIntentId)
 		.as("reversals");
@@ -293,7 +299,8 @@ adminSdk.openapi(getSdkOverview, async (c) => {
 		.select({
 			organizationId: ledger.organizationId,
 			bonusCredited: sql<string>`COALESCE(SUM(CAST(${ledger.amount} AS NUMERIC)) FILTER (WHERE ${ledger.type} = 'bonus'), 0)`,
-			adjustmentsCredited: sql<string>`COALESCE(SUM(CAST(${ledger.amount} AS NUMERIC)) FILTER (WHERE ${ledger.type} = 'adjustment'), 0)`,
+			// Undos of failed refunds carry the refund id; they are no grant.
+			adjustmentsCredited: sql<string>`COALESCE(SUM(CAST(${ledger.amount} AS NUMERIC)) FILTER (WHERE ${ledger.type} = 'adjustment' AND ${ledger.stripeRefundId} IS NULL), 0)`,
 			usageSpent: sql<string>`COALESCE(-SUM(CAST(${ledger.amount} AS NUMERIC)) FILTER (WHERE ${ledger.type} = 'usage_debit'), 0)`,
 		})
 		.from(ledger)
