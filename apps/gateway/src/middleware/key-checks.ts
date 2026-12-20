@@ -82,15 +82,16 @@ function tokenFingerprint(token: string): string {
 }
 
 const REDIS_TIMEOUT_MS = 250;
+const KEY_LOOKUP_TIMEOUT_MS = 1000;
 
-/** Rejects when Redis does not answer in time, so the caller fails open. */
-async function bounded<T>(promise: Promise<T>): Promise<T> {
+/** Rejects when Redis or the key lookup does not answer in time, so the caller fails open. */
+async function bounded<T>(
+	promise: Promise<T>,
+	ms = REDIS_TIMEOUT_MS,
+): Promise<T> {
 	let timer: NodeJS.Timeout | undefined;
 	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(
-			() => reject(new Error(`Redis did not answer in ${REDIS_TIMEOUT_MS}ms`)),
-			REDIS_TIMEOUT_MS,
-		);
+		timer = setTimeout(() => reject(new Error(`No answer in ${ms}ms`)), ms);
 		timer.unref();
 	});
 	try {
@@ -102,7 +103,8 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
 
 async function isActiveKey(token: string): Promise<boolean> {
 	try {
-		return (await findApiKeyByToken(token))?.status === "active";
+		const key = await bounded(findApiKeyByToken(token), KEY_LOOKUP_TIMEOUT_MS);
+		return key?.status === "active";
 	} catch (error) {
 		logger.error("Key check lookup failed", toError(error));
 		// Fail open: a lookup outage must not refuse valid keys.
@@ -229,7 +231,9 @@ export const apiAccessLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 	const token = parseApiToken(c);
 	let key: Awaited<ReturnType<typeof findApiKeyByToken>>;
 	try {
-		key = token ? await findApiKeyByToken(token) : undefined;
+		key = token
+			? await bounded(findApiKeyByToken(token), KEY_LOOKUP_TIMEOUT_MS)
+			: undefined;
 	} catch (error) {
 		logger.warn("Access log key lookup failed", { err: toError(error) });
 	}
