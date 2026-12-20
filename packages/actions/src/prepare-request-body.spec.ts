@@ -11564,7 +11564,7 @@ describe("prepareRequestBody - fal image generation", () => {
 			await prepareFalImageRequest("flux-3.1-image", externalId, {
 				image_size: "2K",
 				aspect_ratio: "16:9",
-				n: 2,
+				n: 1,
 				seed: 7,
 				output_format: "png",
 			}),
@@ -11589,6 +11589,17 @@ describe("prepareRequestBody - fal image generation", () => {
 				output_format: "webp",
 			}),
 		).toEqual({ prompt: "A lighthouse at dusk", resolution: "4k" });
+		// The Images API derives "3840:2160" from a 3840x2160 size.
+		expect(
+			await prepareFalImageRequest("flux-3.1-image", externalId, {
+				image_size: "3840x2160",
+				aspect_ratio: "3840:2160",
+			}),
+		).toEqual({
+			prompt: "A lighthouse at dusk",
+			resolution: "2k",
+			aspect_ratio: "16:9",
+		});
 	});
 
 	test("rejects FLUX 3.1 Image sizes and ratios it does not accept", async () => {
@@ -11602,6 +11613,10 @@ describe("prepareRequestBody - fal image generation", () => {
 			prepareFalImageRequest("flux-3.1-image", externalId, {
 				aspect_ratio: "1:4",
 			}),
+		).rejects.toBeInstanceOf(RequestError);
+		// One image per request: a larger n would be billed but not returned.
+		await expect(
+			prepareFalImageRequest("flux-3.1-image", externalId, { n: 2 }),
 		).rejects.toBeInstanceOf(RequestError);
 	});
 });

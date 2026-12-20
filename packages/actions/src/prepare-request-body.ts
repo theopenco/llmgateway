@@ -2022,6 +2022,26 @@ function claudeThinkingMaxTokensFloor(
 	return maxOutput === undefined ? floor : Math.min(floor, maxOutput);
 }
 
+// The Images API derives a ratio from pixel sizes ("3840x2160" → "3840:2160");
+// reduce it ("16:9") so it matches the supported list.
+function reduceAspectRatio(ratio: string | undefined): string | undefined {
+	const match = ratio?.match(/^(\d+):(\d+)$/);
+	if (!match) {
+		return ratio;
+	}
+	const width = Number(match[1]);
+	const height = Number(match[2]);
+	if (width === 0 || height === 0) {
+		return ratio;
+	}
+	let a = width;
+	let b = height;
+	while (b) {
+		[a, b] = [b, a % b];
+	}
+	return `${width / a}:${height / a}`;
+}
+
 export async function prepareRequestBody(
 	usedProvider: ProviderId,
 	usedInternalModel: string,
@@ -2758,7 +2778,13 @@ export async function prepareRequestBody(
 					`Unsupported image_size "${requestedSize}". Supported sizes: ${resolutions.join(", ")}, or WIDTHxHEIGHT`,
 				);
 			}
-			const aspectRatio = image_config?.aspect_ratio;
+			const requestedCount = image_config?.n ?? 1;
+			if (requestedCount > 1) {
+				throw new RequestError(
+					`${usedInternalModel} generates one image per request; n=${requestedCount} is not supported`,
+				);
+			}
+			const aspectRatio = reduceAspectRatio(image_config?.aspect_ratio);
 			const aspectRatios = providerMappingForOptions?.supportedAspectRatios;
 			if (
 				aspectRatio !== undefined &&
