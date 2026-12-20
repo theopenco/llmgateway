@@ -193,6 +193,19 @@ describe("video job token billing", () => {
 			(job?.upstreamStatusResponse as Record<string, unknown> | null)?.duration,
 		).toBe(4);
 	});
+
+	test("falls back to the model maximum for a seconds -1 job without a reported duration", async () => {
+		await createJob({ model: "seedance-2-6", duration: -1 });
+		respond({
+			status: "succeeded",
+			resolution: "720p",
+			usage: { completion_tokens: 87300 },
+		});
+		const { job } = await pollAndRead();
+		expect(
+			(job?.upstreamStatusResponse as Record<string, unknown> | null)?.duration,
+		).toBe(30);
+	});
 });
 
 describe("video job polling credential", () => {
