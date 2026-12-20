@@ -27,7 +27,8 @@ describe("speech", () => {
 			| "azure"
 			| "elevenlabs"
 			| "alibaba"
-			| "groq" = "google-ai-studio",
+			| "groq"
+			| "together-ai" = "google-ai-studio",
 	) {
 		await db.insert(tables.apiKey).values({
 			id: apiKeyId,
@@ -916,6 +917,76 @@ describe("speech", () => {
 		const json = await res.json();
 		expect(json.error.code).toBe("unsupported_response_format");
 	});
+
+	test("/v1/audio/speech proxies Together Qwen3 TTS and bills by characters", async () => {
+		await seedKeys(
+			"real-token-speech-together",
+			"token-id-speech-together",
+			"together-ai",
+		);
+
+		const input = "Hello from Together";
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-together",
+			},
+			body: JSON.stringify({
+				model: "together-ai/qwen3-tts-1.7b",
+				input,
+				speed: 1.25,
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
+		// The log is written once the streamed audio has been consumed.
+		expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
+
+		const logs = await waitForLogs(1);
+		const log = logs.find((l) => l.usedModel === "together-ai/qwen3-tts-1.7b");
+		expect(log?.hasError).toBe(false);
+		expect(log?.upstreamRequest).toMatchObject({
+			model: "Qwen/Qwen3-TTS-12Hz-1.7B",
+			voice: "vivian",
+			response_format: "mp3",
+			speed: 1.25,
+		});
+		expect(log?.upstreamRequest).not.toHaveProperty("stream_format");
+		// Qwen3 TTS on Together bills $20 / 1M input characters.
+		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 20e-6, 12);
+	});
+
+	test.each([
+		[{ response_format: "opus" }, "unsupported_response_format"],
+		[{ voice: "alloy" }, "unsupported_voice"],
+	])(
+		"/v1/audio/speech rejects %o on Together Qwen3 TTS",
+		async (params, code) => {
+			await seedKeys(
+				"real-token-speech-together-bad",
+				"token-id-speech-together-bad",
+				"together-ai",
+			);
+
+			const res = await app.request("/v1/audio/speech", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-speech-together-bad",
+				},
+				body: JSON.stringify({
+					model: "together-ai/qwen3-tts-1.7b",
+					input: "Hello",
+					...params,
+				}),
+			});
+
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.code).toBe(code);
+		},
+	);
 
 	test("/v1/audio/speech proxies Qwen TTS via DashScope and bills by characters", async () => {
 		await seedKeys("real-token-speech-qwen", "token-id-speech-qwen", "alibaba");
