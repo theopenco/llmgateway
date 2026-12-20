@@ -9,8 +9,8 @@ import {
 type Pixel = [number, number, number];
 
 // Deterministic synthetic test images (no photos). Expected hashes come from
-// Meta's reference C++ implementation (the `pdqhash` Python binding) over the
-// same RGB buffers.
+// Meta's reference C++ implementation (ThreatExchange `pdq/cpp`, built without
+// floating-point contraction) over the same RGB buffers.
 function lcg(seed: number): () => number {
 	let s = seed >>> 0;
 	return () => {
@@ -76,6 +76,22 @@ const VECTORS: {
 			return [v, (v + x) & 255, (tripled + y) & 255];
 		},
 		hash: "69e0821f6de06df0900f6bf41c0f47d4bc2903de03defc61039efc6103defc61",
+	},
+	{
+		// Many DCT values sit next to the median, so the DCT matrix must match
+		// the reference to the last bit (its scale factor is a float).
+		name: "stripes",
+		width: 512,
+		height: 384,
+		pixel: (x, y) => {
+			const block = ((x >> 5) + (y >> 5)) & 1;
+			return [
+				Math.floor((x * 255) / 512),
+				Math.floor((y * 255) / 384),
+				block ? 220 : 30,
+			];
+		},
+		hash: "df2dd5557b26d5552aaa2aaae15a2aaabd462aaab3992aaad5552aaa34232aaa",
 	},
 	{
 		name: "tiny",

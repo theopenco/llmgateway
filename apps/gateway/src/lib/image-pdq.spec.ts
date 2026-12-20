@@ -3,32 +3,54 @@ import { describe, expect, test } from "vitest";
 
 import { computeImagePdq } from "./image-pdq.js";
 
-// Synthetic noise only.
-async function png(width: number, height: number): Promise<Buffer> {
+// Synthetic noise only. Expected hashes come from Meta's reference hasher
+// (ThreatExchange `pdq/cpp` `pdq-photo-hasher`, built without floating-point
+// contraction) on the same decoded pixels.
+function noise(width: number, height: number, seed = 0): Buffer {
 	const pixels = Buffer.alloc(width * height * 3);
 	for (let i = 0; i < pixels.length; i++) {
-		pixels[i] = (i * 2654435761) >>> 24;
+		pixels[i] = (Math.imul(i + seed, 2654435761) >>> 24) & 0xff;
 	}
-	return await sharp(pixels, { raw: { width, height, channels: 3 } })
-		.png()
-		.toBuffer();
+	return pixels;
+}
+
+function raw(width: number, height: number, seed = 0) {
+	return sharp(noise(width, height, seed), {
+		raw: { width, height, channels: 3 },
+	});
 }
 
 describe("computeImagePdq", () => {
-	test("hashes a large image after downscaling", async () => {
-		const result = await computeImagePdq(await png(1200, 900));
-		expect(result.hash).toMatch(/^[0-9a-f]{64}$/);
+	test("matches the reference on a large image, resampled to 512x512", async () => {
+		const png = await raw(1200, 900).png().toBuffer();
+		expect(await computeImagePdq(png)).toEqual({
+			hash: "d6dfaa2e465744f655d3f44922c4cf89590c9ba9caecaac16614e741aea0eea1",
+			quality: 96,
+		});
 	});
 
-	test("keeps a very thin image hashable instead of shrinking it to nothing", async () => {
-		const result = await computeImagePdq(await png(4000, 6));
-		expect(result.hash).not.toBe("0".repeat(64));
+	test("matches the reference on an image within 512 px, hashed as is", async () => {
+		const png = await raw(400, 300).png().toBuffer();
+		expect(await computeImagePdq(png)).toEqual({
+			hash: "26a3a0a147c3b097efb731e06ff311e0ef7715a2e73b10684ecf3060f2fa20aa",
+			quality: 51,
+		});
 	});
 
-	test("refuses an aspect ratio that would hash too many pixels", async () => {
-		await expect(computeImagePdq(await png(5, 250_000))).rejects.toThrow(
-			"too extreme",
-		);
+	test("matches the reference on a very thin image", async () => {
+		const png = await raw(4000, 6, 7).png().toBuffer();
+		expect(await computeImagePdq(png)).toEqual({
+			hash: "8501f7658b0b25fe91017a297ef4289a7affddbe36e522418500f765890b25f6",
+			quality: 100,
+		});
+	});
+
+	test("hashes a greyscale image's value as luma, like the reference", async () => {
+		const png = await raw(600, 400, 3).toColourspace("b-w").png().toBuffer();
+		expect(await computeImagePdq(png)).toEqual({
+			hash: "9545664d6581eaad048dcf2552c5cd8d3ac90a8d7129a02db0a8fff07d65fff0",
+			quality: 100,
+		});
 	});
 
 	test("throws on bytes that are not an image", async () => {
