@@ -116,6 +116,23 @@ describe("processChildSafetyReviewEmails", () => {
 		expect(sent[1].text).toContain("Hits so far: 2");
 	});
 
+	test("a hit that asks for no new alert while one is sent sends no second email", async () => {
+		await openChildSafetyReviewCase(evidence);
+		let raced = false;
+		await processChildSafetyReviewEmails(async (email) => {
+			sent.push(email);
+			if (!raced) {
+				raced = true;
+				await openChildSafetyReviewCase({
+					...evidence,
+					requestId: "req-email-3",
+				});
+			}
+		});
+		await processChildSafetyReviewEmails(send);
+		expect(sent).toHaveLength(1);
+	});
+
 	test("keeps a case pending when no reviewer address is configured", async () => {
 		vi.stubEnv("CHILD_SAFETY_REVIEW_ALERT_EMAILS", "");
 		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");

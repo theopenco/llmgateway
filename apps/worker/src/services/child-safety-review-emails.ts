@@ -1,5 +1,6 @@
 import {
 	and,
+	childSafetyCaseAlertGeneration,
 	childSafetyReviewCase,
 	db,
 	eq,
@@ -77,6 +78,7 @@ async function alertReviewers(
 			organizationId: childSafetyReviewCase.organizationId,
 			hitCount: childSafetyReviewCase.hitCount,
 			autoSuspended: childSafetyReviewCase.autoSuspended,
+			alertGeneration: childSafetyCaseAlertGeneration,
 		})
 		.from(childSafetyReviewCase)
 		.where(isNull(childSafetyReviewCase.reviewersAlertedAt))
@@ -110,15 +112,15 @@ async function alertReviewers(
 					`Review: ${adminCaseUrl(item.id)}`,
 				].join("\n"),
 			});
-			// Only the hits this email covered: a hit that arrived (and reset the
-			// alert) meanwhile is alerted on the next pass.
+			// A hit that asked for a new alert meanwhile is alerted on the next
+			// pass; any other hit is covered by this email.
 			await db
 				.update(childSafetyReviewCase)
 				.set({ reviewersAlertedAt: now })
 				.where(
 					and(
 						eq(childSafetyReviewCase.id, item.id),
-						eq(childSafetyReviewCase.hitCount, item.hitCount),
+						eq(childSafetyCaseAlertGeneration, item.alertGeneration),
 					),
 				);
 		} catch (error) {

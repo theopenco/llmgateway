@@ -151,6 +151,8 @@ function recordInBackground(
 	}
 	void trackPendingWork(
 		recordChildSafetyStats(stats).catch((error: unknown) => {
+			// Another hop may still count it.
+			context.childSafetyCounted?.delete(scope);
 			logger.error("Failed to record child-safety stats", toError(error), {
 				requestId: context.requestId,
 				organizationId: context.organizationId,

@@ -55,6 +55,12 @@ export const REVIEW_ONLY_TRIGGERS = [
 	"video_unconfirmed_match",
 ] as const;
 
+/**
+ * Changes only when a hit asks reviewers to be alerted again: a worker
+ * acknowledges its email only while this still equals what it read.
+ */
+export const childSafetyCaseAlertGeneration = sql<number>`(select count(*) from ${childSafetyReviewHit} as h where h.case_id = ${childSafetyReviewCase.id} and h.details @> '{"realert":true}')::int`;
+
 /** A repeated confirmed match alerts reviewers again at most this often. */
 export const CHILD_SAFETY_REALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -397,7 +403,9 @@ export async function openChildSafetyReviewCase(
 		const c = childSafetyReviewCase;
 		let realert = false;
 		if (alertKeys.length > 0) {
-			// Locked, so concurrent matches on one case decide one after another.
+			// The organization row serializes competing matches, also before any
+			// case exists to lock.
+			await lockOrganization(tx, evidence.organizationId);
 			const [open] = await tx
 				.select({ id: c.id, reviewersAlertedAt: c.reviewersAlertedAt })
 				.from(c)
@@ -477,7 +485,11 @@ export async function openChildSafetyReviewCase(
 			score,
 			details:
 				alertKeys.length > 0
-					? { ...evidence.details, alertKeys: [...new Set(alertKeys)] }
+					? {
+							...evidence.details,
+							alertKeys: [...new Set(alertKeys)],
+							...(realert ? { realert: true } : {}),
+						}
 					: (evidence.details ?? null),
 		});
 
