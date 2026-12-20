@@ -95,6 +95,8 @@ export interface ImageSafetyOutcome {
 	action: "passed" | "logged" | "blocked" | "failed_open" | "failed_closed";
 	/** An image matched a hash list or a classifier suspects it. */
 	flagged: boolean;
+	/** The service's decision, when it answered. */
+	decision?: "allow" | "block";
 	images: ImageSafetyVerdict[];
 	incomplete: boolean;
 	durationMs: number;
@@ -362,6 +364,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
 		const blocked = settings.enforce && result.decision === "block";
 		const outcome = {
 			flagged,
+			decision: result.decision,
 			images: result.images,
 			incomplete: result.incomplete,
 			durationMs: Math.round(performance.now() - startTime),
@@ -715,6 +718,20 @@ export async function openImageSafetyCase(
 
 /** Replace image parts so a blocked request's log row never holds them. */
 const IMAGE_REMOVED = { type: "text" as const, text: "[image removed]" };
+/** Base64 video file parts are removed the same way. */
+const VIDEO_REMOVED = { type: "text" as const, text: "[video removed]" };
+
+function isVideoFilePart(part: unknown): boolean {
+	if (typeof part !== "object" || part === null) {
+		return false;
+	}
+	const { type, file } = part as { type?: unknown; file?: unknown };
+	if (type !== "file" || typeof file !== "object" || file === null) {
+		return false;
+	}
+	const data = (file as { file_data?: unknown }).file_data;
+	return typeof data === "string" && /^data:video\//i.test(data);
+}
 
 /** Native blocks with every image block replaced, at any depth. */
 function redactNativeBlocks(value: unknown, depth = 0): unknown {
@@ -746,7 +763,9 @@ export function redactImages(messages: BaseMessage[]): BaseMessage[] {
 					content: message.content.map((part) =>
 						part.type === "image_url" || part.type === "image"
 							? IMAGE_REMOVED
-							: part,
+							: isVideoFilePart(part)
+								? VIDEO_REMOVED
+								: part,
 					),
 				}
 			: {}),

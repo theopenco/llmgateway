@@ -146,16 +146,25 @@ describe("generated video screening", () => {
 		await redisClient.del(`video-safety:output:${screened.id}`);
 	});
 
-	test("scan-only mode never holds the download", async () => {
+	test("scan-only mode never holds the download, and a later block applies", async () => {
 		currentSettings = settings({ enforce: false });
 		const calls = mockService("block", "match");
 		const screened = job();
 		await screenGeneratedVideo(screened, content());
 		await waitForPendingWork(10_000);
 		expect(calls).toHaveLength(1);
+		// The service's decision is kept, not the scan-only action.
 		expect(await redisClient.get(`video-safety:output:${screened.id}`)).toBe(
-			"logged",
+			"block",
 		);
+		expect(await isGeneratedVideoBlocked(screened)).toBe(false);
+
+		currentSettings = settings({ enforce: true });
+		await expect(
+			screenGeneratedVideo(screened, content()),
+		).rejects.toMatchObject({ status: 403 });
+		expect(await isGeneratedVideoBlocked(screened)).toBe(true);
+		expect(calls).toHaveLength(1);
 		await redisClient.del(`video-safety:output:${screened.id}`);
 	});
 

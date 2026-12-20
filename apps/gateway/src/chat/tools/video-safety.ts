@@ -115,6 +115,11 @@ export async function readVideoBody(
 		});
 	};
 	signal.addEventListener("abort", onAbort, { once: true });
+	if (signal.aborted) {
+		onAbort();
+		signal.removeEventListener("abort", onAbort);
+		signal.throwIfAborted();
+	}
 	const chunks: Uint8Array[] = [];
 	let total = 0;
 	try {
@@ -163,13 +168,15 @@ export async function loadVideoBytes(
 	const dataUrl = VIDEO_DATA_URL.exec(video.url);
 	if (dataUrl) {
 		const base64 = video.url.slice(dataUrl[0].length);
-		if (Math.floor((base64.length * 3) / 4) > maxBytes) {
+		const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+		if (Math.floor((base64.length * 3) / 4) - padding > maxBytes) {
 			throw new Error("Video too large to screen");
 		}
-		return {
-			bytes: Buffer.from(base64, "base64"),
-			mimeType: dataUrl[1]!.toLowerCase(),
-		};
+		const bytes = Buffer.from(base64, "base64");
+		if (bytes.length > maxBytes) {
+			throw new Error("Video too large to screen");
+		}
+		return { bytes, mimeType: dataUrl[1]!.toLowerCase() };
 	}
 	const response = await fetchProviderIssuedUrl(video.url, { signal });
 	if (!response.ok) {

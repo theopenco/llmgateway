@@ -30,7 +30,10 @@ import {
 	getContentFilterScoreThresholds,
 	type TieredContentFilterPlan,
 } from "@/chat/tools/tiered-content-filter.js";
-import { startVideoSafetyScan } from "@/chat/tools/video-safety.js";
+import {
+	isVideoSafetyActive,
+	startVideoSafetyScan,
+} from "@/chat/tools/video-safety.js";
 import { getAirsideRoutingSnapshot } from "@/lib/airside-routing-snapshot.js";
 import {
 	assertApiKeyWithinUsageLimits,
@@ -3613,10 +3616,12 @@ async function streamVideoFromUrl(
 	contentUrl: string,
 	requestHeaders: Headers,
 	contentType?: string | null,
+	signal?: AbortSignal,
 ): Promise<Response> {
 	const upstreamResponse = await fetchVideoContent(() =>
 		fetchProviderIssuedUrl(contentUrl, {
 			headers: videoRangeHeaders(requestHeaders),
+			signal,
 		}),
 	);
 	return videoProxyResponse(upstreamResponse, contentType);
@@ -3971,6 +3976,7 @@ async function resolveVideoDraftProviderContext(
 async function streamDirectUpstreamVideoContent(
 	job: VideoJobRecord,
 	requestHeaders: Headers,
+	signal?: AbortSignal,
 ): Promise<Response> {
 	const providerContext = await resolveVideoJobProviderContext(job);
 	const headers = {
@@ -3994,6 +4000,7 @@ async function streamDirectUpstreamVideoContent(
 						...headers,
 						"x-goog-api-key": providerContext.token,
 					},
+					signal,
 				},
 				providerContext.tenantBaseUrl,
 			),
@@ -4032,6 +4039,7 @@ async function streamDirectUpstreamVideoContent(
 						providerContext.token,
 						{ requestId: providerContext.requestId },
 					),
+					signal,
 				},
 				providerContext.tenantBaseUrl,
 			),
@@ -4055,6 +4063,7 @@ async function streamDirectUpstreamVideoContent(
 			// Presigned URL on another host: never forward the provider credential.
 			fetchProviderIssuedUrl(downloadUrl, {
 				headers: videoRangeHeaders(requestHeaders),
+				signal,
 			}),
 		);
 		return videoProxyResponse(downloadResponse, job.contentType);
@@ -4065,7 +4074,11 @@ async function streamDirectUpstreamVideoContent(
 		`/v1/videos/${job.upstreamId}/content`,
 	);
 	const upstreamResponse = await fetchVideoContent(() =>
-		fetchProvider(contentUrl, { headers }, providerContext.tenantBaseUrl),
+		fetchProvider(
+			contentUrl,
+			{ headers, signal },
+			providerContext.tenantBaseUrl,
+		),
 	);
 	return videoProxyResponse(upstreamResponse, job.contentType);
 }
@@ -6419,6 +6432,12 @@ videoAssets.get("/jobs/:video_id/content", async (c) => {
 	if (!job) {
 		throw new HTTPException(404, { message: "Video content is not available" });
 	}
+	await screenGeneratedVideo(job, (signal) =>
+		streamVideoJobContent(job, new Headers(), {
+			markDownloaded: false,
+			signal,
+		}),
+	);
 	return await streamVideoJobContent(job, c.req.raw.headers);
 });
 
@@ -6846,13 +6865,31 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				signal: c.req.raw.signal,
 			});
 	// Source and reference videos are screened only with `sendVideos` on.
+	const inputVideoUrls = [
+		...(sourceVideoInput ? [sourceVideoInput.url] : []),
+		...referenceVideoInputs,
+	];
+	if (
+		!videoDraft &&
+		inputVideoUrls.length > 0 &&
+		isVideoSafetyActive(videoContentFilterSettings, organization)
+	) {
+		// A URL the guard refuses is rejected here, never forwarded because
+		// its scan failed open.
+		for (const url of inputVideoUrls) {
+			try {
+				await assertSafeUserContentUrl(url);
+			} catch (error) {
+				throw new HTTPException(400, {
+					message: `Invalid video URL: ${toError(error).message}`,
+				});
+			}
+		}
+	}
 	const videoInputSafety = videoDraft
 		? null
 		: startVideoSafetyScan({
-				videos: [
-					...(sourceVideoInput ? [sourceVideoInput.url] : []),
-					...referenceVideoInputs,
-				].map((url, index) => ({ index, url })),
+				videos: inputVideoUrls.map((url, index) => ({ index, url })),
 				settings: videoContentFilterSettings,
 				organization,
 				context: videoContentFilterContext,
@@ -7716,8 +7753,11 @@ videos.openapi(getVideoLogContent, async (c) => {
 			message: "Video content is not available",
 		});
 	}
-	await screenGeneratedVideo(videoJob, () =>
-		streamVideoJobContent(videoJob, new Headers(), { markDownloaded: false }),
+	await screenGeneratedVideo(videoJob, (signal) =>
+		streamVideoJobContent(videoJob, new Headers(), {
+			markDownloaded: false,
+			signal,
+		}),
 	);
 
 	const directSourceUrl = await getVideoSourceUrlFromCacheOrJob(
@@ -7789,8 +7829,11 @@ videos.openapi(getVideoContent, async (c) => {
 	});
 	const { video_id: videoId } = c.req.valid("param");
 	const job = await requireVideoJobForProject(context, videoId);
-	await screenGeneratedVideo(job, () =>
-		streamVideoJobContent(job, new Headers(), { markDownloaded: false }),
+	await screenGeneratedVideo(job, (signal) =>
+		streamVideoJobContent(job, new Headers(), {
+			markDownloaded: false,
+			signal,
+		}),
 	);
 	return await streamVideoJobContent(job, c.req.raw.headers);
 });
@@ -7986,7 +8029,10 @@ function getVideoInputDurationUpperBound(
 async function streamVideoJobContent(
 	job: VideoJobRecord,
 	headers: Headers,
-	{ markDownloaded = true }: { markDownloaded?: boolean } = {},
+	{
+		markDownloaded = true,
+		signal,
+	}: { markDownloaded?: boolean; signal?: AbortSignal } = {},
 ): Promise<Response> {
 	if (job.status !== "completed") {
 		throw new HTTPException(409, {
@@ -7997,7 +8043,11 @@ async function streamVideoJobContent(
 	if (!job.contentUrl && !job.storageUri) {
 		if (shouldProxyDirectUpstreamVideoContent(job)) {
 			const logId = job.logId;
-			const response = await streamDirectUpstreamVideoContent(job, headers);
+			const response = await streamDirectUpstreamVideoContent(
+				job,
+				headers,
+				signal,
+			);
 			if (markDownloaded && logId && response.ok) {
 				await markVideoDownloaded(logId);
 			}
@@ -8037,6 +8087,7 @@ async function streamVideoJobContent(
 		contentUrl,
 		headers,
 		job.contentType,
+		signal,
 	);
 	if (markDownloaded && logId && response.ok) {
 		await markVideoDownloaded(logId);

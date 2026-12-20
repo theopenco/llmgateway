@@ -20,11 +20,14 @@ import type { ContentFilterSettings } from "@llmgateway/shared";
 /**
  * Generated videos are screened once, when their content is first served by
  * the gateway (the moderation service is reachable only from gateway pods).
- * The answer is kept per job in Redis; only with blocking on does a request
- * wait for it.
+ * The service's decision is kept per job in Redis, so turning blocking on
+ * later still applies it; only with blocking on does a request wait.
  */
 
-type Action = ImageSafetyOutcome["action"];
+/** What is kept per job: the decision, not the action it led to. */
+type Verdict = "block" | "allow" | "failed_open";
+/** A fresh scan can also fail closed, which is never kept. */
+type ScreeningResult = Verdict | "failed_closed";
 
 export interface ScreenedVideoJob {
 	id: string;
@@ -38,28 +41,37 @@ export interface ScreenedVideoJob {
 }
 
 const DAY_SECONDS = 24 * 60 * 60;
-/** How long an answer is kept; a failed-open scan is retried sooner. */
+/** How long a decision is kept; a failed-open scan is retried sooner. */
 const RESULT_TTL_SECONDS = 30 * DAY_SECONDS;
 const FAILED_OPEN_TTL_SECONDS = 5 * 60;
 
-const inFlight = new Map<string, Promise<Action>>();
+const inFlight = new Map<string, Promise<ScreeningResult>>();
 
 function resultKey(jobId: string): string {
 	return `video-safety:output:${jobId}`;
 }
 
-const ACTIONS = new Set<string>([
-	"passed",
-	"logged",
-	"blocked",
-	"failed_open",
-	"failed_closed",
-]);
+const VERDICTS = new Set<string>(["block", "allow", "failed_open"]);
 
-async function readResult(jobId: string): Promise<Action | null> {
+function toResult(outcome: ImageSafetyOutcome): ScreeningResult {
+	switch (outcome.action) {
+		case "blocked":
+			return "block";
+		case "logged":
+			// Scan-only: keep what the service decided, for when blocking is on.
+			return outcome.decision === "block" ? "block" : "allow";
+		case "passed":
+			return "allow";
+		case "failed_open":
+		case "failed_closed":
+			return outcome.action;
+	}
+}
+
+async function readResult(jobId: string): Promise<Verdict | null> {
 	try {
 		const value = await redisClient.get(resultKey(jobId));
-		return value && ACTIONS.has(value) ? (value as Action) : null;
+		return value && VERDICTS.has(value) ? (value as Verdict) : null;
 	} catch (error) {
 		// Unknown counts as not screened yet: the scan runs again.
 		logger.warn("Failed to read a generated video's screening result", {
@@ -70,15 +82,18 @@ async function readResult(jobId: string): Promise<Action | null> {
 	}
 }
 
-async function storeResult(jobId: string, action: Action): Promise<void> {
+async function storeResult(
+	jobId: string,
+	result: ScreeningResult,
+): Promise<void> {
 	// A failed-closed answer is not kept: the next request screens again.
-	if (action === "failed_closed") {
+	if (result === "failed_closed") {
 		return;
 	}
 	const ttl =
-		action === "failed_open" ? FAILED_OPEN_TTL_SECONDS : RESULT_TTL_SECONDS;
+		result === "failed_open" ? FAILED_OPEN_TTL_SECONDS : RESULT_TTL_SECONDS;
 	try {
-		await redisClient.set(resultKey(jobId), action, "EX", ttl);
+		await redisClient.set(resultKey(jobId), result, "EX", ttl);
 	} catch (error) {
 		logger.warn("Failed to store a generated video's screening result", {
 			videoJobId: jobId,
@@ -87,32 +102,48 @@ async function storeResult(jobId: string, action: Action): Promise<void> {
 	}
 }
 
-/** Whether screening blocked this job's video (only read with video safety on). */
-export async function isGeneratedVideoBlocked(
-	job: ScreenedVideoJob,
-): Promise<boolean> {
+/**
+ * Settings and organization when screening applies to this job (video safety
+ * on, the organization not exempt), else null.
+ */
+async function screeningPolicy(job: ScreenedVideoJob) {
 	if (job.status !== "completed") {
-		return false;
+		return null;
 	}
 	const settings = await getContentFilterSettings();
 	if (!isVideoSafetyActive(settings)) {
+		return null;
+	}
+	const organization = await findOrganizationCachedById(job.organizationId);
+	if (!organization || !isVideoSafetyActive(settings, organization)) {
+		return null;
+	}
+	return { settings, organization };
+}
+
+/** Whether blocking is on and screening blocked this job's video. */
+export async function isGeneratedVideoBlocked(
+	job: ScreenedVideoJob,
+): Promise<boolean> {
+	const policy = await screeningPolicy(job);
+	if (!policy?.settings.imageSafety.enforce) {
 		return false;
 	}
-	return (await readResult(job.id)) === "blocked";
+	return (await readResult(job.id)) === "block";
 }
 
 function startScreening(
 	job: ScreenedVideoJob,
 	settings: ContentFilterSettings,
 	organization: Parameters<typeof startVideoSafetyScan>[0]["organization"],
-	loadContent: () => Promise<Response>,
-): Promise<Action> | null {
+	loadContent: (signal: AbortSignal) => Promise<Response>,
+): Promise<ScreeningResult> | null {
 	const started = startVideoSafetyScan({
 		videos: [
 			{
 				index: 0,
 				load: async (maxBytes, signal) => {
-					const response = await loadContent();
+					const response = await loadContent(signal);
 					if (!response.ok) {
 						await response.body?.cancel();
 						throw new Error(`Video content returned ${response.status}`);
@@ -146,10 +177,11 @@ function startScreening(
 	}
 	const pending = started.outcome
 		.then(async (outcome) => {
-			await storeResult(job.id, outcome.action);
-			return outcome.action;
+			const result = toResult(outcome);
+			await storeResult(job.id, result);
+			return result;
 		})
-		.catch((error: unknown): Action => {
+		.catch((error: unknown): ScreeningResult => {
 			// The scan settles on its own; this guards the background path.
 			logger.error("Generated video screening rejected", toError(error), {
 				videoJobId: job.id,
@@ -163,27 +195,22 @@ function startScreening(
 
 /**
  * Screens a completed job's video before its bytes are served. No-op with
- * video safety off. Throws 403 when screening blocked it, 503 when it failed
- * closed; scan-only mode never holds the request.
+ * video safety off or for an exempt organization. With blocking on, throws
+ * 403 when the service blocked it and 503 when screening failed closed;
+ * scan-only mode never holds the request.
  */
 export async function screenGeneratedVideo(
 	job: ScreenedVideoJob,
 	/** The full video, as the content endpoint would serve it. */
-	loadContent: () => Promise<Response>,
+	loadContent: (signal: AbortSignal) => Promise<Response>,
 ): Promise<void> {
-	if (job.status !== "completed") {
+	const policy = await screeningPolicy(job);
+	if (!policy) {
 		return;
 	}
-	const settings = await getContentFilterSettings();
-	if (!isVideoSafetyActive(settings)) {
-		return;
-	}
-	const organization = await findOrganizationCachedById(job.organizationId);
-	if (!organization || !isVideoSafetyActive(settings, organization)) {
-		return;
-	}
-	let action = await readResult(job.id);
-	if (action === null) {
+	const { settings, organization } = policy;
+	let result: ScreeningResult | null = await readResult(job.id);
+	if (result === null) {
 		const pending =
 			inFlight.get(job.id) ??
 			startScreening(job, settings, organization, loadContent);
@@ -191,14 +218,17 @@ export async function screenGeneratedVideo(
 		if (!pending || !settings.imageSafety.enforce) {
 			return;
 		}
-		action = await pending;
+		result = await pending;
 	}
-	if (action === "blocked" && settings.imageSafety.enforce) {
+	if (!settings.imageSafety.enforce) {
+		return;
+	}
+	if (result === "block") {
 		throw new HTTPException(403, {
 			message: GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 		});
 	}
-	if (action === "failed_closed") {
+	if (result === "failed_closed") {
 		throw new HTTPException(503, {
 			message:
 				"Video screening is temporarily unavailable. Please retry shortly.",

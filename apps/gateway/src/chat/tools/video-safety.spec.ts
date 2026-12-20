@@ -5,6 +5,7 @@ import { waitForPendingWork } from "@/lib/pending-work.js";
 import { db, eq, tables } from "@llmgateway/db";
 import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
 
+import { redactImages } from "./image-safety.js";
 import {
 	isVideoSafetyActive,
 	listRequestVideos,
@@ -178,6 +179,8 @@ describe("video safety", () => {
 			where: { organizationId: { eq: ORG_ID } },
 		});
 		expect(cases).toHaveLength(1);
+		// Video findings never suspend, even where image findings would.
+		expect(cases[0]!.autoSuspended).toBe(false);
 		const hits = await db.query.childSafetyReviewHit.findMany({
 			where: { organizationId: { eq: ORG_ID } },
 		});
@@ -185,10 +188,6 @@ describe("video safety", () => {
 			source: "video_safety_output",
 			trigger: "video_csam_match",
 		});
-		const organization = await db.query.organization.findFirst({
-			where: { id: { eq: ORG_ID } },
-		});
-		expect(organization?.status ?? null).not.toBe("suspended");
 	});
 
 	test("an unknown verdict is no all-clear", async () => {
@@ -228,6 +227,32 @@ describe("video safety", () => {
 				AbortSignal.timeout(1000),
 			),
 		).rejects.toThrow("too large");
+	});
+
+	test("counts a padded data URL by its decoded size", async () => {
+		const bytes = Buffer.from([1, 2, 3, 4]);
+		const url = `data:video/mp4;base64,${bytes.toString("base64")}`;
+		const loaded = await loadVideoBytes(
+			{ index: 0, url },
+			4,
+			AbortSignal.timeout(1000),
+		);
+		expect(loaded.bytes).toEqual(bytes);
+	});
+
+	test("redacts video file parts from rejection logs", () => {
+		const [message] = redactImages([
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "keep" },
+					{ type: "file", file: { file_data: VIDEO_URL } },
+				],
+			},
+		]);
+		expect(JSON.stringify(message)).not.toContain(VIDEO_URL);
+		expect(JSON.stringify(message)).toContain("[video removed]");
+		expect(JSON.stringify(message)).toContain("keep");
 	});
 
 	test("lists base64 video file parts of a chat request", () => {

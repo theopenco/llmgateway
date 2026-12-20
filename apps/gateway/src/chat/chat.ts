@@ -6267,10 +6267,10 @@ chat.openapi(completions, async (c) => {
 		imageSafetyScan?.blocking ? imageSafetyScan.outcome : null,
 		videoSafetyScan?.blocking ? videoSafetyScan.outcome : null,
 	]);
-	if (
-		videoSafety?.action === "failed_closed" &&
-		imageSafety?.action !== "blocked"
-	) {
+	// A block from either scan wins over the other's failure.
+	const mediaSafetyBlocked =
+		imageSafety?.action === "blocked" || videoSafety?.action === "blocked";
+	if (videoSafety?.action === "failed_closed" && !mediaSafetyBlocked) {
 		const message =
 			"Video screening is temporarily unavailable. Please retry shortly.";
 		await logGatewayRejection({
@@ -6283,7 +6283,7 @@ chat.openapi(completions, async (c) => {
 		});
 		throw new HTTPException(503, { message });
 	}
-	if (imageSafety?.action === "failed_closed") {
+	if (imageSafety?.action === "failed_closed" && !mediaSafetyBlocked) {
 		const message =
 			"Image screening is temporarily unavailable. Please retry shortly.";
 		await logGatewayRejection({
@@ -6297,8 +6297,7 @@ chat.openapi(completions, async (c) => {
 		});
 		throw new HTTPException(503, { message });
 	}
-	const imageSafetyBlocked =
-		imageSafety?.action === "blocked" || videoSafety?.action === "blocked";
+	const imageSafetyBlocked = mediaSafetyBlocked;
 	// A scan-only verdict can still be pending (or flagged) when a later
 	// rejection is logged, so those logs never keep the images either.
 	redactRejectedImages =
