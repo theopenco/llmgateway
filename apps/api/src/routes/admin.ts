@@ -6702,6 +6702,9 @@ const contentFilterSettingsResponseSchema = z
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
 		csamScoreThreshold: z.number(),
+		// Null: same as `csamScoreThreshold`.
+		csamBlockScoreThreshold: z.number().nullable(),
+		lowTrustImageMinorsThreshold: z.number().nullable(),
 		preserveFlaggedPayloads: z.boolean(),
 		preserveFlaggedPayloadsEnterprise: z.boolean(),
 		preserveFlaggedGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
@@ -6766,6 +6769,9 @@ const updateContentFilterSettingsRoute = createRoute({
 						imageSafety: imageSafetySettingsSchema.optional(),
 						videoSafety: videoSafetySettingsSchema.optional(),
 						lowTrustSexualImages: lowTrustSexualImagesSettingsSchema.optional(),
+						// Null clears the value back to `csamScoreThreshold`.
+						csamBlockScoreThreshold: z.number().min(0).max(1).nullish(),
+						lowTrustImageMinorsThreshold: z.number().min(0).max(1).nullish(),
 					}),
 				},
 			},
@@ -6780,6 +6786,14 @@ const updateContentFilterSettingsRoute = createRoute({
 		},
 	},
 });
+
+/** Omitted keeps the stored value; null clears it. */
+function keepOrClear(
+	input: number | null | undefined,
+	stored: number | undefined,
+): number | undefined {
+	return input === undefined ? stored : (input ?? undefined);
+}
 
 function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 	return {
@@ -6796,6 +6810,8 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
 		csamScoreThreshold: settings.csamScoreThreshold,
+		csamBlockScoreThreshold: settings.csamBlockScoreThreshold ?? null,
+		lowTrustImageMinorsThreshold: settings.lowTrustImageMinorsThreshold ?? null,
 		preserveFlaggedPayloads: settings.preserveFlaggedPayloads,
 		preserveFlaggedPayloadsEnterprise:
 			settings.preserveFlaggedPayloadsEnterprise,
@@ -6842,6 +6858,14 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		videoSafety: input.videoSafety ?? stored.videoSafety,
 		lowTrustSexualImages:
 			input.lowTrustSexualImages ?? stored.lowTrustSexualImages,
+		csamBlockScoreThreshold: keepOrClear(
+			input.csamBlockScoreThreshold,
+			stored.csamBlockScoreThreshold,
+		),
+		lowTrustImageMinorsThreshold: keepOrClear(
+			input.lowTrustImageMinorsThreshold,
+			stored.lowTrustImageMinorsThreshold,
+		),
 	});
 	return c.json(contentFilterSettingsResponse(settings));
 });

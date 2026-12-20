@@ -215,6 +215,13 @@ export const contentFilterSettingsSchema = z.object({
 	// OpenAI `sexual/minors` score above which a request matches `csam` at
 	// every tier, far below the general thresholds.
 	csamScoreThreshold: z.number().min(0).max(1).default(0.01),
+	// A violation whose only finding is a `sexual/minors` score at or under
+	// this is flagged, preserved and counted, but not blocked. Absent = the
+	// flag bar above.
+	csamBlockScoreThreshold: z.number().min(0).max(1).optional(),
+	// `sexual/minors` score at which the low-trust image gate blocks. Absent =
+	// `csamScoreThreshold`.
+	lowTrustImageMinorsThreshold: z.number().min(0).max(1).optional(),
 	// Whether requests the deciding classifier flags for `csam` or `sexual`
 	// keep an encrypted copy of their payload for trust & safety review.
 	preserveFlaggedPayloads: z.boolean().default(true),

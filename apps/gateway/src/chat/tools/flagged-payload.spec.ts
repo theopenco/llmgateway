@@ -19,6 +19,10 @@ import {
 	preserveFlaggedContentFilterPayload,
 	storeFlaggedPayload,
 } from "./flagged-payload.js";
+import {
+	buildGatewayContentFilterEvaluation,
+	evaluateTieredContentFilter,
+} from "./tiered-content-filter.js";
 
 import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { TieredContentFilterPlan } from "./tiered-content-filter.js";
@@ -840,5 +844,58 @@ describe("flagged payload images", () => {
 			where: { organizationId: { eq: "flagged-org" } },
 		});
 		expect(rows).toHaveLength(0);
+	});
+});
+
+describe("child-safety block bar", () => {
+	afterEach(async () => {
+		await db
+			.delete(tables.contentFilterFlaggedPayload)
+			.where(
+				eq(tables.contentFilterFlaggedPayload.organizationId, "flagged-org"),
+			);
+	});
+
+	test("a score under the block bar is preserved as logged, not blocked", async () => {
+		const barPlan = {
+			...plan,
+			csamScoreThreshold: 0.05,
+			csamBlockScoreThreshold: 0.2,
+		};
+		const results = [{ category_scores: { "sexual/minors": 0.1 } }];
+		const verdict = buildGatewayContentFilterEvaluation(
+			barPlan,
+			evaluateTieredContentFilter(
+				results,
+				barPlan.level,
+				barPlan.csamScoreThreshold,
+				barPlan.csamBlockScoreThreshold,
+			),
+			false,
+			5,
+		);
+		expect(verdict).toMatchObject({
+			violation: true,
+			action: "logged",
+			belowCsamBlockBar: true,
+			matchedGroups: ["csam"],
+		});
+		preserveFlaggedContentFilterPayload({
+			plan: barPlan,
+			evaluation: verdict,
+			checks: [check({ results })],
+			messages: [{ role: "user", content: "below the block bar" }],
+			context: CONTEXT,
+			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention: false },
+		});
+		await waitForPendingWork(10_000);
+		const rows = await db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: "flagged-org" } },
+		});
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			action: "logged",
+			matchedGroups: ["csam"],
+		});
 	});
 });
