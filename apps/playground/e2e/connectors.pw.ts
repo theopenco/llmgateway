@@ -304,9 +304,12 @@ for (const approvalCount of [1, 2]) {
 			page.getByRole("button", { name: "Submit", exact: true }),
 		).toBeEnabled();
 		await page.getByRole("button", { name: "Submit", exact: true }).click();
-		await expect(
-			page.getByRole("button", { name: "Allow once", exact: true }),
-		).toHaveCount(approvalCount);
+		const approvals = page.getByRole("button", {
+			name: "Allow once",
+			exact: true,
+		});
+		await expect(approvals).toHaveCount(approvalCount);
+		await expect(approvals.first()).toBeEnabled();
 		await expect(page).toHaveURL(/[?&]id=[^&]+/);
 		const saved = page.waitForResponse(
 			(response) =>

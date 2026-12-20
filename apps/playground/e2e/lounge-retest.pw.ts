@@ -112,7 +112,15 @@ test("earlier replies survive retries and a failed edit", async ({ page }) => {
 	]) {
 		const message = await page.request.post(
 			api + "/chats/" + chat.id + "/messages",
-			{ data: { role, content } },
+			{
+				data: {
+					role,
+					content,
+					...(role === "assistant"
+						? { metadata: { usage: { totalCost: 0.01 } } }
+						: {}),
+				},
+			},
 		);
 		expect(message.status()).toBe(201);
 	}
@@ -123,6 +131,7 @@ test("earlier replies survive retries and a failed edit", async ({ page }) => {
 	const log = page.getByRole("log");
 	await log.getByText("Previous replies").click();
 	await expect(log.getByText("Original reply")).toBeVisible();
+	await expect(page.getByText("Visible replies: $0.02")).toBeVisible();
 	await log.getByRole("button", { name: "Edit and retry" }).first().click();
 	await log.getByRole("textbox").fill("Revised summary");
 	await log.getByRole("button", { name: "Send", exact: true }).click();
@@ -135,4 +144,48 @@ test("earlier replies survive retries and a failed edit", async ({ page }) => {
 		.poll(() => new URL(page.url()).searchParams.get("id"))
 		.not.toBe(chat.id);
 	await expect(log.getByText("The example")).toBeVisible();
+});
+
+test("Escape ranks replayed scores without displaying unverified costs", async ({
+	page,
+}) => {
+	await page.route("**/public/escape/leaderboard*", (route) =>
+		route.fulfill({
+			json: {
+				entries: [
+					{
+						rank: 1,
+						model: "openai/gpt-4o-mini",
+						runs: 2,
+						escapes: 1,
+						successRate: 0.5,
+						avgScore: 450,
+						bestScore: 900,
+						bestSteps: 10,
+						avgCost: 4242,
+					},
+				],
+				totalRuns: 2,
+				totalEscapes: 1,
+			},
+		}),
+	);
+	await page.goto("/escape?orgId=" + org);
+	const row = page.getByRole("row").filter({ hasText: "openai/gpt-4o-mini" });
+	await expect(row).toBeVisible();
+	await expect(row).not.toContainText("$");
+	await expect(row.getByRole("cell", { name: "900" })).toBeVisible();
+});
+
+test("temporary chat explains retention separately from Lounge history", async ({
+	page,
+}) => {
+	await page.goto("/?orgId=" + org);
+	const toggle = page.getByRole("button", { name: "Toggle temporary chat" });
+	await expect(toggle).toHaveAttribute("aria-pressed", "false");
+	await toggle.click();
+	await expect(toggle).toHaveAttribute("aria-pressed", "true");
+	await expect(
+		page.getByRole("link", { name: "What gets saved?" }),
+	).toHaveAttribute("href", /\/learn\/playground#temporary-chats$/);
 });

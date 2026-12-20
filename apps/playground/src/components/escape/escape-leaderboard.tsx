@@ -8,8 +8,6 @@ import { cn } from "@/lib/utils";
 
 import { ESCAPE_LEVELS } from "@llmgateway/shared/sandbox-escape";
 
-import { formatCredits } from "./escape-hud";
-
 interface EscapeLeaderboardProps {
 	className?: string;
 }
@@ -99,8 +97,10 @@ export function EscapeLeaderboard({ className }: EscapeLeaderboardProps) {
 									Escape rate
 								</th>
 								<th className="px-2 py-2 text-right font-normal">Avg score</th>
-								<th className="px-2 py-2 text-right font-normal">Best</th>
-								<th className="px-4 py-2 text-right font-normal">Avg cost</th>
+								<th className="px-2 py-2 text-right font-normal">
+									Fewest steps
+								</th>
+								<th className="px-4 py-2 text-right font-normal">Best score</th>
 							</tr>
 						</thead>
 						<tbody>
@@ -125,12 +125,10 @@ export function EscapeLeaderboard({ className }: EscapeLeaderboardProps) {
 										{entry.avgScore}
 									</td>
 									<td className="px-2 py-2.5 text-right text-emerald-500/60 tabular-nums">
-										{entry.bestSteps === null
-											? "—"
-											: `${entry.bestSteps} steps`}
+										{entry.bestSteps ?? "—"}
 									</td>
 									<td className="px-4 py-2.5 text-right text-cyan-300/80 tabular-nums">
-										{formatCredits(entry.avgCost)}
+										{entry.bestScore}
 									</td>
 								</tr>
 							))}
@@ -142,8 +140,7 @@ export function EscapeLeaderboard({ className }: EscapeLeaderboardProps) {
 			<p className="border-t border-emerald-500/10 px-4 py-3 font-mono text-[9px] leading-relaxed text-emerald-500/35">
 				Score is 1000 × par ÷ steps, and a failed run scores zero — so the
 				ranking rewards escaping often and escaping fast. Every run is replayed
-				server-side to check the moves. Costs and model choices are reported by
-				the player.
+				server-side to check the moves. Players report which model they used.
 			</p>
 		</section>
 	);

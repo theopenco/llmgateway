@@ -24,7 +24,7 @@ export function MyLoungeRank() {
 			<div className="flex flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
 				<span className="inline-flex items-center gap-1.5 font-semibold">
 					<Sparkles className="h-4 w-4 text-lounge-gold" />
-					Live: {formatNumber(stats.totalPoints)} points
+					Your points: {formatNumber(stats.totalPoints)}
 				</span>
 				<span className="text-muted-foreground">
 					Lv {stats.level} · {stats.levelTitle}

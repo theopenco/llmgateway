@@ -64,11 +64,11 @@ function reply(route: Route) {
 }
 
 // Sends a prompt whose reply stays in flight until the returned function runs.
-async function sendHeld(page: Page) {
+async function sendHeld(page: Page, respond = reply) {
 	const held = Promise.withResolvers<null>();
 	await page.route("**/api/chat", async (route) => {
 		await held.promise;
-		await reply(route);
+		await respond(route);
 	});
 	// The page can send once the signed-in user has loaded.
 	await expect(
@@ -705,6 +705,23 @@ test("comparison panels resume their replies too", async ({ page }) => {
 	await expect.poll(() => saved).toBe(2);
 	await page.reload();
 	await expect(page.getByRole("log").getByText(answer)).toHaveCount(2);
+});
+
+test("provider errors remain visible when the chat view has closed", async ({
+	page,
+}) => {
+	const { release } = await sendHeld(page, (route) =>
+		route.fulfill({
+			status: 503,
+			json: { error: "Background provider unavailable" },
+		}),
+	);
+	await page.getByRole("link", { name: /points · Lv/ }).click();
+	await expect(page).toHaveURL(/\/profile$/);
+	release();
+	await expect(
+		page.getByText("Background provider unavailable", { exact: false }),
+	).toBeVisible();
 });
 
 // Lets a test move the seeded organization's balance the way billing would.

@@ -301,7 +301,12 @@ describe("Escape API", () => {
 		expect((await save(moves, { model: "not-a-catalogue-model" })).status).toBe(
 			400,
 		);
-		const response = await save(moves, { score: 999999 });
+		expect(
+			(await save(moves, { model: "aws-bedrock/claude-sonnet-5-5:unknown" }))
+				.status,
+		).toBe(400);
+		const model = "aws-bedrock/claude-sonnet-5-5:eu";
+		const response = await save(moves, { model, score: 999999 });
 		expect(response.status).toBe(200);
 		const { run } = z
 			.object({
@@ -343,9 +348,7 @@ describe("Escape API", () => {
 		expect(await leaderboard.json()).toMatchObject({
 			totalRuns: 1,
 			totalEscapes: 0,
-			entries: [
-				expect.objectContaining({ model: "openai/gpt-4o-mini", rank: 1 }),
-			],
+			entries: [expect.objectContaining({ model, rank: 1 })],
 		});
 		expect(upstream).not.toHaveBeenCalled();
 	});

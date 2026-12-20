@@ -513,7 +513,7 @@ function useLoungeChat({
 		return { session: live ?? createLoungeSession(), resumed: !!live };
 	});
 	const [session, setSession] = useState(opened.session);
-	const shownSession = useRef(session);
+	const shownSession = useRef<typeof session | null>(session);
 	const retrySave = useSyncExternalStore(
 		session.subscribeSave,
 		session.getRetrySave,
@@ -571,6 +571,9 @@ function useLoungeChat({
 			},
 			onIdle: endTurn,
 		});
+		return () => {
+			shownSession.current = null;
+		};
 	});
 
 	// A resumed reply occupies the panel until the session is idle again.

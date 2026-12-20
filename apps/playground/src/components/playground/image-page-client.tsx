@@ -626,6 +626,12 @@ export default function ImagePageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
 	);
 
+	const generationConfig = getModelImageConfig(selectedModels[0] ?? "");
+	const requestedSize = generationConfig.usesPixelDimensions
+		? alibabaImageSize
+		: imageSize;
+	const requestedQuality =
+		generationConfig.supportsQuality && imageQuality ? imageQuality : undefined;
 	const generateImages = useCallback(
 		async (overridePrompt?: string | unknown) => {
 			const effectivePrompt =
@@ -676,10 +682,7 @@ export default function ImagePageClient({
 				models: modelsToGenerate.map((modelId) => ({
 					modelId,
 					modelName: getModelName(modelId),
-					imageSize: getModelImageConfig(selectedModels[0] ?? "")
-						.usesPixelDimensions
-						? alibabaImageSize
-						: imageSize,
+					imageSize: requestedSize,
 					images: [],
 					imageCount,
 					isLoading: true,
@@ -695,10 +698,7 @@ export default function ImagePageClient({
 			// Build image config
 			const primaryModel = selectedModels[0] ?? "";
 			const config = getModelImageConfig(primaryModel);
-			// Always forward the user's quality choice (including "auto") so it
-			// shows up in the activity log; the gateway / model treat "auto" the
-			// same as omitting the field upstream.
-			const includeQuality = config.supportsQuality && !!imageQuality;
+
 			// "auto" is the upstream default, so only forward an explicit
 			// relaxation to keep the request body minimal.
 			const includeModeration =
@@ -714,7 +714,7 @@ export default function ImagePageClient({
 							: alibabaImageSize !== "1024x1024" && {
 									image_size: alibabaImageSize,
 								}),
-						...(includeQuality && { image_quality: imageQuality }),
+						...(requestedQuality && { image_quality: requestedQuality }),
 						...(includeModeration && { moderation: imageModeration }),
 						n: imageCount,
 					}
@@ -723,7 +723,7 @@ export default function ImagePageClient({
 							aspect_ratio: imageAspectRatio,
 						}),
 						...(imageSize !== "1K" && { image_size: imageSize }),
-						...(includeQuality && { image_quality: imageQuality }),
+						...(requestedQuality && { image_quality: requestedQuality }),
 						...(includeModeration && { moderation: imageModeration }),
 						n: imageCount,
 					};
@@ -865,7 +865,8 @@ export default function ImagePageClient({
 			alibabaImageSize,
 			imageAspectRatio,
 			imageSize,
-			imageQuality,
+			requestedQuality,
+			requestedSize,
 			imageModeration,
 			imageCount,
 			imageFormat,
@@ -1090,12 +1091,9 @@ export default function ImagePageClient({
 										comparisonMode
 											? selectedModels
 											: selectedModels.slice(0, 1),
-										getModelImageConfig(selectedModels[0] ?? "")
-											.usesPixelDimensions
-											? alibabaImageSize
-											: imageSize,
+										requestedSize,
 										imageCount,
-										imageQuality,
+										requestedQuality,
 									)
 						}
 						prompt={prompt}

@@ -1344,7 +1344,7 @@ export const ChatUI = ({
 		: visibleHeroSuggestionGroups.includes(activeGroup)
 			? activeGroup
 			: "Create";
-	const { uiUrl } = useAppConfig();
+	const { docsUrl } = useAppConfig();
 	const priorReplies = useMemo(() => {
 		const previous = new Map<string, string[]>();
 		let alternatives: string[] = [];
@@ -1483,6 +1483,39 @@ export const ChatUI = ({
 		isLoading || turnPending || isActive || ocrPending || !!retrySave;
 	const canEditUserMessages =
 		!isBusy && !isTemporaryChat && !!onEditUserMessage;
+
+	const replyCost = useMemo(() => {
+		if (isActive) {
+			return null;
+		}
+		let total = 0;
+		let priced = 0;
+		let replies = 0;
+		for (const message of messages) {
+			if (message.role !== "assistant") {
+				continue;
+			}
+			replies++;
+			const cost = parsePlaygroundMessageMetadata(message.metadata)?.usage
+				?.totalCost;
+			if (cost !== undefined) {
+				priced++;
+				total += cost;
+			}
+		}
+		if (!priced || replies < 2) {
+			return null;
+		}
+		const label =
+			priced === replies
+				? "Visible replies"
+				: `Cost for ${priced} of ${replies} replies`;
+		return (
+			<span className="mr-2 inline-block font-medium tabular-nums text-foreground">
+				{label}: {formatCost(total)}
+			</span>
+		);
+	}, [isActive, messages]);
 
 	const toastSendError = (e: unknown) => {
 		toast.error(
@@ -2417,6 +2450,7 @@ export const ChatUI = ({
 				<AnimatePresence initial={false}>
 					{!isTemporaryChat && messages.length > 0 && (
 						<p className="px-2 pt-1.5 text-center text-xs text-muted-foreground">
+							{replyCost}
 							AI can make mistakes. Check important information.
 						</p>
 					)}
@@ -2429,15 +2463,16 @@ export const ChatUI = ({
 							transition={{ duration: 0.16, ease: "easeOut" }}
 							className="px-1 pt-2 pb-3 text-center text-xs text-muted-foreground"
 						>
+							{replyCost}
 							This chat won’t appear in Lounge history. Billing, organization
 							activity logs and safety retention may still apply.{" "}
 							<a
-								href={`${uiUrl}/legal/privacy`}
+								href={`${docsUrl}/learn/playground#temporary-chats`}
 								target="_blank"
 								rel="noopener noreferrer"
 								className="underline underline-offset-2"
 							>
-								Privacy policy
+								What gets saved?
 							</a>
 						</motion.p>
 					) : null}
