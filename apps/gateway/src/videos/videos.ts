@@ -30,6 +30,10 @@ import {
 	getContentFilterScoreThresholds,
 	type TieredContentFilterPlan,
 } from "@/chat/tools/tiered-content-filter.js";
+import {
+	isVideoSafetyActive,
+	startVideoSafetyScan,
+} from "@/chat/tools/video-safety.js";
 import { getAirsideRoutingSnapshot } from "@/lib/airside-routing-snapshot.js";
 import {
 	assertApiKeyWithinUsageLimits,
@@ -100,6 +104,10 @@ import {
 	releaseVideoSubmission,
 	reserveVideoSubmission,
 } from "@/lib/video-submission-reservation.js";
+import {
+	isGeneratedVideoBlocked,
+	screenGeneratedVideo,
+} from "@/videos/output-safety.js";
 import { upstreamUrlForLog } from "@/videos/upstream-url-for-log.js";
 import {
 	inlineVideoResponse,
@@ -181,7 +189,11 @@ import {
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
 import { readImageInfo } from "@llmgateway/shared/image-dimensions";
-import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
+import {
+	assertSafeUserContentUrl,
+	HostResolutionError,
+	isTransientHostResolutionError,
+} from "@llmgateway/shared/url-safety-node";
 import {
 	buildSignedGatewayVideoLogContentUrl,
 	verifyVideoContentAccessToken,
@@ -536,6 +548,8 @@ const META_MAX_REFERENCE_IMAGES = 20;
 const MAX_REFERENCE_IMAGES = 30;
 const MAX_REFERENCE_MEDIA = 10;
 const DEFAULT_MAX_REFERENCE_VIDEOS = 3;
+/** Bound on DNS validation of input video URLs before their scan. */
+const VIDEO_URL_VALIDATION_TIMEOUT_MS = 5_000;
 const GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS = 10;
 
 const videoReferenceImagesSchema = z
@@ -3608,10 +3622,12 @@ async function streamVideoFromUrl(
 	contentUrl: string,
 	requestHeaders: Headers,
 	contentType?: string | null,
+	signal?: AbortSignal,
 ): Promise<Response> {
 	const upstreamResponse = await fetchVideoContent(() =>
 		fetchProviderIssuedUrl(contentUrl, {
 			headers: videoRangeHeaders(requestHeaders),
+			signal,
 		}),
 	);
 	return videoProxyResponse(upstreamResponse, contentType);
@@ -3966,6 +3982,7 @@ async function resolveVideoDraftProviderContext(
 async function streamDirectUpstreamVideoContent(
 	job: VideoJobRecord,
 	requestHeaders: Headers,
+	signal?: AbortSignal,
 ): Promise<Response> {
 	const providerContext = await resolveVideoJobProviderContext(job);
 	const headers = {
@@ -3989,6 +4006,7 @@ async function streamDirectUpstreamVideoContent(
 						...headers,
 						"x-goog-api-key": providerContext.token,
 					},
+					signal,
 				},
 				providerContext.tenantBaseUrl,
 			),
@@ -4027,6 +4045,7 @@ async function streamDirectUpstreamVideoContent(
 						providerContext.token,
 						{ requestId: providerContext.requestId },
 					),
+					signal,
 				},
 				providerContext.tenantBaseUrl,
 			),
@@ -4050,6 +4069,7 @@ async function streamDirectUpstreamVideoContent(
 			// Presigned URL on another host: never forward the provider credential.
 			fetchProviderIssuedUrl(downloadUrl, {
 				headers: videoRangeHeaders(requestHeaders),
+				signal,
 			}),
 		);
 		return videoProxyResponse(downloadResponse, job.contentType);
@@ -4060,7 +4080,11 @@ async function streamDirectUpstreamVideoContent(
 		`/v1/videos/${job.upstreamId}/content`,
 	);
 	const upstreamResponse = await fetchVideoContent(() =>
-		fetchProvider(contentUrl, { headers }, providerContext.tenantBaseUrl),
+		fetchProvider(
+			contentUrl,
+			{ headers, signal },
+			providerContext.tenantBaseUrl,
+		),
 	);
 	return videoProxyResponse(upstreamResponse, job.contentType);
 }
@@ -6414,6 +6438,12 @@ videoAssets.get("/jobs/:video_id/content", async (c) => {
 	if (!job) {
 		throw new HTTPException(404, { message: "Video content is not available" });
 	}
+	await screenGeneratedVideo(job, (signal) =>
+		streamVideoJobContent(job, new Headers(), {
+			markDownloaded: false,
+			signal,
+		}),
+	);
 	return await streamVideoJobContent(job, c.req.raw.headers);
 });
 
@@ -6840,9 +6870,74 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				provider: selectedProviderContext.providerId,
 				signal: c.req.raw.signal,
 			});
-	const videoImageSafetyOutcome = videoImageSafety?.blocking
-		? await videoImageSafety.outcome
-		: null;
+	// Source and reference videos are screened only with video safety on.
+	const inputVideoUrls = [
+		...(sourceVideoInput ? [sourceVideoInput.url] : []),
+		...referenceVideoInputs,
+	];
+	if (
+		!videoDraft &&
+		inputVideoUrls.length > 0 &&
+		isVideoSafetyActive(videoContentFilterSettings, organization)
+	) {
+		// A URL the guard refuses is rejected here, never forwarded because
+		// its scan failed open. DNS gets the same bound as the scan.
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.all(inputVideoUrls.map((url) => assertSafeUserContentUrl(url))),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(
+						() =>
+							reject(
+								new HostResolutionError(
+									"Video URL validation timed out",
+									true,
+									undefined,
+								),
+							),
+						VIDEO_URL_VALIDATION_TIMEOUT_MS,
+					);
+				}),
+			]);
+		} catch (error) {
+			// A resolver outage is ours to retry, not the caller's input to fix.
+			throw new HTTPException(
+				isTransientHostResolutionError(error) ? 503 : 400,
+				{ message: `Invalid video URL: ${toError(error).message}` },
+			);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+	const videoInputSafety = videoDraft
+		? null
+		: startVideoSafetyScan({
+				videos: inputVideoUrls.map((url, index) => ({ index, url })),
+				settings: videoContentFilterSettings,
+				organization,
+				context: videoContentFilterContext,
+				origin: {
+					endpoint: "videos",
+					model: normalizedModel,
+					zeroDataRetention: false,
+				},
+				provider: selectedProviderContext.providerId,
+				signal: c.req.raw.signal,
+			});
+	const [imageScreening, videoScreening] = await Promise.all([
+		videoImageSafety?.blocking ? videoImageSafety.outcome : null,
+		videoInputSafety?.blocking ? videoInputSafety.outcome : null,
+	]);
+	// A block wins over a failed scan of the other kind.
+	const videoImageSafetyOutcome =
+		[imageScreening, videoScreening].find(
+			(outcome) => outcome?.action === "blocked",
+		) ??
+		[imageScreening, videoScreening].find(
+			(outcome) => outcome?.action === "failed_closed",
+		) ??
+		null;
 	if (
 		videoImageSafetyOutcome?.action === "blocked" ||
 		videoImageSafetyOutcome?.action === "failed_closed"
@@ -6850,7 +6945,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		const blocked = videoImageSafetyOutcome.action === "blocked";
 		const message = blocked
 			? GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
-			: "Image screening is temporarily unavailable. Please retry shortly.";
+			: videoImageSafetyOutcome === videoScreening
+				? "Video screening is temporarily unavailable. Please retry shortly."
+				: "Image screening is temporarily unavailable. Please retry shortly.";
 		const status = blocked ? 403 : 503;
 		// The screening answer never depends on the log write.
 		await insertVideoClientErrorLog({
@@ -7653,7 +7750,12 @@ videos.openapi(getVideo, async (c): Promise<any> => {
 	});
 	const { video_id: videoId } = c.req.valid("param");
 	const job = await requireVideoJobForProject(context, videoId);
-	return c.json(await serializeVideoJob(job));
+	const serialized = await serializeVideoJob(job);
+	// A generated video that screening blocked is not offered for download.
+	if (await isGeneratedVideoBlocked(job)) {
+		return c.json({ ...serialized, content: undefined });
+	}
+	return c.json(serialized);
 });
 
 videos.openapi(getVideoLogContent, async (c) => {
@@ -7675,6 +7777,12 @@ videos.openapi(getVideoLogContent, async (c) => {
 			message: "Video content is not available",
 		});
 	}
+	await screenGeneratedVideo(videoJob, (signal) =>
+		streamVideoJobContent(videoJob, new Headers(), {
+			markDownloaded: false,
+			signal,
+		}),
+	);
 
 	const directSourceUrl = await getVideoSourceUrlFromCacheOrJob(
 		logId,
@@ -7745,6 +7853,12 @@ videos.openapi(getVideoContent, async (c) => {
 	});
 	const { video_id: videoId } = c.req.valid("param");
 	const job = await requireVideoJobForProject(context, videoId);
+	await screenGeneratedVideo(job, (signal) =>
+		streamVideoJobContent(job, new Headers(), {
+			markDownloaded: false,
+			signal,
+		}),
+	);
 	return await streamVideoJobContent(job, c.req.raw.headers);
 });
 function getGoogleAiStudioVideoResolution(
@@ -7939,6 +8053,10 @@ function getVideoInputDurationUpperBound(
 async function streamVideoJobContent(
 	job: VideoJobRecord,
 	headers: Headers,
+	{
+		markDownloaded = true,
+		signal,
+	}: { markDownloaded?: boolean; signal?: AbortSignal } = {},
 ): Promise<Response> {
 	if (job.status !== "completed") {
 		throw new HTTPException(409, {
@@ -7949,8 +8067,12 @@ async function streamVideoJobContent(
 	if (!job.contentUrl && !job.storageUri) {
 		if (shouldProxyDirectUpstreamVideoContent(job)) {
 			const logId = job.logId;
-			const response = await streamDirectUpstreamVideoContent(job, headers);
-			if (logId && response.ok) {
+			const response = await streamDirectUpstreamVideoContent(
+				job,
+				headers,
+				signal,
+			);
+			if (markDownloaded && logId && response.ok) {
 				await markVideoDownloaded(logId);
 			}
 			return response;
@@ -7989,8 +8111,9 @@ async function streamVideoJobContent(
 		contentUrl,
 		headers,
 		job.contentType,
+		signal,
 	);
-	if (logId && response.ok) {
+	if (markDownloaded && logId && response.ok) {
 		await markVideoDownloaded(logId);
 	}
 	return response;

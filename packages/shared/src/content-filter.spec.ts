@@ -5,6 +5,7 @@ import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	DEFAULT_IMAGE_SAFETY_SETTINGS,
 	DEFAULT_EU_CONTENT_FILTER_SETTINGS,
+	DEFAULT_VIDEO_SAFETY_SETTINGS,
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	GATEWAY_CONTENT_FILTER_MESSAGE,
 	getGatewayContentFilterMessage,
@@ -42,6 +43,7 @@ describe("parseContentFilterSettings", () => {
 			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 		expect(parseContentFilterSettings(null)).toEqual(
@@ -82,6 +84,7 @@ describe("parseContentFilterSettings", () => {
 			hashFlaggedPayloadImages: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
+			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
 			lowTrustSexualImages: defaultLowTrustSexualImagesSettings(),
 		});
 	});
@@ -123,6 +126,56 @@ describe("parseContentFilterSettings", () => {
 		expect(
 			parseContentFilterSettings(JSON.stringify({ sampleRatePercent: 250 })),
 		).toEqual(DEFAULT_CONTENT_FILTER_SETTINGS);
+	});
+
+	test("screen images, send image bytes and screen videos are off by default", () => {
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.enabled).toBe(false);
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendImages).toBe(false);
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety.enabled).toBe(false);
+		expect(parseContentFilterSettings("{}").videoSafety.enabled).toBe(false);
+	});
+
+	test("a stored image safety record keeps its settings; video stays off", () => {
+		// Shapes saved by the admin form before video screening existed.
+		const stored = [
+			{
+				enabled: true,
+				enforce: true,
+				timeoutMs: 1500,
+				failMode: "open",
+				allowInEu: false,
+			},
+			{
+				enabled: true,
+				enforce: false,
+				sendImages: true,
+				timeoutMs: 2000,
+				failMode: "closed",
+				allowInEu: true,
+			},
+			{
+				enabled: true,
+				enforce: true,
+				sendImages: false,
+				timeoutMs: 1500,
+				failMode: "closed_low_trust",
+				allowInEu: false,
+			},
+		];
+		for (const imageSafety of stored) {
+			const parsed = parseContentFilterSettings(
+				JSON.stringify({ imageSafety }),
+			).imageSafety;
+			expect(parsed).toEqual({
+				// Bytes go only where the record turned them on.
+				sendImages: false,
+				...imageSafety,
+			});
+			// Video screening is new and separate: off until someone turns it on.
+			expect(
+				parseContentFilterSettings(JSON.stringify({ imageSafety })).videoSafety,
+			).toEqual(DEFAULT_VIDEO_SAFETY_SETTINGS);
+		}
 	});
 });
 

@@ -955,6 +955,74 @@ describe("tiered gateway content filter", () => {
 			expect(moderationCalls).toBe(0);
 		});
 
+		describe("chat videos", () => {
+			const TEST_VIDEO = `data:video/mp4;base64,${Buffer.from([1, 2, 3, 4]).toString("base64")}`;
+			const withVideo = (requestId: string) => ({
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: `What happens? ${requestId}` },
+							{ type: "file", file: { file_data: TEST_VIDEO } },
+						],
+					},
+				],
+			});
+			// Image safety stays off: video screening has its own switch.
+			const videoSettings = (enabled: boolean) => ({
+				providerIds: ["llmgateway"],
+				videoSafety: {
+					enabled,
+					enforce: true,
+					timeoutMs: 20_000,
+					failMode: "open" as const,
+					allowInEu: false,
+				},
+			});
+
+			test("a matched video blocks the request", async () => {
+				const bodies: Record<string, unknown>[] = [];
+				imageSafetyResponse = () =>
+					Response.json({
+						decision: "block",
+						videos: [{ index: 0, verdict: "match", category: "csam" }],
+						incomplete: false,
+					});
+				const original = imageSafetyResponse;
+				imageSafetyResponse = async () => {
+					bodies.push({});
+					return await original();
+				};
+				await harness.setContentFilterSettings(videoSettings(true));
+
+				const res = await chat("video-safety-block", withVideo("block"));
+				expect(res.status).toBe(200);
+				const json = await res.json();
+				expect(json.choices[0].finish_reason).toBe("content_filter");
+				expect(json.choices[0].message.content).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(bodies).toHaveLength(1);
+				await waitForPendingWork(10_000);
+			});
+
+			test("videos are not screened without video bytes on", async () => {
+				let calls = 0;
+				imageSafetyResponse = () => {
+					calls += 1;
+					return new Response("unexpected", { status: 500 });
+				};
+				await harness.setContentFilterSettings(videoSettings(false));
+
+				const res = await chat("video-safety-off", withVideo("off"));
+				expect(res.status).toBe(200);
+				expect((await res.json()).choices[0].finish_reason).not.toBe(
+					"content_filter",
+				);
+				expect(calls).toBe(0);
+			});
+		});
+
 		test("a clear image is moderated as before", async () => {
 			moderation([{ flagged: false, category_scores: { violence: 0.01 } }]);
 			imageVerdict("allow", "clear");

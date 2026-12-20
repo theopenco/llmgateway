@@ -74,6 +74,13 @@ export interface ContentFilterSettingsInput {
 		failMode: "open" | "closed_low_trust" | "closed";
 		allowInEu: boolean;
 	};
+	videoSafety: {
+		enabled: boolean;
+		enforce: boolean;
+		timeoutMs: number;
+		failMode: "open" | "closed_low_trust" | "closed";
+		allowInEu: boolean;
+	};
 }
 
 export async function getContentFilterSettings() {

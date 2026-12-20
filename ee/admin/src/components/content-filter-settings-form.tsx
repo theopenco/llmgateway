@@ -22,6 +22,11 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import {
+	DEFAULT_VIDEO_SAFETY,
+	VideoSafetySettingsFields,
+	type VideoSafetySettings,
+} from "@/components/video-safety-settings-fields";
 import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
@@ -218,6 +223,7 @@ interface ContentFilterSettingsFormProps {
 		hashFlaggedPayloadImages: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
 		imageSafety: ImageSafetySettings;
+		videoSafety?: VideoSafetySettings;
 		lowTrustSexualImages: LowTrustSexualImagesSettings;
 		providers: ContentFilterProvider[];
 	};
@@ -296,9 +302,14 @@ export function ContentFilterSettingsForm({
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
-	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>(
-		settings.imageSafety ?? DEFAULT_IMAGE_SAFETY,
-	);
+	const [imageSafety, setImageSafety] = useState<ImageSafetySettings>({
+		...DEFAULT_IMAGE_SAFETY,
+		...settings.imageSafety,
+	});
+	const [videoSafety, setVideoSafety] = useState<VideoSafetySettings>({
+		...DEFAULT_VIDEO_SAFETY,
+		...settings.videoSafety,
+	});
 	const [childSafetyEnabled, setChildSafetyEnabled] = useState(
 		settings.childSafetyReview.enabled,
 	);
@@ -448,6 +459,23 @@ export function ContentFilterSettingsForm({
 			setValidationError("Image safety timeout must be 200 to 10000 ms.");
 			return;
 		}
+		const videoTimeoutValid =
+			Number.isInteger(videoSafety.timeoutMs) &&
+			videoSafety.timeoutMs >= 1000 &&
+			videoSafety.timeoutMs <= 30_000;
+		const videoTimeoutEditable =
+			videoSafety.enabled && (!eu || videoSafety.allowInEu);
+		if (!videoTimeoutValid && videoTimeoutEditable) {
+			mutation.reset();
+			setValidationError("Video safety timeout must be 1000 to 30000 ms.");
+			return;
+		}
+		const savedVideoSafety = videoTimeoutValid
+			? videoSafety
+			: {
+					...videoSafety,
+					timeoutMs: (settings.videoSafety ?? DEFAULT_VIDEO_SAFETY).timeoutMs,
+				};
 		const savedImageSafety = timeoutValid
 			? imageSafety
 			: {
@@ -507,6 +535,7 @@ export function ContentFilterSettingsForm({
 			blockGroups: limitGroups ? blockGroups : null,
 			providerIds,
 			imageSafety: savedImageSafety,
+			videoSafety: savedVideoSafety,
 		};
 		const options = {
 			onSuccess: () => {
@@ -1327,6 +1356,17 @@ export function ContentFilterSettingsForm({
 				onChange={(value) => {
 					setSaved(false);
 					setImageSafety(value);
+				}}
+				disabled={pending || readOnly}
+				eu={eu}
+				fieldId={fieldId}
+			/>
+
+			<VideoSafetySettingsFields
+				value={videoSafety}
+				onChange={(value) => {
+					setSaved(false);
+					setVideoSafety(value);
 				}}
 				disabled={pending || readOnly}
 				eu={eu}
