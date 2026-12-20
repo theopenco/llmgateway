@@ -313,9 +313,8 @@ function Composer({
 			{staleAttempt ? (
 				<div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
 					<span className="min-w-0 flex-1">
-						An earlier attempt at this step may have gone out. Check the{" "}
-						{viaCrm ? "CRM inbox's Sent folder" : "Resend logs"} before sending
-						it again.
+						{(send.error as { message?: string } | null)?.message ??
+							"An earlier attempt at this step may have gone out. Check before sending it again."}
 					</span>
 					<Button
 						size="sm"

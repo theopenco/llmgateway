@@ -1693,8 +1693,14 @@ async function deliverViaGmail(
 				message: "A send at this step is in progress. Reload in a minute.",
 			});
 		}
+		// The earlier attempt may predate the move into the CRM and have gone
+		// through Resend.
+		const where =
+			existing?.mode === "live"
+				? "the Resend logs"
+				: `the Sent folder of ${mailbox.accountEmail}`;
 		throw new HTTPException(428, {
-			message: `An earlier send at this step was not confirmed. Check the Sent folder of ${mailbox.accountEmail}: if it went out, use Mark as sent elsewhere; if not, send anyway.`,
+			message: `An earlier send at this step was not confirmed. Check ${where}: if it went out, use Mark as sent elsewhere; if not, send anyway.`,
 		});
 	}
 	try {
