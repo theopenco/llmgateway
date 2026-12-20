@@ -149,6 +149,13 @@ function startScreening(
 			await storeResult(job.id, outcome.action);
 			return outcome.action;
 		})
+		.catch((error: unknown): Action => {
+			// The scan settles on its own; this guards the background path.
+			logger.error("Generated video screening rejected", toError(error), {
+				videoJobId: job.id,
+			});
+			return "failed_open";
+		})
 		.finally(() => inFlight.delete(job.id));
 	inFlight.set(job.id, pending);
 	return pending;
