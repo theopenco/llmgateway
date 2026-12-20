@@ -391,6 +391,10 @@ export const organization = snakeCase.table(
 		referralBonusEnabled: boolean().notNull().default(false),
 		// Percentage bonus applied to the referred org's first top-up (e.g. 50 = 50%).
 		referralBonusPercent: decimal().notNull().default("50"),
+		// Lets an organization refer others without the usual minimum of net
+		// paid top-ups (REFERRAL_MIN_NET_TOP_UPS_USD). Active and risk checks
+		// still apply. Set only by a platform admin.
+		referralUnlocked: boolean().notNull().default(false),
 		// Data streams (SIEM forwarding and log export) are opened per
 		// organization by a platform admin, and request-log export separately:
 		// it reads the `log` table on a schedule, so each org is sized first.
