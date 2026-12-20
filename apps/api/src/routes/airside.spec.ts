@@ -2094,6 +2094,52 @@ describe("airside provider portal", () => {
 		expect(res.status).toBe(403);
 	});
 
+	it("reports proof coverage for one checkpoint without exposing verifier output", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const [draft] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				modelName: "fixture",
+				externalId: "fixture",
+				status: "active",
+			})
+			.returning();
+		const time = Date.now();
+		await db.insert(tables.providerInferenceProof).values(
+			(["passed", "inconclusive", "passed", "passed"] as const).map(
+				(status, i) => ({
+					id: crypto.randomUUID(),
+					draftModelId: draft.id,
+					checkpoint: "fixture@v1",
+					commitment: (i === 2 ? "b" : "a").repeat(64),
+					createdAt: new Date(time - [0, 1000, 2000, 90_000_000][i]),
+					status,
+					probeCount: 31,
+					verdict: "only for the operator",
+				}),
+			),
+		);
+		const res = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(res.status).toBe(200);
+		const { models } = await res.json();
+		expect(models[0].inferenceProof).toMatchObject({
+			status: "passed",
+			checkpoint: "fixture@v1",
+			passed: 1,
+			total: 2,
+			probeCount: 31,
+		});
+		expect(models[0].inferenceProof).not.toHaveProperty("verdict");
+	});
+
 	it("scopes company resources to members", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);

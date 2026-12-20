@@ -15,6 +15,8 @@ import {
 	TriangleAlert,
 	Trash2,
 	X,
+	Fingerprint,
+	ChevronDown,
 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
@@ -36,6 +38,8 @@ import { formatPerMillion } from "@/lib/format";
 import { toastApiError } from "@/lib/toast-api-error";
 import { useInvalidateFleet } from "@/lib/use-invalidate-fleet";
 import { cn } from "@/lib/utils";
+
+import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -295,6 +299,91 @@ function RelistModelButton({ model }: { model: AirsideModel }) {
 	);
 }
 
+function InferenceProof({
+	proof,
+}: {
+	proof: NonNullable<AirsideModel["inferenceProof"]>;
+}) {
+	const label = {
+		passed: "Consistent",
+		pending: "Checking",
+		not_passed: "Outside limits",
+		rejected: "Proof rejected",
+		alarm: "High divergence",
+		inconclusive: "Inconclusive",
+		expired: "Timed out",
+		unavailable: "Unavailable",
+	}[proof.status];
+	return (
+		<details className="group mt-3 border-t pt-2 text-sm">
+			<summary className="focus-visible:ring-ring flex min-h-10 cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 rounded-sm focus-visible:ring-2">
+				<Fingerprint
+					className="text-muted-foreground size-4"
+					aria-hidden="true"
+				/>
+				<span className="font-medium">Inference proof</span>
+				<Badge
+					variant={
+						proof.status === "passed"
+							? "success"
+							: proof.status === "alarm" || proof.status === "rejected"
+								? "destructive"
+								: "pending"
+					}
+				>
+					{label}
+				</Badge>
+				<ChevronDown
+					className="text-muted-foreground ml-auto size-4 group-open:rotate-180"
+					aria-hidden="true"
+				/>
+			</summary>
+			<div className="bg-muted/50 mt-1 rounded-md p-3">
+				<dl className="grid gap-3 sm:grid-cols-[minmax(0,2fr)_1fr_1fr]">
+					<div>
+						<dt className="text-muted-foreground text-xs">
+							Reference checkpoint
+						</dt>
+						<dd className="mt-1 font-mono text-xs break-all">
+							{proof.checkpoint}
+						</dd>
+					</div>
+					<div>
+						<dt className="text-muted-foreground text-xs">
+							Latest group · <RelativeDate date={proof.createdAt} />
+						</dt>
+						<dd className="mt-1 text-xs">
+							{formatNumber(proof.probeCount)} probes
+							{proof.proofLatencyMs !== null
+								? " · " +
+									formatNumber(Math.ceil(proof.proofLatencyMs / 1000)) +
+									" s to proof"
+								: null}
+						</dd>
+					</div>
+					<div>
+						<dt className="text-muted-foreground text-xs">Past 24 hours</dt>
+						<dd className="mt-1 text-xs">
+							{proof.total
+								? formatNumber(proof.passed) +
+									" of " +
+									formatNumber(proof.total) +
+									" groups passed"
+								: "No completed groups"}
+						</dd>
+					</div>
+				</dl>
+				<p className="text-muted-foreground mt-3 text-xs break-all">
+					Commitment: <code>{proof.commitment}</code>
+				</p>
+				<p className="text-muted-foreground mt-2 text-xs leading-relaxed">
+					FlashProve checks synthetic replies against this checkpoint. It cannot
+					identify the exact model or precision used for customer traffic.
+				</p>
+			</div>
+		</details>
+	);
+}
 export default function FleetPage() {
 	const api = useApi();
 	const { company, isLoading: companyLoading } = useCompany();
@@ -315,7 +404,9 @@ export default function FleetPage() {
 						model.latestVerification?.status === "running",
 				)
 					? 1_000
-					: false,
+					: query.state.data?.models.some((model) => model.inferenceProof)
+						? 60_000
+						: false,
 		},
 	);
 
@@ -787,6 +878,9 @@ export default function FleetPage() {
 										</div>
 									</div>
 								</div>
+								{model.inferenceProof && !delisted && !paused ? (
+									<InferenceProof proof={model.inferenceProof} />
+								) : null}
 							</li>
 						);
 					})}

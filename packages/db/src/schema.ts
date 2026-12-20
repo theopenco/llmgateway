@@ -6954,6 +6954,43 @@ export const providerModelVerification = snakeCase.table(
 	],
 );
 
+export const INFERENCE_PROOF_STATUSES = [
+	"pending",
+	"passed",
+	"not_passed",
+	"rejected",
+	"alarm",
+	"inconclusive",
+	"unavailable",
+	"expired",
+] as const;
+
+export const providerInferenceProof = snakeCase.table(
+	"provider_inference_proof",
+	{
+		id: text().primaryKey(),
+		draftModelId: text()
+			.notNull()
+			.references(() => providerDraftModel.id, { onDelete: "cascade" }),
+		createdAt: timestamp().notNull().defaultNow(),
+		completedAt: timestamp(),
+		checkpoint: text().notNull(),
+		commitment: text().notNull(),
+		probeCount: integer().notNull(),
+		status: text({ enum: INFERENCE_PROOF_STATUSES })
+			.notNull()
+			.default("pending"),
+		proofLatencyMs: integer(),
+		verdict: text(),
+	},
+	(table) => [
+		index("provider_inference_proof_draft_idx").on(
+			table.draftModelId,
+			table.createdAt,
+		),
+	],
+);
+
 export interface AirsideCatalogueMetadata {
 	supportsDeveloperRole?: boolean;
 	supportsAssistantPrefill?: boolean;

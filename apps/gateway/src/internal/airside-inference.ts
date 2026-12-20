@@ -758,11 +758,23 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			}
 		}
 		await recordResult();
+		const proof =
+			response.ok &&
+			!failed &&
+			payload.headers["x-llmgateway-prove"] === "1" &&
+			/^[a-f0-9]{64}$/.test(payload.headers["x-llmgateway-proof-seed"] ?? "")
+				? Array.from(response.headers).find(
+						([name, id]) =>
+							/^x-[a-z0-9-]+-proof-id$/.test(name) &&
+							/^[A-Za-z0-9_-]{1,128}$/.test(id),
+					)?.[1]
+				: undefined;
 		return new Response(text, {
 			status,
 			headers: {
 				"content-type": contentType,
 				"x-request-id": requestId,
+				...(proof ? { "x-llmgateway-proof-id": proof } : {}),
 				...(!infrastructureFailure
 					? {
 							"x-airside-inference": signAirsideInferenceResponse(

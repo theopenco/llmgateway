@@ -18,6 +18,7 @@ import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
 } from "./daily-model-verifications.js";
+import { runInferencePilot, pilotSlot } from "./inference-pilot.js";
 import {
 	deliverModelVerificationRegressions,
 	regressedVerificationChecks,
@@ -216,6 +217,50 @@ async function baseline(current: Verification, draftId?: string) {
 		completedAt: new Date(now.getTime() - day),
 	});
 }
+
+describe("Airside inference proof window", () => {
+	it("budgets 500 daily probes in groups of at least 30 for thirty UTC days", () => {
+		const start = Date.UTC(2026, 1, 1);
+		const sizes = Array.from({ length: 16 }, (_, i) => {
+			const offset = (i * day) / 16;
+			return pilotSlot("2026-02-01", new Date(start + offset))!.size;
+		});
+		expect(Math.min(...sizes)).toBeGreaterThanOrEqual(30);
+		expect(sizes.reduce((a, b) => a + b, 0)).toBe(500);
+		expect(pilotSlot("2026-02-01", new Date(start - 1))).toBeNull();
+		expect(pilotSlot("2026-02-01", new Date(Date.UTC(2026, 1, 31)))).toBeNull();
+	});
+	it("claims a slot only once and rejects evidence after the listing is paused", async () => {
+		const { mapping, draftId } = await seed("airside");
+		const config = {
+			mappingId: mapping.id,
+			externalId: mapping.externalId,
+			providerId: mapping.providerId,
+			baseUrl: "https://provider.example.com",
+			checkpoint: "fixture@v1",
+			commitment: "a".repeat(64),
+			start: now.toISOString().slice(0, 10),
+		};
+		const run = vi.fn(async () => {
+			await db
+				.update(tables.providerDraftModel)
+				.set({ pausedAt: new Date() })
+				.where(eq(tables.providerDraftModel.id, draftId!));
+			return { status: "passed" as const, proofLatencyMs: 1000 };
+		});
+		await Promise.all([
+			runInferencePilot(config, now, run),
+			runInferencePilot(config, now, run),
+		]);
+		expect(run).toHaveBeenCalledTimes(1);
+		const rows = await db.query.providerInferenceProof.findMany({
+			where: { draftModelId: { eq: draftId! } },
+		});
+		expect(rows.map((row) => row.status)).toEqual(["unavailable"]);
+		await runInferencePilot(config, new Date(now.getTime() + day), run);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+});
 
 describe("daily model verification scheduling", () => {
 	it("verifies only Airside listings unless the catalogue toggle is on", async () => {

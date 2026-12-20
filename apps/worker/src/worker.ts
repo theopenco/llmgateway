@@ -108,6 +108,7 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import { scheduleInferencePilot } from "./services/inference-pilot.js";
 import {
 	excludeLegalHoldOrganizations,
 	getLegalHoldOrganizationIds,
@@ -4539,6 +4540,9 @@ export async function startWorker() {
 		void runModelVerificationLoop();
 	}
 	void runDailyModelVerificationLoop();
+	if (process.env.AIRSIDE_FLASHPROVE_DIR) {
+		void runInferenceProofLoop(process.env.AIRSIDE_FLASHPROVE_DIR);
+	}
 	void runBenchmarkRunLoop();
 	void runAggregatedStatsLoop();
 	void runProjectStatsLoop();
@@ -4714,6 +4718,23 @@ export async function enforceRetentionPlanGating(
 		return 0;
 	} finally {
 		await releaseLock(RETENTION_PLAN_GATING_LOCK_KEY);
+	}
+}
+async function runInferenceProofLoop(directory: string) {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				await scheduleInferencePilot(directory);
+			} catch {
+				logger.error(
+					"Check the Airside inference proof configuration and database",
+				);
+			}
+			await interruptibleSleep(60_000);
+		}
+	} finally {
+		activeLoops--;
 	}
 }
 async function runDailyModelVerificationLoop() {

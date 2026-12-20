@@ -482,6 +482,18 @@ const modelSchema = z.object({
 	currentPricing: filingSchema.nullable(),
 	pendingFiling: filingSchema.nullable(),
 	latestVerification: modelVerificationSchema.nullable(),
+	inferenceProof: z
+		.object({
+			status: z.enum(tables.INFERENCE_PROOF_STATUSES),
+			checkpoint: z.string(),
+			commitment: z.string(),
+			probeCount: z.number(),
+			createdAt: z.string(),
+			proofLatencyMs: z.number().nullable(),
+			passed: z.number(),
+			total: z.number(),
+		})
+		.nullable(),
 });
 
 const routingFilingSchema = z.object({
@@ -740,10 +752,49 @@ function serializeFiling(row: PriceFilingRow) {
 	};
 }
 
+function summarizeInferenceProofs(
+	proofs: (typeof tables.providerInferenceProof.$inferSelect)[] = [],
+) {
+	const cutoff = Date.now() - 4_200_000;
+	const groupsInWindow = proofs.map((proof) =>
+		proof.status === "pending" && proof.createdAt.getTime() < cutoff
+			? { ...proof, status: "expired" as const }
+			: proof,
+	);
+	const latest = groupsInWindow[0];
+	if (!latest) {
+		return null;
+	}
+	const {
+		status,
+		checkpoint,
+		commitment,
+		probeCount,
+		createdAt,
+		proofLatencyMs,
+	} = latest;
+	const groups = groupsInWindow.filter(
+		(p) =>
+			p.commitment === commitment &&
+			p.checkpoint === checkpoint &&
+			p.status !== "pending",
+	);
+	return {
+		status,
+		checkpoint,
+		commitment,
+		probeCount,
+		createdAt: createdAt.toISOString(),
+		proofLatencyMs,
+		passed: groups.filter((p) => p.status === "passed").length,
+		total: groups.length,
+	};
+}
 function serializeModel(
 	row: DraftModelRow & {
 		priceFilings?: PriceFilingRow[];
 		modelVerifications?: ModelVerificationRow[];
+		inferenceProofs?: (typeof tables.providerInferenceProof.$inferSelect)[];
 	},
 ) {
 	const filings = [...(row.priceFilings ?? [])].sort(
@@ -798,6 +849,7 @@ function serializeModel(
 		updatedAt: row.updatedAt.toISOString(),
 		currentPricing: approved ? serializeFiling(approved) : null,
 		pendingFiling: pending ? serializeFiling(pending) : null,
+		inferenceProof: summarizeInferenceProofs(row.inferenceProofs),
 		latestVerification: (() => {
 			const latest = [...(row.modelVerifications ?? [])].sort(
 				(a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
@@ -3094,6 +3146,13 @@ airside.openapi(listModels, async (c) => {
 		where: { providerCompanyId: { eq: providerCompanyId } },
 		with: {
 			priceFilings: true,
+			inferenceProofs: {
+				where: {
+					createdAt: { gte: new Date(Date.now() - 86_400_000) },
+				},
+				orderBy: { createdAt: "desc" },
+				limit: 17,
+			},
 			modelVerifications: {
 				orderBy: { createdAt: "desc" },
 				limit: 1,

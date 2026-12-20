@@ -128,6 +128,33 @@ describe("signed exact Airside inference", () => {
 		vi.unstubAllEnvs();
 	});
 
+	test("relays only a safe proof handle on explicit seeded inference probes", async () => {
+		const upstream = installUpstream(() =>
+			Response.json(
+				{
+					choices: [{ text: "fixture" }],
+					usage: { prompt_tokens: 1200, completion_tokens: 10 },
+				},
+				{ headers: { "x-fixture-proof-id": "batch_2", "x-private": "secret" } },
+			),
+		);
+		const normal = await request();
+		expect(normal.headers.has("x-llmgateway-proof-id")).toBe(false);
+		const headers = {
+			...payload.headers,
+			"x-llmgateway-prove": "1",
+			"x-llmgateway-proof-seed": "a".repeat(64),
+		};
+		const result = await request(
+			sealAirsideInference({ ...payload, headers }, operatorToken),
+		);
+		expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(
+			"a".repeat(64),
+		);
+		expect(result.headers.get("x-llmgateway-proof-id")).toBe("batch_2");
+		expect(result.headers.has("x-private")).toBe(false);
+	});
+
 	test("logs and bills the operator project with exact pending target and credential, no cache", async () => {
 		const calls = installUpstream(async (req) => {
 			expect(req.url).toBe(payload.endpoint);

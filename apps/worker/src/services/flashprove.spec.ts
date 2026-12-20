@@ -1,0 +1,162 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
+
+import { checkBatch, verifierStatus } from "./flashprove.js";
+
+vi.mock("@llmgateway/shared/url-safety-node", () => ({
+	fetchSafeUserUrl: vi.fn(),
+}));
+const commitment = "b".repeat(64);
+const prompts = Array.from({ length: 31 }, (_, i) => [
+	i,
+	...Array<number>(1200).fill(1),
+]);
+const options = {
+	baseUrl: "https://carrier.example/v1",
+	externalId: "fixture",
+	pins: {
+		model: commitment,
+		vk: "c".repeat(64),
+		text: "d".repeat(64),
+		safeguards: "e".repeat(64),
+		vouched: "nobody",
+	},
+	dir: "/trusted",
+	token: "fixture",
+	prompts,
+	stops: [2],
+	signal: new AbortController().signal,
+};
+const bundle = {
+	proof_id: "sample-1",
+	model_id: options.externalId,
+	commitment_hash: commitment,
+	flashprove_version: "0.20.0",
+	proof: Buffer.from("proof").toString("base64"),
+	receipts: Buffer.from("receipts").toString("base64"),
+};
+function reply(id = "sample-1") {
+	return Response.json(
+		{ choices: [{ token_ids: [7, 2] }] },
+		{ headers: { "x-llmgateway-proof-id": id } },
+	);
+}
+afterEach(() => {
+	vi.clearAllMocks();
+	vi.useRealTimers();
+});
+describe("FlashProve client", () => {
+	it("uses gateway-observed token IDs and unique gateway seeds, never the carrier's account of a request", async () => {
+		const seeds = new Set<string>();
+		const infer = vi.fn<typeof fetch>(async (input, init) => {
+			expect(input).toBe("https://carrier.example/v1/completions");
+			const headers = new Headers(init?.headers);
+			expect(headers.get("x-llmgateway-prove")).toBe("1");
+			const seed = headers.get("x-llmgateway-proof-seed")!;
+			expect(seed).toMatch(/^[a-f0-9]{64}$/);
+			seeds.add(seed);
+			expect(JSON.parse(String(init?.body))).toMatchObject({
+				temperature: 0,
+				model: "fixture",
+				max_tokens: 128,
+			});
+			return reply();
+		});
+		vi.mocked(fetchSafeUserUrl).mockResolvedValueOnce(
+			Response.json({
+				...bundle,
+				prompt_token_ids: [0],
+				completion_token_ids: [4],
+				status: "passed",
+			}),
+		);
+		let workspace = "";
+		const result = await checkBatch(
+			{ ...options, infer },
+			async (_dir, work) => {
+				workspace = work;
+				const rows = (await readFile(join(work, "requests"), "utf8"))
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line));
+				expect(rows.map((row) => row.prompt)).toEqual(prompts);
+				expect(rows.map((row) => row.seed)).toEqual([...seeds]);
+				expect(rows[0]).toMatchObject({
+					reply: [7, 2],
+					temperature: 0,
+					limit: 128,
+					stops: [2],
+				});
+				expect(await readFile(join(work, "batch/proof"), "utf8")).toBe("proof");
+				return { status: "rejected", verdict: "NO: test" };
+			},
+		);
+		expect(fetchSafeUserUrl).toHaveBeenCalledWith(
+			"https://carrier.example/v1/proofs/sample-1",
+			expect.anything(),
+		);
+		expect(seeds.size).toBe(31);
+		expect(result.status).toBe("rejected");
+		await expect(readFile(join(workspace, "requests"))).rejects.toThrow();
+	});
+	it("never follows an arbitrary handle or combines proof groups", async () => {
+		for (const id of ["../wrong", "second"]) {
+			let i = 0;
+			await expect(
+				checkBatch({
+					...options,
+					infer: async () => reply(i++ === 0 ? "sample-1" : id),
+				}),
+			).rejects.toThrow();
+		}
+		expect(fetchSafeUserUrl).not.toHaveBeenCalled();
+	});
+	it("refuses an unpinned commitment even when the carrier reports success", async () => {
+		vi.mocked(fetchSafeUserUrl).mockResolvedValueOnce(
+			Response.json({
+				...bundle,
+				commitment_hash: "a".repeat(64),
+				status: "passed",
+			}),
+		);
+		const verify = vi.fn();
+		await expect(
+			checkBatch({ ...options, infer: async () => reply() }, verify),
+		).rejects.toThrow();
+		expect(verify).not.toHaveBeenCalled();
+	});
+	it("honors the proof deadline instead of passing a missing proof", async () => {
+		vi.useFakeTimers();
+		vi.mocked(fetchSafeUserUrl).mockImplementationOnce(async () => {
+			vi.setSystemTime(Date.now() + 3600001);
+			return new Response(null, { status: 202 });
+		});
+		const result = await checkBatch({ ...options, infer: async () => reply() });
+		expect(result.status).toBe("expired");
+	});
+	it("accepts only a final qualified verdict from the local verifier", () => {
+		expect(
+			verifierStatus(0, "PASSED (with the proved verifier on all proofs)"),
+		).toBe("passed");
+		for (const line of [
+			"PASSED (toys allowed)",
+			"PASSED (without the proved verifier)",
+			"PASSED (not shown sound)",
+			"PASSED (the commit proofs alone)",
+			"NOT PASSED",
+			"",
+		]) {
+			expect(verifierStatus(0, line)).not.toBe("passed");
+		}
+		expect(verifierStatus(1, "NO: invalid")).toBe("rejected");
+		expect(verifierStatus(2, "NOT PASSED")).toBe("not_passed");
+		expect(verifierStatus(4, "ALARM")).toBe("alarm");
+		expect(verifierStatus(6, "CONSISTENT, too few to judge")).toBe(
+			"inconclusive",
+		);
+	});
+});
