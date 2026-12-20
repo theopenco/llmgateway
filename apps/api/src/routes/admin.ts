@@ -10470,7 +10470,12 @@ const blockOrganizationRoute = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({ reason: z.string().trim().max(1000).optional() }),
+					schema: z.object({
+						reason: z.string().trim().max(1000).optional(),
+						// Second admin confirmation: block even though the organization
+						// holds credits. The balance is forfeited.
+						confirmPositiveCredits: z.boolean().optional(),
+					}),
 				},
 			},
 		},
@@ -10511,7 +10516,8 @@ const blockOrganizationRoute = createRoute({
 					}),
 				},
 			},
-			description: "Organization still has a positive credit balance.",
+			description:
+				"Organization still has a positive credit balance and confirmPositiveCredits is not set.",
 		},
 	},
 });
@@ -10638,6 +10644,7 @@ async function blockOrganizationById(
 	orgId: string,
 	adminUserId: string,
 	reason?: string,
+	{ confirmPositiveCredits = false }: { confirmPositiveCredits?: boolean } = {},
 ): Promise<BlockOrganizationOutcome> {
 	const blockReason = reason?.trim() || null;
 	const org = await db.query.organization.findFirst({
@@ -10649,8 +10656,11 @@ async function blockOrganizationById(
 	}
 
 	// Checked before any Stripe call so a paying organization is refused without
-	// its subscriptions being cancelled first.
-	assertOrganizationDeletable(org);
+	// its subscriptions being cancelled first. With the admin's explicit
+	// confirmation it is blocked anyway and the balance is forfeited.
+	if (!confirmPositiveCredits) {
+		assertOrganizationDeletable(org);
+	}
 
 	// Cancel every Stripe subscription the org holds (dashboard plan, DevPass and
 	// Chat plan alike) before mutating local state.
@@ -10699,6 +10709,9 @@ async function blockOrganizationById(
 			cancelledSubscriptionIds,
 			memberCount: memberUserIds.length,
 			deactivatedUserCount: memberUserIds.length,
+			...(Number(org.credits ?? "0") > 0
+				? { forfeitedCredits: org.credits }
+				: {}),
 			source: "admin",
 		},
 	});
@@ -10735,13 +10748,15 @@ async function blockOrganizationById(
 admin.openapi(blockOrganizationRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { reason } = c.req.valid("json");
+	const { reason, confirmPositiveCredits } = c.req.valid("json");
 
 	const {
 		cancelledSubscriptionIds,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
-	} = await blockOrganizationById(orgId, user!.id, reason);
+	} = await blockOrganizationById(orgId, user!.id, reason, {
+		confirmPositiveCredits,
+	});
 
 	const extra = [
 		alsoBlockedOrganizationIds.length > 0

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
 	Dialog,
 	DialogContent,
@@ -23,31 +24,31 @@ import {
 } from "@/components/ui/tooltip";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
+import { getPositiveCreditBalance } from "@/lib/org-deletion";
 
 interface BlockOrgButtonProps {
 	orgId: string;
 	orgName: string;
-	disabled?: boolean;
 	/**
-	 * Why the button is disabled, surfaced as its tooltip. Set when an
-	 * organization still has credits so the admin sees that blocking is refused
-	 * on purpose rather than broken.
+	 * The organization's balance. A positive one needs a second confirmation in
+	 * the dialog, and blocking forfeits it.
 	 */
-	disabledReason?: string;
+	credits?: string | null;
 	variant?: "icon" | "full";
 }
 
 export function BlockOrgButton({
 	orgId,
 	orgName,
-	disabled,
-	disabledReason,
+	credits,
 	variant = "icon",
 }: BlockOrgButtonProps) {
 	const router = useRouter();
 	const $api = useApi();
 	const [open, setOpen] = useState(false);
 	const [reason, setReason] = useState("");
+	const [creditsConfirmed, setCreditsConfirmed] = useState(false);
+	const creditBalance = getPositiveCreditBalance(credits);
 	const actionTitle =
 		"Block organization, deactivate every member, and cancel all subscriptions";
 
@@ -59,6 +60,7 @@ export function BlockOrgButton({
 			onSuccess: () => {
 				setOpen(false);
 				setReason("");
+				setCreditsConfirmed(false);
 				router.refresh();
 			},
 		},
@@ -71,7 +73,10 @@ export function BlockOrgButton({
 	const handleConfirm = () => {
 		blockMutation.mutate({
 			params: { path: { orgId } },
-			body: { reason: reason.trim() || undefined },
+			body: {
+				reason: reason.trim() || undefined,
+				confirmPositiveCredits: creditBalance !== null || undefined,
+			},
 		});
 	};
 
@@ -86,6 +91,7 @@ export function BlockOrgButton({
 				if (!next) {
 					blockMutation.reset();
 					setReason("");
+					setCreditsConfirmed(false);
 				}
 			}}
 		>
@@ -98,7 +104,6 @@ export function BlockOrgButton({
 									variant="destructive"
 									size="sm"
 									aria-label="Block account"
-									disabled={disabled}
 								>
 									<ShieldBan className="mr-1.5 h-4 w-4" />
 									Block account
@@ -109,7 +114,6 @@ export function BlockOrgButton({
 									size="icon-sm"
 									aria-label="Block account"
 									className="text-destructive hover:text-destructive"
-									disabled={disabled}
 								>
 									<ShieldBan className="h-4 w-4" />
 								</Button>
@@ -117,9 +121,7 @@ export function BlockOrgButton({
 						</DialogTrigger>
 					</span>
 				</TooltipTrigger>
-				<TooltipContent className="max-w-xs">
-					{disabled ? disabledReason : actionTitle}
-				</TooltipContent>
+				<TooltipContent className="max-w-xs">{actionTitle}</TooltipContent>
 			</Tooltip>
 			<DialogContent>
 				<DialogHeader>
@@ -171,6 +173,26 @@ export function BlockOrgButton({
 					</p>
 				</div>
 
+				{creditBalance !== null && (
+					<div className="space-y-3 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm">
+						<p>
+							This organization still holds <strong>{creditBalance}</strong> in
+							credits. Blocking forfeits the balance; it is not refunded.
+						</p>
+						<div className="flex items-center gap-3">
+							<Checkbox
+								id="block-confirm-credits"
+								checked={creditsConfirmed}
+								onCheckedChange={setCreditsConfirmed}
+								disabled={loading}
+							/>
+							<Label htmlFor="block-confirm-credits">
+								Block anyway and forfeit {creditBalance}
+							</Label>
+						</div>
+					</div>
+				)}
+
 				{error && (
 					<p className="text-sm text-destructive" role="alert">
 						{error}
@@ -188,7 +210,7 @@ export function BlockOrgButton({
 					<Button
 						variant="destructive"
 						onClick={handleConfirm}
-						disabled={loading}
+						disabled={loading || (creditBalance !== null && !creditsConfirmed)}
 					>
 						{loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
 						Yes, block account

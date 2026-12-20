@@ -257,6 +257,47 @@ describe("admin organization deletion credit guard", () => {
 		expect(member?.status).toBe("active");
 	});
 
+	it("blocks an organization with credits once the admin confirms", async () => {
+		await insertOrg("credit-confirmed", "10.00");
+		await db.insert(tables.user).values({
+			id: "confirmed-member",
+			email: "confirmed@credits.test",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "confirmed-member",
+			organizationId: "credit-confirmed",
+			role: "owner",
+		});
+
+		const res = await app.request(
+			"/admin/organizations/credit-confirmed/block",
+			{
+				method: "POST",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ confirmPositiveCredits: true }),
+			},
+		);
+		expect(res.status).toBe(200);
+
+		expect(
+			await db.query.organization.findFirst({
+				where: { id: { eq: "credit-confirmed" } },
+			}),
+		).toMatchObject({ status: "deleted", credits: "10.00" });
+		expect(
+			await db.query.user.findFirst({
+				where: { id: { eq: "confirmed-member" } },
+			}),
+		).toMatchObject({ status: "deactivated" });
+		const audit = await db.query.auditLog.findFirst({
+			where: {
+				organizationId: { eq: "credit-confirmed" },
+				action: { eq: "organization.block" },
+			},
+		});
+		expect(audit?.metadata).toMatchObject({ forfeitedCredits: "10.00" });
+	});
+
 	it("disables an organization without deactivating its members", async () => {
 		await insertOrg("disable-member-org", "0");
 		await db.insert(tables.user).values({
