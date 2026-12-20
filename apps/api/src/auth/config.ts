@@ -15,10 +15,7 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
-import {
-	forgetSignInClients,
-	signInProtection,
-} from "@/auth/sign-in-protection.js";
+import { signInProtection } from "@/auth/sign-in-protection.js";
 import {
 	resolveSignupMethod,
 	isSelfServeSignupMethod,
@@ -1020,12 +1017,9 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 			],
 			emailAndPassword: {
 				enabled: true,
+				// Sign-in protection hooks /reset-password itself: it lifts the
+				// backoff, invalidates device cookies and trusts the resetting browser.
 				revokeSessionsOnPasswordReset: true,
-				// A reset proves the mailbox: lift any backoff an attacker caused
-				// and forget devices that signed in with the old password.
-				onPasswordReset: async ({ user }: { user: { email: string } }) => {
-					await forgetSignInClients(redisClient, user.email);
-				},
 				// Enforced on sign-up/reset/change/set-password only, never on
 				// sign-in, so existing accounts with shorter passwords keep working.
 				minPasswordLength: MIN_PASSWORD_LENGTH,

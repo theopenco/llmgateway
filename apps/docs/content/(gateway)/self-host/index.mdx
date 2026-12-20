@@ -264,29 +264,33 @@ variables below override the admin setting.
 
 | Variable                     | Default   | Values and effect                                                                                                                                                                                                                                                                           |
 | ---------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SIGN_IN_BRAKE`              | `auto`    | `auto` asks unknown clients for a proof of work while failed sign-ins across all accounts reach `SIGN_IN_BRAKE_THRESHOLD` (default `20`) in 10 minutes; `always` asks every unknown client; `off`                                                                                           |
+| `SIGN_IN_BRAKE`              | `off`     | `auto` asks unknown clients for a proof of work while failed sign-ins across all accounts reach `SIGN_IN_BRAKE_THRESHOLD` (default `20`) in 10 minutes, counting every challenge that is issued and never solved; `always` asks every unknown client; `off`                                 |
 | `SIGN_IN_ACCOUNT_LIMIT`      | `monitor` | `enforce` backs off unknown clients after 5 attempts on one email in 24 hours (1 minute, doubling to 1 hour); `monitor` only logs it; `off`                                                                                                                                                 |
 | `SIGN_IN_EMAIL_VERIFICATION` | `off`     | Hosted only. `new` or `all`: password sign-in to an unverified account (`new`: created after the switch, or after `SIGN_IN_EMAIL_VERIFICATION_SINCE` when set by env; without it `new` covers every account) mails a verification link instead of a session, and sign-up no longer signs in |
 | `SIGN_IN_NEW_DEVICE_ALERTS`  | `false`   | `true` mails the owner of a verified account on a sign-in from an unknown device and network, once per network per day                                                                                                                                                                      |
 
 The proof of work is built in and needs no third-party service; the dashboard,
-DevPass, Playground, Airside and Lounge apps solve it automatically.
+admin, DevPass, Playground, Airside and Lounge apps solve it automatically.
 `SIGN_IN_CHALLENGE_DIFFICULTY` (default `18` leading zero bits) sets its cost.
-It stops tools that cannot solve it and makes every guess cost CPU time, but a
-determined attacker with a native solver is slowed, not stopped. A password
-change or reset lifts the per-account backoff and forgets every known device and
-address. Users can sign out of every session in **Settings → Security**.
+A solution answers one attempt, for the email and address it was issued for. It
+stops tools that cannot solve it; an attacker with a native solver pays CPU time
+per guess and is slowed, not stopped. A password change or reset lifts the
+per-account backoff and invalidates every device cookie; known addresses stay
+known, since they skip only these limits, never the password. The browser that
+completed the change or reset becomes known. Users can sign out of every session
+in **Settings → Security**.
 
 ### Reserved sign-up domains
 
-`SIGNUP_RESERVED_EMAIL_DOMAINS` is a comma-separated list of email domains, and
-their subdomains, that email sign-up refuses unless the address is on an admin
-allowlist or, with `HOSTED=true`, holds a pending team invite. With
-`HOSTED=true`, an unverified account at a reserved domain gets a verification
+Off by default; switch it on in the admin settings, or set
+`SIGNUP_RESERVED_EMAIL_DOMAINS` to a comma-separated list of email domains
+(`none` switches it off). When on, email sign-up at those domains and their
+subdomains, or at the `COOKIE_DOMAIN` without a list, is refused unless the
+address is on an admin allowlist or, with `HOSTED=true`, holds a pending team
+invite. With `HOSTED=true`, a refused address gets the same answer as an
+allowed one, and an unverified account at a reserved domain gets a verification
 link instead of a session at sign-up and sign-in, whatever
-`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected. Unset, it is
-empty on a self-hosted deployment and the `COOKIE_DOMAIN` with `HOSTED=true`;
-`none` disables it.
+`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected.
 
 ## Provider base URL overrides
 

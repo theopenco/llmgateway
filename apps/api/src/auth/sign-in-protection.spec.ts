@@ -36,6 +36,8 @@ vi.hoisted(() => {
 
 const password = "Password123!";
 const MONTH_MS = 30 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const BRAKE_BUCKET_MS = 5 * 60 * 1000;
 const createdUsers: string[] = [];
 const run = `${Date.now()}-${randomInt(1, 1_000_000)}`;
 let ipCounter = 0;
@@ -92,6 +94,28 @@ function deviceCookie(response: Response): string {
 		.find((value) => value.startsWith(`${KNOWN_DEVICE_COOKIE}=`));
 	expect(cookie).toBeDefined();
 	return cookie!.split(";")[0]!;
+}
+
+function sessionCookies(response: Response): string {
+	return response.headers
+		.getSetCookie()
+		.map((value) => value.split(";")[0])
+		.join("; ");
+}
+
+async function flood(email: string, attempts = ACCOUNT_FREE_ATTEMPTS + 5) {
+	for (let i = 0; i < attempts; i++) {
+		await signIn(email, "wrong-password", freshIp());
+	}
+}
+
+async function challengeFor(email: string, ip: string): Promise<string> {
+	const response = await signIn(email, password, ip);
+	expect(response.status).toBe(429);
+	const body = (await response.json()) as {
+		challenge: { challenge: string; difficulty: number };
+	};
+	return await solveSignInChallenge(body.challenge);
 }
 
 async function engageBrake() {
@@ -237,6 +261,84 @@ describe("per-account sign-in limit", () => {
 		}
 	});
 
+	test("an IPv6 address with a live session from before this shipped is known", async () => {
+		const email = await createUser("ipv6");
+		// Better Auth stores the session's address as a zero-padded /64.
+		expect((await signIn(email, password, "2001:db8:51:7::1")).status).toBe(
+			200,
+		);
+		// As if that sign-in predates this check: only the session remains.
+		await redisClient.del(`auth:sign-in:known-ips:${hashSignInEmail(email)}`);
+
+		await flood(email);
+		await engageBrake();
+		expect((await signIn(email, password, freshIp())).status).toBe(429);
+		expect(
+			(await signIn(email, password, "2001:db8:51:7:abcd::99")).status,
+		).toBe(200);
+	});
+
+	test("the owner who completes a reset gets in despite a flood", async () => {
+		const email = await createUser("reset");
+		const userId = `sip-reset-${run}`;
+		const homeIp = freshIp();
+		const first = await signIn(email, password, homeIp);
+		expect(first.status).toBe(200);
+		const oldCookie = deviceCookie(first);
+		// As if that sign-in predates this check: only the session remains,
+		// and the reset revokes it.
+		await redisClient.del(`auth:sign-in:known-ips:${hashSignInEmail(email)}`);
+		await flood(email);
+
+		const token = `reset-token-${run}`;
+		await db.insert(tables.verification).values({
+			id: `verification-${run}`,
+			identifier: `reset-password:${token}`,
+			value: userId,
+			expiresAt: new Date(Date.now() + HOUR_MS),
+		});
+		const resetIp = freshIp();
+		const reset = await app.request("/auth/reset-password", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Client-Ip": resetIp,
+				Cookie: oldCookie,
+			},
+			body: JSON.stringify({ token, newPassword: "NewPassword123!" }),
+		});
+		expect(reset.status).toBe(200);
+		const resetCookie = deviceCookie(reset);
+
+		// The attacker spends the attempts the reset freed first.
+		await flood(email);
+		const newPassword = "NewPassword123!";
+		// A cookie from before the reset works from no new address.
+		expect(
+			(await signIn(email, newPassword, freshIp(), { Cookie: oldCookie }))
+				.status,
+		).toBe(429);
+		expect(
+			(await signIn(email, newPassword, freshIp(), { Cookie: resetCookie }))
+				.status,
+		).toBe(200);
+		expect((await signIn(email, newPassword, resetIp)).status).toBe(200);
+		expect((await signIn(email, newPassword, homeIp)).status).toBe(200);
+	});
+
+	test("a device cookie counts only while its epoch exists", async () => {
+		const email = await createUser("epoch");
+		const first = await signIn(email, password, freshIp());
+		const cookie = deviceCookie(first);
+		await redisClient.del(
+			`auth:sign-in:device-epoch:${hashSignInEmail(email)}`,
+		);
+		await flood(email);
+		expect(
+			(await signIn(email, password, freshIp(), { Cookie: cookie })).status,
+		).toBe(429);
+	});
+
 	test("monitor mode records but never blocks", async () => {
 		vi.stubEnv("SIGN_IN_ACCOUNT_LIMIT", "monitor");
 		const email = await createUser("monitor");
@@ -289,7 +391,8 @@ describe("global sign-in brake", () => {
 		const email = await createUser("brake");
 		await engageBrake();
 
-		const asked = await signIn(email, password, freshIp());
+		const askedIp = freshIp();
+		const asked = await signIn(email, password, askedIp);
 		expect(asked.status).toBe(429);
 		const body = (await asked.json()) as {
 			code: string;
@@ -298,17 +401,15 @@ describe("global sign-in brake", () => {
 		expect(body.code).toBe(SIGN_IN_CHALLENGE_REQUIRED_CODE);
 
 		const solution = await solveSignInChallenge(body.challenge);
-		const ip = freshIp();
-		expect(
-			(
-				await signIn(email, password, ip, {
-					[SIGN_IN_CHALLENGE_HEADER]: solution,
-				})
-			).status,
-		).toBe(200);
+		// Accepted: the password is checked (a success would make the address
+		// known, and the replay below would need no challenge).
+		const solved = await signIn(email, "wrong-password", askedIp, {
+			[SIGN_IN_CHALLENGE_HEADER]: solution,
+		});
+		expect(solved.status).toBe(401);
 
 		// A solution answers one attempt only, from any instance.
-		const replay = await signIn(email, password, freshIp(), {
+		const replay = await signIn(email, password, askedIp, {
 			[SIGN_IN_CHALLENGE_HEADER]: solution,
 		});
 		expect(replay.status).toBe(429);
@@ -330,6 +431,55 @@ describe("global sign-in brake", () => {
 		).toBe(429);
 	});
 
+	test("holds while a client keeps failing to solve, instead of lapsing", async () => {
+		// One second into the next bucket, so the steps below land in known ones.
+		const nextBucket = Math.ceil(Date.now() / BRAKE_BUCKET_MS);
+		const bucketStart = nextBucket * BRAKE_BUCKET_MS;
+		const start = bucketStart + 1000;
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(start);
+			await engageBrake();
+			const tool = `sign-in-protection-tool-${run}@example.com`;
+			const attack = async () => {
+				for (let i = 0; i < 20; i++) {
+					expect((await signIn(tool, "guess", freshIp())).status).toBe(429);
+				}
+			};
+			await attack();
+			vi.setSystemTime(start + BRAKE_BUCKET_MS);
+			await attack();
+			// The failures that engaged it have left the window; the refused
+			// attempts keep it engaged.
+			const twoBuckets = BRAKE_BUCKET_MS * 2;
+			vi.setSystemTime(start + twoBuckets);
+			expect((await signIn(tool, "guess", freshIp())).status).toBe(429);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("a solution answers only the email and address it was issued for", async () => {
+		const email = await createUser("bound");
+		const other = await createUser("bound-other");
+		await engageBrake();
+		const ip = freshIp();
+		const header = (solution: string) => ({
+			[SIGN_IN_CHALLENGE_HEADER]: solution,
+		});
+
+		const solution = await challengeFor(email, ip);
+		expect(
+			(await signIn(email, password, freshIp(), header(solution))).status,
+		).toBe(429);
+		expect((await signIn(other, password, ip, header(solution))).status).toBe(
+			429,
+		);
+		expect((await signIn(email, password, ip, header(solution))).status).toBe(
+			200,
+		);
+	});
+
 	test("an unknown email gets the same challenge as a known one", async () => {
 		await engageBrake();
 		const response = await signIn(
@@ -341,6 +491,35 @@ describe("global sign-in brake", () => {
 		expect(((await response.json()) as { code: string }).code).toBe(
 			SIGN_IN_CHALLENGE_REQUIRED_CODE,
 		);
+	});
+});
+
+describe("sign out of all devices", () => {
+	test("revokes every session of the account, the current one included", async () => {
+		const email = await createUser("sign-out-all");
+		const laptop = await signIn(email, password, freshIp());
+		const phone = await signIn(email, password, freshIp());
+		expect(laptop.status).toBe(200);
+		expect(phone.status).toBe(200);
+		const userId = `sip-sign-out-all-${run}`;
+		const sessions = () =>
+			db.query.session.findMany({ where: { userId: { eq: userId } } });
+		expect(await sessions()).toHaveLength(2);
+
+		const revoked = await app.request("/auth/revoke-sessions", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Cookie: sessionCookies(laptop),
+			},
+			body: "{}",
+		});
+		expect(revoked.status).toBe(200);
+		expect(await sessions()).toHaveLength(0);
+		const phoneSession = await app.request("/auth/get-session", {
+			headers: { Cookie: sessionCookies(phone) },
+		});
+		expect(await phoneSession.json()).toBeNull();
 	});
 });
 

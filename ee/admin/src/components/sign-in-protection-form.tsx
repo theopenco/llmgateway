@@ -19,7 +19,13 @@ import { useApi } from "@/lib/fetch-client";
 import type { SignInProtection } from "@/lib/admin-settings";
 
 type Modes = SignInProtection["stored"];
-type Field = "accountLimit" | "brake" | "verification" | "newDeviceAlerts";
+type Field =
+	| "accountLimit"
+	| "brake"
+	| "verification"
+	| "newDeviceAlerts"
+	| "reservedDomains";
+const booleanFields: Field[] = ["newDeviceAlerts", "reservedDomains"];
 
 const fields: {
 	key: Field;
@@ -32,8 +38,8 @@ const fields: {
 		label: "Brake on failure spikes",
 		env: "SIGN_IN_BRAKE",
 		options: {
-			off: "Off",
-			auto: "Auto — proof of work for unknown clients during a spike (default)",
+			off: "Off (default)",
+			auto: "Auto — proof of work for unknown clients during a spike",
 			always: "Always — proof of work for every unknown client",
 		},
 	},
@@ -61,6 +67,12 @@ const fields: {
 		key: "newDeviceAlerts",
 		label: "Email the owner on a new device or network",
 		env: "SIGN_IN_NEW_DEVICE_ALERTS",
+		options: { false: "Off (default)", true: "On" },
+	},
+	{
+		key: "reservedDomains",
+		label: "Own-domain sign-up needs staff or an invite",
+		env: "SIGNUP_RESERVED_EMAIL_DOMAINS",
 		options: { false: "Off (default)", true: "On" },
 	},
 ];
@@ -92,8 +104,8 @@ export function SignInProtectionForm({ settings }: SignInProtectionFormProps) {
 	const handleChange = (key: Field, value: string) => {
 		setSaved(false);
 		const body: Partial<Omit<Modes, "verificationSince">> =
-			key === "newDeviceAlerts"
-				? { newDeviceAlerts: value === "true" }
+			booleanFields.includes(key)
+				? { [key]: value === "true" }
 				: { [key]: value };
 		mutation.mutate({ body });
 	};
@@ -137,11 +149,11 @@ export function SignInProtectionForm({ settings }: SignInProtectionFormProps) {
 				);
 			})}
 			<p className="text-sm text-muted-foreground">
-				Reserved sign-up domains:{" "}
+				Domains reserved when on:{" "}
 				{settings.reservedSignupDomains.length
 					? settings.reservedSignupDomains.join(", ")
 					: "none"}{" "}
-				(<code>SIGNUP_RESERVED_EMAIL_DOMAINS</code>).
+				(<code>SIGNUP_RESERVED_EMAIL_DOMAINS</code>, else the cookie domain).
 			</p>
 			{error && <p className="text-sm text-destructive">{error}</p>}
 			{saved && !error && (

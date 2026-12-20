@@ -7116,6 +7116,7 @@ const signInProtectionModesSchema = z.object({
 	brake: z.enum(BRAKE_MODES),
 	verification: z.enum(VERIFICATION_MODES),
 	newDeviceAlerts: z.boolean(),
+	reservedDomains: z.boolean(),
 });
 
 const signInProtectionSchema = z
@@ -7128,6 +7129,7 @@ const signInProtectionSchema = z
 		envOverrides: signInProtectionModesSchema.partial(),
 		// Email verification needs the hosted mail setup; self-hosted ignores it.
 		hosted: z.boolean(),
+		// What `reservedDomains` reserves when on.
 		reservedSignupDomains: z.array(z.string()),
 	})
 	.openapi({});
@@ -7139,7 +7141,7 @@ async function signInProtectionState() {
 		stored: await getStoredSignInProtection(),
 		envOverrides,
 		hosted: process.env.HOSTED === "true",
-		reservedSignupDomains: getReservedSignupDomains(),
+		reservedSignupDomains: getReservedSignupDomains(true),
 	};
 }
 

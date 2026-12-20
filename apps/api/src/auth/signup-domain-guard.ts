@@ -5,12 +5,14 @@ import { db } from "@llmgateway/db";
 /**
  * Email domains that self-serve email sign-up refuses unless the address is
  * on an admin allowlist (staff) or, when hosted, holds a pending team invite.
- * `SIGNUP_RESERVED_EMAIL_DOMAINS` is a comma-separated list (subdomains are
- * covered too); `none` disables it. Unset, a hosted deployment reserves its
- * own `COOKIE_DOMAIN` and a self-hosted one reserves nothing, since its users
- * usually share the operator's domain.
+ * Empty unless `enabled` (the `reservedDomains` setting). Then
+ * `SIGNUP_RESERVED_EMAIL_DOMAINS`, a comma-separated list (subdomains are
+ * covered too), or else the deployment's own `COOKIE_DOMAIN`.
  */
-export function getReservedSignupDomains(): string[] {
+export function getReservedSignupDomains(enabled: boolean): string[] {
+	if (!enabled) {
+		return [];
+	}
 	const configured = process.env.SIGNUP_RESERVED_EMAIL_DOMAINS?.trim();
 	if (configured) {
 		if (configured.toLowerCase() === "none") {
@@ -20,9 +22,6 @@ export function getReservedSignupDomains(): string[] {
 			.split(",")
 			.map((domain) => domain.trim().toLowerCase().replace(/^\.+/, ""))
 			.filter(Boolean);
-	}
-	if (process.env.HOSTED !== "true") {
-		return [];
 	}
 	const own = (process.env.COOKIE_DOMAIN ?? "")
 		.trim()
@@ -42,8 +41,11 @@ export function isReservedDomain(email: string, domains: string[]): boolean {
 }
 
 /** Whether an email/password sign-up with this (normalized) email is refused. */
-export async function isReservedSignupEmail(email: string): Promise<boolean> {
-	if (!isReservedDomain(email, getReservedSignupDomains())) {
+export async function isReservedSignupEmail(
+	email: string,
+	domains: string[],
+): Promise<boolean> {
+	if (!isReservedDomain(email, domains)) {
 		return false;
 	}
 	if (isAdminAllowlistedEmail(email)) {

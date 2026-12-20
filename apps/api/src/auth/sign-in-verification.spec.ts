@@ -89,6 +89,25 @@ function post(
 	});
 }
 
+/** What a sign-up answer reveals besides its body: status and header names. */
+function answerShape(response: Response) {
+	return {
+		status: response.status,
+		headers: [...response.headers.keys()]
+			.filter((name) => name !== "date" && name !== "content-length")
+			.sort(),
+		cookies: response.headers.getSetCookie(),
+	};
+}
+
+const comparableUser = ({
+	id: _id,
+	email: _email,
+	createdAt: _createdAt,
+	updatedAt: _updatedAt,
+	...rest
+}: Record<string, unknown>) => rest;
+
 async function sessionCount(userId: string) {
 	return (
 		await db.query.session.findMany({ where: { userId: { eq: userId } } })
@@ -245,7 +264,10 @@ describe("sign-up while verification is required", () => {
 		);
 
 		expect(created.status).toBe(200);
-		expect(duplicate.status).toBe(200);
+		// Headers too: no session cookie or bearer token for either.
+		expect(answerShape(duplicate)).toEqual(answerShape(created));
+		expect(answerShape(created).cookies).toEqual([]);
+		expect(created.headers.get("set-auth-token")).toBeNull();
 		const createdBody = (await created.json()) as {
 			token: unknown;
 			user: Record<string, unknown>;
@@ -253,21 +275,11 @@ describe("sign-up while verification is required", () => {
 		const duplicateBody = (await duplicate.json()) as typeof createdBody;
 		expect(createdBody.token).toBeNull();
 		expect(duplicateBody.token).toBeNull();
-		const comparable = ({
-			id: _id,
-			email: _email,
-			createdAt: _createdAt,
-			updatedAt: _updatedAt,
-			...rest
-		}: Record<string, unknown>) => rest;
 		expect(Object.keys(duplicateBody.user).sort()).toEqual(
 			Object.keys(createdBody.user).sort(),
 		);
-		expect(comparable(duplicateBody.user)).toEqual(
-			comparable(createdBody.user),
-		);
-		expect(created.headers.getSetCookie().join(";")).not.toMatch(
-			/session_token=[^;]+/,
+		expect(comparableUser(duplicateBody.user)).toEqual(
+			comparableUser(createdBody.user),
 		);
 
 		const user = await db.query.user.findFirst({
@@ -292,42 +304,66 @@ describe("sign-up while verification is required", () => {
 });
 
 describe("own-domain sign-up", () => {
-	test("refuses the reserved domain unless the address is staff", async () => {
+	test("refuses the reserved domain unless staff, answering both alike", async () => {
 		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "reserved-domain.test");
 		const outsider = `outsider-${run}@reserved-domain.test`;
 		const staff = `staff-${run}@mail.reserved-domain.test`;
 		createdEmails.push(outsider, staff);
+		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", staff);
 
 		const refused = await post(
 			"/auth/sign-up/email",
-			{ email: outsider, password, name: "Outsider" },
+			{ email: outsider, password, name: "Someone" },
 			freshIp(),
 		);
-		expect(refused.status).toBe(403);
 		expect(
 			await db.query.user.findFirst({ where: { email: { eq: outsider } } }),
 		).toBeUndefined();
 
 		// Staff may sign up, but must verify the mailbox before a session.
-		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", staff);
 		const admitted = await post(
 			"/auth/sign-up/email",
-			{ email: staff, password, name: "Staff" },
+			{ email: staff, password, name: "Someone" },
 			freshIp(),
 		);
 		expect(admitted.status).toBe(200);
-		expect(((await admitted.json()) as { token: unknown }).token).toBeNull();
+		expect(answerShape(refused)).toEqual(answerShape(admitted));
+		const admittedBody = (await admitted.json()) as {
+			token: unknown;
+			user: Record<string, unknown>;
+		};
+		const refusedBody = (await refused.json()) as typeof admittedBody;
+		expect(admittedBody.token).toBeNull();
+		expect(refusedBody.token).toBeNull();
+		expect(comparableUser(refusedBody.user)).toEqual(
+			comparableUser(admittedBody.user),
+		);
+		const staffUser = await db.query.user.findFirst({
+			where: { email: { eq: staff } },
+		});
+		expect(await sessionCount(staffUser!.id)).toBe(0);
 	});
 
-	test("defaults to the hosted cookie domain and can be switched off", () => {
-		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "");
+	test("is off by default, else the cookie domain or the configured list", async () => {
 		vi.stubEnv("COOKIE_DOMAIN", ".example-gateway.test");
-		expect(getReservedSignupDomains()).toEqual(["example-gateway.test"]);
-		vi.stubEnv("HOSTED", "false");
-		expect(getReservedSignupDomains()).toEqual([]);
+		const ownDomain = `someone-${run}@example-gateway.test`;
+		createdEmails.push(ownDomain);
+		const allowed = await post(
+			"/auth/sign-up/email",
+			{ email: ownDomain, password, name: "Someone" },
+			freshIp(),
+		);
+		expect(allowed.status).toBe(200);
+		expect(
+			await db.query.user.findFirst({ where: { email: { eq: ownDomain } } }),
+		).toBeDefined();
+
+		expect(getReservedSignupDomains(false)).toEqual([]);
+		expect(getReservedSignupDomains(true)).toEqual(["example-gateway.test"]);
+		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "a.test, .b.test");
+		expect(getReservedSignupDomains(true)).toEqual(["a.test", "b.test"]);
 		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "none");
-		vi.stubEnv("HOSTED", "true");
-		expect(getReservedSignupDomains()).toEqual([]);
+		expect(getReservedSignupDomains(true)).toEqual([]);
 		expect(isReservedDomain("a@sub.example.test", ["example.test"])).toBe(true);
 		expect(isReservedDomain("a@notexample.test", ["example.test"])).toBe(false);
 	});

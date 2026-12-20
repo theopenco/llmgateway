@@ -18,6 +18,8 @@ export const VERIFICATION_MODES = ["off", "new", "all"] as const;
  *   stops sign-up from issuing a session. Hosted only.
  * - `newDeviceAlerts`: email the owner on a sign-in from an unknown device and
  *   network.
+ * - `reservedDomains`: refuse email sign-up at the deployment's own domain
+ *   unless the address is staff or invited (see signup-domain-guard).
  */
 export interface SignInProtectionSettings {
 	accountLimit: (typeof ACCOUNT_LIMIT_MODES)[number];
@@ -25,14 +27,16 @@ export interface SignInProtectionSettings {
 	verification: (typeof VERIFICATION_MODES)[number];
 	verificationSince: string | null;
 	newDeviceAlerts: boolean;
+	reservedDomains: boolean;
 }
 
 export const DEFAULT_SIGN_IN_PROTECTION: SignInProtectionSettings = {
 	accountLimit: "monitor",
-	brake: "auto",
+	brake: "off",
 	verification: "off",
 	verificationSince: null,
 	newDeviceAlerts: false,
+	reservedDomains: false,
 };
 
 function pick<T extends string>(
@@ -62,9 +66,10 @@ function parseBoolean(value: unknown): boolean | undefined {
 }
 
 /**
- * `SIGN_IN_ACCOUNT_LIMIT`, `SIGN_IN_BRAKE`, `SIGN_IN_EMAIL_VERIFICATION` and
- * `SIGN_IN_NEW_DEVICE_ALERTS` override the admin setting, so a deployment
- * without the admin dashboard can switch each measure.
+ * `SIGN_IN_ACCOUNT_LIMIT`, `SIGN_IN_BRAKE`, `SIGN_IN_EMAIL_VERIFICATION`,
+ * `SIGN_IN_NEW_DEVICE_ALERTS` and `SIGNUP_RESERVED_EMAIL_DOMAINS` (a domain
+ * list switches it on, `none` off) override the admin setting, so a
+ * deployment without the admin dashboard can switch each measure.
  */
 export function getSignInProtectionEnvOverrides(): Partial<SignInProtectionSettings> {
 	const overrides: Partial<SignInProtectionSettings> = {};
@@ -89,6 +94,10 @@ export function getSignInProtectionEnvOverrides(): Partial<SignInProtectionSetti
 	const alerts = parseBoolean(process.env.SIGN_IN_NEW_DEVICE_ALERTS);
 	if (alerts !== undefined) {
 		overrides.newDeviceAlerts = alerts;
+	}
+	const reserved = process.env.SIGNUP_RESERVED_EMAIL_DOMAINS?.trim();
+	if (reserved) {
+		overrides.reservedDomains = reserved.toLowerCase() !== "none";
 	}
 	return overrides;
 }
@@ -124,6 +133,9 @@ function parseStored(
 		newDeviceAlerts:
 			parseBoolean(raw.newDeviceAlerts) ??
 			DEFAULT_SIGN_IN_PROTECTION.newDeviceAlerts,
+		reservedDomains:
+			parseBoolean(raw.reservedDomains) ??
+			DEFAULT_SIGN_IN_PROTECTION.reservedDomains,
 	};
 }
 
