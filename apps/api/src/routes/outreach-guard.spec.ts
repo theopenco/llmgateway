@@ -2125,6 +2125,44 @@ describe("outreach send guard", () => {
 			expect(accountEmailSend).toHaveBeenCalledTimes(1);
 		});
 
+		it("refuses a lost account and an unsubscribed customer's marketing first, override or not", async () => {
+			await seedCustomer([
+				theirs("b1", Date.now() - DAY, "Please stop emailing me"),
+			]);
+			await seedAccount({
+				id: "soylent.example",
+				name: "Soylent",
+				stage: "lost",
+				contact: "ops@soylent.example",
+			});
+			await db
+				.insert(tables.emailUnsubscribe)
+				.values({ email: "billing@umbrella.example", category: "marketing" });
+			const send = async (to: string, category: string) =>
+				await call(cookie, "/send-email", {
+					method: "POST",
+					body: {
+						to,
+						subject: "News",
+						body: "Hello",
+						category,
+						override: { reason: "Sending anyway" },
+					},
+				});
+			const lost = await send("ops@soylent.example", "transactional");
+			expect(lost.status).toBe(409);
+			expect(await messageOf(lost)).toContain(
+				"ops@soylent.example is a sales contact (Soylent in the CRM)",
+			);
+			const unsubscribed = await send("billing@umbrella.example", "marketing");
+			expect(unsubscribed.status).toBe(409);
+			expect(await messageOf(unsubscribed)).toContain("is a sales contact");
+			expect(accountEmailSend).not.toHaveBeenCalled();
+			expect(
+				await db.query.crmActivity.findFirst({ where: { kind: "note" } }),
+			).toBeUndefined();
+		});
+
 		it("still waits out the cooldown first", async () => {
 			await seedCustomer([
 				theirs("b1", Date.now() - FIVE_DAYS, "Question"),
