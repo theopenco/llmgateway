@@ -9828,6 +9828,71 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			expect(requestBody.max_output_tokens).toBe(32);
 		});
 	});
+
+	describe("Meta Muse on Vertex", () => {
+		const vertexMapping = models
+			.find((m) => m.id === "muse-wonder-1.0")!
+			.providers.find((p) => p.providerId === "vertex-openai")!;
+
+		async function prepareVertexMuse(reasoningEffort?: "low") {
+			return (await prepareRequestBody(
+				"openai", // transport of the openai-responses apiFormat
+				"muse-wonder-1.0",
+				"global",
+				"muse-wonder-1.0",
+				[{ role: "user", content: "Hello!" }],
+				false, // stream
+				undefined, // temperature
+				8, // max_tokens
+				undefined, // top_p
+				undefined, // frequency_penalty
+				undefined, // presence_penalty
+				undefined, // response_format
+				undefined, // tools
+				undefined, // tool_choice
+				reasoningEffort,
+				true, // supportsReasoning
+				false, // isProd
+				20, // maxImageSizeMB
+				null, // userPlan
+				undefined, // sensitive_word_check
+				undefined, // image_config
+				undefined, // effort
+				undefined, // imageGenerations
+				undefined, // webSearchTool
+				undefined, // reasoning_max_tokens
+				true, // useResponsesApi
+				undefined, // prompt_cache_key
+				undefined, // prompt_cache_retention
+				"auto", // providerCacheControlMode
+				undefined, // n
+				undefined, // service_tier
+				undefined, // verbosity
+				undefined, // prompt_cache_options
+				undefined, // session_id
+				undefined, // reasoning_context
+				undefined, // safety_identifier
+				vertexMapping,
+			)) as OpenAIResponsesRequestBody;
+		}
+
+		test("sends the bare model id and lets Muse pick its own effort", async () => {
+			const requestBody = await prepareVertexMuse();
+
+			expect(requestBody.model).toBe("muse-wonder-1.0");
+			expect(requestBody.reasoning?.effort).toBeUndefined();
+			expect(requestBody.store).toBe(false);
+			expect(requestBody.max_output_tokens).toBe(16);
+			// Vertex routes cache hits on the key, as Meta's API does.
+			expect(requestBody.prompt_cache_key).toEqual(expect.any(String));
+		});
+
+		test("forwards an explicit effort", async () => {
+			const requestBody = await prepareVertexMuse("low");
+
+			expect(requestBody.reasoning?.effort).toBe("low");
+		});
+	});
 });
 
 describe("prepareRequestBody - upstream prompt_cache_key", () => {
