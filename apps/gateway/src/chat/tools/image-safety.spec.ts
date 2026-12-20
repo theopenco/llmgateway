@@ -382,6 +382,27 @@ describe("startImageSafetyScan", () => {
 		expect(payloads).toEqual([]);
 	});
 
+	test("stores the image's MD5 on a finding only with image hashing on", async () => {
+		mockService(() => verdict("block", { verdict: "match", category: "csam" }));
+		const md5 = createHash("md5").update(IMAGE_BYTES).digest("hex");
+		// Off by default: the stored entry carries no hash at all.
+		await start(settings())!.outcome;
+		const off = (await rows()).payloads[0]?.imageHashes?.[0];
+		expect(off).toMatchObject({ index: 0, stored: true });
+		expect(off).not.toHaveProperty("sha256");
+		expect(off).not.toHaveProperty("md5");
+		await db
+			.delete(tables.contentFilterFlaggedPayload)
+			.where(eq(tables.contentFilterFlaggedPayload.organizationId, ORG_ID));
+
+		await start({ ...settings(), hashFlaggedPayloadImages: true })!.outcome;
+		expect((await rows()).payloads[0]?.imageHashes?.[0]).toMatchObject({
+			index: 0,
+			sha256: createHash("sha256").update(IMAGE_BYTES).digest("hex"),
+			md5,
+		});
+	});
+
 	test("a clear image passes and records nothing", async () => {
 		mockService(() => verdict("allow", { verdict: "clear" }));
 		const scan = start(settings())!;

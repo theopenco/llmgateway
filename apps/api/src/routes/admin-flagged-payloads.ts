@@ -87,13 +87,14 @@ const flaggedPayloadSchema = z.object({
 	payloadBytes: z.number(),
 	payloadTruncated: z.boolean(),
 	imageCount: z.number(),
-	// SHA-256 and PDQ of each image; null on rows flagged before they were
-	// recorded.
+	// SHA-256, MD5 and PDQ of each image; null on rows flagged before they
+	// were recorded. Older rows have no `md5`.
 	imageHashes: z
 		.array(
 			z.object({
 				index: z.number(),
 				sha256: z.string().optional(),
+				md5: z.string().optional(),
 				urlSha256: z.string().optional(),
 				mimeType: z.string().optional(),
 				bytes: z.number().optional(),

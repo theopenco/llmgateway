@@ -19,6 +19,10 @@ import {
 	preserveFlaggedContentFilterPayload,
 	storeFlaggedPayload,
 } from "./flagged-payload.js";
+import {
+	buildGatewayContentFilterEvaluation,
+	evaluateTieredContentFilter,
+} from "./tiered-content-filter.js";
 
 import type { ContentFilterCheckResult } from "./content-filter-classifier.js";
 import type { TieredContentFilterPlan } from "./tiered-content-filter.js";
@@ -676,7 +680,7 @@ describe("flagged payload images", () => {
 		});
 	}
 
-	test("keeps image bytes encrypted, with SHA-256 and PDQ hashes", async () => {
+	test("keeps image bytes encrypted, with SHA-256, MD5 and PDQ hashes", async () => {
 		const messages = await imageMessages();
 		const id = await storeFlaggedPayload({
 			plan,
@@ -690,7 +694,8 @@ describe("flagged payload images", () => {
 		const row = await readRow(id);
 		const png = Buffer.from(await ringsPng(), "base64");
 		expect(row?.imageCount).toBe(2);
-		// Newest first.
+		// Newest first. The unfetched remote image has no bytes, so no SHA-256
+		// or MD5.
 		expect(row?.imageHashes).toEqual([
 			{
 				index: 1,
@@ -703,6 +708,7 @@ describe("flagged payload images", () => {
 			{
 				index: 0,
 				sha256: createHash("sha256").update(png).digest("hex"),
+				md5: createHash("md5").update(png).digest("hex"),
 				bytes: png.length,
 				mimeType: "image/png",
 				pdq: RINGS_PDQ,
@@ -765,11 +771,12 @@ describe("flagged payload images", () => {
 		const hashOnly = await store(false);
 		expect(hashOnly?.imageCount).toBe(2);
 		expect(hashOnly?.imageHashes).toBeNull();
-		// Kept images keep their bytes, with no SHA-256 or PDQ.
+		// Kept images keep their bytes, with no SHA-256, MD5 or PDQ.
 		const kept = await store(true);
 		expect(kept?.imagesCiphertext).toBeTruthy();
 		for (const entry of kept?.imageHashes ?? []) {
 			expect(entry).not.toHaveProperty("sha256");
+			expect(entry).not.toHaveProperty("md5");
 			expect(entry).not.toHaveProperty("pdq");
 			expect(entry).not.toHaveProperty("urlSha256");
 		}
@@ -840,5 +847,58 @@ describe("flagged payload images", () => {
 			where: { organizationId: { eq: "flagged-org" } },
 		});
 		expect(rows).toHaveLength(0);
+	});
+});
+
+describe("child-safety block bar", () => {
+	afterEach(async () => {
+		await db
+			.delete(tables.contentFilterFlaggedPayload)
+			.where(
+				eq(tables.contentFilterFlaggedPayload.organizationId, "flagged-org"),
+			);
+	});
+
+	test("a score under the block bar is preserved as logged, not blocked", async () => {
+		const barPlan = {
+			...plan,
+			csamScoreThreshold: 0.05,
+			csamBlockScoreThreshold: 0.2,
+		};
+		const results = [{ category_scores: { "sexual/minors": 0.1 } }];
+		const verdict = buildGatewayContentFilterEvaluation(
+			barPlan,
+			evaluateTieredContentFilter(
+				results,
+				barPlan.level,
+				barPlan.csamScoreThreshold,
+				barPlan.csamBlockScoreThreshold,
+			),
+			false,
+			5,
+		);
+		expect(verdict).toMatchObject({
+			violation: true,
+			action: "logged",
+			belowCsamBlockBar: true,
+			matchedGroups: ["csam"],
+		});
+		preserveFlaggedContentFilterPayload({
+			plan: barPlan,
+			evaluation: verdict,
+			checks: [check({ results })],
+			messages: [{ role: "user", content: "below the block bar" }],
+			context: CONTEXT,
+			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention: false },
+		});
+		await waitForPendingWork(10_000);
+		const rows = await db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: "flagged-org" } },
+		});
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			action: "logged",
+			matchedGroups: ["csam"],
+		});
 	});
 });

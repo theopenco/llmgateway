@@ -215,6 +215,8 @@ interface ContentFilterSettingsFormProps {
 		moderateEmbeddings: boolean;
 		blockGroups: BlockGroup[] | null;
 		csamScoreThreshold: number;
+		csamBlockScoreThreshold?: number | null;
+		lowTrustImageMinorsThreshold?: number | null;
 		preserveFlaggedPayloads: boolean;
 		preserveFlaggedPayloadsEnterprise: boolean;
 		preserveFlaggedGroups: BlockGroup[];
@@ -283,6 +285,13 @@ export function ContentFilterSettingsForm({
 	);
 	const [csamThreshold, setCsamThreshold] = useState(
 		String(settings.csamScoreThreshold),
+	);
+	// Empty means "same as the flag bar".
+	const [csamBlockThreshold, setCsamBlockThreshold] = useState(
+		String(settings.csamBlockScoreThreshold ?? ""),
+	);
+	const [gateMinorsThreshold, setGateMinorsThreshold] = useState(
+		String(settings.lowTrustImageMinorsThreshold ?? ""),
 	);
 	const [preserveFlaggedPayloads, setPreserveFlaggedPayloads] = useState(
 		settings.preserveFlaggedPayloads,
@@ -431,6 +440,21 @@ export function ContentFilterSettingsForm({
 			setValidationError("CSAM score threshold must be between 0 and 1.");
 			return;
 		}
+		const optionalBar = (value: string) =>
+			value.trim() === "" ? null : Number(value);
+		const csamBlockScoreThreshold = optionalBar(csamBlockThreshold);
+		const lowTrustImageMinorsThreshold = optionalBar(gateMinorsThreshold);
+		const barValid = (bar: number | null) =>
+			bar === null || (Number.isFinite(bar) && bar >= 0 && bar <= 1);
+		if (
+			!eu &&
+			(!barValid(csamBlockScoreThreshold) ||
+				!barValid(lowTrustImageMinorsThreshold))
+		) {
+			mutation.reset();
+			setValidationError("Child-safety bars must be empty or 0 to 1.");
+			return;
+		}
 		// A disabled field is left out of the save, so the API keeps the stored
 		// value instead of failing validation or overwriting it.
 		const imagesThresholdEditable = preserveFlaggedPayloads && preserveImages;
@@ -558,6 +582,15 @@ export function ContentFilterSettingsForm({
 					openaiScope,
 					moderateImages,
 					csamScoreThreshold,
+					// Sent only when changed, like the image settings below.
+					...(csamBlockScoreThreshold !==
+					(settings.csamBlockScoreThreshold ?? null)
+						? { csamBlockScoreThreshold }
+						: {}),
+					...(lowTrustImageMinorsThreshold !==
+					(settings.lowTrustImageMinorsThreshold ?? null)
+						? { lowTrustImageMinorsThreshold }
+						: {}),
 					preserveFlaggedPayloads,
 					preserveFlaggedPayloadsEnterprise:
 						preserveFlaggedPayloads && preserveEnterprise,
@@ -747,6 +780,50 @@ export function ContentFilterSettingsForm({
 							OpenAI &quot;sexual/minors&quot; score above which a request is a
 							child-safety violation at every tier, independent of the tier
 							thresholds.
+						</p>
+					</div>
+
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-csam-block-threshold">
+							Child-safety block bar
+						</Label>
+						<Input
+							id="content-filter-csam-block-threshold"
+							className="w-32"
+							inputMode="decimal"
+							placeholder={csamThreshold}
+							value={csamBlockThreshold}
+							disabled={pending || readOnly}
+							onChange={(event) => {
+								setSaved(false);
+								setCsamBlockThreshold(event.target.value);
+							}}
+						/>
+						<p className="text-xs text-muted-foreground">
+							Requests whose only finding is a sexual/minors score at or under
+							this are flagged and kept for review but not blocked. Empty = same
+							as the flag bar.
+						</p>
+					</div>
+
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-gate-minors-threshold">
+							Image gate minors bar
+						</Label>
+						<Input
+							id="content-filter-gate-minors-threshold"
+							className="w-32"
+							inputMode="decimal"
+							placeholder={csamThreshold}
+							value={gateMinorsThreshold}
+							disabled={pending || readOnly}
+							onChange={(event) => {
+								setSaved(false);
+								setGateMinorsThreshold(event.target.value);
+							}}
+						/>
+						<p className="text-xs text-muted-foreground">
+							Image gate minors bar. Empty = flag bar.
 						</p>
 					</div>
 

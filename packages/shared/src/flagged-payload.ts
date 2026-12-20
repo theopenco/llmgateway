@@ -106,6 +106,8 @@ export interface FlaggedPayloadImageHash {
 	index: number;
 	/** SHA-256 of the image bytes. */
 	sha256?: string;
+	/** MD5 of the image bytes; unset on rows stored before it was recorded. */
+	md5?: string;
 	/** SHA-256 of the remote URL as sent; unset for inline images. */
 	urlSha256?: string;
 	mimeType?: string;
