@@ -104,9 +104,10 @@ export async function resolveOutreachAccount(
 	email: string,
 	hintId?: string | null,
 	now: Date = new Date(),
+	loadedBook?: CrmBook,
 ): Promise<OutreachAccount | null> {
 	const normalized = email.trim().toLowerCase();
-	const book = await loadCrmBook(now);
+	const book = loadedBook ?? (await loadCrmBook(now));
 	const bookId =
 		hintId && book.has(hintId)
 			? hintId
@@ -153,6 +154,11 @@ export async function resolveOutreachAccount(
 		domain: domainOfKey(row.id),
 	};
 }
+
+export type CrmBook = Awaited<ReturnType<typeof loadCrmBook>>;
+
+// Gmail search takes this many addresses per query (see gmailQueryFor).
+const ADDRESSES_PER_GMAIL_SEARCH = 25;
 
 interface MailEvent {
 	at: Date;
@@ -228,13 +234,26 @@ async function loadMailEvents(
 	await Promise.all(
 		integrations.map(async (row) => {
 			try {
-				const threads = await listGmailThreads(
-					row,
-					addresses,
-					account?.domain ?? null,
-					GMAIL_THREADS_CHECKED,
+				const seen = new Set<string>();
+				const batches: string[][] = [];
+				for (let i = 0; i < addresses.length; i += ADDRESSES_PER_GMAIL_SEARCH) {
+					batches.push(addresses.slice(i, i + ADDRESSES_PER_GMAIL_SEARCH));
+				}
+				const found = await Promise.all(
+					batches.map((batch) =>
+						listGmailThreads(
+							row,
+							batch,
+							account?.domain ?? null,
+							GMAIL_THREADS_CHECKED,
+						),
+					),
 				);
-				for (const thread of threads) {
+				for (const thread of found.flat()) {
+					if (seen.has(thread.threadId)) {
+						continue;
+					}
+					seen.add(thread.threadId);
 					events.push({
 						at: new Date(thread.lastAt),
 						direction:
@@ -327,19 +346,19 @@ export async function sendGuardBlocks(
 		);
 	}
 	const days = recentContactDays();
-	const last = newest(
-		events.filter((e) => e.contacts.some((c) => recipients.includes(c))),
-	);
-	// A contact who answered our last email may get a reply right away.
-	if (
-		days > 0 &&
-		last?.direction === "out" &&
-		last !== later &&
-		now.getTime() - last.at.getTime() < days * DAY_MS
-	) {
-		blocks.push(
-			`${who(last, recipients)} was emailed on ${last.at.toISOString()} (${last.where}); wait ${days} days between emails.`,
-		);
+	const windowMs = days * DAY_MS;
+	for (const recipient of days > 0 ? recipients : []) {
+		const last = newest(events.filter((e) => e.contacts.includes(recipient)));
+		// A contact who answered our last email may get a reply right away.
+		if (
+			last?.direction === "out" &&
+			last !== later &&
+			now.getTime() - last.at.getTime() < windowMs
+		) {
+			blocks.push(
+				`${recipient} was emailed on ${last.at.toISOString()} (${last.where}); wait ${days} days between emails.`,
+			);
+		}
 	}
 	return blocks;
 }

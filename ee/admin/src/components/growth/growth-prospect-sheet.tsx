@@ -113,9 +113,10 @@ function Composer({
 	const missing = unfilledVariables(`${subject}\n${body}`);
 	const config = mail.data;
 	// A retry of an unresolved attempt reuses the slot it already holds.
+	const viaCrm = detail.sendsFrom === "crm";
 	const limitReached =
 		config?.mode === "live" &&
-		!prospect.crmAccountId &&
+		!viaCrm &&
 		config.sentToday >= config.dailyLimit &&
 		!detail.pendingSend;
 	const sendBlocker = !prospect.contactEmail
@@ -179,7 +180,7 @@ function Composer({
 	// The send guard refused: it names why, and an admin may override.
 	const blocked = sendBlockedReason(send.error);
 	// Companies already in the CRM hear from the shared Gmail inbox.
-	const sendLabel = prospect.crmAccountId
+	const sendLabel = viaCrm
 		? "Send from CRM inbox"
 		: config?.mode === "dry_run"
 			? "Send (dry run)"
@@ -270,7 +271,7 @@ function Composer({
 					onChange={(event) => setDraft({ subject, body: event.target.value })}
 				/>
 				<p className="text-[11px] text-muted-foreground">
-					{prospect.crmAccountId
+					{viaCrm
 						? "Sent from the shared CRM inbox and logged on the CRM account."
 						: "An unsubscribe link and our postal address are added below the signature when sent."}
 				</p>

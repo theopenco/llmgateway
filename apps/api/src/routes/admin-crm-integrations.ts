@@ -23,6 +23,7 @@ import { isFreeMailDomain, loadAccountPeople, loadCrmBook } from "@/lib/crm.js";
 import {
 	enforceSendGuard,
 	outreachAccountFromEntry,
+	resolveOutreachAccount,
 	sendGuardFields,
 } from "@/lib/outreach-guard.js";
 import { adminMiddleware } from "@/middleware/admin.js";
@@ -556,15 +557,29 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	});
 	const to = body.to.map(named);
 	const cc = (body.cc ?? []).map(named);
-	await enforceSendGuard({
-		recipients: [...to, ...cc].map((a) => a.email),
-		account: outreachAccountFromEntry(entry, people),
-		purpose: body.threadId ? "reply" : "outreach",
+	const recipients = [...to, ...cc].map((a) => a.email);
+	const guard = {
+		purpose: body.threadId ? ("reply" as const) : ("outreach" as const),
 		basedOnAt: body.basedOnAt,
 		override: body.override,
 		actorEmail: user.email,
 		channel: `CRM mail from ${row.accountEmail}`,
+	};
+	await enforceSendGuard({
+		...guard,
+		recipients,
+		account: outreachAccountFromEntry(entry, people),
 	});
+	// Recipients from other CRM accounts get those accounts' checks too.
+	const known = new Set(people.map((p) => p.email));
+	const others = recipients.filter((email) => !known.has(email));
+	const book = others.length > 0 ? await loadCrmBook() : undefined;
+	for (const email of others) {
+		const other = await resolveOutreachAccount(email, null, new Date(), book);
+		if (other && other.id !== entry.id) {
+			await enforceSendGuard({ ...guard, recipients: [email], account: other });
+		}
+	}
 	const sent = await sendGmail(row, {
 		from: { email: row.accountEmail, name: row.displayName },
 		to,

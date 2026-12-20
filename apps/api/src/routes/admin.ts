@@ -15421,6 +15421,10 @@ admin.openapi(sendEmail, async (c) => {
 	// Logged on the account, so the send guard sees it next time.
 	if (account) {
 		await db
+			.insert(tables.crmAccount)
+			.values({ id: account.id })
+			.onConflictDoNothing();
+		await db
 			.insert(tables.crmActivity)
 			.values({
 				accountId: account.id,

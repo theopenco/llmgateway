@@ -11,7 +11,16 @@ import {
 	resolveAccountIdForEmail,
 } from "@/lib/crm.js";
 
-import { and, db, desc, eq, inArray, isNotNull, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	desc,
+	gte,
+	eq,
+	inArray,
+	isNotNull,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 type ProspectRow = typeof tables.growthProspect.$inferSelect;
@@ -26,7 +35,8 @@ type ProspectRow = typeof tables.growthProspect.$inferSelect;
 // Prospects still waiting for an answer.
 const AWAITING_STATUSES = ["contacted", "unresponsive"] as const;
 const ADDRESSES_PER_SEARCH = 20;
-const MAX_PROSPECTS = 500;
+// Prospects contacted longer ago than this are no longer waiting for a reply.
+const REPLY_WINDOW_MS = 90 * 86_400_000;
 
 // A company's own site only: a URL with a path (a subreddit, a GitHub org,
 // a listing page) belongs to another company's domain.
@@ -127,15 +137,17 @@ export async function syncGrowthReplies(
 		.where(
 			and(
 				isNotNull(tables.growthProspect.contactEmail),
-				isNotNull(tables.growthProspect.lastContactedAt),
+				gte(
+					tables.growthProspect.lastContactedAt,
+					new Date(Date.now() - REPLY_WINDOW_MS),
+				),
 				inArray(tables.growthProspect.status, [...AWAITING_STATUSES]),
 				options.prospectIds
 					? inArray(tables.growthProspect.id, options.prospectIds)
 					: undefined,
 			),
 		)
-		.orderBy(desc(tables.growthProspect.lastContactedAt))
-		.limit(MAX_PROSPECTS);
+		.orderBy(desc(tables.growthProspect.lastContactedAt));
 	if (prospects.length === 0) {
 		return { checked: 0, matched: 0, errors: [] };
 	}
@@ -222,21 +234,22 @@ export async function syncGrowthReplies(
 	let matched = 0;
 	const book = matches.size > 0 ? await loadCrmBook() : null;
 	for (const match of matches.values()) {
-		if (!(await recordReply(match))) {
-			continue;
-		}
-		matched += 1;
+		// The CRM note first: it is idempotent, so a failure leaves the
+		// prospect awaiting and the next sync retries both.
 		try {
 			await logReplyOnAccount(match, book!);
 		} catch (error) {
-			// The reply is recorded on the prospect; only the CRM note is missing.
 			const message = error instanceof Error ? error.message : String(error);
-			logger.error("Growth reply recorded but not logged on its CRM account", {
+			logger.error("Growth reply could not be logged on its CRM account", {
 				prospectId: match.prospect.id,
 				messageId: match.message.id,
 				error: message,
 			});
 			errors.push({ mailbox: match.mailbox, message });
+			continue;
+		}
+		if (await recordReply(match)) {
+			matched += 1;
 		}
 	}
 	return { checked: prospects.length, matched, errors };
@@ -252,9 +265,15 @@ async function recordReply(match: ReplyMatch): Promise<boolean> {
 			.from(tables.growthProspect)
 			.where(eq(tables.growthProspect.id, match.prospect.id))
 			.for("update");
+		// Still awaiting, still the same contact, and the reply still came
+		// after our last email: an edit during the Gmail requests wins.
 		if (
 			!current ||
-			!(AWAITING_STATUSES as readonly string[]).includes(current.status)
+			!(AWAITING_STATUSES as readonly string[]).includes(current.status) ||
+			current.contactEmail?.toLowerCase() !==
+				match.prospect.contactEmail?.toLowerCase() ||
+			!current.lastContactedAt ||
+			at <= current.lastContactedAt
 		) {
 			return false;
 		}
@@ -266,7 +285,7 @@ async function recordReply(match: ReplyMatch): Promise<boolean> {
 				subject: match.message.subject || null,
 				body: `Reply from ${from} in ${match.mailbox}, matched by ${match.by}.`,
 				createdAt: at,
-				eventId: `gmail-reply:${match.message.id}`,
+				eventId: `gmail-reply:${current.id}:${match.message.id}`,
 				mailbox: match.mailbox,
 				threadId: match.message.threadId,
 			})

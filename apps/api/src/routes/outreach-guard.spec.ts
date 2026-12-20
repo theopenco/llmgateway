@@ -459,6 +459,69 @@ describe("outreach send guard", () => {
 		);
 	});
 
+	it("checks every recipient's cooldown and account, Cc included", async () => {
+		await seedSharedInbox();
+		await seedAccount({
+			id: "vandelay.example",
+			name: "Vandelay",
+			stage: "lead",
+			contact: "a@vandelay.example",
+		});
+		await db
+			.insert(tables.crmContact)
+			.values({ accountId: "vandelay.example", email: "b@vandelay.example" });
+		await seedAccount({
+			id: "soylent.example",
+			name: "Soylent",
+			stage: "lost",
+			contact: "ops@soylent.example",
+		});
+		const replyAt = Date.now() - HOUR;
+		fakeGmail([
+			{
+				id: "to-a",
+				threadId: "t-a",
+				from: "contact@llmgateway.io",
+				to: "a@vandelay.example",
+				subject: "Intro",
+				date: Date.now() - TWO_HOURS,
+			},
+			{
+				id: "from-b",
+				threadId: "t-b",
+				from: "b@vandelay.example",
+				to: "contact@llmgateway.io",
+				subject: "Question",
+				date: replyAt,
+			},
+		]);
+		const send = async (cc: string[]) =>
+			await call(cookie, "/crm/accounts/vandelay.example/mail", {
+				method: "POST",
+				body: {
+					integrationId: "gmail-contact",
+					to: ["b@vandelay.example"],
+					cc,
+					subject: "Re: Question",
+					text: "Answer",
+					threadId: "t-b",
+					basedOnAt: new Date(replyAt).toISOString(),
+				},
+			});
+		// b answered and may get a reply; a was emailed an hour before that.
+		const cooled = await send(["a@vandelay.example"]);
+		expect(cooled.status).toBe(409);
+		expect(((await cooled.json()) as { message: string }).message).toContain(
+			"a@vandelay.example was emailed on",
+		);
+		const lost = await send(["ops@soylent.example"]);
+		expect(lost.status).toBe(409);
+		expect(((await lost.json()) as { message: string }).message).toContain(
+			"Soylent is marked lost in the CRM.",
+		);
+		expect((await send([])).status).toBe(200);
+	});
+
 	it("keeps sales email to CRM contacts off the transactional sender", async () => {
 		await seedAccount({
 			id: "soylent.example",

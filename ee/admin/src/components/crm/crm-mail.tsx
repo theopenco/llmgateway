@@ -154,6 +154,9 @@ function ComposeForm({
 	const [text, setText] = useState("");
 	const [error, setError] = useState<string | null>(null);
 	const [blocked, setBlocked] = useState<string | null>(null);
+	// What the admin had seen when the draft was started; a refresh while
+	// drafting must not move it past mail the draft never answered.
+	const [draftBasedOn] = useState(reply?.basedOnAt ?? basedOnAt);
 
 	if (!usable.length) {
 		return (
@@ -201,7 +204,7 @@ function ComposeForm({
 					threadId: reply?.threadId,
 					inReplyTo: reply?.inReplyTo || undefined,
 					references: reply?.references || undefined,
-					basedOnAt: reply?.basedOnAt ?? basedOnAt,
+					basedOnAt: draftBasedOn,
 					override: override ? { reason: override } : undefined,
 				},
 			},

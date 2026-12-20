@@ -61,6 +61,7 @@ import {
 	isEmailSuppressed,
 	isNotNull,
 	isNull,
+	lt,
 	lte,
 	or,
 	sql,
@@ -1090,6 +1091,9 @@ const getProspect = createRoute({
 							// An unresolved live attempt at the next step holds today's
 							// slot, so a retry goes through even at the daily cap.
 							pendingSend: z.boolean(),
+							// Where a send goes: a CRM mailbox for companies already
+							// in the CRM, Growth Resend for cold prospects.
+							sendsFrom: z.enum(["crm", "resend"]),
 						})
 						.openapi({}),
 				},
@@ -1112,7 +1116,7 @@ async function loadProspect(id: string): Promise<ProspectRow> {
 adminGrowth.openapi(getProspect, async (c) => {
 	const { id } = c.req.valid("param");
 	const prospect = await loadProspect(id);
-	const [touches, campaign, pending] = await Promise.all([
+	const [touches, campaign, pending, account] = await Promise.all([
 		db
 			.select()
 			.from(tables.growthTouch)
@@ -1132,10 +1136,14 @@ adminGrowth.openapi(getProspect, async (c) => {
 				attemptedAt: { gte: startOfUtcDay(new Date()) },
 			},
 		}),
+		prospect.contactEmail
+			? resolveOutreachAccount(prospect.contactEmail, prospect.crmAccountId)
+			: null,
 	]);
 	return c.json({
 		prospect: serializeProspect(prospect),
 		pendingSend: !!pending,
+		sendsFrom: account ? "crm" : "resend",
 		touches: touches.map((touch) => ({
 			id: touch.id,
 			messageId: touch.messageId,
@@ -1536,6 +1544,10 @@ async function reserveLiveSend(
 	});
 }
 
+// A Gmail send answers within its request timeout; a lock older than this
+// belongs to an attempt that ended without confirming.
+const GMAIL_LOCK_STALE_MS = 60_000;
+
 interface Delivery {
 	mode: "live" | "dry_run" | "gmail";
 	// Resend id, or `gmail:<id>` for a CRM mailbox send.
@@ -1653,13 +1665,18 @@ async function deliverViaGmail(
 	// per step, whoever clicks.
 	let [reserved] = await reserve();
 	if (!reserved && input.force) {
-		// The admin checked the Sent folder: the earlier attempt never went out.
+		// The admin checked the Sent folder: the earlier attempt never went
+		// out. Only a stale lock goes, never one a concurrent send just took.
 		await db
 			.delete(tables.growthSend)
 			.where(
 				and(
 					eq(tables.growthSend.idempotencyKey, input.idempotencyKey),
 					isNull(tables.growthSend.messageId),
+					lt(
+						tables.growthSend.createdAt,
+						new Date(Date.now() - GMAIL_LOCK_STALE_MS),
+					),
 				),
 			);
 		[reserved] = await reserve();
