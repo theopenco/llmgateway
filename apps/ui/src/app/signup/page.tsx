@@ -134,8 +134,7 @@ export default function Signup() {
 							? "Please check your email to verify your account before signing in. The newsletter has its own confirmation email."
 							: "Please check your email to verify your account before signing in.",
 					});
-					// No token: the API requires verification before the first session.
-					router.push((ctx.data.token ? signupTarget : "/login") as Route);
+					router.push(signupTarget as Route);
 				},
 				onError: (ctx) => {
 					toast({
