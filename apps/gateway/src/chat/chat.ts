@@ -574,6 +574,7 @@ import {
 	describeSmartRoutingSwitch,
 	selectSmartRoutingModel,
 } from "./tools/smart-routing-selection.js";
+import { stripRefusalOrderFlag } from "./tools/strip-refusal-order-flag.js";
 import {
 	getContentFilterBlockMessage,
 	resolveTieredContentFilterPlan,
@@ -9692,7 +9693,11 @@ chat.openapi(completions, async (c) => {
 					toolResults: cachedResponse.choices?.[0]?.message?.tool_calls ?? null,
 				});
 
-				return c.json(responseForCurrentRequest);
+				return c.json(
+					isInternalApiOrigin(c)
+						? responseForCurrentRequest
+						: stripRefusalOrderFlag(responseForCurrentRequest),
+				);
 			}
 		}
 	}
@@ -17989,7 +17994,8 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	return (
-		captureInProcessJson(c, transformedResponse) ?? c.json(transformedResponse)
-	);
+	const replyBody = isInternalApiOrigin(c)
+		? transformedResponse
+		: stripRefusalOrderFlag(transformedResponse);
+	return captureInProcessJson(c, replyBody) ?? c.json(replyBody);
 });

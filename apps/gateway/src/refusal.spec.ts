@@ -445,6 +445,70 @@ describe("model refusals", () => {
 		);
 	});
 
+	test("a refusal-first order flag stays off public chat replies, fresh and cached", async () => {
+		await db
+			.update(tables.project)
+			.set({ cachingEnabled: true })
+			.where(eq(tables.project.id, "project-id"));
+		const chatBody = {
+			model: "openai/gpt-5.5",
+			messages: [
+				{
+					role: "user",
+					content: `TRIGGER_MIXED_REFUSAL_FIRST ${randomUUID()}`,
+				},
+			],
+		};
+		const responsesBody = {
+			model: "openai/gpt-5.5",
+			input: `TRIGGER_MIXED_REFUSAL_FIRST ${randomUUID()}`,
+		};
+		const messageParts = (json: any) =>
+			json.output
+				.filter((item: any) => item.type === "message")
+				.flatMap((item: any) => item.content)
+				.map((part: any) => part.type);
+		// setCache is a no-op under NODE_ENV=test.
+		const originalNodeEnv = process.env.NODE_ENV;
+		try {
+			process.env.NODE_ENV = "development";
+			const fresh = await post("/v1/chat/completions", chatBody);
+			expect(fresh.status).toBe(200);
+			const freshJson = await fresh.json();
+			expect(freshJson.choices[0].message.refusal).toBe(MOCK_REFUSAL);
+			expect(freshJson.choices[0].message).not.toHaveProperty(
+				"refusal_before_content",
+			);
+			const freshResponses = await post("/v1/responses", responsesBody);
+			expect(freshResponses.status).toBe(200);
+			expect(messageParts(await freshResponses.json())).toEqual([
+				"refusal",
+				"output_text",
+			]);
+		} finally {
+			process.env.NODE_ENV = originalNodeEnv;
+		}
+		await waitForLogs(2);
+
+		const cached = await post("/v1/chat/completions", chatBody);
+		expect(cached.headers.get("x-llmgateway-cache")).toBe("HIT");
+		const cachedJson = await cached.json();
+		expect(cachedJson.choices[0].message.refusal).toBe(MOCK_REFUSAL);
+		expect(cachedJson.choices[0].message).not.toHaveProperty(
+			"refusal_before_content",
+		);
+
+		// The cached entry keeps the flag for /v1/responses.
+		const cachedResponses = await post("/v1/responses", responsesBody);
+		expect(cachedResponses.status).toBe(200);
+		expect(messageParts(await cachedResponses.json())).toEqual([
+			"refusal",
+			"output_text",
+		]);
+		const logs = await waitForLogs(4);
+		expect(logs.filter((log) => log.cached)).toHaveLength(2);
+	});
+
 	test("a tool-call-only answer logs null content", async () => {
 		const originalFetch = globalThis.fetch;
 		const fetchSpy = vi
