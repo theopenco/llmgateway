@@ -343,20 +343,26 @@ async function requestsDeviceCodeUserBinding(
 	body: unknown,
 	request: Request | undefined,
 ): Promise<boolean> {
-	const values: unknown[] = [];
+	// Checked value by value: spreading a request-controlled array into push()
+	// throws RangeError on very large inputs.
+	const isSet = (value: unknown) =>
+		value !== undefined && value !== null && value !== "";
 	if (body && typeof body === "object" && "user_id" in body) {
 		const value = (body as { user_id?: unknown }).user_id;
-		values.push(...(Array.isArray(value) ? value : [value]));
+		if (Array.isArray(value) ? value.some(isSet) : isSet(value)) {
+			return true;
+		}
 	}
 	const contentType = request?.headers.get("content-type")?.toLowerCase() ?? "";
 	if (request && contentType.includes("application/x-www-form-urlencoded")) {
-		values.push(
-			...new URLSearchParams(await request.clone().text()).getAll("user_id"),
-		);
+		const form = new URLSearchParams(await request.clone().text());
+		for (const [key, value] of form) {
+			if (key === "user_id" && isSet(value)) {
+				return true;
+			}
+		}
 	}
-	return values.some(
-		(value) => value !== undefined && value !== null && value !== "",
-	);
+	return false;
 }
 
 /**
