@@ -518,9 +518,11 @@ function resolveProviderEndpoint(
 ): string {
 	let externalId = model;
 	let providerMapping: ProviderModelMapping | undefined;
+	let modelFamily: string | undefined;
 	if (model && model !== "custom") {
 		const modelInfo = models.find((m) => m.id === (modelId ?? model));
 		if (modelInfo) {
+			modelFamily = modelInfo.family;
 			const expandedProviderMappings = expandAllProviderRegions(
 				modelInfo.providers,
 			);
@@ -875,7 +877,9 @@ function resolveProviderEndpoint(
 	if (apiFormat === "openai-chat-completions") {
 		return appendPath(url, "/v1/chat/completions");
 	}
-	if (apiFormat === "openai-responses") {
+	// Vertex serves partner Responses APIs under the publisher path; its
+	// project and region are resolved in the provider switch below.
+	if (apiFormat === "openai-responses" && provider !== "vertex-openai") {
 		return appendPath(url, "/v1/responses");
 	}
 	if (apiFormat === "anthropic-messages") {
@@ -1005,6 +1009,16 @@ function resolveProviderEndpoint(
 					variant,
 				) ??
 				"global";
+			// Partner models served only on the Responses API (Meta Muse) live
+			// under their publisher, with the bare model id in the body.
+			if (apiFormat === "openai-responses") {
+				if (!modelFamily) {
+					throw new Error(
+						`vertex-openai Responses API model "${externalId}" needs a model family to name its publisher`,
+					);
+				}
+				return `${url}/v1/projects/${projectId}/locations/${vertexRegion}/publishers/${modelFamily}/v1/responses`;
+			}
 			return `${url}/v1/projects/${projectId}/locations/${vertexRegion}/endpoints/openapi/chat/completions`;
 		}
 		case "vertex-anthropic": {

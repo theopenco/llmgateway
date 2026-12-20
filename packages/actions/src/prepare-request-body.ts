@@ -2161,10 +2161,16 @@ export async function prepareRequestBody(
 	const awsBedrockMessages =
 		usedProvider === "anthropic" &&
 		resolvedProviderMapping?.providerId === "aws-bedrock";
+	// Meta Muse on Vertex rides the OpenAI Responses transport.
+	const vertexResponses =
+		usedProvider === "openai" &&
+		resolvedProviderMapping?.providerId === "vertex-openai" &&
+		resolvedProviderMapping.apiFormat === "openai-responses";
 	const optionsProvider =
 		resolvedProviderMapping &&
 		((webSearchTool && resolvedProviderMapping.webSearchApiFormat) ||
-			awsBedrockMessages)
+			awsBedrockMessages ||
+			vertexResponses)
 			? (resolvedProviderMapping.providerId as ProviderId)
 			: usedProvider;
 	const providerMappingForOptions = getProviderMapping(
@@ -3348,7 +3354,8 @@ export async function prepareRequestBody(
 	if (
 		(modelDef?.family === "openai" ||
 			usedProvider === "meta" ||
-			usedProvider === "meta-contributor") &&
+			usedProvider === "meta-contributor" ||
+			vertexResponses) &&
 		max_tokens !== undefined &&
 		max_tokens < 16
 	) {
@@ -3446,7 +3453,9 @@ export async function prepareRequestBody(
 					model: usedExternalId,
 					input: transformedMessages,
 					reasoning:
-						usedProvider === "meta" || usedProvider === "meta-contributor"
+						usedProvider === "meta" ||
+						usedProvider === "meta-contributor" ||
+						vertexResponses
 							? {
 									...(reasoning_effort !== undefined && {
 										effort: reasoning_effort,
@@ -3516,9 +3525,9 @@ export async function prepareRequestBody(
 				// OpenAI, Azure (v1 surface — the Responses API path is always v1),
 				// Bedrock Mantle, and Meta support it. Sakana does not document the
 				// field. Prefer the caller's explicit key, then the salted hash of
-				// the caller's session id, then (Meta only, where the key is
-				// required for hits at all) a key derived from the conversation
-				// prefix.
+				// the caller's session id, then (Meta Muse only, where Meta's API
+				// needs the key for hits at all and Vertex routes on it) a key
+				// derived from the conversation prefix.
 				if (
 					allowProviderCacheWrites &&
 					(usedProvider === "openai" ||
@@ -3530,7 +3539,9 @@ export async function prepareRequestBody(
 					const upstreamCacheKey = resolveUpstreamPromptCacheKey(
 						prompt_cache_key,
 						session_id,
-						usedProvider === "meta" || usedProvider === "meta-contributor"
+						usedProvider === "meta" ||
+							usedProvider === "meta-contributor" ||
+							vertexResponses
 							? processedMessages
 							: undefined,
 					);

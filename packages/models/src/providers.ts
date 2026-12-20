@@ -617,7 +617,7 @@ export const providers: ProviderDefinition[] = [
 		name: "Vertex AI (OpenAI-compatible)",
 		forwardsSafetyIdentifier: false,
 		description:
-			"Access partner models (e.g. xAI Grok) via Google Cloud Vertex AI's OpenAI-compatible Chat Completions endpoint.",
+			"Access partner models (e.g. xAI Grok, Meta Muse) via Google Cloud Vertex AI's OpenAI-compatible Chat Completions and Responses endpoints.",
 		env: {
 			required: {
 				apiKey: "LLM_VERTEX_OPENAI_SERVICE_ACCOUNT_JSON",
