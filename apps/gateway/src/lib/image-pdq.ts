@@ -52,28 +52,150 @@ function sampleNearest(
  * when the bytes are not a decodable image. The moderation service has a copy;
  * keep both in step so they compute the same hashes.
  */
-export async function computeImagePdq(bytes: Buffer): Promise<PdqHash> {
-	const { pixels, width, height, grey } = await oneDecodeAtATime(
+export async function computeImagePdq(
+	bytes: Buffer,
+	options: PdqDecodeOptions = {},
+): Promise<PdqHash> {
+	const { pixels, width, height, grey } = await withDecodeSlot(
 		async () => await decodeAndSample(bytes),
+		options,
 	);
 	return grey
 		? pdqHashFromLuma(Float32Array.from(pixels), height, width)
 		: pdqHashFromRgb(pixels, width, height, 3);
 }
 
-// Decodes run one at a time per process, whoever calls: each holds the full
-// image (up to 150 MB) until it is sampled down.
-let decodeQueue: Promise<void> = Promise.resolve();
+export interface PdqDecodeOptions {
+	/** Aborting stops waiting for a slot; a decode not yet started never runs. */
+	signal?: AbortSignal;
+	/**
+	 * `performance.now()` time the caller needs the hash by. A caller that
+	 * would not get it in time is refused at once with {@link PdqBusyError},
+	 * and one still waiting then is dropped from the queue.
+	 */
+	deadlineAt?: number;
+	/**
+	 * Work off the request path: never waits, and never takes the last free
+	 * slot, so it cannot delay a request's decode by more than it already is.
+	 */
+	background?: boolean;
+}
 
-async function oneDecodeAtATime<T>(work: () => Promise<T>): Promise<T> {
-	const run = decodeQueue.then(work);
-	// The next decode waits for this one to settle; its error stays with
-	// `run`'s caller.
-	decodeQueue = run.then(
-		() => undefined,
-		() => undefined,
-	);
-	return await run;
+/** No decode slot in time: the caller goes on without a PDQ hash. */
+export class PdqBusyError extends Error {
+	public constructor(reason: string) {
+		super(`PDQ decode skipped: ${reason}`);
+		this.name = "PdqBusyError";
+	}
+}
+
+/**
+ * Decodes at a time per process, whoever calls: each holds the full image (up
+ * to about 155 MB at 50 MP) until it is sampled down. Two, like the moderation
+ * service's default, bounds memory to about 310 MB and still lets a small
+ * image pass while a large one decodes.
+ */
+export const PDQ_DECODE_SLOTS = 2;
+/** Callers waiting for a slot; more are refused rather than queued. */
+export const PDQ_MAX_WAITING = 8;
+
+let activeDecodes = 0;
+const waiting: (() => void)[] = [];
+// Recent decode time, to tell whether a caller's budget covers the queue.
+let averageDecodeMs = 50;
+
+/** Decodes running and callers waiting, for metrics and tests. */
+export function pdqDecodeLoad(): { active: number; waiting: number } {
+	return { active: activeDecodes, waiting: waiting.length };
+}
+
+async function withDecodeSlot<T>(
+	work: () => Promise<T>,
+	{ signal, deadlineAt, background = false }: PdqDecodeOptions,
+): Promise<T> {
+	signal?.throwIfAborted();
+	if (background) {
+		if (waiting.length > 0 || activeDecodes >= PDQ_DECODE_SLOTS - 1) {
+			throw new PdqBusyError("busy");
+		}
+		activeDecodes++;
+	} else if (activeDecodes < PDQ_DECODE_SLOTS) {
+		activeDecodes++;
+	} else {
+		await waitForSlot(signal, deadlineAt);
+	}
+	try {
+		signal?.throwIfAborted();
+		const started = performance.now();
+		const result = await work();
+		const tookMs = performance.now() - started;
+		const weightedAverage = averageDecodeMs * 4;
+		averageDecodeMs = (weightedAverage + tookMs) / 5;
+		return result;
+	} finally {
+		// A waiting caller takes the slot over without a decrement.
+		const next = waiting.shift();
+		if (next) {
+			next();
+		} else {
+			activeDecodes--;
+		}
+	}
+}
+
+function toAbortError(reason: unknown): Error {
+	return reason instanceof Error
+		? reason
+		: new DOMException("The operation was aborted", "AbortError");
+}
+
+async function waitForSlot(
+	signal: AbortSignal | undefined,
+	deadlineAt: number | undefined,
+): Promise<void> {
+	if (waiting.length >= PDQ_MAX_WAITING) {
+		throw new PdqBusyError("queue full");
+	}
+	// The decode must start one decode's time before the deadline: after the
+	// running decodes and every caller ahead have had their turn.
+	const latestStart =
+		deadlineAt === undefined ? undefined : deadlineAt - averageDecodeMs;
+	const turnsAhead = Math.floor(waiting.length / PDQ_DECODE_SLOTS) + 1;
+	const expectedWaitMs = turnsAhead * averageDecodeMs;
+	if (
+		latestStart !== undefined &&
+		performance.now() + expectedWaitMs > latestStart
+	) {
+		throw new PdqBusyError("over budget");
+	}
+	await new Promise<void>((resolve, reject) => {
+		const start = () => {
+			cleanup();
+			resolve();
+		};
+		const giveUp = (error: Error) => {
+			const position = waiting.indexOf(start);
+			if (position >= 0) {
+				waiting.splice(position, 1);
+			}
+			cleanup();
+			reject(error);
+		};
+		const onAbort = () => giveUp(toAbortError(signal!.reason));
+		const timer =
+			latestStart === undefined
+				? undefined
+				: setTimeout(
+						() => giveUp(new PdqBusyError("over budget")),
+						Math.max(0, latestStart - performance.now()),
+					);
+		function cleanup() {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+		}
+		signal?.addEventListener("abort", onAbort, { once: true });
+		waiting.push(start);
+	});
 }
 
 async function decodeAndSample(bytes: Buffer) {

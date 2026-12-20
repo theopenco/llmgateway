@@ -1,7 +1,13 @@
 import sharp from "sharp";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { computeImagePdq } from "./image-pdq.js";
+import {
+	computeImagePdq,
+	PDQ_DECODE_SLOTS,
+	PDQ_MAX_WAITING,
+	PdqBusyError,
+	pdqDecodeLoad,
+} from "./image-pdq.js";
 
 import type { Sharp } from "sharp";
 
@@ -55,42 +61,137 @@ describe("computeImagePdq", () => {
 		});
 	});
 
-	test("decodes concurrent calls one at a time, and a failure does not block the next", async () => {
+	test("throws on bytes that are not an image", async () => {
+		await expect(
+			computeImagePdq(Buffer.from("not an image")),
+		).rejects.toThrow();
+	});
+});
+
+describe("computeImagePdq decode slots", () => {
+	type ToBuffer = (this: Sharp, ...args: unknown[]) => Promise<unknown>;
+	const prototype = sharp.prototype as unknown as { toBuffer: ToBuffer };
+	const original = prototype.toBuffer;
+	let png: Buffer;
+	let decodes: number;
+	let peak: number;
+	let gate: Promise<void> | null;
+	let open: () => void;
+
+	beforeEach(async () => {
+		png ??= await raw(1200, 900).png().toBuffer();
+		decodes = 0;
+		peak = 0;
+		gate = null;
 		let active = 0;
-		let peak = 0;
-		type ToBuffer = (this: Sharp, ...args: unknown[]) => Promise<unknown>;
-		const prototype = sharp.prototype as unknown as { toBuffer: ToBuffer };
-		const original = prototype.toBuffer;
-		const spy = vi
-			.spyOn(prototype, "toBuffer")
-			.mockImplementation(async function (this: Sharp, ...args: unknown[]) {
-				peak = Math.max(peak, ++active);
-				try {
-					return await original.apply(this, args);
-				} finally {
-					active--;
-				}
-			});
-		const png = await raw(1200, 900).png().toBuffer();
+		vi.spyOn(prototype, "toBuffer").mockImplementation(async function (
+			this: Sharp,
+			...args: unknown[]
+		) {
+			decodes++;
+			peak = Math.max(peak, ++active);
+			try {
+				await gate;
+				return await original.apply(this, args);
+			} finally {
+				active--;
+			}
+		});
+	});
+
+	afterEach(async () => {
+		open?.();
+		vi.restoreAllMocks();
+		await vi.waitFor(() => expect(pdqDecodeLoad()).toEqual(IDLE));
+	});
+
+	const IDLE = { active: 0, waiting: 0 };
+
+	// Holds every decode until `open()`.
+	function stall() {
+		gate = new Promise((resolve) => {
+			open = resolve;
+		});
+	}
+
+	// Fills both slots with stalled decodes.
+	function fillSlots() {
+		stall();
+		return Array.from({ length: PDQ_DECODE_SLOTS }, () => computeImagePdq(png));
+	}
+
+	test("decodes two at a time, and a failure does not block the next", async () => {
 		const results = await Promise.allSettled([
 			computeImagePdq(png),
 			computeImagePdq(Buffer.from("not an image")),
 			computeImagePdq(png),
 			computeImagePdq(png),
+			computeImagePdq(png),
 		]);
-		spy.mockRestore();
 		expect(results.map((result) => result.status)).toEqual([
 			"fulfilled",
 			"rejected",
 			"fulfilled",
 			"fulfilled",
+			"fulfilled",
 		]);
-		expect(peak).toBe(1);
+		expect(peak).toBe(PDQ_DECODE_SLOTS);
 	});
 
-	test("throws on bytes that are not an image", async () => {
+	test("an aborted caller's decode never runs", async () => {
+		const running = fillSlots();
+		const controller = new AbortController();
+		const queued = computeImagePdq(png, { signal: controller.signal });
+		expect(pdqDecodeLoad()).toEqual({ active: 2, waiting: 1 });
+		controller.abort(new Error("caller gone"));
+		await expect(queued).rejects.toThrow("caller gone");
+		expect(pdqDecodeLoad().waiting).toBe(0);
+		open();
+		await Promise.all(running);
+		expect(decodes).toBe(PDQ_DECODE_SLOTS);
+	});
+
+	test("a stalled decode does not hold the next caller past its budget", async () => {
+		const running = fillSlots();
+		const startedAt = performance.now();
+		const queued = computeImagePdq(png, { deadlineAt: startedAt + 300 });
+		await expect(queued).rejects.toBeInstanceOf(PdqBusyError);
+		expect(performance.now() - startedAt).toBeLessThan(400);
+		// Refused at once when the budget cannot cover the wait at all.
+		const refusedAt = performance.now();
 		await expect(
-			computeImagePdq(Buffer.from("not an image")),
-		).rejects.toThrow();
+			computeImagePdq(png, { deadlineAt: refusedAt + 1 }),
+		).rejects.toBeInstanceOf(PdqBusyError);
+		expect(performance.now() - refusedAt).toBeLessThan(20);
+		open();
+		await Promise.all(running);
+		expect(decodes).toBe(PDQ_DECODE_SLOTS);
+	});
+
+	test("refuses instead of queuing past the cap", async () => {
+		const running = fillSlots();
+		const queued = Array.from({ length: PDQ_MAX_WAITING }, () =>
+			computeImagePdq(png),
+		);
+		await expect(computeImagePdq(png)).rejects.toThrow("queue full");
+		open();
+		await Promise.all([...running, ...queued]);
+		expect(decodes).toBe(PDQ_DECODE_SLOTS + PDQ_MAX_WAITING);
+	});
+
+	test("background work never waits and leaves a slot for the request path", async () => {
+		await expect(computeImagePdq(png, { background: true })).resolves.toEqual(
+			expect.objectContaining({ quality: 96 }),
+		);
+		stall();
+		const running = computeImagePdq(png);
+		await expect(
+			computeImagePdq(png, { background: true }),
+		).rejects.toBeInstanceOf(PdqBusyError);
+		// The last slot still serves the request path at once.
+		const next = computeImagePdq(png);
+		expect(pdqDecodeLoad()).toEqual({ active: 2, waiting: 0 });
+		open();
+		await Promise.all([running, next]);
 	});
 });
