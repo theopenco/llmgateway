@@ -8,6 +8,7 @@ import {
 	INLINE_IMAGE_PROBE,
 	mappingTarget,
 	modelVerificationEnvironmentToken,
+	providerVerificationCredentialFingerprint,
 } from "@llmgateway/actions";
 import { db, eq, like, tables } from "@llmgateway/db";
 import { models as catalogueModels } from "@llmgateway/models";
@@ -18,7 +19,11 @@ import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
 } from "./daily-model-verifications.js";
-import { runInferencePilot, pilotSlot } from "./inference-pilot.js";
+import {
+	runInferencePilot,
+	pilotSlot,
+	dispatchProofPoll,
+} from "./inference-pilot.js";
 import {
 	deliverModelVerificationRegressions,
 	regressedVerificationChecks,
@@ -229,6 +234,80 @@ describe("Airside inference proof window", () => {
 		expect(sizes.reduce((a, b) => a + b, 0)).toBe(500);
 		expect(pilotSlot("2026-02-01", new Date(start - 1))).toBeNull();
 		expect(pilotSlot("2026-02-01", new Date(Date.UTC(2026, 1, 31)))).toBeNull();
+	});
+	it("holds the listing and credential through proof GET dispatch, not the response", async () => {
+		const { mapping, draftId } = await seed("airside");
+		const key = await db.query.providerKey.findFirst({
+			where: { provider: { eq: mapping.providerId } },
+		});
+		const binding = {
+			proofMappingId: mapping.id,
+			providerKeyId: key!.id,
+			draftModelId: draftId!,
+			target: {
+				...mappingTarget(mapping),
+				credentialFingerprint: providerVerificationCredentialFingerprint(key!),
+			},
+		};
+		const listing = tables.providerDraftModel;
+		const credential = tables.providerKey;
+		const whereListing = eq(listing.id, binding.draftModelId);
+		const whereKey = eq(credential.id, binding.providerKeyId);
+		let respond!: (response: Response) => void;
+		const reply = new Promise<Response>((resolve) => {
+			respond = resolve;
+		});
+		const start = vi.fn((token: string) => {
+			expect(token === "test-provider-key").toBe(true);
+			return reply;
+		});
+		const poll = () => dispatchProofPoll(binding, start);
+		const transaction = db.transaction.bind(db);
+		const spy = vi
+			.spyOn(db, "transaction")
+			.mockImplementationOnce(async (fn) => {
+				const committed = await transaction(async (tx) => {
+					const result = await fn(tx);
+					expect(start).toHaveBeenCalledTimes(1);
+					expect(
+						await db
+							.select({ id: listing.id })
+							.from(listing)
+							.where(whereListing)
+							.for("update", { skipLocked: true }),
+					).toHaveLength(0);
+					expect(
+						await db
+							.select({ id: credential.id })
+							.from(credential)
+							.where(whereKey)
+							.for("update", { skipLocked: true }),
+					).toHaveLength(0);
+					return result;
+				});
+				respond(new Response());
+				return committed;
+			});
+		try {
+			expect((await poll()).ok).toBe(true);
+		} finally {
+			spy.mockRestore();
+		}
+		await db.update(listing).set({ pausedAt: new Date() }).where(whereListing);
+		await expect(poll()).rejects.toThrow("Deployment changed");
+		await db.update(listing).set({ pausedAt: null }).where(whereListing);
+		await db
+			.update(credential)
+			.set(
+				encryptProviderKeyForStorage(
+					"rotated-test-key",
+					binding.providerKeyId,
+					null,
+				),
+			)
+			.where(whereKey);
+		await expect(poll()).rejects.toThrow("Deployment changed");
+		expect(start).toHaveBeenCalledTimes(1);
 	});
 	it("claims a slot only once and rejects evidence after the listing is paused", async () => {
 		const { mapping, draftId } = await seed("airside");

@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -10,8 +11,10 @@ import {
 	verifierStatus,
 	probeRoom,
 	preflightStatus,
+	validateProbeTokens,
 } from "./flashprove.js";
 
+vi.mock("node:timers/promises", { spy: true });
 vi.mock("@llmgateway/shared/url-safety-node", () => ({
 	fetchSafeUserUrl: vi.fn(),
 }));
@@ -31,7 +34,9 @@ const options = {
 		vouched: "nobody",
 	},
 	verifierImage: "sha256:" + "f".repeat(64),
-	token: "fixture",
+	inferenceToken: "fixture",
+	dispatchPoll: (start: (token: string) => Promise<Response>) =>
+		start("poll-fixture"),
 	prompts,
 	stops: [2],
 	sendBefore: Number.MAX_SAFE_INTEGER,
@@ -71,6 +76,26 @@ describe("FlashProve client", () => {
 		expect(() => probeRoom(facts, [800, 1200])).toThrow();
 	});
 
+	it("checks the entire prompt group and stops against the selected room before dispatch", () => {
+		const facts = { vocabulary: 8, start: 0, most: 2048 };
+		const valid = [0, ...Array<number>(1200).fill(7)];
+		validateProbeTokens(facts, [valid], [0, 7]);
+		validateProbeTokens({ ...facts, start: null }, [[3, ...valid]], [2]);
+		validateProbeTokens({ vocabulary: 8, most: 2048 }, [[4, ...valid]], [2]);
+		expect(() => validateProbeTokens(facts, [valid], [2, 8])).toThrow("stop");
+		expect(() =>
+			validateProbeTokens(facts, [valid, [...valid, 8]], [2]),
+		).toThrow("vocabulary");
+		expect(() =>
+			validateProbeTokens(facts, [valid, [1, ...valid]], [2]),
+		).toThrow("start");
+		expect(() =>
+			validateProbeTokens({ ...facts, most: 1201 }, [valid], [2]),
+		).toThrow();
+		expect(() =>
+			validateProbeTokens({ start: 0, most: 2048 }, [valid], [2]),
+		).toThrow();
+	});
 	it("requires a qualified commitment verdict and never treats it as an inference result", () => {
 		const accepted =
 			"PASSED (the commit proofs alone, without Lean, with the proved verifier on all proofs, its programs taken on trust)";
@@ -158,7 +183,9 @@ describe("FlashProve client", () => {
 		);
 		expect(fetchSafeUserUrl).toHaveBeenCalledWith(
 			"https://carrier.example/v1/proofs/sample-1",
-			expect.anything(),
+			expect.objectContaining({
+				headers: { authorization: "Bearer poll-fixture" },
+			}),
 		);
 		expect(seeds.size).toBe(31);
 		expect(result.status).toBe("rejected");
@@ -206,6 +233,34 @@ describe("FlashProve client", () => {
 			checkBatch({ ...options, infer: async () => reply() }, verify),
 		).rejects.toThrow();
 		expect(verify).not.toHaveBeenCalled();
+	});
+	it("requires fresh authorization on every pending proof poll", async () => {
+		vi.mocked(delay).mockResolvedValueOnce(undefined);
+		vi.mocked(fetchSafeUserUrl).mockResolvedValueOnce(
+			new Response(null, { status: 202 }),
+		);
+		const dispatchPoll = vi
+			.fn(options.dispatchPoll)
+			.mockImplementationOnce(options.dispatchPoll)
+			.mockRejectedValueOnce(new Error("Deployment changed"));
+		await expect(
+			checkBatch({ ...options, dispatchPoll, infer: async () => reply() }),
+		).rejects.toThrow("Deployment changed");
+		expect(dispatchPoll).toHaveBeenCalledTimes(2);
+		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);
+	});
+	it("does not start a poll that expired waiting for admission", async () => {
+		vi.useFakeTimers();
+		const result = await checkBatch({
+			...options,
+			infer: async () => reply(),
+			dispatchPoll: (start) => {
+				vi.setSystemTime(Date.now() + 3600001);
+				return options.dispatchPoll(start);
+			},
+		});
+		expect(result.status).toBe("expired");
+		expect(fetchSafeUserUrl).not.toHaveBeenCalled();
 	});
 	it("honors the proof deadline instead of passing a missing proof", async () => {
 		vi.useFakeTimers();

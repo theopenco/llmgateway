@@ -11,6 +11,7 @@ import {
 	providerVerificationCredentialFingerprint,
 	readProviderKey,
 	airsideProofWindow,
+	lockAirsideProofDeployment,
 } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -27,6 +28,7 @@ import {
 } from "./flashprove.js";
 
 import type { ProofResult } from "./flashprove.js";
+import type { AirsideProofBinding } from "@llmgateway/actions";
 
 const DAY = 86400000;
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -151,6 +153,26 @@ export async function runInferencePilot(config: Pilot, now: Date, run: Run) {
 	}
 }
 
+export async function dispatchProofPoll(
+	binding: AirsideProofBinding & { draftModelId: string },
+	start: (token: string) => Promise<Response>,
+): Promise<Response> {
+	const { response } = await db.transaction(async (tx) => {
+		const current = await lockAirsideProofDeployment(tx, binding);
+		if (
+			!current ||
+			current.draftModelId !== binding.draftModelId ||
+			(current.deactivatedAt && current.deactivatedAt.getTime() <= Date.now())
+		) {
+			throw new Error("Deployment changed");
+		}
+		const response = start(readProviderKey(current.key));
+		void response.catch(() => undefined);
+		return { response };
+	});
+	return await response;
+}
+
 export async function scheduleInferencePilot(directory: string) {
 	const dir = resolve(directory);
 	const config = pilot.parse(
@@ -188,15 +210,18 @@ export async function scheduleInferencePilot(directory: string) {
 			throw new Error("Duplicate probe prompt");
 		}
 		const signal = getStopSignal();
-		await preflightVerifier(config.verifierImage, pins, prompts, signal);
+		await preflightVerifier(config.verifierImage, pins, prompts, stops, signal);
 		const { key, pricing, target } = deployment;
-		const gateway = createAirsideGatewayFetch({
-			runId: id,
-			providerKeyId: key.id,
+		const binding = {
 			proofMappingId: config.mappingId,
+			providerKeyId: key.id,
+			target: { ...target, credentialFingerprint: deployment.fingerprint },
+		};
+		const gateway = createAirsideGatewayFetch({
+			...binding,
+			runId: id,
 			responseFormat: "airside-proof-token-ids",
 			pricing,
-			target: { ...target, credentialFingerprint: deployment.fingerprint },
 		});
 		const stillActive = async () => {
 			const current = await activeDeployment(config);
@@ -213,7 +238,12 @@ export async function scheduleInferencePilot(directory: string) {
 			prompts,
 			stops,
 			baseUrl,
-			token: readProviderKey(key),
+			inferenceToken: readProviderKey(key),
+			dispatchPoll: (start) =>
+				dispatchProofPoll(
+					{ ...binding, draftModelId: deployment.draftModelId },
+					start,
+				),
 			externalId: config.externalId,
 			pins,
 			signal,

@@ -74,20 +74,64 @@ export function probeRoom(facts: unknown, lengths: number[]) {
 	return ROOM;
 }
 
+export function validateProbeTokens(
+	facts: unknown,
+	prompts: number[][],
+	stops: number[],
+) {
+	const { vocabulary, start, most } = z
+		.object({
+			vocabulary: z.int().positive(),
+			start: tokenId.nullish(),
+			most: z.int().positive(),
+		})
+		.parse(facts);
+	const outside = (id: number) =>
+		!Number.isInteger(id) || id < 0 || id >= vocabulary;
+	if (stops.some(outside)) {
+		throw new Error("Proof stop token outside room vocabulary");
+	}
+	for (const prompt of prompts) {
+		if (prompt.length + MAX_OUTPUT > most) {
+			throw new Error("Prompt and reply exceed room capacity");
+		}
+		if (typeof start === "number" && prompt[0] !== start) {
+			throw new Error("Missing required prompt start token");
+		}
+		if (prompt.some(outside)) {
+			throw new Error("Prompt token outside room vocabulary");
+		}
+	}
+}
+
+async function verifierFacts(
+	image: string,
+	file: string,
+	signal: AbortSignal,
+): Promise<unknown> {
+	const { stdout } = await promisify(execFile)(
+		"docker",
+		[...containerOptions, "--entrypoint=/bin/cat", image, "/opt/vk/" + file],
+		{ env: dockerEnv(), signal, timeout: 30000, encoding: "utf8" },
+	);
+	return JSON.parse(stdout);
+}
+
 export async function preflightVerifier(
 	image: string,
 	pins: Batch["pins"],
 	prompts: number[][],
+	stops: number[],
 	signal: AbortSignal,
 ) {
-	const { stdout } = await promisify(execFile)(
-		"docker",
-		[...containerOptions, "--entrypoint=/bin/cat", image, "/opt/vk/facts"],
-		{ env: dockerEnv(), signal, timeout: 30000, encoding: "utf8" },
-	);
-	probeRoom(
-		JSON.parse(stdout),
+	const room = probeRoom(
+		await verifierFacts(image, "facts", signal),
 		prompts.map((prompt) => prompt.length),
+	);
+	validateProbeTokens(
+		await verifierFacts(image, room + ".facts", signal),
+		prompts,
+		stops,
 	);
 	const { code, line } = await withVerifierInputs(
 		pins,
@@ -97,6 +141,7 @@ export async function preflightVerifier(
 		throw new Error("FlashProve verifier inputs unavailable");
 	}
 }
+
 const HOUR = 60 * 60 * 1000;
 const MAX_BUNDLE_BYTES = 48 * 1024 * 1024;
 const completion = z.object({
@@ -115,7 +160,10 @@ interface Batch {
 		safeguards: string;
 		vouched: string;
 	};
-	token: string;
+	inferenceToken: string;
+	dispatchPoll: (
+		start: (token: string) => Promise<Response>,
+	) => Promise<Response>;
 	stops: number[];
 	prompts: number[][];
 	infer: typeof fetch;
@@ -298,19 +346,21 @@ async function boundedJson(
 }
 
 async function fetchBatch(options: Batch, id: string, deadline: number) {
-	const { baseUrl, token, signal } = options;
+	const { baseUrl, signal } = options;
 	while (Date.now() < deadline) {
-		await options.stillActive?.();
-		if (Date.now() >= deadline) {
-			return null;
-		}
 		const timeout = AbortSignal.any([
 			signal,
 			AbortSignal.timeout(Math.max(1, Math.min(60000, deadline - Date.now()))),
 		]);
-		const response = await fetchSafeUserUrl(baseUrl + "/proofs/" + id, {
-			headers: { authorization: "Bearer " + token },
-			signal: timeout,
+		const response = await options.dispatchPoll((token) => {
+			timeout.throwIfAborted();
+			if (Date.now() >= deadline) {
+				throw new Error("Proof deadline passed");
+			}
+			return fetchSafeUserUrl(baseUrl + "/proofs/" + id, {
+				headers: { authorization: "Bearer " + token },
+				signal: timeout,
+			});
 		});
 		if (response.status === 200) {
 			const binary = z.string().min(4).base64();
@@ -344,7 +394,8 @@ export async function checkBatch(
 	options: Batch,
 	verify = runVerifier,
 ): Promise<ProofResult> {
-	const { baseUrl, token, prompts, externalId, infer, signal, stops } = options;
+	const { baseUrl, inferenceToken, prompts, externalId, infer, signal, stops } =
+		options;
 	const batchId = randomUUID();
 	const requests: string[] = [];
 	let proofId: string | undefined;
@@ -363,7 +414,7 @@ export async function checkBatch(
 				AbortSignal.timeout(Math.min(30000, remaining)),
 			]),
 			headers: {
-				authorization: "Bearer " + token,
+				authorization: "Bearer " + inferenceToken,
 				"content-type": "application/json",
 				"x-llmgateway-prove": "1",
 				"x-llmgateway-proof-seed": seed,

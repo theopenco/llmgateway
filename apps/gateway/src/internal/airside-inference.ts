@@ -60,21 +60,10 @@ import {
 	billedServerToolUseCount,
 	isEuResidentUpstreamRequest,
 	airsideProofWindow,
-	providerVerificationCredentialFingerprint,
+	lockAirsideProofDeployment,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import {
-	db,
-	shortid,
-	and,
-	eq,
-	isNull,
-	tables,
-	gte,
-	lt,
-	sql,
-	providerKeyAllowsModel,
-} from "@llmgateway/db";
+import { db, shortid, and, eq, tables, gte, lt, sql } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
@@ -417,70 +406,18 @@ export async function dispatchProofAttempt(
 	) {
 		return null;
 	}
-	const {
-		providerInferenceProof: proof,
-		providerDraftModel: listing,
-		providerClaim: carrier,
-		providerKey: key,
-		modelProviderMapping: mapping,
-	} = tables;
+	const proof = tables.providerInferenceProof;
 	const closed = new Error("Probe window closed");
 	let pending: Promise<Response> | undefined;
 	let recorded = true;
 	try {
 		await db.transaction(async (tx) => {
-			const [current] = await tx
-				.select({
-					key,
-					draftModelId: listing.id,
-					baseUrl: carrier.customBaseUrl,
-					deactivatedAt: mapping.deactivatedAt,
-				})
-				.from(listing)
-				.innerJoin(
-					mapping,
-					and(
-						eq(mapping.id, proofMappingId),
-						eq(mapping.providerId, listing.providerId),
-						eq(mapping.modelId, listing.modelName),
-						eq(mapping.externalId, listing.externalId),
-					),
-				)
-				.innerJoin(
-					carrier,
-					and(
-						eq(carrier.providerCompanyId, listing.providerCompanyId),
-						eq(carrier.providerId, listing.providerId),
-					),
-				)
-				.innerJoin(key, eq(key.id, carrier.providerKeyId))
-				.where(
-					and(
-						eq(listing.status, "active"),
-						isNull(listing.pausedAt),
-						eq(listing.providerId, target.providerId),
-						eq(listing.modelName, target.modelName),
-						eq(listing.externalId, target.externalId),
-						eq(mapping.source, "airside"),
-						eq(mapping.status, "active"),
-						isNull(mapping.region),
-						eq(carrier.status, "active"),
-						eq(key.id, providerKeyId),
-						eq(key.provider, target.providerId),
-						eq(key.status, "active"),
-						eq(key.managed, true),
-						isNull(key.organizationId),
-					),
-				)
-				.for("share");
-			if (
-				!current ||
-				!providerKeyAllowsModel(current.key.allowedModels, target.modelName) ||
-				providerVerificationCredentialFingerprint(
-					current.key,
-					current.baseUrl,
-				) !== target.credentialFingerprint
-			) {
+			const current = await lockAirsideProofDeployment(tx, {
+				proofMappingId,
+				providerKeyId,
+				target,
+			});
+			if (!current) {
 				return;
 			}
 			const [claim] = await tx
