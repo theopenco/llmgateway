@@ -57,6 +57,10 @@ import { mcpHandler } from "./mcp/mcp.js";
 import { registerMcpOAuthRoutes } from "./mcp/oauth.js";
 import { corsMiddleware } from "./middleware/cors.js";
 import { euRegionMiddleware } from "./middleware/eu-region.js";
+import {
+	apiAccessLogMiddleware,
+	keyStatusRateLimitMiddleware,
+} from "./middleware/key-checks.js";
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
 import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
@@ -146,6 +150,9 @@ app.use("*", euRegionMiddleware);
 // before the org limiter so pod protection costs no Redis/DB lookups.
 app.use("*", backpressureMiddleware);
 app.use("*", rejectionLogMiddleware);
+// Registered ahead of the key status limiter so its 429s are logged too.
+app.use("/v1/*", apiAccessLogMiddleware);
+app.use("*", keyStatusRateLimitMiddleware);
 
 // Per-organization, per-path rate limiting plus the per-org in-flight
 // concurrency cap. Registered before the other request gates (content-type

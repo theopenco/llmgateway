@@ -32,16 +32,23 @@ const origins: Record<string, ApiOrigin> = {
 	realtime: "realtime",
 };
 
+/** The log origin of an inference request, whose outcome writes a log row. */
+export function getInferenceApiOrigin(
+	path: string,
+	method: string,
+): ApiOrigin | undefined {
+	const config = resolvePathRateLimit(path, method);
+	return method === "POST" && config ? origins[config.key] : undefined;
+}
+
 export const rejectionLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
 	next,
 ) => {
-	const config = resolvePathRateLimit(c.req.path, c.req.method);
-	const apiOrigin = config && origins[config.key];
+	const apiOrigin = getInferenceApiOrigin(c.req.path, c.req.method);
 	// A detached hop (a background response) outlives the request that started
 	// it, so it is logged as a request of its own.
 	if (
-		c.req.method !== "POST" ||
 		!apiOrigin ||
 		(isInternalApiOrigin(c) &&
 			!isDetachedInternalRequest(c) &&

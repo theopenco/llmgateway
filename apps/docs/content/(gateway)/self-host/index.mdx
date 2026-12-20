@@ -209,6 +209,16 @@ reload the page to update them. The Tokens view does not auto-refresh. These fix
 provider's rolling rate-limit or quota accounting. Organization, project, and
 API-key filters apply only to the **Requests** view.
 
+## Gateway access log
+
+Inference requests write a log row. Every other `/v1` request, and inference
+rejected for its API key (`401` or `403`), writes one `Gateway API request`
+line to the gateway's standard log instead: method, path, status, duration,
+`apiKeyId`, `projectId`, client IP and user agent. An unknown key is logged as
+`keyFingerprint`, a short prefix of its keyed hash, never the key itself, so
+repeated attempts with one key can be correlated. Set
+`GATEWAY_API_ACCESS_LOG=false` to turn the line off.
+
 ## Support chat diagnostics
 
 Support chat errors can arrive inside an HTTP `200` event stream. In the API
