@@ -64,6 +64,16 @@ describe("admin chat-plans subscriber billing history", () => {
 				createdAt: new Date("2026-07-20T07:21:15Z"),
 			},
 			{
+				id: "lounge-tx-plan-subscription-refund",
+				organizationId: ORG_ID,
+				type: "subscription_refund",
+				amount: "5",
+				status: "completed",
+				description: "Subscription refund: $5.00 (25.0% of original purchase)",
+				relatedTransactionId: "lounge-tx-start",
+				createdAt: new Date("2026-07-22T07:21:15Z"),
+			},
+			{
 				id: "lounge-tx-topup-refund",
 				organizationId: ORG_ID,
 				type: "credit_refund",
@@ -116,10 +126,14 @@ describe("admin chat-plans subscriber billing history", () => {
 
 		// The top-up and its refund are not Lounge plan billing events.
 		expect(body.transactions.map((t) => t.id)).toEqual([
+			"lounge-tx-plan-subscription-refund",
 			"lounge-tx-plan-refund",
 			"lounge-tx-start",
 		]);
 		expect(body.transactions[0].description).toBe(
+			"Partial refund (25.0%): Lounge Pro",
+		);
+		expect(body.transactions[1].description).toBe(
 			"Partial refund (25.0%): Lounge Pro",
 		);
 	});

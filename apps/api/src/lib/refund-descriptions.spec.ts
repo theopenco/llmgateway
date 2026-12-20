@@ -53,6 +53,25 @@ describe("refund description originals", () => {
 		);
 	});
 
+	it("rebuilds subscription_refund rows the same way", async () => {
+		await db.insert(tables.transaction).values({
+			id: refund.relatedTransactionId,
+			organizationId: ORG_ID,
+			type: "dev_plan_start",
+			amount: "20",
+			description: "DevPass Pro",
+		});
+		const planRefund = {
+			...refund,
+			type: "subscription_refund",
+			description: "Subscription refund: $5.00 (25.0% of original purchase)",
+		};
+		const originals = await loadRefundOriginals([planRefund], ORG_ID);
+		expect(describeTransaction(planRefund, originals)).toBe(
+			"Partial refund (25.0%): DevPass Pro",
+		);
+	});
+
 	it("never attributes a refund to another organization's purchase", async () => {
 		await db.insert(tables.transaction).values({
 			id: refund.relatedTransactionId,

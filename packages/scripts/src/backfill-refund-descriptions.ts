@@ -1,6 +1,6 @@
 /* eslint-disable no-console */
 /**
- * Backfill: rewrite `credit_refund` descriptions so each row names the purchase
+ * Backfill: rewrite refund row descriptions so each row names the purchase
  * it reversed.
  *
  * Refund rows used to be stored with a generic description regardless of what
@@ -10,7 +10,7 @@
  * `Refund: DevPass Reset Pass (LITE)` instead, and the display endpoints already
  * rebuild the text on read, so this backfill is about making the *stored* data
  * match what users and admins see. Only rows still carrying the generic
- * "Credit refund…" wording are rewritten.
+ * "Credit refund…" / "Subscription refund…" wording are rewritten.
  *
  * Reads Postgres only — no Stripe calls — and is a pure UPDATE of the
  * `description` column. Amounts, refund ids, links and statuses are never
@@ -37,7 +37,15 @@
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { and, db, eq, inArray, tables, pool } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	inArray,
+	tables,
+	pool,
+	REFUND_TRANSACTION_TYPES,
+} from "@llmgateway/db";
 import { buildRefundDescription } from "@llmgateway/shared";
 
 import { parseRefundBackfillOptions } from "./refund-backfill-options.js";
@@ -46,8 +54,8 @@ import { parseRefundBackfillOptions } from "./refund-backfill-options.js";
 // so a description rewrite does not erase the provenance of those rows.
 const BACKFILL_MARKER = " [backfilled]";
 // Generic wording the webhook and backfill-stripe-refunds stored before
-// buildRefundDescription; only rows starting with it are rewritten.
-const LEGACY_PREFIX = "Credit refund";
+// buildRefundDescription; only rows starting with one of these are rewritten.
+const LEGACY_PREFIXES = ["Credit refund", "Subscription refund"];
 
 type TransactionRow = typeof tables.transaction.$inferSelect;
 
@@ -77,6 +85,7 @@ interface SkippedRow {
 		| "no_related_transaction"
 		| "original_missing"
 		| "original_organization_mismatch"
+		| "original_not_completed"
 		| "custom_description";
 }
 
@@ -123,15 +132,15 @@ async function main(): Promise<void> {
 		.where(
 			scopeOrg
 				? and(
-						eq(tables.transaction.type, "credit_refund"),
+						inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 						eq(tables.transaction.organizationId, scopeOrg),
 					)
-				: eq(tables.transaction.type, "credit_refund"),
+				: inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 		)
 		.orderBy(tables.transaction.createdAt)
 		.limit(limit ?? Number.MAX_SAFE_INTEGER);
 
-	log(`\nFound ${refundRows.length} credit_refund row(s)`);
+	log(`\nFound ${refundRows.length} refund row(s)`);
 	if (refundRows.length === 0) {
 		const empty = { commit, changes: [], skipped: [], upToDate: 0 };
 		if (asJson) {
@@ -193,6 +202,20 @@ async function main(): Promise<void> {
 			continue;
 		}
 
+		// A refund linked to a failed or pending purchase would be named after a
+		// charge that never went through; leave it for manual review.
+		if (original.status !== "completed") {
+			skipped.push({
+				id: row.id,
+				organizationId: row.organizationId,
+				amount: row.amount,
+				description: row.description,
+				relatedTransactionId: row.relatedTransactionId,
+				reason: "original_not_completed",
+			});
+			continue;
+		}
+
 		const after = targetDescription(row, original);
 		if (row.description === after) {
 			upToDate += 1;
@@ -201,7 +224,9 @@ async function main(): Promise<void> {
 
 		// Only the generic wording is rewritten; any other text (enterprise fee
 		// refunds, manual notes) was written on purpose and is left alone.
-		if (!row.description?.startsWith(LEGACY_PREFIX)) {
+		if (
+			!LEGACY_PREFIXES.some((prefix) => row.description?.startsWith(prefix))
+		) {
 			skipped.push({
 				id: row.id,
 				organizationId: row.organizationId,

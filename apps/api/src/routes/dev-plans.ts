@@ -2764,7 +2764,7 @@ devPlans.openapi(getInvoices, async (c) => {
 			// "Credit refund: …" whatever was refunded — rebuild the text from the
 			// refunded original rather than trusting the stored wording.
 			description:
-				t.type === "credit_refund"
+				t.type === "credit_refund" || t.type === "subscription_refund"
 					? buildRefundDescription(
 							t.amount ?? "0",
 							t.relatedTransactionId

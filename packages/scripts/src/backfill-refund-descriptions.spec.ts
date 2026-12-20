@@ -78,6 +78,31 @@ describe("refund description backfill CLI", () => {
 				relatedTransactionId: "backfill-original",
 			},
 			{
+				id: "backfill-subscription",
+				organizationId: ORGS[0],
+				type: "subscription_refund",
+				amount: "5",
+				description:
+					"Subscription refund: $5.00 (25.0% of original purchase) [backfilled]",
+				relatedTransactionId: "backfill-original",
+			},
+			{
+				id: "backfill-failed-original",
+				organizationId: ORGS[0],
+				type: "credit_topup",
+				amount: "20",
+				status: "failed",
+				description: "Credit top-up failed via Stripe",
+			},
+			{
+				id: "backfill-failed-refund",
+				organizationId: ORGS[0],
+				type: "credit_refund",
+				amount: "5",
+				description: "Credit refund: $5.00 (25.0% of original purchase)",
+				relatedTransactionId: "backfill-failed-original",
+			},
+			{
 				id: "backfill-full",
 				organizationId: ORGS[0],
 				type: "credit_refund",
@@ -142,7 +167,7 @@ describe("refund description backfill CLI", () => {
 			orderBy: { id: "asc" },
 		});
 		const dry = runBackfill();
-		expect(dry.changes).toHaveLength(2);
+		expect(dry.changes).toHaveLength(3);
 		expect(dry.skipped).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
@@ -160,6 +185,10 @@ describe("refund description backfill CLI", () => {
 				expect.objectContaining({
 					id: "backfill-custom",
 					reason: "custom_description",
+				}),
+				expect.objectContaining({
+					id: "backfill-failed-refund",
+					reason: "original_not_completed",
 				}),
 			]),
 		);
@@ -184,6 +213,10 @@ describe("refund description backfill CLI", () => {
 				expect.objectContaining({
 					id: "backfill-full",
 					after: "Refund: DevPass Pro",
+				}),
+				expect.objectContaining({
+					id: "backfill-subscription",
+					after: "Partial refund (25.0%): DevPass Pro [backfilled]",
 				}),
 			]),
 		);
@@ -213,7 +246,7 @@ describe("refund description backfill CLI", () => {
 			`--out=${join(reportDir, "repeated.json")}`,
 		);
 		expect(repeated.changes).toEqual([]);
-		expect(repeated.upToDate).toBe(2);
+		expect(repeated.upToDate).toBe(3);
 	}, 120000);
 
 	it("flushes large JSON reports through a pipe", async () => {
