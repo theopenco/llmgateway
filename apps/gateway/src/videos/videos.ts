@@ -189,7 +189,11 @@ import {
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
 import { readImageInfo } from "@llmgateway/shared/image-dimensions";
-import { assertSafeUserContentUrl } from "@llmgateway/shared/url-safety-node";
+import {
+	assertSafeUserContentUrl,
+	HostResolutionError,
+	isTransientHostResolutionError,
+} from "@llmgateway/shared/url-safety-node";
 import {
 	buildSignedGatewayVideoLogContentUrl,
 	verifyVideoContentAccessToken,
@@ -544,6 +548,8 @@ const META_MAX_REFERENCE_IMAGES = 20;
 const MAX_REFERENCE_IMAGES = 30;
 const MAX_REFERENCE_MEDIA = 10;
 const DEFAULT_MAX_REFERENCE_VIDEOS = 3;
+/** Bound on DNS validation of input video URLs before their scan. */
+const VIDEO_URL_VALIDATION_TIMEOUT_MS = 5_000;
 const GEMINI_OMNI_MAX_SOURCE_VIDEO_SECONDS = 10;
 
 const videoReferenceImagesSchema = z
@@ -6875,15 +6881,33 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		isVideoSafetyActive(videoContentFilterSettings, organization)
 	) {
 		// A URL the guard refuses is rejected here, never forwarded because
-		// its scan failed open.
-		for (const url of inputVideoUrls) {
-			try {
-				await assertSafeUserContentUrl(url);
-			} catch (error) {
-				throw new HTTPException(400, {
-					message: `Invalid video URL: ${toError(error).message}`,
-				});
-			}
+		// its scan failed open. DNS gets the same bound as the scan.
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.all(inputVideoUrls.map((url) => assertSafeUserContentUrl(url))),
+				new Promise<never>((_resolve, reject) => {
+					timer = setTimeout(
+						() =>
+							reject(
+								new HostResolutionError(
+									"Video URL validation timed out",
+									true,
+									undefined,
+								),
+							),
+						VIDEO_URL_VALIDATION_TIMEOUT_MS,
+					);
+				}),
+			]);
+		} catch (error) {
+			// A resolver outage is ours to retry, not the caller's input to fix.
+			throw new HTTPException(
+				isTransientHostResolutionError(error) ? 503 : 400,
+				{ message: `Invalid video URL: ${toError(error).message}` },
+			);
+		} finally {
+			clearTimeout(timer);
 		}
 	}
 	const videoInputSafety = videoDraft
