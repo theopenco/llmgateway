@@ -1773,26 +1773,29 @@ const sendEmail = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						subject: z
-							.string()
-							.trim()
-							.min(1)
-							.max(200)
-							.regex(/^[^\r\n]*$/, "The subject must be one line"),
-						body: z.string().trim().min(1).max(10_000),
-						// The step the sender saw, so a stale panel cannot send one
-						// step's copy as the next step.
-						step: z.number().int().min(1),
-						// Sends again after an unresolved attempt older than Resend's
-						// idempotency window, or an unconfirmed Gmail send, once the
-						// admin checked it never went out.
-						force: z.boolean().optional(),
-						// CRM mailbox for a prospect already in the CRM; defaults to
-						// the shared inbox replies go to.
-						integrationId: z.string().min(1).optional(),
-						...sendGuardFields,
-					}),
+					schema: z
+						.object({
+							subject: z
+								.string()
+								.trim()
+								.min(1)
+								.max(200)
+								.regex(/^[^\r\n]*$/, "The subject must be one line"),
+							body: z.string().trim().min(1).max(10_000),
+							// The step the sender saw, so a stale panel cannot send one
+							// step's copy as the next step.
+							step: z.number().int().min(1),
+							// Sends again after an unresolved attempt older than Resend's
+							// idempotency window, or an unconfirmed Gmail send, once the
+							// admin checked it never went out.
+							force: z.boolean().optional(),
+							// CRM mailbox for a prospect already in the CRM; defaults to
+							// the shared inbox replies go to.
+							integrationId: z.string().min(1).optional(),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},

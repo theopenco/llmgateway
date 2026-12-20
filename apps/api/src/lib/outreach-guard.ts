@@ -103,6 +103,18 @@ export function draftSeenAtFromToken(
 	scopes: string[],
 	now: Date = new Date(),
 ): Date | null {
+	return draftViewFromToken(token, scopes, now)?.seenAt ?? null;
+}
+
+/**
+ * The view a token was issued for (`scope`) and the newest mail it showed.
+ * The token vouches only for the people that view covered.
+ */
+export function draftViewFromToken(
+	token: string | null | undefined,
+	scopes: string[],
+	now: Date = new Date(),
+): { scope: string; seenAt: Date } | null {
 	if (!token) {
 		return null;
 	}
@@ -115,20 +127,22 @@ export function draftSeenAtFromToken(
 		Number.isSafeInteger(seenAt) &&
 		seenAt <= issuedAt &&
 		issuedAt <= now.getTime() + CLOCK_SLACK_MS &&
-		now.getTime() - issuedAt <= DRAFT_TOKEN_TTL_MS &&
-		scopes.some((scope) => {
-			const expected = draftSignature(scope, issuedAt, seenAt);
-			return (
-				given.length === expected.length && timingSafeEqual(given, expected)
-			);
-		});
-	if (!valid) {
+		now.getTime() - issuedAt <= DRAFT_TOKEN_TTL_MS;
+	const scope = valid
+		? scopes.find((candidate) => {
+				const expected = draftSignature(candidate, issuedAt, seenAt);
+				return (
+					given.length === expected.length && timingSafeEqual(given, expected)
+				);
+			})
+		: undefined;
+	if (!scope) {
 		throw new HTTPException(400, {
 			message:
 				"This draft is too old or was not opened for this recipient. Reload and redraft.",
 		});
 	}
-	return new Date(seenAt);
+	return { scope, seenAt: new Date(seenAt) };
 }
 
 /** Days after any email to a contact before the next one may go out. */
@@ -456,6 +470,10 @@ export interface SendGuardInput {
 	purpose: SendPurpose;
 	// The newest mail the draft's view showed (see draftSeenAtFromToken).
 	seenAt?: Date | null;
+	// Whose mail that view showed: only the recipients' (a thread, a Growth
+	// prospect, a contact-form lead; the default) or everyone at the accounts
+	// (the CRM account's mail view). Other mail is judged as with no token.
+	seenCovers?: "recipients" | "accounts";
 	now?: Date;
 }
 
@@ -516,25 +534,32 @@ export async function sendGuardBlocks(
 	}
 	const { events, problems } = await loadMailEvents(recipients, accounts);
 	soft.push(...problems);
-	const basis =
-		input.seenAt ??
-		newest(events.filter((e) => e.direction === "out"))?.at ??
-		null;
+	// Without a token, the draft counts as based on our latest email.
+	const lastOut = newest(events.filter((e) => e.direction === "out"))?.at;
+	const involvesRecipient = (e: MailEvent) =>
+		e.contacts.some((c) => recipientKeys.includes(c));
+	// A token vouches only for mail its view showed.
+	const basisFor = (e: MailEvent): Date | null =>
+		input.seenAt && (input.seenCovers === "accounts" || involvesRecipient(e))
+			? input.seenAt
+			: (lastOut ?? null);
 	// A reply or account email answers its recipients: our own newer email to
 	// a colleague does not change what they asked. Anything they or anyone at
 	// the company wrote still does.
 	const relevant = (e: MailEvent) =>
 		input.purpose === "outreach" ||
 		e.direction === "in" ||
-		e.contacts.some((c) => recipientKeys.includes(c));
+		involvesRecipient(e);
 	const later = newest(
-		events.filter(
-			(e) =>
+		events.filter((e) => {
+			const basis = basisFor(e);
+			return (
 				relevant(e) &&
 				(basis
 					? e.at.getTime() > basis.getTime() + CLOCK_SLACK_MS
-					: e.direction === "in"),
-		),
+					: e.direction === "in")
+			);
+		}),
 	);
 	if (later) {
 		const when = later.at.toISOString();
@@ -683,22 +708,35 @@ export async function withOutreachLock<T>(
 			);
 			if (taken !== "OK") {
 				throw new HTTPException(409, {
-					message: `${SEND_BLOCKED_PREFIX} Another email to ${key.slice(key.indexOf(":") + 1)} is being sent right now. Reload in a minute and check it before sending again.`,
+					message: `${SEND_BLOCKED_PREFIX} Another email to ${key.slice(key.indexOf(":") + 1)} is being sent, or was sent in the last few minutes. Check the thread before sending again; this hold clears within ${OUTREACH_LOCK_TTL_MS / 60_000} minutes.`,
 				});
 			}
 			held.push(key);
 		}
 		return await send();
 	} finally {
+		// In parallel, so a slow Redis delays a sent email's response once.
 		// A failed release must not turn a sent email into an error; the lock
 		// then expires with its TTL.
-		for (const key of held) {
-			try {
-				await redisClient.eval(RELEASE_LOCK, 1, `outreach-lock:${key}`, owner);
-			} catch (error) {
+		const released = await Promise.allSettled(
+			held.map(
+				async (key) =>
+					await redisClient.eval(
+						RELEASE_LOCK,
+						1,
+						`outreach-lock:${key}`,
+						owner,
+					),
+			),
+		);
+		for (const [i, result] of released.entries()) {
+			if (result.status === "rejected") {
 				logger.error("Outreach lock could not be released", {
-					key,
-					error: error instanceof Error ? error.message : String(error),
+					key: held[i],
+					error:
+						result.reason instanceof Error
+							? result.reason.message
+							: String(result.reason),
 				});
 			}
 		}

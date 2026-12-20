@@ -41,13 +41,19 @@ all reasons. It refuses with a 409 (`Send blocked: …`) when:
 - there is mail (in Gmail, the CRM feed or Growth touches) newer than what
   the compose view showed. Its `draftToken` signs the newest message, touch or
   inquiry it displayed; a view that showed none, or could not read every
-  mailbox, gets no token, and the basis is our last email;
+  mailbox, gets no token, and the basis is our last email. A token vouches
+  only for the people its view showed (a thread's participants, a Growth
+  prospect, a contact-form lead, or everyone at the account in the account's
+  mail view); any other recipient, and other people's mail, are checked as if
+  there were no token. Send bodies reject unknown fields, so there is no Bcc;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
   answered since; for new outreach, anyone at the company counts;
 - a connected mailbox could not be checked.
 
 `override: { reason }` sends anyway; it is logged and noted on the account.
+An email that went out but could not be added to the CRM feed returns 200
+with a `warning`, never an error that invites a resend.
 Outreach to an address whose mailbox is on the marketing suppression list is
 refused even with an override; replies and account email are not.
 

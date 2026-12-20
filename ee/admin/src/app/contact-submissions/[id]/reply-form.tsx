@@ -114,7 +114,11 @@ export function ReplyForm({
 				return;
 			}
 
-			if (data?.success) {
+			if (data?.warning) {
+				toast.warning(data.warning);
+				setSubject("");
+				setBody("");
+			} else if (data?.success) {
 				toast.success("Reply sent successfully");
 				setSubject("");
 				setBody("");

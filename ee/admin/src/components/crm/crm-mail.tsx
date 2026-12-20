@@ -210,7 +210,11 @@ function ComposeForm({
 			},
 			{
 				onSuccess: (res) => {
-					toast.success(reply ? "Reply sent" : "Email sent");
+					if (res.warning) {
+						toast.warning(res.warning);
+					} else {
+						toast.success(reply ? "Reply sent" : "Email sent");
+					}
 					m.refresh();
 					onDone(res.threadId);
 				},

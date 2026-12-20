@@ -33,7 +33,11 @@ import {
 	isCreditPurchaseBlockForcedByEnv,
 } from "@/lib/credit-purchase-guard.js";
 import { RESEND_SENT_REF, sendGmail } from "@/lib/crm-integrations.js";
-import { defaultSalesMailbox, logCrmMail } from "@/lib/crm-mail.js";
+import {
+	defaultSalesMailbox,
+	logCrmMail,
+	SENT_NOT_LOGGED,
+} from "@/lib/crm-mail.js";
 import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatsForActivation,
@@ -15257,11 +15261,14 @@ const replyContactSubmission = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						subject: z.string().min(1),
-						body: z.string().min(1),
-						...sendGuardFields,
-					}),
+					schema: z
+						.object({
+							subject: z.string().min(1),
+							body: z.string().min(1),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -15271,7 +15278,12 @@ const replyContactSubmission = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ success: z.boolean(), message: z.string() })
+						.object({
+							success: z.boolean(),
+							message: z.string(),
+							// Set when the reply went out but its CRM feed write failed.
+							warning: z.string().nullable(),
+						})
 						.openapi({}),
 				},
 			},
@@ -15317,7 +15329,7 @@ admin.openapi(replyContactSubmission, async (c) => {
 	const accounts = await resolveOutreachAccounts(email);
 	const accountId =
 		accounts[0]?.id ?? corporateDomain(email) ?? `lead:${email}`;
-	await withOutreachLock(
+	const logged = await withOutreachLock(
 		[email],
 		[accountId, ...accounts.map((a) => a.id)],
 		async () => {
@@ -15338,20 +15350,35 @@ admin.openapi(replyContactSubmission, async (c) => {
 				subject,
 				text: emailBody,
 			});
-			await logCrmMail({
-				accountId,
-				mailbox: mailbox.accountEmail,
-				messageId: sent.id,
-				to: [{ email, name: submission.name }],
-				subject,
-				text: emailBody,
-				reply: true,
-				authorEmail: actorEmail,
-			});
+			try {
+				await logCrmMail({
+					accountId,
+					mailbox: mailbox.accountEmail,
+					messageId: sent.id,
+					to: [{ email, name: submission.name }],
+					subject,
+					text: emailBody,
+					reply: true,
+					authorEmail: actorEmail,
+				});
+				return true;
+			} catch (error) {
+				// The reply is out; failing the request would invite a resend.
+				logger.error("Contact form reply sent but not logged on its account", {
+					accountId,
+					messageId: sent.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return false;
+			}
 		},
 	);
 
-	return c.json({ success: true, message: "Reply sent successfully." });
+	return c.json({
+		success: true,
+		message: "Reply sent successfully.",
+		warning: logged ? null : SENT_NOT_LOGGED,
+	});
 });
 
 // ── Send Email to Any User ──────────────────────────────────────────────────
@@ -15363,18 +15390,21 @@ const sendEmail = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						to: z.string().email(),
-						subject: z.string().min(1),
-						body: z.string().min(1),
-						/**
-						 * Admins compose the body, so only they can say what it is.
-						 * "marketing" honours the suppression list and adds an
-						 * unsubscribe footer and headers.
-						 */
-						category: z.enum(["transactional", "marketing"]),
-						...sendGuardFields,
-					}),
+					schema: z
+						.object({
+							to: z.string().email(),
+							subject: z.string().min(1),
+							body: z.string().min(1),
+							/**
+							 * Admins compose the body, so only they can say what it is.
+							 * "marketing" honours the suppression list and adds an
+							 * unsubscribe footer and headers.
+							 */
+							category: z.enum(["transactional", "marketing"]),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -15501,26 +15531,36 @@ async function sendAdminEmail(input: {
 		return { success: false, message: `Failed to send: ${error.message}` };
 	}
 
-	// Logged on the account, so the send guard sees it next time.
-	for (const accountId of input.accountIds) {
-		await db
-			.insert(tables.crmAccount)
-			.values({ id: accountId })
-			.onConflictDoNothing();
-		await db
-			.insert(tables.crmActivity)
-			.values({
-				accountId,
-				kind: "email",
-				subject,
-				body: `Sent from ${fromEmail} (transactional) to ${to}\n\n${emailBody}`,
-				contactEmail: to.toLowerCase(),
-				authorEmail: actorEmail,
-				externalRef: data?.id
-					? `${RESEND_SENT_REF}${data.id}:${accountId}`
-					: null,
-			})
-			.onConflictDoNothing();
+	// Logged on the account, so the send guard sees it next time. The email
+	// is out either way; failing the request would invite a resend.
+	try {
+		for (const accountId of input.accountIds) {
+			await db
+				.insert(tables.crmAccount)
+				.values({ id: accountId })
+				.onConflictDoNothing();
+			await db
+				.insert(tables.crmActivity)
+				.values({
+					accountId,
+					kind: "email",
+					subject,
+					body: `Sent from ${fromEmail} (transactional) to ${to}\n\n${emailBody}`,
+					contactEmail: to.toLowerCase(),
+					authorEmail: actorEmail,
+					externalRef: data?.id
+						? `${RESEND_SENT_REF}${data.id}:${accountId}`
+						: null,
+				})
+				.onConflictDoNothing();
+		}
+	} catch (error) {
+		logger.error("Admin email sent but not logged on its CRM account", {
+			accountIds: input.accountIds,
+			messageId: data?.id ?? null,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return { success: true, message: SENT_NOT_LOGGED };
 	}
 
 	return { success: true, message: "Email sent successfully." };

@@ -9,6 +9,7 @@ import {
 	db,
 	eq,
 	getSuppressedCategories,
+	sql,
 	isEmailSuppressed,
 	tables,
 	unsuppressEmailCategory,
@@ -22,6 +23,7 @@ const SIX_DAYS = 6 * DAY;
 const FOUR_DAYS = 4 * DAY;
 const FIVE_DAYS = 5 * DAY;
 const TEN_DAYS = 10 * DAY;
+const EIGHT_DAYS = 8 * DAY;
 const originalAdmins = process.env.ADMIN_FULL_ACCESS_EMAILS;
 const GMAIL_PREFIX = "/gmail/v1/users/me";
 
@@ -1229,7 +1231,7 @@ describe("outreach send guard", () => {
 			const res = await growthSend(target.id);
 			expect(res.status).toBe(409);
 			expect(await messageOf(res)).toContain(
-				"Another email to cto@initech.dev is being sent right now.",
+				"Another email to cto@initech.dev is being sent, or was sent in the last few minutes.",
 			);
 			// The other send's lock is left alone.
 			expect(await redisClient.get(key)).toBe("other-send");
@@ -1243,6 +1245,14 @@ describe("outreach send guard", () => {
 			.mockRejectedValue(new Error("redis down"));
 		expect((await growthSend(target.id)).status).toBe(200);
 		release.mockRestore();
+		// The send was recorded, and the unreleased lock expires on its own.
+		const touch = await db.query.growthTouch.findFirst({
+			where: { prospectId: target.id, kind: "sent" },
+		});
+		expect(touch?.contactEmail).toBe("cto@initech.dev");
+		const ttl = await redisClient.pttl(key);
+		expect(ttl).toBeGreaterThan(0);
+		expect(ttl).toBeLessThanOrEqual(5 * 60_000);
 		await redisClient.del(key);
 	});
 
@@ -1416,5 +1426,226 @@ describe("outreach send guard", () => {
 		const mailboxes = new Set(["fred.bloggs@gmail.com"]);
 		expect(isOwnAddress("FredBloggs+crm@googlemail.com", mailboxes)).toBe(true);
 		expect(isOwnAddress("fred.other@gmail.com", mailboxes)).toBe(false);
+	});
+	describe("a draft token vouches only for the people its view showed", () => {
+		async function seedTwoCompanies() {
+			await seedSharedInbox();
+			await seedAccount({
+				id: "initech.dev",
+				name: "Initech",
+				stage: "lead",
+				contact: "ceo@initech.dev",
+			});
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: "x@globex.dev",
+			});
+			return fakeGmail([
+				{
+					id: "initech-1",
+					threadId: "t-initech",
+					from: "ceo@initech.dev",
+					to: "contact@llmgateway.io",
+					subject: "Pricing",
+					date: Date.now() - TWO_HOURS,
+				},
+				{
+					id: "globex-out",
+					threadId: "t-globex",
+					from: "contact@llmgateway.io",
+					to: "x@globex.dev",
+					subject: "LLM Gateway",
+					date: Date.now() - SIX_DAYS,
+				},
+				{
+					id: "globex-no",
+					threadId: "t-globex",
+					from: "x@globex.dev",
+					to: "contact@llmgateway.io",
+					subject: "Re: LLM Gateway",
+					date: Date.now() - DAY,
+				},
+			]);
+		}
+
+		it("refuses a new email that copies another company's lead who said no", async () => {
+			const mail = await seedTwoCompanies();
+			const { draftToken } = (await (
+				await call(cookie, "/crm/accounts/initech.dev/mail")
+			).json()) as { draftToken: string };
+			const res = await crmMail("initech.dev", {
+				to: ["ceo@initech.dev"],
+				cc: ["x@globex.dev"],
+				draftToken,
+			});
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("x@globex.dev wrote on");
+			expect(mail.sent).toHaveLength(0);
+		});
+
+		it("refuses a thread reply that copies another company's lead who said no", async () => {
+			const mail = await seedTwoCompanies();
+			const res = await crmMail("initech.dev", {
+				to: ["ceo@initech.dev"],
+				cc: ["x@globex.dev"],
+				subject: "Re: Pricing",
+				threadId: "t-initech",
+				draftToken: (await threadView("t-initech")).draftToken,
+			});
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("x@globex.dev wrote on");
+			expect(mail.sent).toHaveLength(0);
+		});
+
+		it("lets a contact-form page vouch only for the lead, not a colleague", async () => {
+			await seedSharedInbox();
+			await seedAccount({
+				id: "lead.example",
+				name: "Lead Co",
+				stage: "lead",
+				contact: "cto@lead.example",
+			});
+			const [lead] = await db
+				.insert(tables.enterpriseContactSubmission)
+				.values({
+					name: "Ada",
+					email: "ada@lead.example",
+					country: "DE",
+					size: "50-200",
+					message: "Pricing?",
+					createdAt: new Date(Date.now() - FIVE_DAYS),
+				})
+				.returning();
+			const mail = fakeGmail([
+				{
+					id: "to-cto",
+					threadId: "t-cto",
+					from: "contact@llmgateway.io",
+					to: "cto@lead.example",
+					subject: "LLM Gateway",
+					date: Date.now() - TEN_DAYS,
+				},
+				{
+					id: "cto-no",
+					threadId: "t-cto",
+					from: "cto@lead.example",
+					to: "contact@llmgateway.io",
+					subject: "Re: LLM Gateway",
+					date: Date.now() - EIGHT_DAYS,
+				},
+			]);
+			const detail = (await (
+				await call(cookie, `/contact-submissions/${lead!.id}`)
+			).json()) as { draftToken: string };
+			const res = await call(cookie, `/contact-submissions/${lead!.id}/reply`, {
+				method: "POST",
+				body: {
+					subject: "Re: Pricing",
+					body: "Here you go.",
+					draftToken: detail.draftToken,
+				},
+			});
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("cto@lead.example wrote on");
+			expect(mail.sent).toHaveLength(0);
+		});
+
+		it("accepts no Bcc, so no recipient can skip the guard", async () => {
+			const mail = await seedTwoCompanies();
+			const res = await crmMail("initech.dev", {
+				to: ["ceo@initech.dev"],
+				bcc: ["x@globex.dev"],
+				subject: "Re: Pricing",
+				threadId: "t-initech",
+				draftToken: (await threadView("t-initech")).draftToken,
+			});
+			expect(res.status).toBe(400);
+			expect(mail.sent).toHaveLength(0);
+		});
+	});
+
+	describe("an email that went out but could not be recorded", () => {
+		beforeEach(async () => {
+			await db.execute(sql`
+				CREATE OR REPLACE FUNCTION fail_crm_email() RETURNS trigger AS $$
+				BEGIN
+					IF NEW.kind = 'email' THEN
+						RAISE EXCEPTION 'crm_activity write failed';
+					END IF;
+					RETURN NEW;
+				END;
+				$$ LANGUAGE plpgsql`);
+			await db.execute(
+				sql`CREATE TRIGGER fail_crm_email BEFORE INSERT ON crm_activity FOR EACH ROW EXECUTE FUNCTION fail_crm_email()`,
+			);
+		});
+
+		afterEach(async () => {
+			await db.execute(
+				sql`DROP TRIGGER IF EXISTS fail_crm_email ON crm_activity`,
+			);
+			await db.execute(sql`DROP FUNCTION IF EXISTS fail_crm_email()`);
+		});
+
+		it("tells the admin CRM mail was sent, and a retry sends nothing", async () => {
+			await seedSharedInbox();
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: "vp@globex.dev",
+			});
+			const mail = fakeGmail([]);
+			const send = async () =>
+				await crmMail("globex.dev", { to: ["vp@globex.dev"] });
+			const res = await send();
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				messageId: "sent-1",
+				activity: null,
+				warning: expect.stringContaining("The email was sent"),
+			});
+			expect(mail.sent).toHaveLength(1);
+			expect((await send()).status).toBe(409);
+			expect(mail.sent).toHaveLength(1);
+		});
+
+		it("tells the admin a contact-form reply was sent, and a retry sends nothing", async () => {
+			await seedSharedInbox();
+			const [lead] = await db
+				.insert(tables.enterpriseContactSubmission)
+				.values({
+					name: "Ada",
+					email: "ada@lead.example",
+					country: "DE",
+					size: "50-200",
+					message: "Pricing?",
+				})
+				.returning();
+			const mail = fakeGmail([]);
+			const detail = (await (
+				await call(cookie, `/contact-submissions/${lead!.id}`)
+			).json()) as { draftToken: string };
+			const reply = async () =>
+				await call(cookie, `/contact-submissions/${lead!.id}/reply`, {
+					method: "POST",
+					body: {
+						subject: "Re: Pricing",
+						body: "Here you go.",
+						draftToken: detail.draftToken,
+					},
+				});
+			const res = await reply();
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				success: true,
+				warning: expect.stringContaining("The email was sent"),
+			});
+			expect(mail.sent).toHaveLength(1);
+			expect((await reply()).status).toBe(409);
+			expect(mail.sent).toHaveLength(1);
+		});
 	});
 });

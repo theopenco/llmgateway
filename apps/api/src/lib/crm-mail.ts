@@ -6,6 +6,10 @@ import {
 
 import { db, tables } from "@llmgateway/db";
 
+/** Shown when an email went out but its CRM feed entry could not be saved. */
+export const SENT_NOT_LOGGED =
+	"The email was sent, but it could not be added to the CRM feed. Do not send it again; add a note to the account instead.";
+
 export function canUseMailbox(row: CrmIntegrationRow, userId: string): boolean {
 	return row.shared || row.userId === userId;
 }

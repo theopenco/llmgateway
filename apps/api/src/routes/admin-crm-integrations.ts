@@ -18,9 +18,9 @@ import {
 	sendGmail,
 	upsertMeetingActivity,
 } from "@/lib/crm-integrations.js";
-import { canUseMailbox, logCrmMail } from "@/lib/crm-mail.js";
+import { canUseMailbox, logCrmMail, SENT_NOT_LOGGED } from "@/lib/crm-mail.js";
 import {
-	draftSeenAtFromToken,
+	draftViewFromToken,
 	enforceSendGuards,
 	issueDraftToken,
 	type OutreachAccount,
@@ -525,25 +525,28 @@ const sendMail = createRoute({
 		body: {
 			content: {
 				"application/json": {
-					schema: z.object({
-						integrationId: z.string().min(1),
-						to: z.array(z.string().email()).min(1).max(20),
-						cc: z.array(z.string().email()).max(20).optional(),
-						subject: z.string().min(1).max(500),
-						text: z.string().min(1).max(50_000),
-						threadId: z.string().max(64).optional(),
-						inReplyTo: z
-							.string()
-							.max(2000)
-							.regex(/^[^\r\n]*$/)
-							.optional(),
-						references: z
-							.string()
-							.max(8000)
-							.regex(/^[^\r\n]*$/)
-							.optional(),
-						...sendGuardFields,
-					}),
+					schema: z
+						.object({
+							integrationId: z.string().min(1),
+							to: z.array(z.string().email()).min(1).max(20),
+							cc: z.array(z.string().email()).max(20).optional(),
+							subject: z.string().min(1).max(500),
+							text: z.string().min(1).max(50_000),
+							threadId: z.string().max(64).optional(),
+							inReplyTo: z
+								.string()
+								.max(2000)
+								.regex(/^[^\r\n]*$/)
+								.optional(),
+							references: z
+								.string()
+								.max(8000)
+								.regex(/^[^\r\n]*$/)
+								.optional(),
+							...sendGuardFields,
+						})
+						// No Bcc or other unknown recipient field slips past the guard.
+						.strict(),
 				},
 			},
 		},
@@ -556,7 +559,10 @@ const sendMail = createRoute({
 						.object({
 							threadId: z.string(),
 							messageId: z.string(),
-							activity: activitySchema,
+							// Null when the email went out but the CRM feed write
+							// failed; `warning` then says so.
+							activity: activitySchema.nullable(),
+							warning: z.string().nullable(),
 						})
 						.openapi({}),
 				},
@@ -593,54 +599,76 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	const recipients = [...to, ...cc].map((a) => a.email);
 	const account = outreachAccountFromEntry(entry, people);
 	const known = new Set(people.map((p) => mailboxKey(p.email)));
+	const ofAccount = (email: string) =>
+		known.has(mailboxKey(email)) ||
+		(!!account.domain && email.toLowerCase().endsWith(`@${account.domain}`));
 	// A reply must be in a thread with this account's people, or any thread id
 	// would turn new outreach into a "reply".
-	if (body.threadId) {
-		const messages = await getGmailThread(row, body.threadId);
-		const ofAccount = (email: string) =>
-			known.has(mailboxKey(email)) ||
-			(!!account.domain && email.toLowerCase().endsWith(`@${account.domain}`));
-		const inThread = messages.some((m) =>
+	const thread = body.threadId ? await getGmailThread(row, body.threadId) : [];
+	if (
+		body.threadId &&
+		!thread.some((m) =>
 			[m.from, ...m.to, ...m.cc].some((a) => !!a && ofAccount(a.email)),
-		);
-		if (!inThread) {
-			throw new HTTPException(409, {
-				message: `This thread is not with ${account.name}. Reply from the account the thread belongs to, or start a new email.`,
-			});
-		}
+		)
+	) {
+		throw new HTTPException(409, {
+			message: `This thread is not with ${account.name}. Reply from the account the thread belongs to, or start a new email.`,
+		});
 	}
-	const seenAt = draftSeenAtFromToken(body.draftToken, [
+	const view = draftViewFromToken(body.draftToken, [
 		`crm:${entry.id}`,
 		...(body.threadId ? [`crm-thread:${row.id}:${body.threadId}`] : []),
 	]);
-	// Every account a recipient belongs to is checked. A recipient this
-	// account knows brings its other accounts into this send's check; one it
-	// does not know is new to the thread, so its accounts are checked as a new
-	// conversation.
+	// The token vouches only for people its view showed: the thread's
+	// participants, or the account's people and domain.
+	const participants = new Set(
+		thread
+			.flatMap((m) => [m.from, ...m.to, ...m.cc])
+			.flatMap((a) => (a ? [mailboxKey(a.email)] : [])),
+	);
+	const shown = (email: string) =>
+		!!view &&
+		(view.scope.startsWith("crm-thread:")
+			? participants.has(mailboxKey(email))
+			: ofAccount(email));
+	// Every account a recipient belongs to is checked. A recipient the view
+	// showed is checked against the token with this account; anyone else is
+	// checked on their own, as a new conversation and without the token.
 	const book = await loadCrmBook();
-	const alsoKnownAt: OutreachAccount[] = [];
-	const otherChecks: { email: string; accounts: OutreachAccount[] }[] = [];
+	const covered: string[] = [];
+	const coveredAccounts: OutreachAccount[] = [account];
+	const purpose = body.threadId ? ("reply" as const) : ("outreach" as const);
+	const uncovered: {
+		email: string;
+		accounts: OutreachAccount[];
+		purpose: "reply" | "outreach";
+	}[] = [];
 	for (const email of recipients) {
-		const accounts = (
+		const others = (
 			await resolveOutreachAccounts(email, null, new Date(), book)
 		).filter((a) => a.id !== entry.id);
-		if (accounts.length === 0) {
-			continue;
-		}
-		if (known.has(mailboxKey(email))) {
-			alsoKnownAt.push(
-				...accounts.filter((a) => !alsoKnownAt.some((b) => b.id === a.id)),
+		if (shown(email)) {
+			covered.push(email);
+			coveredAccounts.push(
+				...others.filter((a) => !coveredAccounts.some((b) => b.id === a.id)),
 			);
 		} else {
-			otherChecks.push({ email, accounts });
+			// Someone at this account, or already on the thread, is still in this
+			// conversation; anyone else is a new one.
+			const inConversation =
+				ofAccount(email) || participants.has(mailboxKey(email));
+			uncovered.push({
+				email,
+				accounts: [...(ofAccount(email) ? [account] : []), ...others],
+				purpose: inConversation ? purpose : "outreach",
+			});
 		}
 	}
 	const { sent, activity } = await withOutreachLock(
 		recipients,
 		[
-			entry.id,
-			...alsoKnownAt.map((a) => a.id),
-			...otherChecks.flatMap((o) => o.accounts.map((a) => a.id)),
+			...coveredAccounts.map((a) => a.id),
+			...uncovered.flatMap((o) => o.accounts.map((a) => a.id)),
 		],
 		async () => {
 			// Every group's reasons together, so a 409 lists them all and an
@@ -648,14 +676,20 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 			await enforceSendGuards(
 				[
 					{
-						purpose: body.threadId ? "reply" : "outreach",
-						seenAt,
-						recipients,
-						accounts: [account, ...alsoKnownAt],
+						purpose,
+						seenAt: view?.seenAt ?? null,
+						// The account's mail view shows everyone at this account,
+						// not at the other accounts a recipient belongs to.
+						seenCovers:
+							view?.scope.startsWith("crm:") && coveredAccounts.length === 1
+								? ("accounts" as const)
+								: ("recipients" as const),
+						recipients: covered,
+						accounts: coveredAccounts,
 					},
-					...otherChecks.map((other) => ({
-						purpose: "outreach" as const,
-						seenAt,
+					...uncovered.map((other) => ({
+						purpose: other.purpose,
+						seenAt: null,
 						recipients: [other.email],
 						accounts: other.accounts,
 					})),
@@ -685,6 +719,14 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 				text: body.text,
 				reply: !!body.threadId,
 				authorEmail: user.email,
+			}).catch((error: unknown) => {
+				// The email is out; failing the request would invite a resend.
+				logger.error("CRM mail sent but not logged on its account", {
+					accountId: entry.id,
+					messageId: sent.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return null;
 			});
 			return { sent, activity };
 		},
@@ -692,12 +734,15 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	return c.json({
 		threadId: sent.threadId,
 		messageId: sent.id,
-		activity: {
-			id: activity.id,
-			kind: activity.kind,
-			subject: activity.subject,
-			createdAt: activity.createdAt.toISOString(),
-		},
+		activity: activity
+			? {
+					id: activity.id,
+					kind: activity.kind,
+					subject: activity.subject,
+					createdAt: activity.createdAt.toISOString(),
+				}
+			: null,
+		warning: activity ? null : SENT_NOT_LOGGED,
 	});
 });
 
