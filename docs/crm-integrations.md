@@ -32,20 +32,21 @@ Every email to a known contact (CRM mail, Growth sends, contact-form replies,
 admin `/send-email`) passes `apps/api/src/lib/outreach-guard.ts` first, under
 a per-contact and per-account lock in Redis (held for the whole send, with no
 database connection): a second send to the same contact meanwhile gets a 409.
-Every recipient group is checked before anything is enforced, so a 409 lists
-all reasons. It refuses with a 409 (`Send blocked: …`) when:
+Every recipient is checked before anything is enforced, so a 409 lists all
+reasons. Send bodies reject unknown fields, so there is no Bcc. It refuses
+with a 409 (`Send blocked: …`) when:
 
 - any CRM account an address belongs to (a prospect's own account, the one
   the address resolves to, any account listing it as a contact) is `lost`, or
   a `customer` and the email starts a new thread;
-- there is mail (in Gmail, the CRM feed or Growth touches) newer than what
-  the compose view showed. Its `draftToken` signs the newest message, touch or
-  inquiry it displayed; a view that showed none, or could not read every
-  mailbox, gets no token, and the basis is our last email. A token vouches
-  only for the people its view showed (a thread's participants, a Growth
-  prospect, a contact-form lead, or everyone at the account in the account's
-  mail view); any other recipient, and other people's mail, are checked as if
-  there were no token. Send bodies reject unknown fields, so there is no Bcc;
+- a recipient sent us a message (Gmail in any connected mailbox, the CRM
+  feed, a Growth reply or a contact-form inquiry, under any address variant)
+  that the compose view did not show. The view's `draftToken` lists, per
+  person, the newest message it displayed: a thread view its senders, the
+  account mail view each thread's last sender, the Growth panel the replies it
+  lists, the contact-form page that inquiry. Account email (`/send-email`) has
+  no compose view and skips this rule;
+- for new outreach, anyone at the company wrote after our last email to it;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
   answered since; for new outreach, anyone at the company counts;

@@ -430,6 +430,15 @@ describe("CRM integrations", () => {
 		await seedGmail(admin.id, false);
 		await seedGmail(other!.id, false, "luca@llmgateway.io");
 		let sendBody: { raw: string; threadId?: string } | undefined;
+		const janeAsks = gmailMessage({
+			id: "m1",
+			threadId: "t1",
+			from: "Jane Doe <jane@acme-corp.com>",
+			to: "contact@llmgateway.io",
+			subject: "Pricing",
+			date: Date.now() - 3_600_000,
+			text: "When can we talk?",
+		});
 		stubFetch((u, init) => {
 			if (u.pathname.endsWith("/users/me/messages/send")) {
 				sendBody = JSON.parse(String(init?.body));
@@ -439,22 +448,16 @@ describe("CRM integrations", () => {
 			if (u.pathname.endsWith("/users/me/threads")) {
 				return Response.json({ threads: [] });
 			}
-			// The reply's thread, which must be with the account.
+			// The reply's thread, which must be with the account, and Jane's
+			// newest message, which the thread view shows.
 			if (u.pathname.endsWith("/users/me/threads/t1")) {
-				return Response.json({
-					id: "t1",
-					messages: [
-						gmailMessage({
-							id: "m1",
-							threadId: "t1",
-							from: "Jane Doe <jane@acme-corp.com>",
-							to: "contact@llmgateway.io",
-							subject: "Pricing",
-							date: Date.now() - 3_600_000,
-							text: "When can we talk?",
-						}),
-					],
-				});
+				return Response.json({ id: "t1", messages: [janeAsks] });
+			}
+			if (u.pathname.endsWith("/users/me/messages")) {
+				return Response.json({ messages: [{ id: "m1" }] });
+			}
+			if (u.pathname.endsWith("/users/me/messages/m1")) {
+				return Response.json(janeAsks);
 			}
 			return undefined;
 		});
@@ -473,6 +476,12 @@ describe("CRM integrations", () => {
 		);
 		expect(forbidden.status).toBe(403);
 
+		const view = (await (
+			await call(
+				cookie,
+				"/admin/crm/integrations/gmail-contact@llmgateway.io/threads/t1",
+			)
+		).json()) as { draftToken: string };
 		const res = await call(cookie, "/admin/crm/accounts/acme-corp.com/mail", {
 			method: "POST",
 			body: {
@@ -481,6 +490,7 @@ describe("CRM integrations", () => {
 				subject: "Re: Pricing",
 				text: "Tomorrow at 10 works.",
 				threadId: "t1",
+				draftToken: view.draftToken,
 				inReplyTo: "<m1@mail.example>",
 				references: "<m1@mail.example>",
 			},

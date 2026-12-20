@@ -11,6 +11,7 @@ import {
 	gmailAuthorizeUrl,
 	gmailConfigured,
 	hasCalendarAccess,
+	isOwnAddress,
 	listCalendarMeetings,
 	listGmailThreads,
 	readOAuthState,
@@ -20,12 +21,12 @@ import {
 } from "@/lib/crm-integrations.js";
 import { canUseMailbox, logCrmMail, SENT_NOT_LOGGED } from "@/lib/crm-mail.js";
 import {
-	draftViewFromToken,
+	draftShownFromToken,
 	enforceSendGuards,
 	issueDraftToken,
-	type OutreachAccount,
 	outreachAccountFromEntry,
 	resolveOutreachAccounts,
+	type SendGuardInput,
 	sendGuardFields,
 	withOutreachLock,
 } from "@/lib/outreach-guard.js";
@@ -432,13 +433,23 @@ adminCrmIntegrations.openapi(listAccountMail, async (c) => {
 	const threads = results
 		.flat()
 		.sort((a, b) => b.lastAt.localeCompare(a.lastAt));
+	const ownMailboxes = new Set(
+		integrations.map((row) => row.accountEmail.toLowerCase()),
+	);
 	return c.json({
 		threads,
-		// Mail a failed mailbox holds was never shown, so nothing is vouched for.
+		// Each listed thread shows its last message; mail a failed mailbox holds
+		// was never shown, so nothing is vouched for then.
 		draftToken:
 			errors.length > 0
 				? null
-				: issueDraftToken(`crm:${id}`, threads[0]?.lastAt),
+				: issueDraftToken(
+						threads.flatMap((t) =>
+							t.lastFrom && !isOwnAddress(t.lastFrom.email, ownMailboxes)
+								? [[t.lastFrom.email, t.lastAt] as const]
+								: [],
+						),
+					),
 		mailboxes: integrations.map((row) => ({
 			id: row.id,
 			email: row.accountEmail,
@@ -496,15 +507,22 @@ adminCrmIntegrations.openapi(getThread, async (c) => {
 	if (!row) {
 		throw new HTTPException(404, { message: "Mailbox not found" });
 	}
-	const messages = await getGmailThread(row, threadId);
+	const [messages, integrations] = await Promise.all([
+		getGmailThread(row, threadId),
+		db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),
+	]);
+	const ownMailboxes = new Set(
+		integrations.map((i) => i.accountEmail.toLowerCase()),
+	);
 	return c.json({
 		mailbox: row.accountEmail,
 		messages,
+		// Vouches for each sender's newest message in this thread, nothing else.
 		draftToken: issueDraftToken(
-			`crm-thread:${integrationId}:${threadId}`,
-			messages.reduce<string | null>(
-				(latest, m) => (!latest || m.date > latest ? m.date : latest),
-				null,
+			messages.flatMap((m) =>
+				m.from && !isOwnAddress(m.from.email, ownMailboxes)
+					? [[m.from.email, m.date] as const]
+					: [],
 			),
 		),
 	});
@@ -615,91 +633,42 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 			message: `This thread is not with ${account.name}. Reply from the account the thread belongs to, or start a new email.`,
 		});
 	}
-	const view = draftViewFromToken(body.draftToken, [
-		`crm:${entry.id}`,
-		...(body.threadId ? [`crm-thread:${row.id}:${body.threadId}`] : []),
-	]);
-	// The token vouches only for people its view showed: the thread's
-	// participants, or the account's people and domain.
+	const shown = draftShownFromToken(body.draftToken);
 	const participants = new Set(
 		thread
 			.flatMap((m) => [m.from, ...m.to, ...m.cc])
 			.flatMap((a) => (a ? [mailboxKey(a.email)] : [])),
 	);
-	const shown = (email: string) =>
-		!!view &&
-		(view.scope.startsWith("crm-thread:")
-			? participants.has(mailboxKey(email))
-			: ofAccount(email));
-	// Every account a recipient belongs to is checked. A recipient the view
-	// showed is checked against the token with this account; anyone else is
-	// checked on their own, as a new conversation and without the token.
+	// One check per recipient, against every account they belong to. In a
+	// reply, people at this account or on the thread are being answered;
+	// anyone else is new outreach.
 	const book = await loadCrmBook();
-	const covered: string[] = [];
-	const coveredAccounts: OutreachAccount[] = [account];
-	const purpose = body.threadId ? ("reply" as const) : ("outreach" as const);
-	const uncovered: {
-		email: string;
-		accounts: OutreachAccount[];
-		purpose: "reply" | "outreach";
-	}[] = [];
+	const checks: SendGuardInput[] = [];
 	for (const email of recipients) {
 		const others = (
 			await resolveOutreachAccounts(email, null, new Date(), book)
 		).filter((a) => a.id !== entry.id);
-		if (shown(email)) {
-			covered.push(email);
-			coveredAccounts.push(
-				...others.filter((a) => !coveredAccounts.some((b) => b.id === a.id)),
-			);
-		} else {
-			// Someone at this account, or already on the thread, is still in this
-			// conversation; anyone else is a new one.
-			const inConversation =
-				ofAccount(email) || participants.has(mailboxKey(email));
-			uncovered.push({
-				email,
-				accounts: [...(ofAccount(email) ? [account] : []), ...others],
-				purpose: inConversation ? purpose : "outreach",
-			});
-		}
+		const answered =
+			!!body.threadId &&
+			(ofAccount(email) || participants.has(mailboxKey(email)));
+		checks.push({
+			recipients: [email],
+			accounts: [...(ofAccount(email) ? [account] : []), ...others],
+			purpose: answered ? "reply" : "outreach",
+			shown,
+		});
 	}
 	const { sent, activity } = await withOutreachLock(
 		recipients,
-		[
-			...coveredAccounts.map((a) => a.id),
-			...uncovered.flatMap((o) => o.accounts.map((a) => a.id)),
-		],
+		[entry.id, ...checks.flatMap((check) => check.accounts.map((a) => a.id))],
 		async () => {
-			// Every group's reasons together, so a 409 lists them all and an
+			// Every recipient's reasons together, so a 409 lists them all and an
 			// unsubscribe anywhere stops the send before any override note.
-			await enforceSendGuards(
-				[
-					{
-						purpose,
-						seenAt: view?.seenAt ?? null,
-						// The account's mail view shows everyone at this account,
-						// not at the other accounts a recipient belongs to.
-						seenCovers:
-							view?.scope.startsWith("crm:") && coveredAccounts.length === 1
-								? ("accounts" as const)
-								: ("recipients" as const),
-						recipients: covered,
-						accounts: coveredAccounts,
-					},
-					...uncovered.map((other) => ({
-						purpose: other.purpose,
-						seenAt: null,
-						recipients: [other.email],
-						accounts: other.accounts,
-					})),
-				],
-				{
-					override: body.override,
-					actorEmail: user.email,
-					channel: `CRM mail from ${row.accountEmail}`,
-				},
-			);
+			await enforceSendGuards(checks, {
+				override: body.override,
+				actorEmail: user.email,
+				channel: `CRM mail from ${row.accountEmail}`,
+			});
 			const sent = await sendGmail(row, {
 				from: { email: row.accountEmail, name: row.displayName },
 				to,

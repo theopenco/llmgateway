@@ -40,7 +40,7 @@ import {
 	measureTrafficBaseline,
 } from "@/lib/growth-traffic.js";
 import {
-	draftSeenAtFromToken,
+	draftShownFromToken,
 	enforceSendGuard,
 	issueDraftToken,
 	type OutreachAccount,
@@ -1151,9 +1151,13 @@ adminGrowth.openapi(getProspect, async (c) => {
 		prospect: serializeProspect(prospect),
 		pendingSend: !!pending,
 		sendsFrom: accounts.length > 0 ? "crm" : "resend",
+		// Vouches for the replies this panel lists, nothing else.
 		draftToken: issueDraftToken(
-			`growth:${id}`,
-			touches.find((t) => t.kind === "sent" || t.kind === "reply")?.createdAt,
+			touches.flatMap((t) =>
+				t.kind === "reply" && (t.contactEmail ?? prospect.contactEmail)
+					? [[(t.contactEmail ?? prospect.contactEmail)!, t.createdAt] as const]
+					: [],
+			),
 		),
 		touches: touches.map((touch) => ({
 			id: touch.id,
@@ -1890,7 +1894,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 		now,
 	);
 	const account = accounts[0] ?? null;
-	const seenAt = draftSeenAtFromToken(body.draftToken, [`growth:${id}`]);
+	const shown = draftShownFromToken(body.draftToken);
 	// Locked per contact and account, so two sends to one person cannot both
 	// pass the guard before either is recorded.
 	const { sent, result } = await withOutreachLock(
@@ -1901,7 +1905,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 				recipients: [contactEmail],
 				accounts,
 				purpose: "outreach",
-				seenAt,
+				shown,
 				override: body.override,
 				actorEmail: user?.email ?? null,
 				channel: account

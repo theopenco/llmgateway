@@ -116,7 +116,11 @@ export function SendEmailDialog({
 					toast.error(apiErrorMessage(error, "Failed to send email"));
 				}
 			} else if (data?.success) {
-				toast.success("Email sent successfully");
+				if (data.warning) {
+					toast.warning(data.warning);
+				} else {
+					toast.success("Email sent successfully");
+				}
 				setOpen(false);
 				setSubject("");
 				setBody("");

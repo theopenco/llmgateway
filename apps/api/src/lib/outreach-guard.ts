@@ -7,6 +7,7 @@ import {
 	GMAIL_INBOUND_REF,
 	isOwnAddress,
 	listGmailThreads,
+	searchGmailMessages,
 } from "@/lib/crm-integrations.js";
 
 import {
@@ -29,6 +30,7 @@ import {
 	eq,
 	inArray,
 	isEmailSuppressed,
+	like,
 	or,
 	sql,
 	tables,
@@ -54,10 +56,9 @@ export const SEND_BLOCKED_PREFIX = "Send blocked:";
 
 /** Request fields every guarded send route accepts. */
 export const sendGuardFields = {
-	// Issued by the server with the compose view (issueDraftToken): the
-	// newest mail that view showed, signed. Without it, the draft counts as
-	// based on our latest email.
-	draftToken: z.string().max(200).nullish(),
+	// Issued by the server with the compose view (issueDraftToken): for each
+	// person whose mail the view showed, the newest message it showed, signed.
+	draftToken: z.string().max(8000).nullish(),
 	// Sends despite the guard; the reason is logged and noted on the account.
 	override: z.object({ reason: z.string().trim().min(3).max(500) }).optional(),
 };
@@ -66,83 +67,74 @@ export interface SendGuardOverride {
 	reason: string;
 }
 
-function draftSignature(
-	scope: string,
-	issuedAt: number,
-	seenAt: number,
-): Buffer {
+/** Per person (mailbox key), the newest message from them a view showed. */
+export type DraftShown = Map<string, number>;
+
+function draftSignature(payload: string): Buffer {
 	return createHmac("sha256", getApiKeyHashSecret())
-		.update(`outreach-draft:${scope}:${issuedAt}:${seenAt}`)
+		.update(`outreach-draft:${payload}`)
 		.digest();
 }
 
 /**
- * A signed token for a compose view, bound to what it shows (`scope`), that
- * vouches for mail up to `seenAt`: the newest message, touch or inquiry the
- * view displayed. A view that showed no mail, or could not load all of it,
- * gets no token, so the guard falls back to our last email.
+ * A signed token for a compose view: for each person whose message the view
+ * displayed (`shown`, sender and date), the newest one. It proves nothing
+ * about anyone else. Null when the view showed no one's mail.
  */
 export function issueDraftToken(
-	scope: string,
-	seenAt: Date | string | null | undefined,
+	shown: Iterable<readonly [string, Date | string]>,
 	now: Date = new Date(),
 ): string | null {
-	const seen = seenAt ? new Date(seenAt).getTime() : Number.NaN;
-	if (!Number.isFinite(seen)) {
+	const people: Record<string, number> = {};
+	for (const [email, at] of shown) {
+		const key = mailboxKey(email);
+		const ms = new Date(at).getTime();
+		if (Number.isFinite(ms) && ms > (people[key] ?? Number.NEGATIVE_INFINITY)) {
+			people[key] = ms;
+		}
+	}
+	if (Object.keys(people).length === 0) {
 		return null;
 	}
-	const issuedAt = now.getTime();
-	const shown = Math.min(seen, issuedAt);
-	const signature = draftSignature(scope, issuedAt, shown);
-	return `${issuedAt}.${shown}.${signature.toString("base64url")}`;
+	const payload = Buffer.from(
+		JSON.stringify({ i: now.getTime(), p: people }),
+	).toString("base64url");
+	return `${payload}.${draftSignature(payload).toString("base64url")}`;
 }
 
-/** The newest mail a draft's view showed, from a token for one of `scopes`. */
-export function draftSeenAtFromToken(
-	token: string | null | undefined,
-	scopes: string[],
-	now: Date = new Date(),
-): Date | null {
-	return draftViewFromToken(token, scopes, now)?.seenAt ?? null;
-}
+const draftPayloadSchema = z.object({
+	i: z.number().int(),
+	p: z.record(z.string(), z.number()),
+});
 
-/**
- * The view a token was issued for (`scope`) and the newest mail it showed.
- * The token vouches only for the people that view covered.
- */
-export function draftViewFromToken(
+/** What a draft's view showed, from its token; null without one. */
+export function draftShownFromToken(
 	token: string | null | undefined,
-	scopes: string[],
 	now: Date = new Date(),
-): { scope: string; seenAt: Date } | null {
+): DraftShown | null {
 	if (!token) {
 		return null;
 	}
-	const [rawIssuedAt, rawSeenAt, signature] = token.split(".");
-	const issuedAt = Number(rawIssuedAt);
-	const seenAt = Number(rawSeenAt);
-	const given = Buffer.from(signature ?? "", "base64url");
-	const valid =
-		Number.isSafeInteger(issuedAt) &&
-		Number.isSafeInteger(seenAt) &&
-		seenAt <= issuedAt &&
-		issuedAt <= now.getTime() + CLOCK_SLACK_MS &&
-		now.getTime() - issuedAt <= DRAFT_TOKEN_TTL_MS;
-	const scope = valid
-		? scopes.find((candidate) => {
-				const expected = draftSignature(candidate, issuedAt, seenAt);
-				return (
-					given.length === expected.length && timingSafeEqual(given, expected)
-				);
-			})
-		: undefined;
-	if (!scope) {
+	const [payload = "", signature = ""] = token.split(".");
+	const given = Buffer.from(signature, "base64url");
+	const expected = draftSignature(payload);
+	const parsed =
+		given.length === expected.length && timingSafeEqual(given, expected)
+			? draftPayloadSchema.safeParse(
+					JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
+				)
+			: null;
+	if (
+		!parsed?.success ||
+		parsed.data.i > now.getTime() + CLOCK_SLACK_MS ||
+		now.getTime() - parsed.data.i > DRAFT_TOKEN_TTL_MS
+	) {
 		throw new HTTPException(400, {
 			message:
-				"This draft is too old or was not opened for this recipient. Reload and redraft.",
+				"This draft is too old or was not issued here. Reload and redraft.",
 		});
 	}
-	return { scope, seenAt: new Date(seenAt) };
+	return new Map(Object.entries(parsed.data.p));
 }
 
 /** Days after any email to a contact before the next one may go out. */
@@ -186,6 +178,7 @@ export type CrmBook = Awaited<ReturnType<typeof loadCrmBook>>;
 
 type EmailColumn =
 	| typeof tables.crmContact.email
+	| typeof tables.enterpriseContactSubmission.email
 	| typeof tables.growthTouch.contactEmail
 	| typeof tables.crmActivity.contactEmail
 	| typeof tables.growthProspect.contactEmail;
@@ -464,17 +457,148 @@ function who(event: MailEvent, recipientKeys: string[]): string {
 // "transactional" is account email from the admin dashboard.
 export type SendPurpose = "outreach" | "reply" | "transactional";
 
+/** One recipient's check; a send runs one per recipient (enforceSendGuards). */
 export interface SendGuardInput {
 	recipients: string[];
+	// Every CRM account the recipients belong to.
 	accounts: OutreachAccount[];
 	purpose: SendPurpose;
-	// The newest mail the draft's view showed (see draftSeenAtFromToken).
-	seenAt?: Date | null;
-	// Whose mail that view showed: only the recipients' (a thread, a Growth
-	// prospect, a contact-form lead; the default) or everyone at the accounts
-	// (the CRM account's mail view). Other mail is judged as with no token.
-	seenCovers?: "recipients" | "accounts";
+	// What the draft's view showed (draftShownFromToken).
+	shown?: DraftShown | null;
 	now?: Date;
+}
+
+interface InboundMessage {
+	at: Date;
+	where: string;
+}
+
+/**
+ * The newest message each recipient sent us, under any address variant we
+ * know for their mailbox: Gmail in every connected mailbox (auto-replies and
+ * bounces aside), the CRM feed, Growth replies and contact-form inquiries.
+ */
+async function newestInbound(
+	recipients: string[],
+): Promise<{ newest: Map<string, InboundMessage>; problems: string[] }> {
+	const keys = new Set(recipients.map(mailboxKey));
+	const domains = [...new Set([...keys].flatMap(mailboxDomains))];
+	const [contacts, prospects, activities, replies, inquiries, integrations] =
+		await Promise.all([
+			db
+				.select({ email: tables.crmContact.email })
+				.from(tables.crmContact)
+				.where(inArray(emailDomain(tables.crmContact.email), domains)),
+			db
+				.select({ email: tables.growthProspect.contactEmail })
+				.from(tables.growthProspect)
+				.where(
+					inArray(emailDomain(tables.growthProspect.contactEmail), domains),
+				),
+			db
+				.select({
+					email: tables.crmActivity.contactEmail,
+					at: tables.crmActivity.createdAt,
+				})
+				.from(tables.crmActivity)
+				.where(
+					and(
+						eq(tables.crmActivity.kind, "email"),
+						like(tables.crmActivity.externalRef, `${GMAIL_INBOUND_REF}%`),
+						inArray(emailDomain(tables.crmActivity.contactEmail), domains),
+					),
+				),
+			db
+				.select({
+					sentTo: tables.growthTouch.contactEmail,
+					prospectEmail: tables.growthProspect.contactEmail,
+					at: tables.growthTouch.createdAt,
+				})
+				.from(tables.growthTouch)
+				.innerJoin(
+					tables.growthProspect,
+					eq(tables.growthProspect.id, tables.growthTouch.prospectId),
+				)
+				.where(
+					and(
+						eq(tables.growthTouch.kind, "reply"),
+						or(
+							inArray(emailDomain(tables.growthTouch.contactEmail), domains),
+							inArray(emailDomain(tables.growthProspect.contactEmail), domains),
+						),
+					),
+				),
+			db
+				.select({
+					email: tables.enterpriseContactSubmission.email,
+					at: tables.enterpriseContactSubmission.createdAt,
+				})
+				.from(tables.enterpriseContactSubmission)
+				.where(
+					inArray(
+						emailDomain(tables.enterpriseContactSubmission.email),
+						domains,
+					),
+				),
+			db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),
+		]);
+	const newest = new Map<string, InboundMessage>();
+	const note = (email: string | null, at: Date, where: string) => {
+		const key = email ? mailboxKey(email) : null;
+		if (key && keys.has(key) && at > (newest.get(key)?.at ?? new Date(0))) {
+			newest.set(key, { at, where });
+		}
+	};
+	for (const a of activities) {
+		note(a.email, a.at, "the CRM feed");
+	}
+	for (const r of replies) {
+		note(r.sentTo ?? r.prospectEmail, r.at, "Growth outreach");
+	}
+	for (const i of inquiries) {
+		note(i.email, i.at, "the contact form");
+	}
+	// Every address we have seen for these mailboxes, so a +tag or Gmail-dot
+	// variant is searched too.
+	const variants = [
+		...new Set(
+			[
+				...recipients,
+				...keys,
+				...contacts.map((c) => c.email),
+				...prospects.map((p) => p.email),
+				...activities.map((a) => a.email),
+				...inquiries.map((i) => i.email),
+			]
+				.filter((e): e is string => !!e && keys.has(mailboxKey(e)))
+				.map((e) => e.trim().toLowerCase()),
+		),
+	];
+	const problems: string[] = [];
+	await Promise.all(
+		integrations.map(async (row) => {
+			try {
+				const q = `{${variants.map((v) => `from:${v}`).join(" ")}} -in:spam -in:trash`;
+				for (const m of await searchGmailMessages(row, q, 20)) {
+					if (m.from && !m.automatic && !m.bounce) {
+						note(m.from.email, new Date(m.date), row.accountEmail);
+					}
+				}
+			} catch (error) {
+				// Unchecked mail could hide a reply, so it blocks the send.
+				const message =
+					error instanceof Error ? error.message : "Gmail request failed";
+				logger.warn("Send guard could not check a CRM mailbox", {
+					mailbox: row.accountEmail,
+					error: message,
+				});
+				problems.push(
+					`Could not check ${row.accountEmail} for recent mail (${message}).`,
+				);
+			}
+		}),
+	);
+	return { newest, problems };
 }
 
 /** Growth prospects with the same mailbox as an address, in any campaign. */
@@ -513,9 +637,9 @@ export async function sendGuardBlocks(
 	const now = input.now ?? new Date();
 	const recipients = input.recipients.map((e) => e.trim().toLowerCase());
 	const recipientKeys = recipients.map(mailboxKey);
-	const { accounts } = input;
+	const { accounts, purpose } = input;
 	const hard: string[] = [];
-	if (input.purpose === "outreach") {
+	if (purpose === "outreach") {
 		for (const recipient of recipients) {
 			if (await isEmailSuppressed(recipient, "marketing")) {
 				hard.push(`${recipient} unsubscribed from marketing email.`);
@@ -526,47 +650,50 @@ export async function sendGuardBlocks(
 	for (const account of accounts) {
 		if (account.stage === "lost") {
 			soft.push(`${account.name} is marked lost in the CRM.`);
-		} else if (account.stage === "customer" && input.purpose === "outreach") {
+		} else if (account.stage === "customer" && purpose === "outreach") {
 			soft.push(
 				`${account.name} is already a customer; answer them in their existing thread.`,
 			);
 		}
 	}
-	const { events, problems } = await loadMailEvents(recipients, accounts);
-	soft.push(...problems);
-	// Without a token, the draft counts as based on our latest email.
-	const lastOut = newest(events.filter((e) => e.direction === "out"))?.at;
-	const involvesRecipient = (e: MailEvent) =>
-		e.contacts.some((c) => recipientKeys.includes(c));
-	// A token vouches only for mail its view showed.
-	const basisFor = (e: MailEvent): Date | null =>
-		input.seenAt && (input.seenCovers === "accounts" || involvesRecipient(e))
-			? input.seenAt
-			: (lastOut ?? null);
-	// A reply or account email answers its recipients: our own newer email to
-	// a colleague does not change what they asked. Anything they or anyone at
-	// the company wrote still does.
-	const relevant = (e: MailEvent) =>
-		input.purpose === "outreach" ||
-		e.direction === "in" ||
-		involvesRecipient(e);
-	const later = newest(
-		events.filter((e) => {
-			const basis = basisFor(e);
-			return (
-				relevant(e) &&
-				(basis
-					? e.at.getTime() > basis.getTime() + CLOCK_SLACK_MS
-					: e.direction === "in")
+	const [{ events, problems }, inbound] = await Promise.all([
+		loadMailEvents(recipients, accounts),
+		purpose === "transactional"
+			? { newest: new Map<string, InboundMessage>(), problems: [] }
+			: newestInbound(recipients),
+	]);
+	soft.push(...new Set([...problems, ...inbound.problems]));
+	// Default deny: a draft may answer a person only if its view showed their
+	// newest message, wherever it arrived.
+	for (const [i, key] of recipientKeys.entries()) {
+		const latest = inbound.newest.get(key);
+		const seen = input.shown?.get(key);
+		if (
+			latest &&
+			(seen === undefined || seen < latest.at.getTime() - CLOCK_SLACK_MS)
+		) {
+			soft.push(
+				`${recipients[i]} wrote on ${latest.at.toISOString()} (${latest.where}), which this draft's view did not show. Open their latest mail and redraft.`,
 			);
-		}),
-	);
-	if (later) {
-		const when = later.at.toISOString();
+		}
+	}
+	const lastOut = newest(events.filter((e) => e.direction === "out"));
+	// New outreach waits until anyone at the company who wrote since our last
+	// email to it has been answered.
+	const unanswered =
+		purpose === "outreach"
+			? newest(
+					events.filter(
+						(e) =>
+							e.direction === "in" &&
+							(!lastOut ||
+								e.at.getTime() > lastOut.at.getTime() + CLOCK_SLACK_MS),
+					),
+				)
+			: undefined;
+	if (unanswered) {
 		soft.push(
-			later.direction === "in"
-				? `${who(later, recipientKeys)} wrote on ${when} (${later.where}), which this draft's view did not show. Read it and redraft.`
-				: `${who(later, recipientKeys)} was emailed on ${when} (${later.where}), which this draft's view did not show. Read it and redraft.`,
+			`${who(unanswered, recipientKeys)} wrote on ${unanswered.at.toISOString()} (${unanswered.where}) after our last email; answer them instead of starting new outreach.`,
 		);
 	}
 	const days = recentContactDays();
@@ -575,7 +702,6 @@ export async function sendGuardBlocks(
 		days > 0 &&
 		!!e &&
 		e.direction === "out" &&
-		e !== later &&
 		now.getTime() - e.at.getTime() < windowMs;
 	const reported = new Set<MailEvent>();
 	for (const [i, key] of recipientKeys.entries()) {
@@ -592,9 +718,7 @@ export async function sendGuardBlocks(
 	// lead are not two separate first touches. Replies and account email
 	// answer someone, so only that person's own window applies.
 	const lastAtAccount =
-		accounts.length > 0 && input.purpose === "outreach"
-			? newest(events)
-			: undefined;
+		accounts.length > 0 && purpose === "outreach" ? newest(events) : undefined;
 	if (recent(lastAtAccount) && !reported.has(lastAtAccount)) {
 		soft.push(
 			`${who(lastAtAccount, recipientKeys)} at ${accounts.map((a) => a.name).join(", ")} was emailed on ${lastAtAccount.at.toISOString()} (${lastAtAccount.where}); wait ${days} days between emails to one company.`,

@@ -78,7 +78,7 @@ import {
 	organizationTimeseriesSchema,
 } from "@/lib/organization-timeseries.js";
 import {
-	draftSeenAtFromToken,
+	draftShownFromToken,
 	enforceSendGuard,
 	growthProspectsFor,
 	issueDraftToken,
@@ -15311,7 +15311,8 @@ admin.openapi(getContactSubmission, async (c) => {
 		...submission,
 		createdAt: submission.createdAt.toISOString(),
 		archivedAt: submission.archivedAt?.toISOString() ?? null,
-		draftToken: issueDraftToken(`lead:${submission.id}`, submission.createdAt),
+		// Vouches for this inquiry, nothing else.
+		draftToken: issueDraftToken([[submission.email, submission.createdAt]]),
 	});
 });
 
@@ -15389,7 +15390,7 @@ admin.openapi(replyContactSubmission, async (c) => {
 				"Share a Gmail mailbox in CRM settings first: replies to leads go out through it, never account email.",
 		});
 	}
-	const seenAt = draftSeenAtFromToken(draftToken, [`lead:${id}`]);
+	const shown = draftShownFromToken(draftToken);
 	const accounts = await resolveOutreachAccounts(email);
 	const accountId =
 		accounts[0]?.id ?? corporateDomain(email) ?? `lead:${email}`;
@@ -15402,7 +15403,7 @@ admin.openapi(replyContactSubmission, async (c) => {
 				accounts,
 				// It answers the lead's own inquiry.
 				purpose: "reply",
-				seenAt,
+				shown,
 				override,
 				actorEmail,
 				channel: `contact form reply from ${mailbox.accountEmail}`,
@@ -15478,7 +15479,12 @@ const sendEmail = createRoute({
 			content: {
 				"application/json": {
 					schema: z
-						.object({ success: z.boolean(), message: z.string() })
+						.object({
+							success: z.boolean(),
+							message: z.string(),
+							// Set when the email went out but its CRM feed write failed.
+							warning: z.string().nullable(),
+						})
 						.openapi({}),
 				},
 			},
@@ -15561,11 +15567,15 @@ async function sendAdminEmail(input: {
 	category: "transactional" | "marketing";
 	accountIds: string[];
 	actorEmail: string | null;
-}): Promise<{ success: boolean; message: string }> {
+}): Promise<{ success: boolean; message: string; warning: string | null }> {
 	const { to, subject, emailBody, category, actorEmail } = input;
 	const resend = getResendClient();
 	if (!resend) {
-		return { success: false, message: "Email service is not configured." };
+		return {
+			success: false,
+			message: "Email service is not configured.",
+			warning: null,
+		};
 	}
 
 	const isMarketing = category === "marketing";
@@ -15573,6 +15583,7 @@ async function sendAdminEmail(input: {
 		return {
 			success: false,
 			message: "Recipient has unsubscribed from marketing email.",
+			warning: null,
 		};
 	}
 
@@ -15592,7 +15603,11 @@ async function sendAdminEmail(input: {
 	});
 
 	if (error) {
-		return { success: false, message: `Failed to send: ${error.message}` };
+		return {
+			success: false,
+			message: `Failed to send: ${error.message}`,
+			warning: null,
+		};
 	}
 
 	// Logged on the account, so the send guard sees it next time. The email
@@ -15624,10 +15639,10 @@ async function sendAdminEmail(input: {
 			messageId: data?.id ?? null,
 			error: error instanceof Error ? error.message : String(error),
 		});
-		return { success: true, message: SENT_NOT_LOGGED };
+		return { success: true, message: "Email sent.", warning: SENT_NOT_LOGGED };
 	}
 
-	return { success: true, message: "Email sent successfully." };
+	return { success: true, message: "Email sent successfully.", warning: null };
 }
 
 // ── Chat Support Logs ───────────────────────────────────────────────────────

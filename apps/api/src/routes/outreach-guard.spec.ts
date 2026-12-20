@@ -651,17 +651,15 @@ describe("outreach send guard", () => {
 		});
 		const stale = await reply(opened);
 		expect(stale.status).toBe(409);
-		expect(await messageOf(stale)).toContain(
-			"which this draft's view did not show",
-		);
+		expect(await messageOf(stale)).toContain("cto@umbrella.example wrote on");
 		// A client cannot claim it saw later mail.
-		const [issuedAt, seenAt, signature] = opened.split(".");
-		for (const forged of [
-			`${issuedAt}.${Number(seenAt) + DAY}.${signature}`,
-			`${Number(issuedAt) + DAY}.${Number(seenAt) + DAY}.${signature}`,
-		]) {
-			expect((await reply(forged)).status).toBe(400);
-		}
+		const [payload, signature] = opened.split(".");
+		const claims = JSON.parse(
+			Buffer.from(payload!, "base64url").toString("utf8"),
+		) as { i: number; p: Record<string, number> };
+		claims.p["cto@umbrella.example"] = Date.now() + DAY;
+		const forged = `${Buffer.from(JSON.stringify(claims)).toString("base64url")}.${signature}`;
+		expect((await reply(forged)).status).toBe(400);
 		// Nor reuse a token from another thread's view.
 		messages.push({
 			id: "x1",
@@ -671,8 +669,9 @@ describe("outreach send guard", () => {
 			subject: "Unrelated",
 			date: Date.now() - DAY,
 		});
+		// A token from another thread's view proves nothing about this contact.
 		const elsewhere = (await threadView("t-unrelated")).draftToken;
-		expect((await reply(elsewhere)).status).toBe(400);
+		expect((await reply(elsewhere)).status).toBe(409);
 		expect(mail.sent).toHaveLength(0);
 
 		vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 10_000 });
@@ -1499,59 +1498,6 @@ describe("outreach send guard", () => {
 			expect(mail.sent).toHaveLength(0);
 		});
 
-		it("lets a contact-form page vouch only for the lead, not a colleague", async () => {
-			await seedSharedInbox();
-			await seedAccount({
-				id: "lead.example",
-				name: "Lead Co",
-				stage: "lead",
-				contact: "cto@lead.example",
-			});
-			const [lead] = await db
-				.insert(tables.enterpriseContactSubmission)
-				.values({
-					name: "Ada",
-					email: "ada@lead.example",
-					country: "DE",
-					size: "50-200",
-					message: "Pricing?",
-					createdAt: new Date(Date.now() - FIVE_DAYS),
-				})
-				.returning();
-			const mail = fakeGmail([
-				{
-					id: "to-cto",
-					threadId: "t-cto",
-					from: "contact@llmgateway.io",
-					to: "cto@lead.example",
-					subject: "LLM Gateway",
-					date: Date.now() - TEN_DAYS,
-				},
-				{
-					id: "cto-no",
-					threadId: "t-cto",
-					from: "cto@lead.example",
-					to: "contact@llmgateway.io",
-					subject: "Re: LLM Gateway",
-					date: Date.now() - EIGHT_DAYS,
-				},
-			]);
-			const detail = (await (
-				await call(cookie, `/contact-submissions/${lead!.id}`)
-			).json()) as { draftToken: string };
-			const res = await call(cookie, `/contact-submissions/${lead!.id}/reply`, {
-				method: "POST",
-				body: {
-					subject: "Re: Pricing",
-					body: "Here you go.",
-					draftToken: detail.draftToken,
-				},
-			});
-			expect(res.status).toBe(409);
-			expect(await messageOf(res)).toContain("cto@lead.example wrote on");
-			expect(mail.sent).toHaveLength(0);
-		});
-
 		it("accepts no Bcc, so no recipient can skip the guard", async () => {
 			const mail = await seedTwoCompanies();
 			const res = await crmMail("initech.dev", {
@@ -1646,6 +1592,204 @@ describe("outreach send guard", () => {
 			expect(mail.sent).toHaveLength(1);
 			expect((await reply()).status).toBe(409);
 			expect(mail.sent).toHaveLength(1);
+		});
+	});
+	describe("a draft may answer someone only if its view showed their newest message", () => {
+		interface Row {
+			name: string;
+			to: string[];
+			cc?: string[];
+			// The thread being replied in, and whose view issued the token.
+			thread: string;
+			// Messages that exist when the view loads, besides the base thread.
+			before?: FakeMessage[];
+			// Messages that arrive after the view loaded.
+			after?: FakeMessage[];
+			// Who the refusal names; omitted when the send must pass.
+			refused?: string;
+		}
+
+		const inbound = (
+			id: string,
+			threadId: string,
+			from: string,
+			date: number,
+		): FakeMessage => ({
+			id,
+			threadId,
+			from,
+			to: "contact@llmgateway.io",
+			subject: `Message ${id}`,
+			date,
+		});
+
+		const rows: Row[] = [
+			{
+				name: "same thread, its newest message shown",
+				to: ["ann@acme.example"],
+				thread: "t1",
+			},
+			{
+				name: "same thread, a newer message after the view loaded",
+				to: ["ann@acme.example"],
+				thread: "t1",
+				after: [inbound("t1-new", "t1", "ann@acme.example", Date.now() + 1000)],
+				refused: "ann@acme.example",
+			},
+			{
+				name: "another thread of the account, newer than anything the view showed",
+				to: ["ann@acme.example"],
+				thread: "t1",
+				before: [
+					inbound("t2-stop", "t2", "ann@acme.example", Date.now() - DAY),
+				],
+				refused: "ann@acme.example",
+			},
+			{
+				// The thread's newest message is our own reply, two hours old; the
+				// recipient's "please stop" a day ago is in another thread.
+				name: "reviewer's probe: \"please stop\" in another thread, older than the thread's newest message",
+				to: ["ann@acme.example"],
+				thread: "t1",
+				before: [
+					inbound("t2-stop", "t2", "ann@acme.example", Date.now() - DAY),
+					{
+						id: "t1-ours",
+						threadId: "t1",
+						from: "contact@llmgateway.io",
+						to: "ann@acme.example",
+						subject: "Re: Intro",
+						date: Date.now() - TWO_HOURS,
+					},
+				],
+				refused: "ann@acme.example",
+			},
+			{
+				name: "another thread of the account, older than the one shown",
+				to: ["ann@acme.example"],
+				thread: "t1",
+				before: [
+					inbound("t2-old", "t2", "ann@acme.example", Date.now() - EIGHT_DAYS),
+				],
+			},
+			{
+				name: "Cc in another account who wrote to us",
+				to: ["ann@acme.example"],
+				cc: ["carl@globex.example"],
+				thread: "t1",
+				before: [
+					inbound("t3", "t3", "carl@globex.example", Date.now() - TWO_DAYS),
+				],
+				refused: "carl@globex.example",
+			},
+			{
+				name: "Cc in another account who never wrote",
+				to: ["ann@acme.example"],
+				cc: ["carl@globex.example"],
+				thread: "t1",
+			},
+			{
+				name: "Cc unknown to the CRM who wrote to us",
+				to: ["ann@acme.example"],
+				cc: ["eve@unknown.example"],
+				thread: "t1",
+				before: [
+					inbound("t4", "t4", "eve@unknown.example", Date.now() - TWO_DAYS),
+				],
+				refused: "eve@unknown.example",
+			},
+			{
+				name: "Cc unknown to the CRM who never wrote",
+				to: ["ann@acme.example"],
+				cc: ["eve@unknown.example"],
+				thread: "t1",
+			},
+			{
+				name: "+tag and other case, newest shown",
+				to: ["Ann+news@ACME.example"],
+				thread: "t1",
+			},
+			{
+				name: "+tag and other case, newer mail elsewhere",
+				to: ["Ann+news@ACME.example"],
+				thread: "t1",
+				before: [inbound("t2-new", "t2", "ann@acme.example", Date.now() - DAY)],
+				refused: "ann+news@acme.example",
+			},
+			{
+				name: "in two accounts, replied to in the thread that shows them",
+				to: ["dana@gmail.com"],
+				thread: "t5",
+				before: [inbound("t5", "t5", "dana@gmail.com", Date.now() - TWO_DAYS)],
+			},
+			{
+				name: "in two accounts, not shown by this thread",
+				to: ["ann@acme.example"],
+				cc: ["dana@gmail.com"],
+				thread: "t1",
+				before: [inbound("t5", "t5", "dana@gmail.com", Date.now() - TWO_DAYS)],
+				refused: "dana@gmail.com",
+			},
+			{
+				name: "colleague on the account who wrote elsewhere, as Cc",
+				to: ["ann@acme.example"],
+				cc: ["bob@acme.example"],
+				thread: "t1",
+				before: [inbound("t6", "t6", "bob@acme.example", Date.now() - DAY)],
+				refused: "bob@acme.example",
+			},
+		];
+
+		it.each(rows)("$name", async (row) => {
+			vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
+			await seedSharedInbox();
+			await seedAccount({
+				id: "acme.example",
+				name: "Acme",
+				stage: "lead",
+				contact: "ann@acme.example",
+			});
+			await seedAccount({
+				id: "globex.example",
+				name: "Globex",
+				stage: "lead",
+				contact: "carl@globex.example",
+			});
+			await db.insert(tables.crmContact).values([
+				{ accountId: "acme.example", email: "bob@acme.example" },
+				{ accountId: "acme.example", email: "dana@gmail.com" },
+				{ accountId: "globex.example", email: "dana@gmail.com" },
+			]);
+			const messages: FakeMessage[] = [
+				{
+					id: "t1-out",
+					threadId: "t1",
+					from: "contact@llmgateway.io",
+					to: "ann@acme.example",
+					subject: "Intro",
+					date: Date.now() - SIX_DAYS,
+				},
+				inbound("t1-in", "t1", "ann@acme.example", Date.now() - FIVE_DAYS),
+				...(row.before ?? []),
+			];
+			const mail = fakeGmail(messages);
+			const { draftToken } = await threadView(row.thread);
+			messages.push(...(row.after ?? []));
+			const res = await crmMail("acme.example", {
+				to: row.to,
+				cc: row.cc,
+				subject: "Re: Intro",
+				threadId: row.thread,
+				draftToken,
+			});
+			if (row.refused) {
+				expect(res.status).toBe(409);
+				expect(await messageOf(res)).toContain(`${row.refused} wrote on`);
+				expect(mail.sent).toHaveLength(0);
+			} else {
+				expect(res.status).toBe(200);
+				expect(mail.sent).toHaveLength(1);
+			}
 		});
 	});
 });
