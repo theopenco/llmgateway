@@ -124,6 +124,7 @@ describe("admin content filter settings", () => {
 			preserveFlaggedImages: false,
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
+			storeImageHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,

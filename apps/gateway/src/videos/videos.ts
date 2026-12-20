@@ -6,6 +6,7 @@ import { HTTPException } from "hono/http-exception";
 import { isContentFilterClassifierCompliant } from "@/chat/tools/content-filter-classifier.js";
 import { getFinishReasonFromError } from "@/chat/tools/get-finish-reason-from-error.js";
 import { getProviderEnv } from "@/chat/tools/get-provider-env.js";
+import { recordImageHashes } from "@/chat/tools/image-hash-store.js";
 import { startImageSafetyScan } from "@/chat/tools/image-safety.js";
 import { assertProviderKeysNotRateLimited } from "@/chat/tools/provider-key-rate-limit-error.js";
 import {
@@ -6870,6 +6871,18 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				provider: selectedProviderContext.providerId,
 				signal: c.req.raw.signal,
 			});
+	if (!videoDraft) {
+		recordImageHashes({
+			messages: videoModerationMessages,
+			direction: "input",
+			endpoint: "videos",
+			settings: videoContentFilterSettings,
+			organization,
+			context: videoContentFilterContext,
+			// Zero data retention rejects video requests before this point.
+			zeroDataRetention: false,
+		});
+	}
 	// Source and reference videos are screened only with video safety on.
 	const inputVideoUrls = [
 		...(sourceVideoInput ? [sourceVideoInput.url] : []),

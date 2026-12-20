@@ -6708,6 +6708,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveFlaggedImages: z.boolean(),
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
+		storeImageHashes: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
 		videoSafety: videoSafetySettingsSchema,
@@ -6757,6 +6758,7 @@ const updateContentFilterSettingsRoute = createRoute({
 							.optional(),
 						preserveFlaggedImages: z.boolean().optional(),
 						hashFlaggedPayloadImages: z.boolean().optional(),
+						storeImageHashes: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6803,6 +6805,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveFlaggedImages: settings.preserveFlaggedImages,
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
+		storeImageHashes: settings.storeImageHashes,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
 		videoSafety: settings.videoSafety,
@@ -6837,6 +6840,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 			stored.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
+		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
 		videoSafety: input.videoSafety ?? stored.videoSafety,

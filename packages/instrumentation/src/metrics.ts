@@ -147,6 +147,31 @@ export const clientIpMissingTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
+// Images seen with "store image hashes" on, by outcome: hashed (SHA-256,
+// MD5 and PDQ) or why a hash is missing (remote, too_large, skipped_busy,
+// pdq_busy, decode_failed).
+export const imageHashImagesTotal = new Counter({
+	name: "image_hash_images_total",
+	help: "Images recorded for the image hash store, by outcome",
+	labelNames: ["outcome"] as const,
+	registers: [metricsRegistry],
+});
+
+// Image hash rows by result: written, dropped (buffer full) or write_failed.
+export const imageHashRowsTotal = new Counter({
+	name: "image_hash_rows_total",
+	help: "Image hash store rows by write result",
+	labelNames: ["result"] as const,
+	registers: [metricsRegistry],
+});
+
+// Requests waiting to be hashed for the image hash store.
+export const imageHashQueueDepth = new Gauge({
+	name: "image_hash_queue_depth",
+	help: "Requests waiting to be hashed for the image hash store",
+	registers: [metricsRegistry],
+});
+
 export interface ChatCompletionMetrics {
 	model: string;
 	provider: string;

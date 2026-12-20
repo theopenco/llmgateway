@@ -233,6 +233,10 @@ export const contentFilterSettingsSchema = z.object({
 	// Whether preserved payloads record SHA-256 and PDQ hashes of their
 	// images. Off: no image is fetched or decoded for hashing.
 	hashFlaggedPayloadImages: z.boolean().default(false),
+	// Whether the gateway records SHA-256, MD5 and PDQ of every image it sees
+	// in `image_hash_record`, to match hash lists later. Stored, never
+	// checked or sent anywhere. Off: no image is hashed for it.
+	storeImageHashes: z.boolean().default(false),
 	// `sexual/minors` score, on any input, that counts as a minor signal.
 	preserveImagesMinorsThreshold: z
 		.number()
@@ -305,6 +309,7 @@ export function toEuContentFilterSettings(
 		preserveFlaggedPayloadsEnterprise: false,
 		preserveFlaggedImages: false,
 		hashFlaggedPayloadImages: false,
+		storeImageHashes: false,
 	};
 }
 

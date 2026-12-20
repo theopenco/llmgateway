@@ -66,6 +66,7 @@ export interface ContentFilterSettingsInput {
 	preserveFlaggedImages: boolean;
 	preserveImagesMinorsThreshold: number;
 	hashFlaggedPayloadImages: boolean;
+	storeImageHashes?: boolean;
 	imageSafety: {
 		enabled: boolean;
 		enforce: boolean;

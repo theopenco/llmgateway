@@ -221,6 +221,7 @@ interface ContentFilterSettingsFormProps {
 		preserveFlaggedImages: boolean;
 		preserveImagesMinorsThreshold: number;
 		hashFlaggedPayloadImages: boolean;
+		storeImageHashes?: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
 		imageSafety: ImageSafetySettings;
 		videoSafety?: VideoSafetySettings;
@@ -299,6 +300,8 @@ export function ContentFilterSettingsForm({
 	const [hashImages, setHashImages] = useState(
 		settings.hashFlaggedPayloadImages,
 	);
+	const storedImageHashes = settings.storeImageHashes ?? false;
+	const [storeImageHashes, setStoreImageHashes] = useState(storedImageHashes);
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
@@ -570,6 +573,9 @@ export function ContentFilterSettingsForm({
 					...(hashImages !== settings.hashFlaggedPayloadImages
 						? { hashFlaggedPayloadImages: hashImages }
 						: {}),
+					...(storeImageHashes !== storedImageHashes
+						? { storeImageHashes }
+						: {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
 						settings.preserveImagesMinorsThreshold
@@ -840,6 +846,30 @@ export function ContentFilterSettingsForm({
 								Off by default. Preserved requests record SHA-256 and PDQ hashes
 								of their images, which fetches and decodes each image. Off, no
 								image is hashed or decoded.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-store-image-hashes"
+							checked={storeImageHashes}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setStoreImageHashes(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-store-image-hashes">
+								Store image hashes
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Records SHA-256, MD5 and PDQ of every image a
+								request sends or generates for 30 days, to match hash lists
+								later. Nothing is checked or sent anywhere. Skips the EU
+								gateway, zero data retention and Enterprise organizations; a
+								remote image is never fetched for it.
 							</p>
 						</div>
 					</div>
