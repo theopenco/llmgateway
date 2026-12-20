@@ -18,7 +18,13 @@ import {
 	sendGmail,
 	upsertMeetingActivity,
 } from "@/lib/crm-integrations.js";
+import { canUseMailbox, logCrmMail } from "@/lib/crm-mail.js";
 import { isFreeMailDomain, loadAccountPeople, loadCrmBook } from "@/lib/crm.js";
+import {
+	enforceSendGuard,
+	outreachAccountFromEntry,
+	sendGuardFields,
+} from "@/lib/outreach-guard.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
@@ -92,10 +98,6 @@ function serializeIntegration(
 		calendar: row.provider === "gmail" && hasCalendarAccess(row),
 		createdAt: row.createdAt.toISOString(),
 	};
-}
-
-function canUse(row: CrmIntegrationRow, userId: string): boolean {
-	return row.shared || row.userId === userId;
 }
 
 const listIntegrations = createRoute({
@@ -422,7 +424,7 @@ adminCrmIntegrations.openapi(listAccountMail, async (c) => {
 		mailboxes: integrations.map((row) => ({
 			id: row.id,
 			email: row.accountEmail,
-			canSend: canUse(row, userId),
+			canSend: canUseMailbox(row, userId),
 		})),
 		errors,
 	});
@@ -506,6 +508,7 @@ const sendMail = createRoute({
 							.max(8000)
 							.regex(/^[^\r\n]*$/)
 							.optional(),
+						...sendGuardFields,
 					}),
 				},
 			},
@@ -542,7 +545,7 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 	if (!row) {
 		throw new HTTPException(404, { message: "Mailbox not found" });
 	}
-	if (!canUse(row, user.id)) {
+	if (!canUseMailbox(row, user.id)) {
 		throw new HTTPException(403, {
 			message: `${row.accountEmail} is a private mailbox. Ask its owner to share it or connect your own.`,
 		});
@@ -551,40 +554,45 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 		email: email.toLowerCase(),
 		name: people.find((p) => p.email === email.toLowerCase())?.name ?? null,
 	});
+	const to = body.to.map(named);
+	const cc = (body.cc ?? []).map(named);
+	await enforceSendGuard({
+		recipients: [...to, ...cc].map((a) => a.email),
+		account: outreachAccountFromEntry(entry, people),
+		purpose: body.threadId ? "reply" : "outreach",
+		basedOnAt: body.basedOnAt,
+		override: body.override,
+		actorEmail: user.email,
+		channel: `CRM mail from ${row.accountEmail}`,
+	});
 	const sent = await sendGmail(row, {
 		from: { email: row.accountEmail, name: row.displayName },
-		to: body.to.map(named),
-		cc: (body.cc ?? []).map(named),
+		to,
+		cc,
 		subject: body.subject,
 		text: body.text,
 		threadId: body.threadId,
 		inReplyTo: body.inReplyTo,
 		references: body.references,
 	});
-	await db
-		.insert(tables.crmAccount)
-		.values({ id: entry.id })
-		.onConflictDoNothing();
-	const [activity] = await db
-		.insert(tables.crmActivity)
-		.values({
-			accountId: entry.id,
-			kind: "email",
-			subject: body.subject,
-			body: `${body.threadId ? "Replied" : "Sent"} from ${row.accountEmail} to ${body.to.join(", ")}\n\n${body.text}`,
-			contactEmail: body.to[0]!.toLowerCase(),
-			authorEmail: user.email,
-			externalRef: `gmail:${sent.id}`,
-		})
-		.returning();
+	const activity = await logCrmMail({
+		accountId: entry.id,
+		mailbox: row.accountEmail,
+		messageId: sent.id,
+		to,
+		subject: body.subject,
+		text: body.text,
+		reply: !!body.threadId,
+		authorEmail: user.email,
+	});
 	return c.json({
 		threadId: sent.threadId,
 		messageId: sent.id,
 		activity: {
-			id: activity!.id,
-			kind: activity!.kind,
-			subject: activity!.subject,
-			createdAt: activity!.createdAt.toISOString(),
+			id: activity.id,
+			kind: activity.kind,
+			subject: activity.subject,
+			createdAt: activity.createdAt.toISOString(),
 		},
 	});
 });

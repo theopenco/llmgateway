@@ -20,7 +20,8 @@ import {
  */
 export const OUTREACH_EMAIL_CATEGORY = "marketing" as const;
 
-const DEFAULT_DAILY_LIMIT = 50;
+// Low on purpose: a new outreach domain builds its reputation over weeks.
+const DEFAULT_DAILY_LIMIT = 20;
 const SEND_TIMEOUT_MS = 15_000;
 const WEBHOOK_TOLERANCE_SECONDS = 5 * 60;
 

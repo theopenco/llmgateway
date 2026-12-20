@@ -26,6 +26,33 @@ activity feed (`crm_activity.external_ref` keeps them idempotent).
   shown to all admins; sending needs the mailbox to be yours or shared.
 - Replies keep the Gmail thread (`threadId`, `In-Reply-To`, `References`).
 
+## Send guard and outreach routing
+
+Every email to a known contact (CRM mail, Growth sends, admin `/send-email`)
+passes `apps/api/src/lib/outreach-guard.ts` first. It refuses with a 409
+(`Send blocked: …`) when:
+
+- the CRM account is `lost`, or a `customer` and the email starts a new thread;
+- the account has mail (in Gmail, the CRM feed or Growth touches) newer than
+  the `basedOnAt` the draft was written against; without `basedOnAt`, any
+  reply after our last email;
+- anyone emailed the contact in the last `OUTREACH_RECENT_CONTACT_DAYS`
+  (default 3), unless the contact answered since;
+- a connected mailbox could not be checked.
+
+`override: { reason }` sends anyway; it is logged and noted on the account.
+
+Growth outreach to a company already in the CRM goes out from a CRM mailbox
+(the shared one matching `GROWTH_REPLY_TO` by default), so Sent copies and
+threads stay in Gmail; Growth Resend only mails cold prospects.
+`/send-email` refuses marketing mail to CRM contacts outright.
+
+Outreach replies land in `GROWTH_REPLY_TO`. `POST /admin/growth/replies/sync`
+(run when the outreach page opens and before every Growth send) matches them
+to contacted prospects by sender or by the Gmail thread of a CRM send, marks
+the prospect replied, clears its follow-up and logs a `gmail-in:` activity on
+its CRM account, adding a cold prospect to the CRM as a lead.
+
 ## Google Calendar and call briefings
 
 - The Gmail connection also asks for `calendar.events.readonly`. Mailboxes

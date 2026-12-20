@@ -622,6 +622,94 @@ export async function getGmailThread(
 	return (thread.messages ?? []).map(serializeMessage);
 }
 
+export interface CrmMailHeaders {
+	id: string;
+	threadId: string;
+	from: MailAddress | null;
+	subject: string;
+	date: string;
+}
+
+function mailHeaders(message: GmailMessage): CrmMailHeaders {
+	return {
+		id: message.id,
+		threadId: message.threadId,
+		from: parseAddresses(header(message, "From"))[0] ?? null,
+		subject: header(message, "Subject"),
+		date: new Date(Number(message.internalDate ?? 0)).toISOString(),
+	};
+}
+
+function metadataQuery(): URLSearchParams {
+	const query = new URLSearchParams({ format: "metadata" });
+	for (const name of METADATA_HEADERS) {
+		query.append("metadataHeaders", name);
+	}
+	return query;
+}
+
+/** Headers of the messages a Gmail search matches. */
+export async function searchGmailMessages(
+	row: CrmIntegrationRow,
+	q: string,
+	max = 100,
+): Promise<CrmMailHeaders[]> {
+	const token = await gmailAccessToken(row);
+	const list = z
+		.object({
+			messages: z.array(z.object({ id: z.string() })).optional(),
+		})
+		.parse(
+			await gmailRequest(token, "/messages", {
+				query: new URLSearchParams({ q, maxResults: String(max) }),
+			}),
+		);
+	const messages = await Promise.all(
+		(list.messages ?? []).map(
+			async (m) =>
+				(await gmailRequest(token, `/messages/${encodeURIComponent(m.id)}`, {
+					query: metadataQuery(),
+				})) as GmailMessage,
+		),
+	);
+	return messages.map(mailHeaders);
+}
+
+/** Headers of every message in a thread. */
+export async function getGmailThreadHeaders(
+	row: CrmIntegrationRow,
+	threadId: string,
+): Promise<CrmMailHeaders[]> {
+	const token = await gmailAccessToken(row);
+	const thread = (await gmailRequest(
+		token,
+		`/threads/${encodeURIComponent(threadId)}`,
+		{ query: metadataQuery() },
+	)) as GmailThread;
+	return (thread.messages ?? []).map(mailHeaders);
+}
+
+// Mail from these domains is ours, whichever mailbox sent it.
+const OWN_MAIL_DOMAINS = ["llmgateway.io", "usellmgateway.com"];
+
+/** Whether an address is one of our mailboxes or on one of our domains. */
+export function isOwnAddress(email: string, mailboxes: Set<string>): boolean {
+	const lower = email.trim().toLowerCase();
+	if (mailboxes.has(lower)) {
+		return true;
+	}
+	const domain = lower.split("@")[1] ?? "";
+	return OWN_MAIL_DOMAINS.some(
+		(own) => domain === own || domain.endsWith(`.${own}`),
+	);
+}
+
+// externalRef prefixes of CRM email activities: mail we sent through Gmail,
+// mail received there, and transactional mail sent through Resend.
+export const GMAIL_SENT_REF = "gmail:";
+export const GMAIL_INBOUND_REF = "gmail-in:";
+export const RESEND_SENT_REF = "resend:";
+
 function encodeHeaderValue(value: string): string {
 	return /^[\x20-\x7e]*$/.test(value)
 		? value

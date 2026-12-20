@@ -16,6 +16,10 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 
+import {
+	SendGuardOverride,
+	sendBlockedReason,
+} from "@/components/send-guard-override";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -111,6 +115,7 @@ function Composer({
 	// A retry of an unresolved attempt reuses the slot it already holds.
 	const limitReached =
 		config?.mode === "live" &&
+		!prospect.crmAccountId &&
 		config.sentToday >= config.dailyLimit &&
 		!detail.pendingSend;
 	const sendBlocker = !prospect.contactEmail
@@ -140,9 +145,9 @@ function Composer({
 			setPersonalization("");
 			setDraft(null);
 			toast.success(
-				result.mode === "live"
-					? `Sent to ${prospect.contactEmail}. Next follow-up scheduled.`
-					: "Dry run: recorded as sent, no email went out.",
+				result.mode === "dry_run"
+					? "Dry run: recorded as sent, no email went out."
+					: `Sent to ${prospect.contactEmail}${result.mode === "gmail" ? " from the CRM inbox" : ""}. Next follow-up scheduled.`,
 			);
 			if (openNextAfterSend.current) {
 				onNext?.();
@@ -171,8 +176,14 @@ function Composer({
 			body: { subject, body, step: prospect.sequenceStep + 1 },
 		});
 	};
-	const sendLabel =
-		config?.mode === "dry_run" ? "Send (dry run)" : "Send via Resend";
+	// The send guard refused: it names why, and an admin may override.
+	const blocked = sendBlockedReason(send.error);
+	// Companies already in the CRM hear from the shared Gmail inbox.
+	const sendLabel = prospect.crmAccountId
+		? "Send from CRM inbox"
+		: config?.mode === "dry_run"
+			? "Send (dry run)"
+			: "Send via Resend";
 	// The API refused to retry an unresolved attempt older than a day; only
 	// the admin can tell whether it went out.
 	const staleAttempt =
@@ -259,8 +270,9 @@ function Composer({
 					onChange={(event) => setDraft({ subject, body: event.target.value })}
 				/>
 				<p className="text-[11px] text-muted-foreground">
-					An unsubscribe link and our postal address are added below the
-					signature when sent.
+					{prospect.crmAccountId
+						? "Sent from the shared CRM inbox and logged on the CRM account."
+						: "An unsubscribe link and our postal address are added below the signature when sent."}
 				</p>
 			</div>
 			{config ? (
@@ -274,6 +286,23 @@ function Composer({
 				<p className="text-xs text-amber-700 dark:text-amber-400">
 					{sendBlocker}
 				</p>
+			) : null}
+			{blocked ? (
+				<SendGuardOverride
+					reason={blocked}
+					pending={send.isPending}
+					onOverride={(reason) =>
+						send.mutate({
+							params: { path: { id: prospect.id } },
+							body: {
+								subject,
+								body,
+								step: prospect.sequenceStep + 1,
+								override: { reason },
+							},
+						})
+					}
+				/>
 			) : null}
 			{staleAttempt ? (
 				<div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs">

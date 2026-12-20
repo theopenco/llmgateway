@@ -32,6 +32,7 @@ import {
 	isCreditPurchaseBlockEnabled,
 	isCreditPurchaseBlockForcedByEnv,
 } from "@/lib/credit-purchase-guard.js";
+import { RESEND_SENT_REF } from "@/lib/crm-integrations.js";
 import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatsForActivation,
@@ -69,6 +70,11 @@ import {
 	organizationTimeseriesQuery,
 	organizationTimeseriesSchema,
 } from "@/lib/organization-timeseries.js";
+import {
+	enforceSendGuard,
+	resolveOutreachAccount,
+	sendGuardFields,
+} from "@/lib/outreach-guard.js";
 import { managedProviderKeyName } from "@/lib/provider-key-label.js";
 import { PG_INTEGER_MAX } from "@/lib/provider-key-rate-limits.js";
 import { parseReferralBonusPercent } from "@/lib/referral-bonus.js";
@@ -15323,6 +15329,7 @@ const sendEmail = createRoute({
 						 * unsubscribe footer and headers.
 						 */
 						category: z.enum(["transactional", "marketing"]),
+						...sendGuardFields,
 					}),
 				},
 			},
@@ -15343,7 +15350,35 @@ const sendEmail = createRoute({
 });
 
 admin.openapi(sendEmail, async (c) => {
-	const { to, subject, body: emailBody, category } = c.req.valid("json");
+	const {
+		to,
+		subject,
+		body: emailBody,
+		category,
+		basedOnAt,
+		override,
+	} = c.req.valid("json");
+	const actorEmail = c.get("user")?.email ?? null;
+
+	// Sales email to a company in the CRM goes out from a CRM mailbox, never
+	// the transactional domain, and passes the send guard like any other.
+	const account = await resolveOutreachAccount(to);
+	if (account && category === "marketing") {
+		throw new HTTPException(409, {
+			message: `${to} is a contact of ${account.name} in the CRM. Send sales email from the account's CRM page, which uses Gmail, never transactional email.`,
+		});
+	}
+	if (account) {
+		await enforceSendGuard({
+			recipients: [to],
+			account,
+			purpose: "transactional",
+			basedOnAt,
+			override,
+			actorEmail,
+			channel: "admin transactional email",
+		});
+	}
 
 	const resend = getResendClient();
 	if (!resend) {
@@ -15365,7 +15400,7 @@ admin.openapi(sendEmail, async (c) => {
 		? signUnsubscribeToken({ email: to, category: "marketing" })
 		: null;
 
-	const { error } = await resend.emails.send({
+	const { data, error } = await resend.emails.send({
 		from: fromEmail,
 		to: [to],
 		replyTo: replyToEmail,
@@ -15381,6 +15416,22 @@ admin.openapi(sendEmail, async (c) => {
 			{ success: false, message: `Failed to send: ${error.message}` },
 			200,
 		);
+	}
+
+	// Logged on the account, so the send guard sees it next time.
+	if (account) {
+		await db
+			.insert(tables.crmActivity)
+			.values({
+				accountId: account.id,
+				kind: "email",
+				subject,
+				body: `Sent from ${fromEmail} (transactional) to ${to}\n\n${emailBody}`,
+				contactEmail: to.toLowerCase(),
+				authorEmail: actorEmail,
+				externalRef: data?.id ? `${RESEND_SENT_REF}${data.id}` : null,
+			})
+			.onConflictDoNothing();
 	}
 
 	return c.json({ success: true, message: "Email sent successfully." });

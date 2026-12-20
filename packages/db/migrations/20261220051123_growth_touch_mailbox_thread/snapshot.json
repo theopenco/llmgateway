@@ -1,0 +1,81 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "09693dfc-9cc1-4da4-89f3-74d399db678a",
+  "prevIds": [
+    "ca9524c5-520a-4e73-aeb9-f494426fb74e"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "growth_touch",
+        "mailbox"
+      ],
+      "writes": [
+        "s|col|public.growth_touch.mailbox",
+        "n|col|public.growth_touch.mailbox",
+        "e|col|public.growth_touch.mailbox"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "growth_touch",
+        "thread_id"
+      ],
+      "writes": [
+        "s|col|public.growth_touch.thread_id",
+        "n|col|public.growth_touch.thread_id",
+        "e|col|public.growth_touch.thread_id"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "mailbox",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "thread_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

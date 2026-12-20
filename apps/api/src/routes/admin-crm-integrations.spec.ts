@@ -435,6 +435,10 @@ describe("CRM integrations", () => {
 				sendBody = JSON.parse(String(init?.body));
 				return Response.json({ id: "sent-1", threadId: "t1" });
 			}
+			// The send guard's mailbox check: no other mail with Jane.
+			if (u.pathname.endsWith("/users/me/threads")) {
+				return Response.json({ threads: [] });
+			}
 			return undefined;
 		});
 		const forbidden = await call(
