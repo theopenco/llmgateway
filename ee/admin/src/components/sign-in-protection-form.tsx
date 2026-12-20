@@ -71,7 +71,8 @@ const fields: {
 	},
 	{
 		key: "reservedDomains",
-		label: "Own-domain sign-up needs staff or an invite",
+		label:
+			"Own-domain sign-up needs allowlisted staff, or a pending invite on hosted deployments",
 		env: "SIGNUP_RESERVED_EMAIL_DOMAINS",
 		options: { false: "Off (default)", true: "On" },
 	},

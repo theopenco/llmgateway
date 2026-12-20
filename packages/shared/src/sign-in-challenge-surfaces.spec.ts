@@ -50,6 +50,36 @@ function clientSurfaces(): string[] {
 		.sort();
 }
 
+/** The source of `withSignInChallenge(...)` calls: from the name to the closing paren. */
+function challengeWrappers(source: string): { start: number; end: number }[] {
+	const wrappers: { start: number; end: number }[] = [];
+	for (const match of Array.from(source.matchAll(/withSignInChallenge\(/g))) {
+		let depth = 0;
+		for (let i = match.index + match[0].length - 1; i < source.length; i++) {
+			if (source[i] === "(") {
+				depth++;
+			} else if (source[i] === ")" && --depth === 0) {
+				wrappers.push({ start: match.index, end: i });
+				break;
+			}
+		}
+	}
+	return wrappers;
+}
+
+/** The argument list of the call whose `(` is at `open`. */
+function callArguments(source: string, open: number): string {
+	let depth = 0;
+	for (let i = open; i < source.length; i++) {
+		if (source[i] === "(") {
+			depth++;
+		} else if (source[i] === ")" && --depth === 0) {
+			return source.slice(open + 1, i);
+		}
+	}
+	return "";
+}
+
 describe("sign-in challenge on every login surface", () => {
 	test("the list of password sign-in surfaces is complete", () => {
 		expect(clientSurfaces()).toEqual(LOGIN_SURFACES);
@@ -57,11 +87,26 @@ describe("sign-in challenge on every login surface", () => {
 
 	test.each(LOGIN_SURFACES)("%s solves the challenge", (file) => {
 		const source = readFileSync(join(ROOT, file), "utf8");
+		const wrappers = challengeWrappers(source);
 		const calls = Array.from(source.matchAll(SIGN_IN_CALL));
 		expect(calls.length).toBeGreaterThan(0);
 		for (const call of calls) {
-			const before = source.slice(Math.max(0, call.index - 200), call.index);
-			expect(before).toContain("withSignInChallenge(");
+			// Inside a wrapper whose callback takes the challenge headers...
+			const wrapper = wrappers.find(
+				({ start, end }) => start < call.index && call.index < end,
+			);
+			expect(wrapper, `unwrapped signIn.email at ${call.index}`).toBeDefined();
+			const wrapped = source.slice(wrapper!.start, wrapper!.end);
+			expect(wrapped).toMatch(
+				/^withSignInChallenge\(\s*(async\s*)?\(headers\)\s*=>/,
+			);
+			// ...and sends them, or is the branch taken when there are none.
+			const args = callArguments(source, call.index + call[0].length - 1);
+			const before = source.slice(wrapper!.start, call.index);
+			expect(
+				/\bheaders\b/.test(args) || /headers\s*\?[^:]*:\s*[\w.]*$/.test(before),
+				`signIn.email at ${call.index} drops the challenge headers`,
+			).toBe(true);
 		}
 	});
 });

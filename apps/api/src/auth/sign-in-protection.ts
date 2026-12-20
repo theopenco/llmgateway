@@ -12,6 +12,7 @@ import {
 	sendVerificationEmailFn,
 } from "better-auth/api";
 import { deleteSessionCookie } from "better-auth/cookies";
+import { z } from "zod";
 
 import {
 	getSignInProtection,
@@ -661,6 +662,23 @@ function signUpReply(
 	});
 }
 
+/**
+ * The checks Better Auth's sign-up endpoint makes before it looks up the
+ * email: body shape, email format and password length.
+ */
+function passesSignUpValidation(
+	body: SignUpBody | undefined,
+	config: { minPasswordLength: number; maxPasswordLength: number },
+): boolean {
+	return (
+		typeof body?.name === "string" &&
+		z.email().safeParse(body.email).success &&
+		typeof body.password === "string" &&
+		body.password.length >= Math.max(1, config.minPasswordLength) &&
+		body.password.length <= config.maxPasswordLength
+	);
+}
+
 function randomUserId(ctx: {
 	context: { generateId: (options: { model: string }) => string | false };
 }): string {
@@ -861,10 +879,15 @@ export function signInProtection(
 									"Sign-up with this email domain needs an invitation. Ask your administrator to invite you.",
 							});
 						}
+						const body = ctx.body as SignUpBody | undefined;
+						// A request the endpoint would reject goes on to it, so a
+						// refused and an allowed address get the same 400.
+						if (!passesSignUpValidation(body, ctx.context.password.config)) {
+							return;
+						}
 						// Answered like an allowed address, which gets a verification
 						// link, so the form does not tell who is staff or invited.
 						await spendAccountCreationSlot(ip);
-						const body = ctx.body as SignUpBody | undefined;
 						await ctx.context.password.hash(body?.password ?? "");
 						return signUpReply(body, email, randomUserId(ctx));
 

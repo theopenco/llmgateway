@@ -342,6 +342,23 @@ describe("own-domain sign-up", () => {
 			where: { email: { eq: staff } },
 		});
 		expect(await sessionCount(staffUser!.id)).toBe(0);
+
+		// A request the endpoint rejects is rejected alike for both.
+		const tooShort = async (email: string) => {
+			const response = await post(
+				"/auth/sign-up/email",
+				{ email, password: "short", name: "Someone" },
+				freshIp(),
+			);
+			return { status: response.status, body: await response.json() };
+		};
+		const refusedShort = await tooShort(
+			`outsider-2-${run}@reserved-domain.test`,
+		);
+		expect(refusedShort.status).toBe(400);
+		expect(refusedShort).toEqual(
+			await tooShort(`staff-2-${run}@reserved-domain.test`),
+		);
 	});
 
 	test("is off by default, else the cookie domain or the configured list", async () => {
