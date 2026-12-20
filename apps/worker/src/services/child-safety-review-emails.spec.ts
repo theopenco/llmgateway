@@ -159,6 +159,9 @@ describe("processChildSafetyReviewEmails", () => {
 		expect(sent[1].text).toContain(
 			"New confirmed images since the last alert: 9",
 		);
+		// The repeat is acknowledged: the next pass sends nothing.
+		await processChildSafetyReviewEmails(send, at(2, 10, 3));
+		expect(sent).toHaveLength(2);
 		// The next repeat counts only what came after that alert.
 		await hit(10, at(2, 11));
 		await hit(3, at(3, 10, 3));

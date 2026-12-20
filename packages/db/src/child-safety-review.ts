@@ -56,16 +56,23 @@ export const REVIEW_ONLY_TRIGGERS = [
 ] as const;
 
 /**
+ * The case row's id, always table-qualified: drizzle renders a bare column
+ * unqualified in a single-table select, where a hit subquery would read it as
+ * the hit's own id.
+ */
+const caseIdRef = sql`${childSafetyReviewCase}.${sql.identifier("id")}`;
+
+/**
  * Changes only when a hit asks reviewers to be alerted again: a worker
  * acknowledges its email only while this still equals what it read.
  */
-export const childSafetyCaseAlertGeneration = sql<number>`(select count(*) from ${childSafetyReviewHit} as h where h.case_id = ${childSafetyReviewCase.id} and h.details @> '{"realert":true}')::int`;
+export const childSafetyCaseAlertGeneration = sql<number>`(select count(*) from ${childSafetyReviewHit} as h where h.case_id = ${caseIdRef} and h.details @> '{"realert":true}')::int`;
 
 /**
  * When reviewers were alerted before the pending alert: each hit that asks
  * for a new alert records the last one. Null before the first alert.
  */
-const childSafetyCasePreviousAlertAt = sql`(select max((h.details->>'previousAlertAt')::timestamptz) from ${childSafetyReviewHit} as h where h.case_id = ${childSafetyReviewCase.id} and h.details @> '{"realert":true}')`;
+const childSafetyCasePreviousAlertAt = sql`(select max((h.details->>'previousAlertAt')::timestamptz) from ${childSafetyReviewHit} as h where h.case_id = ${caseIdRef} and h.details @> '{"realert":true}')`;
 
 /** Whether the case alerted reviewers before its pending alert. */
 export const childSafetyCaseAlertedBefore = sql<boolean>`(${childSafetyCasePreviousAlertAt} is not null)`;
@@ -74,7 +81,7 @@ export const childSafetyCaseAlertedBefore = sql<boolean>`(${childSafetyCasePrevi
  * Distinct confirmed list-matched images the case first saw after its
  * previous alert (all of them before the first alert).
  */
-export const childSafetyCaseNewConfirmedImages = sql<number>`(select count(*) from (select min(h.created_at) as first_at from ${childSafetyReviewHit} as h cross join lateral jsonb_array_elements_text(case when jsonb_typeof(h.details->'alertKeys') = 'array' then h.details->'alertKeys' else '[]'::jsonb end) as k(key) where h.case_id = ${childSafetyReviewCase.id} and k.key like 'confirmed:%' group by split_part(k.key, ':', 2)) as images where images.first_at > coalesce(${childSafetyCasePreviousAlertAt} at time zone 'UTC', '-infinity'::timestamp))::int`;
+export const childSafetyCaseNewConfirmedImages = sql<number>`(select count(*) from (select min(h.created_at) as first_at from ${childSafetyReviewHit} as h cross join lateral jsonb_array_elements_text(case when jsonb_typeof(h.details->'alertKeys') = 'array' then h.details->'alertKeys' else '[]'::jsonb end) as k(key) where h.case_id = ${caseIdRef} and k.key like 'confirmed:%' group by split_part(k.key, ':', 2)) as images where images.first_at > coalesce(${childSafetyCasePreviousAlertAt} at time zone 'UTC', '-infinity'::timestamp))::int`;
 
 /** A confirmed match alerts reviewers again at most this often per case. */
 export const CHILD_SAFETY_REALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
