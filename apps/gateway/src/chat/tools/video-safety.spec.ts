@@ -200,7 +200,8 @@ describe("video safety", () => {
 		});
 		expect(hits[0]).toMatchObject({
 			source: "video_safety_output",
-			trigger: "video_csam_match",
+			// Video results carry no confirmation: review only.
+			trigger: "video_hash_match",
 		});
 	});
 
