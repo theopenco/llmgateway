@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { waitForPendingWork } from "@/lib/pending-work.js";
@@ -193,11 +195,17 @@ describe("startImageSafetyScan", () => {
 		expect(await scan.imagesCleared()).toBe(false);
 
 		const [request] = calls as [
-			{ images: { sha256: string; data?: string }[]; region: string },
+			{
+				images: { sha256: string; md5: string; data?: string }[];
+				region: string;
+			},
 		];
 		expect(request.region).toBe("us");
 		expect(request.images[0]?.data).toBe(IMAGE_BYTES.toString("base64"));
 		expect(request.images[0]?.sha256).toHaveLength(64);
+		expect(request.images[0]?.md5).toBe(
+			createHash("md5").update(IMAGE_BYTES).digest("hex"),
+		);
 
 		const { cases, payloads } = await rows();
 		expect(cases).toHaveLength(1);
