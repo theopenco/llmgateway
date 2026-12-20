@@ -15,6 +15,7 @@ import { isAutoSuspendEligible } from "./child-safety-review.js";
 import {
 	listRequestImages,
 	loadImageBytes,
+	md5,
 	nativeImageSource,
 	storeFlaggedPayload,
 	type FlaggedPayloadOrigin,
@@ -197,7 +198,7 @@ async function hashImage(
 	return {
 		index: image.index,
 		sha256: createHash("sha256").update(loaded.bytes).digest("hex"),
-		md5: createHash("md5").update(loaded.bytes).digest("hex"),
+		md5: md5(loaded.bytes),
 		pdq: pdq?.hash ?? null,
 		pdqQuality: pdq?.quality ?? null,
 		mimeType: loaded.mimeType ?? null,
