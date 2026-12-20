@@ -157,6 +157,35 @@ describe("per-account sign-in limit", () => {
 		expect((await signIn(email, password, homeIp)).status).toBe(200);
 	});
 
+	test("a password change forgets devices that signed in with the old one", async () => {
+		const email = await createUser("rotated");
+		const first = await signIn(email, password, freshIp());
+		expect(first.status).toBe(200);
+		const cookie = deviceCookie(first);
+		const sessionCookie = first.headers
+			.getSetCookie()
+			.map((value) => value.split(";")[0])
+			.join("; ");
+
+		const changed = await app.request("/auth/change-password", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: sessionCookie },
+			body: JSON.stringify({
+				currentPassword: password,
+				newPassword: "NewPassword123!",
+			}),
+		});
+		expect(changed.status).toBe(200);
+
+		for (let i = 0; i < ACCOUNT_FREE_ATTEMPTS; i++) {
+			await signIn(email, "wrong-password", freshIp());
+		}
+		expect(
+			(await signIn(email, "NewPassword123!", freshIp(), { Cookie: cookie }))
+				.status,
+		).toBe(429);
+	});
+
 	test("an unknown email and a known email answer the same", async () => {
 		const known = await createUser("known");
 		const unknown = `sign-in-protection-nobody-${run}@example.com`;

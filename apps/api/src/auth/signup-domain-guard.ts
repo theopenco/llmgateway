@@ -4,7 +4,7 @@ import { db } from "@llmgateway/db";
 
 /**
  * Email domains that self-serve email sign-up refuses unless the address is
- * on an admin allowlist (staff) or holds a pending team invite.
+ * on an admin allowlist (staff) or, when hosted, holds a pending team invite.
  * `SIGNUP_RESERVED_EMAIL_DOMAINS` is a comma-separated list (subdomains are
  * covered too); `none` disables it. Unset, a hosted deployment reserves its
  * own `COOKIE_DOMAIN` and a self-hosted one reserves nothing, since its users
@@ -48,6 +48,12 @@ export async function isReservedSignupEmail(email: string): Promise<boolean> {
 	}
 	if (isAdminAllowlistedEmail(email)) {
 		return false;
+	}
+	// An invite is only a lead, since anyone managing an org can send one: the
+	// hosted service then makes the address verify its mailbox before a
+	// session. Self-hosted has no verification mail, so invites do not count.
+	if (process.env.HOSTED !== "true") {
+		return true;
 	}
 	const invite = await db.query.organizationInvite.findFirst({
 		where: {

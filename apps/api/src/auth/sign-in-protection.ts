@@ -17,7 +17,11 @@ import {
 	getSignInProtection,
 	type SignInProtectionSettings,
 } from "@/auth/sign-in-protection-settings.js";
-import { isReservedSignupEmail } from "@/auth/signup-domain-guard.js";
+import {
+	getReservedSignupDomains,
+	isReservedDomain,
+	isReservedSignupEmail,
+} from "@/auth/signup-domain-guard.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
@@ -79,14 +83,15 @@ export function normalizeSignInEmail(email: unknown): string | null {
 	return normalized.includes("@") ? normalized : null;
 }
 
-export function hashSignInEmail(email: string): string {
-	return createHash("sha256").update(email).digest("hex");
-}
-
 function sign(purpose: string, value: string): string {
 	return createHmac("sha256", getApiKeyHashSecret())
 		.update(`${purpose}:${value}`)
 		.digest("base64url");
+}
+
+/** Keyed, so Redis keys and logs cannot be reversed with a list of addresses. */
+export function hashSignInEmail(email: string): string {
+	return sign("sign-in-email:v1", email);
 }
 
 export const accountAttemptsKey = (emailHash: string) =>
@@ -94,6 +99,9 @@ export const accountAttemptsKey = (emailHash: string) =>
 const knownIpsKey = (emailHash: string) =>
 	`auth:sign-in:known-ips:${emailHash}`;
 const failureBucketKey = (bucket: number) => `auth:sign-in:failures:${bucket}`;
+// Bumped when the password changes, which invalidates every device token.
+const deviceEpochKey = (emailHash: string) =>
+	`auth:sign-in:device-epoch:${emailHash}`;
 
 // Atomically checks the email's backoff and records one more attempt, so
 // parallel attempts from many IPs cannot all pass a check made before any of
@@ -161,16 +169,30 @@ export async function consumeAccountAttempt(
 	}
 }
 
-/** Lifts an email's backoff, e.g. once its owner has reset the password. */
-export async function clearAccountAttempts(
+/**
+ * After a password change or reset: lifts the email's backoff and forgets every
+ * known device and address, so a client that once signed in with the old
+ * password is unknown again.
+ */
+export async function forgetSignInClients(
 	redis: Redis,
 	email: string,
 ): Promise<void> {
+	const emailHash = hashSignInEmail(email.trim().toLowerCase());
 	try {
-		await redis.del(accountAttemptsKey(hashSignInEmail(email.toLowerCase())));
+		await redis
+			.multi()
+			.del(accountAttemptsKey(emailHash), knownIpsKey(emailHash))
+			.incr(deviceEpochKey(emailHash))
+			// Outlives every device cookie minted before the bump.
+			.expire(
+				deviceEpochKey(emailHash),
+				KNOWN_DEVICE_MAX_AGE_SECONDS + DAY_SECONDS,
+			)
+			.exec();
 	} catch (error) {
 		logger.error(
-			"Failed to clear sign-in account attempts",
+			"Failed to forget sign-in clients",
 			error instanceof Error ? error : new Error(String(error)),
 		);
 	}
@@ -282,8 +304,25 @@ export async function verifySignInChallenge(
 	}
 }
 
-function deviceToken(emailHash: string): string {
-	return sign("sign-in-known-device:v1", emailHash).slice(0, 22);
+async function deviceToken(redis: Redis, emailHash: string): Promise<string> {
+	let epoch = "0";
+	try {
+		epoch = (await redis.get(deviceEpochKey(emailHash))) ?? "0";
+	} catch (error) {
+		logger.error(
+			"Sign-in device epoch lookup failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	}
+	return sign("sign-in-known-device:v1", `${emailHash}:${epoch}`).slice(0, 22);
+}
+
+function holdsToken(tokens: string[], token: string): boolean {
+	const expected = Buffer.from(token);
+	return tokens.some((candidate) => {
+		const given = Buffer.from(candidate);
+		return given.length === expected.length && timingSafeEqual(given, expected);
+	});
 }
 
 function cookieTokens(cookie: string | null | undefined): string[] {
@@ -307,7 +346,9 @@ export async function isKnownSignInClient(params: {
 }): Promise<boolean> {
 	const { redis, email, emailHash, ip, deviceCookie, excludeSessionId } =
 		params;
-	if (cookieTokens(deviceCookie).includes(deviceToken(emailHash))) {
+	if (
+		holdsToken(cookieTokens(deviceCookie), await deviceToken(redis, emailHash))
+	) {
 		return true;
 	}
 	if (!ip) {
@@ -368,7 +409,7 @@ async function rememberSignInClient(params: {
 			error instanceof Error ? error : new Error(String(error)),
 		);
 	}
-	const token = deviceToken(emailHash);
+	const token = await deviceToken(redis, emailHash);
 	return [token, ...cookieTokens(deviceCookie).filter((t) => t !== token)]
 		.slice(0, KNOWN_DEVICE_TOKENS_PER_COOKIE)
 		.join(".");
@@ -614,7 +655,13 @@ export function signInProtection(
 
 						const settings = await getSignInProtection();
 						const { user } = newSession;
-						if (options.isHosted && requiresEmailVerification(settings, user)) {
+						const email = user.email.toLowerCase();
+						if (
+							options.isHosted &&
+							(requiresEmailVerification(settings, user) ||
+								(!user.emailVerified &&
+									isReservedDomain(email, getReservedSignupDomains())))
+						) {
 							await ctx.context.internalAdapter.deleteSession(
 								newSession.session.token,
 							);
@@ -627,7 +674,15 @@ export function signInProtection(
 									60 * 60,
 								)
 							) {
-								await sendVerificationEmailFn(ctx, user);
+								try {
+									await sendVerificationEmailFn(ctx, user);
+								} catch (error) {
+									// Still answer 403: the session is gone either way.
+									logger.error(
+										"Failed to send sign-in verification email",
+										error instanceof Error ? error : new Error(String(error)),
+									);
+								}
 							}
 							throw APIError.from("FORBIDDEN", {
 								code: "EMAIL_NOT_VERIFIED",
@@ -636,7 +691,6 @@ export function signInProtection(
 							});
 						}
 
-						const email = user.email.toLowerCase();
 						const emailHash = hashSignInEmail(email);
 						const ip = getClientIpFromHeaders(ctx.headers);
 						const deviceCookie = ctx.getCookie(KNOWN_DEVICE_COOKIE);
@@ -695,19 +749,54 @@ export function signInProtection(
 					}),
 				},
 				{
+					matcher: (ctx) => ctx.path === "/change-password",
+					handler: createAuthMiddleware(async (ctx) => {
+						const email = ctx.context.session?.user.email;
+						if (email && !isAPIError(ctx.context.returned)) {
+							await forgetSignInClients(redis, email);
+						}
+					}),
+				},
+				{
 					matcher: (ctx) => ctx.path === "/sign-up/email",
 					handler: createAuthMiddleware(async (ctx) => {
 						if (!options.isHosted) {
 							return;
 						}
+						const body = ctx.body as
+							| {
+									email?: string;
+									name?: string;
+									password?: string;
+									image?: string | null;
+							  }
+							| undefined;
+						const email = normalizeSignInEmail(body?.email) ?? "";
 						const settings = await getSignInProtection();
-						if (settings.verification === "off") {
+						// A reserved-domain address must prove its mailbox whatever
+						// the setting: an invite alone is not proof.
+						if (
+							settings.verification === "off" &&
+							!isReservedDomain(email, getReservedSignupDomains())
+						) {
 							return;
 						}
 						const returned = ctx.context.returned;
-						const body = ctx.body as
-							{ email?: string; name?: string; password?: string } | undefined;
-						const now = new Date();
+						// Built from the request alone, so a new and an existing email
+						// get the same reply.
+						const reply = (id: string, createdAt: Date | string = new Date()) =>
+							jsonResponse(200, {
+								token: null,
+								user: {
+									id,
+									email,
+									name: body?.name ?? "",
+									image: body?.image ?? null,
+									emailVerified: false,
+									createdAt,
+									updatedAt: createdAt,
+								},
+							});
 						// Sign-up never issues a session while verification is
 						// required, and answers an existing email exactly like a new
 						// one, so the form no longer tells who has an account.
@@ -726,20 +815,10 @@ export function signInProtection(
 							}
 							await ctx.context.password.hash(body?.password ?? "");
 							// A Response, not ctx.json: that keeps the endpoint's 422.
-							return jsonResponse(200, {
-								token: null,
-								user: {
-									id:
-										ctx.context.generateId({ model: "user" }) ||
-										randomBytes(16).toString("hex"),
-									email: normalizeSignInEmail(body?.email) ?? "",
-									name: body?.name ?? "",
-									image: null,
-									emailVerified: false,
-									createdAt: now,
-									updatedAt: now,
-								},
-							});
+							return reply(
+								ctx.context.generateId({ model: "user" }) ||
+									randomBytes(16).toString("hex"),
+							);
 						}
 						const newSession = ctx.context.newSession;
 						if (!newSession || isAPIError(returned)) {
@@ -749,19 +828,7 @@ export function signInProtection(
 							newSession.session.token,
 						);
 						deleteSessionCookie(ctx);
-						const { user } = newSession;
-						return jsonResponse(200, {
-							token: null,
-							user: {
-								id: user.id,
-								email: user.email,
-								name: user.name,
-								image: user.image ?? null,
-								emailVerified: user.emailVerified,
-								createdAt: user.createdAt,
-								updatedAt: user.updatedAt,
-							},
-						});
+						return reply(newSession.user.id, newSession.user.createdAt);
 					}),
 				},
 			],

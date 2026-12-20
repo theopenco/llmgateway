@@ -16,7 +16,7 @@ import {
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
 import {
-	clearAccountAttempts,
+	forgetSignInClients,
 	signInProtection,
 } from "@/auth/sign-in-protection.js";
 import {
@@ -1021,10 +1021,10 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 			emailAndPassword: {
 				enabled: true,
 				revokeSessionsOnPasswordReset: true,
-				// A reset proves the mailbox, so the owner is not left waiting out
-				// a backoff an attacker caused.
+				// A reset proves the mailbox: lift any backoff an attacker caused
+				// and forget devices that signed in with the old password.
 				onPasswordReset: async ({ user }: { user: { email: string } }) => {
-					await clearAccountAttempts(redisClient, user.email);
+					await forgetSignInClients(redisClient, user.email);
 				},
 				// Enforced on sign-up/reset/change/set-password only, never on
 				// sign-in, so existing accounts with shorter passwords keep working.
@@ -1158,6 +1158,29 @@ If you didn't request this, you can safely ignore this email. Your password won'
 								callbackBase,
 							);
 							const url = `${apiUrl}/auth/verify-email?token=${token}&callbackURL=${encodeURIComponent(callback)}`;
+
+							// Sign-in protection asks existing accounts to verify before
+							// a session; they get a sign-in mail, not the welcome.
+							if (
+								request &&
+								new URL(request.url).pathname.endsWith("/sign-in/email")
+							) {
+								await sendTransactionalEmail({
+									to: user.email,
+									subject: "Verify your email to sign in to LLM Gateway",
+									text: `Hey${user.name ? ` ${user.name}` : ""},
+
+Your LLM Gateway account was just signed in to with your password. To finish signing in, verify your email address:
+
+${url}
+
+If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/forgot-password; resetting signs out every session.
+
+— The LLM Gateway Team`,
+									strict: true,
+								});
+								return;
+							}
 
 							const text = `Hey${user.name ? ` ${user.name}` : ""}!
 

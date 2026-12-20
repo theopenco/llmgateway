@@ -161,7 +161,7 @@ describe("email verification at sign-in", () => {
 		);
 		expect(await sessionCount(user.id)).toBe(0);
 		expect(sentSubjects()).toEqual([
-			"Welcome to LLM Gateway — verify your email",
+			"Verify your email to sign in to LLM Gateway",
 		]);
 
 		// A wrong password learns nothing and mails nothing.
@@ -235,12 +235,12 @@ describe("sign-up while verification is required", () => {
 
 		const created = await post(
 			"/auth/sign-up/email",
-			{ email: newEmail, password, name: "New User" },
+			{ email: newEmail, password, name: "New User", image: "x" },
 			freshIp(),
 		);
 		const duplicate = await post(
 			"/auth/sign-up/email",
-			{ email: existing.email, password, name: "New User" },
+			{ email: existing.email, password, name: "New User", image: "x" },
 			freshIp(),
 		);
 
@@ -253,8 +253,18 @@ describe("sign-up while verification is required", () => {
 		const duplicateBody = (await duplicate.json()) as typeof createdBody;
 		expect(createdBody.token).toBeNull();
 		expect(duplicateBody.token).toBeNull();
+		const comparable = ({
+			id: _id,
+			email: _email,
+			createdAt: _createdAt,
+			updatedAt: _updatedAt,
+			...rest
+		}: Record<string, unknown>) => rest;
 		expect(Object.keys(duplicateBody.user).sort()).toEqual(
 			Object.keys(createdBody.user).sort(),
+		);
+		expect(comparable(duplicateBody.user)).toEqual(
+			comparable(createdBody.user),
 		);
 		expect(created.headers.getSetCookie().join(";")).not.toMatch(
 			/session_token=[^;]+/,
@@ -298,16 +308,15 @@ describe("own-domain sign-up", () => {
 			await db.query.user.findFirst({ where: { email: { eq: outsider } } }),
 		).toBeUndefined();
 
+		// Staff may sign up, but must verify the mailbox before a session.
 		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", staff);
-		expect(
-			(
-				await post(
-					"/auth/sign-up/email",
-					{ email: staff, password, name: "Staff" },
-					freshIp(),
-				)
-			).status,
-		).toBe(200);
+		const admitted = await post(
+			"/auth/sign-up/email",
+			{ email: staff, password, name: "Staff" },
+			freshIp(),
+		);
+		expect(admitted.status).toBe(200);
+		expect(((await admitted.json()) as { token: unknown }).token).toBeNull();
 	});
 
 	test("defaults to the hosted cookie domain and can be switched off", () => {

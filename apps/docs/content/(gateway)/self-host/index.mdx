@@ -271,17 +271,22 @@ variables below override the admin setting.
 
 The proof of work is built in and needs no third-party service; the dashboard,
 DevPass, Playground, Airside and Lounge apps solve it automatically.
-`SIGN_IN_CHALLENGE_DIFFICULTY` (default `18` leading zero bits) sets its cost. A
-password reset lifts the per-account backoff. Users can sign out of every
-session in **Settings → Security**.
+`SIGN_IN_CHALLENGE_DIFFICULTY` (default `18` leading zero bits) sets its cost.
+It stops tools that cannot solve it and makes every guess cost CPU time, but a
+determined attacker with a native solver is slowed, not stopped. A password
+change or reset lifts the per-account backoff and forgets every known device and
+address. Users can sign out of every session in **Settings → Security**.
 
 ### Reserved sign-up domains
 
 `SIGNUP_RESERVED_EMAIL_DOMAINS` is a comma-separated list of email domains, and
 their subdomains, that email sign-up refuses unless the address is on an admin
-allowlist or holds a pending team invite. Social sign-up is unaffected. Unset,
-it is empty on a self-hosted deployment and the `COOKIE_DOMAIN` with
-`HOSTED=true`; `none` disables it.
+allowlist or, with `HOSTED=true`, holds a pending team invite. With
+`HOSTED=true`, an unverified account at a reserved domain gets a verification
+link instead of a session at sign-up and sign-in, whatever
+`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected. Unset, it is
+empty on a self-hosted deployment and the `COOKIE_DOMAIN` with `HOSTED=true`;
+`none` disables it.
 
 ## Provider base URL overrides
 
