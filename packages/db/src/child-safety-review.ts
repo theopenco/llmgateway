@@ -1,4 +1,15 @@
-import { and, eq, gt, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
+import {
+	and,
+	eq,
+	gt,
+	gte,
+	inArray,
+	lt,
+	ne,
+	notInArray,
+	or,
+	sql,
+} from "drizzle-orm";
 
 import { logger } from "@llmgateway/logger";
 import {
@@ -26,6 +37,15 @@ import type {
 import type { ChildSafetyHitPatternRule } from "@llmgateway/shared/child-safety-review";
 
 const RESOURCE_TYPE = "child_safety_review_case";
+
+/**
+ * Hits a reviewer sees in the case but that never count toward the
+ * auto-suspension pattern: matches the screening service did not confirm.
+ */
+export const REVIEW_ONLY_TRIGGERS = [
+	"image_unconfirmed_match",
+	"video_unconfirmed_match",
+] as const;
 
 // A reviewer's dismissal or restore stands this long: later hits queue,
 // never suspend.
@@ -195,7 +215,8 @@ function startOfHour(date: Date): Date {
 }
 
 /**
- * Requests behind the case's hits, optionally only before `before`. Request
+ * Requests behind the case's hits that count toward auto-suspension (not
+ * `REVIEW_ONLY_TRIGGERS`), optionally only before `before`. Request
  * ids come from the caller, so they only merge records of different detectors
  * (one request reported twice); repeats from one detector stay separate, and
  * a reused id cannot hide repeated hits.
@@ -213,9 +234,11 @@ async function countCaseRequests(
 		})
 		.from(h)
 		.where(
-			before
-				? and(eq(h.caseId, caseId), lt(h.createdAt, before))
-				: eq(h.caseId, caseId),
+			and(
+				eq(h.caseId, caseId),
+				notInArray(h.trigger, [...REVIEW_ONLY_TRIGGERS]),
+				before ? lt(h.createdAt, before) : undefined,
+			),
 		)
 		.groupBy(h.requestId, h.source)
 		.as("per_source");

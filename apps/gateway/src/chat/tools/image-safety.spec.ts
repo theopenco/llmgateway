@@ -655,8 +655,9 @@ describe("image safety case severity", () => {
 		};
 	}
 
-	async function hitTwice(confirmedCsam: boolean) {
-		for (const requestId of ["severity-1", "severity-2"]) {
+	async function hit(...confirmed: boolean[]) {
+		for (const [i, confirmedCsam] of confirmed.entries()) {
+			const requestId = `severity-${i}`;
 			await openImageSafetyCase(
 				match(confirmedCsam),
 				{
@@ -677,21 +678,33 @@ describe("image safety case severity", () => {
 		const hits = await db.query.childSafetyReviewHit.findMany({
 			where: { organizationId: { eq: SUSPEND_ORG } },
 		});
-		return { reviewCase, triggers: hits.map((hit) => hit.trigger) };
+		return { reviewCase, triggers: hits.map((hit) => hit.trigger).sort() };
 	}
 
 	test("a confirmed CSAM match can auto-suspend", async () => {
-		const { reviewCase, triggers } = await hitTwice(true);
+		const { reviewCase, triggers } = await hit(true, true);
 		expect(triggers).toEqual(["image_csam_match", "image_csam_match"]);
 		expect(reviewCase).toMatchObject({ autoSuspended: true, hitCount: 2 });
 	});
 
 	test("an unconfirmed match opens a case but never auto-suspends", async () => {
-		const { reviewCase, triggers } = await hitTwice(false);
+		const { reviewCase, triggers } = await hit(false, false);
 		expect(triggers).toEqual([
 			"image_unconfirmed_match",
 			"image_unconfirmed_match",
 		]);
 		expect(reviewCase).toMatchObject({ autoSuspended: false, hitCount: 2 });
+	});
+
+	test("an unconfirmed hit never counts toward the suspension threshold", async () => {
+		// Threshold 2: one unconfirmed, then one confirmed hit does not suspend,
+		// but the case still shows both.
+		const { reviewCase, triggers } = await hit(false, true);
+		expect(triggers).toEqual(["image_csam_match", "image_unconfirmed_match"]);
+		expect(reviewCase).toMatchObject({ autoSuspended: false, hitCount: 2 });
+		const organization = await db.query.organization.findFirst({
+			where: { id: { eq: SUSPEND_ORG } },
+		});
+		expect(organization?.status).toBe("active");
 	});
 });
