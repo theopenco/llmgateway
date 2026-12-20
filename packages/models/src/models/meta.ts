@@ -475,7 +475,7 @@ export const metaModels = [
 		id: "muse-glimmer-1.5",
 		name: "Muse Glimmer 1.5",
 		description:
-			"Meta Superintelligence Labs' 30B dense open-weight multimodal model for agentic coding and tool use, reading text, images and video with a 1M token context.",
+			"Meta Superintelligence Labs' 30B dense open-weight multimodal model for agentic coding and tool use, with vision and a 1M token context.",
 		family: "meta",
 		openWeights: true,
 		releasedAt: new Date("2026-12-18"),
