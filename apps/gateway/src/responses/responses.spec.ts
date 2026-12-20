@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 
+import { completionsRequestSchema } from "@/chat/schemas/completions.js";
+
 import { responsesRequestSchema } from "./schemas.js";
 import {
 	convertChatResponseToResponses,
@@ -3026,5 +3028,34 @@ describe("model refusals in Responses output", () => {
 		expect(completed.response.output[0].content).toEqual([
 			{ type: "refusal", refusal: "I can't help." },
 		]);
+	});
+
+	it("replays a refusal from an earlier turn as assistant text", () => {
+		const refusal = { type: "refusal", refusal: "I can't help." };
+		const parsed = responsesRequestSchema.parse({
+			model: "gpt-5",
+			input: [
+				{ type: "message", role: "user", content: "hi" },
+				{ type: "message", role: "assistant", content: [refusal] },
+				{
+					type: "function_call",
+					call_id: "call_1",
+					name: "lookup",
+					arguments: "{}",
+				},
+				{ type: "message", role: "assistant", content: [refusal] },
+				{ type: "function_call_output", call_id: "call_1", output: "ok" },
+			],
+		});
+
+		const messages = convertResponsesInputToMessages(parsed.input);
+
+		expect(messages[1].content).toEqual([
+			{ type: "text", text: "I can't help." },
+		]);
+		expect(messages[2].content).toBe("I can't help.");
+		expect(
+			completionsRequestSchema.safeParse({ model: "gpt-5", messages }).success,
+		).toBe(true);
 	});
 });
