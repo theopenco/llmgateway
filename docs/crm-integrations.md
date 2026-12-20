@@ -81,6 +81,8 @@ its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
 (by header only: `Auto-Submitted`, `X-Autoreply`, `X-Autorespond`,
 `Precedence: auto_reply` or a null `Return-Path`; a subject proves nothing)
 are noted on the prospect, not counted; a bounce marks the prospect bounced.
+An out-of-office without those headers counts as a reply on purpose: it only
+stops the sequence (and makes a cold prospect a CRM lead), and nothing is sent.
 
 ## Google Calendar and call briefings
 

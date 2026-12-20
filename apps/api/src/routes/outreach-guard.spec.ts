@@ -1029,6 +1029,36 @@ describe("outreach send guard", () => {
 		expect(next.status).toBe(409);
 		expect(mail.sent).toHaveLength(1);
 	});
+	it("lets the Growth panel answer a reply recorded before the address was kept", async () => {
+		fakeGmail([]);
+		const target = await prospect("cto@initech.dev", "Initech");
+		await db
+			.update(tables.growthProspect)
+			.set({
+				status: "replied",
+				sequenceStep: 1,
+				lastContactedAt: new Date(Date.now() - FIVE_DAYS),
+			})
+			.where(eq(tables.growthProspect.id, target.id));
+		// Rows from before growth_touch.contact_email existed.
+		await db.insert(tables.growthTouch).values([
+			{
+				prospectId: target.id,
+				kind: "reply",
+				createdAt: new Date(Date.now() - EIGHT_DAYS),
+			},
+			{
+				prospectId: target.id,
+				kind: "sent",
+				step: 1,
+				createdAt: new Date(Date.now() - FIVE_DAYS),
+			},
+		]);
+		const { draftToken } = await panel(target.id);
+		const res = await growthSend(target.id, { step: 2, draftToken });
+		expect(res.status).toBe(200);
+	});
+
 	it("refuses a Growth send to a lead who said no in Gmail before the panel opened", async () => {
 		await seedSharedInbox();
 		await seedAccount({
@@ -1897,6 +1927,20 @@ describe("outreach send guard", () => {
 				refused: "bob@acme.example",
 				refusedWith:
 					"bob@acme.example's newest message in contact@llmgateway.io is past their latest 100 automatic ones",
+			},
+			{
+				name: 'a person\'s message marked "Auto-Submitted: no" with a comment',
+				to: ["ann@acme.example"],
+				cc: ["bob@acme.example"],
+				thread: "t1",
+				before: [
+					{
+						...inbound("t2-no", "t2", "bob@acme.example", Date.now() - DAY),
+						subject: "Please stop emailing me",
+						headers: { "Auto-Submitted": "No (sent by a person)" },
+					},
+				],
+				refused: "bob@acme.example",
 			},
 			{
 				name: 'a real message whose subject starts "Out of office"',

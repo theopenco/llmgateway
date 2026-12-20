@@ -1152,13 +1152,13 @@ adminGrowth.openapi(getProspect, async (c) => {
 		pendingSend: !!pending,
 		sendsFrom: accounts.length > 0 ? "crm" : "resend",
 		// Vouches for the replies this panel lists, under the address that
-		// wrote each one, nothing else.
+		// wrote each one (the prospect's for rows from before that was kept,
+		// as the guard reads them), nothing else.
 		draftToken: issueDraftToken(
-			touches.flatMap((t) =>
-				t.kind === "reply" && t.contactEmail
-					? [[t.contactEmail, t.createdAt] as const]
-					: [],
-			),
+			touches.flatMap((t) => {
+				const from = t.contactEmail ?? prospect.contactEmail;
+				return t.kind === "reply" && from ? [[from, t.createdAt] as const] : [];
+			}),
 		),
 		touches: touches.map((touch) => ({
 			id: touch.id,

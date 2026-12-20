@@ -670,7 +670,12 @@ function machineMail(message: GmailMessage): {
 	bounce: boolean;
 } {
 	const from = parseAddresses(header(message, "From"))[0] ?? null;
-	const autoSubmitted = header(message, "Auto-Submitted").trim().toLowerCase();
+	// The keyword only: RFC 3834 allows a comment after it ("no (manual)").
+	const autoSubmitted =
+		header(message, "Auto-Submitted")
+			.trim()
+			.toLowerCase()
+			.split(/[\s(;]/)[0] ?? "";
 	// "list", "bulk" and "junk" also mark mail sent through a group address
 	// (sales@, team@), which a person may well reply from; only auto_reply
 	// says a machine answered.
