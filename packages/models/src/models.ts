@@ -364,6 +364,8 @@ export interface ProviderModelMapping {
 	 * Price per input character in USD. Used by speech generation models that
 	 * bill on input characters rather than tokens (e.g. OpenAI `tts-1`), since
 	 * the OpenAI speech endpoint returns audio bytes without token usage.
+	 * Alibaba speech mappings without it bill DashScope's reported input and
+	 * output tokens (`inputPrice`, `outputAudioPrice` or `outputPrice`).
 	 */
 	inputCharacterPrice?: Price;
 	/**
@@ -1042,6 +1044,13 @@ export interface ProviderModelMapping {
 	 * as `speechMetadata.style` instead of being prefixed to the input.
 	 */
 	speechStyleMetadata?: boolean;
+	/**
+	 * Prompt-driven DashScope audio generation models (qwen-audio-3.1-tts-next)
+	 * that take one `text_prompt` instead of text plus a preset voice. Speech
+	 * requests send `input` as the prompt, or wrap it with `instructions` as
+	 * the voice description; `voice` is rejected.
+	 */
+	speechTextPrompt?: boolean;
 	/**
 	 * Geographic region for this provider mapping.
 	 * Set automatically when a mapping with `regions` is expanded into flat entries.
