@@ -87,6 +87,7 @@ When creating a package in `packages/`, copy `package.json`, `tsconfig.json`, `.
 - Do not add caching or memoization around `process.env` reads unless there is a measured hot-path need.
 - Always use pnpm for package management. When bumping pnpm, update both `.tool-versions` and `packageManager` in the root `package.json`; Dependabot reads only `packageManager` and otherwise regenerates the lockfile with a newer pnpm that CI rejects.
 - Security gating is enforced server-side; UI gates are UX only.
+- Every path that blocks an organization records it with `recordOrganizationBlock` (`@llmgateway/db`), which requires an internal category and comment. Those and `organization_note` are staff only; `organization-block-privacy.spec.ts` fails when code outside admin reads them.
 - Hash or HMAC with an existing deployment secret — `getApiKeyHashSecret()` from `@llmgateway/shared/api-key-hash`, with a domain-separation prefix. New secrets come from required env vars with no default value.
 - Do all money math with `Decimal` from `decimal.js`.
 - Chart tooltips list series by value, descending: use `ChartTooltipContent`, or `sortTooltipPayload`/`sortByValueDesc` from `@llmgateway/shared/chart-tooltip` in a custom tooltip.

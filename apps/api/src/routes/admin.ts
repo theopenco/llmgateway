@@ -36,7 +36,6 @@ import {
 } from "@/lib/credit-purchase-guard.js";
 import {
 	EnterpriseSeatLimitError,
-	withEnterpriseSeatsForActivation,
 	withEnterpriseSeatsForPromotion,
 } from "@/lib/enterprise-seats.js";
 import {
@@ -65,6 +64,10 @@ import {
 	getModelErrorRateAlertsSettings,
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
+import {
+	requireBlockDetails,
+	unblockOrganization,
+} from "@/lib/organization-blocks.js";
 import { buildOrganizationSearchFilter } from "@/lib/organization-search.js";
 import {
 	getOrganizationTimeseries,
@@ -175,6 +178,11 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	ORGANIZATION_BLOCK_CATEGORIES,
+	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
+	type OrganizationBlockDetails,
+	recordOrganizationBlock,
+	retainSessionAddresses,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -194,7 +202,6 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
@@ -212,6 +219,11 @@ import {
 	resolveTrustTierOverride,
 	SYSTEM_BANNER_SEVERITIES,
 } from "@llmgateway/shared";
+import {
+	ACCOUNT_BLOCK_REASONS,
+	type AccountBlockReason,
+	DEFAULT_ACCOUNT_BLOCK_REASON,
+} from "@llmgateway/shared/account-block";
 import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
 import {
 	getResendClient,
@@ -10371,6 +10383,14 @@ const setOrganizationStatusRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						status: orgStatusSchema,
+						// Required to disable, recorded as the block's internal note.
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES).optional(),
+						// Required both ways; staff only, never shown to the customer.
+						internalComment: z
+							.string()
+							.trim()
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH)
+							.optional(),
 					}),
 				},
 			},
@@ -10414,7 +10434,7 @@ const setOrganizationStatusRoute = createRoute({
 admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { status } = c.req.valid("json");
+	const { status, category, internalComment } = c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
@@ -10424,56 +10444,46 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
 
-	if (status === "deleted") {
-		assertOrganizationDeletable(org);
-	}
-	// Lifted only through the review queue, which audits the decision.
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
+	// Re-enabling is an unblock: it restores the members the block
+	// deactivated, not only the organization.
+	if (status === "active") {
+		if ((org.status ?? "active") !== "active") {
+			await unblockOrganization(
+				orgId,
+				{ id: user!.id, email: user!.email },
+				internalComment,
+			);
+		}
+		return c.json({
+			message: "Organization re-enabled successfully",
+			status,
 		});
 	}
 
-	const cancelledSubscriptionIds =
-		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
+	const details = requireBlockDetails({ category, internalComment });
+	assertOrganizationDeletable(org);
 
-	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
-	): Promise<void> => {
-		await executor
+	const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
+
+	await db.transaction(async (tx) => {
+		await tx
 			.update(tables.organization)
-			.set({
-				status,
-				...(status === "active" ? { blockReason: null } : {}),
-				...(status === "deleted" ? getCancelledOrganizationPlanState() : {}),
-			})
+			.set({ status, ...getCancelledOrganizationPlanState() })
 			.where(eq(tables.organization.id, orgId));
-	};
-
-	try {
-		if (status === "active" && org.status !== "active") {
-			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
-		} else {
-			await updateOrganization(db);
-		}
-	} catch (error) {
-		if (error instanceof EnterpriseSeatLimitError) {
-			throw new HTTPException(409, { message: error.message });
-		}
-		throw error;
-	}
+		await recordOrganizationBlock(tx, {
+			organizationId: orgId,
+			...details,
+			source: "admin_disable",
+			blockedByUserId: user!.id,
+		});
+	});
 
 	await invalidateOrganizationsCache([orgId]);
 
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
-		action:
-			status === "deleted" ? "organization.delete" : "organization.update",
+		action: "organization.delete",
 		resourceType: "organization",
 		resourceId: orgId,
 		metadata: {
@@ -10485,13 +10495,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		},
 	});
 
-	return c.json({
-		message:
-			status === "deleted"
-				? "Organization disabled successfully"
-				: "Organization re-enabled successfully",
-		status,
-	});
+	return c.json({ message: "Organization disabled successfully", status });
 });
 
 // --- Block Organization (cancel subscriptions immediately + disable access) ---
@@ -10504,7 +10508,17 @@ const blockOrganizationRoute = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
-						reason: z.string().trim().max(1000).optional(),
+						// Internal: staff only, never shown to the customer.
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES),
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						// Shown to the members at sign-in and in API errors.
+						reason: z
+							.enum(ACCOUNT_BLOCK_REASONS)
+							.default(DEFAULT_ACCOUNT_BLOCK_REASON),
 						// Second admin confirmation: the balance the admin agreed to
 						// forfeit. Blocks an organization with credits only when it
 						// still matches the current balance.
@@ -10542,6 +10556,16 @@ const blockOrganizationRoute = createRoute({
 			},
 			description: "Organization not found.",
 		},
+		400: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+					}),
+				},
+			},
+			description: "Category or internal comment missing.",
+		},
 		409: {
 			content: {
 				"application/json": {
@@ -10578,6 +10602,7 @@ async function blockSoleMemberOrganizations(
 	memberUserIds: string[],
 	adminUserId: string,
 	blockReason: string | null,
+	parent: OrganizationBlockDetails & { blockId: string },
 ): Promise<{
 	alsoBlockedOrganizationIds: string[];
 	skippedOrganizationIds: string[];
@@ -10629,14 +10654,25 @@ async function blockSoleMemberOrganizations(
 
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				blockReason,
-				...getCancelledOrganizationPlanState(),
-			})
-			.where(eq(tables.organization.id, org.id));
+		await db.transaction(async (tx) => {
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					blockReason,
+					...getCancelledOrganizationPlanState(),
+				})
+				.where(eq(tables.organization.id, org.id));
+			await recordOrganizationBlock(tx, {
+				organizationId: org.id,
+				category: parent.category,
+				internalComment: parent.internalComment,
+				source: "member_cascade",
+				customerReason: blockReason,
+				blockedByUserId: adminUserId,
+				parentBlockId: parent.blockId,
+			});
+		});
 
 		await invalidateOrganizationsCache([org.id]);
 
@@ -10670,17 +10706,25 @@ async function blockSoleMemberOrganizations(
 
 /**
  * Blocks a single organization: cancels its Stripe subscriptions, marks it
- * deleted, deactivates every member, and writes the audit entry. Shared by the
+ * deleted, deactivates its active members, records the block with its
+ * internal category and comment, and writes the audit entry. Shared by the
  * single-org and bulk block endpoints so both paths always apply the exact same
- * effects.
+ * effects. Members' sign-in addresses are retained before their sessions go.
  */
 async function blockOrganizationById(
 	orgId: string,
 	adminUserId: string,
-	reason?: string,
+	block: {
+		category?: string;
+		internalComment?: string;
+		reason: AccountBlockReason;
+		source: "admin" | "admin_bulk";
+	},
 	{ confirmForfeitCredits }: { confirmForfeitCredits?: string } = {},
 ): Promise<BlockOrganizationOutcome> {
-	const blockReason = reason?.trim() || null;
+	// Before any Stripe call: a block without its internal note is refused.
+	const details = requireBlockDetails(block);
+	const blockReason = block.reason;
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
 	});
@@ -10716,8 +10760,11 @@ async function blockOrganizationById(
 	});
 	const memberUserIds = memberLinks.map((m) => m.userId);
 
-	// The balance at the moment of deletion, recorded as forfeited.
-	const creditsAtBlock = await db.transaction(async (tx) => {
+	const {
+		credits: creditsAtBlock,
+		blockId,
+		deactivatedUserIds,
+	} = await db.transaction(async (tx) => {
 		const [blocked] = await tx
 			.update(tables.organization)
 			.set({
@@ -10728,18 +10775,43 @@ async function blockOrganizationById(
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
+		// Only active members: one deactivated for another reason keeps it,
+		// and an unblock never reactivates them.
+		let deactivated: { id: string }[] = [];
 		if (memberUserIds.length > 0) {
-			await tx
+			deactivated = await tx
 				.update(tables.user)
 				.set({ status: "deactivated", blockReason })
-				.where(inArray(tables.user.id, memberUserIds));
+				.where(
+					and(
+						inArray(tables.user.id, memberUserIds),
+						eq(tables.user.status, "active"),
+					),
+				)
+				.returning({ id: tables.user.id });
 
+			// Sessions are the only other copy of the sign-in addresses.
+			await retainSessionAddresses(tx, memberUserIds);
 			await tx
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
 
-		return blocked?.credits ?? org.credits;
+		const recordedBlockId = await recordOrganizationBlock(tx, {
+			organizationId: orgId,
+			...details,
+			source: block.source,
+			customerReason: blockReason,
+			blockedByUserId: adminUserId,
+			deactivatedUserIds: deactivated.map((row) => row.id),
+		});
+
+		return {
+			// The balance at the moment of deletion, recorded as forfeited.
+			credits: blocked?.credits ?? org.credits,
+			blockId: recordedBlockId,
+			deactivatedUserIds: deactivated.map((row) => row.id),
+		};
 	});
 
 	await invalidateOrganizationsCache([orgId]);
@@ -10756,7 +10828,7 @@ async function blockOrganizationById(
 			blockReason,
 			cancelledSubscriptionIds,
 			memberCount: memberUserIds.length,
-			deactivatedUserCount: memberUserIds.length,
+			deactivatedUserCount: deactivatedUserIds.length,
 			...(Number(creditsAtBlock ?? "0") > 0
 				? { forfeitedCredits: creditsAtBlock }
 				: {}),
@@ -10770,6 +10842,7 @@ async function blockOrganizationById(
 			memberUserIds,
 			adminUserId,
 			blockReason,
+			{ ...details, blockId },
 		);
 
 	// Last, so a slow mailing list never delays blocking the members' other
@@ -10787,7 +10860,7 @@ async function blockOrganizationById(
 	return {
 		cancelledSubscriptionIds,
 		memberCount: memberUserIds.length,
-		deactivatedUserCount: memberUserIds.length,
+		deactivatedUserCount: deactivatedUserIds.length,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
 	};
@@ -10796,15 +10869,19 @@ async function blockOrganizationById(
 admin.openapi(blockOrganizationRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { reason, confirmForfeitCredits } = c.req.valid("json");
+	const { category, internalComment, reason, confirmForfeitCredits } =
+		c.req.valid("json");
 
 	const {
 		cancelledSubscriptionIds,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
-	} = await blockOrganizationById(orgId, user!.id, reason, {
-		confirmForfeitCredits,
-	});
+	} = await blockOrganizationById(
+		orgId,
+		user!.id,
+		{ category, internalComment, reason, source: "admin" },
+		{ confirmForfeitCredits },
+	);
 
 	const extra = [
 		alsoBlockedOrganizationIds.length > 0
@@ -11012,6 +11089,15 @@ const bulkBlockOrganizationsRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						search: z.string(),
+						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES),
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						reason: z
+							.enum(ACCOUNT_BLOCK_REASONS)
+							.default(DEFAULT_ACCOUNT_BLOCK_REASON),
 						// The number of organizations the admin confirmed in the UI. The
 						// server re-resolves the set and refuses to act unless it matches
 						// exactly, so a filter that widened between preview and confirm
@@ -11076,7 +11162,9 @@ const bulkBlockOrganizationsRoute = createRoute({
 
 admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 	const user = c.get("user");
-	const { search, expectedCount } = c.req.valid("json");
+	const { search, expectedCount, category, internalComment, reason } =
+		c.req.valid("json");
+	const details = requireBlockDetails({ category, internalComment });
 
 	const { candidates } = await resolveBulkBlockCandidates(search, user!.id);
 
@@ -11106,7 +11194,11 @@ admin.openapi(bulkBlockOrganizationsRoute, async (c) => {
 	// not abort the organizations that follow it.
 	for (const candidate of candidates) {
 		try {
-			const outcome = await blockOrganizationById(candidate.id, user!.id);
+			const outcome = await blockOrganizationById(candidate.id, user!.id, {
+				...details,
+				reason,
+				source: "admin_bulk",
+			});
 			blocked.push({
 				id: candidate.id,
 				name: candidate.name,

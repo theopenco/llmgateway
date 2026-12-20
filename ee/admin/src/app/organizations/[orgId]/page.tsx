@@ -16,6 +16,7 @@ import {
 	Settings,
 	Shield,
 	ShieldBan,
+	StickyNote,
 	Users,
 } from "lucide-react";
 import Link from "next/link";
@@ -46,6 +47,7 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import { TabsContent, TabsList } from "@/components/ui/tabs";
+import { UnblockOrgButton } from "@/components/unblock-org-button";
 import { canRefund, canWrite } from "@/lib/admin-role";
 import { transactionPaymentMethodLabel } from "@/lib/enterprise-deals";
 import { getSessionAdminRole } from "@/lib/get-admin-role";
@@ -66,6 +68,7 @@ import { LegalHoldDialog } from "./legal-hold-dialog";
 import { LinkedAccountsTab } from "./linked-accounts-tab";
 import { ManageOrgDialog } from "./manage-org-dialog";
 import { MemberAccessTab } from "./member-access-tab";
+import { NotesTab } from "./notes-tab";
 import { OrgContentFilterActivity } from "./org-content-filter-activity";
 import { OrgCostByModel } from "./org-cost-by-model";
 import { OrgCostByModelTimeseries } from "./org-cost-by-model-timeseries";
@@ -679,12 +682,16 @@ export default async function OrganizationPage({
 										Account safety
 									</p>
 									<div className="flex flex-wrap gap-2">
-										<BlockOrgButton
-											orgId={orgId}
-											orgName={org.name}
-											variant="full"
-											credits={org.credits}
-										/>
+										{(org.status ?? "active") === "active" ? (
+											<BlockOrgButton
+												orgId={orgId}
+												orgName={org.name}
+												variant="full"
+												credits={org.credits}
+											/>
+										) : (
+											<UnblockOrgButton orgId={orgId} orgName={org.name} />
+										)}
 										<LegalHoldDialog
 											orgId={orgId}
 											orgName={org.name}
@@ -780,6 +787,12 @@ export default async function OrganizationPage({
 						<Link2 className="mr-1.5 h-4 w-4" />
 						Linked Accounts
 					</OrganizationTabTrigger>
+					{isAdmin ? (
+						<OrganizationTabTrigger value="notes">
+							<StickyNote className="mr-1.5 h-4 w-4" />
+							Notes
+						</OrganizationTabTrigger>
+					) : null}
 					<OrganizationTabTrigger value="logs">
 						<List className="mr-1.5 h-4 w-4" />
 						Request Logs
@@ -1072,6 +1085,12 @@ export default async function OrganizationPage({
 						</p>
 					)}
 				</TabsContent>
+
+				{isAdmin ? (
+					<TabsContent value="notes">
+						<NotesTab orgId={orgId} orgName={org.name} />
+					</TabsContent>
+				) : null}
 
 				<TabsContent value="logs">
 					<LogsSection

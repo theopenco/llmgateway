@@ -20,6 +20,10 @@ import {
 import { invalidateOrganizationsCache } from "./cache-helpers.js";
 import { db } from "./db.js";
 import {
+	closeOrganizationBlocksBySource,
+	recordOrganizationBlock,
+} from "./organization-block.js";
+import {
 	childSafetyReviewCase,
 	childSafetyReviewHit,
 	organization,
@@ -115,6 +119,7 @@ async function audit(
 async function suspendOrganization(
 	executor: Executor,
 	organizationId: string,
+	block: { internalComment: string; blockedByUserId: string | null },
 	from: ("active" | "inactive")[] = ["active"],
 ): Promise<boolean> {
 	const rows = await executor
@@ -127,7 +132,18 @@ async function suspendOrganization(
 			),
 		)
 		.returning({ id: organization.id });
-	return rows.length > 0;
+	if (rows.length === 0) {
+		return false;
+	}
+	await recordOrganizationBlock(executor, {
+		organizationId,
+		category: "child_safety",
+		internalComment: block.internalComment,
+		source: "child_safety_review",
+		customerReason: CHILD_SAFETY_REVIEW_BLOCK_REASON,
+		blockedByUserId: block.blockedByUserId,
+	});
+	return true;
 }
 
 /** Whether another case of the organization holds a suspension. */
@@ -193,6 +209,7 @@ async function wasRecentlyCleared(
 async function restoreOrganization(
 	executor: Executor,
 	organizationId: string,
+	unblock: { unblockedByUserId: string; unblockComment: string; now: Date },
 ): Promise<boolean> {
 	const rows = await executor
 		.update(organization)
@@ -205,7 +222,15 @@ async function restoreOrganization(
 			),
 		)
 		.returning({ id: organization.id });
-	return rows.length > 0;
+	if (rows.length === 0) {
+		return false;
+	}
+	await closeOrganizationBlocksBySource(executor, {
+		organizationId,
+		source: "child_safety_review",
+		...unblock,
+	});
+	return true;
 }
 
 function startOfHour(date: Date): Date {
@@ -411,7 +436,10 @@ export async function openChildSafetyReviewCase(
 					now,
 				)))
 		) {
-			suspended = await suspendOrganization(tx, evidence.organizationId);
+			suspended = await suspendOrganization(tx, evidence.organizationId, {
+				internalComment: `Automatic suspension pending child-safety review (case ${row.id}, trigger ${evidence.trigger}).`,
+				blockedByUserId: null,
+			});
 			if (suspended) {
 				await tx
 					.update(c)
@@ -503,6 +531,10 @@ export async function decideChildSafetyReviewCase(
 			organizationChanged = await suspendOrganization(
 				tx,
 				existing.organizationId,
+				{
+					internalComment: `Suspension confirmed by ${reviewer.email} in child-safety review case ${caseId}.${note ? ` Note: ${note}` : ""}`,
+					blockedByUserId: reviewer.userId,
+				},
 				["active", "inactive"],
 			);
 		} else if (
@@ -512,6 +544,11 @@ export async function decideChildSafetyReviewCase(
 			organizationChanged = await restoreOrganization(
 				tx,
 				existing.organizationId,
+				{
+					unblockedByUserId: reviewer.userId,
+					unblockComment: `${decision === "dismiss" ? "Dismissed" : "Restored"} by ${reviewer.email} in child-safety review case ${caseId}.${note ? ` Note: ${note}` : ""}`,
+					now,
+				},
 			);
 		}
 		await tx

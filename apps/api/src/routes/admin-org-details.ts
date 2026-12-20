@@ -18,7 +18,6 @@ import {
 	eq,
 	gte,
 	inArray,
-	isNotNull,
 	lte,
 	ne,
 	notInArray,
@@ -1610,24 +1609,23 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 		return c.json({ members: [], ipAddresses: [], sharedIpAccounts: [] });
 	}
 
-	const hasIp = and(
-		isNotNull(tables.session.ipAddress),
-		ne(tables.session.ipAddress, ""),
-	);
-	// Latest sessions per member, so one busy member cannot crowd out the rest.
+	// Retained sign-in records, not sessions: they survive sign-out, expiry
+	// and a block. Latest per member, so one busy member cannot crowd out the
+	// rest.
+	const signIns = tables.signInRecord;
 	const rankedSessions = db
 		.select({
-			userId: tables.session.userId,
-			createdAt: tables.session.createdAt,
-			updatedAt: tables.session.updatedAt,
-			ipAddress: tables.session.ipAddress,
-			userAgent: tables.session.userAgent,
-			rank: sql<number>`row_number() over (partition by ${tables.session.userId} order by ${tables.session.createdAt} desc)`.as(
+			userId: signIns.userId,
+			createdAt: signIns.firstSeenAt,
+			updatedAt: signIns.lastSeenAt,
+			ipAddress: signIns.ipAddress,
+			userAgent: signIns.userAgent,
+			rank: sql<number>`row_number() over (partition by ${signIns.userId} order by ${signIns.lastSeenAt} desc)`.as(
 				"rank",
 			),
 		})
-		.from(tables.session)
-		.where(inArray(tables.session.userId, memberIds))
+		.from(signIns)
+		.where(inArray(signIns.userId, memberIds))
 		.as("ranked_sessions");
 	const [sessions, ipRows, otherOrgs] = await Promise.all([
 		db
@@ -1640,16 +1638,16 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 			})
 			.from(rankedSessions)
 			.where(lte(rankedSessions.rank, LINKED_SESSIONS_PER_MEMBER))
-			.orderBy(desc(rankedSessions.createdAt)),
+			.orderBy(desc(rankedSessions.updatedAt)),
 		db
 			.select({
-				ipAddress: tables.session.ipAddress,
-				lastSeen: sql<Date>`max(${tables.session.updatedAt})`,
+				ipAddress: signIns.ipAddress,
+				lastSeen: sql<Date>`max(${signIns.lastSeenAt})`,
 			})
-			.from(tables.session)
-			.where(and(inArray(tables.session.userId, memberIds), hasIp))
-			.groupBy(tables.session.ipAddress)
-			.orderBy(sql`max(${tables.session.updatedAt}) desc`)
+			.from(signIns)
+			.where(inArray(signIns.userId, memberIds))
+			.groupBy(signIns.ipAddress)
+			.orderBy(sql`max(${signIns.lastSeenAt}) desc`)
 			.limit(LINKED_IP_LIMIT),
 		linkedOrganizationsByUser(memberIds, orgId),
 	]);
@@ -1669,20 +1667,18 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 	const shared = ipAddresses.length
 		? await db
 				.select({
-					userId: tables.session.userId,
-					sharedIps: sql<
-						string[]
-					>`array_agg(distinct ${tables.session.ipAddress})`,
-					firstSeen: sql<string>`min(${tables.session.createdAt})`,
-					lastSeen: sql<string>`max(${tables.session.updatedAt})`,
+					userId: signIns.userId,
+					sharedIps: sql<string[]>`array_agg(distinct ${signIns.ipAddress})`,
+					firstSeen: sql<string>`min(${signIns.firstSeenAt})`,
+					lastSeen: sql<string>`max(${signIns.lastSeenAt})`,
 				})
-				.from(tables.session)
+				.from(signIns)
 				.where(
 					and(
-						inArray(tables.session.ipAddress, ipAddresses),
+						inArray(signIns.ipAddress, ipAddresses),
 						// All current members, not only the capped display list.
 						notInArray(
-							tables.session.userId,
+							signIns.userId,
 							db
 								.select({ userId: tables.userOrganization.userId })
 								.from(tables.userOrganization)
@@ -1690,8 +1686,8 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 						),
 					),
 				)
-				.groupBy(tables.session.userId)
-				.orderBy(sql`max(${tables.session.updatedAt}) desc`)
+				.groupBy(signIns.userId)
+				.orderBy(sql`max(${signIns.lastSeenAt}) desc`)
 				.limit(LINKED_ACCOUNT_LIMIT)
 		: [];
 	const sharedIds = shared.map((row) => row.userId);

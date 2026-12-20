@@ -4,6 +4,12 @@ import { Loader2, ShieldBan } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import {
+	BlockDetailsFields,
+	blockDetailsComplete,
+	EMPTY_BLOCK_DETAILS,
+	type BlockDetails,
+} from "@/components/block-details-fields";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -16,7 +22,6 @@ import {
 	DialogTrigger,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import {
 	Tooltip,
 	TooltipContent,
@@ -46,7 +51,7 @@ export function BlockOrgButton({
 	const router = useRouter();
 	const $api = useApi();
 	const [open, setOpen] = useState(false);
-	const [reason, setReason] = useState("");
+	const [details, setDetails] = useState<BlockDetails>(EMPTY_BLOCK_DETAILS);
 	const [creditsConfirmed, setCreditsConfirmed] = useState(false);
 	const creditBalance = getPositiveCreditBalance(credits);
 	const actionTitle =
@@ -59,7 +64,7 @@ export function BlockOrgButton({
 			meta: { inlineError: true },
 			onSuccess: () => {
 				setOpen(false);
-				setReason("");
+				setDetails(EMPTY_BLOCK_DETAILS);
 				setCreditsConfirmed(false);
 				router.refresh();
 			},
@@ -71,10 +76,15 @@ export function BlockOrgButton({
 		: null;
 
 	const handleConfirm = () => {
+		if (!details.category) {
+			return;
+		}
 		blockMutation.mutate({
 			params: { path: { orgId } },
 			body: {
-				reason: reason.trim() || undefined,
+				category: details.category,
+				internalComment: details.internalComment.trim(),
+				reason: details.reason,
 				// The balance shown in the dialog; the API refuses if it changed.
 				confirmForfeitCredits:
 					creditBalance !== null ? (credits ?? undefined) : undefined,
@@ -82,7 +92,7 @@ export function BlockOrgButton({
 		});
 	};
 
-	// Every close path (overlay, Escape, Cancel) clears the reason and the
+	// Every close path (overlay, Escape, Cancel) clears the details and the
 	// forfeit confirmation.
 	const handleOpenChange = (next: boolean) => {
 		if (loading) {
@@ -91,7 +101,7 @@ export function BlockOrgButton({
 		setOpen(next);
 		if (!next) {
 			blockMutation.reset();
-			setReason("");
+			setDetails(EMPTY_BLOCK_DETAILS);
 			setCreditsConfirmed(false);
 		}
 	};
@@ -153,28 +163,20 @@ export function BlockOrgButton({
 							</ul>
 							<p>
 								This action is intended for confirmed abuse (duplicate cards,
-								key sharing, fraud). Re-enabling the organization later does not
-								reactivate its members or restore cancelled subscriptions.
+								key sharing, fraud). Sign-in addresses are kept. Unblocking
+								later reactivates the members this block deactivated; cancelled
+								subscriptions stay cancelled.
 							</p>
 						</div>
 					</DialogDescription>
 				</DialogHeader>
 
-				<div className="space-y-2">
-					<Label htmlFor="block-reason">Reason (optional)</Label>
-					<Textarea
-						id="block-reason"
-						value={reason}
-						onChange={(event) => setReason(event.target.value)}
-						maxLength={1000}
-						disabled={loading}
-						aria-describedby="block-reason-help"
-						placeholder="Explain why this account is being blocked"
-					/>
-					<p id="block-reason-help" className="text-sm text-muted-foreground">
-						Shown to members when they sign in and in API and gateway errors.
-					</p>
-				</div>
+				<BlockDetailsFields
+					idPrefix={`block-${orgId}`}
+					value={details}
+					onChange={setDetails}
+					disabled={loading}
+				/>
 
 				{creditBalance !== null && (
 					<div className="space-y-3 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm">
@@ -213,7 +215,11 @@ export function BlockOrgButton({
 					<Button
 						variant="destructive"
 						onClick={handleConfirm}
-						disabled={loading || (creditBalance !== null && !creditsConfirmed)}
+						disabled={
+							loading ||
+							!blockDetailsComplete(details) ||
+							(creditBalance !== null && !creditsConfirmed)
+						}
 					>
 						{loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
 						Yes, block account

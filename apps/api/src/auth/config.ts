@@ -24,6 +24,7 @@ import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
+import { recordSignIn } from "@/lib/sign-in-record.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
@@ -1476,6 +1477,14 @@ The LLM Gateway Team`.trim();
 					}
 
 					const userId = newSession.user.id;
+
+					await recordSignIn({
+						userId,
+						ipAddress:
+							newSession.session.ipAddress ||
+							getClientIpFromHeaders(ctx.headers),
+						userAgent: newSession.session.userAgent,
+					});
 
 					const dbUser = await db.query.user.findFirst({
 						where: { id: { eq: userId } },

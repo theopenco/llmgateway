@@ -7,6 +7,8 @@ export * from "./member-budget.js";
 export * from "./cache-helpers.js";
 export * from "./cache-reset.js";
 export * from "./child-safety-review.js";
+export * from "./organization-block.js";
+export * from "./sign-in-record.js";
 export * from "./schema-cache-version.js";
 export * from "./discount-helpers.js";
 export * from "./email-recipients.js";

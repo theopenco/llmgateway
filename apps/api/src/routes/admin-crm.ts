@@ -491,15 +491,18 @@ adminCrm.openapi(getAccount, async (c) => {
 	] = await Promise.all([
 		userIds.length
 			? db
-					.selectDistinctOn([tables.session.userId], {
-						userId: tables.session.userId,
-						updatedAt: tables.session.updatedAt,
-						ipAddress: tables.session.ipAddress,
-						userAgent: tables.session.userAgent,
+					.selectDistinctOn([tables.signInRecord.userId], {
+						userId: tables.signInRecord.userId,
+						updatedAt: tables.signInRecord.lastSeenAt,
+						ipAddress: tables.signInRecord.ipAddress,
+						userAgent: tables.signInRecord.userAgent,
 					})
-					.from(tables.session)
-					.where(inArray(tables.session.userId, userIds))
-					.orderBy(tables.session.userId, desc(tables.session.updatedAt))
+					.from(tables.signInRecord)
+					.where(inArray(tables.signInRecord.userId, userIds))
+					.orderBy(
+						tables.signInRecord.userId,
+						desc(tables.signInRecord.lastSeenAt),
+					)
 			: [],
 		userIds.length
 			? db

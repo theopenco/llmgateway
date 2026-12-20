@@ -8,7 +8,15 @@ import {
 import { notifyHighRiskAccount } from "@/utils/discord.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { and, cdb, db, eq, inArray, tables } from "@llmgateway/db";
+import {
+	addOrganizationNote,
+	and,
+	cdb,
+	db,
+	eq,
+	inArray,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getClientIpFromHeaders } from "@llmgateway/shared/client-ip";
 
@@ -63,6 +71,14 @@ export async function flagUserIfAbusiveIp(options: {
 			.where(eq(tables.user.id, userId));
 
 		const organizationIds = await syncUserRiskFlagToOrganizations(userId);
+		// The staff-only reason behind the automatic restriction.
+		for (const organizationId of organizationIds) {
+			await addOrganizationNote(db, {
+				organizationId,
+				category: "fraud",
+				body: `Automatic high-risk flag at ${source}: ${describeAbuseReport(report)} (address ${ip}).`,
+			});
+		}
 
 		logger.warn("Account flagged as high risk", {
 			userId,
