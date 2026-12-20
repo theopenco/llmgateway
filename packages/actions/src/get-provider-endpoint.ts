@@ -1276,6 +1276,7 @@ function resolveProviderEndpoint(
 		case "atria":
 		case "cloudflare":
 		case "hetzner":
+		case "prime-intellect":
 		case "custom":
 		default:
 			return `${url}/v1/chat/completions`;

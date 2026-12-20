@@ -166,6 +166,7 @@ export function getProviderHeaders(
 		case "atria":
 		case "cloudflare":
 		case "hetzner":
+		case "prime-intellect":
 		case "cohere":
 		case "deepinfra":
 		case "custom":
