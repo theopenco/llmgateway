@@ -1,4 +1,4 @@
-import { db, tables } from "@llmgateway/db";
+import { db, eq, tables } from "@llmgateway/db";
 
 /** Admin-configurable sign-in protection, edited in the admin dashboard. */
 export const SIGN_IN_PROTECTION_SETTING_ID = "sign_in_protection";
@@ -135,23 +135,19 @@ export async function getStoredSignInProtection(): Promise<SignInProtectionSetti
 	return parseStored(setting?.value);
 }
 
-/** What sign-in enforces right now: the admin setting with env overrides. */
+/**
+ * What sign-in enforces right now: the admin setting with env overrides. When
+ * the env sets the verification mode, its cutoff comes from
+ * `SIGN_IN_EMAIL_VERIFICATION_SINCE` (ISO 8601) alone; `new` without one
+ * covers every account.
+ */
 export async function getSignInProtection(): Promise<SignInProtectionSettings> {
-	const stored = await getStoredSignInProtection();
-	const effective = { ...stored, ...getSignInProtectionEnvOverrides() };
-	// `new` switched on through the env alone has no recorded start yet; record
-	// it on first use so it does not cover every existing account.
-	if (effective.verification === "new" && !effective.verificationSince) {
-		const verificationSince = new Date().toISOString();
-		const value = JSON.stringify({ ...stored, verificationSince });
-		await db
-			.insert(tables.systemSetting)
-			.values({ id: SIGN_IN_PROTECTION_SETTING_ID, enabled: true, value })
-			.onConflictDoUpdate({
-				target: tables.systemSetting.id,
-				set: { value, updatedAt: new Date() },
-			});
-		return { ...effective, verificationSince };
+	const overrides = getSignInProtectionEnvOverrides();
+	const effective = { ...(await getStoredSignInProtection()), ...overrides };
+	if (overrides.verification) {
+		const since = process.env.SIGN_IN_EMAIL_VERIFICATION_SINCE?.trim();
+		effective.verificationSince =
+			since && !Number.isNaN(Date.parse(since)) ? since : null;
 	}
 	return effective;
 }
@@ -159,24 +155,42 @@ export async function getSignInProtection(): Promise<SignInProtectionSettings> {
 export async function setSignInProtection(
 	update: Partial<Omit<SignInProtectionSettings, "verificationSince">>,
 ): Promise<SignInProtectionSettings> {
-	const current = await getStoredSignInProtection();
-	const next: SignInProtectionSettings = { ...current, ...update };
-	// `new` covers accounts created from the moment verification was switched
-	// on, so the start is recorded once and cleared when it is switched off.
-	const effectiveVerification =
-		getSignInProtectionEnvOverrides().verification ?? next.verification;
-	if (effectiveVerification === "off") {
-		next.verificationSince = null;
-	} else if (!next.verificationSince) {
-		next.verificationSince = new Date().toISOString();
-	}
-	const value = JSON.stringify(next);
-	await db
-		.insert(tables.systemSetting)
-		.values({ id: SIGN_IN_PROTECTION_SETTING_ID, enabled: true, value })
-		.onConflictDoUpdate({
-			target: tables.systemSetting.id,
-			set: { enabled: true, value, updatedAt: new Date() },
-		});
-	return next;
+	// Read, merge and write under a row lock, so overlapping saves of different
+	// switches do not undo each other.
+	return await db.transaction(async (tx) => {
+		await tx
+			.insert(tables.systemSetting)
+			.values({
+				id: SIGN_IN_PROTECTION_SETTING_ID,
+				enabled: true,
+				value: JSON.stringify(DEFAULT_SIGN_IN_PROTECTION),
+			})
+			.onConflictDoNothing({ target: tables.systemSetting.id });
+		const [row] = await tx
+			.select({ value: tables.systemSetting.value })
+			.from(tables.systemSetting)
+			.where(eq(tables.systemSetting.id, SIGN_IN_PROTECTION_SETTING_ID))
+			.for("update");
+		const next: SignInProtectionSettings = {
+			...parseStored(row?.value),
+			...update,
+		};
+		// `new` covers accounts created from the moment verification was
+		// switched on, so the start is recorded once and cleared when it is
+		// switched off.
+		if (next.verification === "off") {
+			next.verificationSince = null;
+		} else if (!next.verificationSince) {
+			next.verificationSince = new Date().toISOString();
+		}
+		await tx
+			.update(tables.systemSetting)
+			.set({
+				enabled: true,
+				value: JSON.stringify(next),
+				updatedAt: new Date(),
+			})
+			.where(eq(tables.systemSetting.id, SIGN_IN_PROTECTION_SETTING_ID));
+		return next;
+	});
 }

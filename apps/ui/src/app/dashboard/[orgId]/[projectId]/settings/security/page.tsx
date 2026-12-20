@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
@@ -31,20 +32,29 @@ export default function SecurityPage() {
 
 	const updatePasswordMutation = useUpdatePassword();
 	const router = useRouter();
+	const queryClient = useQueryClient();
 	const [isSigningOutEverywhere, setIsSigningOutEverywhere] = useState(false);
 
 	const handleSignOutEverywhere = async () => {
 		setIsSigningOutEverywhere(true);
-		const { error } = await authClient.revokeSessions();
-		if (error) {
+		let message: string | null = null;
+		try {
+			const { error } = await authClient.revokeSessions();
+			message = error ? (error.message ?? "") : null;
+		} catch (error) {
+			message = error instanceof Error ? error.message : "";
+		}
+		if (message !== null) {
 			setIsSigningOutEverywhere(false);
 			toast({
 				title: "Error",
-				description: error.message ?? "Could not sign out of all devices",
+				description: message || "Could not sign out of all devices",
 				variant: "destructive",
 			});
 			return;
 		}
+		// Drop the cached user, or the login page would send us straight back.
+		queryClient.clear();
 		router.push("/login");
 	};
 

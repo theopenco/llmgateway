@@ -54,6 +54,7 @@ const BRAKE_BUCKET_SECONDS = 5 * 60;
 const CHALLENGE_TTL_MS = 5 * MINUTE_MS;
 
 const KNOWN_IP_TTL_SECONDS = 90 * DAY_SECONDS;
+const KNOWN_IP_TTL_MS = KNOWN_IP_TTL_SECONDS * 1000;
 const KNOWN_IPS_PER_ACCOUNT = 50;
 export const KNOWN_DEVICE_COOKIE = "llmgw_known_device";
 const KNOWN_DEVICE_MAX_AGE_SECONDS = 180 * DAY_SECONDS;
@@ -359,7 +360,8 @@ export async function isKnownSignInClient(params: {
 			knownIpsKey(emailHash),
 			getIpRateLimitBucket(ip),
 		);
-		if (score !== null) {
+		// Each address expires on its own, not with the whole set.
+		if (score !== null && Number(score) > Date.now() - KNOWN_IP_TTL_MS) {
 			return true;
 		}
 	} catch (error) {
@@ -397,8 +399,10 @@ async function rememberSignInClient(params: {
 		const pipeline = redis.multi().del(accountAttemptsKey(emailHash));
 		if (ip) {
 			const key = knownIpsKey(emailHash);
+			const now = Date.now();
 			pipeline
-				.zadd(key, Date.now(), getIpRateLimitBucket(ip))
+				.zadd(key, now, getIpRateLimitBucket(ip))
+				.zremrangebyscore(key, 0, now - KNOWN_IP_TTL_MS)
 				.zremrangebyrank(key, 0, -(KNOWN_IPS_PER_ACCOUNT + 1))
 				.expire(key, KNOWN_IP_TTL_SECONDS);
 		}
