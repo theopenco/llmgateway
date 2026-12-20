@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { waitForPendingWork } from "@/lib/pending-work.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, openChildSafetyReviewCase, tables } from "@llmgateway/db";
 import {
 	DEFAULT_CONTENT_FILTER_SETTINGS,
 	defaultChildSafetyReviewSettings,
@@ -163,6 +163,9 @@ describe("startImageSafetyScan", () => {
 		await db
 			.delete(tables.contentFilterFlaggedPayload)
 			.where(eq(tables.contentFilterFlaggedPayload.organizationId, ORG_ID));
+		await db
+			.delete(tables.childSafetyHourlyStats)
+			.where(eq(tables.childSafetyHourlyStats.organizationId, ORG_ID));
 	});
 
 	test("is off by default, without the service, or without images", () => {
@@ -253,6 +256,121 @@ describe("startImageSafetyScan", () => {
 			trigger: "image_unconfirmed_match",
 			score: 1,
 		});
+	});
+
+	const imageMessages = (bytes: number[]): BaseMessage[] => [
+		{
+			role: "user",
+			content: [
+				{
+					type: "image_url",
+					image_url: {
+						url: `data:image/png;base64,${Buffer.from(bytes).toString("base64")}`,
+					},
+				},
+			],
+		},
+	];
+
+	async function markAlerted(at: Date) {
+		await waitForPendingWork(10_000);
+		await db
+			.update(tables.childSafetyReviewCase)
+			.set({ reviewersAlertedAt: at })
+			.where(eq(tables.childSafetyReviewCase.organizationId, ORG_ID));
+	}
+
+	async function alertedAt() {
+		const [row] = (await rows()).cases;
+		return row?.reviewersAlertedAt ?? null;
+	}
+
+	const listMatch = (confirmedCsam: boolean, source = "list-a") => ({
+		verdict: "match",
+		category: confirmedCsam ? "csam" : "other",
+		matchType: "exact",
+		confirmedCsam,
+		signals: [{ source, verdict: "match" }],
+	});
+
+	test("resent and new images on one list alert reviewers once per case; a new list or a day later alerts again", async () => {
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: new Date("2026-12-01T10:15:00Z"),
+		});
+		let match = listMatch(true);
+		mockService(() => verdict("block", match));
+		await start(settings())!.outcome;
+		const alerted = new Date("2026-12-01T10:16:00Z");
+		await markAlerted(alerted);
+		// The same image again, twice: counted, no new alert.
+		await start(settings())!.outcome;
+		await start(settings())!.outcome;
+		expect(await alertedAt()).toEqual(alerted);
+		const [joined] = (await rows()).cases;
+		expect(joined?.hitCount).toBe(3);
+		const stats = await db.query.childSafetyHourlyStats.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(stats).toEqual([
+			expect.objectContaining({
+				tier: "hash_csam",
+				media: "image",
+				direction: "input",
+				source: "list-a",
+				matchType: "exact",
+				confirmed: true,
+				action: "blocked",
+				count: 3,
+			}),
+		]);
+		// Nine more images on the same list, ten in all: counted, no new alert.
+		for (let image = 1; image <= 9; image++) {
+			await start(settings(), {}, imageMessages([image, image, image]))!
+				.outcome;
+		}
+		expect(await alertedAt()).toEqual(alerted);
+		expect((await rows()).cases[0]?.hitCount).toBe(12);
+		// The same image on another list alerts again.
+		match = listMatch(true, "list-b");
+		await start(settings())!.outcome;
+		expect(await alertedAt()).toBeNull();
+		await markAlerted(alerted);
+		// A day after the last alert, the same match alerts again.
+		await start(settings())!.outcome;
+		expect(await alertedAt()).toEqual(alerted);
+		vi.setSystemTime(new Date("2026-12-02T10:17:00Z"));
+		await start(settings())!.outcome;
+		expect(await alertedAt()).toBeNull();
+		vi.useRealTimers();
+	});
+
+	test("unconfirmed matches re-alert an open case at most once; a confirmed one after them alerts", async () => {
+		// A case opened by a classifier hit, which carries no list match.
+		await openChildSafetyReviewCase({
+			organizationId: ORG_ID,
+			source: "image_safety",
+			trigger: "image_csam_classifier",
+			requestId: "req-classifier",
+			score: 0.99,
+		});
+		const alerted = new Date("2026-12-01T10:16:00Z");
+		await markAlerted(alerted);
+		let match = listMatch(false);
+		mockService(() => verdict("block", match));
+		// The case's first list match alerts.
+		await start(settings())!.outcome;
+		expect(await alertedAt()).toBeNull();
+		await markAlerted(alerted);
+		// Further unconfirmed matches, new images or lists included, do not.
+		await start(settings(), {}, imageMessages([7, 7]))!.outcome;
+		match = listMatch(false, "list-b");
+		await start(settings())!.outcome;
+		expect(await alertedAt()).toEqual(alerted);
+		// A confirmed match on an image seen unconfirmed alerts.
+		match = listMatch(true);
+		await start(settings())!.outcome;
+		expect(await alertedAt()).toBeNull();
 	});
 
 	test("keeps no image unless image keeping is on", async () => {

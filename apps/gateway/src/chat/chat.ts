@@ -6205,6 +6205,7 @@ chat.openapi(completions, async (c) => {
 		organizationId: project.organizationId,
 		projectId: project.id,
 		apiKeyId: apiKey.id,
+		childSafetyCounted: modelChain?.childSafetyCounted,
 	};
 	// Image safety screens the images before any classifier or the provider
 	// sees them. A blocking scan is awaited here; otherwise it runs in the
