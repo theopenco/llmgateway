@@ -151,7 +151,7 @@ app.use("*", euRegionMiddleware);
 app.use("*", backpressureMiddleware);
 app.use("*", rejectionLogMiddleware);
 // Registered ahead of the key status limiter so its 429s are logged too.
-app.use("/v1/*", apiAccessLogMiddleware);
+app.use("*", apiAccessLogMiddleware);
 app.use("*", keyStatusRateLimitMiddleware);
 
 // Per-organization, per-path rate limiting plus the per-org in-flight

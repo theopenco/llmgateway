@@ -148,6 +148,7 @@ export const apiAccessLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 	next,
 ) => {
 	if (
+		!c.req.path.startsWith("/v1/") ||
 		process.env.GATEWAY_API_ACCESS_LOG === "false" ||
 		(isInternalApiOrigin(c) && !isDetachedInternalRequest(c))
 	) {
