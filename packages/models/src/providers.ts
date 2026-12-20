@@ -1642,6 +1642,7 @@ export const providers: ProviderDefinition[] = [
 			required: {
 				apiKey: "LLM_BYTEDANCE_API_KEY",
 			},
+			optional: { baseUrl: "LLM_BYTEDANCE_BASE_URL" },
 		},
 		cancellation: true,
 		color: "#FF4757",
