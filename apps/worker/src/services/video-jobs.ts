@@ -2384,6 +2384,9 @@ async function fetchBytedanceStatus(
 		...body,
 		status: rawStatus,
 		resolution: data.resolution,
+		// A wrapped `data.duration` must win over the requested-duration
+		// default, which a `seconds: -1` job cannot supply.
+		duration: data.duration,
 		progress:
 			rawStatus === "succeeded" || rawStatus === "completed"
 				? 100

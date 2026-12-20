@@ -669,7 +669,7 @@ const createVideoRequestSchema = z
 			.optional()
 			.openapi({
 				description:
-					"Output duration in seconds. Required unless draft_id is set or the model is Kling 4.5 Preview (default 10). -1 lets the model pick the length (it follows the source video on edits); only ByteDance Seedance 2.5 and 2.6 accept it, and credits are reserved for the model's maximum duration.",
+					"Output duration in seconds. Required unless draft_id is set or the model is Kling 4.5 Preview (default 10). -1 lets the model pick the length; only ByteDance Seedance 2.5 and 2.6 accept it, and credits are reserved for the model's maximum duration.",
 				example: 8,
 			}),
 		draft: z.boolean().optional().openapi({

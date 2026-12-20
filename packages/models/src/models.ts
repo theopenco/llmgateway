@@ -1126,8 +1126,8 @@ export interface ProviderModelMapping {
 	 */
 	supportsVideoDraft?: boolean;
 	/**
-	 * `seconds: -1` lets the provider pick the output length (it follows the
-	 * input on edits). Credits are reserved for the model's maximum duration
+	 * `seconds: -1` lets the provider pick the output length. Credits are
+	 * reserved for the model's maximum duration
 	 * and billing uses the provider's reported usage.
 	 */
 	supportsVideoAutoDuration?: boolean;

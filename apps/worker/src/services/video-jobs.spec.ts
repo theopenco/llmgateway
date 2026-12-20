@@ -176,6 +176,23 @@ describe("video job token billing", () => {
 		expect(logs).toHaveLength(1);
 		expect(logs[0].params).toEqual({ safety_identifier: "video-end-user" });
 	});
+
+	test("keeps a wrapped task duration for a seconds -1 job", async () => {
+		await createJob({ duration: -1 });
+		respond({
+			data: {
+				status: "succeeded",
+				resolution: "720p",
+				duration: 4,
+				usage: { completion_tokens: 87300 },
+			},
+		});
+		const { job } = await pollAndRead();
+		expect(job?.status).toBe("completed");
+		expect(
+			(job?.upstreamStatusResponse as Record<string, unknown> | null)?.duration,
+		).toBe(4);
+	});
 });
 
 describe("video job polling credential", () => {
