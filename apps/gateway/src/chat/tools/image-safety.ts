@@ -59,8 +59,8 @@ const imageVerdictSchema = z.object({
 				: null,
 		),
 	matchType: z.string().nullish(),
-	// A match from a list vetted as CSAM. Pods without the field send none,
-	// which reads as unconfirmed: review without auto-suspension.
+	// The service confirms the match as CSAM. A service without the field sends
+	// none, which reads as unconfirmed: review without auto-suspension.
 	confirmedCsam: z.boolean().default(false),
 	signals: z
 		.array(
@@ -510,9 +510,9 @@ export function startImageSafetyScan(options: {
 export type SafetyMediaKind = "image" | "video";
 
 /**
- * `*_csam_match`: a match the service confirms as CSAM (a vetted list).
- * `*_hash_match`: any other match (unvetted or exploitative lists): block and
- * review, never auto-suspend. `*_csam_classifier`: a classifier suspicion.
+ * `*_csam_match`: a match the service confirms as CSAM.
+ * `*_unconfirmed_match`: any other match: block and review, never
+ * auto-suspend. `*_csam_classifier`: a classifier suspicion.
  */
 export function findingTrigger(
 	result: ImageSafetyOutcome,
@@ -522,7 +522,9 @@ export function findingTrigger(
 	if (matches.some((image) => image.confirmedCsam)) {
 		return `${kind}_csam_match`;
 	}
-	return matches.length > 0 ? `${kind}_hash_match` : `${kind}_csam_classifier`;
+	return matches.length > 0
+		? `${kind}_unconfirmed_match`
+		: `${kind}_csam_classifier`;
 }
 
 export function findingScore(result: ImageSafetyOutcome): number {
@@ -675,12 +677,12 @@ export async function openImageSafetyCase(
 	const { context, origin } = options;
 	// Suspension before review follows the existing pattern rules (young,
 	// low-spend organization, repeated hits), and only for a confirmed CSAM
-	// match or a classifier hit. Other list matches and video findings only
+	// match or a classifier hit. Unconfirmed matches and video findings only
 	// open a case.
 	const trigger = findingTrigger(result, kind);
 	const autoSuspend =
 		kind === "image" &&
-		trigger !== "image_hash_match" &&
+		trigger !== "image_unconfirmed_match" &&
 		(await isAutoSuspendEligible(context.organizationId, review))
 			? review
 			: false;

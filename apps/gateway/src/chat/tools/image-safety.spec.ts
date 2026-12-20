@@ -241,7 +241,7 @@ describe("startImageSafetyScan", () => {
 		expect(kept.images[0]?.data).toBe(IMAGE_BYTES.toString("base64"));
 	});
 
-	test("a match the service does not confirm opens a hash-match case", async () => {
+	test("a match the service does not confirm opens an unconfirmed-match case", async () => {
 		// Older pods send no confirmedCsam: that reads as unconfirmed.
 		mockService(() => verdict("block", { verdict: "match", category: "csam" }));
 		expect((await start(settings())!.outcome).action).toBe("blocked");
@@ -249,7 +249,10 @@ describe("startImageSafetyScan", () => {
 		const hits = await db.query.childSafetyReviewHit.findMany({
 			where: { caseId: { eq: cases[0]!.id } },
 		});
-		expect(hits[0]).toMatchObject({ trigger: "image_hash_match", score: 1 });
+		expect(hits[0]).toMatchObject({
+			trigger: "image_unconfirmed_match",
+			score: 1,
+		});
 	});
 
 	test("keeps no image unless image keeping is on", async () => {
@@ -600,8 +603,8 @@ describe("redactImages", () => {
 	});
 });
 
-// Only a match the service confirms as CSAM (a vetted list) may lead to
-// auto-suspension; unvetted and exploitative list matches only open a case.
+// Only a match the service confirms as CSAM may lead to auto-suspension;
+// other matches only open a case.
 describe("image safety case severity", () => {
 	const SUSPEND_ORG = "image-safety-suspend-org";
 	const review = {
@@ -683,9 +686,12 @@ describe("image safety case severity", () => {
 		expect(reviewCase).toMatchObject({ autoSuspended: true, hitCount: 2 });
 	});
 
-	test("an unconfirmed list match opens a case but never auto-suspends", async () => {
+	test("an unconfirmed match opens a case but never auto-suspends", async () => {
 		const { reviewCase, triggers } = await hitTwice(false);
-		expect(triggers).toEqual(["image_hash_match", "image_hash_match"]);
+		expect(triggers).toEqual([
+			"image_unconfirmed_match",
+			"image_unconfirmed_match",
+		]);
 		expect(reviewCase).toMatchObject({ autoSuspended: false, hitCount: 2 });
 	});
 });
