@@ -17,7 +17,11 @@ export type AspectRatio =
 	| "1:4"
 	| "4:1"
 	| "1:8"
-	| "8:1";
+	| "8:1"
+	| "2:1"
+	| "1:2"
+	| "7:5"
+	| "5:7";
 
 // Common gpt-image-2 sizes shown as presets in the playground. OpenAI also
 // accepts arbitrary WxH sizes (both sides divisible by 16, max edge 3840).
@@ -97,6 +101,25 @@ const MINIMAX_H3_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
 	"2:3",
 	"5:4",
 	"4:5",
+	"21:9",
+];
+
+// FLUX 3.1 Image takes these ratios with a 1K/2K/4K resolution tier.
+const FLUX_31_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
+	"auto",
+	"1:1",
+	"16:9",
+	"9:16",
+	"4:3",
+	"3:4",
+	"3:2",
+	"2:3",
+	"5:4",
+	"4:5",
+	"7:5",
+	"5:7",
+	"2:1",
+	"1:2",
 	"21:9",
 ];
 
@@ -215,7 +238,9 @@ export function getModelImageConfig(model: string) {
 		"minimax-h3-image",
 	)
 		? MINIMAX_H3_IMAGE_ASPECT_RATIOS
-		: undefined;
+		: lower.includes("flux-3.1-image")
+			? FLUX_31_IMAGE_ASPECT_RATIOS
+			: undefined;
 
 	return {
 		usesPixelDimensions,
