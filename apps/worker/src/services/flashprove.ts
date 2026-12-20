@@ -272,13 +272,17 @@ export async function checkBatch(
 	let firstReply = 0;
 	for (const prompt of prompts) {
 		await options.stillActive?.();
-		if (Date.now() >= options.sendBefore) {
+		const remaining = options.sendBefore - Date.now();
+		if (remaining <= 0) {
 			throw new Error("Probe window closed");
 		}
 		const seed = randomBytes(32).toString("hex");
 		const response = await infer(baseUrl + "/completions", {
 			method: "POST",
-			signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+			signal: AbortSignal.any([
+				signal,
+				AbortSignal.timeout(Math.min(30000, remaining)),
+			]),
 			headers: {
 				authorization: "Bearer " + token,
 				"content-type": "application/json",

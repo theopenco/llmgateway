@@ -266,13 +266,44 @@ describe("signed exact Airside inference", () => {
 			);
 			expect((await probe()).ok).toBe(false);
 			expect(await count()).toBe(2);
-			headers["x-llmgateway-proof-index"] = "2";
+			const transaction = db.transaction.bind(db);
+			const retryProof = async (index: number) => {
+				headers["x-llmgateway-proof-index"] = String(index);
+				const start = vi.fn(async () => Response.json({}));
+				const sent = await dispatchProofAttempt(
+					{
+						runId: payload.runId,
+						target: { ...payload.target },
+						headers,
+						proofMappingId: mapping.id,
+					},
+					new AbortController().signal,
+					start,
+				);
+				expect(start).toHaveBeenCalledTimes(1);
+				expect(sent?.recorded).toBe(true);
+				expect(await count()).toBe(index + 1);
+			};
+			vi.spyOn(db, "transaction").mockImplementationOnce(
+				async (fn) =>
+					await transaction(async (tx) => {
+						await fn(tx);
+						throw new Error("fixture rollback after dispatch");
+					}),
+			);
+			await retryProof(2);
+			vi.spyOn(db, "transaction").mockImplementationOnce(async (fn) => {
+				await transaction(fn);
+				throw new Error("fixture lost commit acknowledgement");
+			});
+			await retryProof(3);
+			headers["x-llmgateway-proof-index"] = "4";
 			await db
 				.update(tables.providerDraftModel)
 				.set({ pausedAt: new Date() })
 				.where(eq(tables.providerDraftModel.id, draft.id));
 			expect((await probe()).status).toBe(409);
-			expect(await count()).toBe(2);
+			expect(await count()).toBe(4);
 			expect(upstream).toHaveLength(3);
 		} finally {
 			await db

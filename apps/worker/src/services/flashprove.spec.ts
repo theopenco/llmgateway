@@ -137,6 +137,7 @@ describe("FlashProve client", () => {
 		vi.useFakeTimers();
 		const midnight = Date.UTC(2026, 1, 1);
 		vi.setSystemTime(midnight - 10);
+		const timeout = vi.spyOn(AbortSignal, "timeout");
 		const infer = vi.fn(async () => {
 			vi.setSystemTime(midnight);
 			return reply();
@@ -145,6 +146,8 @@ describe("FlashProve client", () => {
 			checkBatch({ ...options, infer, sendBefore: midnight }),
 		).rejects.toThrow("window");
 		expect(infer).toHaveBeenCalledTimes(1);
+		expect(timeout).toHaveBeenCalledWith(10);
+		timeout.mockRestore();
 		expect(fetchSafeUserUrl).not.toHaveBeenCalled();
 	});
 	it("never follows an arbitrary handle or combines proof groups", async () => {

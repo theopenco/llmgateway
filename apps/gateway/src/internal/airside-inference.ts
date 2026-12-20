@@ -73,6 +73,7 @@ import {
 	tables,
 	gte,
 	lt,
+	sql,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
@@ -399,7 +400,7 @@ export async function dispatchProofAttempt(
 	>,
 	signal: AbortSignal,
 	start: () => Promise<Response>,
-): Promise<Response | null> {
+): Promise<{ response: Response; recorded: boolean } | null> {
 	const rawIndex = headers["x-llmgateway-proof-index"];
 	const index = Number(rawIndex);
 	const { startsAt, endsAt, size } = airsideProofWindow(Date.now());
@@ -419,6 +420,7 @@ export async function dispatchProofAttempt(
 	} = tables;
 	const closed = new Error("Probe window closed");
 	let pending: Promise<Response> | undefined;
+	let recorded = true;
 	try {
 		await db.transaction(async (tx) => {
 			const [claim] = await tx
@@ -476,13 +478,25 @@ export async function dispatchProofAttempt(
 		if (!pending) {
 			throw error;
 		}
-		logger.error(
-			"Airside probe count commit failed after dispatch",
-			error instanceof Error ? error : new Error("Database failure"),
-			{ runId, index },
-		);
+		try {
+			const [entry] = await db
+				.update(proof)
+				.set({ probeCount: sql`greatest(${proof.probeCount}, ${index + 1})` })
+				.where(eq(proof.id, runId))
+				.returning({ id: proof.id });
+			recorded = !!entry;
+		} catch (recoveryError) {
+			recorded = false;
+			logger.error(
+				"Airside probe count recovery failed",
+				recoveryError instanceof Error
+					? recoveryError
+					: new Error("Database failure"),
+				{ runId, index },
+			);
+		}
 	}
-	return await (pending ?? null);
+	return pending ? { response: await pending, recorded } : null;
 }
 async function handleAirsideInference(c: Context<ServerTypes>) {
 	const startedAt = Date.now();
@@ -649,9 +663,16 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		source: AIRSIDE_INFERENCE_LOG_SOURCE,
 	};
 	const controller = new AbortController();
+	const deadline = payload.proofMappingId
+		? airsideProofWindow(startedAt).endsAt
+		: undefined;
+	const timeout =
+		deadline === undefined
+			? UPSTREAM_TIMEOUT_MS
+			: Math.max(0, Math.min(UPSTREAM_TIMEOUT_MS, deadline - Date.now()));
 	const signal = AbortSignal.any([
 		c.req.raw.signal,
-		AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+		AbortSignal.timeout(timeout),
 		controller.signal,
 	]);
 	const usageProvider = getProviderApiTransport(
@@ -666,6 +687,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	let completed = false;
 	const nativeInput = nativeInputAccounting(payload.body);
 	let isProbe = false;
+	let probeRecorded = false;
 	let failed = false;
 	// The provider's own error, redacted, so the log shows why a probe failed.
 	let upstreamError: string | null = null;
@@ -850,7 +872,8 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					{ status: 409 },
 				);
 			}
-			response = result;
+			response = result.response;
+			probeRecorded = result.recorded;
 		} else {
 			response = await send();
 		}
@@ -920,7 +943,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		}
 		await recordResult();
 		const proof =
-			response.ok && !failed && isProbe
+			response.ok && !failed && isProbe && probeRecorded
 				? Array.from(response.headers).find(
 						([name, id]) =>
 							/^x-[a-z0-9-]+-proof-id$/.test(name) &&
