@@ -59,9 +59,20 @@ import {
 	extractAssistantText,
 	billedServerToolUseCount,
 	isEuResidentUpstreamRequest,
+	airsideProofWindow,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { db, shortid, and, eq, gt, isNull, or, tables } from "@llmgateway/db";
+import {
+	db,
+	shortid,
+	and,
+	eq,
+	gt,
+	isNull,
+	or,
+	tables,
+	sql,
+} from "@llmgateway/db";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
 	estimateTokensFromText,
@@ -161,12 +172,20 @@ function safeCount(value: unknown): number | null {
 		? value
 		: null;
 }
+function tokenCount(value: unknown) {
+	return Array.isArray(value) &&
+		value.length > 0 &&
+		value.every((id) => safeCount(id) !== null && id <= 0xffffffff)
+		? value.length
+		: null;
+}
 
 /** Native bodies stay unchanged; only accounting reads the response frames. */
 export function airsideInferenceUsage(
 	text: string,
 	provider: Provider,
 	contentType: string,
+	probePromptTokens: number | null = null,
 ) {
 	let input: number | null = null;
 	let output: number | null = null;
@@ -205,6 +224,7 @@ export function airsideInferenceUsage(
 			object.type === "response.failed" ||
 			parseTrailingUpstreamError(frame) !== null;
 		const usage = extractTokenUsage(object, provider);
+
 		const parts = completionTextParts(
 			object,
 			provider,
@@ -224,6 +244,12 @@ export function airsideInferenceUsage(
 			safeCount(usage.completionTokens) ??
 			safeCount(nativeUsage.output_tokens) ??
 			output;
+		if (probePromptTokens !== null && !providerError) {
+			input ??= probePromptTokens;
+			if (Array.isArray(object.choices) && object.choices.length === 1) {
+				output ??= tokenCount(objectRecord(object.choices[0]).token_ids);
+			}
+		}
 		cached = safeCount(usage.cachedTokens) ?? cached;
 		const details = objectRecord(
 			nativeUsage.prompt_tokens_details ?? nativeUsage.input_tokens_details,
@@ -360,6 +386,7 @@ export const airsideInference = new OpenAPIHono<ServerTypes>();
 async function activeProofTarget({
 	proofMappingId,
 	runId,
+	headers,
 	target,
 }: z.infer<typeof payloadSchema>) {
 	if (!proofMappingId) {
@@ -371,7 +398,7 @@ async function activeProofTarget({
 		modelProviderMapping: mapping,
 	} = tables;
 	const [live] = await db
-		.select({ id: listing.id })
+		.select({ createdAt: proof.createdAt, probeCount: proof.probeCount })
 		.from(proof)
 		.innerJoin(listing, eq(proof.draftModelId, listing.id))
 		.innerJoin(
@@ -401,7 +428,19 @@ async function activeProofTarget({
 				),
 			),
 		);
-	return !!live;
+	if (!live) {
+		return false;
+	}
+	const { startsAt, endsAt, size } = airsideProofWindow(
+		live.createdAt.getTime(),
+	);
+	const at = Date.now();
+	return (
+		at >= startsAt &&
+		at < endsAt &&
+		live.probeCount < size &&
+		headers["x-llmgateway-proof-index"] === String(live.probeCount)
+	);
 }
 async function handleAirsideInference(c: Context<ServerTypes>) {
 	const startedAt = Date.now();
@@ -584,6 +623,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	let attempted = false;
 	let completed = false;
 	const nativeInput = nativeInputAccounting(payload.body);
+	let isProbe = false;
 	let failed = false;
 	// The provider's own error, redacted, so the log shows why a probe failed.
 	let upstreamError: string | null = null;
@@ -708,6 +748,13 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			},
 			{ retentionLevel: keepOutput ? "retain" : retentionLevel },
 		);
+		if (isProbe && attempted) {
+			const proof = tables.providerInferenceProof;
+			await db
+				.update(proof)
+				.set({ probeCount: sql`${proof.probeCount} + 1` })
+				.where(eq(proof.id, payload.runId));
+		}
 	}
 	let response: Response;
 	let streaming = false;
@@ -719,8 +766,10 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		);
 		signal.throwIfAborted();
 		const headers = new Headers(payload.headers);
-		if (headers.get("x-llmgateway-prove") === "1") {
+		isProbe = headers.get("x-llmgateway-prove") === "1";
+		if (isProbe || payload.proofMappingId) {
 			if (
+				!isProbe ||
 				!/^[a-f0-9]{64}$/.test(headers.get("x-llmgateway-proof-seed") ?? "") ||
 				!(await activeProofTarget(payload))
 			) {
@@ -797,7 +846,12 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				payload.endpoint,
 				payload.headers,
 			);
-			usage = airsideInferenceUsage(text, usageProvider, contentType);
+			usage = airsideInferenceUsage(
+				text,
+				usageProvider,
+				contentType,
+				isProbe && response.ok ? nativeInput.promptTokens : null,
+			);
 			failed ||= usage.providerError;
 			if (!response.ok || usage.providerError) {
 				noteUpstreamError(text);
@@ -818,7 +872,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		}
 		await recordResult();
 		const proof =
-			response.ok && !failed && payload.headers["x-llmgateway-prove"] === "1"
+			response.ok && !failed && isProbe
 				? Array.from(response.headers).find(
 						([name, id]) =>
 							/^x-[a-z0-9-]+-proof-id$/.test(name) &&
@@ -1214,5 +1268,9 @@ function nativeInputAccounting(body: string) {
 			pending.push(child);
 		}
 	}
-	return { imageCount, explicitCacheUsed };
+	return {
+		imageCount,
+		explicitCacheUsed,
+		promptTokens: tokenCount(root.prompt),
+	};
 }

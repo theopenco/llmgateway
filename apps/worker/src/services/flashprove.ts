@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 
 import { z } from "zod";
 
@@ -11,14 +12,77 @@ import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
 import type { tables } from "@llmgateway/db";
 
+export const tokenId = z.int().nonnegative().max(0xffffffff);
+
 type Proof = typeof tables.providerInferenceProof.$inferSelect;
 type Verdict = Pick<Proof, "status" | "verdict">;
 export type ProofResult = Pick<Proof, "status" | "proofLatencyMs"> &
 	Partial<Pick<Proof, "verdict">>;
 const MAX_OUTPUT = 128;
+
+const ROOM = "to2K";
+export const probePrompt = z
+	.array(tokenId)
+	.min(1024)
+	.max(2000 - MAX_OUTPUT);
+const containerOptions = [
+	"run",
+	"--rm",
+	"--pull=never",
+	"--network=none",
+	"--read-only",
+	"--cap-drop=ALL",
+	"--security-opt=no-new-privileges",
+	"--user=65534:65534",
+	"--pids-limit=256",
+	"--cpus=4",
+	"--memory=8g",
+];
+function dockerEnv() {
+	return {
+		PATH: process.env.PATH,
+		HOME: process.env.HOME,
+		DOCKER_HOST: process.env.DOCKER_HOST,
+	};
+}
+
+export function probeRoom(facts: unknown, lengths: number[]) {
+	const { rooms } = z
+		.object({ rooms: z.record(z.string(), z.int().positive()) })
+		.parse(facts);
+	if (
+		lengths.some((length) => length <= 1024) &&
+		lengths.some((length) => length > 1024)
+	) {
+		throw new Error("Do not mix FlashProve prompt scoring bands");
+	}
+	const keys = Object.entries(rooms).sort(([, a], [, b]) => a - b);
+	for (const length of lengths) {
+		const booked = keys.find(([, most]) => length + MAX_OUTPUT <= most);
+		if (booked?.[0] !== ROOM) {
+			throw new Error("Prompt and reply budget must book the to2K length key");
+		}
+	}
+	return ROOM;
+}
+
+export async function checkVerifierRoom(
+	image: string,
+	prompts: number[][],
+	signal: AbortSignal,
+) {
+	const { stdout } = await promisify(execFile)(
+		"docker",
+		[...containerOptions, "--entrypoint=/bin/cat", image, "/opt/vk/facts"],
+		{ env: dockerEnv(), signal, timeout: 30000, encoding: "utf8" },
+	);
+	probeRoom(
+		JSON.parse(stdout),
+		prompts.map((prompt) => prompt.length),
+	);
+}
 const HOUR = 60 * 60 * 1000;
 const MAX_BUNDLE_BYTES = 48 * 1024 * 1024;
-export const tokenId = z.int().nonnegative().max(0xffffffff);
 const completion = z.object({
 	choices: z.tuple([
 		z.object({ token_ids: z.array(tokenId).min(1).max(MAX_OUTPUT) }),
@@ -40,6 +104,7 @@ interface Batch {
 	prompts: number[][];
 	infer: typeof fetch;
 	signal: AbortSignal;
+	sendBefore: number;
 	stillActive?: () => Promise<void>;
 }
 
@@ -80,17 +145,7 @@ async function runVerifier(
 		execFile(
 			"docker",
 			[
-				"run",
-				"--rm",
-				"--pull=never",
-				"--network=none",
-				"--read-only",
-				"--cap-drop=ALL",
-				"--security-opt=no-new-privileges",
-				"--user=65534:65534",
-				"--pids-limit=256",
-				"--cpus=4",
-				"--memory=8g",
+				...containerOptions,
 				"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=3g,uid=65534,gid=65534,mode=0700",
 				"--env=HOME=/tmp",
 				"--workdir=/tmp",
@@ -106,11 +161,7 @@ async function runVerifier(
 			],
 			{
 				cwd: work,
-				env: {
-					PATH: process.env.PATH,
-					HOME: process.env.HOME,
-					DOCKER_HOST: process.env.DOCKER_HOST,
-				},
+				env: dockerEnv(),
 				timeout: 300000,
 				signal,
 				maxBuffer: 1024 * 1024,
@@ -190,6 +241,7 @@ async function fetchBatch(options: Batch, id: string, deadline: number) {
 					model_id: z.literal(options.externalId),
 					commitment_hash: z.literal(options.pins.model),
 					flashprove_version: z.literal("0.20.0"),
+					room: z.literal(ROOM).optional(),
 					proof: binary,
 					receipts: binary,
 					layout: binary.optional(),
@@ -219,6 +271,10 @@ export async function checkBatch(
 	let proofId: string | undefined;
 	let firstReply = 0;
 	for (const prompt of prompts) {
+		await options.stillActive?.();
+		if (Date.now() >= options.sendBefore) {
+			throw new Error("Probe window closed");
+		}
 		const seed = randomBytes(32).toString("hex");
 		const response = await infer(baseUrl + "/completions", {
 			method: "POST",
@@ -228,6 +284,7 @@ export async function checkBatch(
 				"content-type": "application/json",
 				"x-llmgateway-prove": "1",
 				"x-llmgateway-proof-seed": seed,
+				"x-llmgateway-proof-room": ROOM,
 				"x-llmgateway-proof-batch": batchId,
 				"x-llmgateway-proof-index": String(requests.length),
 				"x-llmgateway-proof-count": String(prompts.length),
@@ -284,6 +341,7 @@ export async function checkBatch(
 	const work = join(root, "input");
 	try {
 		await mkdir(join(work, "batch"), { recursive: true });
+		await writeFile(join(work, "batch", "room"), ROOM + "\n");
 		await writeFile(join(work, "pins"), JSON.stringify(options.pins));
 		await writeFile(join(work, "requests"), requests.join("\n") + "\n");
 		for (const name of ["proof", "receipts", "layout"] as const) {

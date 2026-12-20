@@ -10,6 +10,7 @@ import {
 	createAirsideGatewayFetch,
 	providerVerificationCredentialFingerprint,
 	readProviderKey,
+	airsideProofWindow,
 } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -18,12 +19,16 @@ import {
 	claimVerificationProviderKey,
 	liveVerificationMapping,
 } from "./daily-model-verifications.js";
-import { checkBatch, tokenId } from "./flashprove.js";
+import {
+	checkBatch,
+	tokenId,
+	checkVerifierRoom,
+	probePrompt,
+} from "./flashprove.js";
 
 import type { ProofResult } from "./flashprove.js";
 
 const DAY = 86400000;
-const SLOTS = 16;
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const pilot = z.object({
 	start: z.iso.date(),
@@ -42,8 +47,7 @@ export function pilotSlot(start: string, now: Date) {
 	if (elapsed < 0 || elapsed >= 30 * DAY) {
 		return null;
 	}
-	const slot = Math.floor(elapsed / (DAY / SLOTS)) % SLOTS;
-	return { slot, size: slot % 4 === 0 ? 32 : 31 };
+	return airsideProofWindow(now.getTime());
 }
 
 async function activeDeployment(config: Pilot) {
@@ -112,7 +116,7 @@ export async function runInferencePilot(config: Pilot, now: Date, run: Run) {
 			createdAt: now,
 			commitment: config.commitment,
 			checkpoint: config.checkpoint,
-			probeCount: window.size,
+			probeCount: 0,
 		})
 		.onConflictDoNothing()
 		.returning({ id: table.id });
@@ -158,64 +162,62 @@ export async function scheduleInferencePilot(directory: string) {
 	}
 	const root = config.baseUrl.replace(/\/$/, "");
 	const baseUrl = root.endsWith("/v1") ? root : root + "/v1";
-	await runInferencePilot(
-		config,
-		new Date(),
-		async (id, size, slot, deployment) => {
-			const pins = z
-				.strictObject({
-					vouched: z.string().min(1).max(79),
-					model: z.literal(config.commitment),
-					vk: digest,
-					text: digest,
-					safeguards: digest,
-				})
-				.parse(JSON.parse(await readFile(join(dir, "pins"), "utf8")));
-			const { prompts, stops } = z
-				.object({
-					prompts: z.array(z.array(tokenId).min(1024).max(1872)).length(size),
-					stops: z.array(tokenId).min(1),
-				})
-				.parse(
-					JSON.parse(
-						await readFile(join(dir, "prompts", slot + ".json"), "utf8"),
-					),
-				);
-			if (new Set(prompts.map((p) => p.join(","))).size !== size) {
-				throw new Error("Duplicate probe prompt");
+	const now = new Date();
+	const { endsAt } = airsideProofWindow(now.getTime());
+	await runInferencePilot(config, now, async (id, size, slot, deployment) => {
+		const pins = z
+			.strictObject({
+				vouched: z.string().min(1).max(79),
+				model: z.literal(config.commitment),
+				vk: digest,
+				text: digest,
+				safeguards: digest,
+			})
+			.parse(JSON.parse(await readFile(join(dir, "pins"), "utf8")));
+		const { prompts, stops } = z
+			.object({
+				prompts: z.array(probePrompt).length(size),
+				stops: z.array(tokenId).min(1),
+			})
+			.parse(
+				JSON.parse(
+					await readFile(join(dir, "prompts", slot + ".json"), "utf8"),
+				),
+			);
+		if (new Set(prompts.map((p) => p.join(","))).size !== size) {
+			throw new Error("Duplicate probe prompt");
+		}
+		const signal = getStopSignal();
+		await checkVerifierRoom(config.verifierImage, prompts, signal);
+		const { key, pricing, target } = deployment;
+		const gateway = createAirsideGatewayFetch({
+			runId: id,
+			providerKeyId: key.id,
+			proofMappingId: config.mappingId,
+			pricing,
+			target,
+		});
+		const stillActive = async () => {
+			const current = await activeDeployment(config);
+			if (
+				current?.draftModelId !== deployment.draftModelId ||
+				current.fingerprint !== deployment.fingerprint
+			) {
+				throw new Error("Deployment changed");
 			}
-			const { key, pricing, target } = deployment;
-			const gateway = createAirsideGatewayFetch({
-				runId: id,
-				providerKeyId: key.id,
-				proofMappingId: config.mappingId,
-				pricing,
-				target,
-			});
-			const stillActive = async () => {
-				const current = await activeDeployment(config);
-				if (
-					current?.draftModelId !== deployment.draftModelId ||
-					current.fingerprint !== deployment.fingerprint
-				) {
-					throw new Error("Deployment changed");
-				}
-			};
-			return await checkBatch({
-				verifierImage: config.verifierImage,
-				prompts,
-				stops,
-				baseUrl,
-				token: readProviderKey(key),
-				externalId: config.externalId,
-				pins,
-				signal: getStopSignal(),
-				infer: async (input, init) => {
-					await stillActive();
-					return await gateway(input, init);
-				},
-				stillActive,
-			});
-		},
-	);
+		};
+		return await checkBatch({
+			verifierImage: config.verifierImage,
+			sendBefore: endsAt,
+			prompts,
+			stops,
+			baseUrl,
+			token: readProviderKey(key),
+			externalId: config.externalId,
+			pins,
+			signal,
+			infer: gateway,
+			stillActive,
+		});
+	});
 }

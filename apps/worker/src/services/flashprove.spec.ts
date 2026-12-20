@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fetchSafeUserUrl } from "@llmgateway/shared/url-safety-node";
 
-import { checkBatch, verifierStatus } from "./flashprove.js";
+import { checkBatch, verifierStatus, probeRoom } from "./flashprove.js";
 
 vi.mock("@llmgateway/shared/url-safety-node", () => ({
 	fetchSafeUserUrl: vi.fn(),
@@ -29,6 +29,7 @@ const options = {
 	token: "fixture",
 	prompts,
 	stops: [2],
+	sendBefore: Number.MAX_SAFE_INTEGER,
 	signal: new AbortController().signal,
 };
 const bundle = {
@@ -50,12 +51,25 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 describe("FlashProve client", () => {
+	it("books the whole prompt and generation limit against the pinned length keys", () => {
+		const facts = { rooms: { to1K: 1024, to2K: 2048, to4K: 4096, to8K: 8191 } };
+		expect(probeRoom(facts, [1024, 1024])).toBe("to2K");
+		expect(probeRoom(facts, [1025, 1872])).toBe("to2K");
+		expect(() => probeRoom(facts, [1024, 1025])).toThrow("scoring bands");
+		expect(() => probeRoom({ most: 1024 }, [1024])).toThrow();
+		expect(() =>
+			probeRoom({ rooms: { to1K: 1024, to2K: 1999 } }, [1872]),
+		).toThrow();
+		expect(() => probeRoom(facts, [800, 1200])).toThrow();
+	});
+
 	it("uses gateway-observed token IDs and unique gateway seeds, never the carrier's account of a request", async () => {
 		const seeds = new Set<string>();
 		const infer = vi.fn<typeof fetch>(async (input, init) => {
 			expect(input).toBe("https://carrier.example/v1/completions");
 			const headers = new Headers(init?.headers);
 			expect(headers.get("x-llmgateway-prove")).toBe("1");
+			expect(headers.get("x-llmgateway-proof-room")).toBe("to2K");
 			const seed = headers.get("x-llmgateway-proof-seed")!;
 			expect(seed).toMatch(/^[a-f0-9]{64}$/);
 			seeds.add(seed);
@@ -92,6 +106,9 @@ describe("FlashProve client", () => {
 					stops: [2],
 				});
 				expect(await readFile(join(work, "batch/proof"), "utf8")).toBe("proof");
+				expect((await readFile(join(work, "batch/room"), "utf8")).trim()).toBe(
+					"to2K",
+				);
 				return { status: "rejected", verdict: "NO: test" };
 			},
 		);
@@ -102,6 +119,20 @@ describe("FlashProve client", () => {
 		expect(seeds.size).toBe(31);
 		expect(result.status).toBe("rejected");
 		await expect(readFile(join(workspace, "requests"))).rejects.toThrow();
+	});
+	it("stops before the next paid probe when the last UTC slot expires", async () => {
+		vi.useFakeTimers();
+		const midnight = Date.UTC(2026, 1, 1);
+		vi.setSystemTime(midnight - 10);
+		const infer = vi.fn(async () => {
+			vi.setSystemTime(midnight);
+			return reply();
+		});
+		await expect(
+			checkBatch({ ...options, infer, sendBefore: midnight }),
+		).rejects.toThrow("window");
+		expect(infer).toHaveBeenCalledTimes(1);
+		expect(fetchSafeUserUrl).not.toHaveBeenCalled();
 	});
 	it("never follows an arbitrary handle or combines proof groups", async () => {
 		for (const id of ["../wrong", "second"]) {

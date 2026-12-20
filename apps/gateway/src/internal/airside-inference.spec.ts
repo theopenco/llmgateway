@@ -132,8 +132,7 @@ describe("signed exact Airside inference", () => {
 		const upstream = installUpstream(() =>
 			Response.json(
 				{
-					choices: [{ text: "fixture" }],
-					usage: { prompt_tokens: 1200, completion_tokens: 10 },
+					choices: [{ token_ids: [101, 102, 2] }],
 				},
 				{ headers: { "x-fixture-proof-id": "batch_2", "x-private": "secret" } },
 			),
@@ -144,6 +143,7 @@ describe("signed exact Airside inference", () => {
 			...payload.headers,
 			"x-llmgateway-prove": "1",
 			"x-llmgateway-proof-seed": "a".repeat(64),
+			"x-llmgateway-proof-index": "0",
 		};
 		const [company] = await db
 			.insert(tables.providerCompany)
@@ -164,7 +164,7 @@ describe("signed exact Airside inference", () => {
 			draftModelId: draft.id,
 			checkpoint: "fixture",
 			commitment: "a".repeat(64),
-			probeCount: 31,
+			probeCount: 0,
 		});
 		await db
 			.update(tables.providerKey)
@@ -196,7 +196,18 @@ describe("signed exact Airside inference", () => {
 			const probe = () =>
 				request(
 					sealAirsideInference(
-						{ ...payload, headers, proofMappingId: mapping.id },
+						{
+							...payload,
+							headers,
+							proofMappingId: mapping.id,
+							body: JSON.stringify({
+								model: payload.target.externalId,
+								prompt: Array<number>(1200).fill(7),
+								return_token_ids: true,
+								temperature: 0,
+								max_tokens: 128,
+							}),
+						},
 						operatorToken,
 					),
 				);
@@ -206,11 +217,36 @@ describe("signed exact Airside inference", () => {
 			);
 			expect(result.headers.get("x-llmgateway-proof-id")).toBe("batch_2");
 			expect(result.headers.has("x-private")).toBe(false);
+			const log = await waitForLogByRequestId(
+				result.headers.get("x-request-id")!,
+			);
+			expect(log.promptTokens).toBe("1200");
+			expect(log.completionTokens).toBe("3");
+			expect(log.estimatedCost).toBe(false);
+			expect(log.cost).toBeCloseTo(0.002206, 8);
+			const proof = tables.providerInferenceProof;
+			const where = eq(proof.id, payload.runId);
+			const count = async () =>
+				(
+					await db.query.providerInferenceProof.findFirst({
+						where: { id: payload.runId },
+					})
+				)?.probeCount;
+			expect(await count()).toBe(1);
+			expect((await probe()).status).toBe(409);
+			headers["x-llmgateway-proof-index"] = "1";
+			await db
+				.update(proof)
+				.set({ createdAt: new Date(Date.now() - 86400000) })
+				.where(where);
+			expect((await probe()).status).toBe(409);
+			await db.update(proof).set({ createdAt: new Date() }).where(where);
 			await db
 				.update(tables.providerDraftModel)
 				.set({ pausedAt: new Date() })
 				.where(eq(tables.providerDraftModel.id, draft.id));
 			expect((await probe()).status).toBe(409);
+			expect(await count()).toBe(1);
 			expect(upstream).toHaveLength(2);
 		} finally {
 			await db

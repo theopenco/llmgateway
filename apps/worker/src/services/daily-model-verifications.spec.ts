@@ -258,6 +258,7 @@ describe("Airside inference proof window", () => {
 			where: { draftModelId: { eq: draftId! } },
 		});
 		expect(rows.map((row) => row.status)).toEqual(["unavailable"]);
+		expect(rows[0].probeCount).toBe(0);
 		await runInferencePilot(config, new Date(now.getTime() + day), run);
 		expect(run).toHaveBeenCalledTimes(1);
 	});
