@@ -251,7 +251,7 @@ test("a delayed comparison job and the history handoff keep the first playable c
 		expires_at: null,
 		error: null,
 	});
-	const slow = job("handoff-slow", "sora-2");
+	const slow = job("handoff-slow", "veo-3.1-fast-generate-preview");
 	const fast = job("handoff-fast", "muse-video-2.0");
 	await page.route("**/api/video", async (route) => {
 		const request = route.request().postDataJSON() as { model: string };
