@@ -136,6 +136,8 @@ async function sleep<T>(ms: number, value: T): Promise<T> {
 interface HashedImage {
 	index: number;
 	sha256: string | null;
+	/** Exact-copy lookups against hash lists that only carry MD5. */
+	md5: string | null;
 	pdq: string | null;
 	pdqQuality: number | null;
 	mimeType: string | null;
@@ -155,6 +157,7 @@ async function hashImage(
 	const empty = {
 		index: image.index,
 		sha256: null,
+		md5: null,
 		pdq: null,
 		pdqQuality: null,
 		mimeType: null,
@@ -181,6 +184,7 @@ async function hashImage(
 	return {
 		index: image.index,
 		sha256: createHash("sha256").update(loaded.bytes).digest("hex"),
+		md5: createHash("md5").update(loaded.bytes).digest("hex"),
 		pdq: pdq?.hash ?? null,
 		pdqQuality: pdq?.quality ?? null,
 		mimeType: loaded.mimeType ?? null,
