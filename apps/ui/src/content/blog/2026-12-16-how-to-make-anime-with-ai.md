@@ -6,6 +6,11 @@ title: "How to Make Anime With AI: A Fight Scene"
 summary: "Plan an anime fight that climbs from the street to the clouds. Download 18 timed prompts and try one 12-second scene in Video Studio, a coding agent or the LLM Gateway API."
 categories: ["Guides", "Engineering"]
 model: "kling-v4-5-preview"
+image:
+  src: "/blog/how-to-make-anime-with-ai.png"
+  alt: "Two illustrated fighters meet in midair as a ring of vapor expands above the city"
+  width: 1536
+  height: 1024
 faqs:
   - question: "Can Kling 4.5 Preview generate five minutes at once?"
     answer: "No. Each request covers 3 to 45 seconds. This five-minute plan uses 18 sequences. Make them separately, then join the approved takes in an editor."

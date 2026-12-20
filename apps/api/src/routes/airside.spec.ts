@@ -117,6 +117,36 @@ async function claimProvider(
 	};
 }
 
+async function recordInferenceProofs(draftModelId: string) {
+	const time = Date.now();
+	await db.insert(tables.providerInferenceProof).values(
+		(["passed", "inconclusive", "passed", "passed"] as const).map(
+			(status, i) => ({
+				id: crypto.randomUUID(),
+				draftModelId,
+				checkpoint: "fixture@v1",
+				commitment: (i === 2 ? "b" : "a").repeat(64),
+				createdAt: new Date(time - [0, 1000, 2000, 90_000_000][i]),
+				completedAt: new Date(time),
+				status,
+				probeCount: 31,
+				verdict: "only for the operator",
+			}),
+		),
+	);
+
+	return {
+		status: "passed",
+		checkpoint: "fixture@v1",
+		commitment: "a".repeat(64),
+		createdAt: new Date(time).toISOString(),
+		proofLatencyMs: null,
+		passed: 1,
+		total: 2,
+		probeCount: 31,
+	};
+}
+
 // A passed preflight proving anything the model could claim, for tests that
 // edit or relist a listing but aren't about the preflight gate itself.
 async function passPreflight(
@@ -2094,6 +2124,49 @@ describe("airside provider portal", () => {
 		expect(res.status).toBe(403);
 	});
 
+	it("reports proof coverage for one checkpoint without exposing verifier output", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const [draft] = await db
+			.insert(tables.providerDraftModel)
+			.values({
+				providerCompanyId: company.id,
+				providerId: "mistral",
+				modelName: "fixture",
+				externalId: "fixture",
+				status: "active",
+			})
+			.returning();
+		const proof = await recordInferenceProofs(draft.id);
+		const res = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(res.status).toBe(200);
+		const { models } = await res.json();
+		expect(models[0].inferenceProof).toEqual(proof);
+		expect(models[0].inferenceProof).not.toHaveProperty("verdict");
+		await db
+			.update(tables.providerInferenceProof)
+			.set({
+				status: "pending",
+				completedAt: null,
+				createdAt: new Date(Date.now() - 5_000_000),
+			})
+			.where(eq(tables.providerInferenceProof.draftModelId, draft.id));
+		const interrupted = await app.request(
+			`/airside/models?providerCompanyId=${company.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect((await interrupted.json()).models[0].inferenceProof).toMatchObject({
+			status: "unavailable",
+			passed: 0,
+			total: 0,
+		});
+	});
+
 	it("scopes company resources to members", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);
@@ -2428,9 +2501,11 @@ describe("airside provider portal", () => {
 		// approves it.
 		const requestRelist = async () =>
 			await app.request(`/airside/models/${model.id}/relist`, json(cookie));
+		const inferenceProof = await recordInferenceProofs(model.id);
 		const requested = await requestRelist();
 		expect(requested.status).toBe(200);
 		expect((await requested.json()).model).toMatchObject({
+			inferenceProof,
 			status: "delisted",
 			relistRequestedAt: expect.any(String),
 		});
@@ -3448,6 +3523,7 @@ describe("airside provider portal", () => {
 		});
 		expect(Number(published.mappings[0].inputPrice)).toBeCloseTo(2e-6);
 
+		const proof = await recordInferenceProofs(model.id);
 		// Metadata edits on a live listing are filed, not applied.
 		await passPreflight(model.id);
 		const filed = await app.request(
@@ -3455,7 +3531,9 @@ describe("airside provider portal", () => {
 			json(cookie, { contextSize: 128000, tools: false }, "PATCH"),
 		);
 		expect(filed.status).toBe(200);
-		const metadataFiling = (await filed.json()).model.pendingFiling;
+		const { model: edited } = await filed.json();
+		expect(edited.inferenceProof).toEqual(proof);
+		const metadataFiling = edited.pendingFiling;
 		expect(metadataFiling).toMatchObject({
 			kind: "metadata",
 			metadata: { contextSize: 128000, tools: false },
@@ -3571,6 +3649,7 @@ describe("airside provider portal", () => {
 			`/admin/airside/filings/${model.pendingFiling.id}/approve`,
 			json(cookie),
 		);
+		const proof = await recordInferenceProofs(model.id);
 		const mappingStatus = async () =>
 			(
 				await db.query.modelProviderMapping.findMany({
@@ -3584,6 +3663,7 @@ describe("airside provider portal", () => {
 		);
 		expect(paused.status).toBe(200);
 		const pausedModel = (await paused.json()).model;
+		expect(pausedModel.inferenceProof).toEqual(proof);
 		expect(pausedModel.status).toBe("active");
 		expect(pausedModel.pausedAt).toEqual(expect.any(String));
 		expect(pausedModel.currentPricing).not.toBeNull();
@@ -3631,7 +3711,10 @@ describe("airside provider portal", () => {
 			json(cookie),
 		);
 		expect(resumed.status).toBe(200);
-		expect((await resumed.json()).model.pausedAt).toBeNull();
+		expect((await resumed.json()).model).toMatchObject({
+			pausedAt: null,
+			inferenceProof: proof,
+		});
 		expect(await mappingStatus()).toEqual(["active"]);
 		const resumedAgain = await app.request(
 			`/airside/models/${model.id}/resume`,
@@ -3958,9 +4041,11 @@ describe("airside provider portal", () => {
 
 		expect((await dropRegion("mars")).status).toBe(404);
 
+		const proof = await recordInferenceProofs(model.id);
 		const removed = await dropRegion("au");
 		expect(removed.status).toBe(200);
 		const removedModel = (await removed.json()).model;
+		expect(removedModel.inferenceProof).toEqual(proof);
 		expect(removedModel.currentPricing.regionPrices).toEqual([
 			{
 				region: "eu-frankfurt",
