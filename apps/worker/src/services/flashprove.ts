@@ -94,7 +94,7 @@ export async function preflightVerifier(
 		async (work) => await invokeVerifier(image, work, signal, "commitments"),
 	);
 	if (!preflightStatus(code, line)) {
-		throw new Error("FlashProve programs or commitments unavailable");
+		throw new Error("FlashProve verifier inputs unavailable");
 	}
 }
 const HOUR = 60 * 60 * 1000;
@@ -128,7 +128,7 @@ function qualifiedPass(code: number | null, line: string) {
 	return (
 		code === 0 &&
 		/^PASSED \(.*with the proved verifier on all proofs.*\)$/.test(line) &&
-		!/toys allowed|not shown sound|without the proved verifier|the key has no spec/.test(
+		!/toys allowed|not shown sound|without the proved verifier|the key has no spec|digest unread/.test(
 			line,
 		)
 	);
@@ -204,8 +204,12 @@ async function invokeVerifier(
 		"umask 077",
 		"cp /input/pins .",
 		setup,
-		"cp -R /opt/keep batch/keep",
+		"mkdir batch/keep",
+		"cp /opt/keep/weights.proof /opt/keep/weights.names /opt/keep/safeguard.proof /opt/keep/safeguard.names batch/keep/",
 		"python3 -I /opt/FlashProve/run/lean.py accept /opt/vk /opt/public >&2 || exit 3",
+		...(phase === "commitments"
+			? ["python3 -I /opt/flashprove-hold.py " + ROOM + " >&2 || exit 3"]
+			: []),
 		"exec python3 -I /opt/FlashProve/check.py /opt/vk pins batch " +
 			flags +
 			" --text /opt/text --kept --listed --seconds 120",

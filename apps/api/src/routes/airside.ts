@@ -752,6 +752,21 @@ function serializeFiling(row: PriceFilingRow) {
 	};
 }
 
+function modelEvidence() {
+	return {
+		inferenceProofs: {
+			where: {
+				createdAt: { gte: new Date(Date.now() - 86_400_000) },
+			},
+			orderBy: { createdAt: "desc" },
+			limit: 17,
+		},
+		modelVerifications: {
+			orderBy: { createdAt: "desc" },
+			limit: 1,
+		},
+	} as const;
+}
 function summarizeInferenceProofs(
 	proofs: (typeof tables.providerInferenceProof.$inferSelect)[] = [],
 ) {
@@ -3143,20 +3158,7 @@ airside.openapi(listModels, async (c) => {
 	await requireCompanyMembership(user.id, providerCompanyId);
 	const rows = await db.query.providerDraftModel.findMany({
 		where: { providerCompanyId: { eq: providerCompanyId } },
-		with: {
-			priceFilings: true,
-			inferenceProofs: {
-				where: {
-					createdAt: { gte: new Date(Date.now() - 86_400_000) },
-				},
-				orderBy: { createdAt: "desc" },
-				limit: 17,
-			},
-			modelVerifications: {
-				orderBy: { createdAt: "desc" },
-				limit: 1,
-			},
-		},
+		with: { priceFilings: true, ...modelEvidence() },
 		orderBy: { createdAt: "desc" },
 	});
 	return c.json({ models: rows.map(serializeModel) });
@@ -3637,9 +3639,7 @@ airside.openapi(updateModel, async (c) => {
 	const body = c.req.valid("json");
 	const model = await db.query.providerDraftModel.findFirst({
 		where: { id: { eq: id } },
-		with: {
-			modelVerifications: { orderBy: { createdAt: "desc" }, limit: 1 },
-		},
+		with: modelEvidence(),
 	});
 	if (!model) {
 		throw new HTTPException(404, { message: "Model not found" });
@@ -3820,9 +3820,9 @@ airside.openapi(updateModel, async (c) => {
 	});
 	return c.json({
 		model: serializeModel({
+			...model,
 			...updated,
 			priceFilings: filings,
-			modelVerifications: model.modelVerifications,
 		}),
 	});
 });
@@ -4111,10 +4111,7 @@ async function setModelPaused(
 async function serializeModelById(row: DraftModelRow) {
 	const withRelations = await db.query.providerDraftModel.findFirst({
 		where: { id: { eq: row.id } },
-		with: {
-			priceFilings: true,
-			modelVerifications: { orderBy: { createdAt: "desc" }, limit: 1 },
-		},
+		with: { priceFilings: true, ...modelEvidence() },
 	});
 	return serializeModel({ ...withRelations, ...row });
 }
@@ -4219,12 +4216,7 @@ airside.openapi(deleteModelRegion, async (c) => {
 			.returning();
 		await updateAirsideMappingPrices(locked, filing, tx);
 	});
-	const updatedFilings = await db.query.providerPriceFiling.findMany({
-		where: { draftModelId: { eq: id } },
-	});
-	return c.json({
-		model: serializeModel({ ...model, priceFilings: updatedFilings }),
-	});
+	return c.json({ model: await serializeModelById(model) });
 });
 
 const createPriceFiling = createRoute({

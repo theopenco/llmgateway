@@ -14,9 +14,13 @@ Off by default. This is a **consistency check for marked token completions** on 
 
 Build the [pinned 0.20.0 client](https://github.com/anthropics/FlashProve/tree/c0b901329435f3060a9b98720529ef1d5575ae69) with `./build.sh fetch` and `python3 start.py build client`. That build alone does **not** supply the multi-length verifier programs. Request the complete `PUBLIC/lean` directory from the matching provider setup (`python3 run/lean.py offer PK PUBLIC` after lowering all length keys). It must include the compressed, digest-named plans and their program files for **every** key in the set: `to1K`, `to2K`, `to4K` and `to8K`, not just the room serving probes. Keep the client's own `proved/programs.sums`, `SUMS` and sources unchanged.
 
-Use a trusted client image with the built tree at `/opt/FlashProve`, Python dependencies on PATH, GNU coreutils and no credentials. From a separate, vetted build context, add only these plain, UID-65534-readable reference files. Never copy provider code or a provider cache into the image.
+Use a trusted client image with the built tree at `/opt/FlashProve`, Python dependencies on PATH, GNU coreutils and no credentials. Put [flashprove-hold.py](./flashprove-hold.py) from **this repository** in the build context. Add the following plain, UID-65534-readable reference files. Never copy provider code or a provider cache into the image.
+
+- `text/`: the pinned, nonempty `tokenizer.json`, `chat.json` and `bytes`.
+- `keep/`: the first copy's `weights.proof`, `weights.names`, `safeguard.proof` and `safeguard.names` from the same setup. Linked copies are not supported.
 
 ```dockerfile
+COPY flashprove-hold.py /opt/flashprove-hold.py
 COPY vk/ /opt/vk/
 COPY text/ /opt/text/
 COPY keep/ /opt/keep/
@@ -29,13 +33,14 @@ The unpacked verifier key includes `facts` and each room's facts. Check program 
 set -eu
 umask 077
 cp /input/pins .
-mkdir batch
-cp -R /opt/keep batch/keep
+mkdir -p batch/keep
+cp /opt/keep/weights.proof /opt/keep/weights.names /opt/keep/safeguard.proof /opt/keep/safeguard.names batch/keep/
 python3 -I /opt/FlashProve/run/lean.py accept /opt/vk /opt/public
+python3 -I /opt/flashprove-hold.py to2K
 python3 -I /opt/FlashProve/check.py /opt/vk pins batch --once --text /opt/text --kept --listed --seconds 120
 ```
 
-Require exit 0 and a final `PASSED` for the commit proofs alone, with the proved verifier on all proofs. Inspect all qualifications. Never enable toy or unkept keys. The worker runs this preflight before each paid group. An incomplete offer, unlisted program, pin mismatch or missing verifier leaves the group **Unavailable** with zero dispatches. Each isolated batch check runs `accept` again in its own empty cache, then checks the recorded requests instead of using `--once`. No cache survives between containers.
+The helper runs the pinned client's `fv hold` with both IDs and the listed `to2K` plan. This checks both names files against their commit proofs; `--once` alone skips them. Require exit 0 from every command and a final `PASSED` for the commit proofs alone, with the proved verifier on all proofs and **no unread text digest**. Never enable toy or unkept keys. An incomplete image or mismatch leaves the group **Unavailable** with zero dispatches. Each isolated batch check runs `accept` again in its own empty cache, then checks the recorded requests instead of using `--once`. No cache survives between containers.
 
 ## Provider contract
 

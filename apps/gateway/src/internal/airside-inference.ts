@@ -68,9 +68,7 @@ import {
 	shortid,
 	and,
 	eq,
-	gt,
 	isNull,
-	or,
 	tables,
 	gte,
 	lt,
@@ -434,14 +432,38 @@ export async function dispatchProofAttempt(
 			const [current] = await tx
 				.select({
 					key,
-					companyId: carrier.providerCompanyId,
+					draftModelId: listing.id,
 					baseUrl: carrier.customBaseUrl,
+					deactivatedAt: mapping.deactivatedAt,
 				})
-				.from(carrier)
+				.from(listing)
+				.innerJoin(
+					mapping,
+					and(
+						eq(mapping.id, proofMappingId),
+						eq(mapping.providerId, listing.providerId),
+						eq(mapping.modelId, listing.modelName),
+						eq(mapping.externalId, listing.externalId),
+					),
+				)
+				.innerJoin(
+					carrier,
+					and(
+						eq(carrier.providerCompanyId, listing.providerCompanyId),
+						eq(carrier.providerId, listing.providerId),
+					),
+				)
 				.innerJoin(key, eq(key.id, carrier.providerKeyId))
 				.where(
 					and(
-						eq(carrier.providerId, target.providerId),
+						eq(listing.status, "active"),
+						isNull(listing.pausedAt),
+						eq(listing.providerId, target.providerId),
+						eq(listing.modelName, target.modelName),
+						eq(listing.externalId, target.externalId),
+						eq(mapping.source, "airside"),
+						eq(mapping.status, "active"),
+						isNull(mapping.region),
 						eq(carrier.status, "active"),
 						eq(key.id, providerKeyId),
 						eq(key.provider, target.providerId),
@@ -464,37 +486,14 @@ export async function dispatchProofAttempt(
 			const [claim] = await tx
 				.update(proof)
 				.set({ probeCount: index + 1 })
-				.from(listing)
-				.innerJoin(
-					mapping,
-					and(
-						eq(mapping.id, proofMappingId),
-						eq(mapping.providerId, listing.providerId),
-						eq(mapping.modelId, listing.modelName),
-						eq(mapping.externalId, listing.externalId),
-					),
-				)
 				.where(
 					and(
-						eq(proof.draftModelId, listing.id),
-						eq(listing.providerCompanyId, current.companyId),
+						eq(proof.draftModelId, current.draftModelId),
 						eq(proof.id, runId),
 						eq(proof.status, "pending"),
 						eq(proof.probeCount, index),
 						gte(proof.createdAt, new Date(startsAt)),
 						lt(proof.createdAt, new Date(endsAt)),
-						eq(listing.status, "active"),
-						isNull(listing.pausedAt),
-						eq(listing.providerId, target.providerId),
-						eq(listing.modelName, target.modelName),
-						eq(listing.externalId, target.externalId),
-						eq(mapping.source, "airside"),
-						eq(mapping.status, "active"),
-						isNull(mapping.region),
-						or(
-							isNull(mapping.deactivatedAt),
-							gt(mapping.deactivatedAt, new Date()),
-						),
 					),
 				)
 				.returning({ id: proof.id });
@@ -503,7 +502,12 @@ export async function dispatchProofAttempt(
 				return;
 			}
 			const at = Date.now();
-			if (signal.aborted || at < startsAt || at >= endsAt) {
+			if (
+				signal.aborted ||
+				at < startsAt ||
+				at >= endsAt ||
+				(current.deactivatedAt && at >= current.deactivatedAt.getTime())
+			) {
 				throw closed;
 			}
 			// Start the attempt before committing the counter, but never hold the row lock waiting for the provider.

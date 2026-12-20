@@ -373,14 +373,33 @@ describe("signed exact Airside inference", () => {
 				expect(sent?.recorded).toBe(true);
 				expect(await count()).toBe(index + 1);
 			};
+			const pauseCandidates = async () => {
+				const listing = tables.providerDraftModel;
+				const route = tables.modelProviderMapping;
+				const listings = await db
+					.select({ id: listing.id })
+					.from(listing)
+					.where(eq(listing.id, draft.id))
+					.for("update", { skipLocked: true });
+				const mappings = await db
+					.select({ id: route.id })
+					.from(route)
+					.where(eq(route.id, mapping.id))
+					.for("update", { skipLocked: true });
+				return [...listings, ...mappings].map((row) => row.id);
+			};
+			let unlockedAtDispatch: string[] | undefined;
 			vi.spyOn(db, "transaction").mockImplementationOnce(
 				async (fn) =>
 					await transaction(async (tx) => {
 						await fn(tx);
+						unlockedAtDispatch = await pauseCandidates();
 						throw new Error("fixture rollback after dispatch");
 					}),
 			);
 			await retryProof(2);
+			expect(unlockedAtDispatch).toEqual([]);
+			expect(await pauseCandidates()).toEqual([draft.id, mapping.id]);
 			vi.spyOn(db, "transaction").mockImplementationOnce(async (fn) => {
 				await transaction(fn);
 				throw new Error("fixture lost commit acknowledgement");

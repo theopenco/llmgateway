@@ -76,10 +76,17 @@ describe("FlashProve client", () => {
 			"PASSED (the commit proofs alone, without Lean, with the proved verifier on all proofs, its programs taken on trust)";
 		expect(preflightStatus(0, accepted)).toBe(true);
 		expect(verifierStatus(0, accepted)).toBe("unavailable");
+		expect(
+			verifierStatus(
+				0,
+				"PASSED (the text's digest unread, with the proved verifier on all proofs)",
+			),
+		).toBe("unavailable");
 		for (const line of [
 			"PASSED (the commit proofs alone, without the proved verifier)",
 			"PASSED (with the proved verifier on all proofs)",
 			accepted.replace("without Lean", "toys allowed"),
+			accepted.replace("without Lean", "the text's digest unread"),
 			"NO VERDICT: missing length key",
 			"",
 		]) {
