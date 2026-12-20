@@ -100,6 +100,23 @@ export function getDevPlanRenewalCredits(
 }
 
 /**
+ * Part of the current cycle's stored limit above the tier's base allotment:
+ * renewal carry-over or upgrade rollover. Pass the server-resolved allotment
+ * (the browser cannot read `DEV_PLAN_CREDITS_MULTIPLIER`).
+ */
+export function getDevPlanCarriedInCredits(
+	tierAllotment: number,
+	creditsLimit: string | number | null | undefined,
+): number {
+	return Decimal.max(
+		0,
+		toDecimalOrZero(creditsLimit).minus(toDecimalOrZero(tierAllotment)),
+	)
+		.toDecimalPlaces(2)
+		.toNumber();
+}
+
+/**
  * Weekly fair-use allowance for premium-category models per tier, expressed as
  * a fraction of the org's monthly credit allowance. Premium models
  * (frontier flagships) are subject to this weekly cap in addition to the

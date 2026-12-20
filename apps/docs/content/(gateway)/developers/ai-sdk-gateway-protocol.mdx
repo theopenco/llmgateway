@@ -80,9 +80,13 @@ const { balance, totalUsed } = await gateway.getCredits();
 
 `balance` is the organization's remaining credit balance and `totalUsed` its lifetime credits spend.
 
+## Reasoning
+
+The AI SDK `reasoning` call option (AI SDK 7) maps to `reasoning_effort`. `provider-default` leaves it unset; a value the gateway does not accept is dropped with an `unsupported` warning.
+
 ## Gateway-only options
 
-Features that have no field in the AI SDK call options — reasoning effort, service tier, routing strategy, prompt cache keys, plugins — are set through the `llmgateway` provider options namespace, which is passed onto the underlying request:
+Features that have no field in the AI SDK call options — service tier, routing strategy, prompt cache keys, plugins — are set through the `llmgateway` provider options namespace, which is passed onto the underlying request. An explicit `reasoning_effort` here overrides the `reasoning` option:
 
 ```ts
 const result = streamText({
@@ -100,6 +104,8 @@ const result = streamText({
 Any field the [chat completions API](/api-reference) accepts works here, except `model`, `messages` and `stream`, which this surface owns.
 
 ## Web search
+
+Set `toolChoice: "none"` to disable search for a call without removing the tool from your AI SDK configuration.
 
 The provider-native web search tools serialize to provider-defined tools, and the gateway maps them onto its [native web search](/features/web-search):
 

@@ -189,7 +189,7 @@ export const Navbar = ({
 			title: "DevPass",
 			href: "/products/devpass",
 			description:
-				"Fixed-price monthly plans for Claude Code, Cursor chat and other tools that accept a custom OpenAI or Anthropic URL.",
+				"Fixed-price monthly plans for Claude Code, Grok Build chat and other tools that accept a custom OpenAI or Anthropic URL.",
 			icon: Code,
 			gradient:
 				"hover:from-indigo-500/20 hover:to-blue-600/30 hover:shadow-indigo-500/10 group-hover/product:text-indigo-500 dark:group-hover/product:text-indigo-400",
@@ -439,7 +439,7 @@ export const Navbar = ({
 		{
 			title: "Guides",
 			href: "/guides",
-			description: "Setup guides for Claude Code, Cursor, Cline and more.",
+			description: "Setup guides for Claude Code, Grok Build, Cline and more.",
 			icon: BookOpen,
 			gradient:
 				"hover:from-blue-500/20 hover:to-indigo-600/30 hover:shadow-blue-500/10 group-hover/product:text-blue-500 dark:group-hover/product:text-blue-400",

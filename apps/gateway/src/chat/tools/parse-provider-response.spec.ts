@@ -206,6 +206,35 @@ describe("parseProviderResponse", () => {
 		});
 	});
 
+	describe("meta images api", () => {
+		it("extracts every Muse Image 2 image as a data URL with usage", () => {
+			// RIFF....WEBP header, the format Muse Image 2 returns by default.
+			const webp = Buffer.from("RIFF\0\0\0\0WEBPVP8 ").toString("base64");
+			const result = parseProviderResponse("meta", "muse-image-2.0", {
+				created: 1797466073,
+				data: [{ b64_json: webp }, { b64_json: webp }],
+				output_format: "webp",
+				background: "opaque",
+				usage: { input_tokens: 2982, output_tokens: 3009, total_tokens: 5991 },
+				size: "512x512",
+			});
+
+			expect(result.images).toEqual([
+				{
+					type: "image_url",
+					image_url: { url: `data:image/webp;base64,${webp}` },
+				},
+				{
+					type: "image_url",
+					image_url: { url: `data:image/webp;base64,${webp}` },
+				},
+			]);
+			expect(result.finishReason).toBe("stop");
+			expect(result.promptTokens).toBe(2982);
+			expect(result.completionTokens).toBe(3009);
+		});
+	});
+
 	describe("openai responses format reasoning", () => {
 		it("extracts Muse images and usage from Responses output", () => {
 			const result = parseProviderResponse("meta", "muse-image-1.0", {
@@ -1299,6 +1328,32 @@ describe("parseProviderResponse", () => {
 		});
 	});
 
+	describe("mistral finish reason mapping", () => {
+		it("maps 'model_length' finish reason to 'length'", () => {
+			const json = {
+				choices: [
+					{
+						message: { content: "Hello", role: "assistant" },
+						finish_reason: "model_length",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 5,
+					total_tokens: 15,
+				},
+			};
+
+			const result = parseProviderResponse(
+				"mistral",
+				"mistral-large-latest",
+				json,
+			);
+
+			expect(result.finishReason).toBe("length");
+		});
+	});
+
 	describe("novita finish reason mapping", () => {
 		it("maps 'abort' finish reason to 'upstream_error'", () => {
 			const json = {
@@ -1514,6 +1569,26 @@ describe("parseProviderResponse", () => {
 	});
 
 	describe("openai-format finish reason mapping", () => {
+		it("maps 'sensitive' finish reason to 'content_filter' for zai", () => {
+			const json = {
+				choices: [
+					{
+						message: { content: "", role: "assistant" },
+						finish_reason: "sensitive",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 0,
+					total_tokens: 10,
+				},
+			};
+
+			const result = parseProviderResponse("zai", "glm-5.2", json);
+
+			expect(result.finishReason).toBe("content_filter");
+		});
+
 		it("maps 'abort' finish reason to 'upstream_error' for minimax", () => {
 			const json = {
 				choices: [
@@ -2347,4 +2422,23 @@ describe("parseProviderResponse", () => {
 			expect(result.finishReason).toBe("length");
 		});
 	});
+});
+
+it("joins all text parts of a single Responses message", () => {
+	const result = parseProviderResponse("openai", "gpt-5", {
+		status: "completed",
+		output: [
+			{
+				type: "message",
+				role: "assistant",
+				phase: "final_answer",
+				content: [
+					{ type: "output_text", text: "Hello" },
+					{ type: "output_text", text: " world" },
+				],
+			},
+		],
+	});
+	expect(result.content).toBe("Hello world");
+	expect(result.messagePhase).toBe("final_answer");
 });

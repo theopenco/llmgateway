@@ -226,7 +226,8 @@ describe("referral eligibility", () => {
 		expect(Number(referrer?.credits)).toBeCloseTo(9.8);
 		expect(Number(referrer?.referralEarnings)).toBeCloseTo(0.3);
 
-		await clawBackReferralEarnings(REFERRED_ORG, 1000);
+		const clamped = await clawBackReferralEarnings(REFERRED_ORG, 1000);
+		expect(clamped?.amount.toString()).toBe("0.3");
 		referrer = await db.query.organization.findFirst({
 			where: { id: { eq: REFERRER_ORG } },
 		});

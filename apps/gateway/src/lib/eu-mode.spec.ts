@@ -139,6 +139,10 @@ describe("isEuCompliantProviderKey", () => {
 			},
 			false,
 		],
+		// Customer Mistral keys call the default EEA host, api.mistral.ai.
+		[{ provider: "mistral" }, true],
+		[{ provider: "mistral", baseUrl: "https://api.us.mistral.ai" }, false],
+		[{ provider: "mistral", baseUrl: "https://api.mistral.ai" }, false],
 	] as [EuProviderKeyLike, boolean][])("%o → %s", (key, expected) => {
 		expect(isEuCompliantProviderKey(key)).toBe(expected);
 	});
@@ -164,6 +168,34 @@ describe("isEuResidentProviderKey", () => {
 		).toBe(true);
 		expect(isEuResidentProviderKey({ provider: "hetzner" })).toBe(true);
 	});
+
+	it.each([
+		[{ baseUrl: "https://llm-proxy.example.com" }, null, false],
+		[null, "https://llm-proxy.example.com", false],
+		[{ baseUrl: "https://aiplatform.googleapis.com" }, null, false],
+		[
+			{ baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com" },
+			null,
+			false,
+		],
+		[
+			{ baseUrl: "https://bedrock-runtime.eu-central-1.amazonaws.com" },
+			null,
+			true,
+		],
+		[{ baseUrl: "https://aiplatform.eu.rep.googleapis.com" }, null, true],
+		[{ project: "managed-project" }, null, true],
+		[{ baseUrl: "https://api.mistral.ai" }, null, true],
+		[{ baseUrl: "https://api.us.mistral.ai" }, null, false],
+	])(
+		"managed key config %o, base URL %s → %s in EU mode",
+		(config, baseUrl, expected) => {
+			const key = { provider: "google-vertex", managed: true, config, baseUrl };
+			expect(isEuResidentProviderKey(key)).toBe(true);
+			euMode();
+			expect(isEuResidentProviderKey(key)).toBe(expected);
+		},
+	);
 });
 
 describe("isEuResidentCandidate", () => {
@@ -188,6 +220,7 @@ describe("isEuResidentCandidate", () => {
 		[{ providerId: "vertex-anthropic", region: "global" }, false],
 		[{ providerId: "openai" }, false],
 		[{ providerId: "hetzner" }, true],
+		[{ providerId: "mistral" }, true],
 		[{ providerId: "custom", customProviderName: "mine" }, false],
 	])("%o → %s in EU mode", (mapping, expected) => {
 		euMode();

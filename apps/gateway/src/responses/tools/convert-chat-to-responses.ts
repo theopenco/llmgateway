@@ -1,6 +1,10 @@
 import { isGoogleReasoningDetail } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 
+import {
+	toResponsesInputTokensDetails,
+	type ResponsesInputTokensDetails,
+} from "./input-tokens-details.js";
 import { toResponsesToolCallItem } from "./tool-registry.js";
 
 import type { ToolRegistry } from "./tool-registry.js";
@@ -98,9 +102,7 @@ export interface ResponsesApiUsage {
 	output_tokens_details: {
 		reasoning_tokens: number;
 	};
-	input_tokens_details: {
-		cached_tokens: number;
-	};
+	input_tokens_details: ResponsesInputTokensDetails;
 	cost?: number;
 	cost_details?: {
 		upstream_inference_cost: number;
@@ -579,10 +581,9 @@ export function convertChatResponseToResponses(
 		input_tokens: chatResponse.usage?.prompt_tokens ?? 0,
 		output_tokens: chatResponse.usage?.completion_tokens ?? 0,
 		total_tokens: chatResponse.usage?.total_tokens ?? 0,
-		input_tokens_details: {
-			cached_tokens:
-				chatResponse.usage?.prompt_tokens_details?.cached_tokens ?? 0,
-		},
+		input_tokens_details: toResponsesInputTokensDetails(
+			chatResponse.usage?.prompt_tokens_details,
+		),
 		output_tokens_details: {
 			reasoning_tokens:
 				chatResponse.usage?.completion_tokens_details?.reasoning_tokens ?? 0,

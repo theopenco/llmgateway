@@ -6,6 +6,7 @@ import { getConfig } from "@/lib/config-server";
 import { fetchSystemBanner } from "@/lib/system-banner";
 import { getTimeZonePreference } from "@/lib/timezone-server";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 import { SystemBannerBar } from "@llmgateway/shared/system-banner";
 
 import "./globals.css";
@@ -43,7 +44,7 @@ export const metadata: Metadata = {
 		template: "%s | DevPass by LLM Gateway",
 	},
 	description:
-		"One subscription for AI coding. Fixed-price dev plans for Claude Code, Cursor, Cline, and any OpenAI-compatible tool. Live model catalog, a single API key.",
+		"One subscription for AI coding. Fixed-price dev plans for Claude Code, Grok Build, Cline, and any OpenAI-compatible tool. Live model catalog, a single API key.",
 	icons: {
 		icon: "/favicon/favicon.ico?v=2",
 	},
@@ -61,8 +62,7 @@ export const metadata: Metadata = {
 	openGraph: {
 		title: "DevPass by LLM Gateway - All-Access Dev Plans for AI Coding",
 		description:
-			"One subscription, every coding model. Fixed-price dev plans for Claude Code, Cursor, Cline, and any OpenAI-compatible tool.",
-		images: ["/opengraph.png?v=2"],
+			"Use the DevPass coding catalog in compatible agents with one monthly subscription.",
 		type: "website",
 		url: "https://devpass.llmgateway.io",
 		siteName: "DevPass by LLM Gateway",
@@ -71,8 +71,7 @@ export const metadata: Metadata = {
 	twitter: {
 		card: "summary_large_image",
 		title: "DevPass by LLM Gateway - All-Access Dev Plans for AI Coding",
-		description:
-			"One subscription, every coding model. Fixed-price dev plans for Claude Code, Cursor, and 100+ models.",
+		description: `Use one DevPass subscription for ${MARKETING_STATS.codingModels} coding models in compatible coding agents.`,
 		creator: "@llmgateway",
 	},
 };
@@ -83,7 +82,7 @@ const webSiteSchema = {
 	name: "DevPass by LLM Gateway",
 	url: "https://devpass.llmgateway.io",
 	description:
-		"Fixed-price dev plans for AI-powered coding with Claude Code, Cursor, Cline, and any OpenAI-compatible tool. One subscription, every model.",
+		"Monthly plans for AI coding. Connect compatible coding agents to the DevPass coding catalog with one key.",
 	publisher: {
 		"@type": "Organization",
 		name: "LLM Gateway",

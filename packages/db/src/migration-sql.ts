@@ -387,7 +387,18 @@ export function toConcurrentDropIndex(name: string): string {
  * (or, for multi-table-lock, anywhere in the migration). Changes the previous
  * release cannot run against need `-- migrate:contract <reason>` instead.
  */
-export function lintMigrationSql(migrationSql: string): LintFinding[] {
+export interface LintOptions {
+	/**
+	 * Require IF NOT EXISTS on every CREATE INDEX, including indexes on tables
+	 * the migration creates, so any install can prebuild them CONCURRENTLY.
+	 */
+	allIndexes?: boolean;
+}
+
+export function lintMigrationSql(
+	migrationSql: string,
+	options: LintOptions = {},
+): LintFinding[] {
 	const statements = splitStatements(migrationSql);
 	// Filled in statement order, so a table dropped before it is recreated still
 	// counts as existing.
@@ -410,11 +421,11 @@ export function lintMigrationSql(migrationSql: string): LintFinding[] {
 
 		const create = CREATE_INDEX_RE.exec(sql);
 		if (create) {
-			if (!isNew(create[5]) && !create[3]) {
+			if ((options.allIndexes || !isNew(create[5])) && !create[3]) {
 				findings.push({
 					rule: "create-index-if-not-exists",
 					message:
-						"CREATE INDEX on an existing table must use IF NOT EXISTS so it can be prebuilt CONCURRENTLY before deploy.",
+						"CREATE INDEX must use IF NOT EXISTS so it can be prebuilt CONCURRENTLY before deploy.",
 					statement: sql,
 				});
 			}

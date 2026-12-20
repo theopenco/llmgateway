@@ -1,15 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-import { MARKETING_STATS } from "@llmgateway/shared";
-
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Pricing";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: Provider rates. One bill.";
 
 export default function Image() {
-	return ogImage({
+	return socialCard({
 		eyebrow: "Pricing",
-		title: "Provider Rates. One Bill.",
-		subtitle: `Pay per-token at provider rates with a flat ${MARKETING_STATS.platformFee} platform fee on credits — or free with your own keys across ${MARKETING_STATS.providers} providers.`,
+		title: "Provider rates.",
+		accent: "One bill.",
+		art: "pricing",
 	});
 }

@@ -11,11 +11,40 @@ import { insertLog } from "@/lib/logs.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
+import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 
 import type { ApiOrigin, LogErrorCategory } from "@llmgateway/db";
 import type { Context } from "hono";
+
+/**
+ * Rate-limited (429) rejections are logged for at most this many requests per
+ * API key per window. A client flooding past its limit would otherwise write a
+ * log row, and a billing pass, for every rejected request.
+ */
+export const RATE_LIMIT_LOG_SAMPLE_SIZE = 10;
+const RATE_LIMIT_LOG_WINDOW_SECONDS = 60;
+
+async function withinRateLimitLogSample(apiKeyId: string): Promise<boolean> {
+	const key = `client_error_log:429:${apiKeyId}`;
+	try {
+		const results = await redisClient
+			.pipeline()
+			.set(key, 0, "EX", RATE_LIMIT_LOG_WINDOW_SECONDS, "NX")
+			.incr(key)
+			.exec();
+		const [error, count] = results?.[1] ?? [];
+		if (error) {
+			throw error;
+		}
+		// Fail open: an unsampled rejection is better than a missing one.
+		return typeof count !== "number" || count <= RATE_LIMIT_LOG_SAMPLE_SIZE;
+	} catch (error) {
+		logger.warn("Rate limit log sampling failed", { err: toError(error) });
+		return true;
+	}
+}
 
 interface ClientErrorLogContext {
 	apiKey: NonNullable<Awaited<ReturnType<typeof findApiKeyByToken>>>;
@@ -30,6 +59,7 @@ interface ClientErrorLogOptions {
 	cause: string;
 	statusCode?: number;
 	errorCategory?: LogErrorCategory;
+	modelChain?: { finalLogId: string; model: string };
 }
 
 interface LogGatewayClientErrorOptions extends ClientErrorLogOptions {
@@ -131,6 +161,12 @@ async function writeClientErrorLog(
 	options: ClientErrorLogOptions,
 ): Promise<void> {
 	const statusCode = options.statusCode ?? 400;
+	if (
+		statusCode === 429 &&
+		!(await withinRateLimitLogSample(logContext.apiKey.id))
+	) {
+		return;
+	}
 	const organization = logContext.organization;
 	const blocked = organization && getOrganizationBlockReason(organization);
 	const accountCategory =
@@ -146,9 +182,9 @@ async function writeClientErrorLog(
 				requestId: request.requestId,
 				project: logContext.project,
 				apiKey: logContext.apiKey,
-				usedModel: request.requestedModel,
+				usedModel: options.modelChain ? "" : request.requestedModel,
 				usedProvider: "llmgateway",
-				requestedModel: request.requestedModel,
+				requestedModel: options.modelChain?.model ?? request.requestedModel,
 				messages: request.messages,
 				source: request.source,
 				apiOrigin: options.apiOrigin,
@@ -157,6 +193,7 @@ async function writeClientErrorLog(
 				rawRequest: request.clientSafetyParams,
 				userAgent: request.userAgent,
 			}),
+			...(options.modelChain && { id: options.modelChain.finalLogId }),
 			duration: 0,
 			timeToFirstToken: null,
 			timeToFirstReasoningToken: null,

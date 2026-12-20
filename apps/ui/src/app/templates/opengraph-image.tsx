@@ -1,14 +1,16 @@
-import { ogContentType, ogImage, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const size = ogSize;
-export const contentType = ogContentType;
-export const alt = "LLM Gateway — Production-ready AI app templates";
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "LLM Gateway: AI apps with a head start.";
 
 export default function Image() {
-	return ogImage({
-		eyebrow: "Templates",
-		title: "Production-Ready AI Templates",
-		subtitle:
-			"Clone a starter, add your API key, and ship — chatbots, agents, RAG, and more.",
+	return socialCard({
+		eyebrow: "Starter templates",
+		title: "AI apps with",
+		accent: "a head start.",
+		art: "create",
 	});
 }

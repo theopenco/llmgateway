@@ -28,6 +28,7 @@ import {
 	redactErrorDetails,
 	shouldRedactProviderError,
 } from "./stealth-provider-errors.js";
+import { isUpstreamFailure } from "./upstream-finish-reason.js";
 
 import type { InferInsertModel, log } from "@llmgateway/db";
 
@@ -72,22 +73,12 @@ export function getUnifiedFinishReason(
 	if (finishReason === "canceled") {
 		return UnifiedFinishReason.CANCELED;
 	}
-	// Some OpenAI-compatible providers (e.g. MiniMax) emit "abort" when they
-	// interrupt generation on their side. CANCELED is reserved for requests
-	// canceled by the gateway's own client, so an upstream-initiated abort is
-	// an upstream error. The streaming log path records the provider's raw
-	// finish reason, so classify the raw value here as well.
-	if (finishReason === "abort") {
+
+	if (isUpstreamFailure(finishReason)) {
 		return UnifiedFinishReason.UPSTREAM_ERROR;
 	}
 	if (finishReason === "gateway_error") {
 		return UnifiedFinishReason.GATEWAY_ERROR;
-	}
-	if (finishReason === "upstream_error") {
-		return UnifiedFinishReason.UPSTREAM_ERROR;
-	}
-	if (finishReason === "network_error") {
-		return UnifiedFinishReason.UPSTREAM_ERROR;
 	}
 	if (finishReason === "client_error") {
 		return UnifiedFinishReason.CLIENT_ERROR;
@@ -202,9 +193,6 @@ export function getUnifiedFinishReason(
 			}
 			if (finishReason === "tool_calls") {
 				return UnifiedFinishReason.TOOL_CALLS;
-			}
-			if (finishReason === "error") {
-				return UnifiedFinishReason.UPSTREAM_ERROR;
 			}
 			break;
 		case "zai":
@@ -406,6 +394,21 @@ export function rootModelIdFromUsedModel(usedModel: string): string {
 	return withoutProvider.split(":")[0];
 }
 
+export async function recordProviderKeyUsageById(
+	id: string,
+	tokens: number,
+	model?: string,
+) {
+	try {
+		const limits = await findProviderKeyRateLimits(id);
+		if (limits) {
+			await recordProviderKeyUsage(limits, tokens, model);
+		}
+	} catch (error) {
+		logger.error("Error loading provider key rate limits:", error as Error);
+	}
+}
+
 /**
  * Count a logged request against the token windows of its provider/model caps
  * and against its provider key's own caps. Cached responses never reached the
@@ -429,20 +432,13 @@ async function recordRateLimitUsage(logData: LogInsertData): Promise<void> {
 	}
 
 	if (logData.providerKeyId) {
-		try {
-			const keyLimits = await findProviderKeyRateLimits(logData.providerKeyId);
-			if (keyLimits) {
-				await recordProviderKeyUsage(
-					keyLimits,
-					tokens,
-					logData.usedModel
-						? rootModelIdFromUsedModel(logData.usedModel)
-						: undefined,
-				);
-			}
-		} catch (error) {
-			logger.error("Error loading provider key rate limits:", error as Error);
-		}
+		await recordProviderKeyUsageById(
+			logData.providerKeyId,
+			tokens,
+			logData.usedModel
+				? rootModelIdFromUsedModel(logData.usedModel)
+				: undefined,
+		);
 	}
 }
 
@@ -621,7 +617,7 @@ export async function insertLog(
 		recordUnpublishedHopLog(queued);
 		throw error;
 	}
-	markRequestLogged();
+	markRequestLogged(queued.id);
 	// Published, so the worker bills it: a background response records its
 	// hop's billed usage from this row (see hop-log.ts).
 	recordHopLog(queued);

@@ -254,7 +254,10 @@ const ENGINE_ADAPTERS: Record<GatewayWebSearchEngine, EngineAdapter> = {
 				: (tool.blocked_domains ?? []).map((d) => `-${d}`);
 			return {
 				url: "https://api.perplexity.ai/search",
-				headers: { authorization: `Bearer ${apiKey}` },
+				headers: {
+					authorization: `Bearer ${apiKey}`,
+					"X-Pplx-Integration": "llmgateway",
+				},
 				body: {
 					query: queries.length === 1 ? queries[0] : queries,
 					max_results: limits.numResults,

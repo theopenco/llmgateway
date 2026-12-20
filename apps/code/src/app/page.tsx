@@ -1,9 +1,11 @@
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, Plane, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 import { Suspense } from "react";
 
 import { CodingModelsShowcase } from "@/components/CodingModelsShowcase";
 import { Faq } from "@/components/Faq";
+import styles from "@/components/flight/flight.module.css";
+import { PassportFlight } from "@/components/flight/PassportFlight";
 import { Footer } from "@/components/Footer";
 import { GetDevPassButton } from "@/components/GetDevPassButton";
 import { Header } from "@/components/Header";
@@ -45,15 +47,15 @@ export const metadata: Metadata = {
 	},
 };
 
-const modelCount = parseInt(MARKETING_STATS.models, 10);
-const providerCount = parseInt(MARKETING_STATS.providers, 10);
+const modelCount = parseInt(MARKETING_STATS.codingModels, 10);
+const providerCount = parseInt(MARKETING_STATS.codingProviders, 10);
 
 const featuredTools = [
 	{
 		name: "Claude Code",
 		icon: AnthropicIcon,
 		description:
-			"Two env vars and Claude Code routes through LLM Gateway. Use any model — Claude, GPT-5, Gemini, GLM — and switch mid-session with /model.",
+			"Configure Claude Code with your DevPass key, then choose a supported coding model with /model.",
 		setup: "ANTHROPIC_BASE_URL + AUTH_TOKEN",
 	},
 	{
@@ -96,7 +98,7 @@ const steps = [
 		step: "03",
 		title: "Switch models freely",
 		description:
-			"Claude Opus 4.8 for architecture, GPT-5.5 for review, Gemini 3.1 Pro for fresh eyes — same key, no extra cost.",
+			"Use one key to switch between supported coding models. Each request draws from your allowance at the provider’s rate.",
 	},
 ];
 
@@ -133,73 +135,54 @@ export default function LandingPage() {
 
 			<main>
 				{/* Hero */}
-				<section className="relative overflow-hidden">
-					<div
-						aria-hidden
-						className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_right,var(--border)_1px,transparent_1px),linear-gradient(to_bottom,var(--border)_1px,transparent_1px)] bg-[size:56px_56px] opacity-30 [mask-image:radial-gradient(ellipse_75%_60%_at_50%_0%,black,transparent_70%)]"
-					/>
-					<div
-						aria-hidden
-						className="pointer-events-none absolute inset-0 bg-[radial-gradient(55%_45%_at_75%_15%,rgba(16,185,129,0.09),transparent_60%)]"
-					/>
-					<div className="container relative mx-auto px-4 pt-16 pb-20 sm:pt-24 sm:pb-24">
-						<div className="grid items-center gap-12 lg:grid-cols-2 lg:gap-16">
-							<div>
-								<div className="mb-6 inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1.5 font-mono text-xs text-emerald-700 dark:text-emerald-400">
-									<span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
-									$1 in → ${usageRatio} of model usage, at provider rates
-								</div>
-								<h1 className="font-display mb-6 text-5xl font-bold tracking-tight text-balance sm:text-6xl lg:text-7xl">
-									One AI coding subscription.
-									<br />
-									Every model.
-									<br />
-									<span className="text-muted-foreground">
-										Three flat prices.
-									</span>
-								</h1>
-								<p className="mb-8 max-w-lg text-lg leading-relaxed text-muted-foreground">
-									DevPass turns every dollar into{" "}
-									<span className="font-mono font-semibold text-foreground">
-										${usageRatio}
-									</span>{" "}
-									of model usage at provider rates — metered transparently, with
-									no token math and no lock-in. Best in{" "}
-									<span className="font-semibold text-foreground">
-										DevPass Code
-									</span>
-									, our first-party agent, and drop-in for every
-									OpenAI-compatible tool.
-								</p>
-								<div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
-									<GetDevPassButton
-										cta="start_coding"
-										location="hero"
-										showArrow
-										className="gap-2 bg-emerald-600 px-8 text-white shadow-lg shadow-emerald-600/25 hover:bg-emerald-500 dark:bg-emerald-500 dark:text-emerald-950 dark:hover:bg-emerald-400"
-									/>
-									<CodeCTATracker cta="view_plans" location="hero">
-										<Button size="lg" variant="outline" asChild>
-											<Link href="/pricing">See pricing</Link>
-										</Button>
-									</CodeCTATracker>
-								</div>
-								<p className="mt-5 font-mono text-xs text-muted-foreground">
-									First-month guarantee — barely used it? Refund yourself in one
-									click from your billing dashboard, up to{" "}
-									{SELF_REFUND_WINDOW_DAYS} days after your first purchase.
-								</p>
+				<section className={styles.hero} aria-labelledby="devpass-title">
+					<div className={styles.layout}>
+						<div className={styles.copy}>
+							<p className={styles.kicker}>
+								<span className={styles.trail}>
+									<Plane aria-hidden size={17} />
+								</span>
+								DevPass · AI coding subscription
+							</p>
+							<h1 className={styles.headline} id="devpass-title">
+								Your passport
+								<br />
+								to <em>AI coding.</em>
+							</h1>
+							<p className={styles.pitch}>
+								Use{" "}
+								<strong>{MARKETING_STATS.codingModels} coding models</strong>{" "}
+								with one key in your favorite agents. Lite includes{" "}
+								<strong>${credits.lite} in usage</strong> for $
+								{DEV_PLAN_PRICES.lite} a month.
+							</p>
+							<div className={styles.actions}>
+								<GetDevPassButton
+									cta="start_coding"
+									location="hero"
+									showArrow
+									className={styles.primary}
+								/>
+								<CodeCTATracker cta="view_plans" location="hero">
+									<Button size="lg" variant="outline" asChild>
+										<Link href="/pricing">See pricing</Link>
+									</Button>
+								</CodeCTATracker>
 							</div>
-
-							<TerminalPreview />
+							<p className={styles.note}>
+								<ShieldCheck aria-hidden size={16} />
+								Cancel anytime · {SELF_REFUND_WINDOW_DAYS}-day refunds if
+								eligible
+							</p>
 						</div>
+						<PassportFlight />
 					</div>
 				</section>
 
 				{/* Works-with marquee + proof */}
 				<section className="border-y bg-muted/20 py-12">
 					<p className="mb-8 text-center font-mono text-xs uppercase tracking-[0.25em] text-muted-foreground">
-						Works with every agent
+						Compatible coding agents
 					</p>
 					<div className="relative">
 						<div
@@ -284,9 +267,9 @@ export default function LandingPage() {
 								What you pay vs. what you get
 							</h2>
 							<p className="text-muted-foreground">
-								Every plan includes the full 100+ model catalog. The only things
-								that change are your monthly usage allowance, its daily pacing,
-								and the weekly fair-use cap on premium models.
+								Every plan includes the same {MARKETING_STATS.codingModels}{" "}
+								coding models. Compare monthly credits, daily pacing, weekly
+								premium limits, and Reset Passes.
 							</p>
 						</div>
 						<PricingPlans credits={credits} paygoUrl={config.uiUrl} />
@@ -308,11 +291,11 @@ export default function LandingPage() {
 								</div>
 								<div className="border-t border-dashed" />
 								<div className="flex items-baseline justify-between gap-4">
-									<dt className="text-muted-foreground">Cursor Pro</dt>
+									<dt className="text-muted-foreground">Grok Build Premium</dt>
 									<dd className="text-right tabular-nums">
-										$20/mo{" "}
+										$30/mo{" "}
 										<span className="text-muted-foreground">
-											→ about $20 of usage
+											+ third-party usage
 										</span>
 									</dd>
 								</div>
@@ -328,8 +311,8 @@ export default function LandingPage() {
 								</div>
 							</dl>
 							<p className="mt-5 text-sm leading-relaxed text-muted-foreground">
-								Same dollars, {usageRatio}× the metered usage — in whatever
-								editor or agent you already use.
+								DevPass includes {usageRatio}× its price in model usage. Grok
+								Build Premium includes the editor and a shared weekly pool.
 							</p>
 							<CodeCTATracker cta="compare_cursor" location="pricing">
 								<Button
@@ -338,8 +321,8 @@ export default function LandingPage() {
 									asChild
 									className="mt-3 -ml-3"
 								>
-									<Link href="/compare/cursor">
-										See the full DevPass vs Cursor comparison
+									<Link href="/compare/grok-build">
+										See the full DevPass vs Grok Build comparison
 										<ArrowRight className="h-3.5 w-3.5" />
 									</Link>
 								</Button>
@@ -397,7 +380,8 @@ export default function LandingPage() {
 						<div className="mt-8 flex items-center justify-center gap-2 font-mono text-xs text-muted-foreground">
 							<span className="h-px w-12 bg-border" />
 							<span>
-								+ Cline, Cursor, Aider, Continue & any OpenAI-compatible tool
+								+ Cline, Grok Build, Aider, Continue & any OpenAI-compatible
+								tool
 							</span>
 							<span className="h-px w-12 bg-border" />
 						</div>
@@ -431,6 +415,9 @@ export default function LandingPage() {
 								</div>
 							))}
 						</div>
+						<div className="mx-auto mt-12 max-w-3xl">
+							<TerminalPreview />
+						</div>
 					</div>
 				</section>
 
@@ -439,19 +426,18 @@ export default function LandingPage() {
 					<div className="container mx-auto max-w-6xl">
 						<div className="mb-10 max-w-2xl">
 							<p className="mb-3 font-mono text-xs uppercase tracking-[0.25em] text-muted-foreground">
-								The latest flagships
+								The DevPass catalog
 							</p>
 							<h2 className="font-display mb-3 text-3xl font-bold tracking-tight sm:text-4xl">
-								Every plan ships with the newest models
+								One coding catalog on all three plans
 							</h2>
 							<p className="text-muted-foreground">
-								Claude Opus 4.8, Gemini 3.1 Pro, GPT-5.5, plus the strongest
-								open-weight Chinese coders — included on every tier.
+								Choose a model for your task. Premium models also count toward
+								your weekly allowance.
 							</p>
 							<p className="mt-3 text-sm text-muted-foreground">
-								Every request is smart-routed to the best provider in real time
-								— picking a specific provider isn&apos;t possible on DevPass. If
-								you need provider pinning, use{" "}
+								DevPass selects the provider for you. If you need provider
+								pinning, use{" "}
 								<Link
 									href="https://llmgateway.io"
 									className="underline underline-offset-2 hover:text-foreground"
@@ -496,7 +482,7 @@ export default function LandingPage() {
 							/>
 							<CodeCTATracker cta="browse_models" location="bottom_cta">
 								<Button size="lg" variant="ghost" asChild>
-									<Link href="/coding-models">Browse all models</Link>
+									<Link href="/coding-models">Browse coding models</Link>
 								</Button>
 							</CodeCTATracker>
 						</div>

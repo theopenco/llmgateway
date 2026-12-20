@@ -221,9 +221,6 @@ const streams: Record<string, string> = {
 			([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
 		)
 		.join(""),
-	multiLine: 'data: {"a":\n1}\n\ndata: {"b":2}\n\n',
-	multiDataLines: 'data: {"a":\ndata: 1}\n\ndata: {"b":2}\n\n',
-	scalarAndText: 'data: 42\n\ndata: not json\n\ndata: {"ok":true}\n\n',
 	retryField: `data: ${openAiChunk("x")}\nretry: 1000\n\ndata: ${openAiChunk("y")}\n`,
 	noTrailingNewline: `data: ${openAiChunk("tail")}`,
 	large: `data: ${JSON.stringify({ image: "A".repeat(150_000), parts: [{ x: 1 }] })}\n\ndata: ${openAiChunk("after")}\n\n`,
@@ -232,6 +229,101 @@ const streams: Record<string, string> = {
 };
 
 describe("nextSseDataEvent", () => {
+	it("joins data fields only within their frame, even when a read splits a field", () => {
+		const text =
+			'data:{"a":\n: ping\nevent: update\ndata: [1,\ndata:\nid: 3\ndata:2]}\n\ndata:[DONE]\n\n:ping\n\ndata:\n\n';
+		for (let i = 0; i <= text.length; i++) {
+			const events = frame([text.slice(0, i), text.slice(i)], nextSseDataEvent);
+			expect(events.map((e) => e.data)).toEqual([
+				'{"a":\n[1,\n\n2]}',
+				"[DONE]",
+			]);
+		}
+	});
+
+	it("does not parse a comment as the rest of an unfinished JSON property", () => {
+		const start = 'data:{"choices"\n: []}\n';
+		const text = start + 'data::[{"delta":{"content":"ok"}}]}\n\n';
+		expect(nextSseDataEvent(start, 0)).toBeNull();
+		for (let split = 0; split <= text.length; split++) {
+			const events = frame(
+				[text.slice(0, split), text.slice(split)],
+				nextSseDataEvent,
+			);
+			expect(events.map((e) => e.parsed)).toEqual([
+				{ choices: [{ delta: { content: "ok" } }] },
+			]);
+		}
+	});
+
+	it("keeps a malformed event separate from the next JSON object", () => {
+		const text = 'data: {"broken":\n\n: ping\n\ndata:{"ok":true}\n\n';
+		expect(frame([text], nextSseDataEvent).map((e) => e.data)).toEqual([
+			'{"broken":',
+			'{"ok":true}',
+		]);
+	});
+
+	it("does not consume incomplete multiline JSON as a parse error", () => {
+		expect(nextSseDataEvent('data: {"a":\ndata: {"b":1}\n', 0)).toBeNull();
+	});
+
+	it("skips empty data keepalives before and between payloads", () => {
+		const keepalive = "data:\n\ndata: \t\n\n";
+		const text =
+			keepalive +
+			`event: message\ndata:${openAiChunk("hello")}\n\n` +
+			keepalive +
+			"data:[DONE]\n\n";
+		expect(nextSseDataEvent(keepalive, 0)).toBeNull();
+		for (const chunks of [[text], splitEvery(text, 1), splitEvery(text, 7)]) {
+			expect(frame(chunks, nextSseDataEvent).map((e) => e.data)).toEqual([
+				openAiChunk("hello"),
+				"[DONE]",
+			]);
+		}
+	});
+
+	it("keeps compact data fields and the terminal sentinel across arbitrary chunk boundaries", () => {
+		const text = `data:${openAiChunk("hello")}\n\nid: 2\ndata: ${openAiChunk(" world")}\n\ndata:[DONE]\n\n`;
+		for (const chunks of [[text], splitEvery(text, 1), splitEvery(text, 7)]) {
+			expect(frame(chunks, nextSseDataEvent).map((e) => e.data)).toEqual([
+				openAiChunk("hello"),
+				openAiChunk(" world"),
+				"[DONE]",
+			]);
+		}
+	});
+
+	it.each([
+		[
+			"multiline data",
+			'data: {"a":\ndata: 1}\n\ndata: {"b":2}\n\n',
+			['{"a":\n1}', '{"b":2}'],
+		],
+		[
+			"scalar and text",
+			'data: 42\n\ndata: not json\n\ndata: {"ok":true}\n\n',
+			["42", "not json", '{"ok":true}'],
+		],
+		[
+			"consecutive JSON",
+			'data:{"a":1}\ndata:{"b":2}\n\n',
+			['{"a":1}', '{"b":2}'],
+		],
+	] as const)("frames %s consistently across reads", (_, text, expected) => {
+		for (const chunks of [
+			[text],
+			splitEvery(text, 1),
+			splitEvery(text, 7),
+			...Array.from({ length: 20 }, (_, seed) => randomSplits(text, seed)),
+		]) {
+			expect(frame(chunks, nextSseDataEvent).map((e) => e.data)).toEqual(
+				expected,
+			);
+		}
+	});
+
 	for (const [name, text] of Object.entries(streams)) {
 		it(`matches the previous framing for ${name} in one chunk and split`, () => {
 			const splits = [
@@ -292,9 +384,39 @@ describe("nextSseDataEvent", () => {
 		expect(nextSseDataEvent(event, 0)?.data).toBe(openAiChunk("split"));
 	});
 
+	it.each(["", "data: "])(
+		"validates multiline tails with %j continuations before a blank line",
+		(prefix) => {
+			const wire =
+				'data: {"choices":[\n' +
+				prefix +
+				'{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}\n' +
+				prefix +
+				"]}";
+			expect(nextSseDataEvent(wire.slice(0, -1), 0)).toBeNull();
+			for (const parts of [[wire], splitEvery(wire, 1), splitEvery(wire, 7)]) {
+				const events = frame(parts, nextSseDataEvent);
+				expect(events).toHaveLength(1);
+				expect(JSON.parse(events[0].data)).toEqual({
+					choices: [
+						{ index: 0, delta: { content: "hello" }, finish_reason: "stop" },
+					],
+				});
+			}
+		},
+	);
+
 	it("keeps a JSON value that continues on the next line together", () => {
-		const events = frame([streams.multiLine], nextSseDataEvent);
-		expect(events[0]).toEqual({ data: '{"a":\n1}', end: 15 });
+		const text = 'data: {"a":\n1}\n\ndata: {"b":2}\n\n';
+		const events = frame([text], nextSseDataEvent);
+		expect(
+			frame(splitEvery(text, 1), nextSseDataEvent).map((e) => e.data),
+		).toEqual(['{"a":\n1}', '{"b":2}']);
+		expect(events[0]).toEqual({
+			data: '{"a":\n1}',
+			end: text.indexOf("\n\n"),
+			parsed: { a: 1 },
+		});
 		expect(events[1]).toEqual({ data: '{"b":2}', end: 29, parsed: { b: 2 } });
 	});
 });

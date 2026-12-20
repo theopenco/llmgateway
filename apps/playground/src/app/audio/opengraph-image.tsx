@@ -1,15 +1,16 @@
-import { loungeOgImage, ogContentType, ogSize } from "@/lib/og";
+import { socialCard } from "@llmgateway/shared/social-card";
 
-export const alt = "AI text to speech — ElevenLabs, OpenAI, and Gemini voices";
-export const size = ogSize;
-export const contentType = ogContentType;
+export {
+	ogSize as size,
+	ogContentType as contentType,
+} from "@llmgateway/shared/social-card";
+export const alt = "Lounge: From text to speech.";
 
-export default function AudioStudioOgImage() {
-	return loungeOgImage({
+export default function Image() {
+	return socialCard({
+		brand: "lounge",
 		eyebrow: "Audio studio",
-		title: "Text to speech with every major voice model",
-		subtitle:
-			"ElevenLabs, OpenAI, and Gemini TTS — pick a voice, compare providers, and download the audio.",
-		path: "/audio",
+		title: "From text",
+		accent: "to speech.",
 	});
 }

@@ -3,7 +3,6 @@
 import { formatDistanceToNowStrict } from "date-fns";
 import { Gem, Stamp } from "lucide-react";
 import { motion } from "motion/react";
-import { usePostHog } from "posthog-js/react";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -25,6 +24,7 @@ import {
 	getDevPlanCycleUsageFraction,
 	useDisplayTimeZone,
 } from "@llmgateway/shared";
+import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 // A dismissal keeps the offer quiet for the rest of the current cap window;
 // the cookie is scoped to the window's reset timestamp so it never bleeds

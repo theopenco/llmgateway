@@ -5,7 +5,14 @@ import { getStripe } from "@/routes/payments.js";
 import { getPaymentIntentFromInvoicePayments } from "@/stripe.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import { and, db, eq, inArray, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	eq,
+	inArray,
+	tables,
+	REFUND_TRANSACTION_TYPES,
+} from "@llmgateway/db";
 import { buildRefundDescription } from "@llmgateway/shared";
 
 type OrganizationRow = typeof tables.organization.$inferSelect;
@@ -93,8 +100,10 @@ export function computeAdminRefundability({
 
 /**
  * Total already refunded per payment, keyed by the refunded transaction's id.
- * `credit_refund` rows carry the refunded dollar amount as a positive `amount`
- * and point back at the original purchase via `relatedTransactionId`.
+ * Refund rows carry the refunded dollar amount as a positive `amount` and point
+ * back at the original purchase via `relatedTransactionId`. Both refund types
+ * count: plan refunds are `subscription_refund`, top-up refunds are
+ * `credit_refund` (as are all refunds recorded before that type existed).
  */
 export async function sumRefundsByTransaction(
 	organizationId: string,
@@ -114,7 +123,7 @@ export async function sumRefundsByTransaction(
 		.where(
 			and(
 				eq(tables.transaction.organizationId, organizationId),
-				eq(tables.transaction.type, "credit_refund"),
+				inArray(tables.transaction.type, [...REFUND_TRANSACTION_TYPES]),
 				eq(tables.transaction.status, "completed"),
 				inArray(tables.transaction.relatedTransactionId, transactionIds),
 			),
@@ -137,7 +146,7 @@ interface RefundOriginal {
 }
 
 /**
- * The purchases that `credit_refund` rows point at, keyed by transaction id, so
+ * The purchases that refund rows point at, keyed by transaction id, so
  * a refund row can be described by what it refunded. Only the originals missing
  * from `transactions` are fetched — the history queries already carry most of
  * them.
@@ -163,7 +172,7 @@ export async function loadRefundOriginals(
 			transactions
 				.filter(
 					(t) =>
-						t.type === "credit_refund" &&
+						(t.type === "credit_refund" || t.type === "subscription_refund") &&
 						t.relatedTransactionId &&
 						!known.has(t.relatedTransactionId),
 				)
@@ -209,7 +218,10 @@ export function describeTransaction(
 	},
 	refundOriginals: Map<string, RefundOriginal>,
 ): string | null {
-	if (transaction.type !== "credit_refund") {
+	if (
+		transaction.type !== "credit_refund" &&
+		transaction.type !== "subscription_refund"
+	) {
 		return transaction.description ?? null;
 	}
 	return buildRefundDescription(
@@ -232,12 +244,39 @@ export type AdminRefundReason = (typeof ADMIN_REFUND_REASONS)[number];
 /**
  * Issue a Stripe refund on behalf of a customer. Like the self-service path,
  * every bookkeeping side effect is left to the `charge.refunded` webhook: it
- * writes the `credit_refund` row, deducts top-up credits, claws back an unused
+ * writes the refund row, deducts top-up credits, claws back an unused
  * Reset Pass, and cancels the subscription when a plan payment is refunded in
  * full.
  *
  * `amount` refunds only part of the payment; omitting it refunds the rest.
  */
+/**
+ * Failed or canceled refunds on a payment, read from Stripe: a refund can fail
+ * before its webhook ever books a row. Part of the refund idempotency keys, so
+ * a retry after a failure gets a new refund instead of the failed one.
+ */
+export async function countFailedRefunds(
+	paymentIntentId: string,
+): Promise<number> {
+	let count = 0;
+	let startingAfter: string | undefined;
+	for (;;) {
+		const page = await getStripe().refunds.list({
+			payment_intent: paymentIntentId,
+			limit: 100,
+			...(startingAfter ? { starting_after: startingAfter } : {}),
+		});
+		count += page.data.filter(
+			(refund) => refund.status === "failed" || refund.status === "canceled",
+		).length;
+		const last = page.data.at(-1);
+		if (!page.has_more || !last) {
+			return count;
+		}
+		startingAfter = last.id;
+	}
+}
+
 export async function executeAdminRefund({
 	organization,
 	transaction,
@@ -293,8 +332,10 @@ export async function executeAdminRefund({
 	// Keyed on how much had already been refunded when the request came in, so a
 	// double-click returns the first refund instead of issuing a second one,
 	// while a deliberate follow-up partial refund (after the webhook recorded the
-	// previous one) gets a key of its own.
-	const idempotencyKey = `admin-refund-${transaction.id}-${refundedAmount.toFixed(2)}-${refundAmount.toFixed(2)}`;
+	// previous one) gets a key of its own. A failed refund lowers the refunded
+	// total again, so the failure count keeps a retry from replaying it.
+	const failedRefunds = await countFailedRefunds(paymentIntentId);
+	const idempotencyKey = `admin-refund-${transaction.id}-${refundedAmount.toFixed(2)}-${refundAmount.toFixed(2)}${failedRefunds > 0 ? `-f${failedRefunds}` : ""}`;
 
 	const refund = await stripe.refunds.create(
 		{

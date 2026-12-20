@@ -13,6 +13,7 @@ import {
 	getEmailChangeProofRateLimitKeys,
 	getEmailChangeConfirmationRateLimitKey,
 } from "@/lib/email-change.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
 import { fakeResendContacts, type FakeContact } from "@/testing-resend.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as abuseIp from "@/utils/abuse-ip.js";
@@ -137,8 +138,14 @@ function resetPassword(token: string, newPassword = "new-test-password1A") {
 }
 
 describe("email change confirmation", () => {
+	isolatePasswordResetQuota(
+		"admin@example.com",
+		newEmail,
+		"unknown@example.com",
+	);
+
 	beforeEach(async () => {
-		sendEmail.mockReset().mockResolvedValue();
+		sendEmail.mockReset().mockResolvedValue(true);
 		checkIp.mockReset().mockResolvedValue(null);
 		cookie = await createTestUser();
 	});
@@ -697,6 +704,7 @@ describe("email change confirmation", () => {
 		sendEmail.mockImplementationOnce(async () => {
 			entered.resolve();
 			await release.promise;
+			return true;
 		});
 		const issuing = app.request("/auth/request-password-reset", {
 			method: "POST",
@@ -1302,7 +1310,7 @@ describe("email change confirmation", () => {
 		"removes the pending request when delivery to the %s address fails",
 		async (address) => {
 			if (address === "new") {
-				sendEmail.mockResolvedValueOnce();
+				sendEmail.mockResolvedValueOnce(true);
 			}
 			sendEmail.mockRejectedValueOnce(new Error("Email delivery unavailable"));
 			expect((await patch({ email: newEmail, currentPassword })).status).toBe(

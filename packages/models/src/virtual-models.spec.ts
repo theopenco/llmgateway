@@ -9,21 +9,20 @@ import {
 	getRequestedModelAlias,
 	getVirtualAliasName,
 	getVirtualModelTarget,
+	listingModelIdProblem,
 } from "./virtual-models.js";
 
 describe("virtual models", () => {
 	it.each([
-		["deepseek-v4.1-flash-latest", "DeepSeek V4.1 Flash Latest"],
 		["jev-latest", "Jev Latest"],
 		["jev", "Jev"],
 	])("names virtual alias %s %s", (alias, name) => {
 		expect(getVirtualAliasName(alias)).toBe(name);
 	});
 	it.each([
-		["deepseek-v4.1-flash-latest", "deepseek-v4.1-flash-1017"],
 		["jev", "jev-1.14.0"],
 		["jev-latest", "jev-1.14.0"],
-		["jev-preview", "jev-1.14.0"],
+		["jev-preview", "jev-1.16.0"],
 	])("resolves %s to its current cut", (alias, target) => {
 		expect(getVirtualModelTarget(alias)?.id).toBe(target);
 	});
@@ -38,7 +37,7 @@ describe("virtual models", () => {
 		];
 		const cut = { id: "jev-1.14.0", name: "Jev 1.14", mappings };
 		const expanded = expandVirtualModels([cut]);
-		expect(expanded).toHaveLength(4);
+		expect(expanded).toHaveLength(3);
 		expect(expanded.find((m) => m.id === "jev-latest")).toMatchObject({
 			virtualModelTarget: cut.id,
 			mappings,
@@ -63,36 +62,20 @@ describe("virtual models", () => {
 });
 describe("requested model aliases", () => {
 	it("lists a model's catalogue aliases", () => {
-		expect(getModelAliases("jev-1.14.0")).toEqual([
-			"jev",
-			"jev-latest",
-			"jev-preview",
-		]);
+		expect(getModelAliases("jev-1.14.0")).toEqual(["jev", "jev-latest"]);
 		expect(getModelAliases("missing-model")).toEqual([]);
 	});
 	it.each([
-		["deepseek-v4.1-flash-latest", "deepseek-v4.1-flash-latest"],
-		["tencent/deepseek-v4.1-flash-latest", "deepseek-v4.1-flash-latest"],
-		[
-			"tencent/deepseek-v4.1-flash-latest:ap-guangzhou",
-			"deepseek-v4.1-flash-latest",
-		],
-		["deepseek-v4.1-flash-1017", undefined],
-		["tencent/deepseek-v4.1-flash-1017", undefined],
+		["jev-latest", "jev-latest"],
+		["jev-1.14.0", undefined],
 		[undefined, undefined],
 	])("reads the alias named by %s", (input, alias) => {
-		expect(getRequestedModelAlias(input, "deepseek-v4.1-flash-1017")).toBe(
-			alias,
-		);
+		expect(getRequestedModelAlias(input, "jev-1.14.0")).toBe(alias);
 	});
 	it("relates a model, its aliases and listings named after them for deny lists", () => {
-		const refs = ["deepseek-v4.1-flash-latest", "deepseek-v4.1-flash-1017"];
-		expect(getModelDenyRefs("deepseek-v4.1-flash-1017").sort()).toEqual(
-			[...refs].sort(),
-		);
-		expect(getModelDenyRefs("deepseek-v4.1-flash-latest").sort()).toEqual(
-			[...refs].sort(),
-		);
+		const refs = ["jev", "jev-latest", "jev-1.14.0"];
+		expect(getModelDenyRefs("jev-1.14.0").sort()).toEqual([...refs].sort());
+		expect(getModelDenyRefs("jev-latest").sort()).toEqual([...refs].sort());
 		expect(getModelDenyRefs("unknown-model")).toEqual(["unknown-model"]);
 	});
 	it("ignores an alias of another model", () => {
@@ -121,4 +104,21 @@ it("keeps virtual policy checks tied to the current canonical cut", () => {
 			}),
 		).toBe(true);
 	}
+});
+
+describe("listingModelIdProblem", () => {
+	it.each(["jev", "jev-latest", "jev-preview"])(
+		"rejects virtual alias %s",
+		(alias) => {
+			expect(listingModelIdProblem(alias)).toContain(
+				`"${getVirtualModelTarget(alias)?.id}"`,
+			);
+		},
+	);
+
+	it("accepts virtual targets and new ids", () => {
+		expect(listingModelIdProblem("jev-1.14.0")).toBeNull();
+		expect(listingModelIdProblem("brand-new-model")).toBeNull();
+		expect(listingModelIdProblem("Brand New")).toEqual(expect.any(String));
+	});
 });

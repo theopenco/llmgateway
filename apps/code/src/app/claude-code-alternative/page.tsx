@@ -11,6 +11,7 @@ import { SwitchIn60 } from "@/components/SwitchIn60";
 import { Button } from "@/components/ui/button";
 
 import { DEV_PLAN_PRICES, getDevPlanCreditsLimit } from "@llmgateway/shared";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 import type { Metadata } from "next";
 
@@ -191,10 +192,11 @@ export default function ClaudeCodeAlternativePage() {
 						</h1>
 						<p className="mx-auto mt-5 max-w-2xl text-lg leading-relaxed text-pretty text-muted-foreground">
 							You don&apos;t have to give up the CLI to give up the $100–$200/mo
-							Max subscription. DevPass is one key that runs 100+ models —
-							Claude included — through Claude Code or another compatible agent,
-							metered at provider rates from ${DEV_PLAN_PRICES.lite}/mo. Monthly
-							and premium weekly limits apply.
+							Max subscription. DevPass is one key that runs{" "}
+							{MARKETING_STATS.codingModels} coding models — Claude included —
+							through Claude Code or another compatible agent, metered at
+							provider rates from ${DEV_PLAN_PRICES.lite}/mo. Monthly and
+							premium weekly limits apply.
 						</p>
 
 						<div className="mt-9 flex flex-col items-center gap-3 sm:flex-row sm:justify-center">
@@ -319,7 +321,7 @@ export default function ClaudeCodeAlternativePage() {
 								href="/coding-models"
 								className="underline underline-offset-4 hover:text-foreground"
 							>
-								the full model catalog
+								the DevPass coding catalog
 							</Link>{" "}
 							or{" "}
 							<Link
@@ -365,10 +367,10 @@ export default function ClaudeCodeAlternativePage() {
 							<p>
 								Comparing editors instead of subscriptions? See{" "}
 								<Link
-									href="/compare/cursor"
+									href="/compare/grok-build"
 									className="underline underline-offset-4 hover:text-foreground"
 								>
-									DevPass vs Cursor
+									DevPass vs Grok Build
 								</Link>{" "}
 								or{" "}
 								<Link

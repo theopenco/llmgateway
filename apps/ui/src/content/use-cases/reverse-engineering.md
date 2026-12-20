@@ -4,7 +4,7 @@ slug: reverse-engineering
 date: 2026-10-25
 title: Reverse engineering with AI agents
 metaTitle: "LLM Gateway for AI Reverse Engineering — REA, Ghidra, Hopper"
-description: "Run REA (Reverse Engineer Anything), Ghidra and Hopper agents on models that do not stop mid-task. One key for DeepSeek, Kimi, GLM, Qwen and 200+ models, with Claude Code and Codex compatibility and per-request cost tracking."
+description: "Run REA (Reverse Engineer Anything), Ghidra and Hopper agents on compatible models. Use one API key across providers, with Claude Code and Codex compatibility and per-request cost tracking."
 headline: "Keep your REA, Claude Code or Codex setup. Swap the model behind it for one that finishes the analysis."
 summary: "Point your reverse-engineering agent at one endpoint and choose a model that reads decompiler output, calls Ghidra and Hopper tools, and does not halt halfway through a binary."
 benefits:
@@ -29,7 +29,7 @@ faqs:
 
 ## The agent is fine. The model is the problem.
 
-Tools like [REA](https://github.com/morluto/rea) turned reverse engineering into an agent workflow: `npx rea-agents setup` gives Claude Code, Codex, Cursor, Gemini CLI, OpenCode or Qwen Code an MCP server that inspects native binaries, Electron and JavaScript apps, .NET assemblies, firmware images and Unity IL2CPP metadata, with Ghidra, Hopper or IDA doing the decompilation. You ask "how does search work in this app, show me the evidence, and build me the same feature", and the agent walks the binary.
+Tools like [REA](https://github.com/morluto/rea) turned reverse engineering into an agent workflow: `npx rea-agents setup` gives Claude Code, Codex, Grok Build, Gemini CLI, OpenCode or Qwen Code an MCP server that inspects native binaries, Electron and JavaScript apps, .NET assemblies, firmware images and Unity IL2CPP metadata, with Ghidra, Hopper or IDA doing the decompilation. You ask "how does search work in this app, show me the evidence, and build me the same feature", and the agent walks the binary.
 
 Then the model stops. Since October 21, 2026, users have reported Claude Opus 5.5 halting reverse-engineering requests mid-sentence; ChatGPT applies a similar refusal layer to decompiler output and exploit questions. The tooling did not change. The model behind it did.
 

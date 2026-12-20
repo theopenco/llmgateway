@@ -13,6 +13,7 @@ The gateway is latency-critical and high-throughput.
 - Pass the request API key to compliance and retention helpers. Organization and key policies both apply; keep allowlists separate so disjoint lists deny all rather than becoming unrestricted.
 - Route on the capability field curated for it (`supportedToolChoices`, `serviceTiers`, `supportsAssistantPrefill`, …). `supportedParameters` is a partial list.
 - Provider-bound reasoning (mappings where `usesEncryptedReasoning` holds: `reasoning: true` with the mapping's `encryptedReasoning` override or provider default) can only verify on the account that produced it. `chat/tools/reasoning-credential-pin.ts` pins a replaying turn to that credential, including a `pending_deletion` key; new credential selection must honor the pin. Before the first attempt, `stripForeignReasoning` drops OpenAI-format payloads pinned to another credential or already rejected (`rememberRejectedReasoning`), so a conversation that failed over does not fail once per turn. A retry that leaves the credential goes through `resolveProviderContextForRetry`, which drops all OpenAI-format encrypted reasoning; Gemini signatures cannot be dropped and still block fallback. A successful session fallback tombstones the optional reasoning it omitted, so an old credential pin cannot reclaim the session. New bound-reasoning shapes belong in `providerBoundReasoningIds`.
+- Shared sessions (`ee/shared-sessions`, Enterprise): in the gateway, every read or write of session content goes through `resolveSharedSessionsAccess` (`apps/gateway/src/lib/shared-sessions.ts`), which is off under ZDR and in EU mode. The dashboard routes (`apps/api/src/routes/shared-sessions.ts`) are the exception: they check project access themselves, and listing, reading and deleting stored sessions needs no plan. `prepareSharedSession` runs last, after classifiers and filters, and the injected block must stay byte-identical while its pin is valid (up to two hours), or the prompt cache breaks. A request that takes part (`resolveSharedSessionParticipation`) bypasses the response cache, and a context is built, and the MCP tools answer, only after `hasConfirmedProjectAccess`, which asks Postgres directly (no query cache, no stale fallback) and fails closed. A valid pin is served without that check: it repeats the context the same member's session already received. A pin is valid only for the scope it was built for and while every session it quotes is still stored. The API mirrors each settings save in Redis (`saveSharedSessionPolicy`), and a request that started under older settings is held to the saved ones: it records nothing once sharing is off, writes no longer than the retention, and gets no context under a replaced scope. Deleting a project closes its policy, and no later save reopens it. Every lookup is bound to the project; member scope also binds it to the key's creator, project scope does not. Never widen a lookup past the saved scope.
 - Bare model ids route only to deployments in the model's full context-window tier (`getContextTierMinSize` in `packages/models`). Do not add prompt-size estimates to provider selection for a fixed model; chars/4 misjudges per-model tokenizers.
 
 For IAM, auth, compliance, retention, or other security changes, follow [All gateway paths](../security-audit/SKILL.md#all-gateway-paths) in the security-audit skill; chat and Responses are not the whole surface.
@@ -58,6 +59,17 @@ deployment rejects a capability the catalogue claims, fix that mapping's flag in
 `packages/models` (e.g. `vision: false`). If asked for a broad reclassification,
 raise the misclassification risk and confirm first.
 
+A blocked safety identifier (`hasBlockedSafetyIdentifierError`) is a
+`client_error` ahead of every status rule and never degrades key health: the
+identifier is per organization, so another key or provider would only evade the
+block. `reportBlockedSafetyIdentifier` queues a child-safety review case (review
+only, never a suspension) only when the attempt sent the organization's
+identifier (platform credential, forwarding on, `forwardsSafetyIdentifier`
+provider): a BYOK or custom endpoint can fake the error. A Redis window keeps it
+to about one hit per organization per hour fleet-wide (a write that outlives its
+60-second claim can add one more), so content-filter evidence stays in the case
+view.
+
 ## Content filter
 
 The self-hosted classifier (`LLM_CONTENT_FILTER_INTERNAL_URL`) is stateless and
@@ -89,6 +101,20 @@ dropped first) in `content_filter_flagged_payload`, never in
 `startTieredContentFilter` caller passes an `origin`. Only full-access admins
 read the table, through `/admin/content-filter/flagged-payloads`, and each
 access writes `platform_audit_log`.
+
+`chat/tools/child-safety-review.ts` checks the full outcome (shadows included) for a
+high-confidence child-safety hit (`childSafetyReview` setting, on by default
+only with `HOSTED=true`) and, detached,
+calls `openChildSafetyReviewCase` (`packages/db`), which groups hits into one
+open case per organization and may suspend young, low-spend organizations
+(`status: "inactive"`, `blockReason: "child_safety_review"`, rejected by
+`getOrganizationBlockReason`). Other detectors call the same helper.
+
+`chat/tools/low-trust-sexual-images.ts` (`lowTrustSexualImages` setting) gates
+low-trust organizations' image requests: `resolveTieredContentFilterPlan` gets
+the request's image input/output, moderates them on every provider and awaits
+the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
+(`lowTrustImageBlock`). Callers with image inputs pass the `imageRequest` argument.
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists, logging retried attempts

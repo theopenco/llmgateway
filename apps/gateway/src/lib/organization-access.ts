@@ -1,6 +1,10 @@
 import { HTTPException } from "hono/http-exception";
 
 import { accountBlockMessage } from "@llmgateway/shared/account-block";
+import {
+	CHILD_SAFETY_REVIEW_BLOCK_REASON,
+	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
+} from "@llmgateway/shared/child-safety-review";
 
 import type { InferSelectModel, tables } from "@llmgateway/db";
 
@@ -29,6 +33,14 @@ export function getOrganizationBlockReason(
 				ORGANIZATION_DISABLED_MESSAGE,
 			),
 		};
+	}
+	// Suspended pending a child-safety review. The neutral message never
+	// echoes the internal reason.
+	if (
+		organization.status === "inactive" &&
+		organization.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		return { status: 403, message: CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE };
 	}
 	// Flagged by the abuse-IP check at sign-up or email verification and not yet
 	// approved by an admin. No inference of any kind until then.

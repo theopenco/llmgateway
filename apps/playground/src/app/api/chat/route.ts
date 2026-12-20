@@ -11,10 +11,8 @@ import {
 	createUIMessageStream,
 	createUIMessageStreamResponse,
 } from "ai";
-import { cookies } from "next/headers";
 import { z } from "zod";
 
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
 import {
@@ -27,6 +25,7 @@ import {
 	readString,
 	type PlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
+import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 import { createServerApiClient, fetchServerData } from "@/lib/server-api";
 
@@ -40,14 +39,18 @@ import {
 } from "@llmgateway/shared/lounge-connectors";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 import {
+	endStreamOnError,
 	extractUrlCitations,
 	inspectGatewayStream,
+	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 	type GatewaySourceCitation,
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 
-export const maxDuration = 300; // 5 minutes
+import type { ReasoningEffortOption } from "@/lib/fetch-models";
+
+export const maxDuration = 3600;
 
 interface PlaygroundMetadataFinishStepPart {
 	type: "finish-step";
@@ -266,7 +269,8 @@ interface ChatRequestBody {
 		moderation?: "auto" | "low";
 		n?: number;
 	};
-	reasoning_effort?: "minimal" | "low" | "medium" | "high";
+	reasoning_effort?: ReasoningEffortOption;
+	service_tier?: "priority";
 	web_search?: boolean;
 	connector_ids?: LoungeConnectorId[];
 	is_image_gen?: boolean;
@@ -316,6 +320,7 @@ export async function POST(req: Request) {
 		provider,
 		image_config,
 		reasoning_effort,
+		service_tier,
 		web_search,
 		connector_ids,
 		is_image_gen,
@@ -348,6 +353,13 @@ export async function POST(req: Request) {
 		);
 	}
 
+	if (
+		service_tier !== undefined &&
+		(service_tier !== "priority" || is_image_gen)
+	) {
+		return Response.json({ error: "Invalid service_tier" }, { status: 400 });
+	}
+
 	if (project_id !== undefined && typeof project_id !== "string") {
 		return new Response(JSON.stringify({ error: "Invalid project_id" }), {
 			status: 400,
@@ -358,9 +370,8 @@ export async function POST(req: Request) {
 	const headerModel = req.headers.get("x-llmgateway-model") ?? undefined;
 	const noFallbackHeader = req.headers.get("x-no-fallback") ?? undefined;
 
-	const cookieStore = await cookies();
-	const cookieApiKey = getPlaygroundKeyForRequest(cookieStore);
-	const finalApiKey = apiKey ?? headerApiKey ?? cookieApiKey;
+	const finalApiKey =
+		apiKey ?? headerApiKey ?? (await resolvePlaygroundKey(req));
 	if (!finalApiKey) {
 		return new Response(JSON.stringify({ error: "Missing API key" }), {
 			status: 400,
@@ -431,6 +442,7 @@ export async function POST(req: Request) {
 			...(noFallbackHeader ? { "x-no-fallback": noFallbackHeader } : {}),
 		},
 		extraBody: {
+			...(service_tier && { service_tier }),
 			reasoning_effort,
 			image_config,
 			web_search,
@@ -519,6 +531,7 @@ export async function POST(req: Request) {
 			// connection while the gateway request still completes.
 			const generation = generateImage({
 				model: llmgateway.image(selectedModel),
+				abortSignal: req.signal,
 				prompt:
 					fileParts.length > 0
 						? { images: fileParts.map((fp) => fp.url), text: prompt }
@@ -751,6 +764,7 @@ export async function POST(req: Request) {
 				.join("\n\n") || undefined;
 		const result = streamText({
 			experimental_download: deferDownloadsToGateway,
+			abortSignal: req.signal,
 			model: llmgateway.chat(selectedModel, { usage: { include: true } }),
 			messages: modelMessages,
 			...(resolvedSystem ? { instructions: resolvedSystem } : {}),
@@ -841,9 +855,13 @@ export async function POST(req: Request) {
 				},
 			}),
 		);
-		const sseStream = uiStreamWithSources.pipeThrough(
-			new JsonToSseTransformStream(),
-		);
+		const sseStream = endStreamOnError(uiStreamWithSources, (error) => {
+			console.error("Lounge chat stream interrupted", error);
+			return {
+				type: "error" as const,
+				errorText: LOUNGE_STREAM_INTERRUPTED_MESSAGE,
+			};
+		}).pipeThrough(new JsonToSseTransformStream());
 
 		// Add SSE keepalive comments (`: ping`) to prevent proxy/load balancer
 		// timeouts on long-running requests (e.g. tool calls, reasoning).

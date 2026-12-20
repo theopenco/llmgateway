@@ -6,9 +6,6 @@ description: Switch from self-hosted LiteLLM to managed LLM Gateway. Same API fo
 date: 2026-01-20
 updatedAt: 2026-10-21
 fromProvider: LiteLLM
-ogImage:
-  src: /migration/litellm-og.png
-  label: LiteLLM compromised again
 ---
 
 Running your own LiteLLM proxy works—until it doesn't. Scaling, monitoring, and keeping it running becomes another job. LLM Gateway gives you the same unified API with built-in analytics, caching, and a dashboard—without the infrastructure overhead.
@@ -282,7 +279,7 @@ After verifying LLM Gateway works for your use case, you can decommission your L
 - **Real-time cost visibility** — See what every request costs, broken down by model
 - **Built-in caching** — Turn on response caching and repeated requests hit cache, reducing your spend
 - **Web-based management** — No more editing YAML files for config changes
-- **New models immediately** — Access new releases within 48 hours, no deployment needed
+- **Model discovery** — Check the [live catalog](/models) for current availability and pricing.
 
 ## Self-Hosting LLM Gateway
 

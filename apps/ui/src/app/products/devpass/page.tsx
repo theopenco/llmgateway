@@ -17,6 +17,8 @@ import {
 	productJsonLd,
 } from "@/components/products/product-sections";
 
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 import type { Metadata } from "next";
 
 const DEVPASS_URL = "https://devpass.llmgateway.io";
@@ -48,13 +50,12 @@ const features = [
 		icon: KeyRound,
 		title: "One key, every agent",
 		description:
-			"DevPass Code, Claude Code, OpenCode, Cursor, Cline, Aider, Continue — set two env vars and any OpenAI-compatible tool is stamped in.",
+			"Use your key with DevPass Code, Claude Code, OpenCode, Grok Build chat and other compatible coding tools.",
 	},
 	{
 		icon: Terminal,
-		title: "Every flagship model",
-		description:
-			"Claude Opus, GPT-5, Gemini Pro, plus the strongest open-weight coders — switch models freely mid-project with no extra cost.",
+		title: "One coding catalog",
+		description: `Choose from ${MARKETING_STATS.codingModels} coding models on every tier. Usage is metered at each model’s provider rate.`,
 	},
 	{
 		icon: Gauge,
@@ -66,13 +67,13 @@ const features = [
 		icon: RefreshCw,
 		title: "Reset Passes",
 		description:
-			"Burned through your weekly premium allowance? Reset Passes instantly restore it — Max includes two every month, and every tier can buy one in a click.",
+			"A Reset Pass restores the weekly premium allowance, not daily or monthly credits. Max includes two per cycle. Extra passes are available until you exceed 95% of monthly credits.",
 	},
 	{
 		icon: Wrench,
 		title: "No lock-in",
 		description:
-			"Runs on the open-source LLM Gateway. Barely used your first month? Refund it yourself from the billing dashboard — no email, no cancellation fee.",
+			"Refund your latest active plan payment within 14 days if you have used less than 10% of its allowance. Refunding ends the plan immediately.",
 	},
 ];
 
@@ -98,7 +99,7 @@ export default function DevPassProductPage() {
 				<ProductHero
 					accent="emerald"
 					eyebrow="Product · DevPass"
-					title="One key. Every model. Three flat prices."
+					title="One key. Three coding plans."
 					subtitle="All-access dev plans for AI coding."
 					description="DevPass turns every dollar into $2 of model usage at provider rates — metered transparently, with no token math and no lock-in. Best in DevPass Code, our first-party agent, and drop-in for every OpenAI-compatible tool."
 					ctas={[
@@ -111,7 +112,7 @@ export default function DevPassProductPage() {
 						},
 					]}
 					stats={[
-						{ value: "200+", label: "Models" },
+						{ value: MARKETING_STATS.codingModels, label: "Coding models" },
 						{ value: "2×", label: "Usage value" },
 						{ value: "$29/mo", label: "Starting price" },
 					]}
@@ -123,7 +124,7 @@ export default function DevPassProductPage() {
 							slug="devpass"
 							alt="DevPass landing page with flat-price dev plans"
 							title="Flat prices, provider rates"
-							description="Lite, Pro, and Max — every plan includes 200+ models metered at provider rates, with a self-serve first-month money-back guarantee."
+							description="Lite, Pro, and Max share the same coding catalog. Compare monthly credits, daily pacing, and weekly premium limits."
 						/>
 						<ProductScreenshot
 							slug="devpass-dashboard"

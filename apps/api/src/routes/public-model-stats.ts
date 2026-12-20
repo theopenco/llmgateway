@@ -3,12 +3,11 @@ import { z } from "zod";
 
 import { cachedPublicResponse } from "@/lib/public-response-cache.js";
 import { createRoute } from "@/utils/create-route.js";
-import { floorToHourStart } from "@/utils/history-window.js";
 
 import {
 	and,
 	db,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	inArray,
@@ -121,15 +120,14 @@ async function loadModelStats(window: string) {
 	// Public rankings only need hourly resolution. The hourly tables are refreshed
 	// every minute, including the current hour, and avoid scanning the much larger
 	// minute tables for the 24h window.
-	const now = new Date();
+	const endDate = new Date();
+	endDate.setUTCMinutes(0, 0, 0);
 	const mh = modelHistoryHourly;
 	const mhTs = mh.hourTimestamp;
 	const mph = modelProviderMappingHistoryHourly;
 	const mphTs = mph.hourTimestamp;
-	const startDate = floorToHourStart(windowToStartDate(window, now));
-	// The previous window of equal length, used for the trend comparison.
-	const windowMs = now.getTime() - startDate.getTime();
-	const prevStartDate = new Date(startDate.getTime() - windowMs);
+	const startDate = windowToStartDate(window, endDate);
+	const prevStartDate = windowToStartDate(window, startDate);
 
 	const currentRows = await db
 		.select({
@@ -140,7 +138,7 @@ async function loadModelStats(window: string) {
 		.from(mh)
 		// `logs_count > 0` changes no sum: it is what lets the planner use the
 		// partial covering index that skips the idle models' zero rows.
-		.where(and(gte(mhTs, startDate), gt(mh.logsCount, 0)))
+		.where(and(gte(mhTs, startDate), lt(mhTs, endDate), gt(mh.logsCount, 0)))
 		.groupBy(mh.modelId);
 
 	const previousRows = await db
@@ -161,13 +159,13 @@ async function loadModelStats(window: string) {
 			totalRequests: sql<string>`COALESCE(SUM(${mph.logsCount}), 0)`,
 		})
 		.from(mph)
-		// The region-less root row already carries a mapping's regional traffic,
-		// so summing every row per provider would count it twice.
+		// Summed per provider, so each request must be counted once.
 		.where(
 			and(
 				gte(mphTs, startDate),
+				lt(mphTs, endDate),
 				gt(mph.logsCount, 0),
-				excludeRegionalMappingRows(mph),
+				countMappingHistoryOnce(mph, mphTs),
 			),
 		)
 		.groupBy(mph.providerId);
@@ -242,11 +240,18 @@ async function loadModelStats(window: string) {
 		const seriesRows = await db
 			.select({
 				modelId: mh.modelId,
-				bucket: seriesBucket,
+				bucket: seriesBucket.mapWith(mhTs),
 				totalTokens: sql<string>`COALESCE(SUM(${mh.totalTokens}), 0)`,
 			})
 			.from(mh)
-			.where(and(gte(mhTs, startDate), inArray(mh.modelId, topModelIds)))
+			.where(
+				and(
+					gte(mhTs, startDate),
+					lt(mhTs, endDate),
+					gt(mh.logsCount, 0),
+					inArray(mh.modelId, topModelIds),
+				),
+			)
 			.groupBy(mh.modelId, seriesBucket)
 			.orderBy(seriesBucket);
 
@@ -257,7 +262,7 @@ async function loadModelStats(window: string) {
 		for (const row of seriesRows) {
 			const points = pointsByModel.get(row.modelId) ?? [];
 			points.push({
-				timestamp: new Date(row.bucket).toISOString(),
+				timestamp: row.bucket.toISOString(),
 				totalTokens: Number(row.totalTokens) || 0,
 			});
 			pointsByModel.set(row.modelId, points);

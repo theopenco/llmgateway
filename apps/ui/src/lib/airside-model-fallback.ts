@@ -137,7 +137,10 @@ function apiMappingToDefinition(
 			: undefined,
 		deactivatedAt: mapping.deactivatedAt
 			? new Date(mapping.deactivatedAt)
-			: undefined,
+			: mapping.source === "catalogue" &&
+				  staticMapping?.externalId === mapping.externalId
+				? staticMapping.deactivatedAt
+				: undefined,
 	};
 }
 

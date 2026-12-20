@@ -59,12 +59,11 @@ const openSourceFaqs: CompareFaqItem[] = [
 	},
 	{
 		question: "Is there a managed option too?",
-		answer: `Yes. If you would rather not run infrastructure, the hosted LLM API gateway is pay-as-you-go with a flat 5% platform fee on credits, or 0% when you bring your own provider keys. Request logs are metadata-only by default; full payload retention is an Enterprise feature billed at ${MARKETING_STATS.dataStoragePrice}.`,
+		answer: `Yes. If you would rather not run infrastructure, the hosted LLM API gateway is pay-as-you-go with a ${MARKETING_STATS.platformFee} platform fee on credit purchases, or 0% when you bring your own provider keys. Request logs are metadata-only by default; full payload retention is an Enterprise feature billed at ${MARKETING_STATS.dataStoragePrice}.`,
 	},
 	{
 		question: "Which models does the open-source gateway support?",
-		answer:
-			"200+ models across 40+ providers — OpenAI, Anthropic, Google, Mistral, Llama and more — through one OpenAI-compatible endpoint, whether you self-host or use the managed service.",
+		answer: `The hosted catalogue spans ${MARKETING_STATS.models} models from ${MARKETING_STATS.providers} providers. Self-hosted availability depends on the provider keys and endpoints you configure.`,
 	},
 ];
 
@@ -89,8 +88,7 @@ export default function OpenSourcePage() {
 			price: "0",
 			priceCurrency: "USD",
 		},
-		description:
-			"Open source LLM API gateway. Route 200+ models across 40+ providers through one OpenAI-compatible endpoint. AGPLv3, self-hostable in one Docker command.",
+		description: `Open-source LLM API gateway. One OpenAI-compatible endpoint for ${MARKETING_STATS.models} models. Self-host under AGPLv3.`,
 		url: "https://llmgateway.io/open-source",
 		license: "https://www.gnu.org/licenses/agpl-3.0.html",
 	};
@@ -109,7 +107,7 @@ export default function OpenSourcePage() {
 							The Open Source LLM Gateway
 						</h1>
 						<p className="mx-auto mt-6 max-w-2xl text-base md:text-lg text-muted-foreground">
-							Route 200+ models across 40+ providers through one
+							Route requests to {MARKETING_STATS.models} models through one
 							OpenAI-compatible API — and run the entire platform on your own
 							infrastructure. Open source, self-hostable, no lock-in.
 						</p>
@@ -265,8 +263,7 @@ export default function OpenSourcePage() {
 
 export async function generateMetadata() {
 	const title = "Open Source LLM Gateway — Self-Hostable AI API Gateway";
-	const description =
-		"Open-source, self-hostable LLM API gateway. Route 200+ models across 40+ providers via one OpenAI-compatible endpoint under AGPLv3.";
+	const description = `Open-source, self-hostable LLM API gateway for ${MARKETING_STATS.models} models. One OpenAI-compatible endpoint, licensed under AGPLv3.`;
 	return {
 		title: pageTitle(title),
 		description,

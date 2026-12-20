@@ -41,7 +41,11 @@ export function getConfig(): AppConfig {
 			process.env.GITHUB_URL ?? "https://github.com/theopenco/llmgateway",
 		discordUrl: process.env.DISCORD_URL ?? "https://llmgateway.io/discord",
 		twitterUrl: process.env.TWITTER_URL ?? "https://x.com/llmgateway",
-		docsUrl: process.env.DOCS_URL ?? "http://localhost:3005",
+		docsUrl:
+			process.env.DOCS_URL ??
+			(process.env.NODE_ENV === "development"
+				? "http://localhost:3005"
+				: "https://docs.llmgateway.io"),
 		adminUrl: process.env.ADMIN_URL ?? "http://localhost:3006",
 		posthogKey: process.env.POSTHOG_KEY,
 		posthogHost: process.env.POSTHOG_HOST,

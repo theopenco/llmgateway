@@ -7,25 +7,32 @@ import {
 	cdb,
 	eq,
 	getTableName,
+	inArray,
 	sql,
 	project as projectTable,
 	projectHourlyStats,
 	transaction as transactionTable,
+	REFUND_TRANSACTION_TYPES,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
 	baseLimitEnvVar,
 	getBaseLimit,
+	getMediaInflightClass,
 	getOrgInflightLimit,
 	getOrgInflightStaleSeconds,
+	getOrgMediaInflightLimit,
 	getOrgSpendTier,
 	getPlanClass,
 	getRateLimitEnvNumber,
+	getTierMediaInflightLimit,
 	INFLIGHT_LIMITED_KEYS,
 	isOrgRateLimitEnabled,
 	orgInflightKey,
+	orgMediaInflightKey,
 	PATH_RATE_LIMITS,
 	resolvePathRateLimit,
+	type MediaInflightClass,
 	type PathRateLimitConfig,
 	type PlanClass,
 	type ResolvedSpendTier,
@@ -52,14 +59,22 @@ import {
 export {
 	baseLimitEnvVar,
 	getBaseLimit,
+	getMediaInflightClass,
 	getOrgInflightLimit,
+	getOrgMediaInflightLimit,
 	getOrgSpendTier,
+	getTierMediaInflightLimit,
 	getPlanClass,
 	INFLIGHT_LIMITED_KEYS,
 	PATH_RATE_LIMITS,
 	resolvePathRateLimit,
 };
-export type { PathRateLimitConfig, PlanClass, ResolvedSpendTier };
+export type {
+	MediaInflightClass,
+	PathRateLimitConfig,
+	PlanClass,
+	ResolvedSpendTier,
+};
 
 // isOrgRateLimitEnabled moved to @llmgateway/shared so the API's limits
 // display honors the same switch as enforcement; re-exported for imports.
@@ -131,59 +146,7 @@ export async function getOrganizationLifetimeSpend(
 	organizationId: string,
 ): Promise<number> {
 	try {
-		const ttl = Math.max(
-			1,
-			getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS", 900),
-		);
-		return await swrWrap(
-			`orgSpend:${organizationId}`,
-			[projectHourlyStatsTableName, transactionTableName],
-			async () => {
-				const [usageRows, refundRows] = await Promise.all([
-					// creditsCost, NOT cost: only credits-billed usage qualifies. Total
-					// `cost` includes BYOK usage, which the spend caps don't bound —
-					// counting it would let free/stolen-provider-key traffic buy top
-					// tiers in a day.
-					cdb
-						.select({
-							total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
-						})
-						.from(projectHourlyStats)
-						.innerJoin(
-							projectTable,
-							eq(projectHourlyStats.projectId, projectTable.id),
-						)
-						.where(eq(projectTable.organizationId, organizationId))
-						.$withCache({
-							tag: `org-spend:${organizationId}`,
-							autoInvalidate: false,
-							config: { ex: ttl },
-						}),
-					// `credit_refund.amount` is the positive gross USD given back.
-					cdb
-						.select({
-							total: sql<string>`COALESCE(SUM(CAST(${transactionTable.amount} AS NUMERIC)), 0)`,
-						})
-						.from(transactionTable)
-						.where(
-							and(
-								eq(transactionTable.organizationId, organizationId),
-								eq(transactionTable.type, "credit_refund"),
-								eq(transactionTable.status, "completed"),
-							),
-						)
-						.$withCache({
-							tag: `org-spend-refunds:${organizationId}`,
-							autoInvalidate: false,
-							config: { ex: ttl },
-						}),
-				]);
-
-				const usage = Number(usageRows[0]?.total ?? "0") || 0;
-				const refunded = Number(refundRows[0]?.total ?? "0") || 0;
-				return Math.max(0, usage - refunded);
-			},
-		);
+		return await loadOrganizationLifetimeSpend(organizationId);
 	} catch (error) {
 		// Never let a spend-lookup failure break a request: fall back to the
 		// base tier (multiplier 1), which still applies the generous default
@@ -194,6 +157,68 @@ export async function getOrganizationLifetimeSpend(
 		);
 		return 0;
 	}
+}
+
+/** {@link getOrganizationLifetimeSpend} without the fallback: throws on failure. */
+export async function loadOrganizationLifetimeSpend(
+	organizationId: string,
+): Promise<number> {
+	const ttl = Math.max(
+		1,
+		getRateLimitEnvNumber("GATEWAY_RATE_LIMIT_SPEND_CACHE_SECONDS", 900),
+	);
+	return await swrWrap(
+		`orgSpend:${organizationId}`,
+		[projectHourlyStatsTableName, transactionTableName],
+		async () => {
+			const [usageRows, refundRows] = await Promise.all([
+				// creditsCost, NOT cost: only credits-billed usage qualifies. Total
+				// `cost` includes BYOK usage, which the spend caps don't bound —
+				// counting it would let free/stolen-provider-key traffic buy top
+				// tiers in a day.
+				cdb
+					.select({
+						total: sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.creditsCost} AS NUMERIC)), 0)`,
+					})
+					.from(projectHourlyStats)
+					.innerJoin(
+						projectTable,
+						eq(projectHourlyStats.projectId, projectTable.id),
+					)
+					.where(eq(projectTable.organizationId, organizationId))
+					.$withCache({
+						tag: `org-spend:${organizationId}`,
+						autoInvalidate: false,
+						config: { ex: ttl },
+					}),
+				// Refund `amount` is the positive gross USD given back. Both refund
+				// types count: plan usage is served on platform credentials, so it
+				// lands in `creditsCost` above and raises the tier just like a
+				// top-up, and a refunded plan must give that tier back.
+				cdb
+					.select({
+						total: sql<string>`COALESCE(SUM(CAST(${transactionTable.amount} AS NUMERIC)), 0)`,
+					})
+					.from(transactionTable)
+					.where(
+						and(
+							eq(transactionTable.organizationId, organizationId),
+							inArray(transactionTable.type, [...REFUND_TRANSACTION_TYPES]),
+							eq(transactionTable.status, "completed"),
+						),
+					)
+					.$withCache({
+						tag: `org-spend-refunds:${organizationId}`,
+						autoInvalidate: false,
+						config: { ex: ttl },
+					}),
+			]);
+
+			const usage = Number(usageRows[0]?.total ?? "0") || 0;
+			const refunded = Number(refundRows[0]?.total ?? "0") || 0;
+			return Math.max(0, usage - refunded);
+		},
+	);
 }
 
 export interface RateLimitResult {
@@ -299,6 +324,15 @@ export interface InflightAcquisition {
  * its base. Tiers can only raise the limit, so under-base admits are always
  * correct.
  *
+ * With `mediaClass` the slot is taken in that class's separate budget.
+ * `getOccupied` (must not throw) counts work running outside the sorted set,
+ * such as video jobs whose submission already returned. It is read only after
+ * the slot is held: a submission writes its job row before releasing its
+ * slot, so every running job is seen in one of the two and none slips
+ * through between the read and the admission.
+ *
+ * A resolved tier ceiling of 0 disables the budget, like a 0 base.
+ *
  * Mirrors `checkOrgRateLimit`'s failure policy: any Redis error fails open so
  * limiter outages never block traffic.
  */
@@ -307,6 +341,10 @@ export async function acquireOrgInflightSlot(
 	baseLimit: number,
 	getMaxLimit: () => Promise<number>,
 	endpointKey: string,
+	options: {
+		mediaClass?: MediaInflightClass;
+		getOccupied?: () => Promise<number>;
+	} = {},
 ): Promise<InflightAcquisition> {
 	// A non-positive limit means concurrency is unlimited for this org class
 	// (e.g. an operator set the override to 0). Skip enforcement.
@@ -314,7 +352,10 @@ export async function acquireOrgInflightSlot(
 		return { allowed: true, limit: 0 };
 	}
 
-	const key = orgInflightKey(organizationId);
+	const { mediaClass, getOccupied } = options;
+	const key = mediaClass
+		? orgMediaInflightKey(organizationId, mediaClass)
+		: orgInflightKey(organizationId);
 	const staleSeconds = getOrgInflightStaleSeconds();
 
 	// The release below runs in the response-close/finally context, where a
@@ -338,47 +379,74 @@ export async function acquireOrgInflightSlot(
 			});
 
 		let limit = baseLimit;
-		let admission = await admit(baseLimit);
+		let tierResolved = false;
 		// Only resolve the tier-elevated ceiling (an extra cached lookup) once
 		// the base limit is reached; below it the request is admitted without it.
+		// Returns false when the tier disables the budget.
+		const raiseToTier = async () => {
+			tierResolved = true;
+			const max = await getMaxLimit();
+			if (max <= 0) {
+				return false;
+			}
+			limit = Math.max(baseLimit, max);
+			return true;
+		};
+
+		let admission = await admit(baseLimit);
 		if (!admission.allowed) {
-			limit = Math.max(baseLimit, await getMaxLimit());
+			if (!(await raiseToTier())) {
+				return { allowed: true, limit: 0 };
+			}
 			if (limit > baseLimit) {
 				admission = await admit(limit);
 			}
 		}
-		const { currentCount } = admission;
 
-		if (!admission.allowed) {
+		const reject = async (currentCount: number, occupied = 0) => {
 			logger.info("Org inflight limit exceeded", {
 				organizationId,
 				endpointKey,
+				mediaClass,
 				currentCount,
+				occupied,
 				limit,
 			});
-
 			await recordLimitHit({
 				organizationId,
 				limitType: "concurrency",
 				endpointKey,
 			});
-
 			return { allowed: false, limit };
+		};
+
+		if (!admission.allowed) {
+			return await reject(admission.currentCount);
 		}
 
-		return {
-			allowed: true,
-			limit,
-			release: () => {
-				redisClient
-					.pipeline()
-					.zrem(key, member)
-					.exec()
-					.catch((error: unknown) => {
-						logger.error("Error releasing org inflight slot:", error as Error);
-					});
-			},
+		const release = () => {
+			redisClient
+				.pipeline()
+				.zrem(key, member)
+				.exec()
+				.catch((error: unknown) => {
+					logger.error("Error releasing org inflight slot:", error as Error);
+				});
 		};
+
+		if (getOccupied) {
+			const occupied = await getOccupied();
+			const total = occupied + admission.currentCount + 1;
+			if (total > limit && !tierResolved && !(await raiseToTier())) {
+				return { allowed: true, limit: 0, release };
+			}
+			if (total > limit) {
+				release();
+				return await reject(admission.currentCount, occupied);
+			}
+		}
+
+		return { allowed: true, limit, release };
 	} catch (error) {
 		logger.error("Error acquiring org inflight slot:", error as Error);
 		// Fail open so Redis issues never block users.

@@ -8,7 +8,7 @@ All code in this directory is licensed under the Enterprise License (see `ee/LIC
 
 ## Usage
 
-To use these enterprise [features](../README.md#enterprise-features-include), you must have a valid LLMGateway Enterprise subscription. For self-hosted deployments, these features require an enterprise license key.
+To use these enterprise [features](../README.md#license), you must have a valid LLMGateway Enterprise subscription. For self-hosted deployments, these features require an enterprise license key.
 
 ## Development
 

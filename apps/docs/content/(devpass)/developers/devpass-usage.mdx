@@ -6,16 +6,6 @@ icon: Gauge
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-<Callout type="info" title="Plan changes from October 15, 2026">
-	DevPass subscription prices stay the same, but included usage decreases. Daily
-	and premium weekly caps and Reset Pass benefits change on October 15; existing
-	monthly allowances change at the first renewal on or after that date. New
-	subscriptions from that date start with the new allowance. Review
-	the&nbsp;[dated plan-change
-	notice](https://devpass.llmgateway.io/legal/terms#october-2026-plan-changes)
-	before subscribing.
-</Callout>
-
 Use `GET /v1/key` to show DevPass allowance meters in a coding tool or other
 trusted application. The endpoint uses the application's existing gateway API
 key, so it does not require a dashboard session.
@@ -84,19 +74,21 @@ The pacing window starts with the first request that draws on the plan
 allowance and lasts 24 hours; it covers every model. When it expires, the
 endpoint returns `"0.00"` for `devPlanDailyCreditsUsed` and `null` for
 `devPlanDayResetsAt`; the full daily share is available again, and the next
-request starts a new window.
+request charged to the plan starts a new window.
 
 ## Weekly window behavior
 
-The premium window starts with the first premium-model request and lasts seven
-days. When it expires, the endpoint returns `"0.00"` for
-`devPlanPremiumCreditsUsed` and `null` for `devPlanPremiumWeekResetsAt`; the
-full weekly allowance is already available, and the next premium request starts
-a new window.
+The premium window lasts seven days. Renewal starts a new window. When a
+window expires, the endpoint returns `"0.00"` for `devPlanPremiumCreditsUsed`
+and `null` for `devPlanPremiumWeekResetsAt`. The next request charged to the
+plan can start another window, even on a standard model.
 
-Pay-as-you-go keys return `"none"` for `devPlan` and zero for every DevPass
-field. This lets one integration support both key types without a separate
-account lookup.
+A [Reset Pass](/learn/reset-passes) clears the window. In that case, the next
+premium usage charged to the plan starts the new window. Requests paid entirely
+from pay-as-you-go credits do not start a window.
+
+For keys without a DevPass plan, `devPlan` is `"none"`, the credit and limit
+fields are `"0"`, and both reset timestamps are `null`.
 
 The endpoint remains readable when the key has exceeded its own usage limit,
 so an integration can explain why requests stopped. Invalid or inactive keys
@@ -109,7 +101,8 @@ complete response schema.
 
 If your renewal fails, DevPass shows **Payment overdue** with a **Complete payment**
 link to the outstanding invoice. Follow the link to pay and complete any bank
-verification. Your allowance refreshes after payment succeeds.
+verification. Your allowance refreshes after payment succeeds. Duplicate payment
+notifications for the same invoice do not reset usage again.
 
 Updating your card in **Billing** also retries the failed renewal. Saving a card
 alone does not mean the invoice is paid: if payment remains outstanding, the

@@ -3,16 +3,17 @@ import type { ModelDefinition } from "@/models.js";
 export const alephAlphaModels = [
 	{
 		id: "kolibri-1",
-		name: "Kolibri 1",
+		name: "Bienenelfe 1",
 		aliases: ["bienenelfe-1"],
 		description:
 			"Aleph Alpha's 78B mixture-of-experts reasoning model focused on German and English, with tool calling and a 262K context window.",
 		family: "aleph-alpha",
+		openWeights: true,
 		releasedAt: new Date("2026-10-03"),
 		providers: [
 			{
 				providerId: "hetzner",
-				externalId: "Aleph-Alpha/Kolibri-1",
+				externalId: "Aleph-Alpha/Bienenelfe-1",
 				inputPrice: "0.08e-6",
 				cachedInputPrice: "0.021e-6",
 				outputPrice: "0.33e-6",

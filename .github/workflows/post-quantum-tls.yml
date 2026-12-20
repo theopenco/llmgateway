@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - scripts/check-post-quantum-tls.mjs
+      - packages/actions/src/provider-default-base-urls.ts
       - .github/workflows/post-quantum-tls.yml
       - .tool-versions
 
@@ -28,7 +29,7 @@ jobs:
         run: |
           echo "nodejs_version=$(cat .tool-versions | grep 'nodejs' | cut -d ' ' -f 2)" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ env.nodejs_version }}
 

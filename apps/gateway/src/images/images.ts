@@ -27,6 +27,8 @@ import { parseApiToken } from "@/lib/extract-api-token.js";
 import { openInProcessJsonSlot } from "@/lib/in-process-json.js";
 import { internalPrincipalHeaders } from "@/lib/internal-principal-headers.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
+import { forwardRateLimitHeaders } from "@/lib/rate-limit-headers.js";
+import { resolveRequestId } from "@/lib/request-id.js";
 import {
 	clientSafetyIdentifierFields,
 	getClientSafetyIdentifierParams,
@@ -39,9 +41,9 @@ import {
 	parseDataUrl,
 	processImageUrl,
 } from "@llmgateway/actions";
-import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import { models, providers } from "@llmgateway/models";
+import { GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { parseDynamicRouteModel } from "@llmgateway/shared/dynamic-route";
 
 import { isValidBase64ImageDataUrl } from "./data-url.js";
@@ -112,7 +114,7 @@ const imageGenerationsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure) and Seedream 5.5. `transparent` requires `png` output (or `webp` on GPT Image). Ignored by other models.",
+				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5 and Gemini Nano Banana 3. `transparent` requires `png` output (or `webp` on GPT Image). Ignored by other models.",
 			example: "transparent",
 		}),
 		output_format: z
@@ -120,7 +122,7 @@ const imageGenerationsRequestSchema = z
 			.optional()
 			.openapi({
 				description:
-					"The file format of the generated image for GPT Image models and Seedream 5.5 (`png` or `jpeg`). `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6) and `n` of 1, and does not accept `output_compression`.",
+					"The file format of the generated image for GPT Image models and Seedream 5.5 (`png` or `jpeg`). `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
 				example: "svg",
 			}),
 		svg: svgOptionsSchema.nullable().optional().openapi({
@@ -464,6 +466,16 @@ async function extractImagesFromChatResponse(
 		// is mapped to the OpenAI-canonical "content_filter" before it reaches here),
 		// so there is nothing to warn about.
 		if (chatResponse.choices?.[0]?.finish_reason === "content_filter") {
+			// A gateway child-safety block fails like videos and embeddings, so the
+			// client sees its help resources; other blocks return no images.
+			if (
+				chatResponse.choices[0].message?.content ===
+				GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE
+			) {
+				throw new HTTPException(403, {
+					message: GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				});
+			}
 			return [];
 		}
 
@@ -497,7 +509,7 @@ function forwardHeaders(c: Context): Record<string, string> {
 		Authorization: c.req.header("Authorization") ?? "",
 		"x-api-key": c.req.header("x-api-key") ?? "",
 		"User-Agent": c.req.header("User-Agent") ?? "",
-		"x-request-id": c.req.header("x-request-id") ?? "",
+		"x-request-id": resolveRequestId(c),
 		"x-source": c.req.header("x-source") ?? "",
 		"x-debug": c.req.header("x-debug") ?? "",
 		...(noFallbackHeader !== null ? { "x-no-fallback": noFallbackHeader } : {}),
@@ -607,8 +619,7 @@ async function resolveImageClientErrorLogContext(
 
 	const organization = await findOrganizationById(project.organizationId);
 
-	const requestId = c.req.header("x-request-id")?.trim() || shortid(40);
-	c.header("x-request-id", requestId);
+	const requestId = resolveRequestId(c);
 
 	return {
 		apiKey,
@@ -878,6 +889,7 @@ async function forwardToChatCompletions(
 	} finally {
 		captured = slot.take();
 	}
+	forwardRateLimitHeaders(c, response);
 
 	if (!response.ok) {
 		const errorData = await response.text();
@@ -1106,11 +1118,14 @@ images.openapi(generations, async (c): Promise<any> => {
 		retainPayloadLogs,
 	);
 
-	const imageObjects = await extractImagesFromChatResponse(
-		chatResponse,
-		request.prompt,
-		request.model,
-		retainPayloadLogs,
+	const imageObjects = svgDocumentsFirst(
+		await extractImagesFromChatResponse(
+			chatResponse,
+			request.prompt,
+			request.model,
+			retainPayloadLogs,
+		),
+		request.output_format,
 	);
 
 	// Truncate to the requested number of images
@@ -1128,7 +1143,7 @@ images.openapi(generations, async (c): Promise<any> => {
 			chatResponse.metadata?.used_provider,
 		)
 			? request.output_format
-			: deliveredImageFormat(imageObjects);
+			: deliveredImageFormat(truncatedImages);
 		if (outputFormat) {
 			imagesResponse.output_format = outputFormat;
 		}
@@ -1163,7 +1178,7 @@ const imageEditsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Other providers only receive it as a prompt hint.",
+				"Background behavior for generated image output. OpenAI and Azure GPT Image models apply it natively and reject it when unsupported; `transparent` requires `png` or `webp` output. Seedream 5.5 applies it natively; `transparent` requires `png`. Gemini Nano Banana 3 applies it natively: `transparent` returns a PNG, `auto` a PNG or JPEG. Other providers only receive it as a prompt hint.",
 			example: "transparent",
 		}),
 		input_fidelity: z.enum(["high", "low"]).optional().openapi({
@@ -1189,7 +1204,7 @@ const imageEditsRequestSchema = z
 			.optional()
 			.openapi({
 				description:
-					"Output image format. `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6) and `n` of 1, and does not accept `output_compression`.",
+					"Output image format. `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
 				example: "png",
 			}),
 		svg: svgOptionsSchema.nullable().optional().openapi({
@@ -1313,6 +1328,19 @@ function deliveredImageFormat(
 	return formats.size === 1 ? format : undefined;
 }
 
+// A layered SVG response carries the SVG document and a raster preview; an
+// SVG request is answered with the document.
+function svgDocumentsFirst<T extends { b64_json: string }>(
+	images: T[],
+	outputFormat: string | undefined,
+): T[] {
+	if (outputFormat !== "svg") {
+		return images;
+	}
+	const isSvg = (img: T) => imageFormatFromBase64(img.b64_json) === "svg";
+	return [...images.filter(isSvg), ...images.filter((img) => !isSvg(img))];
+}
+
 function routesOnlyToNativeOutputOptionProviders(model: string): boolean {
 	const slashIdx = model.indexOf("/");
 	if (slashIdx > 0) {
@@ -1327,9 +1355,45 @@ function routesOnlyToNativeOutputOptionProviders(model: string): boolean {
 	);
 }
 
+// Meta's Images API (Muse Image 2) takes `output_format` as a request field
+// and has no compression control. Muse Image 1 runs on the Responses API,
+// where neither is a field.
+function isMetaImagesApiMapping(mapping: ProviderModelMapping): boolean {
+	return (
+		mapping.providerId === "meta" &&
+		mapping.imageGenerations === true &&
+		mapping.supportsResponsesApi !== true
+	);
+}
+
+// Whether every active mapping the request can route to handles the output
+// encoding (format and compression) outside the prompt. Such a model would
+// otherwise read the hint as part of the image description.
+function routesOnlyToOutputEncodingFields(model: string): boolean {
+	if (routesOnlyToNativeOutputOptionProviders(model)) {
+		return true;
+	}
+	const { providerId, modelId } = parseImageModelRef(model);
+	const now = new Date();
+	const mappings = providerMappings(modelId).filter(
+		(p) =>
+			(!providerId || p.providerId === providerId) &&
+			(!p.deactivatedAt || p.deactivatedAt > now),
+	);
+	return (
+		mappings.length > 0 &&
+		mappings.every(
+			(p) =>
+				nativeOutputOptionProviders.has(p.providerId) ||
+				isMetaImagesApiMapping(p),
+		)
+	);
+}
+
 function buildEditPrompt(
 	request: ImageEditsRequest,
 	nativeOutputOptions: boolean,
+	outputEncodingFields: boolean,
 ): string {
 	let prompt = `Edit the provided image(s) based on the following description: ${request.prompt}`;
 
@@ -1349,11 +1413,11 @@ function buildEditPrompt(
 		prompt += "\n\nQuality: prioritize speed over detail.";
 	}
 
-	if (!nativeOutputOptions && request.output_format) {
+	if (!outputEncodingFields && request.output_format) {
 		prompt += `\n\nOutput format: ${request.output_format}.`;
 	}
 
-	if (!nativeOutputOptions && request.output_compression !== undefined) {
+	if (!outputEncodingFields && request.output_compression !== undefined) {
 		prompt += `\n\nOutput compression: ${request.output_compression}.`;
 	}
 
@@ -1610,6 +1674,7 @@ async function processImageEdit(
 	const chatPrompt = buildEditPrompt(
 		request,
 		routesOnlyToNativeOutputOptionProviders(model),
+		routesOnlyToOutputEncodingFields(model),
 	);
 	contentParts.push({
 		type: "text",
@@ -1694,11 +1759,14 @@ async function processImageEdit(
 		retainPayloadLogs,
 	);
 
-	const imageObjects = await extractImagesFromChatResponse(
-		chatResponse,
-		request.prompt,
-		model,
-		retainPayloadLogs,
+	const imageObjects = svgDocumentsFirst(
+		await extractImagesFromChatResponse(
+			chatResponse,
+			request.prompt,
+			model,
+			retainPayloadLogs,
+		),
+		request.output_format,
 	);
 
 	const truncatedImages = imageObjects.slice(0, request.n ?? 1);
@@ -1718,7 +1786,10 @@ async function processImageEdit(
 		}
 	} else if (request.output_format) {
 		const deliveredFormat = deliveredImageFormat(truncatedImages);
-		if (deliveredFormat && deliveredFormat !== "svg") {
+		if (
+			deliveredFormat &&
+			(deliveredFormat !== "svg" || request.output_format === "svg")
+		) {
 			imagesResponse.output_format = deliveredFormat;
 		}
 	}

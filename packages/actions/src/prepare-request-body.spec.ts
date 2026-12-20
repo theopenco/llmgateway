@@ -3716,6 +3716,8 @@ describe("prepareRequestBody - Alibaba thinking", () => {
 describe("prepareRequestBody - MiniMax thinking", () => {
 	async function prepare(options: {
 		model: string;
+		messages?: Parameters<typeof prepareRequestBody>[4];
+		maxTokens?: number;
 		reasoningEffort?:
 			"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	}) {
@@ -3724,10 +3726,10 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 			options.model,
 			null,
 			options.model,
-			[{ role: "user", content: "Hello!" }],
+			options.messages ?? [{ role: "user", content: "Hello!" }],
 			false, // stream
 			undefined, // temperature
-			undefined, // max_tokens
+			options.maxTokens,
 			undefined, // top_p
 			undefined, // frequency_penalty
 			undefined, // presence_penalty
@@ -3790,17 +3792,68 @@ describe("prepareRequestBody - MiniMax thinking", () => {
 		expect(requestBody.thinking).toBeUndefined();
 	});
 
-	test.each(["none", "minimal"] as const)(
-		"collapses %s onto the lowest declared tier on always-on effort models",
-		async (reasoningEffort) => {
-			const requestBody = await prepare({
-				model: "minimax-m3.1-flash",
-				reasoningEffort,
-			});
+	test.each([
+		["minimax-m3.1-flash", "none"],
+		["minimax-m3.1-flash", "minimal"],
+		["minimax-m4", "none"],
+		["minimax-m4", "minimal"],
+	] as const)(
+		"%s collapses %s onto the lowest declared tier on always-on effort models",
+		async (model, reasoningEffort) => {
+			const requestBody = await prepare({ model, reasoningEffort });
 			expect(requestBody.reasoning_effort).toBe("low");
 			expect(requestBody.thinking).toBeUndefined();
 		},
 	);
+	test.each(["low", "medium", "high", "xhigh", "max"] as const)(
+		"forwards M4 effort %s",
+		async (reasoningEffort) => {
+			const body = await prepare({ model: "minimax-m4", reasoningEffort });
+			expect(body.reasoning_effort).toBe(reasoningEffort);
+			expect(body.thinking).toBeUndefined();
+		},
+	);
+
+	test("keeps max_tokens and reasoning_split for M3.1 Flash", async () => {
+		const body = await prepare({ model: "minimax-m3.1-flash", maxTokens: 123 });
+		expect(body.max_tokens).toBe(123);
+		expect(body.max_completion_tokens).toBeUndefined();
+		expect(body.extra_body).toEqual({ reasoning_split: true });
+	});
+
+	test("uses M4's completion limit and keeps its adaptive default", async () => {
+		const body = await prepare({ model: "minimax-m4", maxTokens: 123 });
+		expect(body.max_completion_tokens).toBe(123);
+		expect(body.max_tokens).toBeUndefined();
+		expect(body.reasoning_effort).toBeUndefined();
+		expect(body.extra_body).toBeUndefined();
+	});
+
+	test("replays M4 tool reasoning only when it was returned", async () => {
+		const toolCall = {
+			id: "test-call",
+			type: "function" as const,
+			function: { name: "get_weather", arguments: "{}" },
+		};
+		const assistant = {
+			role: "assistant" as const,
+			content: "",
+			tool_calls: [toolCall],
+		};
+		const body = await prepare({
+			model: "minimax-m4",
+			messages: [
+				{ ...assistant, reasoning: "Check the forecast." },
+				{ ...assistant, reasoning: "Fallback", reasoning_content: "Original" },
+				assistant,
+			],
+		});
+		expect(body.messages).toEqual([
+			{ ...assistant, reasoning_content: "Check the forecast." },
+			{ ...assistant, reasoning_content: "Original" },
+			assistant,
+		]);
+	});
 });
 
 describe("prepareRequestBody - Xiaomi thinking", () => {
@@ -4330,6 +4383,104 @@ describe("prepareRequestBody - Google AI Studio", () => {
 		]);
 	});
 
+	test.each([
+		["gemini-nano-banana-3", { imageSize: "8K", background: "TRANSPARENT" }],
+		["gemini-nano-banana-2.1", { imageSize: "8K" }],
+	])(
+		"forwards background to Google only for native-alpha mappings (%s)",
+		async (model, expected) => {
+			const requestBody = (await prepareRequestBody(
+				"google-ai-studio",
+				model,
+				null,
+				model,
+				[{ role: "user", content: "A sticker of a paper crane" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+				false,
+				20,
+				null,
+				undefined,
+				{ image_size: "8K", background: "transparent" },
+			)) as any;
+
+			expect(requestBody.generationConfig.imageConfig).toEqual(expected);
+		},
+	);
+
+	test("requests a layered SVG from Nano Banana 3 for svg output", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-nano-banana-3",
+			null,
+			"gemini-nano-banana-3",
+			[{ role: "user", content: "A jazz festival poster" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ output_format: "svg" },
+		)) as any;
+
+		expect(requestBody.generationConfig.imageConfig).toEqual({
+			task: "SVG_LAYERING",
+		});
+	});
+
+	test("enables image output for a background-only Nano Banana 3 request", async () => {
+		const requestBody = (await prepareRequestBody(
+			"google-ai-studio",
+			"gemini-nano-banana-3",
+			null,
+			"gemini-nano-banana-3",
+			[{ role: "user", content: "A sticker of a paper crane" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			false,
+			20,
+			null,
+			undefined,
+			{ background: "opaque" },
+		)) as any;
+
+		expect(requestBody.generationConfig.imageConfig).toEqual({
+			background: "OPAQUE",
+		});
+		expect(requestBody.generationConfig.responseModalities).toEqual([
+			"TEXT",
+			"IMAGE",
+		]);
+	});
+
 	test("converts json_schema with array type (nullable) to Google schema", async () => {
 		const requestBody = (await prepareRequestBody(
 			"quartz",
@@ -4797,6 +4948,150 @@ describe("prepareRequestBody - Google AI Studio", () => {
 			flag: { type: "BOOLEAN", description: "Set (Allowed values: true)" },
 		});
 	});
+
+	test("pins const values in converted Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.1-pro-preview",
+			null,
+			"gemini-3.1-pro-preview",
+			[{ role: "user", content: "Classify the document" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "document",
+					schema: {
+						type: "object",
+						properties: {
+							kind: { type: "string", const: "invoice" },
+							tag: { const: "v1" },
+							version: { type: "integer", const: 2 },
+							status: { type: "string", const: "a", enum: ["a", "b"] },
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema.properties).toEqual({
+			kind: { type: "STRING", enum: ["invoice"] },
+			tag: { type: "STRING", enum: ["v1"] },
+			version: { type: "INTEGER", description: "Allowed values: 2" },
+			status: { type: "STRING", enum: ["a", "b"] },
+		});
+	});
+
+	test("does not pin an empty const or a const beside a union in converted Google response schemas", async () => {
+		const requestBody = (await prepareRequestBody(
+			"quartz",
+			"gemini-3.1-pro-preview",
+			null,
+			"gemini-3.1-pro-preview",
+			[{ role: "user", content: "Classify the document" }],
+			false,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				type: "json_schema",
+				json_schema: {
+					name: "document",
+					schema: {
+						type: "object",
+						properties: {
+							note: { type: "string", const: "" },
+							id: {
+								anyOf: [{ type: "string" }, { type: "integer" }],
+								const: "a",
+							},
+						},
+					},
+				},
+			},
+		)) as any;
+
+		expect(requestBody.generationConfig.responseSchema.properties).toEqual({
+			note: { type: "STRING" },
+			id: { anyOf: [{ type: "STRING" }, { type: "INTEGER" }] },
+		});
+	});
+
+	test.each(["google-ai-studio", "google-vertex"] as const)(
+		"pins const values in raw JSON Schema sent to %s",
+		async (provider) => {
+			const unpinned = {
+				kind: { $ref: "#/$defs/Kind", const: "invoice" },
+				status: { type: "string", const: "a", enum: ["a", "b"] },
+				id: { anyOf: [{ type: "string" }, { type: "integer" }], const: "a" },
+				flag: { type: "boolean", const: true },
+				note: { type: "string", const: "" },
+				count: { type: "string", const: 7 },
+				serial: { type: "integer", const: 2 ** 53 },
+				payload: { type: "object", enum: [{ const: "invoice" }] },
+				preset: { type: "object", default: { const: "v1" } },
+				const: { type: "string" },
+			};
+			const requestBody = (await prepareRequestBody(
+				provider,
+				"gemini-3.8-flash",
+				null,
+				"gemini-3.8-flash",
+				[{ role: "user", content: "Classify the document" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				{
+					type: "json_schema",
+					json_schema: {
+						name: "document",
+						schema: {
+							type: "object",
+							properties: {
+								...unpinned,
+								tag: { const: "v1" },
+								version: { type: ["integer", "null"], const: 2 },
+								parts: {
+									type: "array",
+									items: { anyOf: [{ const: "a" }, { const: 1.5 }] },
+								},
+							},
+							$defs: { Kind: { type: "string", const: "invoice" } },
+						},
+					},
+				},
+			)) as any;
+
+			expect(requestBody.generationConfig.responseJsonSchema).toEqual({
+				type: "object",
+				properties: {
+					...unpinned,
+					tag: { type: "string", enum: ["v1"] },
+					version: { type: "integer", enum: [2] },
+					parts: {
+						type: "array",
+						items: {
+							anyOf: [
+								{ type: "string", enum: ["a"] },
+								{ type: "number", enum: [1.5] },
+							],
+						},
+					},
+				},
+				$defs: { Kind: { type: "string", enum: ["invoice"] } },
+			});
+		},
+	);
 
 	test("sends Vertex response schemas as raw JSON Schema", async () => {
 		const requestBody = (await prepareRequestBody(
@@ -7424,6 +7719,121 @@ describe("prepareRequestBody - reasoning.max_tokens forwarding", () => {
 	});
 });
 
+describe("prepareRequestBody - Claude thinking budget fits maxOutput", () => {
+	async function prepareClaude(
+		provider: "anthropic" | "vertex-anthropic" | "aws-bedrock",
+		model: string,
+		options: {
+			maxTokens?: number;
+			effort?: "low" | "high" | "xhigh" | "max";
+			reasoningMaxTokens?: number;
+		},
+	) {
+		return (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "What is 2/3 + 1/4 + 5/6?" }],
+			false, // stream
+			undefined, // temperature
+			options.maxTokens,
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			options.effort,
+			true, // supportsReasoning
+			false, // isProd
+			20, // maxImageSizeMB
+			null, // userPlan
+			undefined, // sensitive_word_check
+			undefined, // image_config
+			undefined, // effort
+			undefined, // imageGenerations
+			undefined, // webSearchTool
+			options.reasoningMaxTokens,
+		)) as any;
+	}
+
+	test("effort max on a 32K-output model keeps max_tokens at maxOutput", async () => {
+		// claude-opus-4-5-20251101 on Vertex: maxOutput 32000, budget thinking.
+		const requestBody = await prepareClaude(
+			"vertex-anthropic",
+			"claude-opus-4-5-20251101",
+			{ effort: "max" },
+		);
+
+		expect(requestBody.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 31000,
+		});
+		expect(requestBody.max_tokens).toBe(32000);
+	});
+
+	test("a caller max_tokens is raised no further than maxOutput", async () => {
+		const requestBody = await prepareClaude(
+			"vertex-anthropic",
+			"claude-opus-4-5-20251101",
+			{ effort: "max", maxTokens: 4000 },
+		);
+
+		expect(requestBody.thinking.budget_tokens).toBe(31000);
+		expect(requestBody.max_tokens).toBe(32000);
+	});
+
+	test("reasoning.max_tokens above maxOutput is capped below it", async () => {
+		// claude-sonnet-4-6: maxOutput 64000.
+		const requestBody = await prepareClaude("anthropic", "claude-sonnet-4-6", {
+			reasoningMaxTokens: 100000,
+		});
+
+		expect(requestBody.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 63000,
+		});
+		expect(requestBody.max_tokens).toBe(64000);
+	});
+
+	test("adaptive models default max_tokens to maxOutput for any reasoning.max_tokens", async () => {
+		// claude-opus-4-7: adaptive, maxOutput 128000.
+		const requestBody = await prepareClaude("anthropic", "claude-opus-4-7", {
+			reasoningMaxTokens: 128000,
+		});
+
+		expect(requestBody.thinking.type).toBe("adaptive");
+		expect(requestBody.max_tokens).toBe(128000);
+	});
+
+	test("efforts that fit maxOutput are unchanged", async () => {
+		const requestBody = await prepareClaude("anthropic", "claude-sonnet-4-6", {
+			effort: "max",
+		});
+
+		expect(requestBody.thinking.budget_tokens).toBe(32000);
+		expect(requestBody.max_tokens).toBe(64000);
+	});
+
+	test("aws-bedrock Converse caps the budget and maxTokens at maxOutput", async () => {
+		// claude-sonnet-4-5 on Bedrock Converse: maxOutput 8192.
+		const requestBody = await prepareClaude(
+			"aws-bedrock",
+			"claude-sonnet-4-5",
+			{
+				effort: "xhigh",
+			},
+		);
+
+		expect(requestBody.additionalModelRequestFields?.thinking).toEqual({
+			type: "enabled",
+			budget_tokens: 7192,
+		});
+		expect(requestBody.inferenceConfig.maxTokens).toBe(8192);
+	});
+});
+
 describe("prepareRequestBody - Alibaba Wan 2.7 image size", () => {
 	async function prepareWanImageRequest(
 		content: BaseMessage["content"],
@@ -9543,6 +9953,60 @@ describe("prepareRequestBody - upstream prompt_cache_key", () => {
 		);
 	});
 
+	test("together-ai: derives a stable key per conversation", async () => {
+		const firstTurn = await prepareCacheKeyRequest(
+			"together-ai",
+			"kimi-k3",
+			conversation,
+		);
+		const secondTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			...conversation,
+			{ role: "assistant", content: "Which file?" },
+			{ role: "user", content: "It's in api.spec.ts." },
+		]);
+
+		expect(firstTurn.prompt_cache_key).toHaveLength(32);
+		expect(firstTurn.prompt_cache_key).toBe(secondTurn.prompt_cache_key);
+	});
+
+	test("together-ai: derived key stays stable after a user-only first turn", async () => {
+		const firstUser = {
+			role: "user" as const,
+			content: "Fix the failing test.",
+		};
+		const firstTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			firstUser,
+		]);
+		const secondTurn = await prepareCacheKeyRequest("together-ai", "kimi-k3", [
+			firstUser,
+			{ role: "assistant", content: "Which file?" },
+			{ role: "user", content: "It's in api.spec.ts." },
+		]);
+
+		expect(firstTurn.prompt_cache_key).toBeDefined();
+		expect(firstTurn.prompt_cache_key).toBe(secondTurn.prompt_cache_key);
+	});
+
+	test("together-ai: caller key, then session id, beat the derived key", async () => {
+		const withCallerKey = await prepareCacheKeyRequest(
+			"together-ai",
+			"kimi-k3",
+			conversation,
+			{ promptCacheKey: "caller-session-key", sessionId: "sess-123" },
+		);
+		const withSession = await prepareCacheKeyRequest(
+			"together-ai",
+			"kimi-k3",
+			conversation,
+			{ sessionId: "sess-123" },
+		);
+
+		expect(withCallerKey.prompt_cache_key).toBe(
+			hashPromptCacheKey("caller-session-key"),
+		);
+		expect(withSession.prompt_cache_key).toBe(hashSessionCacheKey("sess-123"));
+	});
+
 	test("openai responses API: uses hashed session id when no caller key", async () => {
 		const sessionId = "session-uuid-abc-123";
 		const requestBody = await prepareCacheKeyRequest(
@@ -9601,6 +10065,7 @@ describe("prepareRequestBody - upstream prompt_cache_key", () => {
 			["openai", "gpt-5-mini"],
 			["openai", "gpt-4o-mini"],
 			["azure", "gpt-5-mini"],
+			["together-ai", "kimi-k3"],
 		] as const) {
 			const requestBody = await prepareCacheKeyRequest(
 				provider,
@@ -9636,6 +10101,7 @@ describe("prepareRequestBody - upstream prompt_cache_key", () => {
 			["openai", "gpt-5-mini"],
 			["openai", "gpt-4o-mini"],
 			["azure", "gpt-5-mini"],
+			["together-ai", "kimi-k3"],
 		] as const) {
 			const requestBody = await prepareCacheKeyRequest(
 				provider,
@@ -11061,13 +11527,17 @@ describe("prepareRequestBody - fal image generation", () => {
 		});
 	});
 
-	test("omits parameters Recraft does not accept", async () => {
+	test.each([
+		["recraft-v4.1-flash", "recraft/v4.1/flash/text-to-image"],
+		["recraft-v4.1-flash-v2", "recraft/v4.1/flash/v2/text-to-image"],
+	])("omits parameters Recraft does not accept for %s", async (model, id) => {
 		expect(
-			await prepareFalImageRequest(
-				"recraft-v4.1-flash",
-				"recraft/v4.1/flash/text-to-image",
-				{ image_size: "1024x1536", n: 2, seed: 7, output_format: "png" },
-			),
+			await prepareFalImageRequest(model, id, {
+				image_size: "1024x1536",
+				n: 2,
+				seed: 7,
+				output_format: "png",
+			}),
 		).toEqual({
 			prompt: "A lighthouse at dusk",
 			image_size: { width: 1024, height: 1536 },
@@ -11314,6 +11784,13 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		model: string,
 		useResponsesApi = false,
 		stream = false,
+		tool: Omit<typeof strictTool, "function"> & {
+			function: Omit<typeof strictTool.function, "strict"> & {
+				strict?: boolean;
+			};
+		} = strictTool,
+		keepUnsetToolStrict = false,
+		resolvedProviderMapping?: Parameters<typeof prepareRequestBody>[36],
 	) {
 		return (await prepareRequestBody(
 			provider,
@@ -11328,7 +11805,7 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			undefined,
-			[strictTool],
+			[tool],
 			undefined,
 			undefined,
 			false,
@@ -11342,6 +11819,23 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 			undefined,
 			undefined,
 			useResponsesApi,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			resolvedProviderMapping,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			keepUnsetToolStrict,
 		)) as unknown as Record<string, any>;
 	}
 
@@ -11367,6 +11861,52 @@ describe("prepareRequestBody - tool strict, allowed_callers and eager_input_stre
 		expect(body.tools[0]).toMatchObject({ name: "get_weather", strict: true });
 		expect(body.tools[0]).not.toHaveProperty("allowed_callers");
 		expect(body.tools[0]).not.toHaveProperty("eager_input_streaming");
+	});
+
+	const { strict: _strict, ...unsetStrictFunction } = strictTool.function;
+	const unsetStrictTool = { ...strictTool, function: unsetStrictFunction };
+
+	test.each(["openai", "azure"] as const)(
+		"%s Responses API sends strict false when a chat tool omits it",
+		async (provider) => {
+			const body = await prepare(
+				provider,
+				"gpt-5",
+				true,
+				false,
+				unsetStrictTool,
+			);
+			expect(body.tools[0].strict).toBe(false);
+		},
+	);
+
+	test("OpenAI Responses API leaves strict unset for /v1/responses callers", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			true,
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
+	});
+
+	test("a carrier on the OpenAI Responses transport leaves strict unset", async () => {
+		const body = await prepare(
+			"openai",
+			"gpt-5",
+			true,
+			false,
+			unsetStrictTool,
+			false,
+			{
+				providerId: "deepseek",
+				externalId: "gpt-5",
+				apiFormat: "openai-responses",
+			} as Parameters<typeof prepareRequestBody>[36],
+		);
+		expect(body.tools[0]).not.toHaveProperty("strict");
 	});
 
 	test("Bedrock Converse turns eager_input_streaming into the fine-grained tool streaming beta", async () => {
@@ -11876,6 +12416,7 @@ describe("prepareRequestBody - stop and seed forwarding", () => {
 			undefined, // parallel_tool_calls
 			undefined, // webSearchFormat
 			undefined, // forwardCacheControl
+			undefined, // keepUnsetToolStrict
 			opts.stop,
 			opts.seed,
 		)) as Record<string, any>;

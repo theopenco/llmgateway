@@ -2,11 +2,69 @@ import type { ModelDefinition } from "@/models.js";
 
 export const minimaxModels = [
 	{
+		id: "minimax-m4",
+		name: "MiniMax M4",
+		description:
+			"MiniMax M4 is a multimodal reasoning model for long-context coding and tool use with a 1M token context window and tunable thinking depth.",
+		family: "minimax",
+		releasedAt: new Date("2026-12-03"),
+		providers: [
+			{
+				providerId: "minimax",
+				externalId: "MiniMax-M4",
+				inputPrice: "0.8e-6",
+				cachedInputPrice: "0.05e-6",
+				outputPrice: "3.1e-6",
+				requestPrice: "0",
+				contextSize: 1000000,
+				maxOutput: 262144,
+				streaming: true,
+				reasoning: true,
+				reasoningOutput: "omit",
+				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+				vision: true,
+				tools: true,
+				supportedToolChoices: ["auto"],
+				jsonOutput: false,
+				supportedParameters: [
+					"messages",
+					"model",
+					"stream",
+					"stream_options",
+					"max_tokens",
+					"tools",
+					"tool_choice",
+					"reasoning_effort",
+				],
+			},
+			{
+				providerId: "fireworks",
+				externalId: "accounts/fireworks/models/minimax-m4",
+				inputPrice: "0.8e-6",
+				cachedInputPrice: "0.05e-6",
+				outputPrice: "3.1e-6",
+				requestPrice: "0",
+				contextSize: 1040384,
+				maxOutput: 1040384,
+				streaming: true,
+				reasoning: true,
+				// Adaptive thinking skips reasoning on simple prompts.
+				reasoningOutput: "omit",
+				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+				vision: true,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "minimax-m3.1-flash",
 		name: "MiniMax M3.1 Flash",
 		description:
 			"MiniMax M3.1 Flash is a multimodal M-series model for agentic reasoning, tool use, coding, and long-context tasks, with a 1M token context window and tunable thinking depth.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-10-19"),
 		providers: [
 			{
@@ -178,6 +236,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax M3 is a multimodal foundation model with 1M token context, native multimodal understanding, and MiniMax Sparse Attention (MSA) for efficient long-context inference.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-06-01"),
 		providers: [
 			{
@@ -379,6 +438,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax M2.7 with stronger reasoning and coding performance for complex tasks.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-03-18"),
 		providers: [
 			{
@@ -491,6 +551,7 @@ export const minimaxModels = [
 		name: "MiniMax M2.5",
 		description: "MiniMax M2.5 with enhanced reasoning and tool support.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2026-02-15"),
 		providers: [
 			{
@@ -601,6 +662,7 @@ export const minimaxModels = [
 		name: "MiniMax M2",
 		description: "MiniMax M2 model with reasoning and tool support.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2025-10-27"),
 		providers: [
 			{
@@ -631,6 +693,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax M2.1 is a 10B-activated open-source coding and agent model with function calling, structured output, and reasoning support.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2025-12-23"),
 		providers: [
 			{
@@ -708,6 +771,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax-Text-01 is a 456B parameter model with 4M token context using Lightning Attention.",
 		family: "minimax",
+		openWeights: true,
 		releasedAt: new Date("2025-01-15"),
 		providers: [
 			{
@@ -858,6 +922,7 @@ export const minimaxModels = [
 		description:
 			"MiniMax's open-weight image generation and editing model, with built-in prompt enhancement, 1 to 16 reference images, and output up to 4K.",
 		family: "minimax",
+		openWeights: true,
 		output: ["image"],
 		releasedAt: new Date("2026-11-10"),
 		providers: [

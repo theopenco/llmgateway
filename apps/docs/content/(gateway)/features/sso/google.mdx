@@ -17,7 +17,7 @@ Google Workspace works differently from the SAML providers: employees already si
 
 ## How it works
 
-1. An admin sets the organization's auto-join domain (e.g. `acme.com`) on the **SSO** page.
+1. An admin proves the organization owns its email domain (e.g. `acme.com`) and sets it as the auto-join domain on the **SSO** page.
 2. A user signs in (or signs up) with **Sign in with Google** using their `@acme.com` Workspace account.
 3. LLM Gateway matches the verified email domain and adds them to the organization with the **developer** role.
 4. The user receives an email letting them know they've been added.
@@ -51,11 +51,30 @@ Under **Add a connection**, choose **Google Workspace** as the identity provider
 <Step>
 ### Enter your email domain
 
-Enter the corporate domain your Workspace accounts use, e.g. `acme.com`, and click **Enable auto-join**.
+Enter the corporate domain your Workspace accounts use, e.g. `acme.com`.
 
 - Only **one domain** per organization.
 - A domain can be claimed by **only one organization** — if another organization already uses it, you'll get a conflict error.
 - **Consumer email domains** (`gmail.com`, `outlook.com`, `yahoo.com`, …) are rejected.
+
+</Step>
+
+<Step>
+### Prove you own the domain
+
+On the hosted service, auto-join only accepts a domain your organization has proven it controls. The form shows a DNS **TXT** record for the domain you entered:
+
+| Field | Value                                         |
+| ----- | --------------------------------------------- |
+| Type  | `TXT`                                         |
+| Name  | `_llmgateway-sso.<your-domain>`               |
+| Value | `llmgateway-sso-verification=<token>` (shown) |
+
+Add it at your DNS provider, wait for it to propagate (usually a few minutes), then click **Enable auto-join**. Saving fails with the record to publish until it resolves. You can remove the record afterwards.
+
+A domain (or a subdomain of a domain) already verified on one of your organization's [SSO connections](/features/sso#verify-your-email-domains) needs no record. That proof is checked on every sign-in, so auto-join stops if the connection is removed or loses verification; the **SSO** page then marks the domain as not verified.
+
+Self-hosted installs skip this step unless `SSO_REQUIRE_DOMAIN_VERIFICATION=true` is set.
 
 </Step>
 

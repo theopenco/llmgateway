@@ -114,7 +114,10 @@ gh pr create --base main --title "<type>(<scope>): <summary>" --body-file .conte
 
 ## Pushing
 
-- Use `git push -u origin <branch>`. Do not assume a Conductor workspace's
+- Never push to `main`; every change lands through a PR. Push a new branch with
+  `git push -u origin HEAD:refs/heads/<branch>`: a plain `git push -u origin <branch>`
+  updates `main` when the branch tracks `origin/main` (created without
+  `--no-track`) and `push.default=upstream`. Do not assume a Conductor workspace's
   transport or authentication method; use the configured remote and diagnose an
   actual authentication failure if one occurs.
 - `gh pr create` needs the branch on the remote first, or an explicit `--head <branch>`.
@@ -225,13 +228,14 @@ When the user explicitly asks to set a PR to auto-merge, enable it
 3. With `kubectl` pointed at production, run
    `.agents/skills/pull-request/scripts/wait-for-rollout.sh <merge-sha>`
    (extra arguments go to `kubectl`, e.g. `--context <ctx>`). It exits 0 once
-   every deployment of our `ghcr.io/theopenco/llmgateway-*` images is ready on
-   one tag whose commit contains the merge commit. A later image bump often
-   ships the commit first, so the merge commit's own tag may never run;
-   third-party images are skipped. Exit 4 means `kubectl` failed several times
-   in a row, or the selected context and namespace hold no deployment of our
-   images (third-party ones do not count); fix access or point it at the
-   production namespace. Exit 1 means the timeout passed without a live
+   every deployment of our `ghcr.io/theopenco/llmgateway-*:v0.0.0-<sha>` images
+   is ready on one tag whose commit contains the merge commit. A later image
+   bump often ships the commit first, so the merge commit's own tag may never
+   run. Third-party images and our images with other tags (versioned outside
+   this repo, such as moderation) are skipped with a log line. Exit 4 means
+   `kubectl` failed several times in a row, or the selected context and
+   namespace hold no `v0.0.0-<sha>` deployment of our images; fix access or
+   point it at the production namespace. Exit 1 means the timeout passed without a live
    rollout: report what is stuck (its last output shows the tags and the
    deployments not ready) and do not call it live. Only on exit 0, send a final
    message saying it is live.

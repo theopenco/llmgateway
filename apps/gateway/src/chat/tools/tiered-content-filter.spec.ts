@@ -1,11 +1,17 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
+import {
+	defaultChildSafetyReviewSettings,
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+} from "@llmgateway/shared";
 
 import {
 	buildContentFilterShadowVerdict,
 	buildGatewayContentFilterEvaluation,
 	evaluateTieredContentFilter,
+	getContentFilterBlockMessage,
 	getLenientContentFilterScoreThreshold,
 	getStrictContentFilterScoreThreshold,
 	isContentFilterSampled,
@@ -33,6 +39,7 @@ function org(
 		trustTierOverride: null,
 		contentFilterTierOverride: null,
 		contentFilterLogOnly: false,
+		contentFilterExempt: false,
 		...overrides,
 	};
 }
@@ -146,6 +153,10 @@ describe("resolveTieredContentFilterPlan", () => {
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedGroups: ["csam", "sexual"],
+			preserveFlaggedImages: false,
+			preserveImagesMinorsThreshold: 0.9,
+			hashFlaggedPayloadImages: false,
+			childSafetyReview: defaultChildSafetyReviewSettings(),
 		});
 	});
 
@@ -204,6 +215,33 @@ describe("resolveTieredContentFilterPlan", () => {
 				enforcing,
 			),
 		).toMatchObject({ enforce: false, exemptReason: "org_log_only" });
+	});
+
+	test("skips exempt organizations entirely, the low-trust image gate included", async () => {
+		const enforcing = {
+			...enabledSettings,
+			enforce: true,
+			enforceProviderIds: ["openai"],
+		};
+		expect(
+			await resolveTieredContentFilterPlan(
+				org({ contentFilterExempt: true }),
+				"openai",
+				enforcing,
+			),
+		).toBeNull();
+		expect(
+			await resolveTieredContentFilterPlan(
+				org({ contentFilterExempt: true }),
+				"openai",
+				enforcing,
+				undefined,
+				{ hasImageInput: true, generatesImages: true },
+			),
+		).toBeNull();
+		expect(
+			await resolveTieredContentFilterPlan(org(), "openai", enforcing),
+		).not.toBeNull();
 	});
 
 	test("blocks on enforced providers while the rest stay log-only", async () => {
@@ -567,6 +605,8 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		csamScoreThreshold: 0.01,
 		preserveFlaggedPayloads: true,
 		preserveFlaggedGroups: ["csam" as const, "sexual" as const],
+		preserveFlaggedImages: true,
+		preserveImagesMinorsThreshold: 0.9,
 	};
 	const violation = {
 		violation: true,
@@ -684,5 +724,31 @@ describe("buildGatewayContentFilterEvaluation", () => {
 		expect(
 			buildContentFilterShadowVerdict(plan, "openai", violation, false, 3),
 		).not.toHaveProperty("internalScope");
+	});
+});
+
+describe("getContentFilterBlockMessage", () => {
+	test("names child safety when it authorized the block", () => {
+		expect(getContentFilterBlockMessage({ blockGroups: null }, ["csam"])).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(
+			getContentFilterBlockMessage({ blockGroups: ["csam", "sexual"] }, [
+				"sexual",
+				"csam",
+			]),
+		).toBe(GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE);
+	});
+
+	test("keeps the generic message when another group authorized the block", () => {
+		expect(
+			getContentFilterBlockMessage({ blockGroups: ["sexual"] }, [
+				"sexual",
+				"csam",
+			]),
+		).toBe(GATEWAY_CONTENT_FILTER_MESSAGE);
+		expect(getContentFilterBlockMessage({ blockGroups: null }, ["cyber"])).toBe(
+			GATEWAY_CONTENT_FILTER_MESSAGE,
+		);
 	});
 });

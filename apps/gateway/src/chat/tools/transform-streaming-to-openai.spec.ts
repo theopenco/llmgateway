@@ -115,6 +115,38 @@ describe("transformStreamingToOpenai", () => {
 		expect(result.model).toBe("deepinfra/deepseek-v4-flash");
 	});
 
+	it("maps Mistral's model_length finish reason to length", () => {
+		const result = transformStreamingToOpenai(
+			"mistral",
+			"mistral/mistral-large-latest",
+			{
+				id: "chatcmpl-123",
+				object: "chat.completion.chunk",
+				created: 1234567890,
+				choices: [{ index: 0, delta: {}, finish_reason: "model_length" }],
+			},
+			[],
+		);
+
+		expect(result.choices[0].finish_reason).toBe("length");
+	});
+
+	it("maps Z.ai's sensitive finish reason to content_filter", () => {
+		const result = transformStreamingToOpenai(
+			"zai",
+			"zai/glm-5.2",
+			{
+				id: "chatcmpl-123",
+				object: "chat.completion.chunk",
+				created: 1234567890,
+				choices: [{ index: 0, delta: {}, finish_reason: "sensitive" }],
+			},
+			[],
+		);
+
+		expect(result.choices[0].finish_reason).toBe("content_filter");
+	});
+
 	it("normalizes Novita tool-call finishes across streaming chunks", () => {
 		const toolCallChoiceIndices = new Set<number>();
 

@@ -27,7 +27,10 @@ import {
 	startTieredContentFilter,
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterBlockMessage,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -49,12 +52,12 @@ import {
 	findProviderKey,
 	getContentFilterSettings,
 } from "@/lib/cached-queries.js";
-import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getActiveCompliancePolicy,
 	getEffectiveRetentionLevel,
 } from "@/lib/compliance.js";
+import { decodeBase64 } from "@/lib/decode-base64.js";
 import {
 	applyEndUserSession,
 	assertTestWalletModelAllowed,
@@ -67,7 +70,7 @@ import {
 import { assertEuResidentCandidate } from "@/lib/eu-mode.js";
 import { extractApiToken } from "@/lib/extract-api-token.js";
 import { createFailedKeyTracker } from "@/lib/failed-key-tracker.js";
-import { fetchProvider } from "@/lib/fetch-provider.js";
+import { fetchBufferedProvider } from "@/lib/fetch-provider.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import {
 	calculateDataStorageCost,
@@ -76,6 +79,8 @@ import {
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
+import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -83,7 +88,7 @@ import {
 	redactedProviderErrorText,
 	shouldRedactProviderError,
 } from "@/lib/stealth-provider-errors.js";
-import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
+import { isTimeoutError } from "@/lib/timeout-config.js";
 import { usageCostSchema, withUsageCost } from "@/lib/usage-cost.js";
 
 import {
@@ -96,6 +101,7 @@ import {
 	managedCredentialOptions,
 	providerKeyLabel,
 	readProviderKey,
+	trimTrailingSlashes,
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
@@ -104,7 +110,6 @@ import {
 	resolveVertexTokenType,
 	type VertexTokenType,
 } from "@llmgateway/models";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -145,6 +150,11 @@ const embeddingRequestSchema = z.object({
 		description:
 			"Number of dimensions for the output embeddings. Only supported by models that allow shortening output (e.g. `text-embedding-3-*`, `gemini-embedding-*`, `qwen3-embedding-8b`).",
 		example: 1536,
+	}),
+	input_type: z.enum(["query", "document"]).optional().openapi({
+		description:
+			"Whether the inputs are search queries or documents to index. Used by models that embed the two differently (Perplexity `pplx-embed-v2-*`, default `document`); ignored by other models.",
+		example: "document",
 	}),
 	user: z.string().optional().openapi({
 		description:
@@ -258,6 +268,18 @@ function getResponseContent(responseJson: unknown): string | null {
 	return JSON.stringify(summary);
 }
 
+/** Decodes a base64 string of signed int8 values (one per dimension). */
+function decodeInt8Base64(value: unknown): number[] | null {
+	if (typeof value !== "string") {
+		return null;
+	}
+	const bytes = decodeBase64(value);
+	if (!bytes || bytes.length === 0) {
+		return null;
+	}
+	return Array.from(bytes, (_, i) => bytes.readInt8(i));
+}
+
 function packFloat32Base64(values: number[]): string {
 	const buffer = new ArrayBuffer(values.length * 4);
 	const view = new DataView(buffer);
@@ -304,6 +326,35 @@ function findEmbeddingMapping(modelId: string): {
 		}
 	}
 	return null;
+}
+
+function validVector(
+	value: unknown,
+	dimensions?: number,
+	allowBase64 = false,
+): boolean {
+	if (allowBase64 && typeof value === "string") {
+		const bytes = decodeBase64(value);
+		if (
+			!bytes ||
+			bytes.length % 4 !== 0 ||
+			(dimensions !== undefined && bytes.length !== dimensions * 4)
+		) {
+			return false;
+		}
+		for (let i = 0; i < bytes.length; i += 4) {
+			if (!Number.isFinite(bytes.readFloatLE(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+	return (
+		Array.isArray(value) &&
+		value.length > 0 &&
+		(dimensions === undefined || value.length === dimensions) &&
+		value.every(Number.isFinite)
+	);
 }
 
 async function assertCreditsAvailableForEmbedding(
@@ -434,6 +485,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 		model: requestedModel,
 		encoding_format,
 		dimensions,
+		input_type,
 	} = validationResult.data;
 
 	// Authenticate before model resolution so unauthenticated callers get a
@@ -495,7 +547,9 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 
 	if (
 		isTokenIdInput &&
-		(providerId === "google-ai-studio" || providerId === "google-vertex")
+		(providerId === "google-ai-studio" ||
+			providerId === "google-vertex" ||
+			providerId === "perplexity")
 	) {
 		return c.json(
 			{
@@ -651,6 +705,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	const isGoogleAiStudio = providerId === "google-ai-studio";
 	const isGoogleVertex = providerId === "google-vertex";
 	const isDeepInfra = providerId === "deepinfra";
+	const isPerplexity = providerId === "perplexity";
 	const googleInputs: string[] =
 		isGoogleAiStudio || isGoogleVertex
 			? Array.isArray(input)
@@ -798,18 +853,19 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 		}
 
 		const credential = { providerKey, managedKey };
-		const resolvedBaseUrl =
+		const resolvedBaseUrl = trimTrailingSlashes(
 			providerId === "azure"
 				? getAzureCredentialBaseUrl(credential, {
 						configIndex,
 						variant: envVariant,
 					})
 				: (providerKey?.baseUrl ??
-					getCredentialSetting(providerId, "baseUrl", credential, {
-						configIndex,
-						variant: envVariant,
-					}) ??
-					getProviderDefaultBaseUrl(providerId));
+						getCredentialSetting(providerId, "baseUrl", credential, {
+							configIndex,
+							variant: envVariant,
+						}) ??
+						getProviderDefaultBaseUrl(providerId)),
+		);
 		if (!resolvedBaseUrl) {
 			throw new HTTPException(500, {
 				message: `No base URL set for provider: ${providerId}`,
@@ -927,6 +983,19 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 			if (encoding_format !== undefined) {
 				requestBody.encoding_format = encoding_format;
 			}
+			if (dimensions !== undefined) {
+				requestBody.dimensions = dimensions;
+			}
+		} else if (isPerplexity) {
+			// Perplexity v2 embeddings require input_type and return only base64
+			// int8 (or binary); the response is decoded back to OpenAI's shape.
+			upstreamUrl = `${resolvedBaseUrl}/v1/embeddings`;
+			requestBody = {
+				input,
+				model: upstreamModel,
+				input_type: input_type ?? "document",
+				encoding_format: "base64_int8",
+			};
 			if (dimensions !== undefined) {
 				requestBody.dimensions = dimensions;
 			}
@@ -1143,6 +1212,10 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	};
 
 	if (tieredContentFilter?.evaluation.action === "blocked") {
+		const blockMessage = getContentFilterBlockMessage(
+			tieredContentFilterPlan,
+			tieredContentFilter.evaluation.matchedGroups,
+		);
 		const blocked = describeAttempt(attempt);
 		try {
 			await insertLog(
@@ -1157,7 +1230,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					duration: Date.now() - startedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					responseSize: blockMessage.length,
 					content: null,
 					reasoningContent: null,
 					finishReason: "llmgateway_content_filter",
@@ -1174,7 +1247,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					errorDetails: {
 						statusCode: 403,
 						statusText: "Forbidden",
-						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+						responseText: blockMessage,
 					},
 					inputCost: 0,
 					outputCost: 0,
@@ -1201,7 +1274,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				error: toError(error),
 			});
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	const controller = new AbortController();
@@ -1227,81 +1300,96 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				baseLogEntry,
 			} = describeAttempt(attempt, upstreamClientRequestId);
 
-			let upstreamResponse: Response;
-			let upstreamText = "";
-			let fetchError: Error | null = null;
-			try {
-				const fetchSignal = createCombinedSignal(controller);
-				upstreamResponse = await fetchProvider(
-					attempt.upstreamUrl,
-					{
-						method: "POST",
-						// SSRF: never follow redirects on an authenticated provider request. A
-						// tenant-supplied baseUrl could 3xx to an internal host at request
-						// time, and a redirect would also leak the upstream token.
-						redirect: "error",
-						headers: {
-							"Content-Type": "application/json",
-							...getProviderHeaders(providerId, attempt.usedToken, {
-								requestId,
-								tokenType: attempt.vertexTokenType,
-								clientRequestId: upstreamClientRequestId,
-							}),
-						},
-						body: JSON.stringify(attempt.requestBody),
-						signal: fetchSignal,
+			const result = await fetchBufferedProvider(
+				attempt.upstreamUrl,
+				{
+					method: "POST",
+					// SSRF: never follow redirects on an authenticated provider request. A
+					// tenant-supplied baseUrl could 3xx to an internal host at request
+					// time, and a redirect would also leak the upstream token.
+					redirect: "error",
+					headers: {
+						"Content-Type": "application/json",
+						...getProviderHeaders(providerId, attempt.usedToken, {
+							requestId,
+							tokenType: attempt.vertexTokenType,
+							clientRequestId: upstreamClientRequestId,
+						}),
 					},
-					attempt.tenantBaseUrl,
-				);
-				// Settle the body read immediately on a client disconnect instead of
-				// relying on the fetch AbortSignal to propagate into undici's
-				// in-flight body machinery, where a late abort can be missed.
-				upstreamText = await raceClientAbort(
-					upstreamResponse.text(),
-					c.req.raw.signal,
-					controller,
-				);
-			} catch (error) {
-				// The abort can also surface as a generic failure (undici
-				// "terminated" TypeError, or a TimeoutError when the abort never
-				// reached the read), so any failure after the client already
-				// disconnected counts as canceled too.
-				const isCanceled =
-					error instanceof Error &&
-					(error.name === "AbortError" || c.req.raw.signal.aborted);
-				const isTimeout = isTimeoutError(error);
-				const isNetworkError = error instanceof TypeError;
-				if (!isCanceled && !isTimeout && !isNetworkError) {
-					throw error;
-				}
-				fetchError = error instanceof Error ? error : new Error(String(error));
-				upstreamResponse = undefined as unknown as Response;
-			}
-
-			if (fetchError !== null) {
-				const isCanceled =
-					fetchError.name === "AbortError" || c.req.raw.signal.aborted;
+					body: JSON.stringify(attempt.requestBody),
+				},
+				attempt.tenantBaseUrl,
+				controller,
+				(body) => {
+					if (isGoogleAiStudio) {
+						const embeddings = Array.isArray(body.embeddings)
+							? body.embeddings
+							: [body.embedding];
+						return (
+							embeddings.length === googleInputs.length &&
+							embeddings.every((item) => validVector(item?.values, dimensions))
+						);
+					}
+					if (isGoogleVertex) {
+						return (
+							Array.isArray(body.predictions) &&
+							body.predictions.length === googleInputs.length &&
+							body.predictions.every((item) =>
+								validVector(item?.embeddings?.values, dimensions),
+							)
+						);
+					}
+					const expected =
+						Array.isArray(input) && typeof input[0] !== "number"
+							? input.length
+							: 1;
+					if (isPerplexity) {
+						return (
+							Array.isArray(body.data) &&
+							body.data.length === expected &&
+							body.data.every((item) => {
+								const values = decodeInt8Base64(item?.embedding);
+								return (
+									values !== null &&
+									(dimensions === undefined || values.length === dimensions)
+								);
+							})
+						);
+					}
+					return (
+						expected > 0 &&
+						Array.isArray(body.data) &&
+						body.data.length === expected &&
+						body.data.every((item) =>
+							validVector(item?.embedding, dimensions, true),
+						)
+					);
+				},
+			);
+			const { duration } = result;
+			if (result.error !== null) {
+				const { error: fetchError, canceled: isCanceled } = result;
 				const isTimeout = isTimeoutError(fetchError);
-
-				const duration = Date.now() - startedAt;
-				if (attempt.envVarName !== undefined) {
-					reportKeyError(
-						attempt.envVarName,
-						attempt.configIndex,
-						0,
-						undefined,
-						upstreamModel,
-					);
-				}
-				const trackedKeyHealthId =
-					attempt.providerKey?.id ?? attempt.managedKey?.id;
-				if (trackedKeyHealthId) {
-					reportTrackedKeyError(
-						trackedKeyHealthId,
-						0,
-						undefined,
-						upstreamModel,
-					);
+				if (!isCanceled) {
+					if (attempt.envVarName !== undefined) {
+						reportKeyError(
+							attempt.envVarName,
+							attempt.configIndex,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
+					const trackedKeyHealthId =
+						attempt.providerKey?.id ?? attempt.managedKey?.id;
+					if (trackedKeyHealthId) {
+						reportTrackedKeyError(
+							trackedKeyHealthId,
+							0,
+							undefined,
+							upstreamModel,
+						);
+					}
 				}
 
 				const networkErrorType = isTimeout
@@ -1429,17 +1517,9 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				);
 			}
 
-			const duration = Date.now() - startedAt;
+			const { response: upstreamResponse, json: upstreamJson } = result;
+			const upstreamText = result.text;
 			const responseSize = upstreamText.length;
-
-			let upstreamJson: unknown = null;
-			if (upstreamText) {
-				try {
-					upstreamJson = JSON.parse(upstreamText);
-				} catch {
-					upstreamJson = upstreamText;
-				}
-			}
 
 			const upstreamRequestId = getUpstreamRequestId(
 				providerId,
@@ -1469,6 +1549,22 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				}
 
 				const finishReason = getFinishReasonFromError(status, upstreamText);
+				if (hasBlockedSafetyIdentifierError(upstreamText)) {
+					reportBlockedSafetyIdentifier({
+						organizationId: project.organizationId,
+						projectId: project.id,
+						apiKeyId: apiKey.id,
+						requestId,
+						usedProvider: providerId,
+						usedModel: upstreamModel,
+						sentSafetyIdentifier:
+							!attempt.providerKey &&
+							forwardedSafetyIdentifier(
+								attempt.managedKey,
+								safetyIdentifier,
+							) !== undefined,
+					});
+				}
 				const nextAttempt = shouldRetryAlternateKey(
 					finishReason,
 					status,
@@ -1594,118 +1690,6 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				);
 			}
 
-			if (
-				upstreamJson === null ||
-				typeof upstreamJson !== "object" ||
-				Array.isArray(upstreamJson)
-			) {
-				const invalidStatus = 502;
-				if (attempt.envVarName !== undefined) {
-					reportKeyError(
-						attempt.envVarName,
-						attempt.configIndex,
-						invalidStatus,
-						upstreamText,
-						upstreamModel,
-					);
-				}
-				const invalidKeyHealthId =
-					attempt.providerKey?.id ?? attempt.managedKey?.id;
-				if (invalidKeyHealthId) {
-					reportTrackedKeyError(
-						invalidKeyHealthId,
-						invalidStatus,
-						upstreamText,
-						upstreamModel,
-					);
-				}
-
-				routingAttempts.push(
-					buildRoutingAttempt(
-						providerId,
-						modelDefId,
-						invalidStatus,
-						getErrorType(invalidStatus),
-						false,
-						{
-							apiKeyHash: usedApiKeyHash,
-							credentialSource,
-							providerKeyId,
-							providerKeyLabel: keyLabel,
-							logId: finalLogId,
-						},
-					),
-				);
-
-				await insertLog(
-					{
-						...baseLogEntry,
-						id: finalLogId,
-						upstreamRequestId,
-						routingMetadata: buildEmbeddingRoutingMetadata(
-							usedApiKeyHash,
-							credentialSource,
-							usedProviderKey,
-						),
-						duration,
-						timeToFirstToken: null,
-						timeToFirstReasoningToken: null,
-						responseSize,
-						content: null,
-						reasoningContent: null,
-						finishReason: "upstream_error",
-						promptTokens: null,
-						completionTokens: null,
-						totalTokens: null,
-						reasoningTokens: null,
-						cachedTokens: null,
-						hasError: true,
-						streamed: false,
-						canceled: false,
-						errorDetails: {
-							statusCode: upstreamResponse.status,
-							statusText: "Invalid upstream response",
-							responseText: upstreamText.slice(0, 2000),
-						},
-						inputCost: 0,
-						outputCost: 0,
-						cachedInputCost: 0,
-						requestCost: 0,
-						webSearchCost: 0,
-						imageInputTokens: null,
-						imageOutputTokens: null,
-						imageInputCost: null,
-						imageOutputCost: null,
-						cost: 0,
-						estimatedCost: false,
-						discount: null,
-						pricingTier: null,
-						dataStorageCost: calculateDataStorageCost(
-							null,
-							null,
-							null,
-							null,
-							retentionLevel,
-						),
-						cached: false,
-						toolResults: null,
-					},
-					{ retentionLevel },
-				);
-
-				return c.json(
-					{
-						error: {
-							message: "Invalid response from upstream provider",
-							type: "upstream_error",
-							param: null,
-							code: "upstream_error",
-						},
-					} satisfies z.infer<typeof openAIErrorSchema>,
-					invalidStatus,
-				);
-			}
-
 			if (attempt.envVarName !== undefined) {
 				reportKeySuccess(
 					attempt.envVarName,
@@ -1823,6 +1807,47 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					estimatedUsage = true;
 				} else {
 					promptTokens = upstreamTokenSum;
+				}
+				totalTokens = promptTokens;
+				normalizedResponse = {
+					object: "list",
+					data,
+					model: responseModel,
+					usage: {
+						prompt_tokens: promptTokens,
+						total_tokens: totalTokens,
+					},
+				};
+			} else if (isPerplexity) {
+				const upstream =
+					upstreamJson && typeof upstreamJson === "object"
+						? (upstreamJson as Record<string, unknown>)
+						: {};
+				const items = Array.isArray(upstream.data)
+					? (upstream.data as Array<Record<string, unknown>>)
+					: [];
+				const wantsBase64 = encoding_format === "base64";
+				const data = items.map((item, index) => {
+					const values = decodeInt8Base64(item.embedding) ?? [];
+					return {
+						object: "embedding" as const,
+						index: typeof item.index === "number" ? item.index : index,
+						embedding: wantsBase64 ? packFloat32Base64(values) : values,
+					};
+				});
+				const usage =
+					upstream.usage && typeof upstream.usage === "object"
+						? (upstream.usage as Record<string, unknown>)
+						: undefined;
+				if (typeof usage?.prompt_tokens === "number") {
+					promptTokens = usage.prompt_tokens;
+				} else {
+					promptTokens = normalizedMessages.reduce(
+						(sum, message) =>
+							sum + Math.max(1, Math.ceil(message.content.length / 4)),
+						0,
+					);
+					estimatedUsage = true;
 				}
 				totalTokens = promptTokens;
 				normalizedResponse = {

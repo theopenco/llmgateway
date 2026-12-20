@@ -22,7 +22,8 @@ export interface EnterpriseFeatureDefinition {
 		| "network"
 		| "radio"
 		| "key-round"
-		| "book-open";
+		| "book-open"
+		| "arrow-right-left";
 	accent: "indigo" | "amber" | "emerald" | "rose" | "sky" | "violet";
 	keywords: string[];
 	benefits: Array<{ title: string; description: string }>;
@@ -1057,12 +1058,12 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 	{
 		slug: "zero-data-retention",
 		title: "Zero Data Retention",
-		subtitle: "Prompts that are never stored, cached, or kept upstream",
-		tagline: "One policy closes every place a prompt could persist.",
+		subtitle: "Keep prompts out of request logs and response caches",
+		tagline: "Restrict provider retention and gateway storage with one policy.",
 		description:
-			"Enforce zero data retention across provider routing, gateway storage, response caches, and the Responses API, for the whole organization or a single API key.",
+			"Limit payload retention across providers, gateway logs, caches, and the Responses API. Requests flagged for child safety can be preserved separately.",
 		longDescription:
-			"A no-retention promise is easy to make and hard to keep, because a prompt can persist in more places than the provider: request logs, response caches, provider prompt caches, and stored Responses API state. The Zero data retention (ZDR) policy closes all of them at once. Requests route only to providers that do not log prompts and declare a zero-day retention period, and every check fails closed. LLM Gateway keeps metadata only, bypasses its response cache, strips provider prompt-cache markers, and rejects Responses API requests unless they set store: false. Settings that would weaken the policy, such as Retain All Data or project response caching, stay locked until ZDR is turned off. Apply it to the whole organization, or to a single API key when only one workload needs it. ZDR is part of [[compliance]] and composes with every other requirement.",
+			"Zero data retention (ZDR) routes requests only to providers that declare zero-day retention and no prompt logging. LLM Gateway keeps metadata in activity logs, bypasses the response cache, strips provider prompt-cache markers, and requires store: false on the Responses API. When flagged-content preservation applies under your agreement, only requests flagged for child safety can be retained as separate encrypted copies. These copies are not part of request logs or exports. ZDR is part of [[compliance]] and can apply to an organization or an individual API key.",
 		iconName: "eye-off",
 		accent: "emerald",
 		keywords: [
@@ -1079,9 +1080,9 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 					"Requests reach only providers that do not log prompts and declare a zero-day retention period. An unknown retention policy never qualifies.",
 			},
 			{
-				title: "Nothing stored at the gateway",
+				title: "Metadata-only activity logs",
 				description:
-					"Logs keep metadata such as model, tokens, cost, and latency. Prompts, completions, and tool payloads are never written.",
+					"Activity logs record model, tokens, cost, and latency, not message content. The separate child safety exception can still apply.",
 			},
 			{
 				title: "Caches closed too",
@@ -1103,12 +1104,12 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 			{
 				title: "Contractual no-retention clauses",
 				description:
-					"Back a customer's no-retention requirement with an enforced policy instead of a promise.",
+					"Check the policy and child safety exception against your retention requirements before enabling ZDR.",
 			},
 			{
 				title: "One sensitive workload",
 				description:
-					"Set ZDR on a single API key: its requests are metadata-only and uncached, while other keys and organization settings stay as they are.",
+					"Enable ZDR for one key to keep payloads out of activity logs and bypass response caching without changing other keys.",
 			},
 		],
 		howItWorks: [
@@ -1128,7 +1129,7 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 				step: "03",
 				title: "Enforced on every request",
 				description:
-					"Non-qualifying providers are skipped, payloads are not stored, caches are bypassed, and a request with no compliant provider is rejected with a 403 before it leaves the gateway.",
+					"The gateway skips non-qualifying providers and bypasses response caching. If no provider meets the policy, it rejects the request before forwarding it.",
 			},
 		],
 		faq: [
@@ -1438,9 +1439,9 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 		subtitle: "Your team's standards, in every coding agent",
 		tagline: "Publish a skill once. Every developer's agent can install it.",
 		description:
-			"Publish shared agent skills once and let developers install them into Claude Code, Codex, Cursor, OpenCode, and other agents with one CLI command.",
+			"Publish shared agent skills once and let developers install them into Claude Code, Codex, Grok Build, OpenCode, and other agents with one CLI command.",
 		longDescription:
-			"Every team has conventions an agent should follow, from how to review code to which internal libraries to use, and copying them between repositories drifts fast. Organization Skills give them one home. Owners and admins publish skills under Organization → Skills by importing a SKILL.md, importing a folder with references and scripts, or writing one in the dashboard. Developers discover and install them with the LLM Gateway CLI, which writes each skill where their agent looks: Claude Code, Codex, OpenCode, Cursor, and others. Disabling a skill removes it from discovery, and every publish and management action lands in [[audit-logs]] without storing the skill content. Developers can sign in to the CLI through the browser, including your organization's SSO.",
+			"Every team has conventions an agent should follow, from how to review code to which internal libraries to use, and copying them between repositories drifts fast. Organization Skills give them one home. Owners and admins publish skills under Organization → Skills by importing a SKILL.md, importing a folder with references and scripts, or writing one in the dashboard. Developers discover and install them with the LLM Gateway CLI, which writes each skill where their agent looks: Claude Code, Codex, OpenCode, Grok Build, and others. Disabling a skill removes it from discovery, and every publish and management action lands in [[audit-logs]] without storing the skill content. Developers can sign in to the CLI through the browser, including your organization's SSO.",
 		iconName: "book-open",
 		accent: "indigo",
 		keywords: [
@@ -1454,7 +1455,7 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 			{
 				title: "One library for every agent",
 				description:
-					"The CLI installs skills for Claude Code, Codex, OpenCode, Cursor, Qwen, Pi, or the shared .agents directory.",
+					"The CLI installs skills for Claude Code, Codex, OpenCode, Grok Build, Qwen, Pi, or the shared .agents directory.",
 			},
 			{
 				title: "Folders, not just prompts",
@@ -1532,6 +1533,122 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 			code: `npx @llmgateway/cli skills list
 npx @llmgateway/cli skills add code-review --agent claude
 npx @llmgateway/cli skills add --all --agent codex`,
+		},
+	},
+	{
+		slug: "shared-sessions",
+		title: "Shared Sessions",
+		subtitle: "Switch coding agents without starting over",
+		tagline:
+			"Every coding agent on a project starts with what the others already did.",
+		description:
+			"The gateway records each coding session and hands it to the next one, so a developer who moves from one coding agent to another keeps the plan, the decisions and the list of changed files.",
+		longDescription:
+			"A coding session lives in the agent that ran it. When a developer switches agents, or picks a different one for the next task, the new agent starts empty and has to be told everything again. Every one of those agents already sends its requests through LLM Gateway, so the gateway can carry the context across. With Shared Sessions on for a project, it stores what the developer asked, the agent's final answers and the files it changed, and adds the most recent sessions from the same working directory to the system prompt of a new session. It works across the OpenAI-compatible, Anthropic Messages and Responses endpoints, so agents that speak different API formats share with each other, and the same text is sent on every turn so prompt caches stay warm. Agents can also look sessions up through MCP tools. Sharing is per developer by default or across the whole project, credentials are redacted before anything is stored, and every setting change and deletion lands in [[audit-logs]]. It stays off under [[zero-data-retention]].",
+		iconName: "arrow-right-left",
+		accent: "violet",
+		keywords: [
+			"share coding agent sessions",
+			"switch coding agents keep context",
+			"Claude Code Codex shared context",
+			"coding agent memory for teams",
+			"cross-agent session handoff",
+		],
+		benefits: [
+			{
+				title: "No setup per agent",
+				description:
+					"Sessions are recorded and handed over at the gateway. Developers keep their API key and change nothing.",
+			},
+			{
+				title: "Across API formats",
+				description:
+					"A session run through the Anthropic Messages endpoint continues in an agent that uses chat completions or the Responses API.",
+			},
+			{
+				title: "Cache-friendly",
+				description:
+					"The context is appended after the agent's own system prompt and stays the same for up to two hours, so provider prompt caches still hit.",
+			},
+			{
+				title: "Scoped and auditable",
+				description:
+					"Share per developer or per project, never across projects. Choose retention from 1 to 30 days and delete any session from the dashboard.",
+			},
+		],
+		useCases: [
+			{
+				title: "Switching agents mid-task",
+				description:
+					"Start in one agent, finish in another, and skip re-explaining the task.",
+			},
+			{
+				title: "The right agent for each step",
+				description:
+					"Plan in one tool and implement in another, with the plan carried over.",
+			},
+			{
+				title: "Team handoffs",
+				description:
+					"With project sharing, a teammate's agent starts with what was already tried on the same repository.",
+			},
+		],
+		howItWorks: [
+			{
+				step: "01",
+				title: "Enable",
+				description:
+					"Under Project → Settings → Shared Sessions, turn sharing on and choose who shares and how long sessions are kept.",
+			},
+			{
+				step: "02",
+				title: "Record",
+				description:
+					"As coding agents work, the gateway stores each session's requests, final answers and changed files, with credentials redacted.",
+			},
+			{
+				step: "03",
+				title: "Continue",
+				description:
+					"A new session in any agent starts with the latest sessions from the same working directory, and can read more through MCP tools.",
+			},
+		],
+		faq: [
+			{
+				question: "Which coding agents does it work with?",
+				answer:
+					"Any recognized coding agent that sends a session id and uses tool calling through LLM Gateway, on the OpenAI-compatible, Anthropic Messages or Responses endpoint.",
+			},
+			{
+				question: "What exactly is stored?",
+				answer:
+					"What the developer typed, the agent's final answer of each turn, paths of changed files, and the agent, model and working directory. Tool results are not stored, and credentials in known formats are redacted.",
+			},
+			{
+				question: "Can developers see each other's sessions?",
+				answer:
+					"Not by default: a developer's agents share that developer's own sessions. An admin can widen sharing to the whole project. Sessions never cross projects.",
+			},
+			{
+				question: "Does it work with zero data retention?",
+				answer:
+					"No. Shared sessions store prompts and answers, so nothing is recorded or shared while a zero data retention policy applies, and the EU endpoint never stores sessions.",
+			},
+		],
+		codeExample: {
+			title: "What a new session starts with",
+			language: "xml",
+			code: `<shared_sessions>
+Earlier coding sessions on this project, shared by LLM Gateway...
+
+<session agent="Claude Code" author="you" last_active="2026-12-11T10:30Z"
+         workspace="/Users/dev/payments-api">
+Task: Add idempotency keys to the refunds endpoint
+Later request: Store keys in Redis for 24 hours
+Last answer: Refund requests now reject a reused Idempotency-Key...
+Files changed: src/refunds.ts, src/idempotency.ts
+</session>
+</shared_sessions>`,
 		},
 	},
 	{
