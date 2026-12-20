@@ -356,9 +356,8 @@ describe("own-domain sign-up", () => {
 			`outsider-2-${run}@reserved-domain.test`,
 		);
 		expect(refusedShort.status).toBe(400);
-		expect(refusedShort).toEqual(
-			await tooShort(`staff-2-${run}@reserved-domain.test`),
-		);
+		// `staff` is allowlisted, so this compares refused with allowed.
+		expect(refusedShort).toEqual(await tooShort(staff));
 	});
 
 	test("is off by default, else the cookie domain or the configured list", async () => {

@@ -80,6 +80,13 @@ function callArguments(source: string, open: number): string {
 	return "";
 }
 
+/** Whether call arguments pass the callback's `headers` binding on as `headers`. */
+function forwardsHeaders(args: string): boolean {
+	return (
+		/[{,]\s*headers\s*[,}]/.test(args) || /\bheaders\s*:\s*headers\b/.test(args)
+	);
+}
+
 describe("sign-in challenge on every login surface", () => {
 	test("the list of password sign-in surfaces is complete", () => {
 		expect(clientSurfaces()).toEqual(LOGIN_SURFACES);
@@ -100,12 +107,25 @@ describe("sign-in challenge on every login surface", () => {
 			expect(wrapped).toMatch(
 				/^withSignInChallenge\(\s*(async\s*)?\(headers\)\s*=>/,
 			);
-			// ...and sends them, or is the branch taken when there are none.
+			// ...and forwards them, or is the branch taken when there are none.
 			const args = callArguments(source, call.index + call[0].length - 1);
 			const before = source.slice(wrapper!.start, call.index);
 			expect(
-				/\bheaders\b/.test(args) || /headers\s*\?[^:]*:\s*[\w.]*$/.test(before),
+				forwardsHeaders(args) || /headers\s*\?[^:]*:\s*[\w.]*$/.test(before),
 				`signIn.email at ${call.index} drops the challenge headers`,
+			).toBe(true);
+		}
+		// Every wrapper has a call that forwards the headers when they are set.
+		for (const wrapper of wrappers) {
+			const wrapped = calls.filter(
+				(call) => wrapper.start < call.index && call.index < wrapper.end,
+			);
+			expect(
+				wrapped.some((call) =>
+					forwardsHeaders(
+						callArguments(source, call.index + call[0].length - 1),
+					),
+				),
 			).toBe(true);
 		}
 	});
