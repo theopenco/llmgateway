@@ -214,6 +214,22 @@ describe("admin flagged payloads", () => {
 		});
 	});
 
+	test("returns a recorded MD5, and older entries without one still parse", async () => {
+		const imageHashes = [
+			{ index: 1, sha256: "ab", md5: "cd", pdq: "ef", stored: false },
+			// Stored before MD5 was recorded.
+			{ index: 0, sha256: "12", pdq: "34", stored: false },
+		];
+		await db
+			.update(tables.contentFilterFlaggedPayload)
+			.set({ imageCount: 2, imageHashes })
+			.where(eq(tables.contentFilterFlaggedPayload.id, ROW_ID));
+		const res = await request(`${BASE}/${ROW_ID}`);
+		expect(res.status).toBe(200);
+		const view = await res.json();
+		expect(view.item.imageHashes).toEqual(imageHashes);
+	});
+
 	test("returns 404 for images of a payload that kept none", async () => {
 		const view = await (await request(`${BASE}/${ROW_ID}`)).json();
 		expect(view.item).toMatchObject({ imagesStored: false, imageHashes: null });

@@ -676,7 +676,7 @@ describe("flagged payload images", () => {
 		});
 	}
 
-	test("keeps image bytes encrypted, with SHA-256 and PDQ hashes", async () => {
+	test("keeps image bytes encrypted, with SHA-256, MD5 and PDQ hashes", async () => {
 		const messages = await imageMessages();
 		const id = await storeFlaggedPayload({
 			plan,
@@ -690,7 +690,8 @@ describe("flagged payload images", () => {
 		const row = await readRow(id);
 		const png = Buffer.from(await ringsPng(), "base64");
 		expect(row?.imageCount).toBe(2);
-		// Newest first.
+		// Newest first. The unfetched remote image has no bytes, so no SHA-256
+		// or MD5.
 		expect(row?.imageHashes).toEqual([
 			{
 				index: 1,
@@ -703,6 +704,7 @@ describe("flagged payload images", () => {
 			{
 				index: 0,
 				sha256: createHash("sha256").update(png).digest("hex"),
+				md5: createHash("md5").update(png).digest("hex"),
 				bytes: png.length,
 				mimeType: "image/png",
 				pdq: RINGS_PDQ,
@@ -765,11 +767,12 @@ describe("flagged payload images", () => {
 		const hashOnly = await store(false);
 		expect(hashOnly?.imageCount).toBe(2);
 		expect(hashOnly?.imageHashes).toBeNull();
-		// Kept images keep their bytes, with no SHA-256 or PDQ.
+		// Kept images keep their bytes, with no SHA-256, MD5 or PDQ.
 		const kept = await store(true);
 		expect(kept?.imagesCiphertext).toBeTruthy();
 		for (const entry of kept?.imageHashes ?? []) {
 			expect(entry).not.toHaveProperty("sha256");
+			expect(entry).not.toHaveProperty("md5");
 			expect(entry).not.toHaveProperty("pdq");
 			expect(entry).not.toHaveProperty("urlSha256");
 		}
