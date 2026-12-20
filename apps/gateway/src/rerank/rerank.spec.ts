@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import { app } from "@/app.js";
+import { countRerankSearchUnits } from "@/rerank/rerank.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
@@ -162,5 +163,98 @@ describe("rerank", () => {
 		expect(JSON.stringify(await res.json())).toContain(
 			"Dev Plan credit limit reached",
 		);
+	});
+
+	test("/v1/rerank bills Bedrock per search unit and attaches documents", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id-rerank-bedrock",
+			...hashApiKeyForStorage("real-token-rerank-bedrock"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-bedrock-rerank",
+			...encryptProviderKeyForStorage(
+				"bedrock-test-key",
+				"provider-key-bedrock-rerank",
+				"org-id",
+			),
+			provider: "aws-bedrock",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+
+		// 150 short documents: two search units of up to 100 chunks.
+		const documents = Array.from({ length: 150 }, (_, i) => `document ${i}`);
+		const res = await app.request("/v1/rerank", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-rerank-bedrock",
+			},
+			body: JSON.stringify({
+				model: "aws-bedrock/rerank-v1",
+				query: "which document comes first?",
+				documents,
+				top_n: 3,
+				return_documents: true,
+				max_chunks_per_doc: 2,
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.results).toHaveLength(3);
+		expect(json.results[0]).toMatchObject({
+			index: 0,
+			document: "document 0",
+		});
+		expect(json.usage).toMatchObject({ search_units: 2 });
+
+		const logs = await waitForLogs(1);
+		const log = logs.find((l) => l.usedModel === "aws-bedrock/rerank-v1");
+		expect(log?.hasError).toBe(false);
+		expect(log?.upstreamRequest).toEqual({
+			query: "which document comes first?",
+			documents,
+			top_n: 3,
+		});
+		expect(Number(log?.requestCost)).toBeCloseTo(0.002, 12);
+		expect(Number(log?.cost)).toBeCloseTo(0.002, 12);
+		expect(log?.estimatedCost).toBe(false);
+
+		const regional = (model: string) =>
+			app.request("/v1/rerank", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token-rerank-bedrock",
+				},
+				body: JSON.stringify({ model, query: "q", documents: ["a", "b"] }),
+			});
+		expect((await regional("aws-bedrock/rerank-v1:us-west-2")).status).toBe(
+			200,
+		);
+		expect((await regional("aws-bedrock/rerank-v1:us-east-1")).status).toBe(
+			400,
+		);
+	});
+});
+
+describe("countRerankSearchUnits", () => {
+	test("counts one unit per 100 document chunks", () => {
+		const short = (n: number) => Array.from({ length: n }, () => "doc");
+		expect(countRerankSearchUnits("q", short(1))).toBe(1);
+		expect(countRerankSearchUnits("q", short(100))).toBe(1);
+		expect(countRerankSearchUnits("q", short(101))).toBe(2);
+		expect(countRerankSearchUnits("q", short(350))).toBe(4);
+	});
+
+	test("splits documents longer than 512 tokens into several chunks", () => {
+		// ~1,000 tokens with the query: two chunks, so 99 + 2 = 101 chunks.
+		const long = "x".repeat(4000);
+		const docs = [long, ...Array.from({ length: 99 }, () => "doc")];
+		expect(countRerankSearchUnits("q", docs)).toBe(2);
 	});
 });

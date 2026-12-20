@@ -114,6 +114,10 @@ const pricingSchema = z.object({
 			"Input images per request billed at $0 before per_input_image applies.",
 	}),
 	request: z.string().optional(),
+	request_unit: z.enum(["request", "search_unit"]).optional().openapi({
+		description:
+			"What `request` is charged per when not per request. `search_unit`: one rerank query against up to 100 document chunks of 512 tokens.",
+	}),
 	input_cache_read: z.string().optional(),
 	input_cache_read_explicit: z.string().optional().openapi({
 		description:
@@ -1028,6 +1032,7 @@ function buildPricingFields(
 		per_input_image: p?.perInputImagePrice?.toString(),
 		free_input_images: p?.freeInputImages,
 		request: p?.requestPrice?.toString() ?? "0",
+		request_unit: p?.requestPriceUnit,
 		input_cache_read: p?.cachedInputPrice?.toString() ?? "0",
 		input_cache_read_explicit: p?.cacheReadInputPrice?.toString(),
 		input_cache_write: p?.cacheWriteInputPrice?.toString() ?? "0",

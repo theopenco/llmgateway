@@ -469,6 +469,12 @@ export interface ProviderModelMapping {
 	 */
 	requestPrice?: Price;
 	/**
+	 * Unit `requestPrice` is charged per. `search_unit` (rerank): one query
+	 * against up to 100 document chunks, where a document longer than 512
+	 * tokens together with the query counts as several chunks.
+	 */
+	requestPriceUnit?: "request" | "search_unit";
+	/**
 	 * Price per page processed in USD for OCR models. Billed against the
 	 * `usage_info.pages_processed` count returned by the /v1/ocr endpoint.
 	 */
