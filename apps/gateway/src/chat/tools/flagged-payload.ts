@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
-import { computeImagePdq } from "@/lib/image-pdq.js";
+import { computeImagePdq, PdqBusyError } from "@/lib/image-pdq.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { processImageUrl } from "@llmgateway/actions";
@@ -586,11 +586,15 @@ async function hashImages(
 		if (hash) {
 			entry.sha256 = sha256(loaded.bytes);
 			try {
-				const pdq = await computeImagePdq(loaded.bytes);
+				const pdq = await computeImagePdq(loaded.bytes, { signal });
 				entry.pdq = pdq.hash;
 				entry.pdqQuality = pdq.quality;
 			} catch (error) {
-				entry.error = "decode_failed";
+				// No decode slot in time is not a broken image.
+				entry.error =
+					error instanceof PdqBusyError || signal.aborted
+						? "skipped_busy"
+						: "decode_failed";
 				logger.warn("Flagged payload image decode failed", {
 					requestId: context.requestId,
 					imageIndex: image.index,

@@ -137,6 +137,9 @@ export function getServiceConfig(): { url: string } | null {
 	return { url: url.replace(/\/+$/, "") };
 }
 
+// Share of a scan's budget its images may spend waiting for and decoding PDQ.
+const DECODE_SHARE = 0.5;
+
 // Longest wait for the organization's trust level, within the deadline.
 const TIER_LOOKUP_GRACE_MS = 200;
 
@@ -164,7 +167,7 @@ export type ScreenedImages = Map<string, { bytes: Buffer; mimeType?: string }>;
 async function hashImage(
 	image: RequestImage,
 	sendBudget: { remaining: number } | null,
-	signal: AbortSignal,
+	{ signal, decodeBy }: { signal: AbortSignal; decodeBy: number },
 	screened: ScreenedImages,
 ): Promise<HashedImage> {
 	const empty = {
@@ -192,7 +195,11 @@ async function hashImage(
 	if (send) {
 		sendBudget.remaining -= loaded.bytes.length;
 	}
-	const pdq = await computeImagePdq(loaded.bytes).catch(() => null);
+	// No PDQ when the image cannot be decoded or no decode slot comes in time.
+	const pdq = await computeImagePdq(loaded.bytes, {
+		signal,
+		deadlineAt: decodeBy,
+	}).catch(() => null);
 	signal.throwIfAborted();
 	return {
 		index: image.index,
@@ -255,15 +262,21 @@ function imageMediaScan(
 			if (overflow) {
 				throw new Error("More images than one scan screens");
 			}
+			// Images still waiting for a decode then go without PDQ, so the
+			// service call keeps the rest of the budget.
+			const decodeBudgetMs = settings.timeoutMs * DECODE_SHARE;
+			const decodeBy = performance.now() + decodeBudgetMs;
 			const sendBudget = settings.sendImages
 				? { remaining: MAX_SENT_IMAGE_BYTES }
 				: null;
 			const screened: ScreenedImages = new Map();
 			const items: HashedImage[] = [];
-			// One at a time: decoding is serialized anyway, and it bounds memory.
+			// One at a time: it bounds memory.
 			for (const image of images) {
 				signal.throwIfAborted();
-				items.push(await hashImage(image, sendBudget, signal, screened));
+				items.push(
+					await hashImage(image, sendBudget, { signal, decodeBy }, screened),
+				);
 			}
 			// An image that could not be read was not screened.
 			if (items.some((image) => image.sha256 === null)) {
