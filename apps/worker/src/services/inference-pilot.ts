@@ -194,6 +194,7 @@ export async function scheduleInferencePilot(directory: string) {
 			runId: id,
 			providerKeyId: key.id,
 			proofMappingId: config.mappingId,
+			responseFormat: "airside-proof-token-ids",
 			pricing,
 			target,
 		});

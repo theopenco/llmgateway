@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -93,6 +93,19 @@ describe("FlashProve client", () => {
 			{ ...options, infer },
 			async (_dir, work) => {
 				workspace = work;
+				expect((await stat(join(work, ".."))).mode & 0o077).toBe(0);
+				for (const path of [".", "batch"]) {
+					expect((await stat(join(work, path))).mode & 0o005).toBe(0o005);
+				}
+				for (const path of [
+					"pins",
+					"requests",
+					"batch/room",
+					"batch/proof",
+					"batch/receipts",
+				]) {
+					expect((await stat(join(work, path))).mode & 0o004).toBe(0o004);
+				}
 				const rows = (await readFile(join(work, "requests"), "utf8"))
 					.trim()
 					.split("\n")

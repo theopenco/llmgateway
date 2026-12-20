@@ -63,7 +63,7 @@ export interface AirsideGatewayFetchOptions {
 	target: ProviderModelVerificationTarget;
 	pricing: AirsideInferencePricing;
 	incomingHeaders?: HeadersInit;
-	responseFormat?: "openai-chat-completions";
+	responseFormat?: "openai-chat-completions" | "airside-proof-token-ids";
 	onInfrastructureError?: (error: AirsideGatewayInfrastructureError) => void;
 }
 

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -341,16 +341,21 @@ export async function checkBatch(
 	const work = join(root, "input");
 	try {
 		await mkdir(join(work, "batch"), { recursive: true });
-		await writeFile(join(work, "batch", "room"), ROOM + "\n");
-		await writeFile(join(work, "pins"), JSON.stringify(options.pins));
-		await writeFile(join(work, "requests"), requests.join("\n") + "\n");
+		// Only the read-only mount is shared with the verifier UID; its parent stays private.
+		await chmod(work, 0o755);
+		await chmod(join(work, "batch"), 0o755);
+		const writeInput = async (name: string, data: string | Buffer) => {
+			const path = join(work, name);
+			await writeFile(path, data);
+			await chmod(path, 0o644);
+		};
+		await writeInput("batch/room", ROOM + "\n");
+		await writeInput("pins", JSON.stringify(options.pins));
+		await writeInput("requests", requests.join("\n") + "\n");
 		for (const name of ["proof", "receipts", "layout"] as const) {
 			const bytes = bundle[name];
 			if (bytes) {
-				await writeFile(
-					join(work, "batch", name),
-					Buffer.from(bytes, "base64"),
-				);
+				await writeInput("batch/" + name, Buffer.from(bytes, "base64"));
 			}
 		}
 		return {

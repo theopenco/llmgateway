@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { airsideInferenceUsage } from "@/internal/airside-inference.js";
+import * as logs from "@/lib/logs.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
@@ -193,13 +194,14 @@ describe("signed exact Airside inference", () => {
 					source: "airside",
 				})
 				.returning();
-			const probe = () =>
+			const probe = (versioned = true) =>
 				request(
 					sealAirsideInference(
 						{
 							...payload,
 							headers,
 							proofMappingId: mapping.id,
+							responseFormat: versioned ? "airside-proof-token-ids" : undefined,
 							body: JSON.stringify({
 								model: payload.target.externalId,
 								prompt: Array<number>(1200).fill(7),
@@ -211,6 +213,7 @@ describe("signed exact Airside inference", () => {
 						operatorToken,
 					),
 				);
+			expect((await probe(false)).status).toBe(409);
 			const result = await probe();
 			expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(
 				"a".repeat(64),
@@ -241,13 +244,19 @@ describe("signed exact Airside inference", () => {
 				.where(where);
 			expect((await probe()).status).toBe(409);
 			await db.update(proof).set({ createdAt: new Date() }).where(where);
+			vi.spyOn(logs, "insertLog").mockRejectedValueOnce(
+				new Error("fixture queue failure"),
+			);
+			expect((await probe()).ok).toBe(false);
+			expect(await count()).toBe(2);
+			headers["x-llmgateway-proof-index"] = "2";
 			await db
 				.update(tables.providerDraftModel)
 				.set({ pausedAt: new Date() })
 				.where(eq(tables.providerDraftModel.id, draft.id));
 			expect((await probe()).status).toBe(409);
-			expect(await count()).toBe(1);
-			expect(upstream).toHaveLength(2);
+			expect(await count()).toBe(2);
+			expect(upstream).toHaveLength(3);
 		} finally {
 			await db
 				.delete(tables.providerCompany)

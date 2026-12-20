@@ -71,7 +71,8 @@ import {
 	isNull,
 	or,
 	tables,
-	sql,
+	gte,
+	lt,
 } from "@llmgateway/db";
 import { REQUEST_API_FORMATS } from "@llmgateway/models";
 import {
@@ -161,7 +162,9 @@ const payloadSchema = z.object({
 			)
 			.optional(),
 	}),
-	responseFormat: z.literal("openai-chat-completions").optional(),
+	responseFormat: z
+		.enum(["openai-chat-completions", "airside-proof-token-ids"])
+		.optional(),
 	endpoint: z.string().url(),
 	headers: z.record(z.string(), z.string()),
 	body: z.string(),
@@ -383,13 +386,20 @@ function upstreamFailureBody(signal: AbortSignal): string {
 
 export const airsideInference = new OpenAPIHono<ServerTypes>();
 
-async function activeProofTarget({
-	proofMappingId,
-	runId,
-	headers,
-	target,
-}: z.infer<typeof payloadSchema>) {
-	if (!proofMappingId) {
+async function claimProofAttempt(
+	{ proofMappingId, runId, headers, target }: z.infer<typeof payloadSchema>,
+	signal: AbortSignal,
+) {
+	const rawIndex = headers["x-llmgateway-proof-index"];
+	const index = Number(rawIndex);
+	const { startsAt, endsAt, size } = airsideProofWindow(Date.now());
+	if (
+		!proofMappingId ||
+		!Number.isInteger(index) ||
+		String(index) !== rawIndex ||
+		index < 0 ||
+		index >= size
+	) {
 		return false;
 	}
 	const {
@@ -397,10 +407,10 @@ async function activeProofTarget({
 		providerDraftModel: listing,
 		modelProviderMapping: mapping,
 	} = tables;
-	const [live] = await db
-		.select({ createdAt: proof.createdAt, probeCount: proof.probeCount })
-		.from(proof)
-		.innerJoin(listing, eq(proof.draftModelId, listing.id))
+	const [claim] = await db
+		.update(proof)
+		.set({ probeCount: index + 1 })
+		.from(listing)
 		.innerJoin(
 			mapping,
 			and(
@@ -412,8 +422,12 @@ async function activeProofTarget({
 		)
 		.where(
 			and(
+				eq(proof.draftModelId, listing.id),
 				eq(proof.id, runId),
 				eq(proof.status, "pending"),
+				eq(proof.probeCount, index),
+				gte(proof.createdAt, new Date(startsAt)),
+				lt(proof.createdAt, new Date(endsAt)),
 				eq(listing.status, "active"),
 				isNull(listing.pausedAt),
 				eq(listing.providerId, target.providerId),
@@ -427,20 +441,20 @@ async function activeProofTarget({
 					gt(mapping.deactivatedAt, new Date()),
 				),
 			),
-		);
-	if (!live) {
+		)
+		.returning({ id: proof.id });
+	if (!claim) {
 		return false;
 	}
-	const { startsAt, endsAt, size } = airsideProofWindow(
-		live.createdAt.getTime(),
-	);
 	const at = Date.now();
-	return (
-		at >= startsAt &&
-		at < endsAt &&
-		live.probeCount < size &&
-		headers["x-llmgateway-proof-index"] === String(live.probeCount)
-	);
+	if (!signal.aborted && at >= startsAt && at < endsAt) {
+		return true;
+	}
+	await db
+		.update(proof)
+		.set({ probeCount: index })
+		.where(and(eq(proof.id, claim.id), eq(proof.probeCount, index + 1)));
+	return false;
 }
 async function handleAirsideInference(c: Context<ServerTypes>) {
 	const startedAt = Date.now();
@@ -748,13 +762,6 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			},
 			{ retentionLevel: keepOutput ? "retain" : retentionLevel },
 		);
-		if (isProbe && attempted) {
-			const proof = tables.providerInferenceProof;
-			await db
-				.update(proof)
-				.set({ probeCount: sql`${proof.probeCount} + 1` })
-				.where(eq(proof.id, payload.runId));
-		}
 	}
 	let response: Response;
 	let streaming = false;
@@ -767,11 +774,16 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		signal.throwIfAborted();
 		const headers = new Headers(payload.headers);
 		isProbe = headers.get("x-llmgateway-prove") === "1";
-		if (isProbe || payload.proofMappingId) {
+		if (
+			isProbe ||
+			payload.proofMappingId ||
+			payload.responseFormat === "airside-proof-token-ids"
+		) {
 			if (
 				!isProbe ||
+				payload.responseFormat !== "airside-proof-token-ids" ||
 				!/^[a-f0-9]{64}$/.test(headers.get("x-llmgateway-proof-seed") ?? "") ||
-				!(await activeProofTarget(payload))
+				!(await claimProofAttempt(payload, signal))
 			) {
 				return Response.json(
 					{ error: { message: "Inactive proof target" } },
@@ -947,7 +959,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 			if (next.completionCharacters) {
 				firstTokenAt ??= Date.now();
 			}
-			if (!payload.responseFormat) {
+			if (payload.responseFormat !== "openai-chat-completions") {
 				await stream.write(`${safe}\n\n`);
 				return;
 			}
@@ -1029,7 +1041,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					throw new AirsideInferenceInfrastructureFailure();
 				}
 			}
-			if (payload.responseFormat) {
+			if (payload.responseFormat === "openai-chat-completions") {
 				await stream.writeSSE({ data: "[DONE]" });
 			}
 		} catch (error) {
