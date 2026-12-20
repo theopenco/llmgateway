@@ -89,6 +89,7 @@ import {
 
 import {
 	buildTranscriptionBody,
+	getTranscriptionDefaultBaseUrl,
 	extractTranscriptionTokenUsage,
 	getTranscriptionHeaders,
 	getTranscriptionUpstreamPath,
@@ -776,6 +777,7 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					{ providerKey, managedKey },
 					{ configIndex, variant: envVariant },
 				) ??
+				getTranscriptionDefaultBaseUrl(providerId) ??
 				getProviderDefaultBaseUrl(providerId),
 		);
 		if (!resolvedBaseUrl) {
