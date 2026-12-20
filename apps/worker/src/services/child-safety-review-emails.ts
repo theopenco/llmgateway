@@ -1,6 +1,8 @@
 import {
 	and,
+	childSafetyCaseAlertedBefore,
 	childSafetyCaseAlertGeneration,
+	childSafetyCaseNewConfirmedImages,
 	childSafetyReviewCase,
 	db,
 	eq,
@@ -79,6 +81,8 @@ async function alertReviewers(
 			hitCount: childSafetyReviewCase.hitCount,
 			autoSuspended: childSafetyReviewCase.autoSuspended,
 			alertGeneration: childSafetyCaseAlertGeneration,
+			alertedBefore: childSafetyCaseAlertedBefore,
+			newConfirmedImages: childSafetyCaseNewConfirmedImages,
 		})
 		.from(childSafetyReviewCase)
 		.where(isNull(childSafetyReviewCase.reviewersAlertedAt))
@@ -107,6 +111,9 @@ async function alertReviewers(
 					`Case: ${item.id}`,
 					`Organization: ${item.organizationId}`,
 					`Hits so far: ${item.hitCount}`,
+					item.alertedBefore
+						? `New confirmed images since the last alert: ${item.newConfirmedImages}`
+						: `Confirmed images: ${item.newConfirmedImages}`,
 					`Suspended pending review: ${item.autoSuspended ? "yes" : "no"}`,
 					"",
 					`Review: ${adminCaseUrl(item.id)}`,

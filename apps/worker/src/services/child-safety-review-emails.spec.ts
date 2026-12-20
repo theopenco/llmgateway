@@ -133,6 +133,42 @@ describe("processChildSafetyReviewEmails", () => {
 		expect(sent).toHaveLength(1);
 	});
 
+	test("new confirmed images on one list wait for the daily repeat, which counts them", async () => {
+		const keys = (image: number) => [`confirmed:image-${image}:list-a`];
+		const at = (day: number, hour: number, minute = 0) =>
+			new Date(Date.UTC(2026, 11, day, hour, minute));
+		const hit = (image: number, now: Date) =>
+			openChildSafetyReviewCase(
+				{ ...evidence, requestId: `req-image-${image}-${now.getTime()}` },
+				{ matchAlertKeys: keys(image), now },
+			);
+		await hit(0, at(1, 10));
+		await processChildSafetyReviewEmails(send, at(1, 10, 1));
+		expect(sent).toHaveLength(1);
+		expect(sent[0].text).toContain("Confirmed images: 1");
+		// Nine more confirmed images, ten in all: still one alert.
+		for (let image = 1; image <= 9; image++) {
+			await hit(image, at(1, 11, image));
+		}
+		await processChildSafetyReviewEmails(send, at(1, 12));
+		expect(sent).toHaveLength(1);
+		// A day after the alert, a resent image alerts with the nine new ones.
+		await hit(0, at(2, 10, 1));
+		await processChildSafetyReviewEmails(send, at(2, 10, 2));
+		expect(sent).toHaveLength(2);
+		expect(sent[1].text).toContain(
+			"New confirmed images since the last alert: 9",
+		);
+		// The next repeat counts only what came after that alert.
+		await hit(10, at(2, 11));
+		await hit(3, at(3, 10, 3));
+		await processChildSafetyReviewEmails(send, at(3, 10, 4));
+		expect(sent).toHaveLength(3);
+		expect(sent[2].text).toContain(
+			"New confirmed images since the last alert: 1",
+		);
+	});
+
 	test("keeps a case pending when no reviewer address is configured", async () => {
 		vi.stubEnv("CHILD_SAFETY_REVIEW_ALERT_EMAILS", "");
 		vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "");

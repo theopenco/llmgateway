@@ -293,7 +293,7 @@ describe("startImageSafetyScan", () => {
 		signals: [{ source, verdict: "match" }],
 	});
 
-	test("a resent image alerts reviewers once per case; a new image, list or a day later alerts again", async () => {
+	test("resent and new images on one list alert reviewers once per case; a new list or a day later alerts again", async () => {
 		vi.useFakeTimers({
 			toFake: ["Date"],
 			now: new Date("2026-12-01T10:15:00Z"),
@@ -324,10 +324,13 @@ describe("startImageSafetyScan", () => {
 				count: 3,
 			}),
 		]);
-		// A different image alerts again.
-		await start(settings(), {}, imageMessages([9, 9, 9]))!.outcome;
-		expect(await alertedAt()).toBeNull();
-		await markAlerted(alerted);
+		// Nine more images on the same list, ten in all: counted, no new alert.
+		for (let image = 1; image <= 9; image++) {
+			await start(settings(), {}, imageMessages([image, image, image]))!
+				.outcome;
+		}
+		expect(await alertedAt()).toEqual(alerted);
+		expect((await rows()).cases[0]?.hitCount).toBe(12);
 		// The same image on another list alerts again.
 		match = listMatch(true, "list-b");
 		await start(settings())!.outcome;

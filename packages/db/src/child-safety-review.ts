@@ -61,7 +61,22 @@ export const REVIEW_ONLY_TRIGGERS = [
  */
 export const childSafetyCaseAlertGeneration = sql<number>`(select count(*) from ${childSafetyReviewHit} as h where h.case_id = ${childSafetyReviewCase.id} and h.details @> '{"realert":true}')::int`;
 
-/** A repeated confirmed match alerts reviewers again at most this often. */
+/**
+ * When reviewers were alerted before the pending alert: each hit that asks
+ * for a new alert records the last one. Null before the first alert.
+ */
+const childSafetyCasePreviousAlertAt = sql`(select max((h.details->>'previousAlertAt')::timestamptz) from ${childSafetyReviewHit} as h where h.case_id = ${childSafetyReviewCase.id} and h.details @> '{"realert":true}')`;
+
+/** Whether the case alerted reviewers before its pending alert. */
+export const childSafetyCaseAlertedBefore = sql<boolean>`(${childSafetyCasePreviousAlertAt} is not null)`;
+
+/**
+ * Distinct confirmed list-matched images the case first saw after its
+ * previous alert (all of them before the first alert).
+ */
+export const childSafetyCaseNewConfirmedImages = sql<number>`(select count(*) from (select min(h.created_at) as first_at from ${childSafetyReviewHit} as h cross join lateral jsonb_array_elements_text(case when jsonb_typeof(h.details->'alertKeys') = 'array' then h.details->'alertKeys' else '[]'::jsonb end) as k(key) where h.case_id = ${childSafetyReviewCase.id} and k.key like 'confirmed:%' group by split_part(k.key, ':', 2)) as images where images.first_at > coalesce(${childSafetyCasePreviousAlertAt} at time zone 'UTC', '-infinity'::timestamp))::int`;
+
+/** A confirmed match alerts reviewers again at most this often per case. */
 export const CHILD_SAFETY_REALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 /**
@@ -77,12 +92,13 @@ export function childSafetyMatchAlertKey(match: {
 }
 
 /**
- * Whether a list match on an already open case alerts reviewers again. Only
- * something new does: a confirmed match on an image or list the case has not
- * seen confirmed (also after unconfirmed ones), or the first list match on a
- * case opened by another hit. Unconfirmed matches never re-alert a case that
- * already holds a list match. The same confirmed match re-alerts at most once
- * per interval.
+ * Whether a list match on an already open case alerts reviewers again: the
+ * first confirmed match on a list (also after unconfirmed ones), the first
+ * list match on a case opened by another hit, or a confirmed match once the
+ * interval since the last alert has passed. New images on a list already
+ * alerted only count toward the next alert, so a stream of known images
+ * cannot flood reviewers. Unconfirmed matches never re-alert a case that
+ * already holds a list match.
  */
 export function shouldRealertChildSafetyCase(options: {
 	keys: readonly string[];
@@ -90,15 +106,21 @@ export function shouldRealertChildSafetyCase(options: {
 	reviewersAlertedAt: Date | null;
 	now: Date;
 }): boolean {
-	const confirmed = options.keys.filter((key) => key.startsWith("confirmed:"));
-	if (confirmed.some((key) => !options.priorKeys.has(key))) {
+	const confirmedLists = (keys: Iterable<string>) =>
+		[...keys].flatMap((key) => {
+			const match = /^confirmed:[^:]*:(.*)$/.exec(key);
+			return match ? [match[1]!] : [];
+		});
+	const lists = confirmedLists(options.keys);
+	const priorLists = new Set(confirmedLists(options.priorKeys));
+	if (lists.some((list) => !priorLists.has(list))) {
 		return true;
 	}
 	if (options.priorKeys.size === 0 && options.keys.length > 0) {
 		return true;
 	}
 	return (
-		confirmed.length > 0 &&
+		lists.length > 0 &&
 		options.reviewersAlertedAt !== null &&
 		options.now.getTime() - options.reviewersAlertedAt.getTime() >=
 			CHILD_SAFETY_REALERT_INTERVAL_MS
@@ -402,6 +424,7 @@ export async function openChildSafetyReviewCase(
 	const result = await db.transaction(async (tx) => {
 		const c = childSafetyReviewCase;
 		let realert = false;
+		let previousAlertAt: Date | null = null;
 		if (alertKeys.length > 0) {
 			// The organization row serializes competing matches, also before any
 			// case exists to lock.
@@ -435,6 +458,7 @@ export async function openChildSafetyReviewCase(
 					reviewersAlertedAt: open.reviewersAlertedAt,
 					now,
 				});
+				previousAlertAt = open.reviewersAlertedAt;
 			}
 		}
 		// SET expressions read the row as it was, so the request only replaces
@@ -489,6 +513,9 @@ export async function openChildSafetyReviewCase(
 							...evidence.details,
 							alertKeys: [...new Set(alertKeys)],
 							...(realert ? { realert: true } : {}),
+							...(realert && previousAlertAt
+								? { previousAlertAt: previousAlertAt.toISOString() }
+								: {}),
 						}
 					: (evidence.details ?? null),
 		});
