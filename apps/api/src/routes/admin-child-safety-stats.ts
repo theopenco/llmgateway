@@ -7,7 +7,9 @@ import { createRoute } from "@/utils/create-route.js";
 
 import {
 	and,
+	CHILD_SAFETY_CSAM_CATEGORIES,
 	childSafetyStatActions,
+	childSafetyStatDirections,
 	childSafetyStatTiers,
 	db,
 	desc,
@@ -36,12 +38,14 @@ const reviewCase = tables.childSafetyReviewCase;
 const payload = tables.contentFilterFlaggedPayload;
 
 const PERIOD_DAYS = ["1", "7", "30", "90"] as const;
+const ORGANIZATION_LIMIT = 50;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
 const tierRowSchema = z.object({
 	tier: z.enum(childSafetyStatTiers),
 	media: z.string(),
+	direction: z.enum(childSafetyStatDirections),
 	kind: z.string(),
 	source: z.string(),
 	matchType: z.string(),
@@ -97,12 +101,27 @@ const getStats = createRoute({
 					schema: z.object({
 						from: z.string(),
 						to: z.string(),
+						// Hours before `liveSince` (all of them while it is null) hold
+						// only what the backfill rebuilt, from `backfilledFrom` on.
+						coverage: z.object({
+							liveSince: z.string().nullable(),
+							backfilledFrom: z.string().nullable(),
+						}),
 						tiers: z.array(tierRowSchema),
 						organizations: z.array(organizationRowSchema),
+						// More organizations had detections than are listed.
+						organizationsTruncated: z.boolean(),
+						// Matched images on review hits, split by severity.
 						hashMatches: z.object({
-							total: z.number(),
-							unreviewed: z.number(),
-							unreported: z.number(),
+							knownCsam: z.object({
+								images: z.number(),
+								// Images whose request was not reported.
+								unreported: z.number(),
+							}),
+							// Not reportable on the match alone: never "unreported".
+							otherLists: z.object({ images: z.number() }),
+							// Matched images on cases still open.
+							unreviewedImages: z.number(),
 							oldestUnreviewedAt: z.string().nullable(),
 							items: z.array(hashMatchSchema),
 						}),
@@ -160,6 +179,7 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 		.select({
 			tier: stats.tier,
 			media: stats.media,
+			direction: stats.direction,
 			kind: stats.kind,
 			source: stats.source,
 			matchType: stats.matchType,
@@ -172,6 +192,7 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 		.groupBy(
 			stats.tier,
 			stats.media,
+			stats.direction,
 			stats.kind,
 			stats.source,
 			stats.matchType,
@@ -200,29 +221,67 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 		.groupBy(stats.organizationId, tables.organization.name)
 		// Any hash match first, then by total.
 		.orderBy(desc(hashCsam), desc(hashOther), desc(sql`sum(${stats.count})`))
-		.limit(50);
+		.limit(ORGANIZATION_LIMIT + 1);
+
+	// Gateway-wide: live counting starts at once for every organization.
+	const [coverage] = await db
+		.select({
+			liveSince: sql<
+				string | null
+			>`to_char(min(${stats.hourTimestamp}) filter (where not ${stats.backfilled}), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`,
+			backfilledFrom: sql<
+				string | null
+			>`to_char(min(${stats.hourTimestamp}) filter (where ${stats.backfilled}), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`,
+		})
+		.from(stats);
 
 	const hitWhere = and(
 		inArray(hit.trigger, [...HASH_MATCH_TRIGGERS]),
 		gte(hit.createdAt, from),
 		query.orgId ? eq(hit.organizationId, query.orgId) : undefined,
 	);
-	// Summaries cover every match in the window; only the list is capped.
+	// Summaries cover every match in the window; only the list is capped. They
+	// count matched images, like the tiers, one row per image.
 	const reported = sql`exists (select 1 from ${payload} where ${payload.requestId} = ${hit.requestId} and ${payload.organizationId} = ${hit.organizationId} and ${payload.reportedAt} is not null)`;
-	const open = sql`${reviewCase.status} = 'open'`;
-	const [summary] = await db
+	const hitImageList = sql`case when jsonb_typeof(${hit.details}->'images') = 'array' then ${hit.details}->'images' else '[]'::jsonb end`;
+	const matchedImages = db
 		.select({
-			total: sql<number>`count(*)::int`,
-			unreviewed: sql<number>`(count(*) filter (where ${open}))::int`,
-			unreported: sql<number>`(count(*) filter (where not ${reported}))::int`,
-			// UTC ISO text: the column has no zone.
-			oldestUnreviewedAt: sql<
-				string | null
-			>`to_char(min(${hit.createdAt}) filter (where ${open}), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`,
+			createdAt: hit.createdAt,
+			trigger: hit.trigger,
+			open: sql<boolean>`${reviewCase.status} = 'open'`.as("open"),
+			reported: sql<boolean>`${reported}`.as("reported"),
+			image: sql`jsonb_array_elements(${hitImageList})`.as("image"),
+			matched:
+				sql<number>`(select count(*) from jsonb_array_elements(${hitImageList}) as e(value) where e.value->>'verdict' = 'match')`.as(
+					"matched",
+				),
 		})
 		.from(hit)
 		.innerJoin(reviewCase, eq(reviewCase.id, hit.caseId))
-		.where(hitWhere);
+		.where(hitWhere)
+		.as("matched_images");
+	const m = matchedImages;
+	// The known-CSAM tier's rule: confirmed, or a csam category. Older hits
+	// record confirmation per hit, which names the image only when one matched.
+	const csamCategories = sql.join(
+		[...CHILD_SAFETY_CSAM_CATEGORIES].map((category) => sql`${category}`),
+		sql`, `,
+	);
+	// Missing fields read as false, never null, so "not known" holds for them.
+	const known = sql`coalesce(${m.image}->>'confirmedCsam' = 'true' or ${m.image}->>'category' in (${csamCategories}) or (${m.image}->'confirmedCsam' is null and ${m.trigger} like '%_csam_match' and ${m.matched} = 1), false)`;
+	const [summary] = await db
+		.select({
+			knownCsam: sql<number>`(count(*) filter (where ${known}))::int`,
+			knownCsamUnreported: sql<number>`(count(*) filter (where ${known} and not ${m.reported}))::int`,
+			otherLists: sql<number>`(count(*) filter (where not ${known}))::int`,
+			unreviewed: sql<number>`(count(*) filter (where ${m.open}))::int`,
+			// UTC ISO text: the column has no zone.
+			oldestUnreviewedAt: sql<
+				string | null
+			>`to_char(min(${m.createdAt}) filter (where ${m.open}), 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`,
+		})
+		.from(m)
+		.where(sql`${m.image}->>'verdict' = 'match'`);
 
 	const hits = await db
 		.select({
@@ -343,15 +402,23 @@ adminChildSafetyStats.openapi(getStats, async (c) => {
 	return c.json({
 		from: from.toISOString(),
 		to: to.toISOString(),
+		coverage: {
+			liveSince: coverage?.liveSince ?? null,
+			backfilledFrom: coverage?.backfilledFrom ?? null,
+		},
 		tiers: tierRows,
-		organizations: organizations.map((row) => ({
+		organizations: organizations.slice(0, ORGANIZATION_LIMIT).map((row) => ({
 			...row,
 			organizationName: row.organizationName ?? null,
 		})),
+		organizationsTruncated: organizations.length > ORGANIZATION_LIMIT,
 		hashMatches: {
-			total: summary?.total ?? 0,
-			unreviewed: summary?.unreviewed ?? 0,
-			unreported: summary?.unreported ?? 0,
+			knownCsam: {
+				images: summary?.knownCsam ?? 0,
+				unreported: summary?.knownCsamUnreported ?? 0,
+			},
+			otherLists: { images: summary?.otherLists ?? 0 },
+			unreviewedImages: summary?.unreviewed ?? 0,
 			oldestUnreviewedAt: summary?.oldestUnreviewedAt ?? null,
 			items,
 		},

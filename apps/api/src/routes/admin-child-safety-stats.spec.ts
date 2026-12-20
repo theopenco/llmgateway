@@ -71,6 +71,13 @@ describe("admin child-safety stats", () => {
 				source: "list-b",
 				action: "log_only",
 			},
+			{
+				organizationId: HASH_ORG,
+				tier: "media_classifier",
+				media: "image",
+				direction: "output",
+				action: "blocked",
+			},
 		]);
 		const response = await request(BASE, { Cookie: cookie });
 		expect(response.status).toBe(200);
@@ -84,6 +91,16 @@ describe("admin child-safety stats", () => {
 			]),
 		);
 		expect(totals).toEqual({ hash_csam: 1, hash_log_only: 1, text: 6 });
+		expect(body.tiers).toContainEqual(
+			expect.objectContaining({
+				tier: "media_classifier",
+				direction: "output",
+				count: 1,
+			}),
+		);
+		expect(body.coverage.liveSince).not.toBeNull();
+		expect(body.coverage.backfilledFrom).toBeNull();
+		expect(body.organizationsTruncated).toBe(false);
 		expect(body.tiers).toContainEqual(
 			expect.objectContaining({
 				tier: "text",
@@ -133,9 +150,9 @@ describe("admin child-safety stats", () => {
 		});
 		const body = await (await request(BASE, { Cookie: cookie })).json();
 		expect(body.hashMatches).toMatchObject({
-			total: 1,
-			unreviewed: 1,
-			unreported: 1,
+			knownCsam: { images: 1, unreported: 1 },
+			otherLists: { images: 0 },
+			unreviewedImages: 1,
 		});
 		expect(body.hashMatches.oldestUnreviewedAt).not.toBeNull();
 		expect(body.hashMatches.items[0]).toMatchObject({
@@ -201,10 +218,11 @@ describe("admin child-safety stats", () => {
 		const body = await (
 			await request(`${BASE}?orgId=${HASH_ORG}`, { Cookie: cookie })
 		).json();
+		// Other-list matches are counted in images and never as unreported.
 		expect(body.hashMatches).toMatchObject({
-			total: 1,
-			unreviewed: 1,
-			unreported: 1,
+			knownCsam: { images: 0, unreported: 0 },
+			otherLists: { images: 2 },
+			unreviewedImages: 2,
 		});
 		expect(body.hashMatches.items[0]).toMatchObject({
 			flaggedPayloadId: null,
@@ -215,7 +233,10 @@ describe("admin child-safety stats", () => {
 			],
 		});
 		const all = await (await request(BASE, { Cookie: cookie })).json();
-		expect(all.hashMatches).toMatchObject({ total: 2, unreported: 1 });
+		expect(all.hashMatches).toMatchObject({
+			knownCsam: { images: 0, unreported: 0 },
+			otherLists: { images: 4 },
+		});
 	});
 
 	test("is admin only: no session is refused, a customer is refused", async () => {
@@ -266,7 +287,82 @@ describe("admin child-safety stats", () => {
 			expect.objectContaining({
 				hourTimestamp: new Date("2026-12-01T10:00:00Z"),
 				count: 1,
+				backfilled: true,
 			}),
+		]);
+		const body = await (await request(BASE, { Cookie: cookie })).json();
+		expect(body.coverage).toEqual({
+			liveSince: null,
+			backfilledFrom: "2026-12-01T10:00:00Z",
+		});
+	});
+
+	test("a backfill with --until an hour late never overwrites live counts", async () => {
+		const liveHour = new Date("2026-12-01T10:00:00Z");
+		// Four live matches in the first live hour.
+		const stat = {
+			organizationId: HASH_ORG,
+			tier: "hash_other" as const,
+			media: "image",
+			kind: "other",
+			source: "list-b",
+			matchType: "exact",
+			action: "blocked" as const,
+		};
+		await recordChildSafetyStats(
+			[stat, stat, stat, stat],
+			new Date("2026-12-01T10:20:00Z"),
+		);
+		// The same hour's review hit, and one from the hour before.
+		for (const [requestId, now] of [
+			["req-live", new Date("2026-12-01T10:20:00Z")],
+			["req-before", new Date("2026-12-01T09:30:00Z")],
+		] as const) {
+			await openChildSafetyReviewCase(
+				{
+					organizationId: HASH_ORG,
+					source: "image_safety",
+					trigger: "image_unconfirmed_match",
+					requestId,
+					score: 1,
+					details: {
+						action: "blocked",
+						images: [
+							{
+								index: 0,
+								verdict: "match",
+								category: "other",
+								matchType: "exact",
+								confirmedCsam: false,
+								sources: ["list-b"],
+							},
+						],
+					},
+				},
+				{ now },
+			);
+		}
+		// One hour too late: it covers the first live hour.
+		const rows = await computeChildSafetyBackfill(
+			new Date("2026-12-01T11:00:00Z"),
+		);
+		expect(rows).toHaveLength(2);
+		expect(await writeChildSafetyBackfill(rows)).toEqual({
+			written: 1,
+			skipped: 1,
+		});
+		const stored = await db.select().from(tables.childSafetyHourlyStats);
+		expect(
+			stored
+				.map((row) => [
+					row.hourTimestamp.toISOString(),
+					row.count,
+					row.backfilled,
+				])
+				.sort(),
+		).toEqual([
+			["2026-12-01T09:00:00.000Z", 1, true],
+			[liveHour.toISOString(), 4, false],
 		]);
 	});
 });

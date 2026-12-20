@@ -9,7 +9,7 @@ export const FLAG_SOURCE_OPTIONS: {
 }[] = [
 	{ value: "all", label: "Any source" },
 	{ value: "text_only", label: "Text only" },
-	{ value: "image_attached", label: "Text, image attached" },
+	{ value: "image_attached", label: "Text flagged, image attached" },
 	{ value: "image", label: "Image" },
 	{ value: "not_recorded", label: "Not recorded" },
 ];
@@ -26,8 +26,8 @@ export function parseFlagSource(
 
 /**
  * Which input the deciding classifier flagged; null on rows that predate it.
- * A text match with an image attached is not "text only": no image check
- * scores minors, so the image was not cleared.
+ * A text match with an image attached is not "text only": the classifier did
+ * not flag the image, which says nothing about other checks on it.
  */
 export function describeFlagSource(
 	inputTypes: InputType[] | null,
@@ -44,7 +44,7 @@ export function describeFlagSource(
 	if (image) {
 		return "Image";
 	}
-	return imageCount > 0 ? "Text (image attached, not matched)" : "Text only";
+	return imageCount > 0 ? "Text flagged, image attached" : "Text only";
 }
 
 export function describeImageCount(count: number): string {

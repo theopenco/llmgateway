@@ -4,9 +4,10 @@
  * counting, from preserved payloads (text tier) and image/video review hits
  * (hash and classifier tiers). Content-free: reads metadata columns only.
  *
- * Pass the first hour the deployed gateway counted as `--until`; hours from
- * then on hold live counts and must not be overwritten. Re-running replaces
- * the same buckets, so it is idempotent.
+ * Pass the first hour the deployed gateway counted as `--until`. Hours from
+ * the first live-counted hour on are never written, whatever `--until` says,
+ * and live buckets are never overwritten. Re-running replaces the same
+ * backfilled buckets, so it is idempotent.
  *
  * Usage:
  *   pnpm --filter @llmgateway/scripts backfill-child-safety-stats --until=2026-12-21T10:00:00Z          # dry run
@@ -19,6 +20,7 @@
 import {
 	childSafetyStatHour,
 	computeChildSafetyBackfill,
+	firstLiveChildSafetyHour,
 	writeChildSafetyBackfill,
 } from "@llmgateway/db";
 
@@ -35,8 +37,21 @@ async function main() {
 	if (!until || Number.isNaN(until.getTime())) {
 		throw new Error("--until=<ISO time> is required");
 	}
-	// Whole hours only: a partial hour would overwrite live counts.
-	const hour = childSafetyStatHour(until);
+	if (until.getTime() > Date.now()) {
+		throw new Error("--until must not be in the future");
+	}
+	// Whole hours only, and never past the first live-counted hour.
+	const firstLive = await firstLiveChildSafetyHour();
+	const requested = childSafetyStatHour(until);
+	const hour =
+		firstLive && firstLive.getTime() < requested.getTime()
+			? firstLive
+			: requested;
+	if (hour !== requested) {
+		console.log(
+			`--until is after the first live hour; using ${hour.toISOString()}.`,
+		);
+	}
 	const rows = await computeChildSafetyBackfill(hour);
 	const totals: Record<string, number> = {};
 	for (const row of rows) {
@@ -47,8 +62,8 @@ async function main() {
 		console.log("Dry run; pass --commit to write.");
 		return;
 	}
-	const buckets = await writeChildSafetyBackfill(rows);
-	console.log(`Wrote ${buckets} buckets.`);
+	const { written, skipped } = await writeChildSafetyBackfill(rows);
+	console.log(`Wrote ${written} buckets, skipped ${skipped} live ones.`);
 }
 
 main()

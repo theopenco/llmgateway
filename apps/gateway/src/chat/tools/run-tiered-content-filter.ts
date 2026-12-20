@@ -140,6 +140,14 @@ export async function startTieredContentFilter(
 						context,
 						origin: options.origin,
 					});
+				} catch (error) {
+					logger.error(
+						"Failed to preserve flagged content filter payload",
+						toError(error),
+						{ requestId: context.requestId },
+					);
+				}
+				try {
 					recordTextChildSafetyStat({
 						evaluation: outcome.evaluation,
 						messages: options.messages,
@@ -148,7 +156,7 @@ export async function startTieredContentFilter(
 					});
 				} catch (error) {
 					logger.error(
-						"Failed to preserve flagged content filter payload",
+						"Failed to count a child-safety text flag",
 						toError(error),
 						{ requestId: context.requestId },
 					);

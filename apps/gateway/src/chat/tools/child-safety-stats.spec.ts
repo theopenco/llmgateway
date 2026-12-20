@@ -6,6 +6,7 @@ import { childSafetyTextKind, db, eq, tables } from "@llmgateway/db";
 
 import {
 	mediaChildSafetyStats,
+	recordMediaChildSafetyStats,
 	recordTextChildSafetyStat,
 } from "./child-safety-stats.js";
 
@@ -50,7 +51,11 @@ describe("mediaChildSafetyStats", () => {
 					category: "csam",
 					score: 0.9,
 					confirmedCsam: false,
-					signals: [{ source: "list-c", verdict: "match" }],
+					// Two list hits on one image: counted once, under the first.
+					signals: [
+						{ source: "list-c", verdict: "match" },
+						{ source: "list-d", verdict: "match" },
+					],
 				},
 				{ index: 3, verdict: "clear", score: null, confirmedCsam: false },
 			]),
@@ -97,13 +102,51 @@ describe("mediaChildSafetyStats", () => {
 			),
 			"org",
 			"video",
+			"output",
 		);
 		expect(stat).toMatchObject({
 			tier: "hash_csam",
 			confirmed: false,
 			media: "video",
+			direction: "output",
 			action: "logged",
 		});
+	});
+});
+
+describe("recordMediaChildSafetyStats", () => {
+	const ORG = "cs-stats-media";
+
+	afterEach(async () => {
+		await db
+			.delete(tables.childSafetyHourlyStats)
+			.where(eq(tables.childSafetyHourlyStats.organizationId, ORG));
+	});
+
+	test("counts input and output apart, and a model fallback chain once per request", async () => {
+		const result = outcome([
+			{ index: 0, verdict: "suspected", score: 0.9, confirmedCsam: false },
+		]);
+		// Hops of one chain share the set.
+		const childSafetyCounted = new Set<string>();
+		const context = {
+			requestId: "req-media-stat",
+			organizationId: ORG,
+			projectId: "project",
+			apiKeyId: "key",
+			childSafetyCounted,
+		};
+		recordMediaChildSafetyStats(result, context, "image");
+		recordMediaChildSafetyStats(result, context, "image");
+		recordMediaChildSafetyStats(result, context, "image", "output");
+		await waitForPendingWork(10_000);
+		const rows = await db.query.childSafetyHourlyStats.findMany({
+			where: { organizationId: { eq: ORG } },
+		});
+		expect(rows.map((row) => [row.direction, row.count]).sort()).toEqual([
+			["input", 1],
+			["output", 1],
+		]);
 	});
 });
 

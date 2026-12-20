@@ -1,6 +1,6 @@
 "use client";
 
-import { formatDistanceToNowStrict } from "date-fns";
+import { format, formatDistanceToNowStrict } from "date-fns";
 import { ShieldAlert } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
@@ -37,44 +37,98 @@ const PERIODS: { value: Days; label: string }[] = [
 	{ value: "90", label: "90d" },
 ];
 
-const TIERS: { tier: Tier; title: string; note: string }[] = [
+// `rebuilt`: what the backfill restores for hours before live counting;
+// null when it restores nothing.
+const TIERS: {
+	tier: Tier;
+	title: string;
+	note: string;
+	rebuilt: string | null;
+}[] = [
 	{
 		tier: "hash_csam",
 		title: "Known-CSAM list match",
 		note: "Most severe. Confirmed: the service vouches for the list.",
+		rebuilt: "matches that opened a review case",
 	},
 	{
 		tier: "hash_other",
 		title: "Other list match",
 		note: "Block and review; not reportable on the match alone.",
+		rebuilt: "matches that opened a review case",
 	},
 	{
 		tier: "hash_log_only",
 		title: "List hit, log-only",
 		note: "Reported by the service but not enforced.",
+		rebuilt: null,
 	},
 	{
 		tier: "media_classifier",
-		title: "Image or video classifier",
+		title: "Image or video safety classifier",
 		note: "A suspicion, no list match.",
+		rebuilt: "findings that opened a review case",
 	},
 	{
 		tier: "text",
-		title: "Text classifier flag",
-		note: "Child-safety category on text.",
+		title: "Moderation classifier flag",
+		note: "Child-safety category from the general moderation classifier, on text or on an image it scored.",
+		rebuilt: "flags whose payload was preserved",
 	},
 ];
 
+// One wording per case, shared with the flagged-payloads page.
 const TEXT_KINDS: Record<string, string> = {
 	text_only: "Text only",
-	image_attached: "Image attached, not checked for minors",
+	image_attached: "Text flagged, image attached",
 	image_matched: "Image flagged",
 	output_generated: "Output generated, not kept",
 };
 
+interface Coverage {
+	liveSince: string | null;
+	backfilledFrom: string | null;
+}
+
+function formatHour(iso: string | Date): string {
+	return format(new Date(iso), "PP p");
+}
+
+/**
+ * Whether a tier's total covers the whole period: live counts only exist from
+ * `liveSince`, and before it only what the backfill could rebuild.
+ */
+function tierCoverage(
+	rebuilt: string | null,
+	from: Date,
+	coverage: Coverage,
+): { state: "complete" | "partial" | "none"; note: string | null } {
+	const live = coverage.liveSince ? new Date(coverage.liveSince) : null;
+	if (live && from >= live) {
+		return { state: "complete", note: null };
+	}
+	if (!rebuilt) {
+		return live
+			? { state: "partial", note: `Counted since ${formatHour(live)} only.` }
+			: { state: "none", note: "Not counted live yet; not rebuilt." };
+	}
+	const backfill = coverage.backfilledFrom
+		? new Date(coverage.backfilledFrom)
+		: null;
+	if (!backfill) {
+		return live
+			? { state: "partial", note: `No data before ${formatHour(live)}.` }
+			: { state: "none", note: null };
+	}
+	const before = live ? `Before ${formatHour(live)}` : "So far";
+	const gap = backfill > from ? `; no data before ${formatHour(backfill)}` : "";
+	return { state: "partial", note: `${before}: only ${rebuilt}${gap}.` };
+}
+
 interface TierRow {
 	tier: Tier;
 	media: string;
+	direction: "input" | "output";
 	kind: string;
 	source: string;
 	matchType: string;
@@ -88,6 +142,7 @@ function detailLabel(row: TierRow): string {
 		return TEXT_KINDS[row.kind] ?? (row.kind || "Unknown");
 	}
 	const parts = [
+		row.direction === "output" ? "model output" : "customer input",
 		row.media,
 		row.source || null,
 		row.kind || null,
@@ -189,13 +244,23 @@ export function ChildSafetyTiers({ orgId }: { orgId?: string }) {
 					</div>
 				) : (
 					<>
+						<CoverageNotice
+							from={new Date(data.from)}
+							coverage={data.coverage}
+						/>
 						<HashTrack hashMatches={data.hashMatches} />
 						<div className="grid gap-4 md:grid-cols-2">
-							{TIERS.map(({ tier, title, note }) => {
+							{TIERS.map(({ tier, title, note, rebuilt }) => {
 								const rows = (data.tiers as TierRow[]).filter(
 									(row) => row.tier === tier,
 								);
 								const total = rows.reduce((sum, row) => sum + row.count, 0);
+								const covered = tierCoverage(
+									rebuilt,
+									new Date(data.from),
+									data.coverage,
+								);
+								const logOnly = tier === "hash_log_only";
 								return (
 									<div
 										key={tier}
@@ -207,44 +272,68 @@ export function ChildSafetyTiers({ orgId }: { orgId?: string }) {
 									>
 										<div className="flex items-baseline justify-between gap-2">
 											<h3 className="text-sm font-medium">{title}</h3>
-											<span className="text-lg font-semibold tabular-nums">
-												{formatNumber(total)}
-											</span>
+											{covered.state === "none" && total === 0 ? (
+												<span className="text-sm text-muted-foreground">
+													No data
+												</span>
+											) : (
+												<span className="flex items-baseline gap-2">
+													{covered.state === "complete" ? null : (
+														<Badge variant="outline">partial</Badge>
+													)}
+													<span className="text-lg font-semibold tabular-nums">
+														{formatNumber(total)}
+													</span>
+												</span>
+											)}
 										</div>
 										<p className="text-xs text-muted-foreground">{note}</p>
+										{covered.note ? (
+											<p className="text-xs text-muted-foreground">
+												{covered.note}
+											</p>
+										) : null}
 										{rows.length > 0 ? (
 											<Table className="mt-2">
 												<TableHeader>
 													<TableRow>
 														<TableHead>Detail</TableHead>
-														<TableHead className="text-right">
-															Blocked
-														</TableHead>
-														<TableHead className="text-right">Logged</TableHead>
-														{tier === "hash_log_only" ? (
+														{logOnly ? (
 															<TableHead className="text-right">
 																Log-only
 															</TableHead>
-														) : null}
+														) : (
+															<>
+																<TableHead className="text-right">
+																	Blocked
+																</TableHead>
+																<TableHead className="text-right">
+																	Logged
+																</TableHead>
+															</>
+														)}
 													</TableRow>
 												</TableHeader>
 												<TableBody>
 													{groupDetails(rows).map((detail) => (
 														<TableRow key={detail.label}>
-															<TableCell className="text-xs">
+															<TableCell className="whitespace-normal break-words text-xs">
 																{detail.label}
 															</TableCell>
-															<TableCell className="text-right tabular-nums">
-																{formatNumber(detail.blocked)}
-															</TableCell>
-															<TableCell className="text-right tabular-nums">
-																{formatNumber(detail.logged)}
-															</TableCell>
-															{tier === "hash_log_only" ? (
+															{logOnly ? (
 																<TableCell className="text-right tabular-nums">
 																	{formatNumber(detail.logOnly)}
 																</TableCell>
-															) : null}
+															) : (
+																<>
+																	<TableCell className="text-right tabular-nums">
+																		{formatNumber(detail.blocked)}
+																	</TableCell>
+																	<TableCell className="text-right tabular-nums">
+																		{formatNumber(detail.logged)}
+																	</TableCell>
+																</>
+															)}
 														</TableRow>
 													))}
 												</TableBody>
@@ -255,7 +344,14 @@ export function ChildSafetyTiers({ orgId }: { orgId?: string }) {
 							})}
 						</div>
 						{orgId ? null : (
-							<OrganizationTable organizations={data.organizations} />
+							<OrganizationTable
+								organizations={data.organizations}
+								truncated={data.organizationsTruncated}
+								complete={
+									tierCoverage(null, new Date(data.from), data.coverage)
+										.state === "complete"
+								}
+							/>
 						)}
 					</>
 				)}
@@ -264,10 +360,32 @@ export function ChildSafetyTiers({ orgId }: { orgId?: string }) {
 	);
 }
 
+function CoverageNotice({
+	from,
+	coverage,
+}: {
+	from: Date;
+	coverage: Coverage;
+}) {
+	if (tierCoverage(null, from, coverage).state === "complete") {
+		return null;
+	}
+	return (
+		<p role="note" className="rounded-md border border-dashed p-3 text-xs">
+			{coverage.liveSince
+				? `Live counting started ${formatHour(coverage.liveSince)}.`
+				: "Live counting has recorded nothing yet."}{" "}
+			{coverage.backfilledFrom
+				? `Earlier hours, from ${formatHour(coverage.backfilledFrom)}, hold only what the backfill rebuilt from review cases and preserved payloads: log-only list hits, text flags that were not preserved and classifier findings that opened no case are missing there.`
+				: "Earlier hours have no data."}
+		</p>
+	);
+}
+
 interface HashMatches {
-	total: number;
-	unreviewed: number;
-	unreported: number;
+	knownCsam: { images: number; unreported: number };
+	otherLists: { images: number };
+	unreviewedImages: number;
 	oldestUnreviewedAt: string | null;
 	items: {
 		hitId: string;
@@ -289,20 +407,26 @@ interface HashMatches {
 }
 
 function HashTrack({ hashMatches }: { hashMatches: HashMatches }) {
+	const { knownCsam } = hashMatches;
 	return (
 		<section aria-labelledby="hash-track" className="min-w-0 space-y-2">
 			<div className="flex flex-wrap items-center gap-2">
 				<h3 id="hash-track" className="text-sm font-medium">
-					Hash matches
+					Hash matches on review cases
 				</h3>
-				<Badge variant={hashMatches.total > 0 ? "destructive" : "outline"}>
-					{formatNumber(hashMatches.total)} total
+				<Badge variant={knownCsam.images > 0 ? "destructive" : "outline"}>
+					{formatNumber(knownCsam.images)} known-CSAM{" "}
+					{knownCsam.images === 1 ? "image" : "images"}
+				</Badge>
+				<Badge variant={knownCsam.unreported > 0 ? "destructive" : "outline"}>
+					{formatNumber(knownCsam.unreported)} known-CSAM unreported
 				</Badge>
 				<Badge variant="outline">
-					{formatNumber(hashMatches.unreviewed)} unreviewed
+					{formatNumber(hashMatches.otherLists.images)} other-list{" "}
+					{hashMatches.otherLists.images === 1 ? "image" : "images"}
 				</Badge>
 				<Badge variant="outline">
-					{formatNumber(hashMatches.unreported)} unreported
+					{formatNumber(hashMatches.unreviewedImages)} on open cases
 				</Badge>
 				{hashMatches.oldestUnreviewedAt ? (
 					<span className="text-xs text-muted-foreground">
@@ -314,6 +438,10 @@ function HashTrack({ hashMatches }: { hashMatches: HashMatches }) {
 					</span>
 				) : null}
 			</div>
+			<p className="text-xs text-muted-foreground">
+				Counted in matched images. Other-list matches are not reportable on the
+				match alone.
+			</p>
 			{hashMatches.items.length > 0 ? (
 				<Table>
 					<TableHeader>
@@ -401,13 +529,20 @@ interface OrganizationRow {
 
 function OrganizationTable({
 	organizations,
+	truncated,
+	complete,
 }: {
 	organizations: OrganizationRow[];
+	truncated: boolean;
+	/** Live counts cover the whole period. */
+	complete: boolean;
 }) {
 	if (organizations.length === 0) {
 		return (
 			<p className="text-xs text-muted-foreground">
-				No child-safety detections in this period.
+				{complete
+					? "No child-safety detections in this period."
+					: "No child-safety detections recorded in this period; see the coverage note above."}
 			</p>
 		);
 	}
@@ -416,15 +551,21 @@ function OrganizationTable({
 			<h3 id="child-safety-orgs" className="text-sm font-medium">
 				By organization (hash matches first)
 			</h3>
+			{truncated ? (
+				<p className="text-xs text-muted-foreground">
+					Showing the first {organizations.length} organizations; more had
+					detections in this period.
+				</p>
+			) : null}
 			<Table>
 				<TableHeader>
 					<TableRow>
 						<TableHead>Organization</TableHead>
 						<TableHead className="text-right">Known-CSAM list</TableHead>
 						<TableHead className="text-right">Other list</TableHead>
-						<TableHead className="text-right">Log-only</TableHead>
-						<TableHead className="text-right">Media classifier</TableHead>
-						<TableHead className="text-right">Text</TableHead>
+						<TableHead className="text-right">Log-only list hit</TableHead>
+						<TableHead className="text-right">Image/video classifier</TableHead>
+						<TableHead className="text-right">Moderation classifier</TableHead>
 					</TableRow>
 				</TableHeader>
 				<TableBody>

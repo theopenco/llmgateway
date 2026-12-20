@@ -5340,17 +5340,24 @@ export const childSafetyReviewHit = snakeCase.table(
 // Evidence behind a child-safety detection, most severe first. Hash matches are
 // their own tiers and never mix with classifier or text counts.
 export const childSafetyStatTiers = [
-	// Known-CSAM list match (csam or csam_generated category).
+	// Known-CSAM list match: confirmed by the service, or a csam category.
 	"hash_csam",
-	// Any other list match (exploitative, take-down, harmful).
+	// Any other list match.
 	"hash_other",
 	// A list hit the screening service reported but did not enforce.
 	"hash_log_only",
 	// An image or video classifier suspicion, no list match.
 	"media_classifier",
-	// A text classifier flag in the csam group.
+	// A moderation classifier flag in the csam group, on text or on an image it
+	// scored.
 	"text",
 ] as const;
+
+// Who supplied what was flagged: the customer's request, or a model's output.
+export const childSafetyStatDirections = ["input", "output"] as const;
+
+export type ChildSafetyStatDirection =
+	(typeof childSafetyStatDirections)[number];
 
 export type ChildSafetyStatTier = (typeof childSafetyStatTiers)[number];
 
@@ -5379,6 +5386,9 @@ export const childSafetyHourlyStats = snakeCase.table(
 		tier: text({ enum: childSafetyStatTiers }).notNull(),
 		// "image" or "video" for media tiers, "text" for text flags.
 		media: text().notNull().default(""),
+		direction: text({ enum: childSafetyStatDirections })
+			.notNull()
+			.default("input"),
 		// Hash tiers: the category the service returned. Text tier: text_only,
 		// image_attached, image_matched or output_generated.
 		kind: text().notNull().default(""),
@@ -5390,6 +5400,9 @@ export const childSafetyHourlyStats = snakeCase.table(
 		confirmed: boolean().notNull().default(false),
 		action: text({ enum: childSafetyStatActions }).notNull(),
 		count: integer().notNull().default(0),
+		// Rebuilt by the backfill script from stored cases and payloads; live
+		// rows (false) are never overwritten by it.
+		backfilled: boolean().notNull().default(false),
 	},
 	(table) => [
 		unique("child_safety_hourly_stats_bucket_unique").on(
@@ -5397,13 +5410,13 @@ export const childSafetyHourlyStats = snakeCase.table(
 			table.organizationId,
 			table.tier,
 			table.media,
+			table.direction,
 			table.kind,
 			table.source,
 			table.matchType,
 			table.confirmed,
 			table.action,
 		),
-		index("child_safety_hourly_stats_ts_idx").on(table.hourTimestamp),
 		index("child_safety_hourly_stats_org_ts_idx").on(
 			table.organizationId,
 			table.hourTimestamp,

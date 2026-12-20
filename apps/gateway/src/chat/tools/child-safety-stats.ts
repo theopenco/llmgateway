@@ -1,7 +1,11 @@
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
-import { childSafetyTextKind, recordChildSafetyStats } from "@llmgateway/db";
+import {
+	CHILD_SAFETY_CSAM_CATEGORIES,
+	childSafetyTextKind,
+	recordChildSafetyStats,
+} from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 
 import { listRequestImages } from "./flagged-payload.js";
@@ -11,38 +15,45 @@ import type { ImageSafetyOutcome } from "./image-safety.js";
 import type { GatewayContentFilterContext } from "./openai-content-filter.js";
 import type {
 	ChildSafetyStat,
+	ChildSafetyStatDirection,
 	GatewayContentFilterEvaluation,
 } from "@llmgateway/db";
 import type { BaseMessage } from "@llmgateway/models";
 
-/** Categories the screening service uses for known child sexual abuse. */
-const CSAM_CATEGORIES = new Set(["csam", "csam_generated"]);
-
 /**
- * One stat per screened image or video with a finding: a list match is a hash
- * tier (csam categories, or a confirmed match, apart from every other list),
- * a suspicion the classifier tier. A list hit on an image the service did not
- * act on is counted as log-only.
+ * One stat per screened image or video with a finding, so every tier counts
+ * items, not list hits:
+ * - a list match is a hash tier (a confirmed match or a csam category is
+ *   known-CSAM, apart from every other list), under the first matching list
+ *   the service reports;
+ * - a suspicion is the classifier tier;
+ * - a list hit on an item the service did not act on is log-only, once per
+ *   item. A suspected item can count there too: the two are different
+ *   evidence, and log-only never counts as enforcement.
  */
 export function mediaChildSafetyStats(
 	result: ImageSafetyOutcome,
 	organizationId: string,
 	media: "image" | "video",
+	direction: ChildSafetyStatDirection = "input",
 ): ChildSafetyStat[] {
 	const action = result.action === "blocked" ? "blocked" : "logged";
 	const stats: ChildSafetyStat[] = [];
 	for (const item of result.images) {
+		const listHit = item.signals?.find(
+			(signal) => signal.verdict === "match",
+		)?.source;
 		if (item.verdict === "match") {
 			const csam =
-				item.confirmedCsam || CSAM_CATEGORIES.has(item.category ?? "");
+				item.confirmedCsam ||
+				CHILD_SAFETY_CSAM_CATEGORIES.has(item.category ?? "");
 			stats.push({
 				organizationId,
 				tier: csam ? "hash_csam" : "hash_other",
 				media,
+				direction,
 				kind: item.category ?? "",
-				source:
-					item.signals?.find((signal) => signal.verdict === "match")?.source ??
-					"",
+				source: listHit ?? "",
 				matchType: item.matchType ?? "",
 				confirmed: item.confirmedCsam,
 				action,
@@ -54,20 +65,20 @@ export function mediaChildSafetyStats(
 				organizationId,
 				tier: "media_classifier",
 				media,
+				direction,
 				kind: item.category ?? "",
 				action,
 			});
 		}
-		for (const signal of item.signals ?? []) {
-			if (signal.verdict === "match") {
-				stats.push({
-					organizationId,
-					tier: "hash_log_only",
-					media,
-					source: signal.source,
-					action: "log_only",
-				});
-			}
+		if (listHit !== undefined) {
+			stats.push({
+				organizationId,
+				tier: "hash_log_only",
+				media,
+				direction,
+				source: listHit,
+				action: "log_only",
+			});
 		}
 	}
 	return stats;
@@ -88,7 +99,7 @@ export function recordTextChildSafetyStat(options: {
 		return;
 	}
 	const blocked = evaluation.action === "blocked";
-	recordInBackground(options.context, [
+	recordInBackground(options.context, "text", [
 		{
 			organizationId: options.context.organizationId,
 			tier: "text",
@@ -110,21 +121,33 @@ export function recordMediaChildSafetyStats(
 	result: ImageSafetyOutcome,
 	context: GatewayContentFilterContext,
 	media: "image" | "video",
+	direction: ChildSafetyStatDirection = "input",
 ): void {
 	recordInBackground(
 		context,
-		mediaChildSafetyStats(result, context.organizationId, media),
+		`${media}:${direction}`,
+		mediaChildSafetyStats(result, context.organizationId, media, direction),
 	);
 }
 
 function recordInBackground(
 	context: GatewayContentFilterContext,
+	/** What is counted, e.g. "text" or "image:input": once per request. */
+	scope: string,
 	stats: ChildSafetyStat[],
 ): void {
 	// The EU gateway writes no child-safety data (see the EU proposal in the
 	// child-safety stats PR); nothing is counted there yet.
 	if (stats.length === 0 || isEuGatewayMode()) {
 		return;
+	}
+	// A model fallback chain screens the same request once per model; the
+	// first finding is the request's.
+	if (context.childSafetyCounted) {
+		if (context.childSafetyCounted.has(scope)) {
+			return;
+		}
+		context.childSafetyCounted.add(scope);
 	}
 	void trackPendingWork(
 		recordChildSafetyStats(stats).catch((error: unknown) => {

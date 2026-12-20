@@ -38,10 +38,6 @@ import type { ChildSafetyHitPatternRule } from "@llmgateway/shared/child-safety-
 
 const RESOURCE_TYPE = "child_safety_review_case";
 
-/**
- * Hits a reviewer sees in the case but that never count toward the
- * auto-suspension pattern: matches the screening service did not confirm.
- */
 /** Hits from a list match: confirmed CSAM first, then unconfirmed. */
 export const HASH_MATCH_TRIGGERS = [
 	"image_csam_match",
@@ -50,10 +46,58 @@ export const HASH_MATCH_TRIGGERS = [
 	"video_unconfirmed_match",
 ] as const;
 
+/**
+ * Hits a reviewer sees in the case but that never count toward the
+ * auto-suspension pattern: matches the screening service did not confirm.
+ */
 export const REVIEW_ONLY_TRIGGERS = [
 	"image_unconfirmed_match",
 	"video_unconfirmed_match",
 ] as const;
+
+/** A repeated confirmed match alerts reviewers again at most this often. */
+export const CHILD_SAFETY_REALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Identity of one list match for alerting: the image's fingerprint, the list
+ * and whether the service confirmed it. Stored on the hit as `alertKeys`.
+ */
+export function childSafetyMatchAlertKey(match: {
+	confirmed: boolean;
+	fingerprint: string;
+	source: string;
+}): string {
+	return `${match.confirmed ? "confirmed" : "unconfirmed"}:${match.fingerprint}:${match.source}`;
+}
+
+/**
+ * Whether a list match on an already open case alerts reviewers again. Only
+ * something new does: a confirmed match on an image or list the case has not
+ * seen confirmed (also after unconfirmed ones), or the first list match on a
+ * case opened by another hit. Unconfirmed matches never re-alert a case that
+ * already holds a list match. The same confirmed match re-alerts at most once
+ * per interval.
+ */
+export function shouldRealertChildSafetyCase(options: {
+	keys: readonly string[];
+	priorKeys: ReadonlySet<string>;
+	reviewersAlertedAt: Date | null;
+	now: Date;
+}): boolean {
+	const confirmed = options.keys.filter((key) => key.startsWith("confirmed:"));
+	if (confirmed.some((key) => !options.priorKeys.has(key))) {
+		return true;
+	}
+	if (options.priorKeys.size === 0 && options.keys.length > 0) {
+		return true;
+	}
+	return (
+		confirmed.length > 0 &&
+		options.reviewersAlertedAt !== null &&
+		options.now.getTime() - options.reviewersAlertedAt.getTime() >=
+			CHILD_SAFETY_REALERT_INTERVAL_MS
+	);
+}
 
 // A reviewer's dismissal or restore stands this long: later hits queue,
 // never suspend.
@@ -338,17 +382,53 @@ export async function openChildSafetyReviewCase(
 	options: {
 		autoSuspend?: boolean | ChildSafetyHitPatternRule;
 		/**
-		 * Alert reviewers again even when the case is already open: every hash
-		 * match is brought to a reviewer at once.
+		 * The hit is a list match with these alert keys
+		 * (`childSafetyMatchAlertKey`): an open case alerts reviewers again
+		 * when `shouldRealertChildSafetyCase` says so.
 		 */
-		realert?: boolean;
+		matchAlertKeys?: readonly string[];
 		now?: Date;
 	} = {},
 ): Promise<OpenChildSafetyReviewCaseResult> {
 	const now = options.now ?? new Date();
 	const score = evidence.score ?? null;
+	const alertKeys = options.matchAlertKeys ?? [];
 	const result = await db.transaction(async (tx) => {
 		const c = childSafetyReviewCase;
+		let realert = false;
+		if (alertKeys.length > 0) {
+			// Locked, so concurrent matches on one case decide one after another.
+			const [open] = await tx
+				.select({ id: c.id, reviewersAlertedAt: c.reviewersAlertedAt })
+				.from(c)
+				.where(
+					and(
+						eq(c.organizationId, evidence.organizationId),
+						eq(c.status, "open"),
+					),
+				)
+				.for("update");
+			if (open) {
+				const h = childSafetyReviewHit;
+				const prior = await tx
+					.selectDistinct({
+						key: sql<string>`jsonb_array_elements_text(${h.details}->'alertKeys')`,
+					})
+					.from(h)
+					.where(
+						and(
+							eq(h.caseId, open.id),
+							sql`jsonb_typeof(${h.details}->'alertKeys') = 'array'`,
+						),
+					);
+				realert = shouldRealertChildSafetyCase({
+					keys: alertKeys,
+					priorKeys: new Set(prior.map((row) => row.key)),
+					reviewersAlertedAt: open.reviewersAlertedAt,
+					now,
+				});
+			}
+		}
 		// SET expressions read the row as it was, so the request only replaces
 		// the top one when its score beats the old maximum.
 		const [row] = await tx
@@ -369,7 +449,7 @@ export async function openChildSafetyReviewCase(
 					lastSeenAt: sql`greatest(${c.lastSeenAt}, excluded.last_seen_at)`,
 					maxScore: sql`greatest(${c.maxScore}, excluded.max_score)`,
 					topRequestId: sql`case when ${c.maxScore} is null or excluded.max_score > ${c.maxScore} then excluded.top_request_id else ${c.topRequestId} end`,
-					...(options.realert ? { reviewersAlertedAt: null } : {}),
+					...(realert ? { reviewersAlertedAt: null } : {}),
 					updatedAt: now,
 				},
 			})
@@ -395,7 +475,10 @@ export async function openChildSafetyReviewCase(
 			provider: evidence.provider ?? null,
 			model: evidence.model ?? null,
 			score,
-			details: evidence.details ?? null,
+			details:
+				alertKeys.length > 0
+					? { ...evidence.details, alertKeys: [...new Set(alertKeys)] }
+					: (evidence.details ?? null),
 		});
 
 		const metadata: ChildSafetyReviewAuditMetadata = {

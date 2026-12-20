@@ -42,6 +42,8 @@ export interface ModelChainHop {
 	finalLogId: string;
 	deadline: AbortSignal;
 	commitStream?: () => void;
+	// Child-safety stats counted by any hop: the request counts once.
+	childSafetyCounted: Set<string>;
 }
 
 // A caller or a provider cannot manufacture a retry by returning a particular
@@ -68,6 +70,7 @@ export async function runModelChain(
 	const deadline = AbortSignal.timeout(getGatewayTimeoutMs());
 	const attempts: RoutingAttempt[] = [];
 	const finalLogId = shortid();
+	const childSafetyCounted = new Set<string>();
 	const logContext = requestLogContext.getStore();
 	for (const [index, model] of models.entries()) {
 		signal.throwIfAborted();
@@ -86,6 +89,7 @@ export async function runModelChain(
 			attempts,
 			finalLogId,
 			deadline,
+			childSafetyCounted,
 		};
 		if (logContext) {
 			logContext.modelChain = { finalLogId, model };

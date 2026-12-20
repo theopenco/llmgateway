@@ -102,7 +102,7 @@ describe("processChildSafetyReviewEmails", () => {
 				// A list match joins the case and resets the alert meanwhile.
 				await openChildSafetyReviewCase(
 					{ ...evidence, requestId: "req-email-2" },
-					{ realert: true },
+					{ matchAlertKeys: ["confirmed:image-a:list-a"] },
 				);
 			}
 		});
