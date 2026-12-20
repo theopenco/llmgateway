@@ -139,9 +139,9 @@ export const imageSafetySettingsSchema = z.object({
 	// Block on the service's decision, awaited before the provider call. Off
 	// scans in the background and only records what it finds.
 	enforce: z.boolean().default(false),
-	// Send the image bytes as well as their hashes. The service's classifiers
-	// need them; its hash lists do not.
-	sendImages: z.boolean().default(true),
+	// Send the image bytes as well as their hashes. Off, only the service's
+	// hash lists are consulted; its image classifiers need the bytes.
+	sendImages: z.boolean().default(false),
 	// Send request and generated videos (bytes) for keyframe hash matching.
 	// Off: videos are not screened.
 	sendVideos: z.boolean().default(false),

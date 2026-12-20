@@ -73,6 +73,8 @@ function settings(
 			...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
 			enabled: true,
 			enforce: true,
+			// Off by default; most tests cover the byte path.
+			sendImages: true,
 			...imageSafety,
 		},
 	};
@@ -303,16 +305,32 @@ describe("startImageSafetyScan", () => {
 		expect(request.images[0]).not.toHaveProperty("data");
 	});
 
-	test("sends image bytes with their hashes by default", async () => {
-		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendImages).toBe(true);
+	test("sends only hashes by default, and bytes with them when on", async () => {
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendImages).toBe(false);
 		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
-		await start(settings())!.outcome;
-		const [request] = calls as [{ images: Record<string, unknown>[] }];
-		expect(request.images[0]).toMatchObject({
-			data: IMAGE_BYTES.toString("base64"),
+		const hashes = {
 			sha256: createHash("sha256").update(IMAGE_BYTES).digest("hex"),
 			md5: createHash("md5").update(IMAGE_BYTES).digest("hex"),
+		};
+		await start(
+			settings({
+				sendImages: DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendImages,
+			}),
+		)!.outcome;
+		await start(settings({ sendImages: true }))!.outcome;
+		const [off, on] = calls as [
+			{ images: Record<string, unknown>[] },
+			{ images: Record<string, unknown>[] },
+		];
+		expect(off.images[0]).toMatchObject(hashes);
+		expect(off.images[0]).not.toHaveProperty("data");
+		expect(on.images[0]).toMatchObject({
+			...hashes,
+			data: IMAGE_BYTES.toString("base64"),
 		});
+		// The gateway's PDQ goes either way (a pod that does not hash still
+		// matches on it); these bytes are not a decodable image.
+		expect(on.images[0]).toHaveProperty("pdq");
 	});
 
 	describe("failures", () => {

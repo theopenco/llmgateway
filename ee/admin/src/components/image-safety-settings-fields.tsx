@@ -25,7 +25,7 @@ export interface ImageSafetySettings {
 export const DEFAULT_IMAGE_SAFETY: ImageSafetySettings = {
 	enabled: false,
 	enforce: false,
-	sendImages: true,
+	sendImages: false,
 	sendVideos: false,
 	timeoutMs: 1500,
 	failMode: "open",
@@ -105,7 +105,7 @@ export function ImageSafetySettingsFields({
 				disabled={off}
 				onChange={(sendImages) => set({ sendImages })}
 				label="Send image bytes"
-				description="Classifiers need the image; hash lists need only the PDQ, MD5 and SHA-256 hashes, which are always sent."
+				description="PDQ, MD5 and SHA-256 hashes are always sent. Off, only hash lists are consulted: the image classifiers see nothing until this is on."
 			/>
 
 			<SwitchRow
