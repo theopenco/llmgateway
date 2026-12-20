@@ -15,6 +15,18 @@ import {
 	unsuppressEmailCategory,
 } from "@llmgateway/db";
 
+import type * as sharedEmail from "@llmgateway/shared/email";
+
+// Account email (/send-email) goes through this stand-in for Resend.
+const accountEmailSend = vi.hoisted(() =>
+	vi.fn(async () => ({ data: { id: "account-email-1" }, error: null })),
+);
+
+vi.mock("@llmgateway/shared/email", async (importOriginal) => ({
+	...(await importOriginal<typeof sharedEmail>()),
+	getResendClient: () => ({ emails: { send: accountEmailSend } }),
+}));
+
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 const TWO_HOURS = 2 * HOUR;
@@ -1909,6 +1921,71 @@ describe("outreach send guard", () => {
 			},
 		];
 
+		it("lets a reply answer a person's own inquiry after a colleague said stop, but not new outreach", async () => {
+			await seedSharedInbox();
+			await seedAccount({
+				id: "lead.example",
+				name: "Lead Co",
+				stage: "lead",
+				contact: "cto@lead.example",
+			});
+			const [lead] = await db
+				.insert(tables.enterpriseContactSubmission)
+				.values({
+					name: "Ada",
+					email: "ada@lead.example",
+					country: "DE",
+					size: "50-200",
+					message: "Pricing?",
+					createdAt: new Date(Date.now() - FIVE_DAYS),
+				})
+				.returning();
+			const mail = fakeGmail([
+				{
+					id: "to-cto",
+					threadId: "t-cto",
+					from: "contact@llmgateway.io",
+					to: "cto@lead.example",
+					subject: "LLM Gateway",
+					date: Date.now() - TEN_DAYS,
+				},
+				{
+					...inbound(
+						"cto-stop",
+						"t-cto",
+						"cto@lead.example",
+						Date.now() - EIGHT_DAYS,
+					),
+					subject: "No thanks, please stop",
+				},
+			]);
+			// New outreach to Ada waits: the CTO's "stop" is unanswered.
+			const outreach = await crmMail("lead.example", {
+				to: ["ada@lead.example"],
+			});
+			expect(outreach.status).toBe(409);
+			expect(await messageOf(outreach)).toContain("cto@lead.example wrote on");
+			expect(mail.sent).toHaveLength(0);
+			// A reply to her own inquiry goes out.
+			const detail = (await (
+				await call(cookie, `/contact-submissions/${lead!.id}`)
+			).json()) as { draftToken: string };
+			const reply = await call(
+				cookie,
+				`/contact-submissions/${lead!.id}/reply`,
+				{
+					method: "POST",
+					body: {
+						subject: "Re: Pricing",
+						body: "Here you go.",
+						draftToken: detail.draftToken,
+					},
+				},
+			);
+			expect(reply.status).toBe(200);
+			expect(mail.sent).toHaveLength(1);
+		});
+
 		it.each(rows)("$name", async (row) => {
 			vi.stubEnv("OUTREACH_RECENT_CONTACT_DAYS", "0");
 			await seedSharedInbox();
@@ -1966,6 +2043,97 @@ describe("outreach send guard", () => {
 				expect(res.status).toBe(200);
 				expect(mail.sent).toHaveLength(1);
 			}
+		});
+	});
+	describe("account email to someone who wrote since our last email", () => {
+		const seedCustomer = async (messages: FakeMessage[]) => {
+			accountEmailSend.mockClear();
+			await seedSharedInbox();
+			await seedAccount({
+				id: "umbrella.example",
+				name: "Umbrella",
+				stage: "customer",
+				contact: "billing@umbrella.example",
+			});
+			return fakeGmail(messages);
+		};
+		const accountEmail = async (override?: string) =>
+			await call(cookie, "/send-email", {
+				method: "POST",
+				body: {
+					to: "billing@umbrella.example",
+					subject: "Your invoice",
+					body: "Attached.",
+					category: "transactional",
+					...(override ? { override: { reason: override } } : {}),
+				},
+			});
+		const ours = (id: string, date: number): FakeMessage => ({
+			id,
+			threadId: "t-billing",
+			from: "contact@llmgateway.io",
+			to: "billing@umbrella.example",
+			subject: "Your account",
+			date,
+		});
+		const theirs = (
+			id: string,
+			date: number,
+			subject: string,
+		): FakeMessage => ({
+			id,
+			threadId: "t-billing",
+			from: "billing@umbrella.example",
+			to: "contact@llmgateway.io",
+			subject,
+			date,
+		});
+
+		it("is refused, and goes out only with an override that is recorded", async () => {
+			await seedCustomer([
+				ours("b1", Date.now() - TEN_DAYS),
+				theirs("b2", Date.now() - DAY, "Please stop emailing me"),
+			]);
+			const refused = await accountEmail();
+			expect(refused.status).toBe(409);
+			expect(await messageOf(refused)).toContain(
+				"billing@umbrella.example wrote on",
+			);
+			expect(accountEmailSend).not.toHaveBeenCalled();
+
+			const sent = await accountEmail("Invoice is legally required");
+			expect(sent.status).toBe(200);
+			expect(await sent.json()).toMatchObject({ success: true });
+			expect(accountEmailSend).toHaveBeenCalledTimes(1);
+			const note = await db.query.crmActivity.findFirst({
+				where: { accountId: "umbrella.example", kind: "note" },
+			});
+			expect(note?.subject).toBe("Send guard overridden");
+			expect(note?.body).toContain("Invoice is legally required");
+			const logged = await db.query.crmActivity.findFirst({
+				where: { accountId: "umbrella.example", kind: "email" },
+			});
+			expect(logged?.subject).toBe("Your invoice");
+		});
+
+		it("passes when we wrote to them after their last message", async () => {
+			await seedCustomer([
+				theirs("b1", Date.now() - FIVE_DAYS, "Question"),
+				ours("b2", Date.now() - FOUR_DAYS),
+			]);
+			expect((await accountEmail()).status).toBe(200);
+			expect(accountEmailSend).toHaveBeenCalledTimes(1);
+		});
+
+		it("still waits out the cooldown first", async () => {
+			await seedCustomer([
+				theirs("b1", Date.now() - FIVE_DAYS, "Question"),
+				ours("b2", Date.now() - DAY),
+			]);
+			const res = await accountEmail();
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("wait 3 days between emails");
+			expect(accountEmailSend).not.toHaveBeenCalled();
 		});
 	});
 });

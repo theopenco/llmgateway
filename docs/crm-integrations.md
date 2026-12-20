@@ -47,9 +47,11 @@ with a 409 (`Send blocked: …`) when:
   lists (under whoever wrote each), the contact-form page that inquiry.
   Auto-replies and bounces never count, on either side; the guard pages back
   through up to 100 of them per mailbox to find a person's own message, and
-  refuses if it cannot. Account email (`/send-email`) has no compose view and
-  skips this rule;
-- for new outreach, anyone at the company wrote after our last email to it;
+  refuses if it cannot. Account email (`/send-email`) has no compose view, so
+  there the newest message must be older than our last email to that person;
+- for new outreach, anyone at the company wrote after our last email to it. A
+  reply to a person's own message or inquiry is not held up by what a
+  colleague wrote;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
   answered since; for new outreach, anyone at the company counts;

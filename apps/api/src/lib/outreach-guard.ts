@@ -489,14 +489,16 @@ function who(event: MailEvent, recipientKeys: string[]): string {
 // "transactional" is account email from the admin dashboard.
 export type SendPurpose = "outreach" | "reply" | "transactional";
 
-// Which purposes each mail rule applies to, so a product decision on either
-// is a one-word change. Account email has no compose view to show a
-// person's newest message; a reply answers someone who wrote, whatever a
-// colleague said.
-const NEWEST_MESSAGE_RULE: Record<SendPurpose, boolean> = {
-	outreach: true,
-	reply: true,
-	transactional: false,
+// How each mail rule applies per purpose, so a product decision on either is
+// a one-word change. A reply answers someone who wrote, whatever a colleague
+// said.
+// What a person's newest message must be older than: what the draft's view
+// showed, or (account email, which has no compose view) our last email to
+// them.
+const NEWEST_MESSAGE_RULE: Record<SendPurpose, "shown" | "answered"> = {
+	outreach: "shown",
+	reply: "shown",
+	transactional: "answered",
 };
 const COMPANY_ANSWERED_RULE: Record<SendPurpose, boolean> = {
 	outreach: true,
@@ -728,16 +730,22 @@ export async function sendGuardBlocks(
 	}
 	const [{ events, problems }, inbound] = await Promise.all([
 		loadMailEvents(recipients, accounts),
-		NEWEST_MESSAGE_RULE[purpose]
-			? newestInbound(recipients)
-			: { newest: new Map<string, InboundMessage>(), problems: [] },
+		newestInbound(recipients),
 	]);
 	soft.push(...new Set([...problems, ...inbound.problems]));
 	// Default deny: a draft may answer a person only if its view showed their
-	// newest message, wherever it arrived.
+	// newest message, wherever it arrived; account email only once we wrote
+	// to them after it.
 	for (const [i, key] of recipientKeys.entries()) {
 		const latest = inbound.newest.get(key);
-		const seen = input.shown?.get(key);
+		const seen =
+			NEWEST_MESSAGE_RULE[purpose] === "shown"
+				? input.shown?.get(key)
+				: newest(
+						events.filter(
+							(e) => e.direction === "out" && e.contacts.includes(key),
+						),
+					)?.at.getTime();
 		if (
 			latest &&
 			(seen === undefined || seen < latest.at.getTime() - CLOCK_SLACK_MS)
