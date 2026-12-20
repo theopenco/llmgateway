@@ -827,6 +827,13 @@ export async function handleDecisionRequest(
 				message: `No base URL set for provider: ${providerId}`,
 			});
 		}
+		const trimmedBaseUrl = resolvedBaseUrl.replace(/\/+$/, "");
+		// DeepInfra's base URL is its OpenAI-compatible surface (`/v1/openai`);
+		// System One is served beside it at the host root.
+		const decisionsBaseUrl =
+			providerId === "deepinfra"
+				? trimmedBaseUrl.replace(/\/v1\/openai$/, "")
+				: trimmedBaseUrl;
 
 		return {
 			providerKey: providerKeyInner,
@@ -834,7 +841,7 @@ export async function handleDecisionRequest(
 			usedToken,
 			configIndex,
 			envVarName,
-			upstreamUrl: `${resolvedBaseUrl.replace(/\/+$/, "")}${upstreamRequest.path}`,
+			upstreamUrl: `${decisionsBaseUrl}${upstreamRequest.path}`,
 			tenantBaseUrl: providerKeyInner?.baseUrl ?? airsideBaseUrl ?? null,
 			requestBody: bodyForCredential(managedKeyInner),
 		};
