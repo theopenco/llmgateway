@@ -544,6 +544,18 @@ export function convertChatResponseToResponses(
 	});
 	emitMessagesUpTo(Number.MAX_SAFE_INTEGER);
 
+	// A model refusal arrives as `refusal` instead of `content`; surface it as
+	// the Responses API `refusal` content part rather than an empty output.
+	if (typeof message?.refusal === "string" && message.refusal.trim() !== "") {
+		output.push({
+			type: "message",
+			id: `msg_${shortid(24)}`,
+			role: "assistant",
+			content: [{ type: "refusal", refusal: message.refusal }],
+			status: "completed",
+		});
+	}
+
 	for (const image of message?.images ?? []) {
 		const url = image.image_url?.url ?? image.url;
 		if (typeof url !== "string") {

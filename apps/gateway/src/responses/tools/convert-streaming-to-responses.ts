@@ -36,6 +36,19 @@ interface MessageItemState {
 	contentPartStarted: boolean;
 	reasoningDetails?: Array<Record<string, unknown>>;
 	annotations: Record<string, unknown>[];
+	// The item carries a refusal (delta.refusal) instead of output text.
+	refusal?: boolean;
+}
+
+function buildMessageContent(
+	message: MessageItemState,
+	text: string,
+): Record<string, unknown>[] {
+	return [
+		message.refusal
+			? { type: "refusal", refusal: text }
+			: { type: "output_text", text, annotations: message.annotations },
+	];
 }
 
 interface StreamingToolCall {
@@ -327,6 +340,7 @@ export function processStreamChunk(
 		| Array<{
 				delta?: {
 					content?: string | null;
+					refusal?: string | null;
 					reasoning?: string | null;
 					reasoning_details?: Array<Record<string, unknown>>;
 					phase?: string;
@@ -553,8 +567,14 @@ export function processStreamChunk(
 	}
 
 	// Handle content delta
-	if (delta.content) {
-		let current = openMessage;
+	if (delta.content || delta.refusal) {
+		const isRefusal = !delta.content;
+		const deltaText = (delta.content || delta.refusal) as string;
+		// A refusal and output text never share a message item.
+		let current =
+			openMessage && !!openMessage.refusal === isRefusal
+				? openMessage
+				: undefined;
 		// Start a new message item on first content, or when a boundary marker
 		// (or differing phase) announced that a new message item begins.
 		if (!current) {
@@ -577,6 +597,7 @@ export function processStreamChunk(
 					: {}),
 				parts: [],
 				contentPartStarted: false,
+				...(isRefusal ? { refusal: true } : {}),
 				...(state.pendingGoogleDetails
 					? { reasoningDetails: state.pendingGoogleDetails }
 					: {}),
@@ -611,14 +632,15 @@ export function processStreamChunk(
 					item_id: current.id,
 					output_index: current.outputIndex,
 					content_index: 0,
-					part: { type: "output_text", text: "", annotations: [] },
+					part: current.refusal
+						? { type: "refusal", refusal: "" }
+						: { type: "output_text", text: "", annotations: [] },
 				}),
 			);
 			// Annotations stored before the content part opened go out now.
-			for (const [
-				annotationIndex,
-				annotation,
-			] of current.annotations.entries()) {
+			for (const [annotationIndex, annotation] of current.refusal
+				? []
+				: current.annotations.entries()) {
 				events.push(
 					emitEvent(state, "response.output_text.annotation.added", {
 						type: "response.output_text.annotation.added",
@@ -632,14 +654,17 @@ export function processStreamChunk(
 			}
 		}
 
-		current.parts.push(delta.content);
+		current.parts.push(deltaText);
+		const deltaEvent = current.refusal
+			? "response.refusal.delta"
+			: "response.output_text.delta";
 		events.push(
-			emitEvent(state, "response.output_text.delta", {
-				type: "response.output_text.delta",
+			emitEvent(state, deltaEvent, {
+				type: deltaEvent,
 				item_id: current.id,
 				output_index: current.outputIndex,
 				content_index: 0,
-				delta: delta.content,
+				delta: deltaText,
 			}),
 		);
 	}
@@ -904,13 +929,7 @@ export function buildFinalOutputItems(
 				type: "message",
 				id: message.id,
 				role: "assistant",
-				content: [
-					{
-						type: "output_text",
-						text: message.parts.join(""),
-						annotations: message.annotations,
-					},
-				],
+				content: buildMessageContent(message, message.parts.join("")),
 				...(message.phase ? { phase: message.phase } : {}),
 				...(message.reasoningDetails
 					? { reasoning_details: message.reasoningDetails }
@@ -977,13 +996,16 @@ export function createCompletionEvents(
 	for (const message of state.messageItems) {
 		const text = message.parts.join("");
 		if (message.contentPartStarted) {
+			const doneEvent = message.refusal
+				? "response.refusal.done"
+				: "response.output_text.done";
 			events.push(
-				emitEvent(state, "response.output_text.done", {
-					type: "response.output_text.done",
+				emitEvent(state, doneEvent, {
+					type: doneEvent,
 					item_id: message.id,
 					output_index: message.outputIndex,
 					content_index: 0,
-					text,
+					...(message.refusal ? { refusal: text } : { text }),
 				}),
 			);
 			events.push(
@@ -992,11 +1014,7 @@ export function createCompletionEvents(
 					item_id: message.id,
 					output_index: message.outputIndex,
 					content_index: 0,
-					part: {
-						type: "output_text",
-						text,
-						annotations: message.annotations,
-					},
+					part: buildMessageContent(message, text)[0],
 				}),
 			);
 		}
@@ -1008,13 +1026,7 @@ export function createCompletionEvents(
 					type: "message",
 					id: message.id,
 					role: "assistant",
-					content: [
-						{
-							type: "output_text",
-							text,
-							annotations: message.annotations,
-						},
-					],
+					content: buildMessageContent(message, text),
 					...(message.phase ? { phase: message.phase } : {}),
 					...(message.reasoningDetails
 						? { reasoning_details: message.reasoningDetails }
