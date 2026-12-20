@@ -72,8 +72,10 @@ const payload: AirsideInferencePayload = {
 function request(
 	envelope = sealAirsideInference(payload, operatorToken),
 	token = operatorToken,
+	signal?: AbortSignal,
 ) {
 	return app.request(AIRSIDE_INFERENCE_PATH, {
+		signal,
 		method: "POST",
 		headers: {
 			authorization: `Bearer ${token}`,
@@ -133,14 +135,33 @@ describe("signed exact Airside inference", () => {
 	});
 
 	test("relays only a safe proof handle on explicit seeded inference probes", async () => {
-		const upstream = installUpstream(() =>
-			Response.json(
-				{
-					choices: [{ token_ids: [101, 102, 2] }],
-				},
-				{ headers: { "x-fixture-proof-id": "batch_2", "x-private": "secret" } },
-			),
-		);
+		const cutoff = new AbortController();
+		const upstream = installUpstream((req) => {
+			const body = { choices: [{ token_ids: [101, 102, 2] }] };
+			const headers = {
+				"x-fixture-proof-id": "batch_2",
+				"x-private": "secret",
+				"content-type": "application/json",
+			};
+			if (req.headers.get("x-llmgateway-proof-index") !== "0") {
+				return Response.json(body, { headers });
+			}
+			return new Response(
+				new ReadableStream(
+					{
+						async pull(sink) {
+							cutoff.abort();
+							await new Promise<void>((resolve) => setImmediate(resolve));
+							expect(req.signal.aborted).toBe(false);
+							sink.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+							sink.close();
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers },
+			);
+		});
 		const normal = await request();
 		expect(normal.headers.has("x-llmgateway-proof-id")).toBe(false);
 		const headers = {
@@ -152,6 +173,17 @@ describe("signed exact Airside inference", () => {
 		const [company] = await db
 			.insert(tables.providerCompany)
 			.values({ name: "Pilot fixture" })
+			.returning();
+		const [carrier] = await db
+			.insert(tables.providerClaim)
+			.values({
+				providerCompanyId: company.id,
+				providerId: payload.target.providerId,
+				status: "active",
+				matchedDomain: "example.com",
+				claimedBy: "user-id",
+				providerKeyId: payload.providerKeyId,
+			})
 			.returning();
 		const [draft] = await db
 			.insert(tables.providerDraftModel)
@@ -197,7 +229,7 @@ describe("signed exact Airside inference", () => {
 					source: "airside",
 				})
 				.returning();
-			const probe = (versioned = true) =>
+			const probe = (versioned = true, signal?: AbortSignal) =>
 				request(
 					sealAirsideInference(
 						{
@@ -215,12 +247,15 @@ describe("signed exact Airside inference", () => {
 						},
 						operatorToken,
 					),
+					operatorToken,
+					signal,
 				);
 			const cancelledSend = vi.fn<() => Promise<Response>>();
 			expect(
 				await dispatchProofAttempt(
 					{
 						runId: payload.runId,
+						providerKeyId: payload.providerKeyId,
 						target: { ...payload.target },
 						headers,
 						proofMappingId: mapping.id,
@@ -231,7 +266,8 @@ describe("signed exact Airside inference", () => {
 			).toBeNull();
 			expect(cancelledSend).not.toHaveBeenCalled();
 			expect((await probe(false)).status).toBe(409);
-			const result = await probe();
+			const result = await probe(true, cutoff.signal);
+			expect(cutoff.signal.aborted).toBe(true);
 			expect(upstream[1].headers.get("x-llmgateway-proof-seed")).toBe(
 				"a".repeat(64),
 			);
@@ -273,6 +309,7 @@ describe("signed exact Airside inference", () => {
 				const sent = await dispatchProofAttempt(
 					{
 						runId: payload.runId,
+						providerKeyId: payload.providerKeyId,
 						target: { ...payload.target },
 						headers,
 						proofMappingId: mapping.id,
@@ -298,6 +335,15 @@ describe("signed exact Airside inference", () => {
 			});
 			await retryProof(3);
 			headers["x-llmgateway-proof-index"] = "4";
+			await db
+				.update(tables.providerClaim)
+				.set({ providerKeyId: null })
+				.where(eq(tables.providerClaim.id, carrier.id));
+			expect((await probe()).status).toBe(409);
+			await db
+				.update(tables.providerClaim)
+				.set({ providerKeyId: payload.providerKeyId })
+				.where(eq(tables.providerClaim.id, carrier.id));
 			await db
 				.update(tables.providerDraftModel)
 				.set({ pausedAt: new Date() })

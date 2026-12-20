@@ -391,12 +391,13 @@ export const airsideInference = new OpenAPIHono<ServerTypes>();
 export async function dispatchProofAttempt(
 	{
 		proofMappingId,
+		providerKeyId,
 		runId,
 		headers,
 		target,
 	}: Pick<
 		z.infer<typeof payloadSchema>,
-		"proofMappingId" | "runId" | "headers" | "target"
+		"proofMappingId" | "providerKeyId" | "runId" | "headers" | "target"
 	>,
 	signal: AbortSignal,
 	start: () => Promise<Response>,
@@ -406,6 +407,7 @@ export async function dispatchProofAttempt(
 	const { startsAt, endsAt, size } = airsideProofWindow(Date.now());
 	if (
 		!proofMappingId ||
+		!providerKeyId ||
 		!Number.isInteger(index) ||
 		String(index) !== rawIndex ||
 		index < 0 ||
@@ -416,6 +418,8 @@ export async function dispatchProofAttempt(
 	const {
 		providerInferenceProof: proof,
 		providerDraftModel: listing,
+		providerClaim: carrier,
+		providerKey: key,
 		modelProviderMapping: mapping,
 	} = tables;
 	const closed = new Error("Probe window closed");
@@ -427,6 +431,25 @@ export async function dispatchProofAttempt(
 				.update(proof)
 				.set({ probeCount: index + 1 })
 				.from(listing)
+				.innerJoin(
+					carrier,
+					and(
+						eq(carrier.providerCompanyId, listing.providerCompanyId),
+						eq(carrier.providerId, listing.providerId),
+						eq(carrier.status, "active"),
+						eq(carrier.providerKeyId, providerKeyId),
+					),
+				)
+				.innerJoin(
+					key,
+					and(
+						eq(key.id, carrier.providerKeyId),
+						eq(key.provider, listing.providerId),
+						eq(key.status, "active"),
+						eq(key.managed, true),
+						isNull(key.organizationId),
+					),
+				)
 				.innerJoin(
 					mapping,
 					and(
@@ -663,18 +686,21 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 		source: AIRSIDE_INFERENCE_LOG_SOURCE,
 	};
 	const controller = new AbortController();
-	const deadline = payload.proofMappingId
-		? airsideProofWindow(startedAt).endsAt
-		: undefined;
-	const timeout =
-		deadline === undefined
-			? UPSTREAM_TIMEOUT_MS
-			: Math.max(0, Math.min(UPSTREAM_TIMEOUT_MS, deadline - Date.now()));
 	const signal = AbortSignal.any([
-		c.req.raw.signal,
-		AbortSignal.timeout(timeout),
+		...(payload.proofMappingId ? [] : [c.req.raw.signal]),
+		AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
 		controller.signal,
 	]);
+	// Stop an unsent probe at the slot boundary. Once headers arrive, drain usage under the normal upstream timeout.
+	const dispatchSignal = payload.proofMappingId
+		? AbortSignal.any([
+				signal,
+				c.req.raw.signal,
+				AbortSignal.timeout(
+					Math.max(0, airsideProofWindow(startedAt).endsAt - Date.now()),
+				),
+			])
+		: signal;
 	const usageProvider = getProviderApiTransport(
 		target.providerId as Provider,
 		opened.payload.target.apiFormat,
@@ -818,10 +844,10 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 	try {
 		await raceClientAbort(
 			assertSafeProviderUrl(payload.endpoint),
-			signal,
+			dispatchSignal,
 			controller,
 		);
-		signal.throwIfAborted();
+		dispatchSignal.throwIfAborted();
 		const headers = new Headers(payload.headers);
 
 		for (const name of [
@@ -849,7 +875,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 					},
 					payload.endpoint,
 				),
-				signal,
+				dispatchSignal,
 				controller,
 			);
 		};
@@ -864,7 +890,7 @@ async function handleAirsideInference(c: Context<ServerTypes>) {
 				payload.responseFormat === "airside-proof-token-ids" &&
 				/^[a-f0-9]{64}$/.test(headers.get("x-llmgateway-proof-seed") ?? "");
 			const result = valid
-				? await dispatchProofAttempt(payload, signal, send)
+				? await dispatchProofAttempt(payload, dispatchSignal, send)
 				: null;
 			if (!result) {
 				return Response.json(
