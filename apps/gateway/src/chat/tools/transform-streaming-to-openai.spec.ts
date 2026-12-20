@@ -952,6 +952,49 @@ describe("transformStreamingToOpenai", () => {
 		expect(result?.choices?.[0]?.delta?.content).toBe("Hi");
 	});
 
+	describe("Responses API refusals", () => {
+		const transform = (data: Record<string, unknown>) =>
+			transformStreamingToOpenai("openai", "gpt-5-mini", data, []);
+
+		it("maps response.refusal.delta to delta.refusal", () => {
+			const result = transform({
+				type: "response.refusal.delta",
+				item_id: "msg_1",
+				output_index: 0,
+				content_index: 0,
+				delta: "I can't",
+			});
+			expect(result?.choices?.[0]?.delta).toEqual({
+				role: "assistant",
+				refusal: "I can't",
+			});
+		});
+
+		it("emits nothing for response.refusal.done and does not warn", () => {
+			warn.mockClear();
+			const result = transform({
+				type: "response.refusal.done",
+				item_id: "msg_1",
+				output_index: 0,
+				content_index: 0,
+				refusal: "I can't help.",
+			});
+			expect(result?.choices?.[0]?.delta).toEqual({ role: "assistant" });
+			expect(warn).not.toHaveBeenCalled();
+		});
+
+		it("emits no content for a refusal content_part.added", () => {
+			const result = transform({
+				type: "response.content_part.added",
+				item_id: "msg_1",
+				output_index: 0,
+				content_index: 0,
+				part: { type: "refusal", refusal: "" },
+			});
+			expect(result?.choices?.[0]?.delta).toEqual({ role: "assistant" });
+		});
+	});
+
 	it("surfaces encrypted reasoning from output_item.done as reasoning_details", () => {
 		const result = transformStreamingToOpenai(
 			"openai",

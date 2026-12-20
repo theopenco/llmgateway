@@ -1572,6 +1572,7 @@ anthropic.openapi(messages, async (c) => {
 				>();
 				let currentEventType: string | null = null;
 				let stopReason: string | null = null;
+				let sawRefusal = false;
 				// Routing metadata from the inner final usage chunk.
 				let responseMetadata: Record<string, unknown> | undefined;
 				// Anthropic's server-side safeguard verdicts, re-emitted on the
@@ -2155,12 +2156,19 @@ anthropic.openapi(messages, async (c) => {
 									});
 								}
 
-								// Handle content delta
-								if (delta.content) {
+								// Handle content delta; a refusal streams as text and ends
+								// the turn with stop_reason "refusal".
+								if (typeof delta.refusal === "string" && delta.refusal) {
+									sawRefusal = true;
+								}
+								for (const text of [delta.content, delta.refusal]) {
+									if (typeof text !== "string" || !text) {
+										continue;
+									}
 									const textIndex = await ensureTextBlock();
 									const textBlock = contentBlocks[textIndex];
 									if (textBlock && textBlock.text !== undefined) {
-										textBlock.text += delta.content;
+										textBlock.text += text;
 									}
 
 									// Send content_block_delta event
@@ -2168,7 +2176,7 @@ anthropic.openapi(messages, async (c) => {
 										data: JSON.stringify({
 											type: "content_block_delta",
 											index: textIndex,
-											delta: { type: "text_delta", text: delta.content },
+											delta: { type: "text_delta", text },
 										}),
 										event: "content_block_delta",
 									});
@@ -2286,7 +2294,10 @@ anthropic.openapi(messages, async (c) => {
 								// but defer message_delta until the final usage chunk
 								// (or stream end) so usage is included.
 								if (choice.finish_reason) {
-									stopReason = determineStopReason(choice.finish_reason);
+									stopReason = determineStopReason(
+										choice.finish_reason,
+										sawRefusal,
+									);
 									await sendContentBlockStops();
 								}
 							}
@@ -2455,11 +2466,24 @@ anthropic.openapi(messages, async (c) => {
 		content.push(...responseNativeBlocks);
 	}
 
+	const responseRefusal = openaiResponse.choices?.[0]?.message?.refusal;
+	const refused =
+		typeof responseRefusal === "string" && responseRefusal.trim() !== "";
+	// Anthropic has no refusal block; the refusal is the turn's text, in the
+	// model's order.
+	const refusalFirst =
+		openaiResponse.choices?.[0]?.message?.refusal_before_content === true;
+	if (refused && refusalFirst) {
+		content.push({ type: "text", text: responseRefusal });
+	}
 	if (openaiResponse.choices?.[0]?.message?.content) {
 		content.push({
 			type: "text",
 			text: openaiResponse.choices[0].message.content,
 		});
+	}
+	if (refused && !refusalFirst) {
+		content.push({ type: "text", text: responseRefusal });
 	}
 
 	// Handle tool calls
@@ -2523,6 +2547,7 @@ anthropic.openapi(messages, async (c) => {
 		content: responseContent,
 		stop_reason: determineStopReason(
 			openaiResponse.choices?.[0]?.finish_reason,
+			refused,
 		),
 		stop_sequence: null,
 		usage: {
@@ -2657,10 +2682,12 @@ function toolResultToOpenAIParts(
 
 function determineStopReason(
 	finishReason: string | undefined,
+	// The turn carried a chat `refusal`; it ends as Anthropic's "refusal".
+	refused = false,
 ): "end_turn" | "max_tokens" | "stop_sequence" | "tool_use" | "refusal" | null {
 	switch (finishReason) {
 		case "stop":
-			return "end_turn";
+			return refused ? "refusal" : "end_turn";
 		case "length":
 			return "max_tokens";
 		case "tool_calls":
@@ -2672,6 +2699,6 @@ function determineStopReason(
 		// message_stop events in the streaming path, leaving clients with a
 		// malformed stream.
 		default:
-			return "end_turn";
+			return refused ? "refusal" : "end_turn";
 	}
 }

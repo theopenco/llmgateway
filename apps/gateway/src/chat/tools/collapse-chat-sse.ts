@@ -6,6 +6,7 @@ import type { ToolCall } from "./types.js";
 
 interface Choice {
 	content: string;
+	refusal: string;
 	reasoning: string;
 	tools: Map<number, Omit<ToolCall, "index">>;
 	finishReason: string | null;
@@ -50,6 +51,7 @@ export function collapseChatSse(text: string) {
 			const index = part?.index ?? position;
 			const choice: Choice = choices.get(index) ?? {
 				content: "",
+				refusal: "",
 				reasoning: "",
 				tools: new Map(),
 				finishReason: null,
@@ -60,6 +62,7 @@ export function collapseChatSse(text: string) {
 			}
 			const delta = part?.delta;
 			choice.content += delta?.content ?? "";
+			choice.refusal += typeof delta?.refusal === "string" ? delta.refusal : "";
 			choice.reasoning += delta?.reasoning ?? delta?.reasoning_content ?? "";
 			choice.finishReason = part?.finish_reason ?? choice.finishReason;
 			for (const tc of delta?.tool_calls ?? []) {
@@ -88,6 +91,7 @@ export function collapseChatSse(text: string) {
 				message: {
 					role: "assistant",
 					content: choice.content || null,
+					...(choice.refusal && { refusal: choice.refusal }),
 					...(choice.reasoning && { reasoning: choice.reasoning }),
 					...(choice.tools.size > 0 && {
 						tool_calls: [...choice.tools]
@@ -97,7 +101,10 @@ export function collapseChatSse(text: string) {
 				},
 				finish_reason:
 					choice.finishReason ??
-					(choice.content.trim() || choice.reasoning.trim() || choice.tools.size
+					(choice.content.trim() ||
+					choice.refusal.trim() ||
+					choice.reasoning.trim() ||
+					choice.tools.size
 						? "stop"
 						: null),
 			})),
