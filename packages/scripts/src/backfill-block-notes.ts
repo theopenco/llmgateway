@@ -32,6 +32,7 @@ import {
 	inArray,
 	invalidateOrganizationsCache,
 	isNull,
+	lockOrganizationBlocks,
 	recordOrganizationBlock,
 	tables,
 } from "@llmgateway/db";
@@ -152,14 +153,9 @@ async function main() {
 	}
 
 	await db.transaction(async (tx) => {
-		// Same row lock an admin block or unblock takes, so neither runs
-		// between this plan and its writes.
-		await tx
-			.select({ id: tables.organization.id })
-			.from(tables.organization)
-			.where(inArray(tables.organization.id, organizationIds))
-			.orderBy(tables.organization.id)
-			.for("update");
+		// The lock every block and unblock takes, so none runs between this
+		// plan and its writes.
+		await lockOrganizationBlocks(tx);
 		const actions = planBlockBackfill(
 			entries,
 			await loadState(tx, organizationIds),

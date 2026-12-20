@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 
 import {
 	ORGANIZATION_BLOCK_CATEGORIES,
@@ -53,6 +53,20 @@ export function assertOrganizationBlockDetails(details: {
 		);
 	}
 	return { category: details.category, internalComment };
+}
+
+/**
+ * Serializes every block, disable, unblock and reason change (and the
+ * backfill script) for the rest of the transaction. They are rare admin
+ * actions, and one lock keeps member holds across organizations consistent
+ * without lock-order deadlocks. Take it first in the transaction.
+ */
+export async function lockOrganizationBlocks(
+	executor: Pick<typeof db, "execute">,
+): Promise<void> {
+	await executor.execute(
+		sql`SELECT pg_advisory_xact_lock(hashtext('organization_block'))`,
+	);
 }
 
 /** Records a block of an organization; returns the block id. */

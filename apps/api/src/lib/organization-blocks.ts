@@ -14,6 +14,7 @@ import {
 	inArray,
 	invalidateOrganizationsCache,
 	isNull,
+	lockOrganizationBlocks,
 	notInArray,
 	OrganizationBlockDetailsError,
 	sql,
@@ -212,8 +213,8 @@ export async function unblockOrganization(
 		outcome = await withEnterpriseSeatsForActivation(
 			organizationId,
 			async (tx) => {
-				// Serializes with a block of the same organization, so the blocks
-				// read here are the ones this unblock closes.
+				// Serializes with every block, so the holds read here stay true.
+				await lockOrganizationBlocks(tx);
 				const [locked] = await tx
 					.select({
 						status: tables.organization.status,
@@ -426,6 +427,7 @@ export async function updateOrganizationBlockReason(
 	];
 
 	const updatedUserIds = await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
 		await tx
 			.update(tables.organization)
 			.set({ blockReason: reason })

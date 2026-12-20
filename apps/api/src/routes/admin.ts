@@ -182,6 +182,7 @@ import {
 	ORGANIZATION_BLOCK_CATEGORIES,
 	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
 	type OrganizationBlockDetails,
+	lockOrganizationBlocks,
 	recordOrganizationBlock,
 	retainSessionAddresses,
 } from "@llmgateway/db";
@@ -10467,6 +10468,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
 	await db.transaction(async (tx) => {
+		await lockOrganizationBlocks(tx);
 		const [current] = await tx
 			.select({
 				status: tables.organization.status,
@@ -10680,6 +10682,7 @@ async function blockSoleMemberOrganizations(
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
 		await db.transaction(async (tx) => {
+			await lockOrganizationBlocks(tx);
 			await tx
 				.update(tables.organization)
 				.set({
@@ -10790,7 +10793,8 @@ async function blockOrganizationById(
 		blockId,
 		deactivatedUserIds,
 	} = await db.transaction(async (tx) => {
-		// Serializes with an unblock of the same organization.
+		// Serializes with every other block and unblock.
+		await lockOrganizationBlocks(tx);
 		const [current] = await tx
 			.select({
 				status: tables.organization.status,
