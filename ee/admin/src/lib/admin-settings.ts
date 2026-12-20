@@ -23,6 +23,16 @@ export async function getBlockedSignupCountries() {
 
 export type ForceThreeDSecureMode = "off" | "any" | "challenge";
 
+export async function getSignInProtection() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/sign-in-protection");
+	return data ?? null;
+}
+
+export type SignInProtection = NonNullable<
+	Awaited<ReturnType<typeof getSignInProtection>>
+>;
+
 export async function getForceThreeDSecure() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET("/admin/settings/force-3ds");

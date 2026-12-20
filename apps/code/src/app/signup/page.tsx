@@ -108,7 +108,8 @@ function SignupForm() {
 						description:
 							"Please check your email to verify your account before signing in.",
 					});
-					router.push(returnUrl);
+					// No token: the API requires verification before the first session.
+					router.push(ctx.data.token ? returnUrl : "/login");
 				},
 			},
 		);
