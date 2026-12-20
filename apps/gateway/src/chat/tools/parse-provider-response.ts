@@ -1275,7 +1275,12 @@ export function parseProviderResponse(
 							text: Array.isArray(item.content)
 								? item.content
 										.map((part: any) =>
-											typeof part?.text === "string" ? part.text : "",
+											typeof part?.text === "string"
+												? part.text
+												: part?.type === "refusal" &&
+													  typeof part.refusal === "string"
+													? part.refusal
+													: "",
 										)
 										.join("")
 								: "",

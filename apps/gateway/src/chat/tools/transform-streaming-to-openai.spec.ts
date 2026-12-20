@@ -952,6 +952,24 @@ describe("transformStreamingToOpenai", () => {
 		expect(result?.choices?.[0]?.delta?.content).toBe("Hi");
 	});
 
+	it("maps response.refusal.delta to content", () => {
+		const result = transformStreamingToOpenai(
+			"openai",
+			"gpt-5.5",
+			{
+				type: "response.refusal.delta",
+				content_index: 0,
+				delta: "I can't help",
+				item_id: "msg_123",
+				output_index: 0,
+				sequence_number: 4,
+			},
+			[],
+		);
+
+		expect(result?.choices?.[0]?.delta?.content).toBe("I can't help");
+	});
+
 	it("surfaces encrypted reasoning from output_item.done as reasoning_details", () => {
 		const result = transformStreamingToOpenai(
 			"openai",

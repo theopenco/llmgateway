@@ -275,6 +275,24 @@ describe("parseProviderResponse", () => {
 			expect(result.reasoningTokens).toBe(160);
 		});
 
+		it("surfaces a refusal part as content", () => {
+			const result = parseProviderResponse("openai", "gpt-5.5", {
+				id: "resp_123",
+				status: "completed",
+				output: [
+					{
+						type: "message",
+						id: "msg_1",
+						role: "assistant",
+						content: [{ type: "refusal", refusal: "I can't help with that." }],
+					},
+				],
+				usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+			});
+
+			expect(result.content).toBe("I can't help with that.");
+		});
+
 		it("extracts encrypted reasoning payloads into reasoningDetails", () => {
 			const json = {
 				id: "resp_123",

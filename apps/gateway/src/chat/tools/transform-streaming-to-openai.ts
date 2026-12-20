@@ -1317,6 +1317,7 @@ export function transformStreamingToOpenai(
 					case "response.content_part.added":
 					case "response.output_text.delta":
 					case "response.text.delta":
+					case "response.refusal.delta":
 						transformedData = {
 							id: data.response?.id ?? `chatcmpl-${Date.now()}`,
 							object: "chat.completion.chunk",
