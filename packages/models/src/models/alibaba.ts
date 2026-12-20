@@ -44,6 +44,42 @@ const QWEN_AUDIO_3_1_TTS_FLASH_VOICES = [
 
 export const alibabaModels = [
 	{
+		id: "qwen3-tts-1.7b",
+		name: "Qwen3 TTS 1.7B",
+		description:
+			"Qwen's open-weight multilingual text-to-speech model (12 Hz tokenizer, 1.7B) with nine preset voices across 10 languages. Generates speech via the /v1/audio/speech endpoint.",
+		family: "alibaba",
+		output: ["audio"],
+		openWeights: true,
+		releasedAt: new Date("2026-01-21"),
+		providers: [
+			{
+				providerId: "together-ai",
+				externalId: "Qwen/Qwen3-TTS-12Hz-1.7B",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputCharacterPrice: "20e-6",
+				requestPrice: "0",
+				contextSize: 10000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: [
+					"vivian",
+					"serena",
+					"ryan",
+					"aiden",
+					"dylan",
+					"eric",
+					"ono_anna",
+					"sohee",
+					"uncle_fu",
+				],
+			},
+		],
+	},
+	{
 		id: "qwen-max",
 		name: "Qwen Max",
 		description: "Alibaba's flagship Qwen model with vision and tool support.",

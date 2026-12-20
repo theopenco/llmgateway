@@ -311,6 +311,7 @@ const PROVIDER_BASE_URL_DEFAULTS: Partial<Record<string, string>> = {
 	elevenlabs: "https://api.elevenlabs.io",
 	groq: "https://api.groq.com/openai",
 	alibaba: "https://dashscope-intl.aliyuncs.com",
+	"together-ai": "https://api.together.ai",
 };
 
 const SUPPORTED_PROVIDERS = new Set([
@@ -321,6 +322,7 @@ const SUPPORTED_PROVIDERS = new Set([
 	"elevenlabs",
 	"alibaba",
 	"groq",
+	"together-ai",
 ]);
 
 // Response formats Gemini can satisfy. Gemini emits raw PCM, so the gateway can
@@ -369,6 +371,9 @@ const ALIBABA_RESPONSE_FORMATS = new Set(["wav"]);
 
 // Groq serves OpenAI's speech API, but its Orpheus models only emit WAV.
 const GROQ_RESPONSE_FORMATS = new Set(["wav"]);
+
+// Together serves OpenAI's speech API; its TTS models emit MP3, WAV and raw PCM.
+const TOGETHER_RESPONSE_FORMATS = new Set(["mp3", "wav", "pcm"]);
 
 /**
  * Wrap raw signed 16-bit little-endian PCM samples in a minimal WAV container
@@ -670,9 +675,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	assertEuResidentCandidate(requestedModel, mapping);
 	const upstreamModel = mapping.externalId;
 	const providerId = mapping.providerId;
-	// Azure and Groq serve OpenAI's speech API.
+	// Azure, Groq and Together serve OpenAI's speech API.
 	const isGroq = providerId === "groq";
-	const isOpenAI = providerId === "openai" || providerId === "azure" || isGroq;
+	const isTogether = providerId === "together-ai";
+	const isOpenAI =
+		providerId === "openai" || providerId === "azure" || isGroq || isTogether;
 	const isElevenLabs = providerId === "elevenlabs";
 	const isAlibaba = providerId === "alibaba";
 	const isGoogleVertex = providerId === "google-vertex";
@@ -719,13 +726,15 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		? new Set([musicFormat])
 		: isGroq
 			? GROQ_RESPONSE_FORMATS
-			: isOpenAI
-				? OPENAI_RESPONSE_FORMATS
-				: isElevenLabs
-					? ELEVENLABS_RESPONSE_FORMATS
-					: isAlibaba
-						? ALIBABA_RESPONSE_FORMATS
-						: GOOGLE_RESPONSE_FORMATS;
+			: isTogether
+				? TOGETHER_RESPONSE_FORMATS
+				: isOpenAI
+					? OPENAI_RESPONSE_FORMATS
+					: isElevenLabs
+						? ELEVENLABS_RESPONSE_FORMATS
+						: isAlibaba
+							? ALIBABA_RESPONSE_FORMATS
+							: GOOGLE_RESPONSE_FORMATS;
 	if (!allowedFormats.has(responseFormat)) {
 		return c.json(
 			{
@@ -734,13 +743,15 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 						? `Unsupported response_format '${responseFormat}'. ${modelDefId} only supports '${musicFormat}'.`
 						: isGroq
 							? `Unsupported response_format '${responseFormat}'. Groq speech models only support 'wav'.`
-							: isOpenAI
-								? `Unsupported response_format '${responseFormat}'.`
-								: isElevenLabs
-									? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
-									: isAlibaba
-										? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
-										: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
+							: isTogether
+								? `Unsupported response_format '${responseFormat}'. Together speech models support 'mp3', 'wav' and 'pcm'.`
+								: isOpenAI
+									? `Unsupported response_format '${responseFormat}'.`
+									: isElevenLabs
+										? `Unsupported response_format '${responseFormat}'. ElevenLabs supports 'mp3', 'wav', 'pcm' and 'opus'.`
+										: isAlibaba
+											? `Unsupported response_format '${responseFormat}'. Qwen TTS models only support 'wav'.`
+											: `Unsupported response_format '${responseFormat}'. Gemini speech models only support 'wav' and 'pcm'.`,
 					type: "invalid_request_error",
 					param: "response_format",
 					code: "unsupported_response_format",
