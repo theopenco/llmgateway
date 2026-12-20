@@ -105,7 +105,7 @@ describe("generated video screening", () => {
 		currentSettings = DEFAULT_CONTENT_FILTER_SETTINGS;
 	});
 
-	test("does nothing unless video bytes are sent", async () => {
+	test("does nothing while video safety is off", async () => {
 		currentSettings = settings({ enabled: false });
 		const load = content();
 		await screenGeneratedVideo(job(), load);
