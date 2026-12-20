@@ -1524,6 +1524,9 @@ export const growthTouch = snakeCase.table(
 		// that thread match the prospect.
 		mailbox: text(),
 		threadId: text(),
+		// The prospect's address when a send or reply happened; the prospect's
+		// own address may be edited later.
+		contactEmail: text(),
 	},
 	(table) => [
 		index("growth_touch_prospect_id_idx").on(table.prospectId, table.createdAt),

@@ -21,7 +21,7 @@ import {
 import { canUseMailbox, logCrmMail } from "@/lib/crm-mail.js";
 import {
 	draftSeenAtFromToken,
-	enforceSendGuard,
+	enforceSendGuards,
 	issueDraftToken,
 	type OutreachAccount,
 	outreachAccountFromEntry,
@@ -609,16 +609,10 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 			});
 		}
 	}
-	const guard = {
-		purpose: body.threadId ? ("reply" as const) : ("outreach" as const),
-		seenAt: draftSeenAtFromToken(body.draftToken, [
-			`crm:${entry.id}`,
-			...(body.threadId ? [`crm-thread:${row.id}:${body.threadId}`] : []),
-		]),
-		override: body.override,
-		actorEmail: user.email,
-		channel: `CRM mail from ${row.accountEmail}`,
-	};
+	const seenAt = draftSeenAtFromToken(body.draftToken, [
+		`crm:${entry.id}`,
+		...(body.threadId ? [`crm-thread:${row.id}:${body.threadId}`] : []),
+	]);
 	// Every account a recipient belongs to is checked. A recipient this
 	// account knows brings its other accounts into this send's check; one it
 	// does not know is new to the thread, so its accounts are checked as a new
@@ -649,19 +643,29 @@ adminCrmIntegrations.openapi(sendMail, async (c) => {
 			...otherChecks.flatMap((o) => o.accounts.map((a) => a.id)),
 		],
 		async () => {
-			await enforceSendGuard({
-				...guard,
-				recipients,
-				accounts: [account, ...alsoKnownAt],
-			});
-			for (const other of otherChecks) {
-				await enforceSendGuard({
-					...guard,
-					purpose: "outreach",
-					recipients: [other.email],
-					accounts: other.accounts,
-				});
-			}
+			// Every group's reasons together, so a 409 lists them all and an
+			// unsubscribe anywhere stops the send before any override note.
+			await enforceSendGuards(
+				[
+					{
+						purpose: body.threadId ? "reply" : "outreach",
+						seenAt,
+						recipients,
+						accounts: [account, ...alsoKnownAt],
+					},
+					...otherChecks.map((other) => ({
+						purpose: "outreach" as const,
+						seenAt,
+						recipients: [other.email],
+						accounts: other.accounts,
+					})),
+				],
+				{
+					override: body.override,
+					actorEmail: user.email,
+					channel: `CRM mail from ${row.accountEmail}`,
+				},
+			);
 			const sent = await sendGmail(row, {
 				from: { email: row.accountEmail, name: row.displayName },
 				to,

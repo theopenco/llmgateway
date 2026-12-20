@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
-import { sealCredentials } from "@/lib/crm-integrations.js";
+import { isOwnAddress, sealCredentials } from "@/lib/crm-integrations.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, sql, tables } from "@llmgateway/db";
+import { redisClient } from "@llmgateway/cache";
+import {
+	db,
+	eq,
+	getSuppressedCategories,
+	isEmailSuppressed,
+	tables,
+	unsuppressEmailCategory,
+} from "@llmgateway/db";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -1214,16 +1222,22 @@ describe("outreach send guard", () => {
 	it("refuses a send that finds the contact locked by another send, with a 409", async () => {
 		fakeGmail([]);
 		const target = await prospect("cto@initech.dev", "Initech");
-		await db.transaction(async (tx) => {
-			await tx.execute(
-				sql`SELECT pg_advisory_xact_lock(hashtext(${"outreach-contact:cto@initech.dev"}))`,
-			);
+		// Another send holds the contact's lock.
+		const key = "outreach-lock:outreach-contact:cto@initech.dev";
+		await redisClient.set(key, "other-send", "PX", 60_000);
+		try {
 			const res = await growthSend(target.id);
 			expect(res.status).toBe(409);
 			expect(await messageOf(res)).toContain(
 				"Another email to cto@initech.dev is being sent right now.",
 			);
-		});
+			// The other send's lock is left alone.
+			expect(await redisClient.get(key)).toBe("other-send");
+		} finally {
+			await redisClient.del(key);
+		}
+		// Once it is released, the send goes through.
+		expect((await growthSend(target.id)).status).toBe(200);
 	});
 
 	it("treats an unsubscribe as covering +tag variants of the address", async () => {
@@ -1264,5 +1278,137 @@ describe("outreach send guard", () => {
 		expect(
 			await db.query.growthProspect.findFirst({ where: { id: target.id } }),
 		).toMatchObject({ status: "replied" });
+	});
+	it("lists every recipient group's blocks, and an unsubscribe stops an override", async () => {
+		await seedSharedInbox();
+		await seedAccount({
+			id: "soylent.example",
+			name: "Soylent",
+			stage: "lost",
+			contact: "ops@soylent.example",
+		});
+		await seedAccount({
+			id: "initech.dev",
+			name: "Initech",
+			stage: "lead",
+			contact: "ceo@initech.dev",
+		});
+		await db
+			.insert(tables.emailUnsubscribe)
+			.values({ email: "cfo@initech.dev", category: "marketing" });
+		const mail = fakeGmail([
+			{
+				id: "s1",
+				threadId: "t-soylent",
+				from: "ops@soylent.example",
+				to: "contact@llmgateway.io",
+				subject: "Question",
+				date: Date.now() - SIX_DAYS,
+			},
+		]);
+		// A reply to the lost account, copying someone at another account who
+		// unsubscribed.
+		const res = await crmMail("soylent.example", {
+			to: ["ops@soylent.example"],
+			cc: ["cfo@initech.dev"],
+			subject: "Re: Question",
+			threadId: "t-soylent",
+			draftToken: (await threadView("t-soylent")).draftToken,
+			override: { reason: "Checked with the team" },
+		});
+		expect(res.status).toBe(409);
+		const message = await messageOf(res);
+		expect(message).toContain(
+			"cfo@initech.dev unsubscribed from marketing email.",
+		);
+		expect(message).toContain("Soylent is marked lost in the CRM.");
+		expect(message).toContain("An unsubscribe cannot be overridden.");
+		expect(
+			await db.query.crmActivity.findFirst({
+				where: { accountId: "soylent.example", kind: "note" },
+			}),
+		).toBeUndefined();
+		expect(mail.sent).toHaveLength(0);
+	});
+
+	it("rechecks the target after the reply sync, so a found bounce stops an override", async () => {
+		goLive();
+		await seedSharedInbox();
+		const messages: FakeMessage[] = [];
+		const mail = fakeGmail(messages);
+		const target = await prospect("nobody@initech.dev", "Initech");
+		const lastContactedAt = new Date(Date.now() - TWO_DAYS);
+		await db
+			.update(tables.growthProspect)
+			.set({ status: "contacted", sequenceStep: 1, lastContactedAt })
+			.where(eq(tables.growthProspect.id, target.id));
+		await db.insert(tables.growthTouch).values({
+			prospectId: target.id,
+			kind: "sent",
+			step: 1,
+			mailbox: "contact@llmgateway.io",
+			threadId: "t-bounce",
+			contactEmail: "nobody@initech.dev",
+			createdAt: lastContactedAt,
+		});
+		messages.push({
+			id: "bounce",
+			threadId: "t-bounce",
+			from: "Mail Delivery Subsystem <mailer-daemon@googlemail.com>",
+			to: "contact@llmgateway.io",
+			subject: "Delivery Status Notification (Failure)",
+			date: Date.now() - DAY,
+		});
+		const res = await growthSend(target.id, {
+			step: 2,
+			override: { reason: "Following up anyway" },
+		});
+		expect(res.status).toBe(409);
+		expect(await messageOf(res)).toContain("This target is bounced");
+		expect(mail.sent).toHaveLength(0);
+		expect(mail.resendCalls).toHaveLength(0);
+	});
+
+	it("keeps a send's cooldown on the address it went to after the prospect is edited", async () => {
+		fakeGmail([]);
+		const first = await prospect("cto@initech.dev", "Initech");
+		expect((await growthSend(first.id)).status).toBe(200);
+		const edited = await call(cookie, `/growth/prospects/${first.id}`, {
+			method: "PATCH",
+			body: { contactEmail: "cfo@initrode.example" },
+		});
+		expect(edited.status).toBe(200);
+		const loaded = await call(cookie, "/growth/playbooks/ai-newsletters/load", {
+			method: "POST",
+		});
+		const other = (await loaded.json()) as { campaignId: string };
+		const again = await prospect(
+			"cto@initech.dev",
+			"Initech again",
+			undefined,
+			other.campaignId,
+		);
+		const res = await growthSend(again.id);
+		expect(res.status).toBe(409);
+		expect(await messageOf(res)).toContain("cto@initech.dev was emailed on");
+	});
+
+	it("matches suppression reads and resubscribes by mailbox", async () => {
+		await db
+			.insert(tables.emailUnsubscribe)
+			.values({ email: "jane.doe+news@gmail.com", category: "marketing" });
+		expect(await getSuppressedCategories("JaneDoe@googlemail.com")).toEqual([
+			"marketing",
+		]);
+		await unsuppressEmailCategory("janedoe@gmail.com", "marketing");
+		expect(
+			await isEmailSuppressed("jane.doe+news@gmail.com", "marketing"),
+		).toBe(false);
+	});
+
+	it("recognizes aliases of a connected mailbox as our own", () => {
+		const mailboxes = new Set(["fred.bloggs@gmail.com"]);
+		expect(isOwnAddress("FredBloggs+crm@googlemail.com", mailboxes)).toBe(true);
+		expect(isOwnAddress("fred.other@gmail.com", mailboxes)).toBe(false);
 	});
 });

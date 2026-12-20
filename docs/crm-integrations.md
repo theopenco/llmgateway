@@ -30,8 +30,10 @@ activity feed (`crm_activity.external_ref` keeps them idempotent).
 
 Every email to a known contact (CRM mail, Growth sends, contact-form replies,
 admin `/send-email`) passes `apps/api/src/lib/outreach-guard.ts` first, under
-a per-contact and per-account advisory lock: a second send to the same
-contact meanwhile gets a 409. It refuses with a 409 (`Send blocked: …`) when:
+a per-contact and per-account lock in Redis (held for the whole send, with no
+database connection): a second send to the same contact meanwhile gets a 409.
+Every recipient group is checked before anything is enforced, so a 409 lists
+all reasons. It refuses with a 409 (`Send blocked: …`) when:
 
 - any CRM account an address belongs to (a prospect's own account, the one
   the address resolves to, any account listing it as a contact) is `lost`, or

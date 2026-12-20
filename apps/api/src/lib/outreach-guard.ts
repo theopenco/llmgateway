@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
@@ -21,6 +21,7 @@ import {
 	resolveAccountIdForEmail,
 	segmentOf,
 } from "@llmgateway/actions/crm";
+import { redisClient } from "@llmgateway/cache";
 import {
 	and,
 	type CrmStage,
@@ -171,6 +172,7 @@ export type CrmBook = Awaited<ReturnType<typeof loadCrmBook>>;
 
 type EmailColumn =
 	| typeof tables.crmContact.email
+	| typeof tables.growthTouch.contactEmail
 	| typeof tables.crmActivity.contactEmail
 	| typeof tables.growthProspect.contactEmail;
 
@@ -287,7 +289,9 @@ async function loadMailEvents(
 			.select({
 				at: tables.growthTouch.createdAt,
 				kind: tables.growthTouch.kind,
-				email: tables.growthProspect.contactEmail,
+				// The address the touch went to; older touches predate it.
+				sentTo: tables.growthTouch.contactEmail,
+				prospectEmail: tables.growthProspect.contactEmail,
 			})
 			.from(tables.growthTouch)
 			.innerJoin(
@@ -297,7 +301,10 @@ async function loadMailEvents(
 			.where(
 				and(
 					inArray(tables.growthTouch.kind, ["sent", "reply"]),
-					inArray(emailDomain(tables.growthProspect.contactEmail), domains),
+					or(
+						inArray(emailDomain(tables.growthTouch.contactEmail), domains),
+						inArray(emailDomain(tables.growthProspect.contactEmail), domains),
+					),
 				),
 			),
 		db
@@ -323,7 +330,8 @@ async function loadMailEvents(
 	]);
 	const events: MailEvent[] = [];
 	for (const t of touches) {
-		const contact = t.email ? mailboxKey(t.email) : null;
+		const email = t.sentTo ?? t.prospectEmail;
+		const contact = email ? mailboxKey(email) : null;
 		if (contact && keys.has(contact)) {
 			events.push({
 				at: t.at,
@@ -570,18 +578,25 @@ export async function sendGuardBlocks(
 	return { hard, soft };
 }
 
+/** Who is sending, and why the guard may be overridden. */
+export interface SendGuardContext {
+	override?: SendGuardOverride;
+	actorEmail: string | null;
+	channel: string;
+}
+
 /**
- * Throws a 409 naming every reason a send is blocked. An override lets the
- * soft ones through and is logged, and noted on each CRM account.
+ * Throws a 409 naming every reason a send is blocked, across all its checks
+ * (one per recipient group). An unsubscribe is never overridden; otherwise an
+ * override lets the send through and is logged, and noted on each account.
  */
-export async function enforceSendGuard(
-	input: SendGuardInput & {
-		override?: SendGuardOverride;
-		actorEmail: string | null;
-		channel: string;
-	},
+export async function enforceSendGuards(
+	checks: SendGuardInput[],
+	context: SendGuardContext,
 ): Promise<void> {
-	const { hard, soft } = await sendGuardBlocks(input);
+	const results = await Promise.all(checks.map((c) => sendGuardBlocks(c)));
+	const hard = results.flatMap((r) => r.hard);
+	const soft = [...new Set(results.flatMap((r) => r.soft))];
 	if (hard.length > 0) {
 		throw new HTTPException(409, {
 			message: `${SEND_BLOCKED_PREFIX} ${[...hard, ...soft].join(" ")} An unsubscribe cannot be overridden.`,
@@ -590,12 +605,18 @@ export async function enforceSendGuard(
 	if (soft.length === 0) {
 		return;
 	}
-	if (!input.override) {
+	const { override, actorEmail, channel } = context;
+	if (!override) {
 		throw new HTTPException(409, {
 			message: `${SEND_BLOCKED_PREFIX} ${soft.join(" ")} Send anyway only with an override and a reason.`,
 		});
 	}
-	const { accounts, override, actorEmail, channel, recipients } = input;
+	const recipients = [...new Set(checks.flatMap((c) => c.recipients))];
+	const accounts = [
+		...new Map(
+			checks.flatMap((c) => c.accounts).map((a) => [a.id, a] as const),
+		).values(),
+	];
 	logger.warn("Outreach send guard overridden", {
 		channel,
 		actorEmail,
@@ -620,11 +641,23 @@ export async function enforceSendGuard(
 	}
 }
 
+export async function enforceSendGuard(
+	input: SendGuardInput & SendGuardContext,
+): Promise<void> {
+	await enforceSendGuards([input], input);
+}
+
+// Longer than a send's slowest path (token refresh, mailbox searches and the
+// send, each capped at 20 s), so the lock outlives the send it guards.
+const OUTREACH_LOCK_TTL_MS = 5 * 60_000;
+const RELEASE_LOCK = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) end return 0`;
+
 /**
  * Runs a send with every recipient mailbox and account locked, so two sends
  * to one contact cannot both pass the guard before either is recorded. The
- * locks are transaction advisory locks, held until `send` settles; a send
- * that finds one taken is refused with a 409 rather than queued.
+ * locks live in Redis, not a database transaction, so a send holds no
+ * connection while it waits on Gmail. A send that finds one taken is refused
+ * with a 409 rather than queued.
  */
 export async function withOutreachLock<T>(
 	recipients: string[],
@@ -637,17 +670,28 @@ export async function withOutreachLock<T>(
 			...accountIds.map((id) => `outreach-account:${id}`),
 		]),
 	].sort();
-	return await db.transaction(async (tx) => {
+	const owner = randomUUID();
+	const held: string[] = [];
+	try {
 		for (const key of keys) {
-			const { rows } = await tx.execute<{ locked: boolean }>(
-				sql`SELECT pg_try_advisory_xact_lock(hashtext(${key})) AS locked`,
+			const taken = await redisClient.set(
+				`outreach-lock:${key}`,
+				owner,
+				"PX",
+				OUTREACH_LOCK_TTL_MS,
+				"NX",
 			);
-			if (!rows[0]?.locked) {
+			if (taken !== "OK") {
 				throw new HTTPException(409, {
 					message: `${SEND_BLOCKED_PREFIX} Another email to ${key.slice(key.indexOf(":") + 1)} is being sent right now. Reload in a minute and check it before sending again.`,
 				});
 			}
+			held.push(key);
 		}
 		return await send();
-	});
+	} finally {
+		for (const key of held) {
+			await redisClient.eval(RELEASE_LOCK, 1, `outreach-lock:${key}`, owner);
+		}
+	}
 }

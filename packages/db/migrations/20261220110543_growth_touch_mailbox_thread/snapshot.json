@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "09693dfc-9cc1-4da4-89f3-74d399db678a",
+  "id": "cda53da9-dab7-486b-a9e0-f019f7147992",
   "prevIds": [
     "ca9524c5-520a-4e73-aeb9-f494426fb74e"
   ],
@@ -42,6 +42,24 @@
         "n|tbl|public.growth_touch",
         "n|sch|public"
       ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "growth_touch",
+        "contact_email"
+      ],
+      "writes": [
+        "s|col|public.growth_touch.contact_email",
+        "n|col|public.growth_touch.contact_email",
+        "e|col|public.growth_touch.contact_email"
+      ],
+      "reads": [
+        "n|tbl|public.growth_touch",
+        "n|sch|public"
+      ]
     }
   ],
   "deltas": [
@@ -67,6 +85,22 @@
         "schema": "public",
         "table": "growth_touch",
         "name": "thread_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "growth_touch",
+        "name": "contact_email",
         "type": "text",
         "typeSchema": null,
         "notNull": false,

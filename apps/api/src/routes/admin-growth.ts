@@ -1402,6 +1402,7 @@ adminGrowth.openapi(logTouch, async (c) => {
 			subject: body.subject ?? null,
 			body: body.body ?? null,
 			authorEmail: c.get("user")?.email ?? null,
+			contactEmail: current.contactEmail,
 		});
 		if (body.kind === "sent") {
 			await tx.insert(tables.growthSend).values({
@@ -1861,6 +1862,22 @@ adminGrowth.openapi(sendEmail, async (c) => {
 	// A reply that already reached the shared inbox stops the sequence first,
 	// and the guard below then refuses the send.
 	await syncGrowthReplies({ prospectIds: [id] });
+	// The sync may have moved the target on (a reply, a bounce): never send
+	// on the earlier read.
+	const synced = await loadProspect(id);
+	if (isClosed(synced.status) || synced.status !== prospect.status) {
+		throw new HTTPException(409, {
+			message: `This target is ${synced.status}; no more emails go to it.`,
+		});
+	}
+	if (
+		synced.sequenceStep !== prospect.sequenceStep ||
+		synced.contactEmail !== prospect.contactEmail
+	) {
+		throw new HTTPException(409, {
+			message: "This target changed since you opened it. Reload and try again.",
+		});
+	}
 	const contactEmail = prospect.contactEmail;
 	// The prospect's own CRM account and the account its address belongs to:
 	// both are checked, and the first one gets the CRM mail.
@@ -1971,6 +1988,7 @@ adminGrowth.openapi(sendEmail, async (c) => {
 							messageId: sent.messageId,
 							mailbox: sent.mailbox,
 							threadId: sent.threadId,
+							contactEmail,
 						})
 						.onConflictDoNothing();
 					if (moved) {

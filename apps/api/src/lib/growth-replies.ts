@@ -313,6 +313,7 @@ async function recordAutoReply(match: ReplyMatch): Promise<boolean> {
 			eventId: `gmail-reply:${match.prospect.id}:${match.message.id}`,
 			mailbox: match.mailbox,
 			threadId: match.message.threadId,
+			contactEmail: match.prospect.contactEmail,
 		})
 		.onConflictDoNothing()
 		.returning({ id: tables.growthTouch.id });
@@ -341,6 +342,7 @@ async function recordBounce(match: ReplyMatch): Promise<boolean> {
 				eventId: `gmail-reply:${current.id}:${match.message.id}`,
 				mailbox: match.mailbox,
 				threadId: match.message.threadId,
+				contactEmail: current.contactEmail,
 			})
 			.onConflictDoNothing()
 			.returning({ id: tables.growthTouch.id });
@@ -402,6 +404,7 @@ async function recordReply(match: ReplyMatch): Promise<boolean> {
 				eventId: `gmail-reply:${current.id}:${match.message.id}`,
 				mailbox: match.mailbox,
 				threadId: match.message.threadId,
+				contactEmail: current.contactEmail,
 			})
 			.onConflictDoNothing()
 			.returning({ id: tables.growthTouch.id });

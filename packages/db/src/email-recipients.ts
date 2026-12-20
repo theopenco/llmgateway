@@ -89,31 +89,39 @@ export async function isEmailSuppressed(
 	email: string,
 	category: EmailCategory,
 ): Promise<boolean> {
+	return (await mailboxSuppressions(email, category)).length > 0;
+}
+
+/** Suppression rows for the address's mailbox (see isEmailSuppressed). */
+async function mailboxSuppressions(
+	email: string,
+	category?: EmailCategory,
+): Promise<{ email: string; category: EmailCategory }[]> {
 	const key = mailboxKey(email);
 	const rows = await db
-		.select({ email: emailUnsubscribe.email })
+		.select({
+			email: emailUnsubscribe.email,
+			category: emailUnsubscribe.category,
+		})
 		.from(emailUnsubscribe)
 		.where(
 			and(
-				eq(emailUnsubscribe.category, category),
+				category ? eq(emailUnsubscribe.category, category) : undefined,
 				inArray(
 					sql`split_part(${emailUnsubscribe.email}, '@', 2)`,
 					mailboxDomains(key),
 				),
 			),
 		);
-	return rows.some((row) => mailboxKey(row.email) === key);
+	return rows.filter((row) => mailboxKey(row.email) === key);
 }
 
-/** Every category this address has unsubscribed from. */
+/** Every category this address's mailbox has unsubscribed from. */
 export async function getSuppressedCategories(
 	email: string,
 ): Promise<EmailCategory[]> {
-	const rows = await db.query.emailUnsubscribe.findMany({
-		columns: { category: true },
-		where: { email: { eq: normalizeEmail(email) } },
-	});
-	return rows.map((row) => row.category);
+	const rows = await mailboxSuppressions(email);
+	return [...new Set(rows.map((row) => row.category))];
 }
 
 export async function suppressEmailCategory(
@@ -127,15 +135,19 @@ export async function suppressEmailCategory(
 		.onConflictDoNothing();
 }
 
+/** Resubscribes the address's whole mailbox to one category. */
 export async function unsuppressEmailCategory(
 	email: string,
 	category: EmailCategory,
 ): Promise<void> {
+	const rows = await mailboxSuppressions(email, category);
 	await db
 		.delete(emailUnsubscribe)
 		.where(
 			and(
-				eq(emailUnsubscribe.email, normalizeEmail(email)),
+				inArray(emailUnsubscribe.email, [
+					...new Set([normalizeEmail(email), ...rows.map((row) => row.email)]),
+				]),
 				eq(emailUnsubscribe.category, category),
 			),
 		);

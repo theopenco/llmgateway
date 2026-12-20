@@ -6,6 +6,7 @@ import { z } from "zod";
 import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
+import { mailboxKey } from "@llmgateway/shared/email-address";
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 
 import { openConnector, sealConnector } from "./connectors/crypto.js";
@@ -728,10 +729,14 @@ export async function getGmailThreadHeaders(
 // Mail from these domains is ours, whichever mailbox sent it.
 const OWN_MAIL_DOMAINS = ["llmgateway.io", "usellmgateway.com"];
 
-/** Whether an address is one of our mailboxes or on one of our domains. */
+/**
+ * Whether an address is one of our mailboxes (or another address for the
+ * same mailbox, see mailboxKey) or on one of our domains.
+ */
 export function isOwnAddress(email: string, mailboxes: Set<string>): boolean {
 	const lower = email.trim().toLowerCase();
-	if (mailboxes.has(lower)) {
+	const key = mailboxKey(lower);
+	if ([...mailboxes].some((m) => mailboxKey(m) === key)) {
 		return true;
 	}
 	const domain = lower.split("@")[1] ?? "";
