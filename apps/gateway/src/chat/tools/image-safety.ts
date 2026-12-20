@@ -76,7 +76,7 @@ const scanResponseSchemas = {
 		images: z.array(imageVerdictSchema),
 		incomplete: z.boolean().default(false),
 	}),
-	// Video verdicts carry frame details too; only the shared fields count.
+	// Video verdicts may carry more fields; only the shared ones count.
 	videos: z.object({
 		decision: z.enum(["allow", "block"]),
 		videos: z.array(imageVerdictSchema),

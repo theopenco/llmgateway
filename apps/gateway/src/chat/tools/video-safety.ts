@@ -25,8 +25,8 @@ import type { ContentFilterSettings } from "@llmgateway/shared";
 
 /**
  * Video safety: with `imageSafety.sendVideos` on, request and generated
- * videos go (as bytes) to the internal moderation service, which matches the
- * file and its keyframes against hash lists. Off, videos are not screened.
+ * videos go (as bytes) to the internal moderation service, which decides how
+ * to check them. Off, videos are not screened.
  * Shares image safety's settings, fail mode and review cases.
  */
 
@@ -34,7 +34,7 @@ import type { ContentFilterSettings } from "@llmgateway/shared";
 const MAX_SCANNED_VIDEOS = 8;
 /** Video bytes per scan, the service's default cap; larger fails the scan. */
 export const MAX_SENT_VIDEO_BYTES = 64 * 1024 * 1024;
-/** Covers the download and the service's frame extraction. */
+/** Covers the download and the service's check. */
 export const VIDEO_SCAN_TIMEOUT_MS = 20_000;
 
 export interface LoadedVideo {

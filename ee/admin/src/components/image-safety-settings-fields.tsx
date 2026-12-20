@@ -65,9 +65,9 @@ export function ImageSafetySettingsFields({
 			<p className="text-xs text-muted-foreground">
 				Images are hashed in the gateway and screened by the internal moderation
 				service before any other classifier or the provider sees them. Videos
-				are screened only when their bytes are sent. Which hash lists and
-				classifiers it consults is configured in the service. Needs{" "}
-				<code>LLM_MODERATION_URL</code> on the gateway; off otherwise.
+				are screened only when their bytes are sent. How content is checked is
+				configured in the service. Needs <code>LLM_MODERATION_URL</code> on the
+				gateway; off otherwise.
 			</p>
 
 			{eu && (
@@ -105,7 +105,7 @@ export function ImageSafetySettingsFields({
 				disabled={off}
 				onChange={(sendImages) => set({ sendImages })}
 				label="Send image bytes"
-				description="PDQ, MD5 and SHA-256 hashes are always sent. Off, only hash lists are consulted: the image classifiers see nothing until this is on."
+				description="Image hashes are always sent. On, the image goes too; some checks in the service need it and cannot run without it."
 			/>
 
 			<SwitchRow
@@ -114,7 +114,7 @@ export function ImageSafetySettingsFields({
 				disabled={off}
 				onChange={(sendVideos) => set({ sendVideos })}
 				label="Send video bytes"
-				description="Request videos (up to 64 MiB) and generated videos go to the service, which matches the file and its keyframes against hash lists only. Off: videos are not screened."
+				description="Request videos (up to 64 MiB) and generated videos go to the service as files. Off: videos are not screened."
 			/>
 
 			<div className="flex flex-wrap gap-4">

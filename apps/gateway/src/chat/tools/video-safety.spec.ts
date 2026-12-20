@@ -102,8 +102,6 @@ function verdict(decision: "allow" | "block", video: Record<string, unknown>) {
 		videos: [
 			{
 				index: 0,
-				frames: { extracted: 3, scanned: 3, complete: true },
-				hits: [],
 				...video,
 			},
 		],

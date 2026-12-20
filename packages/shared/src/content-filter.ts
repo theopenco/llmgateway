@@ -131,18 +131,17 @@ export type ImageSafetyFailMode = (typeof IMAGE_SAFETY_FAIL_MODES)[number];
  * Image safety: images are hashed (SHA-256, MD5, PDQ) in the gateway and
  * screened by the internal moderation service (`LLM_MODERATION_URL`) before
  * any other classifier or the provider sees them. Videos are screened only
- * with `sendVideos`. Which hash lists and classifiers the service consults
- * is configured there. Off unless enabled here and the service is configured.
+ * with `sendVideos`. How content is checked is configured in the service. Off unless enabled here and the service is configured.
  */
 export const imageSafetySettingsSchema = z.object({
 	enabled: z.boolean().default(false),
 	// Block on the service's decision, awaited before the provider call. Off
 	// scans in the background and only records what it finds.
 	enforce: z.boolean().default(false),
-	// Send the image bytes as well as their hashes. Off, only the service's
-	// hash lists are consulted; its image classifiers need the bytes.
+	// Send the image bytes as well as their hashes. Off, checks in the service
+	// that need the image itself cannot run.
 	sendImages: z.boolean().default(false),
-	// Send request and generated videos (bytes) for keyframe hash matching.
+	// Send request and generated videos (the files) to the service.
 	// Off: videos are not screened.
 	sendVideos: z.boolean().default(false),
 	timeoutMs: z.number().int().min(200).max(10_000).default(1500),
