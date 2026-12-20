@@ -8,13 +8,7 @@ import { useUser } from "@/hooks/useUser";
 
 import { formatNumber } from "@llmgateway/shared/number-format";
 
-import type { LoungeLeaderboardEntry } from "@/lib/lounge-leaderboard";
-
-export function MyLoungeRank({
-	entries,
-}: {
-	entries: LoungeLeaderboardEntry[];
-}) {
+export function MyLoungeRank() {
 	const { user } = useUser();
 	const { data } = useLoungePoints();
 
@@ -24,24 +18,20 @@ export function MyLoungeRank({
 
 	const { stats } = data;
 	const onLeaderboard = user.profilePublic && user.username;
-	const entry = onLeaderboard
-		? entries.find((row) => row.username === user.username)
-		: undefined;
 
 	return (
 		<div className="mb-6 flex flex-col gap-3 rounded-xl border border-lounge-gold/25 bg-lounge-gold/[0.06] px-4 py-3.5 sm:flex-row sm:items-center sm:px-5">
 			<div className="flex flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
 				<span className="inline-flex items-center gap-1.5 font-semibold">
 					<Sparkles className="h-4 w-4 text-lounge-gold" />
-					{formatNumber(entry?.points ?? stats.totalPoints)} points
+					Live: {formatNumber(stats.totalPoints)} points
 				</span>
 				<span className="text-muted-foreground">
-					Lv {entry?.level ?? stats.level} ·{" "}
-					{entry?.levelTitle ?? stats.levelTitle}
+					Lv {stats.level} · {stats.levelTitle}
 				</span>
-				{entry ? (
+				{stats.rank ? (
 					<span className="text-muted-foreground">
-						Public rank #{formatNumber(entry.rank)}
+						Global rank #{formatNumber(stats.rank)}
 					</span>
 				) : null}
 				{stats.currentStreak > 1 ? (

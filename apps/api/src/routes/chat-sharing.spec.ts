@@ -156,7 +156,7 @@ describe("chat sharing permissions", () => {
 			{
 				method: "PATCH",
 				headers: { Cookie: token, "Content-Type": "application/json" },
-				body: JSON.stringify({ content: "An edit", preserveHistory: true }),
+				body: JSON.stringify({ revision: { content: "An edit" } }),
 			},
 		);
 		expect(result.status).toBe(200);

@@ -2178,10 +2178,11 @@ export default function ChatPageClient({
 			const { previousChatId } = await updateMessage.mutateAsync({
 				params: { path: { id: chatId, messageId: message.id } },
 				body: {
-					preserveHistory: true,
-					...(content.trim() ? { content } : {}),
-					...(images.length ? { images: JSON.stringify(images) } : {}),
-					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
+					revision: {
+						...(content.trim() ? { content } : {}),
+						...(images.length ? { images: JSON.stringify(images) } : {}),
+						...(audios.length ? { audios: JSON.stringify(audios) } : {}),
+					},
 				},
 			});
 			if (chatIdRef.current !== chatId || !live()) {

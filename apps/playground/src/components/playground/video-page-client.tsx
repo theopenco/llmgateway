@@ -1524,7 +1524,6 @@ export default function VideoPageClient({
 								<div className="max-w-6xl mx-auto">
 									<VideoGallery
 										items={displayItems}
-										comparisonMode={comparisonMode}
 										projectId={selectedProject?.id}
 										busy={isGenerating}
 										onRender={generateVideos}

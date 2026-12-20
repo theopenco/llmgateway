@@ -36,7 +36,6 @@ import type { GalleryImage, GalleryItem } from "@/lib/image-gen";
 
 interface ImageGalleryProps {
 	items: GalleryItem[];
-	comparisonMode: boolean;
 	onSuggestionClick?: (prompt: string) => void;
 	onUseAsReference?: (image: GalleryImage) => void;
 	onInsertPrompt?: (prompt: string) => void;
@@ -470,7 +469,6 @@ function ComparisonModeItem({
 
 export function ImageGallery({
 	items,
-	comparisonMode,
 	onSuggestionClick,
 	onUseAsReference,
 	onInsertPrompt,
@@ -483,7 +481,7 @@ export function ImageGallery({
 		<div className="space-y-8">
 			{items.map((item) => (
 				<div key={item.id} id={`gallery-${item.id}`}>
-					{comparisonMode ? (
+					{item.models.length > 1 ? (
 						<ComparisonModeItem
 							item={item}
 							onUseAsReference={onUseAsReference}

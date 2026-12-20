@@ -880,7 +880,6 @@ export default function DecisionsPageClient({
 									<DecisionsGallery
 										items={displayItems}
 										itemKeys={galleryItemKeys}
-										comparisonMode={comparisonMode}
 										onScenarioClick={handleLoadScenario}
 									/>
 								</div>

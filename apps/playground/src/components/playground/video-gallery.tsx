@@ -39,7 +39,6 @@ function formatTimeUntilExpiry(expiresAt: number): string {
 
 interface VideoGalleryProps {
 	items: (VideoGalleryItem & { playbackKey?: string })[];
-	comparisonMode: boolean;
 	projectId?: string;
 	busy: boolean;
 	onRender: (draft: DraftRender) => void;
@@ -388,7 +387,6 @@ function ComparisonModeItem({ item }: { item: VideoGalleryItem }) {
 
 export function VideoGallery({
 	items,
-	comparisonMode,
 	projectId,
 	busy,
 	onRender,
@@ -397,7 +395,7 @@ export function VideoGallery({
 		<div className="space-y-8">
 			{items.map((item) => (
 				<div key={item.playbackKey ?? item.id} id={`gallery-${item.id}`}>
-					{comparisonMode ? (
+					{item.models.length > 1 ? (
 						<ComparisonModeItem item={item} />
 					) : (
 						<SingleModeItem item={item} />

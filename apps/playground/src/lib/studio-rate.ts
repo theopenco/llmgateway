@@ -7,6 +7,7 @@ import type { ApiModel, ApiModelProviderMapping } from "@/lib/fetch-models";
 export function estimateImageCost(
 	mapping: ApiModelProviderMapping | undefined,
 	size = "1K",
+	quality?: string,
 ) {
 	if (
 		!mapping ||
@@ -15,7 +16,24 @@ export function estimateImageCost(
 	) {
 		return null;
 	}
-	const tier = mapping.perImagePrice?.[size] ?? mapping.perImagePrice?.default;
+	const rates = mapping.perImagePrice;
+	const normalized = size.trim().toLowerCase();
+	const dimensions = normalized.match(/^(\d+)\s*[x*]\s*(\d+)$/);
+	const large =
+		normalized === "2k" ||
+		(dimensions &&
+			Math.max(Number(dimensions[1]), Number(dimensions[2])) > 1536);
+	const resolution = large ? "2k" : "1k";
+	const requested = quality?.trim().toLowerCase();
+	const level =
+		requested === "low" || requested === "high" ? requested : "medium";
+	const tier =
+		(mapping.providerId === "xai"
+			? rates?.[`${level}/${resolution}`]
+			: undefined) ??
+		rates?.[size] ??
+		rates?.[size.toUpperCase()] ??
+		rates?.default;
 	const tokens = mapping.imageOutputTokensByResolution;
 	const output =
 		tokens?.[size] ??
@@ -40,10 +58,11 @@ export function estimateImageCost(
 export function getMinImageCostEstimate(
 	mappings: ApiModelProviderMapping[],
 	size?: string,
+	quality?: string,
 ): { base: number; discounted: number } | null {
 	let best: { base: number; discounted: number } | null = null;
 	for (const m of mappings) {
-		const est = estimateImageCost(m, size);
+		const est = estimateImageCost(m, size, quality);
 		if (!est) {
 			continue;
 		}
@@ -68,6 +87,7 @@ export function studioRate(
 	selected: string[],
 	size?: string,
 	count = 1,
+	quality?: string,
 ) {
 	let total = new Decimal(0);
 	for (const selection of selected) {
@@ -87,7 +107,7 @@ export function studioRate(
 			return null;
 		}
 		if (size) {
-			const rate = getMinImageCostEstimate(mappings, size);
+			const rate = getMinImageCostEstimate(mappings, size, quality);
 			if (!rate) {
 				return null;
 			}

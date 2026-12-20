@@ -19,7 +19,6 @@ import type { AudioGalleryItem, GeneratedAudio } from "@/lib/audio-gen";
 interface AudioGalleryProps {
 	music?: boolean;
 	items: AudioGalleryItem[];
-	comparisonMode: boolean;
 	onSuggestionClick?: (prompt: string) => void;
 }
 
@@ -206,7 +205,6 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 export function AudioGallery({
 	items,
 	music,
-	comparisonMode,
 	onSuggestionClick,
 }: AudioGalleryProps) {
 	if (items.length === 0) {
@@ -217,7 +215,7 @@ export function AudioGallery({
 		<div className="space-y-8">
 			{items.map((item) => (
 				<div key={item.id} id={`gallery-${item.id}`}>
-					{comparisonMode ? (
+					{item.models.length > 1 ? (
 						<ComparisonModeItem item={item} />
 					) : (
 						<SingleModeItem item={item} />

@@ -1095,6 +1095,7 @@ export default function ImagePageClient({
 											? alibabaImageSize
 											: imageSize,
 										imageCount,
+										imageQuality,
 									)
 						}
 						prompt={prompt}
@@ -1136,7 +1137,6 @@ export default function ImagePageClient({
 							<div className="max-w-6xl mx-auto">
 								<ImageGallery
 									items={displayItems}
-									comparisonMode={comparisonMode}
 									onSuggestionClick={handleSuggestionClick}
 									onUseAsReference={
 										isEditModel ? handleUseAsReference : undefined

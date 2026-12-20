@@ -73,6 +73,7 @@ export function parsePlaygroundMessageMetadata(
 		!metadata.usage &&
 		!metadata.stopped &&
 		!metadata.connectorsUnavailable &&
+		metadata.firstTextMs === undefined &&
 		metadata.durationMs === undefined
 	) {
 		return undefined;

@@ -775,7 +775,6 @@ export default function AudioPageClient({
 								<AudioGallery
 									music={getModelAudioConfig(selectedModels[0] ?? "").music}
 									items={displayItems}
-									comparisonMode={comparisonMode}
 									onSuggestionClick={handleSuggestionClick}
 								/>
 							</div>

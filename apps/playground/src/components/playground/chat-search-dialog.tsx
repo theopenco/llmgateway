@@ -206,14 +206,14 @@ export function ChatSearchDialog({
 	const [query, setQuery] = useState("");
 	const listId = useId();
 	const listRef = useListRef(null);
-	const [active, setActive] = useState(-1);
+	const [activeKey, setActiveKey] = useState<string | null>(null);
 	const debouncedQuery = useDebouncedValue(query, 250);
 
 	const now = useChatClock();
 	useEffect(() => {
 		if (!open) {
 			setQuery("");
-			setActive(-1);
+			setActiveKey(null);
 		}
 	}, [open]);
 
@@ -330,6 +330,8 @@ export function ChatSearchDialog({
 		[onChatSelect, onOpenChange],
 	);
 
+	const active =
+		activeKey === null ? -1 : rows.findIndex((row) => row.key === activeKey);
 	const navigate = (event: React.KeyboardEvent<HTMLInputElement>) => {
 		if (
 			event.nativeEvent.isComposing ||
@@ -340,7 +342,9 @@ export function ChatSearchDialog({
 		}
 		if (event.key === "Enter") {
 			const row =
-				active >= 0 ? rows[active] : rows.find((item) => item.type === "chat");
+				activeKey !== null
+					? rows[active]
+					: rows.find((item) => item.type === "chat");
 			if (row?.type === "action") {
 				closeAndNewChat();
 			} else if (row?.type === "chat") {
@@ -356,7 +360,7 @@ export function ChatSearchDialog({
 		let next = active < 0 && step < 0 ? rows.length : active;
 		for (next += step; next >= 0 && next < rows.length; next += step) {
 			if (rows[next].type === "action" || rows[next].type === "chat") {
-				setActive(next);
+				setActiveKey(rows[next].key);
 				listRef.current?.scrollToRow({ index: next, align: "auto" });
 				return;
 			}
@@ -424,7 +428,7 @@ export function ChatSearchDialog({
 						}
 						onKeyDown={navigate}
 						onChange={(event) => {
-							setActive(-1);
+							setActiveKey(null);
 							setQuery(event.target.value);
 						}}
 						placeholder="Search chats..."

@@ -197,9 +197,8 @@ const createMessageSchema = z
 		},
 	);
 
-const updateMessageSchema = z
+const editMessageFields = z
 	.object({
-		preserveHistory: z.boolean().optional(),
 		content: z.string().optional(),
 		images: z.string().optional(),
 		audios: z.string().optional(),
@@ -208,9 +207,29 @@ const updateMessageSchema = z
 		message: "Either content, images, or audios must be provided",
 	});
 
+// Old servers reject a nested edit instead of silently ignoring a preservation flag.
+const updateMessageSchema = z.union([
+	z.object({ revision: editMessageFields }),
+	editMessageFields,
+]);
+
+type ChatTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function withChatLock<T>(
+	userId: string,
+	write: (tx: ChatTransaction) => Promise<T>,
+) {
+	return await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${"chat-limit:" + userId}))`,
+		);
+		return await write(tx);
+	});
+}
+
 async function enforceActiveChatLimit(
 	userId: string,
-	database: Pick<typeof db, "select"> = db,
+	database: ChatTransaction,
 ) {
 	const isUnlimited = await hasActiveApiKey(userId, database);
 	if (isUnlimited) {
@@ -579,59 +598,61 @@ chats.openapi(createChat, async (c) => {
 		}
 	}
 
-	let organizationId = body.organizationId ?? null;
-	if (body.parentChatId) {
-		const parentChat = await db.query.chat.findFirst({
-			where: {
-				id: { eq: body.parentChatId },
-				userId: { eq: user.id },
-				status: { eq: "active" },
-			},
-		});
-		if (!parentChat) {
-			throw new HTTPException(400, { message: "Invalid parentChatId" });
-		}
-		if (parentChat.parentChatId !== null) {
-			throw new HTTPException(400, { message: "Invalid parentChatId" });
-		}
-		organizationId = parentChat.organizationId;
-		const [childCount] = await db
-			.select({ count: count() })
-			.from(tables.chat)
-			.where(
-				and(
-					eq(tables.chat.parentChatId, body.parentChatId),
-					eq(tables.chat.status, "active"),
-				),
-			);
-
-		if (childCount.count >= 2) {
-			throw new HTTPException(400, {
-				message: "Comparison panel limit reached",
+	const [newChat] = await withChatLock(user.id, async (tx) => {
+		let organizationId = body.organizationId ?? null;
+		if (body.parentChatId) {
+			const parentChat = await tx.query.chat.findFirst({
+				where: {
+					id: { eq: body.parentChatId },
+					userId: { eq: user.id },
+					status: { eq: "active" },
+				},
 			});
+			if (!parentChat) {
+				throw new HTTPException(400, { message: "Invalid parentChatId" });
+			}
+			if (parentChat.parentChatId !== null) {
+				throw new HTTPException(400, { message: "Invalid parentChatId" });
+			}
+			organizationId = parentChat.organizationId;
+			const [childCount] = await tx
+				.select({ count: count() })
+				.from(tables.chat)
+				.where(
+					and(
+						eq(tables.chat.parentChatId, body.parentChatId),
+						eq(tables.chat.status, "active"),
+					),
+				);
+
+			if (childCount.count >= 2) {
+				throw new HTTPException(400, {
+					message: "Comparison panel limit reached",
+				});
+			}
 		}
-	}
 
-	// Check if user has reached the 3 chat limit (only for free users).
-	// Child comparison chats (parentChatId set) are excluded — they don't
-	// count against the quota since they're part of an existing session.
-	if (!body.parentChatId) {
-		await enforceActiveChatLimit(user.id);
-	}
+		// Check if user has reached the 3 chat limit (only for free users).
+		// Child comparison chats (parentChatId set) are excluded — they don't
+		// count against the quota since they're part of an existing session.
+		if (!body.parentChatId) {
+			await enforceActiveChatLimit(user.id, tx);
+		}
 
-	const [newChat] = await db
-		.insert(tables.chat)
-		.values({
-			title: body.title,
-			model: body.model,
-			userId: user.id,
-			organizationId,
-			webSearch: body.webSearch ?? false,
-			comparisonEnabled: body.comparisonEnabled ?? false,
-			parentChatId: body.parentChatId ?? null,
-			projectId: body.projectId ?? null,
-		})
-		.returning();
+		return await tx
+			.insert(tables.chat)
+			.values({
+				title: body.title,
+				model: body.model,
+				userId: user.id,
+				organizationId,
+				webSearch: body.webSearch ?? false,
+				comparisonEnabled: body.comparisonEnabled ?? false,
+				parentChatId: body.parentChatId ?? null,
+				projectId: body.projectId ?? null,
+			})
+			.returning();
+	});
 
 	// Comparison panels create child chats; only the root chat earns points.
 	if (!newChat.parentChatId) {
@@ -847,35 +868,36 @@ chats.openapi(updateChat, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 
-	// Verify ownership
-	const [existingChat] = await db
-		.select()
-		.from(tables.chat)
-		.where(and(eq(tables.chat.id, id), eq(tables.chat.userId, user.id)));
+	const [updatedChat] = await withChatLock(user.id, async (tx) => {
+		const [existingChat] = await tx
+			.select()
+			.from(tables.chat)
+			.where(and(eq(tables.chat.id, id), eq(tables.chat.userId, user.id)));
 
-	if (!existingChat || existingChat.status === "deleted") {
-		throw new HTTPException(404, { message: "Chat not found" });
-	}
+		if (!existingChat || existingChat.status === "deleted") {
+			throw new HTTPException(404, { message: "Chat not found" });
+		}
 
-	if (
-		body.status === "active" &&
-		existingChat.status !== "active" &&
-		existingChat.parentChatId === null
-	) {
-		await enforceActiveChatLimit(user.id);
-	}
+		if (
+			body.status === "active" &&
+			existingChat.status !== "active" &&
+			existingChat.parentChatId === null
+		) {
+			await enforceActiveChatLimit(user.id, tx);
+		}
 
-	const updateValues = {
-		...body,
-		updatedAt:
-			body.status === undefined ? sql`${tables.chat.updatedAt}` : new Date(),
-	};
+		const updateValues = {
+			...body,
+			updatedAt:
+				body.status === undefined ? sql`${tables.chat.updatedAt}` : new Date(),
+		};
 
-	const [updatedChat] = await db
-		.update(tables.chat)
-		.set(updateValues)
-		.where(eq(tables.chat.id, id))
-		.returning();
+		return await tx
+			.update(tables.chat)
+			.set(updateValues)
+			.where(eq(tables.chat.id, id))
+			.returning();
+	});
 
 	const [messageCount, [activeShare], activeOrgShares] = await Promise.all([
 		db
@@ -1533,10 +1555,9 @@ chats.openapi(forkSharedChat, async (c) => {
 		});
 	}
 
-	await enforceActiveChatLimit(user.id);
-
 	const messages = sharedMessageSnapshotSchema.parse(share.messages);
-	const newChat = await db.transaction(async (tx) => {
+	const newChat = await withChatLock(user.id, async (tx) => {
+		await enforceActiveChatLimit(user.id, tx);
 		const [createdChat] = await tx
 			.insert(tables.chat)
 			.values({
@@ -1623,7 +1644,7 @@ type ChatForkSource = Pick<
 	"id" | "title" | "model" | "webSearch" | "organizationId" | "projectId"
 >;
 async function copyConversation(
-	tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	tx: ChatTransaction,
 	chat: ChatForkSource,
 	userId: string,
 ) {
@@ -1697,11 +1718,10 @@ chats.openapi(forkChat, async (c) => {
 		return c.json({ message: "Chat not found" }, 404);
 	}
 
-	await enforceActiveChatLimit(user.id);
-
-	const newChat = await db.transaction(
-		async (tx) => await copyConversation(tx, chat, user.id),
-	);
+	const newChat = await withChatLock(user.id, async (tx) => {
+		await enforceActiveChatLimit(user.id, tx);
+		return await copyConversation(tx, chat, user.id);
+	});
 
 	return c.json(
 		{
@@ -1828,7 +1848,7 @@ chats.openapi(addMessage, async (c) => {
 	// under the id the client already holds, so it replaces the stored row
 	// instead of appending a duplicate.
 	const resumeAssistantMessage = async (messageId: string) => {
-		const updated = await db.transaction(async (tx) => {
+		const updated = await withChatLock(user.id, async (tx) => {
 			const [existing] = await tx
 				.select()
 				.from(tables.message)
@@ -2012,9 +2032,11 @@ chats.openapi(updateMessage, async (c) => {
 	}
 
 	const { id, messageId } = c.req.valid("param");
-	const body = c.req.valid("json");
+	const input = c.req.valid("json");
+	const body = "revision" in input ? input.revision : input;
 
-	const { updatedMessage, previousChatId } = await db.transaction(
+	const { updatedMessage, previousChatId } = await withChatLock(
+		user.id,
 		async (tx) => {
 			const [message] = await tx
 				.select({
@@ -2051,7 +2073,7 @@ chats.openapi(updateMessage, async (c) => {
 				gt(tables.message.sequence, message.sequence),
 			);
 			let previousChatId: string | undefined;
-			if (body.preserveHistory) {
+			if ("revision" in input) {
 				const [reply] = await tx
 					.select({ id: tables.message.id })
 					.from(tables.message)
