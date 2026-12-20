@@ -156,6 +156,33 @@ export type AdminRefundReason = (typeof ADMIN_REFUND_REASONS)[number];
  *
  * `amount` refunds only part of the payment; omitting it refunds the rest.
  */
+/**
+ * Failed or canceled refunds on a payment, read from Stripe: a refund can fail
+ * before its webhook ever books a row. Part of the refund idempotency keys, so
+ * a retry after a failure gets a new refund instead of the failed one.
+ */
+export async function countFailedRefunds(
+	paymentIntentId: string,
+): Promise<number> {
+	let count = 0;
+	let startingAfter: string | undefined;
+	for (;;) {
+		const page = await getStripe().refunds.list({
+			payment_intent: paymentIntentId,
+			limit: 100,
+			...(startingAfter ? { starting_after: startingAfter } : {}),
+		});
+		count += page.data.filter(
+			(refund) => refund.status === "failed" || refund.status === "canceled",
+		).length;
+		const last = page.data.at(-1);
+		if (!page.has_more || !last) {
+			return count;
+		}
+		startingAfter = last.id;
+	}
+}
+
 export async function executeAdminRefund({
 	organization,
 	transaction,
@@ -211,8 +238,10 @@ export async function executeAdminRefund({
 	// Keyed on how much had already been refunded when the request came in, so a
 	// double-click returns the first refund instead of issuing a second one,
 	// while a deliberate follow-up partial refund (after the webhook recorded the
-	// previous one) gets a key of its own.
-	const idempotencyKey = `admin-refund-${transaction.id}-${refundedAmount.toFixed(2)}-${refundAmount.toFixed(2)}`;
+	// previous one) gets a key of its own. A failed refund lowers the refunded
+	// total again, so the failure count keeps a retry from replaying it.
+	const failedRefunds = await countFailedRefunds(paymentIntentId);
+	const idempotencyKey = `admin-refund-${transaction.id}-${refundedAmount.toFixed(2)}-${refundAmount.toFixed(2)}${failedRefunds > 0 ? `-f${failedRefunds}` : ""}`;
 
 	const refund = await stripe.refunds.create(
 		{

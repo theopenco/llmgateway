@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { dynamicRouteGraphSchema } from "@llmgateway/shared/dynamic-route";
+import {
+	DYNAMIC_ROUTE_MAX_NODES,
+	dynamicRouteGraphSchema,
+} from "@llmgateway/shared/dynamic-route";
 
 import {
 	DynamicRouteEvaluationError,
@@ -28,6 +31,31 @@ function makeContext(
 }
 
 describe("evaluateDynamicRoute", () => {
+	it("follows a path through every node at the node limit", () => {
+		const last = DYNAMIC_ROUTE_MAX_NODES - 1;
+		const graph = dynamicRouteGraphSchema.parse({
+			entry: "n0",
+			nodes: [
+				...Array.from({ length: last }, (_, index) => ({
+					id: `n${index}`,
+					type: "conditional",
+					conditions: [
+						{
+							field: { source: "header", path: "x-test" },
+							op: "exists",
+							next: `n${index + 1}`,
+						},
+					],
+					else: `n${index + 1}`,
+				})),
+				{ id: `n${last}`, type: "end" },
+			],
+		});
+		const result = evaluateDynamicRoute(graph, makeContext());
+		expect(result.status).toBe("end");
+		expect(result.path).toHaveLength(DYNAMIC_ROUTE_MAX_NODES);
+	});
+
 	it("resolves a plain model node", () => {
 		const graph: DynamicRouteGraph = {
 			entry: "m",

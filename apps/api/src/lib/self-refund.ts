@@ -2,6 +2,7 @@ import { z } from "@hono/zod-openapi";
 import { Decimal } from "decimal.js";
 import { HTTPException } from "hono/http-exception";
 
+import { countFailedRefunds } from "@/lib/admin-refund.js";
 import { getStripe } from "@/routes/payments.js";
 import { getPaymentIntentFromInvoicePayments } from "@/stripe.js";
 
@@ -317,6 +318,7 @@ function checkResetPassEligibility(
 
 	const refundedIds = new Set(
 		transactions
+			// Failed refunds count too: the pass clawback of a full refund stays.
 			.filter(
 				(t) =>
 					(t.type === "credit_refund" || t.type === "subscription_refund") &&
@@ -371,10 +373,13 @@ export function computeSelfRefundEligibility({
 	) {
 		return ineligible("unsupported_type");
 	}
+	// A refund that failed in Stripe returned nothing, so it can be retried,
+	// except a Reset Pass refund: its pass clawback is not undone.
 	if (
 		transactions.some(
 			(t) =>
 				(t.type === "credit_refund" || t.type === "subscription_refund") &&
+				(t.status !== "failed" || transaction.type === "dev_plan_reset_pass") &&
 				t.relatedTransactionId === transaction.id,
 		)
 	) {
@@ -485,13 +490,17 @@ export async function executeSelfRefund({
 	}
 
 	// The idempotency key makes double-clicks and races return the same refund
-	// instead of issuing a second one.
+	// instead of issuing a second one. The failure count gives a retry after a
+	// failed refund its own key, so Stripe doesn't replay the failed one.
+	const failedRefunds = await countFailedRefunds(paymentIntentId);
 	const refund = await stripe.refunds.create(
 		{
 			payment_intent: paymentIntentId,
 			reason: "requested_by_customer",
 		},
-		{ idempotencyKey: `self-refund-${transaction.id}` },
+		{
+			idempotencyKey: `self-refund-${transaction.id}${failedRefunds > 0 ? `-f${failedRefunds}` : ""}`,
+		},
 	);
 
 	await logAuditEvent({

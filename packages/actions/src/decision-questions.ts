@@ -215,15 +215,24 @@ export function fromGeminiAnswers(
 	);
 }
 
+function geminiTokenCount(value: unknown): number | null {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+		? value
+		: null;
+}
+
 export function geminiDecisionInputTokens(usage: Record<string, unknown>) {
-	for (const count of [usage.total_input_tokens, usage.total_tokens]) {
-		if (
-			typeof count === "number" &&
-			Number.isSafeInteger(count) &&
-			count >= 0
-		) {
-			return count;
-		}
+	const input = geminiTokenCount(usage.total_input_tokens);
+	if (input !== null) {
+		return input;
 	}
-	return null;
+	const total = geminiTokenCount(usage.total_tokens);
+	if (total === null) {
+		return null;
+	}
+	// The aggregate also holds output and thought tokens.
+	const output =
+		(geminiTokenCount(usage.total_output_tokens) ?? 0) +
+		(geminiTokenCount(usage.total_thought_tokens) ?? 0);
+	return Math.max(total - output, 0);
 }

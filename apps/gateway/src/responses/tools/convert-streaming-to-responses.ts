@@ -9,6 +9,10 @@ import {
 	stripEncryptedReasoningContent,
 	webSearchSourceUrls,
 } from "./convert-chat-to-responses.js";
+import {
+	toResponsesInputTokensDetails,
+	type ResponsesInputTokensDetails,
+} from "./input-tokens-details.js";
 import { toResponsesToolCallItem } from "./tool-registry.js";
 
 import type { ResponsesEchoRequest } from "./convert-chat-to-responses.js";
@@ -32,6 +36,16 @@ interface MessageItemState {
 	contentPartStarted: boolean;
 	reasoningDetails?: Array<Record<string, unknown>>;
 	annotations: Record<string, unknown>[];
+}
+
+interface StreamingToolCall {
+	id: string;
+	callId: string;
+	upstreamId?: string;
+	extraContent?: GoogleExtraContent;
+	name: string;
+	arguments: string;
+	outputIndex: number;
 }
 
 interface StreamingState {
@@ -82,17 +96,10 @@ interface StreamingState {
 	reasoningStarted: boolean;
 	finishReason: string | null;
 	sequenceNumber: number;
-	toolCalls: Map<
-		number,
-		{
-			id: string;
-			callId: string;
-			extraContent?: GoogleExtraContent;
-			name: string;
-			arguments: string;
-			outputIndex: number;
-		}
-	>;
+	// Every tool call of the stream, in the order it was opened.
+	toolCalls: StreamingToolCall[];
+	// The call that currently owns each upstream `index`.
+	toolCallsByIndex: Map<number, StreamingToolCall>;
 	request?: ResponsesEchoRequest;
 	toolRegistry?: ToolRegistry;
 	servedServiceTier?: string;
@@ -103,7 +110,7 @@ interface StreamingState {
 		input_tokens: number;
 		output_tokens: number;
 		total_tokens: number;
-		input_tokens_details?: { cached_tokens: number };
+		input_tokens_details?: ResponsesInputTokensDetails;
 		output_tokens_details?: { reasoning_tokens: number };
 		cost?: number;
 		cost_details?: {
@@ -147,7 +154,8 @@ export function createStreamingState(
 		reasoningStarted: false,
 		finishReason: null,
 		sequenceNumber: 0,
-		toolCalls: new Map(),
+		toolCalls: [],
+		toolCallsByIndex: new Map(),
 		request,
 		toolRegistry,
 		usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
@@ -175,8 +183,8 @@ function buildResponsePayload(
 		input_tokens: state.usage.input_tokens,
 		output_tokens: state.usage.output_tokens,
 		total_tokens: state.usage.total_tokens,
-		input_tokens_details: {
-			cached_tokens: state.usage.input_tokens_details?.cached_tokens ?? 0,
+		input_tokens_details: state.usage.input_tokens_details ?? {
+			cached_tokens: 0,
 		},
 		output_tokens_details: {
 			reasoning_tokens:
@@ -444,20 +452,30 @@ export function processStreamChunk(
 		closeWebSearchCall(state, events);
 
 		for (const tc of delta.tool_calls) {
-			const existing = state.toolCalls.get(tc.index);
-			if (!existing) {
+			const existing = state.toolCallsByIndex.get(tc.index);
+			// Some upstreams reuse an index for another call, announced by a new
+			// id and its function name.
+			const reusesIndex =
+				!!tc.id &&
+				!!tc.function?.name &&
+				!!existing?.upstreamId &&
+				tc.id !== existing.upstreamId;
+			if (!existing || reusesIndex) {
 				const callId = tc.id ?? `call_${shortid(24)}`;
 				const name = tc.function?.name ?? "";
 				const fcId = `fc_${shortid(24)}`;
 				const tcOutputIndex = state.outputItemIndex++;
-				state.toolCalls.set(tc.index, {
+				const call: StreamingToolCall = {
 					id: fcId,
 					callId,
+					upstreamId: tc.id,
 					extraContent: tc.extra_content,
 					name,
 					arguments: tc.function?.arguments ?? "",
 					outputIndex: tcOutputIndex,
-				});
+				};
+				state.toolCalls.push(call);
+				state.toolCallsByIndex.set(tc.index, call);
 				events.push(
 					emitEvent(state, "response.output_item.added", {
 						type: "response.output_item.added",
@@ -472,7 +490,22 @@ export function processStreamChunk(
 						}),
 					}),
 				);
+				// Opening argument text rides on the first chunk; freeform tool input
+				// is emitted whole when the call closes.
+				if (call.arguments && !state.toolRegistry?.customNames.has(name)) {
+					events.push(
+						emitEvent(state, "response.function_call_arguments.delta", {
+							type: "response.function_call_arguments.delta",
+							item_id: fcId,
+							output_index: tcOutputIndex,
+							delta: call.arguments,
+						}),
+					);
+				}
 			} else {
+				if (tc.id && !existing.upstreamId) {
+					existing.upstreamId = tc.id;
+				}
 				if (tc.extra_content) {
 					existing.extraContent = tc.extra_content;
 				}
@@ -624,7 +657,7 @@ export function processStreamChunk(
 				state.webSearchUrls.push(url);
 			}
 		}
-		if (!current && state.toolCalls.size === 0) {
+		if (!current && state.toolCalls.length === 0) {
 			openWebSearchCall(state, events);
 		}
 		if (!current) {
@@ -847,7 +880,7 @@ export function buildFinalOutputItems(
 		});
 	}
 
-	for (const tc of state.toolCalls.values()) {
+	for (const tc of state.toolCalls) {
 		indexed.push({
 			index: tc.outputIndex,
 			item: toResponsesToolCallItem(state.toolRegistry, {
@@ -993,7 +1026,7 @@ export function createCompletionEvents(
 	}
 
 	// Emit output_item.done for each tool call
-	for (const tc of state.toolCalls.values()) {
+	for (const tc of state.toolCalls) {
 		const item = toResponsesToolCallItem(state.toolRegistry, {
 			id: tc.id,
 			callId: tc.callId,
@@ -1143,10 +1176,8 @@ function applyChunkUsage(state: StreamingState, rawUsage: unknown): void {
 		(usage.total_tokens as number) ?? state.usage.total_tokens;
 	const ptd = usage.prompt_tokens_details as
 		Record<string, unknown> | undefined;
-	if (ptd?.cached_tokens !== undefined) {
-		state.usage.input_tokens_details = {
-			cached_tokens: ptd.cached_tokens as number,
-		};
+	if (ptd !== undefined) {
+		state.usage.input_tokens_details = toResponsesInputTokensDetails(ptd);
 	}
 	const ctd = usage.completion_tokens_details as
 		Record<string, unknown> | undefined;

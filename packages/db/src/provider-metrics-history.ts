@@ -16,6 +16,7 @@ import {
 } from "@llmgateway/shared/routing-config";
 
 import { cdb } from "./cdb.js";
+import { countMappingHistoryOnce } from "./mapping-history-layout.js";
 import { metricsKey, type ProviderMetrics } from "./provider-metrics.js";
 import { modelProviderMappingHistory } from "./schema.js";
 import {
@@ -247,6 +248,7 @@ export async function getProviderMetricsFromHistory(
 						gte(modelProviderMappingHistory.minuteTimestamp, windowStart),
 						eq(modelProviderMappingHistory.usedMode, "credits"),
 						inArray(modelProviderMappingHistory.modelId, modelIds),
+						countMappingHistoryOnce(modelProviderMappingHistory, ts),
 					),
 				)
 				.groupBy(

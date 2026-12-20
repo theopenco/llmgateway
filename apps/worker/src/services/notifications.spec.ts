@@ -454,17 +454,17 @@ describe("usage notifications", () => {
 			}),
 		).toMatchObject({ email: false, emailSentAt: null });
 	});
-	it("strips regional traffic and cache hits from provider issue counts", () => {
+	it("strips cache hits from provider issue counts", () => {
 		const row = {
 			mappingId: "root",
 			modelId: "m",
 			providerId: "p",
 			region: null,
-			logsCount: 100,
+			logsCount: 50,
 			cachedCount: 20,
 			clientErrorsCount: 0,
 			gatewayErrorsCount: 0,
-			upstreamErrorsCount: 40,
+			upstreamErrorsCount: 0,
 			retriedGatewayErrorsCount: 0,
 			retriedUpstreamErrorsCount: 0,
 		};

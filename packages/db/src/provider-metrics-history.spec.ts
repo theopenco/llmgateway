@@ -7,7 +7,12 @@ import { DEFAULT_ROUTING_HISTORY } from "@llmgateway/shared/routing-config";
 import { db } from "./db.js";
 import { getProviderMetricsFromHistory } from "./provider-metrics-history.js";
 import { metricsKey } from "./provider-metrics.js";
-import { modelProviderMappingHistory } from "./schema.js";
+import {
+	model,
+	modelProviderMapping,
+	modelProviderMappingHistory,
+	provider,
+} from "./schema.js";
 
 let modelId: string | undefined;
 
@@ -130,6 +135,59 @@ describe("getProviderMetricsFromHistory", () => {
 		});
 		// No priority traffic yet, so priority requests use the standard tier.
 		expect(priority.get(key)).toEqual(standard);
+	});
+	it("counts legacy regional traffic once", async () => {
+		const testModelId = `routing-regional-${crypto.randomUUID()}`;
+		modelId = testModelId;
+		const providerId = `routing-regional-provider-${crypto.randomUUID()}`;
+		const regionalId = `${testModelId}-eu`;
+		const minuteTimestamp = new Date(Math.floor(Date.now() / 60_000) * 60_000);
+		await db
+			.insert(provider)
+			.values({ id: providerId, name: providerId, description: "test" });
+		await db.insert(model).values({ id: testModelId, family: "test" });
+		await db.insert(modelProviderMapping).values({
+			id: regionalId,
+			modelId: testModelId,
+			providerId,
+			externalId: testModelId,
+			region: "eu",
+		});
+		try {
+			// Legacy layout (no cutover): the root also holds the regional traffic.
+			const row = { modelId: testModelId, providerId, minuteTimestamp };
+			await db.insert(modelProviderMappingHistory).values([
+				{
+					...row,
+					modelProviderMappingId: `${testModelId}-root`,
+					usedMode: "credits",
+					logsCount: 100,
+					errorsCount: 40,
+					upstreamErrorsCount: 40,
+				},
+				{
+					...row,
+					modelProviderMappingId: regionalId,
+					usedMode: "credits",
+					logsCount: 60,
+					errorsCount: 40,
+					upstreamErrorsCount: 40,
+				},
+			]);
+
+			const metrics = await getProviderMetricsFromHistory(
+				[{ modelId: testModelId, providerId }],
+				DEFAULT_ROUTING_HISTORY,
+			);
+
+			expect(metrics.get(metricsKey(testModelId, providerId))).toMatchObject({
+				uptime: 60,
+				totalRequests: 100,
+			});
+		} finally {
+			await db.delete(model).where(eq(model.id, testModelId));
+			await db.delete(provider).where(eq(provider.id, providerId));
+		}
 	});
 	it("keeps routing metrics identical when idle buckets are absent", async () => {
 		modelId = `sparse-routing-${crypto.randomUUID()}`;

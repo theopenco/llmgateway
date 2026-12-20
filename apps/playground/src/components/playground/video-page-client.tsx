@@ -205,6 +205,10 @@ export default function VideoPageClient({
 	}, []);
 	const promptRef = useRef<HTMLTextAreaElement>(null);
 	const [activeItems, setActiveItems] = useState<VideoGalleryItem[]>([]);
+	const [savedPlayback, setSavedPlayback] = useState<{
+		id: string;
+		key: string;
+	}>();
 	const videoIdFromUrl = searchParams.get("id");
 	const [selectedItemId, setSelectedItemId] = useState<string | null>(
 		videoIdFromUrl,
@@ -302,16 +306,19 @@ export default function VideoPageClient({
 		];
 	}, [activeItems, dbIdByLocalId, historyData, config.apiUrl]);
 
-	const displayItems = useMemo<VideoGalleryItem[]>(() => {
+	const displayItems = useMemo(() => {
 		if (activeItems.length > 0) {
 			return activeItems;
 		}
 		if (selectedItemId) {
 			const item = galleryItems.find((i) => i.id === selectedItemId);
+			if (item && savedPlayback?.id === item.id) {
+				return [{ ...item, playbackKey: savedPlayback.key }];
+			}
 			return item ? [item] : [];
 		}
 		return [];
-	}, [activeItems, selectedItemId, galleryItems]);
+	}, [activeItems, selectedItemId, galleryItems, savedPlayback]);
 
 	const canUseFrameInputs = useMemo(
 		() =>
@@ -1066,6 +1073,7 @@ export default function VideoPageClient({
 						setDbIdByLocalId((prev) =>
 							new Map(prev).set(itemId, saved.item.id),
 						);
+						setSavedPlayback({ id: saved.item.id, key: itemId });
 						setSelectedItemId(saved.item.id);
 						const params = new URLSearchParams(window.location.search);
 						params.set("id", saved.item.id);

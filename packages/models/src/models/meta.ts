@@ -472,6 +472,35 @@ export const metaModels = [
 		],
 	},
 	{
+		id: "muse-glimmer-1.5",
+		name: "Muse Glimmer 1.5",
+		description:
+			"Meta Superintelligence Labs' 30B dense open-weight multimodal model for agentic coding and tool use, with vision and a 1M token context.",
+		family: "meta",
+		openWeights: true,
+		releasedAt: new Date("2026-12-18"),
+		providers: [
+			{
+				providerId: "deepinfra",
+				externalId: "meta-models/Muse-Glimmer-1.5-30B",
+				inputPrice: "0.3e-6",
+				cachedInputPrice: "0.04e-6",
+				outputPrice: "1.2e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 1000000,
+				maxTemperature: 1,
+				streaming: true,
+				reasoning: true,
+				reasoningEfforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
+				vision: true,
+				tools: true,
+				jsonOutput: true,
+				jsonOutputSchema: true,
+			},
+		],
+	},
+	{
 		id: "muse-glimmer-30b",
 		name: "Muse Glimmer 30B",
 		description:

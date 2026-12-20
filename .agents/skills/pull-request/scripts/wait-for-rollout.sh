@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Wait until a merged commit runs in the cluster kubectl points at.
-# Live: every deployment of our ghcr.io/theopenco/llmgateway-* images is ready
-# on one image tag whose commit contains <merge-sha>. A later image bump often
-# ships the commit first; deployments of third-party images are skipped.
+# Live: every deployment of our ghcr.io/theopenco/llmgateway-*:v0.0.0-<sha>
+# images is ready on one tag whose commit contains <merge-sha>. A later image
+# bump often ships the commit first. Third-party images and our images with
+# other tags (versioned outside this repo, e.g. moderation) are skipped.
 # Extra arguments go to kubectl (e.g. --context <ctx> -n <namespace>).
 # Exit 0: live. 1: timed out. 2: usage. 4: kubectl failing or no deployments.
 
@@ -51,6 +52,7 @@ deployments() {
 
 failures=0
 last=""
+last_skipped=""
 deadline=$(($(date +%s) + timeout_min * 60))
 while [ "$(date +%s)" -lt "$deadline" ]; do
 	if ! all=$(deployments "$@" 2>"$err_file"); then
@@ -63,9 +65,17 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 		continue
 	fi
 	failures=0
-	rows=$(printf '%s\n' "$all" | awk '$2 ~ /^ghcr\.io\/theopenco\/llmgateway-/')
-	if [ -z "$rows" ]; then
-		log "no deployments of ghcr.io/theopenco/llmgateway-* images in this context and namespace"
+	ours=$(printf '%s\n' "$all" | awk '$2 ~ /^ghcr\.io\/theopenco\/llmgateway-/')
+	# Only v0.0.0-<sha> tags are built from this repo; others (moderation)
+		# are versioned independently and never run the merge commit.
+		rows=$(printf '%s\n' "$ours" | awk '$2 ~ /:v0\.0\.0-[0-9a-f]+$/')
+		skipped=$(printf '%s\n' "$ours" | awk 'NF && $2 !~ /:v0\.0\.0-[0-9a-f]+$/ {printf "%s%s", sep, $1; sep = " "}')
+		if [ -n "$skipped" ] && [ "$skipped" != "$last_skipped" ]; then
+		log "skipped, versioned outside this repo: $skipped"
+		fi
+		last_skipped="$skipped"
+		if [ -z "$rows" ]; then
+		log "no deployments of ghcr.io/theopenco/llmgateway-*:v0.0.0-<sha> images in this context and namespace"
 		exit 4
 	else
 		tags=$(printf '%s\n' "$rows" | awk '{sub(/.*:v0\.0\.0-/, "", $2); print $2}' | sort -u)

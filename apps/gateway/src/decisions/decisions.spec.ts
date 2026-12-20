@@ -358,15 +358,19 @@ describe("decisions", () => {
 			label: "10",
 			probability: 0.5,
 		});
+		// Output and thought tokens are counted; only input is billed.
 		expect(json.usage).toMatchObject({
 			input_tokens: 1234,
-			output_tokens: 0,
-			total_tokens: 1234,
+			output_tokens: 42,
+			total_tokens: 1276,
 			cost: 0.0001234,
 		});
 		const [log] = await waitForLogs(1);
 		expect(log.promptTokens).toBe("1234");
-		expect(log.completionTokens).toBe("0");
+		expect(log.completionTokens).toBe("42");
+		expect(log.reasoningTokens).toBe("30");
+		expect(log.totalTokens).toBe("1276");
+		expect(Number(log.outputCost)).toBe(0);
 		expect(log.estimatedCost).toBe(false);
 		expect(Number(log.cost)).toBe(json.usage.cost);
 		expect(JSON.stringify(log.messages)).not.toContain("base64");

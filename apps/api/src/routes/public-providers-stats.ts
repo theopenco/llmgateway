@@ -13,7 +13,7 @@ import {
 	db,
 	effectiveTtftTotals,
 	eq,
-	excludeRegionalMappingRows,
+	countMappingHistoryOnce,
 	gt,
 	gte,
 	sql,
@@ -136,8 +136,7 @@ async function loadProviderStats(window: string) {
 		})
 		.from(mph)
 		.innerJoin(tables.provider, eq(mph.providerId, tables.provider.id))
-		// Grouped per provider, so the regional rows have to be dropped: the
-		// region-less root row of a mapping already includes their traffic.
+		// Grouped per provider, so each request must be counted once.
 		// Platform-credential traffic only; BYOK failures reflect the customer's
 		// key, not the provider.
 		// `logs_count > 0` changes no sum: it is what lets the planner use the
@@ -147,7 +146,7 @@ async function loadProviderStats(window: string) {
 				gte(mphTs, startDate),
 				gt(mph.logsCount, 0),
 				eq(mph.usedMode, "credits"),
-				excludeRegionalMappingRows(mph),
+				countMappingHistoryOnce(mph, mphTs),
 			),
 		)
 		.groupBy(mph.providerId);

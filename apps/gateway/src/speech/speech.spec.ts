@@ -777,7 +777,7 @@ describe("speech", () => {
 		expect(log?.finishReason).toBe("stop");
 		// eleven-multilingual-v2 bills $110 / 1M input characters.
 		expect(Number(log?.inputCost)).toBeCloseTo(input.length * 110e-6, 12);
-		expect(getLastElevenLabsVoiceId()).toBe("EXAVITQu4vr4xnSDxMaL");
+		expect(getLastElevenLabsVoiceId()).toBe("OZ0L6eISlOejga3XjDFt");
 	});
 
 	test("/v1/audio/speech forwards a raw ElevenLabs voice library id", async () => {

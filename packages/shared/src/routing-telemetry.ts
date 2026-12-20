@@ -42,6 +42,7 @@ export const ROUTING_EXCLUSION_REASON_MESSAGES = {
 	max_tokens: "max_tokens exceeds provider limit",
 	context_size: "context_size too small",
 	// Request-shape constraints that are not per-mapping capabilities.
+	max_price: "token price unknown, variable or above max_price",
 	service_tier: "service tier not supported by this mapping",
 	anthropic_safeguards: "Anthropic server-side safeguards not supported",
 	service_tier_key: "no service-tier-eligible credential for this provider",
@@ -119,6 +120,7 @@ export const ROUTING_EXCLUSION_REASON_LABELS: Record<
 	assistant_prefill: "Assistant prefill",
 	max_tokens: "max_tokens",
 	context_size: "Context size",
+	max_price: "Price ceiling",
 	service_tier: "Service tier",
 	anthropic_safeguards: "Anthropic safeguards",
 	service_tier_key: "Service-tier key",

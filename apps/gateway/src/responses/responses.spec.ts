@@ -2772,3 +2772,195 @@ describe("Gemini signature deltas in Responses streams", () => {
 		});
 	});
 });
+
+describe("streaming tool calls with a reused index", () => {
+	it("keeps the second call as its own function_call item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const send = (toolCall: object) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			);
+
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '{"city":"Rome"}' },
+		});
+		send({
+			id: "call_second",
+			function: { name: "get_weather", arguments: "" },
+		});
+		send({ function: { arguments: '{"city":"Oslo"}' } });
+
+		expect(buildFinalOutputItems(state)).toMatchObject([
+			{ call_id: "call_first", arguments: '{"city":"Rome"}' },
+			{ call_id: "call_second", arguments: '{"city":"Oslo"}' },
+		]);
+	});
+
+	it("keeps a repeated id, or a changed id without a name, on the current call", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const send = (toolCall: object) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			);
+
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '{"city":' },
+		});
+		send({
+			id: "call_first",
+			function: { name: "get_weather", arguments: '"Rome"' },
+		});
+		send({ id: "call_other", function: { arguments: "}" } });
+
+		expect(buildFinalOutputItems(state)).toMatchObject([
+			{ call_id: "call_first", arguments: '{"city":"Rome"}' },
+		]);
+		expect(buildFinalOutputItems(state)).toHaveLength(1);
+	});
+});
+
+describe("streaming tool call argument deltas", () => {
+	it("emits the opening argument text of a new call as a delta", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			{
+				id: "call_first",
+				function: { name: "get_weather", arguments: '{"city":' },
+			},
+			{ function: { arguments: '"Rome"}' } },
+			{
+				id: "call_second",
+				function: { name: "get_weather", arguments: '{"city":' },
+			},
+			{ function: { arguments: '"Oslo"}' } },
+		].flatMap((toolCall) =>
+			processStreamChunk(
+				{ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] },
+				state,
+			),
+		);
+
+		const argsByItem = new Map<string, string>();
+		for (const event of events) {
+			if (event.event !== "response.function_call_arguments.delta") {
+				continue;
+			}
+			const payload = JSON.parse(event.data) as {
+				item_id: string;
+				delta: string;
+			};
+			argsByItem.set(
+				payload.item_id,
+				(argsByItem.get(payload.item_id) ?? "") + payload.delta,
+			);
+		}
+
+		expect([...argsByItem.values()]).toEqual([
+			'{"city":"Rome"}',
+			'{"city":"Oslo"}',
+		]);
+	});
+});
+
+describe("Responses usage carries the prompt's cache writes and audio", () => {
+	const promptTokensDetails = {
+		cached_tokens: 2000,
+		cache_write_tokens: 6000,
+		cache_creation_tokens: 6000,
+		cache_creation: {
+			ephemeral_5m_input_tokens: 4000,
+			ephemeral_1h_input_tokens: 2000,
+		},
+		audio_tokens: 1500,
+	};
+	const expected = {
+		cached_tokens: 2000,
+		cache_write_tokens: 6000,
+		cache_creation: {
+			ephemeral_5m_input_tokens: 4000,
+			ephemeral_1h_input_tokens: 2000,
+		},
+		audio_tokens: 1500,
+	};
+
+	it("passes them through on a non-streaming reply", () => {
+		const result = convertChatResponseToResponses(
+			{
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: "Hi" },
+						finish_reason: "stop",
+					},
+				],
+				usage: {
+					prompt_tokens: 10000,
+					completion_tokens: 100,
+					total_tokens: 10100,
+					prompt_tokens_details: promptTokensDetails,
+				},
+			},
+			"anthropic/claude-sonnet-4-5",
+		);
+
+		expect(result.usage!.input_tokens_details).toEqual(expected);
+	});
+
+	it("passes them through on the completed event of a stream", () => {
+		const state = createStreamingState(
+			"claude-sonnet-4-5",
+			"resp_usage_details",
+		);
+		processStreamChunk({ choices: [{ delta: { content: "Hi" } }] }, state);
+		processStreamChunk(
+			{
+				choices: [{ delta: {}, finish_reason: "stop" }],
+				usage: {
+					prompt_tokens: 10000,
+					completion_tokens: 100,
+					total_tokens: 10100,
+					prompt_tokens_details: promptTokensDetails,
+				},
+			},
+			state,
+		);
+		const completed = createCompletionEvents(state).find(
+			(e) => e.event === "response.completed",
+		)!;
+
+		expect(
+			JSON.parse(completed.data).response.usage.input_tokens_details,
+		).toEqual(expected);
+	});
+
+	it("leaves out what the chat usage did not report", () => {
+		const result = convertChatResponseToResponses(
+			{
+				choices: [
+					{
+						index: 0,
+						message: { role: "assistant", content: "Hi" },
+						finish_reason: "stop",
+					},
+				],
+				usage: {
+					prompt_tokens: 10,
+					completion_tokens: 5,
+					total_tokens: 15,
+					prompt_tokens_details: {
+						cached_tokens: 0,
+						cache_write_tokens: 0,
+						audio_tokens: 0,
+					},
+				},
+			},
+			"openai/gpt-4o-mini",
+		);
+
+		expect(result.usage!.input_tokens_details).toEqual({ cached_tokens: 0 });
+	});
+});
