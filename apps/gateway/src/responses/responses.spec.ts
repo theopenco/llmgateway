@@ -2964,3 +2964,67 @@ describe("Responses usage carries the prompt's cache writes and audio", () => {
 		expect(result.usage!.input_tokens_details).toEqual({ cached_tokens: 0 });
 	});
 });
+
+describe("model refusals in Responses output", () => {
+	it("returns a non-streaming refusal as a refusal content part", () => {
+		const result = convertChatResponseToResponses(
+			{
+				id: "chatcmpl-1",
+				choices: [
+					{
+						index: 0,
+						message: {
+							role: "assistant",
+							content: null,
+							refusal: "I can't help with that.",
+						},
+						finish_reason: "stop",
+					},
+				],
+			},
+			"openai/gpt-4o-mini",
+		);
+
+		expect(result.status).toBe("completed");
+		expect(result.output).toHaveLength(1);
+		const item = result.output[0] as any;
+		expect(item.type).toBe("message");
+		expect(item.content).toEqual([
+			{ type: "refusal", refusal: "I can't help with that." },
+		]);
+	});
+
+	it("streams a refusal delta as refusal events and a refusal output item", () => {
+		const state = createStreamingState("gpt-4o-mini");
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "I can't " } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: { refusal: "help." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const deltas = parsed.filter((e) => e.type === "response.refusal.delta");
+		expect(deltas.map((e) => e.delta).join("")).toBe("I can't help.");
+		expect(parsed.some((e) => e.type === "response.output_text.delta")).toBe(
+			false,
+		);
+		const done = parsed.find((e) => e.type === "response.refusal.done");
+		expect(done.refusal).toBe("I can't help.");
+
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output).toHaveLength(1);
+		expect(completed.response.output[0].content).toEqual([
+			{ type: "refusal", refusal: "I can't help." },
+		]);
+	});
+});
