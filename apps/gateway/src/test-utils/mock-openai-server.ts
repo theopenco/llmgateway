@@ -2320,6 +2320,31 @@ mockOpenAIServer.post("/v1/rerank", async (c) => {
 	});
 });
 
+// Bedrock rerank (InvokeModel): only query, documents and top_n; any other
+// key is a 400, and the response carries no usage.
+mockOpenAIServer.post("/model/:model/invoke", async (c) => {
+	const body = await c.req.json();
+	const extraneous = Object.keys(body).find(
+		(key) => !["query", "documents", "top_n"].includes(key),
+	);
+	if (extraneous) {
+		c.status(400);
+		return c.json({
+			message: `Malformed input request: #: extraneous key [${extraneous}] is not permitted`,
+		});
+	}
+	const documents: string[] = Array.isArray(body.documents)
+		? body.documents
+		: [];
+	const results = documents
+		.map((_, index) => {
+			const penalty = index * 0.1;
+			return { index, relevance_score: 1 - penalty };
+		})
+		.slice(0, typeof body.top_n === "number" ? body.top_n : undefined);
+	return c.json({ results });
+});
+
 const embeddingPaths = ["/v1/embeddings", "/openai/v1/embeddings"];
 mockOpenAIServer.on("POST", embeddingPaths, async (c) => {
 	const body = await c.req.json();
