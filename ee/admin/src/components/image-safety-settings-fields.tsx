@@ -25,7 +25,7 @@ export interface ImageSafetySettings {
 export const DEFAULT_IMAGE_SAFETY: ImageSafetySettings = {
 	enabled: false,
 	enforce: false,
-	sendImages: false,
+	sendImages: true,
 	sendVideos: false,
 	timeoutMs: 1500,
 	failMode: "open",
@@ -63,12 +63,11 @@ export function ImageSafetySettingsFields({
 		<fieldset className="flex flex-col gap-4 rounded-md border p-4">
 			<legend className="px-1 text-sm font-medium">Image safety</legend>
 			<p className="text-xs text-muted-foreground">
-				Images are screened by the internal moderation service before any other
-				classifier or the provider sees them: as hashes computed in the gateway,
-				or as bytes the service hashes itself. Videos are screened only when
-				their bytes are sent. Which hash lists and classifiers it consults is
-				configured in the service. Needs <code>LLM_MODERATION_URL</code> on the
-				gateway; off otherwise.
+				Images are hashed in the gateway and screened by the internal moderation
+				service before any other classifier or the provider sees them. Videos
+				are screened only when their bytes are sent. Which hash lists and
+				classifiers it consults is configured in the service. Needs{" "}
+				<code>LLM_MODERATION_URL</code> on the gateway; off otherwise.
 			</p>
 
 			{eu && (
@@ -106,7 +105,7 @@ export function ImageSafetySettingsFields({
 				disabled={off}
 				onChange={(sendImages) => set({ sendImages })}
 				label="Send image bytes"
-				description="The service hashes the bytes itself, and classifiers need them. Off sends only hashes computed in the gateway, which is all hash lists need."
+				description="Classifiers need the image; hash lists need only the PDQ, MD5 and SHA-256 hashes, which are always sent."
 			/>
 
 			<SwitchRow

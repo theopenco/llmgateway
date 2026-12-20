@@ -73,8 +73,6 @@ function settings(
 			...DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety,
 			enabled: true,
 			enforce: true,
-			// Off by default; most tests cover the byte path.
-			sendImages: true,
 			...imageSafety,
 		},
 	};
@@ -305,15 +303,15 @@ describe("startImageSafetyScan", () => {
 		expect(request.images[0]).not.toHaveProperty("data");
 	});
 
-	test("sends image bytes only when on, and leaves PDQ to the service", async () => {
-		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendImages).toBe(false);
+	test("sends image bytes with their hashes by default", async () => {
+		expect(DEFAULT_CONTENT_FILTER_SETTINGS.imageSafety.sendImages).toBe(true);
 		const calls = mockService(() => verdict("allow", { verdict: "clear" }));
-		await start(settings({ sendImages: true }))!.outcome;
+		await start(settings())!.outcome;
 		const [request] = calls as [{ images: Record<string, unknown>[] }];
 		expect(request.images[0]).toMatchObject({
 			data: IMAGE_BYTES.toString("base64"),
-			pdq: null,
 			sha256: createHash("sha256").update(IMAGE_BYTES).digest("hex"),
+			md5: createHash("md5").update(IMAGE_BYTES).digest("hex"),
 		});
 	});
 

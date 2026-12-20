@@ -189,10 +189,7 @@ async function hashImage(
 	if (send) {
 		sendBudget.remaining -= loaded.bytes.length;
 	}
-	// Sent bytes are hashed by the service; decode here only for hash-only.
-	const pdq = send
-		? null
-		: await computeImagePdq(loaded.bytes).catch(() => null);
+	const pdq = await computeImagePdq(loaded.bytes).catch(() => null);
 	signal.throwIfAborted();
 	return {
 		index: image.index,
