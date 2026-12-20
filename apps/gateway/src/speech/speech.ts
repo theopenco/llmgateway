@@ -751,8 +751,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 	}
 
 	// Prompt-driven models take no preset voice: the voice is described in
-	// `instructions`, which becomes part of the upstream prompt.
-	if (mapping.speechTextPrompt && request.voice !== undefined) {
+	// `instructions`, which becomes part of the upstream prompt. An empty
+	// `voice` counts as omitted.
+	if (mapping.speechTextPrompt && request.voice) {
 		return c.json(
 			{
 				error: {

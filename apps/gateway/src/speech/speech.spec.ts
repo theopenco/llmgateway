@@ -1149,6 +1149,22 @@ describe("speech", () => {
 			param: "voice",
 			code: "unsupported_voice",
 		});
+
+		// Clients without a voice picker may send an empty voice.
+		const empty = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-qwen-next-voice",
+			},
+			body: JSON.stringify({
+				model: "qwen-audio-3.1-tts-next",
+				input: "Hello",
+				voice: "",
+			}),
+		});
+		expect(empty.status).toBe(200);
+		expect(getLastDashScopeSpeechInput()).not.toHaveProperty("voice");
 	});
 
 	test("preserves a speech HTTP 400 when the error body breaks", async () => {
