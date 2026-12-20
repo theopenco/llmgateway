@@ -128,7 +128,10 @@ async function org(id = ORG_ID) {
 
 async function refundRows() {
 	return await db.query.transaction.findMany({
-		where: { organizationId: { eq: ORG_ID }, type: { eq: "credit_refund" } },
+		where: {
+			organizationId: { eq: ORG_ID },
+			type: { in: ["credit_refund", "subscription_refund"] },
+		},
 	});
 }
 
@@ -331,6 +334,7 @@ describe("credit top-up refund status", () => {
 
 			const [refund] = await refundRows();
 			expect(refund?.stripeRefundId).toBe("re_plan_ok");
+			expect(refund?.type).toBe("subscription_refund");
 			expect(stripeMock.subscriptions.cancel).not.toHaveBeenCalled();
 		});
 
@@ -388,7 +392,7 @@ describe("credit top-up refund status", () => {
 			.returning();
 		await db.insert(tables.transaction).values({
 			organizationId: ORG_ID,
-			type: "credit_refund",
+			type: "subscription_refund",
 			amount: "79",
 			creditAmount: "0",
 			currency: "USD",
