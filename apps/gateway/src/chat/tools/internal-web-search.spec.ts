@@ -343,6 +343,7 @@ describe("runInternalWebSearch", () => {
 		const [url, init] = fetchMock.mock.calls[0];
 		expect(url).toBe("https://api.perplexity.ai/search");
 		expect(init.headers.authorization).toBe("Bearer pk");
+		expect(init.headers["X-Pplx-Integration"]).toBe("llmgateway");
 		expect(JSON.parse(init.body)).toEqual({
 			query: ["q", "r"],
 			max_results: 3,

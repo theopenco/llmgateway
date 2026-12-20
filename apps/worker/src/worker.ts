@@ -48,6 +48,7 @@ import {
 	ne,
 	or,
 	organization,
+	organizationNotOnLegalHold,
 	resolveVerifiedOrgRecipient,
 	sql,
 	tables,
@@ -86,6 +87,7 @@ import {
 	runBatchLoopIteration,
 } from "./services/batches.js";
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
+import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
@@ -107,6 +109,11 @@ import {
 	runSourceModelStatsBackfillStep,
 	runTenantStatsByokSplitBackfillStep,
 } from "./services/hourly-stats-backfill.js";
+import { scheduleInferencePilot } from "./services/inference-pilot.js";
+import {
+	excludeLegalHoldOrganizations,
+	getLegalHoldOrganizationIds,
+} from "./services/legal-hold.js";
 import {
 	isNonBillableLog,
 	logProcessEvent,
@@ -120,6 +127,7 @@ import {
 	PROJECT_STATS_REFRESH_INTERVAL_SECONDS,
 	refreshProjectHourlyStats,
 } from "./services/project-stats-aggregator.js";
+import { checkProviderCostAlerts } from "./services/provider-cost-alerts.js";
 import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
@@ -574,6 +582,9 @@ export async function processAutoTopUp(): Promise<void> {
 			.where(
 				and(
 					eq(organization.autoTopUpEnabled, true),
+					// Deleted and inactive orgs keep their settings but must never be
+					// charged.
+					eq(organization.status, "active"),
 					// An organization flagged as high risk cannot buy credits manually, so
 					// it must not keep charging a card automatically either.
 					eq(organization.riskFlagged, false),
@@ -825,6 +836,7 @@ export async function processAutoTopUp(): Promise<void> {
 					!freshOrg ||
 					!freshOrg.autoTopUpEnabled ||
 					freshOrg.riskFlagged ||
+					freshOrg.status !== "active" ||
 					(freshOrg.kind === "devpass" && !freshOrg.devPlanPaygEnabled) ||
 					Number(freshOrg.credits || 0) >=
 						Number(freshOrg.autoTopUpThreshold ?? 10)
@@ -1026,6 +1038,22 @@ export async function processAutoTopUp(): Promise<void> {
 	}
 }
 
+// Held organizations' expired rows stay pending at the old end of
+// log_data_retention_pending_idx. Every pending row older than this cursor
+// belongs to one of `held`, so batches start from it instead of rescanning
+// them. Reset whenever the held set changes and hourly, so a row SKIP LOCKED
+// passed over is retried within the hour.
+let logRetentionCursor: {
+	held: string;
+	createdAt: string;
+	since: number;
+} | null = null;
+const LOG_RETENTION_CURSOR_MAX_AGE_MS = 60 * 60 * 1000;
+
+export function resetLogRetentionCursor(): void {
+	logRetentionCursor = null;
+}
+
 export async function cleanupExpiredLogData(): Promise<void> {
 	// Check if data retention cleanup is enabled
 	if (process.env.ENABLE_DATA_RETENTION_CLEANUP !== "true") {
@@ -1045,13 +1073,25 @@ export async function cleanupExpiredLogData(): Promise<void> {
 
 		const CLEANUP_BATCH_SIZE = 10000;
 		const cutoffDate = getLogRetentionCutoff();
+		const heldOrganizationIds = await getLegalHoldOrganizationIds();
+		const held = [...heldOrganizationIds].sort().join(",");
+		const cursorAgeMs = logRetentionCursor
+			? Date.now() - logRetentionCursor.since
+			: 0;
+		if (
+			!held ||
+			logRetentionCursor?.held !== held ||
+			cursorAgeMs > LOG_RETENTION_CURSOR_MAX_AGE_MS
+		) {
+			logRetentionCursor = null;
+		}
 
 		let totalCleaned = 0;
 
 		// Process all organizations in batches (no plan distinction)
 		let hasMoreRecords = true;
 		while (hasMoreRecords && !isStopRequested()) {
-			const batchResult = await db.transaction(async (tx) => {
+			const batch = await db.transaction(async (tx) => {
 				// Hint the planner to prefer index scans for this transaction.
 				// Without this, PostgreSQL's default random_page_cost=4 causes it to
 				// choose a sequential scan over the partial index, even though the index
@@ -1064,15 +1104,31 @@ export async function cleanupExpiredLogData(): Promise<void> {
 				// (parameterized values like $20 prevent PostgreSQL from using partial indexes)
 				// ORDER BY created_at forces the partial index. Without it the planner
 				// assumes the two predicates are independent, expects many matches, and
-				// picks a seq scan that "stops early" — but pending rows are all recent,
-				// so it reads the whole heap and finds almost nothing.
+				// picks a seq scan that "stops early" — but pending rows are all recent
+				// (apart from held ones, which the cursor skips), so it reads the whole
+				// heap and finds almost nothing.
+				const cursor = logRetentionCursor?.createdAt;
 				const recordsToClean = await tx
-					.select({ id: log.id })
+					.select({
+						id: log.id,
+						// Text keeps microseconds; a JS Date would truncate them.
+						createdAt: sql<string>`${log.createdAt}::text`,
+					})
 					.from(log)
 					.where(
 						and(
 							lt(log.createdAt, cutoffDate),
+							cursor
+								? sql`${log.createdAt} >= ${cursor}::timestamp`
+								: undefined,
 							sql`${log.dataRetentionCleanedUp} = false`,
+							excludeLegalHoldOrganizations(
+								log.organizationId,
+								heldOrganizationIds,
+							),
+							// Skips holds placed after the snapshot, so their rows cannot
+							// fill every batch and keep the loop from progressing.
+							organizationNotOnLegalHold(log.organizationId),
 						),
 					)
 					.orderBy(log.createdAt)
@@ -1080,7 +1136,7 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					.for("update", { skipLocked: true });
 
 				if (recordsToClean.length === 0) {
-					return 0;
+					return { count: 0, last: undefined };
 				}
 
 				const idsToClean = recordsToClean.map((r) => r.id);
@@ -1113,10 +1169,27 @@ export async function cleanupExpiredLogData(): Promise<void> {
 					// as a distinct query, so one logical operation shows up as
 					// thousands of individual queries. The array form keeps the
 					// query text constant.
-					.where(sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`);
+					.where(
+						and(
+							sql`${log.id} = ANY(${sql.param(idsToClean)}::text[])`,
+							// A hold placed after the snapshot above still applies.
+							organizationNotOnLegalHold(log.organizationId),
+						),
+					);
 
-				return recordsToClean.length;
+				return {
+					count: recordsToClean.length,
+					last: recordsToClean[recordsToClean.length - 1].createdAt,
+				};
 			});
+			const batchResult = batch.count;
+			if (held && batch.last) {
+				logRetentionCursor = {
+					held,
+					createdAt: batch.last,
+					since: logRetentionCursor?.since ?? Date.now(),
+				};
+			}
 
 			totalCleaned += batchResult;
 
@@ -1301,10 +1374,7 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 	// this is what tells the caller which rows the failing batch covered.
 	const selectedLogs: CreditBatchResult["selectedLogs"] = [];
 	const deductedOrgIds: string[] = [];
-	// Every org whose row was debited this batch (plan pools or regular
-	// credits). Their tagged cache entries are evicted after commit so the
-	// gateway's credit gates see the new balance immediately.
-	const settledOrgIds: string[] = [];
+	const changedOrgIds = new Set<string>();
 	// Provider keys (BYOK or managed) whose accumulated usage crossed their
 	// spend limit this batch — deactivated after the transaction commits.
 	let overLimitProviderKeyIds: string[] = [];
@@ -1799,7 +1869,7 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 					continue;
 				}
 
-				settledOrgIds.push(orgId);
+				changedOrgIds.add(orgId);
 
 				const org = await tx.query.organization.findFirst({
 					where: { id: { eq: orgId } },
@@ -2119,6 +2189,7 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 							referralEarnings: sql`${organization.referralEarnings} + ${earningsStr}`,
 						})
 						.where(eq(organization.id, referrerOrgId));
+					changedOrgIds.add(referrerOrgId);
 
 					logger.info(
 						`Added ${earningsStr} referral credits to organization ${referrerOrgId}`,
@@ -2342,6 +2413,7 @@ async function runCreditBatch(batchSize: number): Promise<CreditBatchResult> {
 		// org read (and thus its credit gate) sees the new balance now rather
 		// than after the cache TTL — the debits above went through the plain
 		// client, which never fires cache invalidation. Best-effort.
+		const settledOrgIds = Array.from(changedOrgIds);
 		void publishCreditChanges(settledOrgIds);
 		await invalidateOrganizationsCache(settledOrgIds);
 
@@ -4366,6 +4438,13 @@ async function runNotificationsLoop() {
 			try {
 				if (await acquireLock("notifications")) {
 					try {
+						// Priority alerts must not wait on a failing notifications pass.
+						await processChildSafetyReviewEmails().catch((error: unknown) => {
+							logger.error(
+								"Error sending child-safety review emails",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						});
 						await processNotifications();
 					} finally {
 						await releaseLock("notifications");
@@ -4398,6 +4477,14 @@ async function runModelErrorRateAlertsLoop() {
 			try {
 				if (await acquireLock(MODEL_ERROR_RATE_ALERTS_LOCK_KEY)) {
 					try {
+						// First, with its own error handling: a failing error-rate
+						// check must not silence a cost spike.
+						await checkProviderCostAlerts().catch((error: unknown) => {
+							logger.error(
+								"Provider cost alerts failed",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						});
 						await checkModelErrorRateAlerts();
 						await checkFailingCredentialAlerts();
 					} finally {
@@ -4776,6 +4863,9 @@ export async function startWorker() {
 		void runModelVerificationLoop();
 	}
 	void runDailyModelVerificationLoop();
+	if (process.env.AIRSIDE_FLASHPROVE_DIR) {
+		void runInferenceProofLoop(process.env.AIRSIDE_FLASHPROVE_DIR);
+	}
 	void runBenchmarkRunLoop();
 	void runAggregatedStatsLoop();
 	void runProjectStatsLoop();
@@ -4951,6 +5041,23 @@ export async function enforceRetentionPlanGating(
 		return 0;
 	} finally {
 		await releaseLock(RETENTION_PLAN_GATING_LOCK_KEY);
+	}
+}
+async function runInferenceProofLoop(directory: string) {
+	activeLoops++;
+	try {
+		while (!isStopRequested()) {
+			try {
+				await scheduleInferencePilot(directory);
+			} catch {
+				logger.error(
+					"Check the Airside inference proof configuration and database",
+				);
+			}
+			await interruptibleSleep(60_000);
+		}
+	} finally {
+		activeLoops--;
 	}
 }
 async function runDailyModelVerificationLoop() {

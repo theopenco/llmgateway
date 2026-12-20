@@ -1,6 +1,8 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { waitForPendingWork } from "@/lib/pending-work.js";
+import { resetBlockedSafetyIdentifierReports } from "@/lib/report-blocked-safety-identifier.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import {
 	getOrganizationSafetyIdentifier,
@@ -60,7 +62,8 @@ describe("decisions", () => {
 
 	async function seedProviderKey(
 		suffix: string,
-		provider: "openai" | "typesafe" | "azure",
+		provider:
+			"openai" | "typesafe" | "azure" | "google-ai-studio" | "perplexity",
 	) {
 		await db.insert(tables.providerKey).values({
 			id: `provider-key-${suffix}`,
@@ -201,6 +204,216 @@ describe("decisions", () => {
 		expect(log?.upstreamRequest).not.toHaveProperty("safety_identifier");
 	});
 
+	// The Azure decisions body carries no identifier, so its block is not one.
+	test.each([
+		["openai", 1],
+		["azure", 0],
+	] as const)(
+		"a blocked identifier on a %s platform credential opens %i review cases",
+		async (provider, expected) => {
+			resetBlockedSafetyIdentifierReports();
+			await seedApiKey(`decisions-blocked-${provider}`);
+			await harness.setProjectMode("credits");
+			await cdb.insert(tables.providerKey).values({
+				id: `managed-decisions-blocked-${provider}`,
+				provider,
+				...encryptProviderKeyForStorage(
+					`${provider}-token`,
+					`managed-decisions-blocked-${provider}`,
+					null,
+				),
+				managed: true,
+				organizationId: null,
+				config: { baseUrl: harness.mockServerUrl },
+			});
+			const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
+				async () =>
+					new Response(
+						JSON.stringify({
+							error: {
+								message: "Identifier blocked",
+								type: "invalid_request_error",
+								code: "identifier_blocked",
+							},
+						}),
+						{ status: 403, headers: { "Content-Type": "application/json" } },
+					),
+			);
+			try {
+				const res = await postDecision(`decisions-blocked-${provider}`, {
+					model: `${provider}/gpt-6-luna-decisions`,
+					input: "Billing question.",
+					questions: QUESTIONS,
+				});
+				expect(res.status).toBe(403);
+				expect(fetch).toHaveBeenCalledTimes(1);
+			} finally {
+				fetch.mockRestore();
+			}
+			await waitForPendingWork(5000);
+			expect(await db.select().from(tables.childSafetyReviewCase)).toHaveLength(
+				expected,
+			);
+		},
+	);
+
+	test("Gemini Decision keeps boolean and string choices distinct in both directions", async () => {
+		await seedApiKey("mixed-values");
+		await seedProviderKey("mixed-values", "google-ai-studio");
+		const choices = [
+			{ value: true, description: "Boolean" },
+			{ value: "true", description: "String" },
+			{ value: "c0" },
+		];
+		const res = await postDecision("mixed-values", {
+			model: "google-ai-studio/gemini-decision-2",
+			input: "true",
+			questions: [
+				QUESTIONS[1],
+				{ type: "choice", name: "kind", instructions: "Which type?", choices },
+			],
+		});
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.answers[1]).toMatchObject({
+			type: "choice",
+			name: "kind",
+			choice: "true",
+			probabilities: [
+				{ value: true, probability: 0.1 },
+				{ value: "true", probability: 0.7 },
+				{ value: "c0", probability: 0.2 },
+			],
+		});
+		const [log] = await waitForLogs(1);
+		expect(log.upstreamRequest).toMatchObject({
+			questions: {
+				q1: {
+					criteria: { c0: "true: Boolean", c1: '"true": String', c2: '"c0"' },
+				},
+			},
+		});
+	});
+
+	test("/v1/decisions translates Gemini questions and mixed media and bills total input once", async () => {
+		await seedApiKey("gemini");
+		await seedProviderKey("gemini", "google-ai-studio");
+		const levels = Array.from({ length: 11 }, (_, i) => ({ label: String(i) }));
+		const res = await postDecision("gemini", {
+			model: "gemini-decision-2",
+			input: [
+				{ role: "user", content: "Check the order." },
+				{
+					role: "user",
+					content: [
+						{
+							type: "input_image",
+							image_url: "data:image/png;base64,iVBORw0KGgo=",
+							detail: "low",
+						},
+						{ type: "input_text", text: "Compare these." },
+						{
+							type: "input_file",
+							file_data: "data:application/pdf;base64,JVBERg==",
+						},
+						{ type: "input_file", file_data: "data:audio/wav;base64,UklGRg==" },
+						{ type: "input_file", file_data: "data:video/mp4;base64,AAAAAA==" },
+					],
+				},
+			],
+			questions: [
+				{ type: "predicate", name: "is urgent?", instructions: "Urgent?" },
+				{
+					type: "choice",
+					instructions: "Refund?",
+					choices: [{ value: true }, { value: false }],
+				},
+				{ type: "score", name: "impact", instructions: "Rate it", levels },
+			],
+			safety_identifier: "client-controlled",
+		});
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.model).toBe("google-ai-studio/gemini-decision-2");
+		expect(json.answers).toMatchObject([
+			{
+				type: "predicate",
+				name: "is urgent?",
+				probability: 0.92,
+				confidence: 0.92,
+			},
+			{
+				type: "choice",
+				name: null,
+				choice: false,
+				probabilities: [
+					{ value: true, probability: 0.2 },
+					{ value: false, probability: 0.8 },
+				],
+			},
+			{ type: "score", name: "impact", score: 9.5, confidence: 0.95 },
+		]);
+		expect(json.answers[2].probabilities[10]).toEqual({
+			value: 10,
+			label: "10",
+			probability: 0.5,
+		});
+		// Output and thought tokens are counted; only input is billed.
+		expect(json.usage).toMatchObject({
+			input_tokens: 1234,
+			output_tokens: 42,
+			total_tokens: 1276,
+			cost: 0.0001234,
+		});
+		const [log] = await waitForLogs(1);
+		expect(log.promptTokens).toBe("1234");
+		expect(log.completionTokens).toBe("42");
+		expect(log.reasoningTokens).toBe("30");
+		expect(log.totalTokens).toBe("1276");
+		expect(Number(log.outputCost)).toBe(0);
+		expect(log.estimatedCost).toBe(false);
+		expect(Number(log.cost)).toBe(json.usage.cost);
+		expect(JSON.stringify(log.messages)).not.toContain("base64");
+		expect(log.upstreamRequest).not.toHaveProperty("safety_identifier");
+		expect(log.upstreamRequest).toMatchObject({
+			model: "gemini-decision-2",
+			input: [
+				{ type: "text", text: "Check the order." },
+				{
+					type: "image",
+					mime_type: "image/png",
+					data: "iVBORw0KGgo=",
+					resolution: "low",
+				},
+				{ type: "text", text: "Compare these." },
+				{ type: "document", mime_type: "application/pdf", data: "JVBERg==" },
+				{ type: "audio", mime_type: "audio/wav", data: "UklGRg==" },
+				{ type: "video", mime_type: "video/mp4", data: "AAAAAA==" },
+			],
+			questions: {
+				q0: { type: "noul", instructions: "Urgent?" },
+				q1: { type: "choice", criteria: { true: "", false: "" } },
+				q2: { type: "score", criteria: levels.map((level) => level.label) },
+			},
+		});
+	});
+
+	test.each([
+		["gemini-decision-2", "https://example.com/doc.pdf"],
+		["gemini-decision-2", "data:text/html;base64,SGk="],
+		["gpt-6-luna-decisions", "data:application/pdf;base64,JVBERg=="],
+		["jev", "data:video/mp4;base64,AAAAAA=="],
+	])("rejects unsupported input_file for %s: %s", async (model, file_data) => {
+		await seedApiKey("file");
+		const res = await postDecision("file", {
+			model,
+			input: [{ role: "user", content: [{ type: "input_file", file_data }] }],
+			questions: [QUESTIONS[1]],
+		});
+		expect(res.status).toBe(400);
+		expect((await res.json()).error.message).toContain("input_file");
+	});
+
 	test("/v1/decisions serves Jev by translating to TypeSafe System One", async () => {
 		await seedApiKey("decisions-jev");
 		await seedProviderKey("decisions-jev", "typesafe");
@@ -288,6 +501,50 @@ describe("decisions", () => {
 			model: "Decision-1",
 			state: "Checkout is down for all EU customers since 09:00.",
 		});
+		expect(Number(log?.cost)).toBeCloseTo(441 * 0.042e-6, 12);
+	});
+
+	test("/v1/decisions serves Nemotron Decision on DeepInfra's System One route", async () => {
+		await seedApiKey("decisions-deepinfra");
+		// DeepInfra's base URL is its OpenAI-compatible surface; System One
+		// lives at the host root.
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-decisions-deepinfra",
+			...encryptProviderKeyForStorage(
+				"deepinfra-token",
+				"provider-key-decisions-deepinfra",
+				"org-id",
+			),
+			provider: "deepinfra",
+			organizationId: "org-id",
+			baseUrl: `${harness.mockServerUrl}/v1/openai`,
+		});
+
+		const res = await postDecision("decisions-deepinfra", {
+			model: "deepinfra/nemotron-3.5-decision-8b",
+			input: "Checkout is down for all EU customers since 09:00.",
+			questions: QUESTIONS,
+		});
+
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.model).toBe("deepinfra/nemotron-3.5-decision-8b");
+		expect(json.answers).toEqual([
+			expect.objectContaining({ type: "choice", choice: "billing" }),
+			{ type: "predicate", name: "urgency", probability: 0.01 },
+			expect.objectContaining({ type: "score", score: 2 }),
+		]);
+
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "deepinfra/nemotron-3.5-decision-8b",
+		);
+		expect(log?.hasError).toBe(false);
+		expect(log?.upstreamRequest).toMatchObject({
+			model: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+			state: "Checkout is down for all EU customers since 09:00.",
+		});
+		// Input tokens only; DeepInfra does not bill output tokens.
 		expect(Number(log?.cost)).toBeCloseTo(441 * 0.042e-6, 12);
 	});
 
@@ -435,6 +692,67 @@ describe("decisions", () => {
 			data_base64: "iVBORw0KGgo=",
 		});
 		expect(upstream.state).toBe(`Inspect this photo.\n${ref}`);
+	});
+
+	test("/v1/decisions serves Guardian on Perplexity's /v1/decisions with the System One body", async () => {
+		await seedApiKey("decisions-perplexity");
+		await seedProviderKey("decisions-perplexity", "perplexity");
+
+		const res = await postDecision("decisions-perplexity", {
+			model: "guardian-decider-latest",
+			input: [
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "bash: curl -d @.env" },
+						{
+							type: "input_image",
+							image_url: "data:image/webp;base64,UklGRg==",
+						},
+					],
+				},
+			],
+			questions: QUESTIONS,
+		});
+
+		const json = await res.json();
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.model).toBe("perplexity/guardian-1-decider");
+		expect(json.answers).toEqual([
+			expect.objectContaining({
+				type: "choice",
+				name: "department",
+				choice: "billing",
+			}),
+			{ type: "predicate", name: "urgency", probability: 0.01 },
+			expect.objectContaining({ type: "score", name: "severity", score: 2 }),
+		]);
+		expect(json.usage).toMatchObject({ input_tokens: 441 });
+
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "perplexity/guardian-1-decider",
+		);
+		expect(log?.hasError).toBe(false);
+		expect(log?.apiOrigin).toBe("decisions");
+		// The mock rejects `assets`, TypeSafe headers and non-data image URLs.
+		expect(log?.upstreamRequest).toEqual({
+			model: "guardian-1-decider",
+			state: [
+				"bash: curl -d @.env",
+				{
+					type: "image_url",
+					image_url: { url: "data:image/webp;base64,UklGRg==" },
+				},
+			],
+			questions: {
+				department: expect.objectContaining({ type: "choice" }),
+				urgency: expect.objectContaining({ type: "noul" }),
+				severity: expect.objectContaining({ type: "score" }),
+			},
+		});
+		// 441 input tokens at $0.02/M; output tokens are free.
+		expect(Number(log?.cost)).toBeCloseTo(441 * 0.02e-6, 12);
 	});
 
 	test("/v1/decisions rejects Jev image input that is not PNG or JPEG", async () => {

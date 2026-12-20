@@ -20,13 +20,13 @@ Lounge memberships (formerly Chat Plans) are optional monthly subscriptions for 
 
 There are three tiers, billed monthly:
 
-| Plan        | Price  | Monthly value   | Models                                         |
-| ----------- | ------ | --------------- | ---------------------------------------------- |
-| **Starter** | $9/mo  | ~2× the value   | Everyday chat models                           |
-| **Plus**    | $19/mo | ~2.5× the value | Everything in Starter **plus** frontier models |
-| **Pro**     | $49/mo | ~3× the value   | All models, highest monthly allowance          |
+| Plan        | Monthly price | Included usage | Model access                                 |
+| ----------- | ------------- | -------------- | -------------------------------------------- |
+| **Starter** | $9            | $18            | Everyday chat models and all media studios   |
+| **Plus**    | $19           | $47.50         | Adds frontier chat models                    |
+| **Pro**     | $49           | $147           | Same model access as Plus, with more credits |
 
-The credit multiplier is tapered: the larger the plan, the more usage value each dollar buys at provider rates.
+Usage is metered at provider rates. A message, image, or video can cost a different amount depending on the model and settings.
 
 <Callout type="info">
 	**Frontier models** are included on **Plus** and **Pro**. Starter covers
@@ -37,10 +37,10 @@ The credit multiplier is tapered: the larger the plan, the more usage value each
 
 ### What Starter includes
 
-Starter includes every image, video, and audio model. Text models need **Plus** or **Pro** when they are:
+Starter includes everyday chat models and the image, video, and audio generation studios. [Voice calls and live transcription](/learn/playground-realtime) require a pay-as-you-go organization, even on Plus and Pro. Text models need **Plus** or **Pro** when they are:
 
 - a frontier flagship, or
-- priced above Claude Sonnet at base rates ($3 per million input tokens or $15 per million output tokens) on any provider. Long-context pricing tiers don't count.
+- priced above $3 per million input tokens or $15 per million output tokens at base rates on any provider. Long-context pricing tiers don't count.
 
 See the live [Starter list](https://llmgateway.io/models?lounge=starter&filters=1) and [Plus & Pro only list](https://llmgateway.io/models?lounge=plus&filters=1). Requesting a Plus model on Starter returns an upgrade prompt.
 
@@ -53,11 +53,11 @@ See the live [Starter list](https://llmgateway.io/models?lounge=starter&filters=
 ## Managing your plan
 
 - Open the **Pricing** page from the Lounge sidebar to compare tiers and subscribe.
-- Your active membership appears in the Lounge sidebar with a badge, alongside how many credits remain for the cycle. The balance updates when usage is billed, even if your next reply is already in progress. Charges can take longer to settle under load.
+- Your active membership appears in the Lounge sidebar with a badge, alongside how many credits remain for the cycle. The balance updates when usage is billed or your membership renews, even if your next reply is in progress. If a check fails, Lounge keeps the last known balance and retries automatically. If the first check fails, the sidebar shows **Retrying…** until it can confirm your membership.
 - **Upgrading** takes effect immediately: you're charged the new tier's full price, your billing cycle restarts, and your credits reset to the new tier's full monthly allowance. Unspent credits from the old cycle don't carry over.
 - **Downgrading** also takes effect immediately: you move to the lower tier's allowance right away, with no refund or credit for the current cycle. Your next renewal is billed at the lower tier's price.
 - **Cancelling** takes effect at the end of the period you've already paid for — you keep access until then.
 
 ## Refunds
 
-A membership payment can be refunded from the billing history on the [Lounge pricing page](https://lounge.llmgateway.io/pricing) within 14 days, while less than 10% of its credits are used (20% for payments made before October 15, 2026). Refunding ends the membership right away. See [Self-Service Refunds](/learn/refunds) for every condition.
+Refund your latest payment for an active membership from **Billing history** on the [Lounge pricing page](https://lounge.llmgateway.io/pricing) within 14 days if you have used less than 10% of its credits. A full refund triggers a cancellation request. Check your membership status after the refund. See [Self-Service Refunds](/learn/refunds).

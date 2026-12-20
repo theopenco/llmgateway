@@ -17,7 +17,11 @@ export type AspectRatio =
 	| "1:4"
 	| "4:1"
 	| "1:8"
-	| "8:1";
+	| "8:1"
+	| "2:1"
+	| "1:2"
+	| "7:5"
+	| "5:7";
 
 // Common gpt-image-2 sizes shown as presets in the playground. OpenAI also
 // accepts arbitrary WxH sizes (both sides divisible by 16, max edge 3840).
@@ -46,6 +50,19 @@ const HY_IMAGE_SIZES = [
 	"1024x1536",
 ] as const;
 
+// Muse Image 2 takes any WxH from 1:4 to 4:1 with 262,144-4,608,000 pixels;
+// these presets cover common aspect ratios up to about 4 MP.
+const MUSE_IMAGE_2_SIZES = [
+	"1024x1024",
+	"1536x1024",
+	"1024x1536",
+	"1280x720",
+	"720x1280",
+	"2048x2048",
+	"2560x1440",
+	"1440x2560",
+] as const;
+
 // fal bills these models by megapixel, so the catalogue prices each preset
 // and the gateway rejects any other size.
 export const FAL_IMAGE_SIZES = [
@@ -62,6 +79,7 @@ const FAL_IMAGE_MODELS = [
 	"flux-3-klein",
 	"z-image-turbo",
 	"recraft-v4.1-flash",
+	"recraft-v4.1-flash-v2",
 ];
 
 export function isFalImageModel(model: string): boolean {
@@ -86,12 +104,32 @@ const MINIMAX_H3_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
 	"21:9",
 ];
 
+// FLUX 3.1 Image takes these ratios with a 1K/2K/4K resolution tier.
+const FLUX_31_IMAGE_ASPECT_RATIOS: AspectRatio[] = [
+	"auto",
+	"1:1",
+	"16:9",
+	"9:16",
+	"4:3",
+	"3:4",
+	"3:2",
+	"2:3",
+	"5:4",
+	"4:5",
+	"7:5",
+	"5:7",
+	"2:1",
+	"1:2",
+	"21:9",
+];
+
 export function getModelImageConfig(model: string) {
 	const lower = model.toLowerCase();
 
 	const isGptImage = lower.includes("gpt-image");
 	const hasGptImageMaxQuality = /gpt-image-2\.[56]-/.test(lower);
 	const isMuseImage = lower.includes("muse-image");
+	const isMuseImage2 = lower.includes("muse-image-2");
 	const isHyImage = lower.includes("hy-image");
 	const isWanImagePro = lower.includes("wan-2-7-image-pro");
 	const isWanImage = lower.includes("wan-2-7-image");
@@ -128,37 +166,39 @@ export function getModelImageConfig(model: string) {
 		? GPT_IMAGE_SIZES
 		: isFalImage
 			? FAL_IMAGE_SIZES
-			: isMuseImage
-				? (["1024x1024", "1024x1536", "1536x1024"] as const)
-				: isHyImage
-					? HY_IMAGE_SIZES
-					: isWanImagePro
-						? (["1K", "2K", "4K"] as const)
-						: isWanImage
-							? (["1K", "2K"] as const)
-							: usesPixelDimensions
-								? ([
-										"1024x1024",
-										"720x1280",
-										"1280x720",
-										"1024x1536",
-										"1536x1024",
-										"2048x1024",
-										"1024x2048",
-									] as const)
-								: isGrokImagine20
-									? (["1K", "2K"] as const)
-									: isSeedreamPro || isSeedreamFlash || isSeedream55
-										? (["1K", "1.5K", "2K"] as const)
-										: isSeedream
-											? (["2K", "4K"] as const)
-											: isGemini31FlashLiteImage || isGemini25FlashImage
-												? (["1K"] as const)
-												: isGemini31FlashImage
-													? (["0.5K", "1K", "2K", "4K"] as const)
-													: isNanoBanana3
-														? (["1K", "2K", "4K", "8K"] as const)
-														: (["1K", "2K", "4K"] as const);
+			: isMuseImage2
+				? MUSE_IMAGE_2_SIZES
+				: isMuseImage
+					? (["1024x1024", "1024x1536", "1536x1024"] as const)
+					: isHyImage
+						? HY_IMAGE_SIZES
+						: isWanImagePro
+							? (["1K", "2K", "4K"] as const)
+							: isWanImage
+								? (["1K", "2K"] as const)
+								: usesPixelDimensions
+									? ([
+											"1024x1024",
+											"720x1280",
+											"1280x720",
+											"1024x1536",
+											"1536x1024",
+											"2048x1024",
+											"1024x2048",
+										] as const)
+									: isGrokImagine20
+										? (["1K", "2K"] as const)
+										: isSeedreamPro || isSeedreamFlash || isSeedream55
+											? (["1K", "1.5K", "2K"] as const)
+											: isSeedream
+												? (["2K", "4K"] as const)
+												: isGemini31FlashLiteImage || isGemini25FlashImage
+													? (["1K"] as const)
+													: isGemini31FlashImage
+														? (["0.5K", "1K", "2K", "4K"] as const)
+														: isNanoBanana3
+															? (["1K", "2K", "4K", "8K"] as const)
+															: (["1K", "2K", "4K"] as const);
 
 	const defaultSize = usesPixelDimensions
 		? "1024x1024"
@@ -198,7 +238,9 @@ export function getModelImageConfig(model: string) {
 		"minimax-h3-image",
 	)
 		? MINIMAX_H3_IMAGE_ASPECT_RATIOS
-		: undefined;
+		: lower.includes("flux-3.1-image")
+			? FLUX_31_IMAGE_ASPECT_RATIOS
+			: undefined;
 
 	return {
 		usesPixelDimensions,

@@ -1,10 +1,23 @@
 import { Decimal } from "decimal.js";
 import Stripe from "stripe";
 
+import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
 import { getStripe } from "@/routes/payments.js";
 
-import { db, eq, invalidateOrganizationsCache, tables } from "@llmgateway/db";
+import {
+	db,
+	eq,
+	invalidateOrganizationsCache,
+	sql,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { isOnLegalHold } from "@llmgateway/shared/flagged-payload";
+
+// An org holds at most three subscriptions, so teardown waits on Stripe for at
+// most 3 × TEARDOWN_STRIPE_TIMEOUT_MS while its transaction is idle.
+const TEARDOWN_STRIPE_TIMEOUT_MS = 20_000;
+const TEARDOWN_IDLE_TIMEOUT_MS = 90_000;
 
 /**
  * Credit balances at or above this are worth warning about before the account
@@ -63,15 +76,20 @@ export function isTerminalSubscriptionError(
  */
 export async function cancelOrganizationSubscriptions(
 	org: OrganizationSubscriptionRefs,
+	requestOptions?: Stripe.RequestOptions,
 ): Promise<string[]> {
 	const cancelled: string[] = [];
+	const params = { invoice_now: false, prorate: false };
 
 	for (const subscriptionId of getOrganizationSubscriptionIds(org)) {
 		try {
-			await getStripe().subscriptions.cancel(subscriptionId, {
-				invoice_now: false,
-				prorate: false,
-			});
+			await (requestOptions
+				? getStripe().subscriptions.cancel(
+						subscriptionId,
+						params,
+						requestOptions,
+					)
+				: getStripe().subscriptions.cancel(subscriptionId, params));
 			cancelled.push(subscriptionId);
 		} catch (error) {
 			if (isTerminalSubscriptionError(error)) {
@@ -110,6 +128,63 @@ export function getCancelledOrganizationPlanState(now = new Date()) {
 		chatPlanCancelled: true,
 		chatPlanExpiresAt: now,
 	};
+}
+
+export const LEGAL_HOLD_ACCOUNT_DELETE_MESSAGE =
+	"Your account cannot be deleted at this time. Please contact support.";
+
+/**
+ * Whether any organization the user belongs to is on legal hold. Deleting the
+ * account would cascade away the user's memberships and API keys, so it is
+ * refused until every hold lapses.
+ */
+export async function hasLegalHoldMembership(
+	userId: string,
+	now = new Date(),
+	executor: Pick<typeof db, "select"> = db,
+	lock = false,
+): Promise<boolean> {
+	const query = executor
+		.select({ legalHoldUntil: tables.organization.legalHoldUntil })
+		.from(tables.organization)
+		.innerJoin(
+			tables.userOrganization,
+			eq(tables.userOrganization.organizationId, tables.organization.id),
+		)
+		.where(eq(tables.userOrganization.userId, userId));
+	const rows = lock
+		? await query.for("share", { of: tables.organization })
+		: await query;
+	return rows.some((row) => isOnLegalHold(row.legalHoldUntil, now));
+}
+
+/**
+ * Deletes the user unless one of their organizations is on legal hold.
+ * Share-locks those organization rows first, so a concurrent hold either
+ * commits before the check or waits until the delete has committed.
+ */
+/**
+ * Deletes the user unless one of their organizations is on legal hold.
+ * Locks the user row first, so a membership insert (its foreign key check
+ * takes a key-share lock on that row) either commits before the check or waits
+ * until the delete, then share-locks the organization rows so a concurrent
+ * hold either commits before the check or waits until the delete.
+ */
+export async function deleteUserUnlessLegalHold(
+	userId: string,
+): Promise<boolean> {
+	return await db.transaction(async (tx) => {
+		await tx
+			.select({ id: tables.user.id })
+			.from(tables.user)
+			.where(eq(tables.user.id, userId))
+			.for("update");
+		if (await hasLegalHoldMembership(userId, new Date(), tx, true)) {
+			return false;
+		}
+		await tx.delete(tables.user).where(eq(tables.user.id, userId));
+		return true;
+	});
 }
 
 export interface SoleMemberOrganization {
@@ -223,26 +298,60 @@ export async function tearDownSoleMemberOrganizations(
 	}
 
 	const now = new Date();
+	const closed: SoleMemberOrganization[] = [];
 
 	for (const org of organizations) {
-		const cancelled = await cancelOrganizationSubscriptions(org.subscriptions);
+		// Under the membership lock a concurrent join either committed before the
+		// re-check below (the org is no longer sole-member and survives) or waits
+		// and then sees the org deleted.
+		const deleted = await db.transaction(async (tx) => {
+			await lockOrganizationMembership(tx, org.id);
+			const current = await tx.query.organization.findFirst({
+				where: { id: { eq: org.id } },
+			});
+			if (!current || current.status === "deleted") {
+				return false;
+			}
+			const members = await tx.query.userOrganization.findMany({
+				where: { organizationId: { eq: org.id } },
+				columns: { userId: true },
+			});
+			if (members.some((member) => member.userId !== userId)) {
+				return false;
+			}
 
-		if (cancelled.length > 0) {
-			logger.info(
-				`Cancelled Stripe subscriptions for organization ${org.id} on account deletion of user ${userId}: ${cancelled.join(", ")}`,
+			// The transaction sits idle while Stripe runs: bound every call and
+			// keep the idle timeout above the worst case, so the lock and the
+			// update below never outlive a cancellation that succeeded.
+			await tx.execute(
+				sql`SELECT set_config('idle_in_transaction_session_timeout', ${String(TEARDOWN_IDLE_TIMEOUT_MS)}, true)`,
 			);
-		}
+			const cancelled = await cancelOrganizationSubscriptions(current, {
+				timeout: TEARDOWN_STRIPE_TIMEOUT_MS,
+				maxNetworkRetries: 0,
+			});
+			if (cancelled.length > 0) {
+				logger.info(
+					`Cancelled Stripe subscriptions for organization ${org.id} on account deletion of user ${userId}: ${cancelled.join(", ")}`,
+				);
+			}
 
-		await db
-			.update(tables.organization)
-			.set({
-				status: "deleted",
-				...getCancelledOrganizationPlanState(now),
-			})
-			.where(eq(tables.organization.id, org.id));
+			await tx
+				.update(tables.organization)
+				.set({
+					status: "deleted",
+					...getCancelledOrganizationPlanState(now),
+				})
+				.where(eq(tables.organization.id, org.id));
+			return true;
+		});
+		if (!deleted) {
+			continue;
+		}
 		// Evict per org so a later Stripe failure cannot leave this one cached.
 		await invalidateOrganizationsCache([org.id]);
+		closed.push(org);
 	}
 
-	return organizations;
+	return closed;
 }

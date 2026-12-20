@@ -2518,6 +2518,14 @@ describe("calculateCosts", () => {
 		["flux-3-klein", "1536x1024", 1, 0.011],
 		["z-image-turbo", "1024x1536", 1, 0.01],
 		["recraft-v4.1-flash", "2048x2048", 1, 0.007],
+		["recraft-v4.1-flash-v2", undefined, 1, 0.007],
+		["recraft-v4.1-flash-v2", "2048x2048", 1, 0.007],
+		["flux-3.1-image", undefined, 1, 0.03],
+		["flux-3.1-image", "2K", 1, 0.06],
+		["flux-3.1-image", "4k", 1, 0.28],
+		["flux-3.1-image", "1536x1024", 1, 0.03],
+		["flux-3.1-image", "2048x2048", 1, 0.06],
+		["flux-3.1-image", "4096x4096", 1, 0.28],
 	] as const)(
 		"bills fal %s at %s per megapixel tier",
 		async (model, size, images, expected) => {
@@ -2601,6 +2609,28 @@ describe("calculateCosts", () => {
 		expect(result.imageOutputCost).toBeCloseTo(0.01);
 		expect(result.outputCost).toBeCloseTo(0.01);
 		expect(result.totalCost).toBeCloseTo(0.01);
+	});
+
+	it("bills Muse Image 2 per returned image at any size", async () => {
+		// Live usage for n=2 at 512x512; token counts are not billed.
+		const result = await calculateCosts(
+			"muse-image-2.0",
+			"meta",
+			null,
+			2982,
+			3009,
+			undefined,
+			undefined,
+			undefined,
+			2,
+			"2560x1440",
+			0,
+		);
+
+		expect(result.inputCost).toBe(0);
+		expect(result.imageOutputCost).toBeCloseTo(0.02);
+		expect(result.outputCost).toBeCloseTo(0.02);
+		expect(result.totalCost).toBeCloseTo(0.02);
 	});
 
 	it("bills perImagePrice even when prompt usage is absent or zero", async () => {

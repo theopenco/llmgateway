@@ -1,15 +1,15 @@
 ---
 title: Video Studio
-description: Generate videos using AI models
+description: Create clips from text or frames, compare video models and finish a draft at 1080p
 icon: Clapperboard
 ---
 
 import { ThemedImage } from "@/components/themed-image";
 
-The Video Studio lets you generate videos using AI models. Select a model, describe what you want, and get video results.
+Use Video Studio to turn a prompt or a frame into a short video. Test a shot at draft quality before paying for the final render.
 
 <ThemedImage
-	alt="Video Studio with model selection and prompt input"
+	alt="Kling 4.5 Preview in Video Studio with the 480p draft setting and anime shot library"
 	basePath="/learn/playground-video"
 	width={1440}
 	height={900}
@@ -21,10 +21,23 @@ Choose from supported video generation models in the dropdown. Each model has di
 
 ## Generating Videos
 
-1. Select a video generation model
-2. Type a description of the video you want
-3. Click send to generate
-4. Generated videos appear in the conversation
+1. Select a model in [Video Studio](https://lounge.llmgateway.io/video).
+2. Describe the action or add a supported frame. Kling 4.5 Preview makes the prompt optional when you provide a frame.
+3. Check the estimated cost and choose **Generate** or **Generate draft**.
+4. Open the saved job in video history to check its progress. Choose **Download** to save the clip before the provider removes it.
+
+If the browser can’t stream a completed video, Studio tries to play the full file instead. If that fails, choose **Retry playback**. Reopening, retrying playback, and downloading use the same job. **Generate** starts a new, billable job.
+
+## Finish a Kling draft
+
+1. Choose **Kling 4.5 Preview** and **480p draft**. Pick a duration of 3 to 45 seconds. Audio is always on.
+2. Enter your own prompt or choose **Anime** in the **Shot library**. **Use prompt** fills in the text. **Use with first frame** attaches the illustration too. Neither option starts a render.
+3. For your own artwork, use PNG or JPEG files up to 30 MB each, at least 300 pixels per side. A frame determines the aspect ratio.
+4. Choose **Generate draft**. If the motion works, open the completed draft in the same project within 14 days of creation, choose **Finish draft at 1080p** and review the extra price before confirming.
+
+Completion is billed separately. It keeps the original timing, framing and audio. To change the action, make a new draft instead. See [video generation](/features/video-generation#kling-45-preview-generate-and-finish-a-draft) for frame limits, prices and API examples.
+
+If Studio reports that no configured provider is available, check that the project can use Atlas Cloud. In a project that uses only your own credentials, check the [provider key](/learn/provider-keys) for that organization. A model listing alone does not grant access.
 
 ## Generation settings
 
@@ -33,7 +46,7 @@ The controls under the prompt adapt to the selected model (or, in compare mode, 
 - **Resolution** and **aspect ratio** are separate pickers. Only combinations the model accepts are offered, and the exact output size (for example 1920×1080) is shown next to them.
 - **Duration** lists only the lengths the model supports. Some models allow fewer durations for image-to-video than for text-to-video, so the list changes once you add a frame.
 - **Audio** can be toggled when the model supports both silent and audio output; otherwise it is fixed.
-- **First frame** and **last frame** are offered only on models that accept them. A last frame requires a first frame, and models that only take a starting image do not show the last-frame button.
+- **First frame** and **Last frame** appear only when the selected models support them. Kling 4.5 Preview accepts a first frame, a last frame on its own, or both. Other models with an end frame require a first frame too. In comparison mode, every selected model must support the input you choose.
 - **Reference images, videos and audio** appear on models that support them.
 - **Prompt reasoning** (FLUX 3 Max only) sets how much reasoning the model spends on your prompt, low or high. It does not change resolution or visual quality.
 

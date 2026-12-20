@@ -12,9 +12,15 @@ import {
 	MAX_API_KEY_LIFETIME_DAYS,
 	MIN_API_KEY_LIFETIME_DAYS,
 } from "@/lib/api-key-lifetime.js";
+import {
+	assertMembershipNotFrozen,
+	assertNotChildSafetyRestricted,
+	skipIfChildSafetyRestricted,
+} from "@/lib/child-safety-restriction.js";
 import { watchCreditChanges } from "@/lib/credit-changes.js";
 import {
 	getOrganizationDeletionBlockers,
+	LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
 	ORGANIZATION_DELETE_IDLE_DAYS,
 	ORGANIZATION_DELETE_MAX_CREDITS,
 } from "@/lib/organization-deletion.js";
@@ -80,6 +86,7 @@ import {
 	eq,
 	gte,
 	isNull,
+	lte,
 	or,
 	sql,
 	tables,
@@ -109,6 +116,7 @@ import {
 	spendDailyKey,
 	spendMonthlyKey,
 } from "@llmgateway/shared";
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 import {
 	ENTERPRISE_FEATURES,
 	getOrganizationEnterpriseFeatures,
@@ -343,6 +351,7 @@ const transactionSchema = z.object({
 		"subscription_end",
 		"credit_topup",
 		"credit_refund",
+		"subscription_refund",
 		"credit_gift",
 		"credit_manual_payment",
 		"enterprise_license_fee",
@@ -453,12 +462,14 @@ organization.openapi(getOrganizations, async (c) => {
 		.filter((org) => includeChat === "true" || org.kind !== "chat");
 
 	if (organizations.length === 0) {
-		const defaultOrganization = await getOrCreateDefaultOrganization({
-			id: user.id,
-			email: user.email,
-		});
+		// An owner of an organization suspended for child-safety review gets no
+		// fresh one (the refusal is audited); the list stays empty.
+		const defaultOrganization = await skipIfChildSafetyRestricted(
+			getOrCreateDefaultOrganization({ id: user.id, email: user.email }),
+		);
 
 		if (
+			defaultOrganization &&
 			defaultOrganization.status !== "deleted" &&
 			defaultOrganization.kind !== "devpass"
 		) {
@@ -492,7 +503,12 @@ const getCreditChanges = createRoute({
 	responses: {
 		200: {
 			content: {
-				"application/json": { schema: z.object({ changed: z.boolean() }) },
+				"application/json": {
+					schema: z.object({
+						changed: z.boolean(),
+						polling: z.boolean().optional(),
+					}),
+				},
 			},
 			description:
 				"Wait up to 20 seconds for a credit change since the organization's updatedAt.",
@@ -507,7 +523,9 @@ organization.openapi(getCreditChanges, async (c) => {
 	}
 	const { id } = c.req.valid("param");
 	const { since } = c.req.valid("query");
-	const watch = await watchCreditChanges(id, c.req.raw.signal);
+	const watch = await watchCreditChanges(id, c.req.raw.signal).catch(
+		() => null,
+	);
 	try {
 		const membership = await db.query.userOrganization.findFirst({
 			where: { userId: user.id, organizationId: id },
@@ -525,11 +543,13 @@ organization.openapi(getCreditChanges, async (c) => {
 			});
 		}
 		c.header("Cache-Control", "private, no-store");
-		return c.json({
-			changed: org.updatedAt.toISOString() !== since || (await watch.changed),
-		});
+		const changed = org.updatedAt.toISOString() !== since;
+		if (!watch) {
+			return c.json({ changed, polling: true });
+		}
+		return c.json({ changed: changed || (await watch.changed) });
 	} finally {
-		watch.close();
+		watch?.close();
 	}
 });
 
@@ -629,6 +649,10 @@ organization.openapi(createOrganization, async (c) => {
 	}
 
 	const { name } = c.req.valid("json");
+
+	// An owner or admin of an organization suspended for child-safety review
+	// cannot start over in a fresh one.
+	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
 	// Get user's existing organizations to check limits
 	const userOrganizations = await db.query.userOrganization.findMany({
@@ -1363,12 +1387,22 @@ organization.openapi(updateOrganization, async (c) => {
 	});
 });
 
-/** Refuses (409) when credits are positive or the org served requests recently. */
+/**
+ * Refuses (409) on a legal hold, when credits are positive, or when the org
+ * served requests recently.
+ */
 async function assertOrganizationDeletionAllowed(org: {
 	id: string;
 	credits: string | null;
+	legalHoldUntil: Date | null;
 }): Promise<void> {
 	const blockers = await getOrganizationDeletionBlockers(org);
+
+	if (blockers.legalHold) {
+		throw new HTTPException(409, {
+			message: LEGAL_HOLD_ORGANIZATION_DELETE_MESSAGE,
+		});
+	}
 
 	if (blockers.blockingCredits) {
 		throw new HTTPException(409, {
@@ -1441,7 +1475,7 @@ const deleteOrganization = createRoute({
 				},
 			},
 			description:
-				"Organization still holds credits or served requests recently.",
+				"Organization is on legal hold, still holds credits, or served requests recently.",
 		},
 	},
 });
@@ -1502,6 +1536,7 @@ organization.openapi(deleteOrganization, async (c) => {
 	}
 
 	const org = userOrganization.organization!;
+	assertMembershipNotFrozen(org);
 	await assertOrganizationDeletionAllowed(org);
 
 	// Stripe first: a failed cancel aborts the delete instead of leaving a
@@ -1529,6 +1564,7 @@ organization.openapi(deleteOrganization, async (c) => {
 		) {
 			return false;
 		}
+		assertMembershipNotFrozen(current);
 		await assertOrganizationDeletionAllowed(current);
 
 		const rows = await tx
@@ -1541,7 +1577,13 @@ organization.openapi(deleteOrganization, async (c) => {
 				and(
 					eq(tables.organization.id, id),
 					sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
+					// A child-safety suspension committed meanwhile still wins.
+					sql`${tables.organization.blockReason} IS DISTINCT FROM ${CHILD_SAFETY_REVIEW_BLOCK_REASON}`,
 					sql`CAST(${tables.organization.credits} AS NUMERIC) < ${ORGANIZATION_DELETE_MAX_CREDITS}`,
+					or(
+						isNull(tables.organization.legalHoldUntil),
+						lte(tables.organization.legalHoldUntil, new Date()),
+					),
 				),
 			)
 			.returning({ id: tables.organization.id });
@@ -1589,6 +1631,7 @@ const getDeletionEligibility = createRoute({
 						canDelete: z.boolean(),
 						blockingCredits: z.boolean(),
 						recentActivity: z.boolean(),
+						legalHold: z.boolean(),
 						idleDays: z.number(),
 						maxCredits: z.number(),
 					}),
@@ -1672,7 +1715,8 @@ organization.openapi(getDeletionEligibility, async (c) => {
 			canDelete:
 				org.kind === "default" &&
 				!blockers.blockingCredits &&
-				!blockers.recentActivity,
+				!blockers.recentActivity &&
+				!blockers.legalHold,
 			...blockers,
 			idleDays: ORGANIZATION_DELETE_IDLE_DAYS,
 			maxCredits: ORGANIZATION_DELETE_MAX_CREDITS,
@@ -2002,7 +2046,7 @@ organization.openapi(getReferralStats, async (c) => {
 		});
 	}
 
-	const [referrals, netPaidTopUps] = await Promise.all([
+	const [referrals, netPaidTopUps, org] = await Promise.all([
 		db.query.referral.findMany({
 			where: {
 				referrerOrganizationId: {
@@ -2011,13 +2055,26 @@ organization.openapi(getReferralStats, async (c) => {
 			},
 		}),
 		getNetPaidTopUps(id),
+		db.query.organization.findFirst({
+			where: { id: { eq: id } },
+			columns: { status: true, riskFlagged: true, referralUnlocked: true },
+		}),
 	]);
+
+	// The unlock only waives the paid minimum; it shows the links only when
+	// checkReferrerEligibility would also accept them (active, not flagged).
+	const unlocked =
+		org?.referralUnlocked === true &&
+		org.status === "active" &&
+		!org.riskFlagged;
 
 	return c.json({
 		referredCount: referrals.length,
 		netPaidTopUps: netPaidTopUps.toFixed(2),
 		minNetTopUps: REFERRAL_MIN_NET_TOP_UPS_USD,
-		eligible: netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
+		eligible:
+			unlocked ||
+			netPaidTopUps.greaterThanOrEqualTo(REFERRAL_MIN_NET_TOP_UPS_USD),
 	});
 });
 

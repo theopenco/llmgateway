@@ -617,7 +617,7 @@ export const providers: ProviderDefinition[] = [
 		name: "Vertex AI (OpenAI-compatible)",
 		forwardsSafetyIdentifier: false,
 		description:
-			"Access partner models (e.g. xAI Grok) via Google Cloud Vertex AI's OpenAI-compatible Chat Completions endpoint.",
+			"Access partner models (e.g. xAI Grok, Meta Muse) via Google Cloud Vertex AI's OpenAI-compatible Chat Completions and Responses endpoints.",
 		env: {
 			required: {
 				apiKey: "LLM_VERTEX_OPENAI_SERVICE_ACCOUNT_JSON",
@@ -665,6 +665,7 @@ export const providers: ProviderDefinition[] = [
 	{
 		id: "vertex-anthropic",
 		name: "Vertex AI (Anthropic)",
+		anthropicSafeguards: true,
 		forwardsSafetyIdentifier: true,
 		description:
 			"Access Claude models via Google Cloud Vertex AI with the Anthropic Messages API.",
@@ -1305,6 +1306,7 @@ export const providers: ProviderDefinition[] = [
 	{
 		id: "azure-anthropic",
 		name: "Azure Anthropic",
+		anthropicSafeguards: true,
 		forwardsSafetyIdentifier: true,
 		description:
 			"Anthropic Claude models on Microsoft Foundry via the Anthropic Messages API",
@@ -1640,6 +1642,7 @@ export const providers: ProviderDefinition[] = [
 			required: {
 				apiKey: "LLM_BYTEDANCE_API_KEY",
 			},
+			optional: { baseUrl: "LLM_BYTEDANCE_BASE_URL" },
 		},
 		cancellation: true,
 		color: "#FF4757",
@@ -2102,6 +2105,74 @@ export const providers: ProviderDefinition[] = [
 			retentionPeriod: "0 days",
 			soc2: null,
 			iso27001: true,
+			gdpr: true,
+		},
+	},
+	{
+		id: "cohere",
+		name: "Cohere",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Cohere builds enterprise embedding and reranking models for search and retrieval-augmented generation.",
+		env: {
+			required: {
+				apiKey: "LLM_COHERE_API_KEY",
+			},
+			optional: {
+				baseUrl: "LLM_COHERE_BASE_URL",
+			},
+		},
+		cancellation: true,
+		color: "#39594D",
+		website: "https://cohere.com",
+		statusPageUrl: "https://status.cohere.com",
+		announcement: null,
+		apiKeyInstructions: "Create a production API key in the Cohere dashboard.",
+		learnMore: "https://docs.cohere.com",
+		termsUrl: "https://cohere.com/terms-of-use",
+		privacyPolicyUrl: "https://cohere.com/privacy",
+		usagePolicyUrl: "https://docs.cohere.com/docs/usage-policy",
+		legalEntity: "Cohere Inc.",
+		headquarters: "CA",
+		dataPolicy: {
+			apiTraining: null,
+			promptLogging: true,
+			retentionPeriod: "30 days",
+			soc2: 2,
+			iso27001: null,
+			gdpr: true,
+		},
+	},
+	{
+		id: "prime-intellect",
+		name: "Prime Intellect",
+		forwardsSafetyIdentifier: false,
+		description:
+			"Prime Intellect trains open models such as INTELLECT and serves them on its own GPUs through Prime Inference, an OpenAI-compatible API.",
+		env: {
+			required: {
+				apiKey: "LLM_PRIME_INTELLECT_API_KEY",
+			},
+		},
+		cancellation: true,
+		color: "#7C5CE6",
+		website: "https://www.primeintellect.ai/inference",
+		statusPageUrl: "https://status.primeintellect.ai",
+		announcement: null,
+		apiKeyInstructions:
+			"Create an API key with the Inference permission under API Keys & Secrets in the Prime Intellect dashboard.",
+		learnMore: "https://docs.primeintellect.ai/inference/overview",
+		termsUrl: "https://www.primeintellect.ai/terms-of-service",
+		privacyPolicyUrl: "https://www.primeintellect.ai/privacy-policy",
+		usagePolicyUrl: "https://www.primeintellect.ai/terms-of-service",
+		legalEntity: "Prime Intellect, Inc.",
+		headquarters: "US",
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: null,
+			retentionPeriod: null,
+			soc2: null,
+			iso27001: null,
 			gdpr: true,
 		},
 	},
@@ -2668,6 +2739,7 @@ export const PROVIDER_COUNTRY_NAMES: Record<string, string> = {
 	FR: "France",
 	DE: "Germany",
 	JP: "Japan",
+	CA: "Canada",
 };
 
 /** Convert an ISO 3166-1 alpha-2 country code to its Unicode flag emoji. */

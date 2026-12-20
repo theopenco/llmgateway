@@ -290,21 +290,40 @@ export function getGoogleVertexPublisherModelPath(
 		: `/v1/${modelPath}`;
 }
 
+export type DecisionWireFormat = "openai" | "system-one" | "gemini";
+
+export function getDecisionWireFormat(
+	provider: string,
+	family?: string,
+): DecisionWireFormat {
+	if (provider === "google-ai-studio") {
+		return "gemini";
+	}
+	return provider === "openai" || (provider === "azure" && family === "openai")
+		? "openai"
+		: "system-one";
+}
+
 /**
  * Path of a provider's typed-decision API, relative to its base URL. The
  * OpenAI-compatible Decisions API is `/v1/decisions`, which Azure serves for
  * its OpenAI models under `/openai`. System One: Azure serves
  * Microsoft-Decision-1 on the Foundry resource behind a TypeSafe-compatible
- * route; TypeSafe serves it at the root.
+ * route; TypeSafe serves it at the root; Perplexity takes the System One body
+ * on `/v1/decisions`.
  */
 export function getDecisionsUpstreamPath(
 	provider: string,
-	wireFormat: "openai" | "system-one" = provider === "openai"
-		? "openai"
-		: "system-one",
+	wireFormat: DecisionWireFormat = getDecisionWireFormat(provider),
 ): string {
+	if (wireFormat === "gemini") {
+		return "/v1beta/decisions";
+	}
 	if (wireFormat === "openai") {
 		return provider === "azure" ? "/openai/v1/decisions" : "/v1/decisions";
+	}
+	if (provider === "perplexity") {
+		return "/v1/decisions";
 	}
 	return provider === "azure"
 		? "/providers/microsoft/v1/systemone"
@@ -336,10 +355,14 @@ export function getAzureOpenAiBaseUrl(resource: string): string {
 
 /**
  * Path prefix of the OpenAI v1 API on a provider's base URL, for endpoints
- * that build their own URL. Azure serves it under /openai/v1.
+ * that build their own URL. Azure serves it under /openai/v1, Cohere under
+ * /compatibility/v1 (its native /v1 is a different API).
  */
 export function getOpenAiV1Prefix(provider: ProviderId): string {
-	return provider === "azure" ? "/openai/v1" : "/v1";
+	if (provider === "azure") {
+		return "/openai/v1";
+	}
+	return provider === "cohere" ? "/compatibility/v1" : "/v1";
 }
 
 /**
@@ -495,9 +518,11 @@ function resolveProviderEndpoint(
 ): string {
 	let externalId = model;
 	let providerMapping: ProviderModelMapping | undefined;
+	let modelFamily: string | undefined;
 	if (model && model !== "custom") {
 		const modelInfo = models.find((m) => m.id === (modelId ?? model));
 		if (modelInfo) {
+			modelFamily = modelInfo.family;
 			const expandedProviderMappings = expandAllProviderRegions(
 				modelInfo.providers,
 			);
@@ -852,7 +877,9 @@ function resolveProviderEndpoint(
 	if (apiFormat === "openai-chat-completions") {
 		return appendPath(url, "/v1/chat/completions");
 	}
-	if (apiFormat === "openai-responses") {
+	// Vertex serves partner Responses APIs under the publisher path; its
+	// project and region are resolved in the provider switch below.
+	if (apiFormat === "openai-responses" && provider !== "vertex-openai") {
 		return appendPath(url, "/v1/responses");
 	}
 	if (apiFormat === "anthropic-messages") {
@@ -982,6 +1009,16 @@ function resolveProviderEndpoint(
 					variant,
 				) ??
 				"global";
+			// Partner models served only on the Responses API (Meta Muse) live
+			// under their publisher, with the bare model id in the body.
+			if (apiFormat === "openai-responses") {
+				if (!modelFamily) {
+					throw new Error(
+						`vertex-openai Responses API model "${externalId}" needs a model family to name its publisher`,
+					);
+				}
+				return `${url}/v1/projects/${projectId}/locations/${vertexRegion}/publishers/${modelFamily}/v1/responses`;
+			}
 			return `${url}/v1/projects/${projectId}/locations/${vertexRegion}/endpoints/openapi/chat/completions`;
 		}
 		case "vertex-anthropic": {
@@ -1219,6 +1256,10 @@ function resolveProviderEndpoint(
 			if (model && providerMapping?.supportsResponsesApi === true) {
 				return `${url}/v1/responses`;
 			}
+			// Muse Image 2 is served only by the Images API.
+			if (imageGenerations) {
+				return `${url}/v1/images/generations`;
+			}
 			return `${url}/v1/chat/completions`;
 		}
 		case "minimax":
@@ -1235,6 +1276,7 @@ function resolveProviderEndpoint(
 		case "atria":
 		case "cloudflare":
 		case "hetzner":
+		case "prime-intellect":
 		case "custom":
 		default:
 			return `${url}/v1/chat/completions`;

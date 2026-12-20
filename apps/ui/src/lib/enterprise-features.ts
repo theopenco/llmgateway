@@ -1058,12 +1058,12 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 	{
 		slug: "zero-data-retention",
 		title: "Zero Data Retention",
-		subtitle: "Prompts that are never stored, cached, or kept upstream",
-		tagline: "One policy closes every place a prompt could persist.",
+		subtitle: "Keep prompts out of request logs and response caches",
+		tagline: "Restrict provider retention and gateway storage with one policy.",
 		description:
-			"Enforce zero data retention across provider routing, gateway storage, response caches, and the Responses API, for the whole organization or a single API key.",
+			"Limit payload retention across providers, gateway logs, caches, and the Responses API. Requests flagged for child safety can be preserved separately.",
 		longDescription:
-			"A no-retention promise is easy to make and hard to keep, because a prompt can persist in more places than the provider: request logs, response caches, provider prompt caches, and stored Responses API state. The Zero data retention (ZDR) policy closes all of them at once. Requests route only to providers that do not log prompts and declare a zero-day retention period, and every check fails closed. LLM Gateway keeps metadata only, bypasses its response cache, strips provider prompt-cache markers, and rejects Responses API requests unless they set store: false. Settings that would weaken the policy, such as Retain All Data or project response caching, stay locked until ZDR is turned off. Apply it to the whole organization, or to a single API key when only one workload needs it. ZDR is part of [[compliance]] and composes with every other requirement.",
+			"Zero data retention (ZDR) routes requests only to providers that declare zero-day retention and no prompt logging. LLM Gateway keeps metadata in activity logs, bypasses the response cache, strips provider prompt-cache markers, and requires store: false on the Responses API. When flagged-content preservation applies under your agreement, only requests flagged for child safety can be retained as separate encrypted copies. These copies are not part of request logs or exports. ZDR is part of [[compliance]] and can apply to an organization or an individual API key.",
 		iconName: "eye-off",
 		accent: "emerald",
 		keywords: [
@@ -1080,9 +1080,9 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 					"Requests reach only providers that do not log prompts and declare a zero-day retention period. An unknown retention policy never qualifies.",
 			},
 			{
-				title: "Nothing stored at the gateway",
+				title: "Metadata-only activity logs",
 				description:
-					"Logs keep metadata such as model, tokens, cost, and latency. Prompts, completions, and tool payloads are never written.",
+					"Activity logs record model, tokens, cost, and latency, not message content. The separate child safety exception can still apply.",
 			},
 			{
 				title: "Caches closed too",
@@ -1104,12 +1104,12 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 			{
 				title: "Contractual no-retention clauses",
 				description:
-					"Back a customer's no-retention requirement with an enforced policy instead of a promise.",
+					"Check the policy and child safety exception against your retention requirements before enabling ZDR.",
 			},
 			{
 				title: "One sensitive workload",
 				description:
-					"Set ZDR on a single API key: its requests are metadata-only and uncached, while other keys and organization settings stay as they are.",
+					"Enable ZDR for one key to keep payloads out of activity logs and bypass response caching without changing other keys.",
 			},
 		],
 		howItWorks: [
@@ -1129,7 +1129,7 @@ export const enterpriseFeatures: EnterpriseFeatureDefinition[] = [
 				step: "03",
 				title: "Enforced on every request",
 				description:
-					"Non-qualifying providers are skipped, payloads are not stored, caches are bypassed, and a request with no compliant provider is rejected with a 403 before it leaves the gateway.",
+					"The gateway skips non-qualifying providers and bypasses response caching. If no provider meets the policy, it rejects the request before forwarding it.",
 			},
 		],
 		faq: [

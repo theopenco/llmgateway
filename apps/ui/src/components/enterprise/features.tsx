@@ -15,6 +15,9 @@ import {
 
 import { Card } from "@/lib/components/card";
 
+import { LOG_RETENTION_DAYS } from "@llmgateway/shared/log-retention";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
+
 const features = [
 	{
 		icon: Key,
@@ -25,8 +28,7 @@ const features = [
 	{
 		icon: Wallet,
 		title: "Volume-Discounted Fees",
-		description:
-			"Custom volume pricing cuts the standard 5% platform fee on credits as your usage scales.",
+		description: `Custom volume pricing reduces the standard ${MARKETING_STATS.platformFee} fee on credit purchases.`,
 	},
 	{
 		icon: Gauge,
@@ -55,8 +57,7 @@ const features = [
 	{
 		icon: Database,
 		title: "Full Data Retention",
-		description:
-			"Store full request and response payloads, not just metadata, for as long as you choose. Retention is fully up to you.",
+		description: `Store full request and response payloads for ${LOG_RETENTION_DAYS} days at ${MARKETING_STATS.dataStoragePrice}. Request logs contain only metadata by default.`,
 	},
 	{
 		icon: Headphones,

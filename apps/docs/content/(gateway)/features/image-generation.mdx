@@ -326,7 +326,7 @@ Image generation models return responses in the standard chat completions format
 }
 ```
 
-A request stopped by the [gateway content filter](/resources/error-handling#gateway-content-filter) returns `finish_reason: "content_filter"` on the Chat Completions API and an empty `data` array on the Images API.
+A request stopped by the [gateway content filter](/resources/error-handling#gateway-content-filter) returns `finish_reason: "content_filter"` on the Chat Completions API and an empty `data` array on the Images API, or HTTP `403` with the explanation in `error.message` when it is a child-safety block. New and low-spend organizations cannot send sexual input images or generate or edit images from sexual prompts; see [Gateway content filter](/resources/error-handling#gateway-content-filter).
 
 A provider's own safety rejection is returned the same way, and it is billed the way the provider bills us: a rejection the provider returns as an error carries no usage and costs nothing, apart from a rejection fee the provider publishes (currently only xAI's chat models). A block the provider serves as a normal response with usage, as Gemini image models do, is charged for the input tokens it reports, never for the blocked image.
 
@@ -790,7 +790,32 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 
 ### Meta Models
 
-Muse Image uses Meta's Responses API for generation and editing. It reasons
+Muse Image 2 generates and edits images through Meta's Images API. It returns
+exactly the requested size and composes up to 10 reference images; name them
+`@Image1`, `@Image2`, … in the prompt in the order you send them.
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/images/generations" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "meta/muse-image-2.0",
+    "prompt": "A retro travel poster of Lisbon at dusk, with the words \"Lisboa\" in bold serif type",
+    "size": "1280x720"
+  }'
+```
+
+| Parameter                     | Type   | Description                                                                                                                                               |
+| ----------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `size` / `image_size`         | string | `auto` or any `WIDTHxHEIGHT` with an aspect ratio from 1:4 to 4:1 and 262,144 to 4,608,000 pixels (sides rounded up to multiples of 16), e.g. `2560x1440` |
+| `n`                           | number | 1–10 images                                                                                                                                               |
+| `output_format`               | string | `webp` (default), `png` or `jpeg`                                                                                                                         |
+| `images` (`/v1/images/edits`) | array  | 1–10 input images                                                                                                                                         |
+
+Muse Image 2 has no quality, transparent background or streaming option, and
+bills a flat rate per returned image at any size.
+
+Muse Image 1 uses Meta's Responses API for generation and editing. It reasons
 before rendering and can use reference images across refinement turns.
 
 ```bash
@@ -815,19 +840,21 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 | ------------ | ------ | -------------------------------------------------------------------------- |
 | `image_size` | string | One of `"1024x1024"`, `"1024x1536"`, or `"1536x1024"`. Defaults to square. |
 
-Muse Image does not expose a quality setting. Use `image_size` to choose square,
+Muse Image 1 does not expose a quality setting. Use `image_size` to choose square,
 portrait, or landscape output.
 
 ### fal Models
 
 fal serves fast text-to-image models. They do not accept input images.
 
-| Model                       | Description                                   |
-| --------------------------- | --------------------------------------------- |
-| `fal-ai/flux-2-klein-4b`    | FLUX.2 Klein 4B, Black Forest Labs' fastest.  |
-| `fal-ai/flux-3-klein`       | FLUX 3 Klein with built-in prompt expansion.  |
-| `fal-ai/z-image-turbo`      | Z-Image Turbo, photorealistic with text.      |
-| `fal-ai/recraft-v4.1-flash` | Recraft V4.1 Flash for photo and illustration |
+| Model                          | Description                                         |
+| ------------------------------ | --------------------------------------------------- |
+| `fal-ai/flux-2-klein-4b`       | FLUX.2 Klein 4B, Black Forest Labs' fastest.        |
+| `fal-ai/flux-3-klein`          | FLUX 3 Klein with built-in prompt expansion.        |
+| `fal-ai/z-image-turbo`         | Z-Image Turbo, photorealistic with text.            |
+| `fal-ai/recraft-v4.1-flash`    | Recraft V4.1 Flash for photo and illustration       |
+| `fal-ai/recraft-v4.1-flash-v2` | Recraft V4.1 Flash V2, sharper text and fine detail |
+| `fal-ai/flux-3.1-image`        | FLUX 3.1 Image, 1K to 4K with sharp text            |
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
@@ -840,12 +867,32 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-| Parameter       | Type    | Description                                                                                                                       |
-| --------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `image_size`    | string  | One of `"1024x1024"` (default), `"1536x1024"`, `"1024x1536"`, `"1344x768"`, `"768x1344"`, or `"2048x2048"`. Price varies by size. |
-| `n`             | integer | Number of images. Not supported by Recraft.                                                                                       |
-| `seed`          | integer | Random seed. Not supported by Recraft.                                                                                            |
-| `output_format` | string  | `png`, `jpeg`, or `webp`. Not supported by Recraft.                                                                               |
+| Parameter       | Type    | Description                                                                                                                                                                           |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image_size`    | string  | One of `"1024x1024"` (default), `"1536x1024"`, `"1024x1536"`, `"1344x768"`, `"768x1344"`, or `"2048x2048"`. Price varies by size, except Recraft, which has one flat price per image. |
+| `n`             | integer | Number of images. Not supported by Recraft or FLUX 3.1 Image.                                                                                                                         |
+| `seed`          | integer | Random seed. Not supported by Recraft or FLUX 3.1 Image.                                                                                                                              |
+| `output_format` | string  | `png`, `jpeg`, or `webp`. Not supported by Recraft.                                                                                                                                   |
+
+FLUX 3.1 Image is sized by resolution tier and aspect ratio instead, and returns
+one image per request:
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "fal-ai/flux-3.1-image",
+    "messages": [{ "role": "user", "content": "A lighthouse at dusk" }],
+    "image_config": { "image_size": "2K", "aspect_ratio": "16:9" }
+  }'
+```
+
+| Parameter       | Type   | Description                                                                                                                                   |
+| --------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image_size`    | string | `"1K"` (default, ~1 MP), `"2K"` (~4 MP), or `"4K"` (~16 MP). A `WIDTHxHEIGHT` size selects the nearest tier by area. Price varies by tier.    |
+| `aspect_ratio`  | string | `"auto"`, `"1:1"`, `"16:9"`, `"9:16"`, `"4:3"`, `"3:4"`, `"3:2"`, `"2:3"`, `"5:4"`, `"4:5"`, `"7:5"`, `"5:7"`, `"2:1"`, `"1:2"`, or `"21:9"`. |
+| `output_format` | string | `jpeg` (default) or `png`.                                                                                                                    |
 
 Images flagged by fal's safety checker are removed; if none remain, the response
 returns `finish_reason: "content_filter"`.

@@ -13,6 +13,7 @@ import { createRoute } from "@/utils/create-route.js";
 import { getOrCreateChatOrg } from "@/utils/personal-org.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
+import { publishCreditChanges } from "@llmgateway/cache";
 import { db, tables, eq, and } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -223,7 +224,7 @@ chatPlans.openapi(cancel, async (c) => {
 			personalOrg.chatPlanStripeSubscriptionId,
 		);
 		if (immediate) {
-			await db
+			const cancelled = await db
 				.update(tables.organization)
 				.set({
 					chatPlan: "none",
@@ -244,7 +245,11 @@ chatPlans.openapi(cancel, async (c) => {
 							personalOrg.chatPlanStripeSubscriptionId,
 						),
 					),
-				);
+				)
+				.returning({ id: tables.organization.id });
+			if (cancelled.length) {
+				void publishCreditChanges([personalOrg.id]);
+			}
 		}
 
 		await logAuditEvent({
@@ -516,6 +521,7 @@ chatPlans.openapi(changeTier, async (c) => {
 					subscriptionPaymentStatus: "current",
 				})
 				.where(eq(tables.organization.id, personalOrg.id));
+			void publishCreditChanges([personalOrg.id]);
 		} else {
 			// Downgrade: takes effect immediately with no proration. The allowance
 			// is granted up front, so crediting unused time would refund credits
@@ -541,6 +547,7 @@ chatPlans.openapi(changeTier, async (c) => {
 					chatPlanCreditsLimit: newCreditsLimit.toString(),
 				})
 				.where(eq(tables.organization.id, personalOrg.id));
+			void publishCreditChanges([personalOrg.id]);
 
 			await db.insert(tables.transaction).values({
 				organizationId: personalOrg.id,

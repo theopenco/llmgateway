@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	getDecisionsUpstreamPath,
+	getOpenAiV1Prefix,
 	getProviderDefaultBaseUrl,
 	getProviderEndpoint,
 	resolveAzureBaseUrl,
@@ -171,6 +172,27 @@ describe("getProviderEndpoint", () => {
 		expect(endpoint(false, "MiniMax-M3")).toBe(
 			"https://api.minimax.io/v1/chat/completions",
 		);
+	});
+
+	it("routes Muse Image 2 to the Images API and Muse Image 1 to Responses", () => {
+		const endpoint = (model: string) =>
+			getProviderEndpoint(
+				"meta",
+				undefined,
+				model,
+				undefined,
+				false,
+				false,
+				false,
+				undefined,
+				undefined,
+				true,
+			);
+
+		expect(endpoint("muse-image-2.0")).toBe(
+			"https://api.meta.ai/v1/images/generations",
+		);
+		expect(endpoint("muse-image-1.0")).toBe("https://api.meta.ai/v1/responses");
 	});
 
 	it("rejects unsupported Runpod models", () => {
@@ -951,6 +973,34 @@ describe("getProviderEndpoint", () => {
 					"grok-4-6",
 				),
 			).toThrow("LLM_VERTEX_OPENAI_PROJECT");
+		});
+
+		it("sends Responses API mappings to the model's publisher", () => {
+			delete process.env.LLM_VERTEX_OPENAI_PROJECT;
+			delete process.env.LLM_VERTEX_OPENAI_REGION;
+
+			const endpoint = getProviderEndpoint(
+				"vertex-openai",
+				undefined,
+				"muse-wonder-1.0",
+				JSON.stringify({ project_id: "sa-project" }),
+				true,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"global",
+				undefined,
+				"muse-wonder-1.0",
+				undefined,
+				undefined,
+				"openai-responses",
+			);
+
+			expect(endpoint).toBe(
+				"https://aiplatform.googleapis.com/v1/projects/sa-project/locations/global/publishers/meta/v1/responses",
+			);
 		});
 	});
 
@@ -1915,9 +1965,21 @@ it(
 	azureSlashRuns,
 );
 
+describe("getOpenAiV1Prefix", () => {
+	it("returns each provider's OpenAI-compatible path prefix", () => {
+		expect(getOpenAiV1Prefix("openai")).toBe("/v1");
+		expect(getOpenAiV1Prefix("azure")).toBe("/openai/v1");
+		expect(getOpenAiV1Prefix("cohere")).toBe("/compatibility/v1");
+		expect(getProviderDefaultBaseUrl("cohere")).toBe("https://api.cohere.com");
+	});
+});
+
 describe("getDecisionsUpstreamPath", () => {
 	it("routes each decision wire format to its provider path", () => {
 		expect(getDecisionsUpstreamPath("openai")).toBe("/v1/decisions");
+		expect(getDecisionsUpstreamPath("google-ai-studio")).toBe(
+			"/v1beta/decisions",
+		);
 		expect(getDecisionsUpstreamPath("azure", "openai")).toBe(
 			"/openai/v1/decisions",
 		);
@@ -1925,6 +1987,7 @@ describe("getDecisionsUpstreamPath", () => {
 			"/providers/microsoft/v1/systemone",
 		);
 		expect(getDecisionsUpstreamPath("typesafe")).toBe("/v1/systemone");
+		expect(getDecisionsUpstreamPath("perplexity")).toBe("/v1/decisions");
 		expect(getDecisionsUpstreamPath("custom-carrier", "openai")).toBe(
 			"/v1/decisions",
 		);

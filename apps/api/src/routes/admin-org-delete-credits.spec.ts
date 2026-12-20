@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
+import { fakeResendContacts } from "@/testing-resend.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
@@ -256,6 +257,59 @@ describe("admin organization deletion credit guard", () => {
 		expect(member?.status).toBe("active");
 	});
 
+	it("blocks an organization with credits once the admin confirms", async () => {
+		await insertOrg("credit-confirmed", "10.00");
+		await db.insert(tables.user).values({
+			id: "confirmed-member",
+			email: "confirmed@credits.test",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "confirmed-member",
+			organizationId: "credit-confirmed",
+			role: "owner",
+		});
+
+		const res = await app.request(
+			"/admin/organizations/credit-confirmed/block",
+			{
+				method: "POST",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ confirmForfeitCredits: "10" }),
+			},
+		);
+		expect(res.status).toBe(200);
+
+		expect(
+			await db.query.organization.findFirst({
+				where: { id: { eq: "credit-confirmed" } },
+			}),
+		).toMatchObject({ status: "deleted", credits: "10.00" });
+		expect(
+			await db.query.user.findFirst({
+				where: { id: { eq: "confirmed-member" } },
+			}),
+		).toMatchObject({ status: "deactivated" });
+		const audit = await db.query.auditLog.findFirst({
+			where: {
+				organizationId: { eq: "credit-confirmed" },
+				action: { eq: "organization.block" },
+			},
+		});
+		expect(audit?.metadata).toMatchObject({ forfeitedCredits: "10.00" });
+	});
+
+	it("refuses a confirmation that no longer matches the balance", async () => {
+		await insertOrg("credit-changed", "25.00");
+
+		const res = await app.request("/admin/organizations/credit-changed/block", {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify({ confirmForfeitCredits: "10.00" }),
+		});
+		expect(res.status).toBe(409);
+		expect(await getStatus("credit-changed")).toBe("active");
+	});
+
 	it("disables an organization without deactivating its members", async () => {
 		await insertOrg("disable-member-org", "0");
 		await db.insert(tables.user).values({
@@ -360,6 +414,44 @@ describe("admin organization deletion credit guard", () => {
 		expect(audit?.metadata).toMatchObject({
 			blockedWithOrganizationId: "block-member-org",
 		});
+	});
+
+	it("removes every member's contact when Resend rate-limits the burst", async () => {
+		vi.stubEnv("RESEND_API_KEY", "test-resend-key");
+		const list = fakeResendContacts(globalThis.fetch);
+		vi.spyOn(globalThis, "fetch").mockImplementation(list.fetch);
+		await insertOrg("team-org", "0");
+		const emails = ["a", "b", "c"].map((id) => `${id}@team.test`);
+		await db.insert(tables.user).values(
+			emails.map((email) => ({
+				id: email,
+				name: email,
+				email,
+				emailVerified: true,
+			})),
+		);
+		await db
+			.insert(tables.userOrganization)
+			.values(
+				emails.map((email) => ({ userId: email, organizationId: "team-org" })),
+			);
+		for (const email of emails) {
+			list.contacts.set(email, {
+				unsubscribed: false,
+				topics: {},
+				segments: [],
+			});
+		}
+		list.failure = "rate-limited";
+		list.failures = 2;
+
+		try {
+			expect((await block("team-org", cookie)).status).toBe(200);
+			expect(list.contacts.size).toBe(0);
+		} finally {
+			vi.mocked(globalThis.fetch).mockRestore();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("keeps shared organizations and ones holding credits active", async () => {

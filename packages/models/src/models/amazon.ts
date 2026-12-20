@@ -73,4 +73,29 @@ export const amazonModels = [
 			},
 		],
 	},
+	{
+		id: "rerank-v1",
+		name: "Amazon Rerank 1.0",
+		description:
+			"Amazon's multilingual reranker for search and RAG. Scores up to 1,000 documents per query; billed per search unit of up to 100 document chunks of 512 tokens.",
+		family: "amazon",
+		output: ["rerank"],
+		releasedAt: new Date("2024-12-01"),
+		providers: [
+			{
+				providerId: "aws-bedrock",
+				externalId: "amazon.rerank-v1:0",
+				inputPrice: "0",
+				outputPrice: "0",
+				requestPrice: "0.001",
+				requestPriceUnit: "search_unit",
+				contextSize: 512,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				rerank: true,
+				regions: [{ id: "us-west-2" }],
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];

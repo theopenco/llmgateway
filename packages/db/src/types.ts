@@ -203,6 +203,7 @@ type SerializedOrganizationBase = Omit<
 	// Admin-only content filter pin and enforcement override.
 	| "contentFilterTierOverride"
 	| "contentFilterLogOnly"
+	| "contentFilterExempt"
 	// Admin-only provider/model access restriction.
 	| "providerAccessRestriction"
 	// Served by GET /orgs/{id}/compliance-alerts.
@@ -233,6 +234,11 @@ type SerializedOrganizationBase = Omit<
 	// Internal abuse-review state, surfaced in the admin dashboard only. The
 	// enforcement messages on top-up and inference already explain the block.
 	| "riskFlagged"
+	// Admin-only referral minimum override; GET /orgs/{id}/referral-stats
+	// reports the resulting eligibility.
+	| "referralUnlocked"
+	// Trust & safety state, admin dashboard only.
+	| "legalHoldUntil"
 	// GET /orgs returns the effective list instead.
 	| "enterpriseFeatures"
 > & {

@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createSessionProviderStore } from "./preferred-provider.js";
+import {
+	createConversationProviderStore,
+	createSessionProviderStore,
+} from "./preferred-provider.js";
 
 vi.mock("@llmgateway/cache", () => ({
 	redisClient: {
@@ -117,6 +120,35 @@ describe("createSessionProviderStore", () => {
 		expect(redis.get).toHaveBeenNthCalledWith(
 			2,
 			"session_provider:orgB:modelY:s2",
+		);
+	});
+});
+
+describe("createConversationProviderStore", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	it("keeps conversation pins in their own namespace", async () => {
+		vi.mocked(redis.get).mockResolvedValue(null);
+		const store = createConversationProviderStore(
+			"org1",
+			"gemini-helium",
+			"abc123",
+			3600,
+		);
+
+		await store.get();
+		await store.set("google-vertex", "global");
+
+		expect(redis.get).toHaveBeenCalledWith(
+			"session_provider:org1:gemini-helium:conversation:abc123",
+		);
+		expect(redis.set).toHaveBeenCalledWith(
+			"session_provider:org1:gemini-helium:conversation:abc123",
+			JSON.stringify({ providerId: "google-vertex", region: "global" }),
+			"EX",
+			3600,
 		);
 	});
 });

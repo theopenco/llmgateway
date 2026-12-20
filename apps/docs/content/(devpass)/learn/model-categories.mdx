@@ -7,16 +7,6 @@ icon: Layers
 import { Callout } from "fumadocs-ui/components/callout";
 import { ThemedImage } from "@/components/themed-image";
 
-<Callout type="info" title="Plan changes from October 15, 2026">
-	DevPass subscription prices stay the same, but included usage decreases. Daily
-	and premium weekly caps and Reset Pass benefits change on October 15; existing
-	monthly allowances change at the first renewal on or after that date. New
-	subscriptions from that date start with the new allowance. Review
-	the&nbsp;[dated plan-change
-	notice](https://devpass.llmgateway.io/legal/terms#october-2026-plan-changes)
-	before subscribing.
-</Callout>
-
 Every model in the gateway is sorted into a category. Categories power dashboard filtering, analytics, and — for DevPass coding plans — the fair-use limits that keep flagship models available to everyone.
 
 <ThemedImage
@@ -41,10 +31,11 @@ The classification is computed automatically from catalogue prices — there is 
 	Fair-use caps apply **only to DevPass** — the fixed-price monthly plans for
 	coding tools (Lite, Pro, Max). They do **not** apply to the LLM Gateway API or
 	pay-as-you-go credits: when you call the API directly, premium models are
-	limited only by your credit balance, with no weekly cap.
+	subject to your balance and [account limits](/resources/rate-limits), not the
+	DevPass weekly cap.
 </Callout>
 
-Premium models are the most expensive to run, so DevPass plans apply a **weekly fair-use cap** on premium usage. The cap works on a fixed 7-day window: the window opens with your first premium-model request, all premium usage during those 7 days counts against the cap, and the full allowance resets at once when the window ends. It sits on top of the plan's normal monthly credit allowance. The cap scales with each plan: it's a share of your current cycle's credit allowance (including any credits carried over at renewal or rolled over from an upgrade), so higher tiers get a larger weekly premium allowance.
+DevPass caps premium usage in fixed 7-day windows. Renewal starts a fresh window. After a window expires, the next plan-funded request can start another window, even on a standard model. A [Reset Pass](/learn/reset-passes) clears the window instead: only premium usage charged to the plan starts it again. Premium usage paid entirely from pay-as-you-go credits does not count toward the cap. The cap is a share of the current cycle’s allowance, including credits carried over at renewal or from an upgrade.
 
 | DevPass plan | Premium fair-use cap (per week) |
 | ------------ | ------------------------------- |
@@ -76,13 +67,15 @@ When a window fills, requests are paused until it rolls over; the gateway's `402
 
 ## Reset Passes
 
-You don't have to wait out the window: redeeming a [**Reset Pass**](/learn/reset-passes) instantly restores the full weekly premium allowance and starts a fresh 7-day window. A pass removes the weekly limit only — it grants no extra credits and does not affect daily pacing, so premium usage after a reset still draws from the plan's monthly allowance. Max includes 2 passes per billing cycle; on every tier, extra passes are a one-time purchase from the DevPass dashboard. See the [Reset Passes page](/learn/reset-passes) for how redemption, included passes, and billing work.
+You don't have to wait out the window: redeeming a [**Reset Pass**](/learn/reset-passes) restores the full weekly premium allowance immediately. The next premium request that draws from your plan allowance starts a new 7-day window. A request paid entirely from [pay-as-you-go overflow](/learn/payg-overflow) does not start it. A pass resets the weekly allowance only — it grants no extra credits and does not affect daily pacing, so premium usage after a reset still draws from the plan's monthly allowance. Max includes 2 passes per billing cycle; on every tier, extra passes are a one-time purchase from the DevPass dashboard. See the [Reset Passes page](/learn/reset-passes) for how redemption, included passes, and billing work.
 
 ## Provider routing on DevPass
 
 DevPass plans always use the gateway's [smart routing](/features/routing): request a model by its plain id (e.g. `claude-sonnet-5`) and the gateway picks the best provider in real time based on uptime, throughput, price, and prompt-cache support. [Sticky session routing](/features/routing#sticky-session-routing) still keeps each coding session on one provider automatically, so upstream prompt caches stay warm across a conversation.
 
 Both `auto` and `price` routing account for cached input costs using your project's recent model usage once enough history exists, and assume **90% cached input and a 2% output:input ratio** before then, including when choosing a provider for a short opening session prompt. This helps sessions that repeatedly reuse context choose providers with lower expected token costs. See [how routing learns your token mix](/features/routing#smart-routing-algorithm) for the sample requirements, defaults, and override behavior.
+
+Chat requests can set a [per-token price ceiling](/features/routing#price-ceilings-and-performance-targets) with `max_price`. It never relaxes the prompt-cache requirement. `preferred_max_latency` and `preferred_min_throughput` return `400` on DevPass.
 
 <Callout type="warn">
 	**Provider pinning is not available on DevPass.** Provider-prefixed model ids

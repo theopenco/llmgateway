@@ -1,6 +1,9 @@
 import { and, db, eq, log } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
+import { toResponsesInputTokensDetails } from "./input-tokens-details.js";
+
+import type { ResponsesApiUsage } from "./convert-chat-to-responses.js";
 import type { HopLogWatcher } from "@/lib/hop-log.js";
 import type { LogInsertData } from "@llmgateway/db";
 
@@ -13,6 +16,10 @@ type BilledLogRow = Partial<
 		| "totalTokens"
 		| "reasoningTokens"
 		| "cachedTokens"
+		| "cacheWriteTokens"
+		| "cacheWrite5mTokens"
+		| "cacheWrite1hTokens"
+		| "audioInputTokens"
 		| "cost"
 		| "inputCost"
 		| "outputCost"
@@ -70,7 +77,21 @@ export function usageFromLogRow(row: BilledLogRow): Record<string, unknown> {
 			row.totalTokens === null || row.totalTokens === undefined
 				? inputTokens + outputTokens
 				: amount(row.totalTokens),
-		input_tokens_details: { cached_tokens: amount(row.cachedTokens) },
+		// The same input breakdown a completed reply reports
+		// (toResponsesInputTokensDetails): cache writes, their TTL split and
+		// audio, where the hop logged them.
+		input_tokens_details: toResponsesInputTokensDetails({
+			cached_tokens: amount(row.cachedTokens),
+			cache_write_tokens: amount(row.cacheWriteTokens),
+			...((amount(row.cacheWrite5mTokens) > 0 ||
+				amount(row.cacheWrite1hTokens) > 0) && {
+				cache_creation: {
+					ephemeral_5m_input_tokens: amount(row.cacheWrite5mTokens),
+					ephemeral_1h_input_tokens: amount(row.cacheWrite1hTokens),
+				},
+			}),
+			audio_tokens: amount(row.audioInputTokens),
+		}),
 		output_tokens_details: { reasoning_tokens: amount(row.reasoningTokens) },
 		cost,
 		cost_details: {
@@ -184,6 +205,10 @@ export async function readBilledUsageFromLog(
 			totalTokens: log.totalTokens,
 			reasoningTokens: log.reasoningTokens,
 			cachedTokens: log.cachedTokens,
+			cacheWriteTokens: log.cacheWriteTokens,
+			cacheWrite5mTokens: log.cacheWrite5mTokens,
+			cacheWrite1hTokens: log.cacheWrite1hTokens,
+			audioInputTokens: log.audioInputTokens,
 			cost: log.cost,
 			inputCost: log.inputCost,
 			outputCost: log.outputCost,
@@ -202,4 +227,41 @@ export async function readBilledUsageFromLog(
 		.where(and(eq(log.id, responseId), eq(log.projectId, projectId)))
 		.limit(1);
 	return rows[0] ? usageFromLogRow(rows[0]) : null;
+}
+
+/**
+ * The usage a stored response is read back with (GET /v1/responses/{id},
+ * cancel): its token counts, the full input breakdown it was created with
+ * (cache writes, their TTL split, audio; toResponsesInputTokensDetails), and
+ * the cost it was billed. A background response reports usage once it is
+ * terminal: what its chat call was billed (zero when it never started).
+ * Usage that is not known yet, or a pending response's, is null.
+ */
+export function storedResponseUsage(
+	storedUsage: Record<string, unknown> | undefined,
+	finished: boolean,
+): ResponsesApiUsage | null {
+	if (storedUsage === undefined && !finished) {
+		return null;
+	}
+	return {
+		input_tokens: (storedUsage?.input_tokens as number) ?? 0,
+		output_tokens: (storedUsage?.output_tokens as number) ?? 0,
+		total_tokens: (storedUsage?.total_tokens as number) ?? 0,
+		input_tokens_details: toResponsesInputTokensDetails(
+			storedUsage?.input_tokens_details,
+		),
+		output_tokens_details: {
+			reasoning_tokens:
+				((storedUsage?.output_tokens_details as Record<string, unknown>)
+					?.reasoning_tokens as number) ?? 0,
+		},
+		...(typeof storedUsage?.cost === "number" && {
+			cost: storedUsage.cost,
+		}),
+		...(storedUsage?.cost_details !== undefined && {
+			cost_details:
+				storedUsage.cost_details as ResponsesApiUsage["cost_details"],
+		}),
+	};
 }

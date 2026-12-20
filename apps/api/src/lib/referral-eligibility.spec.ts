@@ -21,6 +21,7 @@ async function seedReferrer(opts: {
 	refunded?: string;
 	status?: "active" | "inactive" | "deleted";
 	riskFlagged?: boolean;
+	referralUnlocked?: boolean;
 	memberEmail?: string;
 	memberIp?: string;
 }) {
@@ -30,6 +31,7 @@ async function seedReferrer(opts: {
 		billingEmail: "owner@acme-referrer.test",
 		status: opts.status ?? "active",
 		riskFlagged: opts.riskFlagged ?? false,
+		referralUnlocked: opts.referralUnlocked ?? false,
 	});
 	await db.insert(tables.user).values({
 		id: MEMBER_ID,
@@ -115,6 +117,20 @@ describe("referral eligibility", () => {
 		await seedReferrer({ paid: "150", refunded: "100" });
 		expect(await checkReferrerEligibility(REFERRER_ORG)).toMatchObject({
 			eligible: false,
+		});
+	});
+
+	test("accepts an admin-unlocked referrer without paid top-ups", async () => {
+		await seedReferrer({ referralUnlocked: true });
+		expect(await checkReferrerEligibility(REFERRER_ORG)).toEqual({
+			eligible: true,
+		});
+	});
+
+	test("still refuses an unlocked referrer that is risk-flagged", async () => {
+		await seedReferrer({ referralUnlocked: true, riskFlagged: true });
+		expect(await checkReferrerEligibility(REFERRER_ORG)).toMatchObject({
+			reason: "referrer_risk_flagged",
 		});
 	});
 
@@ -226,7 +242,8 @@ describe("referral eligibility", () => {
 		expect(Number(referrer?.credits)).toBeCloseTo(9.8);
 		expect(Number(referrer?.referralEarnings)).toBeCloseTo(0.3);
 
-		await clawBackReferralEarnings(REFERRED_ORG, 1000);
+		const clamped = await clawBackReferralEarnings(REFERRED_ORG, 1000);
+		expect(clamped?.amount.toString()).toBe("0.3");
 		referrer = await db.query.organization.findFirst({
 			where: { id: { eq: REFERRER_ORG } },
 		});

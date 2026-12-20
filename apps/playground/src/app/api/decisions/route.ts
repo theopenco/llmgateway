@@ -1,4 +1,3 @@
-import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -6,8 +5,8 @@ import {
 	getGatewayErrorMessage,
 	readGatewayResponseBody,
 } from "@/app/api/video/utils";
-import { getPlaygroundKeyForRequest } from "@/lib/constants";
 import { getUser } from "@/lib/getUser";
+import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
@@ -129,13 +128,6 @@ export async function POST(req: Request) {
 		return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 	}
 
-	const cookieStore = await cookies();
-	const apiKey = getPlaygroundKeyForRequest(cookieStore);
-
-	if (!apiKey) {
-		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
-	}
-
 	const bodyResult = await bodyPromise;
 	if (!bodyResult.ok) {
 		return NextResponse.json(
@@ -176,6 +168,12 @@ export async function POST(req: Request) {
 		return NextResponse.json({ error: questionError }, { status: 400 });
 	}
 	const questions = normalizeDecisionQuestions(body.questions);
+
+	// Resolved after validation: it can issue a key.
+	const apiKey = await resolvePlaygroundKey(req);
+	if (!apiKey) {
+		return NextResponse.json({ error: "Missing API key" }, { status: 400 });
+	}
 
 	const noFallback = req.headers.get("x-no-fallback");
 

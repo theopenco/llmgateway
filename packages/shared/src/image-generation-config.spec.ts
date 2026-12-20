@@ -26,6 +26,7 @@ describe("getModelImageConfig", () => {
 			"fal-ai/flux-3-klein",
 			"z-image-turbo",
 			"fal-ai/recraft-v4.1-flash",
+			"fal-ai/recraft-v4.1-flash-v2",
 		]) {
 			expect(isFalImageModel(model)).toBe(true);
 			const config = getModelImageConfig(model);
@@ -35,18 +36,35 @@ describe("getModelImageConfig", () => {
 		}
 		expect(isFalImageModel("flux-3-max")).toBe(false);
 	});
+	it("offers FLUX 3.1 Image resolution tiers and its aspect ratios", () => {
+		const config = getModelImageConfig("fal-ai/flux-3.1-image");
+		expect(isFalImageModel("fal-ai/flux-3.1-image")).toBe(false);
+		expect(config.usesPixelDimensions).toBe(false);
+		expect(config.availableSizes).toEqual(["1K", "2K", "4K"]);
+		expect(config.defaultSize).toBe("1K");
+		const mapping = models
+			.find((model) => model.id === "flux-3.1-image")
+			?.providers.find((p) => p.providerId === "fal-ai") as
+			ProviderModelMapping | undefined;
+		expect(mapping?.supportedImageResolutions).toEqual(config.availableSizes);
+		expect([...(config.supportedAspectRatios ?? [])].sort()).toEqual(
+			[...(mapping?.supportedAspectRatios ?? [])].sort(),
+		);
+	});
 	it("prices every fal size preset in the catalogue", () => {
 		const falImageModels = models.filter((model) =>
 			model.providers.some(
 				(p) =>
 					p.providerId === "fal-ai" &&
-					(p as ProviderModelMapping).imageGenerations === true,
+					(p as ProviderModelMapping).imageGenerations === true &&
+					!(p as ProviderModelMapping).supportedImageResolutions,
 			),
 		);
 		expect(falImageModels.map((model) => model.id).sort()).toEqual([
 			"flux-2-klein-4b",
 			"flux-3-klein",
 			"recraft-v4.1-flash",
+			"recraft-v4.1-flash-v2",
 			"z-image-turbo",
 		]);
 		// Either one flat price, or a price for every preset plus a "default"
@@ -94,6 +112,21 @@ describe("getModelImageConfig", () => {
 		expect(config.maxInputImages).toBe(16);
 		expect(config.supportedAspectRatios).toContain("21:9");
 		expect(config.supportedAspectRatios).not.toContain("4:1");
+	});
+	it("offers the catalogue's Muse Image 2 size presets", () => {
+		const mapping = models
+			.find((model) => model.id === "muse-image-2.0")
+			?.providers.find((p) => p.providerId === "meta") as
+			ProviderModelMapping | undefined;
+		const config = getModelImageConfig("meta/muse-image-2.0");
+
+		expect(config.availableSizes).toEqual(mapping?.supportedImageSizes);
+		expect(config.maxInputImages).toBe(10);
+		expect(getModelImageConfig("meta/muse-image-1.0").availableSizes).toEqual([
+			"1024x1024",
+			"1024x1536",
+			"1536x1024",
+		]);
 	});
 	it("exposes the cheapest supported image options", () => {
 		const gptImage = getModelImageConfig("openai/gpt-image-2");

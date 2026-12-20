@@ -24,23 +24,14 @@ Credit settlement runs in the background. Unreadable request records are isolate
 
 ## Self-service refunds
 
-For credit top-ups and DevPass or Lounge plan payments made on or after
-**October 15, 2026, at 00:00 UTC**, usage must remain below **10%** of the purchased
-credits or applicable plan allowance. Payments made before that date retain the
-**20%** limit for their existing 14-day refund window. Usage at the limit is not
-eligible; the percentage measures credits or allowance, not the payment amount.
-
-Other eligibility checks still apply. For plan payments, only the latest payment
-can qualify, including a renewal, upgrade, or subscription restart. An approved
-plan-payment refund ends the subscription immediately. [Unused Reset Passes](/learn/reset-passes)
-keep their separate seven-day refund policy.
+An organization owner can [refund the latest eligible purchase](/learn/refunds) within **14 days** if less than **10%** of the purchased credits or plan allowance has been used. The percentage measures usage, not the amount paid. A full DevPass or Lounge refund triggers a cancellation request. Check the subscription status after the refund. [Unused Reset Passes](/learn/reset-passes) have a separate seven-day window.
 
 ## Fees
 
 Top-ups are charged the credit amount plus the following fees:
 
 - **Platform fee** — A flat 5% fee applied to every credit purchase.
-- **International card fee** — An additional 1.5% fee applied when paying with a non-US issued card. This covers the higher processing cost charged by the card network for international transactions. Cards issued in the United States are not subject to this fee.
+- **International card fee** — Direct top-ups with a card issued outside the United States add 1.5%. Hosted Stripe Checkout does not apply the international card fee.
 
 The full breakdown (credits, platform fee, and — when applicable — the international card fee) is shown in the top-up dialog before you confirm payment, so the total charge is always transparent.
 

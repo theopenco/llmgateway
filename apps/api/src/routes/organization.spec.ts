@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
-import { watchCreditChanges } from "@/lib/credit-changes.js";
+import * as creditChanges from "@/lib/credit-changes.js";
 import {
 	aggregateLogsForTesting,
 	createTestUser,
@@ -49,6 +49,7 @@ const internalOrganizationFields = [
 	"trustTierOverride",
 	"contentFilterTierOverride",
 	"contentFilterLogOnly",
+	"contentFilterExempt",
 	"providerAccessRestriction",
 	"devPlanStripeSubscriptionId",
 	"devPlanCancelled",
@@ -64,6 +65,8 @@ const internalOrganizationFields = [
 	"stripeConnectOnboarded",
 	"safetyIdentifier",
 	"riskFlagged",
+	"referralUnlocked",
+	"legalHoldUntil",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",
 	// GET /orgs returns the effective list instead.
@@ -122,7 +125,42 @@ describe("organization route", () => {
 		await deleteAll();
 	});
 
+	test("credit changes still check access and the balance version when Redis cannot subscribe", async () => {
+		const request = (since: string) =>
+			app.request(
+				`/orgs/test-org-id/credit-changes?since=${encodeURIComponent(since)}`,
+				{ headers: { Cookie: token } },
+			);
+		const org = await db.query.organization.findFirst({
+			where: { id: "test-org-id" },
+		});
+		const since = org!.updatedAt.toISOString();
+		const failed = vi
+			.spyOn(creditChanges, "watchCreditChanges")
+			.mockRejectedValue(new Error("subscription unavailable"));
+		try {
+			const current = await request(since);
+			expect(current.status).toBe(200);
+			expect(await current.json()).toEqual({ changed: false, polling: true });
+			await db
+				.update(tables.organization)
+				.set({ credits: "1.25" })
+				.where(eq(tables.organization.id, "test-org-id"));
+			const changed = await request(since);
+			expect(changed.status).toBe(200);
+			expect(await changed.json()).toMatchObject({ changed: true });
+			await db
+				.update(tables.userOrganization)
+				.set({ role: "developer" })
+				.where(eq(tables.userOrganization.organizationId, "test-org-id"));
+			expect((await request(since)).status).toBe(403);
+		} finally {
+			failed.mockRestore();
+		}
+	});
+
 	test("credit watchers only wake for their own organization and stop on abort", async () => {
+		const { watchCreditChanges } = creditChanges;
 		const request = new AbortController();
 		const first = await watchCreditChanges("test-org-id", request.signal);
 		const second = await watchCreditChanges("test-org-id", request.signal);

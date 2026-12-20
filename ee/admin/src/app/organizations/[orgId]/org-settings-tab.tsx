@@ -403,9 +403,17 @@ export function OrgSettingsTab({
 						</SettingRow>
 						<SettingRow label="Content filter enforcement">
 							<Badge
-								variant={org.contentFilterLogOnly ? "outline" : "secondary"}
+								variant={
+									org.contentFilterExempt || org.contentFilterLogOnly
+										? "outline"
+										: "secondary"
+								}
 							>
-								{org.contentFilterLogOnly ? "Log only" : "Global setting"}
+								{org.contentFilterExempt
+									? "Exempt"
+									: org.contentFilterLogOnly
+										? "Log only"
+										: "Global setting"}
 							</Badge>
 						</SettingRow>
 						<SettingRow label="Seats">{org.seats ?? "plan default"}</SettingRow>
@@ -444,8 +452,7 @@ export function OrgSettingsTab({
 						<SettingRow label="SSO auto-join domain">
 							{org.ssoAutoJoinDomain ?? "—"}
 						</SettingRow>
-						{/* Sent to providers; searchable in the organizations list. Older
-						    reports may quote the per-key identifiers on the API Keys tab. */}
+						{/* Sent to providers; searchable in the organizations list. */}
 						<SettingRow label="Safety identifier">
 							<span className="font-mono text-xs">{org.safetyIdentifier}</span>
 						</SettingRow>

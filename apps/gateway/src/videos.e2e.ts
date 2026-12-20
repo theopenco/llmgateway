@@ -272,6 +272,20 @@ const bytedanceVideoCases =
 					const portrait = sizes.find((size) => size === "720x1280");
 					return [
 						{ model: modelId, mapping, size: landscape, audio: false },
+						// seconds -1 needs ModelArk itself; a proxy at a custom base URL
+						// may not take it.
+						...(mapping.supportsVideoAutoDuration &&
+						!process.env.LLM_BYTEDANCE_BASE_URL
+							? [
+									{
+										model: modelId,
+										mapping,
+										size: landscape,
+										audio: false,
+										autoDuration: true,
+									},
+								]
+							: []),
 						...(portrait
 							? [{ model: modelId, mapping, size: portrait, audio: true }]
 							: []),
@@ -296,6 +310,137 @@ const bytedanceVideoCases =
 					];
 				}),
 			);
+
+const META_PROJECT_ID = "meta-video-e2e-project";
+const META_API_KEY_ID = "meta-video-e2e-api-key";
+const META_API_KEY_TOKEN = "real-token-meta-video";
+const metaHeaders = {
+	"Content-Type": "application/json",
+	Authorization: `Bearer ${META_API_KEY_TOKEN}`,
+	"x-no-fallback": "true",
+};
+
+// Paid Muse Video cases run only when TEST_MODELS names the Meta video mapping.
+const metaVideoCases =
+	specifiedModels === null
+		? []
+		: models.flatMap((model) =>
+				(model.providers as ProviderModelMapping[]).flatMap((mapping) => {
+					if (
+						mapping.providerId !== "meta" ||
+						!mapping.videoGenerations ||
+						!matchesTestModel("meta", model.id, mapping.region)
+					) {
+						return [];
+					}
+					const base = {
+						model: `meta/${model.id}`,
+						mapping,
+						seconds: Math.min(
+							...(mapping.supportedVideoDurationsSeconds ?? []),
+						),
+					};
+					return [
+						{ ...base, size: "1280x720", reference: false },
+						{ ...base, size: "720x720", reference: true },
+					];
+				}),
+			);
+
+describe.runIf(metaVideoCases.length > 0)("Meta live video", () => {
+	beforeAll(async () => {
+		expect(process.env.LLM_META_API_KEY).toBeTruthy();
+		await beforeAllHook();
+		await db
+			.insert(tables.project)
+			.values({
+				id: META_PROJECT_ID,
+				name: "Meta Video E2E Project",
+				organizationId: "org-id",
+				mode: "credits",
+			})
+			.onConflictDoNothing();
+		await db
+			.insert(tables.apiKey)
+			.values({
+				id: META_API_KEY_ID,
+				...hashApiKeyForStorage(META_API_KEY_TOKEN),
+				projectId: META_PROJECT_ID,
+				description: "Meta Video E2E API Key",
+				createdBy: "user-id",
+			})
+			.onConflictDoNothing();
+	});
+	beforeEach(beforeEachHook);
+
+	test.each(metaVideoCases)(
+		"$model $size reference=$reference",
+		{ timeout: 660_000, retry: 0 },
+		async ({ model, mapping, seconds, size, reference }) => {
+			const response = await app.request("/v1/videos", {
+				method: "POST",
+				headers: metaHeaders,
+				body: JSON.stringify({
+					model,
+					prompt: reference
+						? "The object from @Image1 slowly rotates on a plain table. A slow steady shot."
+						: "A blue paper boat floats across a calm pond in a single steady shot. No people or text.",
+					size,
+					seconds,
+					...(reference && {
+						reference_images: [readLargeFixtureImageDataUrl()],
+					}),
+				}),
+			});
+			const created = (await response.json()) as VideoResult;
+			expect(response.status, JSON.stringify(created)).toBe(200);
+			expect(created.model).toBe(model);
+
+			const deadline = Date.now() + 600_000;
+			let completed = false;
+			while (Date.now() < deadline) {
+				await processPendingVideoJobs();
+				const statusResponse = await app.request(`/v1/videos/${created.id}`, {
+					headers: metaHeaders,
+				});
+				const status = (await statusResponse.json()) as VideoResult;
+				expect(statusResponse.status).toBe(200);
+				expect(status.status, JSON.stringify(status.error)).not.toBe("failed");
+				if (status.status === "completed") {
+					completed = true;
+					break;
+				}
+				await setTimeout(5_000);
+			}
+			expect(completed, "Video did not complete within ten minutes").toBe(true);
+
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: created.id }, projectId: { eq: META_PROJECT_ID } },
+			});
+			expect(job?.usedProvider).toBe("meta");
+			expect(job?.logId).toBeTruthy();
+			const log = await db.query.log.findFirst({
+				where: { id: { eq: job!.logId! }, projectId: { eq: META_PROJECT_ID } },
+				columns: { cost: true },
+			});
+			const rate =
+				mapping.perSecondPrice?.[getVideoResolution(size as VideoSize)];
+			expect(rate).toBeDefined();
+			expect(log?.cost).toBeCloseTo(
+				new Decimal(rate!).times(seconds).toNumber(),
+				6,
+			);
+
+			const content = await app.request(`/v1/videos/${created.id}/content`, {
+				headers: { ...metaHeaders, Range: "bytes=0-4095" },
+			});
+			expect([200, 206]).toContain(content.status);
+			expect(content.headers.get("content-type")).toContain("video/mp4");
+			const bytes = Buffer.from(await content.arrayBuffer());
+			expect(bytes.subarray(4, 8).toString()).toBe("ftyp");
+		},
+	);
+});
 
 describe.runIf(bytedanceVideoCases.length > 0)(
 	"ByteDance Seedance live video",
@@ -326,9 +471,17 @@ describe.runIf(bytedanceVideoCases.length > 0)(
 		beforeEach(beforeEachHook);
 
 		test.each(bytedanceVideoCases)(
-			"$model $size audio=$audio image=$image reference=$reference",
+			"$model $size audio=$audio image=$image reference=$reference autoDuration=$autoDuration",
 			{ timeout: 660_000, retry: 0 },
-			async ({ model, mapping, size, audio, image, reference }) => {
+			async ({
+				model,
+				mapping,
+				size,
+				audio,
+				image,
+				reference,
+				autoDuration,
+			}) => {
 				const fixture = readLargeFixtureImageDataUrl();
 				const response = await app.request("/v1/videos", {
 					method: "POST",
@@ -339,9 +492,11 @@ describe.runIf(bytedanceVideoCases.length > 0)(
 							? "The object from image 1 slowly rotates on a plain table. A slow steady shot."
 							: image
 								? "The colorful light shifts gently across this abstract scene. A slow steady shot."
-								: "A blue paper boat floats across a calm pond in a single steady shot. No people or text.",
+								: autoDuration
+									? "A short four second shot: a blue paper boat floats across a calm pond. No people or text."
+									: "A blue paper boat floats across a calm pond in a single steady shot. No people or text.",
 						size,
-						seconds: 4,
+						seconds: autoDuration ? -1 : 4,
 						audio,
 						...(image && { image: fixture }),
 						...(reference && { reference_images: [fixture] }),

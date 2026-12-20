@@ -114,3 +114,100 @@ describe("Gemini transcription provider", () => {
 		expect(extractTranscriptionTokenUsage("xai", raw)).toBeNull();
 	});
 });
+
+describe("Qwen-Audio-ASR transcription provider", () => {
+	test("sends JSON headers and passes an audio URL through", async () => {
+		expect(getTranscriptionHeaders("alibaba", "k")).toEqual({
+			"Content-Type": "application/json",
+			"X-DashScope-SSE": "disable",
+		});
+		const body = await buildTranscriptionBody(
+			"alibaba",
+			"qwen-audio-3.1-asr-flash",
+			{
+				diarize: false,
+				fillerWords: false,
+				keyterms: [],
+				url: "https://example.com/a.flac?sig=1",
+			},
+		);
+		expect(JSON.parse(body as string)).toEqual({
+			model: "qwen-audio-3.1-asr-flash",
+			input: {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "input_audio",
+								input_audio: { data: "https://example.com/a.flac?sig=1" },
+							},
+						],
+					},
+				],
+			},
+			parameters: { format: "flac" },
+		});
+	});
+
+	test("falls back to wav when the format is unknown", async () => {
+		const body = await buildTranscriptionBody(
+			"alibaba",
+			"qwen-audio-3.1-asr-flash",
+			{
+				diarize: false,
+				fillerWords: false,
+				keyterms: [],
+				file: new File([Buffer.from("x")], "recording", {
+					type: "application/octet-stream",
+				}),
+			},
+		);
+		const parsed = JSON.parse(body as string);
+		expect(parsed.parameters).toEqual({ format: "wav" });
+		expect(
+			parsed.input.messages[0].content[0].input_audio.data.startsWith(
+				"data:audio/wav;base64,",
+			),
+		).toBe(true);
+	});
+
+	test("normalizes a single-sentence response and its token usage", () => {
+		const raw = {
+			output: {
+				sentence: {
+					text: "Hi there. ",
+					words: [
+						{ begin_time: 240, end_time: 520, text: "Hi", speaker_id: null },
+						{ begin_time: 520, end_time: 960, text: " there" },
+					],
+				},
+				text: "Hi there. ",
+			},
+			usage: { duration: 3, input_tokens: 40, output_tokens: 12 },
+		};
+		expect(normalizeTranscriptionResponse("alibaba", raw)).toEqual({
+			text: "Hi there.",
+			duration: 3,
+			words: [
+				{ text: "Hi", start: 0.24, end: 0.52 },
+				{ text: "there", start: 0.52, end: 0.96 },
+			],
+			usage: {
+				type: "tokens",
+				input_tokens: 40,
+				input_token_details: { audio_tokens: 40, text_tokens: 0 },
+				output_tokens: 12,
+				total_tokens: 52,
+			},
+		});
+		expect(extractTranscriptionTokenUsage("alibaba", raw)).toEqual({
+			audioInputTokens: 40,
+			textInputTokens: 0,
+			outputTokens: 12,
+		});
+		expect(
+			extractTranscriptionTokenUsage("alibaba", { output: {} }),
+		).toBeNull();
+	});
+});

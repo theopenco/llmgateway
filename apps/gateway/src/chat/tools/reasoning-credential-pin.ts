@@ -121,11 +121,19 @@ function stripReasoningDetails<T extends StrippableMessage>(
 	return { messages: result, stripped };
 }
 
-/** An upstream rejection of encrypted reasoning from another account. */
+/**
+ * An upstream rejection of encrypted reasoning from another account. Meta
+ * Muse on Vertex rejects reasoning Meta's own API issued as
+ * `invalid_reasoning_replay`.
+ */
 export function isInvalidEncryptedContentError(
 	errorText: string | undefined,
 ): boolean {
-	return errorText?.includes("invalid_encrypted_content") ?? false;
+	return (
+		(errorText?.includes("invalid_encrypted_content") ||
+			errorText?.includes("invalid_reasoning_replay")) ??
+		false
+	);
 }
 
 const ANTHROPIC_REASONING_FORMAT = "anthropic-claude-v1";

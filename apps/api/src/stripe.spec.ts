@@ -3,10 +3,11 @@ import Stripe from "stripe";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { redisClient } from "@llmgateway/cache";
-import { db, eq, pool, tables } from "@llmgateway/db";
+import { db, eq, pool, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getDevPlanCreditsLimit } from "@llmgateway/shared";
 
+import { watchCreditChanges } from "./lib/credit-changes.js";
 import {
 	handleChargeRefunded,
 	handleInvoicePaymentSucceeded,
@@ -571,6 +572,59 @@ describe("handleInvoicePaymentSucceeded — dev plan credit reset", () => {
 		}
 	});
 
+	test("a duplicate delivery that races past the invoice guard is a no-op", async () => {
+		// Stripe sends both `invoice.paid` and `invoice.payment_succeeded`; two
+		// concurrent deliveries can both pass the early-return invoice lookup.
+		// The loser's insert must hit onConflictDoNothing (not throw a unique
+		// violation) and must not re-apply the reset or re-send the emails.
+		await seedUsedDevPlanOrg();
+
+		await handleInvoicePaymentSucceeded(
+			makeInvoiceEvent({
+				billingReason: "subscription_cycle",
+				amountPaid: 7900,
+				invoiceId: "in_cycle_dup_001",
+			}),
+		);
+
+		// Usage accrues after the winner reset the cycle.
+		await db
+			.update(tables.organization)
+			.set({ devPlanCreditsUsed: "42" })
+			.where(eq(tables.organization.id, ORG_ID));
+		sendEmailMock.mockClear();
+
+		// Simulate the loser having read the invoice guard before the winner
+		// committed.
+		const guardSpy = vi
+			.spyOn(db.query.transaction, "findFirst")
+			.mockResolvedValueOnce(undefined);
+		try {
+			await expect(
+				handleInvoicePaymentSucceeded(
+					makeInvoiceEvent({
+						billingReason: "subscription_cycle",
+						amountPaid: 7900,
+						invoiceId: "in_cycle_dup_001",
+					}),
+				),
+			).resolves.toBeUndefined();
+		} finally {
+			guardSpy.mockRestore();
+		}
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.devPlanCreditsUsed).toBe("42");
+		expect(sendEmailMock).not.toHaveBeenCalled();
+
+		const txns = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txns).toHaveLength(1);
+	});
+
 	test("applies a scheduled downgrade at renewal: switches tier and grants the lower allotment", async () => {
 		// Org is on pro with a pending downgrade to lite. At the cycle renewal the
 		// tier must flip to lite, the pending marker clears, and credits reset to
@@ -1031,6 +1085,49 @@ describe("handleInvoicePaymentSucceeded — chat plan upgrade invoice", () => {
 		});
 	}
 
+	test("a duplicate renewal delivery that races past the invoice guard is a no-op", async () => {
+		await seedChatPlanOrg({
+			chatPlan: "plus",
+			creditsLimit: "47.5",
+			creditsUsed: "30",
+		});
+		const renewal = () =>
+			handleInvoicePaymentSucceeded(
+				makeInvoiceEvent({
+					billingReason: "subscription_cycle",
+					amountPaid: 1900,
+					invoiceId: "in_chat_cycle_dup",
+				}),
+			);
+
+		await renewal();
+		await db
+			.update(tables.organization)
+			.set({ chatPlanCreditsUsed: "5" })
+			.where(eq(tables.organization.id, ORG_ID));
+		sendEmailMock.mockClear();
+
+		const guardSpy = vi
+			.spyOn(db.query.transaction, "findFirst")
+			.mockResolvedValueOnce(undefined);
+		try {
+			await expect(renewal()).resolves.toBeUndefined();
+		} finally {
+			guardSpy.mockRestore();
+		}
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.chatPlanCreditsUsed).toBe("5");
+		expect(sendEmailMock).not.toHaveBeenCalled();
+		const txns = await db.query.transaction.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(txns).toHaveLength(1);
+		expect(txns[0].type).toBe("chat_plan_renewal");
+	});
+
 	test("leaves credits untouched when the endpoint already applied the upgrade", async () => {
 		// Normal flow: the change-tier endpoint already flipped the org to the new
 		// tier and reset the cycle before this webhook arrived. Usage consumed
@@ -1162,14 +1259,24 @@ describe("handleInvoicePaymentSucceeded — chat plan upgrade invoice", () => {
 			.where(eq(tables.organization.id, ORG_ID));
 
 		const periodEnd = Math.floor(Date.now() / 1000) + SECONDS_IN_TWO_WEEKS;
-		await handleInvoicePaymentSucceeded(
-			makeInvoiceEvent({
-				billingReason: "subscription_cycle",
-				amountPaid: 900,
-				invoiceId: "in_chat_renewal_paid",
-				periodEnd,
-			}),
-		);
+		stripeMock.subscriptions.retrieve.mockResolvedValueOnce({
+			id: SUB_ID,
+			metadata: { chatPlan: "starter" },
+		});
+		const watch = await watchCreditChanges(ORG_ID, AbortSignal.timeout(3000));
+		try {
+			await handleInvoicePaymentSucceeded(
+				makeInvoiceEvent({
+					billingReason: "subscription_cycle",
+					amountPaid: 900,
+					invoiceId: "in_chat_renewal_paid",
+					periodEnd,
+				}),
+			);
+			expect(await watch.changed).toBe(true);
+		} finally {
+			watch.close();
+		}
 
 		const org = await db.query.organization.findFirst({
 			where: { id: { eq: ORG_ID } },
@@ -1975,6 +2082,214 @@ describe("handlePaymentIntentFailed — dunning email links", () => {
 	});
 });
 
+describe("DevPass renewal atomicity", () => {
+	beforeEach(async () => {
+		await deleteAll();
+		sendEmailMock.mockClear();
+		await seedDevPlanOrg({ kind: "devpass" });
+		await db
+			.update(tables.organization)
+			.set({
+				credits: "100",
+				devPlanCreditsUsed: "150",
+				devPlanPremiumCreditsUsed: "25",
+				devPlanDailyCreditsUsed: "9",
+				devPlanIncludedResetPassesUsed: 1,
+				subscriptionPaymentStatus: "past_due",
+			})
+			.where(eq(tables.organization.id, ORG_ID));
+	});
+
+	afterEach(async () => {
+		await deleteAll();
+	});
+
+	test("concurrent paired deliveries commit one reset and one email", async () => {
+		await db.insert(tables.organization).values({
+			id: "test-other-devpass",
+			name: "Other Test Organization",
+			billingEmail: "other@example.com",
+			kind: "devpass",
+			devPlan: "pro",
+			devPlanCreditsUsed: "17",
+			devPlanStripeSubscriptionId: "sub_test_other",
+		});
+		let release!: () => void;
+		const bothRead = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let arrivals = 0;
+		const findFirst = db.query.transaction.findFirst.bind(db.query.transaction);
+		const readBeforeInsert: typeof db.query.transaction.findFirst = (
+			config,
+		) => {
+			const query = findFirst(config);
+			const execute = query.execute.bind(query);
+			vi.spyOn(query, "execute").mockImplementationOnce(async () => {
+				const result = await execute();
+				if (++arrivals === 2) {
+					release();
+				}
+				await bothRead;
+				return result;
+			});
+			return query;
+		};
+		const guard = vi
+			.spyOn(db.query.transaction, "findFirst")
+			.mockImplementationOnce(readBeforeInsert)
+			.mockImplementationOnce(readBeforeInsert);
+		const event = makeInvoiceEvent({
+			billingReason: "subscription_cycle",
+			amountPaid: 7900,
+			invoiceId: "in_atomic_concurrent",
+		});
+		try {
+			const results = await Promise.allSettled([
+				handleInvoicePaymentSucceeded(event),
+				handleInvoicePaymentSucceeded(event),
+			]);
+			expect(results.map((result) => result.status)).toEqual([
+				"fulfilled",
+				"fulfilled",
+			]);
+		} finally {
+			guard.mockRestore();
+		}
+		const rows = await db.query.transaction.findMany({
+			where: { stripeInvoiceId: { eq: event.data.object.id } },
+		});
+		expect(rows).toHaveLength(1);
+		expect(rows[0].organizationId).toBe(ORG_ID);
+		expect(rows[0].creditAmount).toBe(PRO_ALLOTMENT);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org).toMatchObject({
+			credits: "100",
+			devPlanCreditsUsed: "0",
+			devPlanPremiumCreditsUsed: "0",
+			devPlanDailyCreditsUsed: "0",
+			devPlanDayStart: null,
+			devPlanIncludedResetPassesUsed: 0,
+			subscriptionPaymentStatus: "current",
+		});
+		expect(sendEmailMock).toHaveBeenCalledTimes(1);
+		const other = await db.query.organization.findFirst({
+			where: { id: { eq: "test-other-devpass" } },
+		});
+		expect(other?.devPlanCreditsUsed).toBe("17");
+	});
+
+	test("a rejected reset rolls back its invoice marker and remains retryable", async () => {
+		const event = makeInvoiceEvent({
+			billingReason: "subscription_cycle",
+			amountPaid: 7900,
+			invoiceId: "in_atomic_retry",
+		});
+		await db.execute(
+			sql`ALTER TABLE organization ADD CONSTRAINT test_dev_plan_renewal_failure CHECK (id <> 'test-org-feedback' OR dev_plan_credits_used <> '0') NOT VALID`,
+		);
+		try {
+			await expect(handleInvoicePaymentSucceeded(event)).rejects.toThrow();
+			expect(
+				await db.query.transaction.findFirst({
+					where: { stripeInvoiceId: { eq: event.data.object.id } },
+				}),
+			).toBeUndefined();
+			const org = await db.query.organization.findFirst({
+				where: { id: { eq: ORG_ID } },
+			});
+			expect(org).toMatchObject({
+				devPlanCreditsUsed: "150",
+				devPlanPremiumCreditsUsed: "25",
+				devPlanDailyCreditsUsed: "9",
+				subscriptionPaymentStatus: "past_due",
+			});
+			expect(sendEmailMock).not.toHaveBeenCalled();
+		} finally {
+			await db.execute(
+				sql`ALTER TABLE organization DROP CONSTRAINT test_dev_plan_renewal_failure`,
+			);
+		}
+		await handleInvoicePaymentSucceeded(event);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.devPlanCreditsUsed).toBe("0");
+		expect(
+			await db.query.transaction.findMany({
+				where: { stripeInvoiceId: { eq: event.data.object.id } },
+			}),
+		).toHaveLength(1);
+		expect(sendEmailMock).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("DevPass renewal webhook", () => {
+	test("signed paired invoice events preserve usage after the first reset", async () => {
+		await deleteAll();
+		await seedDevPlanOrg({ kind: "devpass" });
+		sendEmailMock.mockClear();
+		const secret = "local-renewal-webhook-fixture";
+		const previousSecret = process.env.STRIPE_WEBHOOK_SECRET;
+		process.env.STRIPE_WEBHOOK_SECRET = secret;
+		const signer = new Stripe(["sk", "test", "renewal"].join("_"));
+		const verify = vi
+			.spyOn(stripeMock.webhooks, "constructEvent")
+			.mockImplementation((payload, header, webhookSecret) =>
+				signer.webhooks.constructEvent(payload, header, webhookSecret),
+			);
+		const event = makeInvoiceEvent({
+			billingReason: "subscription_cycle",
+			amountPaid: 7900,
+			invoiceId: "in_signed_renewal",
+		});
+		try {
+			for (const type of ["invoice.payment_succeeded", "invoice.paid"]) {
+				const payload = JSON.stringify({ ...event, type });
+				const signature = signer.webhooks.generateTestHeaderString({
+					payload,
+					secret,
+				});
+				const response = await stripeRoutes.request("/webhook", {
+					method: "POST",
+					headers: { "stripe-signature": signature },
+					body: payload,
+				});
+				expect(response.status).toBe(200);
+				expect(await response.json()).toEqual({ received: true });
+				const org = await db.query.organization.findFirst({
+					where: { id: { eq: ORG_ID } },
+				});
+				expect(org?.devPlanCreditsUsed).toBe(
+					type === "invoice.paid" ? "2.125" : "0",
+				);
+				await db
+					.update(tables.organization)
+					.set({
+						devPlanCreditsUsed: sql`${tables.organization.devPlanCreditsUsed} + 2.125`,
+					})
+					.where(eq(tables.organization.id, ORG_ID));
+			}
+			expect(
+				await db.query.transaction.findMany({
+					where: { stripeInvoiceId: { eq: event.data.object.id } },
+				}),
+			).toHaveLength(1);
+			expect(sendEmailMock).toHaveBeenCalledTimes(1);
+		} finally {
+			verify.mockRestore();
+			if (previousSecret === undefined) {
+				delete process.env.STRIPE_WEBHOOK_SECRET;
+			} else {
+				process.env.STRIPE_WEBHOOK_SECRET = previousSecret;
+			}
+			await deleteAll();
+		}
+	});
+});
+
 describe("handlePaymentIntentFailed — subscription invoice vs credit top-up", () => {
 	beforeEach(async () => {
 		await deleteAll();
@@ -2094,6 +2409,74 @@ describe("handlePaymentIntentFailed — subscription invoice vs credit top-up", 
 	});
 });
 
+describe("DevPass renewal unrelated conflicts", () => {
+	test("a primary-key conflict fails without acknowledging the paid renewal", async () => {
+		await deleteAll();
+		await seedDevPlanOrg({ kind: "devpass" });
+		await db
+			.update(tables.organization)
+			.set({ devPlanCreditsUsed: "150", subscriptionPaymentStatus: "past_due" })
+			.where(eq(tables.organization.id, ORG_ID));
+		await db.insert(tables.transaction).values({
+			id: "test-renewal-collision",
+			organizationId: ORG_ID,
+			type: "credit_gift",
+		});
+		sendEmailMock.mockClear();
+		const event = makeInvoiceEvent({
+			billingReason: "subscription_cycle",
+			amountPaid: 7900,
+			invoiceId: "in_unrelated_conflict",
+		});
+		const id = vi
+			.spyOn(
+				tables.transaction.id as typeof tables.transaction.id & {
+					defaultFn: NonNullable<typeof tables.transaction.id.defaultFn>;
+				},
+				"defaultFn",
+			)
+			.mockReturnValueOnce("test-renewal-collision");
+		try {
+			await expect(handleInvoicePaymentSucceeded(event)).rejects.toMatchObject({
+				cause: { code: "23505", constraint: "transaction_pkey" },
+			});
+			expect(
+				await db.query.transaction.findFirst({
+					where: { stripeInvoiceId: { eq: event.data.object.id } },
+				}),
+			).toBeUndefined();
+			expect(
+				await db.query.organization.findFirst({
+					where: { id: { eq: ORG_ID } },
+				}),
+			).toMatchObject({
+				devPlanCreditsUsed: "150",
+				subscriptionPaymentStatus: "past_due",
+			});
+			expect(sendEmailMock).not.toHaveBeenCalled();
+			id.mockRestore();
+			await handleInvoicePaymentSucceeded(event);
+			expect(
+				await db.query.transaction.findMany({
+					where: { stripeInvoiceId: { eq: event.data.object.id } },
+				}),
+			).toHaveLength(1);
+			expect(
+				await db.query.organization.findFirst({
+					where: { id: { eq: ORG_ID } },
+				}),
+			).toMatchObject({
+				devPlanCreditsUsed: "0",
+				subscriptionPaymentStatus: "current",
+			});
+			expect(sendEmailMock).toHaveBeenCalledTimes(1);
+		} finally {
+			id.mockRestore();
+			await deleteAll();
+		}
+	});
+});
+
 function makeChargeRefundedEvent(overrides: {
 	paymentIntentId: string;
 	customer: string;
@@ -2177,7 +2560,7 @@ describe("handleChargeRefunded — dev plan refund tracking", () => {
 		const refund = await db.query.transaction.findFirst({
 			where: { stripeRefundId: { eq: "re_devpass_refund" } },
 		});
-		expect(refund?.type).toBe("credit_refund");
+		expect(refund?.type).toBe("subscription_refund");
 		expect(refund?.amount).toBe("79");
 		expect(refund?.relatedTransactionId).toBe(original.id);
 
@@ -2403,7 +2786,10 @@ describe("handleChargeRefunded — dev plan refund tracking", () => {
 		);
 
 		const refunds = await db.query.transaction.findMany({
-			where: { organizationId: { eq: ORG_ID }, type: { eq: "credit_refund" } },
+			where: {
+				organizationId: { eq: ORG_ID },
+				type: { eq: "subscription_refund" },
+			},
 			orderBy: { createdAt: "asc" },
 		});
 		expect(refunds.map((r) => [r.stripeRefundId, r.amount])).toEqual([
@@ -2459,7 +2845,7 @@ describe("handleChargeRefunded — dev plan refund tracking", () => {
 		const refund = await db.query.transaction.findFirst({
 			where: { stripeRefundId: { eq: "re_chat_refund" } },
 		});
-		expect(refund?.type).toBe("credit_refund");
+		expect(refund?.type).toBe("subscription_refund");
 		expect(refund?.amount).toBe("20");
 		expect(refund?.relatedTransactionId).toBe(original.id);
 
@@ -2512,7 +2898,7 @@ describe("handleChargeRefunded — dev plan refund tracking", () => {
 		const refund = await db.query.transaction.findFirst({
 			where: { stripeRefundId: { eq: "re_chat_upgrade" } },
 		});
-		expect(refund?.type).toBe("credit_refund");
+		expect(refund?.type).toBe("subscription_refund");
 		expect(refund?.amount).toBe("10");
 		expect(refund?.relatedTransactionId).toBe(original.id);
 
@@ -2520,6 +2906,53 @@ describe("handleChargeRefunded — dev plan refund tracking", () => {
 			where: { id: { eq: ORG_ID } },
 		});
 		expect(org?.credits).toBe("0");
+	});
+
+	test("records a credit_topup refund as credit_refund and deducts credits", async () => {
+		await db.insert(tables.organization).values({
+			id: ORG_ID,
+			name: "Acme Co",
+			billingEmail: "billing@acme.test",
+			stripeCustomerId: "cus_topup_refund",
+			credits: "100",
+		});
+		const [original] = await db
+			.insert(tables.transaction)
+			.values({
+				organizationId: ORG_ID,
+				type: "credit_topup",
+				amount: "50",
+				creditAmount: "50",
+				currency: "USD",
+				status: "completed",
+				stripePaymentIntentId: "pi_topup_refund",
+			})
+			.returning();
+
+		// Partial refund of half the purchase deducts half the credits.
+		stripeMock.refunds.list.mockResolvedValue({
+			data: [{ id: "re_topup_refund", amount: 2500, reason: null }],
+		});
+
+		await handleChargeRefunded(
+			makeChargeRefundedEvent({
+				paymentIntentId: "pi_topup_refund",
+				customer: "cus_topup_refund",
+			}),
+		);
+
+		const refund = await db.query.transaction.findFirst({
+			where: { stripeRefundId: { eq: "re_topup_refund" } },
+		});
+		expect(refund?.type).toBe("credit_refund");
+		expect(refund?.amount).toBe("25");
+		expect(refund?.creditAmount).toBe("-25");
+		expect(refund?.relatedTransactionId).toBe(original.id);
+
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(org?.credits).toBe("75");
 	});
 });
 
@@ -2673,6 +3106,7 @@ describe("handleChargeRefunded — credit top-up after a declined attempt", () =
 			currency: "USD",
 			status: "completed",
 			stripePaymentIntentId: "pi_topup_partial",
+			description: "Credit purchase",
 		});
 		stripeMock.refunds.list.mockResolvedValue({
 			data: [
@@ -2695,8 +3129,8 @@ describe("handleChargeRefunded — credit top-up after a declined attempt", () =
 		expect(
 			refunds.map((r) => [r.stripeRefundId, r.description]).sort(),
 		).toEqual([
-			["re_topup_a", "Credit refund: $20.00 (20.0% of original purchase)"],
-			["re_topup_b", "Credit refund: $30.00 (30.0% of original purchase)"],
+			["re_topup_a", "Partial refund (20.0%): Credit purchase"],
+			["re_topup_b", "Partial refund (30.0%): Credit purchase"],
 		]);
 		const org = await db.query.organization.findFirst({
 			where: { id: { eq: ORG_ID } },

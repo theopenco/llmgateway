@@ -27,7 +27,10 @@ import {
 	startTieredContentFilter,
 	type TieredContentFilterOutcome,
 } from "@/chat/tools/run-tiered-content-filter.js";
-import { resolveTieredContentFilterPlan } from "@/chat/tools/tiered-content-filter.js";
+import {
+	getContentFilterBlockMessage,
+	resolveTieredContentFilterPlan,
+} from "@/chat/tools/tiered-content-filter.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
@@ -76,6 +79,8 @@ import {
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
+import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -105,7 +110,6 @@ import {
 	resolveVertexTokenType,
 	type VertexTokenType,
 } from "@llmgateway/models";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
@@ -146,6 +150,11 @@ const embeddingRequestSchema = z.object({
 		description:
 			"Number of dimensions for the output embeddings. Only supported by models that allow shortening output (e.g. `text-embedding-3-*`, `gemini-embedding-*`, `qwen3-embedding-8b`).",
 		example: 1536,
+	}),
+	input_type: z.enum(["query", "document"]).optional().openapi({
+		description:
+			"Whether the inputs are search queries or documents to index. Used by models that embed the two differently (Perplexity `pplx-embed-v2-*`, default `document`); ignored by other models.",
+		example: "document",
 	}),
 	user: z.string().optional().openapi({
 		description:
@@ -257,6 +266,18 @@ function getResponseContent(responseJson: unknown): string | null {
 		}
 	}
 	return JSON.stringify(summary);
+}
+
+/** Decodes a base64 string of signed int8 values (one per dimension). */
+function decodeInt8Base64(value: unknown): number[] | null {
+	if (typeof value !== "string") {
+		return null;
+	}
+	const bytes = decodeBase64(value);
+	if (!bytes || bytes.length === 0) {
+		return null;
+	}
+	return Array.from(bytes, (_, i) => bytes.readInt8(i));
 }
 
 function packFloat32Base64(values: number[]): string {
@@ -464,6 +485,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 		model: requestedModel,
 		encoding_format,
 		dimensions,
+		input_type,
 	} = validationResult.data;
 
 	// Authenticate before model resolution so unauthenticated callers get a
@@ -525,7 +547,9 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 
 	if (
 		isTokenIdInput &&
-		(providerId === "google-ai-studio" || providerId === "google-vertex")
+		(providerId === "google-ai-studio" ||
+			providerId === "google-vertex" ||
+			providerId === "perplexity")
 	) {
 		return c.json(
 			{
@@ -681,6 +705,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	const isGoogleAiStudio = providerId === "google-ai-studio";
 	const isGoogleVertex = providerId === "google-vertex";
 	const isDeepInfra = providerId === "deepinfra";
+	const isPerplexity = providerId === "perplexity";
 	const googleInputs: string[] =
 		isGoogleAiStudio || isGoogleVertex
 			? Array.isArray(input)
@@ -961,6 +986,19 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 			if (dimensions !== undefined) {
 				requestBody.dimensions = dimensions;
 			}
+		} else if (isPerplexity) {
+			// Perplexity v2 embeddings require input_type and return only base64
+			// int8 (or binary); the response is decoded back to OpenAI's shape.
+			upstreamUrl = `${resolvedBaseUrl}/v1/embeddings`;
+			requestBody = {
+				input,
+				model: upstreamModel,
+				input_type: input_type ?? "document",
+				encoding_format: "base64_int8",
+			};
+			if (dimensions !== undefined) {
+				requestBody.dimensions = dimensions;
+			}
 		} else {
 			upstreamUrl = `${resolvedBaseUrl}${getOpenAiV1Prefix(providerId)}/embeddings`;
 			requestBody = {
@@ -1174,6 +1212,10 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 	};
 
 	if (tieredContentFilter?.evaluation.action === "blocked") {
+		const blockMessage = getContentFilterBlockMessage(
+			tieredContentFilterPlan,
+			tieredContentFilter.evaluation.matchedGroups,
+		);
 		const blocked = describeAttempt(attempt);
 		try {
 			await insertLog(
@@ -1188,7 +1230,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					duration: Date.now() - startedAt,
 					timeToFirstToken: null,
 					timeToFirstReasoningToken: null,
-					responseSize: GATEWAY_CONTENT_FILTER_MESSAGE.length,
+					responseSize: blockMessage.length,
 					content: null,
 					reasoningContent: null,
 					finishReason: "llmgateway_content_filter",
@@ -1205,7 +1247,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					errorDetails: {
 						statusCode: 403,
 						statusText: "Forbidden",
-						responseText: GATEWAY_CONTENT_FILTER_MESSAGE,
+						responseText: blockMessage,
 					},
 					inputCost: 0,
 					outputCost: 0,
@@ -1232,7 +1274,7 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				error: toError(error),
 			});
 		}
-		throw new HTTPException(403, { message: GATEWAY_CONTENT_FILTER_MESSAGE });
+		throw new HTTPException(403, { message: blockMessage });
 	}
 
 	const controller = new AbortController();
@@ -1301,6 +1343,19 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 						Array.isArray(input) && typeof input[0] !== "number"
 							? input.length
 							: 1;
+					if (isPerplexity) {
+						return (
+							Array.isArray(body.data) &&
+							body.data.length === expected &&
+							body.data.every((item) => {
+								const values = decodeInt8Base64(item?.embedding);
+								return (
+									values !== null &&
+									(dimensions === undefined || values.length === dimensions)
+								);
+							})
+						);
+					}
 					return (
 						expected > 0 &&
 						Array.isArray(body.data) &&
@@ -1494,6 +1549,22 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				}
 
 				const finishReason = getFinishReasonFromError(status, upstreamText);
+				if (hasBlockedSafetyIdentifierError(upstreamText)) {
+					reportBlockedSafetyIdentifier({
+						organizationId: project.organizationId,
+						projectId: project.id,
+						apiKeyId: apiKey.id,
+						requestId,
+						usedProvider: providerId,
+						usedModel: upstreamModel,
+						sentSafetyIdentifier:
+							!attempt.providerKey &&
+							forwardedSafetyIdentifier(
+								attempt.managedKey,
+								safetyIdentifier,
+							) !== undefined,
+					});
+				}
 				const nextAttempt = shouldRetryAlternateKey(
 					finishReason,
 					status,
@@ -1736,6 +1807,47 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					estimatedUsage = true;
 				} else {
 					promptTokens = upstreamTokenSum;
+				}
+				totalTokens = promptTokens;
+				normalizedResponse = {
+					object: "list",
+					data,
+					model: responseModel,
+					usage: {
+						prompt_tokens: promptTokens,
+						total_tokens: totalTokens,
+					},
+				};
+			} else if (isPerplexity) {
+				const upstream =
+					upstreamJson && typeof upstreamJson === "object"
+						? (upstreamJson as Record<string, unknown>)
+						: {};
+				const items = Array.isArray(upstream.data)
+					? (upstream.data as Array<Record<string, unknown>>)
+					: [];
+				const wantsBase64 = encoding_format === "base64";
+				const data = items.map((item, index) => {
+					const values = decodeInt8Base64(item.embedding) ?? [];
+					return {
+						object: "embedding" as const,
+						index: typeof item.index === "number" ? item.index : index,
+						embedding: wantsBase64 ? packFloat32Base64(values) : values,
+					};
+				});
+				const usage =
+					upstream.usage && typeof upstream.usage === "object"
+						? (upstream.usage as Record<string, unknown>)
+						: undefined;
+				if (typeof usage?.prompt_tokens === "number") {
+					promptTokens = usage.prompt_tokens;
+				} else {
+					promptTokens = normalizedMessages.reduce(
+						(sum, message) =>
+							sum + Math.max(1, Math.ceil(message.content.length / 4)),
+						0,
+					);
+					estimatedUsage = true;
 				}
 				totalTokens = promptTokens;
 				normalizedResponse = {

@@ -176,9 +176,76 @@ describe("video job token billing", () => {
 		expect(logs).toHaveLength(1);
 		expect(logs[0].params).toEqual({ safety_identifier: "video-end-user" });
 	});
+
+	test("keeps a wrapped task duration for a seconds -1 job", async () => {
+		await createJob({ duration: -1 });
+		respond({
+			data: {
+				status: "succeeded",
+				resolution: "720p",
+				duration: 4,
+				usage: { completion_tokens: 87300 },
+			},
+		});
+		const { job } = await pollAndRead();
+		expect(job?.status).toBe("completed");
+		expect(
+			(job?.upstreamStatusResponse as Record<string, unknown> | null)?.duration,
+		).toBe(4);
+	});
+
+	test("falls back to the model maximum for a seconds -1 job without a reported duration", async () => {
+		await createJob({ model: "seedance-2-6", duration: -1 });
+		respond({
+			status: "succeeded",
+			resolution: "720p",
+			usage: { completion_tokens: 87300 },
+		});
+		const { job } = await pollAndRead();
+		expect(
+			(job?.upstreamStatusResponse as Record<string, unknown> | null)?.duration,
+		).toBe(30);
+	});
 });
 
 describe("video job polling credential", () => {
+	test("keeps the original plan-based lookup for a legacy unpinned job", async () => {
+		await createJob({ provider: "atlascloud", model: "kling-v3-0" });
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, organizationId));
+		await db
+			.update(tables.videoJob)
+			.set({
+				mode: "credits",
+				usedMode: "credits",
+				providerConfigIndex: 0,
+				providerKeyId: null,
+			})
+			.where(eq(tables.videoJob.id, jobId));
+		vi.stubEnv("NODE_ENV", "production");
+		vi.stubEnv("LLM_ATLASCLOUD_API_KEY", "base-fixture");
+		vi.stubEnv("LLM_ATLASCLOUD_API_KEY__ENTERPRISE", "original-fixture");
+		vi.stubEnv("LLM_ATLASCLOUD_BASE_URL", "https://base.test");
+		vi.stubEnv("LLM_ATLASCLOUD_BASE_URL__ENTERPRISE", "https://original.test");
+		try {
+			respond({ data: { status: "running" } });
+			await processPendingVideoJobs();
+			expect(fetchMock).toHaveBeenCalled();
+			expect(
+				fetchMock.mock.calls.every(
+					([url, init]) =>
+						String(url).startsWith("https://original.test/") &&
+						new Headers(init?.headers).get("authorization") ===
+							"Bearer original-fixture",
+				),
+			).toBe(true);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	test("polls a BYOK job with the key that created it", async () => {
 		await createJob();
 		for (const id of [

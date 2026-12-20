@@ -6,6 +6,10 @@ import { resendFetch, type ResendCall } from "@llmgateway/shared/resend-api";
 // These run inside a request, so a slow Resend must not hold it for long.
 const TIMEOUT_MS = 5_000;
 const PAGE_SIZE = 100;
+// Resend's limit is per second, so a couple of short waits clear a burst.
+const RATE_LIMIT_RETRIES = 2;
+const MS_PER_SECOND = 1_000;
+const MAX_RETRY_WAIT_MS = 1_000;
 
 /** The account a contact call is made for, with its address. */
 export interface ContactOwner {
@@ -107,6 +111,45 @@ async function listAll<T>(send: Send, path: string): Promise<T[]> {
 	return page.data;
 }
 
+async function isRateLimited(response: Response): Promise<boolean> {
+	if (response.status !== 429) {
+		return false;
+	}
+	// A 429 is also a used-up quota, which waiting a second does not fix.
+	try {
+		const body = (await response.clone().json()) as { name?: string };
+		return body.name === "rate_limit_exceeded";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Resend allows a few requests per second across the whole team, so a burst
+ * (an organization's members, or other mail at the same time) gets a 429.
+ * The call is retried after the `retry-after` Resend sends.
+ */
+async function withRateLimitRetry(
+	call: () => Promise<Response>,
+): Promise<Response> {
+	let response = await call();
+	for (
+		let retry = 0;
+		retry < RATE_LIMIT_RETRIES && (await isRateLimited(response));
+		retry++
+	) {
+		const seconds = Number(response.headers.get("retry-after") ?? 1);
+		const waitMs = Number.isFinite(seconds)
+			? Math.min(Math.max(seconds, 0) * MS_PER_SECOND, MAX_RETRY_WAIT_MS)
+			: MAX_RETRY_WAIT_MS;
+		await new Promise((resolve) => {
+			setTimeout(resolve, waitMs);
+		});
+		response = await call();
+	}
+	return response;
+}
+
 /**
  * Most users are not contacts: only an address that opted in, or signed up
  * before contacts became opt-in, has one. An unverified address may belong to
@@ -129,13 +172,16 @@ async function sync(
 	try {
 		await run(
 			async (method, path, body) =>
-				await resendFetch({
-					apiKey,
-					method,
-					path,
-					body,
-					timeoutMs: TIMEOUT_MS,
-				}),
+				await withRateLimitRetry(
+					async () =>
+						await resendFetch({
+							apiKey,
+							method,
+							path,
+							body,
+							timeoutMs: TIMEOUT_MS,
+						}),
+				),
 		);
 	} catch (error) {
 		logger.error(`Resend contact ${action} failed`, {

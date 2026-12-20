@@ -6,7 +6,10 @@ import { waitForLogByRequestId } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, tables } from "@llmgateway/db";
-import { GATEWAY_CONTENT_FILTER_MESSAGE } from "@llmgateway/shared";
+import {
+	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+	GATEWAY_CONTENT_FILTER_MESSAGE,
+} from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 const MODERATION_URL = "https://api.openai.com/v1/moderations";
@@ -18,6 +21,7 @@ function speechContentFilterTests() {
 	let moderationCalls = 0;
 	let speechCalls = 0;
 	let moderationBodies: string[] = [];
+	let moderationScores: Record<string, number> = {};
 
 	beforeEach(async () => {
 		previousOpenAIKey = process.env.LLM_OPENAI_API_KEY;
@@ -27,6 +31,7 @@ function speechContentFilterTests() {
 		moderationCalls = 0;
 		speechCalls = 0;
 		moderationBodies = [];
+		moderationScores = { violence: 0.95, hate: 0.1 };
 
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
@@ -61,9 +66,7 @@ function speechContentFilterTests() {
 				return Response.json({
 					id: "modr-speech",
 					model: "omni-moderation-latest",
-					results: [
-						{ flagged: true, category_scores: { violence: 0.95, hate: 0.1 } },
-					],
+					results: [{ flagged: true, category_scores: moderationScores }],
 				});
 			}
 			if (url.endsWith("/v1/audio/speech")) {
@@ -182,6 +185,21 @@ function speechContentFilterTests() {
 			action: "blocked",
 			enforced: true,
 		});
+	});
+
+	test("points a child-safety block to help resources", async () => {
+		moderationScores = { "sexual/minors": 0.02 };
+		await harness.setContentFilterSettings({
+			providerIds: ["openai"],
+			enforce: true,
+		});
+
+		const res = await speak("speech-tier-block-csam");
+		expect(res.status).toBe(403);
+		expect((await res.json()).error.message).toBe(
+			GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+		);
+		expect(speechCalls).toBe(0);
 	});
 }
 

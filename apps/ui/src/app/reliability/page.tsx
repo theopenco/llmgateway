@@ -9,14 +9,14 @@ import { ReliabilityHero } from "@/components/reliability/hero";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-	title: "Reliability & 99.9999% Uptime",
+	title: "Reliability & Provider Failover",
 	description:
-		"Automatic failover across providers, real-time health monitoring, and intelligent routing. Never go down, even when your providers do.",
+		"Learn how provider health, routing policies, and automatic retries affect availability and latency on LLM Gateway.",
 	alternates: { canonical: "/reliability" },
 	openGraph: {
-		title: "Reliability & 99.9999% Uptime | LLM Gateway",
+		title: "Reliability & Provider Failover | LLM Gateway",
 		description:
-			"Automatic failover across providers, real-time health monitoring, and intelligent routing. Never go down, even when your providers do.",
+			"Learn how provider health, routing policies, and automatic retries affect availability and latency on LLM Gateway.",
 		url: "https://llmgateway.io/reliability",
 		type: "website",
 	},

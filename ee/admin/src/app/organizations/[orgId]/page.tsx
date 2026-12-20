@@ -54,7 +54,6 @@ import {
 	buildLogModelOptions,
 	buildLogProviderOptions,
 } from "@/lib/log-filter-options";
-import { getOrgDeletionBlockedReason } from "@/lib/org-deletion";
 import { requireSession } from "@/lib/require-session";
 import { createServerApiClient } from "@/lib/server-api";
 import { stripeSearchUrl, stripeTransactionUrl } from "@/lib/stripe-dashboard";
@@ -63,6 +62,7 @@ import { ApiKeysTable } from "./api-keys-table";
 import { AuditLogsTab } from "./audit-logs-tab";
 import { DataStreamsDialog } from "./data-streams-dialog";
 import { GuardrailsTab } from "./guardrails-tab";
+import { LegalHoldDialog } from "./legal-hold-dialog";
 import { LinkedAccountsTab } from "./linked-accounts-tab";
 import { ManageOrgDialog } from "./manage-org-dialog";
 import { MemberAccessTab } from "./member-access-tab";
@@ -316,6 +316,8 @@ export default async function OrganizationPage({
 	}
 
 	const org = transactionsData.organization;
+	const onLegalHold =
+		!!org.legalHoldUntil && new Date(org.legalHoldUntil) > new Date();
 	const actionsContentId = `organization-actions-${orgId}`;
 	const transactions = transactionsData.transactions;
 	const txTotal = transactionsData.total;
@@ -407,6 +409,9 @@ export default async function OrganizationPage({
 									contentFilterLogOnly={
 										settingsData?.organization.contentFilterLogOnly
 									}
+									contentFilterExempt={
+										settingsData?.organization.contentFilterExempt
+									}
 									planExpiresAt={org.planExpiresAt ?? null}
 									planStartedAt={org.planStartedAt ?? null}
 									isTrialActive={org.isTrialActive ?? false}
@@ -492,6 +497,11 @@ export default async function OrganizationPage({
 									<Link href="/flagged-accounts">
 										<Badge variant="destructive">High risk — review</Badge>
 									</Link>
+								) : null}
+								{onLegalHold && org.legalHoldUntil ? (
+									<Badge variant="destructive">
+										Legal hold until {formatDate(org.legalHoldUntil)}
+									</Badge>
 								) : null}
 							</div>
 						</div>
@@ -628,6 +638,7 @@ export default async function OrganizationPage({
 											orgName={org.name}
 											enabled={org.referralBonusEnabled ?? false}
 											percent={org.referralBonusPercent ?? 50}
+											unlocked={org.referralUnlocked ?? false}
 										/>
 										<DataStreamsDialog
 											orgId={orgId}
@@ -667,15 +678,21 @@ export default async function OrganizationPage({
 									<p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-destructive">
 										Account safety
 									</p>
-									<BlockOrgButton
-										orgId={orgId}
-										orgName={org.name}
-										variant="full"
-										disabled={getOrgDeletionBlockedReason(org.credits) !== null}
-										disabledReason={
-											getOrgDeletionBlockedReason(org.credits) ?? undefined
-										}
-									/>
+									<div className="flex flex-wrap gap-2">
+										<BlockOrgButton
+											orgId={orgId}
+											orgName={org.name}
+											variant="full"
+											credits={org.credits}
+										/>
+										<LegalHoldDialog
+											orgId={orgId}
+											orgName={org.name}
+											legalHoldUntil={
+												onLegalHold ? (org.legalHoldUntil ?? null) : null
+											}
+										/>
+									</div>
 								</div>
 							) : null}
 						</div>
