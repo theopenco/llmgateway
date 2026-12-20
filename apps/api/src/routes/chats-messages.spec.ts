@@ -4,6 +4,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("chat assistant message ids", () => {
 	let token: string;
@@ -135,6 +136,40 @@ describe("chat assistant message ids", () => {
 		expect(
 			(await post(chatId, { content: "", reasoning: "", tools })).status,
 		).toBe(201);
+	});
+
+	test("accepts a legacy reply to a later unedited prompt", async () => {
+		await db.insert(tables.organization).values({
+			id: "legacy-org",
+			name: "Legacy",
+			billingEmail: "admin@example.com",
+		});
+		await db
+			.insert(tables.userOrganization)
+			.values({ organizationId: "legacy-org", userId: "test-user-id" });
+		await db.insert(tables.project).values({
+			id: "legacy-project",
+			organizationId: "legacy-org",
+			name: "Chat",
+		});
+		await db.insert(tables.apiKey).values({
+			projectId: "legacy-project",
+			description: "Chat test",
+			...hashApiKeyForStorage("legacy-test-token"),
+			createdBy: "test-user-id",
+		});
+		await db.insert(tables.message).values([
+			{
+				chatId,
+				role: "user",
+				content: "Changed",
+				sequence: 1,
+				metadata: { revisedPrompt: true },
+			},
+			{ chatId, role: "user", content: "Another prompt", sequence: 2 },
+		]);
+		const answer = await post(chatId, { content: "Answer to another prompt" });
+		expect(answer.status).toBe(201);
 	});
 
 	test("resumes an earlier answer only against its own prompt", async () => {

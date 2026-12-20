@@ -304,6 +304,75 @@ describe("Lounge connector routes", () => {
 		expect(malformedSave.status).toBe(400);
 		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);
 	});
+	it("keeps a completed tool in the saved version without continuing in the edited chat", async () => {
+		await connect();
+		const headers = { Cookie: cookie, "Content-Type": "application/json" };
+		const created = await app.request("/chats", {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ title: "Edit during approval", model: "auto" }),
+		});
+		const { chat } = await created.json();
+		await db.insert(tables.message).values([
+			{
+				id: "before-edit",
+				chatId: chat.id,
+				role: "user",
+				content: "Find mail",
+				sequence: 1,
+			},
+			{
+				id: "approval-in-progress",
+				chatId: chat.id,
+				role: "assistant",
+				sequence: 2,
+				tools: JSON.stringify([
+					{
+						type: "dynamic-tool",
+						toolName: "gmail__search_messages",
+						toolCallId: "mail",
+						state: "approval-requested",
+						input: { query: "fixture" },
+						approval: { id: "approval", signature: "fixture-signature" },
+					},
+				]),
+			},
+		]);
+		let version: string | undefined;
+		vi.mocked(fetchSafeUserUrl).mockClear();
+		vi.mocked(fetchSafeUserUrl).mockImplementation(async () => {
+			const edit = await app.request(`/chats/${chat.id}/messages/before-edit`, {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ revision: { content: "Revised" } }),
+			});
+			version = (await edit.json()).previousChatId;
+			return Response.json({ messages: [] });
+		});
+		const approve = () =>
+			app.request("/connectors/gmail/tools/search_messages", {
+				method: "POST",
+				headers: {
+					...headers,
+					"x-tool-message-id": "approval-in-progress",
+					"x-tool-call-id": "mail",
+					"x-tool-approved": "true",
+				},
+				body: JSON.stringify({ input: { query: "fixture" } }),
+			});
+		const response = await approve();
+		expect(response.status).toBe(409);
+		expect(await response.text()).toContain("previous version");
+		expect(version).toBeTruthy();
+		const saved = await db.query.message.findFirst({
+			where: { id: "approval-in-progress" },
+		});
+		expect(saved?.chatId).toBe(version);
+		expect(saved?.tools).toContain("output-available");
+		expect((await approve()).status).toBe(409);
+		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);
+	});
+
 	it("keeps a failed persisted approval uncertain and claimed", async () => {
 		await connect();
 		const chatResponse = await app.request("/chats", {

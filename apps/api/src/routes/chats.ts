@@ -1887,7 +1887,7 @@ chats.openapi(addMessage, async (c) => {
 				: [];
 			if (body.replyToId || !existing) {
 				const [prompt] = await tx
-					.select({ id: tables.message.id })
+					.select({ id: tables.message.id, metadata: tables.message.metadata })
 					.from(tables.message)
 					.where(
 						and(
@@ -1896,14 +1896,14 @@ chats.openapi(addMessage, async (c) => {
 							existing
 								? lt(tables.message.sequence, existing.sequence)
 								: undefined,
-							body.replyToId
-								? undefined
-								: sql`${tables.message.metadata} ->> 'revisedPrompt' = 'true'`,
 						),
 					)
 					.orderBy(desc(tables.message.sequence))
 					.limit(1);
-				if (prompt?.id !== body.replyToId) {
+				const mustMatchPrompt =
+					body.replyToId !== undefined ||
+					prompt?.metadata?.revisedPrompt === true;
+				if (mustMatchPrompt && prompt?.id !== body.replyToId) {
 					throw new HTTPException(409, {
 						message: "The prompt changed before the reply was saved",
 					});
