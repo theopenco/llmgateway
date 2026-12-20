@@ -2,7 +2,10 @@ import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
-import { getLastGeminiTranscriptionRequest } from "@/test-utils/mock-openai-server.js";
+import {
+	getLastDashScopeTranscriptionRequest,
+	getLastGeminiTranscriptionRequest,
+} from "@/test-utils/mock-openai-server.js";
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
@@ -61,6 +64,20 @@ describe("transcriptions", () => {
 				"org-id",
 			),
 			provider: "google-ai-studio",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+	}
+
+	async function seedAlibabaKey(apiKeyId: string) {
+		await db.insert(tables.providerKey).values({
+			id: `provider-key-alibaba-${apiKeyId}`,
+			...encryptProviderKeyForStorage(
+				"alibaba-test-key",
+				`provider-key-alibaba-${apiKeyId}`,
+				"org-id",
+			),
+			provider: "alibaba",
 			organizationId: "org-id",
 			baseUrl: harness.mockServerUrl,
 		});
@@ -444,6 +461,96 @@ describe("transcriptions", () => {
 		expect(Number(log?.outputCost)).toBeCloseTo(outputCost, 12);
 		expect(Number(log?.cost)).toBeCloseTo(expected, 12);
 		expect(json.usage.cost).toBeCloseTo(expected, 12);
+	});
+
+	test("/v1/audio/transcriptions maps Qwen-Audio-ASR requests and bills tokens", async () => {
+		await seedKeys("real-token-qwen-asr", "token-id-qwen-asr");
+		await seedAlibabaKey("token-id-qwen-asr");
+
+		const form = buildForm("alibaba/qwen-audio-3.1-asr-flash");
+		form.append("diarize", "true");
+		form.append("keyterm", "LLM Gateway");
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: { Authorization: "Bearer real-token-qwen-asr" },
+			body: form,
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.text).toBe("Hello world.");
+		expect(json.duration).toBe(2);
+		expect(json.words).toEqual([
+			{ text: "Hello", start: 0.1, end: 0.5, speaker: 0 },
+			{ text: "world", start: 0.6, end: 1.2, speaker: 1 },
+		]);
+		expect(json.usage).toMatchObject({
+			type: "tokens",
+			input_tokens: 40,
+			output_tokens: 12,
+			total_tokens: 52,
+		});
+
+		const upstream = getLastDashScopeTranscriptionRequest();
+		expect(upstream?.authorization).toBe("Bearer alibaba-test-key");
+		expect(upstream?.body).toEqual({
+			model: "qwen-audio-3.1-asr-flash",
+			input: {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "input_audio",
+								input_audio: {
+									data: `data:audio/mpeg;base64,${Buffer.from("MOCK_AUDIO_BYTES").toString("base64")}`,
+								},
+							},
+						],
+					},
+				],
+			},
+			parameters: {
+				format: "mp3",
+				language_hints: ["en"],
+				speaker_diarization_enabled: true,
+				vocabulary: { "LLM Gateway": 5 },
+			},
+		});
+
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "alibaba/qwen-audio-3.1-asr-flash",
+		);
+		expect(log?.hasError).toBe(false);
+		expect(log?.estimatedCost).toBe(false);
+		expect(log?.promptTokens).toBe("40");
+		expect(log?.completionTokens).toBe("12");
+		// $0.15/M input, $0.47/M output.
+		const inputCost = 40 * 0.15e-6;
+		const outputCost = 12 * 0.47e-6;
+		expect(Number(log?.inputCost)).toBeCloseTo(inputCost, 12);
+		expect(Number(log?.outputCost)).toBeCloseTo(outputCost, 12);
+		expect(Number(log?.cost)).toBeCloseTo(inputCost + outputCost, 12);
+	});
+
+	test("/v1/audio/transcriptions rejects filler_words for Qwen-Audio-ASR", async () => {
+		await seedKeys("real-token-qwen-asr-fw", "token-id-qwen-asr-fw");
+		await seedAlibabaKey("token-id-qwen-asr-fw");
+
+		const form = buildForm("qwen-audio-3.1-asr-flash");
+		form.append("filler_words", "true");
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: { Authorization: "Bearer real-token-qwen-asr-fw" },
+			body: form,
+		});
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error).toMatchObject({
+			param: "filler_words",
+			code: "unsupported_parameter",
+		});
 	});
 
 	test("/v1/audio/transcriptions refuses internal audio URLs", async () => {

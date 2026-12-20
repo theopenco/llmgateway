@@ -5939,4 +5939,26 @@ export const alibabaModels = [
 			},
 		],
 	},
+	{
+		id: "qwen-audio-3.1-asr-flash",
+		name: "Qwen-Audio-3.1-ASR Flash",
+		description:
+			"Alibaba's fast, low-cost Qwen-Audio-3.1 speech recognition model for recordings up to 5 minutes, with word-level timestamps, speaker diarization, hotwords and 60+ languages. Transcribes via the /v1/audio/transcriptions endpoint.",
+		family: "alibaba",
+		output: ["transcription"],
+		releasedAt: new Date("2026-12-07"),
+		providers: [
+			{
+				providerId: "alibaba",
+				externalId: "qwen-audio-3.1-asr-flash",
+				inputPrice: "0.15e-6",
+				outputPrice: "0.47e-6",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];

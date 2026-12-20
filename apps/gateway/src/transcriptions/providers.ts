@@ -20,13 +20,31 @@ const UPSTREAM_PATHS: Partial<Record<string, string>> = {
 	"google-ai-studio": "/v1beta/interactions",
 	groq: "/v1/audio/transcriptions",
 	deepinfra: "/audio/transcriptions",
+	alibaba: "/api/v1/services/aigc/multimodal-generation/generation",
 };
+
+// Base URLs for providers whose shared default host serves a different API.
+// Alibaba's catalogue host is OpenAI-compatible mode; Qwen-Audio-ASR lives on
+// the native DashScope API (Singapore, like the speech path).
+const TRANSCRIPTION_BASE_URL_DEFAULTS: Partial<Record<string, string>> = {
+	alibaba: "https://dashscope-intl.aliyuncs.com",
+};
+
+export function getTranscriptionDefaultBaseUrl(
+	providerId: string,
+): string | undefined {
+	return TRANSCRIPTION_BASE_URL_DEFAULTS[providerId];
+}
 
 // Providers serving Whisper behind OpenAI's /audio/transcriptions contract.
 const WHISPER_PROVIDERS = new Set(["groq", "deepinfra"]);
 
 // DeepInfra requires an uploaded `file`; Groq also fetches a `url` itself.
 const WHISPER_URL_PROVIDERS = new Set(["groq"]);
+
+// Instant-hotword weight for keyterms on Qwen-Audio-ASR (1-5; 5 is strongest
+// short of the capped "super hotword" weight 50).
+const DASHSCOPE_HOTWORD_WEIGHT = 5;
 
 // Gemini meters input audio at 25 tokens per second.
 const GEMINI_AUDIO_TOKENS_PER_SECOND = 25;
@@ -94,6 +112,10 @@ export function getUnsupportedTranscriptionParam(
 	if (providerId === "elevenlabs" && options.keyterms.length > 0) {
 		return "keyterm";
 	}
+	// Qwen-Audio-ASR has no filler-word control.
+	if (providerId === "alibaba" && options.fillerWords) {
+		return "filler_words";
+	}
 	if (WHISPER_PROVIDERS.has(providerId)) {
 		if (options.diarize) {
 			return "diarize";
@@ -121,6 +143,9 @@ export function getTranscriptionHeaders(
 ): Record<string, string> {
 	if (providerId === "google-ai-studio") {
 		return { "x-goog-api-key": token, "Content-Type": "application/json" };
+	}
+	if (providerId === "alibaba") {
+		return { "Content-Type": "application/json", "X-DashScope-SSE": "disable" };
 	}
 	return {};
 }
@@ -190,6 +215,55 @@ async function buildGeminiTranscriptionBody(
 	});
 }
 
+/**
+ * DashScope multimodal-generation request for Qwen-Audio-ASR. The audio goes
+ * in as its URL or a base64 data URI; `parameters.format` is required, so it
+ * falls back to `wav` when neither the type nor the name names a format
+ * (DashScope still decodes a mismatched container). Keyterms become instant
+ * hotwords and the language a `language_hints` entry.
+ */
+async function buildDashScopeTranscriptionBody(
+	upstreamModel: string,
+	options: TranscriptionOptions,
+): Promise<string> {
+	const { language, diarize, keyterms, url, file } = options;
+	const mimeType = file
+		? getGeminiAudioMimeType(file.type, file.name)
+		: getGeminiAudioMimeType(undefined, url);
+	const subtype = mimeType?.split("/")[1];
+	const format = subtype === "mpeg" ? "mp3" : (subtype ?? "wav");
+	let data = url ?? "";
+	if (file) {
+		const dataMimeType =
+			mimeType === "audio/mp3" ? "audio/mpeg" : (mimeType ?? "audio/wav");
+		data = `data:${dataMimeType};base64,${Buffer.from(await file.arrayBuffer()).toString("base64")}`;
+	}
+	const parameters: Record<string, unknown> = { format };
+	if (language) {
+		parameters.language_hints = [language];
+	}
+	if (diarize) {
+		parameters.speaker_diarization_enabled = true;
+	}
+	if (keyterms.length > 0) {
+		parameters.vocabulary = Object.fromEntries(
+			keyterms.map((term) => [term, DASHSCOPE_HOTWORD_WEIGHT]),
+		);
+	}
+	return JSON.stringify({
+		model: upstreamModel,
+		input: {
+			messages: [
+				{
+					role: "user",
+					content: [{ type: "input_audio", input_audio: { data } }],
+				},
+			],
+		},
+		parameters,
+	});
+}
+
 export async function buildTranscriptionBody(
 	providerId: string,
 	upstreamModel: string,
@@ -197,6 +271,9 @@ export async function buildTranscriptionBody(
 ): Promise<FormData | string> {
 	if (providerId === "google-ai-studio") {
 		return await buildGeminiTranscriptionBody(upstreamModel, options);
+	}
+	if (providerId === "alibaba") {
+		return await buildDashScopeTranscriptionBody(upstreamModel, options);
 	}
 	return buildTranscriptionForm(providerId, upstreamModel, options);
 }
@@ -297,6 +374,9 @@ export function hasTranscriptOutput(
 ): boolean {
 	if (providerId === "google-ai-studio") {
 		return geminiTranscriptParts(body).length > 0;
+	}
+	if (providerId === "alibaba") {
+		return isRecord(body.output) && typeof body.output.text === "string";
 	}
 	return (
 		typeof body.text === "string" ||
@@ -466,6 +546,88 @@ function normalizeGeminiTranscription(
 }
 
 /**
+ * Token usage of a DashScope Qwen-Audio-ASR response. Input tokens are almost
+ * all audio (hotwords add a few), and the model bills every input token at one
+ * rate; null when the response reports no token usage.
+ */
+function extractDashScopeTokenUsage(
+	body: Record<string, unknown>,
+): TranscriptionTokenUsage | null {
+	const usage = body.usage;
+	if (!isRecord(usage)) {
+		return null;
+	}
+	const inputTokens = finiteNumber(usage.input_tokens);
+	const outputTokens = finiteNumber(usage.output_tokens);
+	if (inputTokens === undefined && outputTokens === undefined) {
+		return null;
+	}
+	return {
+		audioInputTokens: inputTokens ?? 0,
+		textInputTokens: 0,
+		outputTokens: outputTokens ?? 0,
+	};
+}
+
+/**
+ * Map a DashScope Qwen-Audio-ASR response onto the gateway's transcription
+ * shape. Words come from `output.sentences` (diarization) or the single
+ * `output.sentence`, with millisecond offsets converted to seconds;
+ * `usage.duration` is the processed audio in whole seconds.
+ */
+function normalizeDashScopeTranscription(
+	body: Record<string, unknown>,
+): Record<string, unknown> {
+	const output = isRecord(body.output) ? body.output : {};
+	const sentences = Array.isArray(output.sentences)
+		? records(output.sentences)
+		: isRecord(output.sentence)
+			? [output.sentence]
+			: [];
+	const words = sentences.flatMap((sentence) =>
+		records(sentence.words).flatMap((word) => {
+			if (typeof word.text !== "string") {
+				return [];
+			}
+			const start = finiteNumber(word.begin_time);
+			const end = finiteNumber(word.end_time);
+			const speaker =
+				finiteNumber(word.speaker_id) ?? finiteNumber(sentence.speaker_id);
+			return [
+				{
+					text: word.text.trim(),
+					start: start !== undefined ? start / 1000 : undefined,
+					end: end !== undefined ? end / 1000 : undefined,
+					...(speaker !== undefined ? { speaker } : {}),
+				},
+			];
+		}),
+	);
+	const tokenUsage = extractDashScopeTokenUsage(body);
+	return {
+		text: typeof output.text === "string" ? output.text.trim() : "",
+		duration: isRecord(body.usage)
+			? finiteNumber(body.usage.duration)
+			: undefined,
+		words,
+		...(tokenUsage
+			? {
+					usage: {
+						type: "tokens",
+						input_tokens: tokenUsage.audioInputTokens,
+						input_token_details: {
+							audio_tokens: tokenUsage.audioInputTokens,
+							text_tokens: 0,
+						},
+						output_tokens: tokenUsage.outputTokens,
+						total_tokens: tokenUsage.audioInputTokens + tokenUsage.outputTokens,
+					},
+				}
+			: {}),
+	};
+}
+
+/**
  * Map an OpenAI-compatible Whisper `verbose_json` response onto the gateway's
  * transcription shape; `word` entries become `text` and padding is trimmed.
  */
@@ -501,6 +663,9 @@ export function normalizeTranscriptionResponse(
 	if (providerId === "google-ai-studio") {
 		return normalizeGeminiTranscription(body);
 	}
+	if (providerId === "alibaba") {
+		return normalizeDashScopeTranscription(body);
+	}
 	if (WHISPER_PROVIDERS.has(providerId)) {
 		return normalizeWhisperTranscription(body);
 	}
@@ -515,7 +680,11 @@ export function extractTranscriptionTokenUsage(
 	providerId: string,
 	body: Record<string, unknown>,
 ): TranscriptionTokenUsage | null {
-	return providerId === "google-ai-studio"
-		? extractGeminiTokenUsage(body)
-		: null;
+	if (providerId === "google-ai-studio") {
+		return extractGeminiTokenUsage(body);
+	}
+	if (providerId === "alibaba") {
+		return extractDashScopeTokenUsage(body);
+	}
+	return null;
 }
