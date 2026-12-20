@@ -10472,9 +10472,10 @@ const blockOrganizationRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						reason: z.string().trim().max(1000).optional(),
-						// Second admin confirmation: block even though the organization
-						// holds credits. The balance is forfeited.
-						confirmPositiveCredits: z.boolean().optional(),
+						// Second admin confirmation: the balance the admin agreed to
+						// forfeit. Blocks an organization with credits only when it
+						// still matches the current balance.
+						confirmForfeitCredits: z.string().trim().max(64).optional(),
 					}),
 				},
 			},
@@ -10517,7 +10518,7 @@ const blockOrganizationRoute = createRoute({
 				},
 			},
 			description:
-				"Organization still has a positive credit balance and confirmPositiveCredits is not set.",
+				"Organization still has a positive credit balance and confirmForfeitCredits does not match it.",
 		},
 	},
 });
@@ -10644,7 +10645,7 @@ async function blockOrganizationById(
 	orgId: string,
 	adminUserId: string,
 	reason?: string,
-	{ confirmPositiveCredits = false }: { confirmPositiveCredits?: boolean } = {},
+	{ confirmForfeitCredits }: { confirmForfeitCredits?: string } = {},
 ): Promise<BlockOrganizationOutcome> {
 	const blockReason = reason?.trim() || null;
 	const org = await db.query.organization.findFirst({
@@ -10656,9 +10657,19 @@ async function blockOrganizationById(
 	}
 
 	// Checked before any Stripe call so a paying organization is refused without
-	// its subscriptions being cancelled first. With the admin's explicit
-	// confirmation it is blocked anyway and the balance is forfeited.
-	if (!confirmPositiveCredits) {
+	// its subscriptions being cancelled first. An admin who confirmed forfeiting
+	// exactly the current balance blocks it anyway.
+	const balance = Number(org.credits ?? "0");
+	const forfeitConfirmed =
+		confirmForfeitCredits !== undefined &&
+		Number.isFinite(balance) &&
+		Number(confirmForfeitCredits) === balance;
+	if (!forfeitConfirmed) {
+		if (confirmForfeitCredits !== undefined && !(balance <= 0)) {
+			throw new HTTPException(409, {
+				message: `"${org.name}" now holds ${org.credits ?? "0"} in credits, not the ${confirmForfeitCredits} you confirmed. Review the balance and confirm again.`,
+			});
+		}
 		assertOrganizationDeletable(org);
 	}
 
@@ -10672,15 +10683,17 @@ async function blockOrganizationById(
 	});
 	const memberUserIds = memberLinks.map((m) => m.userId);
 
-	await db.transaction(async (tx) => {
-		await tx
+	// The balance at the moment of deletion, recorded as forfeited.
+	const creditsAtBlock = await db.transaction(async (tx) => {
+		const [blocked] = await tx
 			.update(tables.organization)
 			.set({
 				status: "deleted",
 				blockReason,
 				...getCancelledOrganizationPlanState(),
 			})
-			.where(eq(tables.organization.id, orgId));
+			.where(eq(tables.organization.id, orgId))
+			.returning({ credits: tables.organization.credits });
 
 		if (memberUserIds.length > 0) {
 			await tx
@@ -10692,6 +10705,8 @@ async function blockOrganizationById(
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
+
+		return blocked?.credits ?? org.credits;
 	});
 
 	await invalidateOrganizationsCache([orgId]);
@@ -10709,8 +10724,8 @@ async function blockOrganizationById(
 			cancelledSubscriptionIds,
 			memberCount: memberUserIds.length,
 			deactivatedUserCount: memberUserIds.length,
-			...(Number(org.credits ?? "0") > 0
-				? { forfeitedCredits: org.credits }
+			...(Number(creditsAtBlock ?? "0") > 0
+				? { forfeitedCredits: creditsAtBlock }
 				: {}),
 			source: "admin",
 		},
@@ -10748,14 +10763,14 @@ async function blockOrganizationById(
 admin.openapi(blockOrganizationRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { reason, confirmPositiveCredits } = c.req.valid("json");
+	const { reason, confirmForfeitCredits } = c.req.valid("json");
 
 	const {
 		cancelledSubscriptionIds,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
 	} = await blockOrganizationById(orgId, user!.id, reason, {
-		confirmPositiveCredits,
+		confirmForfeitCredits,
 	});
 
 	const extra = [

@@ -75,26 +75,29 @@ export function BlockOrgButton({
 			params: { path: { orgId } },
 			body: {
 				reason: reason.trim() || undefined,
-				confirmPositiveCredits: creditBalance !== null || undefined,
+				// The balance shown in the dialog; the API refuses if it changed.
+				confirmForfeitCredits:
+					creditBalance !== null ? (credits ?? undefined) : undefined,
 			},
 		});
 	};
 
+	// Every close path (overlay, Escape, Cancel) clears the reason and the
+	// forfeit confirmation.
+	const handleOpenChange = (next: boolean) => {
+		if (loading) {
+			return;
+		}
+		setOpen(next);
+		if (!next) {
+			blockMutation.reset();
+			setReason("");
+			setCreditsConfirmed(false);
+		}
+	};
+
 	return (
-		<Dialog
-			open={open}
-			onOpenChange={(next) => {
-				if (loading) {
-					return;
-				}
-				setOpen(next);
-				if (!next) {
-					blockMutation.reset();
-					setReason("");
-					setCreditsConfirmed(false);
-				}
-			}}
-		>
+		<Dialog open={open} onOpenChange={handleOpenChange}>
 			<Tooltip>
 				<TooltipTrigger asChild>
 					<span className="inline-flex">
@@ -202,7 +205,7 @@ export function BlockOrgButton({
 				<DialogFooter>
 					<Button
 						variant="outline"
-						onClick={() => setOpen(false)}
+						onClick={() => handleOpenChange(false)}
 						disabled={loading}
 					>
 						Cancel

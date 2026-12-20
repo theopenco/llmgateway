@@ -274,7 +274,7 @@ describe("admin organization deletion credit guard", () => {
 			{
 				method: "POST",
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify({ confirmPositiveCredits: true }),
+				body: JSON.stringify({ confirmForfeitCredits: "10" }),
 			},
 		);
 		expect(res.status).toBe(200);
@@ -296,6 +296,18 @@ describe("admin organization deletion credit guard", () => {
 			},
 		});
 		expect(audit?.metadata).toMatchObject({ forfeitedCredits: "10.00" });
+	});
+
+	it("refuses a confirmation that no longer matches the balance", async () => {
+		await insertOrg("credit-changed", "25.00");
+
+		const res = await app.request("/admin/organizations/credit-changed/block", {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify({ confirmForfeitCredits: "10.00" }),
+		});
+		expect(res.status).toBe(409);
+		expect(await getStatus("credit-changed")).toBe("active");
 	});
 
 	it("disables an organization without deactivating its members", async () => {
