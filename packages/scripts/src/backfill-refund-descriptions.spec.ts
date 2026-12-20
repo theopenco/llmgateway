@@ -293,7 +293,8 @@ describe("refund description backfill CLI", () => {
 			},
 		);
 		const [pass1, pass2] = stdout.split("=== Pass 2");
-		expect(pass1).toContain("No DevPass refund rows to backfill.");
+		expect(pass1).toContain("Skipping 1 non-DevPass legacy refund row(s).");
+		expect(pass1).toContain("No legacy DevPass refund rows to backfill.");
 		expect(pass2).toBeDefined();
 	}, 60000);
 
