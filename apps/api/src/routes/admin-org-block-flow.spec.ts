@@ -286,6 +286,81 @@ describe("organization block and unblock flow", () => {
 		expect((await user("legacy-other"))?.status).toBe("deactivated");
 	});
 
+	it("keeps a member deactivated until the last block holding them is lifted", async () => {
+		await insertOrg("hold-a");
+		await insertOrg("hold-b");
+		await insertMember("hold-shared", "hold-a");
+		await db
+			.insert(tables.userOrganization)
+			.values({ userId: "hold-shared", organizationId: "hold-b" });
+		await insertMember("hold-b-only", "hold-b");
+		const unblock = async (orgId: string) =>
+			await adminRequest(`/organizations/${orgId}/unblock`, "POST", {
+				internalComment: "Reviewed",
+			});
+
+		expect((await block("hold-a")).status).toBe(200);
+		expect((await block("hold-b")).status).toBe(200);
+
+		expect((await unblock("hold-a")).status).toBe(200);
+		expect((await user("hold-shared"))?.status).toBe("deactivated");
+		expect((await unblock("hold-b")).status).toBe(200);
+		expect((await user("hold-shared"))?.status).toBe("active");
+		expect((await user("hold-b-only"))?.status).toBe("active");
+	});
+
+	it("keeps an organization blocked on its own when its cascade lifts", async () => {
+		await insertOrg("cascade-parent");
+		await insertOrg("cascade-child");
+		await insertMember("cascade-member", "cascade-parent");
+		await db
+			.insert(tables.userOrganization)
+			.values({ userId: "cascade-member", organizationId: "cascade-child" });
+		expect((await block("cascade-parent")).status).toBe(200);
+		expect((await org("cascade-child"))?.status).toBe("deleted");
+		expect((await block("cascade-child")).status).toBe(200);
+
+		const res = await adminRequest(
+			"/organizations/cascade-parent/unblock",
+			"POST",
+			{ internalComment: "Reviewed" },
+		);
+		expect(res.status).toBe(200);
+		expect((await org("cascade-parent"))?.status).toBe("active");
+		expect((await org("cascade-child"))?.status).toBe("deleted");
+		expect((await user("cascade-member"))?.status).toBe("deactivated");
+	});
+
+	it("keeps legacy members attributed when a legacy block is disabled again", async () => {
+		await insertOrg("legacy-again");
+		await insertMember("legacy-again-member", "legacy-again", {
+			status: "deactivated",
+			blockReason: "old free text",
+		});
+		await db
+			.update(tables.organization)
+			.set({ status: "deleted", blockReason: "old free text" })
+			.where(eq(tables.organization.id, "legacy-again"));
+
+		expect(
+			(
+				await adminRequest("/organizations/legacy-again/status", "PATCH", {
+					status: "deleted",
+					category: "other",
+					internalComment: "Recorded again",
+				})
+			).status,
+		).toBe(200);
+		expect(
+			(
+				await adminRequest("/organizations/legacy-again/unblock", "POST", {
+					internalComment: "Reviewed",
+				})
+			).status,
+		).toBe(200);
+		expect((await user("legacy-again-member"))?.status).toBe("active");
+	});
+
 	it("changes the visible reason without unblocking", async () => {
 		await insertOrg("reason-org");
 		await insertMember("reason-member", "reason-org");
@@ -434,16 +509,26 @@ describe("organization block and unblock flow", () => {
 		expect(login.status).toBe(200);
 		expectNoInternalText(await login.text());
 		const memberCookie = login.headers.get("set-cookie")!;
-		for (const path of [
-			"/user/me",
-			"/orgs",
-			"/orgs/private-org/audit-logs",
-			"/orgs/private-org/transactions",
-		]) {
-			const res = await app.request(path, {
-				headers: { Cookie: memberCookie },
-			});
-			expectNoInternalText(await res.text());
+		// Audit logs are an enterprise feature; self-hosted enterprise has it.
+		vi.stubEnv("HOSTED", "false");
+		await db
+			.update(tables.organization)
+			.set({ plan: "enterprise" })
+			.where(eq(tables.organization.id, "private-org"));
+		try {
+			for (const path of ["/user/me", "/orgs", "/audit-logs/private-org"]) {
+				const res = await app.request(path, {
+					headers: { Cookie: memberCookie },
+				});
+				expect(res.status, path).toBe(200);
+				const text = await res.text();
+				expectNoInternalText(text);
+				if (path.startsWith("/audit-logs")) {
+					expect(text).toContain("organization.block");
+				}
+			}
+		} finally {
+			vi.unstubAllEnvs();
 		}
 
 		const auditRows = await db.query.auditLog.findMany({

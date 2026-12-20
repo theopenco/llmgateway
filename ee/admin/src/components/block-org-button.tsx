@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, ShieldBan } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -30,6 +31,7 @@ import {
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 import { getPositiveCreditBalance } from "@/lib/org-deletion";
+import { notesQueryKey } from "@/lib/org-notes";
 
 interface BlockOrgButtonProps {
 	orgId: string;
@@ -50,6 +52,7 @@ export function BlockOrgButton({
 }: BlockOrgButtonProps) {
 	const router = useRouter();
 	const $api = useApi();
+	const queryClient = useQueryClient();
 	const [open, setOpen] = useState(false);
 	const [details, setDetails] = useState<BlockDetails>(EMPTY_BLOCK_DETAILS);
 	const [creditsConfirmed, setCreditsConfirmed] = useState(false);
@@ -63,6 +66,9 @@ export function BlockOrgButton({
 		{
 			meta: { inlineError: true },
 			onSuccess: () => {
+				void queryClient.invalidateQueries({
+					queryKey: notesQueryKey($api, orgId),
+				});
 				setOpen(false);
 				setDetails(EMPTY_BLOCK_DETAILS);
 				setCreditsConfirmed(false);

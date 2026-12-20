@@ -297,7 +297,8 @@ export const organizationBlock = snakeCase.table(
 		source: text({ enum: ORGANIZATION_BLOCK_SOURCES }).notNull(),
 		blockedByUserId: text(),
 		parentBlockId: text(),
-		// Members this block deactivated; unblocking reactivates only these.
+		// Members this block holds deactivated: deactivated by it, or already by
+		// another block. Unblocking reactivates them once no open block holds them.
 		deactivatedUserIds: text()
 			.array()
 			.notNull()

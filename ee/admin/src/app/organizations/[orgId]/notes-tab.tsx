@@ -21,6 +21,7 @@ import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
+import { notesQueryKey } from "@/lib/org-notes";
 
 import {
 	ACCOUNT_BLOCK_REASONS,
@@ -242,9 +243,7 @@ export function NotesTab({
 	});
 	const refresh = () => {
 		void queryClient.invalidateQueries({
-			queryKey: $api.queryOptions("get", "/admin/organizations/{orgId}/notes", {
-				params: { path: { orgId } },
-			}).queryKey,
+			queryKey: notesQueryKey($api, orgId),
 		});
 		router.refresh();
 	};
@@ -290,11 +289,7 @@ export function NotesTab({
 								</span>
 							</div>
 							{!readOnly && (
-								<UnblockOrgButton
-									orgId={orgId}
-									orgName={orgName}
-									onUnblocked={refresh}
-								/>
+								<UnblockOrgButton orgId={orgId} orgName={orgName} />
 							)}
 						</div>
 						{!readOnly && (

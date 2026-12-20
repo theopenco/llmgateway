@@ -3,8 +3,12 @@
  * records existed. Pure: the script loads the state and applies the plan.
  */
 
-import { ORGANIZATION_BLOCK_CATEGORIES } from "@llmgateway/db";
+import {
+	ORGANIZATION_BLOCK_CATEGORIES,
+	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
+} from "@llmgateway/db";
 import { ACCOUNT_BLOCK_REASONS } from "@llmgateway/shared/account-block";
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
 import type { OrganizationBlockCategory } from "@llmgateway/db";
 import type { AccountBlockReason } from "@llmgateway/shared/account-block";
@@ -37,7 +41,12 @@ export type BackfillAction =
 			newReason: AccountBlockReason | null;
 	  }
 	| {
-			kind: "missing" | "not-blocked" | "has-record" | "invalid";
+			kind:
+				| "missing"
+				| "not-blocked"
+				| "has-record"
+				| "child-safety"
+				| "invalid";
 			organizationId: string;
 			detail?: string;
 	  };
@@ -75,13 +84,19 @@ export function planBlockBackfill(
 	entries: BackfillEntry[],
 	organizations: Map<string, BackfillOrganizationState>,
 ): BackfillAction[] {
+	const seen = new Set<string>();
 	return entries.map((entry): BackfillAction => {
 		const { organizationId } = entry;
 		const comment = entry.internalComment.trim();
+		// One record per organization: a second entry is never applied.
+		if (seen.has(organizationId)) {
+			return { kind: "invalid", organizationId, detail: "duplicate" };
+		}
+		seen.add(organizationId);
 		if (!isCategory(entry.category)) {
 			return { kind: "invalid", organizationId, detail: "category" };
 		}
-		if (!comment) {
+		if (!comment || comment.length > ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH) {
 			return { kind: "invalid", organizationId, detail: "internalComment" };
 		}
 		if (entry.customerReason !== undefined && !isReason(entry.customerReason)) {
@@ -93,6 +108,10 @@ export function planBlockBackfill(
 		}
 		if ((org.status ?? "active") === "active") {
 			return { kind: "not-blocked", organizationId };
+		}
+		// Lifted only through the review queue; its state stays untouched.
+		if (org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON) {
+			return { kind: "child-safety", organizationId };
 		}
 		if (org.hasOpenBlock) {
 			return { kind: "has-record", organizationId };

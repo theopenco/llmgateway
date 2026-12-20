@@ -25,6 +25,10 @@ export function BlockedAddressFlagToggle({ enabled }: { enabled: boolean }) {
 					id="blocked-address-flag"
 					checked={enabled}
 					disabled={mutation.isPending}
+					aria-invalid={mutation.isError || undefined}
+					aria-describedby={
+						mutation.isError ? "blocked-address-flag-error" : undefined
+					}
 					onCheckedChange={(checked) =>
 						mutation.mutate({ body: { enabled: checked } })
 					}
@@ -34,7 +38,11 @@ export function BlockedAddressFlagToggle({ enabled }: { enabled: boolean }) {
 				</Label>
 			</div>
 			{mutation.isError && (
-				<p className="text-sm text-destructive">
+				<p
+					id="blocked-address-flag-error"
+					role="alert"
+					className="text-sm text-destructive"
+				>
 					{apiErrorMessage(mutation.error, "Failed to update the setting")}
 				</p>
 			)}

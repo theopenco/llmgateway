@@ -71,13 +71,22 @@ export async function flagUserIfAbusiveIp(options: {
 			.where(eq(tables.user.id, userId));
 
 		const organizationIds = await syncUserRiskFlagToOrganizations(userId);
-		// The staff-only reason behind the automatic restriction.
+		// The staff-only reason behind the automatic restriction. A failed note
+		// never skips the alert below.
 		for (const organizationId of organizationIds) {
-			await addOrganizationNote(db, {
-				organizationId,
-				category: "fraud",
-				body: `Automatic high-risk flag at ${source}: ${describeAbuseReport(report)} (address ${ip}).`,
-			});
+			try {
+				await addOrganizationNote(db, {
+					organizationId,
+					category: "fraud",
+					body: `Automatic high-risk flag at ${source}: ${describeAbuseReport(report)} (address ${ip}).`,
+				});
+			} catch (error) {
+				logger.error(
+					"Failed to note the high-risk flag",
+					error instanceof Error ? error : new Error(String(error)),
+					{ userId, organizationId },
+				);
+			}
 		}
 
 		logger.warn("Account flagged as high risk", {

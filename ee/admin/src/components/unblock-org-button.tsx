@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { CircleCheck, Loader2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -23,12 +24,12 @@ import {
 } from "@/components/ui/tooltip";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
+import { notesQueryKey } from "@/lib/org-notes";
 
 interface UnblockOrgButtonProps {
 	orgId: string;
 	orgName: string;
 	variant?: "icon" | "full";
-	onUnblocked?: () => void;
 }
 
 /**
@@ -40,10 +41,10 @@ export function UnblockOrgButton({
 	orgId,
 	orgName,
 	variant = "full",
-	onUnblocked,
 }: UnblockOrgButtonProps) {
 	const router = useRouter();
 	const $api = useApi();
+	const queryClient = useQueryClient();
 	const [open, setOpen] = useState(false);
 	const [comment, setComment] = useState("");
 	const mutation = $api.useMutation(
@@ -52,7 +53,9 @@ export function UnblockOrgButton({
 		{
 			meta: { inlineError: true },
 			onSuccess: () => {
-				onUnblocked?.();
+				void queryClient.invalidateQueries({
+					queryKey: notesQueryKey($api, orgId),
+				});
 				router.refresh();
 			},
 		},

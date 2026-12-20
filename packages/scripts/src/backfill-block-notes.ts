@@ -11,7 +11,8 @@
  *      "internalComment": "...", "customerReason": "Content that violates our Terms of Use" }]
  *
  * Per entry: create | has-record (an open block record exists) | not-blocked |
- * missing | invalid. Members deactivated with the organization's reason are
+ * child-safety (left to the review queue) | missing | invalid (bad field or
+ * duplicate entry). Members deactivated with the organization's reason are
  * recorded as deactivated by the block, so an unblock restores them.
  *
  * Usage:
@@ -124,7 +125,14 @@ async function main() {
 		for (const action of actions) {
 			console.log(formatBackfillAction(action));
 		}
-		const kinds = ["create", "has-record", "not-blocked", "missing", "invalid"];
+		const kinds = [
+			"create",
+			"has-record",
+			"not-blocked",
+			"child-safety",
+			"missing",
+			"invalid",
+		];
 		console.log(
 			`\nSummary: ${kinds.map((kind) => `${kind} ${actions.filter((a) => a.kind === kind).length}`).join(", ")}`,
 		);
@@ -144,6 +152,14 @@ async function main() {
 	}
 
 	await db.transaction(async (tx) => {
+		// Same row lock an admin block or unblock takes, so neither runs
+		// between this plan and its writes.
+		await tx
+			.select({ id: tables.organization.id })
+			.from(tables.organization)
+			.where(inArray(tables.organization.id, organizationIds))
+			.orderBy(tables.organization.id)
+			.for("update");
 		const actions = planBlockBackfill(
 			entries,
 			await loadState(tx, organizationIds),

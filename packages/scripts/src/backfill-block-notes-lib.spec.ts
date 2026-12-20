@@ -20,6 +20,15 @@ const state = new Map<string, BackfillOrganizationState>([
 	[blocked.id, blocked],
 	["org-active", { ...blocked, id: "org-active", status: "active" }],
 	["org-recorded", { ...blocked, id: "org-recorded", hasOpenBlock: true }],
+	[
+		"org-review",
+		{
+			...blocked,
+			id: "org-review",
+			status: "inactive",
+			blockReason: "child_safety_review",
+		},
+	],
 ]);
 
 describe("planBlockBackfill", () => {
@@ -67,6 +76,7 @@ describe("planBlockBackfill", () => {
 					internalComment: "x",
 					customerReason: "free text",
 				},
+				{ organizationId: "org-review", category: "other", internalComment: "x" },
 			],
 			state,
 		).map((action) => action.kind);
@@ -75,6 +85,27 @@ describe("planBlockBackfill", () => {
 			"has-record",
 			"missing",
 			"invalid",
+			"invalid",
+			"invalid",
+			"child-safety",
+		]);
+	});
+
+	it("refuses duplicates and oversized comments", () => {
+		const actions = planBlockBackfill(
+			[
+				{ organizationId: "org-blocked", category: "other", internalComment: "x" },
+				{ organizationId: "org-blocked", category: "other", internalComment: "y" },
+				{
+					organizationId: "org-recorded",
+					category: "other",
+					internalComment: "a".repeat(4001),
+				},
+			],
+			state,
+		);
+		expect(actions.map((action) => action.kind)).toEqual([
+			"create",
 			"invalid",
 			"invalid",
 		]);

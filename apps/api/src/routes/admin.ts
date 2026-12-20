@@ -65,6 +65,7 @@ import {
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
 import {
+	membersHeldByBlocks,
 	requireBlockDetails,
 	unblockOrganization,
 } from "@/lib/organization-blocks.js";
@@ -10466,6 +10467,29 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
 	await db.transaction(async (tx) => {
+		const [current] = await tx
+			.select({
+				status: tables.organization.status,
+				blockReason: tables.organization.blockReason,
+			})
+			.from(tables.organization)
+			.where(eq(tables.organization.id, orgId))
+			.for("update");
+		const memberLinks = await tx
+			.select({ userId: tables.userOrganization.userId })
+			.from(tables.userOrganization)
+			.where(eq(tables.userOrganization.organizationId, orgId));
+		// Disabling deactivates nobody, but keeps holding members an earlier
+		// block of this organization deactivated.
+		const held = await membersHeldByBlocks(
+			tx,
+			{
+				id: orgId,
+				status: current?.status ?? null,
+				blockReason: current?.blockReason ?? null,
+			},
+			memberLinks.map((link) => link.userId),
+		);
 		await tx
 			.update(tables.organization)
 			.set({ status, ...getCancelledOrganizationPlanState() })
@@ -10475,6 +10499,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 			...details,
 			source: "admin_disable",
 			blockedByUserId: user!.id,
+			deactivatedUserIds: held,
 		});
 	});
 
@@ -10765,6 +10790,26 @@ async function blockOrganizationById(
 		blockId,
 		deactivatedUserIds,
 	} = await db.transaction(async (tx) => {
+		// Serializes with an unblock of the same organization.
+		const [current] = await tx
+			.select({
+				status: tables.organization.status,
+				blockReason: tables.organization.blockReason,
+			})
+			.from(tables.organization)
+			.where(eq(tables.organization.id, orgId))
+			.for("update");
+		// Members already deactivated by a block stay held by this one too.
+		const held = await membersHeldByBlocks(
+			tx,
+			{
+				id: orgId,
+				status: current?.status ?? null,
+				blockReason: current?.blockReason ?? null,
+			},
+			memberUserIds,
+		);
+
 		const [blocked] = await tx
 			.update(tables.organization)
 			.set({
@@ -10803,7 +10848,9 @@ async function blockOrganizationById(
 			source: block.source,
 			customerReason: blockReason,
 			blockedByUserId: adminUserId,
-			deactivatedUserIds: deactivated.map((row) => row.id),
+			deactivatedUserIds: [
+				...new Set([...deactivated.map((row) => row.id), ...held]),
+			],
 		});
 
 		return {

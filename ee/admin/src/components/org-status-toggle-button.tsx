@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { Ban, Loader2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -28,6 +29,7 @@ import {
 import { UnblockOrgButton } from "@/components/unblock-org-button";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
+import { notesQueryKey } from "@/lib/org-notes";
 
 interface OrgStatusToggleButtonProps {
 	orgId: string;
@@ -49,6 +51,7 @@ export function OrgStatusToggleButton({
 }: OrgStatusToggleButtonProps) {
 	const $api = useApi();
 	const router = useRouter();
+	const queryClient = useQueryClient();
 	const [open, setOpen] = useState(false);
 	const [details, setDetails] = useState<BlockDetails>(EMPTY_BLOCK_DETAILS);
 	const mutation = $api.useMutation(
@@ -57,6 +60,9 @@ export function OrgStatusToggleButton({
 		{
 			meta: { inlineError: true },
 			onSuccess: () => {
+				void queryClient.invalidateQueries({
+					queryKey: notesQueryKey($api, orgId),
+				});
 				setOpen(false);
 				setDetails(EMPTY_BLOCK_DETAILS);
 				router.refresh();

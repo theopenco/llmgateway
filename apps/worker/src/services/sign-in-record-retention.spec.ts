@@ -9,6 +9,7 @@ import {
 } from "./sign-in-record-retention.js";
 
 const USERS = ["sir-active", "sir-blocked"];
+const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 
 async function insertUsers() {
 	await db.insert(tables.user).values([
@@ -51,14 +52,30 @@ describe("sign-in records", () => {
 			firstSeenAt: new Date("2026-12-01T00:00:00Z"),
 			lastSeenAt: new Date("2026-12-10T00:00:00Z"),
 		});
-		// The session goes (sign-out); the record stays and is not re-read.
+		// The session goes (sign-out); the record stays.
 		await db.delete(tables.session).where(eq(tables.session.id, "sir-session"));
-		expect(await backfillSignInRecordsFromSessions()).toBe(0);
 		expect(
 			await db.query.signInRecord.findMany({
 				where: { userId: { eq: "sir-active" } },
 			}),
 		).toHaveLength(1);
+
+		// For a day, sessions an older API replica creates are still copied.
+		await db.insert(tables.session).values({
+			id: "sir-late-session",
+			token: "sir-late-session-token",
+			userId: "sir-active",
+			ipAddress: "192.0.2.11",
+			userAgent: "test agent",
+		});
+		expect(await backfillSignInRecordsFromSessions()).toBeGreaterThan(0);
+		expect(
+			await db.query.signInRecord.findMany({
+				where: { userId: { eq: "sir-active" } },
+			}),
+		).toHaveLength(2);
+		const later = new Date(Date.now() + TWO_DAYS_MS);
+		expect(await backfillSignInRecordsFromSessions(undefined, later)).toBe(0);
 	});
 
 	test("deletes records past retention except a blocked account's", async () => {

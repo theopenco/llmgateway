@@ -45,21 +45,23 @@ export function requireBlockDetails(details: {
 }
 
 type BlockRow = typeof tables.organizationBlock.$inferSelect;
+type Reader = Pick<typeof db, "select">;
 
 /**
  * The organization's open blocks, plus the open blocks of the organizations
  * blocked with them because only the blocked members belonged to them.
  */
 async function loadOpenBlocks(
+	executor: Reader,
 	organizationId: string,
 ): Promise<{ own: BlockRow[]; cascaded: BlockRow[] }> {
 	const b = tables.organizationBlock;
-	const own = await db
+	const own = await executor
 		.select()
 		.from(b)
 		.where(and(eq(b.organizationId, organizationId), isNull(b.unblockedAt)));
 	const cascaded = own.length
-		? await db
+		? await executor
 				.select()
 				.from(b)
 				.where(
@@ -80,14 +82,14 @@ async function loadOpenBlocks(
  * the organization's reason on each member, so a member deactivated with the
  * same reason was deactivated by it. Without a reason there is no telling.
  */
-async function legacyBlockedMembers(org: {
-	id: string;
-	blockReason: string | null;
-}): Promise<string[]> {
+async function legacyBlockedMembers(
+	executor: Reader,
+	org: { id: string; blockReason: string | null },
+): Promise<string[]> {
 	if (!org.blockReason) {
 		return [];
 	}
-	const rows = await db
+	const rows = await executor
 		.select({ id: tables.user.id })
 		.from(tables.userOrganization)
 		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
@@ -99,6 +101,56 @@ async function legacyBlockedMembers(org: {
 			),
 		);
 	return rows.map((row) => row.id);
+}
+
+/**
+ * Members of an organization being blocked that are already deactivated by
+ * a block: held by another open block, or by this organization's own block
+ * from before block records. A new block holds them too, so they stay
+ * deactivated until the last block holding them is lifted. Members
+ * deactivated for any other reason are never included.
+ */
+export async function membersHeldByBlocks(
+	executor: Reader,
+	org: { id: string; status: string | null; blockReason: string | null },
+	memberUserIds: string[],
+): Promise<string[]> {
+	if (memberUserIds.length === 0) {
+		return [];
+	}
+	const b = tables.organizationBlock;
+	const [held, ownOpen] = await Promise.all([
+		executor
+			.select({ userIds: b.deactivatedUserIds })
+			.from(b)
+			.where(
+				and(
+					isNull(b.unblockedAt),
+					sql`${b.deactivatedUserIds} && ${sql.param(memberUserIds)}::text[]`,
+				),
+			),
+		executor
+			.select({ id: b.id })
+			.from(b)
+			.where(and(eq(b.organizationId, org.id), isNull(b.unblockedAt)))
+			.limit(1),
+	]);
+	const ids = new Set(held.flatMap((row) => row.userIds));
+	if (ownOpen.length === 0 && (org.status ?? "active") !== "active") {
+		for (const id of await legacyBlockedMembers(executor, org)) {
+			ids.add(id);
+		}
+	}
+	const deactivated = await executor
+		.select({ id: tables.user.id })
+		.from(tables.user)
+		.where(
+			and(
+				inArray(tables.user.id, memberUserIds),
+				eq(tables.user.status, "deactivated"),
+			),
+		);
+	return deactivated.map((row) => row.id).filter((id) => ids.has(id));
 }
 
 function assertBlockedOrganization(
@@ -150,59 +202,97 @@ export async function unblockOrganization(
 		});
 	}
 
-	const { own, cascaded } = await loadOpenBlocks(organizationId);
-	const closing = [...own, ...cascaded];
-	const closingIds = closing.map((block) => block.id);
-	const candidateUserIds = [
-		...new Set(
-			own.length
-				? closing.flatMap((block) => block.deactivatedUserIds)
-				: await legacyBlockedMembers({
-						id: organizationId,
-						blockReason: org.blockReason,
-					}),
-		),
-	];
-
-	const b = tables.organizationBlock;
-	const held = candidateUserIds.length
-		? await db
-				.select({ userIds: b.deactivatedUserIds })
-				.from(b)
-				.where(
-					and(
-						isNull(b.unblockedAt),
-						closingIds.length ? notInArray(b.id, closingIds) : undefined,
-						sql`${b.deactivatedUserIds} && ${sql.param(candidateUserIds)}::text[]`,
-					),
-				)
-		: [];
-	const heldUserIds = new Set(held.flatMap((row) => row.userIds));
-	const restorableUserIds = candidateUserIds.filter(
-		(id) => !heldUserIds.has(id),
-	);
-	const cascadedOrganizationIds = [
-		...new Set(cascaded.map((block) => block.organizationId)),
-	].filter((id) => id !== organizationId);
-
 	const now = new Date();
-	let outcome: { organizationIds: string[]; userIds: string[] };
+	let outcome: {
+		organizationIds: string[];
+		userIds: string[];
+		blockIds: string[];
+	};
 	try {
 		outcome = await withEnterpriseSeatsForActivation(
 			organizationId,
 			async (tx) => {
+				// Serializes with a block of the same organization, so the blocks
+				// read here are the ones this unblock closes.
+				const [locked] = await tx
+					.select({
+						status: tables.organization.status,
+						blockReason: tables.organization.blockReason,
+					})
+					.from(tables.organization)
+					.where(eq(tables.organization.id, organizationId))
+					.for("update");
+				assertBlockedOrganization(locked);
+
+				const { own, cascaded } = await loadOpenBlocks(tx, organizationId);
+				const closing = [...own, ...cascaded];
+				const closingIds = closing.map((block) => block.id);
+				const candidateUserIds = [
+					...new Set(
+						own.length
+							? closing.flatMap((block) => block.deactivatedUserIds)
+							: await legacyBlockedMembers(tx, {
+									id: organizationId,
+									blockReason: locked.blockReason,
+								}),
+					),
+				];
+
+				const b = tables.organizationBlock;
+				const otherOpen = and(
+					isNull(b.unblockedAt),
+					closingIds.length ? notInArray(b.id, closingIds) : undefined,
+				);
+				const held = candidateUserIds.length
+					? await tx
+							.select({ userIds: b.deactivatedUserIds })
+							.from(b)
+							.where(
+								and(
+									otherOpen,
+									sql`${b.deactivatedUserIds} && ${sql.param(candidateUserIds)}::text[]`,
+								),
+							)
+					: [];
+				const heldUserIds = new Set(held.flatMap((row) => row.userIds));
+				const restorableUserIds = candidateUserIds.filter(
+					(id) => !heldUserIds.has(id),
+				);
+				const cascadedOrganizationIds = [
+					...new Set(cascaded.map((block) => block.organizationId)),
+				].filter((id) => id !== organizationId);
+				// An organization blocked with this one that was also blocked on its
+				// own stays blocked; only its cascade record closes.
+				const independentlyBlocked = cascadedOrganizationIds.length
+					? await tx
+							.select({ organizationId: b.organizationId })
+							.from(b)
+							.where(
+								and(
+									otherOpen,
+									inArray(b.organizationId, cascadedOrganizationIds),
+								),
+							)
+					: [];
+				const stillBlocked = new Set(
+					independentlyBlocked.map((row) => row.organizationId),
+				);
+				const restorableOrganizationIds = cascadedOrganizationIds.filter(
+					(id) => !stillBlocked.has(id),
+				);
+
 				await tx
 					.update(tables.organization)
 					.set({ status: "active", blockReason: null })
 					.where(eq(tables.organization.id, organizationId));
 				// Organizations blocked with it, unless since deleted otherwise.
-				const organizations = cascadedOrganizationIds.length
+				const organizations = restorableOrganizationIds.length
 					? await tx
 							.update(tables.organization)
 							.set({ status: "active", blockReason: null })
 							.where(
 								and(
-									inArray(tables.organization.id, cascadedOrganizationIds),
+									inArray(tables.organization.id, restorableOrganizationIds),
 									eq(tables.organization.status, "deleted"),
 								),
 							)
@@ -235,6 +325,7 @@ export async function unblockOrganization(
 						...new Set([organizationId, ...organizations.map((o) => o.id)]),
 					],
 					userIds: users.map((user) => user.id),
+					blockIds: closingIds,
 				};
 			},
 		);
@@ -285,7 +376,7 @@ export async function unblockOrganization(
 		metadata: {
 			actorEmail: actor.email,
 			organizationId,
-			blockIds: closingIds,
+			blockIds: outcome.blockIds,
 			organizationIds: outcome.organizationIds,
 			restoredUserIds: outcome.userIds,
 			comment,
@@ -315,13 +406,13 @@ export async function updateOrganizationBlockReason(
 	});
 	assertBlockedOrganization(org);
 
-	const { own, cascaded } = await loadOpenBlocks(organizationId);
+	const { own, cascaded } = await loadOpenBlocks(db, organizationId);
 	const closing = [...own, ...cascaded];
 	const userIds = [
 		...new Set(
 			own.length
 				? closing.flatMap((block) => block.deactivatedUserIds)
-				: await legacyBlockedMembers({
+				: await legacyBlockedMembers(db, {
 						id: organizationId,
 						blockReason: org.blockReason,
 					}),
