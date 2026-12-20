@@ -23,6 +23,24 @@ const QWEN_AUDIO_3_1_TTS_PLUS_VOICES = [
 	"longanhuan_v3.1",
 	"longanfengyue_v3.1",
 ];
+const QWEN_AUDIO_3_1_TTS_FLASH_VOICES = [
+	...QWEN_AUDIO_3_1_TTS_PLUS_VOICES,
+	"Emily_v3.1",
+	"Luna_v3.1",
+	"Eric_v3.1",
+	"Luca_v3.1",
+	"Abby_v3.1",
+	"Annie_v3.1",
+	"Ava_v3.1",
+	"Beth_v3.1",
+	"Betty_v3.1",
+	"Cally_v3.1",
+	"Cindy_v3.1",
+	"Donna_v3.1",
+	"Andy_v3.1",
+	"Brian_v3.1",
+	"David_v3.1",
+];
 
 export const alibabaModels = [
 	{
@@ -5766,6 +5784,56 @@ export const alibabaModels = [
 				jsonOutput: false,
 				speechGenerations: true,
 				supportedVoices: QWEN_AUDIO_3_1_TTS_PLUS_VOICES,
+			},
+		],
+	},
+	{
+		id: "qwen-audio-3.1-tts-flash",
+		name: "Qwen-Audio-3.1-TTS Flash",
+		description:
+			"Alibaba's fast, cost-efficient Qwen-Audio-3.1 text-to-speech model with multilingual and premium English system voices. Generates speech via the /v1/audio/speech endpoint.",
+		family: "alibaba",
+		output: ["audio"],
+		releasedAt: new Date("2026-09-23"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "qwen-audio-3.1-tts-flash",
+				inputPrice: "0.23e-6",
+				outputPrice: "1.87e-6",
+				requestPrice: "0",
+				contextSize: 20000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				supportedVoices: QWEN_AUDIO_3_1_TTS_FLASH_VOICES,
+			},
+		],
+	},
+	{
+		id: "qwen-audio-3.1-tts-next",
+		name: "Qwen-Audio-3.1-TTS Next",
+		description:
+			"Alibaba's prompt-driven Qwen-Audio-3.1 audio generation model: describe the speaker, tone and scene instead of picking a preset voice. Generates speech, dialogue and sound effects via the /v1/audio/speech endpoint.",
+		family: "alibaba",
+		output: ["audio"],
+		releasedAt: new Date("2026-12-07"),
+		providers: [
+			{
+				test: "skip",
+				providerId: "alibaba",
+				externalId: "qwen-audio-3.1-tts-next",
+				inputPrice: "0.93e-6",
+				outputPrice: "1.87e-6",
+				requestPrice: "0",
+				contextSize: 20000,
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				speechGenerations: true,
+				speechTextPrompt: true,
 			},
 		],
 	},

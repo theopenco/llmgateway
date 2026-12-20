@@ -1984,6 +1984,13 @@ mockOpenAIServer.on("POST", speechPaths, async (c) => {
 	});
 });
 
+let lastDashScopeSpeechInput: Record<string, unknown> | undefined;
+
+export function getLastDashScopeSpeechInput():
+	Record<string, unknown> | undefined {
+	return lastDashScopeSpeechInput;
+}
+
 // Alibaba DashScope non-streaming TTS (SpeechSynthesizer): the response
 // carries a short-lived URL to the synthesized WAV file rather than inline
 // audio, so the mock points the URL back at this server's
@@ -1992,7 +1999,13 @@ mockOpenAIServer.post(
 	"/api/v1/services/audio/tts/SpeechSynthesizer",
 	async (c) => {
 		const body = await c.req.json();
-		const text = typeof body.input?.text === "string" ? body.input.text : "";
+		lastDashScopeSpeechInput = body.input;
+		const text =
+			typeof body.input?.text === "string"
+				? body.input.text
+				: typeof body.input?.text_prompt === "string"
+					? body.input.text_prompt
+					: "";
 
 		const statusTrigger = extractStatusCodeTrigger(text);
 		if (statusTrigger) {
@@ -2012,12 +2025,17 @@ mockOpenAIServer.post(
 				},
 				finish_reason: "stop",
 			},
-			// DashScope counts each CJK character as two billable characters.
+			// DashScope counts each CJK character as two billable characters and
+			// reports token usage alongside; TRIGGER_NO_TOKEN_USAGE drops the
+			// token counts.
 			usage: {
 				characters: [...text].reduce(
 					(count, char) => count + (/\p{Script=Han}/u.test(char) ? 2 : 1),
 					0,
 				),
+				...(text.includes("TRIGGER_NO_TOKEN_USAGE")
+					? {}
+					: { input_tokens: 12, output_tokens: 345 }),
 			},
 			request_id: "mock-dashscope-request-id",
 		});
