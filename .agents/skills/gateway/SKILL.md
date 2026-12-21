@@ -52,6 +52,15 @@ selector. Import counters in low-level helpers from
 ## Errors
 
 Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
+
+A provider's 409 or 429 never reaches the customer as 409/429; only LLM
+Gateway's own limits answer 429. A provider 429 is `upstream_error`
+(`get-finish-reason-from-error.ts:50-52`), so the gateway retries and falls back;
+with nothing left it answers 500 (`chat.ts:16758-16781`) or 502 "All provider
+attempts failed" (`chat.ts:16813-16828`). That is intended. A provider 409
+still falls through to `client_error` and is passed through
+(`chat.ts:16743-16755`), which this rule does not want yet.
+
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
 produce the same text, and reclassifying it triggers pointless fallback. When a
