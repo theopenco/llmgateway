@@ -106,21 +106,22 @@ async function legacyBlockedMembers(
 
 /**
  * Members of an organization being blocked that are already deactivated by
- * a block: held by another open block, or by this organization's own block
- * from before block records. A new block holds them too, so they stay
+ * a block: held by another open block, or by a block from before block
+ * records (a blocked organization of theirs, this one included, with their
+ * reason and no open record). A new block holds them too, so they stay
  * deactivated until the last block holding them is lifted. Members
  * deactivated for any other reason are never included.
  */
 export async function membersHeldByBlocks(
 	executor: Reader,
-	org: { id: string; status: string | null; blockReason: string | null },
 	memberUserIds: string[],
 ): Promise<string[]> {
 	if (memberUserIds.length === 0) {
 		return [];
 	}
 	const b = tables.organizationBlock;
-	const [held, ownOpen] = await Promise.all([
+	const o = tables.organization;
+	const [held, legacy] = await Promise.all([
 		executor
 			.select({ userIds: b.deactivatedUserIds })
 			.from(b)
@@ -131,15 +132,36 @@ export async function membersHeldByBlocks(
 				),
 			),
 		executor
-			.select({ id: b.id })
-			.from(b)
-			.where(and(eq(b.organizationId, org.id), isNull(b.unblockedAt)))
-			.limit(1),
+			.select({ userId: tables.user.id, organizationId: o.id })
+			.from(tables.userOrganization)
+			.innerJoin(
+				tables.user,
+				eq(tables.user.id, tables.userOrganization.userId),
+			)
+			.innerJoin(o, eq(o.id, tables.userOrganization.organizationId))
+			.where(
+				and(
+					inArray(tables.user.id, memberUserIds),
+					eq(tables.user.status, "deactivated"),
+					notInArray(o.status, ["active"]),
+					eq(o.blockReason, tables.user.blockReason),
+				),
+			),
 	]);
 	const ids = new Set(held.flatMap((row) => row.userIds));
-	if (ownOpen.length === 0 && (org.status ?? "active") !== "active") {
-		for (const id of await legacyBlockedMembers(executor, org)) {
-			ids.add(id);
+	const legacyOrgIds = [...new Set(legacy.map((row) => row.organizationId))];
+	const recorded = legacyOrgIds.length
+		? await executor
+				.select({ organizationId: b.organizationId })
+				.from(b)
+				.where(
+					and(isNull(b.unblockedAt), inArray(b.organizationId, legacyOrgIds)),
+				)
+		: [];
+	const recordedOrgIds = new Set(recorded.map((row) => row.organizationId));
+	for (const row of legacy) {
+		if (!recordedOrgIds.has(row.organizationId)) {
+			ids.add(row.userId);
 		}
 	}
 	const deactivated = await executor

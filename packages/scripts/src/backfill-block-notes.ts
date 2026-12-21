@@ -168,6 +168,22 @@ async function main() {
 			await loadState(tx, organizationIds),
 		);
 		report(actions);
+		// A member shared by two entries must end with one reason.
+		const memberReasons = new Map<string, string | null>();
+		for (const action of actions) {
+			if (action.kind !== "create") {
+				continue;
+			}
+			const reason = action.newReason ?? action.previousReason;
+			for (const userId of action.deactivatedUserIds) {
+				if (memberReasons.has(userId) && memberReasons.get(userId) !== reason) {
+					throw new Error(
+						`Member ${userId} would get different reasons from two entries; give them the same customerReason.`,
+					);
+				}
+				memberReasons.set(userId, reason);
+			}
+		}
 		for (const action of actions) {
 			if (action.kind !== "create") {
 				continue;

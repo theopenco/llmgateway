@@ -10469,11 +10469,8 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 
 	await db.transaction(async (tx) => {
 		await lockOrganizationBlocks(tx);
-		const [current] = await tx
-			.select({
-				status: tables.organization.status,
-				blockReason: tables.organization.blockReason,
-			})
+		await tx
+			.select({ id: tables.organization.id })
 			.from(tables.organization)
 			.where(eq(tables.organization.id, orgId))
 			.for("update");
@@ -10485,11 +10482,6 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		// block of this organization deactivated.
 		const held = await membersHeldByBlocks(
 			tx,
-			{
-				id: orgId,
-				status: current?.status ?? null,
-				blockReason: current?.blockReason ?? null,
-			},
 			memberLinks.map((link) => link.userId),
 		);
 		await tx
@@ -10679,10 +10671,11 @@ async function blockSoleMemberOrganizations(
 			continue;
 		}
 
-		const parentOpen = async (executor: Pick<typeof db, "select">) =>
+		// The parent's open block, or undefined once it was lifted.
+		const openParent = async (executor: Pick<typeof db, "select">) =>
 			(
 				await executor
-					.select({ id: tables.organizationBlock.id })
+					.select({ customerReason: tables.organizationBlock.customerReason })
 					.from(tables.organizationBlock)
 					.where(
 						and(
@@ -10691,24 +10684,27 @@ async function blockSoleMemberOrganizations(
 						),
 					)
 					.limit(1)
-			).length > 0;
+			)[0];
 		// An unblock of the parent in the meantime ends the cascade.
-		if (!(await parentOpen(db))) {
+		if (!(await openParent(db))) {
 			break;
 		}
 
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		const cascaded = await db.transaction(async (tx) => {
+		// The parent's current reason: it may have been changed meanwhile.
+		const cascadeReason = await db.transaction(async (tx) => {
 			await lockOrganizationBlocks(tx);
-			if (!(await parentOpen(tx))) {
-				return false;
+			const current = await openParent(tx);
+			if (!current) {
+				return undefined;
 			}
+			const reason = current.customerReason ?? blockReason;
 			await tx
 				.update(tables.organization)
 				.set({
 					status: "deleted",
-					blockReason,
+					blockReason: reason,
 					...getCancelledOrganizationPlanState(),
 				})
 				.where(eq(tables.organization.id, org.id));
@@ -10717,13 +10713,18 @@ async function blockSoleMemberOrganizations(
 				category: parent.category,
 				internalComment: parent.internalComment,
 				source: "member_cascade",
-				customerReason: blockReason,
+				customerReason: reason,
 				blockedByUserId: adminUserId,
 				parentBlockId: parent.blockId,
 			});
-			return true;
+			return reason;
 		});
-		if (!cascaded) {
+		if (cascadeReason === undefined) {
+			// Subscriptions were already cancelled; leave a trace for staff.
+			logger.warn(
+				`Block of organization ${blockedOrgId} was lifted during its cascade; ${org.id} stays active with cancelled subscriptions: ${cancelledSubscriptionIds.join(", ") || "none"}`,
+			);
+			skippedOrganizationIds.push(org.id);
 			break;
 		}
 
@@ -10738,7 +10739,7 @@ async function blockSoleMemberOrganizations(
 			metadata: {
 				resourceName: org.name,
 				previousStatus: org.status ?? "active",
-				blockReason,
+				blockReason: cascadeReason,
 				cancelledSubscriptionIds,
 				blockedWithOrganizationId: blockedOrgId,
 				source: "admin",
@@ -10820,24 +10821,13 @@ async function blockOrganizationById(
 	} = await db.transaction(async (tx) => {
 		// Serializes with every other block and unblock.
 		await lockOrganizationBlocks(tx);
-		const [current] = await tx
-			.select({
-				status: tables.organization.status,
-				blockReason: tables.organization.blockReason,
-			})
+		await tx
+			.select({ id: tables.organization.id })
 			.from(tables.organization)
 			.where(eq(tables.organization.id, orgId))
 			.for("update");
 		// Members already deactivated by a block stay held by this one too.
-		const held = await membersHeldByBlocks(
-			tx,
-			{
-				id: orgId,
-				status: current?.status ?? null,
-				blockReason: current?.blockReason ?? null,
-			},
-			memberUserIds,
-		);
+		const held = await membersHeldByBlocks(tx, memberUserIds);
 
 		const [blocked] = await tx
 			.update(tables.organization)

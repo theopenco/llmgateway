@@ -361,6 +361,32 @@ describe("organization block and unblock flow", () => {
 		expect((await user("legacy-again-member"))?.status).toBe("active");
 	});
 
+	it("keeps a member held by a legacy block of another organization", async () => {
+		await insertOrg("legacy-other");
+		await insertOrg("legacy-new");
+		await insertMember("legacy-shared", "legacy-other", {
+			status: "deactivated",
+			blockReason: "old free text",
+		});
+		await db
+			.insert(tables.userOrganization)
+			.values({ userId: "legacy-shared", organizationId: "legacy-new" });
+		await db
+			.update(tables.organization)
+			.set({ status: "deleted", blockReason: "old free text" })
+			.where(eq(tables.organization.id, "legacy-other"));
+
+		expect((await block("legacy-new")).status).toBe(200);
+		expect(
+			(
+				await adminRequest("/organizations/legacy-other/unblock", "POST", {
+					internalComment: "Reviewed",
+				})
+			).status,
+		).toBe(200);
+		expect((await user("legacy-shared"))?.status).toBe("deactivated");
+	});
+
 	it("changes the visible reason without unblocking", async () => {
 		await insertOrg("reason-org");
 		await insertMember("reason-member", "reason-org");
