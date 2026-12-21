@@ -53,7 +53,10 @@ function CreditBalanceAlertsSettings() {
 	useEffect(() => {
 		if (data) {
 			setThresholds(data.thresholds.map((t) => t.threshold));
-			setRecipients(data.recipients);
+			// An address that is no longer eligible would fail every save.
+			setRecipients(
+				data.recipients.filter((r) => data.eligibleRecipients.includes(r)),
+			);
 		}
 	}, [data]);
 
@@ -63,6 +66,10 @@ function CreditBalanceAlertsSettings() {
 
 	const { limits } = data;
 	const draftValue = Number(draft);
+	const draftAmount = Number.isFinite(draftValue) ? draftValue.toFixed(2) : "";
+	const staleRecipients = data.recipients.filter(
+		(r) => !data.eligibleRecipients.includes(r),
+	);
 	const draftError =
 		draft === ""
 			? null
@@ -70,7 +77,7 @@ function CreditBalanceAlertsSettings() {
 				  draftValue < limits.minThreshold ||
 				  draftValue > limits.maxThreshold
 				? `Enter an amount between ${formatUsd(limits.minThreshold)} and ${formatUsd(limits.maxThreshold)}.`
-				: thresholds.some((t) => Number(t) === draftValue)
+				: thresholds.includes(draftAmount)
 					? "This threshold is already set."
 					: null;
 	const canAdd =
@@ -83,7 +90,7 @@ function CreditBalanceAlertsSettings() {
 			return;
 		}
 		setThresholds((prev) =>
-			[...prev, draftValue.toFixed(2)].sort((a, b) => Number(b) - Number(a)),
+			[...prev, draftAmount].sort((a, b) => Number(b) - Number(a)),
 		);
 		setDraft("");
 	};
@@ -204,9 +211,23 @@ function CreditBalanceAlertsSettings() {
 					<Label>Recipients</Label>
 					<p className="text-sm text-muted-foreground">
 						The billing email and members with a verified email can receive
-						alerts. With none selected, alerts go to{" "}
-						{data.defaultRecipient ?? "the billing email"}.
+						alerts.{" "}
+						{data.defaultRecipient
+							? `With none selected, alerts go to ${data.defaultRecipient}.`
+							: null}
 					</p>
+					{data.defaultRecipient ? null : (
+						<p className="text-sm text-destructive">
+							No owner of this organization has a verified email, so no alerts
+							are sent until one verifies.
+						</p>
+					)}
+					{staleRecipients.length > 0 ? (
+						<p className="text-sm text-muted-foreground">
+							No longer eligible and removed on save:{" "}
+							{staleRecipients.join(", ")}
+						</p>
+					) : null}
 					<div className="space-y-2">
 						{data.eligibleRecipients.map((email) => (
 							<div key={email} className="flex items-center gap-2">

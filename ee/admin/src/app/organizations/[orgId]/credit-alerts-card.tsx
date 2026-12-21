@@ -57,7 +57,10 @@ export function CreditAlertsCard({ orgId }: { orgId: string }) {
 	useEffect(() => {
 		if (data) {
 			setThresholds(data.thresholds.map((t) => t.threshold).join(", "));
-			setRecipients(data.recipients);
+			// An address that is no longer eligible would fail every save.
+			setRecipients(
+				data.recipients.filter((r) => data.eligibleRecipients.includes(r)),
+			);
 		}
 	}, [data]);
 

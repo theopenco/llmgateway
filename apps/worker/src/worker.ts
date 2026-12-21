@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 
 import { Decimal } from "decimal.js";
 import Stripe from "stripe";
@@ -1945,6 +1945,7 @@ export async function batchProcessLogs(): Promise<number> {
 					// unlocked read, so a concurrent write cannot inflate it.
 					if (debited) {
 						debits.set(orgId, {
+							id: randomUUID(),
 							before: new Decimal(debited.credits || "0")
 								.plus(remainingCost)
 								.toString(),
@@ -4697,6 +4698,20 @@ export async function stopWorker(): Promise<boolean> {
 	}
 
 	logger.info("All worker loops have exited successfully");
+
+	// Balance alert checks run after a batch commits, outside the loops.
+	const drained = await Promise.race([
+		flushBalanceAlertChecks().then(() => true),
+		new Promise<boolean>((resolve) => {
+			setTimeout(
+				() => resolve(false),
+				Math.max(0, maxWaitTime - (Date.now() - startTime)),
+			).unref();
+		}),
+	]);
+	if (!drained) {
+		logger.warn("Balance alert checks still running at shutdown");
+	}
 
 	// Only set isWorkerRunning = false if all loops exited successfully
 	isWorkerRunning = false;

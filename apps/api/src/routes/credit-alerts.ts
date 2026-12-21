@@ -102,6 +102,6 @@ creditAlerts.openapi(
 			resourceId: organizationId,
 			metadata: { changes: creditAlertAuditChanges(result) },
 		});
-		return c.json(result.new);
+		return c.json(result.settings);
 	},
 );

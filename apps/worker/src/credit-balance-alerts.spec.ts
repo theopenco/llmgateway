@@ -214,6 +214,22 @@ describe("credit balance threshold alerts", () => {
 		]);
 	});
 
+	test("a re-cross that ends at the same balance alerts again", async () => {
+		await configure(["2000"]);
+		await spend(20);
+		await addCredits(100);
+		await spend(100);
+
+		expect(sentTo()).toEqual([
+			[OWNER_EMAIL, "2000.00"],
+			[OWNER_EMAIL, "2000.00"],
+		]);
+		const keys = sendCreditThresholdEmail.mock.calls.map(
+			([opts]) => opts.idempotencyKey,
+		);
+		expect(new Set(keys).size).toBe(2);
+	});
+
 	test("two thresholds fire separately", async () => {
 		await addCredits(3000);
 		await configure(["5000", "2000"]);

@@ -10,6 +10,7 @@ import {
 	getCreditAlertEligibleRecipients,
 	inArray,
 	resolveVerifiedOrgRecipient,
+	sql,
 	tables,
 } from "@llmgateway/db";
 import { normalizeEmail } from "@llmgateway/shared/email-unsubscribe";
@@ -51,6 +52,11 @@ export const creditAlertSettingsSchema = z.object({
 export type CreditAlertSettings = z.infer<typeof creditAlertSettingsSchema>;
 type CreditAlertSettingsInput = z.infer<typeof creditAlertSettingsInputSchema>;
 
+interface CreditAlertSnapshot {
+	thresholds: string[];
+	recipients: string[];
+}
+
 export async function loadCreditAlertSettings(
 	organizationId: string,
 ): Promise<CreditAlertSettings> {
@@ -90,17 +96,27 @@ export async function loadCreditAlertSettings(
  * the previous settings keep their alert history. Recipients must be eligible
  * (see `getCreditAlertEligibleRecipients`).
  */
+/**
+ * Replaces an organization's thresholds and recipients, serialized per
+ * organization. Thresholds kept from the previous settings keep their alert
+ * history. Recipients must be eligible (see `getCreditAlertEligibleRecipients`).
+ * Returns what the save replaced and wrote, for the audit log.
+ */
 export async function saveCreditAlertSettings(
 	organizationId: string,
 	input: CreditAlertSettingsInput,
-): Promise<{ old: CreditAlertSettings; new: CreditAlertSettings }> {
-	const old = await loadCreditAlertSettings(organizationId);
-
+): Promise<{
+	old: CreditAlertSnapshot;
+	new: CreditAlertSnapshot;
+	settings: CreditAlertSettings;
+}> {
 	const thresholds = [
 		...new Set(input.thresholds.map((t) => new Decimal(t).toFixed(2))),
-	];
+	].sort((a, b) => new Decimal(b).comparedTo(a));
 	const recipients = [...new Set(input.recipients.map(normalizeEmail))];
-	const eligible = new Set(old.eligibleRecipients);
+	const eligible = new Set(
+		await getCreditAlertEligibleRecipients(organizationId),
+	);
 	const ineligible = recipients.filter((r) => !eligible.has(r));
 	if (ineligible.length > 0) {
 		throw new HTTPException(400, {
@@ -109,18 +125,23 @@ export async function saveCreditAlertSettings(
 	}
 
 	const keep = new Set(thresholds);
-	await db.transaction(async (tx) => {
+	const old = await db.transaction(async (tx) => {
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`credit-alerts:${organizationId}`}))`,
+		);
 		const rows = await tx.query.creditBalanceAlert.findMany({
 			columns: { id: true, threshold: true },
 			where: { organizationId: { eq: organizationId } },
 		});
-		const existing = new Set(
-			rows.map((row) => new Decimal(row.threshold).toFixed(2)),
-		);
+		const org = await tx.query.organization.findFirst({
+			columns: { creditAlertRecipients: true },
+			where: { id: { eq: organizationId } },
+		});
+		const existing = rows.map((row) => new Decimal(row.threshold).toFixed(2));
 		const removedIds = rows
-			.filter((row) => !keep.has(new Decimal(row.threshold).toFixed(2)))
+			.filter((_, i) => !keep.has(existing[i]))
 			.map((row) => row.id);
-		const added = thresholds.filter((t) => !existing.has(t));
+		const added = thresholds.filter((t) => !existing.includes(t));
 		if (removedIds.length > 0) {
 			await tx
 				.delete(tables.creditBalanceAlert)
@@ -129,16 +150,23 @@ export async function saveCreditAlertSettings(
 		if (added.length > 0) {
 			await tx
 				.insert(tables.creditBalanceAlert)
-				.values(added.map((threshold) => ({ organizationId, threshold })))
-				.onConflictDoNothing();
+				.values(added.map((threshold) => ({ organizationId, threshold })));
 		}
 		await tx
 			.update(tables.organization)
 			.set({ creditAlertRecipients: recipients.length > 0 ? recipients : null })
 			.where(eq(tables.organization.id, organizationId));
+		return {
+			thresholds: existing.sort((a, b) => new Decimal(b).comparedTo(a)),
+			recipients: org?.creditAlertRecipients ?? [],
+		};
 	});
 
-	return { old, new: await loadCreditAlertSettings(organizationId) };
+	return {
+		old,
+		new: { thresholds, recipients },
+		settings: await loadCreditAlertSettings(organizationId),
+	};
 }
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -170,14 +198,11 @@ export async function resetLowBalanceBaseline(
 }
 
 export function creditAlertAuditChanges(result: {
-	old: CreditAlertSettings;
-	new: CreditAlertSettings;
+	old: CreditAlertSnapshot;
+	new: CreditAlertSnapshot;
 }) {
 	return {
-		thresholds: {
-			old: result.old.thresholds.map((t) => t.threshold),
-			new: result.new.thresholds.map((t) => t.threshold),
-		},
+		thresholds: { old: result.old.thresholds, new: result.new.thresholds },
 		recipients: { old: result.old.recipients, new: result.new.recipients },
 	};
 }

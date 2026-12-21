@@ -117,6 +117,24 @@ describe("credit balance alerts", () => {
 		]);
 	});
 
+	test("concurrent saves leave exactly one of them", async () => {
+		const [first, second] = await Promise.all([
+			request(orgPath, "PUT", {
+				thresholds: [5000, 4000, 3000],
+				recipients: [],
+			}),
+			request(orgPath, "PUT", { thresholds: [2000, 1000], recipients: [] }),
+		]);
+		expect([first.status, second.status]).toEqual([200, 200]);
+		const stored = (await db.query.creditBalanceAlert.findMany())
+			.map((row) => Number(row.threshold))
+			.sort((x, y) => y - x);
+		expect([
+			[5000, 4000, 3000],
+			[2000, 1000],
+		]).toContainEqual(stored);
+	});
+
 	test("rejects recipients outside the organization", async () => {
 		for (const recipient of [
 			UNVERIFIED_EMAIL,

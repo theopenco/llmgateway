@@ -87,6 +87,6 @@ adminCreditAlerts.openapi(
 			resourceId: orgId,
 			metadata: { changes: creditAlertAuditChanges(result), byStaff: true },
 		});
-		return c.json(result.new);
+		return c.json(result.settings);
 	},
 );

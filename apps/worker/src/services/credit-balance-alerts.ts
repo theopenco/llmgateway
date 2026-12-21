@@ -3,12 +3,8 @@ import { Decimal } from "decimal.js";
 import { posthog } from "@/posthog.js";
 
 import {
-	and,
 	db,
 	inArray,
-	isNull,
-	ne,
-	or,
 	resolveCreditAlertRecipients,
 	sql,
 	tables,
@@ -22,6 +18,8 @@ import {
 
 /** One regular-credit debit, from the row the debit left. */
 export interface CreditDebit {
+	/** Unique per debit; keys the email so retries never send twice. */
+	id: string;
 	before: string;
 	after: string;
 }
@@ -74,9 +72,9 @@ export async function paysOutsideStripe(org: {
 
 /**
  * Sends one email per recipient for the lowest threshold the debit crossed.
- * The crossed rows are claimed first, conditional on not having fired for
- * this debit: between two credit increases every debit leaves a lower
- * balance, so the balance it left identifies it and no debit alerts twice.
+ * Each debit commits once under the credit-processing lock and is checked
+ * once after commit, so a crossing is seen by exactly one worker; the debit
+ * id keys the email so a provider retry cannot deliver it twice.
  */
 export async function processCreditThresholdAlerts(
 	org: {
@@ -95,27 +93,21 @@ export async function processCreditThresholdAlerts(
 	}
 
 	const alertTable = tables.creditBalanceAlert;
-	const claimed = await db
+	const recorded = await db
 		.update(alertTable)
 		.set({ lastAlertedAt: sql`now()`, lastAlertedBalance: debit.after })
 		.where(
-			and(
-				inArray(
-					alertTable.id,
-					crossed.map((row) => row.id),
-				),
-				or(
-					isNull(alertTable.lastAlertedBalance),
-					ne(alertTable.lastAlertedBalance, debit.after),
-				),
+			inArray(
+				alertTable.id,
+				crossed.map((row) => row.id),
 			),
 		)
 		.returning({ threshold: alertTable.threshold });
-	if (claimed.length === 0) {
+	if (recorded.length === 0) {
 		return;
 	}
 
-	const threshold = Decimal.min(...claimed.map((row) => row.threshold));
+	const threshold = Decimal.min(...recorded.map((row) => row.threshold));
 	const currentBalance = new Decimal(org.credits);
 	const [recipients, invoiced] = await Promise.all([
 		resolveCreditAlertRecipients(org.id, org.creditAlertRecipients),
@@ -150,7 +142,7 @@ export async function processCreditThresholdAlerts(
 				threshold: threshold.toFixed(2),
 				currentBalance: currentBalance.toFixed(2),
 				invoiced,
-				idempotencyKey: `credit-threshold:${org.id}:${threshold.toFixed(2)}:${debit.after}:${to}`,
+				idempotencyKey: `credit-threshold:${org.id}:${threshold.toFixed(2)}:${debit.id}:${to}`,
 			});
 			posthog.capture({
 				distinctId: "organization",
