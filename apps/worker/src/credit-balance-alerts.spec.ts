@@ -1,0 +1,362 @@
+import { randomUUID } from "node:crypto";
+
+import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
+
+import {
+	db,
+	eq,
+	inArray,
+	isNull,
+	organization,
+	sql,
+	tables,
+} from "@llmgateway/db";
+
+import {
+	crossedThresholds,
+	paysOutsideStripe,
+} from "./services/credit-balance-alerts.js";
+import { renderCreditThresholdEmail } from "./services/follow-up-emails.js";
+import { batchProcessLogs, flushBalanceAlertChecks } from "./worker.js";
+
+import type * as FollowUpEmailsModule from "./services/follow-up-emails.js";
+
+type FollowUpEmails = typeof FollowUpEmailsModule;
+
+const sendCreditThresholdEmail = vi.hoisted(() =>
+	vi.fn<FollowUpEmails["sendCreditThresholdEmail"]>(),
+);
+const sendLowBalanceEmail = vi.hoisted(() =>
+	vi.fn<FollowUpEmails["sendLowBalanceEmail"]>(),
+);
+
+vi.mock("./services/follow-up-emails.js", async (importOriginal) => ({
+	...(await importOriginal<FollowUpEmails>()),
+	sendCreditThresholdEmail,
+	sendLowBalanceEmail,
+}));
+
+const OWNER_EMAIL = "owner-credit-alerts@llmgateway.io";
+const MEMBER_EMAIL = "finance-credit-alerts@llmgateway.io";
+const LOCK_KEY = "credit_processing";
+const previousEmailFollowUps = process.env.EMAIL_FOLLOW_UPS;
+
+describe("credit balance threshold alerts", () => {
+	let orgId: string;
+	let projectId: string;
+	let apiKeyId: string;
+
+	async function cleanup() {
+		await db.delete(tables.log).where(isNull(tables.log.processedAt));
+		if (orgId) {
+			await db.delete(tables.log).where(eq(tables.log.organizationId, orgId));
+			await db.delete(tables.apiKey).where(eq(tables.apiKey.id, apiKeyId));
+			await db.delete(tables.project).where(eq(tables.project.id, projectId));
+			await db.delete(organization).where(eq(organization.id, orgId));
+		}
+		await db
+			.delete(tables.user)
+			.where(inArray(tables.user.email, [OWNER_EMAIL, MEMBER_EMAIL]));
+		await db
+			.delete(tables.emailUnsubscribe)
+			.where(
+				inArray(tables.emailUnsubscribe.email, [OWNER_EMAIL, MEMBER_EMAIL]),
+			);
+		await db.delete(tables.lock).where(eq(tables.lock.key, LOCK_KEY));
+	}
+
+	beforeEach(async () => {
+		process.env.EMAIL_FOLLOW_UPS = "true";
+		sendCreditThresholdEmail.mockReset();
+		sendLowBalanceEmail.mockReset();
+		await cleanup();
+
+		const suffix = randomUUID();
+		orgId = `credit-alerts-org-${suffix}`;
+		projectId = `credit-alerts-project-${suffix}`;
+		apiKeyId = `credit-alerts-key-${suffix}`;
+
+		const [owner, member] = await db
+			.insert(tables.user)
+			.values([
+				{ email: OWNER_EMAIL, name: "Owner", emailVerified: true },
+				{ email: MEMBER_EMAIL, name: "Finance", emailVerified: true },
+			])
+			.returning();
+		await db.insert(organization).values({
+			id: orgId,
+			name: "Credit Alerts Org",
+			billingEmail: OWNER_EMAIL,
+			credits: "2010",
+		});
+		await db.insert(tables.userOrganization).values([
+			{ userId: owner.id, organizationId: orgId, role: "owner" },
+			{ userId: member.id, organizationId: orgId, role: "developer" },
+		]);
+		await db.insert(tables.project).values({
+			id: projectId,
+			organizationId: orgId,
+			name: "Credit Alerts Project",
+			mode: "credits",
+		});
+		await db.insert(tables.apiKey).values({
+			id: apiKeyId,
+			projectId,
+			tokenHash: `credit-alerts-token-${suffix}`,
+			tokenMasked: "credit-alerts-token",
+			description: "Credit alerts key",
+			usage: "0",
+			createdBy: owner.id,
+		});
+	});
+
+	afterAll(async () => {
+		await cleanup();
+		if (previousEmailFollowUps === undefined) {
+			delete process.env.EMAIL_FOLLOW_UPS;
+		} else {
+			process.env.EMAIL_FOLLOW_UPS = previousEmailFollowUps;
+		}
+	});
+
+	async function configure(
+		thresholds: string[],
+		recipients: string[] | null = null,
+	) {
+		await db
+			.update(organization)
+			.set({ creditAlertRecipients: recipients })
+			.where(eq(organization.id, orgId));
+		if (thresholds.length > 0) {
+			await db
+				.insert(tables.creditBalanceAlert)
+				.values(
+					thresholds.map((threshold) => ({ organizationId: orgId, threshold })),
+				);
+		}
+	}
+
+	/** Bills one request through the worker's deduction path. */
+	async function spend(cost: number) {
+		await db.insert(tables.log).values({
+			requestId: `credit-alerts-${randomUUID()}`,
+			organizationId: orgId,
+			projectId,
+			apiKeyId,
+			cost,
+			cached: false,
+			usedMode: "credits",
+			duration: 100,
+			requestedModel: "openai/gpt-4o-mini",
+			requestedProvider: "openai",
+			usedModel: "gpt-4o-mini",
+			usedProvider: "openai",
+			responseSize: 10,
+			mode: "credits",
+		});
+		await batchProcessLogs();
+		await flushBalanceAlertChecks();
+	}
+
+	/** Adds credits the way the admin manual-credits route does. */
+	async function addCredits(amount: number) {
+		await db
+			.update(organization)
+			.set({ credits: sql`${organization.credits} + ${amount}` })
+			.where(eq(organization.id, orgId));
+	}
+
+	function sentTo() {
+		return sendCreditThresholdEmail.mock.calls.map(([opts]) => [
+			opts.to,
+			opts.threshold,
+		]);
+	}
+
+	test("crossing down sends once to every recipient; spending further sends nothing", async () => {
+		await configure(["2000"], [OWNER_EMAIL, MEMBER_EMAIL]);
+
+		await spend(20);
+		expect(sentTo()).toEqual([
+			[OWNER_EMAIL, "2000.00"],
+			[MEMBER_EMAIL, "2000.00"],
+		]);
+		const [opts] = sendCreditThresholdEmail.mock.calls[0];
+		expect(opts).toMatchObject({
+			organizationId: orgId,
+			organizationName: "Credit Alerts Org",
+			currentBalance: "1990.00",
+			invoiced: false,
+		});
+		const [row] = await db.query.creditBalanceAlert.findMany({
+			where: { organizationId: { eq: orgId } },
+		});
+		expect(row.lastAlertedAt).not.toBeNull();
+		expect(Number(row.lastAlertedBalance)).toBe(1990);
+
+		await spend(10);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
+	});
+
+	test("a manual credit above the threshold re-arms it", async () => {
+		await configure(["2000"]);
+		await spend(20);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1);
+
+		await addCredits(100);
+		await spend(10);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1);
+
+		await spend(100);
+		expect(sentTo()).toEqual([
+			[OWNER_EMAIL, "2000.00"],
+			[OWNER_EMAIL, "2000.00"],
+		]);
+	});
+
+	test("two thresholds fire separately", async () => {
+		await addCredits(3000);
+		await configure(["5000", "2000"]);
+
+		await spend(20);
+		expect(sentTo()).toEqual([[OWNER_EMAIL, "5000.00"]]);
+		await spend(1000);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1);
+		await spend(2000);
+		expect(sentTo()).toEqual([
+			[OWNER_EMAIL, "5000.00"],
+			[OWNER_EMAIL, "2000.00"],
+		]);
+	});
+
+	test("one debit across both thresholds sends one email for the lower", async () => {
+		await addCredits(3000);
+		await configure(["5000", "2000"]);
+
+		await spend(4000);
+		expect(sentTo()).toEqual([[OWNER_EMAIL, "2000.00"]]);
+		const rows = await db.query.creditBalanceAlert.findMany({
+			where: { organizationId: { eq: orgId } },
+		});
+		expect(rows.every((row) => row.lastAlertedAt !== null)).toBe(true);
+	});
+
+	test("an unsubscribed recipient gets nothing", async () => {
+		await configure(["2000"], [OWNER_EMAIL, MEMBER_EMAIL]);
+		await db.insert(tables.emailUnsubscribe).values({
+			email: MEMBER_EMAIL,
+			category: "credit_alerts",
+		});
+
+		await spend(20);
+		expect(sentTo()).toEqual([[OWNER_EMAIL, "2000.00"]]);
+	});
+
+	test("a recipient who left the organization falls back to the default", async () => {
+		await configure(["2000"], [MEMBER_EMAIL]);
+		await db
+			.delete(tables.userOrganization)
+			.where(eq(tables.userOrganization.role, "developer"));
+
+		await spend(20);
+		expect(sentTo()).toEqual([[OWNER_EMAIL, "2000.00"]]);
+	});
+
+	test("fires even when auto top-up is on, and tells manual payers to contact us", async () => {
+		await db
+			.update(organization)
+			.set({ autoTopUpEnabled: true })
+			.where(eq(organization.id, orgId));
+		await db.insert(tables.transaction).values({
+			organizationId: orgId,
+			type: "credit_manual_payment",
+			amount: "2010",
+			creditAmount: "2010",
+			paymentMethod: "wire",
+		});
+		await configure(["2000"]);
+
+		await spend(20);
+		expect(sendCreditThresholdEmail.mock.calls[0][0].invoiced).toBe(true);
+	});
+
+	test("thresholds replace the percentage alerts", async () => {
+		await db
+			.update(organization)
+			.set({ lastTopUpAmount: "100000" })
+			.where(eq(organization.id, orgId));
+		await configure(["2000"]);
+
+		await spend(20);
+		expect(sendLowBalanceEmail).not.toHaveBeenCalled();
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1);
+	});
+
+	test("an org without thresholds keeps the percentage alerts only", async () => {
+		await db
+			.update(organization)
+			.set({ lastTopUpAmount: "100000" })
+			.where(eq(organization.id, orgId));
+
+		await spend(20);
+		expect(sendCreditThresholdEmail).not.toHaveBeenCalled();
+		expect(sendLowBalanceEmail).toHaveBeenCalledTimes(2);
+		expect(sendLowBalanceEmail.mock.calls[0][0]).toMatchObject({
+			to: OWNER_EMAIL,
+			invoiced: false,
+		});
+	});
+});
+
+describe("crossedThresholds", () => {
+	const rows = ["5000", "2000", "100.50"].map((threshold) => ({
+		id: threshold,
+		threshold,
+	}));
+
+	test("matches thresholds from at-or-above to below", () => {
+		const ids = (before: string, after: string) =>
+			crossedThresholds(rows, { before, after }).map((row) => row.id);
+		expect(ids("2000", "1999.99")).toEqual(["2000"]);
+		expect(ids("5100", "100")).toEqual(["5000", "2000", "100.50"]);
+		expect(ids("1999", "1000")).toEqual([]);
+		expect(ids("2500", "2000")).toEqual([]);
+	});
+});
+
+describe("paysOutsideStripe", () => {
+	test("enterprise orgs pay outside Stripe without a lookup", async () => {
+		expect(await paysOutsideStripe({ id: "missing", plan: "enterprise" })).toBe(
+			true,
+		);
+	});
+});
+
+describe("renderCreditThresholdEmail", () => {
+	const base = {
+		organizationId: "org-1",
+		organizationName: "Acme\nInc",
+		threshold: "2000",
+		currentBalance: "1990.5",
+	};
+
+	test("states the organization, threshold and balance", () => {
+		const { subject, text } = renderCreditThresholdEmail({
+			...base,
+			invoiced: false,
+		});
+		expect(subject).toBe(
+			"Acme Inc: LLM Gateway credit balance below $2,000.00",
+		);
+		expect(text).toContain('organization "Acme Inc"');
+		expect(text).toContain("Alert threshold: $2,000.00");
+		expect(text).toContain("Current balance: $1,990.50");
+		expect(text).toContain("/dashboard/org-1/org/billing");
+	});
+
+	test("never tells invoiced orgs to pay by card or enable auto top-up", () => {
+		const { text } = renderCreditThresholdEmail({ ...base, invoiced: true });
+		expect(text).toContain("account contact");
+		expect(text).not.toMatch(/card|auto-reload|auto top-up/i);
+	});
+});

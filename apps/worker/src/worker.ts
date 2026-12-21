@@ -88,6 +88,11 @@ import {
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
+	type CreditDebit,
+	paysOutsideStripe,
+	processCreditThresholdAlerts,
+} from "./services/credit-balance-alerts.js";
+import {
 	scheduleDailyModelVerifications,
 	modelVerificationConcurrency,
 } from "./services/daily-model-verifications.js";
@@ -1314,6 +1319,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 	let processedCount = 0;
 	const deductedOrgIds: string[] = [];
+	const debits = new Map<string, CreditDebit>();
 	const changedOrgIds = new Set<string>();
 	// Provider keys (BYOK or managed) whose accumulated usage crossed their
 	// spend limit this batch — deactivated after the transaction commits.
@@ -1938,6 +1944,12 @@ export async function batchProcessLogs(): Promise<number> {
 					// derived from the row the debit left rather than the earlier
 					// unlocked read, so a concurrent write cannot inflate it.
 					if (debited) {
+						debits.set(orgId, {
+							before: new Decimal(debited.credits || "0")
+								.plus(remainingCost)
+								.toString(),
+							after: String(debited.credits || "0"),
+						});
 						creditsCovered = Decimal.min(
 							remainingCost,
 							Decimal.max(
@@ -2280,7 +2292,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 		// Async low-balance alert check (outside transaction, non-blocking)
 		if (deductedOrgIds.length > 0) {
-			void checkLowBalanceAlerts(deductedOrgIds);
+			trackBalanceAlertCheck(checkLowBalanceAlerts(deductedOrgIds, debits));
 		}
 
 		// LLM SDK: enqueue end-user wallet low-balance webhooks (best-effort).
@@ -2315,15 +2327,47 @@ export async function batchProcessLogs(): Promise<number> {
 	return processedCount;
 }
 
-export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
+const pendingBalanceAlertChecks = new Set<Promise<void>>();
+
+function trackBalanceAlertCheck(check: Promise<void>): void {
+	pendingBalanceAlertChecks.add(check);
+	void check.finally(() => pendingBalanceAlertChecks.delete(check));
+}
+
+/** Resolves once every balance alert check started so far has settled. */
+export async function flushBalanceAlertChecks(): Promise<void> {
+	await Promise.all(pendingBalanceAlertChecks);
+}
+
+/**
+ * Runs after credits are deducted. Dollar thresholds load with the
+ * organization row (one query) and fire on the debit that crossed them; an
+ * organization with thresholds gets those instead of the percentage alerts.
+ */
+export async function checkLowBalanceAlerts(
+	orgIds: string[],
+	debits: Map<string, CreditDebit> = new Map(),
+): Promise<void> {
 	try {
-		const orgs = await db
-			.select()
-			.from(organization)
-			.where(inArray(organization.id, orgIds));
+		const orgs = await db.query.organization.findMany({
+			where: { id: { in: orgIds } },
+			with: { creditBalanceAlerts: true },
+		});
 
 		for (const org of orgs) {
 			try {
+				if (org.creditBalanceAlerts.length > 0) {
+					const debit = debits.get(org.id);
+					if (debit) {
+						await processCreditThresholdAlerts(
+							org,
+							org.creditBalanceAlerts,
+							debit,
+						);
+					}
+					continue;
+				}
+
 				// The whole point of these emails is "top up / enable auto-reload";
 				// an org whose auto top-up will refill it does not need either.
 				if (isAutoTopUpEffective(org)) {
@@ -2339,15 +2383,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 				const ratio = currentBalance / lastTopUp;
 
 				if (ratio < 0.2) {
-					await enqueueLowBalanceEmail(
-						org.id,
-						"low_balance_20",
-						currentBalance,
-					);
+					await enqueueLowBalanceEmail(org, "low_balance_20", currentBalance);
 				}
 
 				if (ratio < 0.05) {
-					await enqueueLowBalanceEmail(org.id, "low_balance_5", currentBalance);
+					await enqueueLowBalanceEmail(org, "low_balance_5", currentBalance);
 				}
 			} catch (error) {
 				logger.error(
@@ -2365,10 +2405,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 }
 
 async function enqueueLowBalanceEmail(
-	organizationId: string,
+	org: { id: string; plan: string },
 	emailType: "low_balance_20" | "low_balance_5",
 	currentBalance: number,
 ): Promise<void> {
+	const organizationId = org.id;
 	const email = await resolveVerifiedOrgRecipient(organizationId);
 	if (!email) {
 		return;
@@ -2416,6 +2457,7 @@ async function enqueueLowBalanceEmail(
 		currentBalance,
 		threshold,
 		organizationId,
+		invoiced: await paysOutsideStripe(org),
 	});
 
 	posthog.capture({
