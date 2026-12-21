@@ -32,6 +32,7 @@ import {
 	INFERENCE_LOCATIONS,
 	models as modelDefinitions,
 	providers as providerDefinitions,
+	type ModelDefinition,
 	type PeakPricing,
 	type ProviderModelMapping,
 } from "@llmgateway/models";
@@ -49,8 +50,8 @@ import type { ServerTypes } from "@/vars.js";
 
 export const internalModels = new OpenAPIHono<ServerTypes>();
 
-const modelDefinitionsById = new Map<string, (typeof modelDefinitions)[number]>(
-	modelDefinitions.map((modelDefinition) => [
+const modelDefinitionsById = new Map(
+	(modelDefinitions as readonly ModelDefinition[]).map((modelDefinition) => [
 		modelDefinition.id,
 		modelDefinition,
 	]),

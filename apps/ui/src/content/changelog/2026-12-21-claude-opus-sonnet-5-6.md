@@ -26,7 +26,9 @@ A new model version usually means a pricing review and a round of request change
 | Cache write    | $5 (5-minute) / $8 (1-hour) per 1M tokens         | $2.50 (5-minute) / $4 (1-hour) per 1M tokens      |
 | Thinking       | Always on, `reasoning_effort` from `low` to `max` | Always on, `reasoning_effort` from `low` to `max` |
 
-Both take text, images and documents, and support tool use, JSON schema output and web search.
+Prices are for global endpoints. Bedrock `us` and Vertex AI `eu` cost 10% more, cached tokens included.
+
+Both take text and images, and support tool use and JSON schema output. PDF input and web search work on every platform except Amazon Bedrock.
 
 ```bash
 curl https://api.llmgateway.io/v1/chat/completions \
@@ -41,7 +43,7 @@ curl https://api.llmgateway.io/v1/chat/completions \
 
 ## Check these before you switch
 
-- **Effort defaults to `medium`.** Claude Sonnet 5.5 defaults to `high`, so a Sonnet request without `reasoning_effort` now thinks less. Set the level yourself.
+- **Effort defaults to `medium`.** Claude Sonnet 5.5 defaults to `high`, so a Sonnet request without `reasoning_effort` now thinks less. On `/v1/messages`, adaptive thinking without an effort is still sent as `high`. Set the level yourself.
 - **JSON can end unfinished.** When the output never matches your schema, Anthropic stops with `schema_enforcement_failed` and still bills the tokens. The gateway returns `finish_reason: "length"`, or `stop_reason: "max_tokens"` on `/v1/messages`. Parse the JSON only after a normal stop.
 - **Schemas are stricter.** Most keywords outside JSON Schema return a `400`. Replace `nullable` with a type list that includes `null`.
 - **Tools can't be forced.** The gateway sends `tool_choice: "required"` or a named function as `auto`, so handle replies without a tool call.
