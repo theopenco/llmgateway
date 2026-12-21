@@ -179,6 +179,8 @@ describe("rerank", () => {
 		const json = await res.json();
 		expect(json.results).toHaveLength(2);
 		expect(json.model).toBe("prime-intellect/qwen3-reranker-8b");
+		// The Prime-shaped mock reply carries no meta.billed_units.
+		expect(json.id).toBe("mock-prime-rerank");
 
 		const billedTokens = [query, ...documents].join(" ").length;
 		const logs = await waitForLogs(1);
