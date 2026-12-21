@@ -330,7 +330,7 @@ export function Chat({
 						}
 						replyToId = edited.data.message.id;
 					}
-				} else {
+				} else if (action.kind !== "retry") {
 					setTemporaryMessages([
 						...prefix,
 						localMessage("user", content, files),
@@ -369,6 +369,14 @@ export function Chat({
 						setReasoning(value.reasoning);
 					},
 				});
+				if (action.kind === "retry") {
+					if (controller.signal.aborted) {
+						return;
+					}
+					if (reply.error) {
+						throw reply.error;
+					}
+				}
 				if (temporary) {
 					setTemporaryMessages([
 						...prefix,
@@ -383,19 +391,7 @@ export function Chat({
 						),
 					]);
 				} else if (currentId) {
-					const lastAssistant =
-						action.kind === "retry"
-							? previous
-									.slice(userIndex + 1)
-									.find((message) => message.role === "assistant")
-							: undefined;
-					await saveReply(currentId, reply, lastAssistant?.id, replyToId);
-					if (lastAssistant) {
-						setToolMessages((current) => ({
-							...current,
-							[lastAssistant.id]: withReply(lastAssistant, reply),
-						}));
-					}
+					await saveReply(currentId, reply, undefined, replyToId);
 					void rememberProjectExchange({
 						knowledgeProjectId: currentProject,
 						billingProjectId: projectId,

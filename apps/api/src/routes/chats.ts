@@ -165,6 +165,7 @@ const updateChatSchema = z.object({
 	title: z.string().min(1).max(200).optional(),
 	model: z.string().min(1).optional(),
 	webSearch: z.boolean().optional(),
+	comparisonEnabled: z.boolean().optional(),
 	status: z.enum(["active", "archived"]).optional(),
 	pinned: z.boolean().optional(),
 });

@@ -157,7 +157,9 @@ export function Comparison({
 						signal: controller.signal,
 						retry,
 						onReply: (reply) => {
-							responses[target.id] = reply;
+							if (reply.replyToId) {
+								responses[target.id] = reply;
+							}
 							setDrafts((value) => ({ ...value, [target.id]: reply }));
 						},
 						onSaved: () => {
@@ -273,23 +275,11 @@ export function Comparison({
 			if (!panel || !draft) {
 				return;
 			}
-			const latest = await client.GET("/chats/{id}", {
-				params: { path: { id: panel.id } },
-			});
-			if (!latest.data) {
-				throw new Error("Could not load this conversation.");
-			}
-			const messages = latest.data.messages;
-			const lastUser = messages
-				.map((message) => message.role)
-				.lastIndexOf("user");
-			const previous = messages
-				.slice(lastUser + 1)
-				.find((message) => message.role === "assistant");
 			await saveReply(
 				panel.id,
 				draft,
-				primarySelected ? (continuingId ?? previous?.id) : previous?.id,
+				primarySelected ? continuingId : undefined,
+				draft.replyToId,
 			);
 			await refresh();
 			setToolMessages({});

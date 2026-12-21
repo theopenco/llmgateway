@@ -136,8 +136,9 @@ export async function completeComparisonPanel({
 		params: { path: { id: panel.id } },
 		body: { model: panel.model, webSearch: settings.webSearch },
 	});
+	let replyToId = user?.id;
 	if (!retry) {
-		await client.POST("/chats/{id}/messages", {
+		const savedPrompt = await client.POST("/chats/{id}/messages", {
 			params: { path: { id: panel.id } },
 			body: {
 				role: "user",
@@ -145,6 +146,12 @@ export async function completeComparisonPanel({
 				...storedAttachments(files),
 			},
 		});
+		replyToId = savedPrompt.data?.message.id;
+	}
+	if (!replyToId) {
+		throw new Error(
+			"Could not save this prompt. Reload the comparison and try again.",
+		);
 	}
 	const system = [settings.systemPrompt, context].filter(Boolean).join("\n\n");
 	const previous = retry
@@ -188,13 +195,16 @@ export async function completeComparisonPanel({
 				],
 			})
 		: await generateReply({ ...options, messages: plainMessages });
-	const lastAssistant = retry
-		? history.messages
-				.slice(userIndex + 1)
-				.find((message) => message.role === "assistant")
-		: undefined;
-	onReply(reply);
-	await saveReply(panel.id, reply, lastAssistant?.id);
+	if (retry) {
+		if (signal.aborted) {
+			return;
+		}
+		if (reply.error) {
+			throw reply.error;
+		}
+	}
+	onReply({ ...reply, replyToId });
+	await saveReply(panel.id, reply, undefined, replyToId);
 	void rememberProjectExchange({
 		knowledgeProjectId: history.chat.projectId,
 		billingProjectId: projectId,

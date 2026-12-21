@@ -1337,6 +1337,7 @@ export default function ChatPageClient({
 
 	const updateMessage = useUpdateMessage();
 	const updateChat = useUpdateChat({ silent: true });
+	const comparisonSetting = useUpdateChat({ silent: true });
 	// Deletes only as part of another action (an empty chat whose first
 	// message failed to save, a closed comparison window), so without a toast.
 	const deleteChat = useDeleteChat({ silent: true });
@@ -1485,12 +1486,7 @@ export default function ChatPageClient({
 			setWebSearchEnabled(currentChatData.chat.webSearch);
 		}
 
-		if (currentChatData.chat?.comparisonEnabled !== undefined) {
-			setComparisonEnabled(
-				currentChatData.chat.comparisonEnabled ||
-					!!currentChatData.comparisonChatIds?.length,
-			);
-		}
+		setComparisonEnabled(currentChatData.chat.comparisonEnabled);
 
 		const childIds = currentChatData.comparisonChatIds;
 		setPanelDrafts({});
@@ -2653,6 +2649,7 @@ export default function ChatPageClient({
 							comparisonEnabled={comparisonEnabled}
 							comparisonDisabled={
 								turns.active.size > 0 ||
+								comparisonSetting.isPending ||
 								isChatOpening ||
 								!!retrySave ||
 								ocrPending ||
@@ -2669,7 +2666,33 @@ export default function ChatPageClient({
 										),
 									);
 								}
-								setComparisonEnabled(enabled);
+								if (!currentChatId) {
+									setComparisonEnabled(enabled);
+									return;
+								}
+								if (!enabled) {
+									setComparisonEnabled(false);
+								}
+								comparisonSetting.mutate(
+									{
+										params: { path: { id: currentChatId } },
+										body: { comparisonEnabled: enabled },
+									},
+									{
+										onSuccess: ({ chat }) => {
+											if (chat.id === chatIdRef.current) {
+												setComparisonEnabled(chat.comparisonEnabled);
+											}
+										},
+										onError: () => {
+											if (!enabled) {
+												toast.warning(
+													"Comparison is off here, but the change was not saved. Check Compare when you reopen this chat.",
+												);
+											}
+										},
+									},
+								);
 							}}
 							showGlobalModelSelector={!showPanels}
 							isTemporaryChat={isTemporaryChat}

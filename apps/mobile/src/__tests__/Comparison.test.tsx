@@ -105,6 +105,7 @@ test("retries saving a retained reply without calling the models again", async (
 				onReply({
 					model: "first",
 					content: "An answer worth keeping",
+					replyToId: "user",
 					reasoning: "",
 					sources: [],
 				});
@@ -113,7 +114,12 @@ test("retries saving a retained reply without calling the models again", async (
 			onSaved();
 		});
 	(client.GET as jest.Mock).mockResolvedValue({
-		data: { messages: [{ id: "user", role: "user", content: "A question" }] },
+		data: {
+			messages: [
+				{ id: "changed", role: "user", content: "Another question" },
+				{ id: "old", role: "assistant", content: "Old answer" },
+			],
+		},
 	});
 	const user = await show();
 	await user.press(screen.getByRole("button", { name: "Send to all models" }));
@@ -125,6 +131,7 @@ test("retries saving a retained reply without calling the models again", async (
 			"first",
 			expect.objectContaining({ content: "An answer worth keeping" }),
 			undefined,
+			"user",
 		),
 	);
 	expect(completeComparisonPanel).toHaveBeenCalledTimes(2);

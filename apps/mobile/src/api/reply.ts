@@ -15,6 +15,7 @@ export interface Reply {
 	tools?: ToolPart[];
 	toolContinuation?: boolean;
 	error?: Error;
+	replyToId?: string;
 }
 
 export async function generateReply({

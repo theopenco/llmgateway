@@ -26,7 +26,9 @@ const history = {
 beforeEach(() => {
 	jest.resetAllMocks();
 	(client.GET as jest.Mock).mockResolvedValue({ data: history });
-	(client.POST as jest.Mock).mockResolvedValue({ data: {} });
+	(client.POST as jest.Mock).mockResolvedValue({
+		data: { message: { id: "next-user" } },
+	});
 	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
 		onDelta({ content: "New answer", reasoning: "Thought" });
 	});
@@ -64,7 +66,7 @@ test("resumes partially created comparisons without creating another root", asyn
 	expect(client.POST).toHaveBeenCalledTimes(3);
 });
 
-test("retries one model by replacing its answer and retaining its user message", async () => {
+test("retries one model by appending an answer bound to its user message", async () => {
 	const onSaved = jest.fn();
 	await completeComparisonPanel({
 		panel: { id: "root", model: "model-b" },
@@ -81,7 +83,8 @@ test("retries one model by replacing its answer and retaining its user message",
 	expect(client.POST).toHaveBeenCalledWith("/chats/{id}/messages", {
 		params: { path: { id: "root" } },
 		body: expect.objectContaining({
-			id: "assistant",
+			id: undefined,
+			replyToId: "user",
 			role: "assistant",
 			content: "New answer",
 		}),
@@ -126,7 +129,7 @@ test("saves partial output before surfacing a provider error", async () => {
 
 test("exposes a completed draft when saving fails so it can be saved without regeneration", async () => {
 	(client.POST as jest.Mock)
-		.mockResolvedValueOnce({ data: {} })
+		.mockResolvedValueOnce({ data: { message: { id: "next-user" } } })
 		.mockRejectedValueOnce(new Error("History unavailable"));
 	const onReply = jest.fn();
 	const onSaved = jest.fn();

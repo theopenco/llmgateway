@@ -33,10 +33,7 @@ export function Conversation(props: {
 				</Screen>
 			);
 		}
-		if (
-			snapshot.data?.chat.comparisonEnabled ||
-			snapshot.data?.comparisonChatIds.length
-		) {
+		if (snapshot.data?.chat.comparisonEnabled) {
 			return <Comparison {...props} />;
 		}
 	}

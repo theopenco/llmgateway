@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
+import { readChat } from "@/api/chat-messages";
 import { api, client, queryClient } from "@/api/client";
 import { streamCompletion } from "@/api/completion";
 import * as loungeCompletion from "@/api/lounge-completion";
@@ -446,7 +447,7 @@ test("shows a sent message at once and keeps the reply until the saved chat relo
 	await act(async () => reload?.());
 });
 
-test("retries the last answer with its original attachments and replaces the saved assistant", async () => {
+test("retries with the original attachments and saves a new answer to the same prompt", async () => {
 	await showChat("chat");
 	const user = userEvent.setup();
 	await user.type(screen.getByLabelText("Message"), "My next question");
@@ -456,7 +457,8 @@ test("retries the last answer with its original attachments and replaces the sav
 			"/chats/{id}/messages",
 			expect.objectContaining({
 				body: expect.objectContaining({
-					id: "assistant",
+					id: undefined,
+					replyToId: "user",
 					content: "New response",
 					sources: JSON.stringify([
 						{
@@ -627,4 +629,40 @@ test("opens voice from an empty composer and switches to send for a draft", asyn
 	expect(
 		screen.queryByRole("button", { name: "Start voice conversation" }),
 	).not.toBeOnTheScreen();
+});
+
+test("a failed retry keeps the original response and does not save an error over it", async () => {
+	jest.mocked(streamCompletion).mockRejectedValueOnce(new Error("Offline"));
+	await showChat("chat");
+	await userEvent
+		.setup()
+		.press(screen.getByRole("button", { name: "Retry last response" }));
+	await screen.findByText("Offline");
+	expect(screen.getByText("Original response")).toBeOnTheScreen();
+	expect(client.POST).not.toHaveBeenCalled();
+});
+
+test("earlier replies are readable but only the latest answer goes into the next prompt", async () => {
+	const history = readChat({
+		chat: { title: "Fixture", model: "auto" },
+		messages: [
+			...messages,
+			{ ...messages[1], id: "new", content: "Second answer" },
+		],
+	} as unknown as Parameters<typeof readChat>[0]);
+	query.mockReturnValue({ data: history });
+	await showChat("chat");
+	const user = userEvent.setup();
+	expect(screen.queryByText("Original response")).not.toBeOnTheScreen();
+	await user.press(screen.getByText("Previous replies (1)"));
+	expect(screen.getByText("Original response")).toBeOnTheScreen();
+	await user.type(screen.getByLabelText("Message"), "Follow up");
+	await user.press(screen.getByRole("button", { name: "Send message" }));
+	await waitFor(() => expect(streamCompletion).toHaveBeenCalled());
+	const answers = jest
+		.mocked(streamCompletion)
+		.mock.calls[0][0].messages.filter(
+			(message) => message.role === "assistant",
+		);
+	expect(answers).toEqual([{ role: "assistant", content: "Second answer" }]);
 });
