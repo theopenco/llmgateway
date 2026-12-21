@@ -531,6 +531,7 @@ export default function AudioPageClient({
 							);
 							if (
 								(await backedUp) !== "complete" &&
+								(await backedUp) !== "reclaimed" &&
 								snapshot.models.some((model) => model.isLoading)
 							) {
 								toast.warning(
@@ -740,19 +741,27 @@ export default function AudioPageClient({
 											Audio not saved to history
 										</p>
 										<p className="text-xs text-muted-foreground">
-											{entry.stored === "complete"
-												? "A copy is in this browser."
-												: "Download before reloading. The full recording could not be stored in this browser."}{" "}
-											Retrying won’t generate or charge again.
+											{entry.stored === "reclaimed" ? (
+												"Another tab recovered this recording. Download any clips you want to keep before leaving."
+											) : (
+												<>
+													{entry.stored === "complete"
+														? "A copy is in this browser."
+														: "Download before reloading. The full recording could not be stored in this browser."}{" "}
+													Retrying won’t generate or charge again.
+												</>
+											)}
 										</p>
 									</div>
-									<Button
-										size="sm"
-										disabled={entry.saving}
-										onClick={() => void persistClip(entry.item, entry.stored)}
-									>
-										{entry.saving ? "Saving…" : "Retry saving audio"}
-									</Button>
+									{entry.stored !== "reclaimed" && (
+										<Button
+											size="sm"
+											disabled={entry.saving}
+											onClick={() => void persistClip(entry.item, entry.stored)}
+										>
+											{entry.saving ? "Saving…" : "Retry saving audio"}
+										</Button>
+									)}
 									<Button
 										size="sm"
 										variant="outline"

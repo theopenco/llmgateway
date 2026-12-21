@@ -7,7 +7,6 @@ import {
 	promisifyRequest,
 	del,
 	getMany,
-	setMany,
 } from "idb-keyval";
 import { useCallback, useMemo } from "react";
 import { toast } from "sonner";
@@ -18,7 +17,7 @@ import type { AudioGalleryItem } from "@/lib/audio-gen";
 
 const writing = new Set<string>();
 const clips = createStore("lounge-unsaved-audio", "clips");
-export type AudioBackup = "memory" | "partial" | "complete";
+export type AudioBackup = "memory" | "partial" | "complete" | "reclaimed";
 interface PendingClip {
 	item: AudioGalleryItem;
 	stored: AudioBackup;
@@ -112,9 +111,15 @@ export function usePendingAudio(
 		async (item: AudioGalleryItem, stored: AudioBackup) => {
 			const id = item.id;
 			let retained: AudioGalleryItem | undefined;
-			if (stored !== "memory") {
+			if (stored !== "memory" && stored !== "reclaimed") {
 				retained = await clips("readwrite", async (store) => {
 					const key = [scope, id];
+					const lease = await promisifyRequest<number | undefined>(
+						store.get(leaseKey(id)),
+					);
+					if (!leasedRuns.has(id) && lease && lease > Date.now()) {
+						throw new Error("This recording is still active.");
+					}
 					const current = await promisifyRequest<AudioGalleryItem | undefined>(
 						store.get(key),
 					);
@@ -141,18 +146,29 @@ export function usePendingAudio(
 			if (!ownerId || item.organizationId !== organizationId) {
 				return "memory";
 			}
+			if (previous === "reclaimed") {
+				return previous;
+			}
 			try {
 				if (leasedRuns.has(item.id)) {
-					await setMany(
-						[
-							[[scope, item.id], item],
-							[leaseKey(item.id), Date.now() + leaseTime],
-						],
-						clips,
+					return await clips(
+						"readwrite",
+						async (store): Promise<AudioBackup> => {
+							const key = leaseKey(item.id);
+							if (
+								previous !== "memory" &&
+								!(await promisifyRequest<number | undefined>(store.get(key)))
+							) {
+								return "reclaimed";
+							}
+							store.put(Date.now() + leaseTime, key);
+							store.put(item, [scope, item.id]);
+							await promisifyRequest(store.transaction);
+							return "complete";
+						},
 					);
-				} else {
-					await set([scope, item.id], item, clips);
 				}
+				await set([scope, item.id], item, clips);
 				return "complete";
 			} catch {
 				return previous === "memory" ? "memory" : "partial";
@@ -181,6 +197,14 @@ export function usePendingAudio(
 			try {
 				if (persisted !== "complete") {
 					persisted = await backup(item, persisted);
+				}
+				if (
+					persisted === "reclaimed" ||
+					(persisted !== "memory" &&
+						!(await claimAudioSave(id, scope, legacyScope)))
+				) {
+					update(id, { item, stored: "reclaimed", saving: false });
+					return;
 				}
 				const result = await mutateAsync({
 					body: {
@@ -249,6 +273,7 @@ export function usePendingAudio(
 			ownerId,
 			organizationId,
 			scope,
+			legacyScope,
 			update,
 			forget,
 			mutateAsync,
@@ -285,7 +310,7 @@ async function runWithLease<T>(id: string, task: () => Promise<T>) {
 	leasedRuns.add(id);
 	const key = leaseKey(id);
 	const timer = window.setInterval(() => {
-		void set(key, Date.now() + leaseTime, clips).catch(() =>
+		void renewAudioLease(id).catch(() =>
 			toast.warning(
 				"Browser storage is unavailable. Download your audio before reloading.",
 			),
@@ -365,4 +390,37 @@ async function releaseAfterReload(id: string) {
 	} catch {
 		return false;
 	}
+}
+
+async function renewAudioLease(id: string) {
+	return await clips("readwrite", async (store) => {
+		const key = leaseKey(id);
+		if (!(await promisifyRequest<number | undefined>(store.get(key)))) {
+			return false;
+		}
+		store.put(Date.now() + leaseTime, key);
+		await promisifyRequest(store.transaction);
+		return true;
+	});
+}
+async function claimAudioSave(id: string, scope: string, legacyScope: string) {
+	if (leasedRuns.has(id)) {
+		return await renewAudioLease(id);
+	}
+	return await clips("readwrite", async (store) => {
+		const key = leaseKey(id);
+		const lease = await promisifyRequest<number | undefined>(store.get(key));
+		if (lease && lease > Date.now()) {
+			return false;
+		}
+		if (
+			!(await promisifyRequest(store.getKey([scope, id]))) &&
+			!(await promisifyRequest(store.getKey([legacyScope, id])))
+		) {
+			return false;
+		}
+		store.delete(key);
+		await promisifyRequest(store.transaction);
+		return true;
+	});
 }

@@ -1524,19 +1524,50 @@ test("an abandoned audio backup appears when ownership expires without another r
 		await expect(
 			producer.getByText("Clip cost: $0.000123").first(),
 		).toBeVisible();
+		await producer.evaluate(
+			() =>
+				new Promise<null>((resolve, reject) => {
+					const open = indexedDB.open("lounge-unsaved-audio");
+					open.onerror = () => reject(new Error("Open failed"));
+					open.onsuccess = () => {
+						const db = open.result;
+						const tx = db.transaction("clips", "readwrite");
+						const store = tx.objectStore("clips");
+						const cursor = store.openCursor();
+						cursor.onsuccess = () => {
+							const row = cursor.result;
+							if (!row) {
+								return;
+							}
+							if (!row.value.models) {
+								row.continue();
+								return;
+							}
+							const id = crypto.randomUUID();
+							const key = row.key as string[];
+							store.put({ ...row.value, id, prompt: "Already waiting" }, [
+								key[0],
+								id,
+							]);
+						};
+						tx.oncomplete = () => {
+							db.close();
+							resolve(null);
+						};
+						tx.onabort = () =>
+							reject(new Error("Control clip could not be stored"));
+					};
+				}),
+		);
 	} finally {
 		await producer.close();
 		held.resolve(null);
 	}
 	await page.clock.install();
-	const history = page.waitForResponse(
-		(response) =>
-			response.url().includes("/playground/audio-history") &&
-			response.request().method() === "GET",
-	);
 	await page.goto(url);
-	await history;
-	const pending = page.getByRole("region", { name: "Unsaved audio" });
+	const unsaved = page.getByRole("region", { name: "Unsaved audio" });
+	await expect(unsaved.filter({ hasText: "Already waiting" })).toBeVisible();
+	const pending = unsaved.filter({ hasText: "Late afternoon" });
 	await expect(pending).toHaveCount(0);
 	await page.clock.fastForward(125000);
 	await expect(pending.locator("audio")).toHaveCount(1);
@@ -1547,3 +1578,93 @@ test("an abandoned audio backup appears when ownership expires without another r
 	await expect(pending).toHaveCount(0);
 	expect(calls).toBe(2);
 });
+
+for (const renew of [false, true]) {
+	test(
+		"audio ownership cannot be revived after " +
+			(renew
+				? "a renewed producer blocks stale discard"
+				: "another tab discards"),
+		async ({ page, context }) => {
+			await context.addInitScript(() =>
+				Object.defineProperty(navigator, "locks", { value: undefined }),
+			);
+			const producer = await context.newPage();
+			const url =
+				"/audio?orgId=" +
+				org +
+				"&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+			const held = Promise.withResolvers<null>();
+			let calls = 0,
+				saves = 0;
+			await producer.route("**/playground/audio-history**", async (route) => {
+				if (route.request().method() === "POST") {
+					saves++;
+				}
+				await route.continue();
+			});
+			await producer.route("**/api/audio", async (route) => {
+				const slot = ++calls;
+				if (slot === 2) {
+					await held.promise;
+				}
+				await route.fulfill({
+					json: {
+						audio: {
+							mediaType: "audio/mpeg",
+							base64: slot === 1 ? "YQ==" : "Yg==",
+						},
+						cost: 0.000123,
+					},
+				});
+			});
+			await producer.clock.install();
+			await producer.goto(url);
+			const input = producer.getByRole("textbox", { name: "Speech text" });
+			await input.fill("Two voices");
+			await input.press("Enter");
+			await expect(
+				producer.getByText("Clip cost: $0.000123").first(),
+			).toBeVisible();
+			await page.clock.install({ time: new Date(Date.now() + 125000) });
+			await page.goto(url);
+			const pending = page.getByRole("region", { name: "Unsaved audio" });
+			await expect(pending.locator("audio")).toHaveCount(1);
+			try {
+				if (renew) {
+					await producer.clock.fastForward(130000);
+				}
+				page.once("dialog", async (d) => {
+					await d.accept();
+				});
+				await pending.getByRole("button", { name: "Discard" }).click();
+				if (renew) {
+					await expect(
+						page.getByText("Could not remove this browser copy.").first(),
+					).toBeVisible();
+				} else {
+					await expect(pending).toHaveCount(0);
+					await producer.clock.fastForward(130000);
+				}
+			} finally {
+				held.resolve(null);
+			}
+			if (renew) {
+				await expect(producer).toHaveURL(/[?&]id=/);
+				expect(saves).toBe(1);
+			} else {
+				await expect(
+					producer.getByText(/Another tab recovered this recording/),
+				).toBeVisible();
+				expect(saves).toBe(0);
+				await page.reload();
+				await expect(
+					page.getByRole("textbox", { name: "Speech text" }),
+				).toBeEnabled();
+				await expect(pending).toHaveCount(0);
+			}
+			expect(calls).toBe(2);
+			await producer.close();
+		},
+	);
+}
