@@ -142,7 +142,8 @@ function CreditBalanceAlertsSettings() {
 					) : (
 						<ul className="divide-y rounded-md border">
 							{thresholds.map((t) => {
-								const last = history.get(t)?.lastAlertedAt;
+								const saved = history.get(t);
+								const last = saved?.lastAlertedAt;
 								return (
 									<li
 										key={t}
@@ -151,11 +152,13 @@ function CreditBalanceAlertsSettings() {
 										<div className="min-w-0">
 											<p className="font-medium">{formatUsd(t)}</p>
 											<p className="text-xs text-muted-foreground">
-												{balance < Number(t)
-													? "Balance is already below; alerts after it is topped up above and drops again."
-													: last
-														? `Last alert ${new Date(last).toLocaleDateString()}`
-														: "No alert sent yet"}
+												{balance < Number(t) && saved?.armed
+													? "Balance is below; the alert sends with the next usage."
+													: balance < Number(t)
+														? "Balance is already below; alerts after it is topped up above and drops again."
+														: last
+															? `Last alert ${new Date(last).toLocaleDateString()}`
+															: "No alert sent yet"}
 											</p>
 										</div>
 										<Button

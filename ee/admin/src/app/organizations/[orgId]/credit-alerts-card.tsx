@@ -17,6 +17,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useApi } from "@/lib/fetch-client";
 
+import { parseThresholds } from "./parse-thresholds";
+
 function formatUsd(value: string): string {
 	return `$${Number(value).toLocaleString("en-US", {
 		minimumFractionDigits: 2,
@@ -56,7 +58,7 @@ export function CreditAlertsCard({ orgId }: { orgId: string }) {
 
 	useEffect(() => {
 		if (data) {
-			setThresholds(data.thresholds.map((t) => t.threshold).join(", "));
+			setThresholds(data.thresholds.map((t) => t.threshold).join(" "));
 			// An address that is no longer eligible would fail every save.
 			setRecipients(
 				data.recipients.filter((r) => data.eligibleRecipients.includes(r)),
@@ -64,11 +66,7 @@ export function CreditAlertsCard({ orgId }: { orgId: string }) {
 		}
 	}, [data]);
 
-	const parsed = thresholds
-		.split(",")
-		.map((t) => t.trim().replace(/[$\s]/g, ""))
-		.filter(Boolean)
-		.map(Number);
+	const parsed = parseThresholds(thresholds);
 	const invalid =
 		data !== undefined &&
 		(parsed.some(
@@ -119,12 +117,12 @@ export function CreditAlertsCard({ orgId }: { orgId: string }) {
 						<AdminOnly>
 							<div className="space-y-2">
 								<Label htmlFor="admin-credit-alert-thresholds">
-									Thresholds (USD, comma separated)
+									Thresholds (USD, separated by spaces)
 								</Label>
 								<Input
 									id="admin-credit-alert-thresholds"
 									value={thresholds}
-									placeholder="5000, 2000"
+									placeholder="5000 2000"
 									onChange={(e) => setThresholds(e.target.value)}
 								/>
 								{invalid ? (

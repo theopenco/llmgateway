@@ -3,8 +3,13 @@ import { Decimal } from "decimal.js";
 import { posthog } from "@/posthog.js";
 
 import {
+	and,
 	db,
+	eq,
 	inArray,
+	isNull,
+	lt,
+	or,
 	resolveCreditAlertRecipients,
 	sql,
 	tables,
@@ -16,34 +21,26 @@ import {
 	sendCreditThresholdEmail,
 } from "./follow-up-emails.js";
 
-/** One regular-credit debit, from the row the debit left. */
-export interface CreditDebit {
-	/** Unique per debit; keys the email so retries never send twice. */
-	id: string;
-	before: string;
-	after: string;
-}
+const alertTable = tables.creditBalanceAlert;
+
+/** How long a worker may hold a send before another one takes it over. */
+const CLAIM_LEASE = sql`interval '10 minutes'`;
 
 interface ThresholdRow {
 	id: string;
 	threshold: string;
+	firedAt: Date | null;
 }
 
-/**
- * Thresholds the debit took the balance across: at or above before it, below
- * after it. A threshold crossed once fires again only after the balance has
- * gone back up to it, whatever added the credits.
- */
-export function crossedThresholds<T extends ThresholdRow>(
+/** Thresholds that are armed and above the balance. */
+export function dueThresholds<T extends ThresholdRow>(
 	rows: T[],
-	debit: Pick<CreditDebit, "before" | "after">,
+	balance: string,
 ): T[] {
-	const before = new Decimal(debit.before);
-	const after = new Decimal(debit.after);
-	return rows.filter((row) => {
-		const t = new Decimal(row.threshold);
-		return before.greaterThanOrEqualTo(t) && after.lessThan(t);
-	});
+	const current = new Decimal(balance);
+	return rows.filter(
+		(row) => row.firedAt === null && current.lessThan(row.threshold),
+	);
 }
 
 /**
@@ -71,10 +68,11 @@ export async function paysOutsideStripe(org: {
 }
 
 /**
- * Sends one email per recipient for the lowest threshold the debit crossed.
- * Each debit commits once under the credit-processing lock and is checked
- * once after commit, so a crossing is seen by exactly one worker; the debit
- * id keys the email so a provider retry cannot deliver it twice.
+ * Sends the alert for every due threshold (one email per recipient, naming
+ * the lowest) and marks them fired only after a send succeeded. Whatever
+ * fails (a read, the provider, the process) leaves them due, so the next
+ * debit's check sends it. A lease on the rows keeps two workers from sending
+ * the same alert; a re-arm during the send (`epoch` moved) keeps it armed.
  */
 export async function processCreditThresholdAlerts(
 	org: {
@@ -85,79 +83,111 @@ export async function processCreditThresholdAlerts(
 		creditAlertRecipients: string[] | null;
 	},
 	rows: ThresholdRow[],
-	debit: CreditDebit,
 ): Promise<void> {
-	const crossed = crossedThresholds(rows, debit);
-	if (crossed.length === 0) {
+	const due = dueThresholds(rows, org.credits);
+	if (due.length === 0) {
 		return;
 	}
 
-	const alertTable = tables.creditBalanceAlert;
-	const recorded = await db
-		.update(alertTable)
-		.set({ lastAlertedAt: sql`now()`, lastAlertedBalance: debit.after })
-		.where(
-			inArray(
-				alertTable.id,
-				crossed.map((row) => row.id),
-			),
-		)
-		.returning({ threshold: alertTable.threshold });
-	if (recorded.length === 0) {
-		return;
-	}
-
-	const threshold = Decimal.min(...recorded.map((row) => row.threshold));
-	const currentBalance = new Decimal(org.credits);
 	const [recipients, invoiced] = await Promise.all([
 		resolveCreditAlertRecipients(org.id, org.creditAlertRecipients),
 		paysOutsideStripe(org),
 	]);
-
+	const sendable: string[] = [];
 	for (const to of recipients) {
-		try {
-			if (!(await canSendFollowUp(to, "credit_alerts"))) {
-				logger.info(
-					"Credit threshold alert skipped: recipient opted out or ineligible",
-					{
-						organizationId: org.id,
-					},
-				);
-				continue;
-			}
-			if (process.env.EMAIL_FOLLOW_UPS !== "true") {
-				logger.info("Credit threshold alert (dry run)", {
-					kind: "credit_threshold_alert",
-					organizationId: org.id,
+		if (await canSendFollowUp(to, "credit_alerts")) {
+			sendable.push(to);
+		}
+	}
+	const currentBalance = new Decimal(org.credits).toFixed(2);
+	if (sendable.length === 0) {
+		logger.info("Credit threshold alert not sent: no eligible recipient", {
+			organizationId: org.id,
+		});
+		return;
+	}
+	if (process.env.EMAIL_FOLLOW_UPS !== "true") {
+		logger.info("Credit threshold alert (dry run)", {
+			kind: "credit_threshold_alert",
+			organizationId: org.id,
+			to: sendable,
+			threshold: Decimal.min(...due.map((row) => row.threshold)).toFixed(2),
+			currentBalance,
+		});
+		return;
+	}
+
+	const claimed = await db
+		.update(alertTable)
+		.set({ claimedAt: sql`now()` })
+		.where(
+			and(
+				inArray(
+					alertTable.id,
+					due.map((row) => row.id),
+				),
+				isNull(alertTable.firedAt),
+				or(
+					isNull(alertTable.claimedAt),
+					lt(alertTable.claimedAt, sql`now() - ${CLAIM_LEASE}`),
+				),
+			),
+		)
+		.returning({
+			id: alertTable.id,
+			threshold: alertTable.threshold,
+			epoch: alertTable.epoch,
+		});
+	if (claimed.length === 0) {
+		return;
+	}
+
+	const lowest = claimed.reduce((a, b) =>
+		new Decimal(b.threshold).lessThan(a.threshold) ? b : a,
+	);
+	const threshold = new Decimal(lowest.threshold).toFixed(2);
+	let sent = 0;
+	try {
+		for (const to of sendable) {
+			try {
+				await sendCreditThresholdEmail({
 					to,
-					threshold: threshold.toFixed(2),
-					currentBalance: currentBalance.toFixed(2),
+					organizationId: org.id,
+					organizationName: org.name,
+					threshold,
+					currentBalance,
+					invoiced,
+					idempotencyKey: `credit-threshold:${lowest.id}:${lowest.epoch}:${to}`,
 				});
-				continue;
+				sent++;
+				posthog.capture({
+					distinctId: "organization",
+					event: "credit_threshold_alert_sent",
+					groups: { organization: org.id },
+					properties: { threshold: Number(threshold), organization: org.id },
+				});
+			} catch (error) {
+				logger.error(
+					`Error sending credit threshold alert for org ${org.id}`,
+					error instanceof Error ? error : new Error(String(error)),
+				);
 			}
-			await sendCreditThresholdEmail({
-				to,
-				organizationId: org.id,
-				organizationName: org.name,
-				threshold: threshold.toFixed(2),
-				currentBalance: currentBalance.toFixed(2),
-				invoiced,
-				idempotencyKey: `credit-threshold:${org.id}:${threshold.toFixed(2)}:${debit.id}:${to}`,
-			});
-			posthog.capture({
-				distinctId: "organization",
-				event: "credit_threshold_alert_sent",
-				groups: { organization: org.id },
-				properties: {
-					threshold: threshold.toNumber(),
-					organization: org.id,
-				},
-			});
-		} catch (error) {
-			logger.error(
-				`Error sending credit threshold alert for org ${org.id}`,
-				error instanceof Error ? error : new Error(String(error)),
-			);
+		}
+	} finally {
+		for (const row of claimed) {
+			await db
+				.update(alertTable)
+				.set(
+					sent > 0
+						? {
+								claimedAt: null,
+								firedAt: sql`case when ${alertTable.epoch} = ${row.epoch} then now() else null end`,
+								lastAlertedAt: sql`now()`,
+								lastAlertedBalance: org.credits,
+							}
+						: { claimedAt: null },
+				)
+				.where(eq(alertTable.id, row.id));
 		}
 	}
 }

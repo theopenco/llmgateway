@@ -112,9 +112,33 @@ describe("credit balance alerts", () => {
 				threshold: "2000.00",
 				lastAlertedAt: alertedAt.toISOString(),
 				lastAlertedBalance: "1999.00",
+				armed: false,
 			},
-			{ threshold: "1000.00", lastAlertedAt: null, lastAlertedBalance: null },
+			{
+				threshold: "1000.00",
+				lastAlertedAt: null,
+				lastAlertedBalance: null,
+				armed: false,
+			},
 		]);
+	});
+
+	test("a threshold saved above the balance waits until the balance is back above it", async () => {
+		const res = await request(orgPath, "PUT", {
+			thresholds: [2000, 5],
+			recipients: [],
+		});
+		const body = await res.json();
+		expect(
+			body.thresholds.map((t: { threshold: string; armed: boolean }) => [
+				t.threshold,
+				t.armed,
+			]),
+		).toEqual([
+			["2000.00", false],
+			["5.00", true],
+		]);
+		expect(body.thresholds[0].lastAlertedAt).toBeNull();
 	});
 
 	test("concurrent saves leave exactly one of them", async () => {

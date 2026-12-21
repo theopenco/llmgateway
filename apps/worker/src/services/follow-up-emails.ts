@@ -585,10 +585,12 @@ function billingUrl(organizationId: string): string {
 }
 
 function formatUsd(amount: string): string {
-	return `$${Number(amount).toLocaleString("en-US", {
+	const value = Number(amount);
+	const digits = Math.abs(value).toLocaleString("en-US", {
 		minimumFractionDigits: 2,
 		maximumFractionDigits: 2,
-	})}`;
+	});
+	return value < 0 ? `-$${digits}` : `$${digits}`;
 }
 
 /** Subject and body of a dollar threshold alert, before the footer. */

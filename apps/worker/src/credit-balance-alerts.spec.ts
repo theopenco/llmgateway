@@ -13,11 +13,15 @@ import {
 } from "@llmgateway/db";
 
 import {
-	crossedThresholds,
+	dueThresholds,
 	paysOutsideStripe,
 } from "./services/credit-balance-alerts.js";
 import { renderCreditThresholdEmail } from "./services/follow-up-emails.js";
-import { batchProcessLogs, flushBalanceAlertChecks } from "./worker.js";
+import {
+	batchProcessLogs,
+	checkLowBalanceAlerts,
+	flushBalanceAlertChecks,
+} from "./worker.js";
 
 import type * as FollowUpEmailsModule from "./services/follow-up-emails.js";
 
@@ -166,6 +170,20 @@ describe("credit balance threshold alerts", () => {
 			.where(eq(organization.id, orgId));
 	}
 
+	/** What a worker killed after the debit commits leaves behind. */
+	async function debitWithoutCheck(amount: number) {
+		await db
+			.update(organization)
+			.set({ credits: sql`${organization.credits} - ${amount}` })
+			.where(eq(organization.id, orgId));
+	}
+
+	async function alertRows() {
+		return await db.query.creditBalanceAlert.findMany({
+			where: { organizationId: { eq: orgId } },
+		});
+	}
+
 	function sentTo() {
 		return sendCreditThresholdEmail.mock.calls.map(([opts]) => [
 			opts.to,
@@ -228,6 +246,98 @@ describe("credit balance threshold alerts", () => {
 			([opts]) => opts.idempotencyKey,
 		);
 		expect(new Set(keys).size).toBe(2);
+	});
+
+	test("a failed send stays due and goes out with the next debit", async () => {
+		await configure(["2000"]);
+		sendCreditThresholdEmail.mockRejectedValueOnce(new Error("provider down"));
+
+		await spend(20);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1);
+		let [row] = await alertRows();
+		expect(row.firedAt).toBeNull();
+		expect(row.lastAlertedAt).toBeNull();
+		expect(row.claimedAt).toBeNull();
+
+		await spend(10);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
+		[row] = await alertRows();
+		expect(row.firedAt).not.toBeNull();
+		expect(Number(row.lastAlertedBalance)).toBe(1980);
+
+		await spend(5);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
+	});
+
+	test("a failure after the debit commits is caught up by the next debit", async () => {
+		await configure(["2000"]);
+		const read = vi
+			.spyOn(db.query.organization, "findMany")
+			.mockRejectedValueOnce(new Error("connection reset"));
+
+		await spend(20);
+		expect(sendCreditThresholdEmail).not.toHaveBeenCalled();
+		read.mockRestore();
+
+		await spend(10);
+		expect(sentTo()).toEqual([[OWNER_EMAIL, "2000.00"]]);
+		expect(sendCreditThresholdEmail.mock.calls[0][0].currentBalance).toBe(
+			"1980.00",
+		);
+	});
+
+	test("a worker restart between debit and send is caught up", async () => {
+		await configure(["2000"]);
+		await debitWithoutCheck(20);
+
+		await spend(10);
+		expect(sentTo()).toEqual([[OWNER_EMAIL, "2000.00"]]);
+	});
+
+	test("two workers checking the same due alert send it once", async () => {
+		await configure(["2000"], [OWNER_EMAIL, MEMBER_EMAIL]);
+		await debitWithoutCheck(20);
+
+		await Promise.all([
+			checkLowBalanceAlerts([orgId]),
+			checkLowBalanceAlerts([orgId]),
+		]);
+		expect(sentTo()).toEqual([
+			[OWNER_EMAIL, "2000.00"],
+			[MEMBER_EMAIL, "2000.00"],
+		]);
+	});
+
+	test("dry run and opted-out recipients send nothing and record no alert", async () => {
+		await configure(["2000"]);
+		process.env.EMAIL_FOLLOW_UPS = "false";
+		await spend(20);
+		await db.insert(tables.emailUnsubscribe).values({
+			email: OWNER_EMAIL,
+			category: "credit_alerts",
+		});
+		process.env.EMAIL_FOLLOW_UPS = "true";
+		await spend(10);
+
+		expect(sendCreditThresholdEmail).not.toHaveBeenCalled();
+		const [row] = await alertRows();
+		expect(row.firedAt).toBeNull();
+		expect(row.lastAlertedAt).toBeNull();
+	});
+
+	test("a negative balance is reported with the sign first", async () => {
+		await db
+			.update(organization)
+			.set({ credits: "5" })
+			.where(eq(organization.id, orgId));
+		await configure(["2"]);
+
+		await spend(10);
+		const [opts] = sendCreditThresholdEmail.mock.calls[0];
+		expect(opts.currentBalance).toBe("-5.00");
+		expect(renderCreditThresholdEmail({ ...opts }).text).toContain(
+			"Current balance: -$5.00",
+		);
 	});
 
 	test("two thresholds fire separately", async () => {
@@ -324,19 +434,20 @@ describe("credit balance threshold alerts", () => {
 	});
 });
 
-describe("crossedThresholds", () => {
-	const rows = ["5000", "2000", "100.50"].map((threshold) => ({
-		id: threshold,
-		threshold,
-	}));
+describe("dueThresholds", () => {
+	const fired = new Date();
+	const rows = [
+		{ id: "5000", threshold: "5000", firedAt: fired },
+		{ id: "2000", threshold: "2000", firedAt: null },
+		{ id: "100.50", threshold: "100.50", firedAt: null },
+	];
 
-	test("matches thresholds from at-or-above to below", () => {
-		const ids = (before: string, after: string) =>
-			crossedThresholds(rows, { before, after }).map((row) => row.id);
-		expect(ids("2000", "1999.99")).toEqual(["2000"]);
-		expect(ids("5100", "100")).toEqual(["5000", "2000", "100.50"]);
-		expect(ids("1999", "1000")).toEqual([]);
-		expect(ids("2500", "2000")).toEqual([]);
+	test("armed thresholds above the balance", () => {
+		const ids = (balance: string) =>
+			dueThresholds(rows, balance).map((row) => row.id);
+		expect(ids("2000")).toEqual([]);
+		expect(ids("1999.99")).toEqual(["2000"]);
+		expect(ids("-1")).toEqual(["2000", "100.50"]);
 	});
 });
 

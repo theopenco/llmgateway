@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac } from "node:crypto";
 
 import { Decimal } from "decimal.js";
 import Stripe from "stripe";
@@ -44,6 +44,7 @@ import {
 	type LogInsertData,
 	type QueuedLogData,
 	lt,
+	lte,
 	ne,
 	or,
 	organization,
@@ -88,7 +89,6 @@ import {
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
-	type CreditDebit,
 	paysOutsideStripe,
 	processCreditThresholdAlerts,
 } from "./services/credit-balance-alerts.js";
@@ -188,6 +188,7 @@ const AUTO_TOPUP_LOCK_KEY = "auto_topup_check";
 // A pending auto top-up younger than this blocks another one for the org.
 const PENDING_TOP_UP_WINDOW_MS = 60 * 60 * 1000;
 const CREDIT_PROCESSING_LOCK_KEY = "credit_processing";
+const alertTable = tables.creditBalanceAlert;
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
 const DATA_RETENTION_LOCK_KEY = "data_retention_cleanup";
@@ -1319,7 +1320,6 @@ export async function batchProcessLogs(): Promise<number> {
 
 	let processedCount = 0;
 	const deductedOrgIds: string[] = [];
-	const debits = new Map<string, CreditDebit>();
 	const changedOrgIds = new Set<string>();
 	// Provider keys (BYOK or managed) whose accumulated usage crossed their
 	// spend limit this batch — deactivated after the transaction commits.
@@ -1938,19 +1938,41 @@ export async function batchProcessLogs(): Promise<number> {
 							credits: sql`${organization.credits} - ${costStr}`,
 						})
 						.where(eq(organization.id, orgId))
-						.returning({ credits: organization.credits });
+						.returning({
+							credits: organization.credits,
+							// A credit alert to re-arm: fired or being sent, at or below
+							// the balance this debit started from. Same statement, so
+							// orgs without thresholds pay no extra round trip.
+							rearmCreditAlerts: sql<boolean>`exists (select 1 from ${alertTable} where ${alertTable.organizationId} = ${organization.id} and ${alertTable.threshold} <= ${organization.credits} + ${costStr}::numeric and (${alertTable.firedAt} is not null or ${alertTable.claimedAt} is not null))`,
+						});
+
+					// Re-armed inside the debit's transaction, so it is ordered with
+					// every other debit of this organization by the row lock.
+					if (debited?.rearmCreditAlerts) {
+						await tx
+							.update(alertTable)
+							.set({ firedAt: null, epoch: sql`${alertTable.epoch} + 1` })
+							.where(
+								and(
+									eq(alertTable.organizationId, orgId),
+									lte(
+										alertTable.threshold,
+										new Decimal(debited.credits || "0")
+											.plus(remainingCost)
+											.toString(),
+									),
+									or(
+										isNotNull(alertTable.firedAt),
+										isNotNull(alertTable.claimedAt),
+									),
+								),
+							);
+					}
 
 					// The part of this debit a positive balance actually covered,
 					// derived from the row the debit left rather than the earlier
 					// unlocked read, so a concurrent write cannot inflate it.
 					if (debited) {
-						debits.set(orgId, {
-							id: randomUUID(),
-							before: new Decimal(debited.credits || "0")
-								.plus(remainingCost)
-								.toString(),
-							after: String(debited.credits || "0"),
-						});
 						creditsCovered = Decimal.min(
 							remainingCost,
 							Decimal.max(
@@ -2293,7 +2315,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 		// Async low-balance alert check (outside transaction, non-blocking)
 		if (deductedOrgIds.length > 0) {
-			trackBalanceAlertCheck(checkLowBalanceAlerts(deductedOrgIds, debits));
+			trackBalanceAlertCheck(checkLowBalanceAlerts(deductedOrgIds));
 		}
 
 		// LLM SDK: enqueue end-user wallet low-balance webhooks (best-effort).
@@ -2342,13 +2364,11 @@ export async function flushBalanceAlertChecks(): Promise<void> {
 
 /**
  * Runs after credits are deducted. Dollar thresholds load with the
- * organization row (one query) and fire on the debit that crossed them; an
+ * organization row (one query); a due one is sent from its stored state, so a
+ * check that fails or never runs is caught up by the next debit's. An
  * organization with thresholds gets those instead of the percentage alerts.
  */
-export async function checkLowBalanceAlerts(
-	orgIds: string[],
-	debits: Map<string, CreditDebit> = new Map(),
-): Promise<void> {
+export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 	try {
 		const orgs = await db.query.organization.findMany({
 			where: { id: { in: orgIds } },
@@ -2358,14 +2378,7 @@ export async function checkLowBalanceAlerts(
 		for (const org of orgs) {
 			try {
 				if (org.creditBalanceAlerts.length > 0) {
-					const debit = debits.get(org.id);
-					if (debit) {
-						await processCreditThresholdAlerts(
-							org,
-							org.creditBalanceAlerts,
-							debit,
-						);
-					}
+					await processCreditThresholdAlerts(org, org.creditBalanceAlerts);
 					continue;
 				}
 

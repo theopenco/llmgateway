@@ -36,6 +36,8 @@ export const creditAlertSettingsSchema = z.object({
 			threshold: z.string(),
 			lastAlertedAt: z.string().nullable(),
 			lastAlertedBalance: z.string().nullable(),
+			// False while fired: waits for the balance to go back above it.
+			armed: z.boolean(),
 		}),
 	),
 	recipients: z.array(z.string()),
@@ -80,6 +82,7 @@ export async function loadCreditAlertSettings(
 					row.lastAlertedBalance === null
 						? null
 						: new Decimal(row.lastAlertedBalance).toFixed(2),
+				armed: row.firedAt === null,
 			}))
 			.sort((a, b) => new Decimal(b.threshold).comparedTo(a.threshold)),
 		recipients: org?.creditAlertRecipients ?? [],
@@ -134,9 +137,10 @@ export async function saveCreditAlertSettings(
 			where: { organizationId: { eq: organizationId } },
 		});
 		const org = await tx.query.organization.findFirst({
-			columns: { creditAlertRecipients: true },
+			columns: { creditAlertRecipients: true, credits: true },
 			where: { id: { eq: organizationId } },
 		});
+		const balance = new Decimal(org?.credits ?? 0);
 		const existing = rows.map((row) => new Decimal(row.threshold).toFixed(2));
 		const removedIds = rows
 			.filter((_, i) => !keep.has(existing[i]))
@@ -148,9 +152,14 @@ export async function saveCreditAlertSettings(
 				.where(inArray(tables.creditBalanceAlert.id, removedIds));
 		}
 		if (added.length > 0) {
-			await tx
-				.insert(tables.creditBalanceAlert)
-				.values(added.map((threshold) => ({ organizationId, threshold })));
+			await tx.insert(tables.creditBalanceAlert).values(
+				added.map((threshold) => ({
+					organizationId,
+					threshold,
+					// Already below: counts as fired until the balance is back above.
+					firedAt: balance.lessThan(threshold) ? new Date() : null,
+				})),
+			);
 		}
 		await tx
 			.update(tables.organization)

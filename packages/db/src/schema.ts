@@ -1121,9 +1121,11 @@ export const followUpEmail = snakeCase.table(
 );
 
 /**
- * Dollar credit balance thresholds an organization is alerted at. One fires
- * when a credit deduction takes the balance from at or above `threshold` to
- * below it, so any credit increase re-arms it. No rows = no threshold alerts.
+ * Dollar credit balance thresholds an organization is alerted at. A threshold
+ * is due while the balance is below it and `firedAt` is null; it is marked
+ * fired once an alert email went out, and re-armed (`firedAt` cleared,
+ * `epoch` bumped) by a debit that starts at or above it. No rows = no
+ * threshold alerts.
  */
 export const creditBalanceAlert = snakeCase.table(
 	"credit_balance_alert",
@@ -1138,6 +1140,14 @@ export const creditBalanceAlert = snakeCase.table(
 			.notNull()
 			.references(() => organization.id, { onDelete: "cascade" }),
 		threshold: decimal().notNull(),
+		// Set when an alert went out, or on save when the balance is already
+		// below; null = armed.
+		firedAt: timestamp(),
+		// Bumped on every re-arm; keys the email so a retried send dedupes.
+		epoch: integer().notNull().default(0),
+		// Lease held while one worker sends, so two never send the same alert.
+		claimedAt: timestamp(),
+		// Last alert that was actually sent.
 		lastAlertedAt: timestamp(),
 		lastAlertedBalance: decimal(),
 	},
