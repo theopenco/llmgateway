@@ -181,3 +181,41 @@ test("uses active connectors and the selected project's key", async () => {
 		}),
 	);
 });
+
+test("an interruption after reasoning is not replayed as assistant text", () => {
+	const stream = new LoungeReplyStream("auto");
+	stream.consume(
+		event({ type: "reasoning-delta", delta: "Checked the source" }),
+	);
+	const error = new Error("Connection lost");
+	expect(stream.interrupt(error)).toMatchObject({
+		reasoning: "Checked the source",
+		content: "",
+		empty: false,
+		error,
+	});
+});
+
+test("a discovery error cannot turn a tool continuation into a new plain turn", async () => {
+	jest
+		.mocked(client.GET)
+		.mockRejectedValueOnce(new Error("Discovery unavailable"));
+	const reply = await generateLoungeReply({
+		projectId: "project",
+		model: "auto",
+		messages: [
+			{
+				id: "assistant",
+				role: "assistant",
+				parts: [{ type: "dynamic-tool", toolCallId: "tool" }],
+			},
+		],
+		plainMessages: [{ role: "user", content: "Original" }],
+		settings: { systemPrompt: "", reasoningEffort: "auto", webSearch: false },
+		signal: new AbortController().signal,
+		onReply: jest.fn(),
+	});
+	expect(reply.error?.message).toContain("Discovery unavailable");
+	expect(client.POST).not.toHaveBeenCalled();
+	expect(ensureGatewayKey).not.toHaveBeenCalled();
+});

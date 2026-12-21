@@ -1,7 +1,8 @@
 "use client";
 
-import { AudioLines, Loader2 } from "lucide-react";
-import { useRef } from "react";
+import { AudioLines, Loader2, Play, Square } from "lucide-react";
+import { useRef, useEffect, useState } from "react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,12 +14,13 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { getModelAudioConfig } from "@/lib/audio-gen";
+import { voiceDetails } from "@/lib/voice-samples";
 
-import type { AudioFormat } from "@/lib/audio-gen";
+import type { AudioFormat, AudioModelConfig } from "@/lib/audio-gen";
 
 interface AudioControlsProps {
 	balance?: string;
+	config: AudioModelConfig;
 	rate: string | null;
 	prompt: string;
 	setPrompt: (prompt: string) => void;
@@ -37,6 +39,7 @@ interface AudioControlsProps {
 
 export function AudioControls({
 	balance,
+	config,
 	rate,
 	prompt,
 	setPrompt,
@@ -54,9 +57,7 @@ export function AudioControls({
 }: AudioControlsProps) {
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-	// Derive config from first selected model (settings apply globally)
-	const primaryModel = selectedModels[0] ?? "";
-	const config = getModelAudioConfig(primaryModel);
+	const selectedVoice = voiceDetails(voice);
 
 	const canGenerate = prompt.trim().length > 0 && selectedModels.length > 0;
 
@@ -96,24 +97,39 @@ export function AudioControls({
 						disabled={isGenerating}
 					/>
 				)}
-				<div className="flex flex-wrap items-center gap-2">
+				<div className="grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap sm:gap-y-3">
 					{config.voices.length > 0 && (
 						<Select value={voice} onValueChange={setVoice}>
 							<SelectTrigger
 								aria-label="Voice"
 								size="sm"
-								className="min-w-[130px]"
+								className="w-full sm:w-auto sm:min-w-[130px]"
 							>
-								<SelectValue placeholder="Voice" />
+								<SelectValue placeholder="Voice">
+									{selectedVoice.label}
+								</SelectValue>
 							</SelectTrigger>
 							<SelectContent>
-								{config.voices.map((v) => (
-									<SelectItem key={v} value={v}>
-										{v.charAt(0).toUpperCase() + v.slice(1)}
-									</SelectItem>
-								))}
+								{config.voices.map((v) => {
+									const { label, description } = voiceDetails(v);
+									return (
+										<SelectItem key={v} value={v} textValue={label}>
+											<span className="font-medium">{label}</span>
+											<span className="text-xs text-muted-foreground">
+												{description}
+											</span>
+										</SelectItem>
+									);
+								})}
 							</SelectContent>
 						</Select>
+					)}
+					{selectedVoice.sample && config.voices.includes(voice) && (
+						<VoiceSample
+							key={voice}
+							name={selectedVoice.label}
+							url={selectedVoice.sample}
+						/>
 					)}
 					{config.availableFormats.length > 1 && (
 						<Select
@@ -123,7 +139,7 @@ export function AudioControls({
 							<SelectTrigger
 								aria-label="Audio format"
 								size="sm"
-								className="min-w-[90px]"
+								className="w-full sm:w-auto sm:min-w-[90px]"
 							>
 								<SelectValue placeholder="Format" />
 							</SelectTrigger>
@@ -144,7 +160,7 @@ export function AudioControls({
 							<SelectTrigger
 								aria-label="Playback speed"
 								size="sm"
-								className="min-w-[90px]"
+								className="w-full sm:w-auto sm:min-w-[90px]"
 							>
 								<SelectValue placeholder="Speed" />
 							</SelectTrigger>
@@ -157,36 +173,91 @@ export function AudioControls({
 							</SelectContent>
 						</Select>
 					)}
-					<div className="flex-1" />
-					<span className="text-xs text-muted-foreground">
-						{balance}
-						{balance && " · "}
-						{rate ? `From ${rate} per run` : "Billed by usage"}
-					</span>
-					{voice && config.voices.includes(voice) && (
-						<span className="text-xs text-muted-foreground" role="status">
-							Voice: {voice}
-						</span>
-					)}
-					<Button
-						onClick={onGenerate}
-						disabled={isGenerating || !canGenerate}
-						className="min-w-[120px]"
-					>
-						{isGenerating ? (
-							<>
-								<Loader2 className="h-4 w-4 animate-spin mr-2" />
-								Generating...
-							</>
-						) : (
-							<>
-								<AudioLines className="h-4 w-4 mr-2" />
-								Generate
-							</>
-						)}
-					</Button>
+					<div className="col-span-2 ml-auto flex min-w-0 flex-wrap items-center justify-between gap-3 max-sm:w-full">
+						<div className="min-w-0 flex-1 text-xs text-muted-foreground sm:text-right">
+							<div className="font-medium text-foreground tabular-nums">
+								{rate
+									? `Estimated ${rate} ${selectedModels.length > 1 ? "total" : "per clip"}`
+									: prompt.trim()
+										? "Price unavailable"
+										: "Enter text for a price estimate"}
+							</div>
+							<div className="max-w-60 truncate" role="status">
+								{balance}
+								{balance && voice && " · "}
+								{voice && config.voices.includes(voice) && (
+									<>Voice: {selectedVoice.label}</>
+								)}
+							</div>
+						</div>
+						<Button
+							onClick={onGenerate}
+							disabled={isGenerating || !canGenerate}
+							className="min-w-[120px]"
+						>
+							{isGenerating ? (
+								<>
+									<Loader2 className="h-4 w-4 animate-spin mr-2" />
+									Generating...
+								</>
+							) : (
+								<>
+									<AudioLines className="h-4 w-4 mr-2" />
+									Generate
+								</>
+							)}
+						</Button>
+					</div>
 				</div>
 			</div>
 		</div>
+	);
+}
+
+function VoiceSample({ url, name }: { url: string; name: string }) {
+	const player = useRef<HTMLAudioElement | null>(null);
+	const [playing, setPlaying] = useState(false);
+	useEffect(
+		() => () => {
+			player.current?.pause();
+			player.current = null;
+		},
+		[],
+	);
+	const toggle = async () => {
+		if (player.current) {
+			player.current.pause();
+			player.current = null;
+			setPlaying(false);
+			return;
+		}
+		const audio = new Audio(url);
+		player.current = audio;
+		setPlaying(true);
+		audio.onended = () => {
+			player.current = null;
+			setPlaying(false);
+		};
+		try {
+			await audio.play();
+		} catch {
+			if (player.current === audio) {
+				player.current = null;
+				setPlaying(false);
+				toast.error("This voice sample is unavailable.");
+			}
+		}
+	};
+	return (
+		<Button
+			type="button"
+			size="sm"
+			variant="outline"
+			aria-label={(playing ? "Stop " : "Play ") + name + " sample"}
+			onClick={() => void toggle()}
+		>
+			{playing ? <Square /> : <Play />}
+			{playing ? "Stop" : "Sample"}
+		</Button>
 	);
 }

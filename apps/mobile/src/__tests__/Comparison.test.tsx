@@ -14,7 +14,7 @@ import { saveReply } from "@/api/reply";
 import { Comparison } from "@/screens/Comparison";
 
 jest.mock("@/api/client", () => ({
-	client: { GET: jest.fn() },
+	client: { GET: jest.fn(), PATCH: jest.fn() },
 	queryClient: { invalidateQueries: jest.fn() },
 }));
 jest.mock("@/api/comparison", () => ({
@@ -44,13 +44,19 @@ beforeEach(() => {
 	jest.resetAllMocks();
 	(loadComparison as jest.Mock).mockResolvedValue(
 		["first", "second"].map((id) => ({
-			chat: { id, model: id, title: "Saved comparison", status: "active" },
+			chat: {
+				id,
+				model: id,
+				title: "Saved comparison",
+				status: "active",
+				comparisonEnabled: id === "first",
+			},
 			messages: [],
 		})),
 	);
 });
 
-async function show() {
+async function show(onOpenChat = jest.fn()) {
 	await render(
 		<SafeAreaProvider
 			initialMetrics={{
@@ -67,7 +73,7 @@ async function show() {
 					chatId="first"
 					organizationId="workspace"
 					projectId="project"
-					onOpenChat={jest.fn()}
+					onOpenChat={onOpenChat}
 				/>
 			</QueryClientProvider>
 		</SafeAreaProvider>,
@@ -105,6 +111,8 @@ test("retries saving a retained reply without calling the models again", async (
 				onReply({
 					model: "first",
 					content: "An answer worth keeping",
+					replyToId: "user",
+					replyId: "new-answer",
 					reasoning: "",
 					sources: [],
 				});
@@ -113,7 +121,12 @@ test("retries saving a retained reply without calling the models again", async (
 			onSaved();
 		});
 	(client.GET as jest.Mock).mockResolvedValue({
-		data: { messages: [{ id: "user", role: "user", content: "A question" }] },
+		data: {
+			messages: [
+				{ id: "changed", role: "user", content: "Another question" },
+				{ id: "old", role: "assistant", content: "Old answer" },
+			],
+		},
 	});
 	const user = await show();
 	await user.press(screen.getByRole("button", { name: "Send to all models" }));
@@ -124,7 +137,8 @@ test("retries saving a retained reply without calling the models again", async (
 		expect(saveReply).toHaveBeenCalledWith(
 			"first",
 			expect.objectContaining({ content: "An answer worth keeping" }),
-			undefined,
+			"new-answer",
+			"user",
 		),
 	);
 	expect(completeComparisonPanel).toHaveBeenCalledTimes(2);
@@ -270,4 +284,41 @@ test("an interrupted approval exposes continuation without another Approve butto
 		screen.queryByRole("button", { name: "Approve Gmail: search messages" }),
 	).not.toBeOnTheScreen();
 	expect(continueComparison).toHaveBeenCalledTimes(1);
+});
+
+test("does not submit cached panels when comparison was turned off elsewhere", async () => {
+	const user = await show();
+	const [root] = pendingHistory();
+	jest.mocked(loadComparison).mockResolvedValue([
+		{
+			...root,
+			chat: { ...root.chat, comparisonEnabled: false },
+			messages: [],
+		},
+	]);
+	await user.press(screen.getByRole("button", { name: "Send to all models" }));
+	await waitFor(() => expect(loadComparison).toHaveBeenCalledTimes(2));
+	expect(completeComparisonPanel).not.toHaveBeenCalled();
+});
+
+test("exit persists on the root before returning to one chat from a child", async () => {
+	const open = jest.fn();
+	const user = await show(open);
+	await user.press(screen.getByRole("button", { name: "Model 2" }));
+	(client.PATCH as jest.Mock)
+		.mockRejectedValueOnce(new Error("Offline"))
+		.mockResolvedValueOnce({
+			data: { chat: { id: "first", comparisonEnabled: false } },
+		});
+	const exit = screen.getByRole("button", { name: "Exit comparison" });
+	await user.press(exit);
+	await screen.findByText("Offline");
+	expect(open).not.toHaveBeenCalled();
+	await user.press(exit);
+	await waitFor(() => expect(open).toHaveBeenCalledWith("first", true));
+	expect(client.PATCH).toHaveBeenLastCalledWith("/chats/{id}", {
+		params: { path: { id: "first" } },
+		body: { comparisonEnabled: false },
+	});
+	expect(completeComparisonPanel).not.toHaveBeenCalled();
 });

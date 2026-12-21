@@ -111,6 +111,21 @@ describe("playground video history", () => {
 		]);
 	});
 
+	test("keeps both same-model jobs when an older poller only sends one result", async () => {
+		const other = { ...pendingModel, jobId: "video_456" };
+		const second = { ...other, videoUrl: "/api/video/video_456/content" };
+		const saved = await request("POST", "", {
+			prompt: "Two views",
+			models: [finishedModel, other],
+		});
+		const id = (await saved.json()).item.id as string;
+		expect(
+			(await request("PATCH", "/" + id, { models: [second] })).status,
+		).toBe(200);
+		expect((await listItems())[0].models).toEqual([finishedModel, second]);
+		await request("PATCH", "/" + id, { models: [other, pendingModel] });
+		expect((await listItems())[0].models).toEqual([finishedModel, second]);
+	});
 	test("renames without touching model results", async () => {
 		const id = await savePending();
 		const res = await request("PATCH", `/${id}`, { prompt: "Harbour pan" });

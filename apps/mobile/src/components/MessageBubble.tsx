@@ -70,6 +70,7 @@ export function MessageBubble({
 }) {
 	const [copiedText, setCopiedText] = useState<string>();
 	const [showReasoning, setShowReasoning] = useState(false);
+	const [showPrevious, setShowPrevious] = useState(false);
 	const isUser = message.role === "user";
 	return (
 		<View style={{ alignItems: isUser ? "flex-end" : "stretch", gap: 4 }}>
@@ -119,6 +120,29 @@ export function MessageBubble({
 					onAnswer={onToolAnswer}
 				/>
 				<Sources sources={message.sourceLinks ?? []} />
+				{!!message.previousReplies?.length && (
+					<>
+						<Pressable
+							role="button"
+							aria-expanded={showPrevious}
+							style={[styles.row, { minHeight: 44, gap: 8 }]}
+							onPress={() => setShowPrevious(!showPrevious)}
+						>
+							<Text style={styles.muted}>
+								Previous replies ({message.previousReplies.length})
+							</Text>
+							<Icon
+								name={showPrevious ? "chevron-down" : "chevron-right"}
+								color="muted"
+								size={14}
+							/>
+						</Pressable>
+						{showPrevious &&
+							message.previousReplies.map((reply) => (
+								<MessageBubble key={reply.id} message={reply} busy />
+							))}
+					</>
+				)}
 			</View>
 			<View style={[styles.row, { gap: 2 }]}>
 				{!!message.content && (
