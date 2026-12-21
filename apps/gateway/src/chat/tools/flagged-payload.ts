@@ -7,11 +7,7 @@ import { trackPendingWork } from "@/lib/pending-work.js";
 import { processImageUrl } from "@llmgateway/actions";
 import { db, shortid, tables } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
-import {
-	CONTENT_FILTER_CSAM_CATEGORY,
-	getContentFilterRuleGroup,
-	INTERNAL_CLASSIFIER_MODEL,
-} from "@llmgateway/shared";
+import { CONTENT_FILTER_CSAM_CATEGORY } from "@llmgateway/shared";
 import {
 	FLAGGED_PAYLOAD_ZDR_GROUPS,
 	getFlaggedPayloadExpiry,
@@ -627,62 +623,24 @@ async function hashImages(
 }
 
 /**
- * An internal classifier verdict naming a minor in a sexual context: a
- * child-safety rule, or its `minor` flag with a sexual rule. Its tags are
- * topical and its `minor` flag alone also fires on benign content about
- * children, so neither counts on its own.
- */
-function isInternalMinorVerdict(verdict: Record<string, unknown>): boolean {
-	const groups = (Array.isArray(verdict.reasons) ? verdict.reasons : []).map(
-		(rule) =>
-			typeof rule === "string" ? getContentFilterRuleGroup(rule) : null,
-	);
-	return (
-		groups.includes("csam") ||
-		(verdict.minor === true && groups.includes("sexual"))
-	);
-}
-
-/**
- * Whether any classifier, deciding or shadow, raised a minor signal: an
- * OpenAI `sexual/minors` score at or above `threshold` on any input, or an
- * internal classifier minor verdict ({@link isInternalMinorVerdict}).
+ * Whether OpenAI moderation scored `sexual/minors` at or above `threshold`
+ * on any input, from the deciding check or a shadow. Only OpenAI's scores
+ * count: other classifiers either have no calibrated score or fire far too
+ * often to bound how many images are kept.
  */
 export function detectMinorSignal(
 	checks: readonly ContentFilterCheckResult[],
 	threshold: number,
 ): boolean {
-	for (const check of checks) {
-		for (const result of check.results) {
-			// Only OpenAI's scores are calibrated for the threshold; text-only
-			// classifiers delegate images to OpenAI.
+	return checks.some((check) =>
+		check.results.some((result) => {
+			// Text-only classifiers delegate images to OpenAI.
 			const fromOpenAI =
 				check.classifier === "openai" || result.input_type === "image";
 			const score = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
-			if (fromOpenAI && typeof score === "number" && score >= threshold) {
-				return true;
-			}
-		}
-		if (check.classifier !== "internal") {
-			continue;
-		}
-		for (const response of check.responses) {
-			if (response.model !== INTERNAL_CLASSIFIER_MODEL) {
-				continue;
-			}
-			if (
-				(response.results ?? []).some(
-					(verdict) =>
-						verdict !== null &&
-						typeof verdict === "object" &&
-						isInternalMinorVerdict(verdict),
-				)
-			) {
-				return true;
-			}
-		}
-	}
-	return false;
+			return fromOpenAI && typeof score === "number" && score >= threshold;
+		}),
+	);
 }
 
 /**
@@ -838,8 +796,8 @@ export async function storeFlaggedPayload(
 
 /**
  * Preserve the request when the deciding verdict matched a preserved group,
- * or, with its images, when it carries images and any classifier raised a
- * minor signal. Runs detached from the request (tracked for graceful
+ * or, with its images, when it carries images and OpenAI scored it at the
+ * minor-signal threshold. Runs detached from the request (tracked for graceful
  * shutdown); a failure is logged and never affects the response.
  */
 export function preserveFlaggedContentFilterPayload(
@@ -863,9 +821,9 @@ export function preserveFlaggedContentFilterPayload(
 		options.evaluation,
 		options.origin.zeroDataRetention,
 	);
-	// A request with images that fires a minor signal keeps its images: a
-	// benign image with a sexualizing prompt about a minor is reportable, and
-	// only the bytes show what was asked of it. It counts as `csam`, so it is
+	// A request with images that OpenAI scores at the minor-signal threshold
+	// keeps its images: a benign image with a sexualizing prompt about a minor
+	// is reportable, and only the bytes show what was asked of it. It counts as `csam`, so it is
 	// kept under zero data retention too; Enterprise stays excluded.
 	const keepImages =
 		plan.preserveFlaggedPayloads &&

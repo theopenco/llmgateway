@@ -7,6 +7,10 @@ import { waitForPendingWork } from "@/lib/pending-work.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import {
+	MAX_FLAGGED_PAYLOAD_IMAGE_BYTES,
+	MAX_FLAGGED_PAYLOAD_IMAGES,
+} from "@llmgateway/shared/flagged-payload";
+import {
 	decryptFlaggedPayload,
 	decryptFlaggedPayloadImages,
 } from "@llmgateway/shared/flagged-payload-crypto";
@@ -537,6 +541,8 @@ async function ringsPng(): Promise<string> {
 	return png.toString("base64");
 }
 
+const NINETY_ONE_DAYS_MS = 91 * 24 * 60 * 60 * 1000;
+
 const CONTEXT = {
 	requestId: "req-flagged-images",
 	organizationId: "flagged-org",
@@ -651,17 +657,13 @@ describe("detectMinorSignal", () => {
 		expect(detectMinorSignal([jev("image")], 0.9)).toBe(true);
 	});
 
-	test("fires on an internal verdict only for a minor in a sexual context", () => {
+	test("never fires on an internal classifier verdict", () => {
 		const fires = (verdict: Record<string, unknown>) =>
 			detectMinorSignal([internalCheck(verdict)], 0.9);
-		expect(fires({ block: true, reasons: ["minor_sexualization"] })).toBe(true);
-		expect(fires({ minor: true, reasons: ["nudify_request"] })).toBe(true);
-		expect(fires({ minor: false, reasons: ["nudify_request"] })).toBe(false);
-		// A block for another reason, or topical tags, are not a minor signal.
-		expect(fires({ minor: true, block: true, reasons: ["cyber_x"] })).toBe(
+		expect(fires({ block: true, reasons: ["minor_sexualization"] })).toBe(
 			false,
 		);
-		expect(fires({ minor: true, tags: ["sexual_content"] })).toBe(false);
+		expect(fires({ minor: true, reasons: ["nudify_request"] })).toBe(false);
 	});
 });
 
@@ -782,24 +784,36 @@ describe("flagged payload images", () => {
 		}
 	});
 
+	const openaiMinors = (score: number) =>
+		check({ results: [{ category_scores: { "sexual/minors": score } }] });
+	const internalMinor = () =>
+		internalCheck({ block: true, reasons: ["minor_sexualization"] });
+
 	async function preserve(
 		overrides: Partial<TieredContentFilterPlan>,
-		zeroDataRetention = false,
-	) {
-		preserveFlaggedContentFilterPayload({
-			plan: { ...plan, ...overrides },
-			// The deciding verdict passed: only a shadow's minor signal fires.
-			evaluation: evaluation({
+		{
+			checks = [openaiMinors(0.95)],
+			zeroDataRetention = false,
+			messages,
+			verdict = evaluation({
 				violation: false,
 				action: "passed",
 				matchedGroups: [],
 				matchedCategories: [],
 			}),
-			checks: [
-				check({}),
-				internalCheck({ block: true, reasons: ["minor_sexualization"] }),
-			],
-			messages: await imageMessages(),
+		}: {
+			checks?: ContentFilterCheckResult[];
+			zeroDataRetention?: boolean;
+			messages?: BaseMessage[];
+			verdict?: GatewayContentFilterEvaluation;
+		} = {},
+	) {
+		preserveFlaggedContentFilterPayload({
+			plan: { ...plan, ...overrides },
+			// By default the deciding verdict passed: only the minor signal fires.
+			evaluation: verdict,
+			checks,
+			messages: messages ?? (await imageMessages()),
 			context: CONTEXT,
 			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention },
 		});
@@ -809,43 +823,94 @@ describe("flagged payload images", () => {
 		});
 	}
 
-	test("a shadow's minor signal preserves the request with its images", async () => {
-		const rows = await preserve({});
+	test("an OpenAI minors score at the threshold keeps the request with its images", async () => {
+		const rows = await preserve({}, { checks: [openaiMinors(0.9)] });
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({ matchedGroups: ["csam"] });
 		expect(rows[0]?.imagesCiphertext).toBeTruthy();
 	});
 
+	test("kept images stay within the per-request bounds", async () => {
+		const png = await ringsPng();
+		const messages: BaseMessage[] = [
+			{
+				role: "user",
+				content: Array.from({ length: 10 }, () => ({
+					type: "image_url" as const,
+					image_url: { url: `data:image/png;base64,${png}` },
+				})),
+			},
+		];
+		const rows = await preserve({}, { messages });
+		const row = rows[0]!;
+		const kept = JSON.parse(
+			decryptFlaggedPayloadImages(row.imagesCiphertext!, row.id, "flagged-org"),
+		) as FlaggedPayloadImages;
+		expect(kept.images).toHaveLength(MAX_FLAGGED_PAYLOAD_IMAGES);
+		const bytes = kept.images.reduce(
+			(sum, image) => sum + Buffer.from(image.data, "base64").length,
+			0,
+		);
+		expect(bytes).toBeLessThanOrEqual(MAX_FLAGGED_PAYLOAD_IMAGE_BYTES);
+		// Retention is unchanged: 90 days.
+		expect(row.expiresAt.getTime()).toBeLessThanOrEqual(
+			Date.now() + NINETY_ONE_DAYS_MS,
+		);
+	});
+
+	test("an OpenAI minors score below the threshold keeps no image", async () => {
+		expect(await preserve({}, { checks: [openaiMinors(0.89)] })).toHaveLength(
+			0,
+		);
+	});
+
+	test("an internal child-safety rule alone keeps no image", async () => {
+		// As a shadow next to a passing OpenAI verdict: nothing is kept.
+		expect(
+			await preserve({}, { checks: [check({}), internalMinor()] }),
+		).toHaveLength(0);
+		// As the deciding classifier flagging csam: the request is kept, its
+		// images only as hashes.
+		const rows = await preserve(
+			{ classifier: "internal" },
+			{
+				checks: [internalMinor()],
+				verdict: evaluation({
+					classifier: "internal",
+					action: "logged",
+					matchedCategories: ["minor_sexualization"],
+					matchedGroups: ["csam"],
+					categoryScores: {},
+				}),
+			},
+		);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.imageCount).toBe(2);
+		expect(rows[0]?.imagesCiphertext).toBeNull();
+	});
+
 	test("keeps images under zero data retention", async () => {
-		const rows = await preserve({}, true);
+		const rows = await preserve({}, { zeroDataRetention: true });
 		expect(rows[0]?.imagesCiphertext).toBeTruthy();
 	});
 
 	test("keeps nothing when preservation or image keeping is off", async () => {
-		// Enterprise organizations resolve to preserveFlaggedPayloads: false.
-		expect(await preserve({ preserveFlaggedPayloads: false })).toHaveLength(0);
-		expect(await preserve({ preserveFlaggedImages: false })).toHaveLength(0);
+		for (const checks of [[openaiMinors(0.95)], [internalMinor()]]) {
+			// Enterprise organizations resolve to preserveFlaggedPayloads: false.
+			expect(
+				await preserve({ preserveFlaggedPayloads: false }, { checks }),
+			).toHaveLength(0);
+			expect(
+				await preserve({ preserveFlaggedImages: false }, { checks }),
+			).toHaveLength(0);
+		}
 	});
 
 	test("a text-only request keeps nothing on the minor signal alone", async () => {
-		preserveFlaggedContentFilterPayload({
-			plan,
-			evaluation: evaluation({
-				violation: false,
-				action: "passed",
-				matchedGroups: [],
-			}),
-			checks: [
-				internalCheck({ block: true, reasons: ["minor_sexualization"] }),
-			],
-			messages: [{ role: "user", content: "text only" }],
-			context: CONTEXT,
-			origin: { endpoint: "chat", model: "gpt-4o", zeroDataRetention: false },
-		});
-		await waitForPendingWork(10_000);
-		const rows = await db.query.contentFilterFlaggedPayload.findMany({
-			where: { organizationId: { eq: "flagged-org" } },
-		});
+		const rows = await preserve(
+			{},
+			{ messages: [{ role: "user", content: "text only" }] },
+		);
 		expect(rows).toHaveLength(0);
 	});
 });
