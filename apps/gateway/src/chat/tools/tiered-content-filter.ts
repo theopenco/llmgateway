@@ -83,11 +83,11 @@ export interface TieredContentFilterPlan {
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
-	/** Whether a request with images that fires a minor signal keeps its images. */
+	/** Whether a request with images keeps them when OpenAI scores it a minor signal. */
 	preserveFlaggedImages: boolean;
 	/** Whether preserved payloads record SHA-256 and PDQ hashes of their images. */
 	hashFlaggedPayloadImages?: boolean;
-	/** `sexual/minors` score, on any input, that counts as a minor signal. */
+	/** OpenAI `sexual/minors` score, on any input, that counts as a minor signal. */
 	preserveImagesMinorsThreshold: number;
 	/** When a hit opens a child-safety review case; absent means the defaults. */
 	childSafetyReview?: ChildSafetyReviewSettings;

@@ -895,12 +895,15 @@ export function ContentFilterSettingsForm({
 						/>
 						<div className="space-y-0.5">
 							<Label htmlFor="content-filter-preserve-images">
-								Keep images on a minor signal
+								Keep images on a high OpenAI minors score
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Off by default. A request with images where any classifier,
-								shadows included, raises a minor signal is preserved with its
-								images, encrypted (up to 10 MiB).
+								Off by default. Keeps a request with its images, encrypted (up
+								to 8 images and 10 MiB), only when OpenAI scores
+								&quot;sexual/minors&quot; at the score below (0.9 by default) or
+								higher. Other classifiers never keep images, so without OpenAI
+								moderation nothing is kept here. Image safety findings below
+								keep their images too.
 							</p>
 						</div>
 					</div>
@@ -975,9 +978,8 @@ export function ContentFilterSettingsForm({
 							}}
 						/>
 						<p className="text-xs text-muted-foreground">
-							OpenAI &quot;sexual/minors&quot; score, on any input, that counts
-							as a minor signal. An internal classifier child-safety rule, or
-							its minor flag with a sexual rule, always does.
+							OpenAI &quot;sexual/minors&quot; score, on any input, at or above
+							which a request keeps its images.
 						</p>
 					</div>
 
