@@ -85,7 +85,8 @@ async function signUpWithGithub(
 			}
 			if (url === "https://api.github.com/user") {
 				return jsonResponse({
-					id: randomInt(1, 1_000_000_000),
+					// Stable per address, so a repeat is the same GitHub account.
+					id: Number(/-(\d+)@/.exec(email)![1]),
 					login: "test-user",
 					name: "Test User",
 					email,

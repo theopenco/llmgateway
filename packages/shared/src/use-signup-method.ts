@@ -36,8 +36,8 @@ export function useSocialSignup(): SocialSignup | null {
 
 /**
  * Calls `report` once with the social sign-up and its user, then removes the
- * marker so a reload or a shared link cannot count again. A visitor who turns
- * out to be signed out uses the marker up: signing in later is not a sign-up.
+ * marker so a reload or a shared link cannot count again. It goes for a signed
+ * out visitor too, or a login that returns to this URL would count as a sign-up.
  */
 export function useReportSocialSignup<User>(
 	signup: SocialSignup | null,
@@ -53,8 +53,8 @@ export function useReportSocialSignup<User>(
 		settled.current = true;
 		if (user) {
 			report(signup, user);
-			clearMarker();
 		}
+		clearMarker();
 	}, [signup, user, isLoading, report]);
 }
 
