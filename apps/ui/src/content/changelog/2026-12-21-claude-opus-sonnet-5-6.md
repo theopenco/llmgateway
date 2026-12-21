@@ -28,7 +28,7 @@ A new model version usually means a pricing review and a round of request change
 
 Prices are for global endpoints. Bedrock `us` and Vertex AI `eu` cost 10% more, cached tokens included.
 
-Both take text and images, and support tool use and JSON schema output. PDF input and web search work on every platform except Amazon Bedrock.
+Both take text and images, and support tool use and JSON schema output. PDF input works on every platform except Amazon Bedrock. Web search is native everywhere else; on Bedrock, [the gateway runs the search](https://docs.llmgateway.io/features/web-search#gateway-run-search) and bills it at the search engine's price.
 
 ```bash
 curl https://api.llmgateway.io/v1/chat/completions \
