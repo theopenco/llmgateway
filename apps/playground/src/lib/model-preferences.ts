@@ -82,36 +82,48 @@ export function isRetiredModelPreference(
 
 export const DEFAULT_CANVAS_MODEL = "anthropic/claude-sonnet-5-5";
 
+export function activeStudioModels(models: readonly ApiModel[]) {
+	return models.flatMap((model) => {
+		const mappings = model.mappings.filter(
+			(m) => m.status === "active" && !isMappingDeactivated(m),
+		);
+		return mappings.length ? [{ ...model, mappings }] : [];
+	});
+}
+
+export function resolveStudioModels(
+	preferences: readonly (string | null | undefined)[],
+	models: readonly ApiModel[],
+): string[] {
+	const available = new Set<string>();
+	for (const model of activeStudioModels(models)) {
+		available.add(model.id);
+		for (const mapping of model.mappings) {
+			const route = mapping.providerId + "/" + model.id;
+			available.add(route);
+			if (mapping.region) {
+				available.add(route + ":" + mapping.region);
+			}
+		}
+	}
+	for (const saved of preferences) {
+		const selected = new Set(
+			saved?.split(",").filter((id) => available.has(id)),
+		);
+		if (selected.size) {
+			return Array.from(selected).slice(0, 3);
+		}
+	}
+	const first = available.values().next().value;
+	return first ? [first] : [];
+}
+
 export function resolveCanvasModel(
 	stored: string | null | undefined,
 	models: ApiModel[],
 ): string {
-	for (const value of [stored, DEFAULT_CANVAS_MODEL]) {
-		if (!value) {
-			continue;
-		}
-		const [target, region] = value.split(":");
-		const [provider, id] = target.includes("/")
-			? target.split("/")
-			: [undefined, target];
-		const model = models.find((entry) => entry.id === id);
-		if (
-			model?.mappings.some(
-				(mapping) =>
-					(!provider || provider === mapping.providerId) &&
-					(!region || region === mapping.region) &&
-					mapping.status === "active" &&
-					!isMappingDeactivated(mapping),
-			)
-		) {
-			return value;
-		}
-	}
 	return (
-		models.find((model) =>
-			model.mappings.some(
-				(m) => m.status === "active" && !isMappingDeactivated(m),
-			),
-		)?.id ?? DEFAULT_CANVAS_MODEL
+		resolveStudioModels([stored, DEFAULT_CANVAS_MODEL], models)[0] ??
+		DEFAULT_CANVAS_MODEL
 	);
 }

@@ -14,9 +14,16 @@ export function ComparisonToggle({
 }) {
 	const id = useId();
 	return (
-		<div className="hidden items-center gap-2 md:flex">
+		<div
+			className={
+				checked
+					? "flex items-center gap-2"
+					: "hidden items-center gap-2 md:flex"
+			}
+		>
 			<Label htmlFor={id} className="text-muted-foreground text-xs">
-				Comparison mode
+				<span className="hidden md:inline">Comparison mode</span>
+				<span className="md:hidden">Compare</span>
 			</Label>
 			<Switch
 				id={id}

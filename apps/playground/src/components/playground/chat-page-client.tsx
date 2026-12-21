@@ -36,6 +36,7 @@ import {
 import { SidebarProvider } from "@/components/ui/sidebar";
 // No local api key. We'll call backend to ensure key cookie exists after login.
 import { useConnectors } from "@/hooks/use-connectors";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import {
 	useAddMessage,
@@ -137,12 +138,50 @@ function extractSourcePartsJson(parts: UIMessage["parts"]): string | undefined {
 	return sourceParts.length > 0 ? JSON.stringify(sourceParts) : undefined;
 }
 
+function comparisonFits() {
+	return window.matchMedia("(min-width: 48rem)").matches;
+}
+
 function hasAssistantOutput(message: UIMessage): boolean {
 	return message.parts.some((part) =>
 		part.type === "text" || part.type === "reasoning"
 			? part.text.trim().length > 0
 			: part.type !== "step-start",
 	);
+}
+
+function assistantReplyBody(result: ChatFinish) {
+	const { message } = result;
+	const images = getImagesForStorage(message);
+	const textContent = message.parts
+		.filter((p) => p.type === "text")
+		.map((p) => p.text)
+		.join("\n\n");
+
+	const reasoningContent = message.parts
+		.filter((p) => p.type === "reasoning")
+		.map((p) => p.text)
+		.join("\n\n");
+	const toolParts = message.parts.filter(isToolPart);
+	const metadata = parsePlaygroundMessageMetadata(message.metadata);
+	return {
+		id: message.id,
+		replyToId: result.messages.findLast((item) => item.role === "user")?.id,
+		role: "assistant" as const,
+		content: textContent || undefined,
+		images: images.length > 0 ? JSON.stringify(images) : undefined,
+		reasoning: reasoningContent || undefined,
+		tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
+		sources: extractSourcePartsJson(message.parts),
+		...(metadata || result.isAbort
+			? {
+					metadata: {
+						...metadata,
+						...(result.isAbort ? { stopped: true } : {}),
+					},
+				}
+			: {}),
+	};
 }
 
 function getFirstUserMessageText(
@@ -264,8 +303,23 @@ function getImagesForStorage(
 			continue;
 		}
 
-		const mediaType = readString(part.mediaType);
-		const url = readString(part.url);
+		const file = isRecord(part.file) ? part.file : undefined;
+		const mediaType = readString(
+			part.mediaType ??
+				part.mimeType ??
+				part.mime_type ??
+				file?.mediaType ??
+				file?.mimeType ??
+				file?.mime_type,
+		);
+		const url = readString(
+			part.url ??
+				part.data ??
+				part.base64 ??
+				file?.url ??
+				file?.data ??
+				file?.base64,
+		);
 		if (!mediaType?.startsWith("image/") || !url) {
 			continue;
 		}
@@ -541,7 +595,6 @@ function useLoungeChat({
 	// The session outlives this component, so it reports to whichever render
 	// showed it last.
 	useEffect(() => {
-		shownSession.current = session;
 		session.bind({
 			onEnd: async ({ result, reply, error, save }) => {
 				const shown = isShown();
@@ -571,17 +624,18 @@ function useLoungeChat({
 			},
 			onIdle: endTurn,
 		});
-		return () => {
-			shownSession.current = null;
-		};
 	});
 
 	// A resumed reply occupies the panel until the session is idle again.
 	useEffect(() => {
+		shownSession.current = session;
 		if (session.replying()) {
 			begin(panel, false);
 		}
-		return () => end(panel);
+		return () => {
+			shownSession.current = null;
+			end(panel);
+		};
 	}, [session, begin, end, panel]);
 
 	// Who is signed in can load after a send began, even one whose view is
@@ -761,7 +815,15 @@ export default function ChatPageClient({
 		[models],
 	);
 
-	const { data: connectorData } = useConnectors();
+	const { data: connectorData, refetch: refetchConnectors } = useConnectors();
+	const retryConnectors = useCallback(async () => {
+		const result = await refetchConnectors();
+		if (result.isError) {
+			toast.warning("Could not refresh connectors. Retrying without them.");
+			return [];
+		}
+		return result.data?.connectors ?? [];
+	}, [refetchConnectors]);
 
 	// Skills
 	const { data: skillsData } = useSkills();
@@ -884,90 +946,7 @@ export default function ChatPageClient({
 				);
 				return;
 			}
-			// Extract assistant text, images, and reasoning from UIMessage parts
-			const textContent = message.parts
-				.filter((p) => p.type === "text")
-				.map((p) => p.text)
-				.join("\n\n");
-
-			const reasoningContent = message.parts
-				.filter((p) => p.type === "reasoning")
-				.map((p) => p.text)
-				.join("\n\n");
-
-			const imageUrlParts = (message.parts as any[])
-				.filter((p: any) => p.type === "image_url" && p.image_url?.url)
-				.map((p: any) => ({
-					type: "image_url",
-					image_url: { url: p.image_url.url },
-				}));
-
-			// Handle file parts for images (supports multiple shapes from providers)
-			const fileParts = (message.parts as any[])
-				.filter((p) => {
-					if (p.type !== "file") {
-						return false;
-					}
-					const mediaType =
-						p.mediaType ??
-						p.mimeType ??
-						p.mime_type ??
-						p.file?.mediaType ??
-						p.file?.mimeType ??
-						p.file?.mime_type;
-					return (
-						typeof mediaType === "string" && mediaType.startsWith("image/")
-					);
-				})
-				.map((p) => {
-					const mediaType =
-						p.mediaType ??
-						p.mimeType ??
-						p.mime_type ??
-						p.file?.mediaType ??
-						p.file?.mimeType ??
-						p.file?.mime_type;
-					const url =
-						p.url ??
-						p.data ??
-						p.base64 ??
-						p.file?.url ??
-						p.file?.data ??
-						p.file?.base64;
-					const { dataUrl } = parseImageFile({
-						url,
-						mediaType,
-					});
-					return {
-						type: "image_url" as const,
-						image_url: { url: dataUrl },
-					};
-				});
-
-			const images = [...imageUrlParts, ...fileParts];
-
-			// Preserve connector approvals and results with the conversation.
-			const toolParts = message.parts.filter(isToolPart);
-			const metadata = parsePlaygroundMessageMetadata(message.metadata);
-
-			const bodyToSave = {
-				id: message.id,
-				replyToId: result.messages.findLast((item) => item.role === "user")?.id,
-				role: "assistant" as const,
-				content: textContent || undefined,
-				images: images.length > 0 ? JSON.stringify(images) : undefined,
-				reasoning: reasoningContent || undefined,
-				tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
-				sources: extractSourcePartsJson(message.parts),
-				...(metadata || result.isAbort
-					? {
-							metadata: {
-								...metadata,
-								...(result.isAbort ? { stopped: true } : {}),
-							},
-						}
-					: {}),
-			};
+			const bodyToSave = assistantReplyBody(result);
 
 			await save(async () => {
 				try {
@@ -1084,7 +1063,11 @@ export default function ChatPageClient({
 	const supportsWebSearch = hasCapability(selectedModelInfo, "webSearch");
 
 	const buildRequestOptions = useCallback(
-		(hasImageAttachments: boolean, options?: any) => {
+		(
+			hasImageAttachments: boolean,
+			options?: any,
+			connectors = connectorData?.connectors,
+		) => {
 			// Only use image gen when the model supports it AND user didn't attach images for vision
 			const useImageGen =
 				supportsImageGen && !(supportsImages && hasImageAttachments);
@@ -1134,8 +1117,8 @@ export default function ChatPageClient({
 			const noFallback = shouldDisableFallback(selectedModel);
 
 			const connectorIds =
-				connectorData?.connectors
-					.filter(
+				connectors
+					?.filter(
 						(connector) =>
 							connector.available && connector.connected && connector.enabled,
 					)
@@ -1203,13 +1186,17 @@ export default function ChatPageClient({
 	);
 
 	const sendMessageWithHeaders = useCallback(
-		(message: any, options?: any) => {
+		(
+			message: any,
+			options?: any,
+			connectors?: Awaited<ReturnType<typeof retryConnectors>>,
+		) => {
 			const hasImageAttachments = message.parts?.some(
 				(p: any) => p.type === "file" && p.mediaType?.startsWith("image/"),
 			);
 			return sendMessage(
 				message,
-				buildRequestOptions(!!hasImageAttachments, options),
+				buildRequestOptions(!!hasImageAttachments, options, connectors),
 			);
 		},
 		[sendMessage, buildRequestOptions],
@@ -1297,6 +1284,12 @@ export default function ChatPageClient({
 	);
 	const [comparisonChatIds, setComparisonChatIds] = useState<string[]>([]);
 	const [syncedText, setSyncedText] = useState(initialPrompt ?? "");
+	const isMobile = useIsMobile();
+	const showPanels =
+		comparisonEnabled &&
+		!isTemporaryChat &&
+		!isMobile &&
+		extraPanelIds.length > 0;
 	const panelSubmits = useRef(new Set<PanelSubmit>());
 	const registerPanelSubmit = useCallback((submit: PanelSubmit) => {
 		const submits = panelSubmits.current;
@@ -1319,6 +1312,17 @@ export default function ChatPageClient({
 	}, []);
 	const [comparisonResetToken, setComparisonResetToken] = useState(0);
 	const extraPanelChatIdsRef = useRef<Record<number, string>>({});
+	useEffect(() => {
+		if (!isMobile || !extraPanelIds.length) {
+			return;
+		}
+		const ids = extraPanelIds.map(
+			(id, i) => comparisonChatIds[i] || extraPanelChatIdsRef.current[id] || "",
+		);
+		if (ids.some((id, i) => id && id !== comparisonChatIds[i])) {
+			setComparisonChatIds(ids);
+		}
+	}, [isMobile, extraPanelIds, comparisonChatIds]);
 
 	const sidebarRef = useRef<ChatSidebarHandle | null>(null);
 
@@ -1366,8 +1370,15 @@ export default function ChatPageClient({
 	);
 
 	const regenerateWithHeaders = useCallback(
-		(options?: any) => {
+		async (options?: any) => {
 			if (!beginTurn()) {
+				return;
+			}
+			const live = startSend();
+			const id = chatIdRef.current;
+			const connectors = await retryConnectors();
+			if (!live() || !isShown() || id !== chatIdRef.current) {
+				endTurn();
 				return;
 			}
 			const lastUserMessage = [...messagesRef.current]
@@ -1384,10 +1395,16 @@ export default function ChatPageClient({
 			}
 			setError(null);
 			setFinishReason(null);
-			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
+			return await regenerate(
+				buildRequestOptions(!!hasImageAttachments, options, connectors),
+			);
 		},
 		[
 			beginTurn,
+			startSend,
+			endTurn,
+			isShown,
+			retryConnectors,
 			trackReply,
 			regenerate,
 			buildRequestOptions,
@@ -1799,6 +1816,7 @@ export default function ChatPageClient({
 		// resumes this send instead of opening the chat without it.
 		trackReply(chatIdRef.current);
 		const live = startSend();
+		const mirror = syncInput && showPanels && comparisonFits();
 		// Still on screen and not stopped: the send may change what is shown.
 		const wanted = () => isShown() && live();
 		let readyToStream = false;
@@ -1836,19 +1854,7 @@ export default function ChatPageClient({
 			if (isTemporaryChat) {
 				trackReply(null);
 				setIsLoading(false);
-				if (syncInput) {
-					const submitFns = Array.from(panelSubmits.current);
-					const results = await Promise.allSettled(
-						submitFns.map((submit) => submit(content)),
-					);
-					for (const result of results) {
-						if (result.status === "rejected") {
-							posthog.capture("playground_mirror_prompt_failure", {
-								reason: String(result.reason),
-							});
-						}
-					}
-				}
+
 				readyToStream = true;
 				return { id: crypto.randomUUID() };
 			}
@@ -1975,7 +1981,7 @@ export default function ChatPageClient({
 			// parallel rather than waiting for all extra panels to finish first.
 			// A chat left meanwhile replies in the background, without mirroring
 			// into the panels open now.
-			if (syncInput && savedUserMessage && isShown()) {
+			if (mirror && savedUserMessage && isShown() && comparisonFits()) {
 				const submitFns = Array.from(panelSubmits.current);
 				void Promise.allSettled(
 					submitFns.map((submit) => submit(content)),
@@ -2177,6 +2183,12 @@ export default function ChatPageClient({
 		trackReply(chatId);
 		const live = startSend();
 		try {
+			const connectors = await retryConnectors();
+			if (!live() || !isShown() || chatIdRef.current !== chatId) {
+				endTurn();
+				trackReply(null);
+				return false;
+			}
 			const images = getImagesForStorage(message);
 			const audios = getAudiosForStorage(message);
 			const { previousChatId, message: revision } =
@@ -2204,11 +2216,15 @@ export default function ChatPageClient({
 				});
 			}
 			persistChatSettings(chatId);
-			void sendMessageWithHeaders({
-				...editedMessage,
-				id: revision.id,
-				messageId: message.id,
-			}).catch(fail);
+			void sendMessageWithHeaders(
+				{
+					...editedMessage,
+					id: revision.id,
+					messageId: message.id,
+				},
+				undefined,
+				connectors,
+			).catch(fail);
 			return true;
 		} catch (error) {
 			fail(error);
@@ -2642,9 +2658,7 @@ export default function ChatPageClient({
 								}
 								setComparisonEnabled(enabled);
 							}}
-							showGlobalModelSelector={
-								!(comparisonEnabled && extraPanelIds.length > 0)
-							}
+							showGlobalModelSelector={!showPanels}
 							isTemporaryChat={isTemporaryChat}
 							onToggleTemporaryChat={handleToggleTemporaryChat}
 							showTemporaryChatSwitcher={!currentChatId}
@@ -2668,7 +2682,15 @@ export default function ChatPageClient({
 					{activeProjectId && !isTemporaryChat ? (
 						<ProjectContextBanner projectId={activeProjectId} />
 					) : null}
-					{comparisonEnabled && !isTemporaryChat ? (
+					{comparisonEnabled && isMobile && !isTemporaryChat && (
+						<p
+							role="status"
+							className="border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground"
+						>
+							Comparison paused. Only the displayed model will reply.
+						</p>
+					)}
+					{comparisonEnabled && !isTemporaryChat && !isMobile ? (
 						<div className="hidden md:flex shrink-0 border-b bg-muted/40 px-4 py-2 items-center justify-between gap-3">
 							<div className="flex items-center gap-2 text-xs text-muted-foreground">
 								<span className="font-medium">Chat windows</span>
@@ -2744,7 +2766,7 @@ export default function ChatPageClient({
 					<section className="flex flex-col flex-1 min-h-0 w-full overflow-hidden">
 						<div
 							className={`grid h-full ${
-								!comparisonEnabled || extraPanelIds.length === 0
+								!showPanels
 									? "grid-cols-1 w-full"
 									: "gap-4 p-4 " +
 										(extraPanelIds.length === 1
@@ -2752,7 +2774,7 @@ export default function ChatPageClient({
 											: "grid-cols-1 md:grid-cols-3")
 							}`}
 						>
-							{comparisonEnabled && extraPanelIds.length > 0 ? (
+							{showPanels ? (
 								<div className="flex flex-col h-full min-h-0 rounded-lg border bg-background">
 									<div className="shrink-0 border-b bg-muted/40 px-3 py-2 flex items-center justify-between gap-2">
 										<span className="text-xs font-medium text-muted-foreground">
@@ -2913,11 +2935,11 @@ export default function ChatPageClient({
 									/>
 								</div>
 							)}
-							{comparisonEnabled
+							{showPanels
 								? extraPanelIds.map((panelId, index) => (
 										<div
 											key={comparisonChatIds[index] || panelId}
-											className="hidden md:flex flex-col h-full min-h-0"
+											className="flex flex-col h-full min-h-0"
 										>
 											<ExtraChatPanel
 												heroSuggestions={
@@ -3272,36 +3294,7 @@ function ExtraChatPanel({
 				return;
 			}
 
-			const textContent = message.parts
-				.filter((p) => p.type === "text")
-				.map((p) => p.text)
-				.join("\n\n");
-
-			const reasoningContent = message.parts
-				.filter((p) => p.type === "reasoning")
-				.map((p) => p.text)
-				.join("\n\n");
-
-			const toolParts = message.parts.filter(isToolPart);
-			const metadata = parsePlaygroundMessageMetadata(message.metadata);
-
-			const bodyToSave = {
-				id: message.id,
-				replyToId: result.messages.findLast((item) => item.role === "user")?.id,
-				role: "assistant" as const,
-				content: textContent || undefined,
-				reasoning: reasoningContent || undefined,
-				tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
-				sources: extractSourcePartsJson(message.parts),
-				...(metadata || result.isAbort
-					? {
-							metadata: {
-								...metadata,
-								...(result.isAbort ? { stopped: true } : {}),
-							},
-						}
-					: {}),
-			};
+			const bodyToSave = assistantReplyBody(result);
 
 			await save(() =>
 				addMessage.mutateAsync({
@@ -3642,7 +3635,7 @@ function ExtraChatPanel({
 				});
 				persistPanelSettings(chatId);
 				// Stopped while saved: the prompt stays, but starts no reply.
-				if (!live()) {
+				if (!live() || (source === "mirror" && !comparisonFits())) {
 					endTurn();
 					trackReply(null);
 					return undefined;
@@ -3731,6 +3724,13 @@ function ExtraChatPanel({
 				const parts: any[] = [];
 				if (msg.content) {
 					parts.push({ type: "text", text: msg.content });
+				}
+				if (msg.images) {
+					try {
+						parts.push(...parseStoredImages(msg.images));
+					} catch (error) {
+						toast.error("Failed to parse images: " + getErrorMessage(error));
+					}
 				}
 				if ((msg as any).reasoning) {
 					parts.push({ type: "reasoning", text: (msg as any).reasoning });

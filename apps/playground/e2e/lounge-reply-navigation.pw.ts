@@ -26,6 +26,7 @@ test.beforeEach(async ({ page, context, baseURL }) => {
 				...(await response.json()),
 				chatPlan: "pro",
 				chatPlanCreditsLimit: "60",
+				regularCredits: "0",
 				chatPlanCreditsRemaining: creditsLeft,
 			},
 		});
@@ -751,6 +752,44 @@ test("provider errors remain visible when the chat view has closed", async ({
 	).toBeVisible();
 });
 
+async function stubDecision(page: Page) {
+	await page.route("**/api/decisions", (route) => {
+		const { questions } = route.request().postDataJSON() as {
+			questions: { type: string; name: string }[];
+		};
+		return route.fulfill({
+			json: {
+				model: "typesafe/jev-1.13.0",
+				answers: questions.map(({ type, name }) => ({
+					type,
+					name,
+					probability: 0.9,
+					choice: "billing",
+					score: 1,
+					probabilities: [{ value: "billing", label: "Low", probability: 1 }],
+					confidence: 1,
+				})),
+				usage: { input_tokens: 321, output_tokens: 0, total_tokens: 321 },
+			},
+		});
+	});
+}
+
+test("the last fraction of membership credit can buy a visible decision", async ({
+	page,
+}) => {
+	creditsLeft = "0.25";
+	await stubDecision(page);
+	await page.goto("/decisions?model=jev-1.13.0");
+	await expect(membership(page)).toContainText("$0.25 of $60.00 left");
+	await page.getByRole("button", { name: /Triage a support ticket/ }).click();
+	creditsLeft = "0.00";
+	await page.getByRole("button", { name: "Decide" }).click();
+	await expect(membership(page)).toContainText("$0.00 of $60.00 left");
+	await expect(page.getByText("321 input tokens")).toBeVisible();
+	await expect(page.getByText(/upgrade to keep going/i)).toHaveCount(0);
+});
+
 // Lets a test move the seeded organization's balance the way billing would.
 async function billOrganization(page: Page) {
 	const billed = { credits: "" };
@@ -878,26 +917,7 @@ test("Escape follows the membership allowance and keeps organization credits sep
 
 test("a studio run refreshes the balance in its sidebar", async ({ page }) => {
 	const billed = await billOrganization(page);
-	await page.route("**/api/decisions", (route) => {
-		const { questions } = route.request().postDataJSON() as {
-			questions: { type: string; name: string }[];
-		};
-		return route.fulfill({
-			json: {
-				model: "typesafe/jev-1.13.0",
-				answers: questions.map(({ type, name }) => ({
-					type,
-					name,
-					probability: 0.9,
-					choice: "billing",
-					score: 1,
-					probabilities: [{ value: "billing", label: "Low", probability: 1 }],
-					confidence: 1,
-				})),
-				usage: { input_tokens: 321, output_tokens: 0, total_tokens: 321 },
-			},
-		});
-	});
+	await stubDecision(page);
 	await page.goto("/decisions?orgId=test-org-id&model=jev-1.13.0");
 	await page.getByRole("button", { name: /Triage a support ticket/ }).click();
 	const balance = page.getByRole("button", { name: /^Credits/ });

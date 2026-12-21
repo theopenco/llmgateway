@@ -2085,37 +2085,33 @@ chats.openapi(updateMessage, async (c) => {
 				gt(tables.message.sequence, message.sequence),
 			);
 			let previousChatId: string | undefined;
-			if ("revision" in input) {
-				const [reply] = await tx
-					.select({ id: tables.message.id })
-					.from(tables.message)
-					.where(later)
-					.limit(1);
-				if (reply) {
-					await enforceActiveChatLimit(user.id, tx);
-					previousChatId = (
-						await copyConversation(tx, message.chat, user.id, message.sequence)
-					).id;
-					await tx
-						.update(tables.message)
-						.set({ chatId: previousChatId })
-						.where(later);
-				}
-			} else {
-				await tx.delete(tables.message).where(later);
+			const [reply] = await tx
+				.select({ id: tables.message.id })
+				.from(tables.message)
+				.where(later)
+				.limit(1);
+			if (reply) {
+				await enforceActiveChatLimit(user.id, tx);
+				previousChatId = (
+					await copyConversation(tx, message.chat, user.id, message.sequence)
+				).id;
+				await tx
+					.update(tables.message)
+					.set({ chatId: previousChatId })
+					.where(later);
 			}
 
 			const [updated] = await tx
 				.update(tables.message)
 				.set({
-					...("revision" in input ? { id: crypto.randomUUID() } : {}),
+					id: crypto.randomUUID(),
 					content: body.content ?? null,
 					images: body.images ?? null,
 					audios: body.audios ?? null,
 					reasoning: null,
 					tools: null,
 					sources: null,
-					metadata: "revision" in input ? { revisedPrompt: true } : undefined,
+					metadata: { revisedPrompt: true },
 					updatedAt: new Date(),
 				})
 				.where(eq(tables.message.id, messageId))

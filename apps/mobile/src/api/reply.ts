@@ -68,11 +68,13 @@ export async function saveReply(
 	chatId: string,
 	reply: Reply,
 	messageId?: string,
+	replyToId?: string,
 ) {
 	await client.POST("/chats/{id}/messages", {
 		params: { path: { id: chatId } },
 		body: {
 			id: messageId,
+			replyToId,
 			role: "assistant",
 			content: reply.content,
 			reasoning: reply.reasoning,

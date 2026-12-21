@@ -29,6 +29,7 @@ import {
 	XIcon,
 	Zap,
 	Download,
+	Flag,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useRouter } from "next/navigation";
@@ -818,7 +819,10 @@ const AssistantMessage = memo(
 						))}
 					</details>
 				)}
-				{(metadata || textContent || isLastMessage) && (
+				{(metadata ||
+					textContent ||
+					imageParts.length > 0 ||
+					isLastMessage) && (
 					<Actions className="mt-2 flex-wrap">
 						{metadata ? (
 							<MessageMetadataPopover
@@ -878,6 +882,7 @@ const AssistantMessage = memo(
 								)}
 							</>
 						) : null}
+						{status !== "streaming" && <ReportReply messageId={message.id} />}
 					</Actions>
 				)}
 			</div>
@@ -1207,6 +1212,57 @@ async function copyText(text: string) {
 			},
 		);
 	}
+}
+
+function ReportReply({ messageId }: { messageId: string }) {
+	const [note, setNote] = useState("");
+	const body = ["Lounge reply: " + messageId, note.trim()].join("\n\n");
+	return (
+		<Popover>
+			<PopoverTrigger asChild>
+				<Button
+					type="button"
+					variant="ghost"
+					size="sm"
+					className="size-9 p-1.5 text-muted-foreground"
+					aria-label="Report reply"
+					title="Report reply"
+				>
+					<Flag className="size-3" />
+				</Button>
+			</PopoverTrigger>
+			<PopoverContent
+				aria-label="Report reply"
+				className="w-80 max-w-[calc(100vw-2rem)] space-y-3 text-sm"
+			>
+				<label className="block font-medium">
+					What went wrong?
+					<textarea
+						className="mt-2 block w-full resize-y rounded-md border bg-background p-2 text-sm font-normal"
+						rows={3}
+						maxLength={500}
+						placeholder="Describe the issue without personal details"
+						value={note}
+						onChange={(event) => setNote(event.target.value)}
+					/>
+				</label>
+				<p className="text-xs text-muted-foreground">
+					Only your note and the reply ID go into the draft. Review it in your
+					email app before sending to contact@llmgateway.io.
+				</p>
+				<Button asChild size="sm">
+					<a
+						href={
+							"mailto:contact@llmgateway.io?subject=Lounge%20reply%20feedback&body=" +
+							encodeURIComponent(body)
+						}
+					>
+						Open email draft
+					</a>
+				</Button>
+			</PopoverContent>
+		</Popover>
+	);
 }
 
 // In document flow, not virtualized: no caller windows this list, and a

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { isRetiredModelPreference } from "./model-preferences";
+import {
+	isRetiredModelPreference,
+	resolveStudioModels,
+} from "./model-preferences";
 
 import type { ApiModel } from "./fetch-models";
 
@@ -38,5 +41,40 @@ describe("isRetiredModelPreference", () => {
 
 	it("keeps preferences when the catalogue is unavailable", () => {
 		expect(isRetiredModelPreference("openai/gpt-5-mini", [], now)).toBe(false);
+	});
+});
+
+describe("studio model preferences", () => {
+	const offered = [
+		{
+			id: "old",
+			mappings: [
+				{ providerId: "gone", status: "active", deactivatedAt: "2020-01-01" },
+			],
+		},
+		{
+			id: "working",
+			mappings: [
+				{ providerId: "disabled", status: "inactive", deactivatedAt: null },
+				{
+					providerId: "live",
+					status: "active",
+					region: "eu",
+					deactivatedAt: null,
+				},
+			],
+		},
+	] as unknown as ApiModel[];
+	it("falls back across stale URL, cookie and inactive mappings", () => {
+		expect(
+			resolveStudioModels(
+				["old,missing", "disabled/working,live/working:eu"],
+				offered,
+			),
+		).toEqual(["live/working:eu"]);
+		expect(resolveStudioModels(["live/working:wrong"], offered)).toEqual([
+			"working",
+		]);
+		expect(resolveStudioModels(["old"], offered.slice(0, 1))).toEqual([]);
 	});
 });

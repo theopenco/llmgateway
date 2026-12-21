@@ -14,6 +14,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
+import { councilInstruction, readCouncil } from "@/lib/council-session";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
@@ -21,6 +22,7 @@ import { shouldDisableFallback } from "@/lib/no-fallback";
 import { getProviderIcon } from "@llmgateway/shared/components";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
+import type { GroupMessage } from "@/lib/council-session";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
 
@@ -33,23 +35,43 @@ interface GroupChatClientProps {
 	selectedProject: Project | null;
 }
 
-interface GroupMessage {
-	id: string;
-	role: "user" | "assistant";
-	content: string;
-	model?: string;
-	timestamp: number;
+export default function GroupChatClient(props: GroupChatClientProps) {
+	const { user, isLoading } = useUser();
+	const storageKey =
+		user && props.selectedProject
+			? JSON.stringify([
+					"lounge-council",
+					user.id,
+					props.selectedOrganization?.id,
+					props.selectedProject.id,
+				])
+			: undefined;
+	return (
+		<Council
+			key={storageKey ?? "guest"}
+			{...props}
+			storageKey={storageKey}
+			isAuthenticated={!isLoading && !!user}
+			showAuthDialog={!isLoading && !user}
+		/>
+	);
 }
 
-export default function GroupChatClient({
+function Council({
 	models,
 	providers,
 	organizations,
 	selectedOrganization,
 	projects,
 	selectedProject,
-}: GroupChatClientProps) {
-	const { user, isLoading: isUserLoading } = useUser();
+	storageKey,
+	isAuthenticated,
+	showAuthDialog,
+}: GroupChatClientProps & {
+	storageKey?: string;
+	isAuthenticated: boolean;
+	showAuthDialog: boolean;
+}) {
 	const refreshCredits = useRefreshCredits();
 	const posthog = usePostHog();
 	const router = useRouter();
@@ -74,19 +96,51 @@ export default function GroupChatClient({
 		[providers],
 	);
 
-	const [selectedModels, setSelectedModels] = useState<string[]>([]);
-	const [messages, setMessages] = useState<GroupMessage[]>([]);
+	const [restored] = useState(() => readCouncil(storageKey));
+	const [selectedModels, setSelectedModels] = useState<string[]>(
+		() =>
+			restored?.models.filter((id) => modelById.has(id.split(":")[0])) ?? [],
+	);
+	const [messages, setMessages] = useState<GroupMessage[]>(
+		restored?.messages ?? [],
+	);
+	const [storageFailed, setStorageFailed] = useState(false);
 	const [isStreaming, setIsStreaming] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [initialPrompt, setInitialPrompt] = useState("");
+	const [initialPrompt, setInitialPrompt] = useState(restored?.topic ?? "");
 	const turnsPerRound = 5;
-	const turnCounterRef = useRef(0);
+	const turnCounterRef = useRef(Math.max(0, messages.length - 1));
 	const tempMessageIdRef = useRef<string | null>(null);
-	const lastAssistantTextRef = useRef<string>("");
+	const lastAssistantTextRef = useRef(restored?.previous ?? "");
 	const stoppedRef = useRef<boolean>(false);
 
-	const isAuthenticated = !isUserLoading && !!user;
-	const showAuthDialog = !isAuthenticated && !isUserLoading && !user;
+	const written = useRef(0);
+	useEffect(() => {
+		if (!storageKey) {
+			return;
+		}
+		const count = isStreaming ? messages.length - 1 : messages.length;
+		if (isStreaming && count <= written.current) {
+			return;
+		}
+		written.current = count;
+		try {
+			if (count > 0) {
+				sessionStorage.setItem(
+					storageKey,
+					JSON.stringify({
+						models: selectedModels,
+						messages: messages.slice(0, count),
+					}),
+				);
+			} else {
+				sessionStorage.removeItem(storageKey);
+			}
+			setStorageFailed(false);
+		} catch {
+			setStorageFailed(true);
+		}
+	}, [storageKey, messages, selectedModels, isStreaming]);
 
 	const returnUrl = useMemo(() => {
 		const search = searchParams.toString();
@@ -110,6 +164,7 @@ export default function GroupChatClient({
 		sendMessage,
 		stop,
 	} = useChat({
+		messages: restored?.history,
 		onError: (e) => {
 			setError(e.message);
 			stoppedRef.current = true;
@@ -232,9 +287,11 @@ export default function GroupChatClient({
 						timestamp: Date.now(),
 					},
 				]);
-				const instruction = lastAssistantTextRef.current
-					? `You are ${currentModel}, a member of an AI council discussing: "${initialPrompt}". Read the discussion so far and challenge the previous argument. Add a concrete counterargument or an overlooked tradeoff. Keep your contribution concise. Previous argument: "${lastAssistantTextRef.current}"`
-					: `You are ${currentModel}, opening an AI council discussion on: "${initialPrompt}". Take a clear stance and present a concise argument with a concrete reason. Other models will challenge your position.`;
+				const instruction = councilInstruction(
+					currentModel,
+					initialPrompt,
+					lastAssistantTextRef.current,
+				);
 				await sendMessage(
 					{
 						id: messageId,
@@ -365,7 +422,7 @@ export default function GroupChatClient({
 										Your council ({selectedModels.length}/5)
 									</h2>
 									{selectedModels.length < 5 && (
-										<fieldset disabled={isStreaming}>
+										<fieldset disabled={!isAuthenticated || isStreaming}>
 											<ModelSelector
 												models={chatModels}
 												providers={providers}
@@ -440,6 +497,7 @@ export default function GroupChatClient({
 						</div>
 
 						<GroupChatUI
+							storageFailed={storageFailed}
 							messages={messages}
 							isStreaming={isStreaming}
 							error={error}

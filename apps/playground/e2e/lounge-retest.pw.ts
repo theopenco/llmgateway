@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+import type { Page, Route } from "@playwright/test";
+
 const api = process.env.PW_API_URL ?? "http://localhost:4002";
 const org = "test-org-id";
 
@@ -189,3 +191,242 @@ test("temporary chat explains retention separately from Lounge history", async (
 		page.getByRole("link", { name: "What gets saved?" }),
 	).toHaveAttribute("href", /\/learn\/playground#temporary-chats$/);
 });
+
+function complete(
+	route: Route,
+	parts: Record<string, unknown>[] = [
+		{ type: "text-start", id: "reply" },
+		{ type: "text-delta", id: "reply", delta: "A sample answer" },
+		{ type: "text-end", id: "reply" },
+	],
+) {
+	const chunks = [
+		{ type: "start" },
+		{ type: "start-step" },
+		...parts,
+		{ type: "finish-step" },
+		{ type: "finish", finishReason: "stop" },
+	];
+	return route.fulfill({
+		contentType: "text/event-stream",
+		headers: { "x-vercel-ai-ui-message-stream": "v1" },
+		body:
+			chunks
+				.map((chunk) => "data: " + JSON.stringify(chunk) + "\n\n")
+				.join("") + "data: [DONE]\n\n",
+	});
+}
+
+async function sendPrompt(page: Page) {
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeAttached();
+	const box = page.getByPlaceholder("Message", { exact: true }).first();
+	await box.fill("An example prompt");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }).first(),
+	).toBeEnabled();
+	await box.press("Enter");
+}
+
+test("a restored comparison on a phone sends just one request and can be exited", async ({
+	page,
+}) => {
+	const create = async (parentChatId?: string) => {
+		const response = await page.request.post(api + "/chats", {
+			data: {
+				title: "Restored comparison",
+				model: "auto",
+				organizationId: org,
+				parentChatId,
+				comparisonEnabled: !parentChatId,
+			},
+		});
+		expect(response.status()).toBe(201);
+		return (await response.json()).chat.id as string;
+	};
+	const id = await create();
+	try {
+		await create(id);
+		let turns = 0;
+		await page.route("**/api/chat", (route) => {
+			turns++;
+			return complete(route);
+		});
+		await page.goto("/?orgId=" + org + "&id=" + id);
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			2,
+			{ timeout: 20000 },
+		);
+		await expect(
+			page.getByRole("switch", { name: "Comparison mode" }),
+		).toBeEnabled({ timeout: 20000 });
+		await page.setViewportSize({ width: 390, height: 844 });
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			1,
+		);
+		const box = page.getByPlaceholder("Message", { exact: true }).first();
+		await box.fill("One request, not two");
+		await expect(
+			page.getByRole("button", { name: "Submit", exact: true }).first(),
+		).toBeEnabled();
+		await box.press("Enter");
+		await expect(page.getByText("A sample answer").first()).toBeVisible();
+		const toggle = page.getByRole("switch", { name: "Comparison mode" });
+		await expect(toggle).toBeEnabled();
+		expect(turns).toBe(1);
+		await toggle.press("Space");
+		await expect(page).not.toHaveURL(/compare=1/);
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			1,
+		);
+	} finally {
+		await page.request.delete(api + "/chats/" + id);
+	}
+});
+
+test("retry refreshes connector choices and a report excludes conversation text", async ({
+	page,
+}) => {
+	let enabled = true;
+	const ids: string[][] = [];
+	await page.route("**/connectors", (route) =>
+		route.fulfill({
+			json: {
+				connectors: [
+					{
+						id: "gmail",
+						name: "Gmail",
+						description: "Mail",
+						enabled,
+						available: true,
+						connected: true,
+					},
+				],
+			},
+		}),
+	);
+	await page.route("**/api/chat", (route) => {
+		ids.push(route.request().postDataJSON().connector_ids);
+		return ids.length === 1
+			? route.fulfill({ status: 503, json: { error: "Try later" } })
+			: complete(route);
+	});
+	await page.goto("/?orgId=" + org);
+	await expect(
+		page.getByRole("button", { name: "Connectors, 1 enabled" }),
+	).toBeVisible();
+	await sendPrompt(page);
+	await expect(page.getByRole("log").getByRole("alert")).toContainText(
+		"Try later",
+	);
+	enabled = false;
+	await page.getByRole("button", { name: "Retry", exact: true }).click();
+	await expect(page.getByText("A sample answer")).toBeVisible();
+	expect(ids).toEqual([["gmail"], []]);
+	await page.getByRole("button", { name: "Report reply" }).click();
+	await page.getByLabel("What went wrong?").fill("Incorrect dates");
+	const link = page.getByRole("link", { name: "Open email draft" });
+	await expect(link).toHaveAttribute("href", /Incorrect%20dates/);
+	await expect(link).toHaveAttribute(
+		"href",
+		/^mailto:contact@llmgateway\.io\?/,
+	);
+	expect(
+		decodeURIComponent((await link.getAttribute("href")) ?? ""),
+	).not.toMatch(/An example prompt|A sample answer/);
+});
+
+test("image-only comparison replies survive a reload", async ({ page }) => {
+	const pixel =
+		"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+	const saves: number[] = [];
+	page.on("response", (response) => {
+		if (
+			response.request().method() === "POST" &&
+			response.url().endsWith("/messages") &&
+			response.request().postDataJSON().role === "assistant"
+		) {
+			saves.push(response.status());
+		}
+	});
+	await page.route("**/api/chat", (route) =>
+		complete(route, [{ type: "file", mediaType: "image/png", url: pixel }]),
+	);
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+		2,
+	);
+	await sendPrompt(page);
+	await expect.poll(() => saves, { timeout: 20000 }).toEqual([201, 201]);
+	await expect(page).toHaveURL(/[?&]id=/);
+	await page.reload();
+	await expect(
+		page.getByRole("log").locator('img[src^="data:image/png"]'),
+	).toHaveCount(2, { timeout: 15000 });
+});
+
+for (const [studio, label] of [
+	["audio", "No audio yet"],
+	["image", "No images yet"],
+	["video", "Shot library"],
+	["decisions", "No decisions yet"],
+]) {
+	test(
+		studio + " keeps the gallery available below one dollar",
+		async ({ page, context, baseURL }) => {
+			await context.addCookies([
+				{ name: "llmgateway_chat_context", value: "1", url: baseURL! },
+			]);
+			let loaded = false;
+			await page.route("**/chat-plans/status", async (route) => {
+				const response = await route.fetch();
+				loaded = true;
+				await route.fulfill({
+					response,
+					json: {
+						...(await response.json()),
+						chatPlan: "pro",
+						chatPlanCreditsLimit: "60",
+						regularCredits: "0",
+						chatPlanCreditsRemaining: "0.25",
+					},
+				});
+			});
+			await page.goto("/" + studio);
+			await expect.poll(() => loaded).toBe(true);
+			await expect(page.getByText(/0\.25 of/).first()).toBeVisible();
+			await expect(page.getByText(label, { exact: true })).toBeVisible();
+		},
+	);
+}
+
+for (const studio of ["image", "video"]) {
+	test(
+		studio + " rejects stale models from a URL and saved preferences",
+		async ({ page, context, baseURL }) => {
+			const live =
+				studio === "image" ? "gemini-3.1-flash-image" : "kling-v4-5-preview";
+			await context.addCookies([
+				{
+					name: "llmgateway_model_" + studio,
+					value: encodeURIComponent("retired/removed," + live),
+					url: baseURL!,
+				},
+			]);
+			await page.goto("/" + studio + "?orgId=" + org + "&model=removed");
+			await expect
+				.poll(() => new URL(page.url()).searchParams.get("model"))
+				.toBe(live);
+			await expect
+				.poll(
+					async () =>
+						(await context.cookies()).find(
+							(c) => c.name === "llmgateway_model_" + studio,
+						)?.value,
+				)
+				.toBe(live);
+		},
+	);
+}

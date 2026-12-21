@@ -26,15 +26,8 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { downloadText } from "@/lib/download-text";
 
+import type { GroupMessage } from "@/lib/council-session";
 import type { ComboboxModel } from "@/lib/types";
-
-interface GroupMessage {
-	id: string;
-	role: "user" | "assistant";
-	content: string;
-	model?: string;
-	timestamp: number;
-}
 
 interface GroupChatUIProps {
 	messages: GroupMessage[];
@@ -48,6 +41,7 @@ interface GroupChatUIProps {
 	selectedModels: string[];
 	availableModels: ComboboxModel[];
 	canStart: boolean;
+	storageFailed: boolean;
 }
 
 const MESSAGE_ESTIMATE_SIZE = 74;
@@ -64,6 +58,7 @@ export const GroupChatUI = ({
 	selectedModels,
 	availableModels,
 	canStart,
+	storageFailed,
 }: GroupChatUIProps) => {
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const [isAtEnd, setIsAtEnd] = useState(true);
@@ -250,7 +245,8 @@ export const GroupChatUI = ({
 								<p className="mt-5 text-center text-xs leading-relaxed text-muted-foreground">
 									Five turns per round · Stop anytime · Each reply uses credits
 									<br />
-									This discussion stays here until you leave or reload.
+									Completed turns are saved in this tab until you start a new
+									discussion or close the tab.
 								</p>
 							</div>
 						) : (
@@ -318,7 +314,9 @@ export const GroupChatUI = ({
 							>
 								{isStreaming
 									? `Turn ${messages.length - 1} · Next: ${getModelLabel(selectedModels[(messages.length - 1) % selectedModels.length])}`
-									: "Paused. Continue for five more turns or download the discussion before leaving."}
+									: storageFailed
+										? "This tab couldn’t save the discussion. Download a copy before leaving."
+										: "Paused. Saved in this tab. Continue for five more turns."}
 							</p>
 							<div className="flex flex-wrap gap-2">
 								{isStreaming ? (

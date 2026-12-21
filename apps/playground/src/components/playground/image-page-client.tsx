@@ -50,6 +50,8 @@ import {
 	IMAGE_MODEL_COOKIE,
 	IMAGE_SERVICE_TIER_COOKIE,
 	setModelPreferenceCookie,
+	resolveStudioModels,
+	activeStudioModels,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 import { studioRate } from "@/lib/studio-rate";
@@ -109,22 +111,21 @@ export default function ImagePageClient({
 	// when each row was inserted into the gateway DB.
 	const imageGenModels = useMemo(
 		() =>
-			models
-				.filter((m) => m.output?.includes("image"))
-				.slice()
-				.sort((a, b) => {
-					const dateA = a.releasedAt
-						? new Date(a.releasedAt).getTime()
-						: a.createdAt
-							? new Date(a.createdAt).getTime()
-							: 0;
-					const dateB = b.releasedAt
-						? new Date(b.releasedAt).getTime()
-						: b.createdAt
-							? new Date(b.createdAt).getTime()
-							: 0;
-					return dateB - dateA;
-				}),
+			activeStudioModels(
+				models.filter((m) => m.output?.includes("image")),
+			).sort((a, b) => {
+				const dateA = a.releasedAt
+					? new Date(a.releasedAt).getTime()
+					: a.createdAt
+						? new Date(a.createdAt).getTime()
+						: 0;
+				const dateB = b.releasedAt
+					? new Date(b.releasedAt).getTime()
+					: b.createdAt
+						? new Date(b.createdAt).getTime()
+						: 0;
+				return dateB - dateA;
+			}),
 		[models],
 	);
 
@@ -135,25 +136,15 @@ export default function ImagePageClient({
 	const [availableModels] = useState<ComboboxModel[]>(mapped);
 
 	// State — initialize from URL params, then cookie, then default
-	const [selectedModels, setSelectedModels] = useState<string[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam) {
-			const models = modelParam.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const stored =
-			getModelPreferenceCookie(IMAGE_MODEL_COOKIE) ?? initialModelPreference;
-		if (stored) {
-			const models = stored.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const first = imageGenModels[0];
-		return first ? [first.id] : [];
-	});
+	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
+		resolveStudioModels(
+			[
+				searchParams.get("model"),
+				getModelPreferenceCookie(IMAGE_MODEL_COOKIE) ?? initialModelPreference,
+			],
+			imageGenModels,
+		),
+	);
 	const [comparisonMode, setComparisonMode] = useState(
 		() => searchParams.get("compare") === "1",
 	);
@@ -517,24 +508,31 @@ export default function ImagePageClient({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [imageIdFromUrl]);
 
-	const restoreSelection = useCallback((item: GalleryItem) => {
-		setComparisonMode(item.models.length > 1);
-		setSelectedModels(item.models.map((m) => m.modelId));
-		const primary = item.models[0];
-		if (!primary?.imageSize) {
-			return;
-		}
-		const config = getModelImageConfig(primary.modelId);
-		if (
-			(config.availableSizes as readonly string[]).includes(primary.imageSize)
-		) {
-			if (config.usesPixelDimensions) {
-				setAlibabaImageSize(primary.imageSize);
-			} else {
-				setImageSize(primary.imageSize);
+	const restoreSelection = useCallback(
+		(item: GalleryItem) => {
+			const selection = resolveStudioModels(
+				[item.models.map((m) => m.modelId).join(",")],
+				imageGenModels,
+			);
+			setComparisonMode(selection.length > 1);
+			setSelectedModels(selection);
+			const primary = item.models.find((m) => m.modelId === selection[0]);
+			if (!primary?.imageSize) {
+				return;
 			}
-		}
-	}, []);
+			const config = getModelImageConfig(primary.modelId);
+			if (
+				(config.availableSizes as readonly string[]).includes(primary.imageSize)
+			) {
+				if (config.usesPixelDimensions) {
+					setAlibabaImageSize(primary.imageSize);
+				} else {
+					setImageSize(primary.imageSize);
+				}
+			}
+		},
+		[imageGenModels],
+	);
 	const restoredItemsRef = useRef<Set<string>>(new Set());
 
 	// Restore compare mode and selected models when loading a history item on page load.
@@ -1005,21 +1003,13 @@ export default function ImagePageClient({
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
 	const billingOrganization = useLiveOrganization(selectedOrganization);
-	const isLowCredits = billingOrganization
-		? isChatPlanContext
-			? !!chatPlanStatus &&
-				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(billingOrganization.credits) < 1
-		: false;
-	// In the Chat plan context an out-of-credits state upsells the plans inline
-	// instead of a top-up banner.
-	const showPlanUpsell = isChatPlanContext && isLowCredits;
-	// With nothing left the plans replace the results, so a run would fail out
-	// of sight and take the prompt with it. A low balance can still pay.
+	const isLowCredits =
+		!!billingOrganization && Number(billingOrganization.credits) < 1;
 	const planExhausted =
 		isChatPlanContext &&
 		!!chatPlanStatus &&
 		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const showPlanUpsell = planExhausted && displayItems.length === 0;
 	const explainPlanRequired = () => {
 		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "images"));
 	};

@@ -35,6 +35,8 @@ import {
 	getModelPreferenceCookie,
 	setModelPreferenceCookie,
 	VIDEO_MODEL_COOKIE,
+	resolveStudioModels,
+	activeStudioModels,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 import {
@@ -156,18 +158,10 @@ export default function VideoPageClient({
 	const router = useRouter();
 	const searchParams = useSearchParams();
 
-	const videoGenModels = useMemo(() => {
-		const now = new Date();
-		return models.filter((m) => {
-			if (!m.output?.includes("video")) {
-				return false;
-			}
-			return m.mappings.some(
-				(mapping) =>
-					!mapping.deactivatedAt || new Date(mapping.deactivatedAt) > now,
-			);
-		});
-	}, [models]);
+	const videoGenModels = useMemo(
+		() => activeStudioModels(models.filter((m) => m.output?.includes("video"))),
+		[models],
+	);
 
 	const mapped = useMemo(
 		() => mapModels(videoGenModels, providers),
@@ -175,25 +169,15 @@ export default function VideoPageClient({
 	);
 	const availableModels = mapped;
 
-	const [selectedModels, setSelectedModels] = useState<string[]>(() => {
-		const modelParam = searchParams.get("model");
-		if (modelParam) {
-			const models = modelParam.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const stored =
-			getModelPreferenceCookie(VIDEO_MODEL_COOKIE) ?? initialModelPreference;
-		if (stored) {
-			const models = stored.split(",").filter(Boolean);
-			if (models.length > 0) {
-				return models;
-			}
-		}
-		const first = videoGenModels[0];
-		return first ? [first.id] : [];
-	});
+	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
+		resolveStudioModels(
+			[
+				searchParams.get("model"),
+				getModelPreferenceCookie(VIDEO_MODEL_COOKIE) ?? initialModelPreference,
+			],
+			videoGenModels,
+		),
+	);
 	const [comparisonMode, setComparisonMode] = useState(
 		() => searchParams.get("compare") === "1",
 	);
@@ -586,6 +570,17 @@ export default function VideoPageClient({
 		setSelectedItemId(videoIdFromUrl);
 	}, [videoIdFromUrl]);
 
+	const restoreSelection = useCallback(
+		(item: VideoGalleryItem) => {
+			const selection = resolveStudioModels(
+				[item.models.map((m) => m.modelId).join(",")],
+				videoGenModels,
+			);
+			setComparisonMode(selection.length > 1);
+			setSelectedModels(selection);
+		},
+		[videoGenModels],
+	);
 	const lastRestoredIdRef = useRef<string | null>(null);
 
 	// Restore compare mode and selected models when loading a history item on page load.
@@ -603,10 +598,8 @@ export default function VideoPageClient({
 			return;
 		}
 		lastRestoredIdRef.current = selectedItemId;
-		const isCompare = item.models.length > 1;
-		setComparisonMode(isCompare);
-		setSelectedModels(item.models.map((m) => m.modelId));
-	}, [selectedItemId, galleryItems, activeItems.length]);
+		restoreSelection(item);
+	}, [selectedItemId, galleryItems, activeItems.length, restoreSelection]);
 
 	useEffect(() => {
 		if (!canUseFrameInputs) {
@@ -1362,9 +1355,7 @@ export default function VideoPageClient({
 				const item = galleryItems.find((i) => i.id === itemId);
 				if (item) {
 					lastRestoredIdRef.current = itemId;
-					const isCompare = item.models.length > 1;
-					setComparisonMode(isCompare);
-					setSelectedModels(item.models.map((m) => m.modelId));
+					restoreSelection(item);
 				}
 				const params = new URLSearchParams(window.location.search);
 				params.set("id", itemId);
@@ -1376,7 +1367,7 @@ export default function VideoPageClient({
 				router.push(`${pathname}?${params.toString()}`, { scroll: false });
 			}
 		},
-		[activeItems, galleryItems, pathname, router],
+		[activeItems, galleryItems, pathname, router, restoreSelection],
 	);
 
 	const chatPlanCreditsRemaining =
@@ -1384,21 +1375,13 @@ export default function VideoPageClient({
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
 	const billingOrganization = useLiveOrganization(selectedOrganization);
-	const isLowCredits = billingOrganization
-		? isChatPlanContext
-			? !!chatPlanStatus &&
-				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(billingOrganization.credits) < 1
-		: false;
-	// In the Chat plan context an out-of-credits state upsells the plans inline
-	// instead of a top-up banner.
-	const showPlanUpsell = isChatPlanContext && isLowCredits;
-	// With nothing left the plans replace the results, so a run would fail out
-	// of sight and take the prompt with it. A low balance can still pay.
+	const isLowCredits =
+		!!billingOrganization && Number(billingOrganization.credits) < 1;
 	const planExhausted =
 		isChatPlanContext &&
 		!!chatPlanStatus &&
 		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const showPlanUpsell = planExhausted && displayItems.length === 0;
 	const explainPlanRequired = () => {
 		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "videos"));
 	};
