@@ -87,7 +87,13 @@ export function Comparison({
 	const history = snapshot.data?.find((item) => item.chat.id === panel?.id);
 	const draft = panel ? drafts[panel.id] : undefined;
 	const panelError = panel ? errors[panel.id] : undefined;
-	const conflict = panelError instanceof ApiError && panelError.status === 409;
+	const continuing = !!continuingId && panel?.id === panels[0]?.id;
+	const conflict =
+		panelError instanceof ApiError &&
+		panelError.status === 409 &&
+		(!continuing ||
+			!history ||
+			!matchesContinuation(history.messages, continuingId, draft?.replyToId));
 	const messages =
 		history?.messages.map((message) => toolMessages[message.id] ?? message) ??
 		[];
@@ -326,6 +332,25 @@ export function Comparison({
 			const reply = drafts[panelId];
 			if (!reply) {
 				return;
+			}
+			if (continuingId && panelId === panels[0]?.id) {
+				const current = (await snapshot.refetch({ throwOnError: true }))
+					.data?.[0];
+				if (
+					!current ||
+					current.chat.id !== panelId ||
+					!matchesContinuation(current.messages, continuingId, reply.replyToId)
+				) {
+					throw new ApiError(
+						"The conversation changed before the reply was saved.",
+						409,
+					);
+				}
+				if (!current.messages.at(-1)?.metadata?.toolContinuation) {
+					throw new Error(
+						"This response is not ready to continue. Try saving again after the connector finishes.",
+					);
+				}
 			}
 			await saveReply(
 				panelId,
@@ -681,5 +706,18 @@ export function Comparison({
 				)}
 			</View>
 		</KeyboardAvoidingView>
+	);
+}
+function matchesContinuation(
+	messages: ChatMessage[],
+	id: string | undefined,
+	prompt: string | undefined,
+) {
+	return (
+		!!id &&
+		!!prompt &&
+		messages.at(-1)?.id === id &&
+		[...messages].reverse().find((message) => message.role === "user")?.id ===
+			prompt
 	);
 }

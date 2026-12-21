@@ -494,3 +494,47 @@ test("a disappearing model and a failed refresh cannot strand or erase another d
 		confirm.mockRestore();
 	}
 });
+
+test("temporary connector contention allows a save-only retry against the original prompt", async () => {
+	const history = pendingHistory();
+	const assistant = history[0].messages[1];
+	assistant.metadata = { toolContinuation: true };
+	assistant.toolParts = [];
+	assistant.tools = "[]";
+	jest.mocked(loadComparison).mockResolvedValue(history);
+	jest.mocked(continueComparison).mockImplementation(async ({ onReply }) => {
+		onReply(
+			{
+				model: "first",
+				content: "One paid result",
+				sources: [],
+				reasoning: "",
+				replyToId: "user-first",
+			},
+			"assistant",
+		);
+		throw new ApiError("A connector is still finishing this reply.", 409);
+	});
+	const user = await show();
+	await user.press(screen.getByRole("button", { name: "Continue response" }));
+	const retry = await screen.findByRole("button", {
+		name: "Retry saving response",
+	});
+	assistant.metadata = { toolContinuation: false };
+	await user.press(retry);
+	expect(saveReply).not.toHaveBeenCalled();
+	assistant.metadata = { toolContinuation: true };
+	await user.press(
+		screen.getByRole("button", { name: "Retry saving response" }),
+	);
+	await waitFor(() =>
+		expect(saveReply).toHaveBeenCalledWith(
+			"first",
+			expect.objectContaining({ content: "One paid result" }),
+			"assistant",
+			"user-first",
+		),
+	);
+	expect(continueComparison).toHaveBeenCalledTimes(1);
+	expect(completeComparisonPanel).not.toHaveBeenCalled();
+});
