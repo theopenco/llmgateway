@@ -10647,8 +10647,17 @@ describe("prepareRequestBody - Anthropic thinking disabled", () => {
 		});
 	});
 
-	// These models 400 on `thinking: { type: "disabled" }` (verified live).
+	// These models 400 on `thinking: { type: "disabled" }`: the 5.6 rows per
+	// Anthropic's migration guides, the rest verified live.
 	test.each([
+		["anthropic", "claude-sonnet-5-6"],
+		["azure-anthropic", "claude-sonnet-5-6"],
+		["aws-bedrock", "claude-sonnet-5-6"],
+		["vertex-anthropic", "claude-sonnet-5-6"],
+		["anthropic", "claude-opus-5-6"],
+		["azure-anthropic", "claude-opus-5-6"],
+		["aws-bedrock", "claude-opus-5-6"],
+		["vertex-anthropic", "claude-opus-5-6"],
 		["anthropic", "claude-sonnet-5-5"],
 		["anthropic", "claude-fable-5"],
 		["anthropic", "claude-opus-5-5"],
