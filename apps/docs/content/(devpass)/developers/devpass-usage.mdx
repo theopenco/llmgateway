@@ -84,10 +84,10 @@ The `period*` fields describe the key's [recurring usage
 limit](/learn/api-keys#usage-limits); the limit fields are `null` when the key
 has none. A period starts with the first billed request after the previous one
 ended. When it ends, `periodUsage` returns `"0"` and `periodResetsAt` `null`
-until the next request starts a new one. Requests are rejected once
-`periodUsage` reaches `periodLimit`, until `periodResetsAt`. Usage is settled
-after each request and the key is cached, so the values can trail recent
-requests briefly.
+until the next request starts a new one. Billable requests are rejected once
+`periodUsage` reaches `periodLimit`, until `periodResetsAt`; zero-cost routes
+stay available. Usage is settled after each request and the key is cached, so
+the values can trail recent requests briefly.
 
 ## Daily window behavior
 
