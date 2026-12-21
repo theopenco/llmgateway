@@ -186,6 +186,7 @@ import {
 	lockOrganizationBlocks,
 	recordOrganizationBlock,
 	retainSessionAddresses,
+	writeBlockedState,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -10394,6 +10395,9 @@ const setOrganizationStatusRoute = createRoute({
 							.trim()
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH)
 							.optional(),
+						// Re-enable although another blocked organization keeps some
+						// members deactivated (as on the unblock route).
+						keepHeldMembers: z.boolean().optional(),
 					}),
 				},
 			},
@@ -10437,7 +10441,8 @@ const setOrganizationStatusRoute = createRoute({
 admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { status, category, internalComment } = c.req.valid("json");
+	const { status, category, internalComment, keepHeldMembers } =
+		c.req.valid("json");
 
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
@@ -10456,9 +10461,10 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 					orgId,
 					{ id: user!.id, email: user!.email },
 					internalComment,
+					{ keepHeldMembers },
 				);
 			} catch (error) {
-				// Deciding about held members needs the unblock action.
+				// Names the holders; resend with keepHeldMembers to proceed.
 				if (error instanceof MembersHeldError) {
 					throw new HTTPException(409, { message: error.message });
 				}
@@ -10478,8 +10484,8 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 
 	await db.transaction(async (tx) => {
 		await lockOrganizationBlocks(tx);
-		await tx
-			.select({ id: tables.organization.id })
+		const [current] = await tx
+			.select({ blockReason: tables.organization.blockReason })
 			.from(tables.organization)
 			.where(eq(tables.organization.id, orgId))
 			.for("update");
@@ -10493,9 +10499,14 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 			tx,
 			memberLinks.map((link) => link.userId),
 		);
+		// A child-safety suspension keeps its own status and reason.
+		await writeBlockedState(tx, [orgId], {
+			status,
+			blockReason: current?.blockReason ?? null,
+		});
 		await tx
 			.update(tables.organization)
-			.set({ status, ...getCancelledOrganizationPlanState() })
+			.set(getCancelledOrganizationPlanState())
 			.where(eq(tables.organization.id, orgId));
 		await recordOrganizationBlock(tx, {
 			organizationId: orgId,
@@ -10709,13 +10720,14 @@ async function blockSoleMemberOrganizations(
 				return undefined;
 			}
 			const reason = current.customerReason ?? blockReason;
+			// A child-safety suspension keeps its own status and reason.
+			await writeBlockedState(tx, [org.id], {
+				status: "deleted",
+				blockReason: reason,
+			});
 			await tx
 				.update(tables.organization)
-				.set({
-					status: "deleted",
-					blockReason: reason,
-					...getCancelledOrganizationPlanState(),
-				})
+				.set(getCancelledOrganizationPlanState())
 				.where(eq(tables.organization.id, org.id));
 			await recordOrganizationBlock(tx, {
 				organizationId: org.id,
@@ -10837,13 +10849,11 @@ async function blockOrganizationById(
 		// Members already deactivated by a block stay held by this one too.
 		const held = await membersHeldByBlocks(tx, memberUserIds);
 
+		// A child-safety suspension keeps its own status and reason.
+		await writeBlockedState(tx, [orgId], { status: "deleted", blockReason });
 		const [blocked] = await tx
 			.update(tables.organization)
-			.set({
-				status: "deleted",
-				blockReason,
-				...getCancelledOrganizationPlanState(),
-			})
+			.set(getCancelledOrganizationPlanState())
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 

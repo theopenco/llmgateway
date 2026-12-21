@@ -4,6 +4,7 @@ import {
 	formatBackfillAction,
 	parseBackfillEntries,
 	planBlockBackfill,
+	planSuspensionRecords,
 } from "./backfill-block-notes-lib.js";
 
 import type { BackfillOrganizationState } from "./backfill-block-notes-lib.js";
@@ -12,6 +13,8 @@ const blocked: BackfillOrganizationState = {
 	id: "org-blocked",
 	status: "deleted",
 	blockReason: "internal wording",
+	blocked: true,
+	childSafetySuspended: false,
 	hasOpenBlock: false,
 	blockedMemberIds: ["u1", "u2"],
 };
@@ -27,11 +30,50 @@ const state = new Map<string, BackfillOrganizationState>([
 			id: "org-review",
 			status: "inactive",
 			blockReason: "child_safety_review",
+			childSafetySuspended: true,
+		},
+	],
+	// Deleted by the customer: no reason, no block in its audit log.
+	[
+		"org-customer-deleted",
+		{
+			...blocked,
+			id: "org-customer-deleted",
+			blockReason: null,
+			blocked: false,
 		},
 	],
 ]);
 
 describe("planBlockBackfill", () => {
+	it("refuses an organization that was never blocked", () => {
+		const [action] = planBlockBackfill(
+			[
+				{
+					organizationId: "org-customer-deleted",
+					category: "other",
+					internalComment: "x",
+				},
+			],
+			state,
+		);
+		expect(action?.kind).toBe("not-blocked");
+	});
+
+	it("records pending suspensions without touching their state", () => {
+		const [action] = planSuspensionRecords([
+			{ organizationId: "org-review", caseId: "case-1" },
+		]);
+		expect(action).toMatchObject({
+			kind: "suspension",
+			organizationId: "org-review",
+			caseId: "case-1",
+		});
+		expect(formatBackfillAction(action!)).toBe(
+			"suspension   org org-review case case-1",
+		);
+	});
+
 	it("creates a record and swaps in the neutral reason", () => {
 		const [action] = planBlockBackfill(
 			[

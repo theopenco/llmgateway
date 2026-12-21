@@ -10,11 +10,13 @@
  *   [{ "organizationId": "...", "category": "content_policy",
  *      "internalComment": "...", "customerReason": "Content that violates our Terms of Use" }]
  *
- * Per entry: create | has-record (an open block record exists) | not-blocked |
- * child-safety (left to the review queue) | missing | invalid (bad field or
- * duplicate entry). Its deactivated members are recorded as deactivated by
- * the block (those blocks deactivated every member), so an unblock restores
- * the ones no other block holds.
+ * Per entry: create | has-record (an open block record exists) | not-blocked
+ * (active, or never blocked per its audit log) | child-safety (left to the
+ * review queue) | missing | invalid (bad field or duplicate entry). Its
+ * deactivated members are recorded as deactivated by the block (those blocks
+ * deactivated every member), so an unblock restores the ones no other block
+ * holds. Every pending child-safety suspension without a record also gets one
+ * (suspension), its state left to the review queue.
  *
  * Usage:
  *   DATABASE_URL=... pnpm --filter @llmgateway/scripts backfill-block-notes \
@@ -28,23 +30,35 @@ import { readFileSync } from "node:fs";
 
 import {
 	and,
+	childSafetySuspendedOrganizations,
 	db,
 	eq,
 	inArray,
 	invalidateOrganizationsCache,
+	isNotNull,
 	isNull,
+	legacyBlockEvidence,
 	lockOrganizationBlocks,
+	notExists,
+	or,
 	recordOrganizationBlock,
 	tables,
+	writeBlockReason,
 } from "@llmgateway/db";
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
 import {
 	formatBackfillAction,
 	parseBackfillEntries,
 	planBlockBackfill,
+	planSuspensionRecords,
 } from "./backfill-block-notes-lib.js";
 
-import type { BackfillOrganizationState } from "./backfill-block-notes-lib.js";
+import type {
+	BackfillAction,
+	BackfillOrganizationState,
+	PendingSuspension,
+} from "./backfill-block-notes-lib.js";
 
 type Executor = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -69,9 +83,14 @@ async function loadState(
 			id: tables.organization.id,
 			status: tables.organization.status,
 			blockReason: tables.organization.blockReason,
+			blocked: legacyBlockEvidence,
 		})
 		.from(tables.organization)
 		.where(inArray(tables.organization.id, organizationIds));
+	const suspended = await childSafetySuspendedOrganizations(
+		executor,
+		organizationIds,
+	);
 	const open = await executor
 		.select({ organizationId: tables.organizationBlock.organizationId })
 		.from(tables.organizationBlock)
@@ -98,6 +117,8 @@ async function loadState(
 				id: org.id,
 				status: org.status,
 				blockReason: org.blockReason,
+				blocked: Boolean(org.blocked),
+				childSafetySuspended: suspended.has(org.id),
 				hasOpenBlock: withOpenBlock.has(org.id),
 				// Blocks before block records deactivated every member.
 				blockedMemberIds: members
@@ -110,6 +131,47 @@ async function loadState(
 	);
 }
 
+/** Pending child-safety suspensions (by review case) without a record. */
+async function loadPendingSuspensions(
+	executor: Executor,
+): Promise<PendingSuspension[]> {
+	const c = tables.childSafetyReviewCase;
+	const b = tables.organizationBlock;
+	const rows = await executor
+		.select({ organizationId: c.organizationId, caseId: c.id })
+		.from(c)
+		.where(
+			and(
+				or(
+					eq(c.status, "suspended"),
+					and(eq(c.status, "open"), isNotNull(c.suspendedAt)),
+				),
+				notExists(
+					executor
+						.select({ id: b.id })
+						.from(b)
+						.where(
+							and(
+								eq(b.organizationId, c.organizationId),
+								eq(b.source, "child_safety_review"),
+								isNull(b.unblockedAt),
+							),
+						),
+				),
+			),
+		)
+		.orderBy(c.organizationId, c.id);
+	// One record per organization, naming its first pending case.
+	const seen = new Set<string>();
+	return rows.filter((row) => {
+		if (seen.has(row.organizationId)) {
+			return false;
+		}
+		seen.add(row.organizationId);
+		return true;
+	});
+}
+
 async function main() {
 	const input = flag("--input");
 	if (!input) {
@@ -119,12 +181,17 @@ async function main() {
 	const entries = parseBackfillEntries(readFileSync(input, "utf8"));
 	const organizationIds = [...new Set(entries.map((e) => e.organizationId))];
 
-	const report = (actions: ReturnType<typeof planBlockBackfill>) => {
+	const plan = async (executor: Executor) => [
+		...planBlockBackfill(entries, await loadState(executor, organizationIds)),
+		...planSuspensionRecords(await loadPendingSuspensions(executor)),
+	];
+	const report = (actions: BackfillAction[]) => {
 		for (const action of actions) {
 			console.log(formatBackfillAction(action));
 		}
 		const kinds = [
 			"create",
+			"suspension",
 			"has-record",
 			"not-blocked",
 			"child-safety",
@@ -138,13 +205,9 @@ async function main() {
 
 	if (!apply) {
 		// Read-only: the plan is computed in a transaction that writes nothing.
-		await db.transaction(
-			async (tx) =>
-				report(
-					planBlockBackfill(entries, await loadState(tx, organizationIds)),
-				),
-			{ accessMode: "read only" },
-		);
+		await db.transaction(async (tx) => report(await plan(tx)), {
+			accessMode: "read only",
+		});
 		console.log("Dry run: pass --apply to write.");
 		return;
 	}
@@ -160,10 +223,7 @@ async function main() {
 			.where(inArray(tables.organization.id, organizationIds))
 			.orderBy(tables.organization.id)
 			.for("update");
-		const actions = planBlockBackfill(
-			entries,
-			await loadState(tx, organizationIds),
-		);
+		const actions = await plan(tx);
 		report(actions);
 		// A member shared by two entries must end with one reason.
 		const memberReasons = new Map<string, string | null>();
@@ -182,6 +242,17 @@ async function main() {
 			}
 		}
 		for (const action of actions) {
+			if (action.kind === "suspension") {
+				// Its state stays the review queue's.
+				await recordOrganizationBlock(tx, {
+					organizationId: action.organizationId,
+					category: "child_safety",
+					internalComment: action.internalComment,
+					source: "child_safety_review",
+					customerReason: CHILD_SAFETY_REVIEW_BLOCK_REASON,
+				});
+				continue;
+			}
 			if (action.kind !== "create") {
 				continue;
 			}
@@ -194,10 +265,7 @@ async function main() {
 				deactivatedUserIds: action.deactivatedUserIds,
 			});
 			if (action.newReason) {
-				await tx
-					.update(tables.organization)
-					.set({ blockReason: action.newReason })
-					.where(eq(tables.organization.id, action.organizationId));
+				await writeBlockReason(tx, [action.organizationId], action.newReason);
 				if (action.deactivatedUserIds.length > 0) {
 					await tx
 						.update(tables.user)

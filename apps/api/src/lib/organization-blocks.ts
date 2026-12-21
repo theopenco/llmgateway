@@ -12,20 +12,20 @@ import {
 	db,
 	desc,
 	eq,
+	childSafetySuspendedOrganizations,
 	findBlockHolders,
 	findLegacyCascadeOrganizations,
 	inArray,
 	invalidateOrganizationsCache,
-	isNotNull,
 	isNull,
 	lockOrganizationBlocks,
 	lte,
 	notInArray,
-	or,
 	OrganizationBlockDetailsError,
 	tables,
+	writeBlockReason,
+	writeUnblockedState,
 } from "@llmgateway/db";
-import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
 import type { BlockHolder, OrganizationBlockDetails } from "@llmgateway/db";
 import type { AccountBlockReason } from "@llmgateway/shared/account-block";
@@ -176,46 +176,18 @@ function assertBlockedOrganization(
 
 /**
  * A child-safety suspension is lifted only through the review queue, which
- * audits the decision. Decided from its block record and review case, not
- * the reason text, which an admin block overwrites.
+ * audits the decision (childSafetySuspendedOrganizations). An organization
+ * lifted along with another goes back to the suspension state instead
+ * (writeUnblockedState).
  */
 async function assertNotUnderChildSafetyReview(
 	executor: Reader,
-	org: { id: string; blockReason: string | null },
+	organizationId: string,
 ): Promise<void> {
-	const b = tables.organizationBlock;
-	const c = tables.childSafetyReviewCase;
-	const [record, reviewCase] = await Promise.all([
-		executor
-			.select({ id: b.id })
-			.from(b)
-			.where(
-				and(
-					eq(b.organizationId, org.id),
-					eq(b.source, "child_safety_review"),
-					isNull(b.unblockedAt),
-				),
-			)
-			.limit(1),
-		executor
-			.select({ id: c.id })
-			.from(c)
-			.where(
-				and(
-					eq(c.organizationId, org.id),
-					or(
-						eq(c.status, "suspended"),
-						and(eq(c.status, "open"), isNotNull(c.suspendedAt)),
-					),
-				),
-			)
-			.limit(1),
+	const suspended = await childSafetySuspendedOrganizations(executor, [
+		organizationId,
 	]);
-	if (
-		record.length > 0 ||
-		reviewCase.length > 0 ||
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
+	if (suspended.size > 0) {
 		throw new HTTPException(409, {
 			message:
 				"Organization is suspended pending child-safety review; restore it from the review queue",
@@ -272,6 +244,8 @@ async function restoreMembers(
 
 export interface UnblockOutcome {
 	restoredOrganizationIds: string[];
+	/** Lifted along with it, but still suspended for child-safety review. */
+	stillSuspendedOrganizationIds: string[];
 	restoredUserIds: string[];
 	/** Kept deactivated because another blocked organization holds them. */
 	heldUserIds: string[];
@@ -299,7 +273,7 @@ export async function unblockOrganization(
 		columns: { id: true, name: true, status: true, blockReason: true },
 	});
 	assertBlockedOrganization(org);
-	await assertNotUnderChildSafetyReview(db, org);
+	await assertNotUnderChildSafetyReview(db, organizationId);
 	const comment = internalComment?.trim();
 	if (!comment) {
 		throw new HTTPException(400, {
@@ -310,6 +284,9 @@ export async function unblockOrganization(
 	const now = new Date();
 	let outcome: {
 		organizationIds: string[];
+		suspendedOrganizationIds: string[];
+		/** Every organization one of whose blocks this closes. */
+		closedOrganizationIds: string[];
 		restoredUserIds: string[];
 		heldUserIds: string[];
 		blockIds: string[];
@@ -329,10 +306,7 @@ export async function unblockOrganization(
 					.where(eq(tables.organization.id, organizationId))
 					.for("update");
 				assertBlockedOrganization(locked);
-				await assertNotUnderChildSafetyReview(tx, {
-					id: organizationId,
-					blockReason: locked.blockReason,
-				});
+				await assertNotUnderChildSafetyReview(tx, organizationId);
 
 				const { own, cascaded } = await loadOpenBlocks(tx, organizationId);
 				const closing = [...own, ...cascaded];
@@ -388,30 +362,25 @@ export async function unblockOrganization(
 					keepHeldMembers,
 				);
 
-				await tx
-					.update(tables.organization)
-					.set({ status: "active", blockReason: null })
-					.where(eq(tables.organization.id, organizationId));
-				// Organizations blocked with it, unless since deleted otherwise.
-				const organizations = restorableOrganizationIds.length
+				// Organizations blocked with it that are still blocked; a
+				// child-safety suspension among them stays suspended.
+				const stillBlockedCascades = restorableOrganizationIds.length
 					? await tx
-							.update(tables.organization)
-							.set({ status: "active", blockReason: null })
+							.select({ id: tables.organization.id })
+							.from(tables.organization)
 							.where(
 								and(
 									inArray(tables.organization.id, restorableOrganizationIds),
-									eq(tables.organization.status, "deleted"),
+									notInArray(tables.organization.status, ["active"]),
 								),
 							)
-							.returning({ id: tables.organization.id })
 					: [];
-				const legacyOrganizations = legacyCascadeIds.length
-					? await tx
-							.update(tables.organization)
-							.set({ status: "active", blockReason: null })
-							.where(inArray(tables.organization.id, legacyCascadeIds))
-							.returning({ id: tables.organization.id })
-					: [];
+				const lifted = [
+					organizationId,
+					...stillBlockedCascades.map((o) => o.id),
+					...legacyCascadeIds,
+				];
+				const suspended = await writeUnblockedState(tx, lifted);
 				if (closingIds.length) {
 					await tx
 						.update(b)
@@ -423,12 +392,10 @@ export async function unblockOrganization(
 						.where(inArray(b.id, closingIds));
 				}
 				return {
-					organizationIds: [
-						...new Set([
-							organizationId,
-							...organizations.map((o) => o.id),
-							...legacyOrganizations.map((o) => o.id),
-						]),
+					organizationIds: lifted.filter((id) => !suspended.includes(id)),
+					suspendedOrganizationIds: suspended,
+					closedOrganizationIds: [
+						...new Set([...lifted, ...cascadedOrganizationIds]),
 					],
 					...members,
 					blockIds: closingIds,
@@ -442,12 +409,17 @@ export async function unblockOrganization(
 		throw error;
 	}
 
-	await invalidateOrganizationsCache(outcome.organizationIds);
+	await invalidateOrganizationsCache([
+		...outcome.organizationIds,
+		...outcome.suspendedOrganizationIds,
+	]);
 
 	const stillDeactivated = await deactivatedMembers(db, [organizationId]);
 
-	// The customer audit log gets the fact, never the internal comment.
-	for (const id of outcome.organizationIds) {
+	// The customer audit log gets the fact, never the internal comment: one
+	// entry per organization whose block this lifts, also one another block
+	// still holds, so its log shows which block is in force.
+	for (const id of outcome.closedOrganizationIds) {
 		await logAuditEvent({
 			organizationId: id,
 			userId: actor.id,
@@ -483,6 +455,7 @@ export async function unblockOrganization(
 
 	return {
 		restoredOrganizationIds: outcome.organizationIds,
+		stillSuspendedOrganizationIds: outcome.suspendedOrganizationIds,
 		restoredUserIds: outcome.restoredUserIds,
 		heldUserIds: outcome.heldUserIds,
 		stillDeactivatedUserIds: stillDeactivated,
@@ -620,7 +593,7 @@ export async function updateOrganizationBlockReason(
 				.where(eq(tables.organization.id, organizationId))
 				.for("update");
 			assertBlockedOrganization(org);
-			await assertNotUnderChildSafetyReview(tx, org);
+			await assertNotUnderChildSafetyReview(tx, organizationId);
 
 			const { own, cascaded } = await loadOpenBlocks(tx, organizationId);
 			const closing = [...own, ...cascaded];
@@ -645,15 +618,7 @@ export async function updateOrganizationBlockReason(
 					...legacyCascadeIds,
 				]),
 			];
-			await tx
-				.update(tables.organization)
-				.set({ blockReason: reason })
-				.where(
-					and(
-						inArray(tables.organization.id, organizationIds),
-						notInArray(tables.organization.status, ["active"]),
-					),
-				);
+			await writeBlockReason(tx, organizationIds, reason);
 			if (closing.length) {
 				await tx
 					.update(tables.organizationBlock)

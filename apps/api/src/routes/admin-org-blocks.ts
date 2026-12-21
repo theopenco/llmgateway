@@ -321,6 +321,7 @@ const unblock = createRoute({
 					schema: z.object({
 						message: z.string(),
 						restoredOrganizationIds: z.array(z.string()),
+						stillSuspendedOrganizationIds: z.array(z.string()),
 						restoredUserIds: z.array(z.string()),
 						heldUserIds: z.array(z.string()),
 						stillDeactivatedUserIds: z.array(z.string()),
@@ -362,6 +363,10 @@ adminOrgBlocks.openapi(unblock, async (c) => {
 				message: `Organization unblocked; ${outcome.restoredUserIds.length} member(s) reactivated.${
 					held > 0
 						? ` ${held} member(s) stay deactivated: another blocked organization holds them.`
+						: ""
+				}${
+					outcome.stillSuspendedOrganizationIds.length > 0
+						? ` ${outcome.stillSuspendedOrganizationIds.length} organization(s) blocked with it stay suspended pending child-safety review.`
 						: ""
 				}`,
 				...outcome,

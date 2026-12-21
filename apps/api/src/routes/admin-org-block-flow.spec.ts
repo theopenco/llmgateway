@@ -7,6 +7,7 @@ import {
 	db,
 	decideChildSafetyReviewCase,
 	eq,
+	findChildSafetyRestriction,
 	openChildSafetyReviewCase,
 	recordOrganizationBlock,
 	tables,
@@ -623,7 +624,8 @@ describe("organization block and unblock flow", () => {
 		const refused = await unblock("cs-org");
 		expect(refused.status).toBe(409);
 		expect((await refused.json()).message).toContain("review queue");
-		expect((await org("cs-org"))?.status).toBe("deleted");
+		// The admin block keeps the suspension's state.
+		expect((await org("cs-org"))?.status).toBe("inactive");
 		const open = await db.query.organizationBlock.findMany({
 			where: {
 				organizationId: { eq: "cs-org" },
@@ -643,6 +645,275 @@ describe("organization block and unblock flow", () => {
 		expect((await unblock("cs-org")).status).toBe(200);
 		expect((await org("cs-org"))?.status).toBe("active");
 		expect((await user("cs-member"))?.status).toBe("active");
+	});
+
+	describe("a child-safety suspension is lifted only by the review queue", () => {
+		const SUSPENDED = {
+			status: "inactive",
+			blockReason: "child_safety_review",
+		};
+
+		/** Owner of S (suspended) and member of A; A also has another member. */
+		async function suspendedOwner(prefix: string, withRecord: boolean) {
+			const a = `${prefix}-a`;
+			const s = `${prefix}-s`;
+			const owner = `${prefix}-owner`;
+			await insertOrg(a);
+			await insertOrg(s);
+			await insertMember(owner, s);
+			await db
+				.insert(tables.userOrganization)
+				.values({ userId: owner, organizationId: a });
+			await insertMember(`${prefix}-other`, a);
+			const opened = await openChildSafetyReviewCase(
+				{
+					organizationId: s,
+					source: "content_filter",
+					trigger: "minors_and_csam",
+					requestId: `req-${prefix}`,
+					score: 0.99,
+				},
+				{ autoSuspend: true },
+			);
+			expect(opened.suspended).toBe(true);
+			if (!withRecord) {
+				// As suspended before block records existed.
+				await db
+					.delete(tables.organizationBlock)
+					.where(eq(tables.organizationBlock.organizationId, s));
+			}
+			return { a, s, owner, caseId: opened.caseId };
+		}
+
+		async function expectStillSuspended(s: string, owner: string) {
+			expect(await org(s)).toMatchObject(SUSPENDED);
+			expect(await findChildSafetyRestriction(owner)).toBe(s);
+		}
+
+		// Finding: a cascade unblock lifted a suspension without a record.
+		it("a cascade unblock leaves a suspension without a record suspended", async () => {
+			const { a, s, owner } = await suspendedOwner("cs-cascade-old", false);
+			expect((await block(a)).status).toBe(200);
+			const res = await unblock(a);
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				restoredOrganizationIds: [a],
+				stillSuspendedOrganizationIds: [s],
+			});
+			await expectStillSuspended(s, owner);
+		});
+
+		it("an unblock of a block made on main leaves its suspended cascade suspended", async () => {
+			const { a, s, owner } = await suspendedOwner("cs-cascade-main", false);
+			// Main's cascade overwrote the suspension state.
+			await legacyBlock(a, "Content that violates our Terms of Use");
+			await legacyBlock(s, "Content that violates our Terms of Use", {
+				blockedWithOrganizationId: a,
+			});
+			await db
+				.update(tables.user)
+				.set({ status: "deactivated" })
+				.where(eq(tables.user.id, owner));
+			expect((await unblock(a)).status).toBe(200);
+			await expectStillSuspended(s, owner);
+		});
+
+		// Finding: the cascade overwrote the state the owner restriction matches.
+		it("a cascade block keeps the owner restricted, and a dismissal ends consistent", async () => {
+			const { a, s, owner, caseId } = await suspendedOwner("cs-restrict", true);
+			expect((await block(a)).status).toBe(200);
+			await expectStillSuspended(s, owner);
+			expect((await unblock(a)).status).toBe(200);
+			await expectStillSuspended(s, owner);
+
+			const login = await signIn(owner);
+			expect(login.status).toBe(200);
+			const created = await app.request("/orgs", {
+				method: "POST",
+				headers: {
+					Cookie: login.headers.get("set-cookie")!,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ name: "Evasion attempt" }),
+			});
+			expect(created.status).not.toBe(200);
+
+			await decideChildSafetyReviewCase(
+				caseId,
+				"dismiss",
+				{ userId: "test-user-id", email: "admin@example.com" },
+				null,
+			);
+			expect(await org(s)).toMatchObject({
+				status: "active",
+				blockReason: null,
+			});
+			expect(await findChildSafetyRestriction(owner)).toBeNull();
+		});
+
+		it("a dismissal under an admin block leaves the organization blocked by it", async () => {
+			const { s, caseId } = await suspendedOwner("cs-under-block", true);
+			expect((await block(s)).status).toBe(200);
+			await decideChildSafetyReviewCase(
+				caseId,
+				"dismiss",
+				{ userId: "test-user-id", email: "admin@example.com" },
+				null,
+			);
+			expect(await org(s)).toMatchObject({
+				status: "deleted",
+				blockReason: "Content that violates our Terms of Use",
+			});
+			expect((await unblock(s)).status).toBe(200);
+			expect((await org(s))?.status).toBe("active");
+		});
+
+		const paths: [
+			string,
+			(ids: { a: string; s: string }) => Promise<number>,
+		][] = [
+			["unblock", async ({ s }) => (await unblock(s, true)).status],
+			[
+				"cascade unblock",
+				async ({ a }) => {
+					await block(a);
+					return (await unblock(a, true)).status;
+				},
+			],
+			[
+				"reason change",
+				async ({ s }) =>
+					(
+						await adminRequest(`/organizations/${s}/block-reason`, "PATCH", {
+							reason: "Multiple accounts created to bypass limits",
+						})
+					).status,
+			],
+			[
+				"re-enable",
+				async ({ s }) =>
+					(
+						await adminRequest(`/organizations/${s}/status`, "PATCH", {
+							status: "active",
+							internalComment: "Re-enable",
+							keepHeldMembers: true,
+						})
+					).status,
+			],
+			[
+				"restore-members",
+				async ({ s }) =>
+					(
+						await adminRequest(`/organizations/${s}/restore-members`, "POST", {
+							internalComment: "Restore",
+						})
+					).status,
+			],
+			[
+				"block on top, then unblock",
+				async ({ s }) => {
+					await block(s);
+					return (await unblock(s, true)).status;
+				},
+			],
+			[
+				"disable",
+				async ({ s }) =>
+					(
+						await adminRequest(`/organizations/${s}/status`, "PATCH", {
+							status: "deleted",
+							category: "other",
+							internalComment: "Disable",
+						})
+					).status,
+			],
+		];
+
+		describe.each([
+			["with a block record", true],
+			["without a block record", false],
+		] as const)("%s", (_, withRecord) => {
+			it.each(paths)("%s keeps the suspension", async (name, run) => {
+				const prefix = `cs-${withRecord ? "r" : "n"}-${name.replace(/[^a-z]+/g, "-")}`;
+				const ids = await suspendedOwner(prefix, withRecord);
+				const status = await run(ids);
+				// The suspended organization itself is refused; others succeed.
+				if (name === "cascade unblock" || name === "disable") {
+					expect(status).toBe(200);
+				} else {
+					expect(status).toBe(409);
+				}
+				await expectStillSuspended(ids.s, ids.owner);
+				const [reviewCase] = await db.query.childSafetyReviewCase.findMany({
+					where: { id: { eq: ids.caseId } },
+				});
+				expect(reviewCase?.status).toBe("open");
+			});
+		});
+	});
+
+	// Finding: restore-members released a member another block holds.
+	it("restore-members keeps a member an unlisting block of another organization holds", async () => {
+		await insertOrg("rm-reenabled");
+		await insertOrg("rm-other");
+		await insertMember("rm-member", "rm-reenabled", {
+			status: "deactivated",
+			blockReason: "internal free text",
+		});
+		await legacyBlock("rm-reenabled", "internal free text");
+		await db
+			.update(tables.organization)
+			.set({ status: "active", blockReason: null })
+			.where(eq(tables.organization.id, "rm-reenabled"));
+		await db
+			.insert(tables.userOrganization)
+			.values({ userId: "rm-member", organizationId: "rm-other" });
+		await insertMember("rm-other-member", "rm-other");
+		// Keeps rm-reenabled out of rm-other's cascade.
+		await insertMember("rm-reenabled-active", "rm-reenabled");
+		// Blocked here; its record does not list the already deactivated member.
+		expect((await block("rm-other")).status).toBe(200);
+		const [record] = await db.query.organizationBlock.findMany({
+			where: { organizationId: { eq: "rm-other" } },
+		});
+		expect(record?.deactivatedUserIds).not.toContain("rm-member");
+
+		const res = await adminRequest(
+			"/organizations/rm-reenabled/restore-members",
+			"POST",
+			{ internalComment: "Repair" },
+		);
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("(rm-other)");
+		expect((await user("rm-member"))?.status).toBe("deactivated");
+		expect((await signIn("rm-member")).status).toBe(403);
+	});
+
+	it("keeps a member held by an old block that main then disabled", async () => {
+		await insertOrg("disabled-after");
+		await insertOrg("disabled-other");
+		await insertMember("disabled-member", "disabled-after", {
+			status: "deactivated",
+			blockReason: "old free text",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "disabled-member",
+			organizationId: "disabled-other",
+		});
+		await legacyBlock("disabled-after", "old free text");
+		await legacyBlock("disabled-other", "old free text");
+		// Main's Disable on the already blocked organization.
+		await db.insert(tables.auditLog).values({
+			organizationId: "disabled-after",
+			userId: "test-user-id",
+			action: "organization.delete",
+			resourceType: "organization",
+			resourceId: "disabled-after",
+			metadata: { newStatus: "deleted", source: "admin" },
+		});
+		const res = await unblock("disabled-other");
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain("(disabled-after)");
 	});
 
 	it("changes the visible reason without unblocking", async () => {

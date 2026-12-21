@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
-import { SIGN_IN_RECORD_TIMEOUT_MS } from "@/lib/sign-in-record.js";
+import {
+	MAX_PENDING_SIGN_IN_RECORDS,
+	recordSignIn,
+	SIGN_IN_RECORD_TIMEOUT_MS,
+} from "@/lib/sign-in-record.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import type * as DbModule from "@llmgateway/db";
@@ -47,5 +51,17 @@ describe("sign-in record write", () => {
 		});
 		expect(res.status).toBe(200);
 		expect(Date.now() - started).toBeLessThan(SIGN_IN_RECORD_TIMEOUT_MS + 3000);
+	}, 15_000);
+
+	it("skips the write once too many are in flight", async () => {
+		write.hang = true;
+		const input = { userId: "x", ipAddress: "203.0.113.78", userAgent: null };
+		const waiting = Array.from({ length: MAX_PENDING_SIGN_IN_RECORDS }, () =>
+			recordSignIn(input),
+		);
+		const started = Date.now();
+		await recordSignIn(input);
+		expect(Date.now() - started).toBeLessThan(SIGN_IN_RECORD_TIMEOUT_MS / 2);
+		await Promise.all(waiting);
 	}, 15_000);
 });

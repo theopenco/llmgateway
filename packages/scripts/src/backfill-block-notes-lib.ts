@@ -8,7 +8,6 @@ import {
 	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
 } from "@llmgateway/db";
 import { ACCOUNT_BLOCK_REASONS } from "@llmgateway/shared/account-block";
-import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
 import type { OrganizationBlockCategory } from "@llmgateway/db";
 import type { AccountBlockReason } from "@llmgateway/shared/account-block";
@@ -25,9 +24,19 @@ export interface BackfillOrganizationState {
 	id: string;
 	status: string | null;
 	blockReason: string | null;
+	/** Its audit log shows a block nothing lifted (legacyBlockEvidence). */
+	blocked: boolean;
+	/** Under a child-safety suspension (childSafetySuspendedOrganizations). */
+	childSafetySuspended: boolean;
 	hasOpenBlock: boolean;
-	/** Members deactivated with the organization's reason. */
+	/** Its deactivated members; blocks before records deactivated every one. */
 	blockedMemberIds: string[];
+}
+
+/** A pending child-safety suspension without a block record. */
+export interface PendingSuspension {
+	organizationId: string;
+	caseId: string;
 }
 
 export type BackfillAction =
@@ -39,6 +48,13 @@ export type BackfillAction =
 			deactivatedUserIds: string[];
 			previousReason: string | null;
 			newReason: AccountBlockReason | null;
+	  }
+	| {
+			/** A record for a pending child-safety suspension; state untouched. */
+			kind: "suspension";
+			organizationId: string;
+			caseId: string;
+			internalComment: string;
 	  }
 	| {
 			kind:
@@ -106,12 +122,13 @@ export function planBlockBackfill(
 		if (!org) {
 			return { kind: "missing", organizationId };
 		}
-		if ((org.status ?? "active") === "active") {
-			return { kind: "not-blocked", organizationId };
-		}
-		// Lifted only through the review queue; its state stays untouched.
-		if (org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON) {
+		// Recorded by planSuspensionRecords; lifted only through the review queue.
+		if (org.childSafetySuspended) {
 			return { kind: "child-safety", organizationId };
+		}
+		// Never blocked, e.g. deleted by the customer: nothing to record.
+		if ((org.status ?? "active") === "active" || !org.blocked) {
+			return { kind: "not-blocked", organizationId };
 		}
 		if (org.hasOpenBlock) {
 			return { kind: "has-record", organizationId };
@@ -134,11 +151,29 @@ export function planBlockBackfill(
 }
 
 /**
+ * A record for every pending child-safety suspension that has none, so each
+ * suspension is held by its record as well as by its review case.
+ */
+export function planSuspensionRecords(
+	pending: PendingSuspension[],
+): BackfillAction[] {
+	return pending.map((suspension) => ({
+		kind: "suspension",
+		organizationId: suspension.organizationId,
+		caseId: suspension.caseId,
+		internalComment: `Suspension pending in child-safety review case ${suspension.caseId}, recorded by the block notes backfill.`,
+	}));
+}
+
+/**
  * One line per entry. Never prints the internal comment, only its length, so
  * the output can be pasted into a PR or a channel.
  */
 export function formatBackfillAction(action: BackfillAction): string {
 	const head = `${action.kind.padEnd(12)} org ${action.organizationId}`;
+	if (action.kind === "suspension") {
+		return `${head} case ${action.caseId}`;
+	}
 	if (action.kind !== "create") {
 		return action.detail ? `${head} (${action.detail})` : head;
 	}

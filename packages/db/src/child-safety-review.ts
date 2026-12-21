@@ -1,9 +1,11 @@
 import {
 	and,
+	desc,
 	eq,
 	gt,
 	gte,
 	inArray,
+	isNull,
 	lt,
 	ne,
 	notInArray,
@@ -24,9 +26,11 @@ import {
 	recordOrganizationBlock,
 } from "./organization-block.js";
 import {
+	auditLog,
 	childSafetyReviewCase,
 	childSafetyReviewHit,
 	organization,
+	organizationBlock,
 	platformAuditLog,
 	project,
 	projectHourlyStats,
@@ -293,9 +297,9 @@ async function wasRecentlyCleared(
 }
 
 /**
- * Lift a child-safety suspension; never touches another kind of block. Its
- * block record closes even when an admin block since holds the organization,
- * which then stays blocked until that block is lifted.
+ * Lift a child-safety suspension; never another kind of block. Its record
+ * closes; an admin block placed over it keeps the organization blocked, with
+ * that block's reason, until the block is lifted.
  */
 async function restoreOrganization(
 	executor: Executor,
@@ -307,18 +311,70 @@ async function restoreOrganization(
 		source: "child_safety_review",
 		...unblock,
 	});
-	const rows = await executor
-		.update(organization)
-		.set({ status: "active", blockReason: null })
+	const [current] = await executor
+		.select({
+			status: organization.status,
+			blockReason: organization.blockReason,
+		})
+		.from(organization)
+		.where(eq(organization.id, organizationId));
+	// Any other state (e.g. deleted by the customer) is not the suspension's.
+	if (
+		current?.status !== "inactive" ||
+		current.blockReason !== CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		return false;
+	}
+	// Another block holds it: an open record, or an admin block from before
+	// block records that nothing lifted since.
+	const [open] = await executor
+		.select({ customerReason: organizationBlock.customerReason })
+		.from(organizationBlock)
 		.where(
 			and(
-				eq(organization.id, organizationId),
-				eq(organization.status, "inactive"),
-				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+				eq(organizationBlock.organizationId, organizationId),
+				isNull(organizationBlock.unblockedAt),
 			),
 		)
-		.returning({ id: organization.id });
-	return rows.length > 0;
+		.orderBy(desc(organizationBlock.createdAt))
+		.limit(1);
+	const [lastStatusEntry] = open
+		? []
+		: await executor
+				.select({
+					action: auditLog.action,
+					blockReason: sql<
+						string | null
+					>`${auditLog.metadata} ->> 'blockReason'`,
+				})
+				.from(auditLog)
+				.where(
+					and(
+						eq(auditLog.organizationId, organizationId),
+						or(
+							inArray(auditLog.action, [
+								"organization.block",
+								"organization.unblock",
+							]),
+							and(
+								eq(auditLog.action, "organization.update"),
+								sql`${auditLog.metadata} ->> 'newStatus' = 'active'`,
+							),
+						),
+					),
+				)
+				.orderBy(desc(auditLog.createdAt))
+				.limit(1);
+	const next = open
+		? { status: "deleted" as const, blockReason: open.customerReason }
+		: lastStatusEntry?.action === "organization.block"
+			? { status: "deleted" as const, blockReason: lastStatusEntry.blockReason }
+			: { status: "active" as const, blockReason: null };
+	await executor
+		.update(organization)
+		.set(next)
+		.where(eq(organization.id, organizationId));
+	return true;
 }
 
 function startOfHour(date: Date): Date {
@@ -775,8 +831,24 @@ export async function findChildSafetyRestriction(
 			and(
 				eq(userOrganization.userId, userId),
 				inArray(userOrganization.role, ["owner", "admin"]),
-				eq(organization.status, "inactive"),
-				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+				or(
+					and(
+						eq(organization.status, "inactive"),
+						eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+					),
+					// Also when an older admin block overwrote the suspension state.
+					sql`exists (
+						select 1 from ${childSafetyReviewCase}
+						where ${childSafetyReviewCase.organizationId} = ${organization.id}
+							and (
+								${childSafetyReviewCase.status} = 'suspended'
+								or (
+									${childSafetyReviewCase.status} = 'open'
+									and ${childSafetyReviewCase.suspendedAt} is not null
+								)
+							)
+					)`,
+				),
 			),
 		)
 		.limit(1);
