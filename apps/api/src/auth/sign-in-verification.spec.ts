@@ -70,6 +70,9 @@ async function createUser(
 		providerId: "credential",
 		userId: id,
 		password: await hashPassword(password),
+		// Set here, not by the database clock, which may run ahead of ours.
+		createdAt,
+		updatedAt: createdAt,
 	});
 	return { id, email };
 }

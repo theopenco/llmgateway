@@ -70,6 +70,9 @@ async function createUser(label: string): Promise<string> {
 		providerId: "credential",
 		userId: id,
 		password: await hashPassword(password),
+		// Set here, not by the database clock, which may run ahead of ours.
+		createdAt,
+		updatedAt: createdAt,
 	});
 	createdUsers.push(id);
 	return email;
@@ -138,10 +141,12 @@ beforeEach(async () => {
 	vi.stubEnv("SIGN_IN_ACCOUNT_LIMIT", "enforce");
 	vi.stubEnv("SIGN_IN_BRAKE", "auto");
 	vi.stubEnv("SIGN_IN_CHALLENGE_DIFFICULTY", "8");
-	// The daily per-address cap outlives one run, and the specs reuse addresses.
+	// Per-address caps outlive one run (the daily sign-in cap, the sign-up
+	// limits), and the specs reuse addresses.
 	const keys = [
 		...(await redisClient.keys("auth:sign-in:*")),
 		...(await redisClient.keys("sign_in_daily:*")),
+		...(await redisClient.keys("signup_*")),
 	];
 	if (keys.length > 0) {
 		await redisClient.del(...keys);
