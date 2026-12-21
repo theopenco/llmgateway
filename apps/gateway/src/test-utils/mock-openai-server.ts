@@ -2490,6 +2490,18 @@ mockOpenAIServer.post("/v1/rerank", async (c) => {
 		? body.documents
 		: [];
 	const combinedInput = [body.query, ...documents].join(" ");
+	// Prime Intellect ids carry an org prefix; it reports usage.total_tokens.
+	if (typeof body.model === "string" && body.model.startsWith("qwen/")) {
+		return c.json({
+			id: "mock-prime-rerank",
+			model: body.model,
+			results: documents.map((text, index) => {
+				const penalty = index * 0.1;
+				return { index, relevance_score: 1 - penalty, document: { text } };
+			}),
+			usage: { total_tokens: combinedInput.length },
+		});
+	}
 	return c.json({
 		id: "mock-cohere-rerank",
 		results: documents.map((text, index) => {
