@@ -7,6 +7,7 @@ import {
 	ScrollView,
 	Text,
 	View,
+	Alert,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -18,6 +19,7 @@ import {
 	loadComparison,
 } from "@/api/comparison";
 import { continueComparison } from "@/api/comparison-tools";
+import { ApiError } from "@/api/errors";
 import { saveReply } from "@/api/reply";
 import { pendingTool, ToolClaimRejectedError } from "@/api/tool-parts";
 import { ChatSettings } from "@/components/ChatSettings";
@@ -41,7 +43,9 @@ export function Comparison({
 	organizationId,
 	projectId,
 	onOpenChat,
+	onDraftChange,
 }: {
+	onDraftChange?: (pending: boolean) => void;
 	chatId?: string;
 	organizationId: string;
 	projectId: string;
@@ -57,7 +61,7 @@ export function Comparison({
 	const [prompt, setPrompt] = useState("");
 	const [attachments, setAttachments] = useState<Attachment[]>([]);
 	const [drafts, setDrafts] = useState<Record<string, Reply>>({});
-	const [errors, setErrors] = useState<Record<string, string>>({});
+	const [errors, setErrors] = useState<Record<string, Error>>({});
 	const [unsaved, setUnsaved] = useState<string[]>([]);
 	const [toolMessages, setToolMessages] = useState<Record<string, ChatMessage>>(
 		{},
@@ -79,9 +83,11 @@ export function Comparison({
 			model: item.chat.model,
 		})) ??
 		[];
-	const panel = panels[active];
+	const panel = panels[active] ?? panels[0];
 	const history = snapshot.data?.find((item) => item.chat.id === panel?.id);
 	const draft = panel ? drafts[panel.id] : undefined;
+	const panelError = panel ? errors[panel.id] : undefined;
+	const conflict = panelError instanceof ApiError && panelError.status === 409;
 	const messages =
 		history?.messages.map((message) => toolMessages[message.id] ?? message) ??
 		[];
@@ -149,7 +155,7 @@ export function Comparison({
 				: current;
 			const responses: Record<string, Reply> = {};
 			const persisted = new Set<string>();
-			const failures: Record<string, string> = {};
+			const failures: Record<string, Error> = {};
 			setErrors((value) =>
 				retry
 					? Object.fromEntries(
@@ -188,8 +194,8 @@ export function Comparison({
 				if (result.status === "rejected") {
 					failures[targets[index].id] =
 						result.reason instanceof Error
-							? result.reason.message
-							: "This model could not respond.";
+							? result.reason
+							: new Error("This model could not respond.");
 				}
 			});
 			setErrors((value) => (retry ? { ...value, ...failures } : failures));
@@ -197,9 +203,14 @@ export function Comparison({
 				(key) => !persisted.has(key),
 			);
 			setUnsaved(pendingSaves);
+			if (pendingSaves.length) {
+				setCreated(current);
+			}
 			await refresh(current[0]?.id);
 			setToolMessages({});
-			setCreated(undefined);
+			if (!pendingSaves.length) {
+				setCreated(undefined);
+			}
 			setDrafts(
 				Object.fromEntries(pendingSaves.map((key) => [key, responses[key]])),
 			);
@@ -240,6 +251,9 @@ export function Comparison({
 					},
 				});
 			} catch (error) {
+				if (pendingReply && error instanceof Error) {
+					setErrors((current) => ({ ...current, [rootId]: error }));
+				}
 				if (error instanceof ToolClaimRejectedError && answer?.messageId) {
 					setToolMessages((current) =>
 						Object.fromEntries(
@@ -286,33 +300,61 @@ export function Comparison({
 			setCreated(undefined);
 		},
 	});
+	const clearDraft = (panelId: string) => {
+		if (unsaved.length === 1) {
+			setCreated(undefined);
+		}
+		if (panelId === panels[0]?.id) {
+			setToolMessages({});
+			setContinuingId(undefined);
+			toolAction.reset();
+		}
+		setUnsaved((items) => items.filter((key) => key !== panelId));
+		setDrafts((items) =>
+			Object.fromEntries(
+				Object.entries(items).filter(([key]) => key !== panelId),
+			),
+		);
+		setErrors((items) =>
+			Object.fromEntries(
+				Object.entries(items).filter(([key]) => key !== panelId),
+			),
+		);
+	};
 	const save = useMutation({
-		mutationFn: async () => {
-			if (!panel || !draft) {
+		mutationFn: async (panelId: string) => {
+			const reply = drafts[panelId];
+			if (!reply) {
 				return;
 			}
 			await saveReply(
-				panel.id,
-				draft,
-				draft.replyId ?? (primarySelected ? continuingId : undefined),
-				draft.replyToId,
+				panelId,
+				reply,
+				reply.replyId ?? (panelId === panels[0]?.id ? continuingId : undefined),
+				reply.replyToId,
 			);
+			clearDraft(panelId);
 			await refresh();
-			setToolMessages({});
-			setContinuingId(undefined);
-			setUnsaved((items) => items.filter((key) => key !== panel.id));
-			setDrafts((items) =>
-				Object.fromEntries(
-					Object.entries(items).filter(([key]) => key !== panel.id),
-				),
-			);
-			setErrors((items) =>
-				Object.fromEntries(
-					Object.entries(items).filter(([key]) => key !== panel.id),
-				),
-			);
 		},
+		onError: (error, panelId) =>
+			setErrors((current) => ({ ...current, [panelId]: error })),
 	});
+	const discard = (panelId: string) =>
+		Alert.alert(
+			"Discard this response?",
+			"Only this unsaved response will be removed. Saved messages will stay in history.",
+			[
+				{ text: "Cancel", style: "cancel" },
+				{
+					text: "Discard",
+					style: "destructive",
+					onPress: () => {
+						clearDraft(panelId);
+						void refresh();
+					},
+				},
+			],
+		);
 	const exitComparison = useMutation({
 		mutationFn: async () => {
 			const root = panels[0]?.id;
@@ -342,6 +384,10 @@ export function Comparison({
 		save.isPending ||
 		changeModel.isPending ||
 		toolAction.isPending;
+	const hasDraft = send.isPending || toolAction.isPending || unsaved.length > 0;
+	useEffect(() => {
+		onDraftChange?.(hasDraft);
+	}, [hasDraft, onDraftChange]);
 	const archived = snapshot.data?.[0]?.chat.status === "archived";
 	return (
 		<KeyboardAvoidingView
@@ -360,7 +406,7 @@ export function Comparison({
 								<Button
 									key={item.id}
 									title={`Model ${index + 1}`}
-									secondary={index !== active}
+									secondary={item.id !== panel?.id}
 									onPress={() => setActive(index)}
 								/>
 							))}
@@ -475,15 +521,25 @@ export function Comparison({
 						snapshot.error ??
 						attach.error ??
 						changeModel.error ??
-						save.error ??
 						preferences.error ??
-						(panel && errors[panel.id] ? new Error(errors[panel.id]) : null)
+						panelError
 					}
 				/>
-				{Object.keys(errors).length > 0 && (
+				{unsaved.length > 0 ? (
 					<Text style={styles.muted}>
-						Some models need attention. Select a model to review its result.
+						{panels
+							.flatMap((item, index) =>
+								unsaved.includes(item.id) ? ["Model " + (index + 1)] : [],
+							)
+							.join(", ")}
+						: unsaved response. Select the model to review it.
 					</Text>
+				) : (
+					Object.keys(errors).length > 0 && (
+						<Text style={styles.muted}>
+							Some models need attention. Select a model to review its result.
+						</Text>
+					)
 				)}
 				{archived && (
 					<Text style={styles.muted}>
@@ -569,11 +625,22 @@ export function Comparison({
 								onPress={() => attach.mutate()}
 							/>
 							{panel && unsaved.includes(panel.id) ? (
-								<Button
-									title="Retry saving response"
-									busy={save.isPending}
-									onPress={() => save.mutate()}
-								/>
+								<>
+									{!conflict && (
+										<Button
+											title="Retry saving response"
+											busy={save.isPending}
+											disabled={busy}
+											onPress={() => save.mutate(panel.id)}
+										/>
+									)}
+									<Button
+										secondary
+										title="Discard response"
+										disabled={busy}
+										onPress={() => discard(panel.id)}
+									/>
+								</>
 							) : (
 								panel && (
 									<Button
