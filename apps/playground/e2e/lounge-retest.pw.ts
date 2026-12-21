@@ -1080,3 +1080,591 @@ test("audio save recovery survives reset and reload without generating twice", a
 	expect(saves[0]).toBeTruthy();
 	expect(new Set(saves).size).toBe(1);
 });
+
+test("Seedream sends the 1K resolution shown in the estimate", async ({
+	page,
+}) => {
+	await page.goto("/image?orgId=" + org + "&model=seedream-5-0-pro");
+	const size = page.getByRole("combobox", { name: "Resolution" });
+	for (const value of ["2K", "1K"]) {
+		await size.click();
+		await page.getByRole("option", { name: value, exact: true }).click();
+	}
+	await expect(page.getByText(/\$0\.045/).first()).toBeVisible();
+	const sent: string[] = [];
+	await page.route("**/api/image", (route) => {
+		sent.push(route.request().postDataJSON().image_config.image_size);
+		return route.fulfill({ status: 503, json: { error: "No charge" } });
+	});
+	const input = page.locator("textarea").first();
+	await input.fill("A red kite");
+	await input.press("Enter");
+	await expect.poll(() => sent.length).toBe(1);
+	expect(sent).toEqual(["1K"]);
+});
+test("reset preserves late image results without taking over a newer run", async ({
+	page,
+}) => {
+	const first = "An earlier image " + Date.now();
+	const second = "A newer image " + Date.now();
+	const held = Promise.withResolvers<null>();
+	let calls = 0;
+	await page.route("**/api/image", async (route) => {
+		calls++;
+		if (route.request().postDataJSON().prompt === first) {
+			await held.promise;
+		}
+		await route.fulfill({
+			json: {
+				images: [
+					{
+						mediaType: "image/png",
+						base64:
+							"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+					},
+				],
+			},
+		});
+	});
+	await page.goto("/image?orgId=" + org + "&model=gpt-image-2");
+	const input = page.locator("textarea").first();
+	await input.fill(first);
+	await input.press("Enter");
+	await expect.poll(() => calls).toBe(1);
+	await page
+		.getByRole("button", { name: /New Generation/ })
+		.first()
+		.click();
+	await input.fill(second);
+	await input.press("Enter");
+	await expect(page).toHaveURL(/[?&]id=/);
+	const selected = page.url();
+	held.resolve(null);
+	await expect
+		.poll(async () => {
+			const res = await page.request.get(
+				api + "/playground/image-history?organizationId=" + org,
+			);
+			const rows: { prompt: string; models: { imageCount: number }[] }[] = (
+				await res.json()
+			).items;
+			return rows
+				.filter((row) => [first, second].includes(row.prompt))
+				.map((row) => row.models[0].imageCount);
+		})
+		.toEqual([1, 1]);
+	await expect(page.getByRole("button", { name: first }).first()).toBeVisible();
+	await expect(page).toHaveURL(selected);
+	expect(calls).toBe(2);
+});
+test("a delivered audio slot survives reload while its peer is pending", async ({
+	page,
+}) => {
+	const text = "Partial comparison " + Date.now();
+	let calls = 0;
+	const held = Promise.withResolvers<null>();
+	await page.route("**/api/audio", async (route) => {
+		calls++;
+		if (calls === 1) {
+			await held.promise;
+			await route.abort();
+			return;
+		}
+		await route.fulfill({
+			json: {
+				audio: { mediaType: "audio/mpeg", base64: "YWJj" },
+				cost: 0.000123,
+			},
+		});
+	});
+	await page.goto(
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1",
+	);
+	const input = page.getByRole("textbox", { name: "Speech text" });
+	await input.fill(text);
+	await input.press("Enter");
+	await expect(page.getByText("Clip cost: $0.000123").first()).toBeVisible();
+	await page.reload();
+	held.resolve(null);
+	const pending = page.getByRole("region", { name: "Unsaved audio" });
+	await expect(pending.getByText(text)).toBeVisible();
+	await expect(pending.locator("audio")).toHaveCount(1);
+	await pending.getByRole("button", { name: "Retry saving audio" }).click();
+	await expect(pending).toHaveCount(0);
+	const res = await page.request.get(
+		api + "/playground/audio-history?organizationId=" + org,
+	);
+	const rows = (await res.json()).items.filter(
+		(row: { prompt: string }) => row.prompt === text,
+	);
+	expect(rows).toHaveLength(1);
+	expect(rows[0].models.filter((m: { audio: unknown }) => m.audio)).toEqual([
+		expect.objectContaining({
+			audio: { mediaType: "audio/mpeg", base64: "YWJj" },
+			cost: 0.000123,
+		}),
+	]);
+	expect(calls).toBe(2);
+});
+
+for (const locks of ["available", "missing", "denied"]) {
+	test(
+		"audio comparisons keep both clips across tabs with Web Locks " + locks,
+		async ({ page, context }) => {
+			if (locks === "missing") {
+				await context.addInitScript(() => {
+					const put = Storage.prototype.setItem;
+					Storage.prototype.setItem = function (key, value) {
+						if (key.startsWith("lounge-audio:")) {
+							throw new DOMException("Full", "QuotaExceededError");
+						}
+						return put.call(this, key, value);
+					};
+				});
+			}
+			if (locks !== "available") {
+				await context.addInitScript(
+					(mode) =>
+						Object.defineProperty(navigator, "locks", {
+							value:
+								mode === "missing"
+									? undefined
+									: {
+											request: async () => {
+												throw new DOMException(
+													"Access denied",
+													"SecurityError",
+												);
+											},
+										},
+						}),
+					locks,
+				);
+			}
+			const text = "One complete pair " + Date.now();
+			const url =
+				"/audio?orgId=" +
+				org +
+				"&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+			const storing = Promise.withResolvers<null>();
+			const finish = Promise.withResolvers<null>();
+			await page.route("**/playground/audio-history**", async (route) => {
+				if (route.request().method() === "POST") {
+					storing.resolve(null);
+					await finish.promise;
+				}
+				await route.continue();
+			});
+			const held = Promise.withResolvers<null>();
+			let calls = 0;
+			await page.route("**/api/audio", async (route) => {
+				const slot = ++calls;
+				if (slot === 2) {
+					await held.promise;
+				}
+				await route.fulfill({
+					json: {
+						audio: {
+							mediaType: "audio/mpeg",
+							base64: slot === 1 ? "YQ==" : "Yg==",
+						},
+						cost: 0.000123,
+					},
+				});
+			});
+			await page.goto(url);
+			const input = page.getByRole("textbox", { name: "Speech text" });
+			await input.fill(text);
+			await input.press("Enter");
+			await expect(
+				page.getByText("Clip cost: $0.000123").first(),
+			).toBeVisible();
+			const peer = await context.newPage();
+			try {
+				const history = peer.waitForResponse(
+					(response) =>
+						response.url().includes("/playground/audio-history") &&
+						response.request().method() === "GET",
+				);
+				await peer.goto(url);
+				await history;
+				await expect(
+					peer.getByRole("textbox", { name: "Speech text" }),
+				).toBeEnabled();
+				const unsaved = peer.getByRole("region", { name: "Unsaved audio" });
+				await expect(unsaved).toHaveCount(0);
+				held.resolve(null);
+				await storing.promise;
+				await peer.reload();
+				await expect(
+					peer.getByRole("textbox", { name: "Speech text" }),
+				).toBeEnabled();
+				await expect(unsaved).toHaveCount(0);
+			} finally {
+				held.resolve(null);
+				finish.resolve(null);
+				await peer.close();
+			}
+			await expect(page).toHaveURL(/[?&]id=/);
+			const res = await page.request.get(
+				api + "/playground/audio-history?organizationId=" + org,
+			);
+			const rows = (await res.json()).items.filter(
+				(row: { prompt: string }) => row.prompt === text,
+			);
+			expect(rows).toHaveLength(1);
+			expect(
+				rows[0].models
+					.map((m: { audio: { base64: string } }) => m.audio.base64)
+					.sort(),
+			).toEqual(["YQ==", "Yg=="]);
+			expect(calls).toBe(2);
+		},
+	);
+}
+
+test("image generation waits for the account that will own the result", async ({
+	page,
+}) => {
+	const lookup = Promise.withResolvers<null>();
+	const release = Promise.withResolvers<null>();
+	await page.route("**/user/me", async (route) => {
+		lookup.resolve(null);
+		await release.promise;
+		await route.continue();
+	});
+	let calls = 0;
+	await page.route("**/api/image", (route) => {
+		calls++;
+		return route.fulfill({ status: 503, json: { error: "No charge" } });
+	});
+	const input = page.locator("textarea").first();
+	try {
+		await page.goto("/image?orgId=" + org + "&model=gpt-image-2");
+		await lookup.promise;
+		await expect(input).toBeDisabled();
+		expect(calls).toBe(0);
+	} finally {
+		release.resolve(null);
+	}
+	await input.fill("A red kite");
+	await input.press("Enter");
+	await expect.poll(() => calls).toBe(1);
+});
+
+test("discard clears an early audio backup if the complete copy exceeded browser storage", async ({
+	page,
+}) => {
+	await page.addInitScript(() => {
+		const put = IDBObjectStore.prototype.put;
+		IDBObjectStore.prototype.put = function (value, key) {
+			if (
+				this.name === "clips" &&
+				value.models?.every((slot: { audio: unknown }) => slot.audio)
+			) {
+				throw new DOMException("Full", "QuotaExceededError");
+			}
+			return put.call(this, value, key);
+		};
+	});
+	await page.route("**/playground/audio-history**", (route) =>
+		route.request().method() === "POST"
+			? route.fulfill({ status: 503, json: { message: "Busy" } })
+			: route.continue(),
+	);
+	let calls = 0;
+	await page.route("**/api/audio", (route) => {
+		calls++;
+		return route.fulfill({
+			json: { audio: { mediaType: "audio/mpeg", base64: "YQ==" } },
+		});
+	});
+	await page.goto(
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1",
+	);
+	const input = page.getByRole("textbox", { name: "Speech text" });
+	await input.fill("Lighthouse stories");
+	await input.press("Enter");
+	const pending = page.getByRole("region", { name: "Unsaved audio" });
+	await expect(pending.locator("audio")).toHaveCount(2);
+	await page.evaluate(() => {
+		const get = IDBObjectStore.prototype.get;
+		IDBObjectStore.prototype.get = function (key) {
+			if (this.name === "clips") {
+				IDBObjectStore.prototype.get = get;
+				throw new DOMException("Busy", "UnknownError");
+			}
+			return get.call(this, key);
+		};
+	});
+	page.once("dialog", async (dialog) => {
+		await dialog.accept();
+	});
+	await pending.getByRole("button", { name: "Discard" }).click();
+	await expect(
+		page.getByText("Could not remove this browser copy.").first(),
+	).toBeVisible();
+	await expect(pending).toBeVisible();
+	page.once("dialog", async (dialog) => {
+		await dialog.accept();
+	});
+	await pending.getByRole("button", { name: "Discard" }).click();
+	await expect(pending).toHaveCount(0);
+	const count = await page.evaluate(
+		() =>
+			new Promise<number>((resolve, reject) => {
+				const open = indexedDB.open("lounge-unsaved-audio");
+				open.onerror = () => reject(new Error("Audio storage did not open"));
+				open.onsuccess = () => {
+					const db = open.result;
+					const count = db.transaction("clips").objectStore("clips").count();
+					count.onerror = () =>
+						reject(new Error("Could not count saved clips"));
+					count.onsuccess = () => {
+						db.close();
+						resolve(count.result);
+					};
+				};
+			}),
+	);
+	expect(count).toBe(0);
+	expect(calls).toBe(2);
+});
+
+test("a lost image history acknowledgment retries one save, not generation", async ({
+	page,
+}) => {
+	const text = "One image " + Date.now();
+	const saves: string[] = [];
+	let calls = 0;
+	await page.route("**/api/image", (route) => {
+		calls++;
+		return route.fulfill({
+			json: {
+				images: [
+					{
+						mediaType: "image/png",
+						base64:
+							"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+					},
+				],
+			},
+		});
+	});
+	await page.route("**/playground/image-history/owned", async (route) => {
+		if (route.request().method() !== "POST") {
+			await route.continue();
+			return;
+		}
+		saves.push(route.request().postDataJSON().id);
+		if (saves.length === 1) {
+			const result = await route.fetch();
+			expect(result.status()).toBe(201);
+			await route.fulfill({
+				status: 503,
+				json: { message: "Lost acknowledgment" },
+			});
+			return;
+		}
+		await route.continue();
+	});
+	await page.goto("/image?orgId=" + org + "&model=gpt-image-2");
+	const input = page.locator("textarea").first();
+	await input.fill(text);
+	await input.press("Enter");
+	await expect(page).toHaveURL(/[?&]id=/, { timeout: 10000 });
+	const history = await page.request.get(
+		api + "/playground/image-history?organizationId=" + org,
+	);
+	const rows = (await history.json()).items.filter(
+		(row: { prompt: string }) => row.prompt === text,
+	);
+	expect(rows).toHaveLength(1);
+	expect(saves).toEqual([rows[0].id, rows[0].id]);
+	expect(calls).toBe(1);
+});
+
+test("an abandoned audio backup appears when ownership expires without another reload", async ({
+	page,
+	context,
+}) => {
+	await context.addInitScript(() =>
+		Object.defineProperty(navigator, "locks", { value: undefined }),
+	);
+	const producer = await context.newPage();
+	await producer.addInitScript(() =>
+		window.addEventListener(
+			"pagehide",
+			(event) => event.stopImmediatePropagation(),
+			true,
+		),
+	);
+	const url =
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+	const held = Promise.withResolvers<null>();
+	let calls = 0;
+	await producer.route("**/api/audio", async (route) => {
+		if (++calls === 2) {
+			await held.promise;
+			await route.abort();
+			return;
+		}
+		await route.fulfill({
+			json: {
+				audio: { mediaType: "audio/mpeg", base64: "YQ==" },
+				cost: 0.000123,
+			},
+		});
+	});
+	try {
+		await producer.goto(url);
+		const input = producer.getByRole("textbox", { name: "Speech text" });
+		await input.fill("Late afternoon");
+		await input.press("Enter");
+		await expect(
+			producer.getByText("Clip cost: $0.000123").first(),
+		).toBeVisible();
+		await producer.evaluate(
+			() =>
+				new Promise<null>((resolve, reject) => {
+					const open = indexedDB.open("lounge-unsaved-audio");
+					open.onerror = () => reject(new Error("Open failed"));
+					open.onsuccess = () => {
+						const db = open.result;
+						const tx = db.transaction("clips", "readwrite");
+						const store = tx.objectStore("clips");
+						const cursor = store.openCursor();
+						cursor.onsuccess = () => {
+							const row = cursor.result;
+							if (!row) {
+								return;
+							}
+							if (!row.value.models) {
+								row.continue();
+								return;
+							}
+							const id = crypto.randomUUID();
+							const key = row.key as string[];
+							store.put({ ...row.value, id, prompt: "Already waiting" }, [
+								key[0],
+								id,
+							]);
+						};
+						tx.oncomplete = () => {
+							db.close();
+							resolve(null);
+						};
+						tx.onabort = () =>
+							reject(new Error("Control clip could not be stored"));
+					};
+				}),
+		);
+	} finally {
+		await producer.close();
+		held.resolve(null);
+	}
+	await page.clock.install();
+	await page.goto(url);
+	const unsaved = page.getByRole("region", { name: "Unsaved audio" });
+	await expect(unsaved.filter({ hasText: "Already waiting" })).toBeVisible();
+	const pending = unsaved.filter({ hasText: "Late afternoon" });
+	await expect(pending).toHaveCount(0);
+	await page.clock.fastForward(125000);
+	await expect(pending.locator("audio")).toHaveCount(1);
+	page.once("dialog", async (d) => {
+		await d.accept();
+	});
+	await pending.getByRole("button", { name: "Discard" }).click();
+	await expect(pending).toHaveCount(0);
+	expect(calls).toBe(2);
+});
+
+for (const renew of [false, true]) {
+	test(
+		"audio ownership cannot be revived after " +
+			(renew
+				? "a renewed producer blocks stale discard"
+				: "another tab discards"),
+		async ({ page, context }) => {
+			await context.addInitScript(() =>
+				Object.defineProperty(navigator, "locks", { value: undefined }),
+			);
+			const producer = await context.newPage();
+			const url =
+				"/audio?orgId=" +
+				org +
+				"&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+			const held = Promise.withResolvers<null>();
+			let calls = 0,
+				saves = 0;
+			await producer.route("**/playground/audio-history**", async (route) => {
+				if (route.request().method() === "POST") {
+					saves++;
+				}
+				await route.continue();
+			});
+			await producer.route("**/api/audio", async (route) => {
+				const slot = ++calls;
+				if (slot === 2) {
+					await held.promise;
+				}
+				await route.fulfill({
+					json: {
+						audio: {
+							mediaType: "audio/mpeg",
+							base64: slot === 1 ? "YQ==" : "Yg==",
+						},
+						cost: 0.000123,
+					},
+				});
+			});
+			await producer.clock.install();
+			await producer.goto(url);
+			const input = producer.getByRole("textbox", { name: "Speech text" });
+			await input.fill("Two voices");
+			await input.press("Enter");
+			await expect(
+				producer.getByText("Clip cost: $0.000123").first(),
+			).toBeVisible();
+			await page.clock.install({ time: new Date(Date.now() + 125000) });
+			await page.goto(url);
+			const pending = page.getByRole("region", { name: "Unsaved audio" });
+			await expect(pending.locator("audio")).toHaveCount(1);
+			try {
+				if (renew) {
+					await producer.clock.fastForward(130000);
+				}
+				page.once("dialog", async (d) => {
+					await d.accept();
+				});
+				await pending.getByRole("button", { name: "Discard" }).click();
+				if (renew) {
+					await expect(
+						page.getByText("Could not remove this browser copy.").first(),
+					).toBeVisible();
+				} else {
+					await expect(pending).toHaveCount(0);
+					await producer.clock.fastForward(130000);
+				}
+			} finally {
+				held.resolve(null);
+			}
+			if (renew) {
+				await expect(producer).toHaveURL(/[?&]id=/);
+				expect(saves).toBe(1);
+			} else {
+				await expect(
+					producer.getByText(/Another tab recovered this recording/),
+				).toBeVisible();
+				expect(saves).toBe(0);
+				await page.reload();
+				await expect(
+					page.getByRole("textbox", { name: "Speech text" }),
+				).toBeEnabled();
+				await expect(pending).toHaveCount(0);
+			}
+			expect(calls).toBe(2);
+			await producer.close();
+		},
+	);
+}

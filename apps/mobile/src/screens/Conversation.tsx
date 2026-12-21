@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import { api } from "@/api/client";
 import { Button, ErrorNotice, Loading, Screen } from "@/components/ui";
 import { Chat } from "@/screens/Chat";
@@ -13,6 +15,7 @@ export function Conversation(props: {
 	onNewChat?: () => void;
 	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
+	const [hasDraft, setHasDraft] = useState(false);
 	const snapshot = api.useQuery(
 		"get",
 		"/chats/{id}",
@@ -28,7 +31,7 @@ export function Conversation(props: {
 		) {
 			return <Loading />;
 		}
-		if (snapshot.error) {
+		if (snapshot.error && !hasDraft) {
 			return (
 				<Screen>
 					<ErrorNotice error={snapshot.error} />
@@ -36,8 +39,8 @@ export function Conversation(props: {
 				</Screen>
 			);
 		}
-		if (snapshot.data?.chat.comparisonEnabled) {
-			return <Comparison {...props} />;
+		if (hasDraft || snapshot.data?.chat.comparisonEnabled) {
+			return <Comparison {...props} onDraftChange={setHasDraft} />;
 		}
 	}
 	return <Chat {...props} />;

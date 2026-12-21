@@ -424,7 +424,13 @@ playground.openapi(listImageHistory, async (c) => {
 			)`,
 		})
 		.from(tables.playgroundImageHistory)
-		.where(and(eq(tables.playgroundImageHistory.userId, user.id), orgFilter))
+		.where(
+			and(
+				eq(tables.playgroundImageHistory.userId, user.id),
+				orgFilter,
+				sql`${tables.playgroundImageHistory.prompt} <> ''`,
+			),
+		)
 		.orderBy(desc(tables.playgroundImageHistory.createdAt));
 
 	return c.json({
@@ -477,7 +483,7 @@ playground.openapi(getImageHistoryItem, async (c) => {
 		where: { id: { eq: id }, userId: { eq: user.id } },
 	});
 
-	if (!row) {
+	if (!row || !row.prompt) {
 		throw new HTTPException(404, { message: "Not found" });
 	}
 
@@ -656,83 +662,119 @@ playground.get("/image-history/:id/input-images/:index", async (c) => {
 
 // ── POST /image-history ──────────────────────────────────────────────────────
 
-const saveImageHistory = createRoute({
-	method: "post",
-	path: "/image-history",
-	request: {
-		body: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						prompt: z.string().min(1),
-						organizationId: z.string().trim().min(1).optional(),
-						inputImages: z.array(storedImageInputSchema).optional(),
-						models: z.array(imageModelResultSchema),
-					}),
+const imageHistoryBody = z.object({
+	id: z.string().uuid().optional(),
+	ownerId: z.string().min(1).optional(),
+	prompt: z.string().min(1),
+	organizationId: z.string().trim().min(1).optional(),
+	inputImages: z.array(storedImageInputSchema).optional(),
+	models: z.array(imageModelResultSchema),
+});
+for (const path of ["/image-history", "/image-history/owned"] as const) {
+	const saveImageHistory = createRoute({
+		method: "post",
+		path,
+		request: {
+			body: {
+				content: {
+					"application/json": {
+						schema:
+							path === "/image-history"
+								? imageHistoryBody
+								: imageHistoryBody.required({ ownerId: true }),
+					},
 				},
 			},
 		},
-	},
-	responses: {
-		201: {
-			content: {
-				"application/json": {
-					schema: z.object({ item: imageHistoryListItemSchema }),
+		responses: {
+			201: {
+				content: {
+					"application/json": {
+						schema: z.object({ item: imageHistoryListItemSchema }),
+					},
+				},
+				description: "Saved image history item (lightweight, no image data)",
+			},
+		},
+	});
+
+	playground.openapi(saveImageHistory, async (c) => {
+		const user = c.get("user");
+		if (!user) {
+			throw new HTTPException(401, { message: "Unauthorized" });
+		}
+
+		const body = c.req.valid("json");
+		if (body.ownerId !== undefined && body.ownerId !== user.id) {
+			throw new HTTPException(403, {
+				message: "These images belong to another account.",
+			});
+		}
+		await assertHistoryOrganization(user.id, body.organizationId);
+
+		const table = tables.playgroundImageHistory;
+		const [created] = await db
+			.insert(table)
+			.values({
+				id: body.id,
+				userId: user.id,
+				organizationId: body.organizationId ?? null,
+				prompt: body.prompt,
+				inputImages: body.inputImages ?? null,
+				models: body.models,
+			})
+			.onConflictDoNothing({ target: table.id })
+			.returning({
+				id: table.id,
+				prompt: table.prompt,
+				createdAt: table.createdAt,
+			});
+		const previous =
+			!created && body.id
+				? await db.query.playgroundImageHistory.findFirst({
+						where: { id: body.id, userId: user.id },
+					})
+				: undefined;
+		const row = created ?? previous;
+		if (row?.prompt === "") {
+			throw new HTTPException(410, { message: "This image was deleted." });
+		}
+		if (
+			!row ||
+			(previous &&
+				(previous.organizationId !== (body.organizationId ?? null) ||
+					!isDeepStrictEqual(previous.inputImages, body.inputImages ?? null) ||
+					!isDeepStrictEqual(previous.models, body.models)))
+		) {
+			throw new HTTPException(409, {
+				message: "That image ID is already in use.",
+			});
+		}
+		if (created && body.models.some((m) => m.images.length > 0)) {
+			await awardLoungePoints(user.id, "image_generation");
+		}
+
+		return c.json(
+			{
+				item: {
+					id: row.id,
+					prompt: row.prompt,
+					createdAt: row.createdAt.toISOString(),
+					inputImageCount: body.inputImages?.length ?? 0,
+					models: body.models.map((m) => ({
+						modelId: m.modelId,
+						modelName: m.modelName,
+						imageSize: m.imageSize,
+						imageCount: m.images.length,
+						mediaTypes: m.images.map((image) => image.mediaType),
+						...(m.error ? { error: m.error } : {}),
+					})),
 				},
 			},
-			description: "Saved image history item (lightweight, no image data)",
-		},
-	},
-});
-
-playground.openapi(saveImageHistory, async (c) => {
-	const user = c.get("user");
-	if (!user) {
-		throw new HTTPException(401, { message: "Unauthorized" });
-	}
-
-	const body = c.req.valid("json");
-	await assertHistoryOrganization(user.id, body.organizationId);
-
-	const [row] = await db
-		.insert(tables.playgroundImageHistory)
-		.values({
-			userId: user.id,
-			organizationId: body.organizationId ?? null,
-			prompt: body.prompt,
-			inputImages: body.inputImages ?? null,
-			models: body.models,
-		})
-		.returning({
-			id: tables.playgroundImageHistory.id,
-			prompt: tables.playgroundImageHistory.prompt,
-			createdAt: tables.playgroundImageHistory.createdAt,
-		});
-
-	if (body.models.some((m) => !m.error)) {
-		await awardLoungePoints(user.id, "image_generation");
-	}
-
-	return c.json(
-		{
-			item: {
-				id: row.id,
-				prompt: row.prompt,
-				createdAt: row.createdAt.toISOString(),
-				inputImageCount: body.inputImages?.length ?? 0,
-				models: body.models.map((m) => ({
-					modelId: m.modelId,
-					modelName: m.modelName,
-					imageSize: m.imageSize,
-					imageCount: m.images.length,
-					mediaTypes: m.images.map((image) => image.mediaType),
-					...(m.error ? { error: m.error } : {}),
-				})),
-			},
-		},
-		201,
-	);
-});
+			201,
+		);
+	});
+}
 
 // ── DELETE /image-history/:id ────────────────────────────────────────────────
 
@@ -760,15 +802,24 @@ playground.openapi(deleteImageHistory, async (c) => {
 
 	const { id } = c.req.valid("param");
 
-	const [deleted] = await db
-		.delete(tables.playgroundImageHistory)
-		.where(
-			and(
-				eq(tables.playgroundImageHistory.id, id),
-				eq(tables.playgroundImageHistory.userId, user.id),
-			),
-		)
-		.returning({ id: tables.playgroundImageHistory.id });
+	const table = tables.playgroundImageHistory;
+	const owned = and(
+		eq(table.id, id),
+		eq(table.userId, user.id),
+		sql`${table.prompt} <> ''`,
+	);
+	const [deleted] = z.uuid().safeParse(id).success
+		? await db
+				.update(table)
+				.set({
+					prompt: "",
+					inputImages: null,
+					models: [],
+					organizationId: null,
+				})
+				.where(owned)
+				.returning({ id: table.id })
+		: await db.delete(table).where(owned).returning({ id: table.id });
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Not found" });
@@ -826,6 +877,7 @@ playground.openapi(renameImageHistory, async (c) => {
 			and(
 				eq(tables.playgroundImageHistory.id, id),
 				eq(tables.playgroundImageHistory.userId, user.id),
+				sql`${tables.playgroundImageHistory.prompt} <> ''`,
 			),
 		)
 		.returning({
@@ -976,11 +1028,65 @@ playground.openapi(saveAudioHistory, async (c) => {
 		.returning();
 	const row =
 		created ??
-		(body.id
-			? await db.query.playgroundAudioHistory.findFirst({
-					where: { id: body.id, userId: user.id },
-				})
-			: undefined);
+		(await db.transaction(async (tx) => {
+			const table = tables.playgroundAudioHistory;
+			const conflict = () =>
+				new HTTPException(409, { message: "That clip ID is already in use." });
+			if (!body.id) {
+				throw conflict();
+			}
+			const owned = and(eq(table.id, body.id), eq(table.userId, user.id));
+			const [current] = await tx
+				.select()
+				.from(table)
+				.where(owned)
+				.for("update")
+				.limit(1);
+			if (!current) {
+				throw conflict();
+			}
+			if (current.prompt === "") {
+				return current;
+			}
+			if (
+				current.organizationId !== (body.organizationId ?? null) ||
+				current.voice !== (body.voice ?? null) ||
+				current.models.length !== body.models.length
+			) {
+				throw conflict();
+			}
+			if (isDeepStrictEqual(current.models, body.models)) {
+				return current;
+			}
+			if (
+				!body.ownerId ||
+				!current.models.some(
+					(model, index) => model.audio && body.models[index].audio,
+				)
+			) {
+				throw conflict();
+			}
+			const models = current.models.map((model, index) => {
+				const next = body.models[index];
+				if (
+					model.modelId !== next.modelId ||
+					model.modelName !== next.modelName ||
+					(model.audio && next.audio && !isDeepStrictEqual(model, next))
+				) {
+					throw conflict();
+				}
+				return !model.audio && next.audio ? next : model;
+			});
+			if (models.every((model, index) => model === current.models[index])) {
+				return current;
+			}
+			const [completed] = await tx
+				.update(table)
+				.set({ models })
+				.where(owned)
+				.returning();
+			return completed;
+		}));
 	if (row?.prompt === "") {
 		return c.json(
 			{
@@ -990,17 +1096,7 @@ playground.openapi(saveAudioHistory, async (c) => {
 			410,
 		);
 	}
-	if (
-		!row ||
-		(!created &&
-			(row.organizationId !== (body.organizationId ?? null) ||
-				row.voice !== (body.voice ?? null) ||
-				!isDeepStrictEqual(row.models, body.models)))
-	) {
-		throw new HTTPException(409, {
-			message: "That clip ID is already in use.",
-		});
-	}
+
 	if (created && body.models.some((m) => !m.error)) {
 		await awardLoungePoints(user.id, "audio_generation");
 	}

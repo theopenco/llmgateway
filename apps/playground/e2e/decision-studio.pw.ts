@@ -12,6 +12,52 @@ interface ForwardedRequest {
 	questions: { type: string; name: string }[];
 }
 
+test("decision comparison stays off when reloading or reopening a saved run", async ({
+	page,
+	baseURL,
+}) => {
+	test.skip(requiresLocalStack(baseURL), "requires a locally seeded stack");
+	await signIn(page);
+	const calls: string[] = [];
+	await page.route("**/api/decisions", async (route) => {
+		const body = route.request().postDataJSON() as ForwardedRequest;
+		calls.push(body.model);
+		await route.fulfill({
+			json: {
+				model: body.model,
+				answers: stubAnswers(body.questions),
+				usage: { input_tokens: 321, output_tokens: 0, total_tokens: 321 },
+			},
+		});
+	});
+	await page.goto(
+		"/decisions?orgId=test-org-id&model=jev-1.13.0,jev-1.14.0&compare=1",
+	);
+	await page.getByRole("button", { name: /Triage a support ticket/ }).click();
+	const text = "Saved comparison " + Date.now();
+	await page.getByLabel("Input to decide on").fill(text);
+	const decide = page.getByRole("button", { name: "Decide", exact: true });
+	await decide.click();
+	await expect(page).toHaveURL(/[?&]id=/);
+	expect(calls.sort()).toEqual(["jev-1.13.0", "jev-1.14.0"]);
+	const toggle = page.getByRole("switch", { name: "Comparison mode" });
+	await toggle.press("Space");
+	await expect
+		.poll(() => new URL(page.url()).searchParams.get("compare"))
+		.toBeNull();
+	await page.reload();
+	await expect(page.getByLabel("Input to decide on")).toHaveValue(text);
+	await expect(page.getByText("321 input tokens")).toHaveCount(2);
+	await expect(toggle).not.toBeChecked();
+	await page.goto("/decisions?orgId=test-org-id");
+	await page.getByRole("button", { name: text }).first().click();
+	await expect(page.getByLabel("Input to decide on")).toHaveValue(text);
+	await expect(toggle).not.toBeChecked();
+	await decide.click();
+	await expect(page.getByText("321 input tokens")).toHaveCount(1);
+	expect(calls).toEqual(["jev-1.13.0", "jev-1.14.0", "jev-1.13.0"]);
+});
+
 function stubAnswers(questions: ForwardedRequest["questions"]) {
 	return questions.map((question) => {
 		switch (question.type) {

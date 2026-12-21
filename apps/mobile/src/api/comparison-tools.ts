@@ -56,9 +56,10 @@ export async function continueComparison({
 		message: ChatMessage,
 		reply: Reply,
 		serverSaved = false,
+		replyToId?: string,
 	) => {
 		if (!serverSaved) {
-			await saveReply(chatId, reply, message.id);
+			await saveReply(chatId, reply, message.id, replyToId);
 		}
 		const stored = withReply(message, reply);
 		messages = messages.map((item) => (item.id === stored.id ? stored : item));
@@ -130,8 +131,8 @@ export async function continueComparison({
 		],
 		onReply: (value) => onReply(value, last.id),
 	});
-	onReply(reply, last.id);
-	await persist(last, reply);
+	onReply({ ...reply, replyToId: user.id }, last.id);
+	await persist(last, reply, false, user.id);
 	void rememberProjectExchange({
 		knowledgeProjectId: history.chat.projectId,
 		billingProjectId: projectId,
