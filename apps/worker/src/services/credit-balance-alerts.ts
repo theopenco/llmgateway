@@ -125,9 +125,12 @@ export async function processCreditThresholdAlerts(
 	for (const to of recipients) {
 		try {
 			if (!(await canSendFollowUp(to, "credit_alerts"))) {
-				logger.info("Credit threshold alert suppressed by email preferences", {
-					organizationId: org.id,
-				});
+				logger.info(
+					"Credit threshold alert skipped: recipient opted out or ineligible",
+					{
+						organizationId: org.id,
+					},
+				);
 				continue;
 			}
 			if (process.env.EMAIL_FOLLOW_UPS !== "true") {
