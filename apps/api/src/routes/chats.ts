@@ -707,6 +707,7 @@ const getChat = createRoute({
 						chat: chatSchema,
 						messages: z.array(messageSchema),
 						comparisonChatIds: z.array(z.string()),
+						savedComparisonChatIds: z.array(z.string()).optional(),
 					}),
 				},
 			},
@@ -831,7 +832,12 @@ chats.openapi(getChat, async (c) => {
 				sequence: message.sequence,
 				createdAt: message.createdAt.toISOString(),
 			})),
-			comparisonChatIds: comparisonChats.map((c) => c.id),
+			comparisonChatIds: chat.comparisonEnabled
+				? comparisonChats.map((c) => c.id)
+				: [],
+			...(!chat.comparisonEnabled && comparisonChats.length > 0
+				? { savedComparisonChatIds: comparisonChats.map((c) => c.id) }
+				: {}),
 		},
 		200,
 	);
@@ -1866,12 +1872,25 @@ chats.openapi(addMessage, async (c) => {
 				),
 			)
 			.returning({
+				parentChatId: tables.chat.parentChatId,
 				comparisonEnabled: tables.chat.comparisonEnabled,
 			});
 		if (!chat) {
 			throw new HTTPException(404, { message: "Chat not found" });
 		}
 
+		if (body.role === "user" && chat.parentChatId) {
+			const parent = await tx.query.chat.findFirst({
+				columns: { comparisonEnabled: true },
+				where: { id: chat.parentChatId, userId: user.id, status: "active" },
+			});
+			if (!parent?.comparisonEnabled) {
+				throw new HTTPException(409, {
+					message:
+						"Comparison is off. Reopen the main chat and enable Compare before sending to this panel.",
+				});
+			}
+		}
 		if (body.role === "assistant") {
 			const [existing] = body.id
 				? await tx

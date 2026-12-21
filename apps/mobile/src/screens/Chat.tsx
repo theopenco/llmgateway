@@ -369,7 +369,7 @@ export function Chat({
 						setReasoning(value.reasoning);
 					},
 				});
-				if (action.kind === "retry") {
+				if (action.kind === "retry" && (reply.empty || temporary)) {
 					if (controller.signal.aborted) {
 						return;
 					}

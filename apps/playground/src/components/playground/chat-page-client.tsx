@@ -1497,7 +1497,9 @@ export default function ChatPageClient({
 
 		setComparisonEnabled(currentChatData.chat.comparisonEnabled);
 
-		const childIds = currentChatData.comparisonChatIds;
+		const childIds =
+			currentChatData.savedComparisonChatIds ??
+			currentChatData.comparisonChatIds;
 		setPanelDrafts({});
 		extraPanelChatIdsRef.current = {};
 		if (childIds && childIds.length > 0) {
@@ -2729,6 +2731,19 @@ export default function ChatPageClient({
 					{activeProjectId && !isTemporaryChat ? (
 						<ProjectContextBanner projectId={activeProjectId} />
 					) : null}
+					{!comparisonEnabled &&
+						currentChatId &&
+						comparisonChatIds.some(Boolean) &&
+						!isTemporaryChat && (
+							<p
+								role="status"
+								className="border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground"
+							>
+								{isMobile
+									? "Other replies are saved. Open Compare on a larger screen to see them."
+									: "Other replies are saved. Turn on Compare to see them and send to multiple models."}
+							</p>
+						)}
 					{comparisonEnabled && isMobile && !isTemporaryChat && (
 						<p
 							role="status"

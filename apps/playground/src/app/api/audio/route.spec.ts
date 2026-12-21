@@ -67,3 +67,25 @@ test("binary gateway responses never invent a charge", async () => {
 		audio: { base64: "YWJj", mediaType: "audio/wav" },
 	});
 });
+
+test("omitted speech format uses the same WAV default for request and playback", async () => {
+	const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+		stream([
+			{ type: "speech.audio.delta", audio: "YQ==" },
+			{ type: "speech.audio.done", usage: { cost: 0 } },
+		]),
+	);
+	const response = await POST(
+		new Request("http://localhost/api/audio", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ input: "Hello", model: "gemini-3.8-flash-tts" }),
+		}),
+	);
+	expect(
+		JSON.parse(String(upstream.mock.calls[0][1]?.body)).response_format,
+	).toBe("wav");
+	expect(await response.json()).toMatchObject({
+		audio: { mediaType: "audio/wav" },
+	});
+});

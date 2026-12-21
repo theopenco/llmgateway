@@ -161,6 +161,10 @@ export class LoungeReplyStream {
 		this.reply = {
 			...this.reply,
 			toolContinuation: !!this.reply.tools?.length,
+			empty:
+				!this.reply.content &&
+				!this.reply.reasoning &&
+				!this.reply.tools?.length,
 			content:
 				this.reply.content || (this.reply.tools?.length ? "" : error.message),
 			error,

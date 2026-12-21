@@ -5,6 +5,7 @@ import { getUser } from "@/lib/getUser";
 import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
+import { getModelAudioConfig } from "@llmgateway/shared/audio-generation-config";
 import { forwardedIpHeaders } from "@llmgateway/shared/client-ip";
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
@@ -78,6 +79,8 @@ export async function POST(req: Request) {
 	}
 
 	const noFallback = req.headers.get("x-no-fallback");
+	const format =
+		body.response_format || getModelAudioConfig(body.model).defaultFormat;
 
 	// Abort just under maxDuration so a hung gateway connection surfaces as a
 	// 504 instead of an opaque function timeout. Long TTS inputs can take well
@@ -100,21 +103,18 @@ export async function POST(req: Request) {
 				stream_format: "sse",
 				input: body.input,
 				...(body.voice ? { voice: body.voice } : {}),
-				...(body.response_format
-					? { response_format: body.response_format }
-					: {}),
+				response_format: format,
 				...(body.speed !== undefined ? { speed: body.speed } : {}),
 				...(body.instructions ? { instructions: body.instructions } : {}),
 			}),
 			signal: controller.signal,
 		});
+		clearTimeout(timeout);
 		if (
 			response.ok &&
 			response.headers.get("content-type")?.includes("text/event-stream")
 		) {
-			return NextResponse.json(
-				await readSpeech(response, body.response_format ?? "mp3"),
-			);
+			return NextResponse.json(await readSpeech(response, format));
 		}
 		return await audioResponse(response);
 	} catch (error) {

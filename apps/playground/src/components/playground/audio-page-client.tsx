@@ -351,20 +351,6 @@ export default function AudioPageClient({
 		},
 		[availableModels, selectedModels, configFor],
 	);
-	useEffect(() => {
-		if (!selectedItemId) {
-			lastRestoredId.current = null;
-			return;
-		}
-		if (activeItems.length || lastRestoredId.current === selectedItemId) {
-			return;
-		}
-		const item = galleryItems.find((i) => i.id === selectedItemId);
-		if (item) {
-			restoreSelection(item);
-		}
-	}, [selectedItemId, activeItems.length, galleryItems, restoreSelection]);
-
 	// Reset voice/format/speed when the selected model changes and the current
 	// value isn't valid for the new model. Including the values themselves in
 	// deps would clobber the user's explicit selection on every re-render.
@@ -384,6 +370,20 @@ export default function AudioPageClient({
 		}
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [primaryConfig]);
+
+	useEffect(() => {
+		if (!selectedItemId) {
+			lastRestoredId.current = null;
+			return;
+		}
+		if (activeItems.length || lastRestoredId.current === selectedItemId) {
+			return;
+		}
+		const item = galleryItems.find((i) => i.id === selectedItemId);
+		if (item) {
+			restoreSelection(item);
+		}
+	}, [selectedItemId, activeItems.length, galleryItems, restoreSelection]);
 
 	const getModelName = useCallback(
 		(modelId: string) => {

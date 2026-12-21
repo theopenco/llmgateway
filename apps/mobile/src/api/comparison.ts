@@ -206,7 +206,7 @@ export async function completeComparisonPanel({
 				],
 			})
 		: await generateReply({ ...options, messages: plainMessages });
-	if (retry) {
+	if (retry && reply.empty) {
 		if (signal.aborted) {
 			return;
 		}

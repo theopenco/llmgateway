@@ -274,3 +274,37 @@ test("does not fetch child chats for a disabled comparison", async () => {
 	expect(await loadComparison("root")).toHaveLength(1);
 	expect(client.GET).toHaveBeenCalledTimes(1);
 });
+
+test("retains interrupted comparison retries as a separate version", async () => {
+	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
+		onDelta({ content: "Partial retry", reasoning: "" });
+		throw new Error("Lost connection");
+	});
+	const onSaved = jest.fn();
+	const onReply = jest.fn();
+	await expect(
+		completeComparisonPanel({
+			panel: { id: "root", model: "model-a" },
+			projectId: "project",
+			prompt: "",
+			attachments: [],
+			settings,
+			signal: new AbortController().signal,
+			onReply,
+			onSaved,
+			retry: true,
+		}),
+	).rejects.toThrow("Lost connection");
+	expect(onSaved).toHaveBeenCalledTimes(1);
+	expect(client.POST).toHaveBeenCalledWith(
+		"/chats/{id}/messages",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				content: "Partial retry",
+				id: expect.not.stringMatching(/^assistant$/),
+				replyToId: "user",
+				metadata: expect.objectContaining({ interrupted: true }),
+			}),
+		}),
+	);
+});
