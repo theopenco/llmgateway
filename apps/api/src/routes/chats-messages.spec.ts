@@ -101,6 +101,40 @@ describe("chat assistant message ids", () => {
 		);
 	});
 
+	test("an older client continuing an answer cannot erase the recorded usage", async () => {
+		const usage = {
+			inputTokens: 25,
+			cachedInputTokens: 5,
+			outputTokens: 4,
+			totalCost: 0.12,
+		};
+		const id = "web-answer";
+		expect(
+			(
+				await post(chatId, {
+					id,
+					content: "Checking",
+					metadata: { usage, toolContinuation: true },
+				})
+			).status,
+		).toBe(201);
+		const save = await post(chatId, {
+			id,
+			content: "Finished",
+			metadata: { model: "auto", toolContinuation: false },
+		});
+		expect(save.status).toBe(201);
+		expect((await save.json()).message.metadata).toMatchObject({
+			usage,
+			toolContinuation: false,
+		});
+		const update = await post(chatId, {
+			id,
+			content: "More",
+			metadata: { usage: { ...usage, totalCost: 0.15, steps: 2 } },
+		});
+		expect((await update.json()).message.metadata.usage.totalCost).toBe(0.15);
+	});
 	test("rejects a client id that collides with a user message", async () => {
 		await db.insert(tables.message).values({
 			id: "user-id",

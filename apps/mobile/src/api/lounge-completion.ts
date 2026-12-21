@@ -7,6 +7,8 @@ import { mergeSources, readSources } from "@/api/sources";
 import { readToolParts } from "@/api/tool-parts";
 import { xhrStreamFetch } from "@/api/xhr-stream";
 
+import { readReplyUsage, addStepUsage } from "@llmgateway/shared/lounge-stream";
+
 import type { ChatMessage } from "@/api/chat-messages";
 import type { Message } from "@/api/completion";
 import type { Reply } from "@/api/reply";
@@ -61,6 +63,7 @@ export class LoungeReplyStream {
 		this.reply = {
 			model,
 			content: initial?.content ?? "",
+			usage: initial?.usage,
 			reasoning: initial?.reasoning ?? "",
 			sources: initial?.sources ?? [],
 			tools: initial?.tools ?? [],
@@ -85,6 +88,19 @@ export class LoungeReplyStream {
 			};
 		};
 		switch (event.type) {
+			case "finish": {
+				const step = readReplyUsage(
+					z.object({ usage: z.unknown() }).safeParse(event.messageMetadata).data
+						?.usage,
+				);
+				if (step) {
+					this.reply = {
+						...this.reply,
+						usage: addStepUsage(this.reply.usage, step),
+					};
+				}
+				break;
+			}
 			case "text-delta":
 				this.reply = {
 					...this.reply,
@@ -268,6 +284,7 @@ export async function generateLoungeReply({
 				model,
 				messages,
 				connectors,
+				...(plainTurn && { allowConnectorFallback: true }),
 				temperature: settings.temperature,
 				maxTokens: settings.maxTokens,
 				webSearch: settings.webSearch,

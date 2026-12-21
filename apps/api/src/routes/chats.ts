@@ -1958,8 +1958,17 @@ chats.openapi(addMessage, async (c) => {
 						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
 						sources: body.sources,
 						metadata:
-							body.metadata && existing.metadata?.movedToolHistory === true
-								? { ...body.metadata, movedToolHistory: true }
+							existing.metadata?.usage ||
+							existing.metadata?.movedToolHistory === true
+								? {
+										...body.metadata,
+										...(existing.metadata?.usage && !body.metadata?.usage
+											? { usage: existing.metadata.usage }
+											: {}),
+										...(existing.metadata?.movedToolHistory === true && {
+											movedToolHistory: true,
+										}),
+									}
 								: body.metadata,
 					})
 					.where(eq(tables.message.id, existing.id))

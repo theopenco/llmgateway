@@ -197,6 +197,88 @@ describe("native Lounge chat proposals", () => {
 		expect((await request()).status).toBe(503);
 		expect(upstream).not.toHaveBeenCalled();
 	});
+	it.each(["paused", "unavailable"])(
+		"continues one opted-in user turn without tools when discovery is %s",
+		async (kind) => {
+			if (kind === "paused") {
+				await db.update(tables.loungeConnection).set({ enabled: false });
+			} else {
+				vi.stubEnv("LOUNGE_GOOGLE_CLIENT_SECRET", "");
+			}
+			upstream.mockImplementation(async () =>
+				upstreamResponse([{ content: "Plain reply" }]),
+			);
+			const response = await request({ allowConnectorFallback: true });
+			expect(response.status).toBe(200);
+			expect(events(await response.text())).toContainEqual(
+				expect.objectContaining({ type: "text-delta", delta: "Plain reply" }),
+			);
+			expect(upstream).toHaveBeenCalledTimes(1);
+			const payload = JSON.parse(String(upstream.mock.calls[0][1]?.body));
+			expect(payload.tools).toBeUndefined();
+			expect(payload.messages).toContainEqual(
+				expect.objectContaining({
+					role: "system",
+					content: expect.stringMatching(/unavailable/i),
+				}),
+			);
+		},
+	);
+	it("never downgrades a continuation to a plain request", async () => {
+		await db.update(tables.loungeConnection).set({ enabled: false });
+		const response = await request({
+			allowConnectorFallback: true,
+			messages: [
+				userMessage,
+				{
+					id: "assistant",
+					role: "assistant",
+					parts: [{ type: "text", text: "Previous response" }],
+				},
+			],
+		});
+		expect(response.status).toBe(409);
+		expect(upstream).not.toHaveBeenCalled();
+	});
+	it("streams the gateway's cost and tokens on a billable step", async () => {
+		const frame = {
+			id: "sample",
+			object: "chat.completion.chunk",
+			created: 1,
+			model,
+			choices: [
+				{ index: 0, delta: { content: "An answer" }, finish_reason: "stop" },
+			],
+			usage: {
+				prompt_tokens: 20,
+				prompt_tokens_details: { cached_tokens: 9 },
+				completion_tokens: 3,
+				total_tokens: 23,
+				cost: 0.023,
+			},
+		};
+		upstream.mockImplementation(
+			async () =>
+				new Response(
+					"data: " + JSON.stringify(frame) + "\n\ndata: [DONE]\n\n",
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+		);
+		const stream = events(await (await request()).text());
+		expect(stream).toContainEqual(
+			expect.objectContaining({
+				type: "finish",
+				messageMetadata: {
+					usage: {
+						inputTokens: 20,
+						cachedInputTokens: 9,
+						outputTokens: 3,
+						totalCost: 0.023,
+					},
+				},
+			}),
+		);
+	});
 	it("streams a signed proposal without calling the connected app", async () => {
 		const { stream } = await proposal();
 		expect(stream).toContainEqual(
