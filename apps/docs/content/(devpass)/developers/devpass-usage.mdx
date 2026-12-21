@@ -85,8 +85,8 @@ limit](/learn/api-keys#usage-limits); the limit fields are `null` when the key
 has none. A period starts with the first billed request after the previous one
 ended. When it ends, `periodUsage` returns `"0"` and `periodResetsAt` `null`
 until the next request starts a new one. Billable requests are rejected once
-`periodUsage` reaches `periodLimit`, until `periodResetsAt`; zero-cost routes
-stay available. Usage is settled after each request and the key is cached, so
+`periodUsage` reaches `periodLimit`, until `periodResetsAt`. Usage is settled
+after each request and the key is cached, so
 the values can trail recent requests briefly.
 
 ## Daily window behavior
@@ -108,8 +108,9 @@ A [Reset Pass](/learn/reset-passes) clears the window. In that case, the next
 premium usage charged to the plan starts the new window. Requests paid entirely
 from pay-as-you-go credits do not start a window.
 
-For keys without a DevPass plan, `devPlan` is `"none"`, the credit and limit
-fields are `"0"`, and both reset timestamps are `null`.
+For keys without a DevPass plan, `devPlan` is `"none"`, the DevPass credit and
+allowance fields are `"0"`, and the DevPass reset timestamps are `null`. The
+key's own usage limits and period state are still returned.
 
 The endpoint remains readable when the key has exceeded its own usage limit,
 so an integration can explain why requests stopped. Invalid or inactive keys
