@@ -53,13 +53,17 @@ selector. Import counters in low-level helpers from
 
 Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
 
-A provider's 409 or 429 never reaches the customer as 409/429; only LLM
-Gateway's own limits answer 429. A provider 429 is `upstream_error`
+A provider's 409 or 429 should never reach the customer as 409/429; only LLM
+Gateway's own limits answer 429. In chat a provider 429 is `upstream_error`
 (`get-finish-reason-from-error.ts:50-52`), so the gateway retries and falls back;
-with nothing left it answers 500 (`chat.ts:16758-16781`) or 502 "All provider
-attempts failed" (`chat.ts:16813-16828`). That is intended. A provider 409
-still falls through to `client_error` and is passed through
-(`chat.ts:16743-16755`), which this rule does not want yet.
+with nothing left, non-streaming chat answers 500 (`chat.ts:16758-16781`) or
+502 "All provider attempts failed" (`chat.ts:16813-16828`), and streaming chat
+sends an SSE `error` event. That is intended. Exception: a blocked safety
+identifier is `client_error` whatever the status (see below) and is never
+retried. Not yet aligned: a provider 409 is `client_error` and passed through
+(`chat.ts:16743-16755`), and transcriptions return the upstream status,
+429 included, when no other credential is left
+(`transcriptions/transcriptions.ts:1182-1188`).
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
