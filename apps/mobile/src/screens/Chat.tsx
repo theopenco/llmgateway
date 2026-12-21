@@ -147,6 +147,7 @@ export function Chat({
 	const [draftTools, setDraftTools] = useState<ToolPart[]>([]);
 	const [continuingId, setContinuingId] = useState<string>();
 	const [pending, setPending] = useState<ChatMessage[]>();
+	const [unsavedReply, setUnsavedReply] = useState<ChatMessage>();
 	const toolLock = useRef(false);
 	const [editing, setEditing] = useState<ChatMessage>();
 	const [editText, setEditText] = useState("");
@@ -391,7 +392,23 @@ export function Chat({
 						),
 					]);
 				} else if (currentId) {
-					await saveReply(currentId, reply, undefined, replyToId);
+					try {
+						await saveReply(currentId, reply, undefined, replyToId);
+					} catch (error) {
+						if (!reply.empty) {
+							setUnsavedReply(
+								localMessage(
+									"assistant",
+									reply.content,
+									[],
+									reply.reasoning,
+									reply.sources,
+									reply.tools,
+								),
+							);
+						}
+						throw error;
+					}
 					void rememberProjectExchange({
 						knowledgeProjectId: currentProject,
 						billingProjectId: projectId,
@@ -620,7 +637,8 @@ export function Chat({
 		},
 	});
 
-	const busy = send.isPending || toolAction.isPending || fork.isPending;
+	const busy =
+		send.isPending || toolAction.isPending || fork.isPending || !!unsavedReply;
 	const openOptions = () => {
 		Keyboard.dismiss();
 		setOptionsOpen(true);
@@ -935,6 +953,22 @@ export function Chat({
 									<Sources sources={draftSources} />
 								</View>
 							) : undefined}
+							{unsavedReply && (
+								<View style={styles.card}>
+									<Text style={styles.muted}>
+										Not saved. Copy this reply before leaving the chat.
+									</Text>
+									<MessageBubble message={unsavedReply} busy />
+									<Button
+										secondary
+										title="Dismiss unsaved reply"
+										onPress={() => {
+											setUnsavedReply(undefined);
+											send.reset();
+										}}
+									/>
+								</View>
+							)}
 							{send.isPending &&
 								!draft &&
 								!reasoning &&
@@ -1106,6 +1140,7 @@ export function Chat({
 									onPress={() => send.mutate({ kind: "send" })}
 									disabled={
 										hasPendingTools ||
+										!!unsavedReply ||
 										(!prompt.trim() && !attachments.length) ||
 										preferences.isPending ||
 										!!preferences.error ||

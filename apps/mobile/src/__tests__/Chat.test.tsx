@@ -673,3 +673,21 @@ test("earlier replies are readable but only the latest answer goes into the next
 		);
 	expect(answers).toEqual([{ role: "assistant", content: "Second answer" }]);
 });
+
+test("keeps a generated retry available to copy when a newer prompt prevents saving", async () => {
+	jest.mocked(client.POST).mockRejectedValueOnce(new Error("Prompt changed"));
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Retry last response" }));
+	await screen.findByText("Prompt changed");
+	expect(screen.getByText("New response")).toBeOnTheScreen();
+	expect(screen.getByText("Original response")).toBeOnTheScreen();
+	await user.press(
+		screen.getAllByRole("button", { name: "Copy message" }).at(-1)!,
+	);
+	expect(Clipboard.setString).toHaveBeenCalledWith("New response");
+	await user.press(
+		screen.getByRole("button", { name: "Dismiss unsaved reply" }),
+	);
+	expect(screen.queryByText("New response")).toBeNull();
+});

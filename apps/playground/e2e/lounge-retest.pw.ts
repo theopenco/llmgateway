@@ -338,6 +338,26 @@ test("a restored comparison on a phone sends just one request and can be exited"
 		).toHaveCount(2);
 		await expect(toggle).not.toBeChecked();
 		expect(turns).toBe(2);
+		await expect(toggle).toBeEnabled();
+		await toggle.press("Space");
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			2,
+		);
+		await page.setViewportSize({ width: 390, height: 844 });
+		expect(
+			(
+				await page.request.patch(api + "/chats/" + id, {
+					data: { comparisonEnabled: false },
+				})
+			).ok(),
+		).toBe(true);
+		await box.fill("Still one");
+		await box.press("Enter");
+		await expect(
+			page.getByRole("log").getByText("A sample answer"),
+		).toHaveCount(3);
+		await expect(toggle).not.toBeChecked();
+		expect(turns).toBe(3);
 	} finally {
 		await page.request.delete(api + "/chats/" + id);
 	}
@@ -737,3 +757,40 @@ for (const [model, voice] of [
 		},
 	);
 }
+
+test("a panel retry honors a comparison disabled elsewhere", async ({
+	page,
+}) => {
+	let calls = 0;
+	await page.route("**/api/chat", (route) => {
+		calls++;
+		return complete(route);
+	});
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+		2,
+	);
+	await sendPrompt(page);
+	const log = page.getByRole("log");
+	await expect(log.getByText("A sample answer")).toHaveCount(2);
+	const retry = log.last().getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toBeEnabled();
+	const id = new URL(page.url()).searchParams.get("id");
+	expect(id).toBeTruthy();
+	try {
+		expect(
+			(
+				await page.request.patch(api + "/chats/" + id, {
+					data: { comparisonEnabled: false },
+				})
+			).ok(),
+		).toBe(true);
+		await retry.click();
+		await expect(
+			page.getByRole("switch", { name: "Comparison mode" }),
+		).not.toBeChecked();
+		expect(calls).toBe(2);
+	} finally {
+		await page.request.delete(api + "/chats/" + id);
+	}
+});

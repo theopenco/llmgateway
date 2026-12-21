@@ -209,7 +209,10 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 	if (lower.includes("lyria")) {
 		// Music models take the prompt only and return a single native format:
 		// WAV for Lyria 2, MP3 for Lyria 3.
-		const format: AudioFormat = lower.includes("lyria-002") ? "wav" : "mp3";
+		const format: AudioFormat =
+			lower.includes("lyria-002") || lower.split("/").at(-1) === "lyria-2"
+				? "wav"
+				: "mp3";
 		return {
 			music: true,
 			voices: [],

@@ -169,6 +169,7 @@ async function audioResponse(response: Response) {
 
 const audioTypes: Record<string, string> = {
 	mp3: "audio/mpeg",
+	pcm: "audio/pcm",
 	wav: "audio/wav",
 	opus: "audio/opus",
 	aac: "audio/aac",
