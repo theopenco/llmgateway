@@ -78,7 +78,6 @@ import {
 import { shouldDisableFallback } from "@/lib/no-fallback";
 import { parseStoredImages } from "@/lib/stored-parts";
 import { getErrorMessage } from "@/lib/utils";
-import { writeSearchParams } from "@/lib/write-search-params";
 
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
@@ -1766,13 +1765,13 @@ export default function ChatPageClient({
 			// in-flight stream, so the post-send refetch must not reload from server.
 			loadedChatIdRef.current = newChatId;
 			// Tell the URL sync effect to ignore the stale chatIdFromUrl=null
-			// until the URL write propagates.
+			// until router.replace propagates.
 			pendingNewChatRef.current = newChatId;
 
 			// Update URL with new chat ID (without triggering navigation)
 			const params = new URLSearchParams(searchParams.toString());
 			params.set("id", newChatId);
-			writeSearchParams(params);
+			router.replace(`${pathname}?${params.toString()}`);
 
 			return newChatId;
 		} catch (error) {
@@ -2468,9 +2467,10 @@ export default function ChatPageClient({
 			} else {
 				currentParams.delete("model");
 			}
-			writeSearchParams(currentParams);
+			const qs = currentParams.toString();
+			router.replace(`${pathname}${qs ? `?${qs}` : ""}`, { scroll: false });
 		},
-		[comparisonEnabled, extraPanelModels, offerStudio],
+		[pathname, router, comparisonEnabled, extraPanelModels, offerStudio],
 	);
 
 	const {
@@ -2531,12 +2531,19 @@ export default function ChatPageClient({
 			}
 			currentParams.delete("compare");
 		}
-		writeSearchParams(currentParams);
+		const qs = currentParams.toString();
+		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
+		const currentUrl = `${window.location.pathname}${window.location.search}`;
+		if (nextUrl !== currentUrl) {
+			router.replace(nextUrl, { scroll: false });
+		}
 	}, [
 		comparisonEnabled,
 		extraPanelIds.length,
 		selectedModel,
 		extraPanelModels,
+		pathname,
+		router,
 	]);
 
 	const [text, setText] = useState(initialPrompt ?? "");
