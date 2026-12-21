@@ -7,6 +7,10 @@ import {
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 
 import {
+	apiKeyPeriodDurationUnits,
+	getApiKeyCurrentPeriodState,
+} from "@llmgateway/db";
+import {
 	DEV_PLAN_DAY_LENGTH_MS,
 	DEV_PLAN_PREMIUM_WEEK_LENGTH_MS,
 	getDevPlanDailyLimit,
@@ -29,6 +33,23 @@ const keyResponseSchema = z.object({
 		}),
 		limit: z.string().nullable().openapi({
 			description: "Usage limit in USD set on this API key, if any.",
+		}),
+		periodLimit: z.string().nullable().openapi({
+			description: "Recurring usage limit in USD per period, if any.",
+		}),
+		periodDurationValue: z.number().int().nullable().openapi({
+			description:
+				"Number of periodDurationUnit units in the recurring limit's period.",
+		}),
+		periodDurationUnit: z.enum(apiKeyPeriodDurationUnits).nullable().openapi({
+			description: "Unit of the recurring limit's period.",
+		}),
+		periodUsage: z.string().openapi({
+			description: "Usage in USD in the current period.",
+		}),
+		periodResetsAt: z.string().nullable().openapi({
+			description:
+				"When the current period resets (ISO 8601), or null when no period is active.",
 		}),
 		devPlan: z.enum(["none", "lite", "pro", "max"]).openapi({
 			description:
@@ -73,7 +94,7 @@ const getKey = createRoute({
 	operationId: "v1_key_retrieve",
 	summary: "Retrieve key status",
 	description:
-		"Returns usage information for the API key used to authenticate the request, including the organization's dev plan allowance and weekly premium-model usage. Lets clients that only hold an API key surface remaining quota without a dashboard session. Deliberately excludes billing details and the key token itself.",
+		"Returns usage information for the API key used to authenticate the request, including its recurring limit and current period, the organization's dev plan allowance and weekly premium-model usage. Lets clients that only hold an API key surface remaining quota without a dashboard session. Deliberately excludes billing details and the key token itself.",
 	method: "get",
 	path: "/",
 	security: [{ bearerAuth: [] }],
@@ -99,15 +120,25 @@ key.openapi(getKey, async (c): Promise<any> => {
 	// a client most needs to read remaining quota exactly when the key is
 	// over its cap.
 
+	const period = getApiKeyCurrentPeriodState(apiKey);
+	const keyStatus = {
+		label: apiKey.description,
+		usage: apiKey.usage,
+		limit: apiKey.usageLimit,
+		periodLimit: apiKey.periodUsageLimit,
+		periodDurationValue: apiKey.periodUsageDurationValue,
+		periodDurationUnit: apiKey.periodUsageDurationUnit,
+		periodUsage: period.usage,
+		periodResetsAt: period.resetAt?.toISOString() ?? null,
+	};
+
 	const devPlan =
 		organization.kind === "devpass" ? organization.devPlan : "none";
 
 	if (devPlan === "none") {
 		return c.json({
 			data: {
-				label: apiKey.description,
-				usage: apiKey.usage,
-				limit: apiKey.usageLimit,
+				...keyStatus,
 				devPlan: "none" as const,
 				devPlanCreditsUsed: "0",
 				devPlanCreditsLimit: "0",
@@ -166,9 +197,7 @@ key.openapi(getKey, async (c): Promise<any> => {
 
 	return c.json({
 		data: {
-			label: apiKey.description,
-			usage: apiKey.usage,
-			limit: apiKey.usageLimit,
+			...keyStatus,
 			devPlan,
 			devPlanCreditsUsed: organization.devPlanCreditsUsed,
 			devPlanCreditsLimit: organization.devPlanCreditsLimit,

@@ -136,11 +136,9 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 		],
 	};
 
-	// Follow whichever offer the post's inline cards already make, so the
-	// closing card and the rail reinforce them instead of competing.
-	const offer = entry.content.includes('variant="devpass"')
-		? "devpass"
-		: "gateway";
+	const offer =
+		entry.offer ??
+		(entry.content.includes('variant="devpass"') ? "devpass" : "gateway");
 
 	return (
 		<>
@@ -288,8 +286,6 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 			</div>
 			<ContentConversionRail
 				surface="blog"
-				// Follow whichever offer the post's inline cards already make, so the
-				// rail reinforces them instead of competing.
 				variant={offer}
 				model={entry.model}
 			/>
@@ -323,6 +319,19 @@ export async function generateMetadata({
 		return {};
 	}
 
+	const socialCard = entry.image?.useAsSocialCard
+		? {
+				images: [
+					{
+						url: entry.image.src,
+						alt: entry.image.alt,
+						width: entry.image.width,
+						height: entry.image.height,
+					},
+				],
+			}
+		: {};
+
 	return {
 		title: pageTitle(entry.title),
 		authors: entry.author
@@ -331,6 +340,7 @@ export async function generateMetadata({
 		description: entry.summary ?? "LLM Gateway blog post",
 		alternates: { canonical: `/blog/${entry.slug}` },
 		openGraph: {
+			...socialCard,
 			title: entry.title,
 			description: entry.summary ?? "LLM Gateway blog post",
 			type: "article",
@@ -340,6 +350,7 @@ export async function generateMetadata({
 			authors: entry.author?.url ? [entry.author.url] : undefined,
 		},
 		twitter: {
+			...socialCard,
 			card: "summary_large_image",
 			title: entry.title,
 			description: entry.summary ?? "LLM Gateway blog post",
