@@ -181,3 +181,17 @@ test("uses active connectors and the selected project's key", async () => {
 		}),
 	);
 });
+
+test("an interruption after reasoning is not replayed as assistant text", () => {
+	const stream = new LoungeReplyStream("auto");
+	stream.consume(
+		event({ type: "reasoning-delta", delta: "Checked the source" }),
+	);
+	const error = new Error("Connection lost");
+	expect(stream.interrupt(error)).toMatchObject({
+		reasoning: "Checked the source",
+		content: "",
+		empty: false,
+		error,
+	});
+});

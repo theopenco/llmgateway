@@ -89,3 +89,22 @@ test("omitted speech format uses the same WAV default for request and playback",
 		audio: { mediaType: "audio/wav" },
 	});
 });
+
+test("returns the priced clip on the terminal event without waiting for the connection to close", async () => {
+	const data = await stream([
+		{ type: "speech.audio.delta", audio: "YQ==" },
+		{ type: "speech.audio.done", usage: { cost: 0.00006 } },
+	]).text();
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(new TextEncoder().encode(data));
+		},
+	});
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(
+		new Response(body, { headers: { "content-type": "text/event-stream" } }),
+	);
+	expect(await (await POST(request())).json()).toMatchObject({
+		audio: { base64: "YQ==" },
+		cost: 0.00006,
+	});
+}, 2000);

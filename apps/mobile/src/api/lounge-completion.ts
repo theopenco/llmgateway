@@ -158,15 +158,13 @@ export class LoungeReplyStream {
 		return this.reply;
 	}
 	public interrupt(error: Error) {
+		const empty =
+			!this.reply.content && !this.reply.reasoning && !this.reply.tools?.length;
 		this.reply = {
 			...this.reply,
 			toolContinuation: !!this.reply.tools?.length,
-			empty:
-				!this.reply.content &&
-				!this.reply.reasoning &&
-				!this.reply.tools?.length,
-			content:
-				this.reply.content || (this.reply.tools?.length ? "" : error.message),
+			empty,
+			content: empty ? error.message : this.reply.content,
 			error,
 			tools: this.reply.tools?.map((part) => {
 				if (
