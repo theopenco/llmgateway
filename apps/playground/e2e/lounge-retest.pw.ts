@@ -1235,6 +1235,15 @@ for (const locks of ["available", "missing", "denied"]) {
 				"/audio?orgId=" +
 				org +
 				"&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+			const storing = Promise.withResolvers<null>();
+			const finish = Promise.withResolvers<null>();
+			await page.route("**/playground/audio-history**", async (route) => {
+				if (route.request().method() === "POST") {
+					storing.resolve(null);
+					await finish.promise;
+				}
+				await route.continue();
+			});
 			const held = Promise.withResolvers<null>();
 			let calls = 0;
 			await page.route("**/api/audio", async (route) => {
@@ -1272,42 +1281,20 @@ for (const locks of ["available", "missing", "denied"]) {
 					peer.getByRole("textbox", { name: "Speech text" }),
 				).toBeEnabled();
 				const unsaved = peer.getByRole("region", { name: "Unsaved audio" });
-				if (locks === "available") {
-					await expect(unsaved).toHaveCount(0);
-				} else {
-					const retry = unsaved.getByRole("button", {
-						name: "Retry saving audio",
-					});
-					await expect(unsaved.locator("audio")).toHaveCount(1);
-					await expect(
-						unsaved.getByRole("button", { name: "Discard" }),
-					).toHaveCount(0);
-					if (locks === "denied") {
-						await expect(unsaved.locator("audio")).toHaveCount(1);
-						await page.route("**/playground/audio-history**", (route) =>
-							route.request().method() === "POST"
-								? route.fulfill({ status: 503, json: { message: "Busy" } })
-								: route.continue(),
-						);
-						held.resolve(null);
-						await expect(
-							page
-								.getByRole("region", { name: "Unsaved audio" })
-								.locator("audio"),
-						).toHaveCount(2);
-						await retry.click();
-						await expect(unsaved.locator("audio")).toHaveCount(2);
-					}
-					await retry.click();
-					await expect(unsaved).toHaveCount(0);
-				}
+				await expect(unsaved).toHaveCount(0);
+				held.resolve(null);
+				await storing.promise;
+				await peer.reload();
+				await expect(
+					peer.getByRole("textbox", { name: "Speech text" }),
+				).toBeEnabled();
+				await expect(unsaved).toHaveCount(0);
 			} finally {
 				held.resolve(null);
+				finish.resolve(null);
 				await peer.close();
 			}
-			if (locks !== "denied") {
-				await expect(page).toHaveURL(/[?&]id=/);
-			}
+			await expect(page).toHaveURL(/[?&]id=/);
 			const res = await page.request.get(
 				api + "/playground/audio-history?organizationId=" + org,
 			);
@@ -1389,6 +1376,24 @@ test("discard clears an early audio backup if the complete copy exceeded browser
 	await input.press("Enter");
 	const pending = page.getByRole("region", { name: "Unsaved audio" });
 	await expect(pending.locator("audio")).toHaveCount(2);
+	await page.evaluate(() => {
+		const get = IDBObjectStore.prototype.get;
+		IDBObjectStore.prototype.get = function (key) {
+			if (this.name === "clips") {
+				IDBObjectStore.prototype.get = get;
+				throw new DOMException("Busy", "UnknownError");
+			}
+			return get.call(this, key);
+		};
+	});
+	page.once("dialog", async (dialog) => {
+		await dialog.accept();
+	});
+	await pending.getByRole("button", { name: "Discard" }).click();
+	await expect(
+		page.getByText("Could not remove this browser copy.").first(),
+	).toBeVisible();
+	await expect(pending).toBeVisible();
 	page.once("dialog", async (dialog) => {
 		await dialog.accept();
 	});
@@ -1413,4 +1418,57 @@ test("discard clears an early audio backup if the complete copy exceeded browser
 	);
 	expect(count).toBe(0);
 	expect(calls).toBe(2);
+});
+
+test("a lost image history acknowledgment retries one save, not generation", async ({
+	page,
+}) => {
+	const text = "One image " + Date.now();
+	const saves: string[] = [];
+	let calls = 0;
+	await page.route("**/api/image", (route) => {
+		calls++;
+		return route.fulfill({
+			json: {
+				images: [
+					{
+						mediaType: "image/png",
+						base64:
+							"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+					},
+				],
+			},
+		});
+	});
+	await page.route("**/playground/image-history/owned", async (route) => {
+		if (route.request().method() !== "POST") {
+			await route.continue();
+			return;
+		}
+		saves.push(route.request().postDataJSON().id);
+		if (saves.length === 1) {
+			const result = await route.fetch();
+			expect(result.status()).toBe(201);
+			await route.fulfill({
+				status: 503,
+				json: { message: "Lost acknowledgment" },
+			});
+			return;
+		}
+		await route.continue();
+	});
+	await page.goto("/image?orgId=" + org + "&model=gpt-image-2");
+	const input = page.locator("textarea").first();
+	await input.fill(text);
+	await input.press("Enter");
+	await expect(page).toHaveURL(/[?&]id=/, { timeout: 10000 });
+	const history = await page.request.get(
+		api + "/playground/image-history?organizationId=" + org,
+	);
+	const rows = (await history.json()).items.filter(
+		(row: { prompt: string }) => row.prompt === text,
+	);
+	expect(rows).toHaveLength(1);
+	expect(saves).toEqual([rows[0].id, rows[0].id]);
+	expect(calls).toBe(1);
 });

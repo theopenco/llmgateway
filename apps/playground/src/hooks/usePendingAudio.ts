@@ -9,11 +9,11 @@ import type { AudioGalleryItem } from "@/lib/audio-gen";
 
 const writing = new Set<string>();
 const clips = createStore("lounge-unsaved-audio", "clips");
+export type AudioBackup = "memory" | "partial" | "complete";
 interface PendingClip {
 	item: AudioGalleryItem;
-	stored: boolean;
+	stored: AudioBackup;
 	saving: boolean;
-	mayBeActive?: boolean;
 }
 
 export function usePendingAudio(
@@ -39,7 +39,7 @@ export function usePendingAudio(
 					.map((key) =>
 						withAudioLock(
 							key[1],
-							async (locked) => {
+							async () => {
 								const item = await get<AudioGalleryItem>(key, clips);
 								if (
 									!item ||
@@ -48,7 +48,7 @@ export function usePendingAudio(
 								) {
 									return undefined;
 								}
-								return recoveredClip(item, locked);
+								return recoveredClip(item);
 							},
 							true,
 						),
@@ -67,23 +67,16 @@ export function usePendingAudio(
 		[cache, key],
 	);
 	const forget = useCallback(
-		async (item: AudioGalleryItem, stored: boolean) => {
+		async (item: AudioGalleryItem, stored: AudioBackup) => {
 			const id = item.id;
 			let retained: AudioGalleryItem | undefined;
-			if (
-				stored ||
-				(await get<AudioGalleryItem>([scope, id], clips).catch(() => undefined))
-			) {
+			if (stored !== "memory") {
 				retained = await clips("readwrite", async (store) => {
 					const key = [scope, id];
 					const current = await promisifyRequest<AudioGalleryItem | undefined>(
 						store.get(key),
 					);
-					if (
-						current?.models.some(
-							(model, index) => model.audio && !item.models[index]?.audio,
-						)
-					) {
+					if (current && containsMoreAudio(current, item)) {
 						return current;
 					}
 					store.delete(key);
@@ -98,21 +91,24 @@ export function usePendingAudio(
 		[cache, key, scope, legacyScope, update],
 	);
 	const backup = useCallback(
-		async (item: AudioGalleryItem) => {
+		async (
+			item: AudioGalleryItem,
+			previous: AudioBackup,
+		): Promise<AudioBackup> => {
 			if (!ownerId || item.organizationId !== organizationId) {
-				return false;
+				return "memory";
 			}
 			try {
 				await set([scope, item.id], item, clips);
-				return true;
+				return "complete";
 			} catch {
-				return false;
+				return previous === "memory" ? "memory" : "partial";
 			}
 		},
 		[ownerId, organizationId, scope],
 	);
 	const save = useCallback(
-		async (item: AudioGalleryItem, stored = false) => {
+		async (item: AudioGalleryItem, stored: AudioBackup) => {
 			if (
 				!ownerId ||
 				item.organizationId !== organizationId ||
@@ -130,8 +126,8 @@ export function usePendingAudio(
 			}
 			let persisted = stored;
 			try {
-				if (!persisted) {
-					persisted = await backup(item);
+				if (persisted !== "complete") {
+					persisted = await backup(item, persisted);
 				}
 				const result = await mutateAsync({
 					body: {
@@ -174,19 +170,41 @@ export function usePendingAudio(
 						toast.error("Discard the browser copy of this deleted recording.");
 					}
 				}
+				const current = await get<AudioGalleryItem>([scope, id], clips).catch(
+					() => undefined,
+				);
 				await cache.cancelQueries({ queryKey: key });
-				update(id, { ...previous, item, stored: persisted, saving: false });
+				const newer =
+					current &&
+					containsMoreAudio(current, item) &&
+					!containsMoreAudio(item, current);
+				update(
+					id,
+					newer
+						? recoveredClip(current)
+						: { item, stored: persisted, saving: false },
+				);
 				return;
 			} finally {
 				writing.delete(id);
 			}
 		},
-		[cache, key, backup, ownerId, organizationId, update, forget, mutateAsync],
+		[
+			cache,
+			key,
+			backup,
+			ownerId,
+			organizationId,
+			scope,
+			update,
+			forget,
+			mutateAsync,
+		],
 	);
 	const discard = async (entry: PendingClip) => {
 		if (
 			entry.saving ||
-			entry.mayBeActive ||
+			audioRunActive(entry.item.id) ||
 			!window.confirm("Discard this unsaved recording from this browser?")
 		) {
 			return;
@@ -200,11 +218,44 @@ export function usePendingAudio(
 	return { save, backup, discard, pending };
 }
 
+function audioRunActive(id: string) {
+	try {
+		return Number(localStorage.getItem("lounge-audio:" + id)) > Date.now();
+	} catch {
+		return false;
+	}
+}
+async function runWithLease<T>(id: string, task: () => Promise<T>) {
+	const key = "lounge-audio:" + id;
+	const renew = () => {
+		try {
+			localStorage.setItem(key, String(Date.now() + 120_000));
+		} catch {}
+	};
+	renew();
+	const timer = window.setInterval(renew, 30_000);
+	const release = () => {
+		window.clearInterval(timer);
+		window.removeEventListener("pagehide", release);
+		try {
+			localStorage.removeItem(key);
+		} catch {}
+	};
+	window.addEventListener("pagehide", release);
+	try {
+		return await task();
+	} finally {
+		release();
+	}
+}
 export async function withAudioLock<T>(
 	id: string,
-	task: (locked: boolean) => Promise<T>,
+	task: () => Promise<T>,
 	ifAvailable = false,
 ) {
+	if (audioRunActive(id)) {
+		return;
+	}
 	let acquired = false;
 	try {
 		if (navigator.locks) {
@@ -213,7 +264,7 @@ export async function withAudioLock<T>(
 				{ ifAvailable },
 				(lock) => {
 					acquired = true;
-					return lock ? task(true) : undefined;
+					return lock ? task() : undefined;
 				},
 			);
 		}
@@ -222,25 +273,23 @@ export async function withAudioLock<T>(
 			throw error;
 		}
 	}
-	return await task(false);
+	return ifAvailable ? await task() : await runWithLease(id, task);
 }
 
-function recoveredClip(item: AudioGalleryItem, locked = false): PendingClip {
+function recoveredClip(item: AudioGalleryItem): PendingClip {
 	const models = item.models.map((model) =>
 		model.isLoading
 			? {
 					...model,
 					isLoading: false,
-					error: locked
-						? "No audio was received before leaving the page."
-						: "This clip has not arrived yet.",
+					error: "No audio was received before leaving the page.",
 				}
 			: model,
 	);
-	return {
-		item: { ...item, models },
-		stored: true,
-		saving: false,
-		mayBeActive: !locked && item.models.some((model) => model.isLoading),
-	};
+	return { item: { ...item, models }, stored: "complete", saving: false };
+}
+function containsMoreAudio(source: AudioGalleryItem, other: AudioGalleryItem) {
+	return source.models.some(
+		(model, index) => model.audio && !other.models[index]?.audio,
+	);
 }

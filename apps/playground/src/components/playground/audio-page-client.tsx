@@ -42,6 +42,7 @@ import { estimateAudioCost } from "@/lib/studio-rate";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
+import type { AudioBackup } from "@/hooks/usePendingAudio";
 import type { AudioFormat, AudioGalleryItem } from "@/lib/audio-gen";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
@@ -231,7 +232,7 @@ export default function AudioPageClient({
 	}, [activeItems, selectedItemId, galleryItems]);
 
 	const persistClip = useCallback(
-		async (item: AudioGalleryItem, stored = false) => {
+		async (item: AudioGalleryItem, stored: AudioBackup) => {
 			const savedId = await saveAudio(item, stored);
 			if (savedId && focusedClip.current === item.id) {
 				lastRestoredId.current = savedId;
@@ -442,7 +443,7 @@ export default function AudioPageClient({
 			const generationId = ++generationIdRef.current;
 			await withAudioLock(itemId, async () => {
 				const received = placeholderItem.models.slice();
-				let backedUp = Promise.resolve(false);
+				let backedUp = Promise.resolve<AudioBackup>("memory");
 				const results = await Promise.all(
 					modelsToGenerate.map(async (modelId, slot) => {
 						const result = {
@@ -525,9 +526,11 @@ export default function AudioPageClient({
 						received[slot] = result;
 						const snapshot = { ...placeholderItem, models: received.slice() };
 						if (received.some((model) => model.audio)) {
-							backedUp = backedUp.then(() => backup(snapshot));
+							backedUp = backedUp.then((previous) =>
+								backup(snapshot, previous),
+							);
 							if (
-								!(await backedUp) &&
+								(await backedUp) !== "complete" &&
 								snapshot.models.some((model) => model.isLoading)
 							) {
 								toast.warning(
@@ -737,12 +740,10 @@ export default function AudioPageClient({
 											Audio not saved to history
 										</p>
 										<p className="text-xs text-muted-foreground">
-											{entry.stored
+											{entry.stored === "complete"
 												? "A copy is in this browser."
 												: "Download before reloading. The full recording could not be stored in this browser."}{" "}
 											Retrying won’t generate or charge again.
-											{entry.mayBeActive &&
-												" Another tab may still be generating. Save available clips before deleting them from history."}
 										</p>
 									</div>
 									<Button
@@ -752,16 +753,14 @@ export default function AudioPageClient({
 									>
 										{entry.saving ? "Saving…" : "Retry saving audio"}
 									</Button>
-									{!entry.mayBeActive && (
-										<Button
-											size="sm"
-											variant="outline"
-											disabled={entry.saving}
-											onClick={() => void discard(entry)}
-										>
-											Discard
-										</Button>
-									)}
+									<Button
+										size="sm"
+										variant="outline"
+										disabled={entry.saving}
+										onClick={() => void discard(entry)}
+									>
+										Discard
+									</Button>
 								</div>
 								<AudioGallery
 									items={[entry.item]}
