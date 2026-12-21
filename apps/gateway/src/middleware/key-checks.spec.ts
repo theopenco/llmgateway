@@ -136,8 +136,32 @@ describe("key check limits and access log", () => {
 		}
 	});
 
-	test("monitor, the default, logs and never refuses", async () => {
+	test("off, the default, neither counts nor logs", async () => {
 		vi.stubEnv("GATEWAY_KEY_CHECK_LIMITS", "");
+		vi.stubEnv("GATEWAY_KEY_STATUS_RPM_PER_KEY", "1");
+		vi.stubEnv("GATEWAY_KEY_STATUS_FAILED_PER_IP", "1");
+		await insertApiKey();
+		const warn = vi.spyOn(logger, "warn");
+		const evaluate = vi.spyOn(redisClient, "eval");
+
+		for (let i = 0; i < 3; i++) {
+			expect((await get("/v1/key", `off-${i}`)).status).toBe(401);
+			expect((await get("/v1/key", token)).status).toBe(200);
+		}
+		expect(
+			warn.mock.calls.filter(
+				([message]) => message === "Key check limit exceeded",
+			),
+		).toEqual([]);
+		expect(
+			evaluate.mock.calls.filter(([, , key]) =>
+				String(key).startsWith("rate_limit:key_status:"),
+			),
+		).toEqual([]);
+	});
+
+	test("monitor logs and never refuses", async () => {
+		vi.stubEnv("GATEWAY_KEY_CHECK_LIMITS", "monitor");
 		vi.stubEnv("GATEWAY_KEY_STATUS_RPM_PER_KEY", "1");
 		vi.stubEnv("GATEWAY_KEY_STATUS_FAILED_PER_IP", "1");
 		await insertApiKey();

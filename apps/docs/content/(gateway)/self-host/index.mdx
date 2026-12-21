@@ -224,8 +224,8 @@ limits, switched by `GATEWAY_KEY_CHECK_LIMITS`:
   `/v1/models`. Batch and file routes are left out, since their own
   integrations can burst.
 
-`monitor` (the default) logs `Key check limit exceeded` for what `enforce`
-would refuse; `off` disables both. `GATEWAY_KEY_STATUS_FAILED_PER_IP` and
+`off` (the default) disables both; `monitor` logs `Key check limit exceeded`
+for what `enforce` would refuse. `GATEWAY_KEY_STATUS_FAILED_PER_IP` and
 `GATEWAY_KEY_STATUS_RPM_PER_KEY` change the numbers; `0` disables one.
 
 ## Gateway access log

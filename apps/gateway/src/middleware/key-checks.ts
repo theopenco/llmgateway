@@ -47,12 +47,12 @@ function hasPerKeyLimit(path: string): boolean {
 const KEY_CHECK_LIMIT_MODES = ["off", "monitor", "enforce"] as const;
 export type KeyCheckLimitMode = (typeof KEY_CHECK_LIMIT_MODES)[number];
 
-/** `GATEWAY_KEY_CHECK_LIMITS`: `monitor` (default) only logs, `enforce` refuses. */
+/** `GATEWAY_KEY_CHECK_LIMITS`: `off` (default), `monitor` only logs, `enforce` refuses. */
 export function getKeyCheckLimitMode(): KeyCheckLimitMode {
 	const value = process.env.GATEWAY_KEY_CHECK_LIMITS?.trim().toLowerCase();
 	return (KEY_CHECK_LIMIT_MODES as readonly string[]).includes(value ?? "")
 		? (value as KeyCheckLimitMode)
-		: "monitor";
+		: "off";
 }
 
 function readLimit(name: string, fallback: number): number {
