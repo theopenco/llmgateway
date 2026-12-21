@@ -356,6 +356,11 @@ test("a restored comparison on a phone sends just one request and can be exited"
 		await expect(
 			page.getByRole("log").getByText("A sample answer"),
 		).toHaveCount(3);
+		await expect(
+			page.getByText("Other replies are saved.", { exact: false }),
+		).toBeVisible();
+		await expect(toggle).toBeHidden();
+		await page.setViewportSize({ width: 1440, height: 900 });
 		await expect(toggle).not.toBeChecked();
 		expect(turns).toBe(3);
 	} finally {
