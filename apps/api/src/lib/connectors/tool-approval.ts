@@ -121,7 +121,7 @@ export async function executePersistedToolApproval({
 		.update(tables.message)
 		.set({
 			tools: claimed,
-			metadata: { ...message.metadata, toolContinuation: true },
+			metadata: { ...message.metadata, toolContinuation: false },
 		})
 		.where(
 			and(
@@ -138,11 +138,12 @@ export async function executePersistedToolApproval({
 		});
 	}
 	let output: unknown = null;
+	let failure: HTTPException | undefined;
 	if (approved) {
 		try {
 			output = await execute();
 		} catch (cause) {
-			throw new HTTPException(502, { message: uncertainOutcome, cause });
+			failure = new HTTPException(502, { message: uncertainOutcome, cause });
 		}
 	}
 	const saved = await db.transaction(async (tx) => {
@@ -158,7 +159,7 @@ export async function executePersistedToolApproval({
 			});
 		}
 		const completed = currentParts.map((candidate) => {
-			if (candidate.toolCallId !== toolCallId) {
+			if (failure || candidate.toolCallId !== toolCallId) {
 				return candidate;
 			}
 			const next: Record<string, unknown> = {
@@ -176,6 +177,9 @@ export async function executePersistedToolApproval({
 			.where(eq(tables.message.id, messageId));
 		return { chatId: current.chatId, tools };
 	});
+	if (failure) {
+		throw failure;
+	}
 	if (saved.chatId !== message.chatId) {
 		throw new HTTPException(409, {
 			message:

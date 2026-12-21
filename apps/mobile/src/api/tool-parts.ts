@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { client } from "@/api/client";
-import { errorMessage } from "@/api/errors";
+import { errorMessage, ApiError } from "@/api/errors";
 
 import {
 	loungeConnectorIds,
@@ -237,6 +237,9 @@ export async function answerToolCall({
 		await persist(completed);
 		return completed;
 	} catch (cause) {
+		if (messageId && cause instanceof ApiError && cause.status === 409) {
+			throw new ToolClaimRejectedError(cause.message);
+		}
 		if (cause instanceof ToolClaimRejectedError) {
 			throw cause;
 		}

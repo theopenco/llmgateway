@@ -1874,6 +1874,7 @@ chats.openapi(addMessage, async (c) => {
 							id: tables.message.id,
 							sequence: tables.message.sequence,
 							tools: tables.message.tools,
+							metadata: tables.message.metadata,
 						})
 						.from(tables.message)
 						.where(
@@ -1920,7 +1921,10 @@ chats.openapi(addMessage, async (c) => {
 						reasoning: body.reasoning,
 						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
 						sources: body.sources,
-						metadata: body.metadata,
+						metadata:
+							body.metadata && existing.metadata?.movedToolHistory === true
+								? { ...body.metadata, movedToolHistory: true }
+								: body.metadata,
 					})
 					.where(eq(tables.message.id, existing.id))
 					.returning();
@@ -2056,6 +2060,7 @@ chats.openapi(updateMessage, async (c) => {
 					role: tables.message.role,
 					sequence: tables.message.sequence,
 					chat: tables.chat,
+					metadata: tables.message.metadata,
 				})
 				.from(tables.message)
 				.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
@@ -2077,6 +2082,13 @@ chats.openapi(updateMessage, async (c) => {
 			if (message.role !== "user") {
 				throw new HTTPException(400, {
 					message: "Only user messages can be edited",
+				});
+			}
+
+			if (!("revision" in input) && message.metadata?.revisedPrompt === true) {
+				throw new HTTPException(409, {
+					message:
+						"This prompt was revised. Update Lounge before editing it again.",
 				});
 			}
 

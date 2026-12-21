@@ -338,6 +338,27 @@ test("retry refreshes connector choices and a report excludes conversation text"
 	).not.toMatch(/An example prompt|A sample answer/);
 });
 
+test("unsynced comparison drafts survive mobile suspension without being sent", async ({
+	page,
+}) => {
+	let turns = 0;
+	await page.route("**/api/chat", (route) => {
+		turns++;
+		return complete(route);
+	});
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	const boxes = page.getByPlaceholder("Message", { exact: true });
+	await expect(boxes).toHaveCount(2);
+	await page.getByRole("button", { name: "On", exact: true }).click();
+	await boxes.nth(1).fill("Unsent panel draft");
+	await page.setViewportSize({ width: 390, height: 844 });
+	await expect(boxes).toHaveCount(1);
+	await expect(boxes.first()).toBeEmpty();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await expect(boxes.nth(1)).toHaveValue("Unsent panel draft");
+	expect(turns).toBe(0);
+});
+
 test("image-only comparison replies survive a reload", async ({ page }) => {
 	const pixel =
 		"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";

@@ -347,6 +347,10 @@ describe("Lounge connector routes", () => {
 				body: JSON.stringify({ revision: { content: "Revised" } }),
 			});
 			version = (await edit.json()).previousChatId;
+			const running = await db.query.message.findFirst({
+				where: { id: "approval-in-progress" },
+			});
+			expect(running?.metadata?.toolContinuation).toBe(false);
 			return Response.json({ messages: [] });
 		});
 		const approve = () =>
@@ -368,6 +372,7 @@ describe("Lounge connector routes", () => {
 			where: { id: "approval-in-progress" },
 		});
 		expect(saved?.chatId).toBe(version);
+		expect(saved?.metadata?.toolContinuation).toBe(true);
 		expect(saved?.tools).toContain("output-available");
 		expect((await approve()).status).toBe(409);
 		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);

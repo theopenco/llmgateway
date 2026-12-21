@@ -216,6 +216,17 @@ describe("chat sharing permissions", () => {
 				});
 			expect(rows[1].id).toBe("pending-tool-reply");
 			expect(rows[1].tools).toContain("approval-requested");
+			const update = await app.request(`/chats/${previousChatId}/messages`, {
+				method: "POST",
+				headers: { Cookie: token, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					role: "assistant",
+					id: rows[1].id,
+					content: "Updated answer",
+					metadata: { usedModel: "auto" },
+				}),
+			});
+			expect(update.status).toBe(201);
 			for (const expectedChat of [chatId, undefined]) {
 				const approval = await app.request(
 					"/connectors/gmail/tools/search_messages",
@@ -238,6 +249,15 @@ describe("chat sharing permissions", () => {
 			if (shape === "legacy") {
 				expect((await answer()).status).toBe(201);
 			} else {
+				const stale = await app.request(
+					`/chats/${chatId}/messages/${edited[0].id}`,
+					{
+						method: "PATCH",
+						headers: { Cookie: token, "Content-Type": "application/json" },
+						body: JSON.stringify({ content: "Old client" }),
+					},
+				);
+				expect(stale.status).toBe(409);
 				expect((await answer()).status).toBe(409);
 				expect((await answer(edited[0].id)).status).toBe(201);
 			}

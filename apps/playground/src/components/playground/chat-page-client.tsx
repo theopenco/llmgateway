@@ -867,6 +867,19 @@ export default function ChatPageClient({
 	// stale URL value while router navigation is catching up.
 	const pendingNewChatRef = useRef<string | null>(null);
 	const [syncInput, setSyncInput] = useState(true);
+	const [panelDrafts, setPanelDrafts] = useState<Record<number, string>>({});
+	const setPanelDraft = useCallback((id: number, value: string) => {
+		setPanelDrafts((drafts) => {
+			if ((drafts[id] ?? "") === value) {
+				return drafts;
+			}
+			if (value) {
+				return { ...drafts, [id]: value };
+			}
+			const { [id]: _cleared, ...remaining } = drafts;
+			return remaining;
+		});
+	}, []);
 	const turns = useLoungeTurns();
 
 	const {
@@ -1479,6 +1492,7 @@ export default function ChatPageClient({
 		}
 
 		const childIds = currentChatData.comparisonChatIds;
+		setPanelDrafts({});
 		extraPanelChatIdsRef.current = {};
 		if (childIds && childIds.length > 0) {
 			setComparisonChatIds(childIds);
@@ -2242,6 +2256,7 @@ export default function ChatPageClient({
 	};
 
 	const clearMessages = () => {
+		setPanelDrafts({});
 		stopReplies();
 		newSession();
 		speed?.setFast(false);
@@ -2289,6 +2304,7 @@ export default function ChatPageClient({
 	};
 
 	const handleNewChat = async () => {
+		setPanelDrafts({});
 		stopReplies();
 		newSession();
 		speed?.setFast(false);
@@ -2730,6 +2746,7 @@ export default function ChatPageClient({
 											extraPanelChatIdsRef.current = remainingChatIds;
 
 											panelStops.current.get(removedPanelId)?.();
+											setPanelDraft(removedPanelId, "");
 											setExtraPanelIds((prev) => prev.slice(0, lastIndex));
 											setComparisonChatIds((prev) => prev.slice(0, lastIndex));
 											setExtraPanelModels((prev) => prev.slice(0, -1));
@@ -2954,6 +2971,8 @@ export default function ChatPageClient({
 												setSyncedText={setSyncedText}
 												onRegisterExternalSubmit={registerPanelSubmit}
 												panelId={panelId}
+												text={panelDrafts[panelId] ?? ""}
+												setPanelDraft={setPanelDraft}
 												onRegisterStop={registerPanelStop}
 												onSyncedSubmitFromPanel={
 													handleSyncedSubmitFromExtraPanel
@@ -3067,6 +3086,8 @@ interface ExtraChatPanelProps {
 	setSyncedText: (value: string) => void;
 	onRegisterExternalSubmit: (submit: PanelSubmit) => () => void;
 	panelId: number;
+	text: string;
+	setPanelDraft: (panelId: number, text: string) => void;
 	onRegisterStop: (panelId: number, stop: () => void) => () => void;
 	onModelChange?: (model: string) => void;
 	/** Offers the studio for a model the chat cannot serve; true if offered. */
@@ -3098,6 +3119,8 @@ function ExtraChatPanel({
 	setSyncedText,
 	onRegisterExternalSubmit,
 	panelId,
+	text,
+	setPanelDraft,
 	onRegisterStop,
 	onModelChange,
 	offerStudio,
@@ -3167,7 +3190,6 @@ function ExtraChatPanel({
 	const [imageCount, setImageCount] = useState<1 | 2 | 3 | 4>(1);
 	const [webSearchEnabled, setWebSearchEnabled] = useState(false);
 	const [activeSkills, setActiveSkills] = useState<Skill[]>([]);
-	const [text, setText] = useState("");
 
 	const router = useRouter();
 	const pathname = usePathname();
@@ -3613,8 +3635,9 @@ function ExtraChatPanel({
 	const handleSetText = (value: string) => {
 		if (syncInput) {
 			setSyncedText(value);
+		} else {
+			setPanelDraft(panelId, value);
 		}
-		setText(value);
 	};
 
 	const savePanelMessage = useCallback(
@@ -3679,7 +3702,6 @@ function ExtraChatPanel({
 			return;
 		}
 		lastResetTokenRef.current = resetToken;
-		setText("");
 		setSyncedText("");
 		setMessages([]);
 		setComparisonChatId(null);
