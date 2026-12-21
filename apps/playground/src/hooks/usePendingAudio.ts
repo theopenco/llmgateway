@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { createStore, del, getMany, keys, set } from "idb-keyval";
+import { createStore, del, keys, set, get } from "idb-keyval";
 import { useCallback, useMemo } from "react";
 import { toast } from "sonner";
 
@@ -31,15 +31,36 @@ export function usePendingAudio(
 		retry: false,
 		queryFn: async (): Promise<PendingClip[]> => {
 			const all = await keys<[string, string]>(clips);
-			const items = await getMany<AudioGalleryItem>(
-				all.filter(([owner]) => owner === scope),
-				clips,
+			const items = await Promise.all(
+				all
+					.filter(([owner]) => owner === scope)
+					.map((key) =>
+						withAudioLock(
+							key[1],
+							() => get<AudioGalleryItem>(key, clips),
+							true,
+						),
+					),
 			);
-			return items.flatMap((item) =>
-				item && item.organizationId === organizationId && !writing.has(item.id)
-					? [{ item, stored: true, saving: false }]
-					: [],
-			);
+			return items.flatMap((item) => {
+				if (
+					!item ||
+					item.organizationId !== organizationId ||
+					writing.has(item.id)
+				) {
+					return [];
+				}
+				const models = item.models.map((model) =>
+					model.isLoading
+						? {
+								...model,
+								isLoading: false,
+								error: "No audio was received before leaving the page.",
+							}
+						: model,
+				);
+				return [{ item: { ...item, models }, stored: true, saving: false }];
+			});
 		},
 	});
 	const update = useCallback(
@@ -60,6 +81,20 @@ export function usePendingAudio(
 			update(id);
 		},
 		[cache, key, scope, update],
+	);
+	const backup = useCallback(
+		async (item: AudioGalleryItem) => {
+			if (!ownerId || item.organizationId !== organizationId) {
+				return false;
+			}
+			try {
+				await set([scope, item.id], item, clips);
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		[ownerId, organizationId, scope],
 	);
 	const save = useCallback(
 		async (item: AudioGalleryItem, stored = false) => {
@@ -82,12 +117,7 @@ export function usePendingAudio(
 			let persisted = stored;
 			try {
 				if (!persisted) {
-					try {
-						await set([scope, id], item, clips);
-						persisted = true;
-					} catch {
-						persisted = false;
-					}
+					persisted = await backup(item);
 				}
 				const result = await mutateAsync({
 					body: {
@@ -137,7 +167,7 @@ export function usePendingAudio(
 				writing.delete(id);
 			}
 		},
-		[cache, key, scope, ownerId, organizationId, update, forget, mutateAsync],
+		[cache, key, backup, ownerId, organizationId, update, forget, mutateAsync],
 	);
 	const discard = async (entry: PendingClip) => {
 		if (
@@ -152,5 +182,20 @@ export function usePendingAudio(
 			toast.error("Could not remove this browser copy.");
 		}
 	};
-	return { save, discard, pending };
+	return { save, backup, discard, pending };
+}
+
+export async function withAudioLock<T>(
+	id: string,
+	task: () => Promise<T>,
+	ifAvailable = false,
+) {
+	if (!navigator.locks) {
+		return await task();
+	}
+	return await navigator.locks.request(
+		"lounge-audio:" + id,
+		{ ifAvailable },
+		(lock) => (lock ? task() : undefined),
+	);
 }

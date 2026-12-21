@@ -1080,3 +1080,193 @@ test("audio save recovery survives reset and reload without generating twice", a
 	expect(saves[0]).toBeTruthy();
 	expect(new Set(saves).size).toBe(1);
 });
+
+test("Seedream sends the 1K resolution shown in the estimate", async ({
+	page,
+}) => {
+	await page.goto("/image?orgId=" + org + "&model=seedream-5-0-pro");
+	const size = page.getByRole("combobox", { name: "Resolution" });
+	for (const value of ["2K", "1K"]) {
+		await size.click();
+		await page.getByRole("option", { name: value, exact: true }).click();
+	}
+	await expect(page.getByText(/\$0\.045/).first()).toBeVisible();
+	const sent: string[] = [];
+	await page.route("**/api/image", (route) => {
+		sent.push(route.request().postDataJSON().image_config.image_size);
+		return route.fulfill({ status: 503, json: { error: "No charge" } });
+	});
+	const input = page.locator("textarea").first();
+	await input.fill("A red kite");
+	await input.press("Enter");
+	await expect.poll(() => sent.length).toBe(1);
+	expect(sent).toEqual(["1K"]);
+});
+test("reset preserves late image results without taking over a newer run", async ({
+	page,
+}) => {
+	const first = "An earlier image " + Date.now();
+	const second = "A newer image " + Date.now();
+	const held = Promise.withResolvers<null>();
+	let calls = 0;
+	await page.route("**/api/image", async (route) => {
+		calls++;
+		if (route.request().postDataJSON().prompt === first) {
+			await held.promise;
+		}
+		await route.fulfill({
+			json: {
+				images: [
+					{
+						mediaType: "image/png",
+						base64:
+							"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+					},
+				],
+			},
+		});
+	});
+	await page.goto("/image?orgId=" + org + "&model=gpt-image-2");
+	const input = page.locator("textarea").first();
+	await input.fill(first);
+	await input.press("Enter");
+	await expect.poll(() => calls).toBe(1);
+	await page
+		.getByRole("button", { name: /New Generation/ })
+		.first()
+		.click();
+	await input.fill(second);
+	await input.press("Enter");
+	await expect(page).toHaveURL(/[?&]id=/);
+	const selected = page.url();
+	held.resolve(null);
+	await expect
+		.poll(async () => {
+			const res = await page.request.get(
+				api + "/playground/image-history?organizationId=" + org,
+			);
+			const rows: { prompt: string; models: { imageCount: number }[] }[] = (
+				await res.json()
+			).items;
+			return rows
+				.filter((row) => [first, second].includes(row.prompt))
+				.map((row) => row.models[0].imageCount);
+		})
+		.toEqual([1, 1]);
+	await expect(page.getByRole("button", { name: first }).first()).toBeVisible();
+	await expect(page).toHaveURL(selected);
+	expect(calls).toBe(2);
+});
+test("a delivered audio slot survives reload while its peer is pending", async ({
+	page,
+}) => {
+	const text = "Partial comparison " + Date.now();
+	let calls = 0;
+	const held = Promise.withResolvers<null>();
+	await page.route("**/api/audio", async (route) => {
+		calls++;
+		if (calls === 1) {
+			await held.promise;
+			await route.abort();
+			return;
+		}
+		await route.fulfill({
+			json: {
+				audio: { mediaType: "audio/mpeg", base64: "YWJj" },
+				cost: 0.000123,
+			},
+		});
+	});
+	await page.goto(
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1",
+	);
+	const input = page.getByRole("textbox", { name: "Speech text" });
+	await input.fill(text);
+	await input.press("Enter");
+	await expect(page.getByText("Clip cost: $0.000123").first()).toBeVisible();
+	await page.reload();
+	held.resolve(null);
+	const pending = page.getByRole("region", { name: "Unsaved audio" });
+	await expect(pending.getByText(text)).toBeVisible();
+	await expect(pending.locator("audio")).toHaveCount(1);
+	await pending.getByRole("button", { name: "Retry saving audio" }).click();
+	await expect(pending).toHaveCount(0);
+	const res = await page.request.get(
+		api + "/playground/audio-history?organizationId=" + org,
+	);
+	const rows = (await res.json()).items.filter(
+		(row: { prompt: string }) => row.prompt === text,
+	);
+	expect(rows).toHaveLength(1);
+	expect(rows[0].models.filter((m: { audio: unknown }) => m.audio)).toEqual([
+		expect.objectContaining({
+			audio: { mediaType: "audio/mpeg", base64: "YWJj" },
+			cost: 0.000123,
+		}),
+	]);
+	expect(calls).toBe(2);
+});
+
+test("another tab cannot claim the incomplete audio comparison", async ({
+	page,
+	context,
+}) => {
+	const text = "One complete pair " + Date.now();
+	const url =
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+	const held = Promise.withResolvers<null>();
+	let calls = 0;
+	await page.route("**/api/audio", async (route) => {
+		const slot = ++calls;
+		if (slot === 2) {
+			await held.promise;
+		}
+		await route.fulfill({
+			json: {
+				audio: {
+					mediaType: "audio/mpeg",
+					base64: slot === 1 ? "YQ==" : "Yg==",
+				},
+				cost: 0.000123,
+			},
+		});
+	});
+	await page.goto(url);
+	const input = page.getByRole("textbox", { name: "Speech text" });
+	await input.fill(text);
+	await input.press("Enter");
+	await expect(page.getByText("Clip cost: $0.000123").first()).toBeVisible();
+	const peer = await context.newPage();
+	try {
+		const history = peer.waitForResponse(
+			(response) =>
+				response.url().includes("/playground/audio-history") &&
+				response.request().method() === "GET",
+		);
+		await peer.goto(url);
+		await history;
+		await expect(
+			peer.getByRole("textbox", { name: "Speech text" }),
+		).toBeEnabled();
+		await expect(
+			peer.getByRole("region", { name: "Unsaved audio" }),
+		).toHaveCount(0);
+	} finally {
+		held.resolve(null);
+		await peer.close();
+	}
+	await expect(page).toHaveURL(/[?&]id=/);
+	const res = await page.request.get(
+		api + "/playground/audio-history?organizationId=" + org,
+	);
+	const rows = (await res.json()).items.filter(
+		(row: { prompt: string }) => row.prompt === text,
+	);
+	expect(rows).toHaveLength(1);
+	expect(
+		rows[0].models
+			.map((m: { audio: { base64: string } }) => m.audio.base64)
+			.sort(),
+	).toEqual(["YQ==", "Yg=="]);
+	expect(calls).toBe(2);
+});

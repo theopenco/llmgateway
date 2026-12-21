@@ -138,19 +138,20 @@ export default function DecisionsPageClient({
 	);
 	const [availableModels] = useState<ComboboxModel[]>(mapped);
 
-	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
-		initialDecisionModels(
+	const [comparisonMode, setComparisonMode] = useState(
+		() => searchParams.get("compare") === "1",
+	);
+	const [selectedModels, setSelectedModels] = useState(() => {
+		const ids = initialDecisionModels(
 			[
 				searchParams.get("model"),
 				getModelPreferenceCookie(DECISIONS_MODEL_COOKIE) ??
 					initialModelPreference,
 			],
 			availableModels,
-		),
-	);
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
-	);
+		);
+		return comparisonMode ? ids : ids.slice(0, 1);
+	});
 	const [input, setInput] = useState("");
 	const [inputImages, setInputImages] = useState<DecisionInputImage[]>([]);
 	const [questions, setQuestions] = useState<DecisionQuestionDraft[]>([]);
@@ -421,14 +422,15 @@ export default function DecisionsPageClient({
 					"Some models from this run are no longer available and were replaced.",
 				);
 			}
-			setComparisonMode(modelIds.length > 1);
-			setSelectedModels(modelIds);
+			const compare = comparisonMode && modelIds.length > 1;
+			setComparisonMode(compare);
+			setSelectedModels(compare ? modelIds : modelIds.slice(0, 1));
 			setInput(item.prompt);
 			setInputImages(item.inputImages ?? []);
 			setQuestions(toQuestionDrafts(item.questions));
 			setEditorRevision((revision) => revision + 1);
 		},
-		[availableModels],
+		[availableModels, comparisonMode],
 	);
 
 	// Whether the opened run is still waiting for its image payloads.
@@ -731,6 +733,7 @@ export default function DecisionsPageClient({
 		setEditorRevision((revision) => revision + 1);
 		setIsGenerating(false);
 		setComparisonMode(false);
+		setSelectedModels((prev) => prev.slice(0, 1));
 		generationIdRef.current++;
 		pendingRef.current = 0;
 		const params = new URLSearchParams(window.location.search);
@@ -751,8 +754,7 @@ export default function DecisionsPageClient({
 					?.scrollIntoView({ block: "start", behavior: "smooth" });
 				return;
 			}
-			const item = galleryItems.find((i) => i.id === itemId);
-			if (!item) {
+			if (!galleryItems.some((i) => i.id === itemId)) {
 				return;
 			}
 			// Opening a run replaces whatever unsaved results were on screen;
@@ -761,11 +763,7 @@ export default function DecisionsPageClient({
 			setSelectedItemId(itemId);
 			const params = new URLSearchParams(window.location.search);
 			params.set("id", itemId);
-			if (item.models.length > 1) {
-				params.set("compare", "1");
-			} else {
-				params.delete("compare");
-			}
+
 			writeSearchParams(params, "push");
 		},
 		[isGenerating, activeItems, galleryItems],

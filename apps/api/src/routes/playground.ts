@@ -664,6 +664,7 @@ const saveImageHistory = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
+						ownerId: z.string().min(1).optional(),
 						prompt: z.string().min(1),
 						organizationId: z.string().trim().min(1).optional(),
 						inputImages: z.array(storedImageInputSchema).optional(),
@@ -692,6 +693,11 @@ playground.openapi(saveImageHistory, async (c) => {
 	}
 
 	const body = c.req.valid("json");
+	if (body.ownerId !== undefined && body.ownerId !== user.id) {
+		throw new HTTPException(403, {
+			message: "These images belong to another account.",
+		});
+	}
 	await assertHistoryOrganization(user.id, body.organizationId);
 
 	const [row] = await db

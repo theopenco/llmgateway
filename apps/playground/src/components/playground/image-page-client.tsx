@@ -66,9 +66,6 @@ import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { AspectRatio, GalleryImage, GalleryItem } from "@/lib/image-gen";
 import type { ComboboxModel, Organization, Project } from "@/lib/types";
-
-const HISTORY_SAVE_RETRY_DELAYS_MS = [1000, 3000];
-
 // Opened on demand only; lazy loading keeps the Stripe top-up dialog and
 // @stripe/react-stripe-js out of the page's initial bundle. It renders
 // nothing until opened, so there is no SSR output to lose.
@@ -170,6 +167,12 @@ export default function ImagePageClient({
 	// Bumped on every selection the user drives, so a history save that
 	// finishes later only selects its item when the user has not moved on.
 	const selectionTokenRef = useRef(0);
+	useEffect(
+		() => () => {
+			selectionTokenRef.current++;
+		},
+		[user?.id, selectedOrganization?.id],
+	);
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
 
@@ -284,14 +287,7 @@ export default function ImagePageClient({
 		isAuthenticated,
 		selectedOrganization?.id,
 	);
-	const { mutate: saveImageHistory } = useSaveImageHistory();
-	const savedItemIdsRef = useRef<Set<string>>(new Set());
-	const saveAttemptsRef = useRef<Map<string, number>>(new Map());
-	const [saveRetry, setSaveRetry] = useState(0);
-	const saveRetryTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(
-		new Set(),
-	);
-	const pendingSaveRef = useRef<{ localId: string; dbId: string } | null>(null);
+	const { mutateAsync: saveImageHistory } = useSaveImageHistory();
 	// Items generated this session, keyed by their saved history id. Their
 	// previews are already decoded, so the gallery keeps showing them instead of
 	// re-downloading the saved copies when the item moves into history.
@@ -349,98 +345,18 @@ export default function ImagePageClient({
 		return activeItems;
 	}, [activeItems, selectedItemId, galleryItems]);
 
-	// Auto-save completed active items to DB then remove from local state
 	useEffect(() => {
-		const done = activeItems.filter(
-			(item) =>
-				item.models.length > 0 &&
-				item.models.every((m) => !m.isLoading) &&
-				!savedItemIdsRef.current.has(item.id),
+		const saved = new Set(
+			historyData?.items.map((item) => savedInlineItems[item.id]?.id),
 		);
-		if (done.length === 0) {
-			return;
+		if (saved.size) {
+			setActiveItems((current) =>
+				current.some((item) => saved.has(item.id))
+					? current.filter((item) => !saved.has(item.id))
+					: current,
+			);
 		}
-		for (const item of done) {
-			savedItemIdsRef.current.add(item.id);
-			if (item.models.some((m) => m.images.length > 0)) {
-				const selectionToken = selectionTokenRef.current;
-				saveImageHistory(
-					{
-						body: {
-							prompt: item.prompt,
-							organizationId: item.organizationId,
-							inputImages: item.inputImages?.flatMap((image) =>
-								image.kind === "inline"
-									? [{ dataUrl: toDataUrl(image), mediaType: image.mediaType }]
-									: [],
-							),
-							models: item.models.map((m) => ({
-								modelId: m.modelId,
-								modelName: m.modelName,
-								imageSize: m.imageSize,
-								images: m.images.flatMap((image) =>
-									image.kind === "inline"
-										? [{ base64: image.base64, mediaType: image.mediaType }]
-										: [],
-								),
-								error: m.error,
-							})),
-						},
-					},
-					{
-						onSuccess: (data) => {
-							const newId = data.item.id;
-							setSavedInlineItems((prev) => ({ ...prev, [newId]: item }));
-							if (selectionTokenRef.current === selectionToken) {
-								setSelectedItemId(newId);
-								replaceStudioItem(pathname, newId);
-							}
-							pendingSaveRef.current = { localId: item.id, dbId: newId };
-						},
-						onError: () => {
-							const attempts = (saveAttemptsRef.current.get(item.id) ?? 0) + 1;
-							saveAttemptsRef.current.set(item.id, attempts);
-							const retryDelay = HISTORY_SAVE_RETRY_DELAYS_MS[attempts - 1];
-							if (retryDelay !== undefined) {
-								const timer = setTimeout(() => {
-									saveRetryTimersRef.current.delete(timer);
-									savedItemIdsRef.current.delete(item.id);
-									setSaveRetry((n) => n + 1);
-								}, retryDelay);
-								saveRetryTimersRef.current.add(timer);
-								return;
-							}
-							toast.error(
-								"Images were generated but could not be saved to your history.",
-							);
-						},
-					},
-				);
-			} else {
-				setActiveItems((prev) => prev.filter((i) => i.id !== item.id));
-			}
-		}
-	}, [activeItems, saveImageHistory, pathname, saveRetry]);
-
-	useEffect(() => {
-		const timers = saveRetryTimersRef.current;
-		return () => {
-			timers.forEach((timer) => clearTimeout(timer));
-			timers.clear();
-		};
-	}, []);
-
-	useEffect(() => {
-		const pending = pendingSaveRef.current;
-		if (!pending) {
-			return;
-		}
-		const found = historyData?.items.some((i) => i.id === pending.dbId);
-		if (found) {
-			setActiveItems((prev) => prev.filter((i) => i.id !== pending.localId));
-			pendingSaveRef.current = null;
-		}
-	}, [historyData]);
+	}, [historyData, savedInlineItems]);
 
 	const returnUrl = useMemo(() => {
 		const search = searchParams.toString();
@@ -448,7 +364,7 @@ export default function ImagePageClient({
 	}, [pathname, searchParams]);
 
 	// Ensure playground key
-	const pendingRef = useRef(0);
+
 	const generationIdRef = useRef(0);
 	const ensuredProjectRef = useRef<string | null>(null);
 	useEffect(() => {
@@ -628,6 +544,7 @@ export default function ImagePageClient({
 			const effectivePrompt =
 				typeof overridePrompt === "string" ? overridePrompt : prompt;
 			if (
+				!user?.id ||
 				!effectivePrompt.trim() ||
 				selectedModels.length === 0 ||
 				isGenerating
@@ -685,7 +602,7 @@ export default function ImagePageClient({
 			};
 
 			setActiveItems((prev) => [placeholderItem, ...prev]);
-			selectionTokenRef.current++;
+			const selectionToken = ++selectionTokenRef.current;
 			setSelectedItemId(null);
 			setPrompt("");
 			setInputImages([]);
@@ -700,45 +617,27 @@ export default function ImagePageClient({
 				config.supportsModeration &&
 				!!imageModeration &&
 				imageModeration !== "auto";
-			const imageConfigBody = config.usesPixelDimensions
-				? {
-						...(config.isGptImage
-							? alibabaImageSize !== "auto" && {
-									image_size: alibabaImageSize,
-								}
-							: alibabaImageSize !== "1024x1024" && {
-									image_size: alibabaImageSize,
-								}),
-						...(requestedQuality && { image_quality: requestedQuality }),
-						...(includeModeration && { moderation: imageModeration }),
-						n: imageCount,
-					}
-				: {
-						...(imageAspectRatio !== "auto" && {
-							aspect_ratio: imageAspectRatio,
-						}),
-						...(imageSize !== "1K" && { image_size: imageSize }),
-						...(requestedQuality && { image_quality: requestedQuality }),
-						...(includeModeration && { moderation: imageModeration }),
-						n: imageCount,
-					};
+			const imageConfigBody = {
+				...(!config.usesPixelDimensions &&
+					imageAspectRatio !== "auto" && { aspect_ratio: imageAspectRatio }),
+				...(requestedSize !== "auto" && { image_size: requestedSize }),
+				...(requestedQuality && { image_quality: requestedQuality }),
+				...(includeModeration && { moderation: imageModeration }),
+				n: imageCount,
+			};
 
-			// Fire requests independently — each updates gallery as images stream in
-			pendingRef.current = modelsToGenerate.length;
 			const generationId = ++generationIdRef.current;
-			let delivered = 0;
-
-			for (let slot = 0; slot < modelsToGenerate.length; slot++) {
-				const modelId = modelsToGenerate[slot];
-				const noFallback = shouldDisableFallback(modelId);
-				const useFlex =
-					imageServiceTier === "flex" && modelSupportsFlex(modelId);
-				// An edit request (reference images attached) always returns a raster.
-				const useSvg =
-					imageFormat === "svg" &&
-					inputImages.length === 0 &&
-					getModelImageConfig(modelId).supportsSvgOutput;
-				void (async () => {
+			const models = await Promise.all(
+				modelsToGenerate.map(async (modelId, slot) => {
+					const result = { ...placeholderItem.models[slot], isLoading: false };
+					const noFallback = shouldDisableFallback(modelId);
+					const useFlex =
+						imageServiceTier === "flex" && modelSupportsFlex(modelId);
+					// An edit request (reference images attached) always returns a raster.
+					const useSvg =
+						imageFormat === "svg" &&
+						inputImages.length === 0 &&
+						getModelImageConfig(modelId).supportsSvgOutput;
 					try {
 						const response = await fetch("/api/image", {
 							method: "POST",
@@ -789,67 +688,80 @@ export default function ImagePageClient({
 								"The model did not generate any images. Try a different model.",
 							);
 						}
-						delivered += 1;
-
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m, index) => {
-										if (index !== slot) {
-											return m;
-										}
-										return {
-											...m,
-											images: generatedImages.map(inlineImage),
-											isLoading: false,
-										};
-									}),
-								};
-							}),
-						);
+						result.images = generatedImages.map(inlineImage);
 					} catch (error) {
-						const errorMessage =
+						result.error =
 							error instanceof Error
 								? error.message
 								: "Image generation failed";
-						toast.error(errorMessage);
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m, index) => {
-										if (index !== slot) {
-											return m;
-										}
-										return {
-											...m,
-											isLoading: false,
-											error: errorMessage,
-										};
-									}),
-								};
-							}),
-						);
-					} finally {
 						if (generationIdRef.current === generationId) {
-							pendingRef.current--;
-							if (pendingRef.current === 0) {
-								setIsGenerating(false);
-								// Nothing came back: the prompt returns for an edit or retry.
-								if (delivered === 0) {
-									setPrompt((current) => current || currentPrompt);
-								}
-							}
+							toast.error(result.error);
 						}
 					}
-				})();
+					setActiveItems((current) =>
+						current.map((item) =>
+							item.id === itemId
+								? {
+										...item,
+										models: item.models.map((model, index) =>
+											index === slot ? result : model,
+										),
+									}
+								: item,
+						),
+					);
+					return result;
+				}),
+			);
+			const delivered = models.some((model) => model.images.length > 0);
+			if (generationIdRef.current === generationId) {
+				setIsGenerating(false);
+				if (!delivered) {
+					setPrompt((current) => current || currentPrompt);
+				}
+			}
+			if (!delivered) {
+				setActiveItems((current) =>
+					current.filter((item) => item.id !== itemId),
+				);
+				return;
+			}
+			const item = { ...placeholderItem, models };
+			try {
+				const { item: saved } = await saveImageHistory({
+					body: {
+						ownerId: user.id,
+						prompt: item.prompt,
+						organizationId: item.organizationId,
+						inputImages: item.inputImages?.flatMap((image) =>
+							image.kind === "inline"
+								? [{ dataUrl: toDataUrl(image), mediaType: image.mediaType }]
+								: [],
+						),
+						models: item.models.map((m) => ({
+							modelId: m.modelId,
+							modelName: m.modelName,
+							imageSize: m.imageSize,
+							images: m.images.flatMap((image) =>
+								image.kind === "inline"
+									? [{ base64: image.base64, mediaType: image.mediaType }]
+									: [],
+							),
+							error: m.error,
+						})),
+					},
+				});
+				setSavedInlineItems((prev) => ({ ...prev, [saved.id]: item }));
+				if (selectionTokenRef.current === selectionToken) {
+					setSelectedItemId(saved.id);
+					replaceStudioItem(pathname, saved.id);
+				} else {
+					toast.success("Images saved to history");
+				}
+			} catch {
+				toast.error(
+					"Images were generated but could not be saved to your history.",
+				);
 			}
 		},
 		[
@@ -858,9 +770,10 @@ export default function ImagePageClient({
 			selectedModels,
 			isGenerating,
 			getModelName,
-			alibabaImageSize,
+			saveImageHistory,
+			pathname,
+			user?.id,
 			imageAspectRatio,
-			imageSize,
 			requestedQuality,
 			requestedSize,
 			imageModeration,
@@ -896,7 +809,7 @@ export default function ImagePageClient({
 		setInputImages([]);
 		setIsGenerating(false);
 		resetComparison();
-		pendingRef.current = 0;
+
 		generationIdRef.current++;
 	}, [resetComparison]);
 
