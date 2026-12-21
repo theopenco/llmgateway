@@ -304,6 +304,77 @@ describe("Lounge connector routes", () => {
 		expect(malformedSave.status).toBe(400);
 		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(1);
 	});
+	it("withholds continuation until the last simultaneous tool call finishes", async () => {
+		await connect();
+		const chatResponse = await app.request("/chats", {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "Two saved actions", model: "auto" }),
+		});
+		const { chat } = await chatResponse.json();
+		const part = {
+			type: "dynamic-tool",
+			toolName: "gmail__search_messages",
+			toolCallId: "race-call",
+			state: "approval-requested",
+			input: { query: "fixture" },
+			approval: { id: "race-approval", signature: "fixture-signature" },
+		};
+		await app.request(`/chats/${chat.id}/messages`, {
+			method: "POST",
+			headers: { Cookie: cookie, "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "two-actions",
+				role: "assistant",
+				tools: JSON.stringify([part, { ...part, toolCallId: "second" }]),
+			}),
+		});
+		const approval = (call: string) =>
+			app.request("/connectors/gmail/tools/search_messages", {
+				method: "POST",
+				headers: {
+					Cookie: cookie,
+					"Content-Type": "application/json",
+					"x-tool-chat-id": chat.id,
+					"x-tool-message-id": "two-actions",
+					"x-tool-call-id": call,
+					"x-tool-approved": "true",
+				},
+				body: JSON.stringify({ input: part.input }),
+			});
+		let started!: () => void;
+		let finish!: (value: Response) => void;
+		const running = new Promise<null>((resolve) => {
+			started = () => resolve(null);
+		});
+		const result = new Promise<Response>((resolve) => {
+			finish = resolve;
+		});
+		vi.mocked(fetchSafeUserUrl).mockClear();
+		vi.mocked(fetchSafeUserUrl)
+			.mockImplementationOnce(async () => {
+				started();
+				return await result;
+			})
+			.mockResolvedValueOnce(Response.json({ messages: [] }));
+		const first = approval("race-call");
+		await running;
+		const second = await approval("second");
+		finish(Response.json({ messages: [] }));
+		expect((await first).status).toBe(200);
+		expect(second.status).toBe(409);
+		expect(await second.text()).toContain("still running");
+		expect(fetchSafeUserUrl).toHaveBeenCalledTimes(2);
+		const saved = await db.query.message.findFirst({
+			where: { id: "two-actions" },
+		});
+		expect(saved?.metadata?.toolContinuation).toBe(true);
+		expect(
+			JSON.parse(saved!.tools!).map(
+				(result: { state: string }) => result.state,
+			),
+		).toEqual(["output-available", "output-available"]);
+	});
 	it("keeps a completed tool in the saved version without continuing in the edited chat", async () => {
 		await connect();
 		const headers = { Cookie: cookie, "Content-Type": "application/json" };

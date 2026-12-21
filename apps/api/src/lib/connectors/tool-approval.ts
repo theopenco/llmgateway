@@ -215,7 +215,7 @@ export async function executePersistedToolApproval({
 				},
 			})
 			.where(eq(tables.message.id, messageId));
-		return { chatId: current.chatId, tools };
+		return { chatId: current.chatId, tools, pending: toolClaims.length > 0 };
 	});
 	if (failure) {
 		throw failure;
@@ -224,6 +224,12 @@ export async function executePersistedToolApproval({
 		throw new HTTPException(409, {
 			message:
 				"This chat changed. The tool result was saved to the previous version. Open it from chat history to continue.",
+		});
+	}
+	if (saved.pending) {
+		throw new HTTPException(409, {
+			message:
+				"This result was saved. Another connector is still running. Reload the chat before continuing.",
 		});
 	}
 	return { result: JSON.stringify(output), tools: saved.tools };

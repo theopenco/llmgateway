@@ -492,8 +492,24 @@ export const PromptInput = ({
 	}, []);
 
 	// ----- Local attachments (only used when no provider)
-	const [items, setItems] = useState<(FileUIPart & { id: string })[]>([]);
-	const files = usingProvider ? controller.attachments.files : items;
+	const [uploads, setUploads] = useState<{ id: string; file: File }[]>([]);
+	const [previews, setPreviews] = useState<(FileUIPart & { id: string })[]>([]);
+	useEffect(() => {
+		const next = uploads.map(({ id, file }) => ({
+			id,
+			type: "file" as const,
+			mediaType: file.type,
+			filename: file.name,
+			url: URL.createObjectURL(file),
+		}));
+		setPreviews(next);
+		return () => {
+			for (const preview of next) {
+				URL.revokeObjectURL(preview.url);
+			}
+		};
+	}, [uploads]);
+	const files = usingProvider ? controller.attachments.files : previews;
 
 	const openFileDialogLocal = useCallback(() => {
 		inputRef.current?.click();
@@ -547,7 +563,7 @@ export const PromptInput = ({
 				return;
 			}
 
-			setItems((prev) => {
+			setUploads((prev) => {
 				const capacity =
 					typeof maxFiles === "number"
 						? Math.max(0, maxFiles - prev.length)
@@ -560,17 +576,7 @@ export const PromptInput = ({
 						message: "Too many files. Some were not added.",
 					});
 				}
-				const next: (FileUIPart & { id: string })[] = [];
-				for (const file of capped) {
-					next.push({
-						id: nanoid(),
-						type: "file",
-						url: URL.createObjectURL(file),
-						mediaType: file.type,
-						filename: file.name,
-					});
-				}
-				return prev.concat(next);
+				return prev.concat(capped.map((file) => ({ id: nanoid(), file })));
 			});
 		},
 		[matchesAccept, maxFiles, maxFileSize, onError],
@@ -593,13 +599,7 @@ export const PromptInput = ({
 				controller.attachments.remove(id);
 				return;
 			}
-			setItems((prev) => {
-				const found = prev.find((file) => file.id === id);
-				if (found?.url) {
-					URL.revokeObjectURL(found.url);
-				}
-				return prev.filter((file) => file.id !== id);
-			});
+			setUploads((prev) => prev.filter((file) => file.id !== id));
 		},
 		[controller, usingProvider],
 	);
@@ -609,14 +609,7 @@ export const PromptInput = ({
 			controller.attachments.clear();
 			return;
 		}
-		setItems((prev) => {
-			for (const file of prev) {
-				if (file.url) {
-					URL.revokeObjectURL(file.url);
-				}
-			}
-			return [];
-		});
+		setUploads([]);
 	}, [controller, usingProvider]);
 
 	const openFileDialog = useCallback(() => {
@@ -689,21 +682,6 @@ export const PromptInput = ({
 		};
 	}, [add, globalDrop]);
 
-	const filesRef = useRef(files);
-	filesRef.current = files;
-
-	useEffect(() => {
-		return () => {
-			if (!usingProvider) {
-				for (const f of filesRef.current) {
-					if (f.url) {
-						URL.revokeObjectURL(f.url);
-					}
-				}
-			}
-		};
-	}, [usingProvider]);
-
 	const handleChange: ChangeEventHandler<HTMLInputElement> = (event) => {
 		if (event.currentTarget.files) {
 			add(event.currentTarget.files);
@@ -711,9 +689,11 @@ export const PromptInput = ({
 		event.currentTarget.value = "";
 	};
 
-	const convertBlobUrlToDataUrl = async (url: string): Promise<string> => {
-		const response = await fetch(url);
-		const blob = await response.blob();
+	const convertBlobUrlToDataUrl = async (
+		url: string,
+		file?: File,
+	): Promise<string> => {
+		const blob = file ?? (await (await fetch(url)).blob());
 		return await new Promise((resolve, reject) => {
 			const reader = new FileReader();
 			reader.onloadend = () => resolve(reader.result as string);
@@ -753,11 +733,14 @@ export const PromptInput = ({
 
 		// Convert blob URLs to data URLs asynchronously
 		void Promise.all(
-			files.map(async ({ id: _id, ...item }) => {
+			files.map(async ({ id, ...item }) => {
 				if (item.url && item.url.startsWith("blob:")) {
 					return {
 						...item,
-						url: await convertBlobUrlToDataUrl(item.url),
+						url: await convertBlobUrlToDataUrl(
+							item.url,
+							uploads.find((upload) => upload.id === id)?.file,
+						),
 					};
 				}
 				return item;

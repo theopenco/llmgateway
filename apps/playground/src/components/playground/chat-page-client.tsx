@@ -3175,6 +3175,7 @@ function ExtraChatPanel({
 		],
 	);
 
+	const pendingChat = useRef<Promise<string> | null>(null);
 	const ensureComparisonChat = useCallback(
 		async (content: string): Promise<string> => {
 			if (comparisonChatIdRef.current) {
@@ -3186,21 +3187,30 @@ function ExtraChatPanel({
 					"Cannot create comparison chat before the primary chat exists",
 				);
 			}
-			const title = chatTitle(content);
-			const data = await createChat.mutateAsync({
-				body: {
-					title,
-					model: selectedModel,
-					webSearch: webSearchEnabled,
-					// The API inherits the parent’s organization for later forks.
-					parentChatId: parentId,
-				},
-			});
-			const id = data.chat.id;
-			setComparisonChatId(id);
-			comparisonChatIdRef.current = id;
-			onComparisonChatCreated?.(id, parentId);
-			return id;
+			if (pendingChat.current) {
+				return await pendingChat.current;
+			}
+			const creation = createChat
+				.mutateAsync({
+					body: {
+						title: chatTitle(content),
+						model: selectedModel,
+						webSearch: webSearchEnabled,
+						parentChatId: parentId,
+					},
+				})
+				.then(({ chat }) => {
+					setComparisonChatId(chat.id);
+					comparisonChatIdRef.current = chat.id;
+					onComparisonChatCreated?.(chat.id, parentId);
+					return chat.id;
+				});
+			pendingChat.current = creation;
+			try {
+				return await creation;
+			} finally {
+				pendingChat.current = null;
+			}
 		},
 		[
 			createChat,

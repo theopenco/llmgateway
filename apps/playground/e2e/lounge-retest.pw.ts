@@ -275,6 +275,13 @@ test("a restored comparison on a phone sends just one request and can be exited"
 		const toggle = page.getByRole("switch", { name: "Comparison mode" });
 		await expect(toggle).toBeEnabled();
 		expect(turns).toBe(1);
+		await expect
+			.poll(() =>
+				page
+					.getByRole("log")
+					.evaluate((el) => parseFloat(getComputedStyle(el).paddingBottom)),
+			)
+			.toBeGreaterThan(50);
 		await toggle.press("Space");
 		await expect(page).not.toHaveURL(/compare=1/);
 		await page.setViewportSize({ width: 1440, height: 900 });
@@ -370,15 +377,17 @@ test("resizing keeps the primary attachment and secondary response settings", as
 	const effort = page.getByLabel("Reasoning effort").last();
 	await effort.click();
 	await page.getByRole("option", { name: "High", exact: true }).click();
-	const file = page.locator('input[type="file"]').first();
-	await file.setInputFiles({
+	const files = page.locator('input[type="file"][aria-label="Upload files"]');
+	const upload = {
 		name: "draft.png",
 		mimeType: "image/png",
 		buffer: Buffer.from(
 			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
 			"base64",
 		),
-	});
+	};
+	await files.first().setInputFiles(upload);
+	await files.last().setInputFiles({ ...upload, name: "panel.png" });
 	const attachment = page
 		.getByRole("button", { name: "Remove attachment" })
 		.first();
@@ -388,7 +397,22 @@ test("resizing keeps the primary attachment and secondary response settings", as
 	await expect(attachment).toBeAttached();
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await expect(effort).toContainText("High");
-	await expect(attachment).toBeAttached();
+	await expect(
+		page.getByRole("button", { name: "Remove attachment" }),
+	).toHaveCount(2);
+	const image = page.locator('img[src^="blob:"]').last();
+	await expect
+		.poll(
+			async () =>
+				await image.evaluate(async (node) => {
+					try {
+						return (await (await fetch(node.getAttribute("src")!)).blob()).size;
+					} catch {
+						return 0;
+					}
+				}),
+		)
+		.toBe(upload.buffer.length);
 });
 
 test("image-only comparison replies survive a reload", async ({ page }) => {

@@ -1494,13 +1494,16 @@ export const ChatUI = ({
 	}, []);
 
 	useEffect(() => {
+		if (!floatingInput) {
+			return;
+		}
 		updateInputHeight();
 		const observer = new ResizeObserver(updateInputHeight);
 		if (inputRef.current) {
 			observer.observe(inputRef.current);
 		}
 		return () => observer.disconnect();
-	}, [updateInputHeight]);
+	}, [floatingInput, updateInputHeight]);
 
 	useEffect(() => {
 		if (!floatingInput) {
