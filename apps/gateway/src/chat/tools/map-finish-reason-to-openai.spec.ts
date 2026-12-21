@@ -29,6 +29,8 @@ describe("mapFinishReasonToOpenai", () => {
 		["mistral", "model_length", "length"],
 		["zai", "sensitive", "content_filter"],
 		["novita", "sensitive", "content_filter"],
+		["anthropic", "schema_enforcement_failed", "length"],
+		["azure-anthropic", "schema_enforcement_failed", "length"],
 	])("maps %s %s to %s", (provider, raw, expected) => {
 		expect(mapFinishReasonToOpenai(raw, provider)).toBe(expected);
 	});

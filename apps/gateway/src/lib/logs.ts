@@ -100,6 +100,12 @@ export function getUnifiedFinishReason(
 	if (finishReason === "model_context_window_exceeded") {
 		return UnifiedFinishReason.LENGTH_LIMIT;
 	}
+	// Claude models after 5.5 end a billed 200 this way, possibly with no
+	// content, when structured output never matched its schema. Clients see
+	// "length", so classify it the same and don't retry it as an empty response.
+	if (finishReason === "schema_enforcement_failed") {
+		return UnifiedFinishReason.LENGTH_LIMIT;
+	}
 
 	switch (provider) {
 		case "anthropic":
