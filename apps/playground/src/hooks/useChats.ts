@@ -109,6 +109,9 @@ export function useUpdateChat({ silent = false }: { silent?: boolean } = {}) {
 		onSuccess: (_data, variables) => {
 			const queryKey = api.queryOptions("get", "/chats").queryKey;
 			void queryClient.invalidateQueries({ queryKey });
+			void queryClient.invalidateQueries({
+				queryKey: api.queryOptions("get", "/chats/search").queryKey,
+			});
 
 			// Also refresh the active chat detail (/chats/{id}) so views rendering
 			// it — e.g. the header title — pick up a silent update immediately.
@@ -121,7 +124,13 @@ export function useUpdateChat({ silent = false }: { silent?: boolean } = {}) {
 			}
 
 			if (!silent) {
-				toast("Chat updated successfully");
+				toast(
+					variables.body?.pinned === undefined
+						? "Chat updated"
+						: variables.body.pinned
+							? "Chat pinned"
+							: "Chat unpinned",
+				);
 			}
 		},
 		onError: (error) => {
@@ -314,6 +323,9 @@ export function useForkChat() {
 		onSuccess: () => {
 			const queryKey = api.queryOptions("get", "/chats").queryKey;
 			void queryClient.invalidateQueries({ queryKey });
+			void queryClient.invalidateQueries({
+				queryKey: api.queryOptions("get", "/chats/search").queryKey,
+			});
 		},
 		onError: (error) => {
 			toast.error(getErrorMessage(error));
@@ -392,6 +404,9 @@ export function useUpdateMessage() {
 		onSuccess: (_data, variables) => {
 			const chatsQueryKey = api.queryOptions("get", "/chats").queryKey;
 			void queryClient.invalidateQueries({ queryKey: chatsQueryKey });
+			void queryClient.invalidateQueries({
+				queryKey: api.queryOptions("get", "/chats/search").queryKey,
+			});
 
 			const chatId = variables.params?.path?.id;
 			if (chatId) {

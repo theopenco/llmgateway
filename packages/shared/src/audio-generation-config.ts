@@ -149,6 +149,7 @@ const ELEVENLABS_VOICES = [
 ];
 
 export interface AudioModelConfig {
+	music?: boolean;
 	voices: string[];
 	defaultVoice: string;
 	availableFormats: AudioFormat[];
@@ -181,6 +182,7 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 		// WAV for Lyria 2, MP3 for Lyria 3.
 		const format: AudioFormat = lower.includes("lyria-002") ? "wav" : "mp3";
 		return {
+			music: true,
 			voices: [],
 			defaultVoice: "",
 			availableFormats: [format],

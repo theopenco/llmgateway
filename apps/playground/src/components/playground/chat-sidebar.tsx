@@ -22,7 +22,7 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { List, type RowComponentProps } from "react-window";
+import { List, type RowComponentProps, useListRef } from "react-window";
 
 import { CreditsDisplay } from "@/components/credits/credits-display";
 import { SidebarLoungePoints } from "@/components/lounge/sidebar-points";
@@ -238,11 +238,11 @@ function ChatHistoryItem({
 }: ChatHistoryItemProps) {
 	const isEditing = editingId === chat.id;
 	const isActive = currentChatId === chat.id;
-	const isActionFocusable = isActive && isMobile ? undefined : -1;
+	const isActionFocusable = isActive || !isMobile ? undefined : -1;
 
 	return (
 		<div className="relative h-full px-2 pb-1">
-			<div className="group/chat-row relative h-full">
+			<div className="group/chat-row relative h-full [&:focus-within_button]:opacity-100 [&:focus-within_button]:pointer-events-auto [&:focus-within_button]:flex">
 				{isEditing ? (
 					<div className="flex h-full w-full items-center rounded-md px-2 pr-8 text-left text-sm ring-sidebar-ring bg-sidebar-accent text-sidebar-accent-foreground">
 						<EditChatTitleInput
@@ -258,16 +258,21 @@ function ChatHistoryItem({
 				) : (
 					<SidebarMenuButton
 						isActive={isActive}
+						title={chat.title}
+						aria-current={isActive ? "page" : undefined}
 						onClick={() => onChatSelect?.(chat.id)}
 						className={[
-							"h-full! w-full justify-start group relative pr-2 !transition-none group-hover/chat-row:pr-[4.5rem]",
+							"h-full! w-full justify-start group relative pr-2 !transition-none group-hover/chat-row:pr-[4.5rem] group-focus-within/chat-row:pr-[4.5rem]",
 							isActive ? "max-md:pr-[4.5rem]" : "",
 						].join(" ")}
 						type="button"
 						disabled={isPageLoading}
 					>
 						<div className="flex-1 min-w-0">
-							<div className="truncate text-sm font-medium mb-0.5">
+							<div
+								id={`title-${chat.id}`}
+								className="truncate text-sm font-medium mb-0.5"
+							>
 								{chat.title}
 							</div>
 							<div className="text-xs text-muted-foreground">
@@ -283,6 +288,7 @@ function ChatHistoryItem({
 						<button
 							type="button"
 							aria-label={chat.pinned ? "Unpin chat" : "Pin chat"}
+							aria-describedby={`title-${chat.id}`}
 							title={chat.pinned ? "Unpin chat" : "Pin chat"}
 							tabIndex={isActionFocusable}
 							onClick={(e) => {
@@ -304,6 +310,8 @@ function ChatHistoryItem({
 						<DropdownMenu>
 							<DropdownMenuTrigger asChild>
 								<SidebarMenuAction
+									aria-label="Chat actions"
+									aria-describedby={`title-${chat.id}`}
 									type="button"
 									tabIndex={isActionFocusable}
 									onClick={(e) => {
@@ -439,13 +447,11 @@ export const ChatSidebar = function ChatSidebar({
 	selectedOrganization,
 	onSelectOrganization,
 }: ChatSidebarProps & { ref?: React.RefObject<ChatSidebarHandle | null> }) {
-	const listContainerRef = useRef<HTMLDivElement | null>(null);
+	const historyList = useListRef(null);
 
 	useImperativeHandle(ref, () => ({
 		scrollToTop: () => {
-			const scrollEl = listContainerRef.current
-				?.firstElementChild as HTMLElement | null;
-			scrollEl?.scrollTo({ top: 0, behavior: "smooth" });
+			historyList.current?.element?.scrollTo({ top: 0 });
 		},
 	}));
 
@@ -676,6 +682,14 @@ export const ChatSidebar = function ChatSidebar({
 		],
 	);
 
+	const activeIndex = historyRows.findIndex(
+		(row) => row.type === "chat" && row.chat.id === currentChatId,
+	);
+	useEffect(() => {
+		if (activeIndex >= 0 && !isHistoryCollapsed) {
+			historyList.current?.scrollToRow({ index: activeIndex, align: "auto" });
+		}
+	}, [activeIndex, historyList, isHistoryCollapsed]);
 	const isAuthenticated = !!user;
 	const isHistoryHidden = sidebarState === "collapsed" && !isMobile;
 
@@ -717,7 +731,12 @@ export const ChatSidebar = function ChatSidebar({
 	}
 
 	return (
-		<Sidebar collapsible="icon" className={className + " max-md:hidden"}>
+		<Sidebar
+			role="complementary"
+			aria-label="Lounge sidebar"
+			collapsible="icon"
+			className={className + " max-md:hidden"}
+		>
 			<SidebarHeader>
 				<SidebarMenu>
 					<SidebarMenuItem>
@@ -738,7 +757,7 @@ export const ChatSidebar = function ChatSidebar({
 				<StudioNav />
 			</SidebarHeader>
 
-			<SidebarContent className="overflow-hidden pb-2">
+			<SidebarContent className="overflow-hidden pb-2 [@media(max-height:640px)]:min-h-64">
 				{/* <SidebarMenu>
 					<SidebarMenuItem>
 						<OrganizationSwitcher
@@ -779,7 +798,8 @@ export const ChatSidebar = function ChatSidebar({
 					) : null}
 				</div>
 				<div
-					ref={listContainerRef}
+					role="region"
+					aria-label="Chat history"
 					aria-hidden={isHistoryHidden}
 					className="flex min-h-0 flex-1 flex-col transition-opacity duration-200 ease-linear group-data-[collapsible=icon]:pointer-events-none group-data-[collapsible=icon]:opacity-0"
 				>
@@ -857,6 +877,7 @@ export const ChatSidebar = function ChatSidebar({
 									)}
 									{historyRows.length > 0 && (
 										<List
+											listRef={historyList}
 											className="min-h-0 w-full flex-1"
 											style={{ width: "100%" }}
 											rowComponent={ChatHistoryRowComponent}

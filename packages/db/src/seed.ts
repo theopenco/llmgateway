@@ -1304,6 +1304,8 @@ function generateSeedModelProviderMappings() {
 				modelId: m.id,
 				providerId: p.providerId,
 				externalId: p.externalId,
+				deprecatedAt: p.deprecatedAt ?? null,
+				deactivatedAt: p.deactivatedAt ?? null,
 				inputPrice:
 					p.inputPrice !== undefined && p.inputPrice !== null
 						? String(p.inputPrice)

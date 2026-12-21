@@ -17,15 +17,16 @@ import {
 	Star,
 	Wrench,
 	Zap,
+	FileText,
+	Search,
 } from "lucide-react";
 import * as React from "react";
-import { List, type RowComponentProps } from "react-window";
+import { List, type RowComponentProps, useListRef } from "react-window";
 
 import { ModelDiscountBadge } from "@/components/model-discount-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Command, CommandInput } from "@/components/ui/command";
 import {
 	Dialog,
 	DialogContent,
@@ -42,12 +43,19 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useFavoriteModels } from "@/hooks/useFavoriteModels";
+import { getModelAudioConfig } from "@/lib/audio-gen";
 import { useApi } from "@/lib/fetch-client";
+import { isGroupChatModel } from "@/lib/model-studio";
 import {
 	formatPrice,
 	formatContextSize,
 	getProviderForModel,
 } from "@/lib/model-utils";
+import {
+	estimateImageCost,
+	formatImageCost,
+	getMinImageCostEstimate,
+} from "@/lib/studio-rate";
 import { cn } from "@/lib/utils";
 
 import {
@@ -94,6 +102,7 @@ interface FilterState {
 	priceRange: "free" | "low" | "medium" | "high" | "all";
 	hideUnstable: boolean;
 	showOnlyCanonical: boolean;
+	includeMedia: boolean;
 	showFavoritesOnly: boolean;
 	showOnlyWithKeys: boolean;
 }
@@ -111,6 +120,9 @@ function getMappingCapabilities(
 		}
 		if (mapping.vision) {
 			labels.push("Vision");
+		}
+		if (mapping.document) {
+			labels.push("Documents / PDF");
 		}
 		if (mapping.tools) {
 			labels.push("Tools");
@@ -141,6 +153,8 @@ function getCapabilityIconConfig(capability: string): {
 			return { Icon: Zap, color: "text-blue-500" };
 		case "Vision":
 			return { Icon: Eye, color: "text-green-500" };
+		case "Documents / PDF":
+			return { Icon: FileText, color: "text-indigo-500" };
 		case "Tools":
 			return { Icon: Wrench, color: "text-purple-500" };
 		case "Reasoning":
@@ -488,79 +502,6 @@ function formatPerSecondPrice(
 	return first !== null ? `${formatPerUnitPrice(first)}/sec` : "Unknown";
 }
 
-// Estimate cost for generating one typical 1K/1024x1024 image based on
-// request fee + image output tokens * price.
-function estimateImageCost(
-	mapping: ApiModelProviderMapping | undefined,
-): { base: number; discounted: number } | null {
-	if (!mapping) {
-		return null;
-	}
-	const request = mapping.requestPrice ? parseFloat(mapping.requestPrice) : 0;
-	const discount = mapping.discount ? parseFloat(mapping.discount) : 0;
-	// Flat per-image pricing: estimate on the typical 1K tier.
-	if (mapping.perImagePrice) {
-		const tier =
-			mapping.perImagePrice["1K"] ??
-			mapping.perImagePrice["default"] ??
-			Object.values(mapping.perImagePrice)[0];
-		const base = tier !== undefined ? parseFloat(tier) : NaN;
-		if (Number.isFinite(base) && base > 0) {
-			return {
-				base,
-				discounted: discount > 0 ? base * (1 - discount) : base,
-			};
-		}
-	}
-	const imageOut = mapping.imageOutputPrice
-		? parseFloat(mapping.imageOutputPrice)
-		: 0;
-	const tokensMap = mapping.imageOutputTokensByResolution;
-	const tokens =
-		tokensMap?.default ?? tokensMap?.["1024x1024"] ?? tokensMap?.["1K"];
-	if (tokens === undefined) {
-		return null;
-	}
-	const outputCost = imageOut * tokens;
-	const base = request + outputCost;
-	if (!Number.isFinite(base) || base <= 0) {
-		return null;
-	}
-	const discounted = discount > 0 ? base * (1 - discount) : base;
-	return { base, discounted };
-}
-
-function getMinImageCostEstimate(
-	mappings: ApiModelProviderMapping[],
-): { base: number; discounted: number } | null {
-	const now = new Date();
-	let best: { base: number; discounted: number } | null = null;
-	for (const m of mappings) {
-		const isDeactivated = m.deactivatedAt && new Date(m.deactivatedAt) <= now;
-		if (isDeactivated) {
-			continue;
-		}
-		const est = estimateImageCost(m);
-		if (!est) {
-			continue;
-		}
-		if (!best || est.discounted < best.discounted) {
-			best = est;
-		}
-	}
-	return best;
-}
-
-function formatImageCost(cost: number): string {
-	if (cost >= 0.01) {
-		return `$${cost.toFixed(3)}`;
-	}
-	if (cost >= 0.001) {
-		return `$${cost.toFixed(4)}`;
-	}
-	return `$${cost.toFixed(5)}`;
-}
-
 function ImageEstimateCard({
 	estimate,
 	labelClassName,
@@ -596,6 +537,24 @@ function ImageEstimateCard({
 	);
 }
 
+const routingDescription =
+	"Lounge chooses a provider based on availability, speed and price. Turn off “One row per model” in Filters to compare providers.";
+function modelEntryValue({ model, mapping }: ModelEntry) {
+	return mapping
+		? `${mapping.providerId}/${model.id}${mapping.region ? `:${mapping.region}` : ""}`
+		: model.id;
+}
+const defaultFilters: FilterState = {
+	providers: [],
+	capabilities: [],
+	priceRange: "all",
+	hideUnstable: true,
+	showOnlyCanonical: true,
+	includeMedia: false,
+	showFavoritesOnly: false,
+	showOnlyWithKeys: false,
+};
+
 function perSecondPriceLabel(
 	mappings: ApiModelProviderMapping[],
 	pick: (mapping: ApiModelProviderMapping) => number | null,
@@ -623,25 +582,10 @@ interface ModelEntryRowProps {
 	focusedIndex: number;
 	setFocusedIndex: (index: number) => void;
 	selectedEntryKey: string;
-	isFavorite: (id: string) => boolean;
-	toggleFavorite: (id: string) => void;
+
 	onSelect: (value: string) => void;
-	setPreviewEntry: (
-		entry: {
-			model: ApiModel;
-			mapping?: ApiModelProviderMapping;
-			provider?: ApiProvider;
-			isCanonical?: boolean;
-		} | null,
-	) => void;
-	setSelectedDetails: (
-		details: {
-			model: ApiModel;
-			mapping?: ApiModelProviderMapping;
-			provider?: ApiProvider;
-		} | null,
-	) => void;
-	setDetailsOpen: (open: boolean) => void;
+	listId: string;
+
 	isOptionDisabled?: (value: string) => boolean;
 	getOptionDisabledReason?: (value: string) => string | undefined;
 }
@@ -654,12 +598,10 @@ function ModelEntryRowComponent({
 	focusedIndex,
 	setFocusedIndex,
 	selectedEntryKey,
-	isFavorite,
-	toggleFavorite,
+
 	onSelect,
-	setPreviewEntry,
-	setSelectedDetails,
-	setDetailsOpen,
+	listId,
+
 	isOptionDisabled,
 	getOptionDisabledReason,
 }: RowComponentProps<ModelEntryRowProps>) {
@@ -668,215 +610,73 @@ function ModelEntryRowComponent({
 		return null;
 	}
 
-	const { model, mapping, provider, isCanonical } = entry;
-	const isFocused = index === focusedIndex;
-
-	if (isCanonical) {
-		const entryKey = model.id;
-		const disabled = isOptionDisabled?.(entryKey) ?? false;
-		const disabledReason = getOptionDisabledReason?.(entryKey);
-		const hasRequestPrice = model.mappings.some(
-			(p) => p.requestPrice && parseFloat(p.requestPrice) > 0,
-		);
-		const isFreeCanonical =
-			model.free === true &&
-			!hasRequestPrice &&
-			model.mappings.every(
-				(p) =>
-					(!p.inputPrice || parseFloat(p.inputPrice) === 0) &&
-					(!p.outputPrice || parseFloat(p.outputPrice) === 0),
-			);
-		return (
-			<div {...ariaAttributes} style={style} className="px-1 py-0.5">
-				<div
-					title={disabledReason}
-					onMouseEnter={() => {
-						setFocusedIndex(index);
-						setPreviewEntry({ model, mapping, provider, isCanonical });
-					}}
-					onClick={() => {
-						if (disabled) {
-							return;
-						}
-						onSelect(model.id);
-					}}
-					className={cn(
-						"relative flex h-full select-none items-center gap-2 rounded-sm px-2 text-sm outline-none",
-						isFocused
-							? "bg-accent text-accent-foreground"
-							: "hover:bg-accent hover:text-accent-foreground",
-						disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
-					)}
-				>
-					<Check
-						className={cn(
-							"h-4 w-4 shrink-0",
-							entryKey === selectedEntryKey ? "opacity-100" : "opacity-0",
-						)}
-					/>
-					<div className="flex items-center justify-between flex-1 min-w-0 gap-2">
-						<div className="flex items-center gap-2 min-w-0 flex-1">
-							<Sparkles className="h-6 w-6 shrink-0 text-primary" />
-							<div className="flex flex-col min-w-0 flex-1">
-								<div className="flex items-center gap-1 min-w-0">
-									<span className="font-medium truncate">{model.name}</span>
-									{isFreeCanonical && (
-										<Gift className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-									)}
-								</div>
-								<span className="text-xs text-muted-foreground truncate">
-									Auto-select provider
-								</span>
-							</div>
-						</div>
-						<Button
-							variant="ghost"
-							size="sm"
-							aria-label={
-								isFavorite(model.id)
-									? "Remove from favorites"
-									: "Add to favorites"
-							}
-							aria-pressed={isFavorite(model.id)}
-							className="h-8 w-8 p-0 hover:bg-muted/50 shrink-0"
-							onClick={(e) => {
-								e.stopPropagation();
-								toggleFavorite(model.id);
-							}}
-						>
-							<Star
-								className={cn(
-									"h-4 w-4",
-									isFavorite(model.id)
-										? "fill-yellow-400 text-yellow-400"
-										: "text-muted-foreground",
-								)}
-							/>
-						</Button>
-						<Button
-							variant="ghost"
-							size="sm"
-							aria-label="Model details"
-							className="h-8 w-8 p-0 hover:bg-muted/50 shrink-0 md:hidden"
-							onClick={(e) => {
-								e.stopPropagation();
-								setSelectedDetails({ model });
-								setDetailsOpen(true);
-							}}
-						>
-							<Info className="h-4 w-4" />
-						</Button>
-					</div>
-				</div>
-			</div>
-		);
-	}
-
-	const ProviderIcon = provider ? getProviderIcon(provider.id) : null;
-	const entryKey = `${mapping!.providerId}-${model.id}-${mapping!.region ?? ""}`;
-	const providerModelValue = `${mapping!.providerId}/${model.id}${mapping!.region ? `:${mapping!.region}` : ""}`;
-	const disabled = isOptionDisabled?.(providerModelValue) ?? false;
-	const disabledReason = getOptionDisabledReason?.(providerModelValue);
-	const isUnstable = isModelUnstable(mapping!, model);
-	const isDeprecated =
-		mapping!.deprecatedAt && new Date(mapping!.deprecatedAt) <= new Date();
-	const hasRequestPrice =
-		mapping!.requestPrice && parseFloat(mapping!.requestPrice) > 0;
-	const isFreeMapping =
-		model.free === true &&
-		!hasRequestPrice &&
-		(!mapping!.inputPrice || parseFloat(mapping!.inputPrice) === 0) &&
-		(!mapping!.outputPrice || parseFloat(mapping!.outputPrice) === 0);
-
+	const { model, mapping, provider } = entry;
+	const value = modelEntryValue(entry);
+	const disabled = isOptionDisabled?.(value) ?? false;
+	const reason = getOptionDisabledReason?.(value);
+	const selected = selectedEntryKey === value;
+	const Icon = provider ? getProviderIcon(provider.id) : Sparkles;
+	const caution =
+		mapping &&
+		(isModelUnstable(mapping, model) ||
+			(mapping.deprecatedAt && new Date(mapping.deprecatedAt) <= new Date()));
+	const name = model.name ?? model.id;
+	const price = mapping
+		? getMappingPriceInfo(mapping, "input").label
+		: formatPrice(getCanonicalAggregateInfo(model).minInputPrice);
+	const label =
+		provider?.name ??
+		(model.id === "auto" ? "Choose a model for me" : "Automatic provider");
 	return (
-		<div {...ariaAttributes} style={style} className="px-1 py-0.5">
+		<div role="presentation" style={style} className="px-1 py-0.5">
 			<div
-				title={disabledReason}
-				onMouseEnter={() => {
-					setFocusedIndex(index);
-					setPreviewEntry({ model, mapping, provider, isCanonical });
-				}}
-				onClick={() => {
-					if (disabled) {
-						return;
-					}
-					onSelect(providerModelValue);
-				}}
 				className={cn(
-					"relative flex h-full select-none items-center gap-2 rounded-sm px-2 text-sm outline-none",
-					isFocused
-						? "bg-accent text-accent-foreground"
-						: "hover:bg-accent hover:text-accent-foreground",
-					disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
+					"flex h-full items-center rounded-sm hover:bg-accent",
+					index === focusedIndex && "bg-accent text-accent-foreground",
 				)}
 			>
-				<Check
-					className={cn(
-						"h-4 w-4 shrink-0",
-						entryKey === selectedEntryKey ? "opacity-100" : "opacity-0",
-					)}
-				/>
-				<div className="flex items-center justify-between flex-1 min-w-0 gap-2">
-					<div className="flex items-center gap-2 min-w-0 flex-1">
-						{ProviderIcon ? (
-							<ProviderIcon className="h-6 w-6 shrink-0 dark:text-white" />
-						) : null}
-						<div className="flex flex-col min-w-0 flex-1">
-							<div className="flex items-center gap-1 min-w-0">
-								<span className="font-medium truncate">{model.name}</span>
-								{isFreeMapping && (
-									<Gift className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-								)}
-								{(isUnstable || isDeprecated) && (
-									<AlertTriangle className="h-3.5 w-3.5 shrink-0 text-yellow-600 dark:text-yellow-500" />
-								)}
-							</div>
-							<span className="text-xs text-muted-foreground truncate">
-								{disabledReason ?? provider?.name}
-								{!disabledReason && mapping?.region && (
-									<span className="ml-1">({mapping.region})</span>
-								)}
-							</span>
-						</div>
-					</div>
-					<Button
-						variant="ghost"
-						size="sm"
-						aria-label={
-							isFavorite(providerModelValue)
-								? "Remove from favorites"
-								: "Add to favorites"
+				<button
+					type="button"
+					{...ariaAttributes}
+					role="option"
+					id={`${listId}-${index}`}
+					data-model={value}
+					aria-selected={selected}
+					disabled={disabled}
+					title={reason ?? name}
+					tabIndex={-1}
+					onPointerMove={(event) => {
+						if (
+							event.pointerType === "mouse" &&
+							(event.movementX || event.movementY)
+						) {
+							setFocusedIndex(index);
 						}
-						aria-pressed={isFavorite(providerModelValue)}
-						className="h-8 w-8 p-0 hover:bg-muted/50 shrink-0"
-						onClick={(e) => {
-							e.stopPropagation();
-							toggleFavorite(providerModelValue);
-						}}
-					>
-						<Star
-							className={cn(
-								"h-4 w-4",
-								isFavorite(providerModelValue)
-									? "fill-yellow-400 text-yellow-400"
-									: "text-muted-foreground",
+					}}
+					onClick={() => onSelect(value)}
+					className="flex h-full min-w-0 flex-1 items-center gap-2 px-2 text-left text-sm disabled:cursor-not-allowed disabled:opacity-50"
+				>
+					<Check className={cn("size-4 shrink-0", !selected && "opacity-0")} />
+					{Icon && <Icon className="size-6 shrink-0 dark:text-white" />}
+					<span className="min-w-0 flex-1">
+						<span className="flex items-center gap-1">
+							<span className="truncate font-medium">{name}</span>
+							{model.free && <Gift className="size-3.5 text-emerald-500" />}
+							{caution && (
+								<AlertTriangle className="size-3.5 text-yellow-600" />
 							)}
-						/>
-					</Button>
-					<Button
-						variant="ghost"
-						size="sm"
-						aria-label="Model details"
-						className="h-8 w-8 p-0 hover:bg-muted/50 shrink-0 md:hidden"
-						onClick={(e) => {
-							e.stopPropagation();
-							setSelectedDetails({ model, mapping, provider });
-							setDetailsOpen(true);
-						}}
-					>
-						<Info className="h-4 w-4" />
-					</Button>
-				</div>
+						</span>
+						<span className="block truncate text-xs text-muted-foreground">
+							{reason ?? label}
+							{mapping?.region && ` (${mapping.region})`}
+							{!reason &&
+								model.id !== "auto" &&
+								price !== "Unknown" &&
+								price !== "Free" &&
+								` · ${mapping ? "" : "from "}${price} in`}
+						</span>
+					</span>
+				</button>
 			</div>
 		</div>
 	);
@@ -912,39 +712,23 @@ export function ModelSelector({
 	const [filterOpen, setFilterOpen] = React.useState(false);
 	const [searchQuery, setSearchQuery] = React.useState("");
 	const [focusedIndex, setFocusedIndex] = React.useState(-1);
-	const listContainerRef = React.useRef<HTMLDivElement>(null);
+	const listId = React.useId();
+	const listRef = useListRef(null);
 	const [detailsOpen, setDetailsOpen] = React.useState(false);
 	const [selectedDetails, setSelectedDetails] = React.useState<{
 		model: ApiModel;
 		mapping?: ApiModelProviderMapping;
 		provider?: ApiProvider;
 	} | null>(null);
-	const [previewEntry, setPreviewEntry] = React.useState<{
-		model: ApiModel;
-		mapping?: ApiModelProviderMapping;
-		provider?: ApiProvider;
-		isCanonical?: boolean;
-	} | null>(null);
-	const [filters, setFilters] = React.useState<FilterState>({
-		providers: [],
-		capabilities: [],
-		priceRange: "all",
-		hideUnstable: true,
-		showOnlyCanonical: false,
-		showFavoritesOnly: false,
-		showOnlyWithKeys: false,
-	});
+
+	const [filters, setFilters] = React.useState<FilterState>(defaultFilters);
 	const [previewExpandTokens, setPreviewExpandTokens] = React.useState(false);
 	const [selectedExpandTokens, setSelectedExpandTokens] = React.useState(false);
 
 	const isImageGenModel = (model?: ApiModel | null) =>
 		!!model?.output && model.output.includes("image");
-	const previewIsImageGen = isImageGenModel(previewEntry?.model);
-	const selectedIsImageGen = isImageGenModel(selectedDetails?.model);
 
-	React.useEffect(() => {
-		setPreviewExpandTokens(false);
-	}, [previewEntry?.model]);
+	const selectedIsImageGen = isImageGenModel(selectedDetails?.model);
 
 	React.useEffect(() => {
 		setSelectedExpandTokens(false);
@@ -981,12 +765,7 @@ export function ModelSelector({
 		: selectedModel?.mappings.find(
 				(p) => p.providerId === selectedProviderId && !p.region,
 			);
-	const selectedEntryKey =
-		selectedModel && selectedProviderId && selectedMapping
-			? `${selectedProviderId}-${selectedModel.id}-${selectedMapping.region ?? ""}`
-			: selectedModel
-				? selectedModel.id
-				: "";
+	const selectedEntryKey = selectedMapping ? raw : (selectedModel?.id ?? "");
 
 	// Simple normalizer for search matching
 	const normalize = (s: string) => s.toLowerCase().replace(/[-_\s]+/g, "");
@@ -1040,14 +819,21 @@ export function ModelSelector({
 			// deactivated there's nothing left to route to, so skip the model
 			// (including its root "auto-select" entry) entirely.
 			const hasActiveMapping = m.mappings.some(
-				(mp) => !(mp.deactivatedAt && new Date(mp.deactivatedAt) <= now),
+				(mp) =>
+					mp.status === "active" &&
+					!(mp.deactivatedAt && new Date(mp.deactivatedAt) <= now),
 			);
 			if (!hasActiveMapping) {
 				continue;
 			}
 
 			// Add canonical model entry (auto-routing)
-			const aliasText = m.aliases?.join(" ") ?? "";
+			const aliasText = [
+				m.aliases?.join(" "),
+				mode === "audio" && getModelAudioConfig(m.id).music
+					? "music instrumental"
+					: "",
+			].join(" ");
 			const canonicalSearchText = normalize(
 				[m.name ?? "", m.family ?? "", m.id, aliasText].join(" "),
 			);
@@ -1064,7 +850,7 @@ export function ModelSelector({
 				}
 				const isDeactivated =
 					mp.deactivatedAt && new Date(mp.deactivatedAt) <= now;
-				if (!isDeactivated) {
+				if (!isDeactivated && mp.status === "active") {
 					const provider = providerById.get(mp.providerId);
 					const searchText = normalize(
 						[
@@ -1087,17 +873,14 @@ export function ModelSelector({
 			}
 		}
 		return out;
-	}, [models, providers, showRegionalVariants]);
-
-	// Defer search input value to keep typing responsive with large lists
-	const deferredSearch = React.useDeferredValue(searchQuery);
+	}, [models, providers, showRegionalVariants, mode]);
 
 	// Get unique providers and capabilities for filtering
 	const availableProviders = React.useMemo(() => {
-		const ids = new Set(
+		const ids = new Set<string>(
 			allEntries.filter((e) => e.mapping).map((e) => e.mapping!.providerId),
 		);
-		return providers.filter((p) => ids.has(p.id as any));
+		return providers.filter((p) => ids.has(p.id));
 	}, [allEntries, providers]);
 
 	const availableCapabilities = React.useMemo(() => {
@@ -1108,14 +891,17 @@ export function ModelSelector({
 
 	const filteredEntries = React.useMemo(() => {
 		let list = allEntries;
-		const tokens = deferredSearch
-			? deferredSearch
+		const tokens = searchQuery
+			? searchQuery
 					.toLowerCase()
 					.split(/[-_\s]+/)
 					.filter(Boolean)
 			: [];
 
-		if (filters.showOnlyCanonical) {
+		if (mode === "chat" && !filters.includeMedia) {
+			list = list.filter(({ model }) => isGroupChatModel(model));
+		}
+		if (filters.showOnlyCanonical && !filters.showFavoritesOnly) {
 			list = list.filter((e) => e.isCanonical);
 		}
 
@@ -1153,22 +939,12 @@ export function ModelSelector({
 		}
 		if (filters.priceRange !== "all") {
 			list = list.filter((e) => {
-				// Canonical models don't have fixed price, exclude from price filter or include?
-				// Let's exclude them if filtering by price, or maybe assume 'free' if unknown?
-				// Safest is to only filter items that have a mapping.
-				if (!e.mapping) {
-					return false;
-				}
-
-				const price = e.mapping.inputPrice
-					? parseFloat(e.mapping.inputPrice)
-					: 0;
-				const requestPrice = e.mapping.requestPrice
-					? parseFloat(e.mapping.requestPrice)
-					: 0;
+				const price = e.mapping
+					? Number(e.mapping.inputPrice)
+					: (getCanonicalAggregateInfo(e.model).minInputPrice ?? 0);
 				switch (filters.priceRange) {
 					case "free":
-						return e.model.free === true && price === 0 && requestPrice === 0;
+						return e.model.free === true && price === 0;
 					case "low":
 						return price > 0 && price <= 0.000001;
 					case "medium":
@@ -1205,18 +981,27 @@ export function ModelSelector({
 			});
 		}
 		if (tokens.length > 0) {
-			list = [...list].sort((a, b) => {
-				if (a.isCanonical === b.isCanonical) {
-					return 0;
-				}
-				return a.isCanonical ? -1 : 1;
-			});
+			const query = normalize(searchQuery);
+			const rank = (entry: ModelEntry) => {
+				const exact =
+					normalize(entry.model.name ?? "") === query ||
+					normalize(entry.model.id) === query;
+				return (exact ? 0 : 2) + (entry.isCanonical ? 0 : 1);
+			};
+			list.sort((a, b) => rank(a) - rank(b));
 		}
 		return list;
-	}, [allEntries, deferredSearch, filters, isFavorite, providersWithKeys]);
+	}, [allEntries, searchQuery, filters, isFavorite, providersWithKeys, mode]);
 
-	const updateFilter = (key: keyof FilterState, value: any) => {
-		setFilters((prev) => ({ ...prev, [key]: value }));
+	const updateFilter = <K extends keyof FilterState>(
+		key: K,
+		value: FilterState[K],
+	) => {
+		setFilters((prev) => ({
+			...prev,
+			[key]: value,
+			...(key === "showOnlyCanonical" && value ? { providers: [] } : {}),
+		}));
 	};
 
 	const toggleProviderFilter = (providerId: string) => {
@@ -1240,15 +1025,7 @@ export function ModelSelector({
 	};
 
 	const clearFilters = () => {
-		setFilters({
-			providers: [],
-			capabilities: [],
-			priceRange: "all",
-			hideUnstable: true,
-			showOnlyCanonical: false,
-			showFavoritesOnly: false,
-			showOnlyWithKeys: false,
-		});
+		setFilters(defaultFilters);
 	};
 
 	const hasActiveFilters =
@@ -1256,7 +1033,8 @@ export function ModelSelector({
 		filters.capabilities.length > 0 ||
 		filters.priceRange !== "all" ||
 		!filters.hideUnstable ||
-		filters.showOnlyCanonical ||
+		!filters.showOnlyCanonical ||
+		filters.includeMedia ||
 		filters.showFavoritesOnly ||
 		filters.showOnlyWithKeys;
 
@@ -1275,86 +1053,47 @@ export function ModelSelector({
 		);
 	};
 
-	// Keep desktop preview in sync with the currently selected model when opening
+	const activeIndex = filteredEntries[focusedIndex]
+		? focusedIndex
+		: searchQuery.trim() && filteredEntries.length
+			? 0
+			: -1;
+	const previewEntry =
+		filteredEntries[activeIndex] ??
+		filteredEntries.find(
+			(entry) => modelEntryValue(entry) === selectedEntryKey,
+		) ??
+		filteredEntries[0];
+	const previewValue = previewEntry ? modelEntryValue(previewEntry) : "";
+	const previewIsImageGen = isImageGenModel(previewEntry?.model);
 	React.useEffect(() => {
-		if (!open) {
-			return;
-		}
-		if (!selectedModel) {
-			setPreviewEntry(null);
-			return;
-		}
-
-		// Prefer provider-specific entry when a provider is selected.
-		// Match on region to distinguish regional variants.
-		let entry =
-			selectedProviderId &&
-			allEntries.find(
-				(e) =>
-					!e.isCanonical &&
-					e.model.id === selectedModel.id &&
-					e.mapping?.providerId === selectedProviderId &&
-					(!selectedMapping || e.mapping?.region === selectedMapping.region),
-			);
-
-		// Fallback to canonical entry for the selected model
-		entry ??= allEntries.find(
-			(e) => e.isCanonical && e.model.id === selectedModel.id,
-		);
-
-		// Fallback to first filtered entry
-		if (!entry && filteredEntries.length > 0) {
-			entry = filteredEntries[0];
-		}
-
-		setPreviewEntry(
-			entry
-				? {
-						model: entry.model,
-						mapping: entry.mapping,
-						provider: entry.provider,
-						isCanonical: entry.isCanonical,
-					}
-				: null,
-		);
-	}, [
-		open,
-		selectedModel,
-		selectedProviderId,
-		selectedMapping,
-		allEntries,
-		filteredEntries,
-	]);
-
+		setPreviewExpandTokens(false);
+	}, [previewEntry?.model]);
 	React.useEffect(() => {
 		setFocusedIndex(-1);
-	}, [open, searchQuery]);
-
-	// Each opening starts a new search.
-	React.useEffect(() => {
-		if (!open) {
+		if (open) {
+			listRef.current?.element?.scrollTo({ top: 0 });
+		} else {
 			setSearchQuery("");
 		}
-	}, [open]);
+	}, [open, filters, listRef]);
 
 	const handleInputKeyDown = React.useCallback(
 		(e: React.KeyboardEvent<HTMLInputElement>) => {
-			if (e.key === "ArrowDown") {
+			if (e.key === "ArrowDown" || e.key === "ArrowUp") {
 				e.preventDefault();
 				e.stopPropagation();
-				const next = Math.min(focusedIndex + 1, filteredEntries.length - 1);
-				setFocusedIndex(next);
-				const scrollEl = listContainerRef.current
-					?.firstElementChild as HTMLElement | null;
-				scrollEl?.scrollTo({ top: next * ROW_HEIGHT });
-			} else if (e.key === "ArrowUp") {
-				e.preventDefault();
-				e.stopPropagation();
-				const prev = Math.max(focusedIndex - 1, 0);
-				setFocusedIndex(prev);
-				const scrollEl = listContainerRef.current
-					?.firstElementChild as HTMLElement | null;
-				scrollEl?.scrollTo({ top: prev * ROW_HEIGHT });
+				const next = Math.max(
+					0,
+					Math.min(
+						activeIndex + (e.key === "ArrowDown" ? 1 : -1),
+						filteredEntries.length - 1,
+					),
+				);
+				if (filteredEntries[next]) {
+					setFocusedIndex(next);
+					listRef.current?.scrollToRow({ index: next, align: "auto" });
+				}
 			} else if (e.key === "Enter") {
 				// Enter that confirms an IME composition is not a selection.
 				if (e.nativeEvent.isComposing || e.keyCode === 229) {
@@ -1362,28 +1101,12 @@ export function ModelSelector({
 				}
 				e.preventDefault();
 				e.stopPropagation();
-				// Enter right after typing a search picks the top match, once the
-				// deferred list has caught up with the query. With no search,
-				// Enter without a focused row selects nothing.
-				let index = focusedIndex;
-				if (
-					index < 0 &&
-					searchQuery.trim() !== "" &&
-					deferredSearch === searchQuery
-				) {
-					index = 0;
-				}
-				const entry = filteredEntries[index];
+				const entry = filteredEntries[activeIndex];
 				if (!entry) {
 					return;
 				}
-				const { model, mapping, isCanonical } = entry;
-				const value = isCanonical
-					? model.id
-					: `${mapping!.providerId}/${model.id}${mapping!.region ? `:${mapping!.region}` : ""}`;
-				const disabled = isCanonical
-					? (isOptionDisabled?.(model.id) ?? false)
-					: (isOptionDisabled?.(value) ?? false);
+				const value = modelEntryValue(entry);
+				const disabled = isOptionDisabled?.(value);
 				if (disabled) {
 					return;
 				}
@@ -1391,41 +1114,32 @@ export function ModelSelector({
 				setOpen(false);
 			}
 		},
-		[
-			focusedIndex,
-			filteredEntries,
-			deferredSearch,
-			searchQuery,
-			isOptionDisabled,
-			onValueChange,
-		],
+		[activeIndex, filteredEntries, listRef, isOptionDisabled, onValueChange],
 	);
 
 	const rowProps = React.useMemo(
 		() => ({
 			entries: filteredEntries,
-			focusedIndex,
+			focusedIndex: activeIndex,
 			setFocusedIndex,
+			listId,
 			selectedEntryKey,
-			isFavorite,
-			toggleFavorite,
+
 			onSelect: (value: string) => {
 				onValueChange?.(value);
 				setOpen(false);
 			},
-			setPreviewEntry,
-			setSelectedDetails,
-			setDetailsOpen,
+
 			isOptionDisabled,
 			getOptionDisabledReason,
 		}),
 
 		[
 			filteredEntries,
-			focusedIndex,
+			activeIndex,
+			listId,
 			selectedEntryKey,
-			isFavorite,
-			toggleFavorite,
+
 			onValueChange,
 			isOptionDisabled,
 			getOptionDisabledReason,
@@ -1439,7 +1153,9 @@ export function ModelSelector({
 					<Button
 						variant="outline"
 						role="combobox"
+						aria-label={`Select model: ${selectedModel?.name ?? placeholder}`}
 						aria-expanded={open}
+						aria-haspopup="dialog"
 						className="w-full justify-between h-12 px-3 sm:px-4 bg-transparent"
 					>
 						{selectedModel ? (
@@ -1481,7 +1197,9 @@ export function ModelSelector({
 									<span className="text-xs text-muted-foreground truncate max-w-full">
 										{selectedModelId === selectedModel.id &&
 										!selectedProviderDef
-											? "Auto-select provider"
+											? selectedModel.id === "auto"
+												? "Chooses a model for your prompt"
+												: "Automatic provider"
 											: (
 													selectedProviderDef ??
 													getProviderForModel(selectedModel, providers)
@@ -1499,25 +1217,41 @@ export function ModelSelector({
 					</Button>
 				</PopoverTrigger>
 				<PopoverContent
-					className="w-[300px] sm:w-[720px] p-0 z-99999"
+					aria-label="Choose a model"
+					className="w-[min(300px,calc(100vw-2rem))] md:w-[720px] p-0 z-99999"
 					sideOffset={4}
 					align="start"
 				>
-					<div className="flex w-[300px] md:w-full">
+					<div className="flex w-full">
 						{/* Main content - model list & filters */}
-						<div className="flex-1 w-[300px] md:w-[340px]">
-							<Command shouldFilter={false}>
-								<div className="flex items-center border-b px-3 w-[300px] md:w-full [&_[cmdk-input-wrapper]]:border-0">
-									<CommandInput
+						<div className="min-w-0 flex-1 md:w-[340px]">
+							<div className="overflow-hidden rounded-md">
+								<div className="flex items-center border-b px-3">
+									<Search className="size-4 shrink-0 text-muted-foreground" />
+									<input
 										placeholder="Search models..."
+										aria-label="Search models"
+										role="combobox"
+										aria-autocomplete="list"
+										aria-expanded={true}
+										aria-controls={listId}
+										aria-activedescendant={
+											activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined
+										}
 										value={searchQuery}
-										onValueChange={setSearchQuery}
+										onChange={(e) => {
+											setFocusedIndex(-1);
+											setSearchQuery(e.target.value);
+											listRef.current?.element?.scrollTo({ top: 0 });
+										}}
 										onKeyDown={handleInputKeyDown}
-										className="h-12"
+										className="h-12 min-w-0 flex-1 rounded px-2 text-sm focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-ring"
 									/>
 									<Popover open={filterOpen} onOpenChange={setFilterOpen}>
 										<PopoverTrigger asChild>
 											<Button
+												aria-label="Filter models"
+												title="Filter models"
 												variant="ghost"
 												size="sm"
 												className={cn(
@@ -1529,7 +1263,8 @@ export function ModelSelector({
 											</Button>
 										</PopoverTrigger>
 										<PopoverContent
-											className="w-[calc(100vw-2rem)] sm:w-80 h-[400px] overflow-y-scroll md:h-full"
+											aria-label="Filter models"
+											className="w-[calc(100vw-2rem)] sm:w-80 max-h-[min(400px,70vh)] overflow-y-auto"
 											style={{ zIndex: 100000 }}
 											side={isMobile ? "bottom" : "right"}
 											align={isMobile ? "end" : "start"}
@@ -1555,7 +1290,7 @@ export function ModelSelector({
 															htmlFor="show-root"
 															className="text-sm cursor-pointer font-medium"
 														>
-															Show only canonical models
+															One row per model
 														</Label>
 														<Switch
 															id="show-root"
@@ -1565,6 +1300,17 @@ export function ModelSelector({
 															}
 														/>
 													</div>
+													{mode === "chat" && (
+														<Label className="flex w-full justify-between">
+															Include media models
+															<Switch
+																checked={filters.includeMedia}
+																onCheckedChange={(checked) =>
+																	updateFilter("includeMedia", checked)
+																}
+															/>
+														</Label>
+													)}
 													<div className="flex items-center justify-between">
 														<Label
 															htmlFor="show-favorites"
@@ -1657,7 +1403,7 @@ export function ModelSelector({
 																className="flex items-center space-x-2"
 															>
 																<Checkbox
-																	id={`capability-${capability}`}
+																	id={`${listId}-capability-${normalize(capability)}`}
 																	checked={filters.capabilities.includes(
 																		capability,
 																	)}
@@ -1666,7 +1412,7 @@ export function ModelSelector({
 																	}
 																/>
 																<Label
-																	htmlFor={`capability-${capability}`}
+																	htmlFor={`${listId}-capability-${normalize(capability)}`}
 																	className="text-sm cursor-pointer"
 																>
 																	{capability}
@@ -1681,20 +1427,20 @@ export function ModelSelector({
 												{/* Price range filter */}
 												<div className="space-y-1.5">
 													<Label className="text-sm font-medium">
-														Price Range
+														Input price per 1M tokens
 													</Label>
 													<div className="space-y-1.5">
 														{[
 															{ value: "all", label: "All models" },
 															{ value: "free", label: "Free models" },
-															{ value: "low", label: "Low cost (≤ $0.000001)" },
+															{ value: "low", label: "Low (up to $1)" },
 															{
 																value: "medium",
-																label: "Medium cost (≤ $0.00001)",
+																label: "Medium (over $1 to $10)",
 															},
 															{
 																value: "high",
-																label: "High cost (> $0.00001)",
+																label: "High (over $10)",
 															},
 														].map((option) => (
 															<div
@@ -1705,7 +1451,10 @@ export function ModelSelector({
 																	id={`price-${option.value}`}
 																	checked={filters.priceRange === option.value}
 																	onCheckedChange={() =>
-																		updateFilter("priceRange", option.value)
+																		updateFilter(
+																			"priceRange",
+																			option.value as FilterState["priceRange"],
+																		)
 																	}
 																/>
 																<Label
@@ -1742,12 +1491,49 @@ export function ModelSelector({
 									</Popover>
 								</div>
 								<div>
-									<div className="px-3 py-1 text-xs text-muted-foreground">
-										{filteredEntries.length} model
-										{filteredEntries.length !== 1 ? "s" : ""} found
+									<div className="flex items-center justify-between gap-1 px-3 py-1 text-xs text-muted-foreground">
+										<span role="status">
+											{filteredEntries.length}{" "}
+											{filteredEntries.length === 1 ? "match" : "matches"}
+										</span>
+										{previewEntry && (
+											<div className="flex min-w-0 items-center">
+												<Button
+													variant="ghost"
+													size="sm"
+													aria-label={`${isFavorite(previewValue) ? "Remove from" : "Add to"} favorites: ${previewValue}`}
+													aria-pressed={isFavorite(previewValue)}
+													className="h-7 px-2 text-xs"
+													onClick={() => toggleFavorite(previewValue)}
+												>
+													<Star
+														className={cn(
+															"size-4",
+															isFavorite(previewValue) &&
+																"fill-yellow-400 text-yellow-400",
+														)}
+													/>
+													Favorite
+												</Button>
+												<Button
+													variant="ghost"
+													size="sm"
+													aria-label={`Model details: ${previewValue}`}
+													className="h-7 px-2 text-xs md:hidden"
+													onClick={() => {
+														setSelectedDetails(previewEntry);
+														setDetailsOpen(true);
+													}}
+												>
+													<Info className="size-4" />
+													Details
+												</Button>
+											</div>
+										)}
 									</div>
 									{filteredEntries.length === 0 ? (
 										<div className="py-6 text-center text-sm">
+											<div id={listId} role="listbox" aria-label="Models" />
 											No models found.
 											{hasActiveFilters && (
 												<Button
@@ -1761,11 +1547,12 @@ export function ModelSelector({
 											)}
 										</div>
 									) : (
-										<div
-											ref={listContainerRef}
-											className="h-[300px] sm:h-[400px]"
-										>
+										<div className="h-[300px] sm:h-[400px]">
 											<List
+												listRef={listRef}
+												role="listbox"
+												id={listId}
+												aria-label="Models"
 												style={{ height: "100%", width: "100%" }}
 												rowComponent={ModelEntryRowComponent}
 												rowCount={filteredEntries.length}
@@ -1776,7 +1563,7 @@ export function ModelSelector({
 										</div>
 									)}
 								</div>
-							</Command>
+							</div>
 						</div>
 						{/* Desktop preview panel */}
 						<div className="hidden md:block w-[360px] border-l border-border bg-muted/40">
@@ -1819,10 +1606,9 @@ export function ModelSelector({
 														</span>
 													)}
 												</div>
-												<div className="text-[11px] text-muted-foreground capitalize truncate">
-													{previewEntry.model.id !== "auto"
-														? `${previewEntry.model.family} family`
-														: "-"}
+												<div className="text-xs text-muted-foreground truncate">
+													{previewEntry.model.releasedAt &&
+														`Released ${previewEntry.model.releasedAt.slice(0, 10)}`}
 												</div>
 											</div>
 										</div>
@@ -1838,11 +1624,7 @@ export function ModelSelector({
 										{!previewEntry.provider ? (
 											<>
 												<p className="text-xs text-muted-foreground leading-relaxed">
-													This is a canonical model ID. The Gateway will
-													automatically select the best provider for this model
-													based on availability, performance, and cost. Specific
-													capabilities and pricing will depend on the selected
-													provider.
+													{routingDescription}
 												</p>
 
 												{(() => {
@@ -2494,11 +2276,7 @@ export function ModelSelector({
 								{!selectedDetails.provider ? (
 									<div className="space-y-4">
 										<p className="text-sm text-muted-foreground leading-relaxed">
-											This is a canonical model ID. The Gateway will
-											automatically select the best provider for this model
-											based on availability, performance, and cost. Specific
-											capabilities and pricing will depend on the selected
-											provider.
+											{routingDescription}
 										</p>
 
 										{(() => {

@@ -1152,7 +1152,7 @@ export default function RealtimePageClient({
 														? "Loading transcript…"
 														: inCall
 															? "Say something — the transcript appears here."
-															: "Start a call to have a live voice conversation."}
+															: "Talk to an AI model using organization credits. This won’t call a phone number."}
 												</p>
 											</div>
 										) : (

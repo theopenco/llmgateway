@@ -18,6 +18,8 @@ import { getModelAudioConfig } from "@/lib/audio-gen";
 import type { AudioFormat } from "@/lib/audio-gen";
 
 interface AudioControlsProps {
+	balance?: string;
+	rate: string | null;
 	prompt: string;
 	setPrompt: (prompt: string) => void;
 	selectedModels: string[];
@@ -34,6 +36,8 @@ interface AudioControlsProps {
 }
 
 export function AudioControls({
+	balance,
+	rate,
 	prompt,
 	setPrompt,
 	selectedModels,
@@ -74,7 +78,12 @@ export function AudioControls({
 						value={prompt}
 						onChange={(e) => setPrompt(e.target.value)}
 						onKeyDown={handleKeyDown}
-						placeholder="Enter the text you want to turn into speech..."
+						aria-label={config.music ? "Music prompt" : "Speech text"}
+						placeholder={
+							config.music
+								? "Describe the music, tempo, instruments and mood…"
+								: "Enter the text you want to turn into speech..."
+						}
 						className="min-h-[80px] max-h-[200px] resize-none border-0 bg-transparent dark:bg-transparent focus-visible:ring-0 shadow-none"
 						disabled={isGenerating}
 					/>
@@ -90,7 +99,11 @@ export function AudioControls({
 				<div className="flex flex-wrap items-center gap-2">
 					{config.voices.length > 0 && (
 						<Select value={voice} onValueChange={setVoice}>
-							<SelectTrigger size="sm" className="min-w-[130px]">
+							<SelectTrigger
+								aria-label="Voice"
+								size="sm"
+								className="min-w-[130px]"
+							>
 								<SelectValue placeholder="Voice" />
 							</SelectTrigger>
 							<SelectContent>
@@ -107,7 +120,11 @@ export function AudioControls({
 							value={audioFormat}
 							onValueChange={(val) => setAudioFormat(val as AudioFormat)}
 						>
-							<SelectTrigger size="sm" className="min-w-[90px]">
+							<SelectTrigger
+								aria-label="Audio format"
+								size="sm"
+								className="min-w-[90px]"
+							>
 								<SelectValue placeholder="Format" />
 							</SelectTrigger>
 							<SelectContent>
@@ -124,7 +141,11 @@ export function AudioControls({
 							value={String(speed)}
 							onValueChange={(val) => setSpeed(Number(val))}
 						>
-							<SelectTrigger size="sm" className="min-w-[90px]">
+							<SelectTrigger
+								aria-label="Playback speed"
+								size="sm"
+								className="min-w-[90px]"
+							>
 								<SelectValue placeholder="Speed" />
 							</SelectTrigger>
 							<SelectContent>
@@ -137,6 +158,16 @@ export function AudioControls({
 						</Select>
 					)}
 					<div className="flex-1" />
+					<span className="text-xs text-muted-foreground">
+						{balance}
+						{balance && " · "}
+						{rate ? `From ${rate} per run` : "Billed by usage"}
+					</span>
+					{voice && config.voices.includes(voice) && (
+						<span className="text-xs text-muted-foreground" role="status">
+							Voice: {voice}
+						</span>
+					)}
 					<Button
 						onClick={onGenerate}
 						disabled={isGenerating || !canGenerate}

@@ -290,4 +290,10 @@ test("a delayed comparison job and the history handoff keep the first playable c
 	const players = page.locator(`#gallery-${savedId} video`);
 	await expect(players).toHaveCount(2);
 	await expect(players.nth(1)).toHaveAttribute("data-playing", "yes");
+	const comparison = page.getByRole("switch", { name: "Comparison mode" });
+	await expect(comparison).toBeEnabled();
+	await comparison.press("Space");
+	await expect(comparison).not.toBeChecked();
+	await expect(players).toHaveCount(2);
+	await expect(players.nth(1)).toHaveAttribute("data-playing", "yes");
 });

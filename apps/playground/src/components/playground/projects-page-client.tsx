@@ -200,7 +200,7 @@ export default function ProjectsPageClient({
 								<p className="text-muted-foreground text-sm mb-4">
 									{projects.length === 0
 										? "Create a project to group chats and give the AI a knowledge base"
-										: "Select a project to view its knowledge base and chats"}
+										: "Projects give your chats shared files, instructions and memory. Select a project to view its chats."}
 								</p>
 								{projects.length === 0 && (
 									<Button onClick={() => setCreateOpen(true)}>

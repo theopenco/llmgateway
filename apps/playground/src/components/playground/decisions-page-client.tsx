@@ -834,7 +834,7 @@ export default function DecisionsPageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -880,7 +880,6 @@ export default function DecisionsPageClient({
 									<DecisionsGallery
 										items={displayItems}
 										itemKeys={galleryItemKeys}
-										comparisonMode={comparisonMode}
 										onScenarioClick={handleLoadScenario}
 									/>
 								</div>
