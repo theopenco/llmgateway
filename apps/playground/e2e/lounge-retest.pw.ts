@@ -327,6 +327,17 @@ test("a restored comparison on a phone sends just one request and can be exited"
 			2,
 		);
 		expect(turns).toBe(1);
+		const disabled = await page.request.patch(api + "/chats/" + id, {
+			data: { comparisonEnabled: false },
+		});
+		expect(disabled.ok()).toBe(true);
+		await box.fill("Only this model");
+		await box.press("Enter");
+		await expect(
+			page.getByRole("log").getByText("A sample answer"),
+		).toHaveCount(2);
+		await expect(toggle).not.toBeChecked();
+		expect(turns).toBe(2);
 	} finally {
 		await page.request.delete(api + "/chats/" + id);
 	}
@@ -694,6 +705,35 @@ for (const studio of ["image", "audio"] as const) {
 			expect(slots).toHaveLength(2);
 			expect(slots.filter((s: { error?: string }) => s.error)).toHaveLength(1);
 			expect(slots).toContainEqual(expect.objectContaining(result));
+		},
+	);
+}
+
+for (const [model, voice] of [
+	["orpheus-v1-english", "troy"],
+	["orpheus-arabic-saudi", "fahad"],
+	["qwen3-tts-1.7b", "vivian"],
+]) {
+	test(
+		"speech uses the offered voice and format for " + model,
+		async ({ page }) => {
+			let request: unknown;
+			await page.route("**/api/audio", (route) => {
+				request = route.request().postDataJSON();
+				return route.fulfill({ status: 503, json: { error: "No audio" } });
+			});
+			await page.goto("/audio?orgId=" + org + "&model=" + model);
+			const picker = page.getByRole("combobox", { name: "Voice", exact: true });
+			await expect(picker).toContainText(new RegExp(voice, "i"));
+			await expect(
+				page.getByRole("button", { name: /Play Alloy sample/ }),
+			).toHaveCount(0);
+			const box = page.getByRole("textbox", { name: "Speech text" });
+			await box.fill("A short test clip");
+			await box.press("Enter");
+			await expect
+				.poll(() => request)
+				.toMatchObject({ model, voice, response_format: "wav" });
 		},
 	);
 }

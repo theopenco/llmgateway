@@ -14,13 +14,13 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { getModelAudioConfig } from "@/lib/audio-gen";
 import { voiceDetails } from "@/lib/voice-samples";
 
-import type { AudioFormat } from "@/lib/audio-gen";
+import type { AudioFormat, AudioModelConfig } from "@/lib/audio-gen";
 
 interface AudioControlsProps {
 	balance?: string;
+	config: AudioModelConfig;
 	rate: string | null;
 	prompt: string;
 	setPrompt: (prompt: string) => void;
@@ -39,6 +39,7 @@ interface AudioControlsProps {
 
 export function AudioControls({
 	balance,
+	config,
 	rate,
 	prompt,
 	setPrompt,
@@ -56,9 +57,6 @@ export function AudioControls({
 }: AudioControlsProps) {
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-	// Derive config from first selected model (settings apply globally)
-	const primaryModel = selectedModels[0] ?? "";
-	const config = getModelAudioConfig(primaryModel);
 	const selectedVoice = voiceDetails(voice);
 
 	const canGenerate = prompt.trim().length > 0 && selectedModels.length > 0;

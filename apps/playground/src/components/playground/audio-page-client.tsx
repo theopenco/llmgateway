@@ -129,15 +129,37 @@ export default function AudioPageClient({
 	const [isGenerating, setIsGenerating] = useState(false);
 	const [showTopUp, setShowTopUp] = useState(false);
 
-	// Audio config state
-	const [voice, setVoice] = useState<string>(() => {
-		const primaryModel = selectedModels[0] ?? "";
-		return getModelAudioConfig(primaryModel).defaultVoice;
-	});
-	const [audioFormat, setAudioFormat] = useState<AudioFormat>(() => {
-		const primaryModel = selectedModels[0] ?? "";
-		return getModelAudioConfig(primaryModel).defaultFormat;
-	});
+	const configFor = useCallback(
+		(selection: string) => {
+			const [provider, id] = selection.includes("/")
+				? selection.split("/")
+				: [undefined, selection];
+			const mapping = audioGenModels
+				.find((model) => model.id === id)
+				?.mappings.find((m) => !provider || m.providerId === provider);
+			const config = getModelAudioConfig(selection);
+			const voices = mapping?.supportedVoices;
+			if (!voices?.length) {
+				return config;
+			}
+			return {
+				...config,
+				voices,
+				defaultVoice: voices.includes(config.defaultVoice)
+					? config.defaultVoice
+					: voices[0],
+			};
+		},
+		[audioGenModels],
+	);
+	const primaryConfig = useMemo(
+		() => configFor(selectedModels[0] ?? ""),
+		[selectedModels, configFor],
+	);
+	const [voice, setVoice] = useState(primaryConfig.defaultVoice);
+	const [audioFormat, setAudioFormat] = useState<AudioFormat>(
+		primaryConfig.defaultFormat,
+	);
 	const [speed, setSpeed] = useState<number>(1);
 	const [instructions, setInstructions] = useState("");
 
@@ -321,13 +343,13 @@ export default function AudioPageClient({
 			if (
 				savedVoice &&
 				selection[0] &&
-				getModelAudioConfig(selection[0]).voices.includes(savedVoice)
+				configFor(selection[0]).voices.includes(savedVoice)
 			) {
 				setVoice(savedVoice);
 			}
 			return selection;
 		},
-		[availableModels, selectedModels],
+		[availableModels, selectedModels, configFor],
 	);
 	useEffect(() => {
 		if (!selectedItemId) {
@@ -347,8 +369,7 @@ export default function AudioPageClient({
 	// value isn't valid for the new model. Including the values themselves in
 	// deps would clobber the user's explicit selection on every re-render.
 	useEffect(() => {
-		const primaryModel = selectedModels[0] ?? "";
-		const config = getModelAudioConfig(primaryModel);
+		const config = primaryConfig;
 		if (!config.voices.includes(voice)) {
 			setVoice(config.defaultVoice);
 		}
@@ -362,7 +383,7 @@ export default function AudioPageClient({
 			setInstructions("");
 		}
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [selectedModels]);
+	}, [primaryConfig]);
 
 	const getModelName = useCallback(
 		(modelId: string) => {
@@ -449,7 +470,7 @@ export default function AudioPageClient({
 				// Models from different families support different voices, formats
 				// and speeds; fall back to each model's defaults when the shared
 				// selection isn't valid for it (relevant in comparison mode).
-				const config = getModelAudioConfig(modelId);
+				const config = configFor(modelId);
 				const modelVoice = config.voices.includes(voice)
 					? voice
 					: config.defaultVoice;
@@ -578,6 +599,7 @@ export default function AudioPageClient({
 			selectedModels,
 			isGenerating,
 			availableModels,
+			configFor,
 			getModelName,
 			voice,
 			audioFormat,
@@ -746,6 +768,7 @@ export default function AudioPageClient({
 							</div>
 						)}
 					<AudioControls
+						config={primaryConfig}
 						balance={
 							selectedOrganization?.kind === "chat"
 								? "Chat plan"
@@ -782,7 +805,7 @@ export default function AudioPageClient({
 						) : (
 							<div className="max-w-6xl mx-auto">
 								<AudioGallery
-									music={getModelAudioConfig(selectedModels[0] ?? "").music}
+									music={primaryConfig.music}
 									items={displayItems}
 									onSuggestionClick={handleSuggestionClick}
 								/>

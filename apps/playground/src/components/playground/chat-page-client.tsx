@@ -1297,6 +1297,15 @@ export default function ChatPageClient({
 		initialComparisonPanels.map((_, i) => i + 1),
 	);
 	const [comparisonChatIds, setComparisonChatIds] = useState<string[]>([]);
+	const closeComparison = () => {
+		setComparisonChatIds(
+			extraPanelIds.map(
+				(id, i) =>
+					comparisonChatIds[i] || extraPanelChatIdsRef.current[id] || "",
+			),
+		);
+		setComparisonEnabled(false);
+	};
 	const [syncedText, setSyncedText] = useState(initialPrompt ?? "");
 	const isMobile = useIsMobile();
 	const showPanels =
@@ -1842,6 +1851,7 @@ export default function ChatPageClient({
 			}
 
 			let savedUserMessage: { id: string } | undefined;
+			let comparisonConfirmed = false;
 			setError(null);
 			setFinishReason(null);
 			setIsLoading(true);
@@ -1882,6 +1892,7 @@ export default function ChatPageClient({
 					},
 				});
 				savedUserMessage = savedMessage.message;
+				comparisonConfirmed = savedMessage.comparisonEnabled;
 				if (!isNewChat) {
 					persistChatSettings(chatId);
 				}
@@ -1982,7 +1993,17 @@ export default function ChatPageClient({
 			// parallel rather than waiting for all extra panels to finish first.
 			// A chat left meanwhile replies in the background, without mirroring
 			// into the panels open now.
-			if (mirror && savedUserMessage && isShown() && comparisonFits()) {
+			if (mirror && savedUserMessage && isShown() && !comparisonConfirmed) {
+				closeComparison();
+				toast.info("Comparison is off. Only the primary model will reply.");
+			}
+			if (
+				mirror &&
+				comparisonConfirmed &&
+				savedUserMessage &&
+				isShown() &&
+				comparisonFits()
+			) {
 				const submitFns = Array.from(panelSubmits.current);
 				void Promise.allSettled(
 					submitFns.map((submit) => submit(content)),
@@ -2657,21 +2678,11 @@ export default function ChatPageClient({
 							}
 							onComparisonEnabledChange={(enabled) => {
 								if (!enabled) {
-									setComparisonChatIds(
-										extraPanelIds.map(
-											(id, i) =>
-												comparisonChatIds[i] ||
-												extraPanelChatIdsRef.current[id] ||
-												"",
-										),
-									);
+									closeComparison();
 								}
 								if (!currentChatId) {
 									setComparisonEnabled(enabled);
 									return;
-								}
-								if (!enabled) {
-									setComparisonEnabled(false);
 								}
 								comparisonSetting.mutate(
 									{

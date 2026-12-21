@@ -1836,6 +1836,7 @@ const addMessage = createRoute({
 				"application/json": {
 					schema: z.object({
 						message: messageSchema,
+						comparisonEnabled: z.boolean(),
 					}),
 				},
 			},
@@ -1853,7 +1854,7 @@ chats.openapi(addMessage, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 
-	const newMessage = await withChatLock(user.id, async (tx) => {
+	const result = await withChatLock(user.id, async (tx) => {
 		const [chat] = await tx
 			.update(tables.chat)
 			.set({ updatedAt: new Date() })
@@ -1864,7 +1865,9 @@ chats.openapi(addMessage, async (c) => {
 					eq(tables.chat.status, "active"),
 				),
 			)
-			.returning({ id: tables.chat.id });
+			.returning({
+				comparisonEnabled: tables.chat.comparisonEnabled,
+			});
 		if (!chat) {
 			throw new HTTPException(404, { message: "Chat not found" });
 		}
@@ -1890,7 +1893,10 @@ chats.openapi(addMessage, async (c) => {
 				: [];
 			if (body.replyToId || !existing) {
 				const [prompt] = await tx
-					.select({ id: tables.message.id, metadata: tables.message.metadata })
+					.select({
+						id: tables.message.id,
+						metadata: tables.message.metadata,
+					})
 					.from(tables.message)
 					.where(
 						and(
@@ -1939,7 +1945,10 @@ chats.openapi(addMessage, async (c) => {
 					})
 					.where(eq(tables.message.id, existing.id))
 					.returning();
-				return saved;
+				return {
+					newMessage: saved,
+					comparisonEnabled: chat.comparisonEnabled,
+				};
 			}
 		}
 
@@ -1994,15 +2003,20 @@ chats.openapi(addMessage, async (c) => {
 				message: "Message id belongs to another chat",
 			});
 		}
-		return inserted;
+		return {
+			newMessage: inserted,
+			comparisonEnabled: chat.comparisonEnabled,
+		};
 	});
 
+	const { newMessage, comparisonEnabled } = result;
 	if (body.role === "user") {
 		await awardLoungePoints(user.id, "chat_message");
 	}
 
 	return c.json(
 		{
+			comparisonEnabled,
 			message: {
 				id: newMessage.id,
 				role: newMessage.role as "user" | "assistant" | "system",

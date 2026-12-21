@@ -164,6 +164,33 @@ export interface AudioModelConfig {
 export function getModelAudioConfig(model: string): AudioModelConfig {
 	const lower = model.toLowerCase();
 
+	if (lower.includes("orpheus-") || lower.includes("qwen3-tts-")) {
+		const together = lower.includes("qwen3-tts-");
+		const voices = together
+			? [
+					"vivian",
+					"serena",
+					"ryan",
+					"aiden",
+					"dylan",
+					"eric",
+					"ono_anna",
+					"sohee",
+					"uncle_fu",
+				]
+			: lower.includes("arabic-saudi")
+				? ["fahad", "abdullah", "sultan", "lulwa", "noura", "aisha"]
+				: ["troy", "autumn", "diana", "hannah", "austin", "daniel"];
+		return {
+			voices,
+			defaultVoice: voices[0],
+			availableFormats: together ? ["wav", "mp3"] : ["wav"],
+			defaultFormat: "wav",
+			supportsSpeed: false,
+			availableSpeeds: [],
+			supportsInstructions: false,
+		};
+	}
 	if (lower.includes("eleven")) {
 		return {
 			voices: ELEVENLABS_VOICES,
