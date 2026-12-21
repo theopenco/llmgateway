@@ -112,6 +112,7 @@ export function Comparison({
 			abortRef.current = controller;
 			following.startFollowing();
 			let current = panels;
+			let latest: Awaited<ReturnType<typeof loadComparison>> | undefined;
 			if (configuring) {
 				current = await createComparison({
 					models,
@@ -124,6 +125,20 @@ export function Comparison({
 					},
 				});
 				setConfiguring(false);
+			} else {
+				latest = (await snapshot.refetch({ throwOnError: true })).data;
+				if (
+					!latest?.[0]?.chat.comparisonEnabled ||
+					latest.length !== current.length ||
+					latest.some((item, index) => item.chat.id !== current[index].id)
+				) {
+					await queryClient.invalidateQueries({
+						queryKey: ["get", "/chats/{id}"],
+					});
+					throw new Error(
+						"Comparison changed. Reopen this chat before sending.",
+					);
+				}
 			}
 			if (controller.signal.aborted) {
 				await refresh(current[0]?.id);
@@ -149,6 +164,7 @@ export function Comparison({
 				targets.map(async (target) => {
 					await completeComparisonPanel({
 						panel: target,
+						snapshot: latest?.find((item) => item.chat.id === target.id),
 						primary: target.id === current[0].id,
 						projectId,
 						prompt,
@@ -278,7 +294,7 @@ export function Comparison({
 			await saveReply(
 				panel.id,
 				draft,
-				primarySelected ? continuingId : undefined,
+				draft.replyId ?? (primarySelected ? continuingId : undefined),
 				draft.replyToId,
 			);
 			await refresh();

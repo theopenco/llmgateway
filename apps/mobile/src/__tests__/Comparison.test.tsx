@@ -44,7 +44,13 @@ beforeEach(() => {
 	jest.resetAllMocks();
 	(loadComparison as jest.Mock).mockResolvedValue(
 		["first", "second"].map((id) => ({
-			chat: { id, model: id, title: "Saved comparison", status: "active" },
+			chat: {
+				id,
+				model: id,
+				title: "Saved comparison",
+				status: "active",
+				comparisonEnabled: id === "first",
+			},
 			messages: [],
 		})),
 	);
@@ -106,6 +112,7 @@ test("retries saving a retained reply without calling the models again", async (
 					model: "first",
 					content: "An answer worth keeping",
 					replyToId: "user",
+					replyId: "new-answer",
 					reasoning: "",
 					sources: [],
 				});
@@ -130,7 +137,7 @@ test("retries saving a retained reply without calling the models again", async (
 		expect(saveReply).toHaveBeenCalledWith(
 			"first",
 			expect.objectContaining({ content: "An answer worth keeping" }),
-			undefined,
+			"new-answer",
 			"user",
 		),
 	);
@@ -277,4 +284,19 @@ test("an interrupted approval exposes continuation without another Approve butto
 		screen.queryByRole("button", { name: "Approve Gmail: search messages" }),
 	).not.toBeOnTheScreen();
 	expect(continueComparison).toHaveBeenCalledTimes(1);
+});
+
+test("does not submit cached panels when comparison was turned off elsewhere", async () => {
+	const user = await show();
+	const [root] = pendingHistory();
+	jest.mocked(loadComparison).mockResolvedValue([
+		{
+			...root,
+			chat: { ...root.chat, comparisonEnabled: false },
+			messages: [],
+		},
+	]);
+	await user.press(screen.getByRole("button", { name: "Send to all models" }));
+	await waitFor(() => expect(loadComparison).toHaveBeenCalledTimes(2));
+	expect(completeComparisonPanel).not.toHaveBeenCalled();
 });

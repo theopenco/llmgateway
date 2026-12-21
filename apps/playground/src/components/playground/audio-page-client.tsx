@@ -211,6 +211,7 @@ export default function AudioPageClient({
 					{
 						onSuccess: (data) => {
 							const newId = data.item.id;
+							lastRestoredId.current = newId;
 							setSelectedItemId(newId);
 							replaceStudioItem(pathname, newId);
 							pendingSaveRef.current = { localId: item.id, dbId: newId };

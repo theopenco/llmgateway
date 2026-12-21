@@ -631,16 +631,23 @@ test("opens voice from an empty composer and switches to send for a draft", asyn
 	).not.toBeOnTheScreen();
 });
 
-test("a failed retry keeps the original response and does not save an error over it", async () => {
-	jest.mocked(streamCompletion).mockRejectedValueOnce(new Error("Offline"));
-	await showChat("chat");
-	await userEvent
-		.setup()
-		.press(screen.getByRole("button", { name: "Retry last response" }));
-	await screen.findByText("Offline");
-	expect(screen.getByText("Original response")).toBeOnTheScreen();
-	expect(client.POST).not.toHaveBeenCalled();
-});
+test.each(["Offline", "The response ended before any content arrived."])(
+	"a failed retry keeps the original response: %s",
+	async (error) => {
+		if (error === "Offline") {
+			jest.mocked(streamCompletion).mockRejectedValueOnce(new Error(error));
+		} else {
+			jest.mocked(streamCompletion).mockResolvedValueOnce(undefined);
+		}
+		await showChat("chat");
+		await userEvent
+			.setup()
+			.press(screen.getByRole("button", { name: "Retry last response" }));
+		await screen.findByText(error);
+		expect(screen.getByText("Original response")).toBeOnTheScreen();
+		expect(client.POST).not.toHaveBeenCalled();
+	},
+);
 
 test("earlier replies are readable but only the latest answer goes into the next prompt", async () => {
 	const history = readChat({

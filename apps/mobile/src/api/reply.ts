@@ -16,6 +16,7 @@ export interface Reply {
 	toolContinuation?: boolean;
 	error?: Error;
 	replyToId?: string;
+	replyId?: string;
 }
 
 export async function generateReply({
@@ -61,6 +62,7 @@ export async function generateReply({
 		reply.content = signal.aborted
 			? "Response stopped."
 			: "The response ended before any content arrived.";
+		reply.error ??= new Error(reply.content);
 	}
 	return reply;
 }

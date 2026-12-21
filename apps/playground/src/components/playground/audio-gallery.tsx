@@ -182,6 +182,11 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 				<p className="text-sm text-muted-foreground truncate flex-1">
 					{item.prompt}
 				</p>
+				{item.voice && !item.models.some((model) => model.voice) && (
+					<Badge variant="outline" className="text-xs shrink-0">
+						{item.voice}
+					</Badge>
+				)}
 
 				<span className="text-xs text-muted-foreground shrink-0">
 					{new Date(item.timestamp).toLocaleTimeString()}

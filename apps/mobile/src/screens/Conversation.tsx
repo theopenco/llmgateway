@@ -19,10 +19,13 @@ export function Conversation(props: {
 		{
 			params: { path: { id: props.chatId ?? "" } },
 		},
-		{ enabled: !!props.chatId && !props.single },
+		{ enabled: !!props.chatId && !props.single, refetchOnMount: "always" },
 	);
 	if (props.chatId && !props.single) {
-		if (snapshot.isPending) {
+		if (
+			snapshot.isPending ||
+			(!snapshot.isFetchedAfterMount && snapshot.isFetching)
+		) {
 			return <Loading />;
 		}
 		if (snapshot.error) {

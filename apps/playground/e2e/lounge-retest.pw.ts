@@ -552,9 +552,14 @@ test("voice previews and clip prices follow the chosen voice and survive reopeni
 }) => {
 	const id = "gpt-4o-mini-tts";
 	const requests: { voice: string; model: string }[] = [];
-	await page.route("**/api/audio", (route) => {
+	let release!: () => void;
+	const wait = new Promise<null>((resolve) => {
+		release = () => resolve(null);
+	});
+	await page.route("**/api/audio", async (route) => {
 		requests.push(route.request().postDataJSON());
-		return route.fulfill({
+		await wait;
+		return await route.fulfill({
 			json: {
 				audio: { mediaType: "audio/mpeg", base64: "YWJj" },
 				cost: 0.000123,
@@ -575,13 +580,24 @@ test("voice previews and clip prices follow the chosen voice and survive reopeni
 	await box.fill("Welcome to the first edition of our podcast.");
 	await expect(page.getByText(/Estimated.*\$/)).toBeVisible();
 	await box.press("Enter");
+	await expect.poll(() => requests.length).toBe(1);
+	const picker = page.getByRole("combobox", { name: "Voice", exact: true });
+	await picker.click();
+	await page.getByRole("option", { name: /Nova/ }).click();
+	release();
 	await expect(page.getByText("Clip cost: $0.000123")).toBeVisible();
 	expect(requests).toEqual([
 		expect.objectContaining({ voice: "onyx", model: id }),
 	]);
 	await page.waitForURL(/[?&]id=/);
+	await expect(page.locator("[id^=gallery-]").first()).toHaveAttribute(
+		"id",
+		"gallery-" + new URL(page.url()).searchParams.get("id"),
+	);
+	await expect(picker).toContainText("Nova");
 	await page.reload();
 	await expect(page.getByText("Clip cost: $0.000123")).toBeVisible();
+	await expect(picker).toContainText("Onyx");
 	await expect(
 		page.getByRole("button", { name: /Download .* audio/ }),
 	).toBeVisible();

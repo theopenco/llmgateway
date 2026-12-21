@@ -1,5 +1,9 @@
 import { client } from "@/api/client";
-import { completeComparisonPanel, createComparison } from "@/api/comparison";
+import {
+	completeComparisonPanel,
+	createComparison,
+	loadComparison,
+} from "@/api/comparison";
 import { streamCompletion } from "@/api/completion";
 import * as loungeCompletion from "@/api/lounge-completion";
 
@@ -83,7 +87,7 @@ test("retries one model by appending an answer bound to its user message", async
 	expect(client.POST).toHaveBeenCalledWith("/chats/{id}/messages", {
 		params: { path: { id: "root" } },
 		body: expect.objectContaining({
-			id: undefined,
+			id: expect.any(String),
 			replyToId: "user",
 			role: "assistant",
 			content: "New answer",
@@ -145,8 +149,16 @@ test("exposes a completed draft when saving fails so it can be saved without reg
 			onSaved,
 		}),
 	).rejects.toThrow("History unavailable");
+	const id = (client.POST as jest.Mock).mock.calls[1][1].body.id;
+	expect(id).toEqual(expect.any(String));
+	expect(id).not.toBe("assistant");
 	expect(onReply).toHaveBeenLastCalledWith(
-		expect.objectContaining({ content: "New answer", reasoning: "Thought" }),
+		expect.objectContaining({
+			content: "New answer",
+			reasoning: "Thought",
+			replyId: id,
+			replyToId: "next-user",
+		}),
 	);
 	expect(onSaved).not.toHaveBeenCalled();
 });
@@ -249,4 +261,16 @@ test("a pending primary request blocks a new prompt before saving it", async () 
 	).rejects.toThrow("Review the requests");
 	expect(client.POST).not.toHaveBeenCalled();
 	expect(streamCompletion).not.toHaveBeenCalled();
+});
+
+test("does not fetch child chats for a disabled comparison", async () => {
+	(client.GET as jest.Mock).mockResolvedValue({
+		data: {
+			...history,
+			chat: { ...history.chat, comparisonEnabled: false },
+			comparisonChatIds: ["child"],
+		},
+	});
+	expect(await loadComparison("root")).toHaveLength(1);
+	expect(client.GET).toHaveBeenCalledTimes(1);
 });

@@ -1,3 +1,5 @@
+import { nanoid } from "nanoid/non-secure";
+
 import { chatContext } from "@/api/chat-context";
 import {
 	completionMessage,
@@ -24,6 +26,9 @@ export async function loadComparison(id: string) {
 	const root = await client.GET("/chats/{id}", { params: { path: { id } } });
 	if (!root.data) {
 		throw new Error("Could not load this comparison.");
+	}
+	if (!root.data.chat.comparisonEnabled) {
+		return [readChat(root.data)];
 	}
 	const children = await Promise.all(
 		root.data.comparisonChatIds.map(async (childId) => {
@@ -86,6 +91,7 @@ export async function completeComparisonPanel({
 	onSaved,
 	retry = false,
 	primary = false,
+	snapshot,
 }: {
 	panel: ComparisonPanel;
 	projectId: string;
@@ -97,14 +103,19 @@ export async function completeComparisonPanel({
 	onSaved: () => void;
 	retry?: boolean;
 	primary?: boolean;
+	snapshot?: ReturnType<typeof readChat>;
 }) {
-	const saved = await client.GET("/chats/{id}", {
-		params: { path: { id: panel.id } },
-	});
-	if (!saved.data) {
-		throw new Error("Could not load the model's conversation.");
+	let history = snapshot;
+	if (!history || history.chat.id !== panel.id) {
+		const saved = await client.GET("/chats/{id}", {
+			params: { path: { id: panel.id } },
+			signal,
+		});
+		if (!saved.data) {
+			throw new Error("Could not load the model's conversation.");
+		}
+		history = readChat(saved.data);
 	}
-	const history = readChat(saved.data);
 
 	if (history.chat.status === "archived") {
 		throw new Error("Restore this comparison before continuing.");
@@ -203,8 +214,9 @@ export async function completeComparisonPanel({
 			throw reply.error;
 		}
 	}
-	onReply({ ...reply, replyToId });
-	await saveReply(panel.id, reply, undefined, replyToId);
+	const replyId = nanoid();
+	onReply({ ...reply, replyToId, replyId });
+	await saveReply(panel.id, reply, replyId, replyToId);
 	void rememberProjectExchange({
 		knowledgeProjectId: history.chat.projectId,
 		billingProjectId: projectId,

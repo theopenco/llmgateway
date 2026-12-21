@@ -1,6 +1,8 @@
+import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
 export function useStudioModelUrl(models: string[], compare: boolean) {
+	const router = useRouter();
 	useEffect(() => {
 		const url = new URL(window.location.href);
 		const selected = compare ? models.join(",") : models[0];
@@ -20,10 +22,8 @@ export function useStudioModelUrl(models: string[], compare: boolean) {
 		} else {
 			url.searchParams.delete("compare");
 		}
-		if (url.href !== window.location.href) {
-			window.history.replaceState(null, "", url);
-		}
-	}, [models, compare]);
+		router.replace(url.pathname + url.search, { scroll: false });
+	}, [models, compare, router]);
 }
 
 export function replaceStudioItem(pathname: string, id: string) {
