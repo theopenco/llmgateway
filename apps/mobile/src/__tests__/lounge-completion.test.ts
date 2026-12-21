@@ -5,6 +5,10 @@ import {
 	LoungeReplyStream,
 	loungeMessage,
 } from "@/api/lounge-completion";
+import { saveReply } from "@/api/reply";
+import { messageReply, withReply } from "@/api/reply-messages";
+
+import type { ChatMessage } from "@/api/chat-messages";
 
 jest.mock("@/api/client", () => ({
 	client: { GET: jest.fn(), POST: jest.fn() },
@@ -162,6 +166,7 @@ test("uses active connectors and the selected project's key", async () => {
 		messages: [
 			{ id: "user", role: "user", parts: [{ type: "text", text: "Hi" }] },
 		],
+		plainMessages: [{ role: "user", content: "Hi" }],
 		settings: { systemPrompt: "", reasoningEffort: "high", webSearch: true },
 		signal: new AbortController().signal,
 		onReply: jest.fn(),
@@ -170,9 +175,13 @@ test("uses active connectors and the selected project's key", async () => {
 	expect(client.POST).toHaveBeenCalledWith(
 		"/lounge/chat",
 		expect.objectContaining({
-			headers: { "x-llmgateway-key": "test-token" },
+			headers: {
+				"x-llmgateway-key": "test-token",
+				"x-lounge-connector-fallback": "true",
+			},
 			body: expect.objectContaining({
 				connectors: ["gmail"],
+
 				reasoningEffort: "high",
 				webSearch: true,
 			}),
@@ -218,4 +227,83 @@ test("a discovery error cannot turn a tool continuation into a new plain turn", 
 	expect(reply.error?.message).toContain("Discovery unavailable");
 	expect(client.POST).not.toHaveBeenCalled();
 	expect(ensureGatewayKey).not.toHaveBeenCalled();
+});
+
+test("a native continuation retains web usage and adds its own price once", async () => {
+	const usage = {
+		inputTokens: 9,
+		cachedInputTokens: 4,
+		outputTokens: 5,
+		totalCost: 0.1,
+	};
+	const previous: ChatMessage = {
+		id: "answer",
+		role: "assistant",
+		content: "First",
+		metadata: { usage, toolContinuation: true },
+		tools: null,
+		images: null,
+		audios: null,
+		reasoning: null,
+		sources: null,
+		sequence: 1,
+		createdAt: "2026-12-01T10:00:00Z",
+		attachments: [],
+		sourceLinks: [],
+	};
+	const initial = messageReply(previous, "auto");
+	await saveReply("chat", initial, "answer");
+	expect(client.POST).toHaveBeenLastCalledWith(
+		"/chats/{id}/messages",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				metadata: expect.objectContaining({ usage }),
+			}),
+		}),
+	);
+	const stream = new LoungeReplyStream("auto", initial);
+	stream.consume(event({ type: "text-delta", delta: "More" }));
+	stream.consume(
+		event({
+			type: "finish",
+			messageMetadata: {
+				usage: {
+					inputTokens: 12,
+					cachedInputTokens: 2,
+					outputTokens: 3,
+					totalCost: 0.2,
+				},
+			},
+		}),
+	);
+	const total = {
+		inputTokens: 21,
+		cachedInputTokens: 6,
+		outputTokens: 8,
+		totalCost: 0.3,
+		steps: 2,
+		pricedSteps: 2,
+	};
+	expect(withReply(previous, stream.reply).metadata?.usage).toEqual(total);
+	await saveReply("chat", stream.reply, "answer");
+	expect(client.POST).toHaveBeenLastCalledWith(
+		"/chats/{id}/messages",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				metadata: expect.objectContaining({ usage: total }),
+			}),
+		}),
+	);
+	const unpriced = new LoungeReplyStream(
+		"auto",
+		messageReply(withReply(previous, stream.reply), "auto"),
+	);
+	unpriced.consume(
+		event({ type: "finish", messageMetadata: { usage: { inputTokens: 1 } } }),
+	);
+	expect(withReply(previous, unpriced.reply).metadata?.usage).toMatchObject({
+		...total,
+		inputTokens: 22,
+		steps: 3,
+	});
 });

@@ -108,7 +108,12 @@ test("claims the saved approval through the API before continuing only the root"
 	const args = options();
 	await continueComparison(args);
 	expect(events).toEqual(["execute", "reply"]);
-	expect(saveReply).toHaveBeenLastCalledWith("root", reply, "assistant");
+	expect(saveReply).toHaveBeenLastCalledWith(
+		"root",
+		reply,
+		"assistant",
+		"user",
+	);
 	expect(args.onStored).toHaveBeenCalledTimes(3);
 	expect(loungeCompletion.generateLoungeReply).toHaveBeenCalledWith(
 		expect.objectContaining({
@@ -287,6 +292,9 @@ test("retains the completed draft when continuation cannot be saved", async () =
 		.mockRejectedValueOnce(new Error("History unavailable"));
 	const args = options();
 	await expect(continueComparison(args)).rejects.toThrow("History unavailable");
-	expect(args.onReply).toHaveBeenLastCalledWith(reply, "assistant");
+	expect(args.onReply).toHaveBeenLastCalledWith(
+		{ ...reply, replyToId: "user" },
+		"assistant",
+	);
 	expect(args.onStored).toHaveBeenCalledTimes(2);
 });

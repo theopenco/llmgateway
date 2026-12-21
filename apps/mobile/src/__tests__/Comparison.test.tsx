@@ -4,19 +4,25 @@ import {
 	screen,
 	userEvent,
 	waitFor,
+	act,
 } from "@testing-library/react-native";
+import { Alert } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
-import { client } from "@/api/client";
+import { client, api } from "@/api/client";
 import { completeComparisonPanel, loadComparison } from "@/api/comparison";
 import { continueComparison } from "@/api/comparison-tools";
+import { ApiError } from "@/api/errors";
 import { saveReply } from "@/api/reply";
 import { Comparison } from "@/screens/Comparison";
+import { Conversation } from "@/screens/Conversation";
 
 jest.mock("@/api/client", () => ({
+	api: { useQuery: jest.fn() },
 	client: { GET: jest.fn(), PATCH: jest.fn() },
 	queryClient: { invalidateQueries: jest.fn() },
 }));
+jest.mock("@/screens/Chat", () => ({ Chat: () => null }));
 jest.mock("@/api/comparison", () => ({
 	loadComparison: jest.fn(),
 	completeComparisonPanel: jest.fn(),
@@ -320,5 +326,215 @@ test("exit persists on the root before returning to one chat from a child", asyn
 		params: { path: { id: "first" } },
 		body: { comparisonEnabled: false },
 	});
+	expect(completeComparisonPanel).not.toHaveBeenCalled();
+});
+
+test.each([true, false])(
+	"a prompt conflict can be discarded without attaching to a different prompt (initial: %s)",
+	async (initial) => {
+		const conflict = new ApiError(
+			"The prompt changed before the reply was saved",
+			409,
+		);
+		jest
+			.mocked(completeComparisonPanel)
+			.mockImplementation(async ({ panel, onReply, onSaved }) => {
+				if (panel.id === "second") {
+					onReply({
+						model: "second",
+						content: "For the original question",
+						replyToId: "old",
+						replyId: "reply",
+						reasoning: "",
+						sources: [],
+					});
+					throw initial ? conflict : new Error("Offline");
+				}
+				onSaved();
+			});
+		jest.mocked(saveReply).mockRejectedValueOnce(conflict);
+		const open = jest.fn();
+		const user = await show(open);
+		await user.press(
+			screen.getByRole("button", { name: "Send to all models" }),
+		);
+		await user.press(screen.getByRole("button", { name: "Model 2" }));
+		if (!initial) {
+			await user.press(
+				await screen.findByRole("button", { name: "Retry saving response" }),
+			);
+		}
+		await screen.findByText(/The prompt changed/);
+		expect(
+			screen.queryByRole("button", { name: "Retry saving response" }),
+		).not.toBeOnTheScreen();
+		expect(
+			screen.getByRole("button", { name: "Exit comparison" }),
+		).toBeDisabled();
+		const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+		try {
+			await user.press(
+				await screen.findByRole("button", { name: "Discard response" }),
+			);
+			const confirm = alert.mock.calls[0][2]?.find(
+				(button) => button.style === "destructive",
+			);
+			expect(confirm).toBeDefined();
+			await act(async () => {
+				confirm?.onPress?.();
+			});
+		} finally {
+			alert.mockRestore();
+		}
+		expect(
+			screen.queryByRole("button", { name: "Discard response" }),
+		).not.toBeOnTheScreen();
+		expect(screen.queryByText(/The prompt changed/)).not.toBeOnTheScreen();
+		await user.type(
+			screen.getByLabelText("Message to all models"),
+			"Another question",
+		);
+		expect(
+			screen.getByRole("button", { name: "Send to all models" }),
+		).toBeEnabled();
+		(client.PATCH as jest.Mock).mockResolvedValueOnce({
+			data: { chat: { id: "first", comparisonEnabled: false } },
+		});
+		await user.press(screen.getByRole("button", { name: "Exit comparison" }));
+		await waitFor(() => expect(open).toHaveBeenCalledWith("first", true));
+		expect(saveReply).toHaveBeenCalledTimes(initial ? 0 : 1);
+		expect(completeComparisonPanel).toHaveBeenCalledTimes(2);
+	},
+);
+
+test("a disappearing model and a failed refresh cannot strand or erase another draft", async () => {
+	const cache = new QueryClient({
+		defaultOptions: { queries: { retry: false } },
+	});
+	const screenData = {
+		data: { chat: { comparisonEnabled: true } },
+		isFetchedAfterMount: true,
+	};
+	(api.useQuery as jest.Mock).mockReturnValue(screenData);
+	const comparison = () => (
+		<SafeAreaProvider
+			initialMetrics={{
+				frame: { x: 0, y: 0, width: 400, height: 850 },
+				insets: { top: 60, bottom: 30, left: 0, right: 0 },
+			}}
+		>
+			<QueryClientProvider client={cache}>
+				<Conversation
+					chatId="first"
+					organizationId="workspace"
+					projectId="project"
+					onOpenChat={jest.fn()}
+				/>
+			</QueryClientProvider>
+		</SafeAreaProvider>
+	);
+	jest
+		.mocked(completeComparisonPanel)
+		.mockImplementation(async ({ panel, onReply }) => {
+			onReply({
+				model: panel.model,
+				content: "Draft for " + panel.id,
+				replyToId: "old",
+				replyId: "reply-" + panel.id,
+				reasoning: "",
+				sources: [],
+			});
+			throw new ApiError("The prompt changed", 409);
+		});
+	await render(comparison());
+	await screen.findByText("Saved comparison");
+	const user = userEvent.setup();
+	await user.type(screen.getByLabelText("Message to all models"), "A question");
+	await user.press(screen.getByRole("button", { name: "Send to all models" }));
+	const discard = () =>
+		screen.getByRole("button", { name: "Discard response" });
+	await screen.findByRole("button", { name: "Discard response" });
+	const root = pendingHistory()[0];
+	await act(async () => {
+		cache.setQueryData(
+			["comparison-session", "first"],
+			[{ ...root, comparisonChatIds: [], messages: [] }],
+		);
+	});
+	const confirm = jest
+		.spyOn(Alert, "alert")
+		.mockImplementation((_title, _message, buttons) =>
+			buttons?.find((b) => b.style === "destructive")?.onPress?.(),
+		);
+	try {
+		await user.press(discard());
+		expect(
+			screen.getByRole("button", { name: "Exit comparison" }),
+		).toBeDisabled();
+		(api.useQuery as jest.Mock).mockReturnValue({
+			...screenData,
+			error: new Error("Offline"),
+		});
+		await screen.rerender(comparison());
+		await user.press(screen.getByRole("button", { name: "Model 2" }));
+		await user.press(discard());
+		await screen.findByText("Offline");
+		expect(
+			screen.queryByRole("button", { name: "Send to all models" }),
+		).not.toBeOnTheScreen();
+		(api.useQuery as jest.Mock).mockReturnValue(screenData);
+		await screen.rerender(comparison());
+		await waitFor(() =>
+			expect(
+				screen.getByRole("button", { name: "Exit comparison" }),
+			).toBeEnabled(),
+		);
+		expect(completeComparisonPanel).toHaveBeenCalledTimes(2);
+	} finally {
+		confirm.mockRestore();
+	}
+});
+
+test("temporary connector contention allows a save-only retry against the original prompt", async () => {
+	const history = pendingHistory();
+	const assistant = history[0].messages[1];
+	assistant.metadata = { toolContinuation: true };
+	assistant.toolParts = [];
+	assistant.tools = "[]";
+	jest.mocked(loadComparison).mockResolvedValue(history);
+	jest.mocked(continueComparison).mockImplementation(async ({ onReply }) => {
+		onReply(
+			{
+				model: "first",
+				content: "One paid result",
+				sources: [],
+				reasoning: "",
+				replyToId: "user-first",
+			},
+			"assistant",
+		);
+		throw new ApiError("A connector is still finishing this reply.", 409);
+	});
+	const user = await show();
+	await user.press(screen.getByRole("button", { name: "Continue response" }));
+	const retry = await screen.findByRole("button", {
+		name: "Retry saving response",
+	});
+	assistant.metadata = { toolContinuation: false };
+	await user.press(retry);
+	expect(saveReply).not.toHaveBeenCalled();
+	assistant.metadata = { toolContinuation: true };
+	await user.press(
+		screen.getByRole("button", { name: "Retry saving response" }),
+	);
+	await waitFor(() =>
+		expect(saveReply).toHaveBeenCalledWith(
+			"first",
+			expect.objectContaining({ content: "One paid result" }),
+			"assistant",
+			"user-first",
+		),
+	);
+	expect(continueComparison).toHaveBeenCalledTimes(1);
 	expect(completeComparisonPanel).not.toHaveBeenCalled();
 });
