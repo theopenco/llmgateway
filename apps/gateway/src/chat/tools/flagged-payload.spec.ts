@@ -7,6 +7,7 @@ import { waitForPendingWork } from "@/lib/pending-work.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import {
+	getFlaggedPayloadExpiry,
 	MAX_FLAGGED_PAYLOAD_IMAGE_BYTES,
 	MAX_FLAGGED_PAYLOAD_IMAGES,
 } from "@llmgateway/shared/flagged-payload";
@@ -541,8 +542,6 @@ async function ringsPng(): Promise<string> {
 	return png.toString("base64");
 }
 
-const NINETY_ONE_DAYS_MS = 91 * 24 * 60 * 60 * 1000;
-
 const CONTEXT = {
 	requestId: "req-flagged-images",
 	organizationId: "flagged-org",
@@ -830,32 +829,66 @@ describe("flagged payload images", () => {
 		expect(rows[0]?.imagesCiphertext).toBeTruthy();
 	});
 
-	test("kept images stay within the per-request bounds", async () => {
+	const imagesOf = (pngs: string[]): BaseMessage[] => [
+		{
+			role: "user",
+			content: pngs.map((png) => ({
+				type: "image_url" as const,
+				image_url: { url: `data:image/png;base64,${png}` },
+			})),
+		},
+	];
+	const keptImages = (row: { id: string; imagesCiphertext: string | null }) =>
+		(
+			JSON.parse(
+				decryptFlaggedPayloadImages(
+					row.imagesCiphertext!,
+					row.id,
+					"flagged-org",
+				),
+			) as FlaggedPayloadImages
+		).images;
+
+	test("keeps at most 8 images, for the usual retention", async () => {
 		const png = await ringsPng();
-		const messages: BaseMessage[] = [
-			{
-				role: "user",
-				content: Array.from({ length: 10 }, () => ({
-					type: "image_url" as const,
-					image_url: { url: `data:image/png;base64,${png}` },
-				})),
-			},
-		];
-		const rows = await preserve({}, { messages });
-		const row = rows[0]!;
-		const kept = JSON.parse(
-			decryptFlaggedPayloadImages(row.imagesCiphertext!, row.id, "flagged-org"),
-		) as FlaggedPayloadImages;
-		expect(kept.images).toHaveLength(MAX_FLAGGED_PAYLOAD_IMAGES);
-		const bytes = kept.images.reduce(
-			(sum, image) => sum + Buffer.from(image.data, "base64").length,
-			0,
+		const [row] = await preserve(
+			{},
+			{ messages: imagesOf(Array(10).fill(png)) },
 		);
-		expect(bytes).toBeLessThanOrEqual(MAX_FLAGGED_PAYLOAD_IMAGE_BYTES);
-		// Retention is unchanged: 90 days.
-		expect(row.expiresAt.getTime()).toBeLessThanOrEqual(
-			Date.now() + NINETY_ONE_DAYS_MS,
-		);
+		expect(keptImages(row!)).toHaveLength(MAX_FLAGGED_PAYLOAD_IMAGES);
+		expect(row!.expiresAt).toEqual(getFlaggedPayloadExpiry(row!.createdAt));
+	});
+
+	test("keeps images only up to 10 MiB per request", async () => {
+		// Noise does not compress: each PNG is about 4.3 MB, so the third would
+		// pass the byte cap long before the count cap.
+		const noise = async (seed: number) => {
+			const pixels = Buffer.alloc(1200 * 1200 * 3);
+			const offset = seed * 97;
+			for (let i = 0; i < pixels.length; i++) {
+				const step = i * 2654435761;
+				pixels[i] = (step + offset) >>> 24;
+			}
+			return (
+				await sharp(pixels, { raw: { width: 1200, height: 1200, channels: 3 } })
+					.png({ compressionLevel: 0 })
+					.toBuffer()
+			).toString("base64");
+		};
+		const pngs = await Promise.all([1, 2, 3].map(noise));
+		const [row] = await preserve({}, { messages: imagesOf(pngs) });
+		const kept = keptImages(row!);
+		expect(kept).toHaveLength(2);
+		expect(
+			kept.reduce(
+				(sum, image) => sum + Buffer.from(image.data, "base64").length,
+				0,
+			),
+		).toBeLessThanOrEqual(MAX_FLAGGED_PAYLOAD_IMAGE_BYTES);
+		expect(row!.imageHashes?.filter((entry) => entry.stored)).toHaveLength(2);
+		expect(
+			row!.imageHashes?.filter((entry) => entry.error === "over_size_cap"),
+		).toHaveLength(1);
 	});
 
 	test("an OpenAI minors score below the threshold keeps no image", async () => {
