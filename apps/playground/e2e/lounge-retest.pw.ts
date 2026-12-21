@@ -1270,3 +1270,32 @@ test("another tab cannot claim the incomplete audio comparison", async ({
 	).toEqual(["YQ==", "Yg=="]);
 	expect(calls).toBe(2);
 });
+
+test("image generation waits for the account that will own the result", async ({
+	page,
+}) => {
+	const lookup = Promise.withResolvers<null>();
+	const release = Promise.withResolvers<null>();
+	await page.route("**/user/me", async (route) => {
+		lookup.resolve(null);
+		await release.promise;
+		await route.continue();
+	});
+	let calls = 0;
+	await page.route("**/api/image", (route) => {
+		calls++;
+		return route.fulfill({ status: 503, json: { error: "No charge" } });
+	});
+	const input = page.locator("textarea").first();
+	try {
+		await page.goto("/image?orgId=" + org + "&model=gpt-image-2");
+		await lookup.promise;
+		await expect(input).toBeDisabled();
+		expect(calls).toBe(0);
+	} finally {
+		release.resolve(null);
+	}
+	await input.fill("A red kite");
+	await input.press("Enter");
+	await expect.poll(() => calls).toBe(1);
+});

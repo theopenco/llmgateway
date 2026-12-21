@@ -934,52 +934,58 @@ export default function ImagePageClient({
 								</Button>
 							</div>
 						)}
-					<ImageControls
-						balance={
-							isChatPlanContext ? "Chat plan" : selectedOrganization?.name
-						}
-						rate={
-							imageFormat === "svg"
-								? null
-								: studioRate(
-										imageGenModels,
-										comparisonMode
-											? selectedModels
-											: selectedModels.slice(0, 1),
-										requestedSize,
-										imageCount,
-										requestedQuality,
-									)
-						}
-						prompt={prompt}
-						setPrompt={setPrompt}
-						selectedModels={selectedModels}
-						imageAspectRatio={imageAspectRatio}
-						setImageAspectRatio={setImageAspectRatio}
-						imageSize={imageSize}
-						setImageSize={setImageSize}
-						alibabaImageSize={alibabaImageSize}
-						setAlibabaImageSize={setAlibabaImageSize}
-						imageQuality={imageQuality}
-						setImageQuality={setImageQuality}
-						imageModeration={imageModeration}
-						setImageModeration={setImageModeration}
-						imageCount={imageCount}
-						setImageCount={setImageCount}
-						imageFormat={imageFormat}
-						supportsSvgOutput={supportsSvgOutput}
-						setImageFormat={setImageFormat}
-						serviceTier={imageServiceTier}
-						setServiceTier={handleServiceTierChange}
-						supportsFlex={supportsFlex}
-						isGenerating={isGenerating}
-						onGenerate={planExhausted ? explainPlanRequired : generateImages}
-						isEditModel={isEditModel}
-						maxInputImages={maxInputImages}
-						requiresImageInput={requiresImageInput}
-						inputImages={inputImages}
-						setInputImages={setInputImages}
-					/>
+					<fieldset
+						disabled={!isAuthenticated}
+						className="min-w-0"
+						aria-label="Image generation"
+					>
+						<ImageControls
+							balance={
+								isChatPlanContext ? "Chat plan" : selectedOrganization?.name
+							}
+							rate={
+								imageFormat === "svg"
+									? null
+									: studioRate(
+											imageGenModels,
+											comparisonMode
+												? selectedModels
+												: selectedModels.slice(0, 1),
+											requestedSize,
+											imageCount,
+											requestedQuality,
+										)
+							}
+							prompt={prompt}
+							setPrompt={setPrompt}
+							selectedModels={selectedModels}
+							imageAspectRatio={imageAspectRatio}
+							setImageAspectRatio={setImageAspectRatio}
+							imageSize={imageSize}
+							setImageSize={setImageSize}
+							alibabaImageSize={alibabaImageSize}
+							setAlibabaImageSize={setAlibabaImageSize}
+							imageQuality={imageQuality}
+							setImageQuality={setImageQuality}
+							imageModeration={imageModeration}
+							setImageModeration={setImageModeration}
+							imageCount={imageCount}
+							setImageCount={setImageCount}
+							imageFormat={imageFormat}
+							supportsSvgOutput={supportsSvgOutput}
+							setImageFormat={setImageFormat}
+							serviceTier={imageServiceTier}
+							setServiceTier={handleServiceTierChange}
+							supportsFlex={supportsFlex}
+							isGenerating={isGenerating}
+							onGenerate={planExhausted ? explainPlanRequired : generateImages}
+							isEditModel={isEditModel}
+							maxInputImages={maxInputImages}
+							requiresImageInput={requiresImageInput}
+							inputImages={inputImages}
+							setInputImages={setInputImages}
+						/>
+					</fieldset>
 					<div className="flex-1 overflow-y-auto p-4">
 						{showPlanUpsell ? (
 							<ChatPlanUpsell
@@ -988,7 +994,7 @@ export default function ImagePageClient({
 								subscribed={chatPlanSubscribed}
 							/>
 						) : (
-							<div className="max-w-6xl mx-auto">
+							<div className="max-w-6xl mx-auto" inert={!isAuthenticated}>
 								<ImageGallery
 									items={displayItems}
 									onSuggestionClick={handleSuggestionClick}
