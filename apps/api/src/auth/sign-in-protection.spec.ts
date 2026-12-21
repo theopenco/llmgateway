@@ -1,3 +1,4 @@
+import { getCurrentAdapter } from "@better-auth/core/context";
 import { hashPassword } from "better-auth/crypto";
 import { Redis } from "ioredis";
 import {
@@ -10,7 +11,7 @@ import {
 	vi,
 } from "vitest";
 
-import { redisClient } from "@/auth/config.js";
+import { apiAuth, redisClient } from "@/auth/config.js";
 import { SIGN_IN_PROTECTION_SETTING_ID } from "@/auth/sign-in-protection-settings.js";
 import {
 	accountAttemptsKey,
@@ -103,6 +104,12 @@ function sessionCookies(response: Response): string {
 		.getSetCookie()
 		.map((value) => value.split(";")[0])
 		.join("; ");
+}
+
+async function sessionCountFor(userId: string): Promise<number> {
+	return (
+		await db.query.session.findMany({ where: { userId: { eq: userId } } })
+	).length;
 }
 
 async function flood(email: string, attempts = ACCOUNT_FREE_ATTEMPTS + 5) {
@@ -398,49 +405,167 @@ describe("per-account sign-in limit", () => {
 		expect((await signIn(email, "NewPassword123!", resetIp)).status).toBe(200);
 	});
 
-	test("a password change stops a surviving session from vouching for its address", async () => {
-		const email = await createUser("survivor");
-		const emailHash = hashSignInEmail(email);
-		const intruderIp = freshIp();
-		expect((await signIn(email, password, intruderIp)).status).toBe(200);
-		// As if the intruder got in before this shipped: only the session.
-		await redisClient.del(`auth:sign-in:known-ips:${emailHash}`);
-		const known = () =>
-			isKnownSignInClient({
+	test.each(["on", "off"])(
+		"a session that survives a password change never vouches again (measures %s at the change)",
+		async (measures) => {
+			const email = await createUser(`survivor-${measures}`);
+			const userId = `sip-survivor-${measures}-${run}`;
+			const emailHash = hashSignInEmail(email);
+			const intruderIp = freshIp();
+			expect((await signIn(email, password, intruderIp)).status).toBe(200);
+			// As if the intruder got in before this shipped: only the session.
+			await redisClient.del(`auth:sign-in:known-ips:${emailHash}`);
+			const known = (ip: string) =>
+				isKnownSignInClient({
+					redis: redisClient,
+					email,
+					emailHash,
+					ip,
+					deviceCookie: null,
+				});
+			// A user who never changed the password: a live session vouches.
+			expect(await known(intruderIp)).toBe(true);
+
+			const ownerIp = freshIp();
+			const owner = await signIn(email, password, ownerIp);
+			const passwordRow = () =>
+				db.query.account.findFirst({
+					where: { userId: { eq: userId }, providerId: { eq: "credential" } },
+				});
+			const before = await passwordRow();
+			if (measures === "off") {
+				vi.stubEnv("SIGN_IN_ACCOUNT_LIMIT", "off");
+				vi.stubEnv("SIGN_IN_BRAKE", "off");
+			}
+			const changed = await app.request("/auth/change-password", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Client-Ip": ownerIp,
+					Cookie: sessionCookies(owner),
+				},
+				// Other sessions survive, the intruder's included.
+				body: JSON.stringify({
+					currentPassword: password,
+					newPassword: "NewPassword123!",
+				}),
+			});
+			expect(changed.status).toBe(200);
+			// Better Auth bumps the credential row, which the check reads.
+			expect((await passwordRow())!.updatedAt!.getTime()).toBeGreaterThan(
+				(before!.updatedAt ?? before!.createdAt).getTime(),
+			);
+
+			vi.stubEnv("SIGN_IN_ACCOUNT_LIMIT", "enforce");
+			vi.stubEnv("SIGN_IN_BRAKE", "auto");
+			// Our routes revoke other sessions on a change; one can still survive,
+			// for example a password set by an admin. Stand in for it.
+			await db.insert(tables.session).values({
+				id: `${userId}-survivor`,
+				token: `${userId}-survivor-token`,
+				userId,
+				ipAddress: intruderIp,
+				expiresAt: new Date(Date.now() + MONTH_MS),
+				createdAt: new Date(Date.now() - HOUR_MS),
+				updatedAt: new Date(),
+			});
+			expect(await known(intruderIp)).toBe(false);
+			// No Redis state behind it, so nothing can expire or be lost.
+			const keys = await redisClient.keys("auth:sign-in:*");
+			if (keys.length > 0) {
+				await redisClient.del(...keys);
+			}
+			expect(await known(intruderIp)).toBe(false);
+			// A session created after the change vouches again.
+			const fresh = await signIn(email, "NewPassword123!", ownerIp);
+			expect(fresh.status).toBe(200);
+			await redisClient.del(`auth:sign-in:known-ips:${emailHash}`);
+			expect(await known(ownerIp)).toBe(true);
+		},
+	);
+
+	test("an account without a password still counts its live sessions", async () => {
+		const id = `sip-social-${run}`;
+		const email = `sign-in-protection-social-${run}@example.com`;
+		const createdAt = new Date(Date.now() - MONTH_MS);
+		await db.insert(tables.user).values({
+			id,
+			email,
+			name: "Social User",
+			emailVerified: true,
+			createdAt,
+			updatedAt: createdAt,
+		});
+		createdUsers.push(id);
+		const ip = freshIp();
+		await db.insert(tables.session).values({
+			id: `${id}-session`,
+			token: `${id}-token`,
+			userId: id,
+			ipAddress: ip,
+			expiresAt: new Date(Date.now() + MONTH_MS),
+			createdAt,
+			updatedAt: createdAt,
+		});
+		expect(
+			await isKnownSignInClient({
 				redis: redisClient,
 				email,
-				emailHash,
-				ip: intruderIp,
+				emailHash: hashSignInEmail(email),
+				ip,
 				deviceCookie: null,
-			});
-		expect(await known()).toBe(true);
-
-		const ownerIp = freshIp();
-		const owner = await signIn(email, password, ownerIp);
-		const changed = await app.request("/auth/change-password", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"X-Client-Ip": ownerIp,
-				Cookie: sessionCookies(owner),
-			},
-			// Other sessions survive, the intruder's included.
-			body: JSON.stringify({
-				currentPassword: password,
-				newPassword: "NewPassword123!",
 			}),
-		});
-		expect(changed.status).toBe(200);
-		expect(await known()).toBe(false);
+		).toBe(true);
+		// There is no password to guess.
+		expect((await signIn(email, "wrong-password", ip)).status).toBe(401);
+	});
+
+	test("a sign-in that began before a reset and ended after it is refused and not remembered", async () => {
+		const email = await createUser("race");
+		const userId = `sip-race-${run}`;
+		const emailHash = hashSignInEmail(email);
+		const context = await apiAuth.$context;
+		const { internalAdapter } = context;
+		const createSession = internalAdapter.createSession.bind(internalAdapter);
+		// The owner's reset lands after the old password was checked: its write,
+		// the new hash on the credential row, through the sign-in's own
+		// transaction, which holds the row lock a separate reset would wait on.
+		const newHash = await hashPassword("NewPassword123!");
+		const spy = vi
+			.spyOn(internalAdapter, "createSession")
+			.mockImplementationOnce(async (...args) => {
+				const adapter = await getCurrentAdapter(context.adapter);
+				await adapter.update({
+					model: "account",
+					where: [
+						{ field: "userId", value: userId },
+						{ field: "providerId", value: "credential" },
+					],
+					update: { password: newHash, updatedAt: new Date() },
+				});
+				return await createSession(...args);
+			});
+		const intruderIp = freshIp();
+		try {
+			const raced = await signIn(email, password, intruderIp);
+			expect(spy).toHaveBeenCalled();
+			expect(raced.status).toBe(401);
+			const wrong = await signIn(email, "wrong-password", freshIp());
+			expect(await raced.json()).toEqual(await wrong.json());
+			expect(sessionCookies(raced)).not.toContain(`${KNOWN_DEVICE_COOKIE}=`);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(await sessionCountFor(userId)).toBe(0);
 		expect(
 			await isKnownSignInClient({
 				redis: redisClient,
 				email,
 				emailHash,
-				ip: ownerIp,
+				ip: intruderIp,
 				deviceCookie: null,
 			}),
-		).toBe(true);
+		).toBe(false);
 	});
 
 	test("with no configuration, nothing sets a cookie or writes to Redis", async () => {

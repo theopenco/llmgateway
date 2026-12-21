@@ -259,9 +259,10 @@ Defences against credential stuffing on email and password sign-in. A device or
 address that has signed in to an account before is never slowed or blocked by
 them: the browser keeps a signed `llmgw_known_device` cookie (HttpOnly, 180
 days, on `COOKIE_DOMAIN`), and an address counts as known for 90 days after a
-sign-in or while it owns a live session. The cookie and this bookkeeping start
-only while the account limit, the brake or alerts are on (`monitor` included),
-so known clients build up from the day one is turned on.
+sign-in or while it owns a live session created since the password was last
+set. The cookie and this bookkeeping start only while the account limit, the
+brake or alerts are on (`monitor` included), so known clients build up from the
+day one is turned on.
 Each measure is switched in **Admin → Settings → Sign-in protection**; the
 variables below override the admin setting.
 
@@ -279,7 +280,7 @@ A solution answers one attempt, for the email and address it was issued for. It
 stops tools that cannot solve it; an attacker with a native solver pays CPU time
 per guess and is slowed, not stopped. A password change or reset lifts the
 per-account backoff and forgets every known device and address, since one may
-be an intruder's; live sessions no longer vouch for their address. Only the
+be an intruder's; only sessions created after it vouch for their address. Only the
 browser that completed the change or reset is known again. Users can sign out of every session
 in **Settings → Security**.
 

@@ -26,7 +26,20 @@ import {
 import { sendTransactionalEmail } from "@/utils/email.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
-import { and, db, desc, eq, gt, isNotNull, ne, tables } from "@llmgateway/db";
+import {
+	and,
+	db,
+	desc,
+	eq,
+	gt,
+	isNotNull,
+	isNull,
+	ne,
+	notExists,
+	or,
+	sql,
+	tables,
+} from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 import {
@@ -102,10 +115,6 @@ export const accountAttemptsKey = (emailHash: string) =>
 const knownIpsKey = (emailHash: string) =>
 	`auth:sign-in:known-ips:${emailHash}`;
 const failureBucketKey = (bucket: number) => `auth:sign-in:failures:${bucket}`;
-// Set when the password changes: from then on live sessions no longer vouch
-// for their address, since one may belong to whoever knew the old password.
-const sessionsUntrustedKey = (emailHash: string) =>
-	`auth:sign-in:sessions-untrusted:${emailHash}`;
 // A random value that device tokens are derived from. Deleted when the
 // password changes; a missing epoch means no device cookie counts.
 const deviceEpochKey = (emailHash: string) =>
@@ -192,32 +201,20 @@ export async function consumeAccountAttempt(
  * After a password change or reset: lifts the email's backoff and forgets
  * every known device and address, since any of them may be an intruder's. The
  * client that completes the change is remembered again by the caller, so a
- * flood cannot lock the owner out. With `track`, live sessions stop vouching
- * for their addresses too.
+ * flood cannot lock the owner out. Live sessions from before the change stop
+ * vouching on their own: see {@link isKnownSignInClient}.
  */
 export async function forgetSignInClients(
 	redis: Redis,
 	email: string,
-	track: boolean,
 ): Promise<void> {
 	const emailHash = hashSignInEmail(email.trim().toLowerCase());
 	try {
-		const pipeline = redis
-			.multi()
-			.del(
-				accountAttemptsKey(emailHash),
-				knownIpsKey(emailHash),
-				deviceEpochKey(emailHash),
-			);
-		if (track) {
-			pipeline.set(
-				sessionsUntrustedKey(emailHash),
-				"1",
-				"EX",
-				DEVICE_EPOCH_TTL_SECONDS,
-			);
-		}
-		await pipeline.exec();
+		await redis.del(
+			accountAttemptsKey(emailHash),
+			knownIpsKey(emailHash),
+			deviceEpochKey(emailHash),
+		);
 	} catch (error) {
 		logger.error(
 			"Failed to forget sign-in clients",
@@ -411,6 +408,36 @@ function cookieTokens(cookie: string | null | undefined): string[] {
 	return (cookie ?? "").split(".").filter(Boolean);
 }
 
+// When the credential password was last set: Better Auth bumps `updatedAt` on
+// every password change and reset, and creates the row on a first reset.
+const passwordSetAt = sql<Date>`coalesce(${tables.account.updatedAt}, ${tables.account.createdAt})`;
+
+/** Whether the user's password was set after `since` (epoch ms). */
+async function passwordSetSince(
+	userId: string,
+	since: number,
+): Promise<boolean> {
+	const rows = await db
+		.select({ id: tables.account.id })
+		.from(tables.account)
+		.where(
+			and(
+				eq(tables.account.userId, userId),
+				eq(tables.account.providerId, "credential"),
+				// Column comparisons, so the date is encoded like the stored ones.
+				or(
+					gt(tables.account.updatedAt, new Date(since)),
+					and(
+						isNull(tables.account.updatedAt),
+						gt(tables.account.createdAt, new Date(since)),
+					),
+				),
+			),
+		)
+		.limit(1);
+	return rows.length > 0;
+}
+
 /**
  * A device or address the account has signed in from before: the browser
  * holds this email's device token, or the IP (per /64 for IPv6) completed a
@@ -439,16 +466,13 @@ export async function isKnownSignInClient(params: {
 		return false;
 	}
 	try {
-		const [score, untrusted] = await Promise.all([
-			redis.zscore(knownIpsKey(emailHash), getIpRateLimitBucket(ip)),
-			redis.exists(sessionsUntrustedKey(emailHash)),
-		]);
+		const score = await redis.zscore(
+			knownIpsKey(emailHash),
+			getIpRateLimitBucket(ip),
+		);
 		// Each address expires on its own, not with the whole set.
 		if (score !== null && Number(score) > Date.now() - KNOWN_IP_TTL_MS) {
 			return true;
-		}
-		if (untrusted) {
-			return false;
 		}
 	} catch (error) {
 		logger.error(
@@ -456,9 +480,10 @@ export async function isKnownSignInClient(params: {
 			error instanceof Error ? error : new Error(String(error)),
 		);
 	}
-	// Covers addresses that signed in before this check existed, until the
-	// password changes. Compared by bucket, since Better Auth stores IPv6 as a
-	// zero-padded /64.
+	// Covers addresses that signed in before this check existed. Only sessions
+	// created after the password was last set count: one from before a change
+	// or reset may be an intruder's. Compared by bucket, since Better Auth
+	// stores IPv6 as a zero-padded /64.
 	const bucket = getIpRateLimitBucket(ip);
 	const liveSessions = await db
 		.select({ ipAddress: tables.session.ipAddress })
@@ -470,6 +495,18 @@ export async function isKnownSignInClient(params: {
 				isNotNull(tables.session.ipAddress),
 				gt(tables.session.expiresAt, new Date()),
 				excludeSessionId ? ne(tables.session.id, excludeSessionId) : undefined,
+				notExists(
+					db
+						.select({ id: tables.account.id })
+						.from(tables.account)
+						.where(
+							and(
+								eq(tables.account.userId, tables.session.userId),
+								eq(tables.account.providerId, "credential"),
+								gt(passwordSetAt, tables.session.createdAt),
+							),
+						),
+				),
 			),
 		)
 		.orderBy(desc(tables.session.expiresAt))
@@ -674,6 +711,9 @@ export function tracksKnownClients(
  */
 export const SIGN_UP_ANSWER_MS = 1000;
 
+// When each sign-in request reached this plugin, before its password check.
+const signInStarts = new WeakMap<Request, number>();
+
 // The settings a sign-in request was checked under, for its after hook.
 const signInSettings = new WeakMap<Request, SignInProtectionSettings>();
 
@@ -769,6 +809,9 @@ export function signInProtection(
 				{
 					matcher: (ctx) => ctx.path === "/sign-in/email",
 					handler: createAuthMiddleware(async (ctx) => {
+						if (ctx.request) {
+							signInStarts.set(ctx.request, Date.now());
+						}
 						const email = normalizeSignInEmail(
 							(ctx.body as { email?: unknown } | undefined)?.email,
 						);
@@ -959,6 +1002,26 @@ export function signInProtection(
 						const settings = await getSignInProtection();
 						const { user } = newSession;
 						const email = user.email.toLowerCase();
+						const tracking = tracksKnownClients(settings);
+						const start = ctx.request
+							? signInStarts.get(ctx.request)
+							: undefined;
+						// A reset or change landed while this sign-in ran, so it used the
+						// old password: neither remember it nor let its session vouch.
+						if (
+							tracking &&
+							start !== undefined &&
+							(await passwordSetSince(user.id, start))
+						) {
+							await ctx.context.internalAdapter.deleteSession(
+								newSession.session.token,
+							);
+							deleteSessionCookie(ctx);
+							throw APIError.from("UNAUTHORIZED", {
+								code: "INVALID_EMAIL_OR_PASSWORD",
+								message: "Invalid email or password",
+							});
+						}
 						if (
 							options.isHosted &&
 							(requiresEmailVerification(settings, user) ||
@@ -1010,7 +1073,7 @@ export function signInProtection(
 									excludeSessionId: newSession.session.id,
 								})
 							: true;
-						if (tracksKnownClients(settings)) {
+						if (tracking) {
 							await rememberAndSetCookie(ctx, emailHash);
 						}
 
@@ -1055,7 +1118,7 @@ export function signInProtection(
 							return;
 						}
 						const track = tracksKnownClients(await getSignInProtection());
-						await forgetSignInClients(redis, email, track);
+						await forgetSignInClients(redis, email);
 						// The browser that changed it knew the old password.
 						if (track) {
 							await rememberAndSetCookie(
@@ -1073,7 +1136,7 @@ export function signInProtection(
 							return;
 						}
 						const track = tracksKnownClients(await getSignInProtection());
-						await forgetSignInClients(redis, user.email, track);
+						await forgetSignInClients(redis, user.email);
 						// The browser that completed the reset proved the mailbox,
 						// so a flood on the email cannot lock its owner out.
 						if (track) {
