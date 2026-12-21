@@ -368,10 +368,15 @@ export function RoutingConfigClient({
 		(RoutingConfigState & { id: string }) | null | undefined;
 	const [seededProjectId, setSeededProjectId] = useState<string | null>(null);
 	useEffect(() => {
+		// isError gates a failed revalidation: TanStack keeps the stale row in
+		// `data` on a refetch error, and seeding it would let Save write an old
+		// policy back. The form stays unseeded (Save disabled) with the load
+		// error shown instead.
 		if (
 			!canManage ||
 			configQuery.isPending ||
 			configQuery.isFetching ||
+			configQuery.isError ||
 			seededProjectId === projectId
 		) {
 			return;
@@ -395,11 +400,16 @@ export function RoutingConfigClient({
 	}, [
 		canManage,
 		config,
+		configQuery.isError,
 		configQuery.isFetching,
 		configQuery.isPending,
 		projectId,
 		seededProjectId,
 	]);
+
+	// Until the current project's config has been seeded from a successful
+	// read, a save would submit values from a stale or empty form.
+	const notSeeded = seededProjectId !== projectId;
 
 	const isLoading =
 		canManage &&
@@ -602,11 +612,15 @@ export function RoutingConfigClient({
 								variant="outline"
 								size="sm"
 								onClick={handleResetAll}
-								disabled={isSaving}
+								disabled={isSaving || notSeeded}
 							>
 								<RotateCcw className="h-4 w-4 mr-1" /> Reset all
 							</Button>
-							<Button size="sm" onClick={handleSave} disabled={isSaving}>
+							<Button
+								size="sm"
+								onClick={handleSave}
+								disabled={isSaving || notSeeded}
+							>
 								<Save className="h-4 w-4 mr-1" /> Save
 							</Button>
 						</div>
