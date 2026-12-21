@@ -16,6 +16,8 @@ export interface AudioGalleryItem {
 		modelId: string;
 		modelName: string;
 		audio: GeneratedAudio | null;
+		cost?: number;
+		voice?: string;
 		error?: string;
 		isLoading: boolean;
 	}[];

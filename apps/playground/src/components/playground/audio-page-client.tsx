@@ -19,6 +19,10 @@ import {
 	useAudioHistory,
 	useSaveAudioHistory,
 } from "@/hooks/usePlaygroundHistory";
+import {
+	useStudioModelUrl,
+	replaceStudioItem,
+} from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { getModelAudioConfig } from "@/lib/audio-gen";
 import { initialAudioModels } from "@/lib/audio-models";
@@ -35,14 +39,14 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
-import { studioRate } from "@/lib/studio-rate";
+import { estimateAudioCost } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { AudioFormat, AudioGalleryItem } from "@/lib/audio-gen";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
-import type { ComboboxModel, Organization, Project } from "@/lib/types";
+import type { Organization, Project } from "@/lib/types";
 
 // Opened on demand only; lazy loading keeps the Stripe top-up dialog and
 // @stripe/react-stripe-js out of the page's initial bundle. It renders
@@ -99,11 +103,10 @@ export default function AudioPageClient({
 		[models],
 	);
 
-	const mapped = useMemo(
+	const availableModels = useMemo(
 		() => mapModels(audioGenModels, providers),
 		[audioGenModels, providers],
 	);
-	const [availableModels] = useState<ComboboxModel[]>(mapped);
 
 	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
 		initialAudioModels(
@@ -199,6 +202,8 @@ export default function AudioPageClient({
 								modelId: m.modelId,
 								modelName: m.modelName,
 								audio: m.audio,
+								cost: m.cost,
+								voice: m.voice,
 								error: m.error,
 							})),
 						},
@@ -207,11 +212,7 @@ export default function AudioPageClient({
 						onSuccess: (data) => {
 							const newId = data.item.id;
 							setSelectedItemId(newId);
-							const params = new URLSearchParams(window.location.search);
-							params.set("id", newId);
-							router.replace(`${pathname}?${params.toString()}`, {
-								scroll: false,
-							});
+							replaceStudioItem(pathname, newId);
 							pendingSaveRef.current = { localId: item.id, dbId: newId };
 						},
 						onError: () => {
@@ -223,7 +224,7 @@ export default function AudioPageClient({
 				setActiveItems((prev) => prev.filter((i) => i.id !== item.id));
 			}
 		}
-	}, [activeItems, saveAudioHistory, router, pathname]);
+	}, [activeItems, saveAudioHistory, pathname]);
 
 	useEffect(() => {
 		const pending = pendingSaveRef.current;
@@ -278,32 +279,7 @@ export default function AudioPageClient({
 		void ensureKey();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
-	// Keep URL in sync with selected model(s)
-	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
-		const currentParams = new URLSearchParams(window.location.search);
-		if (comparisonMode) {
-			currentParams.set("model", selectedModels.join(","));
-			currentParams.set("compare", "1");
-		} else {
-			const primary = selectedModels[0];
-			if (primary) {
-				currentParams.set("model", primary);
-			} else {
-				currentParams.delete("model");
-			}
-			currentParams.delete("compare");
-		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
+	useStudioModelUrl(selectedModels, comparisonMode);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -319,27 +295,52 @@ export default function AudioPageClient({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [audioIdFromUrl]);
 
-	const restoredItemsRef = useRef<Set<string>>(new Set());
-
-	// Restore compare mode and selected models when loading a history item on page load.
-	// Uses a ref to run only once per item ID so history re-fetches don't clobber
-	// manual model changes the user makes while viewing a history item.
+	const lastRestoredId = useRef<string | null>(null);
+	const restoreSelection = useCallback(
+		(item: AudioGalleryItem) => {
+			const music = !!getModelAudioConfig(item.models[0]?.modelId ?? "").music;
+			const matchesKind = (id: string) =>
+				!!getModelAudioConfig(id).music === music;
+			const selection = initialAudioModels(
+				[
+					item.models.map((model) => model.modelId).join(","),
+					selectedModels[0] && matchesKind(selectedModels[0])
+						? selectedModels[0]
+						: undefined,
+					availableModels.find((model) => matchesKind(model.id))?.id,
+				],
+				availableModels,
+			);
+			lastRestoredId.current = item.id;
+			setComparisonMode(selection.length > 1);
+			setSelectedModels(selection);
+			const savedVoice =
+				item.models.find((m) => m.modelId === selection[0])?.voice ??
+				item.voice;
+			if (
+				savedVoice &&
+				selection[0] &&
+				getModelAudioConfig(selection[0]).voices.includes(savedVoice)
+			) {
+				setVoice(savedVoice);
+			}
+			return selection;
+		},
+		[availableModels, selectedModels],
+	);
 	useEffect(() => {
-		if (!selectedItemId || activeItems.length > 0) {
+		if (!selectedItemId) {
+			lastRestoredId.current = null;
 			return;
 		}
-		if (restoredItemsRef.current.has(selectedItemId)) {
+		if (activeItems.length || lastRestoredId.current === selectedItemId) {
 			return;
 		}
 		const item = galleryItems.find((i) => i.id === selectedItemId);
-		if (!item) {
-			return;
+		if (item) {
+			restoreSelection(item);
 		}
-		restoredItemsRef.current.add(selectedItemId);
-		const isCompare = item.models.length > 1;
-		setComparisonMode(isCompare);
-		setSelectedModels(item.models.map((m) => m.modelId));
-	}, [selectedItemId, activeItems, galleryItems]);
+	}, [selectedItemId, activeItems.length, galleryItems, restoreSelection]);
 
 	// Reset voice/format/speed when the selected model changes and the current
 	// value isn't valid for the new model. Including the values themselves in
@@ -392,6 +393,17 @@ export default function AudioPageClient({
 				return;
 			}
 
+			const modelsToGenerate = comparisonMode
+				? selectedModels
+				: selectedModels.slice(0, 1);
+			if (
+				modelsToGenerate.some(
+					(id) => !availableModels.some((model) => model.id === id),
+				)
+			) {
+				toast.error("Select an available audio model before generating.");
+				return;
+			}
 			const currentPrompt = effectivePrompt.trim();
 			setIsGenerating(true);
 			posthog.capture("playground_audio_generated", {
@@ -405,9 +417,6 @@ export default function AudioPageClient({
 			});
 
 			const itemId = crypto.randomUUID();
-			const modelsToGenerate = comparisonMode
-				? selectedModels
-				: selectedModels.slice(0, 1);
 
 			// Create placeholder gallery item
 			const placeholderItem: AudioGalleryItem = {
@@ -433,7 +442,8 @@ export default function AudioPageClient({
 			pendingRef.current = modelsToGenerate.length;
 			let delivered = 0;
 
-			for (const modelId of modelsToGenerate) {
+			for (let slot = 0; slot < modelsToGenerate.length; slot++) {
+				const modelId = modelsToGenerate[slot];
 				const noFallback = shouldDisableFallback(modelId);
 				// Models from different families support different voices, formats
 				// and speeds; fall back to each model's defaults when the shared
@@ -505,13 +515,15 @@ export default function AudioPageClient({
 								}
 								return {
 									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
+									models: item.models.map((m, index) => {
+										if (index !== slot) {
 											return m;
 										}
 										return {
 											...m,
 											audio: generatedAudio,
+											cost: data.cost,
+											voice: modelVoice || undefined,
 											isLoading: false,
 										};
 									}),
@@ -531,8 +543,8 @@ export default function AudioPageClient({
 								}
 								return {
 									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
+									models: item.models.map((m, index) => {
+										if (index !== slot) {
 											return m;
 										}
 										return {
@@ -564,6 +576,7 @@ export default function AudioPageClient({
 			prompt,
 			selectedModels,
 			isGenerating,
+			availableModels,
 			getModelName,
 			voice,
 			audioFormat,
@@ -590,7 +603,9 @@ export default function AudioPageClient({
 			return;
 		}
 		const first = audioGenModels[0];
-		setSelectedModels((prev) => [...prev, first?.id ?? ""]);
+		if (first) {
+			setSelectedModels((prev) => [...prev, first.id]);
+		}
 	}, [selectedModels.length, audioGenModels]);
 
 	const handleRemoveModel = useCallback((index: number) => {
@@ -642,22 +657,20 @@ export default function AudioPageClient({
 			}
 			setSelectedItemId(itemId);
 			const item = galleryItems.find((i) => i.id === itemId);
-			if (item) {
-				restoredItemsRef.current.add(itemId);
-				const isCompare = item.models.length > 1;
-				setComparisonMode(isCompare);
-				setSelectedModels(item.models.map((m) => m.modelId));
-			}
+			const selection = item ? restoreSelection(item) : [];
 			const params = new URLSearchParams(window.location.search);
 			params.set("id", itemId);
-			if (item && item.models.length > 1) {
+			if (selection.length) {
+				params.set("model", selection.join(","));
+			}
+			if (selection.length > 1) {
 				params.set("compare", "1");
 			} else {
 				params.delete("compare");
 			}
 			router.push(`${pathname}?${params.toString()}`, { scroll: false });
 		},
-		[activeItems, galleryItems, pathname, router],
+		[activeItems, galleryItems, pathname, router, restoreSelection],
 	);
 
 	const chatPlanCreditsRemaining =
@@ -737,9 +750,12 @@ export default function AudioPageClient({
 								? "Chat plan"
 								: selectedOrganization?.name
 						}
-						rate={studioRate(
+						rate={estimateAudioCost(
 							audioGenModels,
 							comparisonMode ? selectedModels : selectedModels.slice(0, 1),
+							prompt,
+							speed,
+							instructions,
 						)}
 						prompt={prompt}
 						setPrompt={setPrompt}

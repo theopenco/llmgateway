@@ -13,6 +13,7 @@ import {
 	audioStudioSuggestions,
 	sampleSuggestions,
 } from "@/lib/hero-suggestions";
+import { formatAudioCost } from "@/lib/studio-rate";
 
 import type { AudioGalleryItem, GeneratedAudio } from "@/lib/audio-gen";
 
@@ -23,25 +24,40 @@ interface AudioGalleryProps {
 }
 
 const GalleryAudio = memo(
-	({ audio, modelName }: { audio: GeneratedAudio; modelName?: string }) => (
-		<div className="flex items-center gap-2 rounded-lg border p-3">
-			<Audio
-				base64={audio.base64}
-				mediaType={audio.mediaType}
-				aria-label={modelName ? `${modelName} audio` : "Generated audio"}
-				className="min-w-0 flex-1"
-			/>
-			<Button
-				variant="secondary"
-				size="icon"
-				className="h-8 w-8 shrink-0"
-				aria-label={
-					modelName ? `Download ${modelName} audio` : "Download audio"
-				}
-				onClick={() => downloadAudio(audio)}
-			>
-				<Download className="h-4 w-4" />
-			</Button>
+	({
+		audio,
+		modelName,
+		cost,
+	}: {
+		audio: GeneratedAudio;
+		modelName?: string;
+		cost?: number;
+	}) => (
+		<div className="space-y-1">
+			<div className="flex items-center gap-2 rounded-lg border p-3">
+				<Audio
+					base64={audio.base64}
+					mediaType={audio.mediaType}
+					aria-label={modelName ? `${modelName} audio` : "Generated audio"}
+					className="min-w-0 flex-1"
+				/>
+				<Button
+					variant="secondary"
+					size="icon"
+					className="h-8 w-8 shrink-0"
+					aria-label={
+						modelName ? `Download ${modelName} audio` : "Download audio"
+					}
+					onClick={() => downloadAudio(audio)}
+				>
+					<Download className="h-4 w-4" />
+				</Button>
+			</div>
+			<p className="text-xs text-muted-foreground tabular-nums">
+				{cost === undefined
+					? "Cost unavailable"
+					: "Clip cost: " + formatAudioCost(cost)}
+			</p>
 		</div>
 	),
 );
@@ -148,7 +164,11 @@ function SingleModeItem({ item }: { item: AudioGalleryItem }) {
 				<LoadingSkeleton />
 			) : model.audio ? (
 				<div className="max-w-xl">
-					<GalleryAudio audio={model.audio} modelName={model.modelName} />
+					<GalleryAudio
+						audio={model.audio}
+						modelName={model.modelName}
+						cost={model.cost}
+					/>
 				</div>
 			) : null}
 		</div>
@@ -162,11 +182,7 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 				<p className="text-sm text-muted-foreground truncate flex-1">
 					{item.prompt}
 				</p>
-				{item.voice && (
-					<Badge variant="outline" className="text-xs shrink-0">
-						{item.voice}
-					</Badge>
-				)}
+
 				<span className="text-xs text-muted-foreground shrink-0">
 					{new Date(item.timestamp).toLocaleTimeString()}
 				</span>
@@ -184,6 +200,7 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 					<div key={`${model.modelId}-${idx}`} className="space-y-2">
 						<Badge variant="outline" className="text-xs">
 							{model.modelName}
+							{model.voice ? " · " + model.voice : ""}
 						</Badge>
 						{model.error ? (
 							<div className="flex items-center gap-2 p-4 rounded-lg border border-destructive/50 bg-destructive/5">
@@ -193,7 +210,11 @@ function ComparisonModeItem({ item }: { item: AudioGalleryItem }) {
 						) : model.isLoading ? (
 							<LoadingSkeleton />
 						) : model.audio ? (
-							<GalleryAudio audio={model.audio} modelName={model.modelName} />
+							<GalleryAudio
+								audio={model.audio}
+								modelName={model.modelName}
+								cost={model.cost}
+							/>
 						) : null}
 					</div>
 				))}

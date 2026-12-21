@@ -23,6 +23,10 @@ import {
 	useImageHistory,
 	useSaveImageHistory,
 } from "@/hooks/usePlaygroundHistory";
+import {
+	useStudioModelUrl,
+	replaceStudioItem,
+} from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { useAppConfig } from "@/lib/config";
 import { playgroundProjectHeaders } from "@/lib/constants";
@@ -368,11 +372,7 @@ export default function ImagePageClient({
 							setSavedInlineItems((prev) => ({ ...prev, [newId]: item }));
 							if (selectionTokenRef.current === selectionToken) {
 								setSelectedItemId(newId);
-								const params = new URLSearchParams(window.location.search);
-								params.set("id", newId);
-								router.replace(`${pathname}?${params.toString()}`, {
-									scroll: false,
-								});
+								replaceStudioItem(pathname, newId);
 							}
 							pendingSaveRef.current = { localId: item.id, dbId: newId };
 						},
@@ -399,7 +399,7 @@ export default function ImagePageClient({
 				setActiveItems((prev) => prev.filter((i) => i.id !== item.id));
 			}
 		}
-	}, [activeItems, saveImageHistory, router, pathname, saveRetry]);
+	}, [activeItems, saveImageHistory, pathname, saveRetry]);
 
 	useEffect(() => {
 		const timers = saveRetryTimersRef.current;
@@ -459,32 +459,7 @@ export default function ImagePageClient({
 		void ensureKey();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
-	// Keep URL in sync with selected model(s)
-	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
-		const currentParams = new URLSearchParams(window.location.search);
-		if (comparisonMode) {
-			currentParams.set("model", selectedModels.join(","));
-			currentParams.set("compare", "1");
-		} else {
-			const primary = selectedModels[0];
-			if (primary) {
-				currentParams.set("model", primary);
-			} else {
-				currentParams.delete("model");
-			}
-			currentParams.delete("compare");
-		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
+	useStudioModelUrl(selectedModels, comparisonMode);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -731,7 +706,8 @@ export default function ImagePageClient({
 			const generationId = ++generationIdRef.current;
 			let delivered = 0;
 
-			for (const modelId of modelsToGenerate) {
+			for (let slot = 0; slot < modelsToGenerate.length; slot++) {
+				const modelId = modelsToGenerate[slot];
 				const noFallback = shouldDisableFallback(modelId);
 				const useFlex =
 					imageServiceTier === "flex" && modelSupportsFlex(modelId);
@@ -800,8 +776,8 @@ export default function ImagePageClient({
 								}
 								return {
 									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
+									models: item.models.map((m, index) => {
+										if (index !== slot) {
 											return m;
 										}
 										return {
@@ -826,8 +802,8 @@ export default function ImagePageClient({
 								}
 								return {
 									...item,
-									models: item.models.map((m) => {
-										if (m.modelId !== modelId) {
+									models: item.models.map((m, index) => {
+										if (index !== slot) {
 											return m;
 										}
 										return {

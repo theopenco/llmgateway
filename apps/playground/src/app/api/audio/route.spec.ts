@@ -1,0 +1,69 @@
+import { afterEach, expect, test, vi } from "vitest";
+
+import { POST } from "./route";
+
+vi.mock("@/lib/getUser", () => ({
+	getUser: vi.fn().mockResolvedValue({ id: "user" }),
+}));
+vi.mock("@/lib/playground-key", () => ({
+	resolvePlaygroundKey: vi.fn().mockResolvedValue("test-token"),
+}));
+vi.mock("@llmgateway/shared/gateway-url", () => ({
+	getGatewayApiBaseUrl: () => "https://gateway.example/v1",
+}));
+
+afterEach(() => vi.restoreAllMocks());
+function request() {
+	return new Request("http://localhost/api/audio", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({
+			input: "Hello",
+			voice: "onyx",
+			model: "gpt-4o-mini-tts",
+			response_format: "mp3",
+		}),
+	});
+}
+function stream(events: object[]) {
+	return new Response(
+		events.map((event) => "data: " + JSON.stringify(event) + "\n\n").join(""),
+		{ headers: { "content-type": "text/event-stream; charset=utf-8" } },
+	);
+}
+test.each([0, 0.000032])(
+	"requests speech usage and keeps the billed clip cost %s with independently padded audio chunks",
+	async (cost) => {
+		const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			stream([
+				{ type: "speech.audio.delta", audio: "YQ==" },
+				{ type: "speech.audio.delta", audio: "YmM=" },
+				{ type: "speech.audio.done", usage: { cost } },
+			]),
+		);
+		const response = await POST(request());
+		expect(upstream).toHaveBeenCalledOnce();
+		expect(JSON.parse(String(upstream.mock.calls[0][1]?.body))).toMatchObject({
+			stream_format: "sse",
+			voice: "onyx",
+		});
+		expect(await response.json()).toEqual({
+			audio: { base64: "YWJj", mediaType: "audio/mpeg" },
+			cost,
+		});
+	},
+);
+test("an interrupted speech stream does not save partial audio as a completed clip", async () => {
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(
+		stream([{ type: "speech.audio.delta", audio: "YQ==" }]),
+	);
+	expect((await POST(request())).status).toBe(502);
+});
+test("binary gateway responses never invent a charge", async () => {
+	vi.spyOn(globalThis, "fetch").mockResolvedValue(
+		new Response("abc", { headers: { "content-type": "audio/wav" } }),
+	);
+	expect(await (await POST(request())).json()).toEqual({
+		audio: { base64: "YWJj", mediaType: "audio/wav" },
+	});
+});

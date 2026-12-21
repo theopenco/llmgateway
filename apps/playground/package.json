@@ -70,6 +70,7 @@
 		"date-fns": "4.1.0",
 		"decimal.js": "10.5.0",
 		"embla-carousel-react": "8.6.0",
+		"eventsource-parser": "3.1.1",
 		"fflate": "0.8.3",
 		"html-to-image": "^1.11.13",
 		"jspdf": "^4.2.1",

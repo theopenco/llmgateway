@@ -226,6 +226,8 @@ const audioModelResultSchema = z.object({
 	modelId: z.string(),
 	modelName: z.string(),
 	audio: z.object({ base64: z.string(), mediaType: z.string() }).nullable(),
+	cost: z.number().nonnegative().optional(),
+	voice: z.string().optional(),
 	error: z.string().optional(),
 });
 

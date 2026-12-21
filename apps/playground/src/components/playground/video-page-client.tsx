@@ -21,6 +21,10 @@ import {
 	useUpdateVideoHistory,
 	useVideoHistory,
 } from "@/hooks/usePlaygroundHistory";
+import {
+	useStudioModelUrl,
+	replaceStudioItem,
+} from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
 import { useAppConfig } from "@/lib/config";
 import { playgroundProjectHeaders } from "@/lib/constants";
@@ -507,41 +511,43 @@ export default function VideoPageClient({
 			if (localRowIds.has(item.id) || resumedItemIdsRef.current.has(item.id)) {
 				continue;
 			}
-			const pending = item.models.flatMap((m) =>
-				m.jobId && isPendingVideoModel(m) ? [{ ...m, jobId: m.jobId }] : [],
+			const pending = item.models.flatMap((m, slot) =>
+				m.jobId && isPendingVideoModel(m) ? [{ slot, jobId: m.jobId }] : [],
 			);
 			if (pending.length === 0) {
 				continue;
 			}
 			resumedItemIdsRef.current.add(item.id);
-			const results = new Map<string, SavedVideoModelResult>(
-				item.models.map((m) => [m.modelId, { ...m }]),
-			);
-			const persist = async () => {
-				try {
-					await updateVideoHistory({
-						params: { path: { id: item.id } },
-						body: { models: Array.from(results.values()) },
-					});
-				} catch {
-					toast.error("Couldn't update this video in your history");
-				}
+			const results: SavedVideoModelResult[] = [...item.models];
+			let historyChain = Promise.resolve();
+			const persist = (slot: number, patch: Partial<SavedVideoModelResult>) => {
+				results[slot] = { ...results[slot], ...patch };
+				historyChain = historyChain.then(async () => {
+					try {
+						await updateVideoHistory({
+							params: { path: { id: item.id } },
+							body: { models: [...results] },
+						});
+					} catch {
+						toast.error("Couldn't update this video in your history");
+					}
+				});
+				return historyChain;
 			};
-			for (const model of pending) {
-				const controllerKey = `${item.id}-${model.modelId}`;
+			for (const { slot, jobId } of pending) {
+				const controllerKey = item.id + "-" + slot;
 				const controller = new AbortController();
 				resumeControllersRef.current.set(controllerKey, controller);
 				void (async () => {
 					try {
 						for await (const job of pollVideoJob(
-							model.jobId,
+							jobId,
 							fetchClient,
 							controller.signal,
 						)) {
 							const outcome = savedResultForJob(job);
 							if (outcome) {
-								results.set(model.modelId, { ...model, ...outcome });
-								await persist();
+								await persist(slot, outcome);
 							}
 						}
 					} catch (error) {
@@ -551,11 +557,7 @@ export default function VideoPageClient({
 						// Only a missing job is final; any other poll failure leaves the
 						// row pending so the next page load retries it.
 						if (error instanceof VideoPollError && error.status === 404) {
-							results.set(model.modelId, {
-								...model,
-								error: "Video is no longer available",
-							});
-							await persist();
+							await persist(slot, { error: "Video is no longer available" });
 						}
 					} finally {
 						resumeControllersRef.current.delete(controllerKey);
@@ -773,32 +775,7 @@ export default function VideoPageClient({
 		videoSize,
 	]);
 
-	// Keep URL in sync with selected model(s)
-	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
-		const currentParams = new URLSearchParams(window.location.search);
-		if (comparisonMode) {
-			currentParams.set("model", selectedModels.join(","));
-			currentParams.set("compare", "1");
-		} else {
-			const primary = selectedModels[0];
-			if (primary) {
-				currentParams.set("model", primary);
-			} else {
-				currentParams.delete("model");
-			}
-			currentParams.delete("compare");
-		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
+	useStudioModelUrl(selectedModels, comparisonMode);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -814,7 +791,7 @@ export default function VideoPageClient({
 	const updateGalleryModel = useCallback(
 		(
 			itemId: string,
-			modelId: string,
+			slot: number,
 			updates: Partial<VideoGalleryItem["models"][number]>,
 		) => {
 			setActiveItems((prev) =>
@@ -824,12 +801,9 @@ export default function VideoPageClient({
 					}
 					return {
 						...item,
-						models: item.models.map((m) => {
-							if (m.modelId !== modelId) {
-								return m;
-							}
-							return { ...m, ...updates };
-						}),
+						models: item.models.map((m, i) =>
+							i === slot ? { ...m, ...updates } : m,
+						),
 					};
 				}),
 			);
@@ -1006,26 +980,20 @@ export default function VideoPageClient({
 					: {}),
 			};
 
-			const results = new Map<string, SavedVideoModelResult>(
-				modelsToGenerate.map((modelId) => [
+			const results: SavedVideoModelResult[] = modelsToGenerate.map(
+				(modelId) => ({
 					modelId,
-					{
-						modelId,
-						modelName: getModelName(modelId),
-						jobId: null,
-						videoUrl: null,
-						expiresAt: null,
-					},
-				]),
+					modelName: getModelName(modelId),
+					jobId: null,
+					videoUrl: null,
+					expiresAt: null,
+				}),
 			);
 			const setResult = (
-				modelId: string,
+				slot: number,
 				patch: Partial<SavedVideoModelResult>,
 			) => {
-				const current = results.get(modelId);
-				if (current) {
-					results.set(modelId, { ...current, ...patch });
-				}
+				results[slot] = { ...results[slot], ...patch };
 			};
 
 			// The history row is created by the first accepted job and updated as
@@ -1037,7 +1005,7 @@ export default function VideoPageClient({
 			let historyChain: Promise<void> = Promise.resolve();
 			const persist = () => {
 				historyChain = historyChain.then(async () => {
-					const snapshot = Array.from(results.values());
+					const snapshot = [...results];
 					if (saveFailed || (!savedId && !snapshot.some((m) => m.jobId))) {
 						return;
 					}
@@ -1070,11 +1038,7 @@ export default function VideoPageClient({
 						);
 						setSavedPlayback({ id: saved.item.id, key: itemId });
 						setSelectedItemId(saved.item.id);
-						const params = new URLSearchParams(window.location.search);
-						params.set("id", saved.item.id);
-						router.replace(`${pathname}?${params.toString()}`, {
-							scroll: false,
-						});
+						replaceStudioItem(pathname, saved.item.id);
 					} catch {
 						if (!savedId) {
 							saveFailed = true;
@@ -1090,6 +1054,7 @@ export default function VideoPageClient({
 			};
 
 			const createJob = async (
+				slot: number,
 				modelId: string,
 				signal: AbortSignal,
 			): Promise<VideoJob | null> => {
@@ -1136,35 +1101,35 @@ export default function VideoPageClient({
 					}
 
 					const job: VideoJob = await response.json();
-					updateGalleryModel(itemId, modelId, { job, isLoading: true });
-					setResult(modelId, { jobId: job.id });
+					updateGalleryModel(itemId, slot, { job, isLoading: true });
+					setResult(slot, { jobId: job.id });
 					void persist();
 					return job;
 				} catch (error) {
 					if (error instanceof DOMException && error.name === "AbortError") {
-						setResult(modelId, { error: "Canceled" });
+						setResult(slot, { error: "Canceled" });
 						void persist();
 						return null;
 					}
 					const errorMessage =
 						error instanceof Error ? error.message : "Video generation failed";
 					toast.error(errorMessage);
-					updateGalleryModel(itemId, modelId, {
+					updateGalleryModel(itemId, slot, {
 						isLoading: false,
 						error: errorMessage,
 					});
-					setResult(modelId, { error: errorMessage });
+					setResult(slot, { error: errorMessage });
 					void persist();
 					return null;
 				}
 			};
 
 			void Promise.all(
-				modelsToGenerate.map(async (modelId) => {
+				modelsToGenerate.map(async (modelId, slot) => {
 					const controller = new AbortController();
-					abortControllersRef.current.set(`${itemId}-${modelId}`, controller);
+					abortControllersRef.current.set(`${itemId}-${slot}`, controller);
 					try {
-						const job = await createJob(modelId, controller.signal);
+						const job = await createJob(slot, modelId, controller.signal);
 						if (!job) {
 							return;
 						}
@@ -1175,30 +1140,30 @@ export default function VideoPageClient({
 						)) {
 							const outcome = savedResultForJob(updatedJob);
 							if (updatedJob.status === "completed" && outcome) {
-								updateGalleryModel(itemId, modelId, {
+								updateGalleryModel(itemId, slot, {
 									job: updatedJob,
 									videoUrl: outcome.videoUrl ?? null,
 									expiresAt: outcome.expiresAt ?? null,
 									isLoading: false,
 								});
-								setResult(modelId, outcome);
+								setResult(slot, outcome);
 								await persist();
 							} else if (
 								updatedJob.status === "failed" ||
 								updatedJob.status === "canceled" ||
 								updatedJob.status === "expired"
 							) {
-								updateGalleryModel(itemId, modelId, {
+								updateGalleryModel(itemId, slot, {
 									job: updatedJob,
 									error: updatedJob.error?.message ?? "Video generation failed",
 									isLoading: false,
 								});
 								if (outcome) {
-									setResult(modelId, outcome);
+									setResult(slot, outcome);
 									await persist();
 								}
 							} else {
-								updateGalleryModel(itemId, modelId, { job: updatedJob });
+								updateGalleryModel(itemId, slot, { job: updatedJob });
 							}
 						}
 					} catch (error) {
@@ -1212,12 +1177,12 @@ export default function VideoPageClient({
 						toast.error(errorMessage);
 						// A failed poll says nothing about the job: the saved row stays
 						// pending and the next page load resumes it.
-						updateGalleryModel(itemId, modelId, {
+						updateGalleryModel(itemId, slot, {
 							isLoading: false,
 							error: errorMessage,
 						});
 					} finally {
-						abortControllersRef.current.delete(`${itemId}-${modelId}`);
+						abortControllersRef.current.delete(`${itemId}-${slot}`);
 						// A reset run already released the generating state.
 						if (!run.canceled) {
 							pendingRef.current--;
@@ -1257,7 +1222,6 @@ export default function VideoPageClient({
 			isChatPlanContext,
 			chatPlanSubscribed,
 			pathname,
-			router,
 			saveVideoHistory,
 			updateVideoHistory,
 		],

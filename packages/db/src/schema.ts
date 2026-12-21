@@ -8596,6 +8596,8 @@ export const playgroundAudioHistory = snakeCase.table(
 				modelId: string;
 				modelName: string;
 				audio: { base64: string; mediaType: string } | null;
+				cost?: number;
+				voice?: string;
 				error?: string;
 			}[]
 		>(),
