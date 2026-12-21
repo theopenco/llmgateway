@@ -6077,6 +6077,18 @@ export const openaiModels = [
 				jsonOutput: false,
 				transcriptions: true,
 			},
+			{
+				providerId: "prime-intellect",
+				externalId: "openai/whisper-large-v3-turbo",
+				inputPrice: "0",
+				outputPrice: "0",
+				inputAudioHourPrice: "0.04",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
+			},
 		],
 	},
 ] as const satisfies ModelDefinition[];

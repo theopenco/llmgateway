@@ -281,6 +281,13 @@ describe("transcriptions", () => {
 			duration: 2.5,
 			expectedCost: (2.5 / 3600) * 0.012,
 		},
+		{
+			provider: "prime-intellect",
+			externalId: "openai/whisper-large-v3-turbo",
+			path: "/v1/audio/transcriptions",
+			duration: 2.5,
+			expectedCost: (2.5 / 3600) * 0.04,
+		},
 	])(
 		"/v1/audio/transcriptions maps Whisper on $provider",
 		async ({ provider, externalId, path, duration, expectedCost }) => {
@@ -343,6 +350,11 @@ describe("transcriptions", () => {
 		{ provider: "groq", field: "filler_words", value: "true" },
 		{ provider: "groq", field: "keyterm", value: "LLM Gateway" },
 		{ provider: "deepinfra", field: "url", value: "https://example.com/a.wav" },
+		{
+			provider: "prime-intellect",
+			field: "url",
+			value: "https://example.com/a.wav",
+		},
 	])(
 		"/v1/audio/transcriptions rejects $field for Whisper on $provider",
 		async ({ provider, field, value }) => {
