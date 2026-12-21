@@ -691,3 +691,28 @@ test("keeps a generated retry available to copy when a newer prompt prevents sav
 	);
 	expect(screen.queryByText("New response")).toBeNull();
 });
+
+test("a failed connector lookup sends plain text once and never stores the lookup error", async () => {
+	jest
+		.mocked(client.GET)
+		.mockRejectedValueOnce(new Error("Discovery unavailable"));
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.type(screen.getByLabelText("Message"), "A plain question");
+	await user.press(screen.getByRole("button", { name: "Send message" }));
+	await waitFor(() =>
+		expect(client.POST).toHaveBeenLastCalledWith(
+			"/chats/{id}/messages",
+			expect.objectContaining({
+				body: expect.objectContaining({
+					role: "assistant",
+					content: "New response",
+				}),
+			}),
+		),
+	);
+	expect(streamCompletion).toHaveBeenCalledTimes(1);
+	expect(JSON.stringify(post.mock.calls)).not.toContain(
+		"Discovery unavailable",
+	);
+});

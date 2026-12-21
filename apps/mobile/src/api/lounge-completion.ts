@@ -210,30 +210,53 @@ export async function generateLoungeReply({
 }): Promise<Reply> {
 	const stream = new LoungeReplyStream(model, initial);
 	try {
-		const connections = await client.GET("/connectors", { signal });
-		if (!connections.data) {
+		const plainTurn =
+			!!plainMessages && !initial && messages.at(-1)?.role === "user";
+		const connections = await client
+			.GET("/connectors", { signal })
+			.catch((error: unknown) => {
+				if (!plainTurn || signal.aborted) {
+					throw error;
+				}
+				return undefined;
+			});
+		if (signal.aborted) {
+			throw new Error("Response stopped.");
+		}
+		if (!connections?.data && !plainTurn) {
 			throw new Error(
 				"Your connections could not be loaded. Please try again.",
 			);
 		}
-		const connectors = connections.data.connectors
-			.filter((entry) => entry.available && entry.connected && entry.enabled)
-			.map((entry) => entry.id);
+		const connectors =
+			connections?.data?.connectors
+				.filter((entry) => entry.available && entry.connected && entry.enabled)
+				.map((entry) => entry.id) ?? [];
+		const hasTools = messages.some((message) =>
+			message.parts.some(
+				(part) =>
+					part.type === "dynamic-tool" || String(part.type).startsWith("tool-"),
+			),
+		);
 		if (
-			!connectors.length &&
 			plainMessages &&
-			!messages.some((message) =>
-				message.parts.some(
-					(part) =>
-						part.type === "dynamic-tool" ||
-						String(part.type).startsWith("tool-"),
-				),
-			)
+			plainTurn &&
+			!connectors.length &&
+			(!connections?.data || !hasTools)
 		) {
 			return await generateReply({
 				projectId,
 				model,
-				messages: plainMessages,
+				messages: connections?.data
+					? plainMessages
+					: [
+							{
+								role: "system",
+								content:
+									"Connected apps are unavailable. Do not claim to have accessed them.",
+							},
+							...plainMessages,
+						],
 				settings,
 				signal,
 				onReply,

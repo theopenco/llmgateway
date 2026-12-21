@@ -195,3 +195,27 @@ test("an interruption after reasoning is not replayed as assistant text", () => 
 		error,
 	});
 });
+
+test("a discovery error cannot turn a tool continuation into a new plain turn", async () => {
+	jest
+		.mocked(client.GET)
+		.mockRejectedValueOnce(new Error("Discovery unavailable"));
+	const reply = await generateLoungeReply({
+		projectId: "project",
+		model: "auto",
+		messages: [
+			{
+				id: "assistant",
+				role: "assistant",
+				parts: [{ type: "dynamic-tool", toolCallId: "tool" }],
+			},
+		],
+		plainMessages: [{ role: "user", content: "Original" }],
+		settings: { systemPrompt: "", reasoningEffort: "auto", webSearch: false },
+		signal: new AbortController().signal,
+		onReply: jest.fn(),
+	});
+	expect(reply.error?.message).toContain("Discovery unavailable");
+	expect(client.POST).not.toHaveBeenCalled();
+	expect(ensureGatewayKey).not.toHaveBeenCalled();
+});

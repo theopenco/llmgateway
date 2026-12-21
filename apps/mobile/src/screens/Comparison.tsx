@@ -45,7 +45,7 @@ export function Comparison({
 	chatId?: string;
 	organizationId: string;
 	projectId: string;
-	onOpenChat: (id: string) => void;
+	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
 	const insets = useSafeAreaInsets();
 	const preferences = usePreferences();
@@ -313,7 +313,31 @@ export function Comparison({
 			);
 		},
 	});
+	const exitComparison = useMutation({
+		mutationFn: async () => {
+			const root = panels[0]?.id;
+			if (!root) {
+				throw new Error("Reload this comparison before exiting.");
+			}
+			const result = await client.PATCH("/chats/{id}", {
+				params: { path: { id: root } },
+				body: { comparisonEnabled: false },
+			});
+			if (
+				result.data?.chat.id !== root ||
+				result.data.chat.comparisonEnabled !== false
+			) {
+				throw new Error("Could not turn off comparison. Please try again.");
+			}
+			return root;
+		},
+		onSuccess: (root) => {
+			onOpenChat(root, true);
+			void refresh(root);
+		},
+	});
 	const busy =
+		exitComparison.isPending ||
 		send.isPending ||
 		save.isPending ||
 		changeModel.isPending ||
@@ -445,6 +469,7 @@ export function Comparison({
 			>
 				<ErrorNotice
 					error={
+						exitComparison.error ??
 						send.error ??
 						toolAction.error ??
 						snapshot.error ??
@@ -567,7 +592,16 @@ export function Comparison({
 									/>
 								)
 							)}
-							{panel && (
+							{!configuring && panels.length > 0 && (
+								<Button
+									title="Exit comparison"
+									secondary
+									busy={exitComparison.isPending}
+									disabled={busy || unsaved.length > 0}
+									onPress={() => exitComparison.mutate()}
+								/>
+							)}
+							{panel && !primarySelected && (
 								<Button
 									title="Open this conversation"
 									secondary

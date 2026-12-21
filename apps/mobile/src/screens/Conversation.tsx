@@ -11,7 +11,7 @@ export function Conversation(props: {
 	single?: boolean;
 	onVoice?: () => void;
 	onNewChat?: () => void;
-	onOpenChat: (id: string) => void;
+	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
 	const snapshot = api.useQuery(
 		"get",
