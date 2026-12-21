@@ -106,16 +106,33 @@ export default async function EscapePage({
 	const preferenceModel = models.find(
 		(model) => model.id === preferenceModelId,
 	);
+	// Mirrors the gateway's /v1/chat/completions gate: an all-realtime model
+	// is rejected there, so every move would fail.
+	const realtimeOnly =
+		preferenceModel !== undefined &&
+		preferenceModel.mappings.length > 0 &&
+		preferenceModel.mappings.every(
+			(mapping) =>
+				mapping.realtime === true || mapping.realtimeTranscription === true,
+		);
 	const unplayable =
 		preferenceModel !== undefined &&
 		!isGroupChatModel(preferenceModel) &&
-		!(preferenceModel.output?.includes("text") ?? true);
+		(!(preferenceModel.output?.includes("text") ?? true) || realtimeOnly);
 	const initialModelPreference =
 		storedModelPreference &&
 		!isRetiredModelPreference(storedModelPreference, models) &&
 		!unplayable
 			? storedModelPreference
 			: null;
+	// A preserved pick the picker filter merely hides (e.g. text+image) must
+	// still resolve to a label and stay selectable, so it rides along.
+	const pickerModels =
+		preferenceModel &&
+		initialModelPreference &&
+		!escapeModels.some((model) => model.id === preferenceModel.id)
+			? [...escapeModels, preferenceModel]
+			: escapeModels;
 
 	let initialProjectsData = (orgIdProjectsData ?? null) as {
 		projects: Project[];
@@ -189,7 +206,7 @@ export default async function EscapePage({
 				// Pre-filtered server-side to text chat models, which is all the
 				// game can play, so the multi-MB catalogue never crosses the RSC
 				// boundary (same as the group chat page).
-				models={escapeModels}
+				models={pickerModels}
 				providers={providers}
 				selectedOrganization={selectedOrganization}
 				selectedProject={selectedProject}
