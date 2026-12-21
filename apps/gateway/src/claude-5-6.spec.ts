@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
@@ -5,7 +7,7 @@ import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harne
 import { waitForLogs } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { cdb, db, tables } from "@llmgateway/db";
+import { cdb, db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 const MODELS = ["claude-opus-5-6", "claude-sonnet-5-6"] as const;
@@ -40,6 +42,7 @@ describe("Claude Opus 5.6 and Sonnet 5.6", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		if (previousEnvKey === undefined) {
 			delete process.env.LLM_ANTHROPIC_API_KEY;
 		} else {
@@ -114,10 +117,14 @@ describe("Claude Opus 5.6 and Sonnet 5.6", () => {
 		});
 	}
 
-	const schemaRequest = (model: string, stream: boolean) => ({
+	const schemaRequest = (
+		model: string,
+		stream: boolean,
+		content = "Extract the name",
+	) => ({
 		model: `anthropic/${model}`,
 		stream,
-		messages: [{ role: "user", content: "Extract the name" }],
+		messages: [{ role: "user", content }],
 		response_format: {
 			type: "json_schema",
 			json_schema: {
@@ -231,6 +238,42 @@ describe("Claude Opus 5.6 and Sonnet 5.6", () => {
 			expect(bodies).toHaveLength(1);
 			const [log] = await waitForLogs(1);
 			expect(log.unifiedFinishReason).toBe("length_limit");
+		},
+	);
+
+	test.each(
+		SCHEMA_FAILURES.flatMap((failure) => [
+			{ ...failure, stream: false },
+			{ ...failure, stream: true },
+		]),
+	)(
+		"$model retries a schema failure with $output output upstream (stream: $stream)",
+		async ({ model, text, stream }) => {
+			await db
+				.update(tables.project)
+				.set({ cachingEnabled: true })
+				.where(eq(tables.project.id, "project-id"));
+			// The response cache does not write under NODE_ENV=test.
+			vi.stubEnv("NODE_ENV", "development");
+			const request = schemaRequest(model, stream, randomUUID());
+			const send = async () => {
+				const res = await post("/v1/chat/completions", request);
+				expect(res.status).toBe(200);
+				return await res.text();
+			};
+
+			const failed = mockUpstream("schema_enforcement_failed", text);
+			await send();
+			expect(failed).toHaveLength(1);
+			await waitForLogs(1);
+
+			const retried = mockUpstream("end_turn", '{"name":"Joan"}');
+			expect(await send()).toContain("Joan");
+			expect(retried).toHaveLength(1);
+			await waitForLogs(2);
+
+			expect(await send()).toContain("Joan");
+			expect(retried).toHaveLength(1);
 		},
 	);
 

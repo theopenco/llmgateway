@@ -104,7 +104,7 @@ When a cache hit occurs:
 When a cache miss occurs:
 
 - Request is forwarded to the LLM provider
-- A successful response is stored in cache — errored, client-cancelled, or empty responses are never stored (a response truncated by `max_tokens` is cached like any other)
+- A successful response is stored in cache — errored, client-cancelled, or empty responses are never stored, nor is structured output that the provider reports as not matching its schema (a response truncated by `max_tokens` is cached like any other)
 - Normal inference costs apply
 - Future identical requests will hit the cache
 
