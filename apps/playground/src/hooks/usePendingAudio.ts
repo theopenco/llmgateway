@@ -13,6 +13,7 @@ interface PendingClip {
 	item: AudioGalleryItem;
 	stored: boolean;
 	saving: boolean;
+	mayBeActive?: boolean;
 }
 
 export function usePendingAudio(
@@ -32,27 +33,28 @@ export function usePendingAudio(
 		retry: false,
 		queryFn: async (): Promise<PendingClip[]> => {
 			const all = await keys<[string, string]>(clips);
-			const items = await Promise.all(
+			const records = await Promise.all(
 				all
 					.filter(([owner]) => owner === scope || owner === legacyScope)
 					.map((key) =>
 						withAudioLock(
 							key[1],
-							() => get<AudioGalleryItem>(key, clips),
+							async (locked) => {
+								const item = await get<AudioGalleryItem>(key, clips);
+								if (
+									!item ||
+									item.organizationId !== organizationId ||
+									writing.has(item.id)
+								) {
+									return undefined;
+								}
+								return recoveredClip(item, locked);
+							},
 							true,
 						),
 					),
 			);
-			return items.flatMap((item) => {
-				if (
-					!item ||
-					item.organizationId !== organizationId ||
-					writing.has(item.id)
-				) {
-					return [];
-				}
-				return [recoveredClip(item)];
-			});
+			return records.filter((clip): clip is PendingClip => !!clip);
 		},
 	});
 	const update = useCallback(
@@ -68,7 +70,10 @@ export function usePendingAudio(
 		async (item: AudioGalleryItem, stored: boolean) => {
 			const id = item.id;
 			let retained: AudioGalleryItem | undefined;
-			if (stored) {
+			if (
+				stored ||
+				(await get<AudioGalleryItem>([scope, id], clips).catch(() => undefined))
+			) {
 				retained = await clips("readwrite", async (store) => {
 					const key = [scope, id];
 					const current = await promisifyRequest<AudioGalleryItem | undefined>(
@@ -117,12 +122,11 @@ export function usePendingAudio(
 			}
 			writing.add(item.id);
 			const id = item.id;
-			if (
-				cache
-					.getQueryData<PendingClip[]>(key)
-					?.some((entry) => entry.item.id === id)
-			) {
-				update(id, { item, saving: true, stored });
+			const previous = cache
+				.getQueryData<PendingClip[]>(key)
+				?.find((entry) => entry.item.id === id);
+			if (previous) {
+				update(id, { ...previous, saving: true });
 			}
 			let persisted = stored;
 			try {
@@ -171,7 +175,7 @@ export function usePendingAudio(
 					}
 				}
 				await cache.cancelQueries({ queryKey: key });
-				update(id, { item, stored: persisted, saving: false });
+				update(id, { ...previous, item, stored: persisted, saving: false });
 				return;
 			} finally {
 				writing.delete(id);
@@ -182,6 +186,7 @@ export function usePendingAudio(
 	const discard = async (entry: PendingClip) => {
 		if (
 			entry.saving ||
+			entry.mayBeActive ||
 			!window.confirm("Discard this unsaved recording from this browser?")
 		) {
 			return;
@@ -197,7 +202,7 @@ export function usePendingAudio(
 
 export async function withAudioLock<T>(
 	id: string,
-	task: () => Promise<T>,
+	task: (locked: boolean) => Promise<T>,
 	ifAvailable = false,
 ) {
 	let acquired = false;
@@ -208,7 +213,7 @@ export async function withAudioLock<T>(
 				{ ifAvailable },
 				(lock) => {
 					acquired = true;
-					return lock ? task() : undefined;
+					return lock ? task(true) : undefined;
 				},
 			);
 		}
@@ -217,18 +222,25 @@ export async function withAudioLock<T>(
 			throw error;
 		}
 	}
-	return await task();
+	return await task(false);
 }
 
-function recoveredClip(item: AudioGalleryItem): PendingClip {
+function recoveredClip(item: AudioGalleryItem, locked = false): PendingClip {
 	const models = item.models.map((model) =>
 		model.isLoading
 			? {
 					...model,
 					isLoading: false,
-					error: "No audio was received before leaving the page.",
+					error: locked
+						? "No audio was received before leaving the page."
+						: "This clip has not arrived yet.",
 				}
 			: model,
 	);
-	return { item: { ...item, models }, stored: true, saving: false };
+	return {
+		item: { ...item, models },
+		stored: true,
+		saving: false,
+		mayBeActive: !locked && item.models.some((model) => model.isLoading),
+	};
 }

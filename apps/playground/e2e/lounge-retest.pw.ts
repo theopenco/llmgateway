@@ -1278,6 +1278,10 @@ for (const locks of ["available", "missing", "denied"]) {
 					const retry = unsaved.getByRole("button", {
 						name: "Retry saving audio",
 					});
+					await expect(unsaved.locator("audio")).toHaveCount(1);
+					await expect(
+						unsaved.getByRole("button", { name: "Discard" }),
+					).toHaveCount(0);
 					if (locks === "denied") {
 						await expect(unsaved.locator("audio")).toHaveCount(1);
 						await page.route("**/playground/audio-history**", (route) =>
@@ -1348,4 +1352,65 @@ test("image generation waits for the account that will own the result", async ({
 	await input.fill("A red kite");
 	await input.press("Enter");
 	await expect.poll(() => calls).toBe(1);
+});
+
+test("discard clears an early audio backup if the complete copy exceeded browser storage", async ({
+	page,
+}) => {
+	await page.addInitScript(() => {
+		const put = IDBObjectStore.prototype.put;
+		IDBObjectStore.prototype.put = function (value, key) {
+			if (
+				this.name === "clips" &&
+				value.models?.every((slot: { audio: unknown }) => slot.audio)
+			) {
+				throw new DOMException("Full", "QuotaExceededError");
+			}
+			return put.call(this, value, key);
+		};
+	});
+	await page.route("**/playground/audio-history**", (route) =>
+		route.request().method() === "POST"
+			? route.fulfill({ status: 503, json: { message: "Busy" } })
+			: route.continue(),
+	);
+	let calls = 0;
+	await page.route("**/api/audio", (route) => {
+		calls++;
+		return route.fulfill({
+			json: { audio: { mediaType: "audio/mpeg", base64: "YQ==" } },
+		});
+	});
+	await page.goto(
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1",
+	);
+	const input = page.getByRole("textbox", { name: "Speech text" });
+	await input.fill("Lighthouse stories");
+	await input.press("Enter");
+	const pending = page.getByRole("region", { name: "Unsaved audio" });
+	await expect(pending.locator("audio")).toHaveCount(2);
+	page.once("dialog", async (dialog) => {
+		await dialog.accept();
+	});
+	await pending.getByRole("button", { name: "Discard" }).click();
+	await expect(pending).toHaveCount(0);
+	const count = await page.evaluate(
+		() =>
+			new Promise<number>((resolve, reject) => {
+				const open = indexedDB.open("lounge-unsaved-audio");
+				open.onerror = () => reject(new Error("Audio storage did not open"));
+				open.onsuccess = () => {
+					const db = open.result;
+					const count = db.transaction("clips").objectStore("clips").count();
+					count.onerror = () =>
+						reject(new Error("Could not count saved clips"));
+					count.onsuccess = () => {
+						db.close();
+						resolve(count.result);
+					};
+				};
+			}),
+	);
+	expect(count).toBe(0);
+	expect(calls).toBe(2);
 });

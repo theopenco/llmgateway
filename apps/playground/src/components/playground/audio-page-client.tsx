@@ -739,8 +739,10 @@ export default function AudioPageClient({
 										<p className="text-xs text-muted-foreground">
 											{entry.stored
 												? "A copy is in this browser."
-												: "Download before reloading. Browser storage is unavailable."}{" "}
+												: "Download before reloading. The full recording could not be stored in this browser."}{" "}
 											Retrying won’t generate or charge again.
+											{entry.mayBeActive &&
+												" Another tab may still be generating. Save available clips before deleting them from history."}
 										</p>
 									</div>
 									<Button
@@ -750,14 +752,16 @@ export default function AudioPageClient({
 									>
 										{entry.saving ? "Saving…" : "Retry saving audio"}
 									</Button>
-									<Button
-										size="sm"
-										variant="outline"
-										disabled={entry.saving}
-										onClick={() => void discard(entry)}
-									>
-										Discard
-									</Button>
+									{!entry.mayBeActive && (
+										<Button
+											size="sm"
+											variant="outline"
+											disabled={entry.saving}
+											onClick={() => void discard(entry)}
+										>
+											Discard
+										</Button>
+									)}
 								</div>
 								<AudioGallery
 									items={[entry.item]}
