@@ -41,7 +41,11 @@ export function useSocialSignup(): SocialSignup | null {
  */
 export function useReportSocialSignup<User>(
 	signup: SocialSignup | null,
-	{ user, isLoading }: { user: User | null; isLoading: boolean },
+	{
+		user,
+		isLoading,
+		error,
+	}: { user: User | null; isLoading: boolean; error: unknown },
 	report: (signup: SocialSignup, user: User) => void,
 ) {
 	const settled = useRef(false);
@@ -50,12 +54,27 @@ export function useReportSocialSignup<User>(
 		if (!signup || isLoading || settled.current) {
 			return;
 		}
+		// Any other failed lookup says nothing about the visitor: keep the marker
+		// for the next lookup or a reload.
+		if (!user && !isSignedOut(error)) {
+			return;
+		}
 		settled.current = true;
 		if (user) {
 			report(signup, user);
 		}
 		clearMarker();
-	}, [signup, user, isLoading, report]);
+	}, [signup, user, isLoading, error, report]);
+}
+
+/** The typed client throws the response body, and the API's 401 has only this. */
+function isSignedOut(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"message" in error &&
+		error.message === "Unauthorized"
+	);
 }
 
 function clearMarker() {
