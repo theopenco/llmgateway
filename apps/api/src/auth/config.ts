@@ -4,7 +4,7 @@ import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
 import { instrumentBetterAuth } from "@kubiks/otel-better-auth";
 import { betterAuth } from "better-auth";
-import { APIError, createAuthMiddleware } from "better-auth/api";
+import { APIError, createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { bearer, deviceAuthorization } from "better-auth/plugins";
 import { Redis } from "ioredis";
 
@@ -16,6 +16,7 @@ import {
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
 import {
+	resolveSignupApp,
 	resolveSignupMethod,
 	isSelfServeSignupMethod,
 } from "@/auth/signup-method.js";
@@ -77,6 +78,7 @@ const apiUrl = getApiBaseUrl();
 const cookieDomain = process.env.COOKIE_DOMAIN ?? "localhost";
 const uiUrl = process.env.UI_URL ?? "http://localhost:3002";
 const codeUrl = process.env.CODE_URL ?? "http://localhost:3004";
+const playgroundUrl = process.env.PLAYGROUND_URL ?? "http://localhost:3003";
 const adminUrl = process.env.ADMIN_URL ?? "http://localhost:3006";
 const airsideUrl = process.env.AIRSIDE_URL ?? "http://localhost:3007";
 const originUrls =
@@ -895,13 +897,34 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 						// browser's person once the dashboard identifies them.
 						after: async (
 							user: { id: string },
-							ctx?: { path?: string; headers?: Headers } | null,
+							ctx?: {
+								path?: string;
+								params?: Record<string, string | undefined>;
+								headers?: Headers;
+							} | null,
 						) => {
+							// The provider's callback carries no app origin, only the
+							// return URL saved when the flow started. Reading it must
+							// never fail a sign-up.
+							const oauthState = await getOAuthState().catch(() => null);
 							posthog.capture({
 								distinctId: user.id,
 								event: "account_created",
 								properties: {
-									method: resolveSignupMethod(ctx?.path),
+									method: resolveSignupMethod(ctx?.path, ctx?.params),
+									app: resolveSignupApp(
+										[
+											oauthState?.callbackURL,
+											ctx?.headers?.get("origin"),
+											ctx?.headers?.get("referer"),
+										],
+										{
+											gateway: uiUrl,
+											devpass: codeUrl,
+											lounge: playgroundUrl,
+											airside: airsideUrl,
+										},
+									),
 									country: getCountryFromHeaders(ctx?.headers),
 								},
 							});

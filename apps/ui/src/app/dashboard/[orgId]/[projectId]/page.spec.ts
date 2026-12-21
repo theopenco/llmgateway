@@ -88,6 +88,22 @@ describe("project dashboard page", () => {
 		},
 	);
 
+	test("keeps the social sign-up marker on the developer redirect", async () => {
+		getUserMe.mockResolvedValue({ user: { id: "user-1" } });
+		getOrganizations.mockResolvedValue({
+			organizations: [{ id: "org-1", role: "developer" }],
+		});
+
+		await expect(
+			Dashboard({
+				...props,
+				searchParams: Promise.resolve({ signup_method: "github" }),
+			}),
+		).rejects.toThrow(
+			"redirect /dashboard/org-1/project-1/me?signup_method=github",
+		);
+	});
+
 	test("streams the pending activity query for a signed-in user", async () => {
 		getUserMe.mockResolvedValue({ user: { id: "user-1" } });
 		getOrganizations.mockResolvedValue({

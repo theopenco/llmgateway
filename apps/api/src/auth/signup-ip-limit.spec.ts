@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { posthog } from "@/posthog.js";
+
 import { db, inArray, tables } from "@llmgateway/db";
 import { randomInt } from "@llmgateway/shared/random";
 
@@ -65,7 +67,11 @@ function jsonResponse(body: unknown) {
  * Runs a GitHub sign-up through the real `/sign-in/social` and
  * `/callback/github` routes, with GitHub's token and profile endpoints stubbed.
  */
-async function signUpWithGithub(address: string, email = newEmail()) {
+async function signUpWithGithub(
+	address: string,
+	email = newEmail(),
+	appUrl = "http://localhost:3002",
+) {
 	vi.stubGlobal(
 		"fetch",
 		vi.fn(async (input: string | URL | Request) => {
@@ -97,15 +103,16 @@ async function signUpWithGithub(address: string, email = newEmail()) {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
-				Origin: "http://localhost:3002",
+				Origin: appUrl,
 				"X-Client-Ip": address,
 			},
 			body: JSON.stringify({
 				provider: "github",
 				requestSignUp: true,
 				disableRedirect: true,
-				callbackURL: "http://localhost:3002/dashboard",
-				errorCallbackURL: "http://localhost:3002/signup",
+				callbackURL: `${appUrl}/dashboard`,
+				newUserCallbackURL: `${appUrl}/dashboard?signup_method=github`,
+				errorCallbackURL: `${appUrl}/signup`,
 			}),
 		}),
 	);
@@ -263,10 +270,45 @@ describe("per-IP account creation limit", () => {
 
 		expect(response.status).toBe(302);
 		expect(response.headers.get("Location")).toBe(
-			"http://localhost:3002/dashboard",
+			"http://localhost:3002/dashboard?signup_method=github",
 		);
 		expect(await userExists(created.at(-1)!)).toBe(true);
 		expect(await redisClient.get(counterKey(ip))).toBe("1");
+	});
+
+	test("reports a social sign-up once, with its provider and app", async () => {
+		const capture = vi.spyOn(posthog, "capture");
+		const devpassUrl = process.env.CODE_URL ?? "http://localhost:3004";
+		const email = newEmail();
+		try {
+			const first = await signUpWithGithub(ip, email, devpassUrl);
+			expect(first.headers.get("Location")).toBe(
+				`${devpassUrl}/dashboard?signup_method=github`,
+			);
+			// The same GitHub account again is a sign-in, not a sign-up.
+			const again = await signUpWithGithub(ip, email, devpassUrl);
+			expect(again.headers.get("Location")).toBe(`${devpassUrl}/dashboard`);
+
+			const user = await db.query.user.findFirst({
+				where: { email: { eq: email } },
+			});
+			expect(
+				capture.mock.calls
+					.map(([message]) => message)
+					.filter((message) => message.event === "account_created"),
+			).toEqual([
+				{
+					distinctId: user!.id,
+					event: "account_created",
+					properties: expect.objectContaining({
+						method: "github",
+						app: "devpass",
+					}),
+				},
+			]);
+		} finally {
+			capture.mockRestore();
+		}
 	});
 
 	test("sends a social sign-up over the cap back to the sign-up page", async () => {

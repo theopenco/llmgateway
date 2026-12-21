@@ -12,6 +12,7 @@ import { isEmailOnSsoDomains } from "@/lib/sso-domains.js";
 import { recomputeUserRole as applyUserRole } from "@/lib/sso-roles.js";
 import { recomputeUserTeam as applyUserTeam } from "@/lib/sso-teams.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
+import { posthog } from "@/posthog.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -568,6 +569,12 @@ scim.post("/Users", async (c) => {
 				name: tables.user.name,
 			});
 		user = created;
+		// Inserted directly, so Better Auth's create hook never counts it.
+		posthog.capture({
+			distinctId: created.id,
+			event: "account_created",
+			properties: { method: "scim", app: "unknown" },
+		});
 
 		// No `account` row is created here: SCIM has no way to know the id the
 		// IdP will assert at SAML login (the signed NameID, e.g. Entra's UPN, vs

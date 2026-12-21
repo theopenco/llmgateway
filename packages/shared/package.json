@@ -398,6 +398,16 @@
 			"types": "./dist/posthog-lazy.d.ts",
 			"import": "./dist/posthog-lazy.js",
 			"default": "./dist/posthog-lazy.js"
+		},
+		"./signup-method": {
+			"types": "./dist/signup-method.d.ts",
+			"import": "./dist/signup-method.js",
+			"default": "./dist/signup-method.js"
+		},
+		"./use-signup-method": {
+			"types": "./dist/use-signup-method.d.ts",
+			"import": "./dist/use-signup-method.js",
+			"default": "./dist/use-signup-method.js"
 		}
 	},
 	"module": "./dist/index.js",
