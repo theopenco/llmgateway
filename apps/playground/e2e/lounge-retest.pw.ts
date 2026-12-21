@@ -1275,16 +1275,35 @@ for (const locks of ["available", "missing", "denied"]) {
 				if (locks === "available") {
 					await expect(unsaved).toHaveCount(0);
 				} else {
-					await unsaved
-						.getByRole("button", { name: "Retry saving audio" })
-						.click();
+					const retry = unsaved.getByRole("button", {
+						name: "Retry saving audio",
+					});
+					if (locks === "denied") {
+						await expect(unsaved.locator("audio")).toHaveCount(1);
+						await page.route("**/playground/audio-history**", (route) =>
+							route.request().method() === "POST"
+								? route.fulfill({ status: 503, json: { message: "Busy" } })
+								: route.continue(),
+						);
+						held.resolve(null);
+						await expect(
+							page
+								.getByRole("region", { name: "Unsaved audio" })
+								.locator("audio"),
+						).toHaveCount(2);
+						await retry.click();
+						await expect(unsaved.locator("audio")).toHaveCount(2);
+					}
+					await retry.click();
 					await expect(unsaved).toHaveCount(0);
 				}
 			} finally {
 				held.resolve(null);
 				await peer.close();
 			}
-			await expect(page).toHaveURL(/[?&]id=/);
+			if (locks !== "denied") {
+				await expect(page).toHaveURL(/[?&]id=/);
+			}
 			const res = await page.request.get(
 				api + "/playground/audio-history?organizationId=" + org,
 			);

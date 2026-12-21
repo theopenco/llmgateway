@@ -20,7 +20,8 @@ export function usePendingAudio(
 	organizationId: string | undefined,
 ) {
 	const cache = useQueryClient();
-	const scope = JSON.stringify([ownerId, organizationId]);
+	const legacyScope = JSON.stringify([ownerId, organizationId]);
+	const scope = "incremental:" + legacyScope;
 	const key = useMemo(() => ["unsaved-audio", scope] as const, [scope]);
 	const { mutateAsync } = useSaveAudioHistory();
 	const { data: pending = [] } = useQuery({
@@ -33,7 +34,7 @@ export function usePendingAudio(
 			const all = await keys<[string, string]>(clips);
 			const items = await Promise.all(
 				all
-					.filter(([owner]) => owner === scope)
+					.filter(([owner]) => owner === scope || owner === legacyScope)
 					.map((key) =>
 						withAudioLock(
 							key[1],
@@ -50,16 +51,7 @@ export function usePendingAudio(
 				) {
 					return [];
 				}
-				const models = item.models.map((model) =>
-					model.isLoading
-						? {
-								...model,
-								isLoading: false,
-								error: "No audio was received before leaving the page.",
-							}
-						: model,
-				);
-				return [{ item: { ...item, models }, stored: true, saving: false }];
+				return [recoveredClip(item)];
 			});
 		},
 	});
@@ -75,8 +67,9 @@ export function usePendingAudio(
 	const forget = useCallback(
 		async (item: AudioGalleryItem, stored: boolean) => {
 			const id = item.id;
+			let retained: AudioGalleryItem | undefined;
 			if (stored) {
-				await clips("readwrite", async (store) => {
+				retained = await clips("readwrite", async (store) => {
 					const key = [scope, id];
 					const current = await promisifyRequest<AudioGalleryItem | undefined>(
 						store.get(key),
@@ -86,16 +79,18 @@ export function usePendingAudio(
 							(model, index) => model.audio && !item.models[index]?.audio,
 						)
 					) {
-						return;
+						return current;
 					}
 					store.delete(key);
+					store.delete([legacyScope, id]);
 					await promisifyRequest(store.transaction);
+					return undefined;
 				});
 			}
 			await cache.cancelQueries({ queryKey: key });
-			update(id);
+			update(id, retained ? recoveredClip(retained) : undefined);
 		},
-		[cache, key, scope, update],
+		[cache, key, scope, legacyScope, update],
 	);
 	const backup = useCallback(
 		async (item: AudioGalleryItem) => {
@@ -223,4 +218,17 @@ export async function withAudioLock<T>(
 		}
 	}
 	return await task();
+}
+
+function recoveredClip(item: AudioGalleryItem): PendingClip {
+	const models = item.models.map((model) =>
+		model.isLoading
+			? {
+					...model,
+					isLoading: false,
+					error: "No audio was received before leaving the page.",
+				}
+			: model,
+	);
+	return { item: { ...item, models }, stored: true, saving: false };
 }
