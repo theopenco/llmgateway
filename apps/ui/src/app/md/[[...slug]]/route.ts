@@ -13,24 +13,22 @@ This path does not exist on llmgateway.io. Where to look next:
 - [Model catalog](https://llmgateway.io/models)
 `;
 
-// The files are static per deploy, so each is self-fetched at most once per
-// server process. MARKDOWN_PAGES is a fixed map, so the cache is bounded.
-const markdownCache = new Map<string, string>();
+const MARKDOWN_CACHE_TTL_MS = 60_000;
+const markdownCache = new Map<string, { text: string; fetchedAt: number }>();
 
 async function loadMarkdown(file: string): Promise<string | null> {
 	const cached = markdownCache.get(file);
-	if (cached !== undefined) {
-		return cached;
+	if (cached && Date.now() - cached.fetchedAt < MARKDOWN_CACHE_TTL_MS) {
+		return cached.text;
 	}
-	// Self-fetch the static file from the trusted configured origin (never
-	// the request's own Host header) so this works in any deployment layout
-	// without trusting attacker-controllable input.
-	const res = await fetch(new URL(`/${file}`, getConfig().appUrl));
+	const res = await fetch(new URL(`/${file}`, getConfig().appUrl), {
+		cache: "no-store",
+	});
 	if (!res.ok) {
 		return null;
 	}
 	const text = await res.text();
-	markdownCache.set(file, text);
+	markdownCache.set(file, { text, fetchedAt: Date.now() });
 	return text;
 }
 
