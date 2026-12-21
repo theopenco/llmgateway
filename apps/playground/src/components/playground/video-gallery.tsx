@@ -350,9 +350,9 @@ function ComparisonModeItem({ item }: { item: VideoGalleryItem }) {
 							: "grid-cols-1 md:grid-cols-2 lg:grid-cols-3"
 				}`}
 			>
-				{item.models.map((model) => {
+				{item.models.map((model, slot) => {
 					return (
-						<div key={model.modelId} className="space-y-2">
+						<div key={slot} className="space-y-2">
 							<Badge variant="outline" className="text-xs">
 								{model.modelName}
 							</Badge>

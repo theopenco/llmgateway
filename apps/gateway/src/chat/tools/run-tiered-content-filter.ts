@@ -124,8 +124,7 @@ export async function startTieredContentFilter(
 				}))
 			: { outcome: null, pending: track(run(undefined)) };
 
-	// Shadow verdicts count too: a hit can need two classifiers to agree, and
-	// a shadow's minor signal keeps a request's images.
+	// Shadow verdicts count too: a hit can need two classifiers to agree.
 	void (started.pending ?? Promise.resolve(started.outcome))
 		.then((outcome) => {
 			if (outcome) {

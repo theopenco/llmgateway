@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+import type { Page, Route } from "@playwright/test";
+
 const api = process.env.PW_API_URL ?? "http://localhost:4002";
 const org = "test-org-id";
 
@@ -106,6 +108,7 @@ test("earlier replies survive retries and a failed edit", async ({ page }) => {
 	for (const [role, content] of [
 		["user", "Short summary"],
 		["assistant", "Original reply"],
+		["assistant", ""],
 		["assistant", "Replacement reply"],
 		["user", "Add an example"],
 		["assistant", "The example"],
@@ -115,7 +118,18 @@ test("earlier replies survive retries and a failed edit", async ({ page }) => {
 			{
 				data: {
 					role,
-					content,
+					...(content
+						? { content }
+						: {
+								images: JSON.stringify([
+									{
+										type: "image_url",
+										image_url: {
+											url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+										},
+									},
+								]),
+							}),
 					...(role === "assistant"
 						? { metadata: { usage: { totalCost: 0.01 } } }
 						: {}),
@@ -131,13 +145,14 @@ test("earlier replies survive retries and a failed edit", async ({ page }) => {
 	const log = page.getByRole("log");
 	await log.getByText("Previous replies").click();
 	await expect(log.getByText("Original reply")).toBeVisible();
-	await expect(page.getByText("Visible replies: $0.02")).toBeVisible();
+	await expect(log.locator('details img[alt="Generated image"]')).toBeVisible();
+	await expect(page.getByText("Chat total: $0.04")).toBeVisible();
 	await log.getByRole("button", { name: "Edit and retry" }).first().click();
 	await log.getByRole("textbox").fill("Revised summary");
 	await log.getByRole("button", { name: "Send", exact: true }).click();
 	await expect(log.getByText("Revised summary")).toBeVisible();
 	const backup = page.getByTitle(`${title} v2`, { exact: true });
-	await expect(backup).toContainText("5 messages");
+	await expect(backup).toContainText("6 messages");
 	await expect(log.getByRole("alert")).toBeVisible();
 	await backup.click();
 	await expect
@@ -188,4 +203,880 @@ test("temporary chat explains retention separately from Lounge history", async (
 	await expect(
 		page.getByRole("link", { name: "What gets saved?" }),
 	).toHaveAttribute("href", /\/learn\/playground#temporary-chats$/);
+});
+
+function complete(
+	route: Route,
+	parts: Record<string, unknown>[] = [
+		{ type: "text-start", id: "reply" },
+		{ type: "text-delta", id: "reply", delta: "A sample answer" },
+		{ type: "text-end", id: "reply" },
+	],
+) {
+	const chunks = [
+		{ type: "start" },
+		{ type: "start-step" },
+		...parts,
+		{ type: "finish-step" },
+		{ type: "finish", finishReason: "stop" },
+	];
+	return route.fulfill({
+		contentType: "text/event-stream",
+		headers: { "x-vercel-ai-ui-message-stream": "v1" },
+		body:
+			chunks
+				.map((chunk) => "data: " + JSON.stringify(chunk) + "\n\n")
+				.join("") + "data: [DONE]\n\n",
+	});
+}
+
+async function sendPrompt(page: Page) {
+	await expect(
+		page.getByRole("button", { name: /admin@example\.com/ }),
+	).toBeAttached();
+	const box = page.getByPlaceholder("Message", { exact: true }).first();
+	await box.fill("An example prompt");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }).first(),
+	).toBeEnabled();
+	await box.press("Enter");
+}
+
+test("a restored comparison on a phone sends just one request and can be exited", async ({
+	page,
+}) => {
+	const create = async (parentChatId?: string) => {
+		const response = await page.request.post(api + "/chats", {
+			data: {
+				title: "Restored comparison",
+				model: "auto",
+				organizationId: org,
+				parentChatId,
+				comparisonEnabled: !parentChatId,
+			},
+		});
+		expect(response.status()).toBe(201);
+		return (await response.json()).chat.id as string;
+	};
+	const id = await create();
+	try {
+		await create(id);
+		let turns = 0;
+		await page.route("**/api/chat", (route) => {
+			turns++;
+			return complete(route);
+		});
+		await page.goto("/?orgId=" + org + "&id=" + id);
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			2,
+			{ timeout: 20000 },
+		);
+		await expect(
+			page.getByRole("switch", { name: "Comparison mode" }),
+		).toBeEnabled({ timeout: 20000 });
+		await page.setViewportSize({ width: 390, height: 844 });
+		await expect(
+			page.getByRole("textbox", { name: "Message", exact: true }),
+		).toHaveCount(1);
+		const box = page.getByPlaceholder("Message", { exact: true }).first();
+		await box.fill("One request, not two");
+		await expect(
+			page.getByRole("button", { name: "Submit", exact: true }).first(),
+		).toBeEnabled();
+		await box.press("Enter");
+		await expect(page.getByText("A sample answer").first()).toBeVisible();
+		const toggle = page.getByRole("switch", { name: "Comparison mode" });
+		await expect(toggle).toBeEnabled();
+		expect(turns).toBe(1);
+		await expect
+			.poll(() =>
+				page
+					.getByRole("log")
+					.evaluate((el) => parseFloat(getComputedStyle(el).paddingBottom)),
+			)
+			.toBeGreaterThan(50);
+		await toggle.press("Space");
+		await expect(page).not.toHaveURL(/compare=1/);
+		await expect
+			.poll(
+				async () =>
+					(await (await page.request.get(api + "/chats/" + id)).json()).chat
+						.comparisonEnabled,
+			)
+			.toBe(false);
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			1,
+		);
+		await page.reload();
+		await expect(page.getByText("A sample answer")).toBeVisible();
+		await expect(toggle).not.toBeChecked();
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			1,
+		);
+		await toggle.press("Space");
+		await expect
+			.poll(
+				async () =>
+					(await (await page.request.get(api + "/chats/" + id)).json()).chat
+						.comparisonEnabled,
+			)
+			.toBe(true);
+		await page.reload();
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			2,
+		);
+		expect(turns).toBe(1);
+		const disabled = await page.request.patch(api + "/chats/" + id, {
+			data: { comparisonEnabled: false },
+		});
+		expect(disabled.ok()).toBe(true);
+		await box.fill("Only this model");
+		await box.press("Enter");
+		await expect(
+			page.getByRole("log").getByText("A sample answer"),
+		).toHaveCount(2);
+		await expect(toggle).not.toBeChecked();
+		expect(turns).toBe(2);
+		await expect(toggle).toBeEnabled();
+		await toggle.press("Space");
+		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+			2,
+		);
+		await page.setViewportSize({ width: 390, height: 844 });
+		expect(
+			(
+				await page.request.patch(api + "/chats/" + id, {
+					data: { comparisonEnabled: false },
+				})
+			).ok(),
+		).toBe(true);
+		await box.fill("Still one");
+		await box.press("Enter");
+		await expect(
+			page.getByRole("log").getByText("A sample answer"),
+		).toHaveCount(3);
+		await expect(
+			page.getByText("Other replies are saved.", { exact: false }),
+		).toBeVisible();
+		await expect(toggle).toBeHidden();
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await expect(toggle).not.toBeChecked();
+		expect(turns).toBe(3);
+	} finally {
+		await page.request.delete(api + "/chats/" + id);
+	}
+});
+
+test("retry refreshes connector choices and a report excludes conversation text", async ({
+	page,
+}) => {
+	let enabled = true;
+	const ids: string[][] = [];
+	await page.route("**/connectors", (route) =>
+		route.fulfill({
+			json: {
+				connectors: [
+					{
+						id: "gmail",
+						name: "Gmail",
+						description: "Mail",
+						enabled,
+						available: true,
+						connected: true,
+					},
+				],
+			},
+		}),
+	);
+	await page.route("**/api/chat", (route) => {
+		ids.push(route.request().postDataJSON().connector_ids);
+		return ids.length === 1
+			? route.fulfill({ status: 503, json: { error: "Try later" } })
+			: complete(route);
+	});
+	await page.goto("/?orgId=" + org);
+	await expect(
+		page.getByRole("button", { name: "Connectors, 1 enabled" }),
+	).toBeVisible();
+	await sendPrompt(page);
+	await expect(page.getByRole("log").getByRole("alert")).toContainText(
+		"Try later",
+	);
+	enabled = false;
+	await page.getByRole("button", { name: "Retry", exact: true }).click();
+	await expect(page.getByText("A sample answer")).toBeVisible();
+	expect(ids).toEqual([["gmail"], []]);
+	await page.getByRole("button", { name: "Report reply" }).click();
+	await page.getByLabel("What went wrong?").fill("Incorrect dates");
+	const link = page.getByRole("link", { name: "Open email draft" });
+	await expect(link).toHaveAttribute("href", /Incorrect%20dates/);
+	await expect(link).toHaveAttribute(
+		"href",
+		/^mailto:contact@llmgateway\.io\?/,
+	);
+	expect(
+		decodeURIComponent((await link.getAttribute("href")) ?? ""),
+	).not.toMatch(/An example prompt|A sample answer/);
+});
+
+test("unsynced comparison drafts survive mobile suspension without being sent", async ({
+	page,
+}) => {
+	let turns = 0;
+	await page.route("**/api/chat", (route) => {
+		turns++;
+		return complete(route);
+	});
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	const boxes = page.getByRole("textbox", { name: "Message", exact: true });
+	await expect(boxes).toHaveCount(2);
+	await page.getByRole("button", { name: "On", exact: true }).click();
+	await boxes.nth(1).fill("Unsent panel draft");
+	await page.setViewportSize({ width: 390, height: 844 });
+	await expect(boxes).toHaveCount(1);
+	await expect(boxes.first()).toBeEmpty();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await expect(boxes.nth(1)).toHaveValue("Unsent panel draft");
+	expect(turns).toBe(0);
+});
+
+test("resizing keeps the primary attachment and secondary response settings", async ({
+	page,
+}) => {
+	await page.goto(
+		"/?orgId=" +
+			org +
+			"&model=openai/gpt-4o-mini,openai/gpt-6.3-astra&compare=1",
+	);
+	const effort = page.getByLabel("Reasoning effort").last();
+	await effort.click();
+	await page.getByRole("option", { name: "High", exact: true }).click();
+	const files = page.locator('input[type="file"][aria-label="Upload files"]');
+	const upload = {
+		name: "draft.png",
+		mimeType: "image/png",
+		buffer: Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+			"base64",
+		),
+	};
+	await files.first().setInputFiles(upload);
+	await files.last().setInputFiles({ ...upload, name: "panel.png" });
+	const attachment = page
+		.getByRole("button", { name: "Remove attachment" })
+		.first();
+	await expect(attachment).toBeAttached();
+	await page.setViewportSize({ width: 390, height: 844 });
+	await expect(page.getByText(/Comparison paused/)).toBeVisible();
+	await expect(attachment).toBeAttached();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await expect(effort).toContainText("High");
+	await expect(
+		page.getByRole("button", { name: "Remove attachment" }),
+	).toHaveCount(2);
+	const image = page.locator('img[src^="blob:"]').last();
+	await expect
+		.poll(
+			async () =>
+				await image.evaluate(async (node) => {
+					try {
+						return (await (await fetch(node.getAttribute("src")!)).blob()).size;
+					} catch {
+						return 0;
+					}
+				}),
+		)
+		.toBe(upload.buffer.length);
+});
+
+test("image-only comparison replies survive a reload", async ({ page }) => {
+	const pixel =
+		"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+	const saves: number[] = [];
+	page.on("response", (response) => {
+		if (
+			response.request().method() === "POST" &&
+			response.url().endsWith("/messages") &&
+			response.request().postDataJSON().role === "assistant"
+		) {
+			saves.push(response.status());
+		}
+	});
+	await page.route("**/api/chat", (route) =>
+		complete(route, [{ type: "file", mediaType: "image/png", url: pixel }]),
+	);
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+		2,
+	);
+	await sendPrompt(page);
+	await expect.poll(() => saves, { timeout: 20000 }).toEqual([201, 201]);
+	await expect(page).toHaveURL(/[?&]id=/);
+	await page.reload();
+	await expect(
+		page.getByRole("log").locator('img[src^="data:image/png"]'),
+	).toHaveCount(2, { timeout: 15000 });
+});
+
+for (const [studio, label] of [
+	["audio", "No audio yet"],
+	["image", "No images yet"],
+	["video", "Shot library"],
+	["decisions", "No decisions yet"],
+]) {
+	test(
+		studio + " keeps the gallery available below one dollar",
+		async ({ page, context, baseURL }) => {
+			await context.addCookies([
+				{ name: "llmgateway_chat_context", value: "1", url: baseURL! },
+			]);
+			let loaded = false;
+			await page.route("**/chat-plans/status", async (route) => {
+				const response = await route.fetch();
+				loaded = true;
+				await route.fulfill({
+					response,
+					json: {
+						...(await response.json()),
+						chatPlan: "pro",
+						chatPlanCreditsLimit: "60",
+						regularCredits: "0",
+						chatPlanCreditsRemaining: "0.25",
+					},
+				});
+			});
+			await page.goto("/" + studio);
+			await expect.poll(() => loaded).toBe(true);
+			await expect(page.getByText(/0\.25 of/).first()).toBeVisible();
+			await expect(page.getByText(label, { exact: true })).toBeVisible();
+		},
+	);
+}
+
+for (const studio of ["image", "video"]) {
+	test(
+		studio + " rejects stale models from a URL and saved preferences",
+		async ({ page, context, baseURL }) => {
+			const live =
+				studio === "image" ? "gemini-3.1-flash-image" : "kling-v4-5-preview";
+			await context.addCookies([
+				{
+					name: "llmgateway_model_" + studio,
+					value: encodeURIComponent("retired/removed," + live),
+					url: baseURL!,
+				},
+			]);
+			await page.goto("/" + studio + "?orgId=" + org + "&model=removed");
+			await expect
+				.poll(() => new URL(page.url()).searchParams.get("model"))
+				.toBe(live);
+			await expect
+				.poll(
+					async () =>
+						(await context.cookies()).find(
+							(c) => c.name === "llmgateway_model_" + studio,
+						)?.value,
+				)
+				.toBe(live);
+		},
+	);
+}
+
+test("voice previews and clip prices follow the chosen voice and survive reopening audio history", async ({
+	page,
+}) => {
+	const id = "gpt-4o-mini-tts";
+	const requests: { voice: string; model: string }[] = [];
+	let release!: () => void;
+	const wait = new Promise<null>((resolve) => {
+		release = () => resolve(null);
+	});
+	await page.route("**/api/audio", async (route) => {
+		requests.push(route.request().postDataJSON());
+		await wait;
+		return await route.fulfill({
+			json: {
+				audio: { mediaType: "audio/mpeg", base64: "YWJj" },
+				cost: 0.000123,
+			},
+		});
+	});
+	await page.route("https://cdn.openai.com/**", (route) =>
+		route.fulfill({ contentType: "audio/wav", body: "audio" }),
+	);
+	await page.goto("/audio?orgId=" + org + "&model=" + id);
+	await page.getByRole("combobox", { name: "Voice", exact: true }).click();
+	const voice = page.getByRole("option", { name: /Onyx/ });
+	await expect(voice).toContainText(/deep/i);
+	await voice.click();
+	await page.getByRole("button", { name: /Play Onyx sample/ }).click();
+	expect(requests).toHaveLength(0);
+	const box = page.getByRole("textbox", { name: "Speech text" });
+	await box.fill("Welcome to the first edition of our podcast.");
+	await expect(page.getByText(/Estimated.*\$/)).toBeVisible();
+	await box.press("Enter");
+	await expect.poll(() => requests.length).toBe(1);
+	const picker = page.getByRole("combobox", { name: "Voice", exact: true });
+	await picker.click();
+	await page.getByRole("option", { name: /Nova/ }).click();
+	release();
+	await expect(page.getByText("Clip cost: $0.000123")).toBeVisible();
+	expect(requests).toEqual([
+		expect.objectContaining({ voice: "onyx", model: id }),
+	]);
+	await page.waitForURL(/[?&]id=/);
+	await expect(page.locator("[id^=gallery-]").first()).toHaveAttribute(
+		"id",
+		"gallery-" + new URL(page.url()).searchParams.get("id"),
+	);
+	await expect(picker).toContainText("Nova");
+	await page.reload();
+	await expect(page.getByText("Clip cost: $0.000123")).toBeVisible();
+	await expect(picker).toContainText("Onyx");
+	await expect(
+		page.getByRole("button", { name: /Download .* audio/ }),
+	).toBeVisible();
+});
+test("audio history keeps old clips playable but never selects a retired route", async ({
+	page,
+}) => {
+	const retired = "retired/gpt-4o-mini-tts";
+	const entry = {
+		id: "legacy-clip",
+		prompt: "Old intro",
+		createdAt: new Date().toISOString(),
+		voice: "alloy",
+		models: [
+			{
+				modelId: retired,
+				modelName: "Former voice",
+				audio: { base64: "YQ==", mediaType: "audio/mpeg" },
+			},
+		],
+	};
+	await page.route("**/playground/audio-history**", (route) =>
+		route.fulfill({ json: { items: [entry] } }),
+	);
+	await page.goto(
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts&id=" + entry.id,
+	);
+	await expect(
+		page.getByRole("button", { name: "Download Former voice audio" }),
+	).toBeVisible();
+	let selected = "";
+	await page.route("**/api/audio", (route) => {
+		selected = route.request().postDataJSON().model;
+		return route.fulfill({ status: 503, json: { error: "No audio" } });
+	});
+	const box = page.getByRole("textbox", { name: "Speech text" });
+	await box.fill("A new intro");
+	await box.press("Enter");
+	await expect.poll(() => selected).not.toBe("");
+	expect(selected).not.toBe(retired);
+});
+for (const studio of ["image", "audio"] as const) {
+	test(
+		studio +
+			" saves both slots when the same model succeeds once and fails once",
+		async ({ page }) => {
+			const model = studio === "image" ? "gpt-image-2" : "gpt-4o-mini-tts";
+			let calls = 0;
+			const result =
+				studio === "image"
+					? {
+							images: [
+								{
+									mediaType: "image/png",
+									base64:
+										"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+								},
+							],
+						}
+					: {
+							audio: { base64: "YQ==", mediaType: "audio/mpeg" },
+							cost: 0.000012,
+						};
+			await page.route("**/api/" + studio, (route) =>
+				++calls === 1
+					? route.fulfill({ json: result })
+					: route.fulfill({
+							status: 503,
+							json: { error: "Second request failed" },
+						}),
+			);
+			await page.goto(
+				"/" +
+					studio +
+					"?orgId=" +
+					org +
+					"&model=" +
+					model +
+					"," +
+					model +
+					"&compare=1",
+			);
+			const box = page.locator("textarea").first();
+			await box.fill("Two takes");
+			const saved = page.waitForRequest(
+				(req) =>
+					req.url().includes("/" + studio + "-history") &&
+					req.method() === "POST",
+				{ timeout: 15000 },
+			);
+			await box.press("Enter");
+			const slots = (await saved).postDataJSON().models;
+			expect(calls).toBe(2);
+			expect(slots).toHaveLength(2);
+			expect(slots.filter((s: { error?: string }) => s.error)).toHaveLength(1);
+			expect(slots).toContainEqual(expect.objectContaining(result));
+		},
+	);
+}
+
+for (const [model, voice] of [
+	["orpheus-v1-english", "troy"],
+	["orpheus-arabic-saudi", "fahad"],
+	["qwen3-tts-1.7b", "vivian"],
+]) {
+	test(
+		"speech uses the offered voice and format for " + model,
+		async ({ page }) => {
+			let request: unknown;
+			await page.route("**/api/audio", (route) => {
+				request = route.request().postDataJSON();
+				return route.fulfill({ status: 503, json: { error: "No audio" } });
+			});
+			await page.goto("/audio?orgId=" + org + "&model=" + model);
+			const picker = page.getByRole("combobox", { name: "Voice", exact: true });
+			await expect(picker).toContainText(new RegExp(voice, "i"));
+			await expect(
+				page.getByRole("button", { name: /Play Alloy sample/ }),
+			).toHaveCount(0);
+			const box = page.getByRole("textbox", { name: "Speech text" });
+			await box.fill("A short test clip");
+			await box.press("Enter");
+			await expect
+				.poll(() => request)
+				.toMatchObject({ model, voice, response_format: "wav" });
+		},
+	);
+}
+
+test("a panel retry honors a comparison disabled elsewhere", async ({
+	page,
+}) => {
+	let calls = 0;
+	await page.route("**/api/chat", (route) => {
+		calls++;
+		return complete(route);
+	});
+	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
+	await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
+		2,
+	);
+	await sendPrompt(page);
+	const log = page.getByRole("log");
+	await expect(log.getByText("A sample answer")).toHaveCount(2);
+	const retry = log.last().getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toBeEnabled();
+	const id = new URL(page.url()).searchParams.get("id");
+	expect(id).toBeTruthy();
+	try {
+		expect(
+			(
+				await page.request.patch(api + "/chats/" + id, {
+					data: { comparisonEnabled: false },
+				})
+			).ok(),
+		).toBe(true);
+		await retry.click();
+		await expect(
+			page.getByRole("switch", { name: "Comparison mode" }),
+		).not.toBeChecked();
+		expect(calls).toBe(2);
+	} finally {
+		await page.request.delete(api + "/chats/" + id);
+	}
+});
+
+for (const mode of ["primary", "secondary", "stop"] as const) {
+	test(
+		"retry recovery keeps the last answer in context: " + mode,
+		async ({ page }) => {
+			const comparing = mode === "secondary";
+			const requests: { role: string; parts: unknown[] }[][] = [];
+			let hold!: () => void;
+			const held = new Promise<null>((resolve) => {
+				hold = () => resolve(null);
+			});
+			let retrying = false;
+			await page.route("**/api/chat", async (route) => {
+				requests.push(route.request().postDataJSON().messages);
+				if (retrying) {
+					retrying = false;
+					if (mode === "stop") {
+						await held;
+						await route.abort();
+						return;
+					}
+					await route.fulfill({
+						status: 503,
+						json: { error: "Retry offline" },
+					});
+					return;
+				}
+				await complete(route);
+			});
+			await page.goto(
+				"/?orgId=" + org + (comparing ? "&model=auto,auto&compare=1" : ""),
+			);
+			if (comparing) {
+				await expect(
+					page.getByPlaceholder("Message", { exact: true }),
+				).toHaveCount(2);
+			}
+			await sendPrompt(page);
+			const count = comparing ? 2 : 1;
+			await expect(
+				page.getByRole("log").getByText("A sample answer"),
+			).toHaveCount(count, { timeout: 15_000 });
+			const log = page.getByRole("log").last();
+			const retry = log.getByRole("button", { name: "Retry", exact: true });
+			await expect(retry).toBeEnabled();
+			if (comparing) {
+				await page.getByRole("button", { name: "On", exact: true }).click();
+			}
+			retrying = true;
+			await retry.click();
+			await expect.poll(() => requests.length).toBe(count + 1);
+			if (mode === "stop") {
+				await page.getByRole("button", { name: "Stop", exact: true }).click();
+				hold();
+			} else {
+				await expect(log.getByRole("alert")).toContainText("Retry offline");
+			}
+			await expect(log.getByText("A sample answer")).toBeVisible();
+			const input = page.getByPlaceholder("Message", { exact: true }).last();
+			await input.fill("What comes next?");
+			await input.press("Enter");
+			await expect.poll(() => requests.length).toBe(count + 2);
+			expect(requests.at(-1)?.map((message) => message.role)).toEqual([
+				"user",
+				"assistant",
+				"user",
+			]);
+			expect(requests.at(-1)?.[1].parts).toContainEqual(
+				expect.objectContaining({ type: "text", text: "A sample answer" }),
+			);
+		},
+	);
+}
+
+for (const [studio, model] of [
+	["audio", "gpt-4o-mini-tts"],
+	["image", "gpt-image-2"],
+	["video", "muse-video-2.0"],
+]) {
+	test(
+		studio + " studio exit survives reload without hiding saved results",
+		async ({ page }) => {
+			const id = "saved-" + studio;
+			const slot = {
+				modelId: model,
+				modelName: "Saved model",
+				audio: { base64: "YQ==", mediaType: "audio/mpeg" },
+				imageCount: 0,
+				mediaTypes: [],
+				error: "Earlier run",
+				videoUrl: null,
+				jobId: null,
+			};
+			const entry = {
+				id,
+				prompt: "A winter sky",
+				createdAt: new Date().toISOString(),
+				models: [slot, slot],
+				inputImageCount: 0,
+				referenceImageCount: 0,
+			};
+			await page.route("**/playground/" + studio + "-history**", (route) =>
+				route.fulfill({ json: { items: [entry] } }),
+			);
+			await page.goto(
+				"/" +
+					studio +
+					"?orgId=" +
+					org +
+					"&model=" +
+					model +
+					"," +
+					model +
+					"&compare=1&id=" +
+					id,
+			);
+			const gallery = page.locator("#gallery-" + id);
+			await expect(gallery.getByText("Earlier run")).toHaveCount(2);
+			const toggle = page.getByRole("switch", { name: "Comparison mode" });
+			await expect(toggle).toBeChecked();
+			await toggle.press("Space");
+			await expect
+				.poll(() => new URL(page.url()).searchParams.get("compare"))
+				.toBeNull();
+			await page.reload();
+			await expect(gallery.getByText("Earlier run")).toHaveCount(2);
+			await expect(toggle).not.toBeChecked();
+			await expect(
+				page.getByRole("button", { name: "Remove model 2" }),
+			).toHaveCount(0);
+			let calls = 0;
+			await page.route("**/api/" + studio, (route) => {
+				calls++;
+				return route.fulfill({ status: 503, json: { error: "One slot" } });
+			});
+			const input = page.locator("textarea").first();
+			await input.fill("One prompt");
+			await input.press("Enter");
+			await expect.poll(() => calls).toBe(1);
+			await expect(page.getByText("One slot").first()).toBeVisible();
+			expect(calls).toBe(1);
+		},
+	);
+}
+
+test("video reset removes the reference requirement of a hidden secondary model", async ({
+	page,
+}) => {
+	const model = "muse-video-2.0";
+	const calls: string[] = [];
+	await page.route("**/api/video", (route) => {
+		calls.push(route.request().postDataJSON().model);
+		return route.fulfill({ status: 503, json: { error: "Stopped here" } });
+	});
+	await page.goto(
+		"/video?orgId=" +
+			org +
+			"&model=" +
+			model +
+			",grok-imagine-video-1-5&compare=1",
+	);
+	await expect(
+		page.getByRole("button", { name: "Remove model 2" }),
+	).toBeVisible();
+	await page
+		.getByRole("button", { name: /New Generation/ })
+		.first()
+		.click();
+	await expect(
+		page.getByRole("switch", { name: "Comparison mode" }),
+	).not.toBeChecked();
+	const input = page.getByRole("textbox", { name: "Video prompt" });
+	await input.fill("A red kite");
+	const generate = page.getByRole("button", { name: "Generate", exact: true });
+	await expect(generate).toBeEnabled();
+	await generate.click();
+	await expect.poll(() => calls).toEqual([model]);
+});
+
+test("image comparisons respect the strictest reference limit before any request", async ({
+	page,
+}) => {
+	const requests: number[] = [];
+	await page.route("**/api/image", (route) => {
+		requests.push(route.request().postDataJSON().input_images.length);
+		return route.fulfill({ status: 503, json: { error: "No result" } });
+	});
+	await page.goto(
+		"/image?orgId=" +
+			org +
+			"&model=grok-imagine-image-2-0,grok-imagine-image&compare=1",
+	);
+	await expect(
+		page.getByRole("button", { name: "Remove model 2" }),
+	).toBeVisible();
+	const file = {
+		name: "ref.png",
+		mimeType: "image/png",
+		buffer: Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+			"base64",
+		),
+	};
+	await page
+		.locator('input[type="file"]')
+		.first()
+		.setInputFiles([file, { ...file, name: "second.png" }]);
+	await expect(
+		page.getByText(/at most 1 reference image/i).first(),
+	).toBeVisible();
+	expect(requests).toEqual([]);
+	await page.locator('input[type="file"]').first().setInputFiles(file);
+	await expect(
+		page.getByRole("button", { name: "1/1", exact: true }),
+	).toBeDisabled();
+	const input = page.locator("textarea").first();
+	await input.fill("A red kite");
+	await input.press("Enter");
+	await expect.poll(() => requests).toEqual([1, 1]);
+});
+
+test("audio save recovery survives reset and reload without generating twice", async ({
+	page,
+}) => {
+	let generations = 0;
+	const saves: string[] = [];
+	let offline = true;
+	await page.route("**/api/audio", (route) => {
+		generations++;
+		return route.fulfill({
+			json: {
+				audio: { mediaType: "audio/mpeg", base64: "YWJj" },
+				cost: 0.000123,
+			},
+		});
+	});
+	await page.route("**/playground/audio-history**", async (route) => {
+		if (route.request().method() !== "POST") {
+			await route.continue();
+			return;
+		}
+		saves.push(route.request().postDataJSON().id);
+		if (offline) {
+			await route.fulfill({ status: 503, json: { message: "Busy" } });
+			return;
+		}
+		await route.continue();
+	});
+	await page.goto("/audio?orgId=" + org + "&model=gpt-4o-mini-tts");
+	const text = "An unsaved podcast " + Date.now();
+	const input = page.getByRole("textbox", { name: "Speech text" });
+	await input.fill(text);
+	await input.press("Enter");
+	const retry = page.getByRole("button", { name: "Retry saving audio" });
+	await expect(retry).toBeVisible({ timeout: 8000 });
+	expect(saves).toHaveLength(2);
+	await expect(page.getByText("Clip cost: $0.000123").first()).toBeVisible();
+	await page
+		.getByRole("button", { name: /New Generation/ })
+		.first()
+		.click();
+	await page.reload();
+	await expect(retry).toBeVisible();
+	await expect(page.getByText(text).first()).toBeVisible();
+	offline = false;
+	await retry.click();
+	await expect(retry).toHaveCount(0);
+	await expect
+		.poll(async () => {
+			const res = await page.request.get(
+				api + "/playground/audio-history?organizationId=" + org,
+			);
+			return (await res.json()).items.filter(
+				(i: { prompt: string }) => i.prompt === text,
+			).length;
+		})
+		.toBe(1);
+	expect(generations).toBe(1);
+	expect(saves[0]).toBeTruthy();
+	expect(new Set(saves).size).toBe(1);
 });

@@ -189,6 +189,7 @@ export default async function AudioPage({
 				/>
 			) : null}
 			<AudioPageClient
+				key={selectedOrganization?.id ?? "personal"}
 				models={speechModels(models)}
 				providers={providers}
 				organizations={organizations}

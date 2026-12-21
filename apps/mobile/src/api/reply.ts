@@ -15,6 +15,9 @@ export interface Reply {
 	tools?: ToolPart[];
 	toolContinuation?: boolean;
 	error?: Error;
+	empty?: boolean;
+	replyToId?: string;
+	replyId?: string;
 }
 
 export async function generateReply({
@@ -57,9 +60,11 @@ export async function generateReply({
 				: new Error("The response failed. Please try again.");
 	}
 	if (!reply.content && !reply.reasoning) {
+		reply.empty = true;
 		reply.content = signal.aborted
 			? "Response stopped."
 			: "The response ended before any content arrived.";
+		reply.error ??= new Error(reply.content);
 	}
 	return reply;
 }
@@ -68,11 +73,13 @@ export async function saveReply(
 	chatId: string,
 	reply: Reply,
 	messageId?: string,
+	replyToId?: string,
 ) {
 	await client.POST("/chats/{id}/messages", {
 		params: { path: { id: chatId } },
 		body: {
 			id: messageId,
+			replyToId,
 			role: "assistant",
 			content: reply.content,
 			reasoning: reply.reasoning,

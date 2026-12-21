@@ -33,6 +33,12 @@ function openStream() {
 	});
 	return {
 		requested,
+		beginTool: () =>
+			controller?.enqueue(
+				encoder.encode(
+					'data: {"type":"tool-input-start","toolCallId":"call","toolName":"gmail__search_messages","dynamic":true}\n\n',
+				),
+			),
 		finish: (text: string) => {
 			for (const chunk of [
 				{ type: "start" },
@@ -72,6 +78,34 @@ function view(session: LoungeSession) {
 	});
 	return { ended: ended.promise, onIdle, save: () => saved.resolve(null) };
 }
+
+it("restores the original when a retry stops during incomplete tool input", async () => {
+	const stream = openStream();
+	const session = createLoungeSession();
+	session.chat.messages = [
+		{
+			id: "question",
+			role: "user",
+			parts: [{ type: "text", text: "Get mail" }],
+		},
+		{
+			id: "answer",
+			role: "assistant",
+			parts: [{ type: "text", text: "Original" }],
+		},
+	];
+	const pending = session.regenerate();
+	await vi.waitFor(() => expect(stream.requested).toHaveBeenCalled());
+	stream.beginTool();
+	await vi.waitFor(() =>
+		expect(session.chat.messages.at(-1)?.parts).toContainEqual(
+			expect.objectContaining({ state: "input-streaming" }),
+		),
+	);
+	session.stop();
+	await pending;
+	expect(session.chat.messages.at(-1)?.id).toBe("answer");
+});
 
 afterEach(() => {
 	discardReplies();

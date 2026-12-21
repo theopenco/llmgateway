@@ -12,6 +12,7 @@ type ChatResponse =
 	paths["/chats/{id}"]["get"]["responses"][200]["content"]["application/json"];
 type StoredMessage = ChatResponse["messages"][number];
 export type ChatMessage = StoredMessage & {
+	previousReplies?: ChatMessage[];
 	attachments: Attachment[];
 	sourceLinks: Source[];
 	toolParts?: ToolPart[];
@@ -34,7 +35,19 @@ const filesSchema = z.array(
 );
 
 export function readChat(data: ChatResponse) {
-	return { ...data, messages: data.messages.map(readChatMessage) };
+	const messages: ChatMessage[] = [];
+	for (const row of data.messages) {
+		const message = readChatMessage(row);
+		const previous = messages.at(-1);
+		if (message.role === "assistant" && previous?.role === "assistant") {
+			const { previousReplies = [], ...answer } = previous;
+			previousReplies.push(answer);
+			message.previousReplies = previousReplies;
+			messages.pop();
+		}
+		messages.push(message);
+	}
+	return { ...data, messages };
 }
 
 export function readChatMessage(message: StoredMessage): ChatMessage {

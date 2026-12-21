@@ -451,6 +451,7 @@ connectors.openapi(
 				});
 			}
 			const result = await executePersistedToolApproval({
+				chatId: c.req.header("x-tool-chat-id"),
 				userId: c.get("user")!.id,
 				messageId,
 				toolCallId,

@@ -1234,11 +1234,15 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 								: item,
 					);
 				}
-				// Token-billed rerankers (Cohere Rerank 5) report the billed
-				// tokens in meta.billed_units.input_tokens.
+				// Token-billed rerankers report the billed tokens in
+				// meta.billed_units.input_tokens (Cohere Rerank 5) or
+				// usage.total_tokens (Prime Intellect).
 				const meta = normalizedResponse.meta as
 					{ billed_units?: { input_tokens?: unknown } } | undefined;
-				const billedTokens = meta?.billed_units?.input_tokens;
+				const usage = normalizedResponse.usage as
+					{ total_tokens?: unknown } | undefined;
+				const billedTokens =
+					meta?.billed_units?.input_tokens ?? usage?.total_tokens;
 				if (typeof billedTokens === "number" && Number.isFinite(billedTokens)) {
 					promptTokens = billedTokens;
 					totalTokens = billedTokens;

@@ -60,6 +60,8 @@ export function useDataChat(chatId: string) {
 	const isOutdated = () => !!queryClient.getQueryState(queryKey)?.isInvalidated;
 	const options = api.queryOptions("get", "/chats/{id}", init, {
 		enabled: !!chatId,
+		refetchOnMount: (query) =>
+			query.state.data?.chat.comparisonEnabled ? "always" : true,
 		// An outdated copy is retried before the chat opens with it.
 		retry: (failureCount) => failureCount < 3 && isOutdated(),
 	});
@@ -69,7 +71,9 @@ export function useDataChat(chatId: string) {
 		...query,
 		// The cached copy was outdated by a save, such as a reply that finished
 		// while its chat was closed, and its replacement is still loading.
-		isRefreshing: query.isFetching && isOutdated(),
+		isRefreshing:
+			query.isFetching &&
+			(isOutdated() || query.data?.chat.comparisonEnabled === true),
 	};
 }
 
@@ -365,7 +369,10 @@ export function useAddMessage() {
 					{ status: response.status },
 				);
 			}
-			return { message: saved };
+			return {
+				message: saved,
+				comparisonEnabled: data?.comparisonEnabled === true,
+			};
 		},
 		onSuccess: (_data, variables) => {
 			// Invalidate the chats list

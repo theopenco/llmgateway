@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import {
 	preserveAnsweredToolCalls,
 	copyToolHistory,
+	toolHistoryMetadata,
 } from "@/lib/connectors/tool-approval.js";
 import { hasActiveApiKey } from "@/lib/hasActiveApiKey.js";
 import { userHasOrganizationAccess } from "@/utils/authorization.js";
@@ -164,6 +165,7 @@ const updateChatSchema = z.object({
 	title: z.string().min(1).max(200).optional(),
 	model: z.string().min(1).optional(),
 	webSearch: z.boolean().optional(),
+	comparisonEnabled: z.boolean().optional(),
 	status: z.enum(["active", "archived"]).optional(),
 	pinned: z.boolean().optional(),
 });
@@ -705,6 +707,7 @@ const getChat = createRoute({
 						chat: chatSchema,
 						messages: z.array(messageSchema),
 						comparisonChatIds: z.array(z.string()),
+						savedComparisonChatIds: z.array(z.string()).optional(),
 					}),
 				},
 			},
@@ -825,11 +828,16 @@ chats.openapi(getChat, async (c) => {
 				reasoning: message.reasoning,
 				tools: message.tools ?? null,
 				sources: message.sources ?? null,
-				metadata: message.metadata ?? null,
+				metadata: toolHistoryMetadata(message.metadata),
 				sequence: message.sequence,
 				createdAt: message.createdAt.toISOString(),
 			})),
-			comparisonChatIds: comparisonChats.map((c) => c.id),
+			comparisonChatIds: chat.comparisonEnabled
+				? comparisonChats.map((c) => c.id)
+				: [],
+			...(!chat.comparisonEnabled && comparisonChats.length > 0
+				? { savedComparisonChatIds: comparisonChats.map((c) => c.id) }
+				: {}),
 		},
 		200,
 	);
@@ -1834,6 +1842,7 @@ const addMessage = createRoute({
 				"application/json": {
 					schema: z.object({
 						message: messageSchema,
+						comparisonEnabled: z.boolean(),
 					}),
 				},
 			},
@@ -1851,7 +1860,7 @@ chats.openapi(addMessage, async (c) => {
 	const { id } = c.req.valid("param");
 	const body = c.req.valid("json");
 
-	const newMessage = await withChatLock(user.id, async (tx) => {
+	const result = await withChatLock(user.id, async (tx) => {
 		const [chat] = await tx
 			.update(tables.chat)
 			.set({ updatedAt: new Date() })
@@ -1862,11 +1871,26 @@ chats.openapi(addMessage, async (c) => {
 					eq(tables.chat.status, "active"),
 				),
 			)
-			.returning({ id: tables.chat.id });
+			.returning({
+				parentChatId: tables.chat.parentChatId,
+				comparisonEnabled: tables.chat.comparisonEnabled,
+			});
 		if (!chat) {
 			throw new HTTPException(404, { message: "Chat not found" });
 		}
 
+		if (body.role === "user" && chat.parentChatId) {
+			const parent = await tx.query.chat.findFirst({
+				columns: { comparisonEnabled: true },
+				where: { id: chat.parentChatId, userId: user.id, status: "active" },
+			});
+			if (!parent?.comparisonEnabled) {
+				throw new HTTPException(409, {
+					message:
+						"Comparison is off. Reopen the main chat and enable Compare before sending to this panel.",
+				});
+			}
+		}
 		if (body.role === "assistant") {
 			const [existing] = body.id
 				? await tx
@@ -1874,6 +1898,7 @@ chats.openapi(addMessage, async (c) => {
 							id: tables.message.id,
 							sequence: tables.message.sequence,
 							tools: tables.message.tools,
+							metadata: tables.message.metadata,
 						})
 						.from(tables.message)
 						.where(
@@ -1887,7 +1912,10 @@ chats.openapi(addMessage, async (c) => {
 				: [];
 			if (body.replyToId || !existing) {
 				const [prompt] = await tx
-					.select({ id: tables.message.id, metadata: tables.message.metadata })
+					.select({
+						id: tables.message.id,
+						metadata: tables.message.metadata,
+					})
 					.from(tables.message)
 					.where(
 						and(
@@ -1910,6 +1938,15 @@ chats.openapi(addMessage, async (c) => {
 				}
 			}
 			if (existing) {
+				if (
+					existing.metadata?.toolClaims &&
+					toolHistoryMetadata(existing.metadata)?.toolContinuation === false
+				) {
+					throw new HTTPException(409, {
+						message:
+							"A connector is still finishing this reply. Reopen the chat to continue.",
+					});
+				}
 				const [saved] = await tx
 					.update(tables.message)
 					.set({
@@ -1920,11 +1957,17 @@ chats.openapi(addMessage, async (c) => {
 						reasoning: body.reasoning,
 						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
 						sources: body.sources,
-						metadata: body.metadata,
+						metadata:
+							body.metadata && existing.metadata?.movedToolHistory === true
+								? { ...body.metadata, movedToolHistory: true }
+								: body.metadata,
 					})
 					.where(eq(tables.message.id, existing.id))
 					.returning();
-				return saved;
+				return {
+					newMessage: saved,
+					comparisonEnabled: chat.comparisonEnabled,
+				};
 			}
 		}
 
@@ -1979,15 +2022,20 @@ chats.openapi(addMessage, async (c) => {
 				message: "Message id belongs to another chat",
 			});
 		}
-		return inserted;
+		return {
+			newMessage: inserted,
+			comparisonEnabled: chat.comparisonEnabled,
+		};
 	});
 
+	const { newMessage, comparisonEnabled } = result;
 	if (body.role === "user") {
 		await awardLoungePoints(user.id, "chat_message");
 	}
 
 	return c.json(
 		{
+			comparisonEnabled,
 			message: {
 				id: newMessage.id,
 				role: newMessage.role as "user" | "assistant" | "system",
@@ -2056,6 +2104,7 @@ chats.openapi(updateMessage, async (c) => {
 					role: tables.message.role,
 					sequence: tables.message.sequence,
 					chat: tables.chat,
+					metadata: tables.message.metadata,
 				})
 				.from(tables.message)
 				.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
@@ -2080,42 +2129,48 @@ chats.openapi(updateMessage, async (c) => {
 				});
 			}
 
+			if (!("revision" in input) && message.metadata?.revisedPrompt === true) {
+				throw new HTTPException(409, {
+					message:
+						"This prompt was revised. Update Lounge before editing it again.",
+				});
+			}
+
 			const later = and(
 				eq(tables.message.chatId, id),
 				gt(tables.message.sequence, message.sequence),
 			);
 			let previousChatId: string | undefined;
-			if ("revision" in input) {
-				const [reply] = await tx
-					.select({ id: tables.message.id })
-					.from(tables.message)
-					.where(later)
-					.limit(1);
-				if (reply) {
-					await enforceActiveChatLimit(user.id, tx);
-					previousChatId = (
-						await copyConversation(tx, message.chat, user.id, message.sequence)
-					).id;
-					await tx
-						.update(tables.message)
-						.set({ chatId: previousChatId })
-						.where(later);
-				}
-			} else {
-				await tx.delete(tables.message).where(later);
+			const [reply] = await tx
+				.select({ id: tables.message.id })
+				.from(tables.message)
+				.where(later)
+				.limit(1);
+			if (reply) {
+				await enforceActiveChatLimit(user.id, tx);
+				previousChatId = (
+					await copyConversation(tx, message.chat, user.id, message.sequence)
+				).id;
+				await tx
+					.update(tables.message)
+					.set({
+						chatId: previousChatId,
+						metadata: sql`CASE WHEN ${tables.message.tools} IS NOT NULL THEN coalesce(${tables.message.metadata}, '{}'::jsonb) || '{"movedToolHistory":true}'::jsonb ELSE ${tables.message.metadata} END`,
+					})
+					.where(later);
 			}
 
 			const [updated] = await tx
 				.update(tables.message)
 				.set({
-					...("revision" in input ? { id: crypto.randomUUID() } : {}),
+					id: crypto.randomUUID(),
 					content: body.content ?? null,
 					images: body.images ?? null,
 					audios: body.audios ?? null,
 					reasoning: null,
 					tools: null,
 					sources: null,
-					metadata: "revision" in input ? { revisedPrompt: true } : undefined,
+					metadata: "revision" in input ? { revisedPrompt: true } : null,
 					updatedAt: new Date(),
 				})
 				.where(eq(tables.message.id, messageId))

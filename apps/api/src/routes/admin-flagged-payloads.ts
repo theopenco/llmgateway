@@ -105,7 +105,8 @@ const flaggedPayloadSchema = z.object({
 			}),
 		)
 		.nullable(),
-	// The image bytes are kept, encrypted (the request fired a minor signal).
+	// The image bytes are kept, encrypted (OpenAI scored a minor signal, or
+	// image screening flagged an image).
 	imagesStored: z.boolean(),
 	expiresAt: z.string(),
 	reportedAt: z.string().nullable(),

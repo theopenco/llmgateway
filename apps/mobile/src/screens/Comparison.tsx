@@ -45,7 +45,7 @@ export function Comparison({
 	chatId?: string;
 	organizationId: string;
 	projectId: string;
-	onOpenChat: (id: string) => void;
+	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
 	const insets = useSafeAreaInsets();
 	const preferences = usePreferences();
@@ -112,6 +112,7 @@ export function Comparison({
 			abortRef.current = controller;
 			following.startFollowing();
 			let current = panels;
+			let latest: Awaited<ReturnType<typeof loadComparison>> | undefined;
 			if (configuring) {
 				current = await createComparison({
 					models,
@@ -124,6 +125,20 @@ export function Comparison({
 					},
 				});
 				setConfiguring(false);
+			} else {
+				latest = (await snapshot.refetch({ throwOnError: true })).data;
+				if (
+					!latest?.[0]?.chat.comparisonEnabled ||
+					latest.length !== current.length ||
+					latest.some((item, index) => item.chat.id !== current[index].id)
+				) {
+					await queryClient.invalidateQueries({
+						queryKey: ["get", "/chats/{id}"],
+					});
+					throw new Error(
+						"Comparison changed. Reopen this chat before sending.",
+					);
+				}
 			}
 			if (controller.signal.aborted) {
 				await refresh(current[0]?.id);
@@ -149,6 +164,7 @@ export function Comparison({
 				targets.map(async (target) => {
 					await completeComparisonPanel({
 						panel: target,
+						snapshot: latest?.find((item) => item.chat.id === target.id),
 						primary: target.id === current[0].id,
 						projectId,
 						prompt,
@@ -157,7 +173,9 @@ export function Comparison({
 						signal: controller.signal,
 						retry,
 						onReply: (reply) => {
-							responses[target.id] = reply;
+							if (reply.replyToId) {
+								responses[target.id] = reply;
+							}
 							setDrafts((value) => ({ ...value, [target.id]: reply }));
 						},
 						onSaved: () => {
@@ -273,23 +291,11 @@ export function Comparison({
 			if (!panel || !draft) {
 				return;
 			}
-			const latest = await client.GET("/chats/{id}", {
-				params: { path: { id: panel.id } },
-			});
-			if (!latest.data) {
-				throw new Error("Could not load this conversation.");
-			}
-			const messages = latest.data.messages;
-			const lastUser = messages
-				.map((message) => message.role)
-				.lastIndexOf("user");
-			const previous = messages
-				.slice(lastUser + 1)
-				.find((message) => message.role === "assistant");
 			await saveReply(
 				panel.id,
 				draft,
-				primarySelected ? (continuingId ?? previous?.id) : previous?.id,
+				draft.replyId ?? (primarySelected ? continuingId : undefined),
+				draft.replyToId,
 			);
 			await refresh();
 			setToolMessages({});
@@ -307,7 +313,31 @@ export function Comparison({
 			);
 		},
 	});
+	const exitComparison = useMutation({
+		mutationFn: async () => {
+			const root = panels[0]?.id;
+			if (!root) {
+				throw new Error("Reload this comparison before exiting.");
+			}
+			const result = await client.PATCH("/chats/{id}", {
+				params: { path: { id: root } },
+				body: { comparisonEnabled: false },
+			});
+			if (
+				result.data?.chat.id !== root ||
+				result.data.chat.comparisonEnabled !== false
+			) {
+				throw new Error("Could not turn off comparison. Please try again.");
+			}
+			return root;
+		},
+		onSuccess: (root) => {
+			onOpenChat(root, true);
+			void refresh(root);
+		},
+	});
 	const busy =
+		exitComparison.isPending ||
 		send.isPending ||
 		save.isPending ||
 		changeModel.isPending ||
@@ -439,6 +469,7 @@ export function Comparison({
 			>
 				<ErrorNotice
 					error={
+						exitComparison.error ??
 						send.error ??
 						toolAction.error ??
 						snapshot.error ??
@@ -561,7 +592,16 @@ export function Comparison({
 									/>
 								)
 							)}
-							{panel && (
+							{!configuring && panels.length > 0 && (
+								<Button
+									title="Exit comparison"
+									secondary
+									busy={exitComparison.isPending}
+									disabled={busy || unsaved.length > 0}
+									onPress={() => exitComparison.mutate()}
+								/>
+							)}
+							{panel && !primarySelected && (
 								<Button
 									title="Open this conversation"
 									secondary

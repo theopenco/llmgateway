@@ -1158,9 +1158,10 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 | `aspect_ratio` | string | `auto` (default, picked by prompt enhancement) or `X:Y` between `1:3` and `3:1`. Ignored when `image_size` is `WIDTHxHEIGHT` |
 | `n`            | number | 1–10 images                                                                                                                  |
 
-| Model                      | Description                                                                              |
-| -------------------------- | ---------------------------------------------------------------------------------------- |
-| `minimax/minimax-h3-image` | Generation and editing from up to 16 reference images, up to 4K, with prompt enhancement |
+| Model                                | Description                                                                              |
+| ------------------------------------ | ---------------------------------------------------------------------------------------- |
+| `minimax/minimax-h3-image`           | Generation and editing from up to 16 reference images, up to 4K, with prompt enhancement |
+| `minimax/minimax-h3-image-highspeed` | Faster version of H3 Image with the same inputs and sizes                                |
 
 MiniMax always enhances the prompt, and bills it as input tokens. Images that
 fail MiniMax's content safety check are dropped; the request returns

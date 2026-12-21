@@ -209,6 +209,36 @@ reload the page to update them. The Tokens view does not auto-refresh. These fix
 provider's rolling rate-limit or quota accounting. Organization, project, and
 API-key filters apply only to the **Requests** view.
 
+## Key checking limits
+
+Requests that tell a working API key from a broken one without writing a log
+row (`/v1/key`, `/v1/credits`, `/v*/ai/credits` and every `/v1` request
+but inference, such as `/v1/models`, `/v1/batches` and `/v1/files`) have two
+limits, switched by `GATEWAY_KEY_CHECK_LIMITS`:
+
+- 30 keys per minute per client IP address (per /64 for IPv6) that do not
+  resolve to an active API key. Past that, the address gets `429` for further
+  invalid keys until the oldest leaves the window. A valid key never counts and
+  always passes, so users behind one office address are unaffected.
+- 300 requests per minute per API key on the status endpoints and
+  `/v1/models`. Batch and file routes are left out, since their own
+  integrations can burst.
+
+`off` (the default) disables both; `monitor` logs `Key check limit exceeded`
+for what `enforce` would refuse. `GATEWAY_KEY_STATUS_FAILED_PER_IP` and
+`GATEWAY_KEY_STATUS_RPM_PER_KEY` change the numbers; `0` disables one.
+
+## Gateway access log
+
+Inference requests write a log row. Requests rejected for their API key (`401`
+or `403`) on any `/v1` route, and every key status request (`/v1/key`,
+`/v1/credits`, `/v*/ai/credits`), write one `Gateway API request` line to
+the gateway's standard log instead: method, path, status, duration, `apiKeyId`,
+`projectId`, client IP and user agent. An unknown key is logged as
+`keyFingerprint`, a short prefix of its keyed hash, never the key itself, so
+repeated attempts with one key can be correlated. Set
+`GATEWAY_API_ACCESS_LOG=false` to turn the line off.
+
 ## Support chat diagnostics
 
 Support chat errors can arrive inside an HTTP `200` event stream. In the API

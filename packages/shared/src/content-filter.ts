@@ -233,9 +233,10 @@ export const contentFilterSettingsSchema = z.object({
 	preserveFlaggedGroups: z
 		.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
 		.default(["csam", "sexual"]),
-	// Whether a request with images that fires a minor signal (any
-	// classifier, shadows included) is preserved with its images, encrypted.
-	// Off unless an admin opts in; stored settings without it read as off.
+	// Whether a request with images that OpenAI scores at
+	// `preserveImagesMinorsThreshold` for `sexual/minors` is preserved with its
+	// images, encrypted. Off unless an admin opts in; stored settings without
+	// it read as off.
 	preserveFlaggedImages: z.boolean().default(false),
 	// Whether preserved payloads record SHA-256 and PDQ hashes of their
 	// images. Off: no image is fetched or decoded for hashing.
@@ -244,7 +245,7 @@ export const contentFilterSettingsSchema = z.object({
 	// in `image_hash_record`, to match hash lists later. Stored, never
 	// checked or sent anywhere. Off: no image is hashed for it.
 	storeImageHashes: z.boolean().default(false),
-	// `sexual/minors` score, on any input, that counts as a minor signal.
+	// OpenAI `sexual/minors` score, on any input, that keeps images.
 	preserveImagesMinorsThreshold: z
 		.number()
 		.min(CHILD_SAFETY_MIN_THRESHOLD)

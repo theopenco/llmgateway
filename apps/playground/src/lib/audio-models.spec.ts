@@ -9,7 +9,20 @@ const models = [
 		id: "tts-1",
 		output: ["audio"],
 		mappings: [
-			{ providerId: "openai", speechGenerations: true, realtime: null },
+			{
+				providerId: "openai",
+				status: "active",
+				speechGenerations: true,
+				realtime: null,
+			},
+			{ providerId: "offline", status: "inactive", speechGenerations: true },
+			{
+				providerId: "removed",
+				status: "active",
+				speechGenerations: true,
+				deactivatedAt: "2020-01-01",
+			},
+			{ providerId: "chat", status: "active", speechGenerations: false },
 		],
 	},
 	{
@@ -28,7 +41,11 @@ const models = [
 
 describe("speechModels", () => {
 	it("lists speech models and leaves out realtime models that also output audio", () => {
-		expect(speechModels(models).map((model) => model.id)).toEqual(["tts-1"]);
+		const offered = speechModels(models);
+		expect(offered.map((model) => model.id)).toEqual(["tts-1"]);
+		expect(offered[0].mappings.map((mapping) => mapping.providerId)).toEqual([
+			"openai",
+		]);
 	});
 });
 

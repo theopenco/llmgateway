@@ -1,5 +1,9 @@
 import { client } from "@/api/client";
-import { completeComparisonPanel, createComparison } from "@/api/comparison";
+import {
+	completeComparisonPanel,
+	createComparison,
+	loadComparison,
+} from "@/api/comparison";
 import { streamCompletion } from "@/api/completion";
 import * as loungeCompletion from "@/api/lounge-completion";
 
@@ -26,7 +30,9 @@ const history = {
 beforeEach(() => {
 	jest.resetAllMocks();
 	(client.GET as jest.Mock).mockResolvedValue({ data: history });
-	(client.POST as jest.Mock).mockResolvedValue({ data: {} });
+	(client.POST as jest.Mock).mockResolvedValue({
+		data: { message: { id: "next-user" } },
+	});
 	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
 		onDelta({ content: "New answer", reasoning: "Thought" });
 	});
@@ -64,7 +70,7 @@ test("resumes partially created comparisons without creating another root", asyn
 	expect(client.POST).toHaveBeenCalledTimes(3);
 });
 
-test("retries one model by replacing its answer and retaining its user message", async () => {
+test("retries one model by appending an answer bound to its user message", async () => {
 	const onSaved = jest.fn();
 	await completeComparisonPanel({
 		panel: { id: "root", model: "model-b" },
@@ -81,7 +87,8 @@ test("retries one model by replacing its answer and retaining its user message",
 	expect(client.POST).toHaveBeenCalledWith("/chats/{id}/messages", {
 		params: { path: { id: "root" } },
 		body: expect.objectContaining({
-			id: "assistant",
+			id: expect.any(String),
+			replyToId: "user",
 			role: "assistant",
 			content: "New answer",
 		}),
@@ -126,7 +133,7 @@ test("saves partial output before surfacing a provider error", async () => {
 
 test("exposes a completed draft when saving fails so it can be saved without regeneration", async () => {
 	(client.POST as jest.Mock)
-		.mockResolvedValueOnce({ data: {} })
+		.mockResolvedValueOnce({ data: { message: { id: "next-user" } } })
 		.mockRejectedValueOnce(new Error("History unavailable"));
 	const onReply = jest.fn();
 	const onSaved = jest.fn();
@@ -142,8 +149,16 @@ test("exposes a completed draft when saving fails so it can be saved without reg
 			onSaved,
 		}),
 	).rejects.toThrow("History unavailable");
+	const id = (client.POST as jest.Mock).mock.calls[1][1].body.id;
+	expect(id).toEqual(expect.any(String));
+	expect(id).not.toBe("assistant");
 	expect(onReply).toHaveBeenLastCalledWith(
-		expect.objectContaining({ content: "New answer", reasoning: "Thought" }),
+		expect.objectContaining({
+			content: "New answer",
+			reasoning: "Thought",
+			replyId: id,
+			replyToId: "next-user",
+		}),
 	);
 	expect(onSaved).not.toHaveBeenCalled();
 });
@@ -246,4 +261,50 @@ test("a pending primary request blocks a new prompt before saving it", async () 
 	).rejects.toThrow("Review the requests");
 	expect(client.POST).not.toHaveBeenCalled();
 	expect(streamCompletion).not.toHaveBeenCalled();
+});
+
+test("does not fetch child chats for a disabled comparison", async () => {
+	(client.GET as jest.Mock).mockResolvedValue({
+		data: {
+			...history,
+			chat: { ...history.chat, comparisonEnabled: false },
+			comparisonChatIds: ["child"],
+		},
+	});
+	expect(await loadComparison("root")).toHaveLength(1);
+	expect(client.GET).toHaveBeenCalledTimes(1);
+});
+
+test("retains interrupted comparison retries as a separate version", async () => {
+	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
+		onDelta({ content: "Partial retry", reasoning: "" });
+		throw new Error("Lost connection");
+	});
+	const onSaved = jest.fn();
+	const onReply = jest.fn();
+	await expect(
+		completeComparisonPanel({
+			panel: { id: "root", model: "model-a" },
+			projectId: "project",
+			prompt: "",
+			attachments: [],
+			settings,
+			signal: new AbortController().signal,
+			onReply,
+			onSaved,
+			retry: true,
+		}),
+	).rejects.toThrow("Lost connection");
+	expect(onSaved).toHaveBeenCalledTimes(1);
+	expect(client.POST).toHaveBeenCalledWith(
+		"/chats/{id}/messages",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				content: "Partial retry",
+				id: expect.not.stringMatching(/^assistant$/),
+				replyToId: "user",
+				metadata: expect.objectContaining({ interrupted: true }),
+			}),
+		}),
+	);
 });

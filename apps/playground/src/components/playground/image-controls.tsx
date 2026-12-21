@@ -9,6 +9,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { toast } from "sonner";
 
 import { AspectRatioIcon } from "@/components/playground/aspect-ratio-icon";
 import { Button } from "@/components/ui/button";
@@ -67,6 +68,7 @@ interface ImageControlsProps {
 	isGenerating: boolean;
 	onGenerate: () => void;
 	isEditModel: boolean;
+	maxInputImages: number;
 	requiresImageInput: boolean;
 	inputImages: InputImage[];
 	setInputImages: Dispatch<SetStateAction<InputImage[]>>;
@@ -117,6 +119,7 @@ export function ImageControls({
 	isGenerating,
 	onGenerate,
 	isEditModel,
+	maxInputImages,
 	requiresImageInput,
 	inputImages,
 	setInputImages,
@@ -132,7 +135,8 @@ export function ImageControls({
 	const svgSelected = supportsSvgOutput && imageFormat === "svg";
 	// SVG output takes no reference images, so attachments are off while it is on.
 	const acceptsImages = isEditModel && !svgSelected;
-	const maxInputImages = config.maxInputImages;
+	const limitMessage = `The selected models accept at most ${maxInputImages} reference image${maxInputImages === 1 ? "" : "s"}.`;
+	const overLimit = inputImages.length > maxInputImages;
 	const filteredAspectRatios = config.supportedAspectRatios ?? aspectRatios;
 
 	useEffect(() => {
@@ -178,14 +182,19 @@ export function ImageControls({
 		}
 	};
 
-	const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-		const files = Array.from(e.target.files ?? []);
-		for (const file of files) {
-			if (inputImages.length >= maxInputImages) {
-				break;
+	const addFiles = useCallback(
+		(files: File[]) => {
+			const images = files.filter((file) => file.type.startsWith("image/"));
+			if (images.length + inputImages.length > maxInputImages) {
+				toast.error(limitMessage);
+				return;
 			}
-			addImageFile(file);
-		}
+			images.forEach(addImageFile);
+		},
+		[addImageFile, inputImages.length, limitMessage, maxInputImages],
+	);
+	const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+		addFiles(Array.from(e.target.files ?? []));
 		// Reset input so same file can be re-selected
 		e.target.value = "";
 	};
@@ -243,14 +252,9 @@ export function ImageControls({
 			if (!acceptsImages || inputImages.length >= maxInputImages) {
 				return;
 			}
-			const files = Array.from(e.dataTransfer.files);
-			for (const file of files) {
-				if (file.type.startsWith("image/")) {
-					addImageFile(file);
-				}
-			}
+			addFiles(Array.from(e.dataTransfer.files));
 		},
-		[acceptsImages, inputImages.length, addImageFile, maxInputImages],
+		[acceptsImages, inputImages.length, addFiles, maxInputImages],
 	);
 
 	// Reset drag state when mouse leaves the window
@@ -260,19 +264,12 @@ export function ImageControls({
 		return () => window.removeEventListener("dragend", handleWindowDragEnd);
 	}, []);
 
-	// Trim attached images if the selected model's per-model upload limit
-	// is lower than the number of currently attached images.
-	useEffect(() => {
-		setInputImages((prev) =>
-			prev.length > maxInputImages ? prev.slice(0, maxInputImages) : prev,
-		);
-	}, [maxInputImages, setInputImages]);
-
 	const removeImage = (index: number) => {
 		setInputImages((prev) => prev.filter((_, i) => i !== index));
 	};
 
-	const canGenerate = prompt.trim().length > 0 && selectedModels.length > 0;
+	const canGenerate =
+		prompt.trim().length > 0 && selectedModels.length > 0 && !overLimit;
 
 	return (
 		<div className="border-b bg-background p-4">
@@ -310,13 +307,18 @@ export function ImageControls({
 										type="button"
 										aria-label="Remove attachment"
 										onClick={() => removeImage(i)}
-										className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full border bg-background text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity hover:text-foreground"
+										className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full border bg-background text-muted-foreground md:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity hover:text-foreground"
 									>
 										<X className="h-3 w-3" />
 									</button>
 								</div>
 							))}
 						</div>
+					)}
+					{overLimit && (
+						<p role="alert" className="px-3 pt-2 text-sm text-destructive">
+							{limitMessage} Remove extra images to continue.
+						</p>
 					)}
 					<Textarea
 						ref={textareaRef}

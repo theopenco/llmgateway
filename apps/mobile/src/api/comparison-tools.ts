@@ -70,6 +70,7 @@ export async function continueComparison({
 			throw new Error("Reload this comparison before answering the request.");
 		}
 		await answerToolCall({
+			chatId,
 			messageId: message.id,
 			parts: message.toolParts ?? [],
 			toolCallId: answer.toolCallId,
