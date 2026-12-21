@@ -15,7 +15,10 @@ import {
 } from "@/auth/password-policy.js";
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
-import { signInProtection } from "@/auth/sign-in-protection.js";
+import {
+	signInProtection,
+	signUpHidesExistingAccounts,
+} from "@/auth/sign-in-protection.js";
 import {
 	resolveSignupMethod,
 	isSelfServeSignupMethod,
@@ -1193,12 +1196,30 @@ If you didn't create this account, feel free to ignore this.
 Cheers,
 The LLM Gateway Team`.trim();
 
-							try {
-								await sendTransactionalEmail({
+							const send = () =>
+								sendTransactionalEmail({
 									to: user.email,
 									subject: "Welcome to LLM Gateway — verify your email",
 									text,
 								});
+							// While sign-up hides existing accounts, a new email must take
+							// as long as a taken one whatever the mail provider does:
+							// send in the background and log a failure.
+							if (
+								request &&
+								new URL(request.url).pathname.endsWith("/sign-up/email") &&
+								(await signUpHidesExistingAccounts(user.email))
+							) {
+								void send().catch((error: unknown) =>
+									logger.error(
+										"Failed to send verification email",
+										error instanceof Error ? error : new Error(String(error)),
+									),
+								);
+								return;
+							}
+							try {
+								await send();
 							} catch (error) {
 								logger.error(
 									"Failed to send verification email",

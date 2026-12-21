@@ -18,6 +18,7 @@ import { app } from "@/index.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
 import { db, eq, inArray, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { randomInt } from "@llmgateway/shared/random";
 
 // Hoisted above the imports: the auth config reads both at module load.
@@ -296,6 +297,62 @@ describe("sign-up while verification is required", () => {
 		});
 		expect(user).toBeDefined();
 		expect(await sessionCount(user!.id)).toBe(0);
+	});
+
+	test("a slow mail provider does not tell a new email from a taken one", async () => {
+		vi.stubEnv("SIGN_IN_EMAIL_VERIFICATION", "all");
+		const existing = await createUser("taken-slow-mail", {
+			verified: true,
+			createdAt: monthAgo(),
+		});
+		vi.mocked(sendTransactionalEmail).mockImplementationOnce(
+			async () =>
+				await new Promise<boolean>((resolve) =>
+					setTimeout(() => resolve(true), 1500),
+				),
+		);
+		const timed = async (email: string) => {
+			const start = Date.now();
+			const response = await post(
+				"/auth/sign-up/email",
+				{ email, password, name: "New User" },
+				freshIp(),
+			);
+			expect(response.status).toBe(200);
+			return Date.now() - start;
+		};
+		const newMs = await timed(emailFor("new-slow-mail"));
+		const takenMs = await timed(existing.email);
+
+		// The mail goes out in the background; both answers take the floor.
+		expect(sentSubjects()).toContain(
+			"Welcome to LLM Gateway — verify your email",
+		);
+		for (const ms of [newMs, takenMs]) {
+			expect(ms).toBeGreaterThanOrEqual(SIGN_UP_ANSWER_MS - 5);
+			expect(ms).toBeLessThan(1400);
+		}
+	});
+
+	test("a failed background verification mail is logged and does not change the answer", async () => {
+		vi.stubEnv("SIGN_IN_EMAIL_VERIFICATION", "all");
+		vi.mocked(sendTransactionalEmail).mockRejectedValueOnce(
+			new Error("mail provider down"),
+		);
+		const error = vi.spyOn(logger, "error");
+		const response = await post(
+			"/auth/sign-up/email",
+			{ email: emailFor("new-failed-mail"), password, name: "New User" },
+			freshIp(),
+		);
+		expect(response.status).toBe(200);
+		await vi.waitFor(() =>
+			expect(error).toHaveBeenCalledWith(
+				"Failed to send verification email",
+				expect.any(Error),
+			),
+		);
+		error.mockRestore();
 	});
 
 	test("off: an existing email is still told apart (the remaining leak)", async () => {

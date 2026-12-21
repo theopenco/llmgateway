@@ -17,6 +17,7 @@ import {
 	accountAttemptsKey,
 	ACCOUNT_FREE_ATTEMPTS,
 	consumeAccountAttempt,
+	forgetSignInClients,
 	hashSignInEmail,
 	isKnownSignInClient,
 	KNOWN_DEVICE_COOKIE,
@@ -137,7 +138,11 @@ beforeEach(async () => {
 	vi.stubEnv("SIGN_IN_ACCOUNT_LIMIT", "enforce");
 	vi.stubEnv("SIGN_IN_BRAKE", "auto");
 	vi.stubEnv("SIGN_IN_CHALLENGE_DIFFICULTY", "8");
-	const keys = await redisClient.keys("auth:sign-in:*");
+	// The daily per-address cap outlives one run, and the specs reuse addresses.
+	const keys = [
+		...(await redisClient.keys("auth:sign-in:*")),
+		...(await redisClient.keys("sign_in_daily:*")),
+	];
 	if (keys.length > 0) {
 		await redisClient.del(...keys);
 	}
@@ -556,6 +561,56 @@ describe("per-account sign-in limit", () => {
 		} finally {
 			spy.mockRestore();
 		}
+		expect(await sessionCountFor(userId)).toBe(0);
+		expect(
+			await isKnownSignInClient({
+				redis: redisClient,
+				email,
+				emailHash,
+				ip: intruderIp,
+				deviceCookie: null,
+			}),
+		).toBe(false);
+	});
+
+	test("a reset that lands between the alert lookup and the remember leaves the client unknown", async () => {
+		vi.stubEnv("SIGN_IN_NEW_DEVICE_ALERTS", "true");
+		const email = await createUser("late-reset");
+		const userId = `sip-late-reset-${run}`;
+		const emailHash = hashSignInEmail(email);
+		const newHash = await hashPassword("NewPassword123!");
+		const zscore = redisClient.zscore.bind(redisClient);
+		// The second read of the known addresses is the alert lookup in the after
+		// hook (the first is the limit's, before the password check); the owner's
+		// reset commits and forgets right then, after the session was created.
+		let reads = 0;
+		const spy = vi
+			.spyOn(redisClient, "zscore")
+			.mockImplementation(async (...args: Parameters<typeof zscore>) => {
+				reads++;
+				if (reads !== 2) {
+					return await zscore(...args);
+				}
+				await db
+					.update(tables.account)
+					.set({ password: newHash, updatedAt: new Date() })
+					.where(eq(tables.account.userId, userId));
+				await db
+					.delete(tables.session)
+					.where(eq(tables.session.userId, userId));
+				await forgetSignInClients(redisClient, email);
+				return await zscore(...args);
+			});
+		const intruderIp = freshIp();
+		let signedIn: Response;
+		try {
+			signedIn = await signIn(email, password, intruderIp);
+			expect(reads).toBeGreaterThanOrEqual(2);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(signedIn.status).toBe(401);
+		expect(sessionCookies(signedIn)).not.toContain(`${KNOWN_DEVICE_COOKIE}=`);
 		expect(await sessionCountFor(userId)).toBe(0);
 		expect(
 			await isKnownSignInClient({

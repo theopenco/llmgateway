@@ -557,6 +557,25 @@ async function rememberSignInClient(params: {
 		.join(".");
 }
 
+/** Removes one address (per /64 for IPv6) from the email's known addresses. */
+async function forgetSignInAddress(
+	redis: Redis,
+	emailHash: string,
+	ip: string | null,
+): Promise<void> {
+	if (!ip) {
+		return;
+	}
+	try {
+		await redis.zrem(knownIpsKey(emailHash), getIpRateLimitBucket(ip));
+	} catch (error) {
+		logger.error(
+			"Failed to forget sign-in address",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	}
+}
+
 // The user a password reset request is for, from the before hook (while the
 // token still exists) to the after hook.
 const resettingUsers = new WeakMap<Request, { email: string }>();
@@ -701,6 +720,26 @@ export function tracksKnownClients(
 		settings.accountLimit !== "off" ||
 		settings.brake !== "off" ||
 		settings.newDeviceAlerts
+	);
+}
+
+/**
+ * Whether email sign-up hides whether an account exists (hosted): while
+ * verification is required, or for a reserved-domain address. Its answers are
+ * then padded to {@link SIGN_UP_ANSWER_MS} and its verification mail goes out
+ * in the background, so neither the work nor the mail provider shows in the
+ * time.
+ */
+export async function signUpHidesExistingAccounts(
+	email: string,
+): Promise<boolean> {
+	const settings = await getSignInProtection();
+	return (
+		settings.verification !== "off" ||
+		isReservedDomain(
+			email.trim().toLowerCase(),
+			getReservedSignupDomains(settings.reservedDomains),
+		)
 	);
 }
 
@@ -1006,22 +1045,6 @@ export function signInProtection(
 						const start = ctx.request
 							? signInStarts.get(ctx.request)
 							: undefined;
-						// A reset or change landed while this sign-in ran, so it used the
-						// old password: neither remember it nor let its session vouch.
-						if (
-							tracking &&
-							start !== undefined &&
-							(await passwordSetSince(user.id, start))
-						) {
-							await ctx.context.internalAdapter.deleteSession(
-								newSession.session.token,
-							);
-							deleteSessionCookie(ctx);
-							throw APIError.from("UNAUTHORIZED", {
-								code: "INVALID_EMAIL_OR_PASSWORD",
-								message: "Invalid email or password",
-							});
-						}
 						if (
 							options.isHosted &&
 							(requiresEmailVerification(settings, user) ||
@@ -1074,7 +1097,39 @@ export function signInProtection(
 								})
 							: true;
 						if (tracking) {
-							await rememberAndSetCookie(ctx, emailHash);
+							// Remember first, then check the password date: a reset that
+							// commits after the check forgets this client again, and one
+							// that committed before it is caught here.
+							const value = await rememberSignInClient({
+								redis,
+								emailHash,
+								ip,
+								deviceCookie,
+							});
+							if (
+								start !== undefined &&
+								(await passwordSetSince(user.id, start))
+							) {
+								// The password changed while this sign-in ran, so it used
+								// the old one: undo the remember, send no cookie, and
+								// leave no session that could vouch for the address.
+								await forgetSignInAddress(redis, emailHash, ip);
+								await ctx.context.internalAdapter.deleteSession(
+									newSession.session.token,
+								);
+								deleteSessionCookie(ctx);
+								throw APIError.from("UNAUTHORIZED", {
+									code: "INVALID_EMAIL_OR_PASSWORD",
+									message: "Invalid email or password",
+								});
+							}
+							if (value) {
+								ctx.setCookie(
+									KNOWN_DEVICE_COOKIE,
+									value,
+									deviceCookieAttributes,
+								);
+							}
 						}
 
 						// A brand-new account has no history to compare against.
@@ -1155,16 +1210,9 @@ export function signInProtection(
 						}
 						const body = ctx.body as SignUpBody | undefined;
 						const email = normalizeSignInEmail(body?.email) ?? "";
-						const settings = await getSignInProtection();
 						// A reserved-domain address must prove its mailbox whatever
 						// the setting: an invite alone is not proof.
-						if (
-							settings.verification === "off" &&
-							!isReservedDomain(
-								email,
-								getReservedSignupDomains(settings.reservedDomains),
-							)
-						) {
+						if (!(await signUpHidesExistingAccounts(email))) {
 							return;
 						}
 						const returned = ctx.context.returned;
