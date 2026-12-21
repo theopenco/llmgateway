@@ -82,7 +82,10 @@ export async function POST(req: Request) {
 
 	const noFallback = req.headers.get("x-no-fallback");
 	const format =
-		body.response_format || getModelAudioConfig(body.model).defaultFormat;
+		body.response_format ||
+		(getModelAudioConfig(body.model).availableFormats.includes("mp3")
+			? "mp3"
+			: "wav");
 
 	// Abort just under maxDuration so a hung gateway connection surfaces as a
 	// 504 instead of an opaque function timeout. Long TTS inputs can take well

@@ -111,6 +111,8 @@ test("returns the priced clip on the terminal event without waiting for the conn
 
 test.each([
 	["lyria-2", undefined, "audio/wav"],
+	["together-ai/qwen3-tts-1.7b", undefined, "audio/mpeg"],
+	["together-ai/qwen3-tts-1.7b", "wav", "audio/wav"],
 	["gpt-4o-mini-tts", "pcm", "audio/pcm"],
 ])("keeps playback types for %s", async (model, format, mediaType) => {
 	vi.spyOn(globalThis, "fetch").mockResolvedValue(
