@@ -297,3 +297,62 @@ test("a delayed comparison job and the history handoff keep the first playable c
 	await expect(players).toHaveCount(2);
 	await expect(players.nth(1)).toHaveAttribute("data-playing", "yes");
 });
+
+test("two jobs for one model survive the history handoff and reload", async ({
+	page,
+}) => {
+	const model = "muse-video-2.0";
+	let count = 0;
+	const job = (id: string) => ({
+		id,
+		model,
+		object: "video",
+		created_at: Math.floor(Date.now() / 1000),
+		expires_at: null,
+		error: null,
+		status: "completed",
+		progress: 100,
+	});
+	await page.route("**/api/video", (route) =>
+		route.fulfill({
+			json: { ...job("take-" + ++count), status: "queued", progress: 0 },
+		}),
+	);
+	await page.route("**/video/take-*", (route) =>
+		route.fulfill({ json: job(route.request().url().split("/").at(-1)!) }),
+	);
+	await page.route("**/api/video/take-*/content*", (route) =>
+		route.fulfill({
+			path: resolve(__dirname, "../../mobile/e2e/fixtures/test-video.mp4"),
+			contentType: "video/mp4",
+		}),
+	);
+	await page.goto(
+		"/video?orgId=test-org-id&model=" + model + "," + model + "&compare=1",
+	);
+	await page
+		.getByRole("textbox", { name: "Video prompt" })
+		.fill("A blue paper boat");
+	await page.getByRole("button", { name: "Generate", exact: true }).click();
+	await page.waitForURL(/[?&]id=/);
+	const savedId = new URL(page.url()).searchParams.get("id");
+	const players = page.locator("#gallery-" + savedId + " video");
+	await expect(players).toHaveCount(2);
+	await expect
+		.poll(() =>
+			players.evaluateAll(
+				(nodes) => new Set(nodes.map((n) => n.getAttribute("src"))).size,
+			),
+		)
+		.toBe(2);
+	await page.reload();
+	await expect(players).toHaveCount(2);
+	await expect
+		.poll(() =>
+			players.evaluateAll(
+				(nodes) => new Set(nodes.map((n) => n.getAttribute("src"))).size,
+			),
+		)
+		.toBe(2);
+	expect(count).toBe(2);
+});
