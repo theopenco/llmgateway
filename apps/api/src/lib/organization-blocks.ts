@@ -401,68 +401,80 @@ export async function updateOrganizationBlockReason(
 	actor: BlockActor,
 	reason: AccountBlockReason,
 ): Promise<{ organizationIds: string[]; userIds: string[] }> {
-	const org = await db.query.organization.findFirst({
-		where: { id: { eq: organizationId } },
-		columns: { id: true, status: true, blockReason: true },
-	});
-	assertBlockedOrganization(org);
+	const { organizationIds, updatedUserIds, previousReason, blockIds } =
+		await db.transaction(async (tx) => {
+			// Everything is read under the lock; the row lock also serializes with
+			// child-safety suspensions.
+			await lockOrganizationBlocks(tx);
+			const [org] = await tx
+				.select({
+					id: tables.organization.id,
+					status: tables.organization.status,
+					blockReason: tables.organization.blockReason,
+				})
+				.from(tables.organization)
+				.where(eq(tables.organization.id, organizationId))
+				.for("update");
+			assertBlockedOrganization(org);
 
-	const { own, cascaded } = await loadOpenBlocks(db, organizationId);
-	const closing = [...own, ...cascaded];
-	const userIds = [
-		...new Set(
-			own.length
-				? closing.flatMap((block) => block.deactivatedUserIds)
-				: await legacyBlockedMembers(db, {
-						id: organizationId,
-						blockReason: org.blockReason,
-					}),
-		),
-	];
-	const organizationIds = [
-		...new Set([
-			organizationId,
-			...cascaded.map((block) => block.organizationId),
-		]),
-	];
-
-	const updatedUserIds = await db.transaction(async (tx) => {
-		await lockOrganizationBlocks(tx);
-		await tx
-			.update(tables.organization)
-			.set({ blockReason: reason })
-			.where(
-				and(
-					inArray(tables.organization.id, organizationIds),
-					notInArray(tables.organization.status, ["active"]),
+			const { own, cascaded } = await loadOpenBlocks(tx, organizationId);
+			const closing = [...own, ...cascaded];
+			const userIds = [
+				...new Set(
+					own.length
+						? closing.flatMap((block) => block.deactivatedUserIds)
+						: await legacyBlockedMembers(tx, {
+								id: organizationId,
+								blockReason: org.blockReason,
+							}),
 				),
-			);
-		if (closing.length) {
+			];
+			const organizationIds = [
+				...new Set([
+					organizationId,
+					...cascaded.map((block) => block.organizationId),
+				]),
+			];
 			await tx
-				.update(tables.organizationBlock)
-				.set({ customerReason: reason })
+				.update(tables.organization)
+				.set({ blockReason: reason })
 				.where(
-					inArray(
-						tables.organizationBlock.id,
-						closing.map((block) => block.id),
+					and(
+						inArray(tables.organization.id, organizationIds),
+						notInArray(tables.organization.status, ["active"]),
 					),
 				);
-		}
-		if (userIds.length === 0) {
-			return [];
-		}
-		const users = await tx
-			.update(tables.user)
-			.set({ blockReason: reason })
-			.where(
-				and(
-					inArray(tables.user.id, userIds),
-					eq(tables.user.status, "deactivated"),
-				),
-			)
-			.returning({ id: tables.user.id });
-		return users.map((user) => user.id);
-	});
+			if (closing.length) {
+				await tx
+					.update(tables.organizationBlock)
+					.set({ customerReason: reason })
+					.where(
+						inArray(
+							tables.organizationBlock.id,
+							closing.map((block) => block.id),
+						),
+					);
+			}
+			const result = {
+				organizationIds,
+				previousReason: org.blockReason,
+				blockIds: closing.map((block) => block.id),
+			};
+			if (userIds.length === 0) {
+				return { ...result, updatedUserIds: [] };
+			}
+			const users = await tx
+				.update(tables.user)
+				.set({ blockReason: reason })
+				.where(
+					and(
+						inArray(tables.user.id, userIds),
+						eq(tables.user.status, "deactivated"),
+					),
+				)
+				.returning({ id: tables.user.id });
+			return { ...result, updatedUserIds: users.map((user) => user.id) };
+		});
 
 	await invalidateOrganizationsCache(organizationIds);
 
@@ -473,7 +485,7 @@ export async function updateOrganizationBlockReason(
 		resourceType: "organization",
 		resourceId: organizationId,
 		metadata: {
-			changes: { blockReason: { old: org.blockReason, new: reason } },
+			changes: { blockReason: { old: previousReason, new: reason } },
 			source: "admin",
 		},
 	});
@@ -485,9 +497,9 @@ export async function updateOrganizationBlockReason(
 		metadata: {
 			actorEmail: actor.email,
 			organizationId,
-			blockIds: closing.map((block) => block.id),
+			blockIds,
 			organizationIds,
-			previousReason: org.blockReason,
+			previousReason,
 			reason,
 		},
 	});

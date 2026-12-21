@@ -156,6 +156,13 @@ async function main() {
 		// The lock every block and unblock takes, so none runs between this
 		// plan and its writes.
 		await lockOrganizationBlocks(tx);
+		// Row locks too: child-safety suspensions take only these.
+		await tx
+			.select({ id: tables.organization.id })
+			.from(tables.organization)
+			.where(inArray(tables.organization.id, organizationIds))
+			.orderBy(tables.organization.id)
+			.for("update");
 		const actions = planBlockBackfill(
 			entries,
 			await loadState(tx, organizationIds),

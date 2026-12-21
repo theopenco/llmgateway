@@ -10679,10 +10679,31 @@ async function blockSoleMemberOrganizations(
 			continue;
 		}
 
+		const parentOpen = async (executor: Pick<typeof db, "select">) =>
+			(
+				await executor
+					.select({ id: tables.organizationBlock.id })
+					.from(tables.organizationBlock)
+					.where(
+						and(
+							eq(tables.organizationBlock.id, parent.blockId),
+							isNull(tables.organizationBlock.unblockedAt),
+						),
+					)
+					.limit(1)
+			).length > 0;
+		// An unblock of the parent in the meantime ends the cascade.
+		if (!(await parentOpen(db))) {
+			break;
+		}
+
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		await db.transaction(async (tx) => {
+		const cascaded = await db.transaction(async (tx) => {
 			await lockOrganizationBlocks(tx);
+			if (!(await parentOpen(tx))) {
+				return false;
+			}
 			await tx
 				.update(tables.organization)
 				.set({
@@ -10700,7 +10721,11 @@ async function blockSoleMemberOrganizations(
 				blockedByUserId: adminUserId,
 				parentBlockId: parent.blockId,
 			});
+			return true;
 		});
+		if (!cascaded) {
+			break;
+		}
 
 		await invalidateOrganizationsCache([org.id]);
 
