@@ -35,15 +35,15 @@ On May 7, **LLM Gateway** [launched DevPass on Product Hunt](/changelog/devpass-
 
 We checked [DevPass pricing](https://devpass.llmgateway.io/pricing) and [Vercel’s plan terms](https://vercel.com/docs/ai-gateway/token-pass) on December 21, 2026. Prices below are monthly, in US dollars. The [holiday bundle](https://vercel.com/get/token-pass) includes Vercel Pro, so we compare the standalone plans.
 
-| Plan            | Monthly price | Included usage                 |
-| --------------- | ------------: | ------------------------------ |
-| Token Pass      |   $5 per team | Up to $100, depending on model |
-| Token Pass Plus |  $20 per team | Up to $200, depending on model |
-| DevPass Lite    |           $29 | $58 at provider rates          |
+| Plan            |         Monthly price | Included usage                 |
+| --------------- | --------------------: | ------------------------------ |
+| Token Pass      |           $5 per team | Up to $100, depending on model |
+| Token Pass Plus |          $20 per team | Up to $200, depending on model |
+| DevPass Lite    | $29 for one developer | $58 at provider rates          |
 
 Vercel shares one allowance across its [featured models](https://vercel.com/docs/ai-gateway/token-pass/models-and-routing). If you spend it all on GLM 5.3, the base plan covers $100 at list prices. The base plan lets you use 20% of your allowance per five-hour window. Plus removes that cap. Both include zero data retention for requests served through Token Pass.
 
-DevPass Lite covers the full [DevPass coding catalog](https://devpass.llmgateway.io/models). You can use 8% of your allowance per rolling 24 hours. [Premium models](https://docs.llmgateway.io/learn/model-categories) also share a weekly limit of 10% of the monthly allowance.
+DevPass is for [personal use only](https://devpass.llmgateway.io/legal/terms), not for teams or companies. Lite covers the full [DevPass coding catalog](https://devpass.llmgateway.io/models). You can use 8% of your allowance per rolling 24 hours. [Premium models](https://docs.llmgateway.io/learn/model-categories) also share a weekly limit of 10% of the monthly allowance.
 
 ## Where Lite saves $16
 
