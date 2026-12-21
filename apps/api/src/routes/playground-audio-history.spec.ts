@@ -44,6 +44,43 @@ describe("audio history recovery", () => {
 		expect(await db.query.loungePointEvent.findMany()).toHaveLength(1);
 		expect((await save(id, "test-user-id", "Yg==")).status).toBe(409);
 	});
+	test("a delayed comparison completes a partial save without changing delivered clips or awarding twice", async () => {
+		const id = crypto.randomUUID();
+		const send = (clips: (string | null)[]) =>
+			app.request("/playground/audio-history", {
+				method: "POST",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					id,
+					ownerId: "test-user-id",
+					prompt: "One pair",
+					models: clips.map((base64) => ({
+						modelId: "tts",
+						modelName: "Voice",
+						audio: base64 ? { base64, mediaType: "audio/wav" } : null,
+						...(base64 ? { cost: 0.000123 } : { error: "No result" }),
+					})),
+				}),
+			});
+		const first = [null, "Yg==", null];
+		expect((await send(first)).status).toBe(201);
+		const saves = await Promise.all([
+			send(["YQ==", "Yg==", null]),
+			send([null, "Yg==", "Yw=="]),
+		]);
+		expect(saves.map((result) => result.status)).toEqual([201, 201]);
+		const stale = await send(first);
+		expect(stale.status).toBe(201);
+		expect((await stale.json()).item.models).toMatchObject(
+			["YQ==", "Yg==", "Yw=="].map((base64) => ({
+				audio: { base64 },
+				cost: 0.000123,
+			})),
+		);
+		expect((await send([null, "Zg==", null])).status).toBe(409);
+		expect(await db.query.playgroundAudioHistory.findMany()).toHaveLength(1);
+		expect(await db.query.loungePointEvent.findMany()).toHaveLength(1);
+	});
 	test("recovery keeps a renamed clip and never restores a deletion", async () => {
 		const id = crypto.randomUUID();
 		await save(id);

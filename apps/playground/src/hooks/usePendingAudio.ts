@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { createStore, del, keys, set, get } from "idb-keyval";
+import { createStore, keys, set, get, promisifyRequest } from "idb-keyval";
 import { useCallback, useMemo } from "react";
 import { toast } from "sonner";
 
@@ -73,9 +73,24 @@ export function usePendingAudio(
 		[cache, key],
 	);
 	const forget = useCallback(
-		async (id: string, stored: boolean) => {
+		async (item: AudioGalleryItem, stored: boolean) => {
+			const id = item.id;
 			if (stored) {
-				await del([scope, id], clips);
+				await clips("readwrite", async (store) => {
+					const key = [scope, id];
+					const current = await promisifyRequest<AudioGalleryItem | undefined>(
+						store.get(key),
+					);
+					if (
+						current?.models.some(
+							(model, index) => model.audio && !item.models[index]?.audio,
+						)
+					) {
+						return;
+					}
+					store.delete(key);
+					await promisifyRequest(store.transaction);
+				});
 			}
 			await cache.cancelQueries({ queryKey: key });
 			update(id);
@@ -139,7 +154,7 @@ export function usePendingAudio(
 					},
 				});
 				try {
-					await forget(id, persisted);
+					await forget(item, persisted);
 				} catch {
 					update(id);
 					toast.warning("Saved, but the browser copy could not be removed.");
@@ -153,7 +168,7 @@ export function usePendingAudio(
 					error.code === "audio_deleted"
 				) {
 					try {
-						await forget(id, persisted);
+						await forget(item, persisted);
 						toast.info("This recording was deleted from history.");
 						return;
 					} catch {
@@ -177,7 +192,7 @@ export function usePendingAudio(
 			return;
 		}
 		try {
-			await forget(entry.item.id, entry.stored);
+			await forget(entry.item, entry.stored);
 		} catch {
 			toast.error("Could not remove this browser copy.");
 		}

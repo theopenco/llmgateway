@@ -982,11 +982,65 @@ playground.openapi(saveAudioHistory, async (c) => {
 		.returning();
 	const row =
 		created ??
-		(body.id
-			? await db.query.playgroundAudioHistory.findFirst({
-					where: { id: body.id, userId: user.id },
-				})
-			: undefined);
+		(await db.transaction(async (tx) => {
+			const table = tables.playgroundAudioHistory;
+			const conflict = () =>
+				new HTTPException(409, { message: "That clip ID is already in use." });
+			if (!body.id) {
+				throw conflict();
+			}
+			const owned = and(eq(table.id, body.id), eq(table.userId, user.id));
+			const [current] = await tx
+				.select()
+				.from(table)
+				.where(owned)
+				.for("update")
+				.limit(1);
+			if (!current) {
+				throw conflict();
+			}
+			if (current.prompt === "") {
+				return current;
+			}
+			if (
+				current.organizationId !== (body.organizationId ?? null) ||
+				current.voice !== (body.voice ?? null) ||
+				current.models.length !== body.models.length
+			) {
+				throw conflict();
+			}
+			if (isDeepStrictEqual(current.models, body.models)) {
+				return current;
+			}
+			if (
+				!body.ownerId ||
+				!current.models.some(
+					(model, index) => model.audio && body.models[index].audio,
+				)
+			) {
+				throw conflict();
+			}
+			const models = current.models.map((model, index) => {
+				const next = body.models[index];
+				if (
+					model.modelId !== next.modelId ||
+					model.modelName !== next.modelName ||
+					(model.audio && next.audio && !isDeepStrictEqual(model, next))
+				) {
+					throw conflict();
+				}
+				return !model.audio && next.audio ? next : model;
+			});
+			if (models.every((model, index) => model === current.models[index])) {
+				return current;
+			}
+			const [completed] = await tx
+				.update(table)
+				.set({ models })
+				.where(owned)
+				.returning();
+			return completed;
+		}));
 	if (row?.prompt === "") {
 		return c.json(
 			{
@@ -996,17 +1050,7 @@ playground.openapi(saveAudioHistory, async (c) => {
 			410,
 		);
 	}
-	if (
-		!row ||
-		(!created &&
-			(row.organizationId !== (body.organizationId ?? null) ||
-				row.voice !== (body.voice ?? null) ||
-				!isDeepStrictEqual(row.models, body.models)))
-	) {
-		throw new HTTPException(409, {
-			message: "That clip ID is already in use.",
-		});
-	}
+
 	if (created && body.models.some((m) => !m.error)) {
 		await awardLoungePoints(user.id, "audio_generation");
 	}

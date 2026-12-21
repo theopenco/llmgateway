@@ -1207,69 +1207,88 @@ test("a delivered audio slot survives reload while its peer is pending", async (
 	expect(calls).toBe(2);
 });
 
-test("another tab cannot claim the incomplete audio comparison", async ({
-	page,
-	context,
-}) => {
-	const text = "One complete pair " + Date.now();
-	const url =
-		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
-	const held = Promise.withResolvers<null>();
-	let calls = 0;
-	await page.route("**/api/audio", async (route) => {
-		const slot = ++calls;
-		if (slot === 2) {
-			await held.promise;
-		}
-		await route.fulfill({
-			json: {
-				audio: {
-					mediaType: "audio/mpeg",
-					base64: slot === 1 ? "YQ==" : "Yg==",
-				},
-				cost: 0.000123,
-			},
-		});
-	});
-	await page.goto(url);
-	const input = page.getByRole("textbox", { name: "Speech text" });
-	await input.fill(text);
-	await input.press("Enter");
-	await expect(page.getByText("Clip cost: $0.000123").first()).toBeVisible();
-	const peer = await context.newPage();
-	try {
-		const history = peer.waitForResponse(
-			(response) =>
-				response.url().includes("/playground/audio-history") &&
-				response.request().method() === "GET",
-		);
-		await peer.goto(url);
-		await history;
-		await expect(
-			peer.getByRole("textbox", { name: "Speech text" }),
-		).toBeEnabled();
-		await expect(
-			peer.getByRole("region", { name: "Unsaved audio" }),
-		).toHaveCount(0);
-	} finally {
-		held.resolve(null);
-		await peer.close();
-	}
-	await expect(page).toHaveURL(/[?&]id=/);
-	const res = await page.request.get(
-		api + "/playground/audio-history?organizationId=" + org,
+for (const locks of [true, false]) {
+	test(
+		locks
+			? "another tab cannot claim the incomplete audio comparison"
+			: "an early save in another tab without Web Locks cannot replace a later clip",
+		async ({ page, context }) => {
+			if (!locks) {
+				await context.addInitScript(() =>
+					Object.defineProperty(navigator, "locks", { value: undefined }),
+				);
+			}
+			const text = "One complete pair " + Date.now();
+			const url =
+				"/audio?orgId=" +
+				org +
+				"&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+			const held = Promise.withResolvers<null>();
+			let calls = 0;
+			await page.route("**/api/audio", async (route) => {
+				const slot = ++calls;
+				if (slot === 2) {
+					await held.promise;
+				}
+				await route.fulfill({
+					json: {
+						audio: {
+							mediaType: "audio/mpeg",
+							base64: slot === 1 ? "YQ==" : "Yg==",
+						},
+						cost: 0.000123,
+					},
+				});
+			});
+			await page.goto(url);
+			const input = page.getByRole("textbox", { name: "Speech text" });
+			await input.fill(text);
+			await input.press("Enter");
+			await expect(
+				page.getByText("Clip cost: $0.000123").first(),
+			).toBeVisible();
+			const peer = await context.newPage();
+			try {
+				const history = peer.waitForResponse(
+					(response) =>
+						response.url().includes("/playground/audio-history") &&
+						response.request().method() === "GET",
+				);
+				await peer.goto(url);
+				await history;
+				await expect(
+					peer.getByRole("textbox", { name: "Speech text" }),
+				).toBeEnabled();
+				const unsaved = peer.getByRole("region", { name: "Unsaved audio" });
+				if (locks) {
+					await expect(unsaved).toHaveCount(0);
+				} else {
+					await unsaved
+						.getByRole("button", { name: "Retry saving audio" })
+						.click();
+					await expect(unsaved).toHaveCount(0);
+				}
+			} finally {
+				held.resolve(null);
+				await peer.close();
+			}
+			await expect(page).toHaveURL(/[?&]id=/);
+			const res = await page.request.get(
+				api + "/playground/audio-history?organizationId=" + org,
+			);
+			const rows = (await res.json()).items.filter(
+				(row: { prompt: string }) => row.prompt === text,
+			);
+			expect(rows).toHaveLength(1);
+			expect(
+				rows[0].models
+					.map((m: { audio: { base64: string } }) => m.audio.base64)
+					.sort(),
+			).toEqual(["YQ==", "Yg=="]);
+			expect(calls).toBe(2);
+		},
 	);
-	const rows = (await res.json()).items.filter(
-		(row: { prompt: string }) => row.prompt === text,
-	);
-	expect(rows).toHaveLength(1);
-	expect(
-		rows[0].models
-			.map((m: { audio: { base64: string } }) => m.audio.base64)
-			.sort(),
-	).toEqual(["YQ==", "Yg=="]);
-	expect(calls).toBe(2);
-});
+}
 
 test("image generation waits for the account that will own the result", async ({
 	page,
