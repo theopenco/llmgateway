@@ -11,6 +11,7 @@ import {
 } from "vitest";
 
 import { redisClient } from "@/auth/config.js";
+import { SIGN_IN_PROTECTION_SETTING_ID } from "@/auth/sign-in-protection-settings.js";
 import {
 	accountAttemptsKey,
 	ACCOUNT_FREE_ATTEMPTS,
@@ -22,7 +23,7 @@ import {
 } from "@/auth/sign-in-protection.js";
 import { app } from "@/index.js";
 
-import { db, inArray, tables } from "@llmgateway/db";
+import { db, eq, inArray, tables } from "@llmgateway/db";
 import { randomInt } from "@llmgateway/shared/random";
 import {
 	SIGN_IN_CHALLENGE_HEADER,
@@ -442,15 +443,47 @@ describe("per-account sign-in limit", () => {
 		).toBe(true);
 	});
 
-	test("with every measure off, sign-in sets no cookie and records nothing", async () => {
-		vi.stubEnv("SIGN_IN_ACCOUNT_LIMIT", "off");
-		vi.stubEnv("SIGN_IN_BRAKE", "off");
+	test("with no configuration, nothing sets a cookie or writes to Redis", async () => {
+		// No env and no stored setting: a default install.
+		for (const name of [
+			"SIGN_IN_ACCOUNT_LIMIT",
+			"SIGN_IN_BRAKE",
+			"SIGN_IN_EMAIL_VERIFICATION",
+			"SIGN_IN_EMAIL_VERIFICATION_SINCE",
+			"SIGN_IN_NEW_DEVICE_ALERTS",
+			"SIGNUP_RESERVED_EMAIL_DOMAINS",
+		]) {
+			vi.stubEnv(name, undefined);
+		}
+		await db
+			.delete(tables.systemSetting)
+			.where(eq(tables.systemSetting.id, SIGN_IN_PROTECTION_SETTING_ID));
+		const noDeviceCookie = (response: Response) =>
+			expect(sessionCookies(response)).not.toContain(KNOWN_DEVICE_COOKIE);
+
+		const signUpEmail = `sign-in-protection-signup-${run}@example.com`;
+		const signedUp = await app.request("/auth/sign-up/email", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Client-Ip": freshIp() },
+			body: JSON.stringify({ email: signUpEmail, password, name: "New User" }),
+		});
+		expect(signedUp.status).toBe(200);
+		noDeviceCookie(signedUp);
+		const signedUpUser = await db.query.user.findFirst({
+			where: { email: { eq: signUpEmail } },
+		});
+		createdUsers.push(signedUpUser!.id);
+
 		const email = await createUser("untracked");
 		const ip = freshIp();
 		const first = await signIn(email, password, ip);
 		expect(first.status).toBe(200);
-		expect(sessionCookies(first)).not.toContain(KNOWN_DEVICE_COOKIE);
-		expect((await signIn(email, "wrong-password", ip)).status).toBe(401);
+		noDeviceCookie(first);
+		for (let i = 0; i < ACCOUNT_FREE_ATTEMPTS + 2; i++) {
+			expect((await signIn(email, "wrong-password", freshIp())).status).toBe(
+				401,
+			);
+		}
 
 		const changed = await app.request("/auth/change-password", {
 			method: "POST",
@@ -465,7 +498,23 @@ describe("per-account sign-in limit", () => {
 			}),
 		});
 		expect(changed.status).toBe(200);
-		expect(sessionCookies(changed)).not.toContain(KNOWN_DEVICE_COOKIE);
+		noDeviceCookie(changed);
+
+		const token = `reset-token-untracked-${run}`;
+		await db.insert(tables.verification).values({
+			id: `verification-untracked-${run}`,
+			identifier: `reset-password:${token}`,
+			value: `sip-untracked-${run}`,
+			expiresAt: new Date(Date.now() + HOUR_MS),
+		});
+		const reset = await app.request("/auth/reset-password", {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Client-Ip": ip },
+			body: JSON.stringify({ token, newPassword: "OtherPassword123!" }),
+		});
+		expect(reset.status).toBe(200);
+		noDeviceCookie(reset);
+
 		expect(await redisClient.keys("auth:sign-in:*")).toEqual([]);
 	});
 

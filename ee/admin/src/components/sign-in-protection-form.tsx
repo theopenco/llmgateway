@@ -48,8 +48,8 @@ const fields: {
 		label: "Failed sign-ins per account",
 		env: "SIGN_IN_ACCOUNT_LIMIT",
 		options: {
-			off: "Off",
-			monitor: "Monitor — log what would be blocked (default)",
+			off: "Off (default)",
+			monitor: "Monitor — log what would be blocked",
 			enforce: "Enforce — back off unknown clients after 5 attempts",
 		},
 	},

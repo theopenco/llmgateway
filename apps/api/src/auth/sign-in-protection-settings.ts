@@ -31,7 +31,7 @@ export interface SignInProtectionSettings {
 }
 
 export const DEFAULT_SIGN_IN_PROTECTION: SignInProtectionSettings = {
-	accountLimit: "monitor",
+	accountLimit: "off",
 	brake: "off",
 	verification: "off",
 	verificationSince: null,
