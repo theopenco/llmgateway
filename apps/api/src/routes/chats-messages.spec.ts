@@ -118,6 +118,11 @@ describe("chat assistant message ids", () => {
 				})
 			).status,
 		).toBe(201);
+		const unchanged = await post(chatId, { id, content: "Checking" });
+		expect((await unchanged.json()).message.metadata).toMatchObject({
+			usage,
+			toolContinuation: true,
+		});
 		const save = await post(chatId, {
 			id,
 			content: "Finished",

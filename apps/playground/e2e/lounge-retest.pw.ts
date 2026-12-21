@@ -1207,15 +1207,27 @@ test("a delivered audio slot survives reload while its peer is pending", async (
 	expect(calls).toBe(2);
 });
 
-for (const locks of [true, false]) {
+for (const locks of ["available", "missing", "denied"]) {
 	test(
-		locks
-			? "another tab cannot claim the incomplete audio comparison"
-			: "an early save in another tab without Web Locks cannot replace a later clip",
+		"audio comparisons keep both clips across tabs with Web Locks " + locks,
 		async ({ page, context }) => {
-			if (!locks) {
-				await context.addInitScript(() =>
-					Object.defineProperty(navigator, "locks", { value: undefined }),
+			if (locks !== "available") {
+				await context.addInitScript(
+					(mode) =>
+						Object.defineProperty(navigator, "locks", {
+							value:
+								mode === "missing"
+									? undefined
+									: {
+											request: async () => {
+												throw new DOMException(
+													"Access denied",
+													"SecurityError",
+												);
+											},
+										},
+						}),
+					locks,
 				);
 			}
 			const text = "One complete pair " + Date.now();
@@ -1260,7 +1272,7 @@ for (const locks of [true, false]) {
 					peer.getByRole("textbox", { name: "Speech text" }),
 				).toBeEnabled();
 				const unsaved = peer.getByRole("region", { name: "Unsaved audio" });
-				if (locks) {
+				if (locks === "available") {
 					await expect(unsaved).toHaveCount(0);
 				} else {
 					await unsaved

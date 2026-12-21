@@ -205,12 +205,22 @@ export async function withAudioLock<T>(
 	task: () => Promise<T>,
 	ifAvailable = false,
 ) {
-	if (!navigator.locks) {
-		return await task();
+	let acquired = false;
+	try {
+		if (navigator.locks) {
+			return await navigator.locks.request(
+				"lounge-audio:" + id,
+				{ ifAvailable },
+				(lock) => {
+					acquired = true;
+					return lock ? task() : undefined;
+				},
+			);
+		}
+	} catch (error) {
+		if (acquired) {
+			throw error;
+		}
 	}
-	return await navigator.locks.request(
-		"lounge-audio:" + id,
-		{ ifAvailable },
-		(lock) => (lock ? task() : undefined),
-	);
+	return await task();
 }

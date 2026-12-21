@@ -1957,19 +1957,15 @@ chats.openapi(addMessage, async (c) => {
 						reasoning: body.reasoning,
 						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
 						sources: body.sources,
-						metadata:
-							existing.metadata?.usage ||
-							existing.metadata?.movedToolHistory === true
-								? {
-										...body.metadata,
-										...(existing.metadata?.usage && !body.metadata?.usage
-											? { usage: existing.metadata.usage }
-											: {}),
-										...(existing.metadata?.movedToolHistory === true && {
-											movedToolHistory: true,
-										}),
-									}
-								: body.metadata,
+						metadata: body.metadata && {
+							...body.metadata,
+							...(existing.metadata?.usage && !body.metadata.usage
+								? { usage: existing.metadata.usage }
+								: {}),
+							...(existing.metadata?.movedToolHistory === true && {
+								movedToolHistory: true,
+							}),
+						},
 					})
 					.where(eq(tables.message.id, existing.id))
 					.returning();
