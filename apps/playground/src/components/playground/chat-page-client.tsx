@@ -858,7 +858,7 @@ export default function ChatPageClient({
 	// delete, 404 recovery). Lets the model-sync effect distinguish "we just
 	// cleared a chat" from "we are navigating to a chat from blank state".
 	const clearingChatRef = useRef(false);
-	const panelIdCounterRef = useRef(1);
+	const panelIdCounterRef = useRef(initialComparisonPanels.length);
 	// Tracks which chat's messages are currently displayed in the useChat state,
 	// so we know when a navigation requires reloading from the server.
 	const loadedChatIdRef = useRef<string | null>(null);
@@ -1496,8 +1496,9 @@ export default function ChatPageClient({
 		extraPanelChatIdsRef.current = {};
 		if (childIds && childIds.length > 0) {
 			setComparisonChatIds(childIds);
-			panelIdCounterRef.current = childIds.length;
-			setExtraPanelIds(childIds.map((_, i) => i + 1));
+			const firstPanel = panelIdCounterRef.current + 1;
+			panelIdCounterRef.current += childIds.length;
+			setExtraPanelIds(childIds.map((_, i) => firstPanel + i));
 			setExtraPanelModels([]);
 		} else {
 			setComparisonChatIds([]);

@@ -351,6 +351,18 @@ describe("Lounge connector routes", () => {
 				where: { id: "approval-in-progress" },
 			});
 			expect(running?.metadata?.toolContinuation).toBe(false);
+			const reload = async () => {
+				const result = await app.request(`/chats/${version}`, { headers });
+				const chatData = await result.json();
+				return chatData.messages.at(-1)?.metadata?.toolContinuation;
+			};
+			expect(await reload()).toBe(false);
+			const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 600_000);
+			try {
+				expect(await reload()).toBe(true);
+			} finally {
+				clock.mockRestore();
+			}
 			return Response.json({ messages: [] });
 		});
 		const approve = () =>

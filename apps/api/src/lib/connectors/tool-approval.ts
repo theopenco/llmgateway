@@ -31,6 +31,26 @@ function readParts(value: string) {
 	}
 }
 
+const claimSchema = z.array(
+	z.object({ id: z.string(), expiresAt: z.number() }),
+);
+const CLAIM_WINDOW_MS = 5 * 60_000;
+
+function pendingClaims(metadata: Record<string, unknown> | null) {
+	const claims = claimSchema.safeParse(metadata?.toolClaims);
+	return claims.success
+		? claims.data.filter(({ expiresAt }) => expiresAt > Date.now())
+		: [];
+}
+
+export function toolHistoryMetadata(metadata: Record<string, unknown> | null) {
+	if (!metadata?.toolClaims) {
+		return metadata;
+	}
+	const { toolClaims: _claims, ...rest } = metadata;
+	return { ...rest, toolContinuation: pendingClaims(metadata).length === 0 };
+}
+
 export async function executePersistedToolApproval({
 	chatId,
 	userId,
@@ -121,7 +141,14 @@ export async function executePersistedToolApproval({
 		.update(tables.message)
 		.set({
 			tools: claimed,
-			metadata: { ...message.metadata, toolContinuation: false },
+			metadata: {
+				...message.metadata,
+				toolContinuation: false,
+				toolClaims: [
+					...pendingClaims(message.metadata),
+					{ id: toolCallId, expiresAt: Date.now() + CLAIM_WINDOW_MS },
+				],
+			},
 		})
 		.where(
 			and(
@@ -171,9 +198,19 @@ export async function executePersistedToolApproval({
 			return next;
 		});
 		const tools = JSON.stringify(completed);
+		const toolClaims = pendingClaims(current.metadata).filter(
+			({ id }) => id !== toolCallId,
+		);
 		await tx
 			.update(tables.message)
-			.set({ tools, metadata: { ...current.metadata, toolContinuation: true } })
+			.set({
+				tools,
+				metadata: {
+					...current.metadata,
+					toolClaims: toolClaims.length ? toolClaims : undefined,
+					toolContinuation: toolClaims.length === 0,
+				},
+			})
 			.where(eq(tables.message.id, messageId));
 		return { chatId: current.chatId, tools };
 	});

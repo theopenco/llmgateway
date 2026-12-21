@@ -666,6 +666,56 @@ test("leaving a chat reached by history spares another chat's panel", async ({
 	await expect(log.getByText(answer)).toHaveCount(2);
 });
 
+test("a delayed secondary send cannot clear the draft in another comparison", async ({
+	page,
+}) => {
+	await page.route("**/api/chat", reply);
+	const compare = "/?orgId=test-org-id&model=auto,auto&compare=1";
+	const boxes = page.getByPlaceholder("Message", { exact: true });
+	const create = async (prompt: string) => {
+		await page.goto(compare);
+		await expect(
+			page.getByRole("button", { name: /admin@example\.com/ }),
+		).toBeVisible();
+		await expect(boxes).toHaveCount(2);
+		await boxes.first().fill(prompt);
+		await expect(
+			page.getByRole("button", { name: "Submit", exact: true }).first(),
+		).toBeEnabled();
+		await boxes.first().press("Enter");
+		await expect(page.getByRole("log").getByText(answer)).toHaveCount(2, {
+			timeout: 15000,
+		});
+		await expect(
+			page.getByRole("switch", { name: "Comparison mode" }),
+		).toBeEnabled();
+		await expect(page).toHaveURL(/[?&]id=/);
+		return page.url();
+	};
+	const destination = await create("Destination conversation");
+	await create("Source conversation");
+	await page.getByRole("button", { name: "On", exact: true }).click();
+	const hold = Promise.withResolvers<Route>();
+	await page.route("**/chats/*/messages", (route) =>
+		isPromptSave(route.request()) ? hold.resolve(route) : route.fallback(),
+	);
+	await boxes.nth(1).fill("Delayed secondary question");
+	await expect(
+		page.getByRole("button", { name: "Submit", exact: true }).nth(1),
+	).toBeEnabled();
+	await boxes.nth(1).press("Enter");
+	const late = await hold.promise;
+	await page.evaluate((url) => history.pushState(null, "", url), destination);
+	await expect(
+		page.getByRole("log").getByText("Destination conversation"),
+	).toHaveCount(2);
+	await boxes.nth(1).fill("Unsent destination draft");
+	const finished = page.waitForResponse(isSavedReply);
+	await late.continue();
+	await finished;
+	await expect(boxes.nth(1)).toHaveValue("Unsent destination draft");
+});
+
 test("starting a new chat still stops every panel's reply", async ({
 	page,
 }) => {

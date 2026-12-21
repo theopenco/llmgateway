@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import {
 	preserveAnsweredToolCalls,
 	copyToolHistory,
+	toolHistoryMetadata,
 } from "@/lib/connectors/tool-approval.js";
 import { hasActiveApiKey } from "@/lib/hasActiveApiKey.js";
 import { userHasOrganizationAccess } from "@/utils/authorization.js";
@@ -825,7 +826,7 @@ chats.openapi(getChat, async (c) => {
 				reasoning: message.reasoning,
 				tools: message.tools ?? null,
 				sources: message.sources ?? null,
-				metadata: message.metadata ?? null,
+				metadata: toolHistoryMetadata(message.metadata),
 				sequence: message.sequence,
 				createdAt: message.createdAt.toISOString(),
 			})),
@@ -1911,6 +1912,15 @@ chats.openapi(addMessage, async (c) => {
 				}
 			}
 			if (existing) {
+				if (
+					existing.metadata?.toolClaims &&
+					toolHistoryMetadata(existing.metadata)?.toolContinuation === false
+				) {
+					throw new HTTPException(409, {
+						message:
+							"A connector is still finishing this reply. Reopen the chat to continue.",
+					});
+				}
 				const [saved] = await tx
 					.update(tables.message)
 					.set({
