@@ -6,6 +6,7 @@ import { fetchModels, fetchProviders } from "@/lib/fetch-models";
 import {
 	decodeModelPreference,
 	ESCAPE_MODEL_COOKIE,
+	isRetiredModelPreference,
 } from "@/lib/model-preferences";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { fetchServerData } from "@/lib/server-api";
@@ -38,7 +39,7 @@ export default async function EscapePage({
 }) {
 	const { orgId, projectId, level } = await searchParams;
 	const cookieStore = await cookies();
-	const initialModelPreference = decodeModelPreference(
+	const storedModelPreference = decodeModelPreference(
 		cookieStore.get(ESCAPE_MODEL_COOKIE)?.value,
 	);
 
@@ -87,6 +88,21 @@ export default async function EscapePage({
 						: null,
 				),
 	]);
+
+	const escapeModels = models.filter(isGroupChatModel);
+	// Validate the saved pick before the catalogue is narrowed: a retired or
+	// filtered-out model would pass the client's checks against the narrowed
+	// list and leave the game pinned to a model every move rejects.
+	const [preferenceTarget = ""] = (storedModelPreference ?? "").split(":");
+	const preferenceModelId = preferenceTarget.includes("/")
+		? preferenceTarget.split("/", 2)[1]
+		: preferenceTarget;
+	const initialModelPreference =
+		storedModelPreference &&
+		!isRetiredModelPreference(storedModelPreference, models) &&
+		escapeModels.some((model) => model.id === preferenceModelId)
+			? storedModelPreference
+			: null;
 
 	let initialProjectsData = (orgIdProjectsData ?? null) as {
 		projects: Project[];
@@ -160,7 +176,7 @@ export default async function EscapePage({
 				// Pre-filtered server-side to text chat models, which is all the
 				// game can play, so the multi-MB catalogue never crosses the RSC
 				// boundary (same as the group chat page).
-				models={models.filter(isGroupChatModel)}
+				models={escapeModels}
 				providers={providers}
 				selectedOrganization={selectedOrganization}
 				selectedProject={selectedProject}

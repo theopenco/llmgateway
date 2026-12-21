@@ -875,6 +875,14 @@ export function ModelSelector({
 		return out;
 	}, [models, providers, showRegionalVariants, mode]);
 
+	// Pages that pre-filter the catalogue server-side (group chat, escape)
+	// pass no media models, so the "Include media models" switch would be a
+	// no-op there: show it only when toggling it could reveal something.
+	const hasMediaModels = React.useMemo(
+		() => models.some((model) => !isGroupChatModel(model)),
+		[models],
+	);
+
 	// Get unique providers and capabilities for filtering
 	const availableProviders = React.useMemo(() => {
 		const ids = new Set<string>(
@@ -1300,7 +1308,7 @@ export function ModelSelector({
 															}
 														/>
 													</div>
-													{mode === "chat" && (
+													{mode === "chat" && hasMediaModels && (
 														<Label className="flex w-full justify-between">
 															Include media models
 															<Switch

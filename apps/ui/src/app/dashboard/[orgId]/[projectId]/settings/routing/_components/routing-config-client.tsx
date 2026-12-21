@@ -2,7 +2,7 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import { RotateCcw, Save } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
 import { useTeamMembers } from "@/hooks/useTeam";
@@ -346,48 +346,66 @@ export function RoutingConfigClient({
 		"get",
 		"/routing-config/config/{projectId}",
 		{ params: { path: { projectId } } },
-		{ enabled: canManage },
+		// Another admin may have changed the policy since the cache was filled,
+		// so entering the editor always revalidates before the form is seeded.
+		{ enabled: canManage, refetchOnMount: "always" },
 	);
+	const configQueryKey = api.queryOptions(
+		"get",
+		"/routing-config/config/{projectId}",
+		{ params: { path: { projectId } } },
+	).queryKey;
 	const defaults = (defaultsQuery.data ?? null) as DefaultsResponse | null;
-	const isLoading =
-		canManage && (defaultsQuery.isPending || configQuery.isPending);
 	const loadError =
 		defaultsQuery.isError || configQuery.isError
 			? "Failed to load routing configuration"
 			: null;
 
-	// Seed the editable form once per project. Refetches return a new data
-	// object for the same config and must not wipe unsaved edits.
+	// Seed the editable form once per project, from the revalidated row only —
+	// never from a stale cached one. Later background refetches must not wipe
+	// unsaved edits, so the seed does not repeat.
 	const config = configQuery.data as
 		(RoutingConfigState & { id: string }) | null | undefined;
-	const seededProjectId = useRef<string | null>(null);
+	const [seededProjectId, setSeededProjectId] = useState<string | null>(null);
 	useEffect(() => {
-		if (config && seededProjectId.current !== projectId) {
-			seededProjectId.current = projectId;
-			setState({
-				enabled: config.enabled,
-				weights: config.weights ?? {},
-				thresholds: config.thresholds ?? {},
-				retry: config.retry ?? {},
-				timeouts: config.timeouts ?? {},
-				history: config.history ?? {},
-				sticky: config.sticky ?? {},
-				session: config.session ?? {},
-				providerPriorities: config.providerPriorities ?? {},
-			});
+		if (
+			!canManage ||
+			configQuery.isPending ||
+			configQuery.isFetching ||
+			seededProjectId === projectId
+		) {
+			return;
 		}
-	}, [config, projectId]);
+		setState(
+			config
+				? {
+						enabled: config.enabled,
+						weights: config.weights ?? {},
+						thresholds: config.thresholds ?? {},
+						retry: config.retry ?? {},
+						timeouts: config.timeouts ?? {},
+						history: config.history ?? {},
+						sticky: config.sticky ?? {},
+						session: config.session ?? {},
+						providerPriorities: config.providerPriorities ?? {},
+					}
+				: emptyState(),
+		);
+		setSeededProjectId(projectId);
+	}, [
+		canManage,
+		config,
+		configQuery.isFetching,
+		configQuery.isPending,
+		projectId,
+		seededProjectId,
+	]);
 
-	// After a successful save or reset the cached row is stale: refetch it and
-	// let the seed effect re-fill the form from the server's row.
-	const refreshConfig = async () => {
-		seededProjectId.current = null;
-		await queryClient.invalidateQueries({
-			queryKey: api.queryOptions("get", "/routing-config/config/{projectId}", {
-				params: { path: { projectId } },
-			}).queryKey,
-		});
-	};
+	const isLoading =
+		canManage &&
+		(defaultsQuery.isPending ||
+			configQuery.isPending ||
+			(seededProjectId !== projectId && !configQuery.isError));
 
 	const providerIds = useMemo(() => {
 		if (!defaults) {
@@ -498,7 +516,7 @@ export function RoutingConfigClient({
 						: { enabled: state.session.enabled },
 				providerPriorities: compact(state.providerPriorities),
 			};
-			const { error: apiError } = await fetchClient.PUT(
+			const { data, error: apiError } = await fetchClient.PUT(
 				"/routing-config/config/{projectId}",
 				{
 					params: { path: { projectId } },
@@ -512,7 +530,11 @@ export function RoutingConfigClient({
 				);
 				return;
 			}
-			await refreshConfig();
+			// Write the saved row into the cache instead of refetching and
+			// re-seeding, so edits typed while the save was in flight survive.
+			if (data) {
+				queryClient.setQueryData(configQueryKey, data);
+			}
 			setSuccess("Routing configuration saved");
 		} catch {
 			setError("Failed to save routing configuration");
@@ -540,7 +562,8 @@ export function RoutingConfigClient({
 				return;
 			}
 			setState(emptyState());
-			await refreshConfig();
+			// Reset deletes the row server-side; mirror that in the cache.
+			queryClient.setQueryData(configQueryKey, null);
 			setSuccess("Routing configuration reset to defaults");
 		} catch {
 			setError("Failed to reset routing configuration");
