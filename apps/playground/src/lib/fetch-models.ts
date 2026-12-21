@@ -28,6 +28,7 @@ export interface ApiModelProviderMapping {
 	externalId: string;
 	region?: string | null;
 	inputPrice: string | null;
+	inputCharacterPrice?: string | null;
 	outputPrice: string | null;
 	cachedInputPrice: string | null;
 	cacheWriteInputPrice: string | null;
@@ -118,6 +119,7 @@ const API_MAPPING_KEYS = {
 	externalId: true,
 	region: true,
 	inputPrice: true,
+	inputCharacterPrice: true,
 	outputPrice: true,
 	cachedInputPrice: true,
 	cacheWriteInputPrice: true,

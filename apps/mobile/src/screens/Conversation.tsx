@@ -11,7 +11,7 @@ export function Conversation(props: {
 	single?: boolean;
 	onVoice?: () => void;
 	onNewChat?: () => void;
-	onOpenChat: (id: string) => void;
+	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
 	const snapshot = api.useQuery(
 		"get",
@@ -19,10 +19,13 @@ export function Conversation(props: {
 		{
 			params: { path: { id: props.chatId ?? "" } },
 		},
-		{ enabled: !!props.chatId && !props.single },
+		{ enabled: !!props.chatId && !props.single, refetchOnMount: "always" },
 	);
 	if (props.chatId && !props.single) {
-		if (snapshot.isPending) {
+		if (
+			snapshot.isPending ||
+			(!snapshot.isFetchedAfterMount && snapshot.isFetching)
+		) {
 			return <Loading />;
 		}
 		if (snapshot.error) {
@@ -33,10 +36,7 @@ export function Conversation(props: {
 				</Screen>
 			);
 		}
-		if (
-			snapshot.data?.chat.comparisonEnabled ||
-			snapshot.data?.comparisonChatIds.length
-		) {
+		if (snapshot.data?.chat.comparisonEnabled) {
 			return <Comparison {...props} />;
 		}
 	}

@@ -66,6 +66,7 @@ import {
 	type ChatFinish,
 	type ReplyTarget,
 	type ReplyEnd,
+	hasAssistantOutput,
 } from "@/lib/lounge-replies";
 import { mapModels } from "@/lib/mapmodels";
 import { parsePlaygroundMessageMetadata } from "@/lib/message-metadata";
@@ -142,14 +143,6 @@ function extractSourcePartsJson(parts: UIMessage["parts"]): string | undefined {
 
 function comparisonFits() {
 	return window.matchMedia("(min-width: 48rem)").matches;
-}
-
-function hasAssistantOutput(message: UIMessage): boolean {
-	return message.parts.some((part) =>
-		part.type === "text" || part.type === "reasoning"
-			? part.text.trim().length > 0
-			: part.type !== "step-start",
-	);
 }
 
 function assistantReplyBody(result: ChatFinish) {
@@ -683,6 +676,7 @@ function useLoungeChat({
 	const streaming = chat.status === "submitted" || chat.status === "streaming";
 	return {
 		...chat,
+		regenerate: session.regenerate,
 		beginTurn,
 		endTurn,
 		isShown,
@@ -1298,6 +1292,15 @@ export default function ChatPageClient({
 		initialComparisonPanels.map((_, i) => i + 1),
 	);
 	const [comparisonChatIds, setComparisonChatIds] = useState<string[]>([]);
+	const closeComparison = () => {
+		setComparisonChatIds(
+			extraPanelIds.map(
+				(id, i) =>
+					comparisonChatIds[i] || extraPanelChatIdsRef.current[id] || "",
+			),
+		);
+		setComparisonEnabled(false);
+	};
 	const [syncedText, setSyncedText] = useState(initialPrompt ?? "");
 	const isMobile = useIsMobile();
 	const showPanels =
@@ -1338,16 +1341,34 @@ export default function ChatPageClient({
 
 	const updateMessage = useUpdateMessage();
 	const updateChat = useUpdateChat({ silent: true });
+	const comparisonSetting = useUpdateChat({ silent: true });
 	// Deletes only as part of another action (an empty chat whose first
 	// message failed to save, a closed comparison window), so without a toast.
 	const deleteChat = useDeleteChat({ silent: true });
 	const forkChat = useForkChat();
 	const {
 		data: currentChatData,
+		refetch: refreshPrimary,
 		isLoading: isChatLoading,
 		isRefreshing: isChatRefreshing,
 	} = useDataChat(currentChatId ?? "");
 	// A chat waiting for its refreshed copy has nothing to show yet.
+	const verifyPanelRetry = async (id: string) => {
+		const { data, isSuccess } = await refreshPrimary();
+		if (!currentChatId || chatIdRef.current !== currentChatId) {
+			return false;
+		}
+		if (!isSuccess || data?.chat.id !== currentChatId) {
+			toast.error("Could not verify the comparison. Try again.");
+			return false;
+		}
+		if (!data.chat.comparisonEnabled || !data.comparisonChatIds.includes(id)) {
+			closeComparison();
+			toast.info("Comparison changed. Reopen the chat to review its models.");
+			return false;
+		}
+		return true;
+	};
 	const isChatOpening =
 		isChatLoading || (isChatRefreshing && messages.length === 0);
 	const { mutateAsync: updateChatAsync } = updateChat;
@@ -1486,14 +1507,11 @@ export default function ChatPageClient({
 			setWebSearchEnabled(currentChatData.chat.webSearch);
 		}
 
-		if (currentChatData.chat?.comparisonEnabled !== undefined) {
-			setComparisonEnabled(
-				currentChatData.chat.comparisonEnabled ||
-					!!currentChatData.comparisonChatIds?.length,
-			);
-		}
+		setComparisonEnabled(currentChatData.chat.comparisonEnabled);
 
-		const childIds = currentChatData.comparisonChatIds;
+		const childIds =
+			currentChatData.savedComparisonChatIds ??
+			currentChatData.comparisonChatIds;
 		setPanelDrafts({});
 		extraPanelChatIdsRef.current = {};
 		if (childIds && childIds.length > 0) {
@@ -1847,6 +1865,23 @@ export default function ChatPageClient({
 			}
 
 			let savedUserMessage: { id: string } | undefined;
+			let comparisonConfirmed = false;
+			const savePrompt = async (chatId: string) => {
+				const savedMessage = await addMessage.mutateAsync({
+					params: { path: { id: chatId } },
+					body: {
+						role: "user",
+						...(content.trim() ? { content } : {}),
+						...(images?.length ? { images: JSON.stringify(images) } : {}),
+						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
+						...(documents?.length
+							? { documents: JSON.stringify(documents) }
+							: {}),
+					},
+				});
+				comparisonConfirmed = savedMessage.comparisonEnabled;
+				return savedMessage.message;
+			};
 			setError(null);
 			setFinishReason(null);
 			setIsLoading(true);
@@ -1874,19 +1909,7 @@ export default function ChatPageClient({
 					trackReply(chatId, isNewChat);
 				}
 
-				const savedMessage = await addMessage.mutateAsync({
-					params: { path: { id: chatId } },
-					body: {
-						role: "user",
-						...(content.trim() ? { content } : {}),
-						...(images?.length ? { images: JSON.stringify(images) } : {}),
-						...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
-						...(documents?.length
-							? { documents: JSON.stringify(documents) }
-							: {}),
-					},
-				});
-				savedUserMessage = savedMessage.message;
+				savedUserMessage = await savePrompt(chatId);
 				if (!isNewChat) {
 					persistChatSettings(chatId);
 				}
@@ -1911,20 +1934,8 @@ export default function ChatPageClient({
 						if (live()) {
 							trackReply(newChatId, true);
 						}
-						const savedMessage = await addMessage.mutateAsync({
-							params: { path: { id: newChatId } },
-							body: {
-								role: "user",
-								...(content.trim() ? { content } : {}),
-								...(images?.length ? { images: JSON.stringify(images) } : {}),
-								...(audio?.length ? { audios: JSON.stringify(audio) } : {}),
-								...(documents?.length
-									? { documents: JSON.stringify(documents) }
-									: {}),
-							},
-						});
+						savedUserMessage = await savePrompt(newChatId);
 						setIsLoading(false);
-						savedUserMessage = savedMessage.message;
 					} catch (retryError) {
 						const retryErrorMessage = getErrorMessage(retryError);
 						if (wanted()) {
@@ -1987,7 +1998,22 @@ export default function ChatPageClient({
 			// parallel rather than waiting for all extra panels to finish first.
 			// A chat left meanwhile replies in the background, without mirroring
 			// into the panels open now.
-			if (mirror && savedUserMessage && isShown() && comparisonFits()) {
+			if (
+				comparisonEnabled &&
+				savedUserMessage &&
+				isShown() &&
+				!comparisonConfirmed
+			) {
+				closeComparison();
+				toast.info("Comparison is off. Only the primary model will reply.");
+			}
+			if (
+				mirror &&
+				comparisonConfirmed &&
+				savedUserMessage &&
+				isShown() &&
+				comparisonFits()
+			) {
 				const submitFns = Array.from(panelSubmits.current);
 				void Promise.allSettled(
 					submitFns.map((submit) => submit(content)),
@@ -2646,6 +2672,7 @@ export default function ChatPageClient({
 							comparisonEnabled={comparisonEnabled}
 							comparisonDisabled={
 								turns.active.size > 0 ||
+								comparisonSetting.isPending ||
 								isChatOpening ||
 								!!retrySave ||
 								ocrPending ||
@@ -2653,16 +2680,32 @@ export default function ChatPageClient({
 							}
 							onComparisonEnabledChange={(enabled) => {
 								if (!enabled) {
-									setComparisonChatIds(
-										extraPanelIds.map(
-											(id, i) =>
-												comparisonChatIds[i] ||
-												extraPanelChatIdsRef.current[id] ||
-												"",
-										),
-									);
+									closeComparison();
 								}
-								setComparisonEnabled(enabled);
+								if (!currentChatId) {
+									setComparisonEnabled(enabled);
+									return;
+								}
+								comparisonSetting.mutate(
+									{
+										params: { path: { id: currentChatId } },
+										body: { comparisonEnabled: enabled },
+									},
+									{
+										onSuccess: ({ chat }) => {
+											if (chat.id === chatIdRef.current) {
+												setComparisonEnabled(chat.comparisonEnabled);
+											}
+										},
+										onError: () => {
+											if (!enabled) {
+												toast.warning(
+													"Comparison is off here, but the change was not saved. Check Compare when you reopen this chat.",
+												);
+											}
+										},
+									},
+								);
 							}}
 							showGlobalModelSelector={!showPanels}
 							isTemporaryChat={isTemporaryChat}
@@ -2688,6 +2731,19 @@ export default function ChatPageClient({
 					{activeProjectId && !isTemporaryChat ? (
 						<ProjectContextBanner projectId={activeProjectId} />
 					) : null}
+					{!comparisonEnabled &&
+						currentChatId &&
+						comparisonChatIds.some(Boolean) &&
+						!isTemporaryChat && (
+							<p
+								role="status"
+								className="border-b bg-muted/40 px-4 py-2 text-xs text-muted-foreground"
+							>
+								{isMobile
+									? "Other replies are saved. Open Compare on a larger screen to see them."
+									: "Other replies are saved. Turn on Compare to see them and send to multiple models."}
+							</p>
+						)}
 					{comparisonEnabled && isMobile && !isTemporaryChat && (
 						<p
 							role="status"
@@ -2924,6 +2980,7 @@ export default function ChatPageClient({
 													resetToken={comparisonResetToken}
 													primaryChatId={currentChatId}
 													primaryChatIdRef={chatIdRef}
+													verifyPanelRetry={verifyPanelRetry}
 													initialChatId={
 														comparisonChatIds[index] ||
 														extraPanelChatIdsRef.current[panelId] ||
@@ -3030,6 +3087,7 @@ interface ExtraChatPanelProps {
 	resetToken: number;
 	primaryChatId: string | null;
 	primaryChatIdRef: React.RefObject<string | null>;
+	verifyPanelRetry: (id: string) => Promise<boolean>;
 	initialChatId?: string | null;
 	isParentLoading?: boolean;
 	onSyncedSubmitFromPanel?: (content: string) => Promise<void>;
@@ -3062,6 +3120,7 @@ function ExtraChatPanel({
 	resetToken,
 	primaryChatId,
 	primaryChatIdRef,
+	verifyPanelRetry,
 	initialChatId = null,
 	onComparisonChatCreated,
 	isParentLoading = false,
@@ -3225,6 +3284,7 @@ function ExtraChatPanel({
 		regenerate,
 		beginTurn,
 		endTurn,
+		isShown,
 		trackReply,
 		startSend,
 		stopSession,
@@ -3543,8 +3603,21 @@ function ExtraChatPanel({
 	}, [messages]);
 
 	const regenerateWithHeaders = useCallback(
-		(options?: any) => {
+		async (options?: any) => {
 			if (!beginTurn()) {
+				return;
+			}
+			const live = startSend();
+			const panelChatId = comparisonChatIdRef.current;
+			if (
+				!panelChatId ||
+				!(await verifyPanelRetry(panelChatId)) ||
+				!live() ||
+				!isShown() ||
+				!comparisonFits() ||
+				comparisonChatIdRef.current !== panelChatId
+			) {
+				endTurn();
 				return;
 			}
 			const lastUserMessage = [...messagesRef.current]
@@ -3563,10 +3636,16 @@ function ExtraChatPanel({
 			if (comparisonChatIdRef.current) {
 				persistPanelSettings(comparisonChatIdRef.current);
 			}
-			return regenerate(buildRequestOptions(!!hasImageAttachments, options));
+			return await regenerate(
+				buildRequestOptions(!!hasImageAttachments, options),
+			);
 		},
 		[
 			beginTurn,
+			endTurn,
+			isShown,
+			startSend,
+			verifyPanelRetry,
 			trackReply,
 			primaryChatIdRef,
 			primaryChatId,

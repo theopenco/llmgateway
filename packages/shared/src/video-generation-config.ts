@@ -1145,15 +1145,35 @@ export function mergeVideoModelResults<T extends VideoModelResultSnapshot>(
 	existing: T[],
 	incoming: T[],
 ): T[] {
-	return incoming.map((next, index) => {
-		const current =
-			existing[index]?.modelId === next.modelId
-				? existing[index]
-				: existing.find((model) => model.modelId === next.modelId);
-		return current && videoModelResultRank(current) > videoModelResultRank(next)
-			? current
-			: next;
+	if (!existing.length) {
+		return incoming;
+	}
+	const results = existing.slice();
+	const slots = new Map<string, number>();
+	existing.forEach((result, index) => {
+		if (result.jobId) {
+			slots.set(result.jobId, index);
+		}
 	});
+	incoming.forEach((next, index) => {
+		const known =
+			next.jobId && existing[index]?.jobId !== next.jobId
+				? slots.get(next.jobId)
+				: undefined;
+		const slot = known ?? index;
+		const current = results[slot];
+		if (
+			!current ||
+			current.modelId !== next.modelId ||
+			(current.jobId && current.jobId !== next.jobId)
+		) {
+			return;
+		}
+		if (videoModelResultRank(current) <= videoModelResultRank(next)) {
+			results[slot] = next;
+		}
+	});
+	return results;
 }
 const GOOGLE_AI_STUDIO_FILE_NAME_PATTERN = /^files\/[A-Za-z0-9_-]+$/;
 

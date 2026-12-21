@@ -128,6 +128,7 @@ import {
 	type PlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
 import { getFallbackReasoningEffortOptions } from "@/lib/model-utils";
+import { parseStoredImages } from "@/lib/stored-parts";
 import { cn } from "@/lib/utils";
 
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
@@ -202,7 +203,7 @@ interface ChatUIProps {
 	onToolApproval?: ToolApprovalHandler;
 	messages: UIMessage[];
 	models?: ApiModel[];
-	savedMessages?: { id: string; role: string; content: string | null }[];
+	savedMessages?: SavedMessage[];
 	supportsImages: boolean;
 	supportsAudio: boolean;
 	supportsDocuments: boolean;
@@ -649,7 +650,7 @@ const AssistantMessage = memo(
 	}: {
 		message: UIMessage;
 		modelNames?: Map<string, string>;
-		previous?: string[];
+		previous?: SavedMessage[];
 		isLastMessage: boolean;
 		status: string;
 		regenerate: () => void;
@@ -741,27 +742,7 @@ const AssistantMessage = memo(
 				) : null}
 
 				{imageParts.length > 0 ? (
-					<div className={getMessageImageGridClass(imageParts.length)}>
-						{imageParts.map((part: any, idx: number) => {
-							const { base64Only, mediaType } = parseImagePartToDataUrl(part);
-							if (!base64Only) {
-								return null;
-							}
-							return (
-								<ImageZoom key={idx}>
-									<Image
-										base64={base64Only}
-										mediaType={mediaType}
-										alt={part.name ?? "Generated image"}
-										className={getMessageImageClass(
-											imageParts.length,
-											"h-[400px] aspect-auto",
-										)}
-									/>
-								</ImageZoom>
-							);
-						})}
-					</div>
+					<ReplyImages imageParts={imageParts} />
 				) : isLastMessage && status === "streaming" ? (
 					<div className="mt-3">
 						<Loader />
@@ -809,13 +790,8 @@ const AssistantMessage = memo(
 						<summary className="cursor-pointer text-muted-foreground">
 							Previous replies ({previous.length})
 						</summary>
-						{previous.map((reply, i) => (
-							<div
-								key={i}
-								className="my-2 rounded-md border p-3 whitespace-pre-wrap break-words"
-							>
-								{reply}
-							</div>
+						{previous.map((reply) => (
+							<PreviousReply key={reply.id} reply={reply} />
 						))}
 					</details>
 				)}
@@ -1265,6 +1241,72 @@ function ReportReply({ messageId }: { messageId: string }) {
 	);
 }
 
+interface SavedMessage {
+	id: string;
+	role: string;
+	content: string | null;
+	images?: string | null;
+	reasoning?: string | null;
+	metadata?: unknown;
+}
+function ReplyImages({
+	imageParts,
+}: {
+	imageParts: { name?: string; type: string }[];
+}) {
+	return (
+		<div className={getMessageImageGridClass(imageParts.length)}>
+			{imageParts.map((part, idx) => {
+				const { base64Only, mediaType } = parseImagePartToDataUrl(part);
+				if (!base64Only) {
+					return null;
+				}
+				return (
+					<ImageZoom key={idx}>
+						<Image
+							base64={base64Only}
+							mediaType={mediaType}
+							alt={part.name ?? "Generated image"}
+							className={getMessageImageClass(
+								imageParts.length,
+								"max-h-[400px] object-contain",
+							)}
+						/>
+					</ImageZoom>
+				);
+			})}
+		</div>
+	);
+}
+function PreviousReply({ reply }: { reply: SavedMessage }) {
+	const images = useMemo(() => {
+		try {
+			return reply.images ? parseStoredImages(reply.images) : [];
+		} catch {
+			return [];
+		}
+	}, [reply.images]);
+	const cost = parsePlaygroundMessageMetadata(reply.metadata)?.usage?.totalCost;
+	return (
+		<div className="my-2 space-y-2 rounded-md border p-3 whitespace-pre-wrap break-words">
+			{reply.reasoning && (
+				<details>
+					<summary>Reasoning</summary>
+					{reply.reasoning}
+				</details>
+			)}
+			{reply.content}
+			{images.length > 0 && <ReplyImages imageParts={images} />}
+			{!images.length && !reply.reasoning && !reply.content && (
+				<span>Reply content unavailable</span>
+			)}
+			{cost !== undefined && (
+				<div className="text-xs text-muted-foreground">{formatCost(cost)}</div>
+			)}
+		</div>
+	);
+}
+
 // In document flow, not virtualized: no caller windows this list, and a
 // virtualizer's estimated offsets overlap every row in the server HTML until
 // hydration measures them. A boundary keeps a failed hydration to its message.
@@ -1407,8 +1449,8 @@ export const ChatUI = ({
 			: "Create";
 	const { docsUrl } = useAppConfig();
 	const priorReplies = useMemo(() => {
-		const previous = new Map<string, string[]>();
-		let alternatives: string[] = [];
+		const previous = new Map<string, SavedMessage[]>();
+		let alternatives: SavedMessage[] = [];
 		const history = savedMessages ?? [];
 		for (let index = 0; index < history.length; index++) {
 			const msg = history[index];
@@ -1417,9 +1459,7 @@ export const ChatUI = ({
 				continue;
 			}
 			if (history[index + 1]?.role === "assistant") {
-				if (msg.content) {
-					alternatives.push(msg.content);
-				}
+				alternatives.push(msg);
 			} else if (alternatives.length) {
 				previous.set(msg.id, alternatives);
 			}
@@ -1552,34 +1592,56 @@ export const ChatUI = ({
 		if (isActive) {
 			return null;
 		}
-		let total = 0;
-		let priced = 0;
-		let replies = 0;
-		for (const message of messages) {
+		const replies = new Map<string, PlaygroundMessageMetadata["usage"]>();
+		for (const message of [...(savedMessages ?? []), ...messages]) {
 			if (message.role !== "assistant") {
 				continue;
 			}
-			replies++;
-			const cost = parsePlaygroundMessageMetadata(message.metadata)?.usage
-				?.totalCost;
-			if (cost !== undefined) {
-				priced++;
-				total += cost;
+			const usage = parsePlaygroundMessageMetadata(message.metadata)?.usage;
+			const saved = replies.get(message.id);
+			if (!saved) {
+				replies.set(message.id, usage);
+				continue;
 			}
+			if (!usage) {
+				continue;
+			}
+			const steps = Math.max(saved.steps ?? 1, usage.steps ?? 1);
+			const price =
+				usage.totalCost !== undefined &&
+				(saved.totalCost === undefined ||
+					(usage.steps ?? 1) >= (saved.steps ?? 1))
+					? usage
+					: saved;
+			replies.set(message.id, {
+				steps,
+				totalCost: price.totalCost,
+				pricedSteps: price.pricedSteps,
+			});
 		}
-		if (!priced || replies < 2) {
+		let total = 0;
+		let priced = 0;
+		let steps = 0;
+		replies.forEach((usage) => {
+			steps += usage?.steps ?? 1;
+			if (usage?.totalCost !== undefined) {
+				priced += usage.pricedSteps ?? 1;
+				total += usage.totalCost;
+			}
+		});
+		if (!priced) {
 			return null;
 		}
 		const label =
-			priced === replies
-				? "Visible replies"
-				: `Cost for ${priced} of ${replies} replies`;
+			priced === steps
+				? "Chat total"
+				: "Cost for " + priced + " of " + steps + " requests";
 		return (
 			<span className="mr-2 inline-block font-medium tabular-nums text-foreground">
 				{label}: {formatCost(total)}
 			</span>
 		);
-	}, [isActive, messages]);
+	}, [isActive, messages, savedMessages]);
 
 	const toastSendError = (e: unknown) => {
 		toast.error(
@@ -2561,6 +2623,7 @@ export const ChatUI = ({
 
 	const jumpToStart = isAtEnd &&
 		messages.at(-1)?.role === "assistant" &&
+		(virtualizer.scrollOffset ?? 0) > (virtualItems.at(-1)?.start ?? 0) + 48 &&
 		(virtualItems.at(-1)?.size ?? 0) > 500 && (
 			<Button
 				type="button"

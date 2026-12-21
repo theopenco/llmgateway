@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { estimateImageCost, studioRate } from "./studio-rate";
+import {
+	estimateImageCost,
+	studioRate,
+	estimateAudioCost,
+} from "./studio-rate";
 
 import type { ApiModel, ApiModelProviderMapping } from "./fetch-models";
 
@@ -29,5 +33,38 @@ describe("image rate preview", () => {
 	});
 	it("applies the quality and count to the run", () => {
 		expect(studioRate(models, ["xai/imagine"], "1K", 2, "low")).toBe("$0.080");
+	});
+});
+
+describe("speech estimate", () => {
+	const voices = [
+		{
+			id: "tts",
+			mappings: [
+				{ providerId: "o", status: "active", inputCharacterPrice: "0.00001" },
+				{ providerId: "p", status: "active", inputCharacterPrice: "0.00002" },
+			],
+		},
+		{
+			id: "read",
+			mappings: [
+				{
+					status: "active",
+					inputPrice: "0.000001",
+					outputAudioPrice: "0.00001",
+				},
+			],
+		},
+	] as unknown as ApiModel[];
+	it("adds each slot, respects provider selection and counts trimmed characters", () => {
+		expect(
+			estimateAudioCost(voices, ["tts", "p/tts", "tts"], "  Hello  ", 1),
+		).toBe("$0.0002");
+	});
+	it("includes generated audio tokens and reflects the requested speed", () => {
+		const text = "One two three four five";
+		expect(estimateAudioCost(voices, ["read"], text, 1)).toBe("$0.000506");
+		expect(estimateAudioCost(voices, ["read"], text, 2)).toBe("$0.000256");
+		expect(estimateAudioCost(voices, ["missing"], text, 2)).toBeNull();
 	});
 });

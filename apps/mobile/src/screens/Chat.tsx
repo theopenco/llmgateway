@@ -147,6 +147,7 @@ export function Chat({
 	const [draftTools, setDraftTools] = useState<ToolPart[]>([]);
 	const [continuingId, setContinuingId] = useState<string>();
 	const [pending, setPending] = useState<ChatMessage[]>();
+	const [unsavedReply, setUnsavedReply] = useState<ChatMessage>();
 	const toolLock = useRef(false);
 	const [editing, setEditing] = useState<ChatMessage>();
 	const [editText, setEditText] = useState("");
@@ -330,7 +331,7 @@ export function Chat({
 						}
 						replyToId = edited.data.message.id;
 					}
-				} else {
+				} else if (action.kind !== "retry") {
 					setTemporaryMessages([
 						...prefix,
 						localMessage("user", content, files),
@@ -369,6 +370,14 @@ export function Chat({
 						setReasoning(value.reasoning);
 					},
 				});
+				if (reply.empty || (action.kind === "retry" && temporary)) {
+					if (controller.signal.aborted) {
+						return;
+					}
+					if (reply.error) {
+						throw reply.error;
+					}
+				}
 				if (temporary) {
 					setTemporaryMessages([
 						...prefix,
@@ -383,18 +392,22 @@ export function Chat({
 						),
 					]);
 				} else if (currentId) {
-					const lastAssistant =
-						action.kind === "retry"
-							? previous
-									.slice(userIndex + 1)
-									.find((message) => message.role === "assistant")
-							: undefined;
-					await saveReply(currentId, reply, lastAssistant?.id, replyToId);
-					if (lastAssistant) {
-						setToolMessages((current) => ({
-							...current,
-							[lastAssistant.id]: withReply(lastAssistant, reply),
-						}));
+					try {
+						await saveReply(currentId, reply, undefined, replyToId);
+					} catch (error) {
+						if (!reply.empty) {
+							setUnsavedReply(
+								localMessage(
+									"assistant",
+									reply.content,
+									[],
+									reply.reasoning,
+									reply.sources,
+									reply.tools,
+								),
+							);
+						}
+						throw error;
 					}
 					void rememberProjectExchange({
 						knowledgeProjectId: currentProject,
@@ -624,7 +637,8 @@ export function Chat({
 		},
 	});
 
-	const busy = send.isPending || toolAction.isPending || fork.isPending;
+	const busy =
+		send.isPending || toolAction.isPending || fork.isPending || !!unsavedReply;
 	const openOptions = () => {
 		Keyboard.dismiss();
 		setOptionsOpen(true);
@@ -775,6 +789,28 @@ export function Chat({
 						/>
 					</View>
 				)}
+				{!!id &&
+					!!chat.data?.savedComparisonChatIds?.length &&
+					!chat.data.chat.comparisonEnabled && (
+						<View style={{ paddingHorizontal: 18, paddingBottom: 8 }}>
+							<Button
+								secondary
+								title="Resume comparison"
+								disabled={
+									busy ||
+									update.isPending ||
+									!!prompt.trim() ||
+									!!attachments.length
+								}
+								onPress={() =>
+									update.mutate({
+										params: { path: { id } },
+										body: { comparisonEnabled: true },
+									})
+								}
+							/>
+						</View>
+					)}
 				{temporary && (
 					<Text
 						style={[styles.muted, { textAlign: "center", paddingBottom: 4 }]}
@@ -939,6 +975,22 @@ export function Chat({
 									<Sources sources={draftSources} />
 								</View>
 							) : undefined}
+							{unsavedReply && (
+								<View style={styles.card}>
+									<Text style={styles.muted}>
+										Not saved. Copy this reply before leaving the chat.
+									</Text>
+									<MessageBubble message={unsavedReply} busy />
+									<Button
+										secondary
+										title="Dismiss unsaved reply"
+										onPress={() => {
+											setUnsavedReply(undefined);
+											send.reset();
+										}}
+									/>
+								</View>
+							)}
 							{send.isPending &&
 								!draft &&
 								!reasoning &&
@@ -1110,6 +1162,7 @@ export function Chat({
 									onPress={() => send.mutate({ kind: "send" })}
 									disabled={
 										hasPendingTools ||
+										!!unsavedReply ||
 										(!prompt.trim() && !attachments.length) ||
 										preferences.isPending ||
 										!!preferences.error ||

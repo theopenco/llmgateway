@@ -33,6 +33,30 @@ describe("chat assistant message ids", () => {
 		});
 	}
 
+	test("an off comparison keeps child replies without advertising or accepting automatic sends", async () => {
+		const child = await createChat("Other model");
+		await db
+			.update(tables.chat)
+			.set({ parentChatId: chatId })
+			.where(eq(tables.chat.id, child));
+		const detail = await app.request("/chats/" + chatId, {
+			headers: { Cookie: token },
+		});
+		expect(await detail.json()).toMatchObject({
+			comparisonChatIds: [],
+			savedComparisonChatIds: [child],
+		});
+		expect(
+			(await post(child, { role: "user", content: "Stale mirror" })).status,
+		).toBe(409);
+		expect(
+			await db.query.message.findMany({ where: { chatId: child } }),
+		).toHaveLength(0);
+		expect(
+			(await post(child, { role: "assistant", content: "Already generated" }))
+				.status,
+		).toBe(201);
+	});
 	test("rejects an assistant id that belongs to another chat", async () => {
 		expect(
 			(await post(chatId, { id: "shared-id", content: "first" })).status,

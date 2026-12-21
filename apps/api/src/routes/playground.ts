@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
@@ -226,6 +228,8 @@ const audioModelResultSchema = z.object({
 	modelId: z.string(),
 	modelName: z.string(),
 	audio: z.object({ base64: z.string(), mediaType: z.string() }).nullable(),
+	cost: z.number().nonnegative().optional(),
+	voice: z.string().optional(),
 	error: z.string().optional(),
 });
 
@@ -881,7 +885,13 @@ playground.openapi(listAudioHistory, async (c) => {
 	const rows = await db
 		.select()
 		.from(tables.playgroundAudioHistory)
-		.where(and(eq(tables.playgroundAudioHistory.userId, user.id), orgFilter))
+		.where(
+			and(
+				eq(tables.playgroundAudioHistory.userId, user.id),
+				orgFilter,
+				sql`${tables.playgroundAudioHistory.prompt} <> ''`,
+			),
+		)
 		.orderBy(desc(tables.playgroundAudioHistory.createdAt));
 
 	return c.json({
@@ -905,6 +915,8 @@ const saveAudioHistory = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
+						id: z.string().uuid().optional(),
+						ownerId: z.string().min(1).optional(),
 						prompt: z.string().min(1),
 						organizationId: z.string().trim().min(1).optional(),
 						voice: z.string().optional(),
@@ -915,6 +927,17 @@ const saveAudioHistory = createRoute({
 		},
 	},
 	responses: {
+		410: {
+			description: "This recording was deleted",
+			content: {
+				"application/json": {
+					schema: z.object({
+						code: z.literal("audio_deleted"),
+						message: z.string(),
+					}),
+				},
+			},
+		},
 		201: {
 			content: {
 				"application/json": {
@@ -933,20 +956,52 @@ playground.openapi(saveAudioHistory, async (c) => {
 	}
 
 	const body = c.req.valid("json");
+	if (body.ownerId !== undefined && body.ownerId !== user.id) {
+		throw new HTTPException(403, {
+			message: "This clip belongs to another account.",
+		});
+	}
 	await assertHistoryOrganization(user.id, body.organizationId);
-
-	const [row] = await db
+	const [created] = await db
 		.insert(tables.playgroundAudioHistory)
 		.values({
+			id: body.id,
 			userId: user.id,
 			organizationId: body.organizationId ?? null,
 			prompt: body.prompt,
 			voice: body.voice ?? null,
 			models: body.models,
 		})
+		.onConflictDoNothing({ target: tables.playgroundAudioHistory.id })
 		.returning();
-
-	if (body.models.some((m) => !m.error)) {
+	const row =
+		created ??
+		(body.id
+			? await db.query.playgroundAudioHistory.findFirst({
+					where: { id: body.id, userId: user.id },
+				})
+			: undefined);
+	if (row?.prompt === "") {
+		return c.json(
+			{
+				code: "audio_deleted" as const,
+				message: "This recording was deleted.",
+			},
+			410,
+		);
+	}
+	if (
+		!row ||
+		(!created &&
+			(row.organizationId !== (body.organizationId ?? null) ||
+				row.voice !== (body.voice ?? null) ||
+				!isDeepStrictEqual(row.models, body.models)))
+	) {
+		throw new HTTPException(409, {
+			message: "That clip ID is already in use.",
+		});
+	}
+	if (created && body.models.some((m) => !m.error)) {
 		await awardLoungePoints(user.id, "audio_generation");
 	}
 
@@ -990,15 +1045,19 @@ playground.openapi(deleteAudioHistory, async (c) => {
 
 	const { id } = c.req.valid("param");
 
-	const [deleted] = await db
-		.delete(tables.playgroundAudioHistory)
-		.where(
-			and(
-				eq(tables.playgroundAudioHistory.id, id),
-				eq(tables.playgroundAudioHistory.userId, user.id),
-			),
-		)
-		.returning({ id: tables.playgroundAudioHistory.id });
+	const table = tables.playgroundAudioHistory;
+	const owned = and(
+		eq(table.id, id),
+		eq(table.userId, user.id),
+		sql`${table.prompt} <> ''`,
+	);
+	const [deleted] = z.uuid().safeParse(id).success
+		? await db
+				.update(table)
+				.set({ prompt: "", voice: null, models: [], organizationId: null })
+				.where(owned)
+				.returning({ id: table.id })
+		: await db.delete(table).where(owned).returning({ id: table.id });
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Not found" });
@@ -1050,6 +1109,7 @@ playground.openapi(renameAudioHistory, async (c) => {
 			and(
 				eq(tables.playgroundAudioHistory.id, id),
 				eq(tables.playgroundAudioHistory.userId, user.id),
+				sql`${tables.playgroundAudioHistory.prompt} <> ''`,
 			),
 		)
 		.returning();
