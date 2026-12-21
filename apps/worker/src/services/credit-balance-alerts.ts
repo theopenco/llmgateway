@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { Decimal } from "decimal.js";
 
@@ -157,6 +157,12 @@ export async function processCreditThresholdAlerts(
 	const alertBalance = new Decimal(
 		lowest.pendingBalance ?? org.credits,
 	).toFixed(2);
+	// Name and payment route can change between attempts; a changed payload
+	// needs a new key, since the provider rejects a reused key with a new body.
+	const payloadTag = createHash("sha256")
+		.update(`${org.name}\0${invoiced}`)
+		.digest("hex")
+		.slice(0, 12);
 	let sent = 0;
 	try {
 		for (const to of sendable) {
@@ -168,7 +174,7 @@ export async function processCreditThresholdAlerts(
 					threshold,
 					currentBalance: alertBalance,
 					invoiced,
-					idempotencyKey: `credit-threshold:${lowest.id}:${lowest.epoch}:${to}`,
+					idempotencyKey: `credit-threshold:${lowest.id}:${lowest.epoch}:${payloadTag}:${to}`,
 				});
 				sent++;
 				posthog.capture({

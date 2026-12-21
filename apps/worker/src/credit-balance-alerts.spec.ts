@@ -285,6 +285,21 @@ describe("credit balance threshold alerts", () => {
 		expect(first.currentBalance).toBe("1990.00");
 	});
 
+	test("a pending retry is re-armed by a top-up and names the new crossing", async () => {
+		await configure(["2000"]);
+		sendCreditThresholdEmail.mockRejectedValueOnce(new Error("timeout"));
+
+		await spend(20);
+		await addCredits(100);
+		await spend(200);
+		const [first, second] = sendCreditThresholdEmail.mock.calls.map(
+			([opts]) => opts,
+		);
+		expect(first.currentBalance).toBe("1990.00");
+		expect(second.currentBalance).toBe("1890.00");
+		expect(second.idempotencyKey).not.toBe(first.idempotencyKey);
+	});
+
 	test("an expired send lease is taken over", async () => {
 		await configure(["2000"]);
 		await db

@@ -1940,10 +1940,10 @@ export async function batchProcessLogs(): Promise<number> {
 						.where(eq(organization.id, orgId))
 						.returning({
 							credits: organization.credits,
-							// A credit alert to re-arm: fired or being sent, at or below
+							// A credit alert to re-arm: fired, being sent or pending, at or below
 							// the balance this debit started from. Same statement, so
 							// orgs without thresholds pay no extra round trip.
-							rearmCreditAlerts: sql<boolean>`exists (select 1 from ${alertTable} where ${alertTable.organizationId} = ${organization.id} and ${alertTable.threshold} <= ${organization.credits} + ${costStr}::numeric and (${alertTable.firedAt} is not null or ${alertTable.claimedAt} is not null))`,
+							rearmCreditAlerts: sql<boolean>`exists (select 1 from ${alertTable} where ${alertTable.organizationId} = ${organization.id} and ${alertTable.threshold} <= ${organization.credits} + ${costStr}::numeric and (${alertTable.firedAt} is not null or ${alertTable.claimedAt} is not null or ${alertTable.pendingBalance} is not null))`,
 						});
 
 					// Re-armed inside the debit's transaction, so it is ordered with
@@ -1968,6 +1968,7 @@ export async function batchProcessLogs(): Promise<number> {
 									or(
 										isNotNull(alertTable.firedAt),
 										isNotNull(alertTable.claimedAt),
+										isNotNull(alertTable.pendingBalance),
 									),
 								),
 							);
