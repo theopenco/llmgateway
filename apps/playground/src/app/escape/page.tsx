@@ -90,9 +90,30 @@ export default async function EscapePage({
 	]);
 
 	const escapeModels = models.filter(isGroupChatModel);
+	// Validate the saved pick before the catalogue is narrowed: a retired or
+	// unplayable model would pass the client's checks against the narrowed
+	// list and leave the game pinned to a model every move rejects. Drop the
+	// pick only when the full catalogue positively shows it cannot play a
+	// text game: present, excluded by the picker filter, and without text
+	// output. A pick missing from the catalogue may be newer than a stale or
+	// empty fallback copy, and one the picker merely hides (e.g. text+image)
+	// still plays; dropping either would make the client overwrite the
+	// preference cookie with the default.
+	const [preferenceTarget = ""] = (storedModelPreference ?? "").split(":");
+	const preferenceModelId = preferenceTarget.includes("/")
+		? preferenceTarget.split("/", 2)[1]
+		: preferenceTarget;
+	const preferenceModel = models.find(
+		(model) => model.id === preferenceModelId,
+	);
+	const unplayable =
+		preferenceModel !== undefined &&
+		!isGroupChatModel(preferenceModel) &&
+		!(preferenceModel.output?.includes("text") ?? true);
 	const initialModelPreference =
 		storedModelPreference &&
-		!isRetiredModelPreference(storedModelPreference, models)
+		!isRetiredModelPreference(storedModelPreference, models) &&
+		!unplayable
 			? storedModelPreference
 			: null;
 
