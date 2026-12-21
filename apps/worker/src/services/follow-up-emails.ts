@@ -192,6 +192,14 @@ export async function canSendFollowUp(
 	recipientEmail: string,
 	category: EmailCategory,
 ): Promise<boolean> {
+	const domain = recipientEmail.trim().toLowerCase().split("@").at(-1) ?? "";
+	if (
+		/(^|\.)(example\.(com|net|org)|example|invalid|test|localhost)\.?$/.test(
+			domain,
+		)
+	) {
+		return false;
+	}
 	return !(await isEmailSuppressed(recipientEmail, category));
 }
 
@@ -225,7 +233,7 @@ async function sendAndRecord(
 	// burn the org's once-ever slot for this type, so a later resubscribe could
 	// never be honoured.
 	if (!(await canSendFollowUp(recipientEmail, category))) {
-		logger.info("Follow-up email suppressed by email preferences", {
+		logger.info("Follow-up email skipped for ineligible recipient", {
 			emailType,
 			organizationId,
 		});

@@ -17,6 +17,7 @@ import {
 	processLowUsageEmails,
 	processNoPurchaseEmails,
 	processNoRepurchaseEmails,
+	canSendFollowUp,
 } from "./follow-up-emails.js";
 
 import type * as EmailModule from "@llmgateway/shared/email";
@@ -46,7 +47,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 		const [devpassUser] = await db
 			.insert(user)
 			.values({
-				email: "devpass@example.com",
+				email: "delivered+devpass@resend.dev",
 				name: "DevPass User",
 				emailVerified: true,
 			})
@@ -95,7 +96,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 		const [owner] = await db
 			.insert(user)
 			.values({
-				email: "multi@example.com",
+				email: "delivered+multi@resend.dev",
 				name: "Multi Org User",
 				emailVerified: true,
 			})
@@ -108,7 +109,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 				name: "Org A",
 				status: "active",
 				devPlan: "none",
-				billingEmail: "shared@example.com",
+				billingEmail: "delivered+shared@resend.dev",
 				createdAt: TWO_DAYS_AGO,
 			})
 			.returning();
@@ -119,7 +120,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 				name: "Org B",
 				status: "active",
 				devPlan: "none",
-				billingEmail: "shared@example.com",
+				billingEmail: "delivered+shared@resend.dev",
 				createdAt: TWO_DAYS_AGO,
 			})
 			.returning();
@@ -137,7 +138,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 			.where(eq(followUpEmail.emailType, "no_purchase"));
 		expect(sent).toHaveLength(1);
 		expect([orgA.id, orgB.id]).toContain(sent[0].organizationId);
-		expect(sent[0].sentTo).toBe("shared@example.com");
+		expect(sent[0].sentTo).toBe("delivered+shared@resend.dev");
 
 		// A subsequent run must not email the same recipient again via the other org.
 		await processNoPurchaseEmails();
@@ -153,7 +154,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 		const [owner] = await db
 			.insert(user)
 			.values({
-				email: "distinct@example.com",
+				email: "delivered+distinct@resend.dev",
 				name: "Distinct Recipient User",
 				emailVerified: true,
 			})
@@ -167,7 +168,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 				name: "Org A",
 				status: "active",
 				devPlan: "none",
-				billingEmail: "billing-a@example.com",
+				billingEmail: "delivered+billing-a@resend.dev",
 				createdAt: TWO_DAYS_AGO,
 			})
 			.returning();
@@ -178,7 +179,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 				name: "Org B",
 				status: "active",
 				devPlan: "none",
-				billingEmail: "billing-b@example.com",
+				billingEmail: "delivered+billing-b@resend.dev",
 				createdAt: TWO_DAYS_AGO,
 			})
 			.returning();
@@ -196,8 +197,8 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 			.where(eq(followUpEmail.emailType, "no_purchase"));
 		expect(sent).toHaveLength(2);
 		expect(sent.map((s) => s.sentTo).sort()).toEqual([
-			"billing-a@example.com",
-			"billing-b@example.com",
+			"delivered+billing-a@resend.dev",
+			"delivered+billing-b@resend.dev",
 		]);
 	});
 
@@ -205,7 +206,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 		const [owner] = await db
 			.insert(user)
 			.values({
-				email: "scoped@example.com",
+				email: "delivered+scoped@resend.dev",
 				name: "Scoped User",
 				emailVerified: true,
 			})
@@ -266,7 +267,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 		const [owner] = await db
 			.insert(user)
 			.values({
-				email: "chatonly@example.com",
+				email: "delivered+chatonly@resend.dev",
 				name: "Chat Only User",
 				emailVerified: true,
 			})
@@ -303,7 +304,7 @@ describe("processNoPurchaseEmails DevPass exclusion", () => {
 		const [freeUser] = await db
 			.insert(user)
 			.values({
-				email: "free@example.com",
+				email: "delivered+free@resend.dev",
 				name: "Free User",
 				emailVerified: true,
 			})
@@ -373,10 +374,10 @@ describe("processNoPurchaseEmails opt-outs", () => {
 	}
 
 	it("skips a recipient who unsubscribed and leaves the ledger untouched", async () => {
-		await seedEligibleOrg("optout@example.com");
+		await seedEligibleOrg("delivered+optout@resend.dev");
 		await db
 			.insert(emailUnsubscribe)
-			.values({ email: "optout@example.com", category: "marketing" });
+			.values({ email: "delivered+optout@resend.dev", category: "marketing" });
 
 		await processNoPurchaseEmails();
 
@@ -386,7 +387,7 @@ describe("processNoPurchaseEmails opt-outs", () => {
 	});
 
 	it("releases the claim when the send fails so the next run retries", async () => {
-		await seedEligibleOrg("retry@example.com");
+		await seedEligibleOrg("delivered+retry@resend.dev");
 		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
 		try {
 			sendEmail.mockResolvedValueOnce({
@@ -411,7 +412,7 @@ describe("processNoPurchaseEmails opt-outs", () => {
 	});
 
 	it("releases the claim when Resend is not configured", async () => {
-		await seedEligibleOrg("unconfigured@example.com");
+		await seedEligibleOrg("delivered+unconfigured@resend.dev");
 		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
 		resend.configured = false;
 		try {
@@ -424,14 +425,14 @@ describe("processNoPurchaseEmails opt-outs", () => {
 	});
 
 	it("reuses the idempotency key when a shared recipient is retried via another org", async () => {
-		const org = await seedEligibleOrg("shared-retry@example.com");
+		const org = await seedEligibleOrg("delivered+shared-retry@resend.dev");
 		const [otherOrg] = await db
 			.insert(organization)
 			.values({
 				name: "Other",
 				status: "active",
 				devPlan: "none",
-				billingEmail: "shared-retry@example.com",
+				billingEmail: "delivered+shared-retry@resend.dev",
 				createdAt: TWO_DAYS_AGO,
 			})
 			.returning();
@@ -462,10 +463,10 @@ describe("processNoPurchaseEmails opt-outs", () => {
 	});
 
 	it("resumes nudging after the recipient resubscribes", async () => {
-		await seedEligibleOrg("resub@example.com");
+		await seedEligibleOrg("delivered+resub@resend.dev");
 		await db
 			.insert(emailUnsubscribe)
-			.values({ email: "resub@example.com", category: "marketing" });
+			.values({ email: "delivered+resub@resend.dev", category: "marketing" });
 
 		await processNoPurchaseEmails();
 		expect(await db.select().from(followUpEmail)).toHaveLength(0);
@@ -475,18 +476,70 @@ describe("processNoPurchaseEmails opt-outs", () => {
 
 		const sent = await db.select().from(followUpEmail);
 		expect(sent).toHaveLength(1);
-		expect(sent[0].sentTo).toBe("resub@example.com");
+		expect(sent[0].sentTo).toBe("delivered+resub@resend.dev");
 	});
 
 	it("ignores a suppression recorded for the other category", async () => {
-		await seedEligibleOrg("othercat@example.com");
-		await db
-			.insert(emailUnsubscribe)
-			.values({ email: "othercat@example.com", category: "credit_alerts" });
+		await seedEligibleOrg("delivered+othercat@resend.dev");
+		await db.insert(emailUnsubscribe).values({
+			email: "delivered+othercat@resend.dev",
+			category: "credit_alerts",
+		});
 
 		await processNoPurchaseEmails();
 
 		expect(await db.select().from(followUpEmail)).toHaveLength(1);
+	});
+	it("skips a reserved billing recipient and retries after correction", async () => {
+		const reserved = await seedEligibleOrg("recipient@example.com");
+		const valid = await seedEligibleOrg("delivered+valid@resend.dev");
+		await db
+			.update(user)
+			.set({ email: "delivered+owner@resend.dev" })
+			.where(eq(user.email, "recipient@example.com"));
+		vi.stubEnv("EMAIL_FOLLOW_UPS", "true");
+		sendEmail.mockImplementation(async ({ to }: { to: string[] }) =>
+			to[0] === "recipient@example.com"
+				? {
+						data: null,
+						error: {
+							message:
+								"Invalid `to` field. Please use our testing email address instead of domains like `example.com`.",
+						},
+					}
+				: { data: { id: "sent" }, error: null },
+		);
+		try {
+			await processNoPurchaseEmails();
+			await processNoPurchaseEmails();
+			expect(sendEmail).toHaveBeenCalledTimes(1);
+			expect(sendEmail).toHaveBeenCalledWith(
+				expect.objectContaining({ to: ["delivered+valid@resend.dev"] }),
+				expect.anything(),
+			);
+			const sent = await db.select().from(followUpEmail);
+			expect(sent.map((row) => row.organizationId)).toEqual([valid.id]);
+			await db
+				.update(organization)
+				.set({ billingEmail: "delivered+corrected@resend.dev" })
+				.where(eq(organization.id, reserved.id));
+			await processNoPurchaseEmails();
+			expect(sendEmail).toHaveBeenCalledTimes(2);
+			expect(await db.select().from(followUpEmail)).toHaveLength(2);
+		} finally {
+			vi.unstubAllEnvs();
+			sendEmail.mockReset();
+		}
+	});
+	it("does not consume the dry-run slot for a reserved recipient", async () => {
+		await seedEligibleOrg("billing@example.org");
+		vi.stubEnv("EMAIL_FOLLOW_UPS", "false");
+		try {
+			await processNoPurchaseEmails();
+			expect(await db.select().from(followUpEmail)).toHaveLength(0);
+		} finally {
+			vi.unstubAllEnvs();
+		}
 	});
 });
 
@@ -563,18 +616,18 @@ describe("usage-based follow-ups", () => {
 
 	it("nudges low usage only for orgs whose first topup falls in the window", async () => {
 		const idle = await seedOrg({
-			email: "idle@example.com",
+			email: "delivered+idle@resend.dev",
 			topups: [{ daysAgo: 5, credits: 100 }],
 			spent: 1,
 		});
 		await seedOrg({
-			email: "busy@example.com",
+			email: "delivered+busy@resend.dev",
 			topups: [{ daysAgo: 5, credits: 100 }],
 			spent: 50,
 		});
 		// First topup predates the window: not a fresh customer any more.
 		await seedOrg({
-			email: "old@example.com",
+			email: "delivered+old@resend.dev",
 			topups: [
 				{ daysAgo: 60, credits: 100 },
 				{ daysAgo: 5, credits: 100 },
@@ -583,7 +636,7 @@ describe("usage-based follow-ups", () => {
 		});
 		// Too recent to judge.
 		await seedOrg({
-			email: "new@example.com",
+			email: "delivered+new@resend.dev",
 			topups: [{ daysAgo: 1, credits: 100 }],
 			spent: 0,
 		});
@@ -596,7 +649,7 @@ describe("usage-based follow-ups", () => {
 
 	it("nudges a repurchase only for orgs whose last topup is stale and mostly consumed", async () => {
 		const consumed = await seedOrg({
-			email: "consumed@example.com",
+			email: "delivered+consumed@resend.dev",
 			topups: [
 				{ daysAgo: 60, credits: 100 },
 				{ daysAgo: 20, credits: 100 },
@@ -604,18 +657,18 @@ describe("usage-based follow-ups", () => {
 			spent: 150,
 		});
 		await seedOrg({
-			email: "fresh@example.com",
+			email: "delivered+fresh@resend.dev",
 			topups: [{ daysAgo: 3, credits: 100 }],
 			spent: 90,
 		});
 		await seedOrg({
-			email: "unused@example.com",
+			email: "delivered+unused@resend.dev",
 			topups: [{ daysAgo: 20, credits: 100 }],
 			spent: 10,
 		});
 		// Last topup predates the window entirely.
 		await seedOrg({
-			email: "lapsed@example.com",
+			email: "delivered+lapsed@resend.dev",
 			topups: [{ daysAgo: 60, credits: 100 }],
 			spent: 100,
 		});
@@ -624,5 +677,33 @@ describe("usage-based follow-ups", () => {
 
 		const sent = await sentTo("no_repurchase");
 		expect(sent.map((row) => row.organizationId)).toEqual([consumed.id]);
+	});
+});
+
+describe("follow-up recipient eligibility", () => {
+	it.each([
+		"user@example.com",
+		"user@example.net",
+		"user@example.org",
+		"user@billing.example.com",
+		" USER@EXAMPLE.COM ",
+		"user@example.com.",
+		"user@project.test",
+		"user@project.invalid",
+		"user@project.example",
+		"user@localhost",
+		"user@app.localhost",
+	])("rejects reserved address %s for both categories", async (email) => {
+		expect(await canSendFollowUp(email, "marketing")).toBe(false);
+		expect(await canSendFollowUp(email, "credit_alerts")).toBe(false);
+	});
+	it.each([
+		"delivered+follow-up@resend.dev",
+		"recipient@notexample.com",
+		"recipient@example.com.org",
+		"example.com@resend.dev",
+	])("allows non-reserved address %s", async (email) => {
+		expect(await canSendFollowUp(email, "marketing")).toBe(true);
+		expect(await canSendFollowUp(email, "credit_alerts")).toBe(true);
 	});
 });
