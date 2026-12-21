@@ -66,27 +66,30 @@ describe("playground image history binary routes", () => {
 		await deleteAll();
 	});
 
-	test("delayed images cannot be saved to a different account", async () => {
-		const response = await app.request("/playground/image-history", {
-			method: "POST",
-			headers: { "Content-Type": "application/json", Cookie: authCookie },
-			body: JSON.stringify({
-				ownerId: "another-user",
-				prompt: "Late",
-				models: [
-					{
-						modelId: "image",
-						modelName: "Image",
-						images: [
-							{ mediaType: "image/png", base64: original.toString("base64") },
-						],
-					},
-				],
-			}),
-		});
-		expect(response.status).toBe(403);
-		expect(await db.query.playgroundImageHistory.findMany()).toHaveLength(1);
-	});
+	test.each(["another-user", undefined])(
+		"owned image saves require the initiating account (%s)",
+		async (ownerId) => {
+			const response = await app.request("/playground/image-history/owned", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Cookie: authCookie },
+				body: JSON.stringify({
+					ownerId,
+					prompt: "Late",
+					models: [
+						{
+							modelId: "image",
+							modelName: "Image",
+							images: [
+								{ mediaType: "image/png", base64: original.toString("base64") },
+							],
+						},
+					],
+				}),
+			});
+			expect(response.status).toBe(ownerId ? 403 : 400);
+			expect(await db.query.playgroundImageHistory.findMany()).toHaveLength(1);
+		},
+	);
 	test("lists counts without image payloads", async () => {
 		const res = await app.request("/playground/image-history", {
 			headers: { Cookie: authCookie },

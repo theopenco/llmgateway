@@ -656,89 +656,95 @@ playground.get("/image-history/:id/input-images/:index", async (c) => {
 
 // ── POST /image-history ──────────────────────────────────────────────────────
 
-const saveImageHistory = createRoute({
-	method: "post",
-	path: "/image-history",
-	request: {
-		body: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						ownerId: z.string().min(1).optional(),
-						prompt: z.string().min(1),
-						organizationId: z.string().trim().min(1).optional(),
-						inputImages: z.array(storedImageInputSchema).optional(),
-						models: z.array(imageModelResultSchema),
-					}),
+const imageHistoryBody = z.object({
+	ownerId: z.string().min(1).optional(),
+	prompt: z.string().min(1),
+	organizationId: z.string().trim().min(1).optional(),
+	inputImages: z.array(storedImageInputSchema).optional(),
+	models: z.array(imageModelResultSchema),
+});
+for (const path of ["/image-history", "/image-history/owned"] as const) {
+	const saveImageHistory = createRoute({
+		method: "post",
+		path,
+		request: {
+			body: {
+				content: {
+					"application/json": {
+						schema:
+							path === "/image-history"
+								? imageHistoryBody
+								: imageHistoryBody.required({ ownerId: true }),
+					},
 				},
 			},
 		},
-	},
-	responses: {
-		201: {
-			content: {
-				"application/json": {
-					schema: z.object({ item: imageHistoryListItemSchema }),
+		responses: {
+			201: {
+				content: {
+					"application/json": {
+						schema: z.object({ item: imageHistoryListItemSchema }),
+					},
+				},
+				description: "Saved image history item (lightweight, no image data)",
+			},
+		},
+	});
+
+	playground.openapi(saveImageHistory, async (c) => {
+		const user = c.get("user");
+		if (!user) {
+			throw new HTTPException(401, { message: "Unauthorized" });
+		}
+
+		const body = c.req.valid("json");
+		if (body.ownerId !== undefined && body.ownerId !== user.id) {
+			throw new HTTPException(403, {
+				message: "These images belong to another account.",
+			});
+		}
+		await assertHistoryOrganization(user.id, body.organizationId);
+
+		const [row] = await db
+			.insert(tables.playgroundImageHistory)
+			.values({
+				userId: user.id,
+				organizationId: body.organizationId ?? null,
+				prompt: body.prompt,
+				inputImages: body.inputImages ?? null,
+				models: body.models,
+			})
+			.returning({
+				id: tables.playgroundImageHistory.id,
+				prompt: tables.playgroundImageHistory.prompt,
+				createdAt: tables.playgroundImageHistory.createdAt,
+			});
+
+		if (body.models.some((m) => !m.error)) {
+			await awardLoungePoints(user.id, "image_generation");
+		}
+
+		return c.json(
+			{
+				item: {
+					id: row.id,
+					prompt: row.prompt,
+					createdAt: row.createdAt.toISOString(),
+					inputImageCount: body.inputImages?.length ?? 0,
+					models: body.models.map((m) => ({
+						modelId: m.modelId,
+						modelName: m.modelName,
+						imageSize: m.imageSize,
+						imageCount: m.images.length,
+						mediaTypes: m.images.map((image) => image.mediaType),
+						...(m.error ? { error: m.error } : {}),
+					})),
 				},
 			},
-			description: "Saved image history item (lightweight, no image data)",
-		},
-	},
-});
-
-playground.openapi(saveImageHistory, async (c) => {
-	const user = c.get("user");
-	if (!user) {
-		throw new HTTPException(401, { message: "Unauthorized" });
-	}
-
-	const body = c.req.valid("json");
-	if (body.ownerId !== undefined && body.ownerId !== user.id) {
-		throw new HTTPException(403, {
-			message: "These images belong to another account.",
-		});
-	}
-	await assertHistoryOrganization(user.id, body.organizationId);
-
-	const [row] = await db
-		.insert(tables.playgroundImageHistory)
-		.values({
-			userId: user.id,
-			organizationId: body.organizationId ?? null,
-			prompt: body.prompt,
-			inputImages: body.inputImages ?? null,
-			models: body.models,
-		})
-		.returning({
-			id: tables.playgroundImageHistory.id,
-			prompt: tables.playgroundImageHistory.prompt,
-			createdAt: tables.playgroundImageHistory.createdAt,
-		});
-
-	if (body.models.some((m) => !m.error)) {
-		await awardLoungePoints(user.id, "image_generation");
-	}
-
-	return c.json(
-		{
-			item: {
-				id: row.id,
-				prompt: row.prompt,
-				createdAt: row.createdAt.toISOString(),
-				inputImageCount: body.inputImages?.length ?? 0,
-				models: body.models.map((m) => ({
-					modelId: m.modelId,
-					modelName: m.modelName,
-					imageSize: m.imageSize,
-					imageCount: m.images.length,
-					mediaTypes: m.images.map((image) => image.mediaType),
-					...(m.error ? { error: m.error } : {}),
-				})),
-			},
-		},
-		201,
-	);
-});
+			201,
+		);
+	});
+}
 
 // ── DELETE /image-history/:id ────────────────────────────────────────────────
 
