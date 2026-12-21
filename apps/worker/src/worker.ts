@@ -2389,7 +2389,7 @@ async function enqueueLowBalanceEmail(
 	// Checked before the dry-run log and the dedup insert so a suppressed
 	// recipient never burns this cycle's slot or emits a "sent" event.
 	if (!(await canSendFollowUp(email, "credit_alerts"))) {
-		logger.info("Low balance alert suppressed by email preferences", {
+		logger.info("Low balance alert skipped for ineligible recipient", {
 			emailType,
 			organizationId,
 		});
