@@ -543,9 +543,13 @@ export function RoutingConfigClient({
 				);
 				return;
 			}
-			// Write the saved row into the cache instead of refetching and
-			// re-seeding, so edits typed while the save was in flight survive.
+			// Publish the saved row without letting an older read overwrite it or
+			// discarding edits typed while the save was in flight.
 			if (data) {
+				await queryClient.cancelQueries({
+					queryKey: configQueryKey,
+					exact: true,
+				});
 				queryClient.setQueryData(configQueryKey, data);
 			}
 			setSuccess("Routing configuration saved");
@@ -574,9 +578,14 @@ export function RoutingConfigClient({
 				);
 				return;
 			}
-			setState(emptyState());
 			// Reset deletes the row server-side; mirror that in the cache.
+			await queryClient.cancelQueries({
+				queryKey: configQueryKey,
+				exact: true,
+			});
 			queryClient.setQueryData(configQueryKey, null);
+			setState(emptyState());
+			setSeededProjectId(projectId);
 			setSuccess("Routing configuration reset to defaults");
 		} catch {
 			setError("Failed to reset routing configuration");
