@@ -115,6 +115,8 @@ Recurring usage is tracked separately from total lifetime usage.
 
 - The dashboard shows the key's **Current Period** usage
 - The active window also shows when it **resets**
+- An application can read the limit, current usage and reset time with its own
+  key from [`GET /v1/key`](/developers/devpass-usage#key-period-limit)
 - When the configured window expires, usage for that window resets automatically
 - Updating the recurring limit configuration resets the current window and starts
   a new one
