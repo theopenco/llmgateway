@@ -1,6 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
+import { Decimal } from "decimal.js";
 import { X } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -18,6 +19,15 @@ import { Label } from "@/lib/components/label";
 import { useToast } from "@/lib/components/use-toast";
 import { useDashboardState } from "@/lib/dashboard-state";
 import { useApi } from "@/lib/fetch-client";
+
+/** The draft amount, or null when it is not a number. */
+function parseAmount(draft: string): Decimal | null {
+	try {
+		return draft.trim() === "" ? null : new Decimal(draft.trim());
+	} catch {
+		return null;
+	}
+}
 
 function formatUsd(value: string | number): string {
 	return `$${Number(value).toLocaleString("en-US", {
@@ -65,8 +75,9 @@ function CreditBalanceAlertsSettings() {
 	}
 
 	const { limits } = data;
-	const draftValue = Number(draft);
-	const draftAmount = Number.isFinite(draftValue) ? draftValue.toFixed(2) : "";
+	const draftDecimal = parseAmount(draft);
+	const draftValue = draftDecimal?.toNumber() ?? Number.NaN;
+	const draftAmount = draftDecimal?.toFixed(2) ?? "";
 	const staleRecipients = data.recipients.filter(
 		(r) => !data.eligibleRecipients.includes(r),
 	);
@@ -90,7 +101,7 @@ function CreditBalanceAlertsSettings() {
 			return;
 		}
 		setThresholds((prev) =>
-			[...prev, draftAmount].sort((a, b) => Number(b) - Number(a)),
+			[...prev, draftAmount].sort((a, b) => new Decimal(b).comparedTo(a)),
 		);
 		setDraft("");
 	};

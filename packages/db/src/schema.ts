@@ -1145,8 +1145,13 @@ export const creditBalanceAlert = snakeCase.table(
 		firedAt: timestamp(),
 		// Bumped on every re-arm; keys the email so a retried send dedupes.
 		epoch: integer().notNull().default(0),
-		// Lease held while one worker sends, so two never send the same alert.
+		// Lease held while one worker sends, so two never send the same alert;
+		// the token fences the sender's final update against a successor.
 		claimedAt: timestamp(),
+		claimToken: text(),
+		// Balance named in the pending alert, fixed per epoch so a retried send
+		// repeats the same email under the same idempotency key.
+		pendingBalance: decimal(),
 		// Last alert that was actually sent.
 		lastAlertedAt: timestamp(),
 		lastAlertedBalance: decimal(),

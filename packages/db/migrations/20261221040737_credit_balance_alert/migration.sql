@@ -7,6 +7,8 @@ CREATE TABLE "credit_balance_alert" (
 	"fired_at" timestamp,
 	"epoch" integer DEFAULT 0 NOT NULL,
 	"claimed_at" timestamp,
+	"claim_token" text,
+	"pending_balance" numeric,
 	"last_alerted_at" timestamp,
 	"last_alerted_balance" numeric,
 	CONSTRAINT "credit_balance_alert_organization_id_threshold_unique" UNIQUE("organization_id","threshold")

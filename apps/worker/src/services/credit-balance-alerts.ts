@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { Decimal } from "decimal.js";
 
 import { posthog } from "@/posthog.js";
@@ -117,9 +119,14 @@ export async function processCreditThresholdAlerts(
 		return;
 	}
 
+	const claimToken = randomUUID();
 	const claimed = await db
 		.update(alertTable)
-		.set({ claimedAt: sql`now()` })
+		.set({
+			claimedAt: sql`now()`,
+			claimToken,
+			pendingBalance: sql`coalesce(${alertTable.pendingBalance}, ${org.credits})`,
+		})
 		.where(
 			and(
 				inArray(
@@ -137,6 +144,7 @@ export async function processCreditThresholdAlerts(
 			id: alertTable.id,
 			threshold: alertTable.threshold,
 			epoch: alertTable.epoch,
+			pendingBalance: alertTable.pendingBalance,
 		});
 	if (claimed.length === 0) {
 		return;
@@ -146,6 +154,9 @@ export async function processCreditThresholdAlerts(
 		new Decimal(b.threshold).lessThan(a.threshold) ? b : a,
 	);
 	const threshold = new Decimal(lowest.threshold).toFixed(2);
+	const alertBalance = new Decimal(
+		lowest.pendingBalance ?? org.credits,
+	).toFixed(2);
 	let sent = 0;
 	try {
 		for (const to of sendable) {
@@ -155,7 +166,7 @@ export async function processCreditThresholdAlerts(
 					organizationId: org.id,
 					organizationName: org.name,
 					threshold,
-					currentBalance,
+					currentBalance: alertBalance,
 					invoiced,
 					idempotencyKey: `credit-threshold:${lowest.id}:${lowest.epoch}:${to}`,
 				});
@@ -181,13 +192,18 @@ export async function processCreditThresholdAlerts(
 					sent > 0
 						? {
 								claimedAt: null,
+								claimToken: null,
 								firedAt: sql`case when ${alertTable.epoch} = ${row.epoch} then now() else null end`,
+								pendingBalance: null,
 								lastAlertedAt: sql`now()`,
-								lastAlertedBalance: org.credits,
+								lastAlertedBalance: alertBalance,
 							}
-						: { claimedAt: null },
+						: { claimedAt: null, claimToken: null },
 				)
-				.where(eq(alertTable.id, row.id));
+				// A successor that took over an expired lease owns the row now.
+				.where(
+					and(eq(alertTable.id, row.id), eq(alertTable.claimToken, claimToken)),
+				);
 		}
 	}
 }

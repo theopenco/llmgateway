@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "42286be6-4518-4c74-855a-eb38e9865ba6",
+  "id": "ca42f170-97c9-460a-9b87-d4b3f1eb9f9f",
   "prevIds": [
     "4dc01a1c-ed5d-4d4f-bbc8-e387a484da39",
     "5a91dd82-9372-4d69-9690-1e69d8711fe7"
@@ -199,6 +199,38 @@
         "table": "credit_balance_alert",
         "name": "claimed_at",
         "type": "timestamp",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "credit_balance_alert",
+        "name": "claim_token",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "credit_balance_alert",
+        "name": "pending_balance",
+        "type": "numeric",
         "typeSchema": null,
         "notNull": false,
         "dimensions": 0,

@@ -132,13 +132,19 @@ export async function saveCreditAlertSettings(
 		await tx.execute(
 			sql`SELECT pg_advisory_xact_lock(hashtext(${`credit-alerts:${organizationId}`}))`,
 		);
+		// Locked before the alert rows, in the same order as a usage debit, so
+		// the balance read waits for an in-flight debit and cannot deadlock it.
+		const [org] = await tx
+			.select({
+				credits: tables.organization.credits,
+				creditAlertRecipients: tables.organization.creditAlertRecipients,
+			})
+			.from(tables.organization)
+			.where(eq(tables.organization.id, organizationId))
+			.for("update");
 		const rows = await tx.query.creditBalanceAlert.findMany({
 			columns: { id: true, threshold: true },
 			where: { organizationId: { eq: organizationId } },
-		});
-		const org = await tx.query.organization.findFirst({
-			columns: { creditAlertRecipients: true, credits: true },
-			where: { id: { eq: organizationId } },
 		});
 		const balance = new Decimal(org?.credits ?? 0);
 		const existing = rows.map((row) => new Decimal(row.threshold).toFixed(2));

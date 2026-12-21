@@ -1951,7 +1951,11 @@ export async function batchProcessLogs(): Promise<number> {
 					if (debited?.rearmCreditAlerts) {
 						await tx
 							.update(alertTable)
-							.set({ firedAt: null, epoch: sql`${alertTable.epoch} + 1` })
+							.set({
+								firedAt: null,
+								pendingBalance: null,
+								epoch: sql`${alertTable.epoch} + 1`,
+							})
 							.where(
 								and(
 									eq(alertTable.organizationId, orgId),

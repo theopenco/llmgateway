@@ -43,6 +43,7 @@ vi.mock("./services/follow-up-emails.js", async (importOriginal) => ({
 const OWNER_EMAIL = "owner-credit-alerts@llmgateway.io";
 const MEMBER_EMAIL = "finance-credit-alerts@llmgateway.io";
 const LOCK_KEY = "credit_processing";
+const HOUR_MS = 60 * 60 * 1000;
 const previousEmailFollowUps = process.env.EMAIL_FOLLOW_UPS;
 
 describe("credit balance threshold alerts", () => {
@@ -263,10 +264,42 @@ describe("credit balance threshold alerts", () => {
 		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
 		[row] = await alertRows();
 		expect(row.firedAt).not.toBeNull();
-		expect(Number(row.lastAlertedBalance)).toBe(1980);
+		// The retry names the balance of the first attempt.
+		expect(Number(row.lastAlertedBalance)).toBe(1990);
 
 		await spend(5);
 		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
+	});
+
+	test("a retried send repeats the same email under the same key", async () => {
+		await configure(["2000"]);
+		sendCreditThresholdEmail.mockRejectedValueOnce(new Error("timeout"));
+
+		await spend(20);
+		await spend(10);
+		const [first, second] = sendCreditThresholdEmail.mock.calls.map(
+			([opts]) => opts,
+		);
+		expect(second.idempotencyKey).toBe(first.idempotencyKey);
+		expect(second.currentBalance).toBe(first.currentBalance);
+		expect(first.currentBalance).toBe("1990.00");
+	});
+
+	test("an expired send lease is taken over", async () => {
+		await configure(["2000"]);
+		await db
+			.update(tables.creditBalanceAlert)
+			.set({
+				claimedAt: new Date(Date.now() - HOUR_MS),
+				claimToken: "crashed-worker",
+			})
+			.where(eq(tables.creditBalanceAlert.organizationId, orgId));
+
+		await spend(20);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1);
+		const [row] = await alertRows();
+		expect(row.firedAt).not.toBeNull();
+		expect(row.claimToken).toBeNull();
 	});
 
 	test("a failure after the debit commits is caught up by the next debit", async () => {
