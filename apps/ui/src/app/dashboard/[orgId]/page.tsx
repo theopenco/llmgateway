@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { getLastUsedProjectId } from "@/lib/last-used-project-server";
 import { getOrgProjects } from "@/lib/server-api";
 
-import { withSignupMethod } from "@llmgateway/shared/signup-method";
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
 
 interface OrgPageProps {
 	params: Promise<{ orgId: string }>;
@@ -42,7 +42,10 @@ export default async function OrgPage({ params, searchParams }: OrgPageProps) {
 
 		// Redirect to the selected project
 		redirect(
-			withSignupMethod(`/dashboard/${orgId}/${defaultProjectId}`, signupMethod),
+			carrySignupMethod(
+				`/dashboard/${orgId}/${defaultProjectId}`,
+				signupMethod,
+			),
 		);
 	}
 

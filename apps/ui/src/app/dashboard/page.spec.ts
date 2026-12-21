@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
+import SessionsPage from "./[orgId]/[projectId]/sessions/page.js";
 import OrgPage from "./[orgId]/page.js";
 import DashboardPage from "./page.js";
+import ReferralsPage from "./referrals/page.js";
 
 const { getUserMe, getOrganizations, getOrgProjects } = vi.hoisted(() => ({
 	getUserMe: vi.fn(),
@@ -48,7 +50,9 @@ describe("dashboard redirects after a social sign-up", () => {
 
 		await expect(
 			DashboardPage({ searchParams: Promise.resolve(marker) }),
-		).rejects.toThrow(`redirect ${scenario.to}?signup_method=google`);
+		).rejects.toThrow(
+			`redirect ${scenario.to}?signup_method=google&signup_carried=1`,
+		);
 	});
 
 	test("the organization page keeps it too", async () => {
@@ -58,7 +62,27 @@ describe("dashboard redirects after a social sign-up", () => {
 				searchParams: Promise.resolve(marker),
 			}),
 		).rejects.toThrow(
-			"redirect /dashboard/org-1/project-1?signup_method=google",
+			"redirect /dashboard/org-1/project-1?signup_method=google&signup_carried=1",
+		);
+	});
+
+	test("the referrals and sessions redirects keep it too", async () => {
+		const searchParams = Promise.resolve(marker);
+		await expect(ReferralsPage({ searchParams })).rejects.toThrow(
+			"redirect /dashboard/org-1/org/referrals?signup_method=google&signup_carried=1",
+		);
+		await expect(
+			SessionsPage({
+				params: Promise.resolve({ orgId: "org-1", projectId: "project-1" }),
+				searchParams,
+			}),
+		).rejects.toThrow(
+			"redirect /dashboard/org-1/project-1/agents?signup_method=google&signup_carried=1",
+		);
+
+		getOrganizations.mockResolvedValue({ organizations: [] });
+		await expect(ReferralsPage({ searchParams })).rejects.toThrow(
+			"redirect /onboarding?redirect=%2Fdashboard%2Freferrals&signup_method=google&signup_carried=1",
 		);
 	});
 

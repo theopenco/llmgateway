@@ -1,34 +1,26 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-
 import { useUser } from "@/hooks/useUser";
 
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import {
-	clearSignupMethod,
-	useSignupMethod,
+	useReportSocialSignup,
+	useSocialSignup,
 } from "@llmgateway/shared/use-signup-method";
 
 /**
  * Reports social sign-ups wherever the new account lands, inside the dashboard
  * or not. DashboardShell reads the same marker for `user_signed_up` and the ads
- * conversion; it already has the user, so it runs before this clears the URL.
+ * conversion but leaves removing it to this.
  */
 export function SignupMethodTracker() {
 	const posthog = usePostHog();
-	const signupMethod = useSignupMethod();
-	const { user } = useUser({ enabled: Boolean(signupMethod) });
-	const tracked = useRef(false);
+	const signup = useSocialSignup();
+	const lookup = useUser({ enabled: Boolean(signup) });
 
-	useEffect(() => {
-		if (!signupMethod || !user || tracked.current) {
-			return;
-		}
-		tracked.current = true;
-		posthog.capture("signup_completed", { method: signupMethod });
-		clearSignupMethod();
-	}, [signupMethod, user, posthog]);
+	useReportSocialSignup(signup, lookup, ({ method }) => {
+		posthog.capture("signup_completed", { method });
+	});
 
 	return null;
 }

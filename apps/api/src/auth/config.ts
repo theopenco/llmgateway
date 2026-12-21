@@ -21,6 +21,7 @@ import {
 	isSelfServeSignupMethod,
 } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
+import { captureAccountCreated } from "@/lib/account-created-event.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
@@ -29,7 +30,6 @@ import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verificatio
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
 import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
-import { posthog } from "@/posthog.js";
 import {
 	getBlockedSignupCountries,
 	isCountryBlocked,
@@ -907,26 +907,22 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 							// return URL saved when the flow started. Reading it must
 							// never fail a sign-up.
 							const oauthState = await getOAuthState().catch(() => null);
-							posthog.capture({
-								distinctId: user.id,
-								event: "account_created",
-								properties: {
-									method: resolveSignupMethod(ctx?.path, ctx?.params),
-									app: resolveSignupApp(
-										[
-											oauthState?.callbackURL,
-											ctx?.headers?.get("origin"),
-											ctx?.headers?.get("referer"),
-										],
-										{
-											gateway: uiUrl,
-											devpass: codeUrl,
-											lounge: playgroundUrl,
-											airside: airsideUrl,
-										},
-									),
-									country: getCountryFromHeaders(ctx?.headers),
-								},
+							captureAccountCreated(user.id, {
+								method: resolveSignupMethod(ctx?.path, ctx?.params),
+								app: resolveSignupApp(
+									[
+										oauthState?.callbackURL,
+										ctx?.headers?.get("origin"),
+										ctx?.headers?.get("referer"),
+									],
+									{
+										gateway: uiUrl,
+										devpass: codeUrl,
+										lounge: playgroundUrl,
+										airside: airsideUrl,
+									},
+								),
+								country: getCountryFromHeaders(ctx?.headers),
 							});
 						},
 					},

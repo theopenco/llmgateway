@@ -311,6 +311,19 @@ describe("per-IP account creation limit", () => {
 		}
 	});
 
+	test("a tracking failure does not fail the sign-up", async () => {
+		const capture = vi.spyOn(posthog, "capture").mockImplementation(() => {
+			throw new Error("capture failed");
+		});
+		try {
+			expect((await signUp(ip)).status).toBe(200);
+			expect(capture).toHaveBeenCalled();
+			expect(await userExists(created.at(-1)!)).toBe(true);
+		} finally {
+			capture.mockRestore();
+		}
+	});
+
 	test("sends a social sign-up over the cap back to the sign-up page", async () => {
 		await redisClient.set(counterKey(ip), 5, "EX", 600);
 

@@ -100,7 +100,7 @@ describe("project dashboard page", () => {
 				searchParams: Promise.resolve({ signup_method: "github" }),
 			}),
 		).rejects.toThrow(
-			"redirect /dashboard/org-1/project-1/me?signup_method=github",
+			"redirect /dashboard/org-1/project-1/me?signup_method=github&signup_carried=1",
 		);
 	});
 

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { parseSignupMethod, withSignupMethod } from "./signup-method.js";
+import {
+	carrySignupMethod,
+	parseSignupMethod,
+	withSignupMethod,
+} from "./signup-method.js";
 
 describe("withSignupMethod", () => {
 	it("keeps the target's query and hash", () => {
@@ -17,11 +21,19 @@ describe("withSignupMethod", () => {
 			"/?signup_method=google",
 		);
 	});
+});
+
+describe("carrySignupMethod", () => {
+	it("marks the target as reached through a redirect", () => {
+		expect(carrySignupMethod("/onboarding?redirect=%2Fa", "google")).toBe(
+			"/onboarding?redirect=%2Fa&signup_method=google&signup_carried=1",
+		);
+	});
 
 	it.each([undefined, null, "", "email", "https://evil.example", ["github"]])(
 		"leaves the path alone for %j",
 		(method) => {
-			expect(withSignupMethod("/dashboard", method)).toBe("/dashboard");
+			expect(carrySignupMethod("/dashboard", method)).toBe("/dashboard");
 			expect(parseSignupMethod(method)).toBeNull();
 		},
 	);

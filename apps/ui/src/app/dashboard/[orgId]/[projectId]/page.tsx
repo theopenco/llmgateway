@@ -7,7 +7,7 @@ import { createServerQuery } from "@/lib/server-query";
 import { getTimeZonePreference } from "@/lib/timezone-server";
 
 import { thisWeekDayKeyRange } from "@llmgateway/shared";
-import { withSignupMethod } from "@llmgateway/shared/signup-method";
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
 
 export default async function Dashboard({
 	params,
@@ -32,7 +32,7 @@ export default async function Dashboard({
 	const role = orgsData?.organizations?.find((o) => o.id === orgId)?.role;
 	if (role === "developer") {
 		redirect(
-			withSignupMethod(
+			carrySignupMethod(
 				`/dashboard/${orgId}/${projectId}/me`,
 				searchParamsData?.signup_method,
 			),

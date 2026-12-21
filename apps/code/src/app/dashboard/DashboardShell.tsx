@@ -213,6 +213,7 @@ export default function DashboardShell({
 	// OAuth signups redirect away from /signup before it can capture anything,
 	// so better-auth sends brand-new accounts here with ?signup_method=<provider>
 	// (see SocialAuthButtons) and we fire the same analytics as the email path.
+	// SignupMethodTracker still needs the param, so it is the one to remove it.
 	useEffect(() => {
 		if (!signupMethod || !user || signupTracked.current) {
 			return;
@@ -230,20 +231,7 @@ export default function DashboardShell({
 			method: signupMethod,
 			sendTo: googleAdsSignupConversion,
 		});
-		const params = new URLSearchParams(searchParams.toString());
-		params.delete("signup_method");
-		const query = params.toString();
-		router.replace((query ? `${pathname}?${query}` : pathname) as Route);
-	}, [
-		signupMethod,
-		user,
-		posthog,
-		posthogKey,
-		googleAdsSignupConversion,
-		searchParams,
-		router,
-		pathname,
-	]);
+	}, [signupMethod, user, posthog, posthogKey, googleAdsSignupConversion]);
 
 	const [subscribingTier, setSubscribingTier] = useState<PlanTier | null>(null);
 	const [duplicateCardError, setDuplicateCardError] = useState<string | null>(

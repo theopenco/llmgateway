@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { getLastUsedProjectId } from "@/lib/last-used-project-server";
 import { getOrganizations, getOrgProjects, getUserMe } from "@/lib/server-api";
 
-import { withSignupMethod } from "@llmgateway/shared/signup-method";
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
 
 interface DashboardPageProps {
 	searchParams: Promise<{ signup_method?: string | string[] }>;
@@ -31,7 +31,7 @@ export default async function DashboardPage({
 	// Check if organizations data is null (API error)
 	if (!initialOrganizationsData) {
 		// Show error page or redirect to onboarding
-		redirect(withSignupMethod("/onboarding", signupMethod));
+		redirect(carrySignupMethod("/onboarding", signupMethod));
 	}
 
 	// Determine default organization and project for redirect
@@ -46,7 +46,7 @@ export default async function DashboardPage({
 
 		// Check if projects data is null (API error)
 		if (!projectsData) {
-			redirect(withSignupMethod(`/dashboard/${defaultOrgId}`, signupMethod));
+			redirect(carrySignupMethod(`/dashboard/${defaultOrgId}`, signupMethod));
 		}
 
 		if (projectsData.projects && projectsData.projects.length > 0) {
@@ -60,7 +60,7 @@ export default async function DashboardPage({
 
 			// Redirect to the proper route structure
 			redirect(
-				withSignupMethod(
+				carrySignupMethod(
 					`/dashboard/${defaultOrgId}/${defaultProjectId}`,
 					signupMethod,
 				),
@@ -68,9 +68,9 @@ export default async function DashboardPage({
 		}
 
 		// If no projects found, redirect to organization level
-		redirect(withSignupMethod(`/dashboard/${defaultOrgId}`, signupMethod));
+		redirect(carrySignupMethod(`/dashboard/${defaultOrgId}`, signupMethod));
 	}
 
 	// If no organizations found, redirect to onboarding
-	redirect(withSignupMethod("/onboarding", signupMethod));
+	redirect(carrySignupMethod("/onboarding", signupMethod));
 }

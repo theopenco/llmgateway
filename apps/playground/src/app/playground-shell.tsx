@@ -13,7 +13,7 @@ import { isChatPickerModel } from "@/lib/model-studio";
 import { findFallbackOrganization } from "@/lib/organization-fallback";
 import { fetchServerData } from "@/lib/server-api";
 
-import { withSignupMethod } from "@llmgateway/shared/signup-method";
+import { carrySignupMethod } from "@llmgateway/shared/signup-method";
 
 import type { Organization, Project } from "@/lib/types";
 
@@ -70,7 +70,10 @@ export async function renderPlaygroundShell({
 		}
 		newParams.set("model", model);
 		redirect(
-			withSignupMethod(`/?${newParams.toString()}`, searchParams.signup_method),
+			carrySignupMethod(
+				`/?${newParams.toString()}`,
+				searchParams.signup_method,
+			),
 		);
 	}
 

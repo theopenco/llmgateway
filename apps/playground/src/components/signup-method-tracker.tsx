@@ -1,13 +1,11 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-
 import { useUser } from "@/hooks/useUser";
 
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import {
-	clearSignupMethod,
-	useSignupMethod,
+	useReportSocialSignup,
+	useSocialSignup,
 } from "@llmgateway/shared/use-signup-method";
 
 /**
@@ -16,18 +14,12 @@ import {
  */
 export function SignupMethodTracker() {
 	const posthog = usePostHog();
-	const signupMethod = useSignupMethod();
-	const { user } = useUser({ enabled: Boolean(signupMethod) });
-	const tracked = useRef(false);
+	const signup = useSocialSignup();
+	const lookup = useUser({ enabled: Boolean(signup) });
 
-	useEffect(() => {
-		if (!signupMethod || !user || tracked.current) {
-			return;
-		}
-		tracked.current = true;
-		posthog.capture("signup_completed", { method: signupMethod });
-		clearSignupMethod();
-	}, [signupMethod, user, posthog]);
+	useReportSocialSignup(signup, lookup, ({ method }) => {
+		posthog.capture("signup_completed", { method });
+	});
 
 	return null;
 }

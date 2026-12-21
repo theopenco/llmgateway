@@ -1,32 +1,70 @@
 "use client";
 
 import { useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { parseSignupMethod, SIGNUP_METHOD_PARAM } from "./signup-method.js";
+import {
+	parseSignupMethod,
+	SIGNUP_CARRIED_PARAM,
+	SIGNUP_METHOD_PARAM,
+} from "./signup-method.js";
 
 import type { SocialSignupMethod } from "./signup-method.js";
 
-/**
- * The provider a social sign-up just came back from. Held in state because a
- * client redirect can drop the parameter before the user has loaded.
- */
-export function useSignupMethod(): SocialSignupMethod | null {
-	const param = parseSignupMethod(useSearchParams().get(SIGNUP_METHOD_PARAM));
-	const [method, setMethod] = useState(param);
-	if (param && param !== method) {
-		setMethod(param);
-	}
-	return param ?? method;
+export interface SocialSignup {
+	method: SocialSignupMethod;
+	/** A server redirect passed the marker on; see `carrySignupMethod`. */
+	carried: boolean;
 }
 
-/** Removes the marker so a reload or a shared link cannot count again. */
-export function clearSignupMethod() {
+/**
+ * The social sign-up the visitor just came back from, or null. Held in state
+ * because a client redirect can drop the marker before the user has loaded.
+ */
+export function useSocialSignup(): SocialSignup | null {
+	const searchParams = useSearchParams();
+	const method = parseSignupMethod(searchParams.get(SIGNUP_METHOD_PARAM));
+	const carried = searchParams.has(SIGNUP_CARRIED_PARAM);
+	const [signup, setSignup] = useState<SocialSignup | null>(
+		method && { method, carried },
+	);
+	if (method && !signup) {
+		setSignup({ method, carried });
+	}
+	return signup;
+}
+
+/**
+ * Calls `report` once with the social sign-up and its user, then removes the
+ * marker so a reload or a shared link cannot count again. A visitor who turns
+ * out to be signed out uses the marker up: signing in later is not a sign-up.
+ */
+export function useReportSocialSignup<User>(
+	signup: SocialSignup | null,
+	{ user, isLoading }: { user: User | null; isLoading: boolean },
+	report: (signup: SocialSignup, user: User) => void,
+) {
+	const settled = useRef(false);
+
+	useEffect(() => {
+		if (!signup || isLoading || settled.current) {
+			return;
+		}
+		settled.current = true;
+		if (user) {
+			report(signup, user);
+			clearMarker();
+		}
+	}, [signup, user, isLoading, report]);
+}
+
+function clearMarker() {
 	const url = new URL(window.location.href);
 	if (!url.searchParams.has(SIGNUP_METHOD_PARAM)) {
 		return;
 	}
 	url.searchParams.delete(SIGNUP_METHOD_PARAM);
+	url.searchParams.delete(SIGNUP_CARRIED_PARAM);
 	// null, not history.state: Next only syncs useSearchParams for a state
 	// without its own marker.
 	window.history.replaceState(

@@ -1,14 +1,11 @@
 "use client";
 
-import { usePathname } from "next/navigation";
-import { useEffect, useRef } from "react";
-
 import { useUser } from "@/hooks/useUser";
 import { usePostHog } from "@/lib/posthog";
 
 import {
-	clearSignupMethod,
-	useSignupMethod,
+	useReportSocialSignup,
+	useSocialSignup,
 } from "@llmgateway/shared/use-signup-method";
 
 /**
@@ -26,31 +23,23 @@ import {
  */
 export function SignupMethodTracker() {
 	const posthog = usePostHog();
-	const pathname = usePathname();
-	const signupMethod = useSignupMethod();
-	const { user } = useUser({ enabled: Boolean(signupMethod) });
-	const tracked = useRef(false);
+	const signup = useSocialSignup();
+	const lookup = useUser({ enabled: Boolean(signup) });
 
-	useEffect(() => {
-		if (!signupMethod || !user || tracked.current) {
-			return;
-		}
-		tracked.current = true;
-
-		// useUser already identifies the person; this only adds the events.
-		posthog.capture("signup_completed", { method: signupMethod });
-		// The home hero layout test counts `user_signed_up`, which sign-ups sent
-		// through /dashboard never reached. Keep them out of it until that test
+	// useUser already identifies the person; this only adds the events.
+	useReportSocialSignup(signup, lookup, ({ method, carried }, user) => {
+		posthog.capture("signup_completed", { method });
+		// The home hero layout test counts `user_signed_up`, which sign-ups the
+		// server redirects never reached. Keep them out of it until that test
 		// ends, then retire `user_signed_up` for `signup_completed`.
-		if (!/^\/(?:dashboard|onboarding)(?:\/|$)/.test(pathname)) {
+		if (!carried) {
 			posthog.capture("user_signed_up", {
 				email: user.email,
 				name: user.name,
-				method: signupMethod,
+				method,
 			});
 		}
-		clearSignupMethod();
-	}, [signupMethod, user, posthog, pathname]);
+	});
 
 	return null;
 }
