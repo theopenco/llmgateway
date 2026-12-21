@@ -175,10 +175,13 @@ test("uses active connectors and the selected project's key", async () => {
 	expect(client.POST).toHaveBeenCalledWith(
 		"/lounge/chat",
 		expect.objectContaining({
-			headers: { "x-llmgateway-key": "test-token" },
+			headers: {
+				"x-llmgateway-key": "test-token",
+				"x-lounge-connector-fallback": "true",
+			},
 			body: expect.objectContaining({
 				connectors: ["gmail"],
-				allowConnectorFallback: true,
+
 				reasoningEffort: "high",
 				webSearch: true,
 			}),

@@ -89,7 +89,6 @@ loungeChat.openapi(
 									])
 									.optional(),
 								webSearch: z.boolean().optional(),
-								allowConnectorFallback: z.boolean().optional(),
 							})
 							.strict(),
 					},
@@ -139,7 +138,7 @@ loungeChat.openapi(
 			...new Set(body.connectors),
 		]).catch((error: unknown) => {
 			if (
-				!body.allowConnectorFallback ||
+				c.req.header("x-lounge-connector-fallback") !== "true" ||
 				messages.at(-1)?.role !== "user" ||
 				c.req.raw.signal.aborted ||
 				(error instanceof HTTPException &&

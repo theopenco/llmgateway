@@ -1958,6 +1958,9 @@ chats.openapi(addMessage, async (c) => {
 						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
 						sources: body.sources,
 						metadata: body.metadata && {
+							...(typeof existing.metadata?.toolContinuation === "boolean" && {
+								toolContinuation: existing.metadata.toolContinuation,
+							}),
 							...body.metadata,
 							...(existing.metadata?.usage && !body.metadata.usage
 								? { usage: existing.metadata.usage }

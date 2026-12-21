@@ -123,6 +123,16 @@ describe("chat assistant message ids", () => {
 			usage,
 			toolContinuation: true,
 		});
+		const partial = await post(chatId, {
+			id,
+			content: "Checking",
+			metadata: { model: "auto" },
+		});
+		expect((await partial.json()).message.metadata).toMatchObject({
+			usage,
+			model: "auto",
+			toolContinuation: true,
+		});
 		const save = await post(chatId, {
 			id,
 			content: "Finished",

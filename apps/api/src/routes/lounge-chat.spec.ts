@@ -197,6 +197,11 @@ describe("native Lounge chat proposals", () => {
 		expect((await request()).status).toBe(503);
 		expect(upstream).not.toHaveBeenCalled();
 	});
+	const fallbackHeaders = () => ({
+		Cookie: cookie,
+		"x-llmgateway-key": "test-token",
+		"x-lounge-connector-fallback": "true",
+	});
 	it.each(["paused", "unavailable"])(
 		"continues one opted-in user turn without tools when discovery is %s",
 		async (kind) => {
@@ -208,7 +213,7 @@ describe("native Lounge chat proposals", () => {
 			upstream.mockImplementation(async () =>
 				upstreamResponse([{ content: "Plain reply" }]),
 			);
-			const response = await request({ allowConnectorFallback: true });
+			const response = await request({}, fallbackHeaders());
 			expect(response.status).toBe(200);
 			expect(events(await response.text())).toContainEqual(
 				expect.objectContaining({ type: "text-delta", delta: "Plain reply" }),
@@ -226,17 +231,19 @@ describe("native Lounge chat proposals", () => {
 	);
 	it("never downgrades a continuation to a plain request", async () => {
 		await db.update(tables.loungeConnection).set({ enabled: false });
-		const response = await request({
-			allowConnectorFallback: true,
-			messages: [
-				userMessage,
-				{
-					id: "assistant",
-					role: "assistant",
-					parts: [{ type: "text", text: "Previous response" }],
-				},
-			],
-		});
+		const response = await request(
+			{
+				messages: [
+					userMessage,
+					{
+						id: "assistant",
+						role: "assistant",
+						parts: [{ type: "text", text: "Previous response" }],
+					},
+				],
+			},
+			fallbackHeaders(),
+		);
 		expect(response.status).toBe(409);
 		expect(upstream).not.toHaveBeenCalled();
 	});

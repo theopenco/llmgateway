@@ -284,7 +284,7 @@ export async function generateLoungeReply({
 				model,
 				messages,
 				connectors,
-				...(plainTurn && { allowConnectorFallback: true }),
+
 				temperature: settings.temperature,
 				maxTokens: settings.maxTokens,
 				webSearch: settings.webSearch,
@@ -292,7 +292,10 @@ export async function generateLoungeReply({
 					reasoningEffort: settings.reasoningEffort,
 				}),
 			},
-			headers: { "x-llmgateway-key": token },
+			headers: {
+				"x-llmgateway-key": token,
+				...(plainTurn && { "x-lounge-connector-fallback": "true" }),
+			},
 			signal,
 			parseAs: "text",
 			fetch: xhrStreamFetch((payload) => onReply(stream.consume(payload))),
