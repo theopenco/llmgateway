@@ -20,6 +20,7 @@ const UPSTREAM_PATHS: Partial<Record<string, string>> = {
 	"google-ai-studio": "/v1beta/interactions",
 	groq: "/v1/audio/transcriptions",
 	deepinfra: "/audio/transcriptions",
+	"prime-intellect": "/v1/audio/transcriptions",
 	alibaba: "/api/v1/services/aigc/multimodal-generation/generation",
 };
 
@@ -37,9 +38,10 @@ export function getTranscriptionDefaultBaseUrl(
 }
 
 // Providers serving Whisper behind OpenAI's /audio/transcriptions contract.
-const WHISPER_PROVIDERS = new Set(["groq", "deepinfra"]);
+const WHISPER_PROVIDERS = new Set(["groq", "deepinfra", "prime-intellect"]);
 
-// DeepInfra requires an uploaded `file`; Groq also fetches a `url` itself.
+// DeepInfra and Prime Intellect require an uploaded `file`; Groq also fetches
+// a `url` itself.
 const WHISPER_URL_PROVIDERS = new Set(["groq"]);
 
 // Instant-hotword weight for keyterms on Qwen-Audio-ASR (1-5; 5 is strongest
