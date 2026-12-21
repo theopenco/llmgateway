@@ -387,6 +387,56 @@ describe("organization block and unblock flow", () => {
 		expect((await user("legacy-shared"))?.status).toBe("deactivated");
 	});
 
+	it("keeps a legacy-held member when the newer block is lifted first", async () => {
+		for (const [path, body] of [
+			["block", {}],
+			["status", { status: "deleted" }],
+		] as const) {
+			const other = `legacy-first-${path}`;
+			const newer = `legacy-newer-${path}`;
+			const member = `legacy-first-member-${path}`;
+			await insertOrg(other);
+			await insertOrg(newer);
+			await insertMember(member, other, {
+				status: "deactivated",
+				blockReason: "old free text",
+			});
+			await db
+				.insert(tables.userOrganization)
+				.values({ userId: member, organizationId: newer });
+			await db
+				.update(tables.organization)
+				.set({ status: "deleted", blockReason: "old free text" })
+				.where(eq(tables.organization.id, other));
+
+			const res =
+				path === "block"
+					? await block(newer)
+					: await adminRequest(`/organizations/${newer}/status`, "PATCH", {
+							...body,
+							category: "other",
+							internalComment: "Disabled",
+						});
+			expect(res.status).toBe(200);
+			expect(
+				(
+					await adminRequest(`/organizations/${newer}/block-reason`, "PATCH", {
+						reason: "Multiple accounts created to bypass limits",
+					})
+				).status,
+			).toBe(200);
+			expect((await user(member))?.blockReason).toBe("old free text");
+			expect(
+				(
+					await adminRequest(`/organizations/${newer}/unblock`, "POST", {
+						internalComment: "Reviewed",
+					})
+				).status,
+			).toBe(200);
+			expect((await user(member))?.status).toBe("deactivated");
+		}
+	});
+
 	it("changes the visible reason without unblocking", async () => {
 		await insertOrg("reason-org");
 		await insertMember("reason-member", "reason-org");

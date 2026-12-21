@@ -14,6 +14,7 @@ import {
 	inArray,
 	invalidateOrganizationsCache,
 	isNull,
+	legacyHeldMembers,
 	lockOrganizationBlocks,
 	notInArray,
 	OrganizationBlockDetailsError,
@@ -120,7 +121,6 @@ export async function membersHeldByBlocks(
 		return [];
 	}
 	const b = tables.organizationBlock;
-	const o = tables.organization;
 	const [held, legacy] = await Promise.all([
 		executor
 			.select({ userIds: b.deactivatedUserIds })
@@ -131,39 +131,9 @@ export async function membersHeldByBlocks(
 					sql`${b.deactivatedUserIds} && ${sql.param(memberUserIds)}::text[]`,
 				),
 			),
-		executor
-			.select({ userId: tables.user.id, organizationId: o.id })
-			.from(tables.userOrganization)
-			.innerJoin(
-				tables.user,
-				eq(tables.user.id, tables.userOrganization.userId),
-			)
-			.innerJoin(o, eq(o.id, tables.userOrganization.organizationId))
-			.where(
-				and(
-					inArray(tables.user.id, memberUserIds),
-					eq(tables.user.status, "deactivated"),
-					notInArray(o.status, ["active"]),
-					eq(o.blockReason, tables.user.blockReason),
-				),
-			),
+		legacyHeldMembers(executor, memberUserIds),
 	]);
-	const ids = new Set(held.flatMap((row) => row.userIds));
-	const legacyOrgIds = [...new Set(legacy.map((row) => row.organizationId))];
-	const recorded = legacyOrgIds.length
-		? await executor
-				.select({ organizationId: b.organizationId })
-				.from(b)
-				.where(
-					and(isNull(b.unblockedAt), inArray(b.organizationId, legacyOrgIds)),
-				)
-		: [];
-	const recordedOrgIds = new Set(recorded.map((row) => row.organizationId));
-	for (const row of legacy) {
-		if (!recordedOrgIds.has(row.organizationId)) {
-			ids.add(row.userId);
-		}
-	}
+	const ids = new Set([...held.flatMap((row) => row.userIds), ...legacy]);
 	const deactivated = await executor
 		.select({ id: tables.user.id })
 		.from(tables.user)
@@ -277,7 +247,15 @@ export async function unblockOrganization(
 								),
 							)
 					: [];
-				const heldUserIds = new Set(held.flatMap((row) => row.userIds));
+				// Legacy blocks of their other organizations hold them too.
+				const legacyHeld = await legacyHeldMembers(tx, candidateUserIds, [
+					organizationId,
+					...cascaded.map((block) => block.organizationId),
+				]);
+				const heldUserIds = new Set([
+					...held.flatMap((row) => row.userIds),
+					...legacyHeld,
+				]);
 				const restorableUserIds = candidateUserIds.filter(
 					(id) => !heldUserIds.has(id),
 				);
@@ -482,7 +460,11 @@ export async function updateOrganizationBlockReason(
 				previousReason: org.blockReason,
 				blockIds: closing.map((block) => block.id),
 			};
-			if (userIds.length === 0) {
+			// A member a legacy block of another organization holds keeps the
+			// reason that block is matched by.
+			const legacyHeld = await legacyHeldMembers(tx, userIds, organizationIds);
+			const changeable = userIds.filter((id) => !legacyHeld.has(id));
+			if (changeable.length === 0) {
 				return { ...result, updatedUserIds: [] };
 			}
 			const users = await tx
@@ -490,7 +472,7 @@ export async function updateOrganizationBlockReason(
 				.set({ blockReason: reason })
 				.where(
 					and(
-						inArray(tables.user.id, userIds),
+						inArray(tables.user.id, changeable),
 						eq(tables.user.status, "deactivated"),
 					),
 				)

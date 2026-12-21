@@ -32,6 +32,7 @@ import {
 	inArray,
 	invalidateOrganizationsCache,
 	isNull,
+	legacyHeldMembers,
 	lockOrganizationBlocks,
 	recordOrganizationBlock,
 	tables,
@@ -182,6 +183,20 @@ async function main() {
 					);
 				}
 				memberReasons.set(userId, reason);
+			}
+			// A new reason would stop another legacy-blocked organization of
+			// theirs from matching them, and an unblock would release them.
+			if (action.newReason && action.deactivatedUserIds.length > 0) {
+				const held = await legacyHeldMembers(
+					tx,
+					action.deactivatedUserIds,
+					[action.organizationId],
+				);
+				if (held.size > 0) {
+					throw new Error(
+						`Organization ${action.organizationId}: members ${[...held].join(", ")} are also held by another blocked organization; leave customerReason out for this entry.`,
+					);
+				}
 			}
 		}
 		for (const action of actions) {

@@ -10724,7 +10724,6 @@ async function blockSoleMemberOrganizations(
 			logger.warn(
 				`Block of organization ${blockedOrgId} was lifted during its cascade; ${org.id} stays active with cancelled subscriptions: ${cancelledSubscriptionIds.join(", ") || "none"}`,
 			);
-			skippedOrganizationIds.push(org.id);
 			break;
 		}
 
