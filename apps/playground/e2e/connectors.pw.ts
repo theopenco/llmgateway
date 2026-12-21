@@ -345,6 +345,9 @@ for (const approvalCount of [1, 2]) {
 		).toBeVisible();
 		expect(turns).toBe(2);
 		expect((await saved).ok()).toBe(true);
+		expect(
+			(await saved).request().postDataJSON().metadata.toolContinuation,
+		).toBe(false);
 		await expect(page.getByText("Chat total: $0.03")).toBeVisible();
 		await expect(page).toHaveURL(/[?&]id=[^&]+/);
 		await page.reload();

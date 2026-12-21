@@ -24,7 +24,9 @@ export function useSaveImageHistory() {
 	const queryClient = useQueryClient();
 	const api = useApi();
 	const refreshCredits = useRefreshCredits();
-	return api.useMutation("post", "/playground/image-history", {
+	return api.useMutation("post", "/playground/image-history/owned", {
+		retry: 2,
+		retryDelay: (attempt) => (attempt === 0 ? 1000 : 3000),
 		onSettled: refreshCredits,
 		onSuccess: () => {
 			void queryClient.invalidateQueries({

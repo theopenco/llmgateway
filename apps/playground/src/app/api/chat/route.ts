@@ -11,7 +11,6 @@ import {
 	createUIMessageStream,
 	createUIMessageStreamResponse,
 } from "ai";
-import Decimal from "decimal.js";
 import { z } from "zod";
 
 import { describeGatewayError } from "@/lib/gateway-error";
@@ -47,6 +46,8 @@ import {
 	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 	type GatewaySourceCitation,
+	addStepUsage,
+	stepUsage,
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 
@@ -173,10 +174,7 @@ function extractPlaygroundMessageMetadata(
 	}
 
 	const llmgateway = readLLMGatewayProvider(part.providerMetadata);
-	const llmgatewayUsage =
-		llmgateway && isRecord(llmgateway.usage)
-			? (llmgateway.usage as Record<string, unknown>)
-			: undefined;
+
 	const llmgatewayMetadata =
 		llmgateway && isRecord(llmgateway.metadata)
 			? (llmgateway.metadata as Record<string, unknown>)
@@ -184,26 +182,13 @@ function extractPlaygroundMessageMetadata(
 				? (llmgateway.responseMetadata as Record<string, unknown>)
 				: llmgateway;
 
-	const promptTokensDetails = llmgatewayUsage?.promptTokensDetails;
 	const requestId = readString(part.response.headers?.["x-request-id"]);
 
 	const metadata: PlaygroundMessageMetadata = {
 		usedModel: part.response.modelId,
 		...(requestId ? { requestId } : {}),
 		...extractGatewayResponseMetadata(llmgatewayMetadata),
-		usage: {
-			inputTokens:
-				readNumber(llmgatewayUsage?.promptTokens) ?? part.usage.inputTokens,
-			// Prefer the gateway's cachedTokens (enriched metadata) over the AI SDK's
-			// cacheReadTokens — the gateway has access to the actual billed token counts.
-			cachedInputTokens: isRecord(promptTokensDetails)
-				? readNumber(promptTokensDetails.cachedTokens)
-				: part.usage.inputTokenDetails?.cacheReadTokens,
-			outputTokens:
-				readNumber(llmgatewayUsage?.completionTokens) ??
-				part.usage.outputTokens,
-			totalCost: readNumber(llmgatewayUsage?.cost),
-		},
+		usage: stepUsage(part),
 	};
 
 	return metadata;
@@ -295,27 +280,6 @@ interface ProjectRetrievalResponse {
 		fileName: string;
 	}[];
 	memories: string[];
-}
-
-type ReplyUsage = NonNullable<PlaygroundMessageMetadata["usage"]>;
-function addStepUsage(
-	previous: ReplyUsage | undefined,
-	step: ReplyUsage,
-): ReplyUsage {
-	const sum = (left?: number, right?: number) =>
-		left === undefined && right === undefined
-			? undefined
-			: new Decimal(left ?? 0).plus(right ?? 0).toNumber();
-	return {
-		inputTokens: sum(previous?.inputTokens, step.inputTokens),
-		cachedInputTokens: sum(previous?.cachedInputTokens, step.cachedInputTokens),
-		outputTokens: sum(previous?.outputTokens, step.outputTokens),
-		totalCost: sum(previous?.totalCost, step.totalCost),
-		steps: (previous?.steps ?? (previous ? 1 : 0)) + 1,
-		pricedSteps:
-			(previous?.pricedSteps ?? (previous?.totalCost === undefined ? 0 : 1)) +
-			(step.totalCost === undefined ? 0 : 1),
-	};
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;

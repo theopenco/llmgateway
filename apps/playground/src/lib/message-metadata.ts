@@ -1,3 +1,7 @@
+import { readReplyUsage } from "@llmgateway/shared/lounge-stream";
+
+import type { ReplyUsage } from "@llmgateway/shared/lounge-stream";
+
 export interface PlaygroundMessageMetadata extends Record<string, unknown> {
 	usedModel?: string;
 	firstTextMs?: number;
@@ -9,14 +13,7 @@ export interface PlaygroundMessageMetadata extends Record<string, unknown> {
 	logId?: string;
 	organizationId?: string;
 	projectId?: string;
-	usage?: {
-		inputTokens?: number;
-		cachedInputTokens?: number;
-		outputTokens?: number;
-		totalCost?: number;
-		steps?: number;
-		pricedSteps?: number;
-	};
+	usage?: ReplyUsage;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -40,17 +37,7 @@ export function parsePlaygroundMessageMetadata(
 		return undefined;
 	}
 
-	const usageValue = value.usage;
-	const usage = isRecord(usageValue)
-		? {
-				inputTokens: readNumber(usageValue.inputTokens),
-				cachedInputTokens: readNumber(usageValue.cachedInputTokens),
-				outputTokens: readNumber(usageValue.outputTokens),
-				totalCost: readNumber(usageValue.totalCost),
-				steps: readNumber(usageValue.steps),
-				pricedSteps: readNumber(usageValue.pricedSteps),
-			}
-		: undefined;
+	const usage = readReplyUsage(value.usage);
 
 	const metadata: PlaygroundMessageMetadata = {
 		usedModel: readString(value.usedModel),
@@ -66,10 +53,7 @@ export function parsePlaygroundMessageMetadata(
 		organizationId:
 			readString(value.organizationId) ?? readString(value.organization_id),
 		projectId: readString(value.projectId) ?? readString(value.project_id),
-		...(usage &&
-		Object.values(usage).some((usageItem) => usageItem !== undefined)
-			? { usage }
-			: {}),
+		...(usage ? { usage } : {}),
 	};
 
 	if (

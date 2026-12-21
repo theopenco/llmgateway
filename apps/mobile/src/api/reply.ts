@@ -6,9 +6,11 @@ import type { Message } from "@/api/completion";
 import type { Source } from "@/api/sources";
 import type { ToolPart } from "@/api/tool-parts";
 import type { ChatSettings } from "@/lib/preferences";
+import type { ReplyUsage } from "@llmgateway/shared/lounge-stream";
 
 export interface Reply {
 	model: string;
+	usage?: ReplyUsage;
 	content: string;
 	reasoning: string;
 	sources: Source[];
@@ -87,6 +89,7 @@ export async function saveReply(
 			tools: JSON.stringify(reply.tools ?? []),
 			metadata: {
 				model: reply.model,
+				...(reply.usage && { usage: reply.usage }),
 				interrupted: !!reply.error,
 				toolContinuation: !!reply.toolContinuation,
 			},

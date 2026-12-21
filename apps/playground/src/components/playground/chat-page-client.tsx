@@ -167,10 +167,12 @@ function assistantReplyBody(result: ChatFinish) {
 		reasoning: reasoningContent || undefined,
 		tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
 		sources: extractSourcePartsJson(message.parts),
-		...(metadata || result.isAbort
+		...(metadata || result.isAbort || toolParts.length > 0
 			? {
 					metadata: {
 						...metadata,
+						...(toolParts.length > 0 &&
+							!result.isAbort && { toolContinuation: false }),
 						...(result.isAbort ? { stopped: true } : {}),
 					},
 				}

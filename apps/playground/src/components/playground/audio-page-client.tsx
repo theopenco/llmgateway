@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useLiveOrganization } from "@/hooks/useOrganization";
-import { usePendingAudio } from "@/hooks/usePendingAudio";
+import { usePendingAudio, withAudioLock } from "@/hooks/usePendingAudio";
 import { useAudioHistory } from "@/hooks/usePlaygroundHistory";
 import {
 	useStudioSelection,
@@ -42,6 +42,7 @@ import { estimateAudioCost } from "@/lib/studio-rate";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
+import type { AudioBackup } from "@/hooks/usePendingAudio";
 import type { AudioFormat, AudioGalleryItem } from "@/lib/audio-gen";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
@@ -187,6 +188,7 @@ export default function AudioPageClient({
 	);
 	const {
 		save: saveAudio,
+		backup,
 		discard,
 		pending,
 	} = usePendingAudio(user?.id, selectedOrganization?.id);
@@ -230,7 +232,7 @@ export default function AudioPageClient({
 	}, [activeItems, selectedItemId, galleryItems]);
 
 	const persistClip = useCallback(
-		async (item: AudioGalleryItem, stored = false) => {
+		async (item: AudioGalleryItem, stored: AudioBackup) => {
 			const savedId = await saveAudio(item, stored);
 			if (savedId && focusedClip.current === item.id) {
 				lastRestoredId.current = savedId;
@@ -439,116 +441,134 @@ export default function AudioPageClient({
 
 			// Fire requests independently — each updates gallery as audio arrives.
 			const generationId = ++generationIdRef.current;
-			const results = await Promise.all(
-				modelsToGenerate.map(async (modelId, slot) => {
-					const result = { ...placeholderItem.models[slot], isLoading: false };
-					const noFallback = shouldDisableFallback(modelId);
-					// Models from different families support different voices, formats
-					// and speeds; fall back to each model's defaults when the shared
-					// selection isn't valid for it (relevant in comparison mode).
-					const config = configFor(modelId);
-					const modelVoice = config.voices.includes(voice)
-						? voice
-						: config.defaultVoice;
-					const modelFormat = config.availableFormats.includes(audioFormat)
-						? audioFormat
-						: config.defaultFormat;
-					try {
-						const response = await fetch("/api/audio", {
-							method: "POST",
-							headers: {
-								"Content-Type": "application/json",
-								...playgroundProjectHeaders(selectedProject?.id),
-								...(noFallback ? { "x-no-fallback": "true" } : {}),
-							},
-							body: JSON.stringify({
-								model: modelId,
-								input: currentPrompt,
-								voice: modelVoice,
-								response_format: modelFormat,
-								...(config.supportsSpeed &&
-								config.availableSpeeds.includes(speed) &&
-								speed !== 1
-									? { speed }
-									: {}),
-								...(config.supportsInstructions && instructions.trim()
-									? { instructions: instructions.trim() }
-									: {}),
-							}),
-						});
+			await withAudioLock(itemId, async () => {
+				const received = placeholderItem.models.slice();
+				let backedUp = Promise.resolve<AudioBackup>("memory");
+				const results = await Promise.all(
+					modelsToGenerate.map(async (modelId, slot) => {
+						const result = {
+							...placeholderItem.models[slot],
+							isLoading: false,
+						};
+						const noFallback = shouldDisableFallback(modelId);
+						// Models from different families support different voices, formats
+						// and speeds; fall back to each model's defaults when the shared
+						// selection isn't valid for it (relevant in comparison mode).
+						const config = configFor(modelId);
+						const modelVoice = config.voices.includes(voice)
+							? voice
+							: config.defaultVoice;
+						const modelFormat = config.availableFormats.includes(audioFormat)
+							? audioFormat
+							: config.defaultFormat;
+						try {
+							const response = await fetch("/api/audio", {
+								method: "POST",
+								headers: {
+									"Content-Type": "application/json",
+									...playgroundProjectHeaders(selectedProject?.id),
+									...(noFallback ? { "x-no-fallback": "true" } : {}),
+								},
+								body: JSON.stringify({
+									model: modelId,
+									input: currentPrompt,
+									voice: modelVoice,
+									response_format: modelFormat,
+									...(config.supportsSpeed &&
+									config.availableSpeeds.includes(speed) &&
+									speed !== 1
+										? { speed }
+										: {}),
+									...(config.supportsInstructions && instructions.trim()
+										? { instructions: instructions.trim() }
+										: {}),
+								}),
+							});
 
-						if (!response.ok) {
-							const errorData = await response.json().catch(() => null);
-							const rawMessage =
-								errorData?.error ??
-								`HTTP ${response.status}: ${response.statusText}`;
-							throw new Error(
-								isChatPlanContext &&
-									isInsufficientCreditsError(response.status, rawMessage)
-									? chatPlanCreditErrorMessage(chatPlanSubscribed, "audio")
-									: organizationCreditErrorMessage(
-											rawMessage,
-											selectedOrganization?.role,
-											response.status,
-										),
+							if (!response.ok) {
+								const errorData = await response.json().catch(() => null);
+								const rawMessage =
+									errorData?.error ??
+									`HTTP ${response.status}: ${response.statusText}`;
+								throw new Error(
+									isChatPlanContext &&
+										isInsufficientCreditsError(response.status, rawMessage)
+										? chatPlanCreditErrorMessage(chatPlanSubscribed, "audio")
+										: organizationCreditErrorMessage(
+												rawMessage,
+												selectedOrganization?.role,
+												response.status,
+											),
+								);
+							}
+
+							const data = await response.json();
+							const generatedAudio = data.audio as
+								{ base64: string; mediaType: string } | undefined;
+
+							if (!generatedAudio?.base64) {
+								throw new Error(
+									"The model did not generate any audio. Try a different model.",
+								);
+							}
+							result.audio = generatedAudio;
+							result.voice = modelVoice || undefined;
+							result.cost = data.cost;
+						} catch (error) {
+							result.error =
+								error instanceof Error
+									? error.message
+									: "Audio generation failed";
+							if (focusedClip.current === itemId) {
+								toast.error(result.error);
+							}
+						}
+						received[slot] = result;
+						const snapshot = { ...placeholderItem, models: received.slice() };
+						if (received.some((model) => model.audio)) {
+							backedUp = backedUp.then((previous) =>
+								backup(snapshot, previous),
 							);
+							if (
+								(await backedUp) !== "complete" &&
+								(await backedUp) !== "reclaimed" &&
+								snapshot.models.some((model) => model.isLoading)
+							) {
+								toast.warning(
+									"Browser storage is unavailable. Download your audio before reloading.",
+								);
+							}
 						}
-
-						const data = await response.json();
-						const generatedAudio = data.audio as
-							{ base64: string; mediaType: string } | undefined;
-
-						if (!generatedAudio?.base64) {
-							throw new Error(
-								"The model did not generate any audio. Try a different model.",
-							);
-						}
-						result.audio = generatedAudio;
-						result.voice = modelVoice || undefined;
-						result.cost = data.cost;
-					} catch (error) {
-						result.error =
-							error instanceof Error
-								? error.message
-								: "Audio generation failed";
-						if (focusedClip.current === itemId) {
-							toast.error(result.error);
-						}
-					}
-					setActiveItems((current) =>
-						current.map((item) =>
-							item.id === itemId
-								? {
-										...item,
-										models: item.models.map((value, i) =>
-											i === slot ? result : value,
-										),
-									}
-								: item,
-						),
-					);
-					return result;
-				}),
-			);
-			const delivered = results.some((m) => m.audio);
-			if (generationIdRef.current === generationId) {
-				setIsGenerating(false);
-				if (!delivered) {
-					setPrompt((current) => current || currentPrompt);
-				}
-			}
-			if (delivered) {
-				await persistClip({ ...placeholderItem, models: results });
-			} else {
-				setActiveItems((current) =>
-					current.filter((item) => item.id !== itemId),
+						setActiveItems((current) =>
+							current.map((item) => (item.id === itemId ? snapshot : item)),
+						);
+						return result;
+					}),
 				);
-			}
+				const delivered = results.some((m) => m.audio);
+				if (generationIdRef.current === generationId) {
+					setIsGenerating(false);
+					if (!delivered) {
+						setPrompt((current) => current || currentPrompt);
+					}
+				}
+				if (delivered) {
+					await persistClip(
+						{ ...placeholderItem, models: results },
+						await backedUp,
+					);
+				} else {
+					setActiveItems((current) =>
+						current.filter((item) => item.id !== itemId),
+					);
+				}
+			});
 		},
 		[
 			comparisonMode,
 			user?.id,
 			persistClip,
+			backup,
 			prompt,
 			selectedModels,
 			isGenerating,
@@ -721,19 +741,27 @@ export default function AudioPageClient({
 											Audio not saved to history
 										</p>
 										<p className="text-xs text-muted-foreground">
-											{entry.stored
-												? "A copy is in this browser."
-												: "Download before reloading. Browser storage is unavailable."}{" "}
-											Retrying won’t generate or charge again.
+											{entry.stored === "reclaimed" ? (
+												"Another tab recovered this recording. Download any clips you want to keep before leaving."
+											) : (
+												<>
+													{entry.stored === "complete"
+														? "A copy is in this browser."
+														: "Download before reloading. The full recording could not be stored in this browser."}{" "}
+													Retrying won’t generate or charge again.
+												</>
+											)}
 										</p>
 									</div>
-									<Button
-										size="sm"
-										disabled={entry.saving}
-										onClick={() => void persistClip(entry.item, entry.stored)}
-									>
-										{entry.saving ? "Saving…" : "Retry saving audio"}
-									</Button>
+									{entry.stored !== "reclaimed" && (
+										<Button
+											size="sm"
+											disabled={entry.saving}
+											onClick={() => void persistClip(entry.item, entry.stored)}
+										>
+											{entry.saving ? "Saving…" : "Retry saving audio"}
+										</Button>
+									)}
 									<Button
 										size="sm"
 										variant="outline"
