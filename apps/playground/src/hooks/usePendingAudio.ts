@@ -72,7 +72,11 @@ export function usePendingAudio(
 									return undefined;
 								}
 								const clip = recoveredClip(item);
-								if (typeof lease === "number" && lease > Date.now()) {
+								if (
+									typeof lease === "number" &&
+									lease > Date.now() &&
+									!(await releaseAfterReload(item.id))
+								) {
 									clip.leaseUntil = lease;
 								}
 								return clip;
@@ -287,19 +291,23 @@ async function runWithLease<T>(id: string, task: () => Promise<T>) {
 			),
 		);
 	}, 30_000);
-	const release = async () => {
+	const releaseOnExit = (event: PageTransitionEvent) => {
+		if (!event.persisted) {
+			try {
+				sessionStorage.setItem("lounge-audio:released:" + id, "1");
+			} catch {}
+		}
+	};
+	window.addEventListener("pagehide", releaseOnExit);
+	try {
+		return await task();
+	} finally {
 		window.clearInterval(timer);
-		window.removeEventListener("pagehide", release);
+		window.removeEventListener("pagehide", releaseOnExit);
 		leasedRuns.delete(id);
 		await del(key, clips).catch(() =>
 			toast.warning("Browser recovery may take up to two minutes."),
 		);
-	};
-	window.addEventListener("pagehide", release);
-	try {
-		return await task();
-	} finally {
-		await release();
 	}
 }
 export async function withAudioLock<T>(
@@ -343,4 +351,18 @@ function containsMoreAudio(source: AudioGalleryItem, other: AudioGalleryItem) {
 	return source.models.some(
 		(model, index) => model.audio && !other.models[index]?.audio,
 	);
+}
+
+async function releaseAfterReload(id: string) {
+	const key = "lounge-audio:released:" + id;
+	try {
+		if (!sessionStorage.getItem(key)) {
+			return false;
+		}
+		await del(leaseKey(id), clips);
+		sessionStorage.removeItem(key);
+		return true;
+	} catch {
+		return false;
+	}
 }
