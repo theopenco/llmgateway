@@ -90,24 +90,9 @@ export default async function EscapePage({
 	]);
 
 	const escapeModels = models.filter(isGroupChatModel);
-	// Validate the saved pick before the catalogue is narrowed: a retired or
-	// filtered-out model would pass the client's checks against the narrowed
-	// list and leave the game pinned to a model every move rejects. Drop the
-	// pick only when the full catalogue positively excludes it (present but
-	// not a text chat model): a model missing from the catalogue may just be
-	// newer than a stale or empty fallback copy, and dropping it would make
-	// the client overwrite the preference cookie with the default.
-	const [preferenceTarget = ""] = (storedModelPreference ?? "").split(":");
-	const preferenceModelId = preferenceTarget.includes("/")
-		? preferenceTarget.split("/", 2)[1]
-		: preferenceTarget;
-	const excludedByFilter =
-		models.some((model) => model.id === preferenceModelId) &&
-		!escapeModels.some((model) => model.id === preferenceModelId);
 	const initialModelPreference =
 		storedModelPreference &&
-		!isRetiredModelPreference(storedModelPreference, models) &&
-		!excludedByFilter
+		!isRetiredModelPreference(storedModelPreference, models)
 			? storedModelPreference
 			: null;
 
