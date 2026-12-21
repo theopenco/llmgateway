@@ -1211,6 +1211,17 @@ for (const locks of ["available", "missing", "denied"]) {
 	test(
 		"audio comparisons keep both clips across tabs with Web Locks " + locks,
 		async ({ page, context }) => {
+			if (locks === "missing") {
+				await context.addInitScript(() => {
+					const put = Storage.prototype.setItem;
+					Storage.prototype.setItem = function (key, value) {
+						if (key.startsWith("lounge-audio:")) {
+							throw new DOMException("Full", "QuotaExceededError");
+						}
+						return put.call(this, key, value);
+					};
+				});
+			}
 			if (locks !== "available") {
 				await context.addInitScript(
 					(mode) =>
@@ -1471,4 +1482,68 @@ test("a lost image history acknowledgment retries one save, not generation", asy
 	expect(rows).toHaveLength(1);
 	expect(saves).toEqual([rows[0].id, rows[0].id]);
 	expect(calls).toBe(1);
+});
+
+test("an abandoned audio backup appears when ownership expires without another reload", async ({
+	page,
+	context,
+}) => {
+	await context.addInitScript(() =>
+		Object.defineProperty(navigator, "locks", { value: undefined }),
+	);
+	const producer = await context.newPage();
+	await producer.addInitScript(() =>
+		window.addEventListener(
+			"pagehide",
+			(event) => event.stopImmediatePropagation(),
+			true,
+		),
+	);
+	const url =
+		"/audio?orgId=" + org + "&model=gpt-4o-mini-tts,gpt-4o-mini-tts&compare=1";
+	const held = Promise.withResolvers<null>();
+	let calls = 0;
+	await producer.route("**/api/audio", async (route) => {
+		if (++calls === 2) {
+			await held.promise;
+			await route.abort();
+			return;
+		}
+		await route.fulfill({
+			json: {
+				audio: { mediaType: "audio/mpeg", base64: "YQ==" },
+				cost: 0.000123,
+			},
+		});
+	});
+	try {
+		await producer.goto(url);
+		const input = producer.getByRole("textbox", { name: "Speech text" });
+		await input.fill("Late afternoon");
+		await input.press("Enter");
+		await expect(
+			producer.getByText("Clip cost: $0.000123").first(),
+		).toBeVisible();
+	} finally {
+		await producer.close();
+		held.resolve(null);
+	}
+	await page.clock.install();
+	const history = page.waitForResponse(
+		(response) =>
+			response.url().includes("/playground/audio-history") &&
+			response.request().method() === "GET",
+	);
+	await page.goto(url);
+	await history;
+	const pending = page.getByRole("region", { name: "Unsaved audio" });
+	await expect(pending).toHaveCount(0);
+	await page.clock.fastForward(125000);
+	await expect(pending.locator("audio")).toHaveCount(1);
+	page.once("dialog", async (d) => {
+		await d.accept();
+	});
+	await pending.getByRole("button", { name: "Discard" }).click();
+	await expect(pending).toHaveCount(0);
+	expect(calls).toBe(2);
 });

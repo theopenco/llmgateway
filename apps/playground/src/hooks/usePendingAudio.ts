@@ -1,5 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { createStore, keys, set, get, promisifyRequest } from "idb-keyval";
+import {
+	createStore,
+	keys,
+	set,
+	get,
+	promisifyRequest,
+	del,
+	getMany,
+	setMany,
+} from "idb-keyval";
 import { useCallback, useMemo } from "react";
 import { toast } from "sonner";
 
@@ -14,6 +23,7 @@ interface PendingClip {
 	item: AudioGalleryItem;
 	stored: AudioBackup;
 	saving: boolean;
+	leaseUntil?: number;
 }
 
 export function usePendingAudio(
@@ -30,6 +40,15 @@ export function usePendingAudio(
 		enabled: !!ownerId,
 		networkMode: "always",
 		staleTime: Infinity,
+		refetchInterval: (query) => {
+			const next = query.state.data?.reduce(
+				(when, entry) => Math.min(when, entry.leaseUntil ?? Infinity),
+				Infinity,
+			);
+			return next && Number.isFinite(next)
+				? Math.max(500, next - Date.now())
+				: false;
+		},
 		retry: false,
 		queryFn: async (): Promise<PendingClip[]> => {
 			const all = await keys<[string, string]>(clips);
@@ -40,21 +59,40 @@ export function usePendingAudio(
 						withAudioLock(
 							key[1],
 							async () => {
-								const item = await get<AudioGalleryItem>(key, clips);
+								const [item, lease] = await getMany<AudioGalleryItem | number>(
+									[key, leaseKey(key[1])],
+									clips,
+								);
 								if (
 									!item ||
+									typeof item === "number" ||
 									item.organizationId !== organizationId ||
 									writing.has(item.id)
 								) {
 									return undefined;
 								}
-								return recoveredClip(item);
+								const clip = recoveredClip(item);
+								if (typeof lease === "number" && lease > Date.now()) {
+									clip.leaseUntil = lease;
+								}
+								return clip;
 							},
 							true,
 						),
 					),
 			);
-			return records.filter((clip): clip is PendingClip => !!clip);
+			const memory =
+				cache
+					.getQueryData<PendingClip[]>(key)
+					?.filter((entry) => entry.saving || entry.stored !== "complete") ??
+				[];
+			return [
+				...memory,
+				...records.filter(
+					(clip): clip is PendingClip =>
+						!!clip && !memory.some((entry) => entry.item.id === clip.item.id),
+				),
+			];
 		},
 	});
 	const update = useCallback(
@@ -79,6 +117,7 @@ export function usePendingAudio(
 					if (current && containsMoreAudio(current, item)) {
 						return current;
 					}
+					store.delete(leaseKey(id));
 					store.delete(key);
 					store.delete([legacyScope, id]);
 					await promisifyRequest(store.transaction);
@@ -99,7 +138,17 @@ export function usePendingAudio(
 				return "memory";
 			}
 			try {
-				await set([scope, item.id], item, clips);
+				if (leasedRuns.has(item.id)) {
+					await setMany(
+						[
+							[[scope, item.id], item],
+							[leaseKey(item.id), Date.now() + leaseTime],
+						],
+						clips,
+					);
+				} else {
+					await set([scope, item.id], item, clips);
+				}
 				return "complete";
 			} catch {
 				return previous === "memory" ? "memory" : "partial";
@@ -204,7 +253,7 @@ export function usePendingAudio(
 	const discard = async (entry: PendingClip) => {
 		if (
 			entry.saving ||
-			audioRunActive(entry.item.id) ||
+			entry.leaseUntil ||
 			!window.confirm("Discard this unsaved recording from this browser?")
 		) {
 			return;
@@ -215,37 +264,42 @@ export function usePendingAudio(
 			toast.error("Could not remove this browser copy.");
 		}
 	};
-	return { save, backup, discard, pending };
+	return {
+		save,
+		backup,
+		discard,
+		pending: pending.filter((entry) => !entry.leaseUntil),
+	};
 }
 
-function audioRunActive(id: string) {
-	try {
-		return Number(localStorage.getItem("lounge-audio:" + id)) > Date.now();
-	} catch {
-		return false;
-	}
+const leasedRuns = new Set<string>();
+const leaseTime = 120_000;
+function leaseKey(id: string) {
+	return ["producer", id];
 }
 async function runWithLease<T>(id: string, task: () => Promise<T>) {
-	const key = "lounge-audio:" + id;
-	const renew = () => {
-		try {
-			localStorage.setItem(key, String(Date.now() + 120_000));
-		} catch {}
-	};
-	renew();
-	const timer = window.setInterval(renew, 30_000);
-	const release = () => {
+	leasedRuns.add(id);
+	const key = leaseKey(id);
+	const timer = window.setInterval(() => {
+		void set(key, Date.now() + leaseTime, clips).catch(() =>
+			toast.warning(
+				"Browser storage is unavailable. Download your audio before reloading.",
+			),
+		);
+	}, 30_000);
+	const release = async () => {
 		window.clearInterval(timer);
 		window.removeEventListener("pagehide", release);
-		try {
-			localStorage.removeItem(key);
-		} catch {}
+		leasedRuns.delete(id);
+		await del(key, clips).catch(() =>
+			toast.warning("Browser recovery may take up to two minutes."),
+		);
 	};
 	window.addEventListener("pagehide", release);
 	try {
 		return await task();
 	} finally {
-		release();
+		await release();
 	}
 }
 export async function withAudioLock<T>(
@@ -253,9 +307,6 @@ export async function withAudioLock<T>(
 	task: () => Promise<T>,
 	ifAvailable = false,
 ) {
-	if (audioRunActive(id)) {
-		return;
-	}
 	let acquired = false;
 	try {
 		if (navigator.locks) {
