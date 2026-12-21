@@ -90,6 +90,57 @@ describe("playground image history binary routes", () => {
 			expect(await db.query.playgroundImageHistory.findMany()).toHaveLength(1);
 		},
 	);
+	test("replaying an owned image write cannot award twice, overwrite a different image, or undo deletion", async () => {
+		const id = crypto.randomUUID();
+		const url = "/playground/image-history/" + id;
+		const headers = { Cookie: authCookie, "Content-Type": "application/json" };
+		const send = (key = id, base64 = "YQ==") =>
+			app.request("/playground/image-history/owned", {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					id: key,
+					ownerId: "test-user-id",
+					prompt: "First",
+					models: [
+						{
+							modelId: "image",
+							modelName: "Image",
+							imageSize: "1K",
+							images: [{ mediaType: "image/png", base64 }],
+						},
+					],
+				}),
+			});
+		const points = async () =>
+			(await db.query.loungePointEvent.findMany()).length;
+		const initial = await points();
+		const replies = await Promise.all([send(), send()]);
+		for (const reply of replies) {
+			expect(reply.status).toBe(201);
+			expect((await reply.json()).item.id).toBe(id);
+		}
+		expect(await points()).toBe(initial + 1);
+		expect((await send(id, "Yg==")).status).toBe(409);
+		const rename = () =>
+			app.request(url, {
+				method: "PATCH",
+				headers,
+				body: JSON.stringify({ prompt: "My name" }),
+			});
+		expect((await rename()).status).toBe(200);
+		expect((await (await send()).json()).item.prompt).toBe("My name");
+		expect((await app.request(url, { method: "DELETE", headers })).status).toBe(
+			200,
+		);
+		expect((await send()).status).toBe(410);
+		expect((await app.request(url, { headers })).status).toBe(404);
+		expect((await rename()).status).toBe(404);
+		const list = await app.request("/playground/image-history", { headers });
+		expect((await list.json()).items).toHaveLength(1);
+		expect((await send(crypto.randomUUID())).status).toBe(201);
+		expect(await points()).toBe(initial + 2);
+	});
 	test("lists counts without image payloads", async () => {
 		const res = await app.request("/playground/image-history", {
 			headers: { Cookie: authCookie },

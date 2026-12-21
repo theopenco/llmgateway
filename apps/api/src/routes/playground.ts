@@ -424,7 +424,13 @@ playground.openapi(listImageHistory, async (c) => {
 			)`,
 		})
 		.from(tables.playgroundImageHistory)
-		.where(and(eq(tables.playgroundImageHistory.userId, user.id), orgFilter))
+		.where(
+			and(
+				eq(tables.playgroundImageHistory.userId, user.id),
+				orgFilter,
+				sql`${tables.playgroundImageHistory.prompt} <> ''`,
+			),
+		)
 		.orderBy(desc(tables.playgroundImageHistory.createdAt));
 
 	return c.json({
@@ -477,7 +483,7 @@ playground.openapi(getImageHistoryItem, async (c) => {
 		where: { id: { eq: id }, userId: { eq: user.id } },
 	});
 
-	if (!row) {
+	if (!row || !row.prompt) {
 		throw new HTTPException(404, { message: "Not found" });
 	}
 
@@ -657,6 +663,7 @@ playground.get("/image-history/:id/input-images/:index", async (c) => {
 // ── POST /image-history ──────────────────────────────────────────────────────
 
 const imageHistoryBody = z.object({
+	id: z.string().uuid().optional(),
 	ownerId: z.string().min(1).optional(),
 	prompt: z.string().min(1),
 	organizationId: z.string().trim().min(1).optional(),
@@ -705,22 +712,45 @@ for (const path of ["/image-history", "/image-history/owned"] as const) {
 		}
 		await assertHistoryOrganization(user.id, body.organizationId);
 
-		const [row] = await db
-			.insert(tables.playgroundImageHistory)
+		const table = tables.playgroundImageHistory;
+		const [created] = await db
+			.insert(table)
 			.values({
+				id: body.id,
 				userId: user.id,
 				organizationId: body.organizationId ?? null,
 				prompt: body.prompt,
 				inputImages: body.inputImages ?? null,
 				models: body.models,
 			})
+			.onConflictDoNothing({ target: table.id })
 			.returning({
-				id: tables.playgroundImageHistory.id,
-				prompt: tables.playgroundImageHistory.prompt,
-				createdAt: tables.playgroundImageHistory.createdAt,
+				id: table.id,
+				prompt: table.prompt,
+				createdAt: table.createdAt,
 			});
-
-		if (body.models.some((m) => !m.error)) {
+		const previous =
+			!created && body.id
+				? await db.query.playgroundImageHistory.findFirst({
+						where: { id: body.id, userId: user.id },
+					})
+				: undefined;
+		const row = created ?? previous;
+		if (row?.prompt === "") {
+			throw new HTTPException(410, { message: "This image was deleted." });
+		}
+		if (
+			!row ||
+			(previous &&
+				(previous.organizationId !== (body.organizationId ?? null) ||
+					!isDeepStrictEqual(previous.inputImages, body.inputImages ?? null) ||
+					!isDeepStrictEqual(previous.models, body.models)))
+		) {
+			throw new HTTPException(409, {
+				message: "That image ID is already in use.",
+			});
+		}
+		if (created && body.models.some((m) => m.images.length > 0)) {
 			await awardLoungePoints(user.id, "image_generation");
 		}
 
@@ -772,15 +802,24 @@ playground.openapi(deleteImageHistory, async (c) => {
 
 	const { id } = c.req.valid("param");
 
-	const [deleted] = await db
-		.delete(tables.playgroundImageHistory)
-		.where(
-			and(
-				eq(tables.playgroundImageHistory.id, id),
-				eq(tables.playgroundImageHistory.userId, user.id),
-			),
-		)
-		.returning({ id: tables.playgroundImageHistory.id });
+	const table = tables.playgroundImageHistory;
+	const owned = and(
+		eq(table.id, id),
+		eq(table.userId, user.id),
+		sql`${table.prompt} <> ''`,
+	);
+	const [deleted] = z.uuid().safeParse(id).success
+		? await db
+				.update(table)
+				.set({
+					prompt: "",
+					inputImages: null,
+					models: [],
+					organizationId: null,
+				})
+				.where(owned)
+				.returning({ id: table.id })
+		: await db.delete(table).where(owned).returning({ id: table.id });
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Not found" });
@@ -838,6 +877,7 @@ playground.openapi(renameImageHistory, async (c) => {
 			and(
 				eq(tables.playgroundImageHistory.id, id),
 				eq(tables.playgroundImageHistory.userId, user.id),
+				sql`${tables.playgroundImageHistory.prompt} <> ''`,
 			),
 		)
 		.returning({

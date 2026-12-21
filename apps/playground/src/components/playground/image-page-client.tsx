@@ -730,6 +730,7 @@ export default function ImagePageClient({
 			try {
 				const { item: saved } = await saveImageHistory({
 					body: {
+						id: crypto.randomUUID(),
 						ownerId: user.id,
 						prompt: item.prompt,
 						organizationId: item.organizationId,
