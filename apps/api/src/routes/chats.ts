@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import {
 	preserveAnsweredToolCalls,
 	copyToolHistory,
+	toolHistoryMetadata,
 } from "@/lib/connectors/tool-approval.js";
 import { hasActiveApiKey } from "@/lib/hasActiveApiKey.js";
 import { userHasOrganizationAccess } from "@/utils/authorization.js";
@@ -825,7 +826,7 @@ chats.openapi(getChat, async (c) => {
 				reasoning: message.reasoning,
 				tools: message.tools ?? null,
 				sources: message.sources ?? null,
-				metadata: message.metadata ?? null,
+				metadata: toolHistoryMetadata(message.metadata),
 				sequence: message.sequence,
 				createdAt: message.createdAt.toISOString(),
 			})),
@@ -1874,6 +1875,7 @@ chats.openapi(addMessage, async (c) => {
 							id: tables.message.id,
 							sequence: tables.message.sequence,
 							tools: tables.message.tools,
+							metadata: tables.message.metadata,
 						})
 						.from(tables.message)
 						.where(
@@ -1910,6 +1912,15 @@ chats.openapi(addMessage, async (c) => {
 				}
 			}
 			if (existing) {
+				if (
+					existing.metadata?.toolClaims &&
+					toolHistoryMetadata(existing.metadata)?.toolContinuation === false
+				) {
+					throw new HTTPException(409, {
+						message:
+							"A connector is still finishing this reply. Reopen the chat to continue.",
+					});
+				}
 				const [saved] = await tx
 					.update(tables.message)
 					.set({
@@ -1920,7 +1931,10 @@ chats.openapi(addMessage, async (c) => {
 						reasoning: body.reasoning,
 						tools: preserveAnsweredToolCalls(existing.tools, body.tools),
 						sources: body.sources,
-						metadata: body.metadata,
+						metadata:
+							body.metadata && existing.metadata?.movedToolHistory === true
+								? { ...body.metadata, movedToolHistory: true }
+								: body.metadata,
 					})
 					.where(eq(tables.message.id, existing.id))
 					.returning();
@@ -2056,6 +2070,7 @@ chats.openapi(updateMessage, async (c) => {
 					role: tables.message.role,
 					sequence: tables.message.sequence,
 					chat: tables.chat,
+					metadata: tables.message.metadata,
 				})
 				.from(tables.message)
 				.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
@@ -2080,42 +2095,48 @@ chats.openapi(updateMessage, async (c) => {
 				});
 			}
 
+			if (!("revision" in input) && message.metadata?.revisedPrompt === true) {
+				throw new HTTPException(409, {
+					message:
+						"This prompt was revised. Update Lounge before editing it again.",
+				});
+			}
+
 			const later = and(
 				eq(tables.message.chatId, id),
 				gt(tables.message.sequence, message.sequence),
 			);
 			let previousChatId: string | undefined;
-			if ("revision" in input) {
-				const [reply] = await tx
-					.select({ id: tables.message.id })
-					.from(tables.message)
-					.where(later)
-					.limit(1);
-				if (reply) {
-					await enforceActiveChatLimit(user.id, tx);
-					previousChatId = (
-						await copyConversation(tx, message.chat, user.id, message.sequence)
-					).id;
-					await tx
-						.update(tables.message)
-						.set({ chatId: previousChatId })
-						.where(later);
-				}
-			} else {
-				await tx.delete(tables.message).where(later);
+			const [reply] = await tx
+				.select({ id: tables.message.id })
+				.from(tables.message)
+				.where(later)
+				.limit(1);
+			if (reply) {
+				await enforceActiveChatLimit(user.id, tx);
+				previousChatId = (
+					await copyConversation(tx, message.chat, user.id, message.sequence)
+				).id;
+				await tx
+					.update(tables.message)
+					.set({
+						chatId: previousChatId,
+						metadata: sql`CASE WHEN ${tables.message.tools} IS NOT NULL THEN coalesce(${tables.message.metadata}, '{}'::jsonb) || '{"movedToolHistory":true}'::jsonb ELSE ${tables.message.metadata} END`,
+					})
+					.where(later);
 			}
 
 			const [updated] = await tx
 				.update(tables.message)
 				.set({
-					...("revision" in input ? { id: crypto.randomUUID() } : {}),
+					id: crypto.randomUUID(),
 					content: body.content ?? null,
 					images: body.images ?? null,
 					audios: body.audios ?? null,
 					reasoning: null,
 					tools: null,
 					sources: null,
-					metadata: "revision" in input ? { revisedPrompt: true } : undefined,
+					metadata: "revision" in input ? { revisedPrompt: true } : null,
 					updatedAt: new Date(),
 				})
 				.where(eq(tables.message.id, messageId))

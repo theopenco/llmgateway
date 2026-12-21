@@ -273,6 +273,7 @@ export function Chat({
 					return;
 				}
 				let currentId = id;
+				let replyToId = user?.id;
 				if (!temporary) {
 					if (!currentId) {
 						const result = await client.POST("/chats", {
@@ -299,7 +300,7 @@ export function Chat({
 						});
 					}
 					if (action.kind === "send") {
-						await client.POST("/chats/{id}/messages", {
+						const saved = await client.POST("/chats/{id}/messages", {
 							params: { path: { id: currentId } },
 							body: {
 								role: "user",
@@ -307,15 +308,27 @@ export function Chat({
 								...storedAttachments(files),
 							},
 						});
+						replyToId = saved.data?.message.id;
 					} else if (action.kind === "edit" && user) {
-						await client.PATCH("/chats/{id}/messages/{messageId}", {
-							params: { path: { id: currentId, messageId: user.id } },
-							body: {
-								content,
-								images: user.images ?? undefined,
-								audios: user.audios ?? undefined,
+						const edited = await client.PATCH(
+							"/chats/{id}/messages/{messageId}",
+							{
+								params: { path: { id: currentId, messageId: user.id } },
+								body: {
+									revision: {
+										content,
+										images: user.images ?? undefined,
+										audios: user.audios ?? undefined,
+									},
+								},
 							},
-						});
+						);
+						if (!edited.data?.message.id) {
+							throw new Error(
+								"The edit was not saved. Reload the conversation and try again.",
+							);
+						}
+						replyToId = edited.data.message.id;
 					}
 				} else {
 					setTemporaryMessages([
@@ -376,7 +389,7 @@ export function Chat({
 									.slice(userIndex + 1)
 									.find((message) => message.role === "assistant")
 							: undefined;
-					await saveReply(currentId, reply, lastAssistant?.id);
+					await saveReply(currentId, reply, lastAssistant?.id, replyToId);
 					if (lastAssistant) {
 						setToolMessages((current) => ({
 							...current,
@@ -426,6 +439,7 @@ export function Chat({
 					try {
 						await answerToolCall({
 							messageId: temporary ? undefined : message.id,
+							chatId: temporary ? undefined : (id ?? undefined),
 							parts: message.toolParts ?? readToolParts(message.tools),
 							toolCallId: action.toolCallId,
 							approved: action.approved === true,
@@ -547,7 +561,7 @@ export function Chat({
 								],
 					);
 				} else if (id) {
-					await saveReply(id, reply, initial ? last.id : undefined);
+					await saveReply(id, reply, initial ? last.id : undefined, user.id);
 					if (initial) {
 						setToolMessages((current) => ({
 							...current,

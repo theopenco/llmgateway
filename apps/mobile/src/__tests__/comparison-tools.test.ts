@@ -151,6 +151,7 @@ test("persists a decline through the claim endpoint before continuing", async ()
 		expect.objectContaining({
 			headers: expect.objectContaining({
 				"x-tool-message-id": "assistant",
+				"x-tool-chat-id": "root",
 				"x-tool-call-id": "search",
 				"x-tool-approved": "false",
 			}),

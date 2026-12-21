@@ -776,21 +776,13 @@ export default function DecisionsPageClient({
 			? Number(chatPlanStatus.chatPlanCreditsRemaining)
 			: 0;
 	const billingOrganization = useLiveOrganization(selectedOrganization);
-	const isLowCredits = billingOrganization
-		? isChatPlanContext
-			? !!chatPlanStatus &&
-				Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining < 1
-			: Number(billingOrganization.credits) < 1
-		: false;
-	// In the Chat plan context an out-of-credits state upsells the plans inline
-	// instead of a top-up banner.
-	const showPlanUpsell = isChatPlanContext && isLowCredits;
-	// With nothing left the plans replace the results, so a run would fail out
-	// of sight. A low balance can still pay.
+	const isLowCredits =
+		!!billingOrganization && Number(billingOrganization.credits) < 1;
 	const planExhausted =
 		isChatPlanContext &&
 		!!chatPlanStatus &&
 		Number(chatPlanStatus.regularCredits) + chatPlanCreditsRemaining <= 0;
+	const showPlanUpsell = planExhausted && displayItems.length === 0;
 	const explainPlanRequired = () => {
 		toast.error(chatPlanCreditErrorMessage(chatPlanSubscribed, "decisions"));
 	};

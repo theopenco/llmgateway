@@ -8,6 +8,7 @@ export interface LoungeLeaderboardEntry {
 	points: number;
 	level: number;
 	levelTitle: string;
+	leaderboardKey?: string;
 }
 
 export async function fetchLoungeLeaderboard(

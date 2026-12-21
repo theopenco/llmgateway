@@ -250,7 +250,10 @@ test("declining saves the decision and continues without calling the connected a
 	expect(client.POST).toHaveBeenCalledWith(
 		"/connectors/{connectorId}/tools/{toolName}",
 		expect.objectContaining({
-			headers: expect.objectContaining({ "x-tool-approved": "false" }),
+			headers: expect.objectContaining({
+				"x-tool-approved": "false",
+				"x-tool-chat-id": "chat",
+			}),
 		}),
 	);
 	expect(generate).toHaveBeenCalledWith(
@@ -487,6 +490,13 @@ test("retries the last answer with its original attachments and replaces the sav
 });
 
 test("preserves attachments when editing and excludes later replies from regeneration", async () => {
+	const patch = client.PATCH as jest.Mock<Promise<unknown>, [string]>;
+	patch.mockImplementation(async (path) => ({
+		data: path.endsWith("/{messageId}")
+			? { message: { id: "revised" }, previousChatId: "copy" }
+			: undefined,
+		response: new Response(),
+	}));
 	await showChat("chat");
 	const user = userEvent.setup();
 	await user.press(screen.getByRole("button", { name: "Edit message" }));
@@ -494,14 +504,25 @@ test("preserves attachments when editing and excludes later replies from regener
 	await user.type(screen.getByLabelText("Edited message"), "Revised question");
 	await user.press(screen.getByRole("button", { name: "Save and regenerate" }));
 	await waitFor(() => expect(client.POST).toHaveBeenCalledTimes(1));
+	expect(client.POST).toHaveBeenCalledWith(
+		"/chats/{id}/messages",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				role: "assistant",
+				replyToId: "revised",
+			}),
+		}),
+	);
 	expect(client.PATCH).toHaveBeenCalledWith(
 		"/chats/{id}/messages/{messageId}",
 		{
 			params: { path: { id: "chat", messageId: "user" } },
 			body: {
-				content: "Revised question",
-				images: savedImages,
-				audios: undefined,
+				revision: {
+					content: "Revised question",
+					images: savedImages,
+					audios: undefined,
+				},
 			},
 		},
 	);

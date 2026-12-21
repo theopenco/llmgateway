@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { and, db, eq, tables } from "@llmgateway/db";
+import { and, db, eq, tables, isNull } from "@llmgateway/db";
 
 const partsSchema = z.array(z.record(z.string(), z.unknown()));
 const approvalPartSchema = z
@@ -31,7 +31,28 @@ function readParts(value: string) {
 	}
 }
 
+const claimSchema = z.array(
+	z.object({ id: z.string(), expiresAt: z.number() }),
+);
+const CLAIM_WINDOW_MS = 5 * 60_000;
+
+function pendingClaims(metadata: Record<string, unknown> | null) {
+	const claims = claimSchema.safeParse(metadata?.toolClaims);
+	return claims.success
+		? claims.data.filter(({ expiresAt }) => expiresAt > Date.now())
+		: [];
+}
+
+export function toolHistoryMetadata(metadata: Record<string, unknown> | null) {
+	if (!metadata?.toolClaims) {
+		return metadata;
+	}
+	const { toolClaims: _claims, ...rest } = metadata;
+	return { ...rest, toolContinuation: pendingClaims(metadata).length === 0 };
+}
+
 export async function executePersistedToolApproval({
+	chatId,
 	userId,
 	messageId,
 	toolCallId,
@@ -43,6 +64,7 @@ export async function executePersistedToolApproval({
 	execute,
 }: {
 	userId: string;
+	chatId?: string;
 	messageId: string;
 	toolCallId: string;
 	connectorId: string;
@@ -71,6 +93,15 @@ export async function executePersistedToolApproval({
 	const parts = message?.tools ? readParts(message.tools) : undefined;
 	if (!message?.tools || !parts) {
 		throw new HTTPException(404, { message: "Tool request not found" });
+	}
+	if (
+		(chatId !== undefined || message.metadata?.movedToolHistory === true) &&
+		chatId !== message.chatId
+	) {
+		throw new HTTPException(409, {
+			message:
+				"This request belongs to a different version. Reopen that conversation to review the action.",
+		});
 	}
 	const parsedPart = approvalPartSchema.safeParse(
 		parts.find((candidate) => candidate.toolCallId === toolCallId),
@@ -110,12 +141,22 @@ export async function executePersistedToolApproval({
 		.update(tables.message)
 		.set({
 			tools: claimed,
-			metadata: { ...message.metadata, toolContinuation: true },
+			metadata: {
+				...message.metadata,
+				toolContinuation: false,
+				toolClaims: [
+					...pendingClaims(message.metadata),
+					{ id: toolCallId, expiresAt: Date.now() + CLAIM_WINDOW_MS },
+				],
+			},
 		})
 		.where(
 			and(
 				eq(tables.message.id, messageId),
 				eq(tables.message.tools, message.tools),
+				message.metadata === null
+					? isNull(tables.message.metadata)
+					: eq(tables.message.metadata, message.metadata),
 				eq(tables.message.chatId, message.chatId),
 			),
 		)
@@ -123,15 +164,16 @@ export async function executePersistedToolApproval({
 	if (!updated) {
 		throw new HTTPException(409, {
 			message:
-				"This tool request has already been answered. Reload the conversation.",
+				"The saved tool request changed. Reload the conversation to check its status.",
 		});
 	}
 	let output: unknown = null;
+	let failure: HTTPException | undefined;
 	if (approved) {
 		try {
 			output = await execute();
 		} catch (cause) {
-			throw new HTTPException(502, { message: uncertainOutcome, cause });
+			failure = new HTTPException(502, { message: uncertainOutcome, cause });
 		}
 	}
 	const saved = await db.transaction(async (tx) => {
@@ -147,7 +189,7 @@ export async function executePersistedToolApproval({
 			});
 		}
 		const completed = currentParts.map((candidate) => {
-			if (candidate.toolCallId !== toolCallId) {
+			if (failure || candidate.toolCallId !== toolCallId) {
 				return candidate;
 			}
 			const next: Record<string, unknown> = {
@@ -159,16 +201,35 @@ export async function executePersistedToolApproval({
 			return next;
 		});
 		const tools = JSON.stringify(completed);
+		const toolClaims = pendingClaims(current.metadata).filter(
+			({ id }) => id !== toolCallId,
+		);
 		await tx
 			.update(tables.message)
-			.set({ tools, metadata: { ...current.metadata, toolContinuation: true } })
+			.set({
+				tools,
+				metadata: {
+					...current.metadata,
+					toolClaims: toolClaims.length ? toolClaims : undefined,
+					toolContinuation: toolClaims.length === 0,
+				},
+			})
 			.where(eq(tables.message.id, messageId));
-		return { chatId: current.chatId, tools };
+		return { chatId: current.chatId, tools, pending: toolClaims.length > 0 };
 	});
+	if (failure) {
+		throw failure;
+	}
 	if (saved.chatId !== message.chatId) {
 		throw new HTTPException(409, {
 			message:
 				"This chat changed. The tool result was saved to the previous version. Open it from chat history to continue.",
+		});
+	}
+	if (saved.pending) {
+		throw new HTTPException(409, {
+			message:
+				"This result was saved. Another connector is still running. Reload the chat before continuing.",
 		});
 	}
 	return { result: JSON.stringify(output), tools: saved.tools };
