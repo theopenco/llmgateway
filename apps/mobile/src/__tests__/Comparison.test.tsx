@@ -478,9 +478,17 @@ test("a disappearing model and a failed refresh cannot strand or erase another d
 		await screen.rerender(comparison());
 		await user.press(screen.getByRole("button", { name: "Model 2" }));
 		await user.press(discard());
+		await screen.findByText("Offline");
 		expect(
-			screen.getByRole("button", { name: "Exit comparison" }),
-		).toBeEnabled();
+			screen.queryByRole("button", { name: "Send to all models" }),
+		).not.toBeOnTheScreen();
+		(api.useQuery as jest.Mock).mockReturnValue(screenData);
+		await screen.rerender(comparison());
+		await waitFor(() =>
+			expect(
+				screen.getByRole("button", { name: "Exit comparison" }),
+			).toBeEnabled(),
+		);
 		expect(completeComparisonPanel).toHaveBeenCalledTimes(2);
 	} finally {
 		confirm.mockRestore();

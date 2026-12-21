@@ -31,7 +31,7 @@ export function Conversation(props: {
 		) {
 			return <Loading />;
 		}
-		if (snapshot.error && !snapshot.data) {
+		if (snapshot.error && !hasDraft) {
 			return (
 				<Screen>
 					<ErrorNotice error={snapshot.error} />
