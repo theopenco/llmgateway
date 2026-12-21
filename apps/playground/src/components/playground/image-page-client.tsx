@@ -24,7 +24,7 @@ import {
 	useSaveImageHistory,
 } from "@/hooks/usePlaygroundHistory";
 import {
-	useStudioModelUrl,
+	useStudioSelection,
 	replaceStudioItem,
 } from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
@@ -140,17 +140,26 @@ export default function ImagePageClient({
 	const [availableModels] = useState<ComboboxModel[]>(mapped);
 
 	// State — initialize from URL params, then cookie, then default
-	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
-		resolveStudioModels(
-			[
-				searchParams.get("model"),
-				getModelPreferenceCookie(IMAGE_MODEL_COOKIE) ?? initialModelPreference,
-			],
-			imageGenModels,
-		),
-	);
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
+	const {
+		selectedModels,
+		comparisonMode,
+		handleModelChange,
+		handleAddModel,
+		handleRemoveModel,
+		handleComparisonModeChange,
+		restoreModels,
+		resetComparison,
+	} = useStudioSelection(
+		() =>
+			resolveStudioModels(
+				[
+					searchParams.get("model"),
+					getModelPreferenceCookie(IMAGE_MODEL_COOKIE) ??
+						initialModelPreference,
+				],
+				imageGenModels,
+			),
+		imageGenModels,
 	);
 	const [prompt, setPrompt] = useState("");
 	const [activeItems, setActiveItems] = useState<GalleryItem[]>([]);
@@ -249,6 +258,18 @@ export default function ImagePageClient({
 		);
 	}, [selectedModelDefs]);
 
+	const maxInputImages = useMemo(
+		() =>
+			!isEditModel
+				? 0
+				: Math.min(
+						...selectedModels.map(
+							(model) =>
+								getModelImageConfig(model.split(":")[0]).maxInputImages,
+						),
+					),
+		[isEditModel, selectedModels],
+	);
 	// Detect if any selected model requires image input
 	const requiresImageInput = useMemo(() => {
 		return selectedModelDefs.some((m) => m.imageInputRequired === true);
@@ -459,8 +480,6 @@ export default function ImagePageClient({
 		void ensureKey();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
-	useStudioModelUrl(selectedModels, comparisonMode);
-
 	useEffect(() => {
 		if (selectedModels.length > 0) {
 			setModelPreferenceCookie(IMAGE_MODEL_COOKIE, selectedModels.join(","));
@@ -484,13 +503,12 @@ export default function ImagePageClient({
 	}, [imageIdFromUrl]);
 
 	const restoreSelection = useCallback(
-		(item: GalleryItem) => {
-			const selection = resolveStudioModels(
+		(item: GalleryItem, open = false) => {
+			const restored = resolveStudioModels(
 				[item.models.map((m) => m.modelId).join(",")],
 				imageGenModels,
 			);
-			setComparisonMode(selection.length > 1);
-			setSelectedModels(selection);
+			const selection = restoreModels(restored, open ? item.id : undefined);
 			const primary = item.models.find((m) => m.modelId === selection[0]);
 			if (!primary?.imageSize) {
 				return;
@@ -506,7 +524,7 @@ export default function ImagePageClient({
 				}
 			}
 		},
-		[imageGenModels],
+		[imageGenModels, restoreModels],
 	);
 	const restoredItemsRef = useRef<Set<string>>(new Set());
 
@@ -617,6 +635,10 @@ export default function ImagePageClient({
 				return;
 			}
 
+			if (inputImages.length > maxInputImages) {
+				toast.error("Remove extra reference images before generating.");
+				return;
+			}
 			if (requiresImageInput && inputImages.length === 0) {
 				toast.error(
 					"This model requires an image input. Please add an image before generating.",
@@ -847,6 +869,7 @@ export default function ImagePageClient({
 			imageServiceTier,
 			modelSupportsFlex,
 			inputImages,
+			maxInputImages,
 			posthog,
 			requiresImageInput,
 			selectedOrganization?.id,
@@ -855,41 +878,6 @@ export default function ImagePageClient({
 			isChatPlanContext,
 			chatPlanSubscribed,
 		],
-	);
-
-	const handleModelChange = useCallback((index: number, model: string) => {
-		setSelectedModels((prev) => {
-			const updated = [...prev];
-			updated[index] = model;
-			return updated;
-		});
-	}, []);
-
-	const handleAddModel = useCallback(() => {
-		if (selectedModels.length >= 3) {
-			return;
-		}
-		const first = imageGenModels[0];
-		setSelectedModels((prev) => [...prev, first?.id ?? ""]);
-	}, [selectedModels.length, imageGenModels]);
-
-	const handleRemoveModel = useCallback((index: number) => {
-		setSelectedModels((prev) => prev.filter((_, i) => i !== index));
-	}, []);
-
-	const handleComparisonModeChange = useCallback(
-		(enabled: boolean) => {
-			setComparisonMode(enabled);
-			if (enabled && selectedModels.length < 2) {
-				const second = imageGenModels[1] ?? imageGenModels[0];
-				if (second) {
-					setSelectedModels((prev) => [...prev, second.id]);
-				}
-			} else if (!enabled) {
-				setSelectedModels((prev) => prev.slice(0, 1));
-			}
-		},
-		[selectedModels.length, imageGenModels],
 	);
 
 	const handleSuggestionClick = useCallback(
@@ -907,14 +895,10 @@ export default function ImagePageClient({
 		setPrompt("");
 		setInputImages([]);
 		setIsGenerating(false);
-		setComparisonMode(false);
+		resetComparison();
 		pendingRef.current = 0;
 		generationIdRef.current++;
-		const params = new URLSearchParams(window.location.search);
-		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router]);
+	}, [resetComparison]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
@@ -926,18 +910,10 @@ export default function ImagePageClient({
 			const item = galleryItems.find((i) => i.id === itemId);
 			if (item) {
 				restoredItemsRef.current.add(itemId);
-				restoreSelection(item);
+				restoreSelection(item, true);
 			}
-			const params = new URLSearchParams(window.location.search);
-			params.set("id", itemId);
-			if (item && item.models.length > 1) {
-				params.set("compare", "1");
-			} else {
-				params.delete("compare");
-			}
-			router.push(`${pathname}?${params.toString()}`, { scroll: false });
 		},
-		[activeItems, galleryItems, pathname, router, restoreSelection],
+		[activeItems, galleryItems, restoreSelection],
 	);
 
 	const handleUseAsReference = useCallback(
@@ -1086,6 +1062,7 @@ export default function ImagePageClient({
 						isGenerating={isGenerating}
 						onGenerate={planExhausted ? explainPlanRequired : generateImages}
 						isEditModel={isEditModel}
+						maxInputImages={maxInputImages}
 						requiresImageInput={requiresImageInput}
 						inputImages={inputImages}
 						setInputImages={setInputImages}

@@ -89,8 +89,36 @@ export function useSaveAudioHistory() {
 	const api = useApi();
 	const refreshCredits = useRefreshCredits();
 	return api.useMutation("post", "/playground/audio-history", {
+		networkMode: "always",
+		retry: (count, error: unknown) =>
+			count === 0 &&
+			(!(error instanceof Error && "status" in error) ||
+				Number(error.status) >= 500 ||
+				Number(error.status) === 429),
+		retryDelay: 1000,
 		onSettled: refreshCredits,
-		onSuccess: () => {
+		onSuccess: ({ item }, { body }) => {
+			const key = api.queryOptions("get", "/playground/audio-history", {
+				params: {
+					query: body.organizationId
+						? { organizationId: body.organizationId }
+						: {},
+				},
+			}).queryKey;
+			const owner = queryClient.getQueryData<{ user: { id: string } }>(
+				api.queryOptions("get", "/user/me", {}).queryKey,
+			)?.user?.id;
+			if (owner && owner === body.ownerId) {
+				queryClient.setQueryData<{ items: (typeof item)[] }>(
+					key,
+					(previous) => ({
+						items: [
+							item,
+							...(previous?.items ?? []).filter((row) => row.id !== item.id),
+						],
+					}),
+				);
+			}
 			void queryClient.invalidateQueries({
 				queryKey: api.queryOptions("get", "/playground/audio-history").queryKey,
 			});

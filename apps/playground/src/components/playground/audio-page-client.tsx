@@ -15,12 +15,10 @@ import { Button } from "@/components/ui/button";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { useChatPlanStatus } from "@/hooks/useChatPlanStatus";
 import { useLiveOrganization } from "@/hooks/useOrganization";
+import { usePendingAudio } from "@/hooks/usePendingAudio";
+import { useAudioHistory } from "@/hooks/usePlaygroundHistory";
 import {
-	useAudioHistory,
-	useSaveAudioHistory,
-} from "@/hooks/usePlaygroundHistory";
-import {
-	useStudioModelUrl,
+	useStudioSelection,
 	replaceStudioItem,
 } from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
@@ -108,20 +106,35 @@ export default function AudioPageClient({
 		[audioGenModels, providers],
 	);
 
-	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
-		initialAudioModels(
-			[
-				searchParams.get("model"),
-				getModelPreferenceCookie(AUDIO_MODEL_COOKIE) ?? initialModelPreference,
-			],
-			availableModels,
-		),
-	);
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
+	const {
+		selectedModels,
+		comparisonMode,
+		handleModelChange,
+		handleAddModel,
+		handleRemoveModel,
+		handleComparisonModeChange,
+		restoreModels,
+		resetComparison,
+	} = useStudioSelection(
+		() =>
+			initialAudioModels(
+				[
+					searchParams.get("model"),
+					getModelPreferenceCookie(AUDIO_MODEL_COOKIE) ??
+						initialModelPreference,
+				],
+				availableModels,
+			),
+		audioGenModels,
 	);
 	const [prompt, setPrompt] = useState("");
-	const [activeItems, setActiveItems] = useState<AudioGalleryItem[]>([]);
+	const [runs, setActiveItems] = useState<
+		(AudioGalleryItem & { ownerId: string })[]
+	>([]);
+	const activeItems = useMemo(
+		() => runs.filter((item) => item.ownerId === user?.id),
+		[runs, user?.id],
+	);
 	const audioIdFromUrl = searchParams.get("id");
 	const [selectedItemId, setSelectedItemId] = useState<string | null>(
 		audioIdFromUrl,
@@ -172,9 +185,20 @@ export default function AudioPageClient({
 		isAuthenticated,
 		selectedOrganization?.id,
 	);
-	const { mutate: saveAudioHistory } = useSaveAudioHistory();
-	const savedItemIdsRef = useRef<Set<string>>(new Set());
-	const pendingSaveRef = useRef<{ localId: string; dbId: string } | null>(null);
+	const {
+		save: saveAudio,
+		discard,
+		pending,
+	} = usePendingAudio(user?.id, selectedOrganization?.id);
+
+	const focusedClip = useRef<string | null>(null);
+	const lastRestoredId = useRef<string | null>(null);
+	useEffect(
+		() => () => {
+			focusedClip.current = null;
+		},
+		[user?.id],
+	);
 
 	const galleryItems = useMemo<AudioGalleryItem[]>(() => {
 		const historical: AudioGalleryItem[] = (historyData?.items ?? []).map(
@@ -186,7 +210,12 @@ export default function AudioPageClient({
 				models: item.models.map((m) => ({ ...m, isLoading: false })),
 			}),
 		);
-		return [...activeItems, ...historical];
+		return [
+			...activeItems,
+			...historical.filter(
+				(item) => !activeItems.some((active) => active.id === item.id),
+			),
+		];
 	}, [activeItems, historyData]);
 
 	const displayItems = useMemo<AudioGalleryItem[]>(() => {
@@ -200,77 +229,28 @@ export default function AudioPageClient({
 		return [];
 	}, [activeItems, selectedItemId, galleryItems]);
 
-	// Auto-save completed active items to DB then remove from local state
-	useEffect(() => {
-		const done = activeItems.filter(
-			(item) =>
-				item.models.length > 0 &&
-				item.models.every((m) => !m.isLoading) &&
-				!savedItemIdsRef.current.has(item.id),
-		);
-		if (done.length === 0) {
-			return;
-		}
-		for (const item of done) {
-			savedItemIdsRef.current.add(item.id);
-			if (item.models.some((m) => m.audio !== null)) {
-				saveAudioHistory(
-					{
-						body: {
-							prompt: item.prompt,
-							organizationId: item.organizationId,
-							voice: item.voice,
-							models: item.models.map((m) => ({
-								modelId: m.modelId,
-								modelName: m.modelName,
-								audio: m.audio,
-								cost: m.cost,
-								voice: m.voice,
-								error: m.error,
-							})),
-						},
-					},
-					{
-						onSuccess: (data) => {
-							const newId = data.item.id;
-							lastRestoredId.current = newId;
-							setSelectedItemId(newId);
-							replaceStudioItem(pathname, newId);
-							pendingSaveRef.current = { localId: item.id, dbId: newId };
-						},
-						onError: () => {
-							savedItemIdsRef.current.delete(item.id);
-						},
-					},
-				);
-			} else {
-				setActiveItems((prev) => prev.filter((i) => i.id !== item.id));
+	const persistClip = useCallback(
+		async (item: AudioGalleryItem, stored = false) => {
+			const savedId = await saveAudio(item, stored);
+			if (savedId && focusedClip.current === item.id) {
+				lastRestoredId.current = savedId;
+				setSelectedItemId(savedId);
+				replaceStudioItem(pathname, savedId);
+			} else if (savedId) {
+				toast.success("Audio saved to history");
 			}
-		}
-	}, [activeItems, saveAudioHistory, pathname]);
-
-	useEffect(() => {
-		const pending = pendingSaveRef.current;
-		if (!pending) {
-			return;
-		}
-		const found = historyData?.items.some((i) => i.id === pending.dbId);
-		if (found) {
-			setActiveItems((prev) => prev.filter((i) => i.id !== pending.localId));
-			pendingSaveRef.current = null;
-		}
-	}, [historyData]);
+			setActiveItems((current) =>
+				current.filter((clip) => clip.id !== item.id),
+			);
+		},
+		[saveAudio, pathname],
+	);
 
 	const returnUrl = useMemo(() => {
 		const search = searchParams.toString();
 		return search ? `${pathname}?${search}` : pathname;
 	}, [pathname, searchParams]);
 
-	// Ensure playground key
-	const pendingRef = useRef(0);
-	// Incremented for every generation (and on reset) so finally blocks from
-	// requests of an abandoned generation can't decrement the counter of the
-	// one currently running.
 	const generationIdRef = useRef(0);
 	const ensuredProjectRef = useRef<string | null>(null);
 	useEffect(() => {
@@ -302,8 +282,6 @@ export default function AudioPageClient({
 		void ensureKey();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
-	useStudioModelUrl(selectedModels, comparisonMode);
-
 	useEffect(() => {
 		if (selectedModels.length > 0) {
 			setModelPreferenceCookie(AUDIO_MODEL_COOKIE, selectedModels.join(","));
@@ -318,13 +296,12 @@ export default function AudioPageClient({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [audioIdFromUrl]);
 
-	const lastRestoredId = useRef<string | null>(null);
 	const restoreSelection = useCallback(
-		(item: AudioGalleryItem) => {
+		(item: AudioGalleryItem, open = false) => {
 			const music = !!getModelAudioConfig(item.models[0]?.modelId ?? "").music;
 			const matchesKind = (id: string) =>
 				!!getModelAudioConfig(id).music === music;
-			const selection = initialAudioModels(
+			const restored = initialAudioModels(
 				[
 					item.models.map((model) => model.modelId).join(","),
 					selectedModels[0] && matchesKind(selectedModels[0])
@@ -335,8 +312,7 @@ export default function AudioPageClient({
 				availableModels,
 			);
 			lastRestoredId.current = item.id;
-			setComparisonMode(selection.length > 1);
-			setSelectedModels(selection);
+			const selection = restoreModels(restored, open ? item.id : undefined);
 			const savedVoice =
 				item.models.find((m) => m.modelId === selection[0])?.voice ??
 				item.voice;
@@ -347,9 +323,8 @@ export default function AudioPageClient({
 			) {
 				setVoice(savedVoice);
 			}
-			return selection;
 		},
-		[availableModels, selectedModels, configFor],
+		[availableModels, selectedModels, configFor, restoreModels],
 	);
 	// Reset voice/format/speed when the selected model changes and the current
 	// value isn't valid for the new model. Including the values themselves in
@@ -408,6 +383,7 @@ export default function AudioPageClient({
 			const effectivePrompt =
 				typeof overridePrompt === "string" ? overridePrompt : prompt;
 			if (
+				!user?.id ||
 				!effectivePrompt.trim() ||
 				selectedModels.length === 0 ||
 				isGenerating
@@ -439,9 +415,11 @@ export default function AudioPageClient({
 			});
 
 			const itemId = crypto.randomUUID();
+			focusedClip.current = itemId;
 
 			// Create placeholder gallery item
-			const placeholderItem: AudioGalleryItem = {
+			const placeholderItem: AudioGalleryItem & { ownerId: string } = {
+				ownerId: user.id,
 				id: itemId,
 				prompt: currentPrompt,
 				timestamp: Date.now(),
@@ -461,23 +439,20 @@ export default function AudioPageClient({
 
 			// Fire requests independently — each updates gallery as audio arrives.
 			const generationId = ++generationIdRef.current;
-			pendingRef.current = modelsToGenerate.length;
-			let delivered = 0;
-
-			for (let slot = 0; slot < modelsToGenerate.length; slot++) {
-				const modelId = modelsToGenerate[slot];
-				const noFallback = shouldDisableFallback(modelId);
-				// Models from different families support different voices, formats
-				// and speeds; fall back to each model's defaults when the shared
-				// selection isn't valid for it (relevant in comparison mode).
-				const config = configFor(modelId);
-				const modelVoice = config.voices.includes(voice)
-					? voice
-					: config.defaultVoice;
-				const modelFormat = config.availableFormats.includes(audioFormat)
-					? audioFormat
-					: config.defaultFormat;
-				void (async () => {
+			const results = await Promise.all(
+				modelsToGenerate.map(async (modelId, slot) => {
+					const result = { ...placeholderItem.models[slot], isLoading: false };
+					const noFallback = shouldDisableFallback(modelId);
+					// Models from different families support different voices, formats
+					// and speeds; fall back to each model's defaults when the shared
+					// selection isn't valid for it (relevant in comparison mode).
+					const config = configFor(modelId);
+					const modelVoice = config.voices.includes(voice)
+						? voice
+						: config.defaultVoice;
+					const modelFormat = config.availableFormats.includes(audioFormat)
+						? audioFormat
+						: config.defaultFormat;
 					try {
 						const response = await fetch("/api/audio", {
 							method: "POST",
@@ -528,73 +503,52 @@ export default function AudioPageClient({
 								"The model did not generate any audio. Try a different model.",
 							);
 						}
-						delivered += 1;
-
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m, index) => {
-										if (index !== slot) {
-											return m;
-										}
-										return {
-											...m,
-											audio: generatedAudio,
-											cost: data.cost,
-											voice: modelVoice || undefined,
-											isLoading: false,
-										};
-									}),
-								};
-							}),
-						);
+						result.audio = generatedAudio;
+						result.voice = modelVoice || undefined;
+						result.cost = data.cost;
 					} catch (error) {
-						const errorMessage =
+						result.error =
 							error instanceof Error
 								? error.message
 								: "Audio generation failed";
-						toast.error(errorMessage);
-						setActiveItems((prev) =>
-							prev.map((item) => {
-								if (item.id !== itemId) {
-									return item;
-								}
-								return {
-									...item,
-									models: item.models.map((m, index) => {
-										if (index !== slot) {
-											return m;
-										}
-										return {
-											...m,
-											isLoading: false,
-											error: errorMessage,
-										};
-									}),
-								};
-							}),
-						);
-					} finally {
-						if (generationIdRef.current === generationId) {
-							pendingRef.current--;
-							if (pendingRef.current === 0) {
-								setIsGenerating(false);
-								// Nothing came back: the prompt returns for an edit or retry.
-								if (delivered === 0) {
-									setPrompt((current) => current || currentPrompt);
-								}
-							}
+						if (focusedClip.current === itemId) {
+							toast.error(result.error);
 						}
 					}
-				})();
+					setActiveItems((current) =>
+						current.map((item) =>
+							item.id === itemId
+								? {
+										...item,
+										models: item.models.map((value, i) =>
+											i === slot ? result : value,
+										),
+									}
+								: item,
+						),
+					);
+					return result;
+				}),
+			);
+			const delivered = results.some((m) => m.audio);
+			if (generationIdRef.current === generationId) {
+				setIsGenerating(false);
+				if (!delivered) {
+					setPrompt((current) => current || currentPrompt);
+				}
+			}
+			if (delivered) {
+				await persistClip({ ...placeholderItem, models: results });
+			} else {
+				setActiveItems((current) =>
+					current.filter((item) => item.id !== itemId),
+				);
 			}
 		},
 		[
 			comparisonMode,
+			user?.id,
+			persistClip,
 			prompt,
 			selectedModels,
 			isGenerating,
@@ -613,43 +567,6 @@ export default function AudioPageClient({
 		],
 	);
 
-	const handleModelChange = useCallback((index: number, model: string) => {
-		setSelectedModels((prev) => {
-			const updated = [...prev];
-			updated[index] = model;
-			return updated;
-		});
-	}, []);
-
-	const handleAddModel = useCallback(() => {
-		if (selectedModels.length >= 3) {
-			return;
-		}
-		const first = audioGenModels[0];
-		if (first) {
-			setSelectedModels((prev) => [...prev, first.id]);
-		}
-	}, [selectedModels.length, audioGenModels]);
-
-	const handleRemoveModel = useCallback((index: number) => {
-		setSelectedModels((prev) => prev.filter((_, i) => i !== index));
-	}, []);
-
-	const handleComparisonModeChange = useCallback(
-		(enabled: boolean) => {
-			setComparisonMode(enabled);
-			if (enabled && selectedModels.length < 2) {
-				const second = audioGenModels[1] ?? audioGenModels[0];
-				if (second) {
-					setSelectedModels((prev) => [...prev, second.id]);
-				}
-			} else if (!enabled) {
-				setSelectedModels((prev) => prev.slice(0, 1));
-			}
-		},
-		[selectedModels.length, audioGenModels],
-	);
-
 	const handleSuggestionClick = useCallback(
 		(suggestion: string) => {
 			setPrompt(suggestion);
@@ -659,41 +576,31 @@ export default function AudioPageClient({
 	);
 
 	const handleNewChat = useCallback(() => {
+		focusedClip.current = null;
 		setActiveItems([]);
 		setSelectedItemId(null);
 		setPrompt("");
 		setInstructions("");
 		setIsGenerating(false);
-		setComparisonMode(false);
+		resetComparison();
 		generationIdRef.current++;
-		pendingRef.current = 0;
-		const params = new URLSearchParams(window.location.search);
-		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router]);
+	}, [resetComparison]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
-			if (activeItems.length > 0) {
+			if (
+				activeItems.some((item) => item.models.some((model) => model.isLoading))
+			) {
 				return;
 			}
+			focusedClip.current = null;
 			setSelectedItemId(itemId);
 			const item = galleryItems.find((i) => i.id === itemId);
-			const selection = item ? restoreSelection(item) : [];
-			const params = new URLSearchParams(window.location.search);
-			params.set("id", itemId);
-			if (selection.length) {
-				params.set("model", selection.join(","));
+			if (item) {
+				restoreSelection(item, true);
 			}
-			if (selection.length > 1) {
-				params.set("compare", "1");
-			} else {
-				params.delete("compare");
-			}
-			router.push(`${pathname}?${params.toString()}`, { scroll: false });
 		},
-		[activeItems, galleryItems, pathname, router, restoreSelection],
+		[activeItems, galleryItems, restoreSelection],
 	);
 
 	const chatPlanCreditsRemaining =
@@ -767,35 +674,81 @@ export default function AudioPageClient({
 								</Button>
 							</div>
 						)}
-					<AudioControls
-						config={primaryConfig}
-						balance={
-							selectedOrganization?.kind === "chat"
-								? "Chat plan"
-								: selectedOrganization?.name
-						}
-						rate={estimateAudioCost(
-							audioGenModels,
-							comparisonMode ? selectedModels : selectedModels.slice(0, 1),
-							prompt,
-							speed,
-							instructions,
-						)}
-						prompt={prompt}
-						setPrompt={setPrompt}
-						selectedModels={selectedModels}
-						voice={voice}
-						setVoice={setVoice}
-						audioFormat={audioFormat}
-						setAudioFormat={setAudioFormat}
-						speed={speed}
-						setSpeed={setSpeed}
-						instructions={instructions}
-						setInstructions={setInstructions}
-						isGenerating={isGenerating}
-						onGenerate={planExhausted ? explainPlanRequired : generateAudio}
-					/>
+					<fieldset
+						disabled={!isAuthenticated}
+						className="min-w-0"
+						aria-label="Audio generation"
+					>
+						<AudioControls
+							config={primaryConfig}
+							balance={
+								selectedOrganization?.kind === "chat"
+									? "Chat plan"
+									: selectedOrganization?.name
+							}
+							rate={estimateAudioCost(
+								audioGenModels,
+								comparisonMode ? selectedModels : selectedModels.slice(0, 1),
+								prompt,
+								speed,
+								instructions,
+							)}
+							prompt={prompt}
+							setPrompt={setPrompt}
+							selectedModels={selectedModels}
+							voice={voice}
+							setVoice={setVoice}
+							audioFormat={audioFormat}
+							setAudioFormat={setAudioFormat}
+							speed={speed}
+							setSpeed={setSpeed}
+							instructions={instructions}
+							setInstructions={setInstructions}
+							isGenerating={isGenerating}
+							onGenerate={planExhausted ? explainPlanRequired : generateAudio}
+						/>
+					</fieldset>
 					<div className="flex-1 overflow-y-auto p-4">
+						{pending.map((entry) => (
+							<section
+								key={entry.item.id}
+								className="mx-auto mb-5 max-w-6xl space-y-3 rounded-lg border p-4"
+								aria-label="Unsaved audio"
+							>
+								<div className="flex flex-wrap items-center gap-2">
+									<div className="min-w-0 flex-1 basis-52">
+										<p role="status" className="text-sm font-medium">
+											Audio not saved to history
+										</p>
+										<p className="text-xs text-muted-foreground">
+											{entry.stored
+												? "A copy is in this browser."
+												: "Download before reloading. Browser storage is unavailable."}{" "}
+											Retrying won’t generate or charge again.
+										</p>
+									</div>
+									<Button
+										size="sm"
+										disabled={entry.saving}
+										onClick={() => void persistClip(entry.item, entry.stored)}
+									>
+										{entry.saving ? "Saving…" : "Retry saving audio"}
+									</Button>
+									<Button
+										size="sm"
+										variant="outline"
+										disabled={entry.saving}
+										onClick={() => void discard(entry)}
+									>
+										Discard
+									</Button>
+								</div>
+								<AudioGallery
+									items={[entry.item]}
+									onSuggestionClick={handleSuggestionClick}
+								/>
+							</section>
+						))}
 						{showPlanUpsell ? (
 							<ChatPlanUpsell
 								noun="audio"
@@ -804,11 +757,13 @@ export default function AudioPageClient({
 							/>
 						) : (
 							<div className="max-w-6xl mx-auto">
-								<AudioGallery
-									music={primaryConfig.music}
-									items={displayItems}
-									onSuggestionClick={handleSuggestionClick}
-								/>
+								{(!pending.length || displayItems.length > 0) && (
+									<AudioGallery
+										music={primaryConfig.music}
+										items={displayItems}
+										onSuggestionClick={handleSuggestionClick}
+									/>
+								)}
 							</div>
 						)}
 					</div>

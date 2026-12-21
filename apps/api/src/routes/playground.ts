@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 import { OpenAPIHono, z } from "@hono/zod-openapi";
 import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
@@ -907,6 +909,8 @@ const saveAudioHistory = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
+						id: z.string().uuid().optional(),
+						ownerId: z.string().min(1).optional(),
 						prompt: z.string().min(1),
 						organizationId: z.string().trim().min(1).optional(),
 						voice: z.string().optional(),
@@ -935,20 +939,44 @@ playground.openapi(saveAudioHistory, async (c) => {
 	}
 
 	const body = c.req.valid("json");
+	if (body.ownerId !== undefined && body.ownerId !== user.id) {
+		throw new HTTPException(403, {
+			message: "This clip belongs to another account.",
+		});
+	}
 	await assertHistoryOrganization(user.id, body.organizationId);
-
-	const [row] = await db
+	const [created] = await db
 		.insert(tables.playgroundAudioHistory)
 		.values({
+			id: body.id,
 			userId: user.id,
 			organizationId: body.organizationId ?? null,
 			prompt: body.prompt,
 			voice: body.voice ?? null,
 			models: body.models,
 		})
+		.onConflictDoNothing({ target: tables.playgroundAudioHistory.id })
 		.returning();
-
-	if (body.models.some((m) => !m.error)) {
+	const row =
+		created ??
+		(body.id
+			? await db.query.playgroundAudioHistory.findFirst({
+					where: { id: body.id, userId: user.id },
+				})
+			: undefined);
+	if (
+		!row ||
+		(!created &&
+			(row.organizationId !== (body.organizationId ?? null) ||
+				row.prompt !== body.prompt ||
+				row.voice !== (body.voice ?? null) ||
+				!isDeepStrictEqual(row.models, body.models)))
+	) {
+		throw new HTTPException(409, {
+			message: "That clip ID is already in use.",
+		});
+	}
+	if (created && body.models.some((m) => !m.error)) {
 		await awardLoungePoints(user.id, "audio_generation");
 	}
 

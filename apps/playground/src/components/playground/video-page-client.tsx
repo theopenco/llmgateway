@@ -22,7 +22,7 @@ import {
 	useVideoHistory,
 } from "@/hooks/usePlaygroundHistory";
 import {
-	useStudioModelUrl,
+	useStudioSelection,
 	replaceStudioItem,
 } from "@/hooks/useStudioModelUrl";
 import { useUser } from "@/hooks/useUser";
@@ -173,17 +173,26 @@ export default function VideoPageClient({
 	);
 	const availableModels = mapped;
 
-	const [selectedModels, setSelectedModels] = useState<string[]>(() =>
-		resolveStudioModels(
-			[
-				searchParams.get("model"),
-				getModelPreferenceCookie(VIDEO_MODEL_COOKIE) ?? initialModelPreference,
-			],
-			videoGenModels,
-		),
-	);
-	const [comparisonMode, setComparisonMode] = useState(
-		() => searchParams.get("compare") === "1",
+	const {
+		selectedModels,
+		comparisonMode,
+		handleModelChange,
+		handleAddModel,
+		handleRemoveModel,
+		handleComparisonModeChange,
+		restoreModels,
+		resetComparison,
+	} = useStudioSelection(
+		() =>
+			resolveStudioModels(
+				[
+					searchParams.get("model"),
+					getModelPreferenceCookie(VIDEO_MODEL_COOKIE) ??
+						initialModelPreference,
+				],
+				videoGenModels,
+			),
+		videoGenModels,
 	);
 	const [promptText, setPromptText] = useState("");
 	const [shot, setShot] = useState<AnimeShot | null>(null);
@@ -573,15 +582,14 @@ export default function VideoPageClient({
 	}, [videoIdFromUrl]);
 
 	const restoreSelection = useCallback(
-		(item: VideoGalleryItem) => {
-			const selection = resolveStudioModels(
+		(item: VideoGalleryItem, open = false) => {
+			const restored = resolveStudioModels(
 				[item.models.map((m) => m.modelId).join(",")],
 				videoGenModels,
 			);
-			setComparisonMode(selection.length > 1);
-			setSelectedModels(selection);
+			restoreModels(restored, open ? item.id : undefined);
 		},
-		[videoGenModels],
+		[videoGenModels, restoreModels],
 	);
 	const lastRestoredIdRef = useRef<string | null>(null);
 
@@ -774,8 +782,6 @@ export default function VideoPageClient({
 		videoInputMode,
 		videoSize,
 	]);
-
-	useStudioModelUrl(selectedModels, comparisonMode);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -1227,41 +1233,6 @@ export default function VideoPageClient({
 		],
 	);
 
-	const handleModelChange = useCallback((index: number, model: string) => {
-		setSelectedModels((prev) => {
-			const updated = [...prev];
-			updated[index] = model;
-			return updated;
-		});
-	}, []);
-
-	const handleAddModel = useCallback(() => {
-		if (selectedModels.length >= 3) {
-			return;
-		}
-		const first = videoGenModels[0];
-		setSelectedModels((prev) => [...prev, first?.id ?? ""]);
-	}, [selectedModels.length, videoGenModels]);
-
-	const handleRemoveModel = useCallback((index: number) => {
-		setSelectedModels((prev) => prev.filter((_, i) => i !== index));
-	}, []);
-
-	const handleComparisonModeChange = useCallback(
-		(enabled: boolean) => {
-			setComparisonMode(enabled);
-			if (enabled && selectedModels.length < 2) {
-				const second = videoGenModels[1] ?? videoGenModels[0];
-				if (second) {
-					setSelectedModels((prev) => [...prev, second.id]);
-				}
-			} else if (!enabled) {
-				setSelectedModels((prev) => prev.slice(0, 1));
-			}
-		},
-		[selectedModels.length, videoGenModels],
-	);
-
 	const handleApplyShot = (
 		suggestion: string | AnimeShot,
 		image?: VideoInputImage,
@@ -1301,13 +1272,9 @@ export default function VideoPageClient({
 		setReferenceVideos([]);
 		setReferenceAudios([]);
 		setIsGenerating(false);
-		setComparisonMode(false);
+		resetComparison();
 		pendingRef.current = 0;
-		const params = new URLSearchParams(window.location.search);
-		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router, setPrompt]);
+	}, [setPrompt, resetComparison]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
@@ -1319,19 +1286,11 @@ export default function VideoPageClient({
 				const item = galleryItems.find((i) => i.id === itemId);
 				if (item) {
 					lastRestoredIdRef.current = itemId;
-					restoreSelection(item);
+					restoreSelection(item, true);
 				}
-				const params = new URLSearchParams(window.location.search);
-				params.set("id", itemId);
-				if (item && item.models.length > 1) {
-					params.set("compare", "1");
-				} else {
-					params.delete("compare");
-				}
-				router.push(`${pathname}?${params.toString()}`, { scroll: false });
 			}
 		},
-		[activeItems, galleryItems, pathname, router, restoreSelection],
+		[activeItems, galleryItems, restoreSelection],
 	);
 
 	const chatPlanCreditsRemaining =
