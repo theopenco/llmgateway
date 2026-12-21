@@ -165,7 +165,7 @@ test("restores a saved decision's text and image after reselecting the same orga
 	test.skip(requiresLocalStack(baseURL), "requires a locally seeded stack");
 	await signIn(page);
 
-	const api = process.env.PW_API_URL ?? "http://localhost:4202";
+	const api = process.env.PW_API_URL ?? "http://localhost:4002";
 	const orgId = "test-org-id";
 	const projectId = "test-project-id";
 	const modelId = "jev-1.13.0";
