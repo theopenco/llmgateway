@@ -439,6 +439,7 @@ export function Chat({
 					try {
 						await answerToolCall({
 							messageId: temporary ? undefined : message.id,
+							chatId: temporary ? undefined : (id ?? undefined),
 							parts: message.toolParts ?? readToolParts(message.tools),
 							toolCallId: action.toolCallId,
 							approved: action.approved === true,

@@ -250,7 +250,10 @@ test("declining saves the decision and continues without calling the connected a
 	expect(client.POST).toHaveBeenCalledWith(
 		"/connectors/{connectorId}/tools/{toolName}",
 		expect.objectContaining({
-			headers: expect.objectContaining({ "x-tool-approved": "false" }),
+			headers: expect.objectContaining({
+				"x-tool-approved": "false",
+				"x-tool-chat-id": "chat",
+			}),
 		}),
 	);
 	expect(generate).toHaveBeenCalledWith(

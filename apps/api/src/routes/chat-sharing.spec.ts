@@ -216,9 +216,31 @@ describe("chat sharing permissions", () => {
 				});
 			expect(rows[1].id).toBe("pending-tool-reply");
 			expect(rows[1].tools).toContain("approval-requested");
-			expect((await answer()).status).toBe(409);
+			for (const expectedChat of [chatId, undefined]) {
+				const approval = await app.request(
+					"/connectors/gmail/tools/search_messages",
+					{
+						method: "POST",
+						headers: {
+							Cookie: token,
+							"Content-Type": "application/json",
+							"x-tool-message-id": "pending-tool-reply",
+							"x-tool-call-id": "action",
+							"x-tool-approved": "false",
+							...(expectedChat ? { "x-tool-chat-id": expectedChat } : {}),
+						},
+						body: JSON.stringify({ input: {} }),
+					},
+				);
+				expect(approval.status).toBe(409);
+			}
 			expect((await answer(original.id)).status).toBe(409);
-			expect((await answer(edited[0].id)).status).toBe(201);
+			if (shape === "legacy") {
+				expect((await answer()).status).toBe(201);
+			} else {
+				expect((await answer()).status).toBe(409);
+				expect((await answer(edited[0].id)).status).toBe(201);
+			}
 		},
 	);
 

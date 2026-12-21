@@ -2097,7 +2097,10 @@ chats.openapi(updateMessage, async (c) => {
 				).id;
 				await tx
 					.update(tables.message)
-					.set({ chatId: previousChatId })
+					.set({
+						chatId: previousChatId,
+						metadata: sql`CASE WHEN ${tables.message.tools} IS NOT NULL THEN coalesce(${tables.message.metadata}, '{}'::jsonb) || '{"movedToolHistory":true}'::jsonb ELSE ${tables.message.metadata} END`,
+					})
 					.where(later);
 			}
 
@@ -2111,7 +2114,7 @@ chats.openapi(updateMessage, async (c) => {
 					reasoning: null,
 					tools: null,
 					sources: null,
-					metadata: { revisedPrompt: true },
+					metadata: "revision" in input ? { revisedPrompt: true } : null,
 					updatedAt: new Date(),
 				})
 				.where(eq(tables.message.id, messageId))

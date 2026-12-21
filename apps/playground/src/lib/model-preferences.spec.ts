@@ -76,5 +76,9 @@ describe("studio model preferences", () => {
 			"working",
 		]);
 		expect(resolveStudioModels(["old"], offered.slice(0, 1))).toEqual([]);
+		expect(resolveStudioModels(["working,old,working"], offered)).toEqual([
+			"working",
+			"working",
+		]);
 	});
 });

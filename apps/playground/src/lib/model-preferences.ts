@@ -107,11 +107,9 @@ export function resolveStudioModels(
 		}
 	}
 	for (const saved of preferences) {
-		const selected = new Set(
-			saved?.split(",").filter((id) => available.has(id)),
-		);
-		if (selected.size) {
-			return Array.from(selected).slice(0, 3);
+		const selected = saved?.split(",").filter((id) => available.has(id)) ?? [];
+		if (selected.length) {
+			return selected.slice(0, 3);
 		}
 	}
 	const first = available.values().next().value;

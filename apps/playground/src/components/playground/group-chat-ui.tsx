@@ -245,8 +245,14 @@ export const GroupChatUI = ({
 								<p className="mt-5 text-center text-xs leading-relaxed text-muted-foreground">
 									Five turns per round · Stop anytime · Each reply uses credits
 									<br />
-									Completed turns are saved in this tab until you start a new
-									discussion or close the tab.
+									{storageFailed ? (
+										<span role="alert">
+											This tab could not clear its saved discussion. Close the
+											tab to discard it.
+										</span>
+									) : (
+										"Completed turns are saved in this tab until you start a new discussion or close the tab."
+									)}
 								</p>
 							</div>
 						) : (

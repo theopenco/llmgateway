@@ -1312,17 +1312,6 @@ export default function ChatPageClient({
 	}, []);
 	const [comparisonResetToken, setComparisonResetToken] = useState(0);
 	const extraPanelChatIdsRef = useRef<Record<number, string>>({});
-	useEffect(() => {
-		if (!isMobile || !extraPanelIds.length) {
-			return;
-		}
-		const ids = extraPanelIds.map(
-			(id, i) => comparisonChatIds[i] || extraPanelChatIdsRef.current[id] || "",
-		);
-		if (ids.some((id, i) => id && id !== comparisonChatIds[i])) {
-			setComparisonChatIds(ids);
-		}
-	}, [isMobile, extraPanelIds, comparisonChatIds]);
 
 	const sidebarRef = useRef<ChatSidebarHandle | null>(null);
 
@@ -2074,6 +2063,7 @@ export default function ChatPageClient({
 				.filter((text) => text.trim().length > 0)
 				.join("\n\n---\n\n");
 			const content = markdown || "_No text was extracted from the document._";
+			const replyId = crypto.randomUUID();
 
 			// Only mirror into the live view if the user hasn't navigated away;
 			// persistence below still saves to the original chat regardless.
@@ -2081,7 +2071,7 @@ export default function ChatPageClient({
 				setMessages((prev) => [
 					...prev,
 					{
-						id: crypto.randomUUID(),
+						id: replyId,
 						role: "assistant",
 						parts: [{ type: "text", text: content }],
 					},
@@ -2092,7 +2082,12 @@ export default function ChatPageClient({
 				try {
 					await addMessage.mutateAsync({
 						params: { path: { id: chatId } },
-						body: { role: "assistant", content, replyToId: userMessage.id },
+						body: {
+							id: replyId,
+							role: "assistant",
+							content,
+							replyToId: userMessage.id,
+						},
 					});
 				} catch (error) {
 					toast.error(`Failed to save OCR response: ${getErrorMessage(error)}`);
@@ -2976,7 +2971,11 @@ export default function ChatPageClient({
 												resetToken={comparisonResetToken}
 												primaryChatId={currentChatId}
 												primaryChatIdRef={chatIdRef}
-												initialChatId={comparisonChatIds[index] || null}
+												initialChatId={
+													comparisonChatIds[index] ||
+													extraPanelChatIdsRef.current[panelId] ||
+													null
+												}
 												onComparisonChatCreated={(id, parentId) => {
 													// Created for a chat left meanwhile: the panels on
 													// screen now are another chat's.
@@ -3112,6 +3111,7 @@ function ExtraChatPanel({
 	syncedActiveSkills,
 	setSyncedActiveSkills,
 }: ExtraChatPanelProps) {
+	const restoredChatId = useRef(initialChatId).current;
 	const [selectedModel, setSelectedModel] = useState(initialModel);
 	const handleModelChange = useCallback(
 		(model: string) => {
@@ -3312,7 +3312,7 @@ function ExtraChatPanel({
 	// A panel restored from history has nothing to send from until it loads.
 	// It holds a turn until then, so synced prompts wait for it too.
 	const isComparisonChatOpening =
-		!!initialChatId &&
+		!!restoredChatId &&
 		(isComparisonChatLoading || isComparisonChatRefreshing) &&
 		messages.length === 0;
 	useEffect(() => {
@@ -3692,7 +3692,7 @@ function ExtraChatPanel({
 	// and calling setMessages here would overwrite streamed messages that carry metadata.
 	useEffect(() => {
 		if (
-			!initialChatId ||
+			!restoredChatId ||
 			!comparisonChatData?.messages ||
 			!comparisonChatId ||
 			loadedComparisonChatIdRef.current === comparisonChatId ||
@@ -3766,7 +3766,7 @@ function ExtraChatPanel({
 			}),
 		);
 	}, [
-		initialChatId,
+		restoredChatId,
 		comparisonChatId,
 		comparisonChatData,
 		isComparisonChatRefreshing,

@@ -32,6 +32,7 @@ function readParts(value: string) {
 }
 
 export async function executePersistedToolApproval({
+	chatId,
 	userId,
 	messageId,
 	toolCallId,
@@ -43,6 +44,7 @@ export async function executePersistedToolApproval({
 	execute,
 }: {
 	userId: string;
+	chatId?: string;
 	messageId: string;
 	toolCallId: string;
 	connectorId: string;
@@ -71,6 +73,15 @@ export async function executePersistedToolApproval({
 	const parts = message?.tools ? readParts(message.tools) : undefined;
 	if (!message?.tools || !parts) {
 		throw new HTTPException(404, { message: "Tool request not found" });
+	}
+	if (
+		(chatId !== undefined || message.metadata?.movedToolHistory === true) &&
+		chatId !== message.chatId
+	) {
+		throw new HTTPException(409, {
+			message:
+				"This request belongs to a different version. Reopen that conversation to review the action.",
+		});
 	}
 	const parsedPart = approvalPartSchema.safeParse(
 		parts.find((candidate) => candidate.toolCallId === toolCallId),

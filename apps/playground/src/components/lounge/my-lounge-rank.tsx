@@ -19,9 +19,14 @@ export function MyLoungeRank({
 		return null;
 	}
 	const publicName = user.profilePublic && user.username;
-	const row = publicName
-		? entries.find((entry) => entry.username === publicName)
-		: undefined;
+	const row =
+		publicName && user.leaderboardKey
+			? entries.find(
+					(entry) =>
+						entry.username === publicName &&
+						entry.leaderboardKey === user.leaderboardKey,
+				)
+			: undefined;
 	return (
 		<div className="mb-6 flex flex-col gap-3 rounded-xl border border-lounge-gold/25 bg-lounge-gold/[0.06] px-4 py-3.5 sm:flex-row sm:items-center sm:px-5">
 			<div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
