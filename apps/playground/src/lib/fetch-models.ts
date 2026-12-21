@@ -177,12 +177,19 @@ const API_URL =
 // catalogue 60s cross-request reuse and keeps serving the last good data
 // through an API blip. React's cache() stays as the per-request dedup layer.
 const MODELS_MEMO_TTL_MS = 60_000;
+// Concurrent callers share one in-flight refresh, so a stalled response must
+// not hold them all: the deadline covers the body read too, and on timeout
+// the catch below serves the last good memo while the slot frees.
+const MODELS_FETCH_TIMEOUT_MS = 30_000;
 let modelsMemo: { data: ApiModel[]; fetchedAt: number } | null = null;
 let modelsInFlight: Promise<ApiModel[]> | null = null;
 
 async function loadModels(): Promise<ApiModel[]> {
 	try {
-		const response = await fetchModelsResponseFromApi(API_URL);
+		const response = await fetchModelsResponseFromApi(
+			API_URL,
+			AbortSignal.timeout(MODELS_FETCH_TIMEOUT_MS),
+		);
 		if (!response.ok) {
 			console.error("Failed to fetch models:", response.statusText);
 			return modelsMemo?.data ?? [];

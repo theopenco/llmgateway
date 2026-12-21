@@ -347,8 +347,9 @@ export function RoutingConfigClient({
 		"/routing-config/config/{projectId}",
 		{ params: { path: { projectId } } },
 		// Another admin may have changed the policy since the cache was filled,
-		// so entering the editor always revalidates before the form is seeded.
-		{ enabled: canManage, refetchOnMount: "always" },
+		// so entering the editor always revalidates before the form is seeded —
+		// including when the query only becomes enabled after team data loads.
+		{ enabled: canManage, refetchOnMount: "always", staleTime: 0 },
 	);
 	const configQueryKey = api.queryOptions(
 		"get",
@@ -368,14 +369,15 @@ export function RoutingConfigClient({
 		(RoutingConfigState & { id: string }) | null | undefined;
 	const [seededProjectId, setSeededProjectId] = useState<string | null>(null);
 	useEffect(() => {
-		// isError gates a failed revalidation: TanStack keeps the stale row in
-		// `data` on a refetch error, and seeding it would let Save write an old
-		// policy back. The form stays unseeded (Save disabled) with the load
-		// error shown instead.
+		// isError gates a failed revalidation and isPaused an offline one:
+		// TanStack keeps the stale row in `data` in both cases, and seeding it
+		// would let Save write an old policy back. The form stays unseeded
+		// (Save disabled) until a revalidation succeeds.
 		if (
 			!canManage ||
 			configQuery.isPending ||
 			configQuery.isFetching ||
+			configQuery.isPaused ||
 			configQuery.isError ||
 			seededProjectId === projectId
 		) {
@@ -402,6 +404,7 @@ export function RoutingConfigClient({
 		config,
 		configQuery.isError,
 		configQuery.isFetching,
+		configQuery.isPaused,
 		configQuery.isPending,
 		projectId,
 		seededProjectId,
@@ -612,7 +615,9 @@ export function RoutingConfigClient({
 								variant="outline"
 								size="sm"
 								onClick={handleResetAll}
-								disabled={isSaving || notSeeded}
+								// Reset deletes server-side without reading the row, so it
+								// stays available as a recovery action when the read failed.
+								disabled={isSaving || (notSeeded && !configQuery.isError)}
 							>
 								<RotateCcw className="h-4 w-4 mr-1" /> Reset all
 							</Button>
