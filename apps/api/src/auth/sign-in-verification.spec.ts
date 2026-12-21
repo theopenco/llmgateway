@@ -6,7 +6,10 @@ import {
 	SIGN_IN_PROTECTION_SETTING_ID,
 	setSignInProtection,
 } from "@/auth/sign-in-protection-settings.js";
-import { KNOWN_DEVICE_COOKIE } from "@/auth/sign-in-protection.js";
+import {
+	KNOWN_DEVICE_COOKIE,
+	SIGN_UP_ANSWER_MS,
+} from "@/auth/sign-in-protection.js";
 import {
 	getReservedSignupDomains,
 	isReservedDomain,
@@ -252,18 +255,24 @@ describe("sign-up while verification is required", () => {
 		});
 		const newEmail = emailFor("new-signup");
 
-		const created = await post(
-			"/auth/sign-up/email",
-			{ email: newEmail, password, name: "New User", image: "x" },
-			freshIp(),
-		);
-		const duplicate = await post(
-			"/auth/sign-up/email",
-			{ email: existing.email, password, name: "New User", image: "x" },
-			freshIp(),
+		const timed = async (email: string) => {
+			const start = Date.now();
+			const response = await post(
+				"/auth/sign-up/email",
+				{ email, password, name: "New User", image: "x" },
+				freshIp(),
+			);
+			return { response, ms: Date.now() - start };
+		};
+		const { response: created, ms: createdMs } = await timed(newEmail);
+		const { response: duplicate, ms: duplicateMs } = await timed(
+			existing.email,
 		);
 
 		expect(created.status).toBe(200);
+		// Both take at least the floor, so time does not tell them apart.
+		expect(createdMs).toBeGreaterThanOrEqual(SIGN_UP_ANSWER_MS - 5);
+		expect(duplicateMs).toBeGreaterThanOrEqual(SIGN_UP_ANSWER_MS - 5);
 		// Headers too: no session cookie or bearer token for either.
 		expect(answerShape(duplicate)).toEqual(answerShape(created));
 		expect(answerShape(created).cookies).toEqual([]);

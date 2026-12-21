@@ -102,7 +102,11 @@ export const accountAttemptsKey = (emailHash: string) =>
 const knownIpsKey = (emailHash: string) =>
 	`auth:sign-in:known-ips:${emailHash}`;
 const failureBucketKey = (bucket: number) => `auth:sign-in:failures:${bucket}`;
-// A random value that device tokens are derived from. Replaced when the
+// Set when the password changes: from then on live sessions no longer vouch
+// for their address, since one may belong to whoever knew the old password.
+const sessionsUntrustedKey = (emailHash: string) =>
+	`auth:sign-in:sessions-untrusted:${emailHash}`;
+// A random value that device tokens are derived from. Deleted when the
 // password changes; a missing epoch means no device cookie counts.
 const deviceEpochKey = (emailHash: string) =>
 	`auth:sign-in:device-epoch:${emailHash}`;
@@ -185,28 +189,35 @@ export async function consumeAccountAttempt(
 }
 
 /**
- * After a password change or reset: lifts the email's backoff and invalidates
- * every device cookie, since a cookie works from any address. Known addresses
- * stay known: they only skip the account limit and the brake, never the
- * password, and per-IP limits still apply, so keeping them cannot help an
- * attacker but forgetting them would let a flood lock the owner out.
+ * After a password change or reset: lifts the email's backoff and forgets
+ * every known device and address, since any of them may be an intruder's. The
+ * client that completes the change is remembered again by the caller, so a
+ * flood cannot lock the owner out. With `track`, live sessions stop vouching
+ * for their addresses too.
  */
 export async function forgetSignInClients(
 	redis: Redis,
 	email: string,
+	track: boolean,
 ): Promise<void> {
 	const emailHash = hashSignInEmail(email.trim().toLowerCase());
 	try {
-		await redis
+		const pipeline = redis
 			.multi()
-			.del(accountAttemptsKey(emailHash))
-			.set(
+			.del(
+				accountAttemptsKey(emailHash),
+				knownIpsKey(emailHash),
 				deviceEpochKey(emailHash),
-				randomBytes(16).toString("hex"),
+			);
+		if (track) {
+			pipeline.set(
+				sessionsUntrustedKey(emailHash),
+				"1",
 				"EX",
 				DEVICE_EPOCH_TTL_SECONDS,
-			)
-			.exec();
+			);
+		}
+		await pipeline.exec();
 	} catch (error) {
 		logger.error(
 			"Failed to forget sign-in clients",
@@ -428,13 +439,16 @@ export async function isKnownSignInClient(params: {
 		return false;
 	}
 	try {
-		const score = await redis.zscore(
-			knownIpsKey(emailHash),
-			getIpRateLimitBucket(ip),
-		);
+		const [score, untrusted] = await Promise.all([
+			redis.zscore(knownIpsKey(emailHash), getIpRateLimitBucket(ip)),
+			redis.exists(sessionsUntrustedKey(emailHash)),
+		]);
 		// Each address expires on its own, not with the whole set.
 		if (score !== null && Number(score) > Date.now() - KNOWN_IP_TTL_MS) {
 			return true;
+		}
+		if (untrusted) {
+			return false;
 		}
 	} catch (error) {
 		logger.error(
@@ -442,8 +456,9 @@ export async function isKnownSignInClient(params: {
 			error instanceof Error ? error : new Error(String(error)),
 		);
 	}
-	// Covers addresses that signed in before this check existed. Compared by
-	// bucket, since Better Auth stores IPv6 as a zero-padded /64.
+	// Covers addresses that signed in before this check existed, until the
+	// password changes. Compared by bucket, since Better Auth stores IPv6 as a
+	// zero-padded /64.
 	const bucket = getIpRateLimitBucket(ip);
 	const liveSessions = await db
 		.select({ ipAddress: tables.session.ipAddress })
@@ -508,51 +523,6 @@ async function rememberSignInClient(params: {
 // The user a password reset request is for, from the before hook (while the
 // token still exists) to the after hook.
 const resettingUsers = new WeakMap<Request, { email: string }>();
-
-/** Adds the addresses of the user's live sessions to the known addresses. */
-async function rememberSessionAddresses(
-	redis: Redis,
-	userId: string,
-	emailHash: string,
-): Promise<void> {
-	const sessions = await db
-		.select({ ipAddress: tables.session.ipAddress })
-		.from(tables.session)
-		.where(
-			and(
-				eq(tables.session.userId, userId),
-				isNotNull(tables.session.ipAddress),
-				gt(tables.session.expiresAt, new Date()),
-			),
-		)
-		.orderBy(desc(tables.session.expiresAt))
-		.limit(KNOWN_IPS_PER_ACCOUNT);
-	const buckets = [
-		...new Set(
-			sessions.flatMap((session) =>
-				session.ipAddress ? [getIpRateLimitBucket(session.ipAddress)] : [],
-			),
-		),
-	];
-	if (buckets.length === 0) {
-		return;
-	}
-	const key = knownIpsKey(emailHash);
-	const now = Date.now();
-	try {
-		await redis
-			.multi()
-			.zadd(key, ...buckets.flatMap((bucket) => [now, bucket]))
-			.zremrangebyrank(key, 0, -(KNOWN_IPS_PER_ACCOUNT + 1))
-			.expire(key, KNOWN_IP_TTL_SECONDS)
-			.exec();
-	} catch (error) {
-		logger.error(
-			"Failed to remember session addresses",
-			error instanceof Error ? error : new Error(String(error)),
-		);
-	}
-}
 
 export function requiresEmailVerification(
 	settings: Pick<
@@ -679,6 +649,45 @@ function passesSignUpValidation(
 	);
 }
 
+/**
+ * Whether a measure that reads known clients is on (`monitor` included).
+ * Otherwise sign-in sets no device cookie and records nothing, as before
+ * these measures existed.
+ */
+export function tracksKnownClients(
+	settings: Pick<
+		SignInProtectionSettings,
+		"accountLimit" | "brake" | "newDeviceAlerts"
+	>,
+): boolean {
+	return (
+		settings.accountLimit !== "off" ||
+		settings.brake !== "off" ||
+		settings.newDeviceAlerts
+	);
+}
+
+/**
+ * While verification is required, every sign-up answer takes at least this
+ * long, so a new email (user, account and mail) and a taken or refused one
+ * (one hash) take the same time.
+ */
+export const SIGN_UP_ANSWER_MS = 1000;
+
+// The settings a sign-in request was checked under, for its after hook.
+const signInSettings = new WeakMap<Request, SignInProtectionSettings>();
+
+// When each sign-up request reached this plugin.
+const signUpStarts = new WeakMap<Request, number>();
+
+async function padSignUpAnswer(request: Request | undefined): Promise<void> {
+	const start = request ? signUpStarts.get(request) : undefined;
+	const wait = start === undefined ? 0 : start + SIGN_UP_ANSWER_MS - Date.now();
+	if (wait > 0) {
+		await new Promise((resolve) => setTimeout(resolve, wait));
+	}
+}
+
 function randomUserId(ctx: {
 	context: { generateId: (options: { model: string }) => string | false };
 }): string {
@@ -767,6 +776,9 @@ export function signInProtection(
 							return;
 						}
 						const settings = await getSignInProtection();
+						if (ctx.request) {
+							signInSettings.set(ctx.request, settings);
+						}
 						if (settings.accountLimit === "off" && settings.brake === "off") {
 							return;
 						}
@@ -850,6 +862,9 @@ export function signInProtection(
 				{
 					matcher: (ctx) => ctx.path === "/sign-up/email",
 					handler: createAuthMiddleware(async (ctx) => {
+						if (ctx.request) {
+							signUpStarts.set(ctx.request, Date.now());
+						}
 						const email = normalizeSignInEmail(
 							(ctx.body as { email?: unknown } | undefined)?.email,
 						);
@@ -889,9 +904,8 @@ export function signInProtection(
 						// link, so the form does not tell who is staff or invited.
 						await spendAccountCreationSlot(ip);
 						await ctx.context.password.hash(body?.password ?? "");
+						await padSignUpAnswer(ctx.request);
 						return signUpReply(body, email, randomUserId(ctx));
-
-						return;
 					}),
 				},
 				{
@@ -916,13 +930,6 @@ export function signInProtection(
 							return;
 						}
 						resettingUsers.set(ctx.request, { email: user.email });
-						// The reset revokes every session; keep the addresses they
-						// vouched for, which are the owner's.
-						await rememberSessionAddresses(
-							redis,
-							user.id,
-							hashSignInEmail(user.email.toLowerCase()),
-						);
 					}),
 				},
 			],
@@ -932,7 +939,12 @@ export function signInProtection(
 					handler: createAuthMiddleware(async (ctx) => {
 						const returned = ctx.context.returned;
 						if (isAPIError(returned) && returned.statusCode === 401) {
-							await recordSignInFailure(redis);
+							const settings =
+								(ctx.request && signInSettings.get(ctx.request)) ??
+								(await getSignInProtection());
+							if (settings.brake !== "off") {
+								await recordSignInFailure(redis);
+							}
 							return;
 						}
 						const newSession = ctx.context.newSession;
@@ -998,7 +1010,9 @@ export function signInProtection(
 									excludeSessionId: newSession.session.id,
 								})
 							: true;
-						await rememberAndSetCookie(ctx, emailHash);
+						if (tracksKnownClients(settings)) {
+							await rememberAndSetCookie(ctx, emailHash);
+						}
 
 						// A brand-new account has no history to compare against.
 						const accountAgeMs =
@@ -1040,12 +1054,15 @@ export function signInProtection(
 						if (!email || isAPIError(ctx.context.returned)) {
 							return;
 						}
-						await forgetSignInClients(redis, email);
+						const track = tracksKnownClients(await getSignInProtection());
+						await forgetSignInClients(redis, email, track);
 						// The browser that changed it knew the old password.
-						await rememberAndSetCookie(
-							ctx,
-							hashSignInEmail(email.toLowerCase()),
-						);
+						if (track) {
+							await rememberAndSetCookie(
+								ctx,
+								hashSignInEmail(email.toLowerCase()),
+							);
+						}
 					}),
 				},
 				{
@@ -1055,13 +1072,16 @@ export function signInProtection(
 						if (!user || isAPIError(ctx.context.returned)) {
 							return;
 						}
-						await forgetSignInClients(redis, user.email);
+						const track = tracksKnownClients(await getSignInProtection());
+						await forgetSignInClients(redis, user.email, track);
 						// The browser that completed the reset proved the mailbox,
 						// so a flood on the email cannot lock its owner out.
-						await rememberAndSetCookie(
-							ctx,
-							hashSignInEmail(user.email.toLowerCase()),
-						);
+						if (track) {
+							await rememberAndSetCookie(
+								ctx,
+								hashSignInEmail(user.email.toLowerCase()),
+							);
+						}
 					}),
 				},
 				{
@@ -1100,6 +1120,7 @@ export function signInProtection(
 								getClientIpFromHeaders(ctx.headers),
 							);
 							await ctx.context.password.hash(body?.password ?? "");
+							await padSignUpAnswer(ctx.request);
 							// A Response, not ctx.json: that keeps the endpoint's 422.
 							return signUpReply(body, email, randomUserId(ctx));
 						}
@@ -1110,6 +1131,7 @@ export function signInProtection(
 						await ctx.context.internalAdapter.deleteSession(
 							newSession.session.token,
 						);
+						await padSignUpAnswer(ctx.request);
 						return signUpReply(
 							body,
 							email,

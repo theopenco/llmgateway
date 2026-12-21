@@ -16,6 +16,7 @@ import {
 	ACCOUNT_FREE_ATTEMPTS,
 	consumeAccountAttempt,
 	hashSignInEmail,
+	isKnownSignInClient,
 	KNOWN_DEVICE_COOKIE,
 	recordSignInFailure,
 } from "@/auth/sign-in-protection.js";
@@ -318,12 +319,154 @@ describe("per-account sign-in limit", () => {
 			(await signIn(email, newPassword, freshIp(), { Cookie: oldCookie }))
 				.status,
 		).toBe(429);
+		// Nor does the address of a session the reset revoked.
+		expect((await signIn(email, newPassword, homeIp)).status).toBe(429);
 		expect(
 			(await signIn(email, newPassword, freshIp(), { Cookie: resetCookie }))
 				.status,
 		).toBe(200);
 		expect((await signIn(email, newPassword, resetIp)).status).toBe(200);
-		expect((await signIn(email, newPassword, homeIp)).status).toBe(200);
+	});
+
+	test("a reset leaves an intruder's address and browser unknown", async () => {
+		const email = await createUser("intruded");
+		const userId = `sip-intruded-${run}`;
+		const emailHash = hashSignInEmail(email);
+		const ownerIp = freshIp();
+		const owner = await signIn(email, password, ownerIp);
+		expect(owner.status).toBe(200);
+		// The intruder got in with the old password before the reset.
+		const intruderIp = freshIp();
+		const intruder = await signIn(email, password, intruderIp);
+		expect(intruder.status).toBe(200);
+		const intruderCookie = deviceCookie(intruder);
+
+		const token = `reset-token-intruded-${run}`;
+		await db.insert(tables.verification).values({
+			id: `verification-intruded-${run}`,
+			identifier: `reset-password:${token}`,
+			value: userId,
+			expiresAt: new Date(Date.now() + HOUR_MS),
+		});
+		const resetIp = freshIp();
+		const reset = await app.request("/auth/reset-password", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Client-Ip": resetIp,
+				Cookie: deviceCookie(owner),
+			},
+			body: JSON.stringify({ token, newPassword: "NewPassword123!" }),
+		});
+		expect(reset.status).toBe(200);
+		const resetCookie = deviceCookie(reset);
+		vi.stubEnv("SIGN_IN_BRAKE", "always");
+
+		// Unknown, so the new-device alert fires and the brake and limit apply.
+		expect(
+			await isKnownSignInClient({
+				redis: redisClient,
+				email,
+				emailHash,
+				ip: intruderIp,
+				deviceCookie: intruderCookie.split("=")[1],
+			}),
+		).toBe(false);
+		const guess = await signIn(email, "wrong-password", intruderIp, {
+			Cookie: intruderCookie,
+		});
+		expect(guess.status).toBe(429);
+		expect(((await guess.json()) as { code: string }).code).toBe(
+			SIGN_IN_CHALLENGE_REQUIRED_CODE,
+		);
+
+		// The owner on the resetting browser still gets in during a flood.
+		vi.stubEnv("SIGN_IN_BRAKE", "off");
+		await flood(email);
+		vi.stubEnv("SIGN_IN_BRAKE", "always");
+		expect((await signIn(email, "wrong-password", intruderIp)).status).toBe(
+			429,
+		);
+		expect(
+			(
+				await signIn(email, "NewPassword123!", freshIp(), {
+					Cookie: resetCookie,
+				})
+			).status,
+		).toBe(200);
+		expect((await signIn(email, "NewPassword123!", resetIp)).status).toBe(200);
+	});
+
+	test("a password change stops a surviving session from vouching for its address", async () => {
+		const email = await createUser("survivor");
+		const emailHash = hashSignInEmail(email);
+		const intruderIp = freshIp();
+		expect((await signIn(email, password, intruderIp)).status).toBe(200);
+		// As if the intruder got in before this shipped: only the session.
+		await redisClient.del(`auth:sign-in:known-ips:${emailHash}`);
+		const known = () =>
+			isKnownSignInClient({
+				redis: redisClient,
+				email,
+				emailHash,
+				ip: intruderIp,
+				deviceCookie: null,
+			});
+		expect(await known()).toBe(true);
+
+		const ownerIp = freshIp();
+		const owner = await signIn(email, password, ownerIp);
+		const changed = await app.request("/auth/change-password", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Client-Ip": ownerIp,
+				Cookie: sessionCookies(owner),
+			},
+			// Other sessions survive, the intruder's included.
+			body: JSON.stringify({
+				currentPassword: password,
+				newPassword: "NewPassword123!",
+			}),
+		});
+		expect(changed.status).toBe(200);
+		expect(await known()).toBe(false);
+		expect(
+			await isKnownSignInClient({
+				redis: redisClient,
+				email,
+				emailHash,
+				ip: ownerIp,
+				deviceCookie: null,
+			}),
+		).toBe(true);
+	});
+
+	test("with every measure off, sign-in sets no cookie and records nothing", async () => {
+		vi.stubEnv("SIGN_IN_ACCOUNT_LIMIT", "off");
+		vi.stubEnv("SIGN_IN_BRAKE", "off");
+		const email = await createUser("untracked");
+		const ip = freshIp();
+		const first = await signIn(email, password, ip);
+		expect(first.status).toBe(200);
+		expect(sessionCookies(first)).not.toContain(KNOWN_DEVICE_COOKIE);
+		expect((await signIn(email, "wrong-password", ip)).status).toBe(401);
+
+		const changed = await app.request("/auth/change-password", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Client-Ip": ip,
+				Cookie: sessionCookies(first),
+			},
+			body: JSON.stringify({
+				currentPassword: password,
+				newPassword: "NewPassword123!",
+			}),
+		});
+		expect(changed.status).toBe(200);
+		expect(sessionCookies(changed)).not.toContain(KNOWN_DEVICE_COOKIE);
+		expect(await redisClient.keys("auth:sign-in:*")).toEqual([]);
 	});
 
 	test("a device cookie counts only while its epoch exists", async () => {
