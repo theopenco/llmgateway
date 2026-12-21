@@ -90,12 +90,18 @@ export function useStudioSelection(
 	);
 	const handleModelChange = useCallback(
 		(index: number, model: string) =>
-			setSelection((current) => ({
-				...current,
-				selectedModels: current.selectedModels.map((id, i) =>
-					i === index ? model : id,
-				),
-			})),
+			setSelection((current) => {
+				if (
+					index < 0 ||
+					index > current.selectedModels.length ||
+					index >= (current.comparisonMode ? 3 : 1)
+				) {
+					return current;
+				}
+				const ids = current.selectedModels.slice();
+				ids[index] = model;
+				return { ...current, selectedModels: ids };
+			}),
 		[],
 	);
 	const handleAddModel = useCallback(

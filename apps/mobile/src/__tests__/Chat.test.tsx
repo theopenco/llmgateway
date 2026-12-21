@@ -25,7 +25,10 @@ jest.mock("@react-native-clipboard/clipboard", () => ({
 	setString: jest.fn(),
 }));
 jest.mock("@/api/client", () => ({
-	api: { useQuery: jest.fn(), useMutation: () => ({ mutate: jest.fn() }) },
+	api: {
+		useQuery: jest.fn(),
+		useMutation: jest.fn(() => ({ mutate: jest.fn() })),
+	},
 	client: { GET: jest.fn(), POST: jest.fn(), PATCH: jest.fn() },
 	queryClient: { invalidateQueries: jest.fn() },
 }));
@@ -715,4 +718,27 @@ test("a failed connector lookup sends plain text once and never stores the looku
 	expect(JSON.stringify(post.mock.calls)).not.toContain(
 		"Discovery unavailable",
 	);
+});
+
+test("saved panes require an explicit resume without sending a prompt", async () => {
+	const mutate = jest.fn();
+	(api.useMutation as jest.Mock).mockReturnValueOnce({ mutate });
+	query.mockReturnValue({
+		data: {
+			chat: { id: "chat", model: "auto", comparisonEnabled: false },
+			messages,
+			savedComparisonChatIds: ["other"],
+		},
+	});
+	await showChat("chat");
+	expect(mutate).not.toHaveBeenCalled();
+	await userEvent
+		.setup()
+		.press(screen.getByRole("button", { name: "Resume comparison" }));
+	expect(mutate).toHaveBeenCalledWith({
+		params: { path: { id: "chat" } },
+		body: { comparisonEnabled: true },
+	});
+	expect(client.POST).not.toHaveBeenCalled();
+	expect(streamCompletion).not.toHaveBeenCalled();
 });

@@ -115,7 +115,21 @@ export function usePendingAudio(
 					toast.warning("Saved, but the browser copy could not be removed.");
 				}
 				return result.item.id;
-			} catch {
+			} catch (error) {
+				if (
+					error &&
+					typeof error === "object" &&
+					"code" in error &&
+					error.code === "audio_deleted"
+				) {
+					try {
+						await forget(id, persisted);
+						toast.info("This recording was deleted from history.");
+						return;
+					} catch {
+						toast.error("Discard the browser copy of this deleted recording.");
+					}
+				}
 				await cache.cancelQueries({ queryKey: key });
 				update(id, { item, stored: persisted, saving: false });
 				return;

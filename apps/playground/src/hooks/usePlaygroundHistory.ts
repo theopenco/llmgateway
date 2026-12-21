@@ -92,6 +92,12 @@ export function useSaveAudioHistory() {
 		networkMode: "always",
 		retry: (count, error: unknown) =>
 			count === 0 &&
+			!(
+				error &&
+				typeof error === "object" &&
+				"code" in error &&
+				error.code === "audio_deleted"
+			) &&
 			(!(error instanceof Error && "status" in error) ||
 				Number(error.status) >= 500 ||
 				Number(error.status) === 429),

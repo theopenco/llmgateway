@@ -1599,13 +1599,25 @@ export const ChatUI = ({
 			}
 			const usage = parsePlaygroundMessageMetadata(message.metadata)?.usage;
 			const saved = replies.get(message.id);
-			if (
-				!saved ||
-				(usage?.totalCost !== undefined &&
-					(usage.steps ?? 1) >= (saved.steps ?? 1))
-			) {
+			if (!saved) {
 				replies.set(message.id, usage);
+				continue;
 			}
+			if (!usage) {
+				continue;
+			}
+			const steps = Math.max(saved.steps ?? 1, usage.steps ?? 1);
+			const price =
+				usage.totalCost !== undefined &&
+				(saved.totalCost === undefined ||
+					(usage.steps ?? 1) >= (saved.steps ?? 1))
+					? usage
+					: saved;
+			replies.set(message.id, {
+				steps,
+				totalCost: price.totalCost,
+				pricedSteps: price.pricedSteps,
+			});
 		}
 		let total = 0;
 		let priced = 0;

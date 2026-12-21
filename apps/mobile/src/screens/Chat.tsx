@@ -789,6 +789,28 @@ export function Chat({
 						/>
 					</View>
 				)}
+				{!!id &&
+					!!chat.data?.savedComparisonChatIds?.length &&
+					!chat.data.chat.comparisonEnabled && (
+						<View style={{ paddingHorizontal: 18, paddingBottom: 8 }}>
+							<Button
+								secondary
+								title="Resume comparison"
+								disabled={
+									busy ||
+									update.isPending ||
+									!!prompt.trim() ||
+									!!attachments.length
+								}
+								onPress={() =>
+									update.mutate({
+										params: { path: { id } },
+										body: { comparisonEnabled: true },
+									})
+								}
+							/>
+						</View>
+					)}
 				{temporary && (
 					<Text
 						style={[styles.muted, { textAlign: "center", paddingBottom: 4 }]}

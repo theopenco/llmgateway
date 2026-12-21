@@ -885,7 +885,13 @@ playground.openapi(listAudioHistory, async (c) => {
 	const rows = await db
 		.select()
 		.from(tables.playgroundAudioHistory)
-		.where(and(eq(tables.playgroundAudioHistory.userId, user.id), orgFilter))
+		.where(
+			and(
+				eq(tables.playgroundAudioHistory.userId, user.id),
+				orgFilter,
+				sql`${tables.playgroundAudioHistory.prompt} <> ''`,
+			),
+		)
 		.orderBy(desc(tables.playgroundAudioHistory.createdAt));
 
 	return c.json({
@@ -921,6 +927,17 @@ const saveAudioHistory = createRoute({
 		},
 	},
 	responses: {
+		410: {
+			description: "This recording was deleted",
+			content: {
+				"application/json": {
+					schema: z.object({
+						code: z.literal("audio_deleted"),
+						message: z.string(),
+					}),
+				},
+			},
+		},
 		201: {
 			content: {
 				"application/json": {
@@ -964,11 +981,19 @@ playground.openapi(saveAudioHistory, async (c) => {
 					where: { id: body.id, userId: user.id },
 				})
 			: undefined);
+	if (row?.prompt === "") {
+		return c.json(
+			{
+				code: "audio_deleted" as const,
+				message: "This recording was deleted.",
+			},
+			410,
+		);
+	}
 	if (
 		!row ||
 		(!created &&
 			(row.organizationId !== (body.organizationId ?? null) ||
-				row.prompt !== body.prompt ||
 				row.voice !== (body.voice ?? null) ||
 				!isDeepStrictEqual(row.models, body.models)))
 	) {
@@ -1020,15 +1045,19 @@ playground.openapi(deleteAudioHistory, async (c) => {
 
 	const { id } = c.req.valid("param");
 
-	const [deleted] = await db
-		.delete(tables.playgroundAudioHistory)
-		.where(
-			and(
-				eq(tables.playgroundAudioHistory.id, id),
-				eq(tables.playgroundAudioHistory.userId, user.id),
-			),
-		)
-		.returning({ id: tables.playgroundAudioHistory.id });
+	const table = tables.playgroundAudioHistory;
+	const owned = and(
+		eq(table.id, id),
+		eq(table.userId, user.id),
+		sql`${table.prompt} <> ''`,
+	);
+	const [deleted] = z.uuid().safeParse(id).success
+		? await db
+				.update(table)
+				.set({ prompt: "", voice: null, models: [], organizationId: null })
+				.where(owned)
+				.returning({ id: table.id })
+		: await db.delete(table).where(owned).returning({ id: table.id });
 
 	if (!deleted) {
 		throw new HTTPException(404, { message: "Not found" });
@@ -1080,6 +1109,7 @@ playground.openapi(renameAudioHistory, async (c) => {
 			and(
 				eq(tables.playgroundAudioHistory.id, id),
 				eq(tables.playgroundAudioHistory.userId, user.id),
+				sql`${tables.playgroundAudioHistory.prompt} <> ''`,
 			),
 		)
 		.returning();
