@@ -323,6 +323,19 @@ export async function generateMetadata({
 		return {};
 	}
 
+	const socialCard = entry.image?.useAsSocialCard
+		? {
+				images: [
+					{
+						url: entry.image.src,
+						alt: entry.image.alt,
+						width: entry.image.width,
+						height: entry.image.height,
+					},
+				],
+			}
+		: {};
+
 	return {
 		title: pageTitle(entry.title),
 		authors: entry.author
@@ -331,6 +344,7 @@ export async function generateMetadata({
 		description: entry.summary ?? "LLM Gateway blog post",
 		alternates: { canonical: `/blog/${entry.slug}` },
 		openGraph: {
+			...socialCard,
 			title: entry.title,
 			description: entry.summary ?? "LLM Gateway blog post",
 			type: "article",
@@ -340,6 +354,7 @@ export async function generateMetadata({
 			authors: entry.author?.url ? [entry.author.url] : undefined,
 		},
 		twitter: {
+			...socialCard,
 			card: "summary_large_image",
 			title: entry.title,
 			description: entry.summary ?? "LLM Gateway blog post",
