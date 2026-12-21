@@ -1,9 +1,7 @@
-// View state (id/model/compare/level) is written through the History API: a
-// write never cancels a router navigation that is still committing,
-// `window.location` is current for the next effect, and — unlike
-// router.replace/push — it does not refetch the RSC payload, which re-runs
-// every fetch on the page. Use the router only when the server must re-read
-// the params (e.g. orgId/projectId changes).
+// Write client-only view state (id/model/compare/level) without refetching RSC.
+// Use the router when the server must re-read params (e.g. orgId/projectId).
+// A History API write can interrupt a pending router navigation; guard writes
+// where the two can overlap.
 //
 // The state argument must be null: Next's patched pushState/replaceState
 // treats a state object carrying its own `__NA` marker (which
