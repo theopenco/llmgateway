@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { and, db, eq, tables } from "@llmgateway/db";
+import { and, db, eq, tables, isNull } from "@llmgateway/db";
 
 const partsSchema = z.array(z.record(z.string(), z.unknown()));
 const approvalPartSchema = z
@@ -154,6 +154,9 @@ export async function executePersistedToolApproval({
 			and(
 				eq(tables.message.id, messageId),
 				eq(tables.message.tools, message.tools),
+				message.metadata === null
+					? isNull(tables.message.metadata)
+					: eq(tables.message.metadata, message.metadata),
 				eq(tables.message.chatId, message.chatId),
 			),
 		)
@@ -161,7 +164,7 @@ export async function executePersistedToolApproval({
 	if (!updated) {
 		throw new HTTPException(409, {
 			message:
-				"This tool request has already been answered. Reload the conversation.",
+				"The saved tool request changed. Reload the conversation to check its status.",
 		});
 	}
 	let output: unknown = null;

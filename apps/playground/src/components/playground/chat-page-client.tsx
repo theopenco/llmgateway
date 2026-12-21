@@ -11,6 +11,7 @@ import {
 	useCallback,
 	useId,
 	useSyncExternalStore,
+	Activity,
 } from "react";
 import { toast } from "sonner";
 
@@ -2787,8 +2788,14 @@ export default function ChatPageClient({
 											: "grid-cols-1 md:grid-cols-3")
 							}`}
 						>
-							{showPanels ? (
-								<div className="flex flex-col h-full min-h-0 rounded-lg border bg-background">
+							<div
+								className={
+									showPanels
+										? "flex flex-col h-full min-h-0 min-w-0 rounded-lg border bg-background"
+										: "flex flex-col min-h-0 min-w-0 w-full"
+								}
+							>
+								{showPanels && (
 									<div className="shrink-0 border-b bg-muted/40 px-3 py-2 flex items-center justify-between gap-2">
 										<span className="text-xs font-medium text-muted-foreground">
 											Model 1
@@ -2803,80 +2810,8 @@ export default function ChatPageClient({
 											/>
 										</div>
 									</div>
-									<div className="flex-1 min-h-0">
-										<ChatUI
-											models={models}
-											savedMessages={
-												isTemporaryChat ? undefined : currentChatData?.messages
-											}
-											heroSuggestions={heroSuggestions}
-											messages={messages}
-											supportsImages={supportsImages}
-											supportsAudio={supportsAudio}
-											supportsDocuments={supportsDocuments}
-											supportsImageGen={supportsImageGen}
-											sendMessage={sendMessageWithHeaders}
-											onToolApproval={handleToolApproval}
-											selectedModel={selectedModel}
-											text={primaryText}
-											setText={setPrimaryText}
-											status={status}
-											stop={stop}
-											regenerate={regenerateWithHeaders}
-											speed={speed}
-											reasoningEffort={reasoningEffort}
-											setReasoningEffort={setReasoningEffort}
-											supportsReasoning={supportsReasoning}
-											reasoningEfforts={reasoningEfforts}
-											imageAspectRatio={imageAspectRatio}
-											setImageAspectRatio={setImageAspectRatio}
-											imageSize={imageSize}
-											setImageSize={setImageSize}
-											alibabaImageSize={alibabaImageSize}
-											setAlibabaImageSize={setAlibabaImageSize}
-											imageQuality={imageQuality}
-											setImageQuality={setImageQuality}
-											imageModeration={imageModeration}
-											setImageModeration={setImageModeration}
-											imageCount={imageCount}
-											setImageCount={setImageCount}
-											availableRegions={availableRegions}
-											selectedRegion={selectedRegion}
-											onRegionChange={handleRegionChange}
-											onUserMessage={handleUserMessage}
-											isOcr={isOcrModel}
-											onOcrMessage={handleOcrMessage}
-											ocrPending={ocrPending}
-											isLoading={isLoading || isChatOpening}
-											turnPending={turnPending}
-											retrySave={retrySave}
-											interrupted={interrupted}
-											error={error}
-											finishReason={finishReason}
-											isTemporaryChat={isTemporaryChat}
-											forkChat={!isTemporaryChat ? handleForkChat : undefined}
-											isForkingChat={forkChat.isPending}
-											setWebSearchEnabled={setWebSearchEnabled}
-											supportsWebSearch={supportsWebSearch}
-											webSearchEnabled={webSearchEnabled}
-											activeSkills={activeSkills}
-											onSelectSkill={(skill) =>
-												setActiveSkills((prev) =>
-													prev.some((s) => s.id === skill.id)
-														? prev
-														: [...prev, skill],
-												)
-											}
-											onRemoveSkill={(id) =>
-												setActiveSkills((prev) =>
-													prev.filter((s) => s.id !== id),
-												)
-											}
-										/>
-									</div>
-								</div>
-							) : (
-								<div className="flex flex-col min-h-0 w-full">
+								)}
+								<div className="min-h-0 flex-1">
 									<ChatUI
 										models={models}
 										savedMessages={
@@ -2920,7 +2855,9 @@ export default function ChatPageClient({
 										selectedRegion={selectedRegion}
 										onRegionChange={handleRegionChange}
 										onUserMessage={handleUserMessage}
-										onEditUserMessage={handleEditUserMessage}
+										onEditUserMessage={
+											showPanels ? undefined : handleEditUserMessage
+										}
 										isOcr={isOcrModel}
 										onOcrMessage={handleOcrMessage}
 										ocrPending={ocrPending}
@@ -2930,7 +2867,7 @@ export default function ChatPageClient({
 										interrupted={interrupted}
 										error={error}
 										finishReason={finishReason}
-										floatingInput
+										floatingInput={!showPanels}
 										isTemporaryChat={isTemporaryChat}
 										forkChat={!isTemporaryChat ? handleForkChat : undefined}
 										isForkingChat={forkChat.isPending}
@@ -2947,65 +2884,69 @@ export default function ChatPageClient({
 										}
 									/>
 								</div>
-							)}
-							{showPanels
+							</div>
+							{comparisonEnabled && !isTemporaryChat
 								? extraPanelIds.map((panelId, index) => (
-										<div
+										<Activity
 											key={comparisonChatIds[index] || panelId}
-											className="flex flex-col h-full min-h-0"
+											mode={showPanels ? "visible" : "hidden"}
 										>
-											<ExtraChatPanel
-												heroSuggestions={
-													initialComparisonPanels[index]?.heroSuggestions
-												}
-												turns={turns}
-												userId={user?.id}
-												organizationRole={selectedOrganization?.role}
-												billingProjectId={selectedProject?.id}
-												panelIndex={index + 2}
-												models={models}
-												providers={providers}
-												availableModels={availableModels}
-												initialModel={extraPanelModels[index] ?? selectedModel}
-												syncInput={syncInput}
-												syncedText={syncedText}
-												setSyncedText={setSyncedText}
-												onRegisterExternalSubmit={registerPanelSubmit}
-												panelId={panelId}
-												text={panelDrafts[panelId] ?? ""}
-												setPanelDraft={setPanelDraft}
-												onRegisterStop={registerPanelStop}
-												onSyncedSubmitFromPanel={
-													handleSyncedSubmitFromExtraPanel
-												}
-												syncedActiveSkills={
-													syncInput ? activeSkills : undefined
-												}
-												setSyncedActiveSkills={
-													syncInput ? setActiveSkills : undefined
-												}
-												onModelChange={(model) =>
-													handleExtraPanelModelChange(index, model)
-												}
-												offerStudio={offerStudio}
-												resetToken={comparisonResetToken}
-												primaryChatId={currentChatId}
-												primaryChatIdRef={chatIdRef}
-												initialChatId={
-													comparisonChatIds[index] ||
-													extraPanelChatIdsRef.current[panelId] ||
-													null
-												}
-												onComparisonChatCreated={(id, parentId) => {
-													// Created for a chat left meanwhile: the panels on
-													// screen now are another chat's.
-													if (chatIdRef.current === parentId) {
-														extraPanelChatIdsRef.current[panelId] = id;
+											<div className="flex flex-col min-w-0 h-full min-h-0">
+												<ExtraChatPanel
+													heroSuggestions={
+														initialComparisonPanels[index]?.heroSuggestions
 													}
-												}}
-												isParentLoading={isChatLoading}
-											/>
-										</div>
+													turns={turns}
+													userId={user?.id}
+													organizationRole={selectedOrganization?.role}
+													billingProjectId={selectedProject?.id}
+													panelIndex={index + 2}
+													models={models}
+													providers={providers}
+													availableModels={availableModels}
+													initialModel={
+														extraPanelModels[index] ?? selectedModel
+													}
+													syncInput={syncInput}
+													syncedText={syncedText}
+													setSyncedText={setSyncedText}
+													onRegisterExternalSubmit={registerPanelSubmit}
+													panelId={panelId}
+													text={panelDrafts[panelId] ?? ""}
+													setPanelDraft={setPanelDraft}
+													onRegisterStop={registerPanelStop}
+													onSyncedSubmitFromPanel={
+														handleSyncedSubmitFromExtraPanel
+													}
+													syncedActiveSkills={
+														syncInput ? activeSkills : undefined
+													}
+													setSyncedActiveSkills={
+														syncInput ? setActiveSkills : undefined
+													}
+													onModelChange={(model) =>
+														handleExtraPanelModelChange(index, model)
+													}
+													offerStudio={offerStudio}
+													resetToken={comparisonResetToken}
+													primaryChatId={currentChatId}
+													primaryChatIdRef={chatIdRef}
+													initialChatId={
+														comparisonChatIds[index] ||
+														extraPanelChatIdsRef.current[panelId] ||
+														null
+													}
+													onComparisonChatCreated={(id, parentId) => {
+														// Created for a chat left meanwhile: the panels on
+														// screen now are another chat's.
+														if (chatIdRef.current === parentId) {
+															extraPanelChatIdsRef.current[panelId] = id;
+														}
+													}}
+													isParentLoading={isChatLoading}
+												/>
+											</div>
+										</Activity>
 									))
 								: null}
 						</div>

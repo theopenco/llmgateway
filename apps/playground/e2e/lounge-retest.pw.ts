@@ -262,9 +262,9 @@ test("a restored comparison on a phone sends just one request and can be exited"
 			page.getByRole("switch", { name: "Comparison mode" }),
 		).toBeEnabled({ timeout: 20000 });
 		await page.setViewportSize({ width: 390, height: 844 });
-		await expect(page.getByPlaceholder("Message", { exact: true })).toHaveCount(
-			1,
-		);
+		await expect(
+			page.getByRole("textbox", { name: "Message", exact: true }),
+		).toHaveCount(1);
 		const box = page.getByPlaceholder("Message", { exact: true }).first();
 		await box.fill("One request, not two");
 		await expect(
@@ -347,7 +347,7 @@ test("unsynced comparison drafts survive mobile suspension without being sent", 
 		return complete(route);
 	});
 	await page.goto("/?orgId=" + org + "&model=auto,auto&compare=1");
-	const boxes = page.getByPlaceholder("Message", { exact: true });
+	const boxes = page.getByRole("textbox", { name: "Message", exact: true });
 	await expect(boxes).toHaveCount(2);
 	await page.getByRole("button", { name: "On", exact: true }).click();
 	await boxes.nth(1).fill("Unsent panel draft");
@@ -357,6 +357,38 @@ test("unsynced comparison drafts survive mobile suspension without being sent", 
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await expect(boxes.nth(1)).toHaveValue("Unsent panel draft");
 	expect(turns).toBe(0);
+});
+
+test("resizing keeps the primary attachment and secondary response settings", async ({
+	page,
+}) => {
+	await page.goto(
+		"/?orgId=" +
+			org +
+			"&model=openai/gpt-4o-mini,openai/gpt-6.3-astra&compare=1",
+	);
+	const effort = page.getByLabel("Reasoning effort").last();
+	await effort.click();
+	await page.getByRole("option", { name: "High", exact: true }).click();
+	const file = page.locator('input[type="file"]').first();
+	await file.setInputFiles({
+		name: "draft.png",
+		mimeType: "image/png",
+		buffer: Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+			"base64",
+		),
+	});
+	const attachment = page
+		.getByRole("button", { name: "Remove attachment" })
+		.first();
+	await expect(attachment).toBeAttached();
+	await page.setViewportSize({ width: 390, height: 844 });
+	await expect(page.getByText(/Comparison paused/)).toBeVisible();
+	await expect(attachment).toBeAttached();
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await expect(effort).toContainText("High");
+	await expect(attachment).toBeAttached();
 });
 
 test("image-only comparison replies survive a reload", async ({ page }) => {
