@@ -1,7 +1,8 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { RotateCcw, Save } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useDashboardNavigation } from "@/hooks/useDashboardNavigation";
 import { useTeamMembers } from "@/hooks/useTeam";
@@ -19,7 +20,7 @@ import { Input } from "@/lib/components/input";
 import { Label } from "@/lib/components/label";
 import { Switch } from "@/lib/components/switch";
 import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
-import { useFetchClient } from "@/lib/fetch-client";
+import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import { canManageProject } from "@llmgateway/shared/organization-roles";
 
@@ -318,6 +319,8 @@ export function RoutingConfigClient({
 	orgId: string;
 	projectId: string;
 }) {
+	const api = useApi();
+	const queryClient = useQueryClient();
 	const fetchClient = useFetchClient();
 	const { selectedOrganization } = useDashboardNavigation();
 	const { user } = useUser();
@@ -329,61 +332,62 @@ export function RoutingConfigClient({
 		canManageProject(role);
 
 	const [state, setState] = useState<RoutingConfigState>(emptyState());
-	const [defaults, setDefaults] = useState<DefaultsResponse | null>(null);
-	const [isLoading, setIsLoading] = useState(true);
 	const [isSaving, setIsSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [success, setSuccess] = useState<string | null>(null);
 
+	const defaultsQuery = api.useQuery(
+		"get",
+		"/routing-config/config/{projectId}/defaults",
+		{ params: { path: { projectId } } },
+		{ enabled: canManage },
+	);
+	const configQuery = api.useQuery(
+		"get",
+		"/routing-config/config/{projectId}",
+		{ params: { path: { projectId } } },
+		{ enabled: canManage },
+	);
+	const defaults = (defaultsQuery.data ?? null) as DefaultsResponse | null;
+	const isLoading =
+		canManage && (defaultsQuery.isPending || configQuery.isPending);
+	const loadError =
+		defaultsQuery.isError || configQuery.isError
+			? "Failed to load routing configuration"
+			: null;
+
+	// Seed the editable form once per project. Refetches return a new data
+	// object for the same config and must not wipe unsaved edits.
+	const config = configQuery.data as
+		(RoutingConfigState & { id: string }) | null | undefined;
+	const seededProjectId = useRef<string | null>(null);
 	useEffect(() => {
-		if (!canManage) {
-			setIsLoading(false);
-			return;
+		if (config && seededProjectId.current !== projectId) {
+			seededProjectId.current = projectId;
+			setState({
+				enabled: config.enabled,
+				weights: config.weights ?? {},
+				thresholds: config.thresholds ?? {},
+				retry: config.retry ?? {},
+				timeouts: config.timeouts ?? {},
+				history: config.history ?? {},
+				sticky: config.sticky ?? {},
+				session: config.session ?? {},
+				providerPriorities: config.providerPriorities ?? {},
+			});
 		}
-		let cancelled = false;
-		void (async () => {
-			try {
-				const [defaultsRes, configRes] = await Promise.all([
-					fetchClient.GET("/routing-config/config/{projectId}/defaults", {
-						params: { path: { projectId } },
-					}),
-					fetchClient.GET("/routing-config/config/{projectId}", {
-						params: { path: { projectId } },
-					}),
-				]);
-				if (cancelled) {
-					return;
-				}
-				if (defaultsRes.data) {
-					setDefaults(defaultsRes.data as DefaultsResponse);
-				}
-				const row = configRes.data as
-					(RoutingConfigState & { id: string }) | null | undefined;
-				if (row) {
-					setState({
-						enabled: row.enabled,
-						weights: row.weights ?? {},
-						thresholds: row.thresholds ?? {},
-						retry: row.retry ?? {},
-						timeouts: row.timeouts ?? {},
-						history: row.history ?? {},
-						sticky: row.sticky ?? {},
-						session: row.session ?? {},
-						providerPriorities: row.providerPriorities ?? {},
-					});
-				}
-			} catch {
-				setError("Failed to load routing configuration");
-			} finally {
-				if (!cancelled) {
-					setIsLoading(false);
-				}
-			}
-		})();
-		return () => {
-			cancelled = true;
-		};
-	}, [canManage, fetchClient, projectId]);
+	}, [config, projectId]);
+
+	// After a successful save or reset the cached row is stale: refetch it and
+	// let the seed effect re-fill the form from the server's row.
+	const refreshConfig = async () => {
+		seededProjectId.current = null;
+		await queryClient.invalidateQueries({
+			queryKey: api.queryOptions("get", "/routing-config/config/{projectId}", {
+				params: { path: { projectId } },
+			}).queryKey,
+		});
+	};
 
 	const providerIds = useMemo(() => {
 		if (!defaults) {
@@ -508,6 +512,7 @@ export function RoutingConfigClient({
 				);
 				return;
 			}
+			await refreshConfig();
 			setSuccess("Routing configuration saved");
 		} catch {
 			setError("Failed to save routing configuration");
@@ -535,6 +540,7 @@ export function RoutingConfigClient({
 				return;
 			}
 			setState(emptyState());
+			await refreshConfig();
 			setSuccess("Routing configuration reset to defaults");
 		} catch {
 			setError("Failed to reset routing configuration");
@@ -583,10 +589,10 @@ export function RoutingConfigClient({
 						</div>
 					</div>
 
-					{error ? (
+					{(error ?? loadError) ? (
 						<Card className="border-destructive/40 bg-destructive/5">
 							<CardContent className="pt-4 text-sm text-destructive">
-								{error}
+								{error ?? loadError}
 							</CardContent>
 						</Card>
 					) : null}

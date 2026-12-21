@@ -66,6 +66,7 @@ import {
 	KLING_PREVIEW_FRAME_TYPES,
 	KLING_PREVIEW_FRAME_ERROR,
 } from "@/lib/video-gen";
+import { writeSearchParams } from "@/lib/write-search-params";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
@@ -773,12 +774,9 @@ export default function VideoPageClient({
 		videoSize,
 	]);
 
-	// Keep URL in sync with selected model(s)
+	// Keep URL in sync with selected model(s). Read current URL params
+	// directly to avoid stale searchParams closures.
 	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
 		const currentParams = new URLSearchParams(window.location.search);
 		if (comparisonMode) {
 			currentParams.set("model", selectedModels.join(","));
@@ -792,13 +790,8 @@ export default function VideoPageClient({
 			}
 			currentParams.delete("compare");
 		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
+		writeSearchParams(currentParams);
+	}, [comparisonMode, selectedModels]);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -1072,9 +1065,7 @@ export default function VideoPageClient({
 						setSelectedItemId(saved.item.id);
 						const params = new URLSearchParams(window.location.search);
 						params.set("id", saved.item.id);
-						router.replace(`${pathname}?${params.toString()}`, {
-							scroll: false,
-						});
+						writeSearchParams(params);
 					} catch {
 						if (!savedId) {
 							saveFailed = true;
@@ -1256,8 +1247,6 @@ export default function VideoPageClient({
 			selectedProject?.id,
 			isChatPlanContext,
 			chatPlanSubscribed,
-			pathname,
-			router,
 			saveVideoHistory,
 			updateVideoHistory,
 		],
@@ -1341,9 +1330,8 @@ export default function VideoPageClient({
 		pendingRef.current = 0;
 		const params = new URLSearchParams(window.location.search);
 		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router, setPrompt]);
+		writeSearchParams(params);
+	}, [setPrompt]);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
@@ -1364,10 +1352,10 @@ export default function VideoPageClient({
 				} else {
 					params.delete("compare");
 				}
-				router.push(`${pathname}?${params.toString()}`, { scroll: false });
+				writeSearchParams(params, "push");
 			}
 		},
-		[activeItems, galleryItems, pathname, router, restoreSelection],
+		[activeItems, galleryItems, restoreSelection],
 	);
 
 	const chatPlanCreditsRemaining =

@@ -176,11 +176,9 @@ const API_URL =
 // through an API blip. React's cache() stays as the per-request dedup layer.
 const MODELS_MEMO_TTL_MS = 60_000;
 let modelsMemo: { data: ApiModel[]; fetchedAt: number } | null = null;
+let modelsInFlight: Promise<ApiModel[]> | null = null;
 
-export const fetchModels = cache(async (): Promise<ApiModel[]> => {
-	if (modelsMemo && Date.now() - modelsMemo.fetchedAt < MODELS_MEMO_TTL_MS) {
-		return modelsMemo.data;
-	}
+async function loadModels(): Promise<ApiModel[]> {
 	try {
 		const response = await fetchModelsResponseFromApi(API_URL);
 		if (!response.ok) {
@@ -200,6 +198,19 @@ export const fetchModels = cache(async (): Promise<ApiModel[]> => {
 		console.error("Error fetching models:", error);
 		return modelsMemo?.data ?? [];
 	}
+}
+
+export const fetchModels = cache(async (): Promise<ApiModel[]> => {
+	if (modelsMemo && Date.now() - modelsMemo.fetchedAt < MODELS_MEMO_TTL_MS) {
+		return modelsMemo.data;
+	}
+	// Share one refresh across concurrent requests: the payload is large and
+	// every page calls this, so a memo expiry must not fan out one fetch,
+	// JSON parse and pickKeys pass per in-flight render.
+	modelsInFlight ??= loadModels().finally(() => {
+		modelsInFlight = null;
+	});
+	return await modelsInFlight;
 });
 
 export const fetchProviders = cache(async (): Promise<ApiProvider[]> => {

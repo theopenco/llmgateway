@@ -7,6 +7,7 @@ import {
 	decodeModelPreference,
 	ESCAPE_MODEL_COOKIE,
 } from "@/lib/model-preferences";
+import { isGroupChatModel } from "@/lib/model-studio";
 import { fetchServerData } from "@/lib/server-api";
 
 import {
@@ -156,10 +157,12 @@ export default async function EscapePage({
 				/>
 			) : null}
 			<EscapeClient
-				models={models}
+				// Pre-filtered server-side to text chat models, which is all the
+				// game can play, so the multi-MB catalogue never crosses the RSC
+				// boundary (same as the group chat page).
+				models={models.filter(isGroupChatModel)}
 				providers={providers}
 				selectedOrganization={selectedOrganization}
-				projects={projects}
 				selectedProject={selectedProject}
 				initialModelPreference={initialModelPreference}
 				initialLevelId={initialLevelId}

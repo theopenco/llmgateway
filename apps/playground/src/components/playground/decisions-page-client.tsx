@@ -44,6 +44,7 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { writeSearchParams } from "@/lib/write-search-params";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
@@ -69,26 +70,6 @@ const TopUpCreditsDialog = dynamic(
 		),
 	{ ssr: false },
 );
-
-// id/model/compare are view state, written through the History API so a
-// write never cancels a router navigation that is still committing and
-// `window.location` is current for the next effect. Next keeps
-// useSearchParams in sync with native pushState/replaceState.
-function writeSearchParams(
-	params: URLSearchParams,
-	mode: "push" | "replace" = "replace",
-) {
-	const qs = params.toString();
-	const url = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
-	if (url === `${window.location.pathname}${window.location.search}`) {
-		return;
-	}
-	if (mode === "push") {
-		window.history.pushState(window.history.state, "", url);
-	} else {
-		window.history.replaceState(window.history.state, "", url);
-	}
-}
 
 interface DecisionsPageClientProps {
 	models: ApiModel[];

@@ -36,6 +36,7 @@ import {
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 import { studioRate } from "@/lib/studio-rate";
+import { writeSearchParams } from "@/lib/write-search-params";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
@@ -209,9 +210,7 @@ export default function AudioPageClient({
 							setSelectedItemId(newId);
 							const params = new URLSearchParams(window.location.search);
 							params.set("id", newId);
-							router.replace(`${pathname}?${params.toString()}`, {
-								scroll: false,
-							});
+							writeSearchParams(params);
 							pendingSaveRef.current = { localId: item.id, dbId: newId };
 						},
 						onError: () => {
@@ -223,7 +222,7 @@ export default function AudioPageClient({
 				setActiveItems((prev) => prev.filter((i) => i.id !== item.id));
 			}
 		}
-	}, [activeItems, saveAudioHistory, router, pathname]);
+	}, [activeItems, saveAudioHistory]);
 
 	useEffect(() => {
 		const pending = pendingSaveRef.current;
@@ -278,12 +277,9 @@ export default function AudioPageClient({
 		void ensureKey();
 	}, [isAuthenticated, selectedOrganization, selectedProject]);
 
-	// Keep URL in sync with selected model(s)
+	// Keep URL in sync with selected model(s). Read current URL params
+	// directly to avoid stale searchParams closures.
 	useEffect(() => {
-		// Read current URL params directly to avoid stale searchParams closure
-		// and to prevent an infinite loop where router.replace produces a new
-		// searchParams reference that re-triggers this effect (each such cycle
-		// causes Next.js to refetch the RSC, re-hitting /orgs forever).
 		const currentParams = new URLSearchParams(window.location.search);
 		if (comparisonMode) {
 			currentParams.set("model", selectedModels.join(","));
@@ -297,13 +293,8 @@ export default function AudioPageClient({
 			}
 			currentParams.delete("compare");
 		}
-		const qs = currentParams.toString();
-		const nextUrl = `${pathname}${qs ? `?${qs}` : ""}`;
-		const currentUrl = `${window.location.pathname}${window.location.search}`;
-		if (nextUrl !== currentUrl) {
-			router.replace(nextUrl, { scroll: false });
-		}
-	}, [comparisonMode, pathname, router, selectedModels]);
+		writeSearchParams(currentParams);
+	}, [comparisonMode, selectedModels]);
 
 	useEffect(() => {
 		if (selectedModels.length > 0) {
@@ -631,9 +622,8 @@ export default function AudioPageClient({
 		pendingRef.current = 0;
 		const params = new URLSearchParams(window.location.search);
 		params.delete("id");
-		const qs = params.toString();
-		router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-	}, [pathname, router]);
+		writeSearchParams(params);
+	}, []);
 
 	const handleItemClick = useCallback(
 		(itemId: string) => {
@@ -655,9 +645,9 @@ export default function AudioPageClient({
 			} else {
 				params.delete("compare");
 			}
-			router.push(`${pathname}?${params.toString()}`, { scroll: false });
+			writeSearchParams(params, "push");
 		},
-		[activeItems, galleryItems, pathname, router],
+		[activeItems, galleryItems],
 	);
 
 	const chatPlanCreditsRemaining =
