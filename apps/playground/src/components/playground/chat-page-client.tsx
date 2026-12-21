@@ -66,6 +66,7 @@ import {
 	type ChatFinish,
 	type ReplyTarget,
 	type ReplyEnd,
+	hasAssistantOutput,
 } from "@/lib/lounge-replies";
 import { mapModels } from "@/lib/mapmodels";
 import { parsePlaygroundMessageMetadata } from "@/lib/message-metadata";
@@ -141,14 +142,6 @@ function extractSourcePartsJson(parts: UIMessage["parts"]): string | undefined {
 
 function comparisonFits() {
 	return window.matchMedia("(min-width: 48rem)").matches;
-}
-
-function hasAssistantOutput(message: UIMessage): boolean {
-	return message.parts.some((part) =>
-		part.type === "text" || part.type === "reasoning"
-			? part.text.trim().length > 0
-			: part.type !== "step-start",
-	);
 }
 
 function assistantReplyBody(result: ChatFinish) {
@@ -682,6 +675,7 @@ function useLoungeChat({
 	const streaming = chat.status === "submitted" || chat.status === "streaming";
 	return {
 		...chat,
+		regenerate: session.regenerate,
 		beginTurn,
 		endTurn,
 		isShown,

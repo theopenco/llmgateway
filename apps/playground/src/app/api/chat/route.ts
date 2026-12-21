@@ -11,6 +11,7 @@ import {
 	createUIMessageStream,
 	createUIMessageStreamResponse,
 } from "ai";
+import Decimal from "decimal.js";
 import { z } from "zod";
 
 import { describeGatewayError } from "@/lib/gateway-error";
@@ -24,6 +25,7 @@ import {
 	readNumber,
 	readString,
 	type PlaygroundMessageMetadata,
+	parsePlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
 import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
@@ -293,6 +295,27 @@ interface ProjectRetrievalResponse {
 		fileName: string;
 	}[];
 	memories: string[];
+}
+
+type ReplyUsage = NonNullable<PlaygroundMessageMetadata["usage"]>;
+function addStepUsage(
+	previous: ReplyUsage | undefined,
+	step: ReplyUsage,
+): ReplyUsage {
+	const sum = (left?: number, right?: number) =>
+		left === undefined && right === undefined
+			? undefined
+			: new Decimal(left ?? 0).plus(right ?? 0).toNumber();
+	return {
+		inputTokens: sum(previous?.inputTokens, step.inputTokens),
+		cachedInputTokens: sum(previous?.cachedInputTokens, step.cachedInputTokens),
+		outputTokens: sum(previous?.outputTokens, step.outputTokens),
+		totalCost: sum(previous?.totalCost, step.totalCost),
+		steps: (previous?.steps ?? (previous ? 1 : 0)) + 1,
+		pricedSteps:
+			(previous?.pricedSteps ?? (previous?.totalCost === undefined ? 0 : 1)) +
+			(step.totalCost === undefined ? 0 : 1),
+	};
 }
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
@@ -838,6 +861,11 @@ export async function POST(req: Request) {
 
 		// Build the UI message stream and pipe through SSE formatting
 		let latestMessageMetadata: PlaygroundMessageMetadata | undefined;
+		const last = messages.at(-1);
+		let usage =
+			last?.role === "assistant"
+				? parsePlaygroundMessageMetadata(last.metadata)?.usage
+				: undefined;
 		const uiStream = result.toUIMessageStream({
 			originalMessages: messages,
 			sendReasoning: true,
@@ -866,8 +894,9 @@ export async function POST(req: Request) {
 					extractPlaygroundMessageMetadata(part),
 					latestGatewayResponseMetadata,
 				);
-				if (metadata) {
-					latestMessageMetadata = metadata;
+				if (metadata?.usage) {
+					usage = addStepUsage(usage, metadata.usage);
+					latestMessageMetadata = { ...metadata, usage };
 				}
 				return undefined;
 			},

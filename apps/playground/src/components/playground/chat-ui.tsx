@@ -1592,28 +1592,38 @@ export const ChatUI = ({
 		if (isActive) {
 			return null;
 		}
-		const costs = new Map<string, number | undefined>();
+		const replies = new Map<string, PlaygroundMessageMetadata["usage"]>();
 		for (const message of [...(savedMessages ?? []), ...messages]) {
 			if (message.role !== "assistant") {
 				continue;
 			}
-			const cost = parsePlaygroundMessageMetadata(message.metadata)?.usage
-				?.totalCost;
-			costs.set(message.id, cost ?? costs.get(message.id));
+			const usage = parsePlaygroundMessageMetadata(message.metadata)?.usage;
+			const saved = replies.get(message.id);
+			if (
+				!saved ||
+				(usage?.totalCost !== undefined &&
+					(usage.steps ?? 1) >= (saved.steps ?? 1))
+			) {
+				replies.set(message.id, usage);
+			}
 		}
-		const replies = costs.size;
-		const known = Array.from(costs.values()).filter(
-			(cost) => cost !== undefined,
-		);
-		const priced = known.length;
+		let total = 0;
+		let priced = 0;
+		let steps = 0;
+		replies.forEach((usage) => {
+			steps += usage?.steps ?? 1;
+			if (usage?.totalCost !== undefined) {
+				priced += usage.pricedSteps ?? 1;
+				total += usage.totalCost;
+			}
+		});
 		if (!priced) {
 			return null;
 		}
-		const total = known.reduce((sum, cost) => sum + cost, 0);
 		const label =
-			priced === replies
+			priced === steps
 				? "Chat total"
-				: `Cost for ${priced} of ${replies} replies`;
+				: "Cost for " + priced + " of " + steps + " requests";
 		return (
 			<span className="mr-2 inline-block font-medium tabular-nums text-foreground">
 				{label}: {formatCost(total)}

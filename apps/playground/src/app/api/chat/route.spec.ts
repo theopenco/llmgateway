@@ -184,6 +184,7 @@ describe("Lounge connector chat", () => {
 							{
 								type: "finish",
 								finishReason: { unified: "stop", raw: undefined },
+								providerMetadata: { llmgateway: { usage: { cost: 0.02 } } },
 								usage,
 							},
 						],
@@ -202,6 +203,9 @@ describe("Lounge connector chat", () => {
 						{
 							id: "assistant-message",
 							role: "assistant",
+							metadata: {
+								usage: { totalCost: 0.01, inputTokens: 3, outputTokens: 4 },
+							},
 							parts: [
 								{
 									type: "dynamic-tool",
@@ -222,6 +226,14 @@ describe("Lounge connector chat", () => {
 			);
 			const content = await response.text();
 			expect(content).toContain("Done");
+			const finish = content
+				.split("\n")
+				.find((line) => line.includes('"type":"finish"'))!;
+			expect(JSON.parse(finish.slice(6)).messageMetadata.usage).toMatchObject({
+				totalCost: 0.03,
+				inputTokens: 4,
+				outputTokens: 5,
+			});
 			const executions = fixture.api.mock.calls.filter(
 				([path]) => path === "/connectors/{connectorId}/tools/{toolName}",
 			);

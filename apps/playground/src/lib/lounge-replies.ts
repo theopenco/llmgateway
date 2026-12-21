@@ -33,6 +33,7 @@ export type RetrySave = (() => void) | "conflict" | null;
 
 export interface LoungeSession {
 	readonly chat: Chat<UIMessage>;
+	regenerate: Chat<UIMessage>["regenerate"];
 	getRetrySave: () => RetrySave;
 	subscribeSave: (listener: () => void) => () => void;
 	/** Hands the session to the view showing it; it outlives its views. */
@@ -70,8 +71,16 @@ const replies = new Map<
 // Who is signed in to this tab, once a view has loaded them: the owner of a
 // reply its view could not name.
 let signedIn: string | undefined;
-// Sessions from a request until its reply is saved, a temporary chat's
-// included.
+
+export function hasAssistantOutput(message: UIMessage): boolean {
+	return message.parts.some((part) =>
+		part.type === "text" || part.type === "reasoning"
+			? part.text.trim().length > 0
+			: part.type !== "step-start" &&
+				!("state" in part && part.state === "input-streaming"),
+	);
+}
+
 const requesting = new Set<LoungeSession>();
 
 export function createLoungeSession(): LoungeSession {
@@ -81,6 +90,7 @@ export function createLoungeSession(): LoungeSession {
 	let owner: string | undefined;
 	let stops = 0;
 	let saving = false;
+	let beforeRetry: UIMessage[] | undefined;
 	let retrySave: RetrySave = null;
 	let retryTimer: ReturnType<typeof setTimeout> | undefined;
 	const listeners = new Set<() => void>();
@@ -155,6 +165,18 @@ export function createLoungeSession(): LoungeSession {
 				error = failure;
 			},
 			onFinish: async (result) => {
+				const original = beforeRetry;
+				beforeRetry = undefined;
+				if (
+					original &&
+					(result.isError ||
+						result.isDisconnect ||
+						(!result.isAbort && result.finishReason === undefined) ||
+						!hasAssistantOutput(result.message))
+				) {
+					session.chat.messages = original;
+					result = { ...result, messages: original, isError: true };
+				}
 				const end = { result, reply, error, save };
 				error = null;
 				try {
@@ -167,6 +189,18 @@ export function createLoungeSession(): LoungeSession {
 				}
 			},
 		}),
+		regenerate: async (options) => {
+			const messages = session.chat.messages;
+			beforeRetry =
+				messages.at(-1)?.role === "assistant" ? messages : undefined;
+			try {
+				await session.chat.regenerate(options);
+			} finally {
+				if (beforeRetry === messages) {
+					beforeRetry = undefined;
+				}
+			}
+		},
 		getRetrySave: () => retrySave,
 		subscribeSave: (listener) => {
 			listeners.add(listener);

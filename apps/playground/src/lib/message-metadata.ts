@@ -14,6 +14,8 @@ export interface PlaygroundMessageMetadata extends Record<string, unknown> {
 		cachedInputTokens?: number;
 		outputTokens?: number;
 		totalCost?: number;
+		steps?: number;
+		pricedSteps?: number;
 	};
 }
 
@@ -45,6 +47,8 @@ export function parsePlaygroundMessageMetadata(
 				cachedInputTokens: readNumber(usageValue.cachedInputTokens),
 				outputTokens: readNumber(usageValue.outputTokens),
 				totalCost: readNumber(usageValue.totalCost),
+				steps: readNumber(usageValue.steps),
+				pricedSteps: readNumber(usageValue.pricedSteps),
 			}
 		: undefined;
 
