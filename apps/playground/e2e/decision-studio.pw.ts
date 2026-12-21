@@ -58,17 +58,27 @@ test("decision comparison stays off when reloading or reopening a saved run", as
 	expect(calls).toEqual(["jev-1.13.0", "jev-1.14.0", "jev-1.13.0"]);
 });
 
-for (const generationIsPending of [false, true]) {
+for (const [generationIsPending, sameOrganization] of [
+	[false, false],
+	[true, false],
+	[false, true],
+	[true, true],
+]) {
 	const pendingStep = generationIsPending ? "generation" : "autosave";
-	test(`switching organizations wins over a decision with pending ${pendingStep}`, async ({
-		page,
-		baseURL,
-	}) => {
+	const title = sameOrganization
+		? `reselecting the same organization follows the saved decision after pending ${pendingStep}`
+		: `switching organizations wins over a decision with pending ${pendingStep}`;
+	test(title, async ({ page, baseURL }) => {
 		test.skip(requiresLocalStack(baseURL), "requires a locally seeded stack");
 		await signIn(page);
 
 		const originalOrgId = "test-org-id";
-		const nextOrgId = "test-no-retention-org-id";
+		const nextOrgId = sameOrganization
+			? originalOrgId
+			: "test-no-retention-org-id";
+		const nextOrgName = sameOrganization
+			? "Test Organization"
+			: "Test No Retention Organization";
 		const generation = Promise.withResolvers<null>();
 		const save = Promise.withResolvers<null>();
 		const navigation = Promise.withResolvers<null>();
@@ -78,7 +88,9 @@ for (const generationIsPending of [false, true]) {
 		const isOrgNavigation = (url: URL) =>
 			url.pathname === "/decisions" &&
 			url.searchParams.get("orgId") === nextOrgId &&
-			url.searchParams.has("_rsc");
+			url.searchParams.has("_rsc") &&
+			(!sameOrganization ||
+				(!url.searchParams.has("projectId") && !url.searchParams.has("id")));
 
 		await page.route("**/api/decisions", async (route) => {
 			const body = route.request().postDataJSON() as ForwardedRequest;
@@ -99,14 +111,23 @@ for (const generationIsPending of [false, true]) {
 		});
 
 		try {
-			await page.goto(`/decisions?orgId=${originalOrgId}&model=jev-1.13.0`);
+			const params = new URLSearchParams({
+				orgId: originalOrgId,
+				model: "jev-1.13.0",
+			});
+			if (sameOrganization) {
+				params.set("projectId", "test-project-id");
+			}
+			await page.goto(`/decisions?${params}`);
 			await page
 				.getByRole("button", { name: /Triage a support ticket/ })
 				.click();
 			const prompt = `Decision before organization switch ${Date.now()}`;
 			await page.getByLabel("Input to decide on").fill(prompt);
+			const generating = page.waitForRequest("**/api/decisions");
 			const saving = page.waitForRequest(isSave);
 			await page.getByRole("button", { name: "Decide", exact: true }).click();
+			await generating;
 			if (!generationIsPending) {
 				generation.resolve(null);
 				await saving;
@@ -119,9 +140,14 @@ for (const generationIsPending of [false, true]) {
 				.getByRole("button", { name: "Test Organization", exact: true })
 				.click();
 			await page
-				.getByRole("menuitem", { name: "Test No Retention Organization" })
+				.getByRole("menuitem", { name: nextOrgName, exact: true })
 				.click();
 			await navigating;
+			if (sameOrganization && generationIsPending) {
+				navigation.resolve(null);
+				await expect(page).not.toHaveURL(/[?&]projectId=/);
+				await expect(page).not.toHaveURL(/[?&]id=/);
+			}
 			generation.resolve(null);
 			expect((await saving).postDataJSON()).toMatchObject({
 				organizationId: originalOrgId,
@@ -131,13 +157,44 @@ for (const generationIsPending of [false, true]) {
 			const localRunId = await page
 				.locator('[id^="gallery-"]')
 				.getAttribute("id");
+			const refreshed = page.waitForResponse(
+				(response) =>
+					new URL(response.url()).pathname === "/playground/decision-history" &&
+					response.request().method() === "GET",
+			);
 			const saved = page.waitForResponse((response) =>
 				isSave(response.request()),
 			);
 			save.resolve(null);
-			expect((await saved).ok()).toBe(true);
-			// The history row replaced the local run, so autosave has finished.
-			await expect(page.locator(`[id="${localRunId}"]`)).toHaveCount(0);
+			const savedResponse = await saved;
+			expect(savedResponse.ok()).toBe(true);
+			await refreshed;
+			await expect(page.getByRole("button", { name: prompt })).toHaveCount(1);
+
+			if (sameOrganization) {
+				const id = (await savedResponse.json()).item.id as string;
+				const result = page
+					.locator(`[id="gallery-${id}"]`)
+					.getByText("92% yes");
+				if (!generationIsPending) {
+					await expect(
+						page.locator(`[id="${localRunId}"]`).getByText("92% yes"),
+					).toBeVisible();
+					await expect(page).toHaveURL(/[?&]projectId=test-project-id(?:&|$)/);
+					await expect(page).not.toHaveURL(/[?&]id=/);
+					navigation.resolve(null);
+				}
+				await expect(page).toHaveURL(
+					(url) =>
+						url.searchParams.get("orgId") === originalOrgId &&
+						!url.searchParams.has("projectId") &&
+						url.searchParams.get("id") === id,
+				);
+				await expect(page.getByLabel("Input to decide on")).toHaveValue(prompt);
+				await expect(result).toBeVisible();
+				return;
+			}
+			await expect(page.locator(`[id="${localRunId}"]`)).toBeVisible();
 			await expect(page).not.toHaveURL(/[?&]id=/);
 		} finally {
 			generation.resolve(null);
@@ -165,7 +222,7 @@ test("restores a saved decision's text and image after reselecting the same orga
 	test.skip(requiresLocalStack(baseURL), "requires a locally seeded stack");
 	await signIn(page);
 
-	const api = process.env.PW_API_URL ?? "http://localhost:4202";
+	const api = process.env.PW_API_URL ?? "http://localhost:4002";
 	const orgId = "test-org-id";
 	const projectId = "test-project-id";
 	const modelId = "jev-1.13.0";

@@ -196,10 +196,25 @@ export default function DecisionsPageClient({
 	const visibleActiveItems = useMemo(() => {
 		const historyIds = new Set(historyData?.items.map((item) => item.id));
 		return activeItems.filter((item) => {
+			if (item.organizationId !== selectedOrganization?.id) {
+				return false;
+			}
 			const dbId = savedRuns.get(item.id);
-			return dbId === undefined || !historyIds.has(dbId);
+			return (
+				(selectedItemId === null &&
+					followRunIdRef.current === item.id &&
+					item.organizationId === selectedOrganization?.id) ||
+				dbId === undefined ||
+				!historyIds.has(dbId)
+			);
 		});
-	}, [activeItems, historyData, savedRuns]);
+	}, [
+		activeItems,
+		historyData,
+		savedRuns,
+		selectedItemId,
+		selectedOrganization?.id,
+	]);
 	const galleryItemKeys = useMemo(() => {
 		const keys = new Map<string, string>();
 		savedRuns.forEach((dbId, localId) => keys.set(dbId, localId));
@@ -223,8 +238,14 @@ export default function DecisionsPageClient({
 				models: item.models.map((m) => ({ ...m, isLoading: false })),
 			}),
 		);
-		return [...visibleActiveItems, ...historical];
-	}, [visibleActiveItems, historyData, selectedDetail]);
+		const visibleSavedIds = new Set(
+			visibleActiveItems.map((item) => savedRuns.get(item.id)),
+		);
+		return [
+			...visibleActiveItems,
+			...historical.filter((item) => !visibleSavedIds.has(item.id)),
+		];
+	}, [visibleActiveItems, historyData, savedRuns, selectedDetail]);
 
 	const displayItems = useMemo<DecisionGalleryItem[]>(() => {
 		if (visibleActiveItems.length > 0) {
@@ -274,19 +295,7 @@ export default function DecisionsPageClient({
 				},
 			})
 				.then((data) => {
-					const newId = data.item.id;
-					setSavedRuns((prev) => new Map(prev).set(item.id, newId));
-					const params = new URLSearchParams(window.location.search);
-					if (followRunIdRef.current !== item.id || params.has("id")) {
-						return;
-					}
-					// The editor already holds this run; restoring it again would
-					// undo edits made after the run.
-					followRunIdRef.current = null;
-					setRestoredItemId(newId);
-					setSelectedItemId(newId);
-					params.set("id", newId);
-					writeSearchParams(params);
+					setSavedRuns((prev) => new Map(prev).set(item.id, data.item.id));
 				})
 				.catch(() => {
 					toast.error(
@@ -295,6 +304,36 @@ export default function DecisionsPageClient({
 				});
 		}
 	}, [activeItems, saveDecisionHistory]);
+
+	useEffect(() => {
+		const localId = followRunIdRef.current;
+		if (isOrganizationSwitchPending || !localId) {
+			return;
+		}
+		const run = activeItems.find((item) => item.id === localId);
+		if (!run || run.organizationId !== selectedOrganization?.id) {
+			followRunIdRef.current = null;
+			return;
+		}
+		const savedId = savedRuns.get(localId);
+		if (!savedId) {
+			return;
+		}
+		const params = new URLSearchParams(window.location.search);
+		followRunIdRef.current = null;
+		if (params.has("id")) {
+			return;
+		}
+		setRestoredItemId(savedId);
+		setSelectedItemId(savedId);
+		params.set("id", savedId);
+		writeSearchParams(params);
+	}, [
+		activeItems,
+		isOrganizationSwitchPending,
+		savedRuns,
+		selectedOrganization?.id,
+	]);
 
 	// Drop handed-over runs from local state; they are already hidden.
 	useEffect(() => {
@@ -814,7 +853,6 @@ export default function DecisionsPageClient({
 
 			// A native history write can interrupt this navigation before it commits.
 			organizationSwitchPendingRef.current = true;
-			followRunIdRef.current = null;
 			startOrganizationSwitch(() => {
 				router.push(nextSearch ? `/decisions?${nextSearch}` : "/decisions");
 			});
