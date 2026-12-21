@@ -11,7 +11,7 @@ import {
 	Square,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -34,6 +34,7 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { cn } from "@/lib/utils";
+import { writeSearchParams } from "@/lib/write-search-params";
 
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 import {
@@ -70,7 +71,6 @@ interface EscapeClientProps {
 	models: ApiModel[];
 	providers: ApiProvider[];
 	selectedOrganization: Organization | null;
-	projects: Project[];
 	selectedProject: Project | null;
 	initialModelPreference: string | null;
 	initialLevelId: number;
@@ -105,7 +105,6 @@ export function EscapeClient({
 	initialModelPreference,
 	initialLevelId,
 }: EscapeClientProps) {
-	const router = useRouter();
 	const pathname = usePathname();
 	const searchParams = useSearchParams();
 	const posthog = usePostHog();
@@ -214,9 +213,9 @@ export function EscapeClient({
 			reset(nextLevelId);
 			const params = new URLSearchParams(searchParams.toString());
 			params.set("level", String(nextLevelId));
-			router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+			writeSearchParams(params);
 		},
-		[pathname, reset, router, searchParams],
+		[reset, searchParams],
 	);
 
 	// Recording happens here, at the one point a run can end, rather than in an

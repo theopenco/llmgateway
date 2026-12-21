@@ -341,8 +341,12 @@ const modelsMemo = new Map<string, { data: ApiModel[]; fetchedAt: number }>();
 
 export function fetchModelsResponseFromApi(
 	apiBackendUrl: string,
+	signal?: AbortSignal,
 ): Promise<Response> {
-	return fetch(`${apiBackendUrl}/internal/models`, { cache: "no-store" });
+	return fetch(`${apiBackendUrl}/internal/models`, {
+		cache: "no-store",
+		signal,
+	});
 }
 
 export async function fetchModelsFromApi(

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request } from "@playwright/test";
 
 // Requires a locally running stack with a seeded database (`pnpm setup`);
 // the signed-in tests log in as the seeded admin. See
@@ -56,6 +56,263 @@ test("decision comparison stays off when reloading or reopening a saved run", as
 	await decide.click();
 	await expect(page.getByText("321 input tokens")).toHaveCount(1);
 	expect(calls).toEqual(["jev-1.13.0", "jev-1.14.0", "jev-1.13.0"]);
+});
+
+for (const [generationIsPending, sameOrganization] of [
+	[false, false],
+	[true, false],
+	[false, true],
+	[true, true],
+]) {
+	const pendingStep = generationIsPending ? "generation" : "autosave";
+	const title = sameOrganization
+		? `reselecting the same organization follows the saved decision after pending ${pendingStep}`
+		: `switching organizations wins over a decision with pending ${pendingStep}`;
+	test(title, async ({ page, baseURL }) => {
+		test.skip(requiresLocalStack(baseURL), "requires a locally seeded stack");
+		await signIn(page);
+
+		const originalOrgId = "test-org-id";
+		const nextOrgId = sameOrganization
+			? originalOrgId
+			: "test-no-retention-org-id";
+		const nextOrgName = sameOrganization
+			? "Test Organization"
+			: "Test No Retention Organization";
+		const generation = Promise.withResolvers<null>();
+		const save = Promise.withResolvers<null>();
+		const navigation = Promise.withResolvers<null>();
+		const isSave = (request: Request) =>
+			new URL(request.url()).pathname === "/playground/decision-history" &&
+			request.method() === "POST";
+		const isOrgNavigation = (url: URL) =>
+			url.pathname === "/decisions" &&
+			url.searchParams.get("orgId") === nextOrgId &&
+			url.searchParams.has("_rsc") &&
+			(!sameOrganization ||
+				(!url.searchParams.has("projectId") && !url.searchParams.has("id")));
+
+		await page.route("**/api/decisions", async (route) => {
+			const body = route.request().postDataJSON() as ForwardedRequest;
+			await generation.promise;
+			await route.fulfill({
+				json: { model: body.model, answers: stubAnswers(body.questions) },
+			});
+		});
+		await page.route("**/playground/decision-history*", async (route) => {
+			if (isSave(route.request())) {
+				await save.promise;
+			}
+			await route.continue();
+		});
+		await page.route(isOrgNavigation, async (route) => {
+			await navigation.promise;
+			await route.continue();
+		});
+
+		try {
+			const params = new URLSearchParams({
+				orgId: originalOrgId,
+				model: "jev-1.13.0",
+			});
+			if (sameOrganization) {
+				params.set("projectId", "test-project-id");
+			}
+			await page.goto(`/decisions?${params}`);
+			await page
+				.getByRole("button", { name: /Triage a support ticket/ })
+				.click();
+			const prompt = `Decision before organization switch ${Date.now()}`;
+			await page.getByLabel("Input to decide on").fill(prompt);
+			const generating = page.waitForRequest("**/api/decisions");
+			const saving = page.waitForRequest(isSave);
+			await page.getByRole("button", { name: "Decide", exact: true }).click();
+			await generating;
+			if (!generationIsPending) {
+				generation.resolve(null);
+				await saving;
+			}
+
+			const navigating = page.waitForRequest((request) =>
+				isOrgNavigation(new URL(request.url())),
+			);
+			await page
+				.getByRole("button", { name: "Test Organization", exact: true })
+				.click();
+			await page
+				.getByRole("menuitem", { name: nextOrgName, exact: true })
+				.click();
+			await navigating;
+			if (sameOrganization && generationIsPending) {
+				navigation.resolve(null);
+				await expect(page).not.toHaveURL(/[?&]projectId=/);
+				await expect(page).not.toHaveURL(/[?&]id=/);
+			}
+			generation.resolve(null);
+			expect((await saving).postDataJSON()).toMatchObject({
+				organizationId: originalOrgId,
+				prompt,
+			});
+
+			const localRunId = await page
+				.locator('[id^="gallery-"]')
+				.getAttribute("id");
+			const refreshed = page.waitForResponse(
+				(response) =>
+					new URL(response.url()).pathname === "/playground/decision-history" &&
+					response.request().method() === "GET",
+			);
+			const saved = page.waitForResponse((response) =>
+				isSave(response.request()),
+			);
+			save.resolve(null);
+			const savedResponse = await saved;
+			expect(savedResponse.ok()).toBe(true);
+			await refreshed;
+			await expect(page.getByRole("button", { name: prompt })).toHaveCount(1);
+
+			if (sameOrganization) {
+				const id = (await savedResponse.json()).item.id as string;
+				const result = page
+					.locator(`[id="gallery-${id}"]`)
+					.getByText("92% yes");
+				if (!generationIsPending) {
+					await expect(
+						page.locator(`[id="${localRunId}"]`).getByText("92% yes"),
+					).toBeVisible();
+					await expect(page).toHaveURL(/[?&]projectId=test-project-id(?:&|$)/);
+					await expect(page).not.toHaveURL(/[?&]id=/);
+					navigation.resolve(null);
+				}
+				await expect(page).toHaveURL(
+					(url) =>
+						url.searchParams.get("orgId") === originalOrgId &&
+						!url.searchParams.has("projectId") &&
+						url.searchParams.get("id") === id,
+				);
+				await expect(page.getByLabel("Input to decide on")).toHaveValue(prompt);
+				await expect(result).toBeVisible();
+				return;
+			}
+			await expect(page.locator(`[id="${localRunId}"]`)).toBeVisible();
+			await expect(page).not.toHaveURL(/[?&]id=/);
+		} finally {
+			generation.resolve(null);
+			save.resolve(null);
+			navigation.resolve(null);
+		}
+
+		await expect(page).toHaveURL(new RegExp(`[?&]orgId=${nextOrgId}(?:&|$)`));
+		await expect(
+			page.getByRole("button", {
+				name: "Test No Retention Organization",
+				exact: true,
+			}),
+		).toBeVisible();
+		await expect(page).not.toHaveURL(/[?&]id=/);
+		await page.getByRole("switch", { name: "Comparison mode" }).press("Space");
+		await expect(page).toHaveURL(/[?&]compare=1/);
+	});
+}
+
+test("restores a saved decision's text and image after reselecting the same organization", async ({
+	page,
+	baseURL,
+}) => {
+	test.skip(requiresLocalStack(baseURL), "requires a locally seeded stack");
+	await signIn(page);
+
+	const api = process.env.PW_API_URL ?? "http://localhost:4002";
+	const orgId = "test-org-id";
+	const projectId = "test-project-id";
+	const modelId = "jev-1.13.0";
+	const prompt = `Saved decision with an image ${Date.now()}`;
+	const dataUrl =
+		"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+	const questions = [
+		{ type: "predicate", name: "is_urgent", instructions: "Is it urgent?" },
+	];
+	const saved = await page.request.post(`${api}/playground/decision-history`, {
+		data: {
+			organizationId: orgId,
+			prompt,
+			inputImages: [{ dataUrl, mediaType: "image/png" }],
+			questions,
+			models: [
+				{ modelId, modelName: "Jev 1.13", answers: stubAnswers(questions) },
+			],
+		},
+	});
+	await expect(saved).toBeOK();
+	const id = (await saved.json()).item.id as string;
+	const detailUrl = `${api}/playground/decision-history/${id}`;
+	const detail = Promise.withResolvers<null>();
+	const navigation = Promise.withResolvers<null>();
+	const isOrgNavigation = (url: URL) =>
+		url.pathname === "/decisions" &&
+		url.searchParams.get("orgId") === orgId &&
+		url.searchParams.get("id") === id &&
+		!url.searchParams.has("projectId") &&
+		url.searchParams.has("_rsc");
+	const input = page.getByLabel("Input to decide on");
+	const editorImage = page
+		.getByRole("button", { name: "Remove image 1" })
+		.locator("..")
+		.getByRole("img", { name: "Input image 1" });
+
+	try {
+		await page.route(detailUrl, async (route) => {
+			await detail.promise;
+			await route.continue();
+		});
+		await page.route(isOrgNavigation, async (route) => {
+			await navigation.promise;
+			await route.continue();
+		});
+
+		const fetchingDetail = page.waitForRequest(detailUrl);
+		const params = new URLSearchParams({
+			orgId,
+			projectId,
+			model: modelId,
+			id,
+		});
+		await page.goto(`/decisions?${params}`);
+		await fetchingDetail;
+		await expect(input).toBeDisabled();
+
+		const navigating = page.waitForRequest((request) =>
+			isOrgNavigation(new URL(request.url())),
+		);
+		await page
+			.getByRole("button", { name: "Test Organization", exact: true })
+			.click();
+		await page
+			.getByRole("menuitem", { name: "Test Organization", exact: true })
+			.click();
+		await navigating;
+
+		// Prove the detail reached React before letting the navigation commit.
+		detail.resolve(null);
+		await expect(
+			page
+				.locator(`[id="gallery-${id}"]`)
+				.getByRole("img", { name: "Input image 1" }),
+		).toHaveAttribute("src", dataUrl);
+		await expect(page).toHaveURL(/[?&]projectId=test-project-id(?:&|$)/);
+		await expect(input).toHaveValue("");
+		await expect(editorImage).toHaveCount(0);
+
+		navigation.resolve(null);
+		await expect(page).not.toHaveURL(/[?&]projectId=/);
+		await expect(page).toHaveURL((url) => url.searchParams.get("id") === id);
+		await expect(input).toHaveValue(prompt);
+		await expect(editorImage).toHaveAttribute("src", dataUrl);
+	} finally {
+		detail.resolve(null);
+		navigation.resolve(null);
+		await page.request.delete(detailUrl);
+	}
 });
 
 function stubAnswers(questions: ForwardedRequest["questions"]) {

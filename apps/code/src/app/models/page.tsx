@@ -9,6 +9,7 @@ import {
 	DEV_PLAN_PREMIUM_WEEKLY_PERCENT,
 	HIGH_COST_INPUT_PRICE,
 	HIGH_COST_OUTPUT_PRICE,
+	isCodingModel,
 } from "@llmgateway/shared";
 import {
 	fetchModelsFromApi,
@@ -42,6 +43,14 @@ export default async function DevPassModelsPage() {
 		fetchModelsFromApi(config.apiBackendUrl),
 		fetchProvidersFromApi(config.apiBackendUrl),
 	]);
+	// The directory pins the "code" category (hideUseCaseFilter), and its own
+	// category filter is this same predicate over a subset of each model's
+	// mappings, so pre-filtering here can never drop a model the client could
+	// show. It keeps the non-coding half of the catalogue out of the RSC
+	// payload and HTML.
+	const codingModels = models.filter((model) =>
+		isCodingModel({ ...model, providers: model.mappings }),
+	);
 
 	const collectionSchema = {
 		"@context": "https://schema.org",
@@ -66,7 +75,7 @@ export default async function DevPassModelsPage() {
 			<Suspense>
 				<DevPassModelsDirectory
 					uiUrl={config.uiUrl}
-					models={models}
+					models={codingModels}
 					providers={providers}
 					title="Coding models on DevPass"
 					description="The coding models on your DevPass plan — filter by pricing tier to see exactly which models count against the weekly premium allowance and which don't."

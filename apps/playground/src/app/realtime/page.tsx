@@ -158,7 +158,6 @@ export default async function RealtimePage({
 				providers={providers}
 				organizations={organizations}
 				selectedOrganization={selectedOrganization}
-				projects={projects}
 				selectedProject={selectedProject}
 				initialModelPreference={initialModelPreference}
 				initialTranscriptionModelPreference={

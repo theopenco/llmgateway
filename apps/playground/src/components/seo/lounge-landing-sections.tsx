@@ -5,10 +5,10 @@ import { BRAND } from "@/lib/brand";
 import {
 	CHAT_PLAN_PRICES,
 	getChatPlanCreditsLimit,
-	MARKETING_STATS,
 	SELF_REFUND_USAGE_PERCENT,
 	SELF_REFUND_WINDOW_DAYS,
 } from "@llmgateway/shared";
+import { MARKETING_STATS } from "@llmgateway/shared/marketing";
 
 const CHAT_FEATURES = [
 	"Model comparison",

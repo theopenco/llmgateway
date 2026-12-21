@@ -7,7 +7,6 @@ import {
 	useStripe as useStripeElements,
 } from "@stripe/react-stripe-js";
 import { keepPreviousData, useQueryClient } from "@tanstack/react-query";
-import confetti from "canvas-confetti";
 import { Decimal } from "decimal.js";
 import {
 	ChevronDown,
@@ -962,32 +961,44 @@ function SuccessStep({
 
 	useEffect(() => {
 		const duration = 2000;
-		const end = Date.now() + duration;
 		let rafId: number;
+		let cancelled = false;
 
-		const frame = () => {
-			void confetti({
-				particleCount: 3,
-				angle: 60,
-				spread: 55,
-				origin: { x: 0, y: 0.7 },
-				colors: ["#10b981", "#3b82f6", "#8b5cf6"],
-			});
-			void confetti({
-				particleCount: 3,
-				angle: 120,
-				spread: 55,
-				origin: { x: 1, y: 0.7 },
-				colors: ["#10b981", "#3b82f6", "#8b5cf6"],
-			});
-
-			if (Date.now() < end) {
-				rafId = requestAnimationFrame(frame);
+		// canvas-confetti is only needed on this success step, so it stays out
+		// of the dashboard bundle until a payment completes.
+		void import("canvas-confetti").then(({ default: confetti }) => {
+			if (cancelled) {
+				return;
 			}
-		};
+			const end = Date.now() + duration;
+			const frame = () => {
+				void confetti({
+					particleCount: 3,
+					angle: 60,
+					spread: 55,
+					origin: { x: 0, y: 0.7 },
+					colors: ["#10b981", "#3b82f6", "#8b5cf6"],
+				});
+				void confetti({
+					particleCount: 3,
+					angle: 120,
+					spread: 55,
+					origin: { x: 1, y: 0.7 },
+					colors: ["#10b981", "#3b82f6", "#8b5cf6"],
+				});
 
-		frame();
-		return () => cancelAnimationFrame(rafId);
+				if (Date.now() < end) {
+					rafId = requestAnimationFrame(frame);
+				}
+			};
+
+			frame();
+		});
+
+		return () => {
+			cancelled = true;
+			cancelAnimationFrame(rafId);
+		};
 	}, []);
 
 	const handleEnableAutoTopUp = () => {

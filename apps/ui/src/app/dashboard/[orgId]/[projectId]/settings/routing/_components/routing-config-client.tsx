@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { RotateCcw, Save } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
@@ -19,7 +20,7 @@ import { Input } from "@/lib/components/input";
 import { Label } from "@/lib/components/label";
 import { Switch } from "@/lib/components/switch";
 import { hasEnterpriseFeature } from "@/lib/enterprise-feature-access";
-import { useFetchClient } from "@/lib/fetch-client";
+import { useApi, useFetchClient } from "@/lib/fetch-client";
 
 import { canManageProject } from "@llmgateway/shared/organization-roles";
 
@@ -318,6 +319,8 @@ export function RoutingConfigClient({
 	orgId: string;
 	projectId: string;
 }) {
+	const api = useApi();
+	const queryClient = useQueryClient();
 	const fetchClient = useFetchClient();
 	const { selectedOrganization } = useDashboardNavigation();
 	const { user } = useUser();
@@ -329,61 +332,93 @@ export function RoutingConfigClient({
 		canManageProject(role);
 
 	const [state, setState] = useState<RoutingConfigState>(emptyState());
-	const [defaults, setDefaults] = useState<DefaultsResponse | null>(null);
-	const [isLoading, setIsLoading] = useState(true);
 	const [isSaving, setIsSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [success, setSuccess] = useState<string | null>(null);
 
+	const defaultsQuery = api.useQuery(
+		"get",
+		"/routing-config/config/{projectId}/defaults",
+		{ params: { path: { projectId } } },
+		{ enabled: canManage },
+	);
+	const configQuery = api.useQuery(
+		"get",
+		"/routing-config/config/{projectId}",
+		{ params: { path: { projectId } } },
+		// Another admin may have changed the policy since the cache was filled,
+		// so entering the editor always revalidates before the form is seeded —
+		// including when the query only becomes enabled after team data loads.
+		{ enabled: canManage, refetchOnMount: "always", staleTime: 0 },
+	);
+	const configQueryKey = api.queryOptions(
+		"get",
+		"/routing-config/config/{projectId}",
+		{ params: { path: { projectId } } },
+	).queryKey;
+	const defaults = (defaultsQuery.data ?? null) as DefaultsResponse | null;
+	const loadError =
+		defaultsQuery.isError || configQuery.isError
+			? "Failed to load routing configuration"
+			: null;
+
+	// Seed the editable form once per project, from the revalidated row only —
+	// never from a stale cached one. Later background refetches must not wipe
+	// unsaved edits, so the seed does not repeat.
+	const config = configQuery.data as
+		(RoutingConfigState & { id: string }) | null | undefined;
+	const [seededProjectId, setSeededProjectId] = useState<string | null>(null);
 	useEffect(() => {
-		if (!canManage) {
-			setIsLoading(false);
+		// isError gates a failed revalidation and isPaused an offline one:
+		// TanStack keeps the stale row in `data` in both cases, and seeding it
+		// would let Save write an old policy back. The form stays unseeded
+		// (Save disabled) until a revalidation succeeds.
+		if (
+			!canManage ||
+			configQuery.isPending ||
+			configQuery.isFetching ||
+			configQuery.isPaused ||
+			configQuery.isError ||
+			seededProjectId === projectId
+		) {
 			return;
 		}
-		let cancelled = false;
-		void (async () => {
-			try {
-				const [defaultsRes, configRes] = await Promise.all([
-					fetchClient.GET("/routing-config/config/{projectId}/defaults", {
-						params: { path: { projectId } },
-					}),
-					fetchClient.GET("/routing-config/config/{projectId}", {
-						params: { path: { projectId } },
-					}),
-				]);
-				if (cancelled) {
-					return;
-				}
-				if (defaultsRes.data) {
-					setDefaults(defaultsRes.data as DefaultsResponse);
-				}
-				const row = configRes.data as
-					(RoutingConfigState & { id: string }) | null | undefined;
-				if (row) {
-					setState({
-						enabled: row.enabled,
-						weights: row.weights ?? {},
-						thresholds: row.thresholds ?? {},
-						retry: row.retry ?? {},
-						timeouts: row.timeouts ?? {},
-						history: row.history ?? {},
-						sticky: row.sticky ?? {},
-						session: row.session ?? {},
-						providerPriorities: row.providerPriorities ?? {},
-					});
-				}
-			} catch {
-				setError("Failed to load routing configuration");
-			} finally {
-				if (!cancelled) {
-					setIsLoading(false);
-				}
-			}
-		})();
-		return () => {
-			cancelled = true;
-		};
-	}, [canManage, fetchClient, projectId]);
+		setState(
+			config
+				? {
+						enabled: config.enabled,
+						weights: config.weights ?? {},
+						thresholds: config.thresholds ?? {},
+						retry: config.retry ?? {},
+						timeouts: config.timeouts ?? {},
+						history: config.history ?? {},
+						sticky: config.sticky ?? {},
+						session: config.session ?? {},
+						providerPriorities: config.providerPriorities ?? {},
+					}
+				: emptyState(),
+		);
+		setSeededProjectId(projectId);
+	}, [
+		canManage,
+		config,
+		configQuery.isError,
+		configQuery.isFetching,
+		configQuery.isPaused,
+		configQuery.isPending,
+		projectId,
+		seededProjectId,
+	]);
+
+	// Until the current project's config has been seeded from a successful
+	// read, a save would submit values from a stale or empty form.
+	const notSeeded = seededProjectId !== projectId;
+
+	const isLoading =
+		canManage &&
+		(defaultsQuery.isPending ||
+			configQuery.isPending ||
+			(seededProjectId !== projectId && !configQuery.isError));
 
 	const providerIds = useMemo(() => {
 		if (!defaults) {
@@ -494,7 +529,7 @@ export function RoutingConfigClient({
 						: { enabled: state.session.enabled },
 				providerPriorities: compact(state.providerPriorities),
 			};
-			const { error: apiError } = await fetchClient.PUT(
+			const { data, error: apiError } = await fetchClient.PUT(
 				"/routing-config/config/{projectId}",
 				{
 					params: { path: { projectId } },
@@ -507,6 +542,15 @@ export function RoutingConfigClient({
 						"Failed to save routing configuration",
 				);
 				return;
+			}
+			// Publish the saved row without letting an older read overwrite it or
+			// discarding edits typed while the save was in flight.
+			if (data) {
+				await queryClient.cancelQueries({
+					queryKey: configQueryKey,
+					exact: true,
+				});
+				queryClient.setQueryData(configQueryKey, data);
 			}
 			setSuccess("Routing configuration saved");
 		} catch {
@@ -534,7 +578,14 @@ export function RoutingConfigClient({
 				);
 				return;
 			}
+			// Reset deletes the row server-side; mirror that in the cache.
+			await queryClient.cancelQueries({
+				queryKey: configQueryKey,
+				exact: true,
+			});
+			queryClient.setQueryData(configQueryKey, null);
 			setState(emptyState());
+			setSeededProjectId(projectId);
 			setSuccess("Routing configuration reset to defaults");
 		} catch {
 			setError("Failed to reset routing configuration");
@@ -573,20 +624,26 @@ export function RoutingConfigClient({
 								variant="outline"
 								size="sm"
 								onClick={handleResetAll}
-								disabled={isSaving}
+								// Reset deletes server-side without reading the row, so it
+								// stays available as a recovery action when the read failed.
+								disabled={isSaving || (notSeeded && !configQuery.isError)}
 							>
 								<RotateCcw className="h-4 w-4 mr-1" /> Reset all
 							</Button>
-							<Button size="sm" onClick={handleSave} disabled={isSaving}>
+							<Button
+								size="sm"
+								onClick={handleSave}
+								disabled={isSaving || notSeeded}
+							>
 								<Save className="h-4 w-4 mr-1" /> Save
 							</Button>
 						</div>
 					</div>
 
-					{error ? (
+					{(error ?? loadError) ? (
 						<Card className="border-destructive/40 bg-destructive/5">
 							<CardContent className="pt-4 text-sm text-destructive">
-								{error}
+								{error ?? loadError}
 							</CardContent>
 						</Card>
 					) : null}

@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
 
+import { applyMove, createGame } from "@llmgateway/shared/sandbox-escape";
+
+import type { ApiModel } from "../src/lib/fetch-models";
 import type { Page, Route } from "@playwright/test";
 
 const api = process.env.PW_API_URL ?? "http://localhost:4002";
@@ -1668,3 +1671,68 @@ for (const renew of [false, true]) {
 		},
 	);
 }
+
+test("Escape keeps a saved text model that also outputs images", async ({
+	page,
+	baseURL,
+}) => {
+	const catalogue = await page.request.get(`${api}/internal/models`);
+	expect(catalogue.ok()).toBe(true);
+	const { models } = (await catalogue.json()) as { models: ApiModel[] };
+	const now = Date.now();
+	const model = models
+		.filter(
+			({ status, output }) =>
+				status === "active" &&
+				output?.includes("text") &&
+				output.includes("image"),
+		)
+		.flatMap(({ id, mappings }) =>
+			mappings
+				.filter(
+					({ status, deactivatedAt }) =>
+						status === "active" &&
+						(!deactivatedAt || Date.parse(deactivatedAt) > now),
+				)
+				.map(({ providerId }) => `${providerId}/${id}`),
+		)[0];
+	expect(
+		model,
+		"active text-and-image model in the seeded catalogue",
+	).toBeTruthy();
+
+	const name = "llmgateway_model_escape";
+	const value = encodeURIComponent(model);
+	const context = page.context();
+	await context.addCookies([{ name, value, url: baseURL! }]);
+	const readPreference = async () =>
+		(await context.cookies(baseURL!)).find((cookie) => cookie.name === name)
+			?.value;
+
+	const levelId = 2;
+	await page.route("**/api/escape/move", (route) =>
+		route.fulfill({
+			json: {
+				move: "wait",
+				thought: "Wait one turn",
+				understood: true,
+				state: applyMove(createGame(levelId), "wait"),
+				usedModel: model,
+				usage: { cost: 0.001, promptTokens: 10, completionTokens: 2 },
+			},
+		}),
+	);
+	await page.goto(`/escape?orgId=${org}`);
+	const step = page.getByRole("button", { name: "One step", exact: true });
+	await expect(step).toBeEnabled();
+	expect(await readPreference()).toBe(value);
+
+	await page
+		.getByRole("button", { name: "Level 2 Rate Limited", exact: true })
+		.click();
+	await expect(page).toHaveURL(/[?&]level=2(?:&|$)/);
+	const move = page.waitForRequest("**/api/escape/move");
+	await step.click();
+	expect((await move).postDataJSON()).toEqual({ levelId, moves: [], model });
+	expect(await readPreference()).toBe(value);
+});

@@ -1,9 +1,7 @@
-"use client";
+import { CopyPromptButton } from "./copy-prompt-button";
 
-import { Check, Copy } from "lucide-react";
-import { useState } from "react";
-
-import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+// Server component: only the selected prompt string crosses to the client
+// (inside CopyPromptButton), not all three prompts plus the card markup.
 
 const DOCS_LINKS = `Read these docs first:
 - Quick start: https://docs.llmgateway.io/quick-start
@@ -57,20 +55,10 @@ export function CopyMigrationPrompt({
 	slug: string;
 	provider: string;
 }) {
-	const posthog = usePostHog();
-	const [copied, setCopied] = useState(false);
-
 	const prompt = prompts[slug];
 	if (!prompt) {
 		return null;
 	}
-
-	const handleCopy = async () => {
-		await navigator.clipboard.writeText(prompt);
-		posthog.capture("docs_migration_prompt_copied", { migration: slug });
-		setCopied(true);
-		setTimeout(() => setCopied(false), 2000);
-	};
 
 	return (
 		<div className="my-6 rounded-xl border border-fd-border bg-fd-card p-5">
@@ -84,14 +72,7 @@ export function CopyMigrationPrompt({
 						it reads our docs and handles the migration from {provider} for you.
 					</p>
 				</div>
-				<button
-					type="button"
-					onClick={handleCopy}
-					className="inline-flex w-fit shrink-0 cursor-pointer items-center gap-2 rounded-lg bg-fd-primary px-4 py-2 text-sm font-medium text-fd-primary-foreground transition-colors hover:bg-fd-primary/90"
-				>
-					{copied ? <Check className="size-4" /> : <Copy className="size-4" />}
-					{copied ? "Copied!" : "Copy prompt"}
-				</button>
+				<CopyPromptButton slug={slug} prompt={prompt} />
 			</div>
 		</div>
 	);

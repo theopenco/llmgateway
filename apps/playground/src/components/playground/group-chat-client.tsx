@@ -165,6 +165,8 @@ function Council({
 		stop,
 	} = useChat({
 		messages: restored?.history,
+		// Batch stream chunks: unthrottled, every chunk re-renders the page.
+		throttle: 50,
 		onError: (e) => {
 			setError(e.message);
 			stoppedRef.current = true;

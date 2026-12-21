@@ -1,11 +1,25 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import dynamic from "next/dynamic";
+import { useState } from "react";
 
 import { Button } from "@/lib/components/button";
 
-import { isLiveMapping, models, providers } from "@llmgateway/models";
-import { MultiModelSelector } from "@llmgateway/shared/components";
+const PriceChangeModelPicker = dynamic(
+	() =>
+		import("./price-change-model-picker").catch((error: unknown) => {
+			console.error("Could not load the price change model picker", error);
+			return function PriceChangeModelPickerLoadError() {
+				return (
+					<p role="alert" className="text-xs text-red-600 dark:text-red-400">
+						Could not load the model picker. Reload this page to retry, or
+						select a different scope.
+					</p>
+				);
+			};
+		}),
+	{ ssr: false },
+);
 
 type Scope = "all" | "selected" | "used";
 
@@ -29,12 +43,6 @@ export function PriceChangeScope({
 	onSave,
 }: PriceChangeScopeProps) {
 	const [selected, setSelected] = useState(modelIds);
-	const liveModels = useMemo(() => {
-		const now = new Date();
-		return models.filter((model) =>
-			model.providers.some((mapping) => isLiveMapping(mapping, now)),
-		);
-	}, []);
 	const dirty =
 		selected.length !== modelIds.length ||
 		selected.some((id) => !modelIds.includes(id));
@@ -62,12 +70,9 @@ export function PriceChangeScope({
 			{scope === "selected" && (
 				<div className="flex flex-col gap-2 sm:flex-row sm:items-end">
 					<div className="flex-1">
-						<MultiModelSelector
-							models={liveModels}
-							providers={providers}
+						<PriceChangeModelPicker
 							selectedModels={selected}
 							onModelsChange={setSelected}
-							placeholder="Select models..."
 						/>
 					</div>
 					<Button
