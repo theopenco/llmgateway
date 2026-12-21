@@ -4301,4 +4301,31 @@ export const googleModels = [
 			},
 		],
 	},
+	{
+		id: "gemini-decision-1",
+		name: "Gemini Decision 1",
+		description:
+			"Google's first decision model for classification, routing and scoring, succeeded by Gemini Decision 2. Evaluates up to 1,000 questions over shared text, images, audio, video or PDFs and returns probabilities via /v1/decisions.",
+		family: "google",
+		output: ["decision"],
+		releasedAt: new Date("2026-11-11"),
+		providers: [
+			{
+				providerId: "google-ai-studio",
+				externalId: "gemini-decision-1",
+				supportedParameters: ["input", "questions"],
+				inputPrice: "0.1e-6",
+				outputPrice: "0",
+				contextSize: 262144,
+				streaming: false,
+				vision: true,
+				audio: true,
+				videoInput: true,
+				document: true,
+				tools: false,
+				jsonOutput: false,
+				decisions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];
