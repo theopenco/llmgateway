@@ -84,6 +84,9 @@ describe("getUnifiedFinishReason", () => {
 		expect(
 			getUnifiedFinishReason("model_context_window_exceeded", "anthropic"),
 		).toBe(UnifiedFinishReason.LENGTH_LIMIT);
+		expect(
+			getUnifiedFinishReason("schema_enforcement_failed", "anthropic"),
+		).toBe(UnifiedFinishReason.LENGTH_LIMIT);
 	});
 
 	it("maps Vertex Anthropic finish reasons correctly", () => {

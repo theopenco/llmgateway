@@ -15604,6 +15604,8 @@ chat.openapi(completions, async (c) => {
 						streamingCacheKey &&
 						!canceled &&
 						finishReason &&
+						// The caller has to retry a schema failure, so never replay one.
+						finishReason !== "schema_enforcement_failed" &&
 						!streamingError
 					) {
 						try {
@@ -17950,6 +17952,8 @@ chat.openapi(completions, async (c) => {
 		cacheKey &&
 		!stream &&
 		!failedResponse &&
+		// The caller has to retry a schema failure, so never replay one.
+		finishReason !== "schema_enforcement_failed" &&
 		!generatedImagesWithheld
 	) {
 		await setCache(

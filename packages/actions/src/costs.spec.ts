@@ -817,6 +817,37 @@ describe("calculateCosts", () => {
 		},
 	);
 
+	it.each([
+		["claude-opus-5-6", "anthropic", null, 4, 20, 0.2],
+		["claude-opus-5-6", "azure-anthropic", null, 4, 20, 0.2],
+		["claude-opus-5-6", "aws-bedrock", "global", 4, 20, 0.2],
+		["claude-opus-5-6", "aws-bedrock", "us", 4.4, 22, 0.22],
+		["claude-opus-5-6", "vertex-anthropic", "global", 4, 20, 0.2],
+		["claude-opus-5-6", "vertex-anthropic", "eu", 4.4, 22, 0.22],
+		["claude-sonnet-5-6", "anthropic", null, 2, 10, 0.1],
+		["claude-sonnet-5-6", "azure-anthropic", null, 2, 10, 0.1],
+		["claude-sonnet-5-6", "aws-bedrock", "global", 2, 10, 0.1],
+		["claude-sonnet-5-6", "aws-bedrock", "us", 2.2, 11, 0.11],
+		["claude-sonnet-5-6", "vertex-anthropic", "global", 2, 10, 0.1],
+		["claude-sonnet-5-6", "vertex-anthropic", "eu", 2.2, 11, 0.11],
+	] as const)(
+		"bills %s on %s:%s at the published rates",
+		async (model, provider, region, input, output, cached) => {
+			const result = await calculateCosts(
+				model,
+				provider,
+				region,
+				2_000_000,
+				1_000_000,
+				1_000_000,
+			);
+
+			expect(result.inputCost).toBeCloseTo(input, 10);
+			expect(result.outputCost).toBeCloseTo(output, 10);
+			expect(result.cachedInputCost).toBeCloseTo(cached, 10);
+		},
+	);
+
 	it("should calculate costs with cached tokens for Anthropic (subsequent request - cache read)", async () => {
 		// For Anthropic subsequent request: 4 non-cached + 1659 cache read = 1663 total tokens, 1659 cache reads
 		const result = await calculateCosts(
