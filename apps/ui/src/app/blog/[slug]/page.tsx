@@ -136,11 +136,9 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 		],
 	};
 
-	// Follow whichever offer the post's inline cards already make, so the
-	// closing card and the rail reinforce them instead of competing.
-	const offer = entry.content.includes('variant="devpass"')
-		? "devpass"
-		: "gateway";
+	const offer =
+		entry.offer ??
+		(entry.content.includes('variant="devpass"') ? "devpass" : "gateway");
 
 	return (
 		<>
@@ -288,8 +286,6 @@ export default async function BlogEntryPage({ params }: BlogEntryPageProps) {
 			</div>
 			<ContentConversionRail
 				surface="blog"
-				// Follow whichever offer the post's inline cards already make, so the
-				// rail reinforces them instead of competing.
 				variant={offer}
 				model={entry.model}
 			/>

@@ -70,6 +70,7 @@ const blog = defineCollection({
 		summary: z.string(),
 		draft: z.boolean().optional(),
 		categories: z.array(z.string()).default([]),
+		offer: z.enum(["devpass", "gateway"]).optional(),
 		// Catalogue id of the model a post is specifically about, so the
 		// conversion rail can send the reader to that model instead of the
 		// full catalogue.

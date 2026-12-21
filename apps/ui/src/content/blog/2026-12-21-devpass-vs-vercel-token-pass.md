@@ -3,6 +3,7 @@ id: "blog-devpass-vs-vercel-token-pass"
 slug: "devpass-vs-vercel-token-pass"
 date: "2026-12-21"
 draft: true
+offer: "devpass"
 title: "DevPass vs Vercel Token Pass: Which Costs Less?"
 summary: "DevPass vs Vercel Token Pass comes down to the model your coding agent calls. See when Vercel’s $5 plan wins and how DevPass Lite covers a $45 Gemini Helium workload for $29."
 categories: ["Guides", "Product"]
@@ -21,7 +22,7 @@ faqs:
     answer: "Up to $29 at each renewal on Lite. The cap applies again every month, so unused allowance can’t accumulate beyond $29."
 ---
 
-Which model did your coding agent call most last week? That’s the first thing to check when comparing **DevPass vs Vercel Token Pass**. If it was GLM 5.3, Vercel’s $5 plan is hard to beat. If it was Gemini Helium, that same pass covers none of your requests.
+Which model did your coding agent call most last week? That’s the first thing to check when comparing **DevPass vs Vercel Token Pass**. If it was GLM 5.3, Vercel’s $5 plan is hard to beat. If you use Gemini Helium, Token Pass won’t cover those requests.
 
 On May 7, **LLM Gateway** [launched DevPass on Product Hunt](/changelog/devpass-product-hunt-launch). Vercel [introduced Token Pass on October 15](https://vercel.com/changelog/introducing-token-pass), 161 days later. The pitch sounded familiar: pay monthly, keep your coding agent and switch models. We’d be proud if our work helped inspire theirs. The dates alone can’t tell us that.
 
@@ -46,7 +47,7 @@ DevPass Lite covers the full [DevPass coding catalog](https://devpass.llmgateway
 
 ## Where Lite saves $16
 
-Suppose you use Gemini Helium across 20 workdays. Each day, your agent sends one million uncached input tokens and generates 100,000 output tokens across many short requests. [Vercel AI Gateway](https://vercel.com/ai-gateway/models/gemini-helium) and [DevPass](https://devpass.llmgateway.io/models?q=gemini-helium) list the same standard rates.
+Suppose you use Gemini Helium across 20 workdays. Each day, your agent sends one million uncached input tokens and generates 100,000 output tokens across many short requests. [Vercel AI Gateway](https://vercel.com/ai-gateway/models/google/gemini-helium) and [DevPass](https://devpass.llmgateway.io/models?q=gemini-helium) list the same standard rates.
 
 | Tokens over 20 days | Price per million | Usage at list price |
 | ------------------- | ----------------: | ------------------: |
