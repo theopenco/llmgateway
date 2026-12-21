@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/tooltip";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
+import { HeldMembersNotice, heldMembers } from "@/lib/held-members";
 import { notesQueryKey } from "@/lib/org-notes";
 
 interface UnblockOrgButtonProps {
@@ -62,9 +63,19 @@ export function UnblockOrgButton({
 	);
 	const loading = mutation.isPending;
 	const result = mutation.isSuccess ? mutation.data : null;
-	const error = mutation.isError
-		? apiErrorMessage(mutation.error, "Failed to unblock organization")
-		: null;
+	const held = mutation.isError ? heldMembers(mutation.error) : null;
+	const error =
+		mutation.isError && !held
+			? apiErrorMessage(mutation.error, "Failed to unblock organization")
+			: null;
+	const submit = (keepHeldMembers: boolean) =>
+		mutation.mutate({
+			params: { path: { orgId } },
+			body: {
+				internalComment: comment.trim(),
+				...(keepHeldMembers ? { keepHeldMembers } : {}),
+			},
+		});
 
 	const handleOpenChange = (next: boolean) => {
 		if (loading) {
@@ -111,8 +122,9 @@ export function UnblockOrgButton({
 					<DialogDescription>
 						Re-activates the organization, the organizations blocked with it,
 						and the members the block deactivated, and clears the reason they
-						see. Members deactivated for another reason stay deactivated.
-						Cancelled subscriptions are not restored.
+						see. If another blocked organization still holds some members, you
+						are asked before they stay deactivated. Cancelled subscriptions are
+						not restored.
 					</DialogDescription>
 				</DialogHeader>
 				{result ? (
@@ -139,6 +151,7 @@ export function UnblockOrgButton({
 						{error}
 					</p>
 				)}
+				{held && <HeldMembersNotice held={held} />}
 				<DialogFooter>
 					<Button
 						variant="outline"
@@ -147,14 +160,19 @@ export function UnblockOrgButton({
 					>
 						{result ? "Close" : "Cancel"}
 					</Button>
-					{!result && (
+					{!result && held && (
 						<Button
-							onClick={() =>
-								mutation.mutate({
-									params: { path: { orgId } },
-									body: { internalComment: comment.trim() },
-								})
-							}
+							variant="secondary"
+							onClick={() => submit(true)}
+							disabled={loading || !comment.trim()}
+						>
+							{loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+							Unblock, keep them deactivated
+						</Button>
+					)}
+					{!result && !held && (
+						<Button
+							onClick={() => submit(false)}
 							disabled={loading || !comment.trim()}
 						>
 							{loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

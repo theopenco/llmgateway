@@ -65,6 +65,7 @@ import {
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
 import {
+	MembersHeldError,
 	membersHeldByBlocks,
 	requireBlockDetails,
 	unblockOrganization,
@@ -10450,11 +10451,19 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	// deactivated, not only the organization.
 	if (status === "active") {
 		if ((org.status ?? "active") !== "active") {
-			await unblockOrganization(
-				orgId,
-				{ id: user!.id, email: user!.email },
-				internalComment,
-			);
+			try {
+				await unblockOrganization(
+					orgId,
+					{ id: user!.id, email: user!.email },
+					internalComment,
+				);
+			} catch (error) {
+				// Deciding about held members needs the unblock action.
+				if (error instanceof MembersHeldError) {
+					throw new HTTPException(409, { message: error.message });
+				}
+				throw error;
+			}
 		}
 		return c.json({
 			message: "Organization re-enabled successfully",

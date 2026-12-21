@@ -10,20 +10,24 @@ import {
 	and,
 	assertOrganizationBlockDetails,
 	db,
+	desc,
 	eq,
+	findBlockHolders,
+	findLegacyCascadeOrganizations,
 	inArray,
 	invalidateOrganizationsCache,
+	isNotNull,
 	isNull,
-	legacyHeldMembers,
 	lockOrganizationBlocks,
+	lte,
 	notInArray,
+	or,
 	OrganizationBlockDetailsError,
-	sql,
 	tables,
 } from "@llmgateway/db";
 import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
-import type { OrganizationBlockDetails } from "@llmgateway/db";
+import type { BlockHolder, OrganizationBlockDetails } from "@llmgateway/db";
 import type { AccountBlockReason } from "@llmgateway/shared/account-block";
 
 export interface BlockActor {
@@ -48,6 +52,38 @@ export function requireBlockDetails(details: {
 
 type BlockRow = typeof tables.organizationBlock.$inferSelect;
 type Reader = Pick<typeof db, "select">;
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** A member another blocked organization keeps deactivated. */
+export interface HeldMember {
+	userId: string;
+	heldBy: BlockHolder[];
+}
+
+/**
+ * Restoring would leave members deactivated because another blocked
+ * organization holds them. The admin unblocks that one too, or confirms
+ * keeping them deactivated.
+ */
+export class MembersHeldError extends Error {
+	public constructor(public readonly held: HeldMember[]) {
+		const organizations = new Map<string, string>();
+		for (const member of held) {
+			for (const holder of member.heldBy) {
+				organizations.set(holder.organizationId, holder.organizationName);
+			}
+		}
+		super(
+			`${held.length} member(s) would stay deactivated: still held by the block of ${[
+				...organizations,
+			]
+				.map(([id, name]) => `"${name}" (${id})`)
+				.join(
+					", ",
+				)}. Unblock that organization too, or confirm to keep them deactivated.`,
+		);
+	}
+}
 
 /**
  * The organization's open blocks, plus the open blocks of the organizations
@@ -79,16 +115,13 @@ async function loadOpenBlocks(
 	return { own, cascaded };
 }
 
-/**
- * Members a legacy block deactivated: blocks from before block records set
- * the organization's reason on each member, so a member deactivated with the
- * same reason was deactivated by it. Without a reason there is no telling.
- */
-async function legacyBlockedMembers(
+/** Deactivated members of the organizations, optionally only early ones. */
+async function deactivatedMembers(
 	executor: Reader,
-	org: { id: string; blockReason: string | null },
+	organizationIds: string[],
+	joinedBy?: Date,
 ): Promise<string[]> {
-	if (!org.blockReason) {
+	if (organizationIds.length === 0) {
 		return [];
 	}
 	const rows = await executor
@@ -97,21 +130,18 @@ async function legacyBlockedMembers(
 		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
 		.where(
 			and(
-				eq(tables.userOrganization.organizationId, org.id),
+				inArray(tables.userOrganization.organizationId, organizationIds),
 				eq(tables.user.status, "deactivated"),
-				eq(tables.user.blockReason, org.blockReason),
+				joinedBy ? lte(tables.userOrganization.createdAt, joinedBy) : undefined,
 			),
 		);
-	return rows.map((row) => row.id);
+	return [...new Set(rows.map((row) => row.id))];
 }
 
 /**
- * Members of an organization being blocked that are already deactivated by
- * a block: held by another open block, or by a block from before block
- * records (a blocked organization of theirs, this one included, with their
- * reason and no open record). A new block holds them too, so they stay
- * deactivated until the last block holding them is lifted. Members
- * deactivated for any other reason are never included.
+ * Members of an organization being blocked that a block already keeps
+ * deactivated (see findBlockHolders). A new block holds them too, so they
+ * stay deactivated until the last block holding them is lifted.
  */
 export async function membersHeldByBlocks(
 	executor: Reader,
@@ -120,20 +150,7 @@ export async function membersHeldByBlocks(
 	if (memberUserIds.length === 0) {
 		return [];
 	}
-	const b = tables.organizationBlock;
-	const [held, legacy] = await Promise.all([
-		executor
-			.select({ userIds: b.deactivatedUserIds })
-			.from(b)
-			.where(
-				and(
-					isNull(b.unblockedAt),
-					sql`${b.deactivatedUserIds} && ${sql.param(memberUserIds)}::text[]`,
-				),
-			),
-		legacyHeldMembers(executor, memberUserIds),
-	]);
-	const ids = new Set([...held.flatMap((row) => row.userIds), ...legacy]);
+	const holders = await findBlockHolders(executor, memberUserIds);
 	const deactivated = await executor
 		.select({ id: tables.user.id })
 		.from(tables.user)
@@ -143,7 +160,7 @@ export async function membersHeldByBlocks(
 				eq(tables.user.status, "deactivated"),
 			),
 		);
-	return deactivated.map((row) => row.id).filter((id) => ids.has(id));
+	return deactivated.map((row) => row.id).filter((id) => holders.has(id));
 }
 
 function assertBlockedOrganization(
@@ -152,42 +169,137 @@ function assertBlockedOrganization(
 	if (!org) {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
-	// Lifted only through the review queue, which audits the decision.
-	if (org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
-		});
-	}
 	if ((org.status ?? "active") === "active") {
 		throw new HTTPException(409, { message: "Organization is not blocked" });
 	}
 }
 
+/**
+ * A child-safety suspension is lifted only through the review queue, which
+ * audits the decision. Decided from its block record and review case, not
+ * the reason text, which an admin block overwrites.
+ */
+async function assertNotUnderChildSafetyReview(
+	executor: Reader,
+	org: { id: string; blockReason: string | null },
+): Promise<void> {
+	const b = tables.organizationBlock;
+	const c = tables.childSafetyReviewCase;
+	const [record, reviewCase] = await Promise.all([
+		executor
+			.select({ id: b.id })
+			.from(b)
+			.where(
+				and(
+					eq(b.organizationId, org.id),
+					eq(b.source, "child_safety_review"),
+					isNull(b.unblockedAt),
+				),
+			)
+			.limit(1),
+		executor
+			.select({ id: c.id })
+			.from(c)
+			.where(
+				and(
+					eq(c.organizationId, org.id),
+					or(
+						eq(c.status, "suspended"),
+						and(eq(c.status, "open"), isNotNull(c.suspendedAt)),
+					),
+				),
+			)
+			.limit(1),
+	]);
+	if (
+		record.length > 0 ||
+		reviewCase.length > 0 ||
+		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
+	) {
+		throw new HTTPException(409, {
+			message:
+				"Organization is suspended pending child-safety review; restore it from the review queue",
+		});
+	}
+}
+
+/**
+ * Reactivates the candidates no other block holds and clears their reason.
+ * Held ones stay deactivated and are shown the reason of a block holding
+ * them; without `keepHeldMembers` they refuse the whole action.
+ */
+async function restoreMembers(
+	tx: DbTransaction,
+	candidateUserIds: string[],
+	exclude: { organizationIds: string[]; blockIds: string[] },
+	keepHeldMembers: boolean,
+): Promise<{ restoredUserIds: string[]; heldUserIds: string[] }> {
+	const holders = await findBlockHolders(tx, candidateUserIds, exclude);
+	const held = candidateUserIds.flatMap((userId) => {
+		const heldBy = holders.get(userId);
+		return heldBy ? [{ userId, heldBy }] : [];
+	});
+	if (held.length > 0 && !keepHeldMembers) {
+		throw new MembersHeldError(held);
+	}
+	const restorable = candidateUserIds.filter((id) => !holders.has(id));
+	const restored: { id: string }[] = restorable.length
+		? await tx
+				.update(tables.user)
+				.set({ status: "active", blockReason: null })
+				.where(
+					and(
+						inArray(tables.user.id, restorable),
+						eq(tables.user.status, "deactivated"),
+					),
+				)
+				.returning({ id: tables.user.id })
+		: [];
+	for (const member of held) {
+		const reason = member.heldBy.find((h) => h.customerReason)?.customerReason;
+		if (reason) {
+			await tx
+				.update(tables.user)
+				.set({ blockReason: reason })
+				.where(eq(tables.user.id, member.userId));
+		}
+	}
+	return {
+		restoredUserIds: restored.map((row) => row.id),
+		heldUserIds: held.map((member) => member.userId),
+	};
+}
+
 export interface UnblockOutcome {
 	restoredOrganizationIds: string[];
 	restoredUserIds: string[];
+	/** Kept deactivated because another blocked organization holds them. */
+	heldUserIds: string[];
 	/** Members left deactivated: another block holds them, or another reason. */
 	stillDeactivatedUserIds: string[];
 }
 
 /**
  * Unblocks an organization in one action: re-activates it and the
- * organizations blocked with it, re-activates the members its blocks
- * deactivated (never members deactivated for another reason or still held by
- * another open block), clears their visible reason, closes the blocks and
- * audits it. Cancelled subscriptions stay cancelled.
+ * organizations blocked with it (by record, or for blocks from before block
+ * records by their audit entry), re-activates the members those blocks
+ * deactivated unless another blocked organization still holds them, clears
+ * their visible reason, closes the blocks and audits it. Members another
+ * block holds refuse the unblock unless `keepHeldMembers` is set. Cancelled
+ * subscriptions stay cancelled.
  */
 export async function unblockOrganization(
 	organizationId: string,
 	actor: BlockActor,
 	internalComment: string | null | undefined,
+	{ keepHeldMembers = false }: { keepHeldMembers?: boolean } = {},
 ): Promise<UnblockOutcome> {
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: organizationId } },
 		columns: { id: true, name: true, status: true, blockReason: true },
 	});
 	assertBlockedOrganization(org);
+	await assertNotUnderChildSafetyReview(db, org);
 	const comment = internalComment?.trim();
 	if (!comment) {
 		throw new HTTPException(400, {
@@ -198,7 +310,8 @@ export async function unblockOrganization(
 	const now = new Date();
 	let outcome: {
 		organizationIds: string[];
-		userIds: string[];
+		restoredUserIds: string[];
+		heldUserIds: string[];
 		blockIds: string[];
 	};
 	try {
@@ -216,49 +329,15 @@ export async function unblockOrganization(
 					.where(eq(tables.organization.id, organizationId))
 					.for("update");
 				assertBlockedOrganization(locked);
+				await assertNotUnderChildSafetyReview(tx, {
+					id: organizationId,
+					blockReason: locked.blockReason,
+				});
 
 				const { own, cascaded } = await loadOpenBlocks(tx, organizationId);
 				const closing = [...own, ...cascaded];
 				const closingIds = closing.map((block) => block.id);
-				const candidateUserIds = [
-					...new Set(
-						own.length
-							? closing.flatMap((block) => block.deactivatedUserIds)
-							: await legacyBlockedMembers(tx, {
-									id: organizationId,
-									blockReason: locked.blockReason,
-								}),
-					),
-				];
-
 				const b = tables.organizationBlock;
-				const otherOpen = and(
-					isNull(b.unblockedAt),
-					closingIds.length ? notInArray(b.id, closingIds) : undefined,
-				);
-				const held = candidateUserIds.length
-					? await tx
-							.select({ userIds: b.deactivatedUserIds })
-							.from(b)
-							.where(
-								and(
-									otherOpen,
-									sql`${b.deactivatedUserIds} && ${sql.param(candidateUserIds)}::text[]`,
-								),
-							)
-					: [];
-				// Legacy blocks of their other organizations hold them too.
-				const legacyHeld = await legacyHeldMembers(tx, candidateUserIds, [
-					organizationId,
-					...cascaded.map((block) => block.organizationId),
-				]);
-				const heldUserIds = new Set([
-					...held.flatMap((row) => row.userIds),
-					...legacyHeld,
-				]);
-				const restorableUserIds = candidateUserIds.filter(
-					(id) => !heldUserIds.has(id),
-				);
 				const cascadedOrganizationIds = [
 					...new Set(cascaded.map((block) => block.organizationId)),
 				].filter((id) => id !== organizationId);
@@ -270,7 +349,8 @@ export async function unblockOrganization(
 							.from(b)
 							.where(
 								and(
-									otherOpen,
+									isNull(b.unblockedAt),
+									notInArray(b.id, closingIds),
 									inArray(b.organizationId, cascadedOrganizationIds),
 								),
 							)
@@ -280,6 +360,32 @@ export async function unblockOrganization(
 				);
 				const restorableOrganizationIds = cascadedOrganizationIds.filter(
 					(id) => !stillBlocked.has(id),
+				);
+				// Blocked with it before block records existed.
+				const legacyCascadeIds = (
+					await findLegacyCascadeOrganizations(tx, organizationId)
+				).filter((id) => !cascadedOrganizationIds.includes(id));
+				const liftedOrganizationIds = [
+					organizationId,
+					...restorableOrganizationIds,
+					...legacyCascadeIds,
+				];
+
+				// A block from before block records deactivated every member.
+				const candidateUserIds = [
+					...new Set([
+						...closing.flatMap((block) => block.deactivatedUserIds),
+						...(await deactivatedMembers(tx, [
+							...(own.length ? [] : [organizationId]),
+							...legacyCascadeIds,
+						])),
+					]),
+				];
+				const members = await restoreMembers(
+					tx,
+					candidateUserIds,
+					{ organizationIds: liftedOrganizationIds, blockIds: closingIds },
+					keepHeldMembers,
 				);
 
 				await tx
@@ -299,17 +405,12 @@ export async function unblockOrganization(
 							)
 							.returning({ id: tables.organization.id })
 					: [];
-				const users = restorableUserIds.length
+				const legacyOrganizations = legacyCascadeIds.length
 					? await tx
-							.update(tables.user)
+							.update(tables.organization)
 							.set({ status: "active", blockReason: null })
-							.where(
-								and(
-									inArray(tables.user.id, restorableUserIds),
-									eq(tables.user.status, "deactivated"),
-								),
-							)
-							.returning({ id: tables.user.id })
+							.where(inArray(tables.organization.id, legacyCascadeIds))
+							.returning({ id: tables.organization.id })
 					: [];
 				if (closingIds.length) {
 					await tx
@@ -323,9 +424,13 @@ export async function unblockOrganization(
 				}
 				return {
 					organizationIds: [
-						...new Set([organizationId, ...organizations.map((o) => o.id)]),
+						...new Set([
+							organizationId,
+							...organizations.map((o) => o.id),
+							...legacyOrganizations.map((o) => o.id),
+						]),
 					],
-					userIds: users.map((user) => user.id),
+					...members,
 					blockIds: closingIds,
 				};
 			},
@@ -339,16 +444,7 @@ export async function unblockOrganization(
 
 	await invalidateOrganizationsCache(outcome.organizationIds);
 
-	const members = await db
-		.select({ id: tables.user.id })
-		.from(tables.userOrganization)
-		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
-		.where(
-			and(
-				eq(tables.userOrganization.organizationId, organizationId),
-				eq(tables.user.status, "deactivated"),
-			),
-		);
+	const stillDeactivated = await deactivatedMembers(db, [organizationId]);
 
 	// The customer audit log gets the fact, never the internal comment.
 	for (const id of outcome.organizationIds) {
@@ -361,7 +457,7 @@ export async function unblockOrganization(
 			metadata: {
 				...(id === organizationId ? { resourceName: org.name } : {}),
 				previousStatus: id === organizationId ? org.status : "deleted",
-				restoredUserCount: outcome.userIds.length,
+				restoredUserCount: outcome.restoredUserIds.length,
 				...(id === organizationId
 					? {}
 					: { unblockedWithOrganizationId: organizationId }),
@@ -379,16 +475,124 @@ export async function unblockOrganization(
 			organizationId,
 			blockIds: outcome.blockIds,
 			organizationIds: outcome.organizationIds,
-			restoredUserIds: outcome.userIds,
+			restoredUserIds: outcome.restoredUserIds,
+			heldUserIds: outcome.heldUserIds,
 			comment,
 		},
 	});
 
 	return {
 		restoredOrganizationIds: outcome.organizationIds,
-		restoredUserIds: outcome.userIds,
-		stillDeactivatedUserIds: members.map((member) => member.id),
+		restoredUserIds: outcome.restoredUserIds,
+		heldUserIds: outcome.heldUserIds,
+		stillDeactivatedUserIds: stillDeactivated,
 	};
+}
+
+/**
+ * Repairs an organization re-enabled before unblock restored members: its
+ * members that its last block deactivated (members by then, still
+ * deactivated) and that no other blocked organization holds are reactivated
+ * with their reason cleared. Held members refuse it unless
+ * `keepHeldMembers` is set.
+ */
+export async function restoreMembersOfReenabledOrganization(
+	organizationId: string,
+	actor: BlockActor,
+	internalComment: string,
+	{ keepHeldMembers = false }: { keepHeldMembers?: boolean } = {},
+): Promise<{ restoredUserIds: string[]; heldUserIds: string[] }> {
+	const comment = internalComment.trim();
+	if (!comment) {
+		throw new HTTPException(400, {
+			message: "Restoring members needs an internal comment",
+		});
+	}
+	let outcome: { restoredUserIds: string[]; heldUserIds: string[] };
+	try {
+		outcome = await withEnterpriseSeatsForActivation(
+			organizationId,
+			async (tx) => {
+				await lockOrganizationBlocks(tx);
+				const [org] = await tx
+					.select({ status: tables.organization.status })
+					.from(tables.organization)
+					.where(eq(tables.organization.id, organizationId))
+					.for("update");
+				if (!org) {
+					throw new HTTPException(404, {
+						message: "Organization not found",
+					});
+				}
+				if ((org.status ?? "active") !== "active") {
+					throw new HTTPException(409, {
+						message: "Organization is blocked; unblock it instead",
+					});
+				}
+				const a = tables.auditLog;
+				const [lastBlock] = await tx
+					.select({ createdAt: a.createdAt })
+					.from(a)
+					.where(
+						and(
+							eq(a.organizationId, organizationId),
+							eq(a.action, "organization.block"),
+						),
+					)
+					.orderBy(desc(a.createdAt))
+					.limit(1);
+				if (!lastBlock) {
+					throw new HTTPException(409, {
+						message: "No block of this organization is on record",
+					});
+				}
+				const candidates = await deactivatedMembers(
+					tx,
+					[organizationId],
+					lastBlock.createdAt,
+				);
+				return await restoreMembers(
+					tx,
+					candidates,
+					{ organizationIds: [organizationId], blockIds: [] },
+					keepHeldMembers,
+				);
+			},
+		);
+	} catch (error) {
+		if (error instanceof EnterpriseSeatLimitError) {
+			throw new HTTPException(409, { message: error.message });
+		}
+		throw error;
+	}
+
+	await logAuditEvent({
+		organizationId,
+		userId: actor.id,
+		action: "organization.update",
+		resourceType: "organization",
+		resourceId: organizationId,
+		metadata: {
+			restoredUserCount: outcome.restoredUserIds.length,
+			source: "admin",
+		},
+	});
+	await logPlatformAuditEvent({
+		userId: actor.id,
+		action: "organization.members.restore",
+		resourceType: "organization",
+		resourceId: organizationId,
+		metadata: {
+			actorEmail: actor.email,
+			organizationId,
+			blockIds: [],
+			organizationIds: [organizationId],
+			restoredUserIds: outcome.restoredUserIds,
+			heldUserIds: outcome.heldUserIds,
+			comment,
+		},
+	});
+	return outcome;
 }
 
 /**
@@ -416,23 +620,29 @@ export async function updateOrganizationBlockReason(
 				.where(eq(tables.organization.id, organizationId))
 				.for("update");
 			assertBlockedOrganization(org);
+			await assertNotUnderChildSafetyReview(tx, org);
 
 			const { own, cascaded } = await loadOpenBlocks(tx, organizationId);
 			const closing = [...own, ...cascaded];
+			const legacyCascadeIds = await findLegacyCascadeOrganizations(
+				tx,
+				organizationId,
+			);
+			// A block from before block records deactivated every member.
 			const userIds = [
-				...new Set(
-					own.length
-						? closing.flatMap((block) => block.deactivatedUserIds)
-						: await legacyBlockedMembers(tx, {
-								id: organizationId,
-								blockReason: org.blockReason,
-							}),
-				),
+				...new Set([
+					...closing.flatMap((block) => block.deactivatedUserIds),
+					...(await deactivatedMembers(tx, [
+						...(own.length ? [] : [organizationId]),
+						...legacyCascadeIds,
+					])),
+				]),
 			];
 			const organizationIds = [
 				...new Set([
 					organizationId,
 					...cascaded.map((block) => block.organizationId),
+					...legacyCascadeIds,
 				]),
 			];
 			await tx
@@ -460,11 +670,7 @@ export async function updateOrganizationBlockReason(
 				previousReason: org.blockReason,
 				blockIds: closing.map((block) => block.id),
 			};
-			// A member a legacy block of another organization holds keeps the
-			// reason that block is matched by.
-			const legacyHeld = await legacyHeldMembers(tx, userIds, organizationIds);
-			const changeable = userIds.filter((id) => !legacyHeld.has(id));
-			if (changeable.length === 0) {
+			if (userIds.length === 0) {
 				return { ...result, updatedUserIds: [] };
 			}
 			const users = await tx
@@ -472,7 +678,7 @@ export async function updateOrganizationBlockReason(
 				.set({ blockReason: reason })
 				.where(
 					and(
-						inArray(tables.user.id, changeable),
+						inArray(tables.user.id, userIds),
 						eq(tables.user.status, "deactivated"),
 					),
 				)

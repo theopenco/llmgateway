@@ -292,12 +292,21 @@ async function wasRecentlyCleared(
 	return rows.length > 0;
 }
 
-/** Lift a child-safety suspension; never touches another kind of block. */
+/**
+ * Lift a child-safety suspension; never touches another kind of block. Its
+ * block record closes even when an admin block since holds the organization,
+ * which then stays blocked until that block is lifted.
+ */
 async function restoreOrganization(
 	executor: Executor,
 	organizationId: string,
 	unblock: { unblockedByUserId: string; unblockComment: string; now: Date },
 ): Promise<boolean> {
+	await closeOrganizationBlocksBySource(executor, {
+		organizationId,
+		source: "child_safety_review",
+		...unblock,
+	});
 	const rows = await executor
 		.update(organization)
 		.set({ status: "active", blockReason: null })
@@ -309,15 +318,7 @@ async function restoreOrganization(
 			),
 		)
 		.returning({ id: organization.id });
-	if (rows.length === 0) {
-		return false;
-	}
-	await closeOrganizationBlocksBySource(executor, {
-		organizationId,
-		source: "child_safety_review",
-		...unblock,
-	});
-	return true;
+	return rows.length > 0;
 }
 
 function startOfHour(date: Date): Date {

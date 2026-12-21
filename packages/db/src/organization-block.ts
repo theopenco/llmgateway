@@ -1,11 +1,13 @@
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 
+import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
+
 import {
+	auditLog,
 	ORGANIZATION_BLOCK_CATEGORIES,
 	organization,
 	organizationBlock,
 	organizationNote,
-	user,
 	userOrganization,
 } from "./schema.js";
 
@@ -72,57 +74,168 @@ export async function lockOrganizationBlocks(
 	);
 }
 
+/** A blocked organization that keeps a member deactivated. */
+export interface BlockHolder {
+	organizationId: string;
+	organizationName: string;
+	/** The reason its block shows; a held member is shown it. */
+	customerReason: string | null;
+}
+
 /**
- * Members held by a block from before block records: deactivated with the
- * reason of a blocked organization of theirs that has no open record.
- * Organizations in `excludeOrganizationIds` (being unblocked, or whose
- * reason is being changed) do not count.
+ * The latest block, unblock or delete entry in the organization's audit log
+ * is a block. Every block wrote one before block records existed; re-enable
+ * and disable wrote other entries.
  */
-export async function legacyHeldMembers(
+const lastStatusEntryIsBlock = sql<boolean>`coalesce((
+	select ${auditLog.action} = 'organization.block'
+	from ${auditLog}
+	where ${auditLog.organizationId} = ${organization.id}
+		and ${auditLog.action} in ('organization.block', 'organization.unblock', 'organization.delete')
+	order by ${auditLog.createdAt} desc
+	limit 1
+), ${organization.blockReason} is not null)`;
+
+/**
+ * An organization still blocked by a block from before block records: not
+ * active, no open record, last blocked according to its audit log, and not a
+ * child-safety suspension (those never deactivate members).
+ */
+export const legacyBlockedOrganization = and(
+	notInArray(organization.status, ["active"]),
+	sql`${organization.blockReason} is distinct from ${CHILD_SAFETY_REVIEW_BLOCK_REASON}`,
+	sql`not exists (
+		select 1 from ${organizationBlock}
+		where ${organizationBlock.organizationId} = ${organization.id}
+			and ${organizationBlock.unblockedAt} is null
+	)`,
+	lastStatusEntryIsBlock,
+);
+
+/**
+ * Which blocked organizations hold each member deactivated, from block state
+ * only, never from reason texts: an open block record that lists the member,
+ * or a block from before block records on one of their organizations (only
+ * blocks deactivate members, and those blocks deactivated every member).
+ * Excluded organizations and records (the ones an unblock lifts) do not count.
+ */
+export async function findBlockHolders(
 	executor: Pick<typeof db, "select">,
-	memberUserIds: string[],
-	excludeOrganizationIds: string[] = [],
-): Promise<Set<string>> {
-	if (memberUserIds.length === 0) {
-		return new Set();
+	userIds: string[],
+	exclude: { organizationIds?: string[]; blockIds?: string[] } = {},
+): Promise<Map<string, BlockHolder[]>> {
+	const holders = new Map<string, BlockHolder[]>();
+	if (userIds.length === 0) {
+		return holders;
 	}
-	const rows = await executor
-		.select({ userId: user.id, organizationId: organization.id })
+	const add = (userId: string, holder: BlockHolder) => {
+		const list = holders.get(userId) ?? [];
+		if (!list.some((h) => h.organizationId === holder.organizationId)) {
+			list.push(holder);
+		}
+		holders.set(userId, list);
+	};
+	const excludeOrganizationIds = exclude.organizationIds ?? [];
+	const excludeBlockIds = exclude.blockIds ?? [];
+	const b = organizationBlock;
+	const [recorded, legacy] = await Promise.all([
+		executor
+			.select({
+				userIds: b.deactivatedUserIds,
+				organizationId: b.organizationId,
+				organizationName: organization.name,
+				customerReason: b.customerReason,
+			})
+			.from(b)
+			.innerJoin(organization, eq(organization.id, b.organizationId))
+			.where(
+				and(
+					isNull(b.unblockedAt),
+					sql`${b.deactivatedUserIds} && ${sql.param(userIds)}::text[]`,
+					excludeBlockIds.length
+						? notInArray(b.id, excludeBlockIds)
+						: undefined,
+					excludeOrganizationIds.length
+						? notInArray(b.organizationId, excludeOrganizationIds)
+						: undefined,
+				),
+			),
+		executor
+			.select({
+				userId: userOrganization.userId,
+				organizationId: organization.id,
+				organizationName: organization.name,
+				customerReason: organization.blockReason,
+			})
+			.from(userOrganization)
+			.innerJoin(
+				organization,
+				eq(organization.id, userOrganization.organizationId),
+			)
+			.where(
+				and(
+					inArray(userOrganization.userId, userIds),
+					excludeOrganizationIds.length
+						? notInArray(organization.id, excludeOrganizationIds)
+						: undefined,
+					legacyBlockedOrganization,
+				),
+			),
+	]);
+	const wanted = new Set(userIds);
+	for (const row of recorded) {
+		for (const userId of row.userIds) {
+			if (wanted.has(userId)) {
+				add(userId, row);
+			}
+		}
+	}
+	for (const row of legacy) {
+		add(row.userId, row);
+	}
+	return holders;
+}
+
+/**
+ * Organizations blocked along with `organizationId` by a block from before
+ * block records: still blocked that way, and their latest block entry in the
+ * audit log names it as the organization they were blocked with.
+ */
+export async function findLegacyCascadeOrganizations(
+	executor: Pick<typeof db, "select">,
+	organizationId: string,
+): Promise<string[]> {
+	const shared = executor
+		.select({ id: userOrganization.organizationId })
 		.from(userOrganization)
-		.innerJoin(user, eq(user.id, userOrganization.userId))
-		.innerJoin(
-			organization,
-			eq(organization.id, userOrganization.organizationId),
-		)
 		.where(
-			and(
-				inArray(user.id, memberUserIds),
-				eq(user.status, "deactivated"),
-				notInArray(organization.status, ["active"]),
-				eq(organization.blockReason, user.blockReason),
-				excludeOrganizationIds.length
-					? notInArray(organization.id, excludeOrganizationIds)
-					: undefined,
+			inArray(
+				userOrganization.userId,
+				executor
+					.select({ id: userOrganization.userId })
+					.from(userOrganization)
+					.where(eq(userOrganization.organizationId, organizationId)),
 			),
 		);
-	const organizationIds = [...new Set(rows.map((row) => row.organizationId))];
-	const recorded = organizationIds.length
-		? await executor
-				.select({ organizationId: organizationBlock.organizationId })
-				.from(organizationBlock)
-				.where(
-					and(
-						isNull(organizationBlock.unblockedAt),
-						inArray(organizationBlock.organizationId, organizationIds),
-					),
-				)
-		: [];
-	const recordedIds = new Set(recorded.map((row) => row.organizationId));
-	return new Set(
-		rows
-			.filter((row) => !recordedIds.has(row.organizationId))
-			.map((row) => row.userId),
-	);
+	const rows = await executor
+		.select({ id: organization.id })
+		.from(organization)
+		.where(
+			and(
+				inArray(organization.id, shared),
+				sql`${organization.id} <> ${organizationId}`,
+				legacyBlockedOrganization,
+				sql`(
+					select ${auditLog.metadata} ->> 'blockedWithOrganizationId'
+					from ${auditLog}
+					where ${auditLog.organizationId} = ${organization.id}
+						and ${auditLog.action} = 'organization.block'
+					order by ${auditLog.createdAt} desc
+					limit 1
+				) = ${organizationId}`,
+			),
+		);
+	return rows.map((row) => row.id);
 }
 
 /** Records a block of an organization; returns the block id. */

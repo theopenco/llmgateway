@@ -5,6 +5,7 @@ import { Loader2, Lock, ShieldBan, StickyNote } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import { RestoreMembersButton } from "@/components/restore-members-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -299,6 +300,17 @@ export function NotesTab({
 								onSaved={refresh}
 							/>
 						)}
+					</div>
+				) : organization.deactivatedMemberCount > 0 && !readOnly ? (
+					<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-4 text-sm">
+						<span>
+							Active, but {organization.deactivatedMemberCount} member(s) are
+							still deactivated.
+						</span>
+						<RestoreMembersButton
+							orgId={orgId}
+							deactivatedMemberCount={organization.deactivatedMemberCount}
+						/>
 					</div>
 				) : null}
 

@@ -12,8 +12,9 @@
  *
  * Per entry: create | has-record (an open block record exists) | not-blocked |
  * child-safety (left to the review queue) | missing | invalid (bad field or
- * duplicate entry). Members deactivated with the organization's reason are
- * recorded as deactivated by the block, so an unblock restores them.
+ * duplicate entry). Its deactivated members are recorded as deactivated by
+ * the block (those blocks deactivated every member), so an unblock restores
+ * the ones no other block holds.
  *
  * Usage:
  *   DATABASE_URL=... pnpm --filter @llmgateway/scripts backfill-block-notes \
@@ -32,7 +33,6 @@ import {
 	inArray,
 	invalidateOrganizationsCache,
 	isNull,
-	legacyHeldMembers,
 	lockOrganizationBlocks,
 	recordOrganizationBlock,
 	tables,
@@ -86,7 +86,6 @@ async function loadState(
 			organizationId: tables.userOrganization.organizationId,
 			userId: tables.user.id,
 			status: tables.user.status,
-			blockReason: tables.user.blockReason,
 		})
 		.from(tables.userOrganization)
 		.innerJoin(tables.user, eq(tables.user.id, tables.userOrganization.userId))
@@ -100,13 +99,10 @@ async function loadState(
 				status: org.status,
 				blockReason: org.blockReason,
 				hasOpenBlock: withOpenBlock.has(org.id),
+				// Blocks before block records deactivated every member.
 				blockedMemberIds: members
 					.filter(
-						(m) =>
-							m.organizationId === org.id &&
-							m.status === "deactivated" &&
-							org.blockReason !== null &&
-							m.blockReason === org.blockReason,
+						(m) => m.organizationId === org.id && m.status === "deactivated",
 					)
 					.map((m) => m.userId),
 			},
@@ -183,20 +179,6 @@ async function main() {
 					);
 				}
 				memberReasons.set(userId, reason);
-			}
-			// A new reason would stop another legacy-blocked organization of
-			// theirs from matching them, and an unblock would release them.
-			if (action.newReason && action.deactivatedUserIds.length > 0) {
-				const held = await legacyHeldMembers(
-					tx,
-					action.deactivatedUserIds,
-					[action.organizationId],
-				);
-				if (held.size > 0) {
-					throw new Error(
-						`Organization ${action.organizationId}: members ${[...held].join(", ")} are also held by another blocked organization; leave customerReason out for this entry.`,
-					);
-				}
 			}
 		}
 		for (const action of actions) {

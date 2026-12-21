@@ -3,6 +3,8 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	MembersHeldError,
+	restoreMembersOfReenabledOrganization,
 	unblockOrganization,
 	updateOrganizationBlockReason,
 } from "@/lib/organization-blocks.js";
@@ -16,6 +18,7 @@ import { createRoute } from "@/utils/create-route.js";
 import {
 	addOrganizationNote,
 	and,
+	count,
 	db,
 	desc,
 	eq,
@@ -49,6 +52,42 @@ function actor(c: Context<ServerTypes>): { id: string; email: string } {
 }
 
 const messageSchema = z.object({ message: z.string() });
+
+/** 409 when members another blocked organization holds would stay deactivated. */
+const heldSchema = z.object({
+	message: z.string(),
+	held: z.array(
+		z.object({
+			userId: z.string(),
+			heldBy: z.array(
+				z.object({
+					organizationId: z.string(),
+					organizationName: z.string(),
+				}),
+			),
+		}),
+	),
+});
+
+function heldBody(error: MembersHeldError): z.infer<typeof heldSchema> {
+	return {
+		message: error.message,
+		held: error.held.map((member) => ({
+			userId: member.userId,
+			heldBy: member.heldBy.map((holder) => ({
+				organizationId: holder.organizationId,
+				organizationName: holder.organizationName,
+			})),
+		})),
+	};
+}
+
+const keepHeldMembersSchema = z
+	.boolean()
+	.optional()
+	.describe(
+		"Proceed although another blocked organization keeps some members deactivated.",
+	);
 
 const userRefSchema = z
 	.object({ id: z.string(), email: z.string(), name: z.string().nullable() })
@@ -90,6 +129,7 @@ const getNotes = createRoute({
 							id: z.string(),
 							status: z.string().nullable(),
 							blockReason: z.string().nullable(),
+							deactivatedMemberCount: z.number(),
 						}),
 						blocks: z.array(blockSchema),
 						notes: z.array(noteSchema),
@@ -134,7 +174,7 @@ adminOrgBlocks.openapi(getNotes, async (c) => {
 	if (!org) {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
-	const [blocks, notes] = await Promise.all([
+	const [blocks, notes, [deactivated]] = await Promise.all([
 		db
 			.select()
 			.from(tables.organizationBlock)
@@ -147,6 +187,19 @@ adminOrgBlocks.openapi(getNotes, async (c) => {
 			.where(eq(tables.organizationNote.organizationId, orgId))
 			.orderBy(desc(tables.organizationNote.createdAt))
 			.limit(200),
+		db
+			.select({ count: count() })
+			.from(tables.userOrganization)
+			.innerJoin(
+				tables.user,
+				eq(tables.user.id, tables.userOrganization.userId),
+			)
+			.where(
+				and(
+					eq(tables.userOrganization.organizationId, orgId),
+					eq(tables.user.status, "deactivated"),
+				),
+			),
 	]);
 	const users = await usersById([
 		...blocks.flatMap((b) => [b.blockedByUserId, b.unblockedByUserId]),
@@ -159,6 +212,7 @@ adminOrgBlocks.openapi(getNotes, async (c) => {
 				id: org.id,
 				status: org.status ?? null,
 				blockReason: org.blockReason,
+				deactivatedMemberCount: deactivated?.count ?? 0,
 			},
 			blocks: blocks.map((b) => ({
 				id: b.id,
@@ -254,6 +308,7 @@ const unblock = createRoute({
 							.trim()
 							.min(1)
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						keepHeldMembers: keepHeldMembersSchema,
 					}),
 				},
 			},
@@ -267,6 +322,7 @@ const unblock = createRoute({
 						message: z.string(),
 						restoredOrganizationIds: z.array(z.string()),
 						restoredUserIds: z.array(z.string()),
+						heldUserIds: z.array(z.string()),
 						stillDeactivatedUserIds: z.array(z.string()),
 					}),
 				},
@@ -279,29 +335,123 @@ const unblock = createRoute({
 			description: "Organization not found.",
 		},
 		409: {
-			content: { "application/json": { schema: messageSchema } },
+			content: {
+				"application/json": { schema: messageSchema.or(heldSchema) },
+			},
 			description:
-				"Not blocked, under child-safety review, or no enterprise seat left.",
+				"Not blocked, under child-safety review, no enterprise seat left, or members another blocked organization holds would stay deactivated (`held`).",
 		},
 	},
 });
 
 adminOrgBlocks.openapi(unblock, async (c) => {
 	const { orgId } = c.req.valid("param");
-	const { internalComment } = c.req.valid("json");
-	const outcome = await unblockOrganization(orgId, actor(c), internalComment);
-	const still = outcome.stillDeactivatedUserIds.length;
-	return c.json(
-		{
-			message: `Organization unblocked; ${outcome.restoredUserIds.length} member(s) reactivated.${
-				still > 0
-					? ` ${still} member(s) stay deactivated by another block or reason.`
-					: ""
-			}`,
-			...outcome,
+	const { internalComment, keepHeldMembers } = c.req.valid("json");
+	try {
+		const outcome = await unblockOrganization(
+			orgId,
+			actor(c),
+			internalComment,
+			{
+				keepHeldMembers,
+			},
+		);
+		const held = outcome.heldUserIds.length;
+		return c.json(
+			{
+				message: `Organization unblocked; ${outcome.restoredUserIds.length} member(s) reactivated.${
+					held > 0
+						? ` ${held} member(s) stay deactivated: another blocked organization holds them.`
+						: ""
+				}`,
+				...outcome,
+			},
+			200,
+		);
+	} catch (error) {
+		if (error instanceof MembersHeldError) {
+			return c.json(heldBody(error), 409);
+		}
+		throw error;
+	}
+});
+
+const restoreMembers = createRoute({
+	method: "post",
+	path: "/organizations/{orgId}/restore-members",
+	request: {
+		params: z.object({ orgId: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						// Staff only: why the members are restored.
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						keepHeldMembers: keepHeldMembersSchema,
+					}),
+				},
+			},
 		},
-		200,
-	);
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+						restoredUserIds: z.array(z.string()),
+						heldUserIds: z.array(z.string()),
+					}),
+				},
+			},
+			description:
+				"Members of a re-enabled organization that its last block deactivated, and nothing else holds, are active again.",
+		},
+		404: {
+			content: { "application/json": { schema: messageSchema } },
+			description: "Organization not found.",
+		},
+		409: {
+			content: {
+				"application/json": { schema: messageSchema.or(heldSchema) },
+			},
+			description:
+				"Still blocked, never blocked, no enterprise seat left, or members another blocked organization holds would stay deactivated (`held`).",
+		},
+	},
+});
+
+adminOrgBlocks.openapi(restoreMembers, async (c) => {
+	const { orgId } = c.req.valid("param");
+	const { internalComment, keepHeldMembers } = c.req.valid("json");
+	try {
+		const outcome = await restoreMembersOfReenabledOrganization(
+			orgId,
+			actor(c),
+			internalComment,
+			{ keepHeldMembers },
+		);
+		return c.json(
+			{
+				message: `${outcome.restoredUserIds.length} member(s) reactivated.${
+					outcome.heldUserIds.length > 0
+						? ` ${outcome.heldUserIds.length} member(s) stay deactivated: another blocked organization holds them.`
+						: ""
+				}`,
+				...outcome,
+			},
+			200,
+		);
+	} catch (error) {
+		if (error instanceof MembersHeldError) {
+			return c.json(heldBody(error), 409);
+		}
+		throw error;
+	}
 });
 
 const setBlockReason = createRoute({

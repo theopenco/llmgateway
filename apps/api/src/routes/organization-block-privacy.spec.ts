@@ -5,26 +5,51 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * The internal block category and comment (`organization_block`,
- * `organization_note`) are staff only. Only admin code may read them: no
- * customer-facing route, customer audit log, invoice, email, gateway or
- * dashboard. A new reader outside this list fails here; add it only if it is
- * staff-only too.
+ * Block records, staff notes and retained sign-in records
+ * (`organization_block`, `organization_note`, `sign_in_record`) are staff
+ * only. Any mention of them, or of the internal comment fields, outside the
+ * files below fails here, however it is spelled in code: a property, a
+ * destructured or aliased import, a query or raw SQL. No customer-facing
+ * route, customer audit log, invoice, email, gateway or dashboard may read
+ * them. Add a file only if everything it does with them is staff only. The
+ * behavioural guard is admin-org-block-flow.spec.ts.
  */
-const ALLOWED = [
-	/^packages\/db\/src\/(schema|organization-block|child-safety-review)\.ts$/,
-	/^packages\/db\/migrations\//,
-	/^packages\/scripts\/src\/backfill-block-notes(-lib)?\.ts$/,
-	/^apps\/api\/src\/lib\/organization-blocks\.ts$/,
-	/^apps\/api\/src\/routes\/admin(-org-blocks)?\.ts$/,
-	/^ee\/admin\//,
-	// Generated OpenAPI types (gitignored), which list admin routes too.
-	/\/v1\.d\.ts$/,
-	/\.spec\.ts$/,
+const ALLOWED: { path: RegExp; why: string }[] = [
+	{
+		path: /^packages\/db\/src\/(schema|organization-block|sign-in-record|child-safety-review)\.ts$/,
+		why: "table definitions and their writers",
+	},
+	{ path: /^packages\/db\/migrations\//, why: "migrations" },
+	{
+		path: /^packages\/scripts\/src\/backfill-block-notes(-lib)?\.ts$/,
+		why: "one-off staff backfill",
+	},
+	{
+		path: /^apps\/api\/src\/lib\/organization-blocks\.ts$/,
+		why: "admin block, unblock and reason change",
+	},
+	{
+		path: /^apps\/api\/src\/lib\/sign-in-record\.ts$/,
+		why: "writes the record at sign-in; the flag only marks a review item",
+	},
+	{
+		path: /^apps\/api\/src\/routes\/admin(-org-blocks|-org-details|-crm)?\.ts$/,
+		why: "admin routes",
+	},
+	{
+		path: /^apps\/worker\/src\/services\/sign-in-record-retention\.ts$/,
+		why: "backfill and retention purge",
+	},
+	{ path: /^ee\/admin\//, why: "admin dashboard" },
+	{
+		path: /\/v1\.d\.ts$/,
+		why: "generated OpenAPI types (gitignored), which list admin routes",
+	},
+	{ path: /\.spec\.ts$/, why: "tests" },
 ];
 
 const INTERNAL =
-	/\b(tables|query)\.organization(Block|Note)\b|\b(organization_block|organization_note|internalComment|internal_comment)\b/;
+	/\b(organizationBlock|organizationNote|signInRecord|organization_block|organization_note|sign_in_record|internalComment|internal_comment|unblockComment|unblock_comment)\b/;
 
 const ROOTS = ["apps", "ee", "packages"];
 const SKIP = new Set(["node_modules", "dist", ".next", ".turbo", "coverage"]);
@@ -38,19 +63,19 @@ function* sourceFiles(dir: string): Generator<string> {
 		const path = join(dir, entry.name);
 		if (entry.isDirectory()) {
 			yield* sourceFiles(path);
-		} else if (/\.(ts|tsx|mts|js|mjs|sql)$/.test(entry.name)) {
+		} else if (/\.(ts|tsx|mts|cts|js|mjs|cjs|sql)$/.test(entry.name)) {
 			yield path;
 		}
 	}
 }
 
-describe("internal block notes stay staff only", () => {
-	it("are read only by admin code", () => {
+describe("internal block notes and sign-in records stay staff only", () => {
+	it("are mentioned only by staff code", () => {
 		const offenders: string[] = [];
 		for (const root of ROOTS) {
 			for (const file of sourceFiles(join(repoRoot, root))) {
 				const path = relative(repoRoot, file).split("\\").join("/");
-				if (ALLOWED.some((pattern) => pattern.test(path))) {
+				if (ALLOWED.some((entry) => entry.path.test(path))) {
 					continue;
 				}
 				if (INTERNAL.test(readFileSync(file, "utf8"))) {
@@ -61,11 +86,19 @@ describe("internal block notes stay staff only", () => {
 		expect(offenders).toEqual([]);
 	});
 
-	it("recognises a reader", () => {
-		const reader = readFileSync(
-			join(repoRoot, "apps/api/src/routes/admin-org-blocks.ts"),
-			"utf8",
-		);
-		expect(INTERNAL.test(reader)).toBe(true);
+	it.each([
+		"const { organizationBlock: blocks } = tables;",
+		'import { organizationNote as notes } from "@llmgateway/db";',
+		'const t = tables["organizationBlock"];',
+		"await db.query.signInRecord.findMany();",
+		"select internal_comment from organization_block",
+		"select ip_address from sign_in_record",
+		"return { comment: block.internalComment };",
+	])("catches %s", (source) => {
+		expect(INTERNAL.test(source)).toBe(true);
+	});
+
+	it("does not catch the customer-visible reason", () => {
+		expect(INTERNAL.test("org.blockReason ?? user.blockReason")).toBe(false);
 	});
 });

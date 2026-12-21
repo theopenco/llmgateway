@@ -5,6 +5,7 @@ import { createTestUser, deleteAll } from "@/testing.js";
 
 import {
 	db,
+	decideChildSafetyReviewCase,
 	eq,
 	openChildSafetyReviewCase,
 	recordOrganizationBlock,
@@ -106,6 +107,33 @@ async function block(orgId: string, body: Record<string, unknown> = {}) {
 		category: "content_policy",
 		internalComment: MARKER,
 		...body,
+	});
+}
+
+async function unblock(orgId: string, keepHeldMembers?: boolean) {
+	return await adminRequest(`/organizations/${orgId}/unblock`, "POST", {
+		internalComment: UNBLOCK_MARKER,
+		...(keepHeldMembers ? { keepHeldMembers } : {}),
+	});
+}
+
+/** A block as main wrote it: status, reason and the audit entry, no record. */
+async function legacyBlock(
+	orgId: string,
+	reason: string,
+	metadata: { blockedWithOrganizationId?: string } = {},
+) {
+	await db
+		.update(tables.organization)
+		.set({ status: "deleted", blockReason: reason })
+		.where(eq(tables.organization.id, orgId));
+	await db.insert(tables.auditLog).values({
+		organizationId: orgId,
+		userId: "test-user-id",
+		action: "organization.block",
+		resourceType: "organization",
+		resourceId: orgId,
+		metadata: { blockReason: reason, source: "admin", ...metadata },
 	});
 }
 
@@ -259,8 +287,9 @@ describe("organization block and unblock flow", () => {
 		expect(audit?.metadata).toMatchObject({ restoredUserCount: 1 });
 	});
 
-	it("unblocks a legacy block by the members sharing its reason", async () => {
+	it("unblocks a legacy block: every deactivated member no other block holds", async () => {
 		await insertOrg("legacy-org");
+		await insertOrg("legacy-elsewhere");
 		await insertMember("legacy-member", "legacy-org", {
 			status: "deactivated",
 			blockReason: "old free text",
@@ -270,20 +299,29 @@ describe("organization block and unblock flow", () => {
 			blockReason: "something else",
 		});
 		await db
-			.update(tables.organization)
-			.set({ status: "deleted", blockReason: "old free text" })
-			.where(eq(tables.organization.id, "legacy-org"));
+			.insert(tables.userOrganization)
+			.values({ userId: "legacy-other", organizationId: "legacy-elsewhere" });
+		await legacyBlock("legacy-org", "old free text");
+		await legacyBlock("legacy-elsewhere", "something else");
 
-		const res = await adminRequest(
-			"/organizations/legacy-org/unblock",
-			"POST",
-			{
-				internalComment: "False positive",
-			},
-		);
-		expect(res.status).toBe(200);
+		const refused = await unblock("legacy-org");
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toMatchObject({
+			held: [
+				{
+					userId: "legacy-other",
+					heldBy: [{ organizationId: "legacy-elsewhere" }],
+				},
+			],
+		});
+		expect((await org("legacy-org"))?.status).toBe("deleted");
+
+		expect((await unblock("legacy-org", true)).status).toBe(200);
 		expect((await user("legacy-member"))?.status).toBe("active");
-		expect((await user("legacy-other"))?.status).toBe("deactivated");
+		expect(await user("legacy-other")).toMatchObject({
+			status: "deactivated",
+			blockReason: "something else",
+		});
 	});
 
 	it("keeps a member deactivated until the last block holding them is lifted", async () => {
@@ -294,15 +332,12 @@ describe("organization block and unblock flow", () => {
 			.insert(tables.userOrganization)
 			.values({ userId: "hold-shared", organizationId: "hold-b" });
 		await insertMember("hold-b-only", "hold-b");
-		const unblock = async (orgId: string) =>
-			await adminRequest(`/organizations/${orgId}/unblock`, "POST", {
-				internalComment: "Reviewed",
-			});
 
 		expect((await block("hold-a")).status).toBe(200);
 		expect((await block("hold-b")).status).toBe(200);
 
-		expect((await unblock("hold-a")).status).toBe(200);
+		expect((await unblock("hold-a")).status).toBe(409);
+		expect((await unblock("hold-a", true)).status).toBe(200);
 		expect((await user("hold-shared"))?.status).toBe("deactivated");
 		expect((await unblock("hold-b")).status).toBe(200);
 		expect((await user("hold-shared"))?.status).toBe("active");
@@ -320,12 +355,8 @@ describe("organization block and unblock flow", () => {
 		expect((await org("cascade-child"))?.status).toBe("deleted");
 		expect((await block("cascade-child")).status).toBe(200);
 
-		const res = await adminRequest(
-			"/organizations/cascade-parent/unblock",
-			"POST",
-			{ internalComment: "Reviewed" },
-		);
-		expect(res.status).toBe(200);
+		expect((await unblock("cascade-parent")).status).toBe(409);
+		expect((await unblock("cascade-parent", true)).status).toBe(200);
 		expect((await org("cascade-parent"))?.status).toBe("active");
 		expect((await org("cascade-child"))?.status).toBe("deleted");
 		expect((await user("cascade-member"))?.status).toBe("deactivated");
@@ -337,10 +368,7 @@ describe("organization block and unblock flow", () => {
 			status: "deactivated",
 			blockReason: "old free text",
 		});
-		await db
-			.update(tables.organization)
-			.set({ status: "deleted", blockReason: "old free text" })
-			.where(eq(tables.organization.id, "legacy-again"));
+		await legacyBlock("legacy-again", "old free text");
 
 		expect(
 			(
@@ -351,14 +379,103 @@ describe("organization block and unblock flow", () => {
 				})
 			).status,
 		).toBe(200);
-		expect(
-			(
-				await adminRequest("/organizations/legacy-again/unblock", "POST", {
-					internalComment: "Reviewed",
-				})
-			).status,
-		).toBe(200);
+		expect((await unblock("legacy-again")).status).toBe(200);
 		expect((await user("legacy-again-member"))?.status).toBe("active");
+	});
+
+	// Two blocks from before block records; the later one overwrote the
+	// member's reason. Holding is decided by block state, not by that text.
+	it.each([
+		["the later block first", ["legacy-b", "legacy-a"]],
+		["the earlier block first", ["legacy-a", "legacy-b"]],
+	] as const)(
+		"releases a member of two legacy blocks only after both, %s",
+		async (_, order) => {
+			await insertOrg("legacy-a");
+			await insertOrg("legacy-b");
+			await insertMember("legacy-two", "legacy-a", {
+				status: "deactivated",
+				blockReason: "reason two",
+			});
+			await db
+				.insert(tables.userOrganization)
+				.values({ userId: "legacy-two", organizationId: "legacy-b" });
+			await legacyBlock("legacy-a", "reason one");
+			await legacyBlock("legacy-b", "reason two");
+
+			const [first, second] = order;
+			const refused = await unblock(first);
+			expect(refused.status).toBe(409);
+			expect((await refused.json()).message).toContain(`(${second})`);
+			expect((await unblock(first, true)).status).toBe(200);
+			expect((await user("legacy-two"))?.status).toBe("deactivated");
+			expect((await signIn("legacy-two")).status).toBe(403);
+
+			expect((await unblock(second)).status).toBe(200);
+			expect(await user("legacy-two")).toMatchObject({
+				status: "active",
+				blockReason: null,
+			});
+			expect((await signIn("legacy-two")).status).toBe(200);
+		},
+	);
+
+	it("lifts the organizations a legacy block blocked with it, by their audit entry", async () => {
+		await insertOrg("legacy-parent");
+		await insertOrg("legacy-solo");
+		await insertMember("legacy-cascade-member", "legacy-parent", {
+			status: "deactivated",
+			blockReason: "Content that violates our Terms of Use",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "legacy-cascade-member",
+			organizationId: "legacy-solo",
+		});
+		await legacyBlock(
+			"legacy-parent",
+			"Content that violates our Terms of Use",
+		);
+		await legacyBlock("legacy-solo", "Content that violates our Terms of Use", {
+			blockedWithOrganizationId: "legacy-parent",
+		});
+
+		const res = await unblock("legacy-parent");
+		expect(res.status).toBe(200);
+		expect(await res.json()).toMatchObject({
+			restoredOrganizationIds: expect.arrayContaining([
+				"legacy-parent",
+				"legacy-solo",
+			]),
+			restoredUserIds: ["legacy-cascade-member"],
+		});
+		expect((await org("legacy-solo"))?.status).toBe("active");
+		expect((await signIn("legacy-cascade-member")).status).toBe(200);
+	});
+
+	it("refuses, naming the organization, when a legacy block not blocked with it holds a member", async () => {
+		await insertOrg("legacy-own");
+		await insertOrg("legacy-separate");
+		await insertMember("legacy-separate-member", "legacy-own", {
+			status: "deactivated",
+			blockReason: "Content that violates our Terms of Use",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "legacy-separate-member",
+			organizationId: "legacy-separate",
+		});
+		await legacyBlock("legacy-own", "Content that violates our Terms of Use");
+		await legacyBlock(
+			"legacy-separate",
+			"Content that violates our Terms of Use",
+		);
+
+		const res = await unblock("legacy-own");
+		expect(res.status).toBe(409);
+		expect((await res.json()).message).toContain(
+			'"Org legacy-separate" (legacy-separate)',
+		);
+		expect((await org("legacy-own"))?.status).toBe("deleted");
+		expect((await user("legacy-separate-member"))?.status).toBe("deactivated");
 	});
 
 	it("keeps a member held by a legacy block of another organization", async () => {
@@ -371,19 +488,11 @@ describe("organization block and unblock flow", () => {
 		await db
 			.insert(tables.userOrganization)
 			.values({ userId: "legacy-shared", organizationId: "legacy-new" });
-		await db
-			.update(tables.organization)
-			.set({ status: "deleted", blockReason: "old free text" })
-			.where(eq(tables.organization.id, "legacy-other"));
+		await legacyBlock("legacy-other", "old free text");
 
 		expect((await block("legacy-new")).status).toBe(200);
-		expect(
-			(
-				await adminRequest("/organizations/legacy-other/unblock", "POST", {
-					internalComment: "Reviewed",
-				})
-			).status,
-		).toBe(200);
+		expect((await unblock("legacy-other")).status).toBe(409);
+		expect((await unblock("legacy-other", true)).status).toBe(200);
 		expect((await user("legacy-shared"))?.status).toBe("deactivated");
 	});
 
@@ -404,10 +513,7 @@ describe("organization block and unblock flow", () => {
 			await db
 				.insert(tables.userOrganization)
 				.values({ userId: member, organizationId: newer });
-			await db
-				.update(tables.organization)
-				.set({ status: "deleted", blockReason: "old free text" })
-				.where(eq(tables.organization.id, other));
+			await legacyBlock(other, "old free text");
 
 			const res =
 				path === "block"
@@ -425,16 +531,118 @@ describe("organization block and unblock flow", () => {
 					})
 				).status,
 			).toBe(200);
-			expect((await user(member))?.blockReason).toBe("old free text");
-			expect(
-				(
-					await adminRequest(`/organizations/${newer}/unblock`, "POST", {
-						internalComment: "Reviewed",
-					})
-				).status,
-			).toBe(200);
-			expect((await user(member))?.status).toBe("deactivated");
+			expect((await unblock(newer)).status).toBe(409);
+			expect((await unblock(newer, true)).status).toBe(200);
+			// Shown the reason of the block that still holds them.
+			expect(await user(member)).toMatchObject({
+				status: "deactivated",
+				blockReason: "old free text",
+			});
+			expect((await unblock(other)).status).toBe(200);
+			expect((await user(member))?.status).toBe("active");
 		}
+	});
+
+	describe("restores members of an organization re-enabled before unblock did", () => {
+		async function reenabled(orgId: string, memberId: string) {
+			await insertOrg(orgId);
+			await insertMember(memberId, orgId, {
+				status: "deactivated",
+				blockReason: "internal free text",
+			});
+			await legacyBlock(orgId, "internal free text");
+			// Main's re-enable: organization active, members untouched.
+			await db
+				.update(tables.organization)
+				.set({ status: "active", blockReason: null })
+				.where(eq(tables.organization.id, orgId));
+		}
+		const restore = async (orgId: string, keepHeldMembers?: boolean) =>
+			await adminRequest(`/organizations/${orgId}/restore-members`, "POST", {
+				internalComment: UNBLOCK_MARKER,
+				...(keepHeldMembers ? { keepHeldMembers } : {}),
+			});
+
+		it("reactivates the members its block deactivated", async () => {
+			await reenabled("reenabled-org", "reenabled-member");
+			expect((await signIn("reenabled-member")).status).toBe(403);
+			// Unblock and re-enable cannot reach them.
+			expect((await unblock("reenabled-org")).status).toBe(409);
+
+			const res = await restore("reenabled-org");
+			expect(res.status).toBe(200);
+			expect(await res.json()).toMatchObject({
+				restoredUserIds: ["reenabled-member"],
+			});
+			expect(await user("reenabled-member")).toMatchObject({
+				status: "active",
+				blockReason: null,
+			});
+			expect((await signIn("reenabled-member")).status).toBe(200);
+		});
+
+		it("leaves members another blocked organization holds", async () => {
+			await reenabled("reenabled-held", "reenabled-held-member");
+			await insertOrg("still-blocked");
+			await db.insert(tables.userOrganization).values({
+				userId: "reenabled-held-member",
+				organizationId: "still-blocked",
+			});
+			await legacyBlock("still-blocked", "internal free text");
+
+			expect((await restore("reenabled-held")).status).toBe(409);
+			expect((await restore("reenabled-held", true)).status).toBe(200);
+			expect((await user("reenabled-held-member"))?.status).toBe("deactivated");
+		});
+
+		it("refuses a blocked or never blocked organization", async () => {
+			await insertOrg("never-blocked");
+			expect((await restore("never-blocked")).status).toBe(409);
+			await insertOrg("blocked-now");
+			expect((await block("blocked-now")).status).toBe(200);
+			expect((await restore("blocked-now")).status).toBe(409);
+		});
+	});
+
+	it("never lifts a child-safety suspension through an admin block and unblock", async () => {
+		await insertOrg("cs-org");
+		await insertMember("cs-member", "cs-org");
+		const opened = await openChildSafetyReviewCase(
+			{
+				organizationId: "cs-org",
+				source: "content_filter",
+				trigger: "minors_and_csam",
+				requestId: "req-cs",
+				score: 0.99,
+			},
+			{ autoSuspend: true },
+		);
+		expect(opened.suspended).toBe(true);
+
+		expect((await block("cs-org")).status).toBe(200);
+		const refused = await unblock("cs-org");
+		expect(refused.status).toBe(409);
+		expect((await refused.json()).message).toContain("review queue");
+		expect((await org("cs-org"))?.status).toBe("deleted");
+		const open = await db.query.organizationBlock.findMany({
+			where: {
+				organizationId: { eq: "cs-org" },
+				source: { eq: "child_safety_review" },
+			},
+		});
+		expect(open.map((row) => row.unblockedAt)).toEqual([null]);
+
+		// The review queue lifts the suspension; the admin block still holds.
+		await decideChildSafetyReviewCase(
+			opened.caseId,
+			"dismiss",
+			{ userId: "test-user-id", email: "admin@example.com" },
+			null,
+		);
+		expect((await org("cs-org"))?.status).toBe("deleted");
+		expect((await unblock("cs-org")).status).toBe(200);
+		expect((await org("cs-org"))?.status).toBe("active");
+		expect((await user("cs-member"))?.status).toBe("active");
 	});
 
 	it("changes the visible reason without unblocking", async () => {

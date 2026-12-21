@@ -5914,6 +5914,8 @@ export const platformAuditLogActions = [
 	// Block lifecycle; the internal comment stays out of the customer audit log.
 	"organization.unblock",
 	"organization.block_reason.update",
+	// Members of an organization re-enabled before unblock restored them.
+	"organization.members.restore",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5951,13 +5953,15 @@ export interface LegalHoldAuditMetadata {
 	reason: string;
 }
 
-/** Metadata of an `organization.unblock` or `organization.block_reason.update` entry. */
+/** Metadata of an `organization.unblock`, `organization.block_reason.update` or `organization.members.restore` entry. */
 export interface OrganizationBlockAuditMetadata {
 	actorEmail: string;
 	organizationId: string;
 	blockIds: string[];
 	organizationIds: string[];
 	restoredUserIds?: string[];
+	/** Kept deactivated: another blocked organization holds them. */
+	heldUserIds?: string[];
 	previousReason?: string | null;
 	reason?: string;
 	comment?: string;
