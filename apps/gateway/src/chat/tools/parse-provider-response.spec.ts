@@ -23,6 +23,66 @@ vi.mock("@llmgateway/logger", () => ({
 }));
 
 describe("parseProviderResponse", () => {
+	describe("refusals", () => {
+		const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+
+		it("reads a Responses API refusal part apart from content", () => {
+			const result = parseProviderResponse("openai", "gpt-5-mini", {
+				output: [
+					{
+						type: "message",
+						role: "assistant",
+						content: [{ type: "refusal", refusal: "I can't help." }],
+					},
+				],
+				usage,
+				status: "completed",
+			});
+			expect(result.refusal).toBe("I can't help.");
+			expect(result.content).toBeNull();
+			expect(result.finishReason).toBe("stop");
+		});
+
+		it("keeps mixed output text and refusal separate", () => {
+			const result = parseProviderResponse("openai", "gpt-5-mini", {
+				output: [
+					{
+						type: "message",
+						role: "assistant",
+						content: [
+							{ type: "output_text", text: "Partial answer." },
+							{ type: "refusal", refusal: "I can't continue." },
+						],
+					},
+				],
+				usage,
+				status: "completed",
+			});
+			expect(result.content).toBe("Partial answer.");
+			expect(result.refusal).toBe("I can't continue.");
+		});
+
+		it("captures a chat completions message.refusal", () => {
+			const result = parseProviderResponse("openai", "gpt-4o-mini", {
+				choices: [
+					{
+						index: 0,
+						message: {
+							role: "assistant",
+							content: null,
+							refusal: "I can't help.",
+						},
+						finish_reason: "stop",
+					},
+				],
+				usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+			});
+			expect(result.refusal).toBe("I can't help.");
+			expect(result.content).toBeNull();
+			expect(result.finishReason).toBe("stop");
+		});
+	});
+
 	describe("zai web search", () => {
 		it("counts requested web search when the response omits result metadata", () => {
 			const json = {

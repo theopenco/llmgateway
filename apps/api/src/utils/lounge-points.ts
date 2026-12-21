@@ -5,31 +5,15 @@ import { computeStreaks } from "@/utils/profile.js";
 import { redisClient } from "@llmgateway/cache";
 import { and, db, desc, eq, gte, sql, tables } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
-import { LOUNGE_ACTIVITIES } from "@llmgateway/shared/lounge-points";
+import {
+	LOUNGE_ACTIVITIES,
+	DAILY_POINT_CAPS,
+	LOUNGE_LEVEL_TITLES,
+} from "@llmgateway/shared/lounge-points";
 
 import type { LoungePointKind } from "@llmgateway/shared/lounge-points";
 
-// Per-kind daily earning caps so grinding a single action can't farm the
-// leaderboard.
-const DAILY_POINT_CAPS: Record<LoungePointKind, number> = {
-	chat_message: 200,
-	chat_created: 50,
-	image_generation: 100,
-	video_generation: 150,
-	audio_generation: 100,
-	decision_run: 100,
-	sandbox_escape: 150,
-};
-
-export const LOUNGE_LEVEL_TITLES = [
-	"Guest",
-	"Regular",
-	"Resident",
-	"Insider",
-	"VIP",
-	"Icon",
-	"Legend",
-] as const;
+export { LOUNGE_LEVEL_TITLES } from "@llmgateway/shared/lounge-points";
 
 // Reaching level n (1-indexed) requires 100 * (n-1)^2 points, so early levels
 // come quickly and later ones stretch out.

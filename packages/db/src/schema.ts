@@ -5493,6 +5493,93 @@ export const childSafetyReviewHit = snakeCase.table(
 	],
 );
 
+// Evidence behind a child-safety detection, most severe first. Hash matches are
+// their own tiers and never mix with classifier or text counts.
+export const childSafetyStatTiers = [
+	// Known-CSAM list match: confirmed by the service, or a csam category.
+	"hash_csam",
+	// Any other list match.
+	"hash_other",
+	// A list hit the screening service reported but did not enforce.
+	"hash_log_only",
+	// An image or video classifier suspicion, no list match.
+	"media_classifier",
+	// A moderation classifier flag in the csam group, on text or on an image it
+	// scored.
+	"text",
+] as const;
+
+// Who supplied what was flagged: the customer's request, or a model's output.
+export const childSafetyStatDirections = ["input", "output"] as const;
+
+export type ChildSafetyStatDirection =
+	(typeof childSafetyStatDirections)[number];
+
+export type ChildSafetyStatTier = (typeof childSafetyStatTiers)[number];
+
+export const childSafetyStatActions = [
+	"blocked",
+	"logged",
+	"log_only",
+] as const;
+
+export type ChildSafetyStatAction = (typeof childSafetyStatActions)[number];
+
+// Hourly count of child-safety detections by evidence tier, written by the
+// gateway when it records a verdict. Content-free: ids, the tier and the
+// screening service's own labels. The admin dashboard reads this, never `log`.
+export const childSafetyHourlyStats = snakeCase.table(
+	"child_safety_hourly_stats",
+	{
+		id: text().primaryKey().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		hourTimestamp: timestamp().notNull(),
+		organizationId: text().notNull(),
+		tier: text({ enum: childSafetyStatTiers }).notNull(),
+		// "image" or "video" for media tiers, "text" for text flags.
+		media: text().notNull().default(""),
+		direction: text({ enum: childSafetyStatDirections })
+			.notNull()
+			.default("input"),
+		// Hash tiers: the category the service returned. Text tier: text_only,
+		// image_attached, image_matched or output_generated.
+		kind: text().notNull().default(""),
+		// Hash tiers: the list label the service returned, verbatim.
+		source: text().notNull().default(""),
+		// Hash tiers: "exact" or "near".
+		matchType: text().notNull().default(""),
+		// The service confirmed the match as CSAM.
+		confirmed: boolean().notNull().default(false),
+		action: text({ enum: childSafetyStatActions }).notNull(),
+		count: integer().notNull().default(0),
+		// Rebuilt by the backfill script from stored cases and payloads; live
+		// rows (false) are never overwritten by it.
+		backfilled: boolean().notNull().default(false),
+	},
+	(table) => [
+		unique("child_safety_hourly_stats_bucket_unique").on(
+			table.hourTimestamp,
+			table.organizationId,
+			table.tier,
+			table.media,
+			table.direction,
+			table.kind,
+			table.source,
+			table.matchType,
+			table.confirmed,
+			table.action,
+		),
+		index("child_safety_hourly_stats_org_ts_idx").on(
+			table.organizationId,
+			table.hourTimestamp,
+		),
+	],
+);
+
 // Audit Log - Enterprise feature for tracking all API actions
 export const auditLogActions = [
 	// Organization

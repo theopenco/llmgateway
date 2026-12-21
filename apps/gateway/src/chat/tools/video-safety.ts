@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
+
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
 import { fetchProviderIssuedUrl } from "@/lib/fetch-provider.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
+import { recordMediaChildSafetyStats } from "./child-safety-stats.js";
 import {
 	CASE_RETRY_DELAY_MS,
 	findingScore,
@@ -208,6 +211,7 @@ function videoMediaScan(
 			}
 			let remaining = MAX_SENT_VIDEO_BYTES;
 			const items = [];
+			const hashes = new Map<number, string>();
 			// One at a time bounds memory; an unreadable video fails the scan.
 			for (const video of videos) {
 				signal.throwIfAborted();
@@ -219,8 +223,12 @@ function videoMediaScan(
 					bytes: loaded.bytes.length,
 					data: loaded.bytes.toString("base64"),
 				});
+				hashes.set(
+					video.index,
+					createHash("sha256").update(loaded.bytes).digest("hex"),
+				);
 			}
-			return { items };
+			return { items, hashes };
 		},
 	};
 }
@@ -271,6 +279,18 @@ export function startVideoSafetyScan(
 			// A background scan outlives a client hang-up.
 			...(videoSafety.enforce ? { signal: options.signal } : {}),
 		}).then((result) => {
+			try {
+				recordMediaChildSafetyStats(
+					result,
+					options.context,
+					"video",
+					options.direction ?? "input",
+				);
+			} catch (error) {
+				logger.error("Failed to count video safety result", toError(error), {
+					requestId: options.context.requestId,
+				});
+			}
 			if (result.flagged) {
 				recordVideoSafetyFinding(result, options);
 			}

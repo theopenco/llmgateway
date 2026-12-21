@@ -176,6 +176,10 @@ export const completionsRequestSchema = z.object({
 						},
 					],
 				}),
+			refusal: z.string().nullable().optional().openapi({
+				description:
+					"A refusal returned by an earlier assistant turn. Replayed as the assistant's text.",
+			}),
 			reasoning: z.string().optional(),
 			reasoning_content: z.string().optional(),
 			reasoning_details: reasoningDetailsSchema.optional(),

@@ -53,7 +53,11 @@ export async function executePersistedToolApproval({
 	execute: () => Promise<unknown>;
 }) {
 	const [message] = await db
-		.select({ tools: tables.message.tools, metadata: tables.message.metadata })
+		.select({
+			chatId: tables.message.chatId,
+			tools: tables.message.tools,
+			metadata: tables.message.metadata,
+		})
 		.from(tables.message)
 		.innerJoin(tables.chat, eq(tables.message.chatId, tables.chat.id))
 		.where(
@@ -112,6 +116,7 @@ export async function executePersistedToolApproval({
 			and(
 				eq(tables.message.id, messageId),
 				eq(tables.message.tools, message.tools),
+				eq(tables.message.chatId, message.chatId),
 			),
 		)
 		.returning({ id: tables.message.id });
@@ -129,7 +134,7 @@ export async function executePersistedToolApproval({
 			throw new HTTPException(502, { message: uncertainOutcome, cause });
 		}
 	}
-	return await db.transaction(async (tx) => {
+	const saved = await db.transaction(async (tx) => {
 		const [current] = await tx
 			.select()
 			.from(tables.message)
@@ -158,8 +163,15 @@ export async function executePersistedToolApproval({
 			.update(tables.message)
 			.set({ tools, metadata: { ...current.metadata, toolContinuation: true } })
 			.where(eq(tables.message.id, messageId));
-		return { result: JSON.stringify(output), tools };
+		return { chatId: current.chatId, tools };
 	});
+	if (saved.chatId !== message.chatId) {
+		throw new HTTPException(409, {
+			message:
+				"This chat changed. The tool result was saved to the previous version. Open it from chat history to continue.",
+		});
+	}
+	return { result: JSON.stringify(output), tools: saved.tools };
 }
 
 export function preserveAnsweredToolCalls(
@@ -197,4 +209,26 @@ export function preserveAnsweredToolCalls(
 		}
 	}
 	return JSON.stringify(next);
+}
+
+export function copyToolHistory(tools: string | null) {
+	if (!tools) {
+		return tools;
+	}
+	const parts = readParts(tools);
+	if (!parts) {
+		return tools;
+	}
+	for (const part of parts) {
+		if (
+			part.state === "approval-requested" ||
+			part.state === "approval-responded"
+		) {
+			part.state = "output-error";
+			part.errorText =
+				"This action belongs to the original conversation. Check that chat before trying it again.";
+			delete part.approval;
+		}
+	}
+	return JSON.stringify(parts);
 }

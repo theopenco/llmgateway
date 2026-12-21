@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 import { z } from "zod";
 
@@ -7,11 +7,16 @@ import { computeImagePdq } from "@/lib/image-pdq.js";
 import { getOrganizationLifetimeSpend } from "@/lib/org-rate-limit.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
-import { openChildSafetyReviewCase } from "@llmgateway/db";
+import {
+	childSafetyMatchAlertKey,
+	openChildSafetyReviewCase,
+} from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import { getOrgContentFilterTier } from "@llmgateway/shared";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
 import { isAutoSuspendEligible } from "./child-safety-review.js";
+import { recordMediaChildSafetyStats } from "./child-safety-stats.js";
 import {
 	listRequestImages,
 	loadImageBytes,
@@ -88,7 +93,10 @@ const scanResponseSchemas = {
 	}),
 };
 
-export type ImageSafetyVerdict = z.infer<typeof imageVerdictSchema>;
+export type ImageSafetyVerdict = z.infer<typeof imageVerdictSchema> & {
+	/** SHA-256 of a matched item's bytes, set by the gateway: alert dedupe. */
+	sha256?: string;
+};
 
 export interface ImageSafetyOutcome {
 	/**
@@ -230,9 +238,12 @@ export interface MediaScan {
 	field: "images" | "videos";
 	timeoutMs: number;
 	/** Loads and encodes the items; throwing fails the scan. */
-	prepare: (
-		signal: AbortSignal,
-	) => Promise<{ items: { index: number }[]; screened?: ScreenedImages }>;
+	prepare: (signal: AbortSignal) => Promise<{
+		items: { index: number }[];
+		screened?: ScreenedImages;
+		/** SHA-256 of each item's bytes, by index. */
+		hashes?: ReadonlyMap<number, string>;
+	}>;
 }
 
 export interface ScanOptions {
@@ -280,10 +291,14 @@ function imageMediaScan(
 				);
 			}
 			// An image that could not be read was not screened.
-			if (items.some((image) => image.sha256 === null)) {
-				throw new Error("An image could not be read for screening");
+			const hashes = new Map<number, string>();
+			for (const image of items) {
+				if (image.sha256 === null) {
+					throw new Error("An image could not be read for screening");
+				}
+				hashes.set(image.index, image.sha256);
 			}
-			return { items, screened };
+			return { items, screened, hashes };
 		},
 	};
 }
@@ -334,7 +349,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
 		};
 	};
 	const run = async (): Promise<ScanResult> => {
-		const { items, screened } = await media.prepare(signal);
+		const { items, screened, hashes } = await media.prepare(signal);
 		const response = await fetch(`${service.url}${media.path}`, {
 			method: "POST",
 			headers: {
@@ -371,7 +386,13 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
 		const submitted = new Set(items.map((item) => item.index));
 		const result = {
 			...parsed,
-			images: parsed.images.filter((image) => submitted.has(image.index)),
+			images: parsed.images
+				.filter((image) => submitted.has(image.index))
+				.map((image): ImageSafetyVerdict => {
+					const sha256 =
+						image.verdict === "match" ? hashes?.get(image.index) : undefined;
+					return sha256 ? { ...image, sha256 } : image;
+				}),
 		};
 		const flagged = result.images.some(
 			(image) => image.verdict === "match" || image.verdict === "suspected",
@@ -491,6 +512,19 @@ export function startImageSafetyScan(options: {
 			// A background scan outlives a client hang-up.
 			...(imageSafety.enforce ? { signal: options.signal } : {}),
 		}).then((result) => {
+			// Counting never stands between a finding and its review case.
+			try {
+				recordMediaChildSafetyStats(
+					result,
+					options.context,
+					"image",
+					options.direction ?? "input",
+				);
+			} catch (error) {
+				logger.error("Failed to count image safety result", toError(error), {
+					requestId: options.context.requestId,
+				});
+			}
 			if (result.flagged) {
 				recordImageSafetyFinding(result, options);
 			}
@@ -728,11 +762,12 @@ export async function openImageSafetyCase(
 						category: image.category ?? null,
 						score: image.score ?? null,
 						matchType: image.matchType ?? null,
+						confirmedCsam: image.confirmedCsam,
 						sources: (image.signals ?? []).map((signal) => signal.source),
 					})),
 			},
 		},
-		{ autoSuspend },
+		{ autoSuspend, matchAlertKeys: matchAlertKeys(result) },
 	);
 	logger.warn("child_safety_review_hit", {
 		requestId: context.requestId,
@@ -742,6 +777,33 @@ export async function openImageSafetyCase(
 		caseCreated: result_.created,
 		suspended: result_.suspended,
 	});
+}
+
+/**
+ * One alert key per matched item and list. The item is identified by a keyed
+ * hash of its bytes, so a resent image alerts reviewers once per case.
+ */
+export function matchAlertKeys(result: ImageSafetyOutcome): string[] {
+	return result.images
+		.filter((image) => image.verdict === "match")
+		.flatMap((image) => {
+			const fingerprint = image.sha256
+				? createHmac("sha256", getApiKeyHashSecret())
+						.update(`child-safety-alert:${image.sha256}`)
+						.digest("hex")
+						.slice(0, 32)
+				: "unknown";
+			const sources = (image.signals ?? [])
+				.filter((signal) => signal.verdict === "match")
+				.map((signal) => signal.source);
+			return (sources.length > 0 ? sources : [""]).map((source) =>
+				childSafetyMatchAlertKey({
+					confirmed: image.confirmedCsam,
+					fingerprint,
+					source,
+				}),
+			);
+		});
 }
 
 /** Replace image parts so a blocked request's log row never holds them. */

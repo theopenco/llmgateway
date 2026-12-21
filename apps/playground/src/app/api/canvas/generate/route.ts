@@ -3,6 +3,7 @@ import { streamText } from "ai";
 import { canvasStreamFailure } from "@/lib/canvas-stream";
 import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
+import { DEFAULT_CANVAS_MODEL } from "@/lib/model-preferences";
 import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
@@ -66,7 +67,7 @@ export async function POST(req: Request) {
 		},
 	});
 
-	const selectedModel = model || "anthropic/claude-sonnet-5-5";
+	const selectedModel = model || DEFAULT_CANVAS_MODEL;
 
 	const result = streamText({
 		experimental_download: deferDownloadsToGateway,

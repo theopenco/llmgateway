@@ -52,6 +52,7 @@ import {
 	setModelPreferenceCookie,
 } from "@/lib/model-preferences";
 import { shouldDisableFallback } from "@/lib/no-fallback";
+import { studioRate } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
@@ -302,6 +303,7 @@ export default function ImagePageClient({
 				models: item.models.map((m, modelIndex) => ({
 					modelId: m.modelId,
 					modelName: m.modelName,
+					imageSize: m.imageSize,
 					images:
 						inline?.models[modelIndex]?.images ??
 						Array.from({ length: m.imageCount }, (_, index) =>
@@ -359,6 +361,7 @@ export default function ImagePageClient({
 							models: item.models.map((m) => ({
 								modelId: m.modelId,
 								modelName: m.modelName,
+								imageSize: m.imageSize,
 								images: m.images.flatMap((image) =>
 									image.kind === "inline"
 										? [{ base64: image.base64, mediaType: image.mediaType }]
@@ -514,6 +517,24 @@ export default function ImagePageClient({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [imageIdFromUrl]);
 
+	const restoreSelection = useCallback((item: GalleryItem) => {
+		setComparisonMode(item.models.length > 1);
+		setSelectedModels(item.models.map((m) => m.modelId));
+		const primary = item.models[0];
+		if (!primary?.imageSize) {
+			return;
+		}
+		const config = getModelImageConfig(primary.modelId);
+		if (
+			(config.availableSizes as readonly string[]).includes(primary.imageSize)
+		) {
+			if (config.usesPixelDimensions) {
+				setAlibabaImageSize(primary.imageSize);
+			} else {
+				setImageSize(primary.imageSize);
+			}
+		}
+	}, []);
 	const restoredItemsRef = useRef<Set<string>>(new Set());
 
 	// Restore compare mode and selected models when loading a history item on page load.
@@ -531,10 +552,8 @@ export default function ImagePageClient({
 			return;
 		}
 		restoredItemsRef.current.add(selectedItemId);
-		const isCompare = item.models.length > 1;
-		setComparisonMode(isCompare);
-		setSelectedModels(item.models.map((m) => m.modelId));
-	}, [selectedItemId, galleryItems, activeItems.length]);
+		restoreSelection(item);
+	}, [selectedItemId, galleryItems, activeItems.length, restoreSelection]);
 
 	// Reset image size/quality when the selected model changes and the current
 	// value isn't valid for the new model. Including the value itself in deps
@@ -607,6 +626,12 @@ export default function ImagePageClient({
 		chatPlanStatus && chatPlanStatus.chatPlan !== "none",
 	);
 
+	const generationConfig = getModelImageConfig(selectedModels[0] ?? "");
+	const requestedSize = generationConfig.usesPixelDimensions
+		? alibabaImageSize
+		: imageSize;
+	const requestedQuality =
+		generationConfig.supportsQuality && imageQuality ? imageQuality : undefined;
 	const generateImages = useCallback(
 		async (overridePrompt?: string | unknown) => {
 			const effectivePrompt =
@@ -657,6 +682,7 @@ export default function ImagePageClient({
 				models: modelsToGenerate.map((modelId) => ({
 					modelId,
 					modelName: getModelName(modelId),
+					imageSize: requestedSize,
 					images: [],
 					imageCount,
 					isLoading: true,
@@ -672,10 +698,7 @@ export default function ImagePageClient({
 			// Build image config
 			const primaryModel = selectedModels[0] ?? "";
 			const config = getModelImageConfig(primaryModel);
-			// Always forward the user's quality choice (including "auto") so it
-			// shows up in the activity log; the gateway / model treat "auto" the
-			// same as omitting the field upstream.
-			const includeQuality = config.supportsQuality && !!imageQuality;
+
 			// "auto" is the upstream default, so only forward an explicit
 			// relaxation to keep the request body minimal.
 			const includeModeration =
@@ -691,7 +714,7 @@ export default function ImagePageClient({
 							: alibabaImageSize !== "1024x1024" && {
 									image_size: alibabaImageSize,
 								}),
-						...(includeQuality && { image_quality: imageQuality }),
+						...(requestedQuality && { image_quality: requestedQuality }),
 						...(includeModeration && { moderation: imageModeration }),
 						n: imageCount,
 					}
@@ -700,7 +723,7 @@ export default function ImagePageClient({
 							aspect_ratio: imageAspectRatio,
 						}),
 						...(imageSize !== "1K" && { image_size: imageSize }),
-						...(includeQuality && { image_quality: imageQuality }),
+						...(requestedQuality && { image_quality: requestedQuality }),
 						...(includeModeration && { moderation: imageModeration }),
 						n: imageCount,
 					};
@@ -842,7 +865,8 @@ export default function ImagePageClient({
 			alibabaImageSize,
 			imageAspectRatio,
 			imageSize,
-			imageQuality,
+			requestedQuality,
+			requestedSize,
 			imageModeration,
 			imageCount,
 			imageFormat,
@@ -928,9 +952,7 @@ export default function ImagePageClient({
 			const item = galleryItems.find((i) => i.id === itemId);
 			if (item) {
 				restoredItemsRef.current.add(itemId);
-				const isCompare = item.models.length > 1;
-				setComparisonMode(isCompare);
-				setSelectedModels(item.models.map((m) => m.modelId));
+				restoreSelection(item);
 			}
 			const params = new URLSearchParams(window.location.search);
 			params.set("id", itemId);
@@ -941,7 +963,7 @@ export default function ImagePageClient({
 			}
 			router.push(`${pathname}?${params.toString()}`, { scroll: false });
 		},
-		[activeItems, galleryItems, pathname, router],
+		[activeItems, galleryItems, pathname, router, restoreSelection],
 	);
 
 	const handleUseAsReference = useCallback(
@@ -1039,7 +1061,7 @@ export default function ImagePageClient({
 						onRemoveModel={handleRemoveModel}
 						comparisonMode={comparisonMode}
 						onComparisonModeChange={handleComparisonModeChange}
-						hideCompare={displayItems.length > 0}
+						comparisonDisabled={isGenerating}
 					/>
 					{isLowCredits &&
 						!isChatPlanContext &&
@@ -1058,6 +1080,22 @@ export default function ImagePageClient({
 							</div>
 						)}
 					<ImageControls
+						balance={
+							isChatPlanContext ? "Chat plan" : selectedOrganization?.name
+						}
+						rate={
+							imageFormat === "svg"
+								? null
+								: studioRate(
+										imageGenModels,
+										comparisonMode
+											? selectedModels
+											: selectedModels.slice(0, 1),
+										requestedSize,
+										imageCount,
+										requestedQuality,
+									)
+						}
 						prompt={prompt}
 						setPrompt={setPrompt}
 						selectedModels={selectedModels}
@@ -1097,7 +1135,6 @@ export default function ImagePageClient({
 							<div className="max-w-6xl mx-auto">
 								<ImageGallery
 									items={displayItems}
-									comparisonMode={comparisonMode}
 									onSuggestionClick={handleSuggestionClick}
 									onUseAsReference={
 										isEditModel ? handleUseAsReference : undefined

@@ -36,7 +36,6 @@ import type { GalleryImage, GalleryItem } from "@/lib/image-gen";
 
 interface ImageGalleryProps {
 	items: GalleryItem[];
-	comparisonMode: boolean;
 	onSuggestionClick?: (prompt: string) => void;
 	onUseAsReference?: (image: GalleryImage) => void;
 	onInsertPrompt?: (prompt: string) => void;
@@ -96,7 +95,7 @@ const GalleryImageTile = memo(
 							className={
 								isSvg
 									? "h-64 w-full object-contain p-6"
-									: "h-full w-full object-cover"
+									: "h-full w-full object-contain"
 							}
 						/>
 					</ImageZoom>
@@ -111,7 +110,7 @@ const GalleryImageTile = memo(
 						SVG
 					</Badge>
 				)}
-				<div className="absolute top-2 right-2 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+				<div className="absolute top-2 right-2">
 					<Button
 						variant="secondary"
 						size="icon"
@@ -470,7 +469,6 @@ function ComparisonModeItem({
 
 export function ImageGallery({
 	items,
-	comparisonMode,
 	onSuggestionClick,
 	onUseAsReference,
 	onInsertPrompt,
@@ -483,7 +481,7 @@ export function ImageGallery({
 		<div className="space-y-8">
 			{items.map((item) => (
 				<div key={item.id} id={`gallery-${item.id}`}>
-					{comparisonMode ? (
+					{item.models.length > 1 ? (
 						<ComparisonModeItem
 							item={item}
 							onUseAsReference={onUseAsReference}

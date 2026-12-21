@@ -44,6 +44,22 @@ import type {
 	ReasoningDetail,
 } from "@llmgateway/models";
 
+// Joins the chat-completions `message.refusal` strings of every choice.
+function aggregateChoiceRefusal(choices: unknown): string | null {
+	if (!Array.isArray(choices)) {
+		return null;
+	}
+	let refusal = "";
+	for (const choice of choices) {
+		const value = (choice as { message?: { refusal?: unknown } } | null)
+			?.message?.refusal;
+		if (typeof value === "string") {
+			refusal += value;
+		}
+	}
+	return refusal.length > 0 ? refusal : null;
+}
+
 // `content` holds the turn's thinking at its content positions, null elsewhere.
 function sealedThinkingDetails(
 	provider: string,
@@ -117,6 +133,10 @@ export function parseProviderResponse(
 ) {
 	const thinkingProvider = options?.thinkingProvider ?? usedProvider;
 	let content = null;
+	// A model refusal (`message.refusal`), kept apart from `content`.
+	let refusal: string | null = null;
+	// The first refusal part came before the first text part.
+	let refusalBeforeContent = false;
 	let reasoningContent = null;
 	let reasoningDetails: ReasoningDetail[] | null = null;
 	let messagePhase: string | null = null;
@@ -202,6 +222,7 @@ export function parseProviderResponse(
 				}
 
 				content = hasContent ? aggregatedContent : null;
+				refusal = aggregateChoiceRefusal(allChoices);
 				reasoningContent = hasReasoning ? aggregatedReasoning : null;
 				finishReason = allChoices[0]?.finish_reason ?? null;
 				promptTokens = json.usage?.prompt_tokens ?? null;
@@ -1261,6 +1282,29 @@ export function parseProviderResponse(
 				// their phase and exact position among the function_call items
 				// (how many calls precede each message), so the original
 				// interleaving can be reconstructed item-for-item.
+				const refusalParts: string[] = [];
+				let textSeen = false;
+				let refusalFirst = false;
+				for (const item of json.output) {
+					if (item?.type === "message" && Array.isArray(item.content)) {
+						for (const part of item.content) {
+							if (
+								part?.type === "refusal" &&
+								typeof part.refusal === "string"
+							) {
+								refusalFirst ||= !textSeen && part.refusal !== "";
+								refusalParts.push(part.refusal);
+							} else if (typeof part?.text === "string" && part.text !== "") {
+								textSeen = true;
+							}
+						}
+					}
+				}
+				if (refusalParts.join("").length > 0) {
+					refusal = refusalParts.join("");
+					refusalBeforeContent = refusalFirst && textSeen;
+				}
+
 				let functionCallsSeen = 0;
 				const allMessageOutputs: Array<{
 					text: string;
@@ -1541,6 +1585,7 @@ export function parseProviderResponse(
 				}
 				content = hasContent ? aggregatedContent : null;
 				reasoningContent = hasReasoning ? aggregatedReasoning : null;
+				refusal = aggregateChoiceRefusal(allChoices);
 				finishReason = allChoices[0]?.finish_reason ?? null;
 
 				// Map non-standard finish reasons to OpenAI-compatible values
@@ -1701,6 +1746,8 @@ export function parseProviderResponse(
 
 	return {
 		content,
+		refusal,
+		refusalBeforeContent,
 		reasoningContent,
 		reasoningDetails,
 		messagePhase,

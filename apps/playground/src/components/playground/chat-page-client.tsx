@@ -352,7 +352,15 @@ interface SelectedModelInfo {
 	mapping: ApiModelProviderMapping | undefined;
 }
 
-type MappingCapability = "vision" | "document" | "reasoning" | "webSearch";
+function chatTitle(text: string) {
+	const title = text.trim().replace(/\s+/g, " ");
+	return title.length > 200
+		? `${title.slice(0, 199).replace(/[\uD800-\uDBFF]$/, "")}…`
+		: title;
+}
+
+type MappingCapability =
+	"vision" | "document" | "reasoning" | "webSearch" | "tools";
 
 function getSelectedModelInfo(
 	models: ApiModel[],
@@ -505,7 +513,7 @@ function useLoungeChat({
 		return { session: live ?? createLoungeSession(), resumed: !!live };
 	});
 	const [session, setSession] = useState(opened.session);
-	const shownSession = useRef(session);
+	const shownSession = useRef<typeof session | null>(session);
 	const retrySave = useSyncExternalStore(
 		session.subscribeSave,
 		session.getRetrySave,
@@ -563,6 +571,9 @@ function useLoungeChat({
 			},
 			onIdle: endTurn,
 		});
+		return () => {
+			shownSession.current = null;
+		};
 	});
 
 	// A resumed reply occupies the panel until the session is idle again.
@@ -666,12 +677,30 @@ export default function ChatPageClient({
 	const getInitialModel = () => {
 		const modelFromUrl = searchParams.get("model");
 		if (modelFromUrl) {
-			return modelFromUrl.split(",")[0] ?? "auto";
+			const target = modelFromUrl.split(",")[0];
+			if (
+				target &&
+				(models.length === 0 || getSelectedModelInfo(models, target))
+			) {
+				return target;
+			}
 		}
 		return "auto";
 	};
 
 	const [selectedModel, setSelectedModel] = useState(() => getInitialModel());
+	const [missingModel] = useState(
+		() =>
+			!!searchParams.get("model") &&
+			!searchParams.get("id") &&
+			selectedModel === "auto" &&
+			searchParams.get("model")?.split(",")[0] !== "auto",
+	);
+	useEffect(() => {
+		if (missingModel) {
+			toast.info("That model is unavailable. Switched to Auto Route.");
+		}
+	}, [missingModel]);
 	const [reasoningEffort, setReasoningEffort] = useState<
 		"" | ReasoningEffortOption
 	>("");
@@ -813,8 +842,9 @@ export default function ChatPageClient({
 				: getErrorMessage(e);
 			if (shown) {
 				setError(msg);
+			} else {
+				toast.error(msg);
 			}
-			toast.error(msg);
 		},
 		onFinish: async ({ result, interrupted, reply, shown, save }) => {
 			const { message, finishReason: reason, isError } = result;
@@ -830,9 +860,11 @@ export default function ChatPageClient({
 			// Track finish reason for inline display
 			if (shown) {
 				setFinishReason(
-					reason && reason !== "stop" && reason !== "tool-calls"
-						? reason
-						: null,
+					result.isAbort
+						? "stopped"
+						: reason && reason !== "stop" && reason !== "tool-calls"
+							? reason
+							: null,
 				);
 			}
 
@@ -856,12 +888,12 @@ export default function ChatPageClient({
 			const textContent = message.parts
 				.filter((p) => p.type === "text")
 				.map((p) => p.text)
-				.join("");
+				.join("\n\n");
 
 			const reasoningContent = message.parts
 				.filter((p) => p.type === "reasoning")
 				.map((p) => p.text)
-				.join("");
+				.join("\n\n");
 
 			const imageUrlParts = (message.parts as any[])
 				.filter((p: any) => p.type === "image_url" && p.image_url?.url)
@@ -920,13 +952,21 @@ export default function ChatPageClient({
 
 			const bodyToSave = {
 				id: message.id,
+				replyToId: result.messages.findLast((item) => item.role === "user")?.id,
 				role: "assistant" as const,
 				content: textContent || undefined,
 				images: images.length > 0 ? JSON.stringify(images) : undefined,
 				reasoning: reasoningContent || undefined,
 				tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
 				sources: extractSourcePartsJson(message.parts),
-				...(metadata ? { metadata } : {}),
+				...(metadata || result.isAbort
+					? {
+							metadata: {
+								...metadata,
+								...(result.isAbort ? { stopped: true } : {}),
+							},
+						}
+					: {}),
 			};
 
 			await save(async () => {
@@ -1118,7 +1158,12 @@ export default function ChatPageClient({
 					...(webSearchEnabled && supportsWebSearch
 						? { web_search: true }
 						: {}),
-					connector_ids: connectorIds,
+					connector_ids:
+						selectedModel === "auto" ||
+						hasCapability(selectedModelInfo, "tools")
+							? connectorIds
+							: [],
+					allow_connector_fallback: true,
 					...(isTemporaryChat ? { temporary_chat: true } : {}),
 					...(activeProjectId && !isTemporaryChat
 						? { project_id: activeProjectId }
@@ -1149,6 +1194,7 @@ export default function ChatPageClient({
 			webSearchEnabled,
 			supportsWebSearch,
 			connectorData,
+			selectedModelInfo,
 			isTemporaryChat,
 			activeProjectId,
 			activeSkills,
@@ -1420,14 +1466,17 @@ export default function ChatPageClient({
 		}
 
 		if (currentChatData.chat?.comparisonEnabled !== undefined) {
-			setComparisonEnabled(currentChatData.chat.comparisonEnabled);
+			setComparisonEnabled(
+				currentChatData.chat.comparisonEnabled ||
+					!!currentChatData.comparisonChatIds?.length,
+			);
 		}
 
-		const childIds = (currentChatData as any).comparisonChatIds as
-			string[] | undefined;
+		const childIds = currentChatData.comparisonChatIds;
 		extraPanelChatIdsRef.current = {};
 		if (childIds && childIds.length > 0) {
 			setComparisonChatIds(childIds);
+			panelIdCounterRef.current = childIds.length;
 			setExtraPanelIds(childIds.map((_, i) => i + 1));
 			setExtraPanelModels([]);
 		} else {
@@ -1652,9 +1701,7 @@ export default function ChatPageClient({
 		}
 
 		try {
-			const title = userMessage
-				? userMessage.slice(0, 50) + (userMessage.length > 50 ? "..." : "")
-				: "New Chat";
+			const title = chatTitle(userMessage) || "New Chat";
 
 			const chatData = await createChat.mutateAsync({
 				body: {
@@ -2039,7 +2086,7 @@ export default function ChatPageClient({
 				try {
 					await addMessage.mutateAsync({
 						params: { path: { id: chatId } },
-						body: { role: "assistant", content },
+						body: { role: "assistant", content, replyToId: userMessage.id },
 					});
 				} catch (error) {
 					toast.error(`Failed to save OCR response: ${getErrorMessage(error)}`);
@@ -2068,10 +2115,7 @@ export default function ChatPageClient({
 							)
 							.find((line) => line.length > 0) ?? "";
 					if (firstLine) {
-						const title =
-							firstLine.length > 50
-								? `${firstLine.slice(0, 50)}...`
-								: firstLine;
+						const title = chatTitle(firstLine);
 						updateChat.mutate({
 							params: { path: { id: chatId } },
 							body: { title },
@@ -2135,22 +2179,34 @@ export default function ChatPageClient({
 		try {
 			const images = getImagesForStorage(message);
 			const audios = getAudiosForStorage(message);
-			await updateMessage.mutateAsync({
-				params: { path: { id: chatId, messageId: message.id } },
-				body: {
-					...(content.trim() ? { content } : {}),
-					...(images.length ? { images: JSON.stringify(images) } : {}),
-					...(audios.length ? { audios: JSON.stringify(audios) } : {}),
-				},
-			});
+			const { previousChatId, message: revision } =
+				await updateMessage.mutateAsync({
+					params: { path: { id: chatId, messageId: message.id } },
+					body: {
+						revision: {
+							...(content.trim() ? { content } : {}),
+							...(images.length ? { images: JSON.stringify(images) } : {}),
+							...(audios.length ? { audios: JSON.stringify(audios) } : {}),
+						},
+					},
+				});
 			if (chatIdRef.current !== chatId || !live()) {
 				endTurn();
 				trackReply(null);
 				return false;
 			}
+			if (previousChatId) {
+				toast.success("Previous version saved in chat history", {
+					action: {
+						label: "Open",
+						onClick: () => handleChatSelect(previousChatId),
+					},
+				});
+			}
 			persistChatSettings(chatId);
 			void sendMessageWithHeaders({
 				...editedMessage,
+				id: revision.id,
 				messageId: message.id,
 			}).catch(fail);
 			return true;
@@ -2200,6 +2256,14 @@ export default function ChatPageClient({
 
 	const handleToggleTemporaryChat = () => {
 		if (isTemporaryChat) {
+			if (
+				hasTemporaryMessages &&
+				!window.confirm(
+					"Leave this temporary chat? You won’t be able to reopen it.",
+				)
+			) {
+				return;
+			}
 			clearMessages();
 			setIsTemporaryChat(false);
 			return;
@@ -2379,6 +2443,9 @@ export default function ChatPageClient({
 	const handleExtraPanelModelChange = useCallback(
 		(index: number, model: string) => {
 			setExtraPanelModels((prev) => {
+				if (prev[index] === model) {
+					return prev;
+				}
 				const next = [...prev];
 				next[index] = model;
 				return next;
@@ -2517,9 +2584,13 @@ export default function ChatPageClient({
 
 	return (
 		<SidebarProvider>
-			<h2 className="sr-only">
-				Lounge by LLM Gateway — AI chat and creative studios
-			</h2>
+			<a
+				href="#conversation"
+				className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-background focus:p-3"
+			>
+				Skip to chat
+			</a>
+
 			<div className="flex h-svh bg-background w-full overflow-hidden">
 				{isTemporaryChat ? null : (
 					<ChatSidebar
@@ -2538,7 +2609,12 @@ export default function ChatPageClient({
 						onProjectCreated={handleProjectCreated}
 					/>
 				)}
-				<main className="flex flex-1 flex-col w-full min-h-0 overflow-hidden">
+				<main
+					id="conversation"
+					tabIndex={-1}
+					aria-label="Chat"
+					className="flex flex-1 flex-col w-full min-h-0 min-w-0 overflow-hidden"
+				>
 					<header className="shrink-0">
 						<ChatHeader
 							models={models}
@@ -2546,15 +2622,25 @@ export default function ChatPageClient({
 							selectedModel={selectedModel}
 							setSelectedModel={handleSelectModel}
 							comparisonEnabled={comparisonEnabled}
-							hideCompare={messages.length > 0}
+							comparisonDisabled={
+								turns.active.size > 0 ||
+								isChatOpening ||
+								!!retrySave ||
+								ocrPending ||
+								isLoading
+							}
 							onComparisonEnabledChange={(enabled) => {
-								setComparisonEnabled(enabled);
 								if (!enabled) {
-									setExtraPanelIds([]);
-									setExtraPanelModels([]);
-									setComparisonResetToken((token) => token + 1);
-									extraPanelChatIdsRef.current = {};
+									setComparisonChatIds(
+										extraPanelIds.map(
+											(id, i) =>
+												comparisonChatIds[i] ||
+												extraPanelChatIdsRef.current[id] ||
+												"",
+										),
+									);
 								}
+								setComparisonEnabled(enabled);
 							}}
 							showGlobalModelSelector={
 								!(comparisonEnabled && extraPanelIds.length > 0)
@@ -2618,7 +2704,7 @@ export default function ChatPageClient({
 												return;
 											}
 											const removedChatId =
-												comparisonChatIds[lastIndex] ??
+												comparisonChatIds[lastIndex] ||
 												extraPanelChatIdsRef.current[removedPanelId];
 											const {
 												[removedPanelId]: _removedChatId,
@@ -2684,6 +2770,10 @@ export default function ChatPageClient({
 									</div>
 									<div className="flex-1 min-h-0">
 										<ChatUI
+											models={models}
+											savedMessages={
+												isTemporaryChat ? undefined : currentChatData?.messages
+											}
 											heroSuggestions={heroSuggestions}
 											messages={messages}
 											supportsImages={supportsImages}
@@ -2753,6 +2843,10 @@ export default function ChatPageClient({
 							) : (
 								<div className="flex flex-col min-h-0 w-full">
 									<ChatUI
+										models={models}
+										savedMessages={
+											isTemporaryChat ? undefined : currentChatData?.messages
+										}
 										heroSuggestions={heroSuggestions}
 										messages={messages}
 										supportsImages={supportsImages}
@@ -2822,7 +2916,7 @@ export default function ChatPageClient({
 							{comparisonEnabled
 								? extraPanelIds.map((panelId, index) => (
 										<div
-											key={comparisonChatIds[index] ?? panelId}
+											key={comparisonChatIds[index] || panelId}
 											className="hidden md:flex flex-col h-full min-h-0"
 										>
 											<ExtraChatPanel
@@ -2860,7 +2954,7 @@ export default function ChatPageClient({
 												resetToken={comparisonResetToken}
 												primaryChatId={currentChatId}
 												primaryChatIdRef={chatIdRef}
-												initialChatId={comparisonChatIds[index] ?? null}
+												initialChatId={comparisonChatIds[index] || null}
 												onComparisonChatCreated={(id, parentId) => {
 													// Created for a chat left meanwhile: the panels on
 													// screen now are another chat's.
@@ -3106,14 +3200,13 @@ function ExtraChatPanel({
 					"Cannot create comparison chat before the primary chat exists",
 				);
 			}
-			const title = content.slice(0, 50) + (content.length > 50 ? "..." : "");
+			const title = chatTitle(content);
 			const data = await createChat.mutateAsync({
 				body: {
 					title,
 					model: selectedModel,
 					webSearch: webSearchEnabled,
-					// Child comparison chats are never listed in history, so they
-					// don't need an organization context.
+					// The API inherits the parent’s organization for later forks.
 					parentChatId: parentId,
 				},
 			});
@@ -3138,6 +3231,7 @@ function ExtraChatPanel({
 		setMessages,
 		sendMessage,
 		status,
+		error: panelError,
 		stop,
 		regenerate,
 		beginTurn,
@@ -3155,7 +3249,10 @@ function ExtraChatPanel({
 		syncInput,
 		chatId: initialChatId,
 		userId,
-		onError: (e) => {
+		onError: (e, shown) => {
+			if (shown) {
+				return;
+			}
 			const msg = organizationRole
 				? organizationCreditErrorMessage(getErrorMessage(e), organizationRole)
 				: getErrorMessage(e);
@@ -3178,24 +3275,32 @@ function ExtraChatPanel({
 			const textContent = message.parts
 				.filter((p) => p.type === "text")
 				.map((p) => p.text)
-				.join("");
+				.join("\n\n");
 
 			const reasoningContent = message.parts
 				.filter((p) => p.type === "reasoning")
 				.map((p) => p.text)
-				.join("");
+				.join("\n\n");
 
 			const toolParts = message.parts.filter(isToolPart);
 			const metadata = parsePlaygroundMessageMetadata(message.metadata);
 
 			const bodyToSave = {
 				id: message.id,
+				replyToId: result.messages.findLast((item) => item.role === "user")?.id,
 				role: "assistant" as const,
 				content: textContent || undefined,
 				reasoning: reasoningContent || undefined,
 				tools: toolParts.length > 0 ? JSON.stringify(toolParts) : undefined,
 				sources: extractSourcePartsJson(message.parts),
-				...(metadata ? { metadata } : {}),
+				...(metadata || result.isAbort
+					? {
+							metadata: {
+								...metadata,
+								...(result.isAbort ? { stopped: true } : {}),
+							},
+						}
+					: {}),
 			};
 
 			await save(() =>
@@ -3721,6 +3826,8 @@ function ExtraChatPanel({
 			</div>
 			<div className="flex-1 min-h-0">
 				<ChatUI
+					models={models}
+					savedMessages={comparisonChatData?.messages}
 					heroSuggestions={heroSuggestions}
 					messages={messages}
 					supportsImages={supportsImages}
@@ -3762,6 +3869,16 @@ function ExtraChatPanel({
 						comparisonChatId && status === "ready"
 							? handleForkComparisonChat
 							: undefined
+					}
+					error={
+						panelError
+							? organizationRole
+								? organizationCreditErrorMessage(
+										getErrorMessage(panelError),
+										organizationRole,
+									)
+								: getErrorMessage(panelError)
+							: null
 					}
 					isForkingChat={forkChatMutation.isPending}
 					isLoading={

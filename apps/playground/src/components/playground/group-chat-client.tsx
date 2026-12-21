@@ -114,7 +114,7 @@ export default function GroupChatClient({
 			setError(e.message);
 			stoppedRef.current = true;
 		},
-		onFinish: ({ message }) => {
+		onFinish: ({ message, isAbort }) => {
 			// Capture final assistant text for chaining to next turn
 			const textContent = message.parts
 				.filter((p) => p.type === "text")
@@ -125,7 +125,12 @@ export default function GroupChatClient({
 			setMessages((prev) =>
 				prev.map((entry) =>
 					entry.id === finishedMessageId
-						? { ...entry, content: textContent }
+						? {
+								...entry,
+								content: isAbort
+									? `${textContent || entry.content}\n\n[Stopped]`
+									: textContent,
+							}
 						: entry,
 				),
 			);

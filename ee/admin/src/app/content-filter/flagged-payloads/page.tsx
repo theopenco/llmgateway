@@ -31,6 +31,9 @@ import { getFlaggedPayloads } from "@/lib/admin-content-filter";
 import {
 	describeFlagSource,
 	describeImageCount,
+	FLAG_SOURCE_OPTIONS,
+	parseFlagSource,
+	type FlagSourceFilter,
 } from "@/lib/flagged-payload-source";
 
 const PAGE_SIZE = 50;
@@ -57,6 +60,7 @@ interface Filters {
 	group: GroupFilter;
 	provider?: string;
 	model?: string;
+	source?: FlagSourceFilter;
 }
 
 function parseGroup(value: string | undefined): GroupFilter {
@@ -91,6 +95,9 @@ function pageHref(filters: Filters, page = 1): string {
 	if (filters.model) {
 		params.set("model", filters.model);
 	}
+	if (filters.source) {
+		params.set("source", filters.source);
+	}
 	if (page > 1) {
 		params.set("page", String(page));
 	}
@@ -111,6 +118,7 @@ export default async function FlaggedPayloadsPage({
 		group?: string;
 		provider?: string;
 		model?: string;
+		source?: string;
 		page?: string;
 	}>;
 }) {
@@ -121,6 +129,7 @@ export default async function FlaggedPayloadsPage({
 		group: parseGroup(params?.group),
 		provider: params?.provider?.trim() || undefined,
 		model: params?.model?.trim() || undefined,
+		source: parseFlagSource(params?.source),
 	};
 	const page = parsePage(params?.page);
 	const { data, status } = await getFlaggedPayloads({
@@ -129,6 +138,7 @@ export default async function FlaggedPayloadsPage({
 		group: filters.group,
 		provider: filters.provider,
 		model: filters.model,
+		source: filters.source,
 		limit: PAGE_SIZE,
 		offset: (page - 1) * PAGE_SIZE,
 	});
@@ -205,6 +215,14 @@ export default async function FlaggedPayloadsPage({
 								extraParams={{ page: null }}
 								compact
 							/>
+							<SegmentedUrlSelector
+								param="source"
+								value={filters.source ?? "all"}
+								defaultValue="all"
+								options={FLAG_SOURCE_OPTIONS}
+								extraParams={{ page: null }}
+								compact
+							/>
 							<ProviderSelector />
 							<FlaggedPayloadModelFilter />
 						</div>
@@ -266,7 +284,10 @@ export default async function FlaggedPayloadsPage({
 													</div>
 												</TableCell>
 												<TableCell className="whitespace-nowrap text-xs">
-													{describeFlagSource(item.matchedInputTypes)}
+													{describeFlagSource(
+														item.matchedInputTypes,
+														item.imageCount,
+													)}
 													<div className="text-muted-foreground">
 														{describeImageCount(item.imageCount)}
 													</div>

@@ -184,6 +184,7 @@ playground.openapi(getKey, async (c) => {
 const imageModelResultSchema = z.object({
 	modelId: z.string(),
 	modelName: z.string(),
+	imageSize: z.string().max(32).optional(),
 	images: z.array(
 		z.object({ base64: z.string(), mediaType: storedMediaTypeSchema }),
 	),
@@ -206,6 +207,7 @@ const imageHistoryItemSchema = z.object({
 const imageHistoryListModelSchema = z.object({
 	modelId: z.string(),
 	modelName: z.string(),
+	imageSize: z.string().max(32).optional(),
 	imageCount: z.number(),
 	// One media type per image, so saved SVGs can be shown as vectors.
 	mediaTypes: z.array(z.string()),
@@ -391,6 +393,7 @@ playground.openapi(listImageHistory, async (c) => {
 				{
 					modelId: string;
 					modelName: string;
+					imageSize: string | null;
 					imageCount: number;
 					mediaTypes: string[];
 					error: string | null;
@@ -401,7 +404,8 @@ playground.openapi(listImageHistory, async (c) => {
 						jsonb_build_object(
 							'modelId', m.value ->> 'modelId',
 							'modelName', m.value ->> 'modelName',
-							'imageCount', coalesce(jsonb_array_length(m.value -> 'images'), 0),
+							'imageSize', m.value ->> 'imageSize',
+						'imageCount', coalesce(jsonb_array_length(m.value -> 'images'), 0),
 							'mediaTypes', (
 								select coalesce(jsonb_agg(i.value ->> 'mediaType' order by i.ord), '[]'::jsonb)
 								from jsonb_array_elements(coalesce(m.value -> 'images', '[]'::jsonb)) with ordinality as i(value, ord)
@@ -428,6 +432,7 @@ playground.openapi(listImageHistory, async (c) => {
 			models: row.models.map((m) => ({
 				modelId: m.modelId,
 				modelName: m.modelName,
+				imageSize: m.imageSize ?? undefined,
 				imageCount: m.imageCount,
 				mediaTypes: m.mediaTypes,
 				...(m.error ? { error: m.error } : {}),
@@ -714,6 +719,7 @@ playground.openapi(saveImageHistory, async (c) => {
 				models: body.models.map((m) => ({
 					modelId: m.modelId,
 					modelName: m.modelName,
+					imageSize: m.imageSize,
 					imageCount: m.images.length,
 					mediaTypes: m.images.map((image) => image.mediaType),
 					...(m.error ? { error: m.error } : {}),

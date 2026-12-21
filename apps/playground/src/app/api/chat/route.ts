@@ -277,6 +277,7 @@ interface ChatRequestBody {
 	temporary_chat?: boolean;
 	skill_instructions?: string;
 	project_id?: string;
+	allow_connector_fallback?: boolean;
 }
 
 interface ProjectRetrievalResponse {
@@ -659,18 +660,37 @@ export async function POST(req: Request) {
 					},
 				)
 			: null;
-		const connectorToolsPromise = selectedConnectors.data.length
-			? createServerApiClient().then(async (client) => ({
-					client,
-					response: await client.POST("/connectors/tools", {
-						body: { connectors: selectedConnectors.data },
-						signal: req.signal,
-					}),
-				}))
-			: null;
+		const allowFallback =
+			body.allow_connector_fallback === true &&
+			messages.at(-1)?.role === "user";
+		const loadConnectorTools = async () => {
+			const client = await createServerApiClient();
+			const response = await client.POST("/connectors/tools", {
+				body: { connectors: selectedConnectors.data },
+				signal: AbortSignal.any([req.signal, AbortSignal.timeout(15_000)]),
+			});
+			return { client, response };
+		};
 		const [retrieval, connectorTools] = await Promise.all([
 			retrievalPromise,
-			connectorToolsPromise,
+			selectedConnectors.data.length
+				? loadConnectorTools().catch((error: unknown) => {
+						if (
+							!allowFallback ||
+							req.signal.aborted ||
+							!(
+								error instanceof TypeError ||
+								(error instanceof Error && error.name === "TimeoutError")
+							)
+						) {
+							throw error;
+						}
+						console.warn(
+							"Lounge connector discovery unavailable; continuing without tools",
+						);
+						return null;
+					})
+				: null,
 		]);
 		if (retrieval) {
 			const sections: string[] = [];
@@ -702,15 +722,19 @@ export async function POST(req: Request) {
 		if (connectorTools) {
 			const { client, response } = connectorTools;
 			if (!response.data) {
-				return Response.json(
-					{
-						error:
-							"Could not load your connectors. Reconnect or pause them and try again.",
-					},
-					{ status: response.response.status },
-				);
+				const status = response.response.status;
+				if (!allowFallback || (status !== 409 && status < 500)) {
+					return Response.json(
+						{
+							error:
+								"Could not load your connectors. Reconnect or pause them and try again.",
+						},
+						{ status },
+					);
+				}
+				console.warn("Lounge connector discovery failed", status);
 			}
-			for (const definition of response.data.tools) {
+			for (const definition of response.data?.tools ?? []) {
 				const name = `${definition.connectorId.replaceAll("-", "_")}__${definition.name}`;
 				allTools[name] = dynamicTool({
 					description: `${definition.connectorId}: ${definition.description}`,
@@ -745,6 +769,7 @@ export async function POST(req: Request) {
 		}
 
 		const hasTools = Object.keys(allTools).length > 0;
+		const withoutConnectors = selectedConnectors.data.length > 0 && !hasTools;
 
 		// Streaming chat with optional MCP tools
 		const existingSystem = messages
@@ -759,9 +784,18 @@ export async function POST(req: Request) {
 			)
 			.join("\n\n");
 		const resolvedSystem =
-			[existingSystem, skill_instructions, projectContext]
+			[
+				existingSystem,
+				skill_instructions,
+				projectContext,
+				withoutConnectors
+					? "Connected apps are unavailable for this turn. If the task needs one, explain that you cannot access it. Do not invent results."
+					: undefined,
+			]
 				.filter(Boolean)
 				.join("\n\n") || undefined;
+		const startedAt = performance.now();
+		let firstTextMs: number | undefined;
 		const result = streamText({
 			experimental_download: deferDownloadsToGateway,
 			abortSignal: req.signal,
@@ -814,11 +848,19 @@ export async function POST(req: Request) {
 			onError: (error) =>
 				describeGatewayError(error, "LLM Gateway request failed").message,
 			messageMetadata: ({ part }) => {
+				if (part.type === "text-delta") {
+					firstTextMs ??= Math.round(performance.now() - startedAt);
+				}
 				if (part.type === "finish") {
-					return mergeGatewayResponseMetadata(
-						latestMessageMetadata,
-						latestGatewayResponseMetadata,
-					);
+					return {
+						...mergeGatewayResponseMetadata(
+							latestMessageMetadata,
+							latestGatewayResponseMetadata,
+						),
+						firstTextMs,
+						durationMs: Math.round(performance.now() - startedAt),
+						...(withoutConnectors ? { connectorsUnavailable: true } : {}),
+					};
 				}
 				const metadata = mergeGatewayResponseMetadata(
 					extractPlaygroundMessageMetadata(part),
@@ -877,6 +919,7 @@ export async function POST(req: Request) {
 				connection: "keep-alive",
 				"x-vercel-ai-ui-message-stream": "v1",
 				"x-accel-buffering": "no",
+				...(withoutConnectors ? { "x-lounge-connectors": "unavailable" } : {}),
 			},
 		});
 	} catch (error: unknown) {

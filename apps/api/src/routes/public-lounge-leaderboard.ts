@@ -65,7 +65,7 @@ const LEADERBOARD_REFRESH_MS = 5 * 60 * 1000;
 publicLoungeLeaderboard.openapi(getLoungeLeaderboard, async (c) => {
 	const { limit } = c.req.valid("query");
 	const { entries } = await cachedPublicResponse(
-		"lounge-leaderboard:top100",
+		"lounge-leaderboard:top100:v2",
 		{ refreshAfterMs: LEADERBOARD_REFRESH_MS },
 		async () => await loadLoungeLeaderboard(LEADERBOARD_SIZE),
 	);
@@ -115,7 +115,7 @@ async function loadLoungeLeaderboard(take: number) {
 			return {
 				rank: Number(row.rank),
 				username: row.username as string,
-				name: row.name,
+				name: row.name && !/[<>]|^\s*[=+@]/.test(row.name) ? row.name : null,
 				image: row.profileHidePicture ? null : row.image,
 				points,
 				level,

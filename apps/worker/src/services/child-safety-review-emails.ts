@@ -1,5 +1,8 @@
 import {
 	and,
+	childSafetyCaseAlertedBefore,
+	childSafetyCaseAlertGeneration,
+	childSafetyCaseNewConfirmedImages,
 	childSafetyReviewCase,
 	db,
 	eq,
@@ -77,6 +80,9 @@ async function alertReviewers(
 			organizationId: childSafetyReviewCase.organizationId,
 			hitCount: childSafetyReviewCase.hitCount,
 			autoSuspended: childSafetyReviewCase.autoSuspended,
+			alertGeneration: childSafetyCaseAlertGeneration,
+			alertedBefore: childSafetyCaseAlertedBefore,
+			newConfirmedImages: childSafetyCaseNewConfirmedImages,
 		})
 		.from(childSafetyReviewCase)
 		.where(isNull(childSafetyReviewCase.reviewersAlertedAt))
@@ -100,20 +106,38 @@ async function alertReviewers(
 				to: reviewers,
 				subject: `[Priority] Child-safety review case ${item.id}`,
 				text: [
-					"A high-confidence child-safety hit opened a review case.",
+					"A high-confidence child-safety hit opened or joined a review case.",
 					"",
 					`Case: ${item.id}`,
 					`Organization: ${item.organizationId}`,
 					`Hits so far: ${item.hitCount}`,
+					item.alertedBefore
+						? `New confirmed images since the last alert: ${item.newConfirmedImages}`
+						: `Confirmed images: ${item.newConfirmedImages}`,
 					`Suspended pending review: ${item.autoSuspended ? "yes" : "no"}`,
 					"",
 					`Review: ${adminCaseUrl(item.id)}`,
 				].join("\n"),
 			});
-			await db
-				.update(childSafetyReviewCase)
-				.set({ reviewersAlertedAt: now })
-				.where(eq(childSafetyReviewCase.id, item.id));
+			// A hit that asked for a new alert meanwhile is alerted on the next
+			// pass; any other hit is covered by this email. The row lock comes
+			// first, so the generation check sees a hit that held it.
+			await db.transaction(async (tx) => {
+				await tx
+					.select({ id: childSafetyReviewCase.id })
+					.from(childSafetyReviewCase)
+					.where(eq(childSafetyReviewCase.id, item.id))
+					.for("update");
+				await tx
+					.update(childSafetyReviewCase)
+					.set({ reviewersAlertedAt: now })
+					.where(
+						and(
+							eq(childSafetyReviewCase.id, item.id),
+							eq(childSafetyCaseAlertGeneration, item.alertGeneration),
+						),
+					);
+			});
 		} catch (error) {
 			logger.error(
 				"Failed to alert child-safety reviewers",

@@ -24,8 +24,8 @@ export interface VideoCatalogMapping extends VideoPricing {
  * this figure against the org's spend counters at submission and gates
  * submission on it; the Lounge shows the same number before generating.
  * Resolves the rate the way billing does (resolution key, then the default
- * tier) but prefers the audio-inclusive (higher) rate: overestimating is the
- * safe direction, and finalization settles the exact cost.
+ * tier). Reservations use the audio-inclusive rate. Only an explicit silent
+ * preview uses the video-only rate; finalization settles the exact cost.
  */
 export function estimateVideoCostUsd(
 	pricing: VideoPricing,
@@ -33,15 +33,16 @@ export function estimateVideoCostUsd(
 	durationSeconds: number,
 	inputImageCount: number,
 	inputVideoDurationSeconds = 0,
+	includeAudio = true,
 ): number {
 	let outputCost = new Decimal(0);
 	const perSecondPrice = pricing.perSecondPrice;
 	if (perSecondPrice) {
 		const candidates = [
-			`${resolution}_audio`,
+			...(includeAudio ? [`${resolution}_audio`] : []),
 			`${resolution}_video`,
 			resolution,
-			"default_audio",
+			...(includeAudio ? ["default_audio"] : []),
 			"default_video",
 			"default",
 		];
@@ -1084,6 +1085,7 @@ export function estimateVideoSelectionCostUsd(
 	duration: VideoDuration,
 	inputImageCount: number,
 	inputVideoCount = 0,
+	includeAudio?: (modelId: string) => boolean,
 ): number | null {
 	if (selectedModels.length === 0) {
 		return null;
@@ -1107,6 +1109,7 @@ export function estimateVideoSelectionCostUsd(
 					duration,
 					inputImageCount,
 					estimateVideoInputDurationSeconds(mapping, inputVideoCount > 0),
+					includeAudio?.(modelId),
 				),
 			);
 		if (estimates.length === 0) {

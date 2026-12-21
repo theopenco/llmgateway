@@ -174,15 +174,18 @@ describe("lounge sessions", () => {
 		session.track({ chatId: "chat-unsaved", isNewChat: false }, userId);
 		ask(session);
 		stream.finish("Hello");
-		await vi.waitFor(() =>
-			expect(session.getRetrySave()).toBeTypeOf("function"),
-		);
-		const retry = session.getRetrySave();
+		const retry = await vi.waitFor(() => {
+			const action = session.getRetrySave();
+			if (typeof action !== "function") {
+				throw new Error("Expected a retryable save");
+			}
+			return action;
+		});
 		session.stop();
 		expect(findLiveReply("chat-unsaved", userId)).toBe(session);
 		expect(findLiveReply("chat-unsaved", "someone-else")).toBeUndefined();
 		discardReply("chat-unsaved");
-		retry?.();
+		retry();
 		expect(write).toHaveBeenCalledOnce();
 		expect(session.getRetrySave()).toBeNull();
 		expect(findLiveReply("chat-unsaved", userId)).toBeUndefined();

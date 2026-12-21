@@ -40,6 +40,7 @@ const RESET_TABLES = [
 	tables.contentFilterHourlyApiKeyStats,
 	tables.contentFilterHourlyModelStats,
 	tables.contentFilterHourlyStats,
+	tables.childSafetyHourlyStats,
 	tables.contentFilterFlaggedPayload,
 	tables.childSafetyReviewHit,
 	tables.childSafetyReviewCase,

@@ -17,6 +17,8 @@ Use [Lounge](https://lounge.llmgateway.io) to chat with a model, adjust its sett
 
 ## Model Selection
 
+Search by model name and use the arrow keys and Enter to choose a result. The picker starts with one row per model. Open **Filter models** to include media models, find document support, or turn off **One row per model** to compare providers. Input prices are per million tokens.
+
 Use the model picker above the composer. Choose **Auto Route** to let the gateway [select a provider](/features/routing) for your model. Availability, price, and routing settings can affect the choice.
 
 ### Response speed
@@ -27,8 +29,8 @@ If the selected model and provider offer [Priority processing](/features/service
 
 - Type your message in the input field at the bottom
 - Click the send button or press Enter to submit
-- Responses stream in real time. If the connection drops, the partial reply stays on screen. Select **Retry** to start a new request.
-- Select **Stop** to cancel a reply, even before the first word arrives. In a saved chat, choose **Edit and retry** on a prompt, adjust the reasoning effort if needed, then select **Send** in the editor. This replaces the prompt and all later messages. Only one reply can run at a time in each panel.
+- Responses stream in real time. If the connection drops, the partial reply stays on screen. Select **Retry** to start a new request. Open **Previous replies** to read earlier saved text answers. Use **Download answer** to save an answer as Markdown.
+- Select **Stop** to cancel a reply, even before the first word arrives. In a saved chat, choose **Edit and retry** on a prompt, adjust the reasoning effort if needed, then select **Send** in the editor. If the prompt has later replies, Lounge saves the former conversation as a separate version in history before replacing them. If the copy cannot be saved, the edit does not go through. If someone edits the prompt in another tab while a reply is arriving, copy the late reply before reloading. Lounge will not save it under the changed prompt. Only one reply can run at a time in each panel.
 - A reply keeps generating while you visit another Lounge page, such as your membership or profile. Return to the chat to watch it finish; **Back to chat** reopens the conversation you left. Starting a new chat or picking another one in the sidebar stops the reply, and so does reloading or closing the tab.
 - If saving a completed reply fails, Lounge keeps it in the current tab and retries once. Keep the tab open and select **Retry save** if the warning remains. This saves the same reply without making another model request.
 - Previous conversations appear in the sidebar
@@ -41,13 +43,19 @@ For a new text chat, choose **Create**, **Explore**, or **Code** to see example 
 
 The sidebar and search results group chats by local date. The groups and timestamps update at midnight, even if you leave the page open. **Yesterday** means the previous calendar day, even when daylight saving time changes. Click **+ New Chat** to start a fresh conversation, or select a previous chat to continue it. A chat reopens with the model and web search setting it last sent with, so switching models mid-conversation carries over.
 
-Use the menu beside a saved conversation to **Pin**, **Rename**, or **Delete** it. Pinned chats stay above the date groups.
+Use the menu beside a saved conversation to **Pin**, **Rename**, or **Delete** it. Pinned chats stay above the date groups. Pinning does not change the conversation date. Press **⌘K** or **Ctrl+K**, then use the arrow keys and Enter to open a search result.
+
+After two replies, each chat pane shows the combined cost of its visible replies when available. It excludes previous versions and tells you when only some replies have cost data.
 
 The sidebar updates your membership allowance or organization balance when usage is billed, your plan renews, or you receive credits from a top-up or referral. You can keep chatting while the balance updates.
 
 ## Temporary chats
 
-Choose **Start temporary chat** to keep a conversation out of Lounge history. This does not turn off billing or guarantee zero retention. The composer warns that some responses can be kept for up to 72 hours.
+Choose **Start temporary chat** to keep the conversation out of Lounge history. Leaving a temporary chat discards the conversation in Lounge. This does not turn off billing or guarantee zero retention.
+
+- **Organization activity:** members with log access can see usage and cost. Whether they can also see prompts and replies depends on the organization’s retention settings. An activity link on a reply points to the request log, not to a saved Lounge chat.
+- **Safety:** when LLM Gateway retains flagged content, it generally deletes the encrypted copy after 90 days. Legal and safety exceptions can extend that period. See the [privacy policy](https://llmgateway.io/legal/privacy) for scope and exceptions.
+- **Model providers:** LLM Gateway does not train models on your prompts or responses. The [provider that answers your request](https://llmgateway.io/legal/providers) has its own data handling and retention policy.
 
 ## Fork or share a conversation
 
@@ -60,7 +68,7 @@ You can allow viewers to fork a permanent copy. **Delete shared link** revokes t
 
 ## Comparison Mode
 
-Toggle **Comparison mode** in the top-right to send the same prompt to multiple models side by side. If the first model fails, the other replies can still finish and save. For a shared debate where models respond to each other in sequence, open [Group Chat](/learn/playground-group).
+Toggle **Comparison mode** in the top-right to send the same prompt to multiple models side by side. Turn comparison off between requests to return to the primary chat. If the first model fails, the other replies can still finish and save. For a shared debate where models respond to each other in sequence, open [Group Chat](/learn/playground-group).
 
 With **Sync prompt input** on, you can draft the next prompt while replies stream. Send it once all panels finish or you stop the remaining replies. Turn sync off to send prompts independently.
 

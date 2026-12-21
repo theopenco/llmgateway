@@ -4,6 +4,7 @@ import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { db, eq, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 describe("chat assistant message ids", () => {
 	let token: string;
@@ -135,6 +136,92 @@ describe("chat assistant message ids", () => {
 		expect(
 			(await post(chatId, { content: "", reasoning: "", tools })).status,
 		).toBe(201);
+	});
+
+	test("accepts a legacy reply to a later unedited prompt", async () => {
+		await db.insert(tables.organization).values({
+			id: "legacy-org",
+			name: "Legacy",
+			billingEmail: "admin@example.com",
+		});
+		await db
+			.insert(tables.userOrganization)
+			.values({ organizationId: "legacy-org", userId: "test-user-id" });
+		await db.insert(tables.project).values({
+			id: "legacy-project",
+			organizationId: "legacy-org",
+			name: "Chat",
+		});
+		await db.insert(tables.apiKey).values({
+			projectId: "legacy-project",
+			description: "Chat test",
+			...hashApiKeyForStorage("legacy-test-token"),
+			createdBy: "test-user-id",
+		});
+		await db.insert(tables.message).values([
+			{
+				chatId,
+				role: "user",
+				content: "Changed",
+				sequence: 1,
+				metadata: { revisedPrompt: true },
+			},
+			{ chatId, role: "user", content: "Another prompt", sequence: 2 },
+		]);
+		const answer = await post(chatId, { content: "Answer to another prompt" });
+		expect(answer.status).toBe(201);
+	});
+
+	test("resumes an earlier answer only against its own prompt", async () => {
+		await db.insert(tables.message).values([
+			{ id: "before", chatId, role: "user", content: "Original", sequence: 1 },
+			{
+				id: "in-progress",
+				chatId,
+				role: "assistant",
+				content: "Partial",
+				sequence: 2,
+			},
+			{
+				id: "after",
+				chatId,
+				role: "user",
+				content: "Another prompt",
+				sequence: 3,
+			},
+		]);
+		const complete = (replyToId: string) =>
+			post(chatId, { id: "in-progress", replyToId, content: "Finished" });
+		expect((await complete("after")).status).toBe(409);
+		expect((await complete("before")).status).toBe(201);
+	});
+
+	test("forking a pending tool does not copy an actionable approval", async () => {
+		const tools = JSON.stringify([
+			{
+				type: "dynamic-tool",
+				state: "approval-requested",
+				toolCallId: "action",
+				approval: { id: "approval", signature: "only-in-the-original" },
+			},
+		]);
+		await db
+			.insert(tables.message)
+			.values({ chatId, role: "assistant", sequence: 1, tools });
+		const response = await app.request(`/chats/${chatId}/fork`, {
+			method: "POST",
+			headers: { Cookie: token },
+		});
+		expect(response.status).toBe(201);
+		const { chat } = await response.json();
+		const fork = await db.query.message.findFirst({
+			where: { chatId: chat.id },
+		});
+		expect(fork?.tools).toContain("output-error");
+		expect(fork?.tools).not.toContain("only-in-the-original");
+		expect(
+			(await db.query.message.findFirst({ where: { chatId } }))?.tools,
+		).toBe(tools);
 	});
 
 	test("rejects a reply with only empty fields", async () => {

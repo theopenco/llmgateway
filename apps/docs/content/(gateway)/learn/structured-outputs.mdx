@@ -34,6 +34,16 @@ provider guarantees the output conforms to it.
 	missing feature.
 </Callout>
 
+## Refusals
+
+A model can decline a request instead of filling the schema. The gateway
+returns the refusal the way OpenAI does: `message.refusal` (streaming:
+`delta.refusal`) holds the text, `content` stays `null`, and `finish_reason`
+stays `stop`. Check `refusal` before parsing `content` as JSON. A refusal is
+billed like any other completion. `/v1/responses` returns it as a `refusal`
+content part (streaming: `response.refusal.delta` and `response.refusal.done`),
+and sending it back as input replays it as the assistant's turn.
+
 ## Field mapping
 
 | Models API field     | Catalogue flag     | Meaning                                       |

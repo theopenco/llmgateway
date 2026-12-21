@@ -90,6 +90,7 @@ export interface GalleryItem {
 	models: {
 		modelId: string;
 		modelName: string;
+		imageSize?: string;
 		images: GalleryImage[];
 		// Number of images still expected while a generation is in flight.
 		imageCount?: number;

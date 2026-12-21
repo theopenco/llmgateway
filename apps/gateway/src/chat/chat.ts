@@ -406,7 +406,11 @@ import {
 	extractAwsBedrockHttpError,
 	extractAwsBedrockStreamError,
 } from "./tools/extract-aws-bedrock-error.js";
-import { extractContent } from "./tools/extract-content.js";
+import {
+	extractContent,
+	extractRefusal,
+	withRefusal,
+} from "./tools/extract-content.js";
 import { extractCustomHeaders } from "./tools/extract-custom-headers.js";
 import { extractErrorCause } from "./tools/extract-error-cause.js";
 import { isGoogleOutputImagePart } from "./tools/extract-images.js";
@@ -414,6 +418,7 @@ import { extractReasoning } from "./tools/extract-reasoning.js";
 import { extractTokenUsage } from "./tools/extract-token-usage.js";
 import { extractToolCalls } from "./tools/extract-tool-calls.js";
 import { listRequestImages } from "./tools/flagged-payload.js";
+import { foldAssistantRefusals } from "./tools/fold-assistant-refusals.js";
 import { getFinishReasonFromError } from "./tools/get-finish-reason-from-error.js";
 import { getEnvKeyCount } from "./tools/get-provider-env.js";
 import { createGuardrailClassifier } from "./tools/guardrail-classifier.js";
@@ -570,6 +575,7 @@ import {
 	describeSmartRoutingSwitch,
 	selectSmartRoutingModel,
 } from "./tools/smart-routing-selection.js";
+import { stripRefusalOrderFlag } from "./tools/strip-refusal-order-flag.js";
 import {
 	getContentFilterBlockMessage,
 	resolveTieredContentFilterPlan,
@@ -2019,6 +2025,7 @@ const completions = createRoute({
 								message: z.object({
 									role: z.string(),
 									content: z.string().nullable(),
+									refusal: z.string().nullable().optional(),
 									reasoning: z.string().nullable().optional(),
 									tool_calls: z
 										.array(
@@ -2442,6 +2449,7 @@ chat.openapi(completions, async (c) => {
 	const conversationAffinityKey = sessionId
 		? undefined
 		: deriveConversationAffinityKey(messages);
+	messages = foldAssistantRefusals(messages);
 
 	// Debug: Log tools received from the AI SDK (development only)
 	if (process.env.NODE_ENV !== "production" && tools && tools.length > 0) {
@@ -6197,6 +6205,7 @@ chat.openapi(completions, async (c) => {
 		organizationId: project.organizationId,
 		projectId: project.id,
 		apiKeyId: apiKey.id,
+		childSafetyCounted: modelChain?.childSafetyCounted,
 	};
 	// Image safety screens the images before any classifier or the provider
 	// sees them. A blocking scan is awaited here; otherwise it runs in the
@@ -9135,6 +9144,7 @@ chat.openapi(completions, async (c) => {
 			if (cachedStreamingResponse?.metadata.completed) {
 				// Extract final content and metadata from cached chunks
 				let fullContent = "";
+				let fullRefusal = "";
 				let fullReasoningContent = "";
 				let promptTokens = null;
 				let completionTokens = null;
@@ -9172,6 +9182,9 @@ chat.openapi(completions, async (c) => {
 							for (const choice of chunkData.choices) {
 								if (typeof choice?.delta?.content === "string") {
 									fullContent += choice.delta.content;
+								}
+								if (typeof choice?.delta?.refusal === "string") {
+									fullRefusal += choice.delta.refusal;
 								}
 								if (typeof choice?.delta?.reasoning === "string") {
 									fullReasoningContent += choice.delta.reasoning;
@@ -9310,7 +9323,7 @@ chat.openapi(completions, async (c) => {
 					timeToFirstToken: null, // Not applicable for cached response
 					timeToFirstReasoningToken: null, // Not applicable for cached response
 					responseSize: cachedResponseSize,
-					content: fullContent || null,
+					content: withRefusal(fullContent, fullRefusal) || null,
 					reasoningContent: fullReasoningContent || null,
 					finishReason: cachedStreamingResponse.metadata.finishReason,
 					promptTokens:
@@ -9592,11 +9605,16 @@ chat.openapi(completions, async (c) => {
 					? cachedResponse.choices
 					: [];
 				let cachedContent: string | null = null;
+				let cachedRefusal: string | null = null;
 				let cachedReasoningContent: string | null = null;
 				for (const cachedChoice of cachedChoices) {
 					const choiceContent = cachedChoice?.message?.content;
 					if (typeof choiceContent === "string") {
 						cachedContent = (cachedContent ?? "") + choiceContent;
+					}
+					const choiceRefusal = cachedChoice?.message?.refusal;
+					if (typeof choiceRefusal === "string") {
+						cachedRefusal = (cachedRefusal ?? "") + choiceRefusal;
 					}
 					const choiceReasoning = cachedChoice?.message?.reasoning;
 					if (typeof choiceReasoning === "string") {
@@ -9606,6 +9624,7 @@ chat.openapi(completions, async (c) => {
 				}
 				const estimatedCachedSize =
 					(cachedContent?.length ?? 0) +
+					(cachedRefusal?.length ?? 0) +
 					(cachedReasoningContent?.length ?? 0) +
 					500; // overhead for metadata
 
@@ -9617,7 +9636,7 @@ chat.openapi(completions, async (c) => {
 					timeToFirstToken: null, // Not applicable for cached response
 					timeToFirstReasoningToken: null, // Not applicable for cached response
 					responseSize: estimatedCachedSize,
-					content: cachedContent ?? null,
+					content: withRefusal(cachedContent, cachedRefusal),
 					reasoningContent: cachedReasoningContent ?? null,
 					finishReason: cachedResponse.choices?.[0]?.finish_reason ?? null,
 					// Non-streaming responses are cached in OpenAI format, so the
@@ -9688,7 +9707,11 @@ chat.openapi(completions, async (c) => {
 					toolResults: cachedResponse.choices?.[0]?.message?.tool_calls ?? null,
 				});
 
-				return c.json(responseForCurrentRequest);
+				return c.json(
+					isInternalApiOrigin(c)
+						? responseForCurrentRequest
+						: stripRefusalOrderFlag(responseForCurrentRequest),
+				);
 			}
 		}
 	}
@@ -12753,6 +12776,8 @@ chat.openapi(completions, async (c) => {
 					? readAwsEventStream(res.body, MAX_BUFFER_SIZE, streamTiming)
 					: res.body.getReader();
 				let fullContent = "";
+				// Streamed `delta.refusal` text, logged as content when no text came.
+				let fullRefusal = "";
 				let fullReasoningContent = "";
 				let finishReason: string | null = null;
 				let promptTokens = null;
@@ -12812,6 +12837,7 @@ chat.openapi(completions, async (c) => {
 						completionTokens,
 						reasoningTokens,
 						content: fullContent,
+						refusal: fullRefusal,
 						reasoningContent: fullReasoningContent,
 						toolResults: streamingToolCalls,
 						images: null,
@@ -13074,7 +13100,9 @@ chat.openapi(completions, async (c) => {
 								}
 
 								if (finalCompletionTokens === null) {
-									const textTokens = estimateTokensFromContent(fullContent);
+									const textTokens = estimateTokensFromContent(
+										withRefusal(fullContent, fullRefusal),
+									);
 									// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 									// This is based on Google's image token calculation
 									let imageTokens = 0;
@@ -13108,7 +13136,7 @@ chat.openapi(completions, async (c) => {
 											prompt: messages
 												.map((m) => messageContentToString(m.content))
 												.join("\n"),
-											completion: fullContent,
+											completion: withRefusal(fullContent, fullRefusal),
 											toolResults: streamingToolCalls ?? undefined,
 										},
 										reasoningTokens,
@@ -13361,7 +13389,8 @@ chat.openapi(completions, async (c) => {
 									typeof data.type === "string" &&
 									(data.type === "response.content_part.done" ||
 										data.type === "response.output_item.done" ||
-										data.type === "response.output_text.done")
+										data.type === "response.output_text.done" ||
+										data.type === "response.refusal.done")
 								) {
 									sawOpenAiResponsesDoneEvent = true;
 								}
@@ -13960,7 +13989,11 @@ chat.openapi(completions, async (c) => {
 										: transformedData,
 									streamFormatProvider,
 								);
-								if (contentChunk) {
+								const refusalChunk = extractRefusal(transformedData);
+								if (refusalChunk) {
+									fullRefusal += refusalChunk;
+								}
+								if (contentChunk || refusalChunk) {
 									fullContent += contentChunk;
 
 									// Track time to first token if this is the first content chunk
@@ -14218,7 +14251,7 @@ chat.openapi(completions, async (c) => {
 								const usage = extractTokenUsage(
 									data,
 									streamFormatProvider,
-									fullContent,
+									withRefusal(fullContent, fullRefusal),
 									imageByteSize,
 								);
 								if (usage.promptTokens !== null) {
@@ -14283,7 +14316,9 @@ chat.openapi(completions, async (c) => {
 									}
 
 									if (!completionTokens) {
-										const textTokens = estimateTokensFromContent(fullContent);
+										const textTokens = estimateTokensFromContent(
+											withRefusal(fullContent, fullRefusal),
+										);
 										// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 										let imageTokens = 0;
 										if (imageByteSize > 0) {
@@ -14552,14 +14587,15 @@ chat.openapi(completions, async (c) => {
 							calculatedPromptTokens = encodeChatMessages(messages);
 						}
 
-						if (estimateCompletion && (fullContent || imageByteSize > 0)) {
+						const completionText = withRefusal(fullContent, fullRefusal);
+						if (estimateCompletion && (completionText || imageByteSize > 0)) {
 							// For images, estimate ~258 tokens per image + 1 token per 750 bytes
 							let imageTokens = 0;
 							if (imageByteSize > 0) {
 								imageTokens = 258 + Math.ceil(imageByteSize / 750);
 							}
 
-							const textTokens = estimateTokensFromContent(fullContent);
+							const textTokens = estimateTokensFromContent(completionText);
 							calculatedCompletionTokens = textTokens + imageTokens;
 						}
 
@@ -14776,7 +14812,7 @@ chat.openapi(completions, async (c) => {
 								prompt: messages
 									.map((m) => messageContentToString(m.content))
 									.join("\n"),
-								completion: fullContent,
+								completion: withRefusal(fullContent, fullRefusal),
 								toolResults: streamingToolCalls ?? undefined,
 							},
 							reasoningTokens,
@@ -14951,6 +14987,7 @@ chat.openapi(completions, async (c) => {
 								completionTokens: calculatedCompletionTokens,
 								reasoningTokens,
 								content: fullContent,
+								refusal: fullRefusal,
 								toolResults: streamingToolCalls,
 								images: null,
 							})
@@ -15444,8 +15481,8 @@ chat.openapi(completions, async (c) => {
 						timeToFirstReasoningToken: streamTiming.backpressured
 							? null
 							: timeToFirstReasoningToken,
-						responseSize: fullContent.length,
-						content: fullContent,
+						responseSize: withRefusal(fullContent, fullRefusal).length,
+						content: withRefusal(fullContent, fullRefusal),
 						reasoningContent: fullReasoningContent || null,
 						finishReason: canceled ? "canceled" : finishReason,
 						unifiedFinishReason,
@@ -17254,6 +17291,7 @@ chat.openapi(completions, async (c) => {
 	);
 	let { content, totalTokens, webSearchCount } = parsedResponse;
 	const {
+		refusal,
 		reasoningContent,
 		finishReason,
 		promptTokens,
@@ -17436,7 +17474,7 @@ chat.openapi(completions, async (c) => {
 	const estimatedTokens = estimateTokens(
 		transportProvider,
 		messages,
-		content,
+		withRefusal(content, refusal),
 		promptTokens,
 		completionTokens,
 	);
@@ -17469,7 +17507,7 @@ chat.openapi(completions, async (c) => {
 		cachedTokens,
 		{
 			prompt: messages.map((m) => messageContentToString(m.content)).join("\n"),
-			completion: content,
+			completion: withRefusal(content, refusal),
 			toolResults: toolResults,
 		},
 		reasoningTokens,
@@ -17505,6 +17543,7 @@ chat.openapi(completions, async (c) => {
 			completionTokens: calculatedCompletionTokens,
 			reasoningTokens: calculatedReasoningTokens,
 			content,
+			refusal,
 			toolResults,
 			images: convertedImages,
 		})
@@ -17519,6 +17558,7 @@ chat.openapi(completions, async (c) => {
 			completionTokens: calculatedCompletionTokens,
 			reasoningTokens: calculatedReasoningTokens,
 			content,
+			refusal,
 			reasoningContent,
 			toolResults,
 			images: convertedImages,
@@ -17635,7 +17675,7 @@ chat.openapi(completions, async (c) => {
 		cacheCreation1hTokens,
 		audioInputTokens,
 		echoedServiceTier,
-		{ cacheThoughtSignatures: !zeroDataRetentionEnabled },
+		{ cacheThoughtSignatures: !zeroDataRetentionEnabled, refusal },
 		transportProvider,
 		searchResults,
 	);
@@ -17682,6 +17722,14 @@ chat.openapi(completions, async (c) => {
 		transformedResponse.choices?.[0]?.message
 	) {
 		transformedResponse.choices[0].message.content_before_tool_calls = true;
+	}
+	// Mark a refusal the model sent ahead of its text, so the Responses and
+	// Messages layers keep that order.
+	if (
+		parsedResponse.refusalBeforeContent &&
+		transformedResponse.choices?.[0]?.message
+	) {
+		transformedResponse.choices[0].message.refusal_before_content = true;
 	}
 	// Surface separate phased assistant message items (e.g. commentary and
 	// final_answer) so the Responses layer can rebuild every original item.
@@ -17809,7 +17857,7 @@ chat.openapi(completions, async (c) => {
 	const logContent =
 		base64Images.length > 0
 			? base64Images.map((img) => img.image_url.url).join("\n")
-			: content;
+			: withRefusal(content, refusal) || null;
 
 	await pinSuccessfulFallback({
 		failedProviders: failedProviderIds,
@@ -17969,7 +18017,8 @@ chat.openapi(completions, async (c) => {
 		});
 	}
 
-	return (
-		captureInProcessJson(c, transformedResponse) ?? c.json(transformedResponse)
-	);
+	const replyBody = isInternalApiOrigin(c)
+		? transformedResponse
+		: stripRefusalOrderFlag(transformedResponse);
+	return captureInProcessJson(c, replyBody) ?? c.json(replyBody);
 });

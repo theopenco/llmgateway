@@ -292,18 +292,24 @@ for (const approvalCount of [1, 2]) {
 		await page.reload();
 		await keyReady;
 		await expect(
-			page.getByRole("button", { name: "Connectors", exact: true }),
+			page.getByRole("button", { name: "Connectors, 1 enabled", exact: true }),
 		).toContainText("1");
 		await expect(
 			page.getByRole("button", { name: "Submit", exact: true }),
-		).toBeEnabled();
+		).toBeDisabled();
 		await page
 			.locator('textarea[name="message"]')
 			.fill("Search my email for the connector test");
-		await page.getByRole("button", { name: "Submit", exact: true }).click();
 		await expect(
-			page.getByRole("button", { name: "Allow once", exact: true }),
-		).toHaveCount(approvalCount);
+			page.getByRole("button", { name: "Submit", exact: true }),
+		).toBeEnabled();
+		await page.getByRole("button", { name: "Submit", exact: true }).click();
+		const approvals = page.getByRole("button", {
+			name: "Allow once",
+			exact: true,
+		});
+		await expect(approvals).toHaveCount(approvalCount);
+		await expect(approvals.first()).toBeEnabled();
 		await expect(page).toHaveURL(/[?&]id=[^&]+/);
 		const saved = page.waitForResponse(
 			(response) =>
