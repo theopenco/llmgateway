@@ -61,6 +61,7 @@ export const relations = defineRelations(schema, (r) => ({
 	organization: {
 		skills: r.many.organizationSkill(),
 		userOrganizations: r.many.userOrganization(),
+		creditBalanceAlerts: r.many.creditBalanceAlert(),
 		devPlanCardFingerprintHistory: r.many.devPlanCardFingerprintHistory(),
 		teams: r.many.organizationTeam(),
 		ssoTeamMappings: r.many.ssoTeamMapping(),
@@ -686,6 +687,12 @@ export const relations = defineRelations(schema, (r) => ({
 	followUpEmail: {
 		organization: r.one.organization({
 			from: r.followUpEmail.organizationId,
+			to: r.organization.id,
+		}),
+	},
+	creditBalanceAlert: {
+		organization: r.one.organization({
+			from: r.creditBalanceAlert.organizationId,
 			to: r.organization.id,
 		}),
 	},
