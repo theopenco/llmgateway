@@ -92,8 +92,9 @@ export default async function SignInFlagsPage({
 					<CardTitle>Flag blocked addresses</CardTitle>
 					<CardDescription>
 						When on, a sign-up or sign-in from an address of a deactivated
-						account is listed here for review. It never blocks the account.
-						Needs sign-in addresses to be kept. Off by default.
+						account is listed here for review, once per address and browser. It
+						never blocks the account. Checked as people sign in; needs sign-in
+						addresses to be kept. Off by default.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>

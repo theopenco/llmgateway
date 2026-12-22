@@ -1551,14 +1551,6 @@ The LLM Gateway Team`.trim();
 
 					const userId = newSession.user.id;
 
-					recordSignIn({
-						userId,
-						ipAddress:
-							newSession.session.ipAddress ||
-							getClientIpFromHeaders(ctx.headers),
-						userAgent: newSession.session.userAgent,
-					});
-
 					const dbUser = await db.query.user.findFirst({
 						where: { id: { eq: userId } },
 						columns: {
@@ -1595,6 +1587,15 @@ The LLM Gateway Team`.trim();
 							},
 						);
 					}
+
+					// After the refusal above: only completed sign-ins are recorded.
+					recordSignIn({
+						userId,
+						ipAddress:
+							newSession.session.ipAddress ||
+							getClientIpFromHeaders(ctx.headers),
+						userAgent: newSession.session.userAgent,
+					});
 
 					// Audit enterprise SSO sign-ins. These arrive on the plugin's
 					// `/sso/...` callback paths; resolve the org from the SSO provider

@@ -443,6 +443,10 @@ describe("organization block notes", () => {
 			"198.51.100.23",
 		]);
 		expect(json.members[0]?.sessions).toHaveLength(2);
+
+		// A refused sign-in is not recorded.
+		expect((await signIn("keep-member", "198.51.100.24")).status).toBe(403);
+		expect(await signInRecords("keep-member")).toHaveLength(2);
 	});
 
 	it("flags a sign-in from a blocked account's address only when switched on", async () => {

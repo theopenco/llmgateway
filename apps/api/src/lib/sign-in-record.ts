@@ -37,7 +37,7 @@ interface SignInRecordInput {
 	userAgent: string | null | undefined;
 }
 
-const queue: SignInRecordInput[] = [];
+const queue: (SignInRecordInput & { signedInAt: Date })[] = [];
 let running = 0;
 const idleWaiters: (() => void)[] = [];
 
@@ -123,12 +123,19 @@ async function flagIfBlockedAddress(record: {
 	}
 }
 
-async function writeSignInRecord(input: SignInRecordInput): Promise<void> {
+async function writeSignInRecord({
+	signedInAt,
+	...input
+}: SignInRecordInput & { signedInAt: Date }): Promise<void> {
 	try {
-		if (!(await signInRecordsEnabledSince(db))) {
+		// Not a sign-in that queued while the switch was off.
+		const enabledSince = await signInRecordsEnabledSince(db);
+		if (!enabledSince || signedInAt < enabledSince) {
 			return;
 		}
-		const [record] = await upsertSignInRecords(db, [input]);
+		const [record] = await upsertSignInRecords(db, [
+			{ ...input, firstSeenAt: signedInAt, lastSeenAt: signedInAt },
+		]);
 		if (record && (await isBlockedAddressFlagEnabled())) {
 			await flagIfBlockedAddress(record);
 		}
@@ -172,7 +179,7 @@ export function recordSignIn(input: SignInRecordInput): void {
 		);
 		return;
 	}
-	queue.push(input);
+	queue.push({ ...input, signedInAt: new Date() });
 	startWrites();
 }
 

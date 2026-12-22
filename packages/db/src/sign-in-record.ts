@@ -8,7 +8,8 @@ type Executor = Pick<typeof db, "insert" | "select">;
 
 /**
  * Admin switch, off by default: keep a record of sign-in addresses. `value` is
- * when it was last turned on; no session from before then is copied.
+ * when it was last turned on. A sign-in from before then is recorded only when
+ * a block is about to delete its session (retainSessionAddresses).
  */
 export const SIGN_IN_RECORDS_SETTING_ID = "sign_in_records";
 

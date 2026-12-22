@@ -4,17 +4,18 @@ import { Loader2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 
 function SettingSwitch({
 	id,
+	name,
 	path,
 	enabled,
 }: {
 	id: string;
+	name: string;
 	path:
 		"/admin/settings/blocked-address-flag" | "/admin/settings/sign-in-records";
 	enabled: boolean;
@@ -30,6 +31,7 @@ function SettingSwitch({
 			<div className="flex items-center gap-3">
 				<Switch
 					id={id}
+					aria-label={name}
 					checked={enabled}
 					disabled={mutation.isPending}
 					aria-invalid={mutation.isError || undefined}
@@ -38,7 +40,9 @@ function SettingSwitch({
 						mutation.mutate({ body: { enabled: checked } })
 					}
 				/>
-				<Label htmlFor={id}>{enabled ? "On" : "Off"}</Label>
+				<span className="text-sm font-medium" aria-hidden>
+					{enabled ? "On" : "Off"}
+				</span>
 			</div>
 			{mutation.isError && (
 				<p id={`${id}-error`} role="alert" className="text-sm text-destructive">
@@ -54,6 +58,7 @@ export function SignInRecordsToggle({ enabled }: { enabled: boolean }) {
 	return (
 		<SettingSwitch
 			id="sign-in-records"
+			name="Keep sign-in addresses"
 			path="/admin/settings/sign-in-records"
 			enabled={enabled}
 		/>
@@ -65,6 +70,7 @@ export function BlockedAddressFlagToggle({ enabled }: { enabled: boolean }) {
 	return (
 		<SettingSwitch
 			id="blocked-address-flag"
+			name="Flag blocked addresses"
 			path="/admin/settings/blocked-address-flag"
 			enabled={enabled}
 		/>

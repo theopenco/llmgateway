@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import {
 	AlertTriangle,
 	Loader2,
@@ -35,6 +36,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
+import { notesQueryKey } from "@/lib/org-notes";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -55,6 +57,7 @@ export function BulkBlockOrgsButton({
 	const $api = useApi();
 	const $fetch = useFetchClient();
 	const router = useRouter();
+	const queryClient = useQueryClient();
 	const [open, setOpen] = useState(false);
 	const [previewLoading, setPreviewLoading] = useState(false);
 	const [preview, setPreview] = useState<BulkBlockPreview | null>(null);
@@ -95,7 +98,14 @@ export function BulkBlockOrgsButton({
 		"post",
 		"/admin/organizations/bulk-block",
 		{
-			onSuccess: () => router.refresh(),
+			onSuccess: (data) => {
+				for (const org of data.blocked) {
+					void queryClient.invalidateQueries({
+						queryKey: notesQueryKey($api, org.id),
+					});
+				}
+				router.refresh();
+			},
 			// The dialog stays on the confirmation step instead of showing a
 			// summary, and re-resolving the set makes the admin confirm against
 			// current numbers rather than resubmitting a stale one. This also

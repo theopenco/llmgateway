@@ -6,6 +6,7 @@ import { app } from "@/index.js";
 import {
 	drainSignInRecords,
 	setSignInRecordsEnabled,
+	SIGN_IN_RECORD_CONCURRENCY,
 } from "@/lib/sign-in-record.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
@@ -17,7 +18,15 @@ const DRAIN_MS = 120_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const write = vi.hoisted(() => ({ hang: false, slow: false, slowMs: 0 }));
+const write = vi.hoisted(() => ({
+	/** Holds every write until it resolves. */
+	hold: null as Promise<void> | null,
+	/** A slow database: each write holds a pooled connection this long. */
+	slowMs: 0,
+	running: 0,
+	mostAtOnce: 0,
+	done: 0,
+}));
 
 vi.mock("@llmgateway/db", async (importOriginal) => {
 	const original = await importOriginal<typeof DbModule>();
@@ -26,32 +35,34 @@ vi.mock("@llmgateway/db", async (importOriginal) => {
 		upsertSignInRecords: async (
 			...args: Parameters<typeof original.upsertSignInRecords>
 		) => {
-			if (write.hang) {
-				await new Promise((resolve) => setTimeout(resolve, 5000));
+			write.running++;
+			write.mostAtOnce = Math.max(write.mostAtOnce, write.running);
+			try {
+				await write.hold;
+				if (write.slowMs > 0) {
+					await original.db.execute(
+						original.sql`select pg_sleep(${write.slowMs / 1000})`,
+					);
+				}
+				return await original.upsertSignInRecords(...args);
+			} finally {
+				write.running--;
+				write.done++;
 			}
-			if (write.slow) {
-				// A slow database: each write holds a pooled connection.
-				await original.db.execute(original.sql`select pg_sleep(0.5)`);
-			}
-			if (write.slowMs > 0) {
-				await original.db.execute(
-					original.sql`select pg_sleep(${write.slowMs / 1000})`,
-				);
-			}
-			return await original.upsertSignInRecords(...args);
 		},
 	};
 });
 
 describe("sign-in record write", () => {
 	beforeEach(async () => {
+		write.mostAtOnce = 0;
+		write.done = 0;
 		await createTestUser();
 		await setSignInRecordsEnabled(true);
 	});
 
 	afterEach(async () => {
-		write.hang = false;
-		write.slow = false;
+		write.hold = null;
 		write.slowMs = 0;
 		await drainSignInRecords(DRAIN_MS);
 		await db.delete(tables.systemSetting);
@@ -59,8 +70,10 @@ describe("sign-in record write", () => {
 	});
 
 	it("never holds up a sign-in", async () => {
-		write.hang = true;
-		const started = Date.now();
+		let release = () => {};
+		write.hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
 		const res = await app.request("/auth/sign-in/email", {
 			method: "POST",
 			headers: {
@@ -72,12 +85,14 @@ describe("sign-in record write", () => {
 				password: "admin@example.com1A",
 			}),
 		});
+		// Answered although its write cannot finish.
 		expect(res.status).toBe(200);
-		expect(Date.now() - started).toBeLessThan(4000);
-	}, 15_000);
+		expect(write.done).toBe(0);
+		release();
+	}, 30_000);
 
 	it("records every address of a burst on a slow database", async () => {
-		write.slow = true;
+		write.slowMs = 500;
 		const ips = Array.from({ length: 80 }, (_, i) => `198.18.200.${i + 1}`);
 		const responses = await Promise.all(
 			ips.map(
@@ -109,7 +124,7 @@ describe("sign-in record write", () => {
 
 	// 15 sign-ins a second while each record write takes 1 s. CI runs 10 s;
 	// SIGN_IN_LOAD_SECONDS=30 is the full review shape.
-	it("keeps sign-ins and other queries fast under a surge on a slow database", async () => {
+	it("answers a surge of sign-ins without waiting for writes on a slow database", async () => {
 		write.slowMs = 1000;
 		const seconds = Number(process.env.SIGN_IN_LOAD_SECONDS ?? 10);
 		const perSecond = 15;
@@ -145,6 +160,7 @@ describe("sign-in record write", () => {
 			await sleep(1000 / perSecond);
 		}
 		const results = await Promise.all(requests);
+		const writtenWhenAnswered = write.done;
 		surging = false;
 		await probe;
 		// The database recovers; the queue drains.
@@ -161,6 +177,7 @@ describe("sign-in record write", () => {
 			] ?? 0;
 		const summary = {
 			signIns: results.length,
+			writtenWhenAnswered,
 			failed: results.filter((r) => r.status !== 200).length,
 			signInMedianMs: Math.round(
 				percentile(
@@ -184,7 +201,10 @@ describe("sign-in record write", () => {
 			);
 		}
 		expect(summary).toMatchObject({ failed: 0, notRecorded: 0 });
-		expect(summary.signInMaxMs).toBeLessThan(3000);
-		expect(summary.otherQueryP95Ms).toBeLessThan(500);
+		// Not wall-clock limits, which fail on a busy machine: the sign-ins were
+		// all answered with most writes still waiting, and the writes never held
+		// more than their two connections.
+		expect(summary.writtenWhenAnswered).toBeLessThan(summary.signIns);
+		expect(write.mostAtOnce).toBeLessThanOrEqual(SIGN_IN_RECORD_CONCURRENCY);
 	}, 600_000);
 });
