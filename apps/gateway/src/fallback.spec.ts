@@ -3726,6 +3726,40 @@ describe("fallback and error status code handling", () => {
 				},
 			);
 
+			describe("when the pinned provider has no key either", () => {
+				beforeEach(async () => {
+					await setupRerouted("cap");
+					await db
+						.delete(tables.providerKey)
+						.where(eq(tables.providerKey.provider, "together-ai"));
+				});
+
+				test("a failing substitute falls back again", async () => {
+					const res = await pinned("TRIGGER_FAIL_ONCE_NO_QUOTA hello");
+					expect(res.status).toBe(200);
+
+					const logs = await waitForLogs(2);
+					expect(logs.map((log) => log.usedProvider).sort()).toEqual([
+						"novita",
+						"zai",
+					]);
+					expect(logs.find((log) => log.hasError)).toMatchObject({
+						requestedProvider: "together-ai",
+						retried: true,
+					});
+				});
+
+				test("the error names it when every substitute fails", async () => {
+					const res = await pinned("TRIGGER_NO_QUOTA_400");
+					expect(res.status).toBeGreaterThanOrEqual(500);
+					const body = await res.text();
+					expect(body).toContain(
+						"Provider together-ai is currently unavailable for glm-4.7",
+					);
+					expect(body).not.toContain("Insufficient quota");
+				});
+			});
+
 			test.each([
 				["/v1/chat/completions", false],
 				["/v1/chat/completions", true],
