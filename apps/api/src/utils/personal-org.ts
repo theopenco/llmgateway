@@ -29,6 +29,7 @@ export async function getOrCreatePersonalOrg(user: PersonalOrgUser) {
 	}
 
 	await assertNotChildSafetyRestricted(user.id, "create_organization");
+	const riskFlagged = await isUserHighRisk(user.id);
 
 	return await db.transaction(async (tx) => {
 		const [newOrg] = await tx
@@ -40,7 +41,7 @@ export async function getOrCreatePersonalOrg(user: PersonalOrgUser) {
 				// DevPass never retains request/response payloads — only metadata.
 				// There is no setting to opt in.
 				retentionLevel: "none",
-				riskFlagged: await isUserHighRisk(user.id),
+				riskFlagged,
 			})
 			.returning();
 

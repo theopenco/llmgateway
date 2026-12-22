@@ -94,6 +94,10 @@ export async function getOrCreateDefaultOrganization(
 	}
 
 	await assertNotChildSafetyRestricted(user.id, "create_organization");
+	// Read outside the transaction: a global-pool query inside it holds one
+	// pooled connection while waiting for another, and a burst of first
+	// sign-ins then exhausts the pool.
+	const riskFlagged = await isUserHighRisk(user.id);
 
 	return await db.transaction(async (tx) => {
 		const currentUserOrganizations = await tx.query.userOrganization.findMany({
@@ -118,7 +122,7 @@ export async function getOrCreateDefaultOrganization(
 			.values({
 				name: "Default Organization",
 				billingEmail: user.email,
-				riskFlagged: await isUserHighRisk(user.id),
+				riskFlagged,
 			})
 			.returning();
 
