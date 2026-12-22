@@ -1321,6 +1321,7 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 			}
 
 			if (hasUserMessageTrigger(chatMessages, "TRIGGER_STALLED_STREAM")) {
+				notifyMockCheckpoint("TRIGGER_STALLED_STREAM");
 				await delay(4000);
 				return;
 			}

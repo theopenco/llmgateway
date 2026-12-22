@@ -180,6 +180,43 @@ describe("client cancellation logging", () => {
 		await expectCanceledLog(requestId);
 	}, 15000);
 
+	// /v1/messages and /v1/responses run the chat handler through an in-process
+	// app.request() hop; the caller's disconnect must reach that inner request.
+	test.each(["/v1/messages", "/v1/responses"] as const)(
+		"disconnect mid-stream on %s cancels the inner chat request",
+		async (path) => {
+			const requestId = crypto.randomUUID();
+			const controller = new AbortController();
+			const stalled = waitForMockCheckpoint("TRIGGER_STALLED_STREAM");
+			const content = `TRIGGER_STALLED_STREAM ${randomToken()}`;
+			const pending = fetch(`${gatewayUrl}${path}`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-request-id": requestId,
+				},
+				body: JSON.stringify(
+					path === "/v1/messages"
+						? {
+								model: "llmgateway/custom",
+								stream: true,
+								max_tokens: 100,
+								messages: [{ role: "user", content }],
+							}
+						: { model: "llmgateway/custom", stream: true, input: content },
+				),
+				signal: controller.signal,
+			});
+			await stalled;
+			await settle();
+			controller.abort();
+			await pending.catch(() => {});
+			await expectCanceledLog(requestId);
+		},
+		15000,
+	);
+
 	test.each([
 		["TRIGGER_NO_STREAM_BODY", 502, "upstream_error"],
 		["TRIGGER_5XX_BODY_HANG", 500, "upstream_error"],

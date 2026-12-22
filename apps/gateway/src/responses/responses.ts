@@ -905,7 +905,15 @@ responses.post("/", async (c) => {
 	// storeResponse(), not the log entry.
 	let response: Response;
 	try {
-		response = await requestChatCompletion(internalHeaders, chatRequest, logId);
+		// The client's disconnect cancels the upstream call in the chat handler.
+		response = await requestChatCompletion(
+			internalHeaders,
+			chatRequest,
+			logId,
+			{
+				signal: c.req.raw.signal,
+			},
+		);
 	} catch (error) {
 		await settleConversationTurn(null);
 		throw error;
