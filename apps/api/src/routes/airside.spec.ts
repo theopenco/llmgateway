@@ -3884,6 +3884,15 @@ describe("airside provider portal", () => {
 
 		expect((await setLimit(null)).status).toBe(200);
 		expect(await liveLimits()).toEqual({ default: null, au: null });
+
+		// deepinfra's limit for this model is declared in the catalogue.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		const declared = await setLimit(100);
+		expect(declared.status).toBe(409);
+		expect(await declared.text()).toContain("sets this limit to 30");
 	});
 
 	it("materializes and replaces per-region fares", async () => {

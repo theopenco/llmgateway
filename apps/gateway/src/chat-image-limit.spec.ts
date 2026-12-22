@@ -92,6 +92,7 @@ describe("chat routing honours maxChatInputImages", () => {
 			finishReason: "client_error",
 			errorDetails: { statusCode: 400, cause: "too_many_images" },
 		});
+		return log;
 	}
 
 	const pinKey = (sessionId: string) =>
@@ -176,6 +177,10 @@ describe("chat routing honours maxChatInputImages", () => {
 		expect(JSON.stringify(json)).toContain(
 			"accepts at most 30 images per request",
 		);
-		await expectLoggedRejection();
+		// Refused before image screening, so the images must not be retained.
+		const log = await expectLoggedRejection();
+		const logged = JSON.stringify(log.messages);
+		expect(logged).toContain("describe these 31 screenshots");
+		expect(logged).not.toContain(PIXEL);
 	});
 });

@@ -105,6 +105,7 @@ import { cachedInputPriceWarning } from "@llmgateway/shared/prompt-cache";
 import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
+import type { ModelDefinition } from "@llmgateway/models";
 
 /**
  * Admin review queue for Airside price filings. Approving an `initial` filing
@@ -1602,6 +1603,16 @@ adminAirside.openapi(updateListingLimits, async (c) => {
 			.$withCache(false);
 		if (!locked) {
 			throw new HTTPException(404, { message: "Listing not found" });
+		}
+		// The worker sync restores the catalogue's limit, so an edit would not
+		// last.
+		const catalogueMapping = (catalogueModels as readonly ModelDefinition[])
+			.find((model) => model.id === locked.modelName)
+			?.providers.find((mapping) => mapping.providerId === locked.providerId);
+		if (catalogueMapping?.maxChatInputImages !== undefined) {
+			throw new HTTPException(409, {
+				message: `The model catalogue sets this limit to ${catalogueMapping.maxChatInputImages}. Change it there.`,
+			});
 		}
 		const [updated] = await tx
 			.update(tables.providerDraftModel)

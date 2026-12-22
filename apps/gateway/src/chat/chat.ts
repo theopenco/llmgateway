@@ -4144,6 +4144,8 @@ chat.openapi(completions, async (c) => {
 				statusCode: 400,
 				statusText: "Bad Request",
 				cause: "too_many_images",
+				// Image screening has not run yet.
+				redactImages: true,
 			});
 		}
 		throw capabilityError;
