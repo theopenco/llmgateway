@@ -10801,6 +10801,21 @@ describe("prepareRequestBody - developer role normalization", () => {
 		expect(requestBody.messages[1].role).toBe("user");
 	});
 
+	// These deployments answer 400 to `developer`, so it must arrive as `system`.
+	test.each([
+		["alibaba", "qwen3.5-122b-a10b"],
+		["alibaba", "qwen4-max"],
+		["alibaba", "deepseek-v4-flash-0731"],
+		["tencent", "kimi-k2.6"],
+	] as const)(
+		"rewrites developer to system for %s/%s",
+		async (provider, model) => {
+			const requestBody = await prepare(provider, model);
+			expect(requestBody.messages[0].role).toBe("system");
+			expect(requestBody.messages[1].role).toBe("user");
+		},
+	);
+
 	test("preserves developer role for another deepseek-v4-pro provider (deepinfra)", async () => {
 		const requestBody = await prepare("deepinfra", "deepseek-v4-pro");
 		expect(requestBody.messages[0].role).toBe("developer");

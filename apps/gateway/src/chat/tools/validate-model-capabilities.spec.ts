@@ -131,6 +131,28 @@ describe("validateModelCapabilities - assistant prefill", () => {
 		).toThrow(HTTPException);
 	});
 
+	// Vertex: "Requests ending with a model turn are not supported."
+	it.each(["google-vertex", undefined] as const)(
+		"rejects a trailing assistant message for gemini-3.7-flash (provider: %s)",
+		(provider) => {
+			const model = getModel("gemini-3.7-flash");
+			expect(() =>
+				validateModelCapabilities(
+					{
+						...model,
+						// The gateway drops deactivated mappings before validating.
+						providers: model.providers.filter(
+							(p) => p.providerId === "google-vertex",
+						),
+					},
+					"gemini-3.7-flash",
+					provider,
+					{ hasAssistantPrefill: true },
+				),
+			).toThrow(/conversation ending on an assistant message/);
+		},
+	);
+
 	it("allows when a sibling provider accepts a trailing assistant message", () => {
 		expect(() =>
 			validateModelCapabilities(
