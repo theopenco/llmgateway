@@ -64,12 +64,16 @@ status (see below) and is never retried.
 The non-chat endpoints (moderations, embeddings, speech, transcriptions, OCR,
 rerank, search, decisions) rotate to the provider's other keys, then pass the
 terminal upstream answer through `providerAccountErrorResponse`
-(`lib/provider-account-errors.ts`): a 401/402/403/409/429 (or credential or
-funding text on another 4xx, platform keys only) becomes a 502. A platform key
-gets neutral text; a customer's own key keeps the provider's text, attributed to
-their key. Real client errors (400, 404, 413, 422) pass through, as does a 403
-for a resource the customer named (`voice_access_denied`). New endpoints
-call it the same way. Not yet aligned: `/v1/videos` (`fetchUpstreamJson`).
+(`lib/provider-account-errors.ts`). On a platform key anything classed
+`gateway_error` or `upstream_error` answers 5xx with neutral text (4xx becomes
+502); a client error that mentions keys, billing or projects keeps its status
+but loses the text. On a customer's own key an account error is a 502 with the
+provider's text. Real client errors pass through, as does a 403 for a raw voice
+id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
+requeues without counting the attempt, so keep it off other 502s.
+`x-should-retry: false` stops pointless SDK retries. New endpoints call the
+helper the same way. Not yet aligned: `/v1/videos` (`fetchUpstreamJson`), and
+chat, which still returns the provider's text on platform keys.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
