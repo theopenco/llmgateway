@@ -24,7 +24,7 @@ import { deflateSync } from "node:zlib";
 
 import pg from "pg";
 
-import { buildCliEnv, isLocalGateway, unneededSecrets } from "./cli-env.js";
+import { buildCliEnv, isLocalGateway, unneededVariables } from "./cli-env.js";
 
 type CliId = "codex" | "opencode-chat" | "opencode-responses" | "claude";
 type ScenarioId =
@@ -115,13 +115,13 @@ if (!isLocalGateway(baseUrl) && !values["allow-remote"]) {
 		`${baseUrl} is not a local gateway; pass --allow-remote to spend real money there`,
 	);
 }
-const secrets = unneededSecrets(process.env, [
+const extra = unneededVariables(process.env, [
 	keyEnv,
 	...(values.accounting ? ["DATABASE_URL"] : []),
 ]);
-if (secrets.length) {
+if (extra.length) {
 	throw new Error(
-		`start with a clean environment (env -i, see README.md); the CLIs could read ${secrets.join(", ")}`,
+		`start with a clean environment (env -i, see README.md); the CLIs could read ${extra.join(", ")}`,
 	);
 }
 // Only --accounting reads log rows; pg connects on the first query.
@@ -156,6 +156,8 @@ function killCli(cli: ChildProcess | undefined): void {
 	}
 }
 
+// The CLI has its own process group, so a closed terminal does not stop it.
+process.on("SIGHUP", () => process.exit(129));
 process.on("SIGINT", () => process.exit(130));
 process.on("SIGTERM", () => process.exit(143));
 process.on("exit", () => {

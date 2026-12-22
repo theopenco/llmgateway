@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 
 import { describe, expect, it } from "vitest";
 
-import { buildCliEnv, isLocalGateway, unneededSecrets } from "./cli-env.js";
+import { buildCliEnv, isLocalGateway, unneededVariables } from "./cli-env.js";
 
 const source = {
 	PATH: process.env.PATH,
@@ -44,20 +44,41 @@ describe("buildCliEnv", () => {
 	});
 });
 
-describe("unneededSecrets", () => {
-	it("names the secrets the harness does not need", () => {
-		expect(unneededSecrets(source, ["LLM_GATEWAY_API_KEY"])).toEqual([
+describe("unneededVariables", () => {
+	it("names everything the harness does not need, whatever it is called", () => {
+		expect(
+			unneededVariables(
+				{
+					...source,
+					LLM_VERTEX_SERVICE_ACCOUNT_JSON: "{}",
+					ALERTS_URL: "u",
+					npm_config__authToken: "t",
+				},
+				["LLM_GATEWAY_API_KEY"],
+			),
+		).toEqual([
+			"ALERTS_URL",
 			"DATABASE_URL",
 			"GITHUB_TOKEN",
 			"LLM_AZURE_API_KEY",
+			"LLM_VERTEX_SERVICE_ACCOUNT_JSON",
+			"npm_config__authToken",
 		]);
 	});
 
-	it("accepts a clean environment", () => {
+	it("accepts what env -i and pnpm leave", () => {
 		expect(
-			unneededSecrets({ PATH: "/bin", HOME: "/home/developer", MY_KEY: "k" }, [
-				"MY_KEY",
-			]),
+			unneededVariables(
+				{
+					PATH: "/bin",
+					HOME: "/home/developer",
+					INIT_CWD: "/repo",
+					npm_lifecycle_event: "coding-agents-matrix",
+					PNPM_SCRIPT_SRC_DIR: "/repo",
+					MY_KEY: "k",
+				},
+				["MY_KEY"],
+			),
 		).toEqual([]);
 	});
 });

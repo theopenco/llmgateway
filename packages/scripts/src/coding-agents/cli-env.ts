@@ -31,19 +31,38 @@ export function buildCliEnv(
 	};
 }
 
-const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|DATABASE_URL|DSN/i;
+/** What a shell, pnpm and tsx set by themselves; none of it holds a secret. */
+const HARMLESS = [
+	...INHERITED,
+	"HOME",
+	"PWD",
+	"OLDPWD",
+	"SHLVL",
+	"_",
+	"LOGNAME",
+	"NODE",
+	"NODE_PATH",
+	"INIT_CWD",
+	"__CF_USER_TEXT_ENCODING",
+	"ASDF_INSTALL_PATH",
+	"ASDF_INSTALL_TYPE",
+	"ASDF_INSTALL_VERSION",
+];
+// Registry credentials can sit in npm_config_*.
+const PACKAGE_MANAGER = /^p?npm_(?!.*(auth|token|pass))/i;
 
 /**
- * Secret-looking variables the harness holds without needing them. A clean child
- * environment does not hide these: a CLI runs as the same user, so it can read
- * its parent's environment with `ps`.
+ * Variables the harness holds without needing them. A clean child environment
+ * does not hide these: a CLI runs as the same user, so it can read its parent's
+ * environment with `ps`. An allow-list, because a secret can have any name.
  */
-export function unneededSecrets(
+export function unneededVariables(
 	source: NodeJS.ProcessEnv,
 	needed: string[],
 ): string[] {
+	const allowed = new Set([...HARMLESS, ...needed]);
 	return Object.keys(source)
-		.filter((name) => SECRET_NAME.test(name) && !needed.includes(name))
+		.filter((name) => !allowed.has(name) && !PACKAGE_MANAGER.test(name))
 		.sort();
 }
 

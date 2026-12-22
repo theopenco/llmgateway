@@ -10,7 +10,7 @@ The CLIs run without a sandbox and with approvals off. They get only the gateway
 key and their own settings (`cli-env.ts`), but they run as your user, so they can
 still read your files by absolute path and the environment of your other
 processes. Use a container or a separate user when that matters. The matrix
-refuses to start while its own environment holds secrets it does not need, hence
+refuses to start while its own environment holds variables it does not need, hence
 `env -i` below.
 
 | CLI id               | Wire format                                                |
@@ -42,7 +42,8 @@ env -i PATH="$PATH" HOME="$HOME" LLM_GATEWAY_API_KEY=test-token \
 This spends money when the local gateway has a real provider key. Any other
 address, production included, also needs `--allow-remote`: ask before a paid run
 and use a key made for the test. The CLIs' homes and repos are deleted at the
-end (`--keep-work` keeps them); the transcripts in `--out` stay.
+end, also after Ctrl-C or a closed terminal (`--keep-work` keeps them); only
+`kill -9` leaves them behind. The transcripts in `--out` stay.
 
 Against a local gateway add `--accounting` (and `DATABASE_URL` to the `env -i`
 line) to compare the tokens each CLI reports with the gateway's log rows. Rows are matched on
