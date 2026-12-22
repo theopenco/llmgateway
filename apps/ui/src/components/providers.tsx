@@ -10,6 +10,7 @@ import { ChatSupportLauncher } from "@/components/chat-support-launcher";
 import { ReferralHandler } from "@/components/referral-handler";
 import { SignupMethodTracker } from "@/components/signup-method-tracker";
 import { classifyChannel } from "@/lib/attribution";
+import { useAuthClient } from "@/lib/auth-client";
 import { Toaster } from "@/lib/components/toaster";
 import { toast } from "@/lib/components/use-toast";
 import { AppConfigProvider } from "@/lib/config";
@@ -17,7 +18,11 @@ import { disablePostHog, initPostHog } from "@/lib/posthog";
 import { SystemBannerProvider } from "@/lib/system-banner-context";
 
 import { TimeZoneProvider } from "@llmgateway/shared";
-import { ProviderMarksProvider } from "@llmgateway/shared/components";
+import {
+	EmailVerificationDialog,
+	ProviderMarksProvider,
+} from "@llmgateway/shared/components";
+import { EMAIL_NOT_VERIFIED_CODE } from "@llmgateway/shared/unverified-accounts";
 
 import type { AppConfig } from "@/lib/config-server";
 import type { SystemBanner, TimeZonePreference } from "@llmgateway/shared";
@@ -52,6 +57,10 @@ function extractErrorMessage(error: unknown): string {
 	return "An unknown error occurred.";
 }
 
+function VerifyEmailDialog() {
+	return <EmailVerificationDialog authClient={useAuthClient()} />;
+}
+
 export function Providers({
 	children,
 	config,
@@ -71,6 +80,10 @@ export function Providers({
 					},
 					mutations: {
 						onError: (error) => {
+							// EmailVerificationDialog opens for this one instead.
+							if ("code" in error && error.code === EMAIL_NOT_VERIFIED_CODE) {
+								return;
+							}
 							const errorMessage = extractErrorMessage(error);
 							toast({ title: errorMessage, variant: "destructive" });
 						},
@@ -147,6 +160,7 @@ export function Providers({
 							)}
 							<ChatSupportLauncher />
 						</QueryClientProvider>
+						<VerifyEmailDialog />
 						<Toaster />
 						<SonnerToaster richColors position="bottom-right" />
 						<Suspense>

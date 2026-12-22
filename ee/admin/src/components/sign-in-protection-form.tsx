@@ -24,13 +24,15 @@ type Field =
 	| "brake"
 	| "verification"
 	| "newDeviceAlerts"
-	| "reservedDomains";
+	| "reservedDomains"
+	| "unverifiedActions"
+	| "unverifiedKeys";
 const booleanFields: Field[] = ["newDeviceAlerts", "reservedDomains"];
 
 const fields: {
 	key: Field;
 	label: string;
-	env: string;
+	env?: string;
 	options: Record<string, string>;
 }[] = [
 	{
@@ -61,6 +63,24 @@ const fields: {
 			off: "Off (default)",
 			new: "New accounts — created from now on",
 			all: "All unverified accounts — asked at next password sign-in",
+		},
+	},
+	{
+		key: "unverifiedActions",
+		label: "Unverified accounts: dashboard and Lounge actions",
+		options: {
+			off: "Off (default)",
+			new: "New accounts — read-only until verified, if created from now on",
+			all: "All unverified accounts — read-only until verified, signed-in ones too",
+		},
+	},
+	{
+		key: "unverifiedKeys",
+		label: "Unverified accounts: requests on their existing API keys",
+		options: {
+			off: "Keep working (default)",
+			monitor: "Monitor — log what would be refused",
+			enforce: "Refuse until the account is verified",
 		},
 	},
 	{
@@ -104,10 +124,11 @@ export function SignInProtectionForm({ settings }: SignInProtectionFormProps) {
 
 	const handleChange = (key: Field, value: string) => {
 		setSaved(false);
-		const body: Partial<Omit<Modes, "verificationSince">> =
-			booleanFields.includes(key)
-				? { [key]: value === "true" }
-				: { [key]: value };
+		const body: Partial<
+			Omit<Modes, "verificationSince" | "unverifiedActionsSince">
+		> = booleanFields.includes(key)
+			? { [key]: value === "true" }
+			: { [key]: value };
 		mutation.mutate({ body });
 	};
 
@@ -115,7 +136,9 @@ export function SignInProtectionForm({ settings }: SignInProtectionFormProps) {
 		<div className="flex flex-col gap-4">
 			{fields.map(({ key, label, env, options }) => {
 				const override = settings.envOverrides[key];
-				const inactive = key === "verification" && !settings.hosted;
+				const inactive =
+					(key === "verification" && !settings.hosted) ||
+					(key.startsWith("unverified") && !settings.canVerifyEmails);
 				return (
 					<div key={key} className="flex flex-col gap-2">
 						<Label htmlFor={`sign-in-${key}`}>{label}</Label>

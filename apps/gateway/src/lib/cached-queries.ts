@@ -83,6 +83,12 @@ import {
 	toEuContentFilterSettings,
 } from "@llmgateway/shared";
 import { isProjectScopedRole } from "@llmgateway/shared/organization-roles";
+import {
+	parseSettingObject,
+	parseUnverifiedAccountSettings,
+	SIGN_IN_PROTECTION_SETTING_ID,
+	type UnverifiedAccountSettings,
+} from "@llmgateway/shared/unverified-accounts";
 
 import {
 	getApiKeyFingerprint,
@@ -535,6 +541,76 @@ export async function getContentFilterSettings(): Promise<ContentFilterSettings>
 	);
 	// Normalized on every read, whatever the cache holds.
 	return eu ? toEuContentFilterSettings(settings) : settings;
+}
+
+const UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS = 60;
+
+/**
+ * What the admin lets unverified accounts do. Pinned to a fixed TTL like the
+ * content filter settings above.
+ */
+export async function getUnverifiedAccountSettings(): Promise<UnverifiedAccountSettings> {
+	return await swrWrap(
+		`systemSetting:${SIGN_IN_PROTECTION_SETTING_ID}:unverified`,
+		[systemSettingTableName],
+		async () => {
+			const rows = await db
+				.select({ value: systemSettingTable.value })
+				.from(systemSettingTable)
+				.where(eq(systemSettingTable.id, SIGN_IN_PROTECTION_SETTING_ID))
+				.limit(1)
+				.$withCache({
+					tag: `system-setting:${SIGN_IN_PROTECTION_SETTING_ID}`,
+					autoInvalidate: false,
+					config: { ex: UNVERIFIED_ACCOUNT_SETTINGS_TTL_SECONDS },
+				});
+			return parseUnverifiedAccountSettings(parseSettingObject(rows[0]?.value));
+		},
+	);
+}
+
+/** Who created an API key, as far as email verification goes (cacheable). */
+export async function findKeyCreatorVerification(
+	userId: string,
+): Promise<Pick<User, "emailVerified" | "createdAt"> | undefined> {
+	const columns = {
+		emailVerified: userTable.emailVerified,
+		createdAt: userTable.createdAt,
+	};
+	const cached = await swrWrap(
+		`userVerification:${userId}`,
+		[userTableName],
+		async () => {
+			const rows = await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1);
+			return rows[0];
+		},
+	);
+	if (!cached || cached.emailVerified) {
+		return cached;
+	}
+	// The API verifies emails through the uncached client: read again with a
+	// short TTL, so a key works right after its owner opens the link.
+	return await swrWrap(
+		`userVerification:fresh:${userId}`,
+		[userTableName],
+		async () => {
+			const rows = await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1)
+				.$withCache({
+					tag: `user-verification-fresh:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				});
+			return rows[0];
+		},
+	);
 }
 
 /**

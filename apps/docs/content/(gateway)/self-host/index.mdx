@@ -314,6 +314,28 @@ stops counting, since one may be an intruder's; only sessions created after it v
 browser that completed the change or reset is known again. Users can sign out of every session
 in **Settings → Security**.
 
+### Unverified accounts
+
+Two measures in the same admin setting cover what sign-in verification does
+not: accounts that already have a session or an API key. Both are off by
+default, need `HOSTED=true`, and can only be switched on while
+`RESEND_API_KEY` is set, since nobody could verify without mail. Switch them
+off before removing it.
+
+- **Dashboard and Lounge actions**: until its email is verified, an account can
+  read but not create, change or buy anything, chat in the Lounge, or write
+  through its management keys. Covers accounts created after the switch, or
+  every unverified account.
+- **Requests on their existing API keys**: refuses model requests on keys an
+  unverified account created, or only logs them.
+
+A refused request gets a 403 with the code `email_not_verified`. An unverified
+account can still verify or change its email address, request a new link, change
+its password, revoke keys, remove a card, cancel a plan, sign out and delete the
+account. Verifying takes effect at once and also accepts any pending team
+invites. Google and GitHub sign-ups count as verified when the provider says the
+address is.
+
 ### Reserved sign-up domains
 
 Off by default; switch it on in the admin settings, or set

@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { assertKeyCreatorMayAct } from "@/lib/unverified-account-gate.js";
 import { getStripe } from "@/routes/payments.js";
 import { createRoute } from "@/utils/create-route.js";
 
@@ -32,6 +33,9 @@ platformConnect.use("*", platformSecretAuth);
 // so a sandbox key can't touch live Connect state or payouts.
 platformConnect.use("*", async (c, next) => {
 	const platformKey = c.get("platformKey");
+	if (platformKey) {
+		await assertKeyCreatorMayAct(c, platformKey.createdBy);
+	}
 	if (platformKey?.mode === "test") {
 		throw new HTTPException(403, {
 			message:

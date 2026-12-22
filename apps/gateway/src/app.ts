@@ -65,6 +65,7 @@ import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
 import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
+import { unverifiedAccountMiddleware } from "./middleware/unverified-account.js";
 import { models } from "./models/route.js";
 import { moderationsRoute } from "./moderations/route.js";
 import { ocrRoute } from "./ocr/route.js";
@@ -163,6 +164,7 @@ app.use("*", keyStatusRateLimitMiddleware);
 // scale with the organization's lifetime spend tier. Only configured `/v1/*`
 // paths are throttled; everything else passes through.
 app.use("*", orgRateLimitMiddleware);
+app.use("*", unverifiedAccountMiddleware);
 
 // Decode gzip/deflate/br/zstd request bodies before any route reads them.
 app.use("*", requestDecompressionMiddleware);

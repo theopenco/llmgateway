@@ -55,6 +55,7 @@ import {
 	assertCanManageCompliancePolicy,
 	assertApiKeyComplianceWritesEnabled,
 } from "@/lib/provider-compliance-policy.js";
+import { assertKeyCreatorMayAct } from "@/lib/unverified-account-gate.js";
 import {
 	getUsageReport,
 	USAGE_DIMENSIONS,
@@ -202,6 +203,8 @@ v1Master.use("*", async (c, next) => {
 				"Master key issuer is no longer an owner or admin of this organization",
 		});
 	}
+
+	await assertKeyCreatorMayAct(c, row.createdBy);
 
 	c.set("masterKey", {
 		id: row.id,

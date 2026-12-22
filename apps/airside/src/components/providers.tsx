@@ -7,7 +7,10 @@ import posthog from "posthog-js";
 import { useEffect, useState } from "react";
 
 import { Toaster } from "@/components/ui/sonner";
+import { useAuthClient } from "@/lib/auth-client";
 import { AppConfigProvider } from "@/lib/config";
+
+import { EmailVerificationDialog } from "@llmgateway/shared/components";
 
 import type { AppConfig } from "@/lib/config-server";
 import type { ReactNode } from "react";
@@ -17,6 +20,10 @@ const US_POSTHOG_HOST = "https://us.i.posthog.com";
 interface ProvidersProps {
 	children: ReactNode;
 	config: AppConfig;
+}
+
+function VerifyEmailDialog() {
+	return <EmailVerificationDialog authClient={useAuthClient()} />;
 }
 
 export function Providers({ children, config }: ProvidersProps) {
@@ -71,6 +78,7 @@ export function Providers({ children, config }: ProvidersProps) {
 						<ReactQueryDevtools buttonPosition="top-right" />
 					)}
 				</QueryClientProvider>
+				<VerifyEmailDialog />
 				<Toaster />
 			</ThemeProvider>
 		</AppConfigProvider>

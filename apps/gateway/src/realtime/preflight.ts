@@ -27,6 +27,7 @@ import { CodedHTTPException } from "@/lib/error-response.js";
 import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
+import { assertKeyCreatorVerified } from "@/lib/unverified-account.js";
 
 import {
 	createUpstreamClientRequestId,
@@ -225,6 +226,7 @@ async function runRealtimePreflightInner(
 			"Unauthorized: This LLMGateway API token is not active (it may be disabled or deleted).",
 		);
 	}
+	await assertKeyCreatorVerified(input.token, "/v1/realtime");
 
 	let sessionType: RealtimeSessionType = input.live ? "live" : "realtime";
 	let match = transcriptionIntent

@@ -22,6 +22,7 @@ import {
 	deleteResendContact,
 	updateResendContact,
 } from "@/lib/resend-contacts.js";
+import { assertMayAct } from "@/lib/unverified-account-gate.js";
 import { getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 import { notifyUserAccountDeleted } from "@/utils/discord.js";
@@ -415,6 +416,17 @@ user.openapi(updateUser, async (c) => {
 		throw new HTTPException(404, {
 			message: "User not found",
 		});
+	}
+
+	// Before verification only the email itself may change. Forms resend the
+	// other fields as they are, so unchanged values pass.
+	const changesProfile = Object.entries(updateData).some(
+		([field, value]) =>
+			(value || null) !==
+			(userRecord[field as keyof typeof updateData] || null),
+	);
+	if (changesProfile) {
+		await assertMayAct(userRecord);
 	}
 
 	// Block email changes for users without password authentication

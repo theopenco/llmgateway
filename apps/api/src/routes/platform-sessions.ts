@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
+import { platformKeyServingGate } from "@/lib/unverified-account-gate.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import { publishCreditChanges } from "@llmgateway/cache";
@@ -46,8 +47,8 @@ const MAX_TTL_SECONDS = 60 * 60;
 // `/v1/*` and leak onto sibling routers (e.g. the public `/v1/config` and the
 // `es_`-authenticated `/v1/wallet`, `/v1/sessions/refresh`), wrongly demanding a
 // secret key there.
-platformSessions.use("/sessions", platformSecretAuth);
-platformSessions.use("/wallets/*", platformSecretAuth);
+platformSessions.use("/sessions", platformSecretAuth, platformKeyServingGate);
+platformSessions.use("/wallets/*", platformSecretAuth, platformKeyServingGate);
 
 const customerInput = z.union([
 	z.string().min(1),

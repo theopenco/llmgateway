@@ -8,6 +8,7 @@ import {
 import {
 	APIError,
 	createAuthMiddleware,
+	getSessionFromCtx,
 	isAPIError,
 	sendVerificationEmailFn,
 } from "better-auth/api";
@@ -24,6 +25,7 @@ import {
 	isReservedDomain,
 	isReservedSignupEmail,
 } from "@/auth/signup-domain-guard.js";
+import { mustVerifyEmailToAct } from "@/lib/unverified-account-gate.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
@@ -52,6 +54,11 @@ import {
 	SIGN_IN_CHALLENGE_HEADER,
 	SIGN_IN_CHALLENGE_REQUIRED_CODE,
 } from "@llmgateway/shared/sign-in-challenge";
+import {
+	coversUnverifiedAccount,
+	EMAIL_NOT_VERIFIED_CODE,
+	EMAIL_NOT_VERIFIED_MESSAGE,
+} from "@llmgateway/shared/unverified-accounts";
 
 import type { BetterAuthPlugin } from "better-auth";
 import type { Redis } from "ioredis";
@@ -630,17 +637,11 @@ export function requiresEmailVerification(
 	>,
 	user: { emailVerified: boolean; createdAt: Date | string },
 ): boolean {
-	if (user.emailVerified || settings.verification === "off") {
-		return false;
-	}
-	if (settings.verification === "all") {
-		return true;
-	}
-	const since = settings.verificationSince
-		? Date.parse(settings.verificationSince)
-		: Number.NaN;
-	// `new` without a recorded start (set only by env) covers every account.
-	return Number.isNaN(since) || new Date(user.createdAt).getTime() >= since;
+	return coversUnverifiedAccount(
+		settings.verification,
+		settings.verificationSince,
+		user,
+	);
 }
 
 function jsonResponse(
@@ -818,6 +819,18 @@ function randomUserId(ctx: {
 	);
 }
 
+/**
+ * Auth endpoints that change the account rather than sign it in, verify it or
+ * lock an intruder out, so an unverified account is refused them like any
+ * other action (see unverified-account-gate).
+ */
+export const VERIFIED_ONLY_AUTH_PATHS: ReadonlySet<string> = new Set([
+	"/update-user",
+	"/passkey/generate-register-options",
+	"/passkey/verify-registration",
+	"/passkey/update-passkey",
+]);
+
 export interface SignInProtectionOptions {
 	redis: Redis;
 	isHosted: boolean;
@@ -917,6 +930,18 @@ export function signInProtection(
 		id: "llmgateway-sign-in-protection",
 		hooks: {
 			before: [
+				{
+					matcher: (ctx) => VERIFIED_ONLY_AUTH_PATHS.has(ctx.path ?? ""),
+					handler: createAuthMiddleware(async (ctx) => {
+						const session = await getSessionFromCtx(ctx);
+						if (session && (await mustVerifyEmailToAct(session.user))) {
+							throw APIError.from("FORBIDDEN", {
+								code: EMAIL_NOT_VERIFIED_CODE,
+								message: EMAIL_NOT_VERIFIED_MESSAGE,
+							});
+						}
+					}),
+				},
 				{
 					matcher: (ctx) => ctx.path === "/sign-in/email",
 					handler: createAuthMiddleware(async (ctx) => {
