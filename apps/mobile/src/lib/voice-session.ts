@@ -5,6 +5,7 @@ import {
 } from "@llmgateway/shared/realtime-pcm";
 
 import { CallAudioArchive, emptyCallUsage } from "./call-transcript";
+import { closedMessage } from "./transcription-session";
 
 import type { VoiceSelection } from "@/api/realtime";
 import type { CallEntry, CallUsage } from "@/lib/call-transcript";
@@ -222,10 +223,12 @@ export class VoiceSession {
 				this.fail(
 					"The voice connection failed. Start a new call to try again.",
 				);
-			socket.onclose = () => {
+			socket.onclose = (event) => {
 				if (this.state.status !== "ending") {
 					this.update({
-						error: this.state.error ?? "The voice connection closed.",
+						error:
+							this.state.error ??
+							closedMessage(event, "The voice connection closed."),
 					});
 				}
 				void this.end();

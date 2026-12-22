@@ -1,4 +1,5 @@
 import { useIsFocused } from "@react-navigation/native";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, userEvent } from "@testing-library/react-native";
 import { AppState } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -10,7 +11,6 @@ import { connectRealtime } from "@/lib/realtime-socket";
 
 import type { RealtimeSocket } from "@/lib/transcription-session";
 
-jest.mock("@react-navigation/native", () => ({ useIsFocused: jest.fn() }));
 jest.mock("@/lib/microphone", () => ({ createMicrophone: jest.fn() }));
 jest.mock("@/lib/realtime-socket", () => ({ connectRealtime: jest.fn() }));
 jest.mock("@/api/realtime", () => ({ mintTranscriptionSession: jest.fn() }));
@@ -120,11 +120,13 @@ async function setup() {
 				insets: { top: 60, bottom: 30, left: 0, right: 0 },
 			}}
 		>
-			<DictationSheet
-				projectId="project"
-				onInsert={onInsert}
-				onClose={onClose}
-			/>
+			<QueryClientProvider client={new QueryClient()}>
+				<DictationSheet
+					projectId="project"
+					onInsert={onInsert}
+					onClose={onClose}
+				/>
+			</QueryClientProvider>
 		</SafeAreaProvider>,
 	);
 	return { ...view, user: userEvent.setup() };
@@ -192,7 +194,7 @@ test("a microphone failure offers retry without reopening or losing the draft", 
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"The microphone could not start.",
 	);
-	await user.press(screen.getByRole("button", { name: "Try again" }));
+	await user.press(screen.getByRole("button", { name: "Start recording" }));
 	await connect();
 	expect(screen.getByText("Listening…")).toBeOnTheScreen();
 	expect(createMicrophone).toHaveBeenCalledTimes(2);
@@ -215,7 +217,7 @@ test("keeps a failed partial transcript for explicit recovery", async () => {
 		error: { message: "Transcription interrupted" },
 	});
 	expect(onInsert).not.toHaveBeenCalled();
-	await user.press(screen.getByRole("button", { name: "Use text" }));
+	await user.press(screen.getByRole("button", { name: "Add to message" }));
 	expect(onInsert).toHaveBeenCalledWith("A partial thought");
 });
 

@@ -29,6 +29,8 @@ const storedResult = {
 	storage: Keychain.STORAGE_TYPE.AES_GCM_NO_AUTH,
 };
 let saved: string | undefined;
+let plan: { chatPlan: string; regularCredits: string };
+let team: { role: string; credits?: string };
 let projects: { id: string; status: string }[];
 beforeEach(() => {
 	jest.restoreAllMocks();
@@ -36,6 +38,8 @@ beforeEach(() => {
 	queryClient.clear();
 	jest.spyOn(queryClient, "setQueryData");
 	saved = undefined;
+	plan = { chatPlan: "plus", regularCredits: "0" };
+	team = { role: "owner", credits: "0" };
 	projects = [
 		{ id: "project", status: "active" },
 		{ id: "second", status: "active" },
@@ -62,18 +66,21 @@ beforeEach(() => {
 		data:
 			path === "/playground/chat-org"
 				? { organizationId: "personal", projectId: "project" }
-				: path === "/orgs"
-					? {
-							organizations: [
-								{ id: "personal", kind: "chat", name: "Default" },
-								{
-									id: "organization",
-									kind: "default",
-									name: "Test Organization",
-								},
-							],
-						}
-					: { projects },
+				: path === "/chat-plans/status"
+					? plan
+					: path === "/orgs"
+						? {
+								organizations: [
+									{ id: "personal", kind: "chat", name: "Default" },
+									{
+										id: "organization",
+										kind: "default",
+										name: "Test Organization",
+										...team,
+									},
+								],
+							}
+						: { projects },
 	}));
 });
 afterEach(() => queryClient.clear());
@@ -112,6 +119,42 @@ test("new installations resolve the personal workspace and its active project", 
 		signal: undefined,
 	});
 });
+
+test.each([
+	["a funded organization they run", { role: "owner", credits: "5" }],
+	["a team whose balance is hidden", { role: "developer" }],
+])(
+	"without a personal allowance, new installations start in %s",
+	async (_name, membership) => {
+		plan = { chatPlan: "none", regularCredits: "0" };
+		team = membership;
+		expect(await restoreWorkspace()).toEqual({
+			organizationId: "organization",
+			projectId: "project",
+			name: "Test Organization",
+		});
+		expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+	},
+);
+
+test.each([
+	["there is a plan", { chatPlan: "starter", regularCredits: "0" }, "5"],
+	[
+		"there are personal credits",
+		{ chatPlan: "none", regularCredits: "1" },
+		"5",
+	],
+	["no organization can pay", { chatPlan: "none", regularCredits: "0" }, "0"],
+])(
+	"starts in the personal workspace when %s",
+	async (_name, status, credits) => {
+		plan = status;
+		team = { role: "owner", credits };
+		expect(await restoreWorkspace()).toMatchObject({
+			organizationId: "personal",
+		});
+	},
+);
 
 test("selection survives a fresh restore without consulting the personal default", async () => {
 	await selectWorkspace("organization");

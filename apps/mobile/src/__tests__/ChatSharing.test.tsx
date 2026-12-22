@@ -44,6 +44,8 @@ async function show(
 	await render(
 		<QueryClientProvider client={new QueryClient()}>
 			<ChatSharing
+				visible
+				onClose={jest.fn()}
 				chatId="chat"
 				organizationId="organization"
 				publicShareId={publicShareId}
@@ -51,9 +53,7 @@ async function show(
 			/>
 		</QueryClientProvider>,
 	);
-	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Share" }));
-	return user;
+	return userEvent.setup();
 }
 
 test("creates an unlisted public snapshot with explicit fork permission", async () => {
@@ -101,8 +101,7 @@ test("keeps organization snapshots out of public discovery", async () => {
 		"valueChange",
 		true,
 	);
-	await user.press(screen.getByRole("button", { name: "Audience: public" }));
-	await user.press(screen.getByRole("button", { name: "organization" }));
+	await user.press(screen.getByRole("radio", { name: "This workspace" }));
 	expect(
 		screen.queryByRole("switch", { name: "List in public discovery" }),
 	).not.toBeOnTheScreen();

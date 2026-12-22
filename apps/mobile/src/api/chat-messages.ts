@@ -50,28 +50,41 @@ export function readChat(data: ChatResponse) {
 	return { ...data, messages };
 }
 
+export function imageAttachments(
+	messageId: string,
+	urls: readonly string[],
+): Attachment[] {
+	return urls.map((url, index) => {
+		const mediaType = url.match(/^data:([^;]+);/)?.[1] ?? "image/png";
+		const extension =
+			mediaType === "image/jpeg"
+				? "jpg"
+				: mediaType === "image/webp"
+					? "webp"
+					: mediaType === "image/svg+xml"
+						? "svg"
+						: "png";
+		return {
+			id: `${messageId}-image-${index}`,
+			name: `Image ${index + 1}.${extension}`,
+			mediaType,
+			url,
+		};
+	});
+}
+
 export function readChatMessage(message: StoredMessage): ChatMessage {
 	const attachments: Attachment[] = [];
 	try {
 		if (message.images) {
-			for (const [index, image] of imagesSchema
-				.parse(JSON.parse(message.images))
-				.entries()) {
-				const mediaType =
-					image.image_url.url.match(/^data:([^;]+);/)?.[1] ?? "image/png";
-				const extension =
-					mediaType === "image/jpeg"
-						? "jpg"
-						: mediaType === "image/webp"
-							? "webp"
-							: "png";
-				attachments.push({
-					id: `${message.id}-image-${index}`,
-					name: `Image ${index + 1}.${extension}`,
-					mediaType,
-					url: image.image_url.url,
-				});
-			}
+			attachments.push(
+				...imageAttachments(
+					message.id,
+					imagesSchema
+						.parse(JSON.parse(message.images))
+						.map((image) => image.image_url.url),
+				),
+			);
 		}
 		for (const [kind, raw] of [
 			["audio", message.audios],

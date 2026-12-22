@@ -4,17 +4,23 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { AppState, Share, Text, View } from "react-native";
 
-import { client } from "@/api/client";
+import { api, client } from "@/api/client";
 import { escapeReplayFrames, escapeRunUrl } from "@/api/escape";
 import { EscapeBoard, EscapeHud } from "@/components/EscapeBoard";
+import { toast } from "@/components/Toast";
 import {
 	Button,
-	colors,
 	ErrorNotice,
+	IconButton,
 	Loading,
 	Screen,
+	Scrubber,
 	styles,
 } from "@/components/ui";
+import { outcomeLabel } from "@/lib/escape-outcome";
+import { modelName } from "@/lib/models";
+
+import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { GameState } from "@llmgateway/shared/sandbox-escape";
 
@@ -47,98 +53,78 @@ function Playback({ frames }: { frames: GameState[] }) {
 		setPlaying(false);
 		setCursor(Math.max(0, Math.min(last, next)));
 	};
+	const running = playing && cursor < last;
 	return (
 		<View style={{ gap: 14 }}>
 			<EscapeBoard state={frames[cursor]} />
+			<View style={{ gap: 4 }}>
+				<Scrubber
+					label="Replay position"
+					value={last ? cursor / last : 0}
+					valueText={`${cursor} of ${last}`}
+					live
+					onSeek={(share) => seek(Math.round(share * last))}
+					onStep={(direction) => seek(cursor + direction)}
+				/>
+				<View style={[styles.row, { justifyContent: "center", gap: 16 }]}>
+					<IconButton
+						name="retry"
+						variant="soft"
+						iconSize={18}
+						accessibilityLabel="Restart replay"
+						onPress={() => seek(0)}
+					/>
+					<IconButton
+						name="previous"
+						variant="soft"
+						iconSize={18}
+						accessibilityLabel="Previous turn"
+						disabled={cursor === 0}
+						onPress={() => seek(cursor - 1)}
+					/>
+					<IconButton
+						name={running ? "pause" : "play"}
+						variant="gold"
+						size={58}
+						iconSize={24}
+						accessibilityLabel={running ? "Pause replay" : "Play replay"}
+						onPress={() => {
+							if (cursor === last) {
+								setCursor(0);
+							}
+							setPlaying(!playing || cursor === last);
+						}}
+					/>
+					<IconButton
+						name="next"
+						variant="soft"
+						iconSize={18}
+						accessibilityLabel="Next turn"
+						disabled={cursor === last}
+						onPress={() => seek(cursor + 1)}
+					/>
+					<Text
+						style={[
+							styles.caption,
+							{ width: 44, fontVariant: ["tabular-nums"] },
+						]}
+					>
+						{cursor} / {last}
+					</Text>
+				</View>
+			</View>
 			<EscapeHud state={frames[cursor]} />
-			<Text style={styles.body}>
-				Replay position {cursor} / {last}
-			</Text>
-			<View
-				accessible
-				accessibilityRole="adjustable"
-				accessibilityLabel="Replay position"
-				accessibilityValue={{ min: 0, max: last, now: cursor }}
-				accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
-				onAccessibilityAction={(event) =>
-					seek(cursor + (event.nativeEvent.actionName === "increment" ? 1 : -1))
-				}
-			>
-				<ReplayScrubber position={cursor} last={last} onSeek={seek} />
-			</View>
-			<View style={[styles.row, { flexWrap: "wrap" }]}>
-				<Button
-					title={playing && cursor < last ? "Pause replay" : "Play replay"}
-					onPress={() => {
-						if (cursor === last) {
-							setCursor(0);
-						}
-						setPlaying(!playing || cursor === last);
-					}}
-				/>
-				<Button
-					title="Previous turn"
-					secondary
-					disabled={cursor === 0}
-					onPress={() => seek(cursor - 1)}
-				/>
-				<Button
-					title="Next turn"
-					secondary
-					disabled={cursor === last}
-					onPress={() => seek(cursor + 1)}
-				/>
-				<Button title="Restart replay" secondary onPress={() => seek(0)} />
-			</View>
-		</View>
-	);
-}
-function ReplayScrubber({
-	position,
-	last,
-	onSeek,
-}: {
-	position: number;
-	last: number;
-	onSeek: (value: number) => void;
-}) {
-	const [width, setWidth] = useState(0);
-	return (
-		<View
-			style={{ height: 44, justifyContent: "center" }}
-			onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
-			onStartShouldSetResponder={() => true}
-			onMoveShouldSetResponder={() => true}
-			onResponderGrant={(event) => {
-				if (width) {
-					onSeek(Math.round((event.nativeEvent.locationX / width) * last));
-				}
-			}}
-			onResponderMove={(event) => {
-				if (width) {
-					onSeek(Math.round((event.nativeEvent.locationX / width) * last));
-				}
-			}}
-		>
-			<View
-				pointerEvents="none"
-				style={{ height: 6, backgroundColor: colors.border, borderRadius: 3 }}
-			>
-				<View
-					style={{
-						height: 6,
-						width: `${last ? (position / last) * 100 : 0}%`,
-						borderRadius: 3,
-						backgroundColor: colors.accent,
-					}}
-				/>
-			</View>
 		</View>
 	);
 }
 
 export function EscapeReplay({ id }: { id: string }) {
-	const [copied, setCopied] = useState(false);
+	const models = api.useQuery(
+		"get",
+		"/internal/models",
+		{},
+		{ staleTime: 300_000 },
+	);
 	const replay = useQuery({
 		queryKey: ["escape-replay", id],
 		queryFn: async ({ signal }) => {
@@ -156,54 +142,51 @@ export function EscapeReplay({ id }: { id: string }) {
 		},
 	});
 	const share = useMutation({
-		mutationFn: () =>
-			Share.share({
-				url: escapeRunUrl(id),
-				title: "The Lounge · Sandbox Escape",
-			}),
+		mutationFn: () => Share.share({ url: escapeRunUrl(id) }),
 	});
+	const run = replay.data?.run;
 	return (
 		<Screen>
 			{replay.isPending && <Loading />}
-			<ErrorNotice error={replay.error ?? share.error} />
-			{replay.isError && (
-				<Button
-					title="Retry loading replay"
-					onPress={() => void replay.refetch()}
-				/>
-			)}
-			{replay.data && (
+			<ErrorNotice
+				error={replay.error ?? share.error}
+				onRetry={replay.isError ? () => void replay.refetch() : undefined}
+			/>
+			{replay.data && run && (
 				<>
-					<Text style={styles.heading}>
-						{replay.data.run.levelName} · {replay.data.run.outcome}
-					</Text>
-					<Text style={styles.body}>{replay.data.run.model}</Text>
-					<Text style={styles.muted}>
-						Score {replay.data.run.score} · {replay.data.run.steps} steps · $
-						{replay.data.run.cost.toFixed(4)}
-					</Text>
-					<Text style={styles.muted}>
-						{replay.data.run.promptTokens} input ·{" "}
-						{replay.data.run.completionTokens} output tokens
-					</Text>
+					<View style={{ gap: 4 }}>
+						<Text style={styles.eyebrow}>
+							{outcomeLabel(run.outcome)} · Score {run.score}
+						</Text>
+						<Text role="heading" style={styles.title}>
+							{run.levelName}
+						</Text>
+						<Text style={styles.muted}>
+							{modelName(models.data?.models, run.model)} · {run.steps} steps ·{" "}
+							{formatNumber(run.promptTokens + run.completionTokens)} tokens
+						</Text>
+					</View>
 					<Playback key={id} frames={replay.data.frames} />
-					<Text style={styles.muted}>
-						Replay uses saved moves and does not call a model. Anyone with the
-						link can watch this run.
-					</Text>
-					<Button
-						title="Share replay"
-						busy={share.isPending}
-						onPress={() => share.mutate()}
-					/>
-					<Button
-						title={copied ? "Replay link copied" : "Copy replay link"}
-						secondary
-						onPress={() => {
-							Clipboard.setString(escapeRunUrl(id));
-							setCopied(true);
-						}}
-					/>
+					<View style={{ gap: 10 }}>
+						<Button
+							title="Share replay"
+							icon="share"
+							busy={share.isPending}
+							onPress={() => share.mutate()}
+						/>
+						<Button
+							title="Copy replay link"
+							icon="link"
+							secondary
+							onPress={() => {
+								Clipboard.setString(escapeRunUrl(id));
+								toast("Link copied", "link");
+							}}
+						/>
+						<Text style={[styles.caption, { textAlign: "center" }]}>
+							Anyone with the link can watch this run.
+						</Text>
+					</View>
 				</>
 			)}
 		</Screen>

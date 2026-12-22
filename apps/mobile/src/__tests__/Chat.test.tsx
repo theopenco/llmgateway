@@ -38,11 +38,7 @@ jest.mock("@/api/project-memory", () => ({
 jest.mock("@/api/completion", () => ({ streamCompletion: jest.fn() }));
 jest.mock("@/api/chat-context", () => ({ chatContext: async () => "" }));
 jest.mock("@/lib/preferences", () => ({
-	defaultChatSettings: {
-		systemPrompt: "",
-		reasoningEffort: "auto",
-		webSearch: false,
-	},
+	...jest.requireActual("@/lib/preferences"),
 	usePreferences: () => ({
 		data: {
 			chat: {
@@ -53,13 +49,12 @@ jest.mock("@/lib/preferences", () => ({
 		},
 	}),
 }));
-jest.mock("@react-navigation/native", () => ({
-	NavigationContext: jest
-		.requireActual<{ createContext: (value: undefined) => unknown }>("react")
-		.createContext(undefined),
-}));
+jest.mock("@/auth/session", () => ({ auth: {} }));
 jest.mock("@/components/ChatSettings", () => ({ ChatSettings: () => null }));
-jest.mock("@/components/ModelPicker", () => ({ ModelPicker: () => null }));
+jest.mock("@/components/ModelPicker", () => ({
+	ModelPicker: () => null,
+	ModelSheet: () => null,
+}));
 jest.mock("@/components/DictationSheet", () => ({
 	DictationSheet: jest.fn(() => null),
 }));
@@ -72,6 +67,12 @@ const post = client.POST as jest.Mock<
 	Promise<unknown>,
 	[string, { body?: { tools?: string } }?]
 >;
+/** Answers the conversation query; every other query stays empty. */
+function saved(data: unknown) {
+	query.mockImplementation((_method, path) => ({
+		data: path === "/chats/{id}" ? data : undefined,
+	}));
+}
 const image = "data:image/png;base64,aW1hZ2U=";
 const savedImages = JSON.stringify([
 	{ type: "image_url", image_url: { url: image } },
@@ -99,9 +100,7 @@ beforeEach(() => {
 	jest
 		.mocked(client.GET)
 		.mockResolvedValue({ data: { connectors: [] }, response: new Response() });
-	query.mockReturnValue({
-		data: { chat: { title: "Fixture", model: "auto" }, messages },
-	});
+	saved({ chat: { title: "Fixture", model: "auto" }, messages });
 	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
 		onDelta({
 			content: "New response",
@@ -133,18 +132,16 @@ const proposal: ToolPart = {
 	approval: { id: "approval", signature: "fixture-signature" },
 };
 function withProposal() {
-	query.mockReturnValue({
-		data: {
-			chat: { title: "Fixture", model: "auto" },
-			messages: [
-				messages[0],
-				{
-					...messages[1],
-					tools: JSON.stringify([proposal]),
-					toolParts: [proposal],
-				},
-			],
-		},
+	saved({
+		chat: { title: "Fixture", model: "auto" },
+		messages: [
+			messages[0],
+			{
+				...messages[1],
+				tools: JSON.stringify([proposal]),
+				toolParts: [proposal],
+			},
+		],
 	});
 	return jest
 		.spyOn(loungeCompletion, "generateLoungeReply")
@@ -548,19 +545,14 @@ test("preserves attachments when editing and excludes later replies from regener
 });
 
 test("keeps temporary messages out of persisted history and supports copying and reasoning", async () => {
-	query.mockReturnValue({ data: undefined });
+	saved(undefined);
 	await showChat();
 	const user = userEvent.setup();
 	await user.press(
 		screen.getByRole("button", { name: "Conversation options" }),
 	);
-	await fireEvent(
-		screen.getByRole("switch", { name: "Temporary conversation" }),
-		"valueChange",
-		true,
-	);
 	await user.press(
-		screen.getByRole("button", { name: "Close conversation options" }),
+		screen.getByRole("menuitem", { name: "Temporary conversation" }),
 	);
 	await user.type(screen.getByLabelText("Message"), "Temporary question");
 	await user.press(screen.getByRole("button", { name: "Send message" }));
@@ -575,11 +567,9 @@ test("keeps temporary messages out of persisted history and supports copying and
 });
 
 test("learns project memory only after saving the completed assistant reply", async () => {
-	query.mockReturnValue({
-		data: {
-			chat: { title: "Fixture", model: "auto", projectId: "knowledge" },
-			messages,
-		},
+	saved({
+		chat: { title: "Fixture", model: "auto", projectId: "knowledge" },
+		messages,
 	});
 	await showChat("chat");
 	await userEvent
@@ -660,7 +650,7 @@ test("earlier replies are readable but only the latest answer goes into the next
 			{ ...messages[1], id: "new", content: "Second answer" },
 		],
 	} as unknown as Parameters<typeof readChat>[0]);
-	query.mockReturnValue({ data: history });
+	saved(history);
 	await showChat("chat");
 	const user = userEvent.setup();
 	expect(screen.queryByText("Original response")).not.toBeOnTheScreen();
@@ -722,13 +712,11 @@ test("a failed connector lookup sends plain text once and never stores the looku
 
 test("saved panes require an explicit resume without sending a prompt", async () => {
 	const mutate = jest.fn();
-	(api.useMutation as jest.Mock).mockReturnValueOnce({ mutate });
-	query.mockReturnValue({
-		data: {
-			chat: { id: "chat", model: "auto", comparisonEnabled: false },
-			messages,
-			savedComparisonChatIds: ["other"],
-		},
+	(api.useMutation as jest.Mock).mockReturnValue({ mutate });
+	saved({
+		chat: { id: "chat", model: "auto", comparisonEnabled: false },
+		messages,
+		savedComparisonChatIds: ["other"],
 	});
 	await showChat("chat");
 	expect(mutate).not.toHaveBeenCalled();

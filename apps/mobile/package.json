@@ -3,11 +3,17 @@
 	"version": "1.0.0",
 	"codegenConfig": {
 		"name": "LoungeNativeSpec",
-		"type": "modules",
+		"type": "all",
 		"jsSrcsDir": "src/native",
 		"ios": {
 			"modulesProvider": {
-				"NativeLoungeAuth": "LoungeAuth"
+				"NativeLoungeAuth": "LoungeAuth",
+				"NativeLoungeDevice": "LoungeDevice"
+			},
+			"componentProvider": {
+				"LoungeSymbol": "LoungeSymbolView",
+				"LoungeMenu": "LoungeMenuView",
+				"LoungeGlass": "LoungeGlassView"
 			}
 		}
 	},
@@ -25,6 +31,7 @@
 		"test:account-api": "node --env-file=../../.env --experimental-test-module-mocks --import tsx --import ./e2e/account-env.mts --import ./e2e/connector-env.mts ../api/dist/serve.js",
 		"test:gateway": "node --env-file=../../.env --import tsx --import ./e2e/gateway-env.mts ../gateway/dist/serve.js",
 		"pods": "pod install --project-directory=ios",
+		"marks": "tsx scripts/build-marks.tsx",
 		"test:video-worker": "node --env-file=../../.env --import tsx --import ./e2e/gateway-env.mts ./e2e/video-worker.mts",
 		"canvas:bundle": "pnpm --filter playground build:native-canvas"
 	},
@@ -45,6 +52,7 @@
 		"react-native-enriched-markdown": "1.0.2",
 		"react-native-file-access": "4.0.3",
 		"react-native-gesture-handler": "2.33.0",
+		"react-native-image-picker": "8.3.0",
 		"react-native-keychain": "10.0.0",
 		"react-native-nitro-modules": "0.37.1",
 		"react-native-reanimated": "4.6.0",

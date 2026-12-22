@@ -5,11 +5,12 @@ import {
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
+import { Settings } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { client } from "@/api/client";
 import { createVideo } from "@/api/videos";
-import { pickFile } from "@/lib/files";
+import { pickAttachments } from "@/lib/chat-files";
 import { VideoStudio } from "@/screens/VideoStudio";
 
 jest.mock("@/api/client", () => ({
@@ -69,7 +70,7 @@ jest.mock("@/api/client", () => ({
 }));
 jest.mock("@/api/videos", () => ({ createVideo: jest.fn() }));
 jest.mock("@/components/VideoResult", () => ({ VideoResult: () => null }));
-jest.mock("@/lib/files", () => ({ pickFile: jest.fn() }));
+jest.mock("@/lib/chat-files", () => ({ pickAttachments: jest.fn() }));
 jest.useFakeTimers();
 
 async function renderStudio() {
@@ -89,11 +90,17 @@ async function renderStudio() {
 			</QueryClientProvider>
 		</SafeAreaProvider>,
 	);
-	return userEvent.setup();
+	const user = userEvent.setup();
+	return {
+		user,
+		press: (name: string) => user.press(screen.getByRole("button", { name })),
+	};
 }
+type User = ReturnType<typeof userEvent.setup>;
 
 beforeEach(() => {
 	jest.clearAllMocks();
+	Settings.set({ "loungeModels.video": null });
 });
 
 test("retries saving a queued job without starting another billable generation", async () => {
@@ -107,25 +114,20 @@ test("retries saving a queued job without starting another billable generation",
 		.mocked(client.POST)
 		.mockRejectedValueOnce(new Error("History unavailable"))
 		.mockResolvedValueOnce({ data: undefined, response: new Response() });
-	const user = await renderStudio();
-	await user.press(
-		screen.getByRole("button", { name: "Video model 1: Choose" }),
-	);
+	const { user, press } = await renderStudio();
+	await press("Video model: Kling 4.5 Preview");
 	expect(screen.queryByRole("button", { name: "Auto route" })).toBeNull();
-	await user.press(screen.getByRole("button", { name: "Choose Video model" }));
-	await user.type(screen.getByLabelText("Video prompt"), "A tree");
-	await user.press(screen.getByRole("button", { name: "Generate video" }));
+	await press("Choose Video model");
+	await user.type(screen.getByLabelText("Describe your video"), "A tree");
+	await press("Create video");
 	expect(await screen.findByRole("alert")).toHaveTextContent(
 		"History unavailable",
 	);
-	expect(screen.getByRole("button", { name: "Generate video" })).toBeDisabled();
-	await user.press(
-		screen.getByRole("button", { name: "Retry saving video jobs" }),
-	);
+	await user.type(screen.getByLabelText("Describe your video"), "A lake");
+	expect(screen.getByRole("button", { name: "Create video" })).toBeDisabled();
+	await press("Retry saving to history");
 	await waitFor(() =>
-		expect(
-			screen.getByRole("button", { name: "Generate video" }),
-		).toBeEnabled(),
+		expect(screen.getByRole("button", { name: "Create video" })).toBeEnabled(),
 	);
 	expect(createVideo).toHaveBeenCalledTimes(1);
 	expect(client.POST).toHaveBeenLastCalledWith("/playground/video-history", {
@@ -135,45 +137,48 @@ test("retries saving a queued job without starting another billable generation",
 	});
 });
 
-async function chooseKlingFrames() {
-	const user = await renderStudio();
-	const press = (name: string) =>
-		user.press(screen.getByRole("button", { name }));
-	await press("Video model 1: Choose");
-	await press("Choose Kling 4.5 Preview");
-	await press("Video inputs: none");
-	await press("frames");
-	jest.mocked(pickFile).mockResolvedValue({
-		name: "frame.jpg",
-		mimeType: "image/jpeg",
-		base64: "YWJj",
-	});
-	return { user, press };
+async function addFrame(user: User, frame: "First frame" | "Last frame") {
+	jest.mocked(pickAttachments).mockResolvedValue([
+		{
+			id: "frame",
+			name: "frame.jpg",
+			mediaType: "image/jpeg",
+			url: "data:image/jpeg;base64,YWJj",
+		},
+	]);
+	await user.press(
+		screen.getByRole("button", { name: "Add a frame or reference" }),
+	);
+	await user.press(
+		screen.getByRole("menuitem", { name: frame + ": Choose file" }),
+	);
 }
 
-test.each(["start", "end"] as const)(
-	"Kling submits the %s frame without a prompt and saves a history label",
-	async (target) => {
+test.each([
+	["First frame", "image"],
+	["Last frame", "last_frame"],
+] as const)(
+	"Kling submits the %s without a prompt and saves a history label",
+	async (frame, field) => {
 		jest.mocked(createVideo).mockResolvedValue({
 			modelId: "kling-v4-5-preview",
 			modelName: "Kling 4.5 Preview",
 			jobId: "job",
 			videoUrl: null,
 		});
-		const { press } = await chooseKlingFrames();
-		const generate = screen.getByRole("button", { name: "Generate video" });
-		expect(generate).toBeDisabled();
-		await press("Choose " + target + " frame");
-		await waitFor(() => expect(generate).toBeEnabled());
-		await press("Generate video");
+		const { user, press } = await renderStudio();
+		const create = () => screen.getByRole("button", { name: "Create video" });
+		expect(create()).toBeDisabled();
+		await addFrame(user, frame);
+		await waitFor(() => expect(create()).toBeEnabled());
+		await press("Create video");
 		await waitFor(() => expect(createVideo).toHaveBeenCalledTimes(1));
 		expect(createVideo).toHaveBeenCalledWith("project", {
 			model: "kling-v4-5-preview",
 			size: "1920x1080",
 			seconds: 5,
 			audio: true,
-			[target === "start" ? "image" : "last_frame"]:
-				"data:image/jpeg;base64,YWJj",
+			[field]: "data:image/jpeg;base64,YWJj",
 		});
 		await waitFor(() =>
 			expect(client.POST).toHaveBeenCalledWith("/playground/video-history", {
@@ -183,17 +188,17 @@ test.each(["start", "end"] as const)(
 	},
 );
 
-test("requires a prompt and start frame when comparing Kling with an older model", async () => {
-	const { user, press } = await chooseKlingFrames();
-	await press("Choose end frame");
-	await press("Compare another video model");
-	await press("Video model 2: Choose");
+test("requires a prompt and first frame when comparing Kling with an older model", async () => {
+	const { user, press } = await renderStudio();
+	await addFrame(user, "Last frame");
+	await press("Compare another model");
+	await press("Video model 2: Kling 4.5 Preview");
 	await press("Choose Kling 3.0");
-	expect(screen.getByRole("button", { name: "Generate video" })).toBeDisabled();
-	await user.type(screen.getByLabelText("Video prompt"), "Slow pan");
-	await press("Generate video");
+	expect(screen.getByRole("button", { name: "Create video" })).toBeDisabled();
+	await user.type(screen.getByLabelText("Describe your video"), "Slow pan");
+	await press("Create video");
 	expect(await screen.findByRole("alert")).toHaveTextContent(
-		"Choose a starting frame.",
+		"A last frame needs a first frame.",
 	);
 	expect(createVideo).not.toHaveBeenCalled();
 });
@@ -205,17 +210,13 @@ test("compares audio-only Kling with silent Luma at 1080p for five seconds", asy
 		jobId: "job",
 		videoUrl: null,
 	}));
-	const user = await renderStudio();
-	const press = (name: string) =>
-		user.press(screen.getByRole("button", { name }));
-	await press("Video model 1: Choose");
-	await press("Choose Kling 4.5 Preview");
-	await press("Compare another video model");
-	await press("Video model 2: Choose");
+	const { user, press } = await renderStudio();
+	await press("Compare another model");
+	await press("Video model 2: Kling 4.5 Preview");
 	await press("Choose Luma Ray 3.2");
-	expect(screen.getByText("Audio varies by model")).toBeTruthy();
-	await user.type(screen.getByLabelText("Video prompt"), "Slow pan");
-	await press("Generate video");
+	expect(screen.getByText("Sound varies")).toBeOnTheScreen();
+	await user.type(screen.getByLabelText("Describe your video"), "Slow pan");
+	await press("Create video");
 	await waitFor(() => expect(createVideo).toHaveBeenCalledTimes(2));
 	for (const [model, audio] of [
 		["kling-v4-5-preview", true],
@@ -231,19 +232,13 @@ test("compares audio-only Kling with silent Luma at 1080p for five seconds", asy
 	}
 });
 
-test("lets the user edit an anime starter without creating a paid job", async () => {
-	const user = await renderStudio();
-	const press = (name: string) =>
-		user.press(screen.getByRole("button", { name }));
-	await press("Video model 1: Choose");
-	await press("Choose Kling 4.5 Preview");
-	await press("Anime shot: Custom");
-	await press("Rooftop signal");
-	expect(screen.getByLabelText("Video prompt").props.value).toContain(
-		"5s: Push in slowly",
-	);
-	await user.clear(screen.getByLabelText("Video prompt"));
-	await user.type(screen.getByLabelText("Video prompt"), "Red scarf");
-	expect(screen.getByLabelText("Video prompt").props.value).toBe("Red scarf");
+test("lets the user edit a shot's script without creating a paid job", async () => {
+	const { user, press } = await renderStudio();
+	await press("Use the script of Rooftop signal");
+	const prompt = () => screen.getByLabelText("Describe your video");
+	expect(prompt().props.value).toContain("5s: Push in slowly");
+	await user.clear(prompt());
+	await user.type(prompt(), "Red scarf");
+	expect(prompt().props.value).toBe("Red scarf");
 	expect(createVideo).not.toHaveBeenCalled();
 });

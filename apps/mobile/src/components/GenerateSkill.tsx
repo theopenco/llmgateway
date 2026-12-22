@@ -1,33 +1,33 @@
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Text } from "react-native";
 
 import { client } from "@/api/client";
 import { ensureGatewayKey } from "@/api/gateway-key";
-import { Button, ErrorNotice, Field, styles } from "@/components/ui";
+import { Thinking } from "@/components/Thinking";
+import { Button, ErrorNotice, Field, Sheet, styles } from "@/components/ui";
 
-interface SkillDraft {
-	name: string;
-	description: string;
-	instructions: string;
-}
+import type { SkillDraft } from "@/lib/skill-file";
 
+/** Turns a description into a skill draft to review. */
 export function GenerateSkill({
+	visible,
 	projectId,
 	onGenerated,
 	onCancel,
 }: {
+	visible: boolean;
 	projectId: string;
 	onGenerated: (skill: SkillDraft) => void;
 	onCancel: () => void;
 }) {
 	const [prompt, setPrompt] = useState("");
-	const request = useRef<AbortController | null>(null);
-	useEffect(() => () => request.current?.abort(), []);
+	const requestRef = useRef<AbortController | null>(null);
+	useEffect(() => () => requestRef.current?.abort(), []);
 	const generate = useMutation({
 		mutationFn: async () => {
 			const controller = new AbortController();
-			request.current = controller;
+			requestRef.current = controller;
 			const timeout = setTimeout(() => controller.abort(), 125_000);
 			try {
 				const token = await ensureGatewayKey(projectId);
@@ -42,6 +42,7 @@ export function GenerateSkill({
 					);
 				}
 				if (!controller.signal.aborted) {
+					setPrompt("");
 					onGenerated(data.skill);
 				}
 			} finally {
@@ -50,35 +51,42 @@ export function GenerateSkill({
 		},
 	});
 	return (
-		<View style={styles.card}>
-			<Text style={styles.heading}>Generate a skill</Text>
+		<Sheet
+			visible={visible}
+			title="Describe a skill"
+			closeLabel="Cancel generation"
+			onClose={() => {
+				requestRef.current?.abort();
+				generate.reset();
+				onCancel();
+			}}
+			footer={
+				<Button
+					title="Write a draft"
+					icon="sparkles"
+					gold
+					busy={generate.isPending}
+					disabled={!prompt.trim()}
+					onPress={() => generate.mutate()}
+				/>
+			}
+		>
 			<Text style={styles.muted}>
-				Describe how you want the assistant to work. Review and edit the draft
-				before saving it.
+				Say how you want the assistant to work. You can review and edit the
+				draft before saving it.
 			</Text>
-			<ErrorNotice error={generate.error} />
 			<Field
 				label="What should this skill do?"
+				placeholder="Review my emails for tone and keep them under five sentences"
 				value={prompt}
 				onChangeText={setPrompt}
 				multiline
+				autoFocus
 				editable={!generate.isPending}
-				style={{ minHeight: 140 }}
+				style={{ minHeight: 150 }}
 			/>
-			<Button
-				title="Generate draft"
-				busy={generate.isPending}
-				disabled={!prompt.trim()}
-				onPress={() => generate.mutate()}
-			/>
-			<Button
-				title="Cancel generation"
-				secondary
-				onPress={() => {
-					request.current?.abort();
-					onCancel();
-				}}
-			/>
-		</View>
+			{generate.isPending && <Thinking label="Writing the draft" />}
+			<ErrorNotice error={generate.error} />
+		</Sheet>
 	);
 }

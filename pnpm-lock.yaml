@@ -1011,6 +1011,9 @@ importers:
       react-native-gesture-handler:
         specifier: 2.33.0
         version: 2.33.0(react-native@0.87.1(@babel/core@7.29.7)(@react-native-community/cli@20.2.0(typescript@5.9.2))(@react-native/metro-config@0.87.1(@babel/core@7.29.7))(@types/react@19.3.4)(react@19.3.1))(react@19.3.1)
+      react-native-image-picker:
+        specifier: 8.3.0
+        version: 8.3.0(react-native@0.87.1(@babel/core@7.29.7)(@react-native-community/cli@20.2.0(typescript@5.9.2))(@react-native/metro-config@0.87.1(@babel/core@7.29.7))(@types/react@19.3.4)(react@19.3.1))(react@19.3.1)
       react-native-keychain:
         specifier: 10.0.0
         version: 10.0.0
@@ -13348,6 +13351,12 @@ packages:
 
   react-native-gesture-handler@2.33.0:
     resolution: {integrity: sha512-aFMjweXGrsDKwxjAiH7Kl+nc7qAudl0MF6Bqlxf9QQEUNDWBpsQ5WXA7sF6eLFaeRQGEq4ERKr6iuD+GfmunFA==}
+    peerDependencies:
+      react: '*'
+      react-native: '*'
+
+  react-native-image-picker@8.3.0:
+    resolution: {integrity: sha512-f45QERBBWAFS8BEIKeQ9bcuBQFr3myWaNlkTnG4bY8BtsYJa/ChM0jzN6V9xBKzNPjMo9uFyUuNKjQWddNKZ9w==}
     peerDependencies:
       react: '*'
       react-native: '*'
@@ -28254,6 +28263,11 @@ snapshots:
       '@types/react-test-renderer': 19.3.0
       hoist-non-react-statics: 3.3.2
       invariant: 2.2.4
+      react: 19.3.1
+      react-native: 0.87.1(@babel/core@7.29.7)(@react-native-community/cli@20.2.0(typescript@5.9.2))(@react-native/metro-config@0.87.1(@babel/core@7.29.7))(@types/react@19.3.4)(react@19.3.1)
+
+  react-native-image-picker@8.3.0(react-native@0.87.1(@babel/core@7.29.7)(@react-native-community/cli@20.2.0(typescript@5.9.2))(@react-native/metro-config@0.87.1(@babel/core@7.29.7))(@types/react@19.3.4)(react@19.3.1))(react@19.3.1):
+    dependencies:
       react: 19.3.1
       react-native: 0.87.1(@babel/core@7.29.7)(@react-native-community/cli@20.2.0(typescript@5.9.2))(@react-native/metro-config@0.87.1(@babel/core@7.29.7))(@types/react@19.3.4)(react@19.3.1)
 

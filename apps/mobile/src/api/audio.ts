@@ -1,10 +1,15 @@
 import { gatewayClient } from "@/api/gateway";
 import { blobBase64 } from "@/lib/blob";
+import { selectedMappings } from "@/lib/models";
 
 import { getModelAudioConfig } from "@llmgateway/shared/audio-generation-config";
 
 import type { paths } from "@/lib/api/v1";
-import type { AudioFormat } from "@llmgateway/shared/audio-generation-config";
+import type { CatalogModel } from "@/lib/models";
+import type {
+	AudioFormat,
+	AudioModelConfig,
+} from "@llmgateway/shared/audio-generation-config";
 
 export type AudioHistoryItem =
 	paths["/playground/audio-history"]["get"]["responses"][200]["content"]["application/json"]["items"][number];
@@ -18,8 +23,26 @@ export interface AudioSettings {
 	speed: number;
 	instructions: string;
 }
-export function defaultAudioSettings(model: string): AudioSettings {
+
+/** What a model can say and how; voices in the catalogue win. */
+export function audioConfig(
+	catalogue: readonly CatalogModel[],
+	model: string,
+): AudioModelConfig {
 	const config = getModelAudioConfig(model);
+	const voices = selectedMappings(catalogue, model)[0]?.supportedVoices;
+	return voices?.length
+		? {
+				...config,
+				voices,
+				defaultVoice: voices.includes(config.defaultVoice)
+					? config.defaultVoice
+					: voices[0],
+			}
+		: config;
+}
+
+export function defaultAudioSettings(config: AudioModelConfig): AudioSettings {
 	return {
 		voice: config.defaultVoice,
 		format: config.defaultFormat,
@@ -27,14 +50,15 @@ export function defaultAudioSettings(model: string): AudioSettings {
 		instructions: "",
 	};
 }
+
 export async function generateSpeech(
 	projectId: string,
 	model: string,
 	input: string,
 	settings: AudioSettings,
+	config = getModelAudioConfig(model),
 ): Promise<AudioResult> {
 	try {
-		const config = getModelAudioConfig(model);
 		const format = config.availableFormats.includes(settings.format)
 			? settings.format
 			: config.defaultFormat;
@@ -65,6 +89,7 @@ export async function generateSpeech(
 		return {
 			modelId: model,
 			modelName: model,
+			...(voice && { voice }),
 			audio: {
 				base64: await blobBase64(data),
 				mediaType:

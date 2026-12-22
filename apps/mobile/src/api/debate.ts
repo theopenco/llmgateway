@@ -1,9 +1,13 @@
 import { streamCompletion } from "@/api/completion";
 import { mergeSources } from "@/api/sources";
 
+import { councilInstruction } from "@llmgateway/shared/council";
+
+import type { Message } from "@/api/completion";
 import type { Source } from "@/api/sources";
 import type { ChatSettings } from "@/lib/preferences";
 
+/** Turns in one round; a finished round can be followed by another. */
 export const DEBATE_TURNS = 5;
 export interface DebateTurn {
 	createdAt: string;
@@ -41,12 +45,23 @@ export async function runDebate({
 	) {
 		throw new Error("Enter a topic and choose two to five different models.");
 	}
-	let previous = turns.at(-1)?.content ?? "";
-	for (
-		let index = turns.length;
-		index < DEBATE_TURNS && !signal.aborted;
-		index++
-	) {
+	const history: Message[] = [];
+	let previous = "";
+	const remember = (turn: DebateTurn) => {
+		if (turn.content) {
+			history.push(
+				{
+					role: "user",
+					content: councilInstruction(turn.model, topic, previous),
+				},
+				{ role: "assistant", content: turn.content },
+			);
+			previous = turn.content;
+		}
+	};
+	turns.forEach(remember);
+	const roundEnd = (Math.floor(turns.length / DEBATE_TURNS) + 1) * DEBATE_TURNS;
+	for (let index = turns.length; index < roundEnd && !signal.aborted; index++) {
 		let turn: DebateTurn = {
 			createdAt: new Date().toISOString(),
 			model: models[index % models.length],
@@ -63,20 +78,13 @@ export async function runDebate({
 				settings,
 				signal,
 				messages: [
-					{
-						role: "system",
-						content: [
-							settings.systemPrompt,
-							"Discuss the user's topic with another model. Give a concise argument. Take a clear stance on the first turn, then challenge the previous argument thoughtfully.",
-						]
-							.filter(Boolean)
-							.join("\n\n"),
-					},
+					...(settings.systemPrompt
+						? [{ role: "system" as const, content: settings.systemPrompt }]
+						: []),
+					...history,
 					{
 						role: "user",
-						content: previous
-							? `Topic: ${topic}\n\nPrevious argument:\n${previous}\n\nGive your counterargument.`
-							: topic,
+						content: councilInstruction(turn.model, topic, previous),
 					},
 				],
 				onDelta: (delta) => {
@@ -91,7 +99,7 @@ export async function runDebate({
 			});
 			turn = { ...turn, finished: true };
 			onTurn(index, turn);
-			previous = turn.content;
+			remember(turn);
 		} catch (error) {
 			if (signal.aborted) {
 				onTurn(index, { ...turn, finished: true, interrupted: true });

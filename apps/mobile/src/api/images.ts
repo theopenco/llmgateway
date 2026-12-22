@@ -18,10 +18,13 @@ export interface ImageSettings {
 	moderation: NonNullable<ImageRequest["moderation"]>;
 	aspectRatio: string;
 	format: "image" | "svg";
+	/** Slower and cheaper processing, where the model offers it. */
+	flex?: boolean;
 }
 export interface ImageResult {
 	modelId: string;
 	modelName: string;
+	imageSize?: string;
 	images: GeneratedImage[];
 	error?: string;
 }
@@ -36,12 +39,38 @@ export function defaultImageSettings(model = "auto"): ImageSettings {
 		format: "image",
 	};
 }
+
+/** Keeps the choices a model can honor and its own defaults for the rest. */
+export function fitImageSettings(
+	model: string,
+	shared: ImageSettings,
+): ImageSettings {
+	const config = getModelImageConfig(model);
+	const own = defaultImageSettings(model);
+	const offers = (options: readonly string[], value: string) =>
+		options.includes(value);
+	return {
+		...shared,
+		model,
+		size: offers(config.availableSizes, shared.size) ? shared.size : own.size,
+		quality: offers(config.availableQualities, shared.quality)
+			? shared.quality
+			: own.quality,
+		aspectRatio:
+			!config.supportedAspectRatios ||
+			offers(config.supportedAspectRatios, shared.aspectRatio)
+				? shared.aspectRatio
+				: own.aspectRatio,
+		format: config.supportsSvgOutput ? shared.format : "image",
+	};
+}
 export async function generateImages(
 	projectId: string,
 	prompt: string,
 	settings: ImageSettings,
 	inputs: GeneratedImage[],
 	count: number,
+	signal?: AbortSignal,
 ): Promise<ImageResult> {
 	const config = getModelImageConfig(settings.model);
 	if (inputs.length > config.maxInputImages) {
@@ -63,6 +92,7 @@ export async function generateImages(
 			}),
 		...(config.supportsQuality && { quality: settings.quality }),
 		...(config.supportsModeration && { moderation: settings.moderation }),
+		...(settings.flex && { service_tier: "flex" as const }),
 	};
 	const { data } = inputs.length
 		? await gateway.POST("/v1/images/edits", {
@@ -72,6 +102,7 @@ export async function generateImages(
 						image_url: `data:${image.mediaType};base64,${image.base64}`,
 					})),
 				},
+				signal,
 			})
 		: await gateway.POST("/v1/images/generations", {
 				body: {
@@ -79,6 +110,7 @@ export async function generateImages(
 					response_format: "b64_json",
 					...(svg && { output_format: "svg" as const }),
 				},
+				signal,
 			});
 	if (!data?.data?.length || data.data.some((image) => !image.b64_json)) {
 		throw new Error("The model returned no images. Please try again.");

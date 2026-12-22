@@ -1,10 +1,18 @@
 # The Lounge for iOS
 
-Bare React Native app for Lounge by LLM Gateway. Payments remain on the web.
+Bare React Native app for Lounge by LLM Gateway. Payments remain on the web, and
+the app neither sells nor links to them (App Store rule 3.1.1).
 
-The app opens to chat, with conversations and tools in the sidebar. The composer
-supports attachments, editable dictation, and voice calls. Light and dark themes
-use the same neutral palette.
+The app opens to chat, with conversations and studios in the sidebar. The look
+follows the web Lounge: Fraunces headings, warm neutrals and gold, in light and
+dark. Menus, symbols, glass and haptics are native views in `ios/Lounge`, wrapped
+by `src/components/ui`. `pnpm --filter mobile marks` redraws the model marks from
+the shared web icons.
+
+Before anything reaches a model, `AIConsentGate` names what is shared and with
+whom, and asks. People can report any reply, picture, video, recording, shared
+conversation or public profile, hide it, and block profiles; reports go to the
+public abuse endpoint.
 
 From the repository root:
 
@@ -105,6 +113,26 @@ controls.
 Audio playback uses Audio API with FFmpeg for the studio's encoded formats.
 Its controls import Reanimated and Gesture Handler. The Audio API patch updates
 two C++ calls to Worklets 0.12's `runSync` API.
+
+## Redesign validation (1.1 build 9)
+
+Checked by hand on the iOS 26 simulator, iPhone 17 Pro, iPhone 16e and iPad Pro
+11-inch, in light and dark:
+
+- Jest: 71 suites, 420 tests. Production bundle and signed device archive.
+- Account: sign-up, sign-in, consent, sign-out, and permanent deletion.
+- Chat: streaming, model search, photo attachments, editing, temporary chats,
+  sharing, skills, and conversations inside a project with a memory.
+- Studios against live models: pictures, video, decisions, canvas, comparison,
+  group discussion, and Sandbox Escape with its replay and rankings.
+- Voice: the app's own call and transcription sessions, fed recorded speech, held
+  live conversations and returned the right words. The microphone itself was only
+  checked for level.
+- Reporting a picture, which left the screen and reached the abuse endpoint.
+- Text at accessibility sizes, iPad in portrait and landscape.
+
+Not checked: a physical device, iOS versions before 26, and the Maestro flows.
+`e2e/*.yaml` still names the 1.0 screens and needs new labels before it runs.
 
 ## Previous release validation (1.0)
 
@@ -266,8 +294,9 @@ interactions, and request diagnostics also cover analytics. Browser sign-in uses
 `ASWebAuthenticationSession`; PostHog runs on the website, with no native PostHog
 SDK. Signup-country collection also occurs through the account API.
 
-Billing opens the external website. App Store privacy labels additionally cover
-billing addresses, payment information, and purchase history from that flow.
+The app has no billing screens or links. The App Store privacy labels still list
+billing addresses, payment information, and purchase history, which only the
+website collects.
 Review the
 [privacy policy](https://llmgateway.io/legal/privacy) and Apple's
 [data-use definitions](https://developer.apple.com/documentation/bundleresources/describing-data-use-in-privacy-manifests)

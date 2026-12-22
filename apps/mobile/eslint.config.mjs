@@ -17,7 +17,16 @@ export default [
 	...lint,
 	...react,
 	{
-		files: ["e2e/**/*.{ts,mts}"],
+		// Metro bundles pictures and fonts through require.
+		rules: {
+			"@typescript-eslint/no-require-imports": [
+				"error",
+				{ allow: ["\\.(png|jpg)$"] },
+			],
+		},
+	},
+	{
+		files: ["e2e/**/*.{ts,mts}", "scripts/**/*.tsx"],
 		languageOptions: {
 			parser: typescriptParser,
 			parserOptions: { project: "./e2e/tsconfig.json" },

@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { api } from "@/api/client";
-import { Button, ErrorNotice, Loading, Screen } from "@/components/ui";
+import { ErrorNotice, Loading, Screen } from "@/components/ui";
 import { Chat } from "@/screens/Chat";
 import { Comparison } from "@/screens/Comparison";
 
@@ -13,6 +13,9 @@ export function Conversation(props: {
 	single?: boolean;
 	onVoice?: () => void;
 	onNewChat?: () => void;
+	onCompare?: () => void;
+	onManageSkills?: () => void;
+	onPicture?: (prompt: string) => void;
 	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
 	const [hasDraft, setHasDraft] = useState(false);
@@ -34,8 +37,10 @@ export function Conversation(props: {
 		if (snapshot.error && !hasDraft) {
 			return (
 				<Screen>
-					<ErrorNotice error={snapshot.error} />
-					<Button title="Try again" onPress={() => void snapshot.refetch()} />
+					<ErrorNotice
+						error={snapshot.error}
+						onRetry={() => void snapshot.refetch()}
+					/>
 				</Screen>
 			);
 		}

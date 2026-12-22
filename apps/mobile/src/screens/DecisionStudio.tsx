@@ -1,283 +1,169 @@
-import Clipboard from "@react-native-clipboard/clipboard";
 import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
-import { Alert, Image, Text, View } from "react-native";
+import { useRef, useState } from "react";
+import { Image, Pressable, Text, View } from "react-native";
 
 import { api, client, queryClient } from "@/api/client";
+import { acceptsImages, decisionImage, runDecision } from "@/api/decisions";
+import { Composer } from "@/components/Composer";
+import { DecisionAnswers } from "@/components/studio/DecisionAnswers";
+import { QuestionEditor } from "@/components/studio/QuestionEditor";
 import {
-	acceptsImages,
-	decisionCurl,
-	decisionImage,
-	runDecision,
-} from "@/api/decisions";
-import { Choice } from "@/components/Choice";
-import { ModelPicker } from "@/components/ModelPicker";
+	CompareChip,
+	ModelChips,
+	PromptHeading,
+	ResultHeading,
+	ResultPlaceholder,
+	Studio,
+	StudioIntro,
+	UnsavedNotice,
+} from "@/components/studio/Studio";
+import { HistorySheet, RecentHistory } from "@/components/studio/StudioHistory";
 import {
 	Button,
+	Card,
+	Chip,
 	colors,
 	ErrorNotice,
-	Field,
+	Icon,
+	IconButton,
+	ListRow,
+	ListSection,
 	Loading,
-	Screen,
+	Menu,
+	SectionTitle,
 	styles,
 } from "@/components/ui";
-import { pickFile } from "@/lib/files";
+import { useAttachments } from "@/hooks/use-attachments";
+import { useGeneration } from "@/hooks/use-generation";
+import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useStudioModels } from "@/hooks/use-studio-models";
+import { inlineImage } from "@/lib/export-image";
+import { modelName } from "@/lib/models";
+import { radius } from "@/lib/theme";
 
 import {
-	convertDecisionQuestion,
 	createDecisionQuestion,
 	DECISION_QUESTION_TYPE_LABELS,
-	decisionAnswerHeadline,
 	decisionQuestionName,
 	decisionScenarios,
-	formatProbability,
-	MAX_DECISION_CHOICES,
 	MAX_DECISION_INPUT_IMAGES,
-	MAX_DECISION_LEVELS,
 	MAX_DECISION_MODELS,
 	MAX_DECISION_QUESTIONS,
 	validateDecisionQuestions,
 } from "@llmgateway/shared/decision-studio";
 
-import type { DecisionResult } from "@/api/decisions";
+import type { Attachment } from "@/api/chat-messages";
+import type { DecisionRun } from "@/components/studio/DecisionAnswers";
 import type {
-	DecisionAnswer,
 	DecisionInputImage,
 	DecisionQuestion,
-	DecisionQuestionType,
 } from "@llmgateway/shared/decision-studio";
+import type { ComponentRef } from "react";
+import type { ScrollView, TextInput } from "react-native";
 
-interface Run {
-	id?: string;
-	prompt: string;
-	title?: string | null;
-	inputImages: DecisionInputImage[];
-	questions: DecisionQuestion[];
-	models: DecisionResult[];
+const historyPath = "/playground/decision-history";
+
+function toAttachment(image: DecisionInputImage, index: number): Attachment {
+	return {
+		id: `image-${index}`,
+		name: `Picture ${index + 1}`,
+		mediaType: image.mediaType,
+		url: image.dataUrl,
+	};
 }
 
-const types = Object.keys(
-	DECISION_QUESTION_TYPE_LABELS,
-) as DecisionQuestionType[];
-
-function Bar({ label, value }: { label: string; value: number }) {
-	return (
-		<View style={{ gap: 4 }}>
-			<View style={[styles.row, { justifyContent: "space-between" }]}>
-				<Text style={[styles.body, { flexShrink: 1 }]}>{label}</Text>
-				<Text style={styles.muted}>{formatProbability(value)}</Text>
-			</View>
-			<View
-				accessible
-				accessibilityLabel={`${label}: ${formatProbability(value)}`}
-				accessibilityRole="progressbar"
-				accessibilityValue={{ min: 0, max: 100, now: Math.round(value * 100) }}
-				style={{ height: 8, borderRadius: 4, backgroundColor: colors.border }}
-			>
-				<View
-					style={{
-						height: 8,
-						borderRadius: 4,
-						backgroundColor: colors.accent,
-						width: `${Math.max(0, Math.min(1, value)) * 100}%`,
-					}}
-				/>
-			</View>
-		</View>
-	);
-}
-
-function AnswerCard({
-	answer,
+function QuestionCard({
 	question,
 	index,
-}: {
-	answer: DecisionAnswer;
-	question?: DecisionQuestion;
-	index: number;
-}) {
-	const name =
-		answer.name ?? (question && decisionQuestionName(question, index));
-	return (
-		<View style={styles.card}>
-			<Text style={styles.eyebrow}>{name?.toUpperCase()}</Text>
-			{question && <Text style={styles.muted}>{question.instructions}</Text>}
-			<Text style={styles.heading}>
-				{decisionAnswerHeadline(answer, question)}
-			</Text>
-			{answer.type === "predicate" && answer.probability !== undefined && (
-				<Bar label="Yes" value={answer.probability} />
-			)}
-			{answer.probabilities?.map((option, position) => (
-				<Bar
-					key={position}
-					label={
-						option.label ??
-						(question?.type === "score" && typeof option.value === "number"
-							? (question.levels[option.value]?.label ?? String(option.value))
-							: String(option.value))
-					}
-					value={option.probability}
-				/>
-			))}
-			{answer.confidence !== undefined && (
-				<Text style={styles.muted}>
-					Confidence {formatProbability(answer.confidence)}
-				</Text>
-			)}
-		</View>
-	);
-}
-
-function QuestionEditor({
-	question,
-	index,
+	count,
 	disabled,
-	onChange,
+	onEdit,
+	onMove,
 	onRemove,
 }: {
 	question: DecisionQuestion;
 	index: number;
+	count: number;
 	disabled: boolean;
-	onChange: (question: DecisionQuestion) => void;
-	onRemove?: () => void;
+	onEdit: () => void;
+	onMove: (offset: number) => void;
+	onRemove: () => void;
 }) {
-	const position = index + 1;
+	const options =
+		question.type === "choice"
+			? question.choices.map((choice) => choice.value)
+			: question.type === "score"
+				? question.levels.map((level) => level.label)
+				: [];
 	return (
-		<View style={styles.card}>
-			<Text style={styles.eyebrow}>QUESTION {position}</Text>
-			<Choice
-				label={`Question ${position} type`}
-				value={question.type}
-				options={types}
-				format={(type) => DECISION_QUESTION_TYPE_LABELS[type].label}
-				disabled={disabled}
-				onChange={(type) => onChange(convertDecisionQuestion(question, type))}
-			/>
-			<Text style={styles.muted}>
-				{DECISION_QUESTION_TYPE_LABELS[question.type].description}
-			</Text>
-			<Field
-				label={`Question ${position} name`}
-				value={question.name}
-				placeholder={`q${position}`}
-				autoCapitalize="none"
-				autoCorrect={false}
-				editable={!disabled}
-				onChangeText={(name) => onChange({ ...question, name })}
-			/>
-			<Field
-				label={`Question ${position} instructions`}
-				value={question.instructions}
-				multiline
-				editable={!disabled}
-				onChangeText={(instructions) => onChange({ ...question, instructions })}
-			/>
-			{question.type === "choice" && (
-				<>
-					{question.choices.map((choice, option) => (
-						<View key={option} style={{ gap: 8 }}>
-							<Field
-								label={`Question ${position} option ${option + 1}`}
-								value={choice.value}
-								autoCapitalize="none"
-								editable={!disabled}
-								onChangeText={(value) =>
-									onChange({
-										...question,
-										choices: question.choices.map((entry, i) =>
-											i === option ? { ...entry, value } : entry,
-										),
-									})
-								}
-							/>
-							{question.choices.length > 2 && (
-								<Button
-									title={`Remove option ${option + 1}`}
-									quiet
-									disabled={disabled}
-									onPress={() =>
-										onChange({
-											...question,
-											choices: question.choices.filter((_, i) => i !== option),
-										})
-									}
-								/>
-							)}
-						</View>
-					))}
-					{question.choices.length < MAX_DECISION_CHOICES && (
-						<Button
-							title="Add option"
-							secondary
-							disabled={disabled}
-							onPress={() =>
-								onChange({
-									...question,
-									choices: [...question.choices, { value: "" }],
-								})
-							}
-						/>
-					)}
-				</>
-			)}
-			{question.type === "score" && (
-				<>
-					<Text style={styles.muted}>Levels, lowest first.</Text>
-					{question.levels.map((level, option) => (
-						<View key={option} style={{ gap: 8 }}>
-							<Field
-								label={`Question ${position} level ${option + 1}`}
-								value={level.label}
-								editable={!disabled}
-								onChangeText={(label) =>
-									onChange({
-										...question,
-										levels: question.levels.map((entry, i) =>
-											i === option ? { ...entry, label } : entry,
-										),
-									})
-								}
-							/>
-							{question.levels.length > 2 && (
-								<Button
-									title={`Remove level ${option + 1}`}
-									quiet
-									disabled={disabled}
-									onPress={() =>
-										onChange({
-											...question,
-											levels: question.levels.filter((_, i) => i !== option),
-										})
-									}
-								/>
-							)}
-						</View>
-					))}
-					{question.levels.length < MAX_DECISION_LEVELS && (
-						<Button
-							title="Add level"
-							secondary
-							disabled={disabled}
-							onPress={() =>
-								onChange({
-									...question,
-									levels: [...question.levels, { label: "" }],
-								})
-							}
-						/>
-					)}
-				</>
-			)}
-			{onRemove && (
-				<Button
-					title={`Remove question ${position}`}
-					secondary
+		<Card style={{ padding: 0, gap: 0 }}>
+			<View style={{ flexDirection: "row", alignItems: "flex-start" }}>
+				<Pressable
+					role="button"
+					aria-label={`Edit question ${index + 1}`}
 					disabled={disabled}
-					onPress={onRemove}
-				/>
-			)}
-		</View>
+					onPress={onEdit}
+					style={({ pressed }) => ({
+						flex: 1,
+						padding: 16,
+						paddingRight: 0,
+						gap: 4,
+						opacity: pressed ? 0.6 : 1,
+					})}
+				>
+					<Text style={styles.eyebrow}>
+						{decisionQuestionName(question, index)} ·{" "}
+						{DECISION_QUESTION_TYPE_LABELS[question.type].label}
+					</Text>
+					<Text
+						style={[
+							styles.body,
+							{ lineHeight: 22 },
+							!question.instructions && { color: colors.placeholder },
+						]}
+					>
+						{question.instructions || "Tap to write your question"}
+					</Text>
+					{options.some(Boolean) && (
+						<Text style={styles.muted}>
+							{options.filter(Boolean).join(" · ")}
+						</Text>
+					)}
+				</Pressable>
+				<Menu
+					label={`Options for question ${index + 1}`}
+					disabled={disabled}
+					actions={[
+						{ title: "Edit", icon: "edit", onPress: onEdit },
+						index > 0 && {
+							title: "Move up",
+							onPress: () => onMove(-1),
+						},
+						index < count - 1 && {
+							title: "Move down",
+							onPress: () => onMove(1),
+						},
+						count > 1 && {
+							title: "Remove",
+							icon: "trash",
+							destructive: true,
+							onPress: onRemove,
+						},
+					]}
+				>
+					<View
+						style={{
+							width: 48,
+							height: 48,
+							alignItems: "center",
+							justifyContent: "center",
+						}}
+					>
+						<Icon name="more" size={17} color="muted" />
+					</View>
+				</Menu>
+			</View>
+		</Card>
 	);
 }
 
@@ -288,111 +174,103 @@ export function DecisionStudio({
 	organizationId: string;
 	projectId: string;
 }) {
-	const [models, setModels] = useState([""]);
+	const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+	const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+	const { models, setModels, catalogue, error, retry } =
+		useStudioModels("decision");
 	const [input, setInput] = useState("");
-	const [images, setImages] = useState<DecisionInputImage[]>([]);
+	const [images, setImages] = useState<Attachment[]>([]);
 	const [questions, setQuestions] = useState<DecisionQuestion[]>(() => [
 		createDecisionQuestion("predicate"),
 	]);
-	const [run, setRun] = useState<Run>();
+	const [editing, setEditing] = useState<number>();
 	const [selectedId, setSelectedId] = useState<string>();
-	const [showJson, setShowJson] = useState(false);
-	const [editing, setEditing] = useState(true);
-	const [copied, setCopied] = useState<string>();
-	const [search, setSearch] = useState("");
-	const catalog = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
-	const history = api.useQuery("get", "/playground/decision-history", {
+	const [browsing, setBrowsing] = useState(false);
+	const history = api.useQuery("get", historyPath, {
 		params: { query: { organizationId } },
 	});
 	const detail = api.useQuery(
 		"get",
 		"/playground/decision-history/{id}",
 		{ params: { path: { id: selectedId ?? "" } } },
-		{ enabled: Boolean(selectedId) },
+		{ enabled: !!selectedId },
 	);
 	const refresh = async () => {
-		await queryClient.invalidateQueries({
-			queryKey: ["get", "/playground/decision-history"],
-		});
+		await queryClient.invalidateQueries({ queryKey: ["get", historyPath] });
 		await queryClient.invalidateQueries({
 			queryKey: ["get", "/lounge/points/me"],
 		});
 	};
-	const imagesAllowed =
-		models.every(Boolean) &&
-		models.every((model) => acceptsImages(model, catalog.data?.models ?? []));
+	const generation = useGeneration<DecisionRun>(historyPath, async (value) => {
+		await client.POST(historyPath, {
+			body: {
+				organizationId,
+				prompt: value.prompt,
+				inputImages: value.inputImages,
+				questions: value.questions,
+				models: value.models,
+			},
+		});
+		await queryClient.invalidateQueries({
+			queryKey: ["get", "/lounge/points/me"],
+		});
+	});
+	const readsImages =
+		models.length > 0 &&
+		models.every((model) => acceptsImages(model, [...catalogue]));
 	const problem =
 		!input.trim() && !images.length
-			? "Enter the text to evaluate."
-			: validateDecisionQuestions(questions);
-	const save = useMutation({
-		mutationFn: async (value: Run) => {
-			const { data } = await client.POST("/playground/decision-history", {
-				body: {
-					organizationId,
-					prompt: value.prompt,
-					inputImages: value.inputImages,
-					questions: value.questions,
-					models: value.models,
-				},
-			});
-			if (data?.item.id) {
-				setRun((current) => current && { ...current, id: data.item.id });
-			}
-			await refresh();
-		},
-	});
+			? "Write or paste what needs a decision."
+			: images.length && !readsImages
+				? "This model reads text only. Remove the pictures."
+				: validateDecisionQuestions(questions);
 	const generate = useMutation({
 		mutationFn: async () => {
-			if (models.some((model) => !model)) {
-				throw new Error("Choose a decision model.");
-			}
-			if (problem) {
-				throw new Error(problem);
-			}
-			if (images.length && !imagesAllowed) {
-				throw new Error("Remove the images: a selected model reads text only.");
-			}
-			save.reset();
-			setSelectedId(undefined);
-			setShowJson(false);
-			setEditing(false);
-			const value: Run = {
+			const inputImages = images.flatMap((item) => {
+				const image = inlineImage(item.url);
+				return image ? [decisionImage(image.base64, image.mediaType)] : [];
+			});
+			const value: DecisionRun = {
 				prompt: input.trim(),
-				inputImages: images,
+				inputImages,
 				questions,
 				models: [],
 			};
-			setRun(value);
+			setSelectedId(undefined);
+			generation.show(value);
+			scrollRef.current?.scrollTo({ y: 0, animated: true });
 			const results = await Promise.all(
-				models.map((model) =>
-					runDecision(projectId, model, value.prompt, images, questions),
-				),
+				models.map(async (model) => ({
+					...(await runDecision(
+						projectId,
+						model,
+						value.prompt,
+						inputImages,
+						questions,
+					)),
+					modelName: modelName(catalogue, model),
+				})),
 			);
-			const completed = { ...value, models: results };
-			setRun(completed);
 			if (results.some((result) => result.answers)) {
-				save.mutate(completed);
+				setInput("");
+				setImages([]);
+				generation.finish({ ...value, models: results });
+			} else {
+				generation.show({ ...value, models: results });
 			}
 		},
 	});
-	const attach = useMutation({
-		mutationFn: async () => {
-			const file = await pickFile([
-				"public.png",
-				"public.jpeg",
-				"org.webmproject.webp",
-				"com.compuserve.gif",
-			]);
-			if (file) {
-				const image = decisionImage(file.base64, file.mimeType);
-				setImages((current) => [...current, image]);
+	const attach = useAttachments({
+		room: MAX_DECISION_INPUT_IMAGES - images.length,
+		pictures: { maxEdge: 1280 },
+		onAdd: (items) => {
+			for (const item of items) {
+				const image = inlineImage(item.url);
+				if (image) {
+					decisionImage(image.base64, image.mediaType);
+				}
 			}
+			setImages((current) => [...current, ...items]);
 		},
 	});
 	const remove = api.useMutation(
@@ -415,384 +293,305 @@ export function DecisionStudio({
 			});
 		},
 	});
-	const busy = generate.isPending || save.isPending;
+
+	const busy = generate.isPending;
 	const saved = selectedId ? detail.data?.item : undefined;
-	const display: Run | undefined = saved
-		? {
-				id: saved.id,
-				prompt: saved.prompt,
-				title: saved.title,
-				inputImages: saved.inputImages ?? [],
-				questions: saved.questions,
-				models: saved.models,
-			}
-		: run;
+	const shown: DecisionRun | undefined = selectedId
+		? saved && { ...saved, inputImages: saved.inputImages ?? [] }
+		: generation.current;
 	const load = (value: {
 		prompt: string;
-		questions: DecisionQuestion[];
+		questions: readonly DecisionQuestion[];
 		inputImages?: DecisionInputImage[];
 	}) => {
+		setSelectedId(undefined);
+		generation.show(undefined);
 		setInput(value.prompt);
-		setQuestions(value.questions);
-		setImages(value.inputImages ?? []);
-		setEditing(false);
+		setQuestions([...value.questions]);
+		setImages((value.inputImages ?? []).map(toAttachment));
+		scrollRef.current?.scrollTo({ y: 0, animated: true });
 	};
-	const copy = (text: string) => {
-		Clipboard.setString(text);
-		setCopied(text);
+	const addQuestion = () => {
+		setEditing(questions.length);
+		setQuestions([...questions, createDecisionQuestion("predicate")]);
+	};
+	const pristine =
+		!input.trim() &&
+		!images.length &&
+		questions.length === 1 &&
+		!questions[0].instructions;
+	const headerActions = useHeaderActions(
+		<View style={[styles.row, { gap: 0 }]}>
+			<IconButton
+				name="history"
+				accessibilityLabel="Your decisions"
+				onPress={() => setBrowsing(true)}
+			/>
+			{(!!shown || !pristine) && !busy && (
+				<IconButton
+					name="plus"
+					accessibilityLabel="New decision"
+					onPress={() =>
+						load({
+							prompt: "",
+							questions: [createDecisionQuestion("predicate")],
+						})
+					}
+				/>
+			)}
+		</View>,
+		[!!shown, pristine, busy],
+	);
+	const historyProps = {
+		noun: "decision",
+		entries: history.data?.items.map((item) => ({
+			id: item.id,
+			title: item.title?.trim() || item.prompt.slice(0, 120) || "Untitled",
+			createdAt: item.createdAt,
+			detail: `${item.questions.length} ${item.questions.length === 1 ? "question" : "questions"}`,
+		})),
+		loading: history.isPending,
+		error: history.error ?? remove.error ?? rename.error,
+		onRetry: () => void history.refetch(),
+		onOpen: setSelectedId,
+		onRename: (id: string, title: string) =>
+			rename.mutate({ params: { path: { id } }, body: { title } }),
+		onDelete: (id: string) => remove.mutate({ params: { path: { id } } }),
 	};
 	return (
-		<Screen>
-			<Text style={styles.eyebrow}>DECISION STUDIO</Text>
-			<Text style={styles.title}>Ask typed questions.</Text>
-			<Text style={styles.muted}>
-				Get calibrated yes/no, pick-one and rating answers with a probability
-				for every option. Compare up to {MAX_DECISION_MODELS} models. Decision
-				models bill input tokens only.
-			</Text>
-			{models.map((model, index) => (
-				<View key={index} style={{ gap: 10 }}>
-					<ModelPicker
-						value={model}
-						output="decision"
-						label={`Decision model ${index + 1}`}
-						disabled={busy}
-						onChange={(value) =>
-							setModels((current) =>
-								current.map((entry, position) =>
-									position === index ? value : entry,
-								),
-							)
-						}
-					/>
-					{index > 0 && (
-						<Button
-							title={`Remove decision model ${index + 1}`}
-							secondary
-							disabled={busy}
-							onPress={() =>
-								setModels((current) =>
-									current.filter((_, position) => position !== index),
-								)
-							}
-						/>
-					)}
-				</View>
-			))}
-			{models.length < MAX_DECISION_MODELS && (
-				<Button
-					title="Compare another decision model"
-					secondary
-					disabled={busy}
-					onPress={() => setModels((current) => [...current, ""])}
-				/>
-			)}
-			<Text style={styles.heading}>Start from an example</Text>
-			<View style={[styles.row, { flexWrap: "wrap", gap: 8 }]}>
-				{decisionScenarios.map((scenario) => (
-					<Button
-						key={scenario.label}
-						title={scenario.label}
-						secondary
-						disabled={busy}
-						onPress={() => {
-							setSelectedId(undefined);
-							load({ prompt: scenario.input, questions: scenario.questions });
-						}}
-					/>
-				))}
-			</View>
-			<Field
-				label="Text to evaluate"
-				value={input}
-				onChangeText={setInput}
-				editable={!busy}
-				multiline
-				style={{ minHeight: 110 }}
-			/>
-			{imagesAllowed && (
-				<Button
-					title="Add image"
-					secondary
-					busy={attach.isPending}
-					disabled={busy || images.length >= MAX_DECISION_INPUT_IMAGES}
-					onPress={() => attach.mutate()}
-				/>
-			)}
-			{images.map((image, index) => (
-				<View key={index} style={styles.card}>
-					<Image
-						accessibilityLabel={`Input image ${index + 1}`}
-						source={{ uri: image.dataUrl }}
-						style={{ height: 100 }}
-						resizeMode="contain"
-					/>
-					<Button
-						title={`Remove image ${index + 1}`}
-						secondary
-						disabled={busy}
-						onPress={() =>
-							setImages((current) => current.filter((_, i) => i !== index))
-						}
-					/>
-				</View>
-			))}
-			{images.length > 0 && !imagesAllowed && (
-				<ErrorNotice
-					error={
-						new Error("A selected model reads text only. Remove the images.")
+		<Studio
+			scrollRef={scrollRef}
+			composer={(onHeight) => (
+				<Composer
+					inputRef={inputRef}
+					label="Text to decide on"
+					placeholder="Paste what needs a decision"
+					value={input}
+					onChangeText={setInput}
+					editable={!busy}
+					attachments={images}
+					onRemoveAttachment={(id) =>
+						setImages((current) => current.filter((item) => item.id !== id))
 					}
-				/>
-			)}
-			<View style={[styles.row, { justifyContent: "space-between" }]}>
-				<Text style={styles.heading}>Questions</Text>
-				<Button
-					title={editing ? "Done editing" : "Edit questions"}
-					quiet
-					disabled={busy}
-					onPress={() => setEditing((value) => !value)}
-				/>
-			</View>
-			{!editing &&
-				questions.map((question, index) => (
-					<View key={index} style={styles.card}>
-						<Text style={styles.eyebrow}>
-							{decisionQuestionName(question, index).toUpperCase()} ·{" "}
-							{DECISION_QUESTION_TYPE_LABELS[question.type].label.toUpperCase()}
-						</Text>
-						<Text style={styles.body}>
-							{question.instructions || "No instructions yet"}
-						</Text>
-						{question.type !== "predicate" && (
-							<Text style={styles.muted}>
-								{question.type === "choice"
-									? question.choices.map((choice) => choice.value).join(" · ")
-									: question.levels.map((level) => level.label).join(" · ")}
-							</Text>
-						)}
-					</View>
-				))}
-			{editing &&
-				questions.map((question, index) => (
-					<QuestionEditor
-						key={index}
-						question={question}
-						index={index}
-						disabled={busy}
-						onChange={(value) =>
-							setQuestions((current) =>
-								current.map((entry, i) => (i === index ? value : entry)),
-							)
-						}
-						onRemove={
-							questions.length > 1
-								? () =>
-										setQuestions((current) =>
-											current.filter((_, i) => i !== index),
-										)
-								: undefined
-						}
-					/>
-				))}
-			{editing && questions.length < MAX_DECISION_QUESTIONS && (
-				<Button
-					title="Add question"
-					secondary
-					disabled={busy}
-					onPress={() =>
-						setQuestions((current) => [
-							...current,
-							createDecisionQuestion("predicate"),
-						])
-					}
-				/>
-			)}
-			{problem && <Text style={styles.muted}>{problem}</Text>}
-			<Button
-				title={generate.isPending ? "Deciding…" : "Run decision"}
-				disabled={
-					busy ||
-					Boolean(problem) ||
-					models.some((model) => !model) ||
-					(images.length > 0 && !imagesAllowed)
-				}
-				onPress={() => generate.mutate()}
-			/>
-			<ErrorNotice
-				error={
-					generate.error ??
-					attach.error ??
-					history.error ??
-					detail.error ??
-					remove.error ??
-					rename.error
-				}
-			/>
-			{save.error && run && (
-				<View style={styles.card}>
-					<Text style={styles.body}>
-						Your answers are ready, but history could not be saved. Retry, or
-						run again to replace them.
-					</Text>
-					<ErrorNotice error={save.error} />
-					<Button
-						title="Retry saving decision"
-						busy={save.isPending}
-						onPress={() => save.mutate(run)}
-					/>
-				</View>
-			)}
-			{generate.isPending && <Loading />}
-			{selectedId && detail.isPending && <Loading />}
-			{display && display.models.length > 0 && (
-				<View style={{ gap: 14 }}>
-					<Text style={styles.heading}>
-						{display.title?.trim() || display.prompt || "Untitled run"}
-					</Text>
-					{display.models.map((result, modelIndex) => (
-						<View key={`${result.modelId}-${modelIndex}`} style={{ gap: 10 }}>
-							<Text style={[styles.body, { fontWeight: "600" }]}>
-								{result.modelName}
-							</Text>
-							<ErrorNotice
-								error={result.error ? new Error(result.error) : null}
+					menuLabel="Add a picture"
+					menu={readsImages ? attach.actions : undefined}
+					menuBusy={attach.busy || busy}
+					options={
+						<>
+							<ModelChips
+								models={models}
+								output="decision"
+								label="Decision model"
+								disabled={busy}
+								onChange={setModels}
 							/>
-							{result.answers?.map((answer, index) => (
-								<AnswerCard
-									key={index}
-									answer={answer}
-									question={display.questions[index]}
-									index={index}
-								/>
-							))}
-							{result.usage && (
-								<Text style={styles.muted}>
-									{result.usage.input_tokens} input tokens
-								</Text>
-							)}
-							<Button
-								title={
-									copied ===
-									decisionCurl(
-										result.modelId,
-										display.prompt,
-										display.inputImages.length,
-										display.questions,
-									)
-										? "cURL copied"
-										: `Copy cURL for ${result.modelName}`
-								}
-								secondary
-								onPress={() =>
-									copy(
-										decisionCurl(
-											result.modelId,
-											display.prompt,
-											display.inputImages.length,
-											display.questions,
-										),
-									)
-								}
-							/>
-						</View>
-					))}
-					<Button
-						title={showJson ? "Hide JSON" : "Show JSON"}
-						secondary
-						onPress={() => setShowJson((value) => !value)}
-					/>
-					{showJson && (
-						<Text
-							selectable
-							style={[styles.muted, { fontFamily: "Menlo", fontSize: 12 }]}
-						>
-							{JSON.stringify(
-								display.models.map((result) => ({
-									model: result.modelId,
-									answers: result.answers,
-								})),
-								null,
-								2,
-							)}
-						</Text>
-					)}
-					<Button
-						title="Edit this run"
-						secondary
-						disabled={busy}
-						onPress={() => load(display)}
-					/>
-				</View>
-			)}
-			<Text style={styles.heading}>Decision history</Text>
-			<Field label="Search decisions" value={search} onChangeText={setSearch} />
-			{history.isPending && <Loading />}
-			{history.data?.items
-				.filter((item) =>
-					`${item.title ?? ""} ${item.prompt}`
-						.toLowerCase()
-						.includes(search.toLowerCase()),
-				)
-				.map((item) => {
-					const label = item.title?.trim() || item.prompt.slice(0, 80);
-					return (
-						<View key={item.id} style={styles.card}>
-							<Button
-								title={label || "Untitled run"}
-								accessibilityLabel={`View decision: ${label}`}
-								secondary
+							<Chip
+								icon="decide"
+								title={`${questions.length} ${questions.length === 1 ? "question" : "questions"}`}
+								accessibilityLabel="Show questions"
+								disabled={busy}
 								onPress={() => {
-									setSelectedId(item.id);
-									setEditing(false);
+									if (shown) {
+										load(shown);
+									} else {
+										setEditing(0);
+									}
 								}}
 							/>
-							<Text style={styles.muted}>
-								{new Date(item.createdAt).toLocaleString()} ·{" "}
-								{item.questions.length} questions · {item.models.length} models
-								{item.inputImageCount
-									? ` · ${item.inputImageCount} images`
-									: ""}
-							</Text>
-							<View style={styles.row}>
-								<Button
-									title="Rename decision"
-									secondary
-									onPress={() =>
-										Alert.prompt(
-											"Rename decision",
-											undefined,
-											(value) => {
-												if (value.trim()) {
-													rename.mutate({
-														params: { path: { id: item.id } },
-														body: { title: value.trim() },
-													});
-												}
-											},
-											"plain-text",
-											item.title ?? "",
-										)
-									}
+							<CompareChip
+								models={models}
+								max={MAX_DECISION_MODELS}
+								disabled={busy}
+								onChange={setModels}
+							/>
+						</>
+					}
+					working={busy}
+					sendLabel="Run decision"
+					canSend={!busy && !problem && !generation.unsaved && !!models.length}
+					onSend={() => generate.mutate()}
+					onHeight={onHeight}
+					notice={
+						<>
+							<ErrorNotice
+								error={generate.error ?? attach.error ?? error}
+								onRetry={error ? retry : undefined}
+							/>
+							{!!problem && !pristine && !shown && (
+								<Text style={[styles.caption, { textAlign: "center" }]}>
+									{problem}
+								</Text>
+							)}
+						</>
+					}
+				/>
+			)}
+		>
+			{headerActions}
+			<UnsavedNotice
+				what="Your answers are ready"
+				saving={generation.saving}
+				error={generation.error}
+				onRetry={generation.retry}
+			/>
+			{selectedId && detail.isPending && <Loading />}
+			<ErrorNotice error={detail.error} onRetry={() => void detail.refetch()} />
+			{shown && (
+				<>
+					<PromptHeading
+						prompt={
+							("title" in shown && shown.title?.trim()) ||
+							shown.prompt ||
+							"Pictures"
+						}
+					/>
+					{shown.inputImages.length > 0 && (
+						<View style={styles.wrap}>
+							{shown.inputImages.map((image, index) => (
+								<Image
+									key={index}
+									accessibilityLabel={`Picture ${index + 1}`}
+									source={{ uri: image.dataUrl }}
+									style={{
+										width: 72,
+										height: 72,
+										borderRadius: radius.medium,
+										backgroundColor: colors.surface,
+									}}
 								/>
-								<Button
-									title="Delete decision"
-									secondary
-									onPress={() =>
-										Alert.alert("Delete this decision run?", label, [
-											{ text: "Cancel", style: "cancel" },
-											{
-												text: "Delete decision",
-												style: "destructive",
-												onPress: () =>
-													remove.mutate({ params: { path: { id: item.id } } }),
-											},
-										])
-									}
-								/>
-							</View>
+							))}
 						</View>
-					);
-				})}
-		</Screen>
+					)}
+					{shown.models.length === 0
+						? models.map((model, index) => (
+								<View key={index} style={{ gap: 12 }}>
+									<ResultHeading model={model} />
+									{questions.map((_, at) => (
+										<ResultPlaceholder
+											key={at}
+											label="Weighing the options"
+											height={120}
+										/>
+									))}
+								</View>
+							))
+						: shown.models.map((result, index) => (
+								<DecisionAnswers
+									key={`${result.modelId}-${index}`}
+									result={result}
+									run={shown}
+								/>
+							))}
+					{!busy && (
+						<View style={styles.wrap}>
+							<Chip
+								icon="edit"
+								title="Edit and run again"
+								onPress={() => load(shown)}
+							/>
+						</View>
+					)}
+				</>
+			)}
+			{!shown && !selectedId && (
+				<>
+					<StudioIntro
+						title="Get a straight answer"
+						message="Ask yes or no, pick one, or rate. Every option comes back with its odds."
+					/>
+					{pristine && (
+						<ListSection title="Start from an example">
+							{decisionScenarios.map((scenario) => (
+								<ListRow
+									key={scenario.label}
+									title={scenario.label}
+									subtitle={scenario.questions
+										.map((question, index) =>
+											decisionQuestionName(question, index).replaceAll(
+												"_",
+												" ",
+											),
+										)
+										.join(", ")}
+									onPress={() =>
+										load({
+											prompt: scenario.input,
+											questions: scenario.questions,
+										})
+									}
+								/>
+							))}
+						</ListSection>
+					)}
+					<View style={{ gap: 12 }}>
+						<SectionTitle title="Your questions" />
+						{questions.map((question, index) => (
+							<QuestionCard
+								key={index}
+								question={question}
+								index={index}
+								count={questions.length}
+								disabled={busy}
+								onEdit={() => setEditing(index)}
+								onMove={(offset) =>
+									setQuestions((current) => {
+										const next = [...current];
+										const [moved] = next.splice(index, 1);
+										next.splice(index + offset, 0, moved);
+										return next;
+									})
+								}
+								onRemove={() =>
+									setQuestions((current) =>
+										current.filter((_, at) => at !== index),
+									)
+								}
+							/>
+						))}
+						{questions.length < MAX_DECISION_QUESTIONS && (
+							<Button
+								title="Add question"
+								icon="plus"
+								secondary
+								disabled={busy}
+								onPress={addQuestion}
+							/>
+						)}
+					</View>
+					{pristine && (
+						<RecentHistory
+							{...historyProps}
+							onShowAll={() => setBrowsing(true)}
+						/>
+					)}
+				</>
+			)}
+			<QuestionEditor
+				question={editing === undefined ? undefined : questions[editing]}
+				index={editing ?? 0}
+				onClose={() => setEditing(undefined)}
+				onChange={(question) =>
+					setQuestions((current) =>
+						current.map((entry, at) => (at === editing ? question : entry)),
+					)
+				}
+				onRemove={
+					questions.length > 1
+						? () => {
+								setEditing(undefined);
+								setQuestions((current) =>
+									current.filter((_, at) => at !== editing),
+								);
+							}
+						: undefined
+				}
+			/>
+			<HistorySheet
+				{...historyProps}
+				visible={browsing}
+				title="Your decisions"
+				onClose={() => setBrowsing(false)}
+			/>
+		</Studio>
 	);
 }

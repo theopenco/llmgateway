@@ -29,10 +29,18 @@ jest.mock("@/api/comparison", () => ({
 	createComparison: jest.fn(),
 }));
 jest.mock("@/api/comparison-tools", () => ({ continueComparison: jest.fn() }));
-jest.mock("@/api/reply", () => ({ saveReply: jest.fn() }));
-jest.mock("@/lib/chat-files", () => ({ pickChatAttachment: jest.fn() }));
+jest.mock("@/api/reply", () => ({
+	...jest.requireActual("@/api/reply"),
+	saveReply: jest.fn(),
+}));
+jest.mock("@/auth/session", () => ({ auth: {} }));
+jest.mock("@/lib/chat-files", () => ({
+	attachmentLimit: 8,
+	pickAttachments: jest.fn(),
+}));
 jest.mock("@/lib/export-file", () => ({ exportFile: jest.fn() }));
 jest.mock("@/lib/preferences", () => ({
+	...jest.requireActual("@/lib/preferences"),
 	usePreferences: () => ({
 		data: {
 			chat: { systemPrompt: "", reasoningEffort: "auto", webSearch: false },
@@ -40,14 +48,27 @@ jest.mock("@/lib/preferences", () => ({
 	}),
 }));
 jest.mock("@/components/ChatSettings", () => ({ ChatSettings: () => null }));
-jest.mock("@/components/ModelPicker", () => ({ ModelPicker: () => null }));
+jest.mock("@/components/ModelPicker", () => ({
+	ModelPicker: () => null,
+	ModelSheet: () => null,
+}));
 jest.mock("@react-native-clipboard/clipboard", () => ({
 	setString: jest.fn(),
 }));
 jest.useFakeTimers();
 
 beforeEach(() => {
-	jest.resetAllMocks();
+	jest.clearAllMocks();
+	for (const mock of [
+		completeComparisonPanel,
+		continueComparison,
+		saveReply,
+		client.GET,
+		client.PATCH,
+	]) {
+		(mock as jest.Mock).mockReset();
+	}
+	(api.useQuery as jest.Mock).mockReturnValue({ data: undefined });
 	(loadComparison as jest.Mock).mockResolvedValue(
 		["first", "second"].map((id) => ({
 			chat: {

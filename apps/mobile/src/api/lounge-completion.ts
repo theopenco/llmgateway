@@ -11,7 +11,7 @@ import { readReplyUsage, addStepUsage } from "@llmgateway/shared/lounge-stream";
 
 import type { ChatMessage } from "@/api/chat-messages";
 import type { Message } from "@/api/completion";
-import type { Reply } from "@/api/reply";
+import type { Reply, TurnOptions } from "@/api/reply";
 import type { ToolPart } from "@/api/tool-parts";
 import type { paths } from "@/lib/api/v1";
 import type { ChatSettings } from "@/lib/preferences";
@@ -214,6 +214,7 @@ export async function generateLoungeReply({
 	onReply,
 	initial,
 	plainMessages,
+	options,
 }: {
 	projectId: string;
 	model: string;
@@ -223,6 +224,7 @@ export async function generateLoungeReply({
 	onReply: (reply: Reply) => void;
 	initial?: Reply;
 	plainMessages?: Message[];
+	options?: TurnOptions;
 }): Promise<Reply> {
 	const stream = new LoungeReplyStream(model, initial);
 	try {
@@ -274,6 +276,7 @@ export async function generateLoungeReply({
 							...plainMessages,
 						],
 				settings,
+				options,
 				signal,
 				onReply,
 			});

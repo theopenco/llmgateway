@@ -1,4 +1,4 @@
-import { errorMessage } from "@/api/errors";
+import { responseError } from "@/api/errors";
 import { config } from "@/config";
 
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
@@ -7,6 +7,7 @@ import { ensureGatewayKey } from "./gateway-key";
 import { SSEDecoder, parseDelta } from "./sse";
 
 import type { CompletionDelta } from "./sse";
+import type { TurnOptions } from "@/api/reply";
 import type { ChatSettings } from "@/lib/preferences";
 
 export { clearGatewayKey, ensureGatewayKey } from "./gateway-key";
@@ -30,6 +31,7 @@ export async function streamCompletion({
 	signal,
 	onDelta,
 	settings,
+	options,
 }: {
 	projectId: string;
 	model: string;
@@ -37,6 +39,7 @@ export async function streamCompletion({
 	signal: AbortSignal;
 	onDelta: (delta: CompletionDelta) => void;
 	settings?: ChatSettings;
+	options?: TurnOptions;
 }): Promise<void> {
 	const token = await ensureGatewayKey(projectId);
 	if (signal.aborted) {
@@ -97,19 +100,7 @@ export async function streamCompletion({
 				return;
 			}
 			if (request.status !== 200) {
-				let message = `The model request failed (${request.status}). Please try again.`;
-				try {
-					message = errorMessage(JSON.parse(request.responseText), message);
-				} catch {
-					/* Non-JSON errors retain their HTTP status. */
-				}
-				fail(
-					new Error(
-						request.status === 402
-							? "Your Lounge allowance is used up. Manage your membership on the website."
-							: message,
-					),
-				);
+				fail(responseError(request.status, request.responseText));
 				return;
 			}
 			if (!finished) {
@@ -134,6 +125,8 @@ export async function streamCompletion({
 				model,
 				messages,
 				stream: true,
+				stream_options: { include_usage: true },
+				...(options?.fast && { service_tier: "priority" }),
 				temperature: settings?.temperature,
 				max_tokens: settings?.maxTokens,
 				...(settings?.reasoningEffort &&

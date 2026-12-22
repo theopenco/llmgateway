@@ -20,13 +20,6 @@ import { VoiceCalls } from "@/screens/VoiceCalls";
 
 import type { RealtimeSocket } from "@/lib/transcription-session";
 
-jest.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
-jest.mock("react-native-keychain", () => ({
-	ACCESSIBLE: { WHEN_UNLOCKED_THIS_DEVICE_ONLY: "unlocked" },
-	getGenericPassword: jest.fn(async () => false),
-	setGenericPassword: jest.fn(async () => true),
-	resetGenericPassword: jest.fn(async () => true),
-}));
 let mockQueries: QueryClient | undefined;
 jest.mock("@react-native-clipboard/clipboard", () => ({
 	setString: jest.fn(),
@@ -175,8 +168,11 @@ function tree(queries: QueryClient, visible = true) {
 }
 async function start() {
 	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Model: Choose" }));
-	await user.press(screen.getByRole("button", { name: "Choose Voice model" }));
+	await waitFor(() =>
+		expect(
+			screen.getByRole("button", { name: "Start voice call" }),
+		).toBeEnabled(),
+	);
 	await user.press(screen.getByRole("button", { name: "Start voice call" }));
 	await act(() => {
 		socket.onopen?.();
@@ -210,9 +206,7 @@ test("keeps failed saves across navigation and retries without making another ca
 		"History unavailable",
 	);
 	expect(screen.getByText("Save this conversation")).toBeOnTheScreen();
-	expect(
-		screen.getByRole("button", { name: "Start voice call" }),
-	).toBeDisabled();
+	expect(screen.getByRole("button", { name: "New call" })).toBeDisabled();
 	jest.mocked(client.POST).mockResolvedValueOnce({
 		data: { item: { id: "saved" } },
 		response: new Response(),
@@ -234,14 +228,12 @@ test("starts calls with the chosen transcription model", async () => {
 	const queries = new QueryClient();
 	const view = await render(tree(queries));
 	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Model: Choose" }));
-	await user.press(screen.getByRole("button", { name: "Choose Voice model" }));
 	await user.press(
 		await screen.findByRole("button", {
-			name: "Transcription: GPT-4o mini Transcribe · $3.00/M audio tokens",
+			name: "Transcription: GPT-4o mini Transcribe",
 		}),
 	);
-	await user.press(screen.getByRole("button", { name: "Scribe · $0.010/min" }));
+	await user.press(screen.getByRole("menuitem", { name: "Scribe" }));
 	await waitFor(() =>
 		expect(Keychain.setGenericPassword).toHaveBeenCalledWith(
 			"model",
@@ -253,7 +245,7 @@ test("starts calls with the chosen transcription model", async () => {
 	);
 	expect(
 		await screen.findByRole("button", {
-			name: "Transcription: Scribe · $0.010/min",
+			name: "Transcription: Scribe",
 		}),
 	).toBeOnTheScreen();
 	await user.press(screen.getByRole("button", { name: "Start voice call" }));
@@ -276,9 +268,6 @@ test("waits for the saved transcription model before calling", async () => {
 	);
 	const queries = new QueryClient();
 	const view = await render(tree(queries));
-	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Model: Choose" }));
-	await user.press(screen.getByRole("button", { name: "Choose Voice model" }));
 	expect(
 		screen.getByRole("button", { name: "Start voice call" }),
 	).toBeDisabled();
@@ -301,15 +290,11 @@ test("blocks calls until a failed transcription choice loads", async () => {
 	});
 	const view = await render(tree(queries));
 	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Model: Choose" }));
-	await user.press(screen.getByRole("button", { name: "Choose Voice model" }));
 	expect(await screen.findByText("Keychain locked")).toBeOnTheScreen();
 	expect(
 		screen.getByRole("button", { name: "Start voice call" }),
 	).toBeDisabled();
-	await user.press(
-		screen.getByRole("button", { name: "Retry loading transcription choice" }),
-	);
+	await user.press(screen.getByRole("button", { name: "Try again" }));
 	await waitFor(() =>
 		expect(
 			screen.getByRole("button", { name: "Start voice call" }),
@@ -328,12 +313,9 @@ test("restores the saved transcription model", async () => {
 	} as unknown as Awaited<ReturnType<typeof Keychain.getGenericPassword>>);
 	const queries = new QueryClient();
 	const view = await render(tree(queries));
-	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Model: Choose" }));
-	await user.press(screen.getByRole("button", { name: "Choose Voice model" }));
 	expect(
 		await screen.findByRole("button", {
-			name: "Transcription: Scribe · $0.010/min",
+			name: "Transcription: Scribe",
 		}),
 	).toBeOnTheScreen();
 	await view.unmount();

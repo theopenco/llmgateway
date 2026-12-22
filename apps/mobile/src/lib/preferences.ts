@@ -14,6 +14,16 @@ export const reasoningEfforts = [
 	"xhigh",
 	"max",
 ] as const;
+export const effortLabels: Record<(typeof reasoningEfforts)[number], string> = {
+	auto: "Auto",
+	none: "None",
+	minimal: "Minimal",
+	low: "Low",
+	medium: "Medium",
+	high: "High",
+	xhigh: "Extra high",
+	max: "Maximum",
+};
 const chatSettingsSchema = z.object({
 	systemPrompt: z.string().default(""),
 	temperature: z.number().min(0).max(2).optional(),

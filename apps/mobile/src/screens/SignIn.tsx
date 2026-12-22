@@ -3,21 +3,39 @@ import { useEffect, useRef, useState } from "react";
 import { Linking, Text, View } from "react-native";
 
 import { startBrowserSignIn } from "@/auth/browser-sign-in";
-import { auth, signIn } from "@/auth/session";
-import { AppearancePicker } from "@/components/AppearancePicker";
+import { auth, signIn, signUp } from "@/auth/session";
+import { Lobby } from "@/components/Lobby";
+import { toast } from "@/components/Toast";
 import {
 	Button,
-	colors,
 	ErrorNotice,
 	Field,
-	Icon,
+	IconButton,
 	Screen,
+	Segmented,
 	styles,
 } from "@/components/ui";
 import { config } from "@/config";
 import { BrowserSignIn } from "@/screens/BrowserSignIn";
 
 type Mode = "signin" | "signup" | "reset";
+
+const greetings: Record<Mode, { headline: string; message: string }> = {
+	signin: {
+		headline: "Welcome back to the Lounge.",
+		message:
+			"Your chats, studios, and favorite models are right where you left them.",
+	},
+	signup: {
+		headline: "Pull up a chair.",
+		message: "Chat, draw, film, and talk with the best AI models in one place.",
+	},
+	reset: {
+		headline: "Let’s get you back in.",
+		message: "We will email you a link to set a new password.",
+	},
+};
+
 export function SignIn({
 	onSignedIn,
 }: {
@@ -27,8 +45,8 @@ export function SignIn({
 	const [name, setName] = useState("");
 	const [email, setEmail] = useState("");
 	const [password, setPassword] = useState("");
+	const [visible, setVisible] = useState(false);
 	const [notice, setNotice] = useState("");
-	const [showAppearance, setShowAppearance] = useState(false);
 	const browserControllerRef = useRef<AbortController | null>(null);
 	useEffect(
 		() => () =>
@@ -48,20 +66,13 @@ export function SignIn({
 		onSuccess: (token) => onSignedIn(token),
 	});
 	const signup = useMutation({
-		mutationFn: async () => {
-			const result = await auth.signUp.email({
-				name: name.trim(),
-				email: email.trim(),
-				password,
-				callbackURL: config.webUrl,
-			});
-			if (result.error) {
-				throw new Error(
-					result.error.message ?? "Could not create your account.",
-				);
+		mutationFn: () => signUp({ name, email, password }),
+		onSuccess: (token) => {
+			if (token) {
+				toast("Welcome. Check your email to confirm your address.", "mail");
+				onSignedIn(token);
+				return;
 			}
-		},
-		onSuccess: () => {
 			setMode("signin");
 			setNotice("Check your email to verify your account, then sign in.");
 		},
@@ -83,8 +94,9 @@ export function SignIn({
 				"If an account exists for this email, you will receive a password reset link.",
 			),
 	});
-	const openWebsite = useMutation({
-		mutationFn: (url: string) => Linking.openURL(url),
+	const openPage = useMutation({
+		mutationFn: (page: "terms" | "privacy") =>
+			Linking.openURL(`${config.accountUrl}/legal/${page}`),
 	});
 	const accountBusy = login.isPending || signup.isPending || reset.isPending;
 	const busy = accountBusy || browser.isPending;
@@ -94,6 +106,7 @@ export function SignIn({
 		login.reset();
 		signup.reset();
 		reset.reset();
+		browser.reset();
 	}
 	if (browser.data && browserControllerRef.current) {
 		return (
@@ -109,56 +122,41 @@ export function SignIn({
 			/>
 		);
 	}
+	const tooShort = mode === "signup" && password.length < 12;
 	return (
-		<Screen fullScreen>
-			<View
-				style={{
-					paddingTop: 28,
-					paddingBottom: 16,
-					gap: 14,
-					alignItems: "center",
-				}}
-			>
-				<View
-					style={{
-						width: 60,
-						height: 60,
-						borderRadius: 20,
-						backgroundColor: colors.accent,
-						alignItems: "center",
-						justifyContent: "center",
-						marginBottom: 8,
-					}}
-				>
-					<Icon name="sparkles" size={30} color="ink" />
-				</View>
-				<Text style={[styles.title, { fontSize: 36, textAlign: "center" }]}>
-					{mode === "signin"
-						? "The Lounge"
-						: mode === "signup"
-							? "Create your account"
-							: "Reset your password"}
-				</Text>
-				<Text style={[styles.muted, { fontSize: 16, textAlign: "center" }]}>
-					{mode === "signin"
-						? "Make room for your ideas."
-						: mode === "signup"
-							? "Your models and ideas, all together."
-							: "We’ll email you a link to get back in."}
-				</Text>
-			</View>
+		<Screen fullScreen width={480} contentStyle={{ paddingTop: 10, gap: 18 }}>
+			<Lobby {...greetings[mode]} />
+			{mode !== "reset" && (
+				<Segmented
+					label="Account"
+					value={mode}
+					disabled={busy}
+					options={[
+						{ value: "signin", label: "Sign in" },
+						{
+							value: "signup",
+							label: "Create account",
+							accessibilityLabel: "Create an account",
+						},
+					]}
+					onChange={changeMode}
+				/>
+			)}
 			{mode === "signup" && (
 				<Field
 					label="Name"
 					value={name}
 					onChangeText={setName}
 					autoComplete="name"
+					textContentType="name"
 				/>
 			)}
 			<Field
 				label="Email"
 				autoCapitalize="none"
+				autoCorrect={false}
 				autoComplete="email"
+				textContentType="username"
 				keyboardType="email-address"
 				value={email}
 				onChangeText={setEmail}
@@ -166,17 +164,31 @@ export function SignIn({
 			{mode !== "reset" && (
 				<Field
 					label="Password"
-					secureTextEntry
+					secureTextEntry={!visible}
+					autoCapitalize="none"
+					autoCorrect={false}
 					autoComplete={mode === "signin" ? "current-password" : "new-password"}
+					// iOS cannot save a suggested password for an app without an
+					// associated domain, and its suggestion covers the field.
+					textContentType="password"
 					value={password}
 					onChangeText={setPassword}
+					accessory={
+						<IconButton
+							name={visible ? "hidden" : "visible"}
+							accessibilityLabel={visible ? "Hide password" : "Show password"}
+							iconSize={19}
+							color="muted"
+							onPress={() => setVisible(!visible)}
+						/>
+					}
+					hint={mode === "signup" ? "At least 12 characters." : undefined}
+					onSubmitEditing={() => {
+						if (mode === "signin" && email.trim() && password && !busy) {
+							login.mutate();
+						}
+					}}
 				/>
-			)}
-			{mode === "signup" && (
-				<Text style={styles.muted}>
-					Use 12–128 characters. Creating an account means you agree to the
-					Terms of Use and Privacy Policy.
-				</Text>
 			)}
 			<ErrorNotice
 				error={
@@ -184,7 +196,7 @@ export function SignIn({
 					signup.error ??
 					reset.error ??
 					browser.error ??
-					openWebsite.error
+					openPage.error
 				}
 			/>
 			{!!notice && (
@@ -196,7 +208,7 @@ export function SignIn({
 				accessibilityLabel={mode === "signin" ? "Enter the Lounge" : undefined}
 				title={
 					mode === "signin"
-						? "Continue"
+						? "Enter the Lounge"
 						: mode === "signup"
 							? "Create account"
 							: "Send reset link"
@@ -207,7 +219,7 @@ export function SignIn({
 					!email.trim() ||
 					(mode !== "reset" && !password) ||
 					(mode === "signup" &&
-						(!name.trim() || password.length < 12 || password.length > 128))
+						(!name.trim() || tooShort || password.length > 128))
 				}
 				onPress={() =>
 					mode === "signin"
@@ -217,94 +229,64 @@ export function SignIn({
 							: reset.mutate()
 				}
 			/>
-			{mode === "signin" ? (
-				<>
-					<View style={[styles.row, { gap: 14 }]}>
-						<View
-							style={{ height: 1, backgroundColor: colors.subtle, flex: 1 }}
-						/>
-						<Text style={styles.muted}>or</Text>
-						<View
-							style={{ height: 1, backgroundColor: colors.subtle, flex: 1 }}
-						/>
-					</View>
+			{mode === "signin" && (
+				<View style={{ gap: 10 }}>
 					<Button
-						title="Sign in with browser"
+						title="Forgot password?"
+						quiet
+						compact
+						disabled={busy}
+						onPress={() => changeMode("reset")}
+					/>
+					<Button
+						title="Continue with single sign-on"
+						icon="building"
 						secondary
 						busy={browser.isPending}
 						disabled={busy}
 						onPress={startBrowser}
 					/>
-					<Text style={[styles.muted, { textAlign: "center", marginTop: -8 }]}>
-						Use a passkey, social sign-in, or SSO.
+					<Text style={[styles.caption, { textAlign: "center" }]}>
+						Joined on the web with Google, GitHub, or a passkey? Use “Forgot
+						password?” to set a password for the app.
 					</Text>
-					<View
-						style={{
-							flexDirection: "row",
-							justifyContent: "center",
-							flexWrap: "wrap",
-						}}
-					>
-						<Button
-							title="Create an account"
-							quiet
-							disabled={busy}
-							onPress={() => changeMode("signup")}
-						/>
-						<Button
-							title="Forgot password?"
-							quiet
-							disabled={busy}
-							onPress={() => changeMode("reset")}
-						/>
-					</View>
-				</>
-			) : (
+				</View>
+			)}
+			{mode === "reset" && (
 				<Button
 					title="Back to sign in"
-					secondary
+					quiet
 					disabled={busy}
 					onPress={() => changeMode("signin")}
 				/>
 			)}
 			{mode === "signup" && (
-				<View style={styles.row}>
-					<Button
-						title="Terms"
-						quiet
-						onPress={() =>
-							openWebsite.mutate(`${config.accountUrl}/legal/terms`)
-						}
-					/>
-					<Button
-						title="Privacy"
-						quiet
-						onPress={() =>
-							openWebsite.mutate(`${config.accountUrl}/legal/privacy`)
-						}
-					/>
-				</View>
+				<Text style={[styles.caption, { textAlign: "center" }]}>
+					By creating an account you confirm you are 18 or older and agree to
+					the Terms of Use and Privacy Policy. Objectionable content and abusive
+					behavior are not tolerated.
+				</Text>
 			)}
 			<View
 				style={{
+					flexDirection: "row",
+					justifyContent: "center",
 					marginTop: "auto",
-					alignItems: "center",
-					gap: 2,
-					paddingTop: 12,
 				}}
 			>
 				<Button
-					title="Visit the Lounge website"
+					title="Terms of Use"
 					quiet
-					onPress={() => openWebsite.mutate(config.webUrl)}
+					compact
+					onPress={() => openPage.mutate("terms")}
 				/>
 				<Button
-					title="Appearance"
+					title="Privacy Policy"
 					quiet
-					onPress={() => setShowAppearance(!showAppearance)}
+					compact
+					onPress={() => openPage.mutate("privacy")}
 				/>
 			</View>
-			{showAppearance && <AppearancePicker />}
 		</Screen>
 	);
 }

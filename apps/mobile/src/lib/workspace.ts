@@ -4,10 +4,16 @@ import { z } from "zod";
 
 import { ApiError, client, queryClient } from "@/api/client";
 
+import { findFallbackOrganization } from "@llmgateway/shared/organization-fallback";
+
 const schema = z.object({
 	organizationId: z.string().min(1),
 	projectId: z.string().min(1),
 });
+interface Start {
+	organizationId: string;
+	projectId?: string;
+}
 export type Workspace = z.infer<typeof schema> & { name: string };
 const service = "io.llmgateway.lounge.workspace";
 const queryKey = ["native-workspace"];
@@ -79,12 +85,38 @@ async function resolveWorkspace(
 	}
 }
 
+/**
+ * Where a new installation begins: the personal workspace, or like the web
+ * app an organization that can pay for replies when the personal one cannot.
+ */
+async function startingWorkspace(signal?: AbortSignal): Promise<Start> {
+	const personal = await client.GET("/playground/chat-org", { signal });
+	if (!personal.data) {
+		throw new Error(
+			"Your personal workspace could not be loaded. Please try again.",
+		);
+	}
+	const plan = await client.GET("/chat-plans/status", { signal });
+	if (
+		!plan.data ||
+		plan.data.chatPlan !== "none" ||
+		Number(plan.data.regularCredits) > 0
+	) {
+		return personal.data;
+	}
+	const { data } = await client.GET("/orgs", { signal });
+	const fallback = findFallbackOrganization(
+		(data?.organizations ?? []).filter((item) => item.kind === "default"),
+	);
+	return fallback ? { organizationId: fallback.id } : personal.data;
+}
+
 export async function restoreWorkspace(
 	signal?: AbortSignal,
 ): Promise<Workspace> {
 	const expected = version;
 	const saved = await Keychain.getGenericPassword({ service });
-	let ids: z.infer<typeof schema>;
+	let ids: Start;
 	if (saved) {
 		try {
 			ids = schema.parse(JSON.parse(saved.password));
@@ -95,13 +127,7 @@ export async function restoreWorkspace(
 			);
 		}
 	} else {
-		const result = await client.GET("/playground/chat-org", { signal });
-		if (!result.data) {
-			throw new Error(
-				"Your personal workspace could not be loaded. Please try again.",
-			);
-		}
-		ids = result.data;
+		ids = await startingWorkspace(signal);
 	}
 	const workspace = await resolveWorkspace(
 		ids.organizationId,

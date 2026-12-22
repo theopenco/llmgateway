@@ -6,6 +6,11 @@ import {
 import { Share } from "react-native";
 import { Dirs, FileSystem } from "react-native-file-access";
 
+import NativeLoungeDevice from "@/native/NativeLoungeDevice";
+
+/** Photos keeps pictures and videos, Files keeps anything, Share asks. */
+export type ExportTarget = "photos" | "files" | "share";
+
 let exportSequence = 0;
 
 function temporaryPath(name: string) {
@@ -14,7 +19,7 @@ function temporaryPath(name: string) {
 
 export async function exportRemoteFile(
 	file: { url: string; name: string },
-	action: "save" | "share",
+	target: ExportTarget,
 ) {
 	const path = temporaryPath(file.name);
 	try {
@@ -24,7 +29,7 @@ export async function exportRemoteFile(
 				`Download failed (${response.status}). Try refreshing the video.`,
 			);
 		}
-		await exportLocalFile(path, action);
+		return await exportLocalFile(path, target);
 	} finally {
 		if (await FileSystem.exists(path)) {
 			await FileSystem.unlink(path);
@@ -34,35 +39,41 @@ export async function exportRemoteFile(
 
 export async function exportFile(
 	file: { base64: string; name: string },
-	action: "save" | "share",
+	target: ExportTarget,
 ) {
 	const path = temporaryPath(file.name);
 	await FileSystem.writeFile(path, file.base64, "base64");
 	try {
-		await exportLocalFile(path, action);
+		return await exportLocalFile(path, target);
 	} finally {
 		await FileSystem.unlink(path);
 	}
 }
 
-export async function exportLocalFile(path: string, action: "save" | "share") {
+/** Resolves to false when the person backs out. */
+export async function exportLocalFile(path: string, target: ExportTarget) {
 	try {
 		const url = `file://${path.split("/").map(encodeURIComponent).join("/")}`;
-		if (action === "share") {
-			await Share.share({ url });
-		} else {
-			const saved = await saveDocuments({ sourceUris: [url], copy: true });
-			const failed = saved.find((file) => file.error);
-			if (failed) {
-				throw new Error(failed.error ?? "The file could not be saved.");
-			}
+		if (target === "photos") {
+			await NativeLoungeDevice.saveToPhotos(path, /\.(mp4|mov)$/i.test(path));
+			return true;
 		}
+		if (target === "share") {
+			const result = await Share.share({ url });
+			return result.action !== Share.dismissedAction;
+		}
+		const [result] = await saveDocuments({ sourceUris: [url], copy: true });
+		if (result?.error) {
+			throw new Error(result.error);
+		}
+		return true;
 	} catch (error) {
 		if (
-			!isErrorWithCode(error) ||
-			error.code !== errorCodes.OPERATION_CANCELED
+			isErrorWithCode(error) &&
+			error.code === errorCodes.OPERATION_CANCELED
 		) {
-			throw error;
+			return false;
 		}
+		throw error;
 	}
 }
