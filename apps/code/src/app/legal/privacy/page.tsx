@@ -204,7 +204,13 @@ export default function PrivacyPage() {
 				</li>
 				<li>
 					<strong>Logs and audit trails</strong> — kept for security and
-					integrity for up to 12 months
+					integrity for up to 12 months, except sign-in records
+				</li>
+				<li>
+					<strong>Sign-in records</strong> (the IP addresses and browser details
+					used to sign in to your account) — kept for up to 24 months after they
+					were last used, and for longer while your account is deactivated, as
+					described in the Base Policy
 				</li>
 			</ul>
 			<hr />
