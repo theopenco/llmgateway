@@ -427,6 +427,38 @@ describe("admin child-safety review", () => {
 			});
 		});
 
+		test.each([
+			{ name: "confirmed", autoSuspend: false, lift: "restore" },
+			{ name: "automatic", autoSuspend: true, lift: "dismiss" },
+		])(
+			"works after a suspended ($name), then disabled organization's case is closed",
+			async ({ autoSuspend, lift }) => {
+				const caseId = await openCase(autoSuspend);
+				if (!autoSuspend) {
+					await decide(caseId, "suspend");
+				}
+				await disable();
+				await decide(caseId, lift);
+				expect((await organization())?.status).toBe("deleted");
+
+				expect((await setStatus("active")).status).toBe(200);
+				expect(await organization()).toMatchObject({
+					status: "active",
+					blockReason: null,
+				});
+			},
+		);
+
+		test("is refused for a suspended organization, disabled or not, while the case holds", async () => {
+			await decide(await openCase(), "suspend");
+			expect((await setStatus("active")).status).toBe(409);
+			expect((await organization())?.status).toBe("inactive");
+
+			await disable();
+			expect((await setStatus("active")).status).toBe(409);
+			expect((await organization())?.status).toBe("deleted");
+		});
+
 		test("is refused by a confirmation still being committed", async () => {
 			const caseId = await openCase();
 			await block();

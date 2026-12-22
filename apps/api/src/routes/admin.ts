@@ -204,7 +204,6 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
@@ -10518,18 +10517,6 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
 	}
-	// Lifted only through the review queue, which audits the decision.
-	const childSafetyHold = () =>
-		new HTTPException(409, {
-			message:
-				"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
-		});
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw childSafetyHold();
-	}
 
 	const cancelledSubscriptionIds =
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
@@ -10537,13 +10524,17 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const updateOrganization = async (
 		executor: Pick<typeof db, "insert" | "select" | "update">,
 	): Promise<void> => {
-		// The stored reason is not enough: a block or disable overwrites it, and
-		// a case confirmed afterwards leaves it as it is.
+		// Lifted only through the review queue, which audits the decision. The
+		// case decides, not the stored reason: a block overwrites that, and it
+		// outlives the case when the organization was disabled.
 		if (
 			status === "active" &&
 			(await isHeldByChildSafetyReview(executor, orgId))
 		) {
-			throw childSafetyHold();
+			throw new HTTPException(409, {
+				message:
+					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+			});
 		}
 		await executor
 			.update(tables.organization)
