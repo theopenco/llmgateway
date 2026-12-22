@@ -300,9 +300,16 @@ function buildMediaColumns(
 				? `${unit}, ${variants[0].label.toLowerCase()}`
 				: unit,
 		better: "low" as const,
-		value: ({ mapping }: ProviderGroup) =>
-			getMediaPricing(mapping, output)?.rows.find((row) => row.id === id)
-				?.prices[0]?.price ?? null,
+		value: ({ mapping }: ProviderGroup) => {
+			const pricing = getMediaPricing(mapping, output);
+			const row = pricing?.rows.find((candidate) => candidate.id === id);
+			// The unit names an option once there are several, so match it by id.
+			const index =
+				variants.length > 1
+					? pricing?.columns.findIndex(({ id: key }) => key === variants[0].id)
+					: 0;
+			return row?.prices[index ?? 0]?.price ?? null;
+		},
 		format: (value: number) => formatMediaPrice(value, digits, true),
 	}));
 }

@@ -18,8 +18,8 @@ export interface ModelCodeExampleOptions {
 	imageInputRequired?: boolean | null;
 }
 
-function curl(path: string, body: Record<string, unknown>, flags = ""): string {
-	return `curl${flags} -X POST https://api.llmgateway.io/v1/${path} \\
+function curl(path: string, body: Record<string, unknown>): string {
+	return `curl -sS --fail -X POST https://api.llmgateway.io/v1/${path} \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \\
   -d '${JSON.stringify(body, null, 2)}'`;
@@ -39,26 +39,22 @@ function videoExamples({
 			id: "curl",
 			label: "cURL",
 			language: "bash",
-			code: `VIDEO_ID=$(${curl(
-				"videos",
-				{
-					model: modelId,
-					prompt,
-					seconds,
-					...(imageInputRequired
-						? { image: { image_url: "https://example.com/first-frame.png" } }
-						: {}),
-					...(lipSync
-						? {
-								input_reference: {
-									image_url: "https://example.com/presenter.png",
-								},
-								reference_audios: ["https://example.com/script.mp3"],
-							}
-						: {}),
-				},
-				" -sS --fail",
-			)} | jq -r .id)
+			code: `VIDEO_ID=$(${curl("videos", {
+				model: modelId,
+				prompt,
+				seconds,
+				...(imageInputRequired
+					? { image: { image_url: "https://example.com/first-frame.png" } }
+					: {}),
+				...(lipSync
+					? {
+							input_reference: {
+								image_url: "https://example.com/presenter.png",
+							},
+							reference_audios: ["https://example.com/script.mp3"],
+						}
+					: {}),
+			})} | jq -r .id)
 
 # Wait for the job to finish
 while true; do
