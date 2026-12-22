@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { findFallbackOrganization } from "./organization-fallback";
+import { findFallbackOrganization } from "./organization-fallback.js";
 
 describe.each(["developer", "project_admin"] as const)(
 	"%s membership",
