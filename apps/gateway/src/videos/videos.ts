@@ -31,6 +31,7 @@ import {
 	getContentFilterScoreThresholds,
 	type TieredContentFilterPlan,
 } from "@/chat/tools/tiered-content-filter.js";
+import { recordVideoHashes } from "@/chat/tools/video-hash-store.js";
 import {
 	isVideoSafetyActive,
 	startVideoSafetyScan,
@@ -6886,6 +6887,17 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		...(sourceVideoInput ? [sourceVideoInput.url] : []),
 		...referenceVideoInputs,
 	];
+	if (!videoDraft) {
+		recordVideoHashes({
+			videos: inputVideoUrls.map((url, index) => ({ index, url })),
+			direction: "input",
+			endpoint: "videos",
+			settings: videoContentFilterSettings,
+			organization,
+			context: videoContentFilterContext,
+			zeroDataRetention: false,
+		});
+	}
 	if (
 		!videoDraft &&
 		inputVideoUrls.length > 0 &&
@@ -6925,6 +6937,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		? null
 		: startVideoSafetyScan({
 				videos: inputVideoUrls.map((url, index) => ({ index, url })),
+				preserveMessages: videoModerationMessages,
 				settings: videoContentFilterSettings,
 				organization,
 				context: videoContentFilterContext,

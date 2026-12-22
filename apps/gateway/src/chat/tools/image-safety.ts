@@ -25,6 +25,7 @@ import {
 	storeFlaggedPayload,
 	type FlaggedPayloadOrigin,
 	type RequestImage,
+	type StoreFlaggedPayloadOptions,
 } from "./flagged-payload.js";
 
 import type { GatewayContentFilterContext } from "./openai-content-filter.js";
@@ -232,9 +233,9 @@ export async function resolveTier(organization: TieredContentFilterOrg) {
 	return getOrgContentFilterTier(organization, lifetimeSpend);
 }
 
-/** What one scan sends: images (hashes or bytes) or videos (bytes). */
+/** What one scan sends: images or videos, as hashes or bytes. */
 export interface MediaScan {
-	path: "/v1/images/scan" | "/v1/videos/scan";
+	path: "/v1/images/scan" | "/v1/videos/scan" | "/v1/videos/match";
 	field: "images" | "videos";
 	timeoutMs: number;
 	/** Loads and encodes the items; throwing fails the scan. */
@@ -596,7 +597,7 @@ function recordImageSafetyFinding(
 	scanned: ScanResult,
 	options: Parameters<typeof startImageSafetyScan>[0],
 ): void {
-	const { context, origin, settings, organization } = options;
+	const { context, settings, organization } = options;
 	// Verdict indices follow the preserved messages, where screened images
 	// (e.g. generated ones) come after the request's own.
 	const offset = options.preserveMessages
@@ -627,21 +628,8 @@ function recordImageSafetyFinding(
 	if (isEuGatewayMode()) {
 		return;
 	}
-	const flagged = result.images.filter(
-		(image) => image.verdict === "match" || image.verdict === "suspected",
-	);
-	const categoryScores = Object.fromEntries(
-		flagged.map((image) => [
-			`image_csam/${image.index}/${image.verdict}`,
-			image.verdict === "match" ? 1 : (image.score ?? 0),
-		]),
-	);
+	const flagged = result.images.filter(isFinding);
 	const review = settings.childSafetyReview;
-	const preserve =
-		settings.preserveFlaggedPayloads &&
-		settings.preserveFlaggedImages &&
-		(organization.plan !== "enterprise" ||
-			settings.preserveFlaggedPayloadsEnterprise);
 	const logFailure = (what: string) => (error: unknown) => {
 		logger.error(
 			`Failed to ${what} for an image safety finding`,
@@ -674,37 +662,82 @@ function recordImageSafetyFinding(
 				.catch(logFailure("open a review case")),
 		);
 	}
-	if (!preserve) {
+	if (!keepsFindingEvidence(settings, organization)) {
 		return;
 	}
 	void trackPendingWork(
-		(async () => {
-			const { tier, level } = await resolveTier(organization);
-			await storeFlaggedPayload({
-				plan: {
-					provider: options.provider ?? "unknown",
-					classifier: "image_safety",
-					tier,
-					level,
-					hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
-				},
-				evaluation: {
-					action: result.action === "blocked" ? "blocked" : "logged",
-					matchedCategories: Object.keys(categoryScores),
-					categoryScores,
-					matchedInputTypes: ["image"],
-				},
-				messages: options.preserveMessages ?? options.messages,
-				// The bytes that were screened, not a second download.
-				preloadedImages: result.screened,
-				priorityImageIndices: flagged.map((image) => image.index),
-				context,
-				origin,
-				groups: ["csam"],
-				keepImages: true,
-			});
-		})().catch(logFailure("preserve the payload")),
+		preserveSafetyFinding(result, options, "image", {
+			messages: options.preserveMessages ?? options.messages,
+			// The bytes that were screened, not a second download.
+			preloadedImages: result.screened,
+			priorityImageIndices: flagged.map((image) => image.index),
+		}).catch(logFailure("preserve the payload")),
 	);
+}
+
+export function isFinding(item: ImageSafetyVerdict): boolean {
+	return item.verdict === "match" || item.verdict === "suspected";
+}
+
+/** Whether a finding keeps the request with its images or videos. */
+export function keepsFindingEvidence(
+	settings: ContentFilterSettings,
+	organization: { plan: string | null },
+): boolean {
+	return (
+		settings.preserveFlaggedPayloads &&
+		settings.preserveFlaggedImages &&
+		(organization.plan !== "enterprise" ||
+			settings.preserveFlaggedPayloadsEnterprise)
+	);
+}
+
+/** Stores the request behind an image or video finding, encrypted. */
+export async function preserveSafetyFinding(
+	result: ImageSafetyOutcome,
+	options: {
+		settings: ContentFilterSettings;
+		organization: TieredContentFilterOrg;
+		context: GatewayContentFilterContext;
+		origin: FlaggedPayloadOrigin;
+		provider: string | undefined;
+	},
+	kind: SafetyMediaKind,
+	evidence: Pick<
+		StoreFlaggedPayloadOptions,
+		"messages" | "preloadedImages" | "priorityImageIndices" | "videos"
+	>,
+): Promise<void> {
+	const { settings } = options;
+	const categoryScores = Object.fromEntries(
+		result.images
+			.filter(isFinding)
+			.map((item) => [
+				`${kind}_csam/${item.index}/${item.verdict}`,
+				item.verdict === "match" ? 1 : (item.score ?? 0),
+			]),
+	);
+	const { tier, level } = await resolveTier(options.organization);
+	await storeFlaggedPayload({
+		...evidence,
+		plan: {
+			provider: options.provider ?? "unknown",
+			classifier: `${kind}_safety`,
+			tier,
+			level,
+			hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
+		},
+		evaluation: {
+			action: result.action === "blocked" ? "blocked" : "logged",
+			matchedCategories: Object.keys(categoryScores),
+			categoryScores,
+			...(kind === "image" ? { matchedInputTypes: ["image"] } : {}),
+		},
+		context: options.context,
+		origin: options.origin,
+		groups: ["csam"],
+		keepImages: true,
+	});
 }
 
 export const CASE_RETRY_DELAY_MS = 1_000;
@@ -725,12 +758,13 @@ export async function openImageSafetyCase(
 	const { context, origin } = options;
 	// Suspension before review follows the existing pattern rules (young,
 	// low-spend organization, repeated hits), and only for a confirmed CSAM
-	// match or a classifier hit. Unconfirmed matches and video findings only
-	// open a case.
+	// match or an image classifier hit. Unconfirmed matches and a video
+	// classifier's suspicion only open a case.
 	const trigger = findingTrigger(result, kind);
 	const autoSuspend =
-		kind === "image" &&
-		trigger !== "image_unconfirmed_match" &&
+		(trigger === "image_csam_match" ||
+			trigger === "video_csam_match" ||
+			trigger === "image_csam_classifier") &&
 		(await isAutoSuspendEligible(context.organizationId, review))
 			? review
 			: false;

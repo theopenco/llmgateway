@@ -154,14 +154,18 @@ export const DEFAULT_IMAGE_SAFETY_SETTINGS: ImageSafetySettings =
 
 /**
  * Video safety, independent of image safety: request and generated videos are
- * sent (as files) to the internal moderation service. Off unless enabled here
- * and the service is configured; off, videos are not screened.
+ * hashed in the gateway and screened by the internal moderation service. Off
+ * unless enabled here and the service is configured; off, videos are not
+ * screened.
  */
 export const videoSafetySettingsSchema = z.object({
 	enabled: z.boolean().default(false),
 	// Block on the service's decision. Off screens in the background and
 	// only records what it finds.
 	enforce: z.boolean().default(false),
+	// Send the video files instead of only their hashes. Off, only exact
+	// copies of a listed file match.
+	sendVideos: z.boolean().default(false),
 	// Covers downloading the video and the service's check.
 	timeoutMs: z.number().int().min(1000).max(30_000).default(20_000),
 	failMode: z.enum(IMAGE_SAFETY_FAIL_MODES).default("open"),
@@ -245,6 +249,10 @@ export const contentFilterSettingsSchema = z.object({
 	// in `image_hash_record`, to match hash lists later. Stored, never
 	// checked or sent anywhere. Off: no image is hashed for it.
 	storeImageHashes: z.boolean().default(false),
+	// Whether the gateway records SHA-256, SHA-1 and MD5 of every video it sees
+	// in `image_hash_record`, to match hash lists later. A linked video is
+	// downloaded once for it. Off: no video is downloaded or hashed for it.
+	storeVideoHashes: z.boolean().default(false),
 	// OpenAI `sexual/minors` score, on any input, that keeps images.
 	preserveImagesMinorsThreshold: z
 		.number()
@@ -318,6 +326,7 @@ export function toEuContentFilterSettings(
 		preserveFlaggedImages: false,
 		hashFlaggedPayloadImages: false,
 		storeImageHashes: false,
+		storeVideoHashes: false,
 	};
 }
 

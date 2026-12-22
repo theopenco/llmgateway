@@ -23,7 +23,7 @@ export default function PrivacyPage() {
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> November 30, 2026
+				<strong>Last Updated:</strong> December 23, 2026
 			</p>
 			<LegalSummary variant="privacy" />
 			<p>
@@ -119,9 +119,10 @@ export default function PrivacyPage() {
 				encrypted copy, readable only by authorized staff with full
 				administrative access, generally for 90 days, or one year after a report
 				to NCMEC. When a request that contains images shows signs of sexual
-				content involving a minor, the images themselves, including linked ones,
-				are kept as well, encrypted and up to a size limit; other flagged
-				requests keep only hashes of their images.
+				content involving a minor, or an image or video matches a list of known
+				child sexual abuse material, the images or the matched video, including
+				linked ones, are kept as well, encrypted and up to a size limit; other
+				flagged requests keep only hashes of their images.
 			</p>
 			<h3>c. Cookies and Local Storage</h3>
 			<p>
@@ -199,8 +200,9 @@ export default function PrivacyPage() {
 					responses are discarded once the request completes. The exceptions are
 					the Responses API described in Section&nbsp;1b, whose stored responses
 					are kept for up to 30 days and then deleted, flagged content, kept as
-					described in Section&nbsp;1b and the Base Policy, and image hashes
-					(never the images), kept for 30 days as described in the Base Policy
+					described in Section&nbsp;1b and the Base Policy, and image and video
+					hashes (never the files), kept for 30 days as described in the Base
+					Policy
 				</li>
 				<li>
 					<strong>Logs and audit trails</strong> — kept for security and

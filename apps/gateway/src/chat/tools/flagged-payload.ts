@@ -700,6 +700,14 @@ export function buildFlaggedPayload(
 	};
 }
 
+export interface FlaggedVideo extends Pick<
+	FlaggedPayloadImageHash,
+	"sha256" | "md5" | "urlSha256" | "mimeType" | "bytes" | "error"
+> {
+	/** The file, when it is kept; the caller applies the size cap. */
+	data?: Buffer;
+}
+
 export interface StoreFlaggedPayloadOptions {
 	/** What flagged it: a tiered plan, or another detector in its shape. */
 	plan: Pick<
@@ -726,6 +734,8 @@ export interface StoreFlaggedPayloadOptions {
 	preloadedImages?: Map<string, { bytes: Buffer; mimeType?: string }>;
 	/** Image indices that caused the finding; kept before the newest others. */
 	priorityImageIndices?: readonly number[];
+	/** Videos that caused the finding, listed after the images. */
+	videos?: readonly FlaggedVideo[];
 	now?: Date;
 }
 
@@ -750,6 +760,19 @@ export async function storeFlaggedPayload(
 					options.priorityImageIndices,
 				)
 			: { hashes: [], images: [] };
+	for (const [position, { data, ...video }] of (
+		options.videos ?? []
+	).entries()) {
+		const index = payload.imageCount + position;
+		hashes.push({ index, media: "video", ...video, stored: Boolean(data) });
+		if (data) {
+			images.push({
+				index,
+				mimeType: video.mimeType ?? "application/octet-stream",
+				data: data.toString("base64"),
+			});
+		}
+	}
 	await db.insert(tables.contentFilterFlaggedPayload).values({
 		id,
 		createdAt: now,

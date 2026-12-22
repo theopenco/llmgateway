@@ -224,6 +224,7 @@ interface ContentFilterSettingsFormProps {
 		preserveImagesMinorsThreshold: number;
 		hashFlaggedPayloadImages: boolean;
 		storeImageHashes?: boolean;
+		storeVideoHashes?: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
 		imageSafety: ImageSafetySettings;
 		videoSafety?: VideoSafetySettings;
@@ -311,6 +312,8 @@ export function ContentFilterSettingsForm({
 	);
 	const storedImageHashes = settings.storeImageHashes ?? false;
 	const [storeImageHashes, setStoreImageHashes] = useState(storedImageHashes);
+	const storedVideoHashes = settings.storeVideoHashes ?? false;
+	const [storeVideoHashes, setStoreVideoHashes] = useState(storedVideoHashes);
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
@@ -609,6 +612,9 @@ export function ContentFilterSettingsForm({
 					...(storeImageHashes !== storedImageHashes
 						? { storeImageHashes }
 						: {}),
+					...(storeVideoHashes !== storedVideoHashes
+						? { storeVideoHashes }
+						: {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
 						settings.preserveImagesMinorsThreshold
@@ -902,8 +908,8 @@ export function ContentFilterSettingsForm({
 								to 8 images and 10 MiB), only when OpenAI scores
 								&quot;sexual/minors&quot; at the score below (0.9 by default) or
 								higher. Other classifiers never keep images, so without OpenAI
-								moderation nothing is kept here. Image safety findings below
-								keep their images too.
+								moderation nothing is kept here. Image and video safety findings
+								below keep their images, or videos up to 10 MiB, too.
 							</p>
 						</div>
 					</div>
@@ -950,6 +956,30 @@ export function ContentFilterSettingsForm({
 								later. Nothing is checked or sent anywhere. Skips the EU
 								gateway, zero data retention and Enterprise organizations; a
 								remote image is never fetched for it.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-store-video-hashes"
+							checked={storeVideoHashes}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setStoreVideoHashes(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-store-video-hashes">
+								Store video hashes
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Records SHA-256, SHA-1 and MD5 of every video a
+								request sends or generates (up to 256 MiB) for 30 days, to match
+								hash lists later. Nothing is checked. A linked or generated
+								video is downloaded once in the background and never kept. Same
+								exemptions as image hashes.
 							</p>
 						</div>
 					</div>

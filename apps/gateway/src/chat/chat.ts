@@ -605,6 +605,7 @@ import {
 } from "./tools/transform-streaming-to-openai.js";
 import { validateFreeModelUsage } from "./tools/validate-free-model-usage.js";
 import { validateModelCapabilities } from "./tools/validate-model-capabilities.js";
+import { recordVideoHashes } from "./tools/video-hash-store.js";
 import {
 	listRequestVideos,
 	startVideoSafetyScan,
@@ -6352,18 +6353,29 @@ chat.openapi(completions, async (c) => {
 			zeroDataRetention: zeroDataRetentionEnabled,
 		});
 	}
-	// Videos (base64 `file` parts) are screened only with `sendVideos` on,
-	// alongside the images.
+	// Videos (base64 `file` parts) have their own switches.
 	const requestVideos = listRequestVideos(messages as BaseMessage[]);
 	const videoSafetySettings =
 		requestVideos.length > 0
 			? (imageSafetySettings ?? (await getContentFilterSettings()))
 			: null;
+	if (!webSearchLoopRound?.followUp) {
+		recordVideoHashes({
+			videos: requestVideos,
+			direction: "input",
+			endpoint: "chat",
+			settings: videoSafetySettings,
+			organization,
+			context: contentFilterContext,
+			zeroDataRetention: zeroDataRetentionEnabled,
+		});
+	}
 	const videoSafetyScan =
 		webSearchLoopRound?.followUp || !videoSafetySettings
 			? null
 			: startVideoSafetyScan({
 					videos: requestVideos,
+					preserveMessages: messages as BaseMessage[],
 					settings: videoSafetySettings,
 					organization,
 					context: contentFilterContext,
