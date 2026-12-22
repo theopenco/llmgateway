@@ -63,6 +63,7 @@ interface Credential {
 	comment: string | null;
 	variant: string;
 	selectionStrategy: "ordered" | "round_robin";
+	trafficScope: "all" | "customer" | "internal";
 	region: string | null;
 	status: string | null;
 	config: Record<string, string>;
@@ -173,6 +174,68 @@ describe("admin provider credentials", () => {
 			where: { id: { eq: credential.id } },
 		});
 		expect(row?.selectionStrategy).toBe("ordered");
+	});
+
+	test("limits a credential to customers or internal checks", async () => {
+		const res = await create({
+			provider: "openai",
+			token: "test-scope-token",
+			skipValidation: true,
+		});
+		expect(res.status).toBe(201);
+		const { credential } = (await res.json()) as { credential: Credential };
+		expect(credential.trafficScope).toBe("all");
+		const patch = async (body: Record<string, unknown>) =>
+			await app.request(`/admin/provider-credentials/${credential.id}`, {
+				method: "PATCH",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		expect((await patch({ trafficScope: "internal" })).status).toBe(200);
+		expect((await patch({ comment: "unrelated edit" })).status).toBe(200);
+		expect((await list())[0].trafficScope).toBe("internal");
+		// Internal checks run for no plan and no organization.
+		expect((await patch({ variant: "enterprise" })).status).toBe(400);
+		await db.insert(tables.organization).values({
+			id: "org-scope",
+			name: "Scope Org",
+			billingEmail: "a@scope.test",
+		});
+		expect(
+			(await patch({ dedicatedOrganizationIds: ["org-scope"] })).status,
+		).toBe(400);
+		expect((await patch({ trafficScope: "everything" })).status).toBe(400);
+		// Both fields in one save are checked against each other, not the old row.
+		expect(
+			(await patch({ trafficScope: "internal", variant: "default" })).status,
+		).toBe(200);
+		expect(
+			(await patch({ trafficScope: "customer", variant: "enterprise" })).status,
+		).toBe(200);
+		expect((await patch({ trafficScope: "internal" })).status).toBe(400);
+		const row = await db.query.providerKey.findFirst({
+			where: { id: { eq: credential.id } },
+		});
+		expect(row?.trafficScope).toBe("customer");
+
+		const internal = await create({
+			provider: "openai",
+			token: "test-scope-token-internal",
+			trafficScope: "internal",
+			skipValidation: true,
+		});
+		expect(internal.status).toBe(201);
+		expect(
+			(
+				await create({
+					provider: "openai",
+					token: "test-scope-token-plans",
+					trafficScope: "internal",
+					variant: "plans",
+					skipValidation: true,
+				})
+			).status,
+		).toBe(400);
 	});
 
 	test("forwards the safety identifier by default and toggles it", async () => {

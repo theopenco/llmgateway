@@ -160,7 +160,7 @@ progress always use all-time spend. Daily spend bars still cover the last seven
 UTC days.
 
 Resolution is per provider: as soon as a provider has at least one shared
-(not dedicated) managed credential, credits-mode requests to it use those
+(not dedicated, not internal-only) managed credential, credits-mode requests to it use those
 credentials and its `LLM_*` environment variables are ignored entirely.
 Providers with no shared managed credential keep reading the environment, so
 you can migrate one provider at a time.
@@ -192,6 +192,16 @@ Managed credentials cover the same axes as the environment variables they replac
   it. No other organization uses a dedicated credential, and a dedicated
   credential does not supersede the provider's environment variables for them.
   Dedicated credentials apply to all plans, so they take no audience.
+- What it is **used for**. **Everything** is the default. **Customer traffic
+  only** keeps it out of the gateway's own calls (content filter, request
+  classifier, gateway web search). **Internal checks only** keeps customers off
+  it: it is never picked for a customer request and does not supersede the
+  provider's environment variables for them. Internal checks try it first and
+  fall back to the credentials set to **Everything** (or, when no managed
+  credential serves customers, the environment) while it is unhealthy or rate
+  limited. With only customer-only credentials left, internal checks fail
+  rather than use the environment. Give it a separate upstream project or account: credentials that
+  share a quota still compete.
 
 A request that resolves no region is served from the provider's default region,
 so it is served by a region-agnostic credential or by one pinned to that default

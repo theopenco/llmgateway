@@ -2364,6 +2364,7 @@ adminAirside.openapi(listRoutingSettings, async (c) => {
 								inArray(providerKey.provider, providerIds),
 								eq(providerKey.managed, true),
 								eq(providerKey.status, "active"),
+								ne(providerKey.trafficScope, "internal"),
 							),
 						)
 						.orderBy(

@@ -1,7 +1,9 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+	hasContentFilterCredential,
 	markContentFilterCredentialRateLimited,
+	reportContentFilterCredentialResult,
 	resetContentFilterCredentialCooldowns,
 	resolveContentFilterCredential,
 } from "@/chat/tools/content-filter-credential.js";
@@ -24,6 +26,7 @@ import {
 } from "@llmgateway/db";
 
 import {
+	isTrackedKeyHealthy,
 	reportTrackedKeyError,
 	reportTrackedKeySuccess,
 	resetKeyHealth,
@@ -151,6 +154,139 @@ describe("managed provider-key selection strategies", () => {
 		resetContentFilterCredentialCooldowns();
 	});
 });
+
+describe("managed credential traffic scope", () => {
+	const originalEnv = {
+		LLM_OPENAI_API_KEY: process.env.LLM_OPENAI_API_KEY,
+		LLM_OPENAI_BASE_URL: process.env.LLM_OPENAI_BASE_URL,
+	};
+
+	function restoreEnv() {
+		for (const [name, value] of Object.entries(originalEnv)) {
+			if (value === undefined) {
+				Reflect.deleteProperty(process.env, name);
+			} else {
+				process.env[name] = value;
+			}
+		}
+	}
+
+	beforeEach(async () => {
+		resetKeyHealth();
+		resetContentFilterCredentialCooldowns();
+		await waitForSwrMirrorWrites();
+		await db.delete(providerKey);
+		await redisClient.flushdb();
+		process.env.LLM_OPENAI_API_KEY = "";
+		process.env.LLM_OPENAI_BASE_URL = "";
+	});
+
+	afterEach(restoreEnv);
+
+	const resolveInternal = async (avoidIds?: ReadonlySet<string>) =>
+		(
+			await resolveContentFilterCredential(
+				"openai",
+				"/v1/moderations",
+				"omni-moderation-latest",
+				avoidIds,
+			)
+		).id;
+
+	it("hides an internal-only credential from every customer lookup", async () => {
+		await insertManaged({ id: "internal", trafficScope: "internal" });
+
+		expect(await findManagedProviderKey("openai")).toBeUndefined();
+		expect(
+			await findManagedProviderKey("openai", { pinnedKeyId: "internal" }),
+		).toBeUndefined();
+		// Not "the provider has a managed credential": the env vars stay in use.
+		expect(await hasManagedProviderCredential("openai", ORG_ID)).toBe(false);
+		const availability = await findManagedProviderAvailability();
+		expect(availability.configured).not.toContain("openai");
+		expect(availability.usable).not.toContain("openai");
+		expect(
+			await managedKeyServesOrganization(
+				{
+					provider: "openai",
+					dedicatedOrganizationIds: null,
+					trafficScope: "internal",
+				},
+				ORG_ID,
+			),
+		).toBe(false);
+	});
+
+	it("serves customers with a customer-only credential, never internal checks", async () => {
+		await insertManaged({ id: "customer", trafficScope: "customer" });
+		process.env.LLM_OPENAI_API_KEY = "env-superseded";
+
+		expect((await findManagedProviderKey("openai"))?.id).toBe("customer");
+		expect(await hasManagedProviderCredential("openai", ORG_ID)).toBe(true);
+		// Attempted and reported as failed rather than silently skipped.
+		expect(await hasContentFilterCredential("openai")).toBe(true);
+		await expect(resolveInternal()).rejects.toThrow("No managed credential");
+	});
+
+	it("rotates internal checks over the internal-only credentials", async () => {
+		await insertManaged({ id: "shared" });
+		await insertManaged({ id: "internal-a", trafficScope: "internal" });
+		await insertManaged({ id: "internal-b", trafficScope: "internal" });
+
+		const picked = [
+			await resolveInternal(),
+			await resolveInternal(),
+			await resolveInternal(),
+			await resolveInternal(),
+		];
+		expect(new Set(picked)).toEqual(new Set(["internal-a", "internal-b"]));
+		expect(picked[0]).not.toBe(picked[1]);
+	});
+
+	it("falls back to the shared credentials while no internal-only one can serve", async () => {
+		await insertManaged({ id: "shared" });
+		await insertManaged({ id: "customer", trafficScope: "customer" });
+		await insertManaged({ id: "internal", trafficScope: "internal" });
+
+		expect(await resolveInternal(new Set(["internal"]))).toBe("shared");
+
+		markContentFilterCredentialRateLimited("internal", 10_000);
+		expect(await resolveInternal()).toBe("shared");
+		// Everything on cooldown: back to our own credential, not the customers'.
+		markContentFilterCredentialRateLimited("shared", 10_000);
+		expect(await resolveInternal()).toBe("internal");
+		resetContentFilterCredentialCooldowns();
+		expect(await resolveInternal()).toBe("internal");
+
+		const internal = { id: "internal", internalOnly: true };
+		for (let index = 0; index < 3; index++) {
+			reportContentFilterCredentialResult(internal, 500);
+		}
+		expect(await resolveInternal()).toBe("shared");
+		// A rate-limited healthy key still beats a dead one, and a dead one beats
+		// not checking at all.
+		markContentFilterCredentialRateLimited("shared", 10_000);
+		expect(await resolveInternal()).toBe("shared");
+		reportTrackedKeyError("shared", 401);
+		expect(await resolveInternal()).toBe("internal");
+	});
+
+	it("falls back to the env vars when they are the shared fleet", async () => {
+		await insertManaged({ id: "internal", trafficScope: "internal" });
+		process.env.LLM_OPENAI_API_KEY = "env-shared";
+
+		expect(await resolveInternal()).toBe("internal");
+		markContentFilterCredentialRateLimited("internal", 10_000);
+		expect(await resolveInternal()).toBe("env:0");
+	});
+
+	it("tracks no health for a shared credential", async () => {
+		await insertManaged({ id: "shared" });
+		reportContentFilterCredentialResult({ id: "shared" }, 401);
+		expect(isTrackedKeyHealthy("shared")).toBe(true);
+	});
+});
+
 afterAll(async () => {
 	await waitForSwrMirrorWrites();
 	await db.delete(providerKey);

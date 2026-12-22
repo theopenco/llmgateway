@@ -79,6 +79,7 @@ import {
 	deletedProviderKeyStatus,
 	inArray,
 	isNull,
+	ne,
 	isRemovedProviderKeyStatus,
 	lt,
 	notInArray,
@@ -114,7 +115,10 @@ import { maskToken } from "@llmgateway/shared/mask-token";
 import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
-import type { ProviderKeyVariant } from "@llmgateway/db";
+import type {
+	ProviderKeyTrafficScope,
+	ProviderKeyVariant,
+} from "@llmgateway/db";
 import type {
 	ProviderDefinition,
 	ProviderId,
@@ -137,6 +141,11 @@ const PROVIDER_KEY_VARIANTS = [
 
 const variantSchema = z.enum(PROVIDER_KEY_VARIANTS);
 const statusSchema = z.enum(["active", "inactive"]);
+const trafficScopeSchema = z.enum([
+	"all",
+	"customer",
+	"internal",
+] as const satisfies readonly ProviderKeyTrafficScope[]);
 
 // One probe gating a write: a save must not hang, so it keeps a short budget.
 const SAVE_VALIDATION_TIMEOUT_MS = 30_000;
@@ -206,6 +215,11 @@ const credentialSchema = z.object({
 	 * serve a request. False locks them to their dedicated credentials.
 	 */
 	dedicatedFallback: z.boolean(),
+	/**
+	 * What the credential serves: customer requests, the gateway's own internal
+	 * checks (content filter, request classifier, gateway web search), or all.
+	 */
+	trafficScope: trafficScopeSchema,
 });
 
 /**
@@ -457,6 +471,33 @@ function assertDedicatedVariant(
 	}
 }
 
+/**
+ * Internal checks run for no organization or plan, so an internal-only
+ * credential scoped to either would never be selected. They never use a custom
+ * carrier either, whose only key would stop serving its customers.
+ */
+function assertInternalOnlyScope(
+	provider: string,
+	trafficScope: ProviderKeyTrafficScope,
+	dedicatedOrganizationIds: string[] | null,
+	variant: ProviderKeyVariant,
+) {
+	if (trafficScope !== "internal") {
+		return;
+	}
+	if (!providers.some((entry) => entry.id === provider)) {
+		throw new HTTPException(400, {
+			message: "A custom carrier's credential cannot be for internal checks.",
+		});
+	}
+	if (dedicatedOrganizationIds || variant !== "default") {
+		throw new HTTPException(400, {
+			message:
+				'A credential for internal checks only must apply to "All organizations" and cannot be dedicated to organizations.',
+		});
+	}
+}
+
 function toCredential(row: CredentialRow, context: CredentialContext) {
 	return {
 		id: row.id,
@@ -484,6 +525,7 @@ function toCredential(row: CredentialRow, context: CredentialContext) {
 				context.organizations.get(id) ?? { id, name: null, billingEmail: null },
 		),
 		dedicatedFallback: row.dedicatedFallback,
+		trafficScope: row.trafficScope,
 	};
 }
 
@@ -2318,6 +2360,8 @@ const createCredential = createRoute({
 						 * when this credential cannot serve a request. Default false.
 						 */
 						dedicatedFallback: z.boolean().optional(),
+						/** What the credential may serve. Default "all". */
+						trafficScope: trafficScopeSchema.optional(),
 						/**
 						 * Custom carriers only: serve the carrier with this key,
 						 * retiring its current provider key. A carrier without one
@@ -2351,6 +2395,12 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		body.dedicatedOrganizationIds,
 	);
 	assertDedicatedVariant(dedicatedOrganizationIds, body.variant ?? "default");
+	assertInternalOnlyScope(
+		body.provider,
+		body.trafficScope ?? "all",
+		dedicatedOrganizationIds,
+		body.variant ?? "default",
+	);
 
 	await validateConfig(body.provider, config);
 	validateRegion(body.provider, region, { required: true });
@@ -2402,6 +2452,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 				variant: body.variant ?? "default",
 				dedicatedOrganizationIds,
 				dedicatedFallback: body.dedicatedFallback ?? false,
+				trafficScope: body.trafficScope ?? "all",
 				selectionStrategy: body.selectionStrategy ?? "ordered",
 				region,
 				config,
@@ -2437,6 +2488,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		dedicatedFallback: created.dedicatedOrganizationIds
 			? created.dedicatedFallback
 			: undefined,
+		trafficScope: created.trafficScope,
 		region: created.region ?? undefined,
 		userId: user.id,
 	});
@@ -2483,6 +2535,8 @@ const updateCredential = createRoute({
 						 * when this credential cannot serve a request. Default false.
 						 */
 						dedicatedFallback: z.boolean().optional(),
+						/** What the credential may serve. */
+						trafficScope: trafficScopeSchema.optional(),
 					}),
 				},
 			},
@@ -2536,11 +2590,12 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			body.region !== undefined ||
 			body.variant !== undefined ||
 			body.dedicatedOrganizationIds !== undefined ||
+			body.trafficScope !== undefined ||
 			body.allowedModels !== undefined)
 	) {
 		throw new HTTPException(400, {
 			message:
-				"A credential pending deletion cannot change its token, config, region, variant, dedicated organizations or allowed models.",
+				"A credential pending deletion cannot change its token, config, region, variant, dedicated organizations, use or allowed models.",
 		});
 	}
 
@@ -2669,6 +2724,23 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	if (body.dedicatedFallback !== undefined) {
 		updates.dedicatedFallback = body.dedicatedFallback;
 	}
+	if (body.trafficScope !== undefined) {
+		updates.trafficScope = body.trafficScope;
+	}
+	if (
+		body.trafficScope !== undefined ||
+		body.dedicatedOrganizationIds !== undefined ||
+		body.variant !== undefined
+	) {
+		assertInternalOnlyScope(
+			existing.provider,
+			updates.trafficScope ?? existing.trafficScope,
+			updates.dedicatedOrganizationIds !== undefined
+				? updates.dedicatedOrganizationIds
+				: existing.dedicatedOrganizationIds,
+			updates.variant ?? existing.variant,
+		);
+	}
 	if (body.selectionStrategy !== undefined) {
 		updates.selectionStrategy = body.selectionStrategy;
 	}
@@ -2726,6 +2798,24 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 			: updates.dedicatedOrganizationIds && updates.variant === undefined
 				? eq(tables.providerKey.variant, "default")
 				: undefined;
+	// The same for an internal-only credential, which allows neither.
+	const narrowsAudience =
+		Boolean(updates.dedicatedOrganizationIds) ||
+		(updates.variant !== undefined && updates.variant !== "default");
+	const internalScopeGuard =
+		updates.trafficScope === "internal"
+			? and(
+					updates.variant === undefined
+						? eq(tables.providerKey.variant, "default")
+						: undefined,
+					updates.dedicatedOrganizationIds === undefined
+						? isNull(tables.providerKey.dedicatedOrganizationIds)
+						: undefined,
+				)
+			: narrowsAudience && updates.trafficScope === undefined
+				? ne(tables.providerKey.trafficScope, "internal")
+				: undefined;
+	const scopeGuard = and(dedicationGuard, internalScopeGuard);
 
 	// The status predicate pins the deleted-or-not state the read saw, so a
 	// concurrent delete cannot have this write resurrect (or rotate the token
@@ -2744,16 +2834,16 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 					: notInArray(tables.providerKey.status, [
 							...REMOVED_PROVIDER_KEY_STATUSES,
 						]),
-				dedicationGuard,
+				scopeGuard,
 			),
 		)
 		.returning();
 
 	if (!updated) {
-		if (dedicationGuard) {
+		if (scopeGuard) {
 			throw new HTTPException(409, {
 				message:
-					"The credential's audience or dedicated organizations changed while saving. Reload and try again.",
+					"The credential's audience, dedicated organizations or use changed while saving. Reload and try again.",
 			});
 		}
 		throw new HTTPException(404, { message: "Credential not found" });
@@ -2763,6 +2853,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		credentialId: updated.id,
 		provider: updated.provider,
 		fields: Object.keys(updates),
+		trafficScope: updates.trafficScope,
 		userId: user.id,
 	});
 
