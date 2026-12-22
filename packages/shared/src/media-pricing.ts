@@ -32,7 +32,9 @@ export interface MediaPricingMapping {
 	cachedInputPrice?: string | null;
 	requestPrice?: string | null;
 	imageInputPrice?: string | null;
+	cachedImageInputPrice?: string | null;
 	imageOutputPrice?: string | null;
+	webSearchPrice?: string | null;
 	imageInputTokensByResolution?: TokenRecord | null;
 	imageOutputTokensByResolution?: TokenRecord | null;
 	imageOutputTokenEstimates?: TokenRecord | null;
@@ -60,10 +62,12 @@ export interface MediaPricingMapping {
 }
 
 /**
- * Fields only image and video mappings declare. The models API omits them
- * everywhere else, so the directory payload does not grow for text models.
+ * Fields that image and video mappings declare, and few others. The models API
+ * omits them where they are unset, so the directory payload does not grow for
+ * text models.
  */
 export const MEDIA_MAPPING_FIELDS = {
+	cachedImageInputPrice: true,
 	imageOutputTokenEstimates: true,
 	perImagePriceByPixels: true,
 	perInputImagePrice: true,
@@ -150,7 +154,10 @@ export interface MediaPricing {
 	tokenRates: MediaTokenRate[];
 	/** Charge per input image after the first `free` ones in a request. */
 	inputImage: { price: MediaPrice; free: number; estimated: boolean } | null;
-	/** Most an image costs when the request names no size. */
+	/**
+	 * What an image costs when the request names no size: at most this for flat
+	 * prices, about this for estimates.
+	 */
 	unsizedPrice: MediaPrice | null;
 	/** Prices of custom sizes by output area, ascending. */
 	areaPrices: { upToPixels: number; price: MediaPrice }[];
@@ -499,20 +506,26 @@ function imageSizeArea(size: string): number {
 	return Number.isFinite(side) ? side * side : 0;
 }
 
+/** `tokens` is the count behind an estimate, null for a flat price. */
 function describeImageSize(
 	size: string,
 	mapping: MediaPricingMapping,
+	tokens: number | null,
 ): Pick<MediaPricingRow, "label" | "detail"> {
+	const count = tokens === null ? null : `${formatNumber(tokens)} tokens`;
 	const pixels = parsePixelSize(size);
 	if (pixels) {
-		return { label: `${pixels[0]}×${pixels[1]}`, detail: null };
+		return { label: `${pixels[0]}×${pixels[1]}`, detail: count };
 	}
 	if (size !== "default") {
-		return { label: size.toUpperCase(), detail: null };
+		return { label: size.toUpperCase(), detail: count };
 	}
 	const resolutions = mapping.supportedImageResolutions ?? [];
 	if (resolutions.length === 1) {
-		return { label: resolutions[0], detail: null };
+		return { label: resolutions[0], detail: count };
+	}
+	if (count) {
+		return { label: "Default size", detail: `${count}, more at larger sizes` };
 	}
 	return {
 		label: "Any size",
@@ -607,15 +620,14 @@ function getImagePricing(
 		(a, b) => imageSizeArea(a) - imageSizeArea(b),
 	);
 	const rows = sizes.map((size): MediaPricingRow => {
-		const described = describeImageSize(size, mapping);
-		const tokens = cells.find((cell) => cell.size === size)?.tokens ?? null;
+		// A count per size only exists when quality does not change it too.
+		const tokens =
+			qualities.length === 1
+				? (cells.find((cell) => cell.size === size)?.tokens ?? null)
+				: null;
 		return {
 			id: size,
-			label: described.label,
-			detail:
-				tokens === null || qualities.length > 1
-					? described.detail
-					: `${formatNumber(tokens)} tokens`,
+			...describeImageSize(size, mapping, tokens),
 			prices: qualities.map((quality) => {
 				const cell = cells.find(
 					(candidate) =>
@@ -628,11 +640,13 @@ function getImagePricing(
 		};
 	});
 
-	const listsNamedTiers = !cells.some(({ size }) => size === "default");
-	const unsizedAmount =
-		hasFlatTiers && listsNamedTiers
+	const unsizedAmount = cells.some(({ size }) => size === "default")
+		? null
+		: hasFlatTiers
 			? parsePrice(mapping.perImagePrice?.default)
-			: null;
+			: perToken
+					?.mul(mapping.imageOutputTokensByResolution?.default ?? 0)
+					.mul(tokenMultiplier);
 	const flatInputImage = parsePaidPrice(mapping.perInputImagePrice);
 	const inputImagePerToken = metersTokens
 		? parsePaidPrice(mapping.imageInputPrice)
@@ -659,8 +673,19 @@ function getImagePricing(
 			? toTokenRates(
 					[
 						["text_input", "Text input", mapping.inputPrice],
-						["cached_input", "Cached text input", mapping.cachedInputPrice],
+						[
+							"cached_input",
+							mapping.cachedImageInputPrice
+								? "Cached text input"
+								: "Cached input",
+							mapping.cachedInputPrice,
+						],
 						["image_input", "Image input", mapping.imageInputPrice],
+						[
+							"cached_image_input",
+							"Cached image input",
+							mapping.cachedImageInputPrice,
+						],
 						["image_output", "Image output", mapping.imageOutputPrice],
 						["text_output", "Text output", mapping.outputPrice],
 					],
@@ -684,9 +709,9 @@ function getImagePricing(
 						estimated: true,
 					}
 				: null,
-		unsizedPrice:
-			unsizedAmount &&
-			toMediaPrice(unsizedAmount.plus(requestAmount), discount),
+		unsizedPrice: unsizedAmount?.gt(0)
+			? toMediaPrice(unsizedAmount.plus(requestAmount), discount)
+			: null,
 		areaPrices: (mapping.perImagePriceByPixels ?? []).flatMap(
 			({ upToPixels, price }) => {
 				const amount = parsePrice(price);

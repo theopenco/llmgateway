@@ -458,7 +458,7 @@ export function MediaPriceStrip({
 				)}
 				{rows.length === 0
 					? tokenRates
-							.filter(({ id }) => id !== "cached_input")
+							.filter(({ id }) => !id.startsWith("cached_"))
 							.map(({ id, label, price }) => (
 								<span key={id} className="whitespace-nowrap">
 									<span className="mr-1.5 font-sans text-xs text-muted-foreground">

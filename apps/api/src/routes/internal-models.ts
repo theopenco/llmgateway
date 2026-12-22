@@ -200,6 +200,7 @@ const modelProviderMappingSchema = z.object({
 	videoOutputPrice: z
 		.union([z.string(), z.record(z.string(), z.string())])
 		.optional(),
+	cachedImageInputPrice: z.string().optional(),
 	imageOutputTokenEstimates: z.record(z.string(), z.number()).optional(),
 	perImagePriceByPixels: z
 		.array(z.object({ upToPixels: z.number(), price: z.string() }))

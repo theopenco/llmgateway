@@ -5,6 +5,7 @@ import {
 	type ProviderModelMapping,
 } from "@llmgateway/models";
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
+import { takesDiscounts } from "@llmgateway/shared/media-pricing";
 
 import { findPublicModelDefinition } from "./airside-model-fallback";
 import {
@@ -66,11 +67,12 @@ export function getCheapestOgMapping(
 	);
 	const active = mappings.filter((mapping) => !isMappingDeactivated(mapping));
 	const candidates = active.length > 0 ? active : mappings;
+	const applicable = takesDiscounts(model.output) ? discounts : [];
 	const tokenCost = (mapping: ProviderModelMapping) =>
 		mappingPrice(
 			mapping,
 			Number(mapping.inputPrice ?? 0) + Number(mapping.outputPrice ?? 0),
-			getEffectiveProviderDiscount(discounts, mapping.providerId, model.id),
+			getEffectiveProviderDiscount(applicable, mapping.providerId, model.id),
 		);
 	const priced = candidates.filter((mapping) => tokenCost(mapping) > 0);
 
@@ -96,8 +98,9 @@ export function formatModelOgPricing(
 	discount?: string,
 	imageInputRequired?: boolean,
 ) {
+	const applicable = takesDiscounts(output) ? discount : undefined;
 	const rate = (amount: number) =>
-		dollars.format(mappingPrice(mapping, amount, discount));
+		dollars.format(mappingPrice(mapping, amount, applicable));
 	if (mapping.ocr && Number(mapping.ocrPagePrice) > 0) {
 		return `${rate(Number(mapping.ocrPagePrice) * 1000)} / 1K pages`;
 	}

@@ -2,34 +2,23 @@ import { perMillion, applyDiscount } from "@/lib/discount";
 import {
 	describeInputLengths,
 	describeMediaPricing,
-	getLowestMediaPrice,
+	describeOffers,
+	listMediaOffers,
 } from "@/lib/media-pricing";
 
-import {
-	formatVideoLengths,
-	getMediaPricing,
-} from "@llmgateway/shared/media-pricing";
+import { formatVideoLengths } from "@llmgateway/shared/media-pricing";
 import { formatNumber } from "@llmgateway/shared/number-format";
 import { isVideoReferenceInputSilent } from "@llmgateway/shared/video-generation-config";
 
+import type { MediaOffer, MediaOfferSource } from "@/lib/media-pricing";
 import type { ModelDefinition } from "@llmgateway/models";
-import type {
-	MediaPricing,
-	MediaPricingMapping,
-} from "@llmgateway/shared/media-pricing";
 
 export interface ModelFaq {
 	question: string;
 	answer: string;
 }
 
-interface MediaFaqMapping {
-	mapping: MediaPricingMapping;
-	pricing: MediaPricing;
-}
-
-interface FaqProviderInfo extends Omit<MediaPricingMapping, "modelId"> {
-	providerInfo?: { name: string } | undefined;
+interface FaqProviderInfo extends MediaOfferSource {
 	contextSize?: number | null;
 	ocrPagePrice?: string | number | null;
 	tools?: boolean | null;
@@ -74,7 +63,7 @@ function imageEditAnswer(displayName: string, maxImages: number): string {
 }
 
 function videoLengthAnswer(
-	{ mapping, pricing }: MediaFaqMapping,
+	{ mapping, pricing }: MediaOffer,
 	maxVideoDurationSeconds: number | undefined,
 ): string {
 	if (mapping.videoDurationFollowsAudio) {
@@ -99,7 +88,7 @@ function videoLengthAnswer(
 
 function videoAudioAnswer(
 	displayName: string,
-	{ mapping, pricing }: MediaFaqMapping,
+	{ mapping, pricing }: MediaOffer,
 ): string {
 	if (mapping.videoDurationFollowsAudio) {
 		return "No. It lip-syncs to the audio track you send, and the clip plays that track.";
@@ -143,15 +132,7 @@ export function buildModelFaqs(
 		} You can access it through LLM Gateway's OpenAI-compatible API with automatic provider routing, fallback, and cost analytics.`,
 	});
 
-	const media = providers
-		.flatMap((provider): MediaFaqMapping[] => {
-			const mapping = { ...provider, modelId: modelDef.id };
-			const pricing = getMediaPricing(mapping, modelDef.output);
-			return pricing ? [{ mapping, pricing }] : [];
-		})
-		.sort(
-			(a, b) => getLowestMediaPrice(a.pricing) - getLowestMediaPrice(b.pricing),
-		);
+	const media = listMediaOffers(modelDef.id, modelDef.output, providers);
 
 	const discountedPerMillion = (
 		price: FaqProviderInfo["inputPrice"],
@@ -179,7 +160,7 @@ export function buildModelFaqs(
 	} else if (media.length > 0) {
 		faqs.push({
 			question: `How much does ${displayName} cost?`,
-			answer: describeMediaPricing(displayName, media[0].pricing),
+			answer: describeMediaPricing(displayName, media),
 		});
 	} else if (ocrPagePrices.length > 0) {
 		faqs.push({
@@ -201,24 +182,30 @@ export function buildModelFaqs(
 	}
 
 	const maxContext = Math.max(...providers.map((p) => p.contextSize ?? 0));
-	const imageLimits = media.flatMap(
-		({ mapping }) => mapping.maxInputImages ?? [],
+	const editOffers = media.filter(
+		({ mapping }) => typeof mapping.maxInputImages === "number",
 	);
 	if (media[0]?.pricing.kind === "video") {
 		faqs.push(
 			{
 				question: `How long can ${displayName} videos be?`,
-				answer: videoLengthAnswer(media[0], modelDef.maxVideoDurationSeconds),
+				answer: describeOffers(media, (offer) => [
+					videoLengthAnswer(offer, modelDef.maxVideoDurationSeconds),
+				]),
 			},
 			{
 				question: `Does ${displayName} generate audio?`,
-				answer: videoAudioAnswer(displayName, media[0]),
+				answer: describeOffers(media, (offer) => [
+					videoAudioAnswer(displayName, offer),
+				]),
 			},
 		);
-	} else if (imageLimits.length > 0) {
+	} else if (editOffers.length > 0) {
 		faqs.push({
 			question: `Can ${displayName} edit images?`,
-			answer: imageEditAnswer(displayName, Math.max(...imageLimits)),
+			answer: describeOffers(editOffers, ({ mapping }) => [
+				imageEditAnswer(displayName, mapping.maxInputImages ?? 0),
+			]),
 		});
 	} else if (media.length === 0 && maxContext > 0) {
 		faqs.push({

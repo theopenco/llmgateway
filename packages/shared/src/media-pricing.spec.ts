@@ -335,6 +335,47 @@ describe("image price table", () => {
 		expect(perImage(image({ requestPrice: "0.06" }))).toBe(0.06);
 	});
 
+	it("lists cached text and cached image input as separate rates", () => {
+		const rates = (overrides: Partial<MediaPricingMapping>) =>
+			getMediaPricing(
+				image({
+					cachedInputPrice: "1.25e-6",
+					imageInputPrice: "8e-6",
+					imageOutputPrice: "30e-6",
+					...overrides,
+				}),
+				["image"],
+			)!.tokenRates.map(({ label, price }) => [label, price.price]);
+		expect(rates({ cachedImageInputPrice: "2e-6" })).toEqual([
+			["Cached text input", 1.25],
+			["Image input", 8],
+			["Cached image input", 2],
+			["Image output", 30],
+		]);
+		// Without its own rate, cached image input bills at the shared one.
+		expect(rates({})).toContainEqual(["Cached input", 1.25]);
+	});
+
+	it("does not call a metered default size any size", () => {
+		const { rows } = cataloguePricing("hy-image-v3.5-preview");
+		expect(rows).toMatchObject([
+			{
+				label: "Default size",
+				detail: "20,000 tokens, more at larger sizes",
+				prices: [{ price: 0.032 }],
+			},
+		]);
+	});
+
+	it("knows the size a metered provider defaults to", () => {
+		expect(
+			cataloguePricing("minimax-h3-image").unsizedPrice?.price,
+		).toBeCloseTo(0.0623, 4);
+		expect(
+			cataloguePricing("gemini-3-pro-image").unsizedPrice?.price,
+		).toBeCloseTo(0.1344, 4);
+	});
+
 	it("lists token rates alone when no image size is known", () => {
 		const pricing = getMediaPricing(
 			image({ inputPrice: "5e-6", imageOutputPrice: "30e-6" }),
@@ -413,6 +454,34 @@ describe("catalogue coverage", () => {
 						output: model.output,
 					}))
 				: [],
+	);
+
+	// A price field the tables ignore would leave a charge off the page.
+	it.each(mediaMappings)(
+		"$key shows every price it declares",
+		({ mapping }) => {
+			const shown = new Set([
+				"inputPrice",
+				"outputPrice",
+				"cachedInputPrice",
+				"requestPrice",
+				"imageInputPrice",
+				"cachedImageInputPrice",
+				"imageOutputPrice",
+				"perImagePrice",
+				"perImagePriceByPixels",
+				"perInputImagePrice",
+				"perSecondPrice",
+				"videoOutputPrice",
+				"webSearchPrice",
+			]);
+			expect(
+				Object.entries(mapping)
+					.filter(([key, value]) => /price/i.test(key) && value !== undefined)
+					.map(([key]) => key)
+					.filter((key) => !shown.has(key)),
+			).toEqual([]);
+		},
 	);
 
 	it.each(mediaMappings)("$key has a positive price", ({ mapping, output }) => {

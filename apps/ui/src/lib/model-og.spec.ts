@@ -291,7 +291,7 @@ describe("video and session pricing", () => {
 			);
 		},
 	);
-	it("discounts each video token rate without treating the estimate as a charge", () => {
+	it("keeps video cards at list price, which video jobs are billed at", () => {
 		const prices = formatModelOgPricing(
 			{
 				...base,
@@ -304,13 +304,13 @@ describe("video and session pricing", () => {
 		);
 		expect(prices).toBe(
 			[
-				"Estimate from $0.016 / second",
-				"Input $1.2 · Video output $9.6 / 1M tokens",
-				"Non-video output & reasoning $7.2 / 1M tokens",
+				"Estimate from $0.02 / second",
+				"Input $1.5 · Video output $12 / 1M tokens",
+				"Non-video output & reasoning $9 / 1M tokens",
 			].join("\n"),
 		);
 	});
-	it("shows the discounted range of resolution-specific video rates", () => {
+	it("shows the range of resolution-specific video rates", () => {
 		const prices = formatModelOgPricing(
 			{
 				...base,
@@ -320,10 +320,36 @@ describe("video and session pricing", () => {
 				},
 			},
 			["video"],
-			"0.25",
 		);
-		expect(prices).toContain("Video output $3–$6 / 1M tokens");
+		expect(prices).toContain("Video output $4–$8 / 1M tokens");
 		expect(prices).not.toContain("Non-video output");
+	});
+	it("ignores discounts when picking a video model's cheapest provider", () => {
+		const mapping = { ...base, inputPrice: "2e-6", outputPrice: "2e-6" };
+		const model: ModelDefinition = {
+			...liveModel,
+			output: ["video"],
+			providers: [
+				{ ...mapping, providerId: "google-vertex" },
+				{ ...mapping, providerId: "openai", inputPrice: "3e-6" },
+			],
+		};
+		const discount = {
+			id: "test",
+			provider: "openai",
+			model: null,
+			discountPercent: "0.50",
+			createdAt: "2026-01-01",
+			expiresAt: null,
+			reason: null,
+		};
+		expect(getCheapestOgMapping(model, [discount])?.providerId).toBe(
+			"google-vertex",
+		);
+		expect(
+			getCheapestOgMapping({ ...model, output: ["text"] }, [discount])
+				?.providerId,
+		).toBe("openai");
 	});
 	it("shows text items alongside the audio session rate, not as tokens", () => {
 		const mapping = {

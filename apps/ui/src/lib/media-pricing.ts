@@ -67,6 +67,49 @@ export function getLowestMediaPrice(pricing: MediaPricing): number {
 	);
 }
 
+interface MediaOfferMapping extends MediaPricingMapping {
+	supportedImageSizes?: readonly string[] | null;
+	supportsCustomImageSize?: boolean | null;
+}
+
+/** One provider's way of serving an image or video model. */
+export interface MediaOffer {
+	name: string;
+	mapping: MediaOfferMapping;
+	pricing: MediaPricing;
+}
+
+export interface MediaOfferSource extends Omit<MediaOfferMapping, "modelId"> {
+	region?: string | null;
+	providerInfo?: { name: string } | undefined;
+}
+
+/** The mappings that publish a media price, cheapest first. */
+export function listMediaOffers(
+	modelId: string,
+	output: readonly string[] | null | undefined,
+	providers: MediaOfferSource[],
+): MediaOffer[] {
+	return providers
+		.flatMap((provider): MediaOffer[] => {
+			const mapping = { ...provider, modelId };
+			const pricing = getMediaPricing(mapping, output);
+			const name = provider.providerInfo?.name ?? provider.providerId;
+			return pricing
+				? [
+						{
+							name: provider.region ? `${name} (${provider.region})` : name,
+							mapping,
+							pricing,
+						},
+					]
+				: [];
+		})
+		.sort(
+			(a, b) => getLowestMediaPrice(a.pricing) - getLowestMediaPrice(b.pricing),
+		);
+}
+
 /** Price tables of an image or video model; null for every other model. */
 export function buildMediaPricing(
 	model: MediaModel,
@@ -147,6 +190,60 @@ export function groupMediaProviders(
 
 const listFormat = new Intl.ListFormat("en-US", { type: "conjunction" });
 
+/**
+ * Sentences every offer shares, and the ones only some have, with the names of
+ * their providers.
+ */
+function splitByProvider(
+	offers: MediaOffer[],
+	describe: (offer: MediaOffer) => string[],
+): { shared: string[]; own: { names: string; sentences: string[] }[] } {
+	const described = offers.map((offer) => ({
+		name: offer.name,
+		sentences: describe(offer),
+	}));
+	const shared = (described[0]?.sentences ?? []).filter((sentence) =>
+		described.every(({ sentences }) => sentences.includes(sentence)),
+	);
+	const namesByText = new Map<string, { names: string[]; own: string[] }>();
+	for (const { name, sentences } of described) {
+		const own = sentences.filter((sentence) => !shared.includes(sentence));
+		const key = own.join("\n");
+		const group = namesByText.get(key);
+		if (group) {
+			group.names.push(name);
+		} else if (own.length > 0) {
+			namesByText.set(key, { names: [name], own });
+		}
+	}
+	return {
+		shared,
+		own: Array.from(namesByText.values(), ({ names, own }) => ({
+			names: listFormat.format(names),
+			sentences: own,
+		})),
+	};
+}
+
+/** A text about every offer that names providers where they differ. */
+export function describeOffers(
+	offers: MediaOffer[],
+	describe: (offer: MediaOffer) => string[],
+): string {
+	const { shared, own } = splitByProvider(offers, describe);
+	return [
+		...own.map(({ names, sentences }) => `On ${names}: ${sentences.join(" ")}`),
+		...shared,
+	].join(" ");
+}
+
+/** A row's label in running text. */
+function rowName(label: string): string {
+	return label === "Default size"
+		? "the default size"
+		: label.replace(/^Any /, "any ");
+}
+
 /** "$0.103 per second at 480p, $0.231 at 720p, and $0.569 at 1080p" */
 function describeColumn(pricing: MediaPricing, columnIndex: number): string {
 	const unit = pricing.kind === "video" ? "second" : "image";
@@ -157,7 +254,7 @@ function describeColumn(pricing: MediaPricing, columnIndex: number): string {
 			getMediaPriceDigits(pricing),
 		).map(
 			([price, labels], index) =>
-				`${price}${index === 0 ? ` per ${unit}` : ""} at ${listFormat.format(labels.map((label) => (label.startsWith("Any ") ? label.toLowerCase() : label)))}`,
+				`${price}${index === 0 ? ` per ${unit}` : ""} at ${listFormat.format(labels.map(rowName))}`,
 		),
 	);
 }
@@ -168,20 +265,19 @@ const AUDIO_SENTENCE: Record<VideoAudioSupport, string> = {
 	never: "Clips are silent.",
 };
 
-/** What the model costs, in plain sentences for the page, the FAQ and search. */
-export function describeMediaPricing(
-	modelName: string,
-	pricing: MediaPricing,
-): string {
+function priceSentences(modelName: string, pricing: MediaPricing): string[] {
 	const { columns, rows, tokenRates, inputImage, audio, kind } = pricing;
 	if (rows.length === 0) {
 		const rates = tokenRates
-			.filter(({ id }) => id !== "cached_input")
+			.filter(({ id }) => !id.startsWith("cached_"))
 			.map(
 				({ label, price }) =>
 					`${formatMediaPrice(price.price, 4)} per 1M ${label.toLowerCase()} tokens`,
 			);
-		return `${modelName} is billed by tokens: ${listFormat.format(rates)}. Each image's token count depends on its size and quality.`;
+		return [
+			`${modelName} is billed by tokens: ${listFormat.format(rates)}.`,
+			"Each image's token count depends on its size and quality.",
+		];
 	}
 
 	const sentences: string[] = [];
@@ -223,7 +319,17 @@ export function describeMediaPricing(
 	if (pricing.estimated) {
 		sentences.push("The provider bills tokens, so these are estimates.");
 	}
-	return sentences.join(" ");
+	return sentences;
+}
+
+/** What the model costs, in plain sentences for the page, the FAQ and search. */
+export function describeMediaPricing(
+	modelName: string,
+	offers: MediaOffer[],
+): string {
+	return describeOffers(offers, ({ pricing }) =>
+		priceSentences(modelName, pricing),
+	);
 }
 
 /** Price span and unit for the page's structured data. */
@@ -270,57 +376,69 @@ export function describeInputLengths(mapping: MediaPricingMapping): string[] {
 	});
 }
 
-/** Billing rules the price table cannot show. */
-export function buildMediaPricingNotes(
-	data: MediaPricingData,
-	mappings: MediaPricingMapping[],
+/** "1K" for the listed size an image without one costs as much as. */
+function unsizedRowLabel({ rows, unsizedPrice }: MediaPricing): string | null {
+	return rows.length > 1 && unsizedPrice
+		? (rows.find(({ prices }) => prices[0]?.price === unsizedPrice.price)
+				?.label ?? null)
+		: null;
+}
+
+function billingNotes(
+	{ mapping, pricing }: MediaOffer,
+	maxVideoDurationSeconds: number | undefined,
 ): string[] {
-	const pricings = data.providers.map(({ pricing }) => pricing[STANDARD_TIER]);
-	const isVideo = pricings[0].kind === "video";
+	const { rows, columns, estimated, unsizedPrice, areaPrices } = pricing;
+	const isVideo = pricing.kind === "video";
 	const notes: string[] = [];
-	if (pricings.some(({ rows }) => rows.some((row) => row.tokenPrices))) {
+	if (rows.some((row) => row.tokenPrices)) {
 		notes.push(
 			"The provider meters tokens, not seconds. The per-second rates assume 16:9 video at 24 fps, and the final charge follows the tokens it reports. If it still reports none after retries, the per-second rate applies.",
 		);
-	} else if (pricings.some(({ estimated, rows }) => estimated && rows.length)) {
+	} else if (estimated && rows.length > 0) {
 		notes.push(
 			isVideo
 				? "The provider meters tokens. Each clip is billed for the tokens it reports, at the token rates above."
 				: "The provider meters tokens, and the prices above cover the image alone. Prompts and reference images add input tokens, billed at the token rates above.",
 		);
 	}
-	if (
-		pricings.some(({ columns }) =>
-			columns.some(({ billsInputVideo }) => billsInputVideo),
-		)
-	) {
+	if (columns.some(({ billsInputVideo }) => billsInputVideo)) {
+		const longest = estimateVideoInputDurationSeconds(
+			mapping,
+			true,
+			maxVideoDurationSeconds,
+		);
 		notes.push(
-			`The provider counts a reference video as at least two thirds of the clip's length, even when it is shorter. Without a token report, the reference is billed as ${data.providers[0].maxInputVideoSeconds} seconds at the rate without one.`,
+			`The provider counts a reference video as at least two thirds of the clip's length, even when it is shorter. Without a token report, the reference is billed as ${longest} seconds at the rate without one.`,
 		);
 	}
-	if (mappings.some(({ supportsVideoDraft }) => supportsVideoDraft)) {
+	if (mapping.supportsVideoDraft) {
 		notes.push(
 			"Drafts render at 480p and cost the 480p rate. Finishing one at a higher resolution is a new render at that rate.",
 		);
 	}
-	if (
-		mappings.some(({ supportsVideoAutoDuration }) => supportsVideoAutoDuration)
-	) {
+	if (mapping.supportsVideoAutoDuration) {
 		notes.push(
 			"Send `seconds: -1` to let the model pick the length. Credits are held for the longest clip, and the charge follows what the provider reports.",
 		);
 	}
-	const [inputLengths, ...otherLengths] = mappings.map((mapping) =>
-		describeInputLengths(mapping).join(" "),
-	);
-	if (inputLengths && otherLengths.every((text) => text === inputLengths)) {
+	const inputLengths = describeInputLengths(mapping).join(" ");
+	if (inputLengths) {
 		notes.push(inputLengths);
 	}
-	const { unsizedPrice, areaPrices } = pricings[0];
-	if (unsizedPrice) {
+	if (unsizedPrice && !estimated) {
 		notes.push(
 			`Without a size, an image costs at most ${formatMediaPrice(unsizedPrice.price)}.`,
 		);
+	}
+	const unsizedLabel = estimated ? unsizedRowLabel(pricing) : null;
+	if (unsizedLabel) {
+		notes.push(
+			`Without a size, an image costs the same as at ${unsizedLabel}.`,
+		);
+	}
+	if (estimated && columns.length > 1 && !isVideo) {
+		notes.push("Without a size or quality, the provider picks them.");
 	}
 	if (areaPrices.length > 0) {
 		notes.push(
@@ -332,12 +450,15 @@ export function buildMediaPricingNotes(
 			)}.`,
 		);
 	}
-	const outputRate = pricings[0].tokenRates.find(
-		({ id }) => id === "image_output",
-	);
-	if (outputRate && pricings[0].rows.length === 0) {
+	if (mapping.svgOutput && mapping.providerId === "openai") {
 		notes.push(
-			`1,000 image output tokens cost ${formatMediaPrice(outputRate.price.price / 1000)}. Larger sizes and higher quality use more of them.`,
+			"SVG output also bills the tokens of the model that writes the SVG, at that model's rates.",
+		);
+	}
+	const webSearch = Number(mapping.webSearchPrice ?? 0);
+	if (webSearch > 0) {
+		notes.push(
+			`Web search adds ${formatMediaPrice(webSearch)} per search${Number(mapping.discount ?? 0) > 0 ? " before any discount" : ""}.`,
 		);
 	}
 	notes.push(
@@ -346,6 +467,22 @@ export function buildMediaPricingNotes(
 			: "Every billed response reports its exact charge in `usage.cost`.",
 	);
 	return notes;
+}
+
+/** Billing rules the price table cannot show, naming providers that differ. */
+export function buildMediaPricingNotes(
+	offers: MediaOffer[],
+	maxVideoDurationSeconds: number | undefined,
+): string[] {
+	const { shared, own } = splitByProvider(offers, (offer) =>
+		billingNotes(offer, maxVideoDurationSeconds),
+	);
+	return [
+		...own.flatMap(({ names, sentences }) =>
+			sentences.map((sentence) => `${names}: ${sentence}`),
+		),
+		...shared,
+	];
 }
 
 export interface ModelFact {
@@ -390,21 +527,50 @@ function priceFact(pricings: MediaPricing[]): ModelFact {
 	};
 }
 
+function audioFact(pricings: MediaPricing[]): ModelFact {
+	const support = new Set(pricings.map(({ audio }) => audio));
+	if (support.size > 1) {
+		return { label: "Audio", value: "Varies", hint: "by provider" };
+	}
+	if (support.has("always")) {
+		return { label: "Audio", value: "Included", hint: "in every clip" };
+	}
+	if (support.has("never")) {
+		return { label: "Audio", value: "None", hint: "silent video" };
+	}
+	const cheaper = pricings.flatMap(({ columns, rows }) => {
+		const silent = columns.findIndex(({ id }) => id === "silent");
+		return rows.map(
+			({ prices }) =>
+				(prices[silent]?.price ?? Infinity) < (prices[0]?.price ?? 0),
+		);
+	});
+	return {
+		label: "Audio",
+		value: "On or off",
+		hint: cheaper.every(Boolean)
+			? "silent costs less"
+			: cheaper.some(Boolean)
+				? "silent can cost less"
+				: "same price",
+	};
+}
+
 function videoFacts(
-	mappings: { mapping: MediaPricingMapping; pricing: MediaPricing }[],
+	offers: MediaOffer[],
 	maxVideoDurationSeconds: number | undefined,
 ): ModelFact[] {
-	const pricings = mappings.map(({ pricing }) => pricing);
+	const pricings = offers.map(({ pricing }) => pricing);
 	const resolutions = Array.from(
 		new Set(pricings.flatMap(({ rows }) => rows.map(({ label }) => label))),
 	);
 	const lengths = Array.from(new Set(pricings.flatMap(getVideoLengths))).sort(
 		(a, b) => a - b,
 	);
-	const followsAudio = mappings.some(
+	const followsAudio = offers.some(
 		({ mapping }) => mapping.videoDurationFollowsAudio,
 	);
-	const picksLength = mappings.some(
+	const picksLength = offers.some(
 		({ mapping }) => mapping.supportsVideoAutoDuration,
 	);
 	const facts: ModelFact[] = [
@@ -428,49 +594,21 @@ function videoFacts(
 			hint: picksLength ? "or let the model pick" : "per clip",
 		});
 	}
-	const splitsAudio = pricings.some(
-		({ columns }) => columns.findIndex(({ id }) => id === "silent") > 0,
-	);
-	const support = pricings[0].audio;
-	facts.push(
-		support === "optional"
-			? {
-					label: "Audio",
-					value: "On or off",
-					hint: splitsAudio ? "silent costs less" : "same price",
-				}
-			: support === "always"
-				? { label: "Audio", value: "Included", hint: "in every clip" }
-				: { label: "Audio", value: "None", hint: "silent video" },
-	);
+	facts.push(audioFact(pricings));
 	return facts;
 }
 
-function imageFacts(
-	mappings: {
-		mapping: MediaPricingMapping & {
-			supportedImageSizes?: readonly string[] | null;
-			supportsCustomImageSize?: boolean | null;
-		};
-		pricing: MediaPricing;
-	}[],
-): ModelFact[] {
+function imageFacts(offers: MediaOffer[]): ModelFact[] {
 	const facts: ModelFact[] = [];
 	const resolutions = Array.from(
 		new Set(
-			mappings.flatMap(
-				({ mapping }) => mapping.supportedImageResolutions ?? [],
-			),
+			offers.flatMap(({ mapping }) => mapping.supportedImageResolutions ?? []),
 		),
 	).sort((a, b) => Number.parseFloat(a) - Number.parseFloat(b));
 	const sizes = Array.from(
-		new Set(
-			mappings.flatMap(({ mapping }) => mapping.supportedImageSizes ?? []),
-		),
+		new Set(offers.flatMap(({ mapping }) => mapping.supportedImageSizes ?? [])),
 	);
-	const custom = mappings.some(
-		({ mapping }) => mapping.supportsCustomImageSize,
-	);
+	const custom = offers.some(({ mapping }) => mapping.supportsCustomImageSize);
 	if (resolutions.length > 0) {
 		facts.push({
 			label: "Resolution",
@@ -491,21 +629,26 @@ function imageFacts(
 			hint: `${sizes.length} sizes${custom ? " or custom" : ""}`,
 		});
 	}
-	const imageLimits = mappings.flatMap(
+	const imageLimits = offers.flatMap(
 		({ mapping }) => mapping.maxInputImages ?? [],
 	);
 	const maxImages = Math.max(...imageLimits);
-	const inputImage = mappings.find(({ pricing }) => pricing.inputImage)?.pricing
-		.inputImage;
+	const charges = Array.from(
+		new Set(
+			offers.map(({ pricing: { inputImage } }) =>
+				inputImage
+					? `${formatMediaPrice(inputImage.price.price)} each${inputImage.free > 0 ? " after the first" : ""}`
+					: "per request",
+			),
+		),
+	);
 	if (imageLimits.length > 0) {
 		facts.push(
 			maxImages > 0
 				? {
 						label: "Reference images",
 						value: `Up to ${maxImages}`,
-						hint: inputImage
-							? `${formatMediaPrice(inputImage.price.price)} each${inputImage.free > 0 ? " after the first" : ""}`
-							: "per request",
+						hint: charges.length === 1 ? charges[0] : "price by provider",
 					}
 				: {
 						label: "Reference images",
@@ -519,14 +662,14 @@ function imageFacts(
 
 /** Header tiles of an image or video model, price first. */
 export function buildMediaFacts(
-	mappings: Parameters<typeof imageFacts>[0],
+	offers: MediaOffer[],
 	maxVideoDurationSeconds?: number,
 ): ModelFact[] {
-	const pricings = mappings.map(({ pricing }) => pricing);
+	const pricings = offers.map(({ pricing }) => pricing);
 	return [
 		priceFact(pricings),
 		...(pricings[0].kind === "video"
-			? videoFacts(mappings, maxVideoDurationSeconds)
-			: imageFacts(mappings)),
+			? videoFacts(offers, maxVideoDurationSeconds)
+			: imageFacts(offers)),
 	];
 }

@@ -66,7 +66,7 @@ import {
 	buildMediaPricingNotes,
 	describeMediaPricing,
 	getMediaOffer,
-	STANDARD_TIER,
+	listMediaOffers,
 } from "@/lib/media-pricing";
 import { blendedPrice } from "@/lib/model-comparisons";
 import { buildFaqSchema, buildModelFaqs } from "@/lib/model-faq";
@@ -93,7 +93,6 @@ import {
 	MEDIA_SPEC_ICONS,
 } from "@llmgateway/shared/components";
 import {
-	getMediaPricing,
 	getMediaSpecs,
 	takesDiscounts,
 } from "@llmgateway/shared/media-pricing";
@@ -249,11 +248,11 @@ export default async function ModelPage({ params }: PageProps) {
 
 	// Image and video models: every priced combination, read the way billing
 	// does. Their token prices are zero or only part of the bill.
-	const mediaMappings = visibleProviders.flatMap((p) => {
-		const mapping = { ...p, modelId: canonicalName };
-		const pricing = getMediaPricing(mapping, modelDef.output);
-		return pricing ? [{ mapping, pricing }] : [];
-	});
+	const mediaOffers = listMediaOffers(
+		canonicalName,
+		modelDef.output,
+		visibleProviders,
+	);
 	const mediaPricing = buildMediaPricing(
 		modelDef,
 		adaptedModel.providerDetails.filter((_, index) =>
@@ -369,7 +368,7 @@ export default async function ModelPage({ params }: PageProps) {
 			});
 		}
 		// Media models list their image inputs one by one below.
-		if (hasVision && mediaMappings.length === 0) {
+		if (hasVision && mediaOffers.length === 0) {
 			items.push({
 				key: "vision",
 				icon: Eye,
@@ -496,15 +495,15 @@ export default async function ModelPage({ params }: PageProps) {
 			...(hasImageGen ? ["reference_images"] : []),
 		]);
 		const mediaSpecs = new Map(
-			mediaMappings
+			mediaOffers
 				.flatMap(({ mapping, pricing }) =>
 					getMediaSpecs(mapping, pricing, modelDef.imageInputRequired),
 				)
 				.filter(({ id }) => !tiledSpecs.has(id))
-				.map(({ id, label }) => [id, label]),
+				.map(({ id, label }) => [label, id]),
 		);
-		mediaSpecs.forEach((label, id) => {
-			items.push({ key: id, icon: MEDIA_SPEC_ICONS[id], label, color: "" });
+		mediaSpecs.forEach((id, label) => {
+			items.push({ key: label, icon: MEDIA_SPEC_ICONS[id], label, color: "" });
 		});
 		const batchEndpoints = Array.from(
 			new Set(visibleProviders.flatMap((p) => getBatchEndpoints(p, modelDef))),
@@ -551,13 +550,13 @@ export default async function ModelPage({ params }: PageProps) {
 		};
 	};
 	const facts: ModelFact[] =
-		mediaMappings.length > 0
-			? buildMediaFacts(mediaMappings, modelDef.maxVideoDurationSeconds)
+		mediaOffers.length > 0
+			? buildMediaFacts(mediaOffers, modelDef.maxVideoDurationSeconds)
 			: [];
 	// A flat-priced media mapping only declares a nominal prompt limit.
 	const showsContext =
-		mediaMappings.length === 0 ||
-		mediaMappings.some(({ pricing }) => pricing.tokenRates.length > 0);
+		mediaOffers.length === 0 ||
+		mediaOffers.some(({ pricing }) => pricing.tokenRates.length > 0);
 	const maxContext = Math.max(
 		...visibleProviders.map((p) => p.contextSize ?? 0),
 	);
@@ -568,7 +567,7 @@ export default async function ModelPage({ params }: PageProps) {
 			hint: "tokens",
 		});
 	}
-	if (!hideTokenInfo && mediaMappings.length === 0) {
+	if (!hideTokenInfo && mediaOffers.length === 0) {
 		const maxOutput = Math.max(
 			...visibleProviders.map((p) => p.maxOutput ?? 0),
 		);
@@ -671,12 +670,12 @@ export default async function ModelPage({ params }: PageProps) {
 									modelName={modelDef.name ?? modelDef.id}
 									summary={describeMediaPricing(
 										modelDef.name ?? modelDef.id,
-										mediaPricing.providers[0].pricing[STANDARD_TIER],
+										mediaOffers,
 									)}
 									data={mediaPricing}
 									notes={buildMediaPricingNotes(
-										mediaPricing,
-										mediaMappings.map(({ mapping }) => mapping),
+										mediaOffers,
+										modelDef.maxVideoDurationSeconds,
 									)}
 								>
 									<a
