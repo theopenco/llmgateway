@@ -63,6 +63,8 @@ function Header({
 					Lounge
 				</Text>
 				<Text
+					numberOfLines={1}
+					adjustsFontSizeToFit
 					maxFontSizeMultiplier={1.2}
 					style={{
 						fontSize: 9.5,

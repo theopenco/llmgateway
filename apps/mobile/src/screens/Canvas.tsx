@@ -3,7 +3,6 @@ import { useEffect, useRef, useState } from "react";
 import {
 	Alert,
 	Keyboard,
-	KeyboardAvoidingView,
 	ScrollView,
 	Text,
 	View,
@@ -26,6 +25,7 @@ import {
 	Glass,
 	Icon,
 	IconButton,
+	KeyboardFrame,
 	Menu,
 	MenuChip,
 	Sheet,
@@ -237,11 +237,7 @@ export function Canvas({ projectId }: { projectId: string }) {
 		</>
 	);
 	return (
-		<KeyboardAvoidingView
-			style={styles.screen}
-			behavior="padding"
-			keyboardVerticalOffset={insets.top + 44}
-		>
+		<KeyboardFrame>
 			{headerActions}
 			{canvas ? (
 				<View style={{ flex: 1, paddingBottom: dock }}>
@@ -445,6 +441,6 @@ export function Canvas({ projectId }: { projectId: string }) {
 					}}
 				/>
 			</Sheet>
-		</KeyboardAvoidingView>
+		</KeyboardFrame>
 	);
 }

@@ -5,6 +5,7 @@ export { EmptyState, ErrorNotice, Loading } from "./Feedback";
 export { Field, SearchField } from "./Field";
 export { Glass } from "./Glass";
 export { Icon } from "./Icon";
+export { KeyboardFrame } from "./KeyboardFrame";
 export { ListRow, ListSection, SectionTitle, SwitchRow, Toggle } from "./List";
 export { Avatar, LoungeMark, ModelMark } from "./Mark";
 export { Menu } from "./Menu";

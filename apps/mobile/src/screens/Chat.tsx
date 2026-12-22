@@ -1,13 +1,6 @@
 import { NavigationContext } from "@react-navigation/native";
 import { use, useLayoutEffect, useRef, useState } from "react";
-import {
-	FlatList,
-	KeyboardAvoidingView,
-	Text,
-	View,
-	useWindowDimensions,
-} from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { FlatList, Text, View, useWindowDimensions } from "react-native";
 
 import { ApiError } from "@/api/errors";
 import { withReply } from "@/api/reply-messages";
@@ -27,6 +20,7 @@ import {
 	Field,
 	Icon,
 	IconButton,
+	KeyboardFrame,
 	Loading,
 	Sheet,
 	styles,
@@ -63,11 +57,8 @@ export function Chat({
 	onPicture?: (prompt: string) => void;
 }) {
 	const { height } = useWindowDimensions();
-	const insets = useSafeAreaInsets();
 	const navigation = use(NavigationContext);
-	const frameRef = useRef<ComponentRef<typeof View>>(null);
 	const promptRef = useRef<ComponentRef<typeof TextInput>>(null);
-	const [frameTop, setFrameTop] = useState<number>();
 	const [dock, setDock] = useState(120);
 	const [typing, setTyping] = useState(false);
 	const [dictating, setDictating] = useState(false);
@@ -144,18 +135,8 @@ export function Chat({
 			? draft
 			: undefined;
 	return (
-		<View
-			ref={frameRef}
-			style={styles.screen}
-			onLayout={() =>
-				frameRef.current?.measureInWindow((_x, y) => setFrameTop(y))
-			}
-		>
-			<KeyboardAvoidingView
-				behavior="padding"
-				keyboardVerticalOffset={frameTop ?? insets.top + 44}
-				style={{ flex: 1 }}
-			>
+		<>
+			<KeyboardFrame>
 				{!navigation && (
 					<View
 						style={[
@@ -346,7 +327,7 @@ export function Chat({
 						</>
 					}
 				/>
-			</KeyboardAvoidingView>
+			</KeyboardFrame>
 			{dictating && (
 				<DictationSheet
 					projectId={projectId}
@@ -409,6 +390,6 @@ export function Chat({
 					}}
 				/>
 			</Sheet>
-		</View>
+		</>
 	);
 }

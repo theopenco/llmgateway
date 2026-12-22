@@ -13,6 +13,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { colors, Glass, Icon, IconButton, Menu, styles } from "@/components/ui";
+import { useKeyboardShown } from "@/components/ui/KeyboardFrame";
 import { usePalette } from "@/lib/colors";
 import { haptic } from "@/lib/haptics";
 import { radius, readingWidth } from "@/lib/theme";
@@ -170,6 +171,7 @@ export function Composer({
 }) {
 	const scheme = useColorScheme();
 	const insets = useSafeAreaInsets();
+	const covered = useKeyboardShown();
 	const { height, fontScale } = useWindowDimensions();
 	const compact = height < 500;
 	const [typing, setTyping] = useState(false);
@@ -195,7 +197,7 @@ export function Composer({
 				bottom: 0,
 				paddingHorizontal: 12,
 				paddingTop: 6,
-				paddingBottom: typing ? 8 : Math.max(12, insets.bottom),
+				paddingBottom: covered ? 8 : Math.max(12, insets.bottom),
 				gap: 8,
 			}}
 		>

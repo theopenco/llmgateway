@@ -1,13 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import {
-	FlatList,
-	Keyboard,
-	KeyboardAvoidingView,
-	Share,
-	Text,
-	View,
-} from "react-native";
+import { FlatList, Keyboard, Share, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api, queryClient } from "@/api/client";
@@ -23,6 +16,7 @@ import {
 	ErrorNotice,
 	Glass,
 	IconButton,
+	KeyboardFrame,
 	ListRow,
 	ListSection,
 	ModelMark,
@@ -150,11 +144,7 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 	);
 	const next = models[turns.length % models.length];
 	return (
-		<KeyboardAvoidingView
-			style={styles.screen}
-			behavior="padding"
-			keyboardVerticalOffset={insets.top + 44}
-		>
+		<KeyboardFrame>
 			{headerActions}
 			<FlatList
 				{...following.listProps}
@@ -347,6 +337,6 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 				}
 			/>
 			<ChatSettings visible={tuning} onClose={() => setTuning(false)} />
-		</KeyboardAvoidingView>
+		</KeyboardFrame>
 	);
 }

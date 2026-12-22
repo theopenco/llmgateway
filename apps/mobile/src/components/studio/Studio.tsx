@@ -1,12 +1,5 @@
 import { useState } from "react";
-import {
-	KeyboardAvoidingView,
-	ScrollView,
-	StyleSheet,
-	Text,
-	View,
-} from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { api } from "@/api/client";
 import { IdeaList } from "@/components/IdeaList";
@@ -19,6 +12,7 @@ import {
 	colors,
 	ErrorNotice,
 	IconButton,
+	KeyboardFrame,
 	ModelMark,
 	styles,
 } from "@/components/ui";
@@ -39,14 +33,9 @@ export function Studio({
 	composer: (onHeight: (height: number) => void) => ReactNode;
 	children: ReactNode;
 }) {
-	const insets = useSafeAreaInsets();
 	const [dock, setDock] = useState(150);
 	return (
-		<KeyboardAvoidingView
-			style={styles.screen}
-			behavior="padding"
-			keyboardVerticalOffset={insets.top + 44}
-		>
+		<KeyboardFrame>
 			<ScrollView
 				ref={scrollRef}
 				keyboardShouldPersistTaps="handled"
@@ -66,7 +55,7 @@ export function Studio({
 				{children}
 			</ScrollView>
 			{composer(setDock)}
-		</KeyboardAvoidingView>
+		</KeyboardFrame>
 	);
 }
 

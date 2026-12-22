@@ -114,12 +114,14 @@ Audio playback uses Audio API with FFmpeg for the studio's encoded formats.
 Its controls import Reanimated and Gesture Handler. The Audio API patch updates
 two C++ calls to Worklets 0.12's `runSync` API.
 
-## Redesign validation (1.1 build 11)
+## Redesign validation (1.1 build 12)
 
-Checked by hand on the iOS 26 simulator, iPhone 17 Pro, iPhone 16e and iPad Pro
-11-inch, in light and dark:
+Checked by hand on the iOS 26 simulator, from iPhone SE to iPad Pro 13-inch, in
+light and dark:
 
-- Jest: 71 suites, 426 tests. Production bundle and signed device archive.
+- Jest: 72 suites, 430 tests. Production bundle and signed device archive.
+- A stack that answered the first tries of every call with a plain 503: the app
+  loaded, saved the chat, and streamed the reply without an error on screen.
 - Account: sign-up, sign-in, consent, sign-out, and permanent deletion.
 - Chat: streaming, model search, photo attachments, editing, temporary chats,
   sharing, skills, and conversations inside a project with a memory.
@@ -129,7 +131,17 @@ Checked by hand on the iOS 26 simulator, iPhone 17 Pro, iPhone 16e and iPad Pro
   live conversations and returned the right words. The microphone itself was only
   checked for level.
 - Reporting a picture, which left the screen and reached the abuse endpoint.
-- Text at accessibility sizes, iPad in portrait and landscape.
+- Text at accessibility sizes, iPad in portrait, landscape, and a small window.
+- The on-screen keyboard: every composer and the main forms on iPhone 17 Pro Max,
+  sign-in, chat, and Decision Studio on iPhone SE, and chat on iPad, where the
+  shortcut bar of a real keyboard was checked too.
+
+Simulators hide the on-screen keyboard once a test types. Bring it back before
+checking anything that takes text, then relaunch the app:
+
+```sh
+xcrun simctl spawn <device-id> defaults write com.apple.Preferences AutomaticMinimizationEnabled -bool NO
+```
 
 Not checked: a physical device, iOS versions before 26, and the Maestro flows.
 `e2e/*.yaml` still names the 1.0 screens and needs new labels before it runs.

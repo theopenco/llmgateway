@@ -2,7 +2,6 @@ import { useRef } from "react";
 import { useState } from "react";
 import {
 	FlatList,
-	KeyboardAvoidingView,
 	Pressable,
 	ScrollView,
 	StyleSheet,
@@ -10,7 +9,6 @@ import {
 	View,
 	useWindowDimensions,
 } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { api } from "@/api/client";
 import { withReply } from "@/api/reply-messages";
@@ -24,6 +22,7 @@ import {
 	colors,
 	ErrorNotice,
 	Icon,
+	KeyboardFrame,
 	Loading,
 	ModelMark,
 	styles,
@@ -340,7 +339,6 @@ export function Comparison({
 	projectId: string;
 	onOpenChat: (id: string, exit?: boolean) => void;
 }) {
-	const insets = useSafeAreaInsets();
 	const { width } = useWindowDimensions();
 	const [dock, setDock] = useState(120);
 	const [changing, setChanging] = useState(false);
@@ -380,11 +378,7 @@ export function Comparison({
 		followers.current[index] = follow;
 	};
 	return (
-		<KeyboardAvoidingView
-			style={styles.screen}
-			behavior="padding"
-			keyboardVerticalOffset={insets.top + 44}
-		>
+		<KeyboardFrame>
 			{configuring ? (
 				<Setup comparing={comparing} dock={dock} />
 			) : (
@@ -537,6 +531,6 @@ export function Comparison({
 					</>
 				}
 			/>
-		</KeyboardAvoidingView>
+		</KeyboardFrame>
 	);
 }
