@@ -33,8 +33,18 @@ describe("unsuffixed DeepSeek V4.1 Flash retirement", () => {
 				"inference.net",
 			]),
 		);
-		for (const mapping of serving) {
-			expect(mapping.deprecatedAt, mapping.providerId).toBeDefined();
+	});
+
+	it("stays eligible for automatic routing until then", () => {
+		// A past deprecatedAt takes a mapping out of dynamic routes and smart
+		// lists, which fail when the model is their only one.
+		for (const mapping of mappings) {
+			if (
+				mapping.providerId !== "tencent" &&
+				mapping.providerId !== "deepseek"
+			) {
+				expect(mapping.deprecatedAt, mapping.providerId).toEqual(deactivatedAt);
+			}
 		}
 	});
 

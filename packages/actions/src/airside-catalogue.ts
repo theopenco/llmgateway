@@ -131,6 +131,8 @@ export async function materializeAirsideModel(
 			webSearchFormat: model.webSearchFormat,
 			...catalogueMetadataColumns(model.catalogueMetadata),
 			status: model.pausedAt ? ("inactive" as const) : ("active" as const),
+			// The row may hold the catalogue's dates from before the takeover.
+			deprecatedAt: null,
 			deactivatedAt: null,
 		};
 		if (existingMapping.length > 0) {

@@ -530,7 +530,10 @@ import {
 	resolveAirsideProviderBaseUrl,
 } from "./tools/resolve-airside-model.js";
 import { resolveDynamicRouteClassification } from "./tools/resolve-dynamic-route-classification.js";
-import { resolveModelInfo } from "./tools/resolve-model-info.js";
+import {
+	deactivatedModelError,
+	resolveModelInfo,
+} from "./tools/resolve-model-info.js";
 import {
 	hasServiceTierEligiblePlatformCredential,
 	resolvePlatformCredential,
@@ -5116,15 +5119,18 @@ chat.openapi(completions, async (c) => {
 		let anyPostComplianceCandidate = false;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
 		let excludedByPrice = false;
+		// Candidates whose every mapping is past its deactivation date.
+		const retiredModelIds = new Set<string>();
 
 		for (const staticModelDef of models) {
-			const modelDef = airsideOwnedModelIds.has(staticModelDef.id)
+			const mergedModel = airsideOwnedModelIds.has(staticModelDef.id)
 				? mergeAirsideListingsIntoModel(
 						staticModelDef,
 						airsideListingsByModel.get(staticModelDef.id) ?? [],
 						airsidePairs.unlisted,
-					).modelInfo
-				: staticModelDef;
+					)
+				: undefined;
+			const modelDef = mergedModel?.modelInfo ?? staticModelDef;
 			if (
 				modelDef.id === "auto" ||
 				modelDef.id === "smart" ||
@@ -5212,6 +5218,9 @@ chat.openapi(completions, async (c) => {
 				activeMappings.length === 0 &&
 				!activeCustomModelsByName.has(modelDef.id)
 			) {
+				if ((mergedModel?.allModelProviders ?? modelDef.providers).length > 0) {
+					retiredModelIds.add(modelDef.id);
+				}
 				continue;
 			}
 
@@ -5801,6 +5810,12 @@ chat.openapi(completions, async (c) => {
 			// A dynamic route must never silently fall back to the hardcoded
 			// default model — fail with the route's resolved target instead.
 			if (dynamicRouteSelection) {
+				if (retiredModelIds.has(dynamicRouteSelection.model)) {
+					throw deactivatedModelError(
+						dynamicRouteSelection.model,
+						dynamicRouteSelection.model,
+					);
+				}
 				throw new HTTPException(400, {
 					message: effectiveFreeModelsOnly
 						? `Dynamic route "${dynamicRouteSelection.name}" resolved to model "${dynamicRouteSelection.model}" which is not available with free_models_only`
@@ -5811,6 +5826,12 @@ chat.openapi(completions, async (c) => {
 			// built-in default would route to a model the organization did not
 			// allow, so fail instead.
 			if (configuredSmartModels) {
+				if (configuredSmartModels.every((id) => retiredModelIds.has(id))) {
+					throw deactivatedModelError(
+						configuredSmartModels[0],
+						configuredSmartModels[0],
+					);
+				}
 				throw new HTTPException(400, {
 					message: effectiveFreeModelsOnly
 						? "None of the configured smart-routing models are free. Remove free_models_only or use a specific model."
