@@ -274,6 +274,23 @@ function resolveServedServiceTier(
 }
 
 /**
+ * Resolve the reasoning effort to report on a response: the one the gateway
+ * sent upstream (null when the provider default holds), or the requested one
+ * when the chat response does not say.
+ */
+export function resolveReasoningEffort(
+	metadata: Record<string, unknown> | undefined,
+	requested: string | null | undefined,
+): string | null {
+	if (metadata?.used_reasoning_effort === undefined) {
+		return requested ?? null;
+	}
+	return typeof metadata.used_reasoning_effort === "string"
+		? metadata.used_reasoning_effort
+		: null;
+}
+
+/**
  * Resolve the reasoning context to report on a response. The field is defined
  * as the mode the model actually used, so it is only emitted from a validated
  * upstream effective value — never echoed from the request (a provider may
@@ -655,7 +672,10 @@ export function convertChatResponseToResponses(
 		top_logprobs: request?.top_logprobs ?? 0,
 		temperature: request?.temperature ?? 1,
 		reasoning: {
-			effort: request?.reasoning?.effort ?? null,
+			effort: resolveReasoningEffort(
+				chatResponse.metadata,
+				request?.reasoning?.effort,
+			),
 			summary: request?.reasoning?.summary ?? null,
 			...(request?.reasoning?.mode && { mode: request.reasoning.mode }),
 			// Only the validated effective context the provider applied is

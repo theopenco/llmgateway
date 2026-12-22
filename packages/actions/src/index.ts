@@ -17,6 +17,7 @@ export * from "./apply-service-tier.js";
 export * from "./costs.js";
 export * from "./routing-baseline.js";
 export * from "./prepare-request-body.js";
+export * from "./applied-reasoning-effort.js";
 export { dropEmptyAssistantTurns } from "./drop-empty-assistant-turns.js";
 export { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 export * from "./get-provider-endpoint.js";
