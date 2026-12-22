@@ -24,6 +24,7 @@ import { useUser } from "@/hooks/useUser";
 import { useAuth } from "@/lib/auth-client";
 
 import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
+import { withSignInChallenge } from "@llmgateway/shared/sign-in-challenge";
 
 const formSchema = z.object({
 	email: z.string().email({ message: "Please enter a valid email address" }),
@@ -107,26 +108,23 @@ export default function Login() {
 		// Abort the pending conditional (autofill) passkey ceremony so it can't pop a
 		// native passkey/biometric prompt after a successful email sign-in + redirect.
 		WebAuthnAbortService.cancelCeremony();
-		const { error } = await signIn.email(
-			{
-				email: values.email,
-				password: values.password,
-			},
-			{
-				onSuccess: () => {
-					queryClient.clear();
-					toast.success("Login successful");
-					router.push(returnUrl);
+		// Solves the sign-in challenge when the API asks for one; the final error
+		// is toasted once, below.
+		const { error } = await withSignInChallenge((headers) =>
+			signIn.email(
+				{
+					email: values.email,
+					password: values.password,
 				},
-				onError: (ctx) => {
-					toast.error(ctx.error.message ?? "An unknown error occurred", {
-						style: {
-							backgroundColor: "var(--destructive)",
-							color: "var(--destructive-foreground)",
-						},
-					});
+				{
+					headers,
+					onSuccess: () => {
+						queryClient.clear();
+						toast.success("Login successful");
+						router.push(returnUrl);
+					},
 				},
-			},
+			),
 		);
 
 		if (error) {

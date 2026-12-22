@@ -26,6 +26,11 @@
 			"import": "./dist/account-block.js",
 			"default": "./dist/account-block.js"
 		},
+		"./sign-in-challenge": {
+			"types": "./dist/sign-in-challenge.d.ts",
+			"import": "./dist/sign-in-challenge.js",
+			"default": "./dist/sign-in-challenge.js"
+		},
 		"./auth-redirect": {
 			"types": "./dist/auth-redirect.d.ts",
 			"import": "./dist/auth-redirect.js",

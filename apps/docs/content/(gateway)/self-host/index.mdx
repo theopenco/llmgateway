@@ -283,6 +283,49 @@ Raise or disable the limit when many users sign up from one shared address, such
 as an office network. The client IP comes from the header named by
 [`CLIENT_IP_HEADER`](/self-host/split-deployment#client-ip-trust).
 
+## Sign-in protection
+
+Defences against credential stuffing on email and password sign-in. A device or
+address that has signed in to an account before is never slowed or blocked by
+them: the browser keeps a signed `llmgw_known_device` cookie (HttpOnly, 180
+days, on `COOKIE_DOMAIN`), and an address counts as known for 90 days after a
+sign-in or while it owns a live session created since the password was last
+set. The cookie and this bookkeeping start only while the account limit, the
+brake or alerts are on (`monitor` included), so known clients build up from the
+day one is turned on.
+Each measure is switched in **Admin → Settings → Sign-in protection**; the
+variables below override the admin setting.
+
+| Variable                     | Default | Values and effect                                                                                                                                                                                                                                                                           |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SIGN_IN_BRAKE`              | `off`   | `auto` asks unknown clients for a proof of work while failed sign-ins across all accounts reach `SIGN_IN_BRAKE_THRESHOLD` (default `20`) in 10 minutes, counting every challenge that is issued and never solved; `always` asks every unknown client; `off`                                 |
+| `SIGN_IN_ACCOUNT_LIMIT`      | `off`   | `enforce` backs off unknown clients after 5 attempts on one email in 24 hours (1 minute, doubling to 1 hour); `monitor` only logs it; `off`                                                                                                                                                 |
+| `SIGN_IN_EMAIL_VERIFICATION` | `off`   | Hosted only. `new` or `all`: password sign-in to an unverified account (`new`: created after the switch, or after `SIGN_IN_EMAIL_VERIFICATION_SINCE` when set by env; without it `new` covers every account) mails a verification link instead of a session, and sign-up no longer signs in |
+| `SIGN_IN_NEW_DEVICE_ALERTS`  | `false` | `true` mails the owner of a verified account on a sign-in from an unknown device and network, once per network per day                                                                                                                                                                      |
+
+The proof of work is built in and needs no third-party service; the dashboard,
+admin, DevPass, Playground, Airside and Lounge apps solve it automatically.
+`SIGN_IN_CHALLENGE_DIFFICULTY` (default `18` leading zero bits) sets its cost.
+A solution answers one attempt, for the email and address it was issued for. It
+stops tools that cannot solve it; an attacker with a native solver pays CPU time
+per guess and is slowed, not stopped. A password change or reset lifts the
+per-account backoff, and every device and address known under the old password
+stops counting, since one may be an intruder's; only sessions created after it vouch for their address. Only the
+browser that completed the change or reset is known again. Users can sign out of every session
+in **Settings → Security**.
+
+### Reserved sign-up domains
+
+Off by default; switch it on in the admin settings, or set
+`SIGNUP_RESERVED_EMAIL_DOMAINS` to a comma-separated list of email domains
+(`none` switches it off). When on, email sign-up at those domains and their
+subdomains, or at the `COOKIE_DOMAIN` without a list, is refused unless the
+address is on an admin allowlist or, with `HOSTED=true`, holds a pending team
+invite. With `HOSTED=true`, a refused address gets the same answer as an
+allowed one, and an unverified account at a reserved domain gets a verification
+link instead of a session at sign-up and sign-in, whatever
+`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected.
+
 ## Provider base URL overrides
 
 A [provider key](/learn/provider-keys) may carry a base URL that replaces the
