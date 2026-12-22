@@ -3631,13 +3631,13 @@ describe("fallback and error status code handling", () => {
 			async function setupRerouted(reroute: "cap" | "uptime") {
 				await setupMultiProviderKeys();
 				await db.insert(tables.providerKey).values({
-					id: "provider-key-cerebras",
+					id: "provider-key-zai",
 					...encryptProviderKeyForStorage(
-						"sk-cerebras-key",
-						"provider-key-cerebras",
+						"sk-zai-key",
+						"provider-key-zai",
 						"org-id",
 					),
-					provider: "cerebras",
+					provider: "zai",
 					organizationId: "org-id",
 					baseUrl: mockServerUrl,
 				});
@@ -3645,15 +3645,15 @@ describe("fallback and error status code handling", () => {
 					// How an operator switches a provider off.
 					await db.insert(tables.rateLimit).values({
 						id: "rate-limit-together",
+						organizationId: "org-id",
 						provider: "together-ai",
 						maxRpd: 0,
-						enforcement: "global",
 					});
 				} else {
-					await ensureProviders(["together-ai", "novita", "cerebras"]);
+					await ensureProviders(["together-ai", "novita", "zai"]);
 					await setRoutingMetrics("glm-4.7", "together-ai", 0);
 					await setRoutingMetrics("glm-4.7", "novita", 100);
-					await setRoutingMetrics("glm-4.7", "cerebras", 100);
+					await setRoutingMetrics("glm-4.7", "zai", 100);
 				}
 			}
 
@@ -3712,7 +3712,7 @@ describe("fallback and error status code handling", () => {
 					});
 					expect(
 						[failedLog?.usedProvider, successLog?.usedProvider].sort(),
-					).toEqual(["cerebras", "novita"]);
+					).toEqual(["novita", "zai"]);
 				},
 			);
 
@@ -3724,8 +3724,8 @@ describe("fallback and error status code handling", () => {
 
 				const logs = await waitForLogs(2);
 				expect(logs.map((log) => log.usedProvider).sort()).toEqual([
-					"cerebras",
 					"novita",
+					"zai",
 				]);
 			});
 
