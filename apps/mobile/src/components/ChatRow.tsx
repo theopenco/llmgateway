@@ -5,6 +5,7 @@ import Swipeable from "react-native-gesture-handler/ReanimatedSwipeable";
 import { refreshChatHistory } from "@/api/chat-history";
 import { api } from "@/api/client";
 import { colors, Icon, Menu, styles } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
 import { relativeDate } from "@/lib/chat-dates";
 import { haptic } from "@/lib/haptics";
 import { modelName } from "@/lib/models";
@@ -115,12 +116,7 @@ export function ChatRow({
 	actions: ReturnType<typeof useChatActions>;
 	onPress: () => void;
 }) {
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000, enabled: detailed },
-	);
+	const models = useModels({ enabled: detailed });
 	const menu: MenuAction[] = [
 		{
 			title: chat.pinned ? "Unpin" : "Pin",

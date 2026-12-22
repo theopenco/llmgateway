@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 
-import { api } from "@/api/client";
 import { IdeaList } from "@/components/IdeaList";
 import { ModelPicker } from "@/components/ModelPicker";
 import { Thinking } from "@/components/Thinking";
@@ -16,6 +15,7 @@ import {
 	ModelMark,
 	styles,
 } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
 import { usePalette } from "@/lib/colors";
 import { findModel, modelName } from "@/lib/models";
 import { radius, readingWidth } from "@/lib/theme";
@@ -172,12 +172,7 @@ export function ResultHeading({
 	detail?: string;
 	trailing?: ReactNode;
 }) {
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	return (
 		<View style={[styles.row, { gap: 10, minHeight: 32 }]}>
 			<ModelMark

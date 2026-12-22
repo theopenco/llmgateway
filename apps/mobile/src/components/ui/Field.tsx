@@ -44,6 +44,8 @@ export function Field({
 					aria-label={label}
 					placeholderTextColor={colors.placeholder}
 					returnKeyType={props.multiline ? undefined : "done"}
+					autoComplete="off"
+					textContentType="none"
 					{...props}
 					style={[
 						{
@@ -132,6 +134,8 @@ export function SearchField({
 				keyboardAppearance={scheme === "dark" ? "dark" : "light"}
 				autoCapitalize="none"
 				autoCorrect={false}
+				autoComplete="off"
+				textContentType="none"
 				autoFocus={autoFocus}
 				returnKeyType="search"
 				style={{

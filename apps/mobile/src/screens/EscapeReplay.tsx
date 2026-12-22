@@ -4,7 +4,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { AppState, Share, Text, View } from "react-native";
 
-import { api, client } from "@/api/client";
+import { client } from "@/api/client";
 import { escapeReplayFrames, escapeRunUrl } from "@/api/escape";
 import { EscapeBoard, EscapeHud } from "@/components/EscapeBoard";
 import { toast } from "@/components/Toast";
@@ -17,6 +17,7 @@ import {
 	Scrubber,
 	styles,
 } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
 import { outcomeLabel } from "@/lib/escape-outcome";
 import { modelName } from "@/lib/models";
 
@@ -119,12 +120,7 @@ function Playback({ frames }: { frames: GameState[] }) {
 }
 
 export function EscapeReplay({ id }: { id: string }) {
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const replay = useQuery({
 		queryKey: ["escape-replay", id],
 		queryFn: async ({ signal }) => {

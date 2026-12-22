@@ -75,6 +75,10 @@ export const markImages: Record<string, Mark> = {
 		light: require("../assets/marks/perplexity.png"),
 		dark: require("../assets/marks/perplexity-dark.png"),
 	},
+	quiver: {
+		light: require("../assets/marks/quiver.png"),
+		dark: require("../assets/marks/quiver-dark.png"),
+	},
 	sakana: {
 		light: require("../assets/marks/sakana.png"),
 		dark: require("../assets/marks/sakana-dark.png"),
@@ -199,6 +203,7 @@ export const familyMarks: Record<string, string> = {
 	nvidia: "nvidia",
 	openai: "openai",
 	perplexity: "perplexity",
+	quiver: "quiver",
 	sakana: "sakana",
 	tencent: "tencent",
 	typesafe: "typesafe",
@@ -251,6 +256,7 @@ export const providerMarks: Record<string, string> = {
 	cloudflare: "cloudflare",
 	hetzner: "hetzner",
 	"prime-intellect": "prime-intellect",
+	quiver: "quiver",
 	cohere: "cohere",
 	"fal-ai": "fal-ai",
 };

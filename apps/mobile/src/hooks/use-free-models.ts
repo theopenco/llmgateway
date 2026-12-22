@@ -1,14 +1,10 @@
 import { api } from "@/api/client";
+import { useModels } from "@/hooks/use-models";
 import { eligibleModels } from "@/lib/models";
 
 /** Free chat models that answer today. There are days without any. */
 export function useFreeModels() {
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	return eligibleModels(models.data?.models ?? [], "text").filter(
 		(model) => model.free,
 	);

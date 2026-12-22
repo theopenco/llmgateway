@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 
-import { api } from "@/api/client";
+import { useModels } from "@/hooks/use-models";
 import { createLocalSetting, parseJson } from "@/lib/local-setting";
 import { eligibleModels, modelId } from "@/lib/models";
 
@@ -30,12 +30,7 @@ const preferences: Record<
 /** The models a studio used last, or the first one it can offer. */
 export function useStudioModels(output: StudioOutput) {
 	const saved = preferences[output].use();
-	const catalogue = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const catalogue = useModels();
 	const all = catalogue.data?.models;
 	const models = useMemo(() => {
 		const offered = eligibleModels(all ?? [], output);

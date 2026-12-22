@@ -3,7 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Image, Linking, Pressable, Share, Text, View } from "react-native";
 
-import { api } from "@/api/client";
+import { GeneratedImageView } from "@/components/GeneratedImageView";
 import { ImageViewer } from "@/components/ImageViewer";
 import { Markdown } from "@/components/Markdown";
 import { ReportSheet } from "@/components/ReportSheet";
@@ -19,7 +19,9 @@ import {
 	ModelMark,
 	styles,
 } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
 import { exportFile } from "@/lib/export-file";
+import { inlineImage, isSvg } from "@/lib/export-image";
 import { haptic } from "@/lib/haptics";
 import { findModel, modelName } from "@/lib/models";
 import { useSafety } from "@/lib/safety";
@@ -98,31 +100,38 @@ function Pictures({
 	return (
 		<>
 			<View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-				{attachments.map((attachment, index) => (
-					<Pressable
-						key={attachment.id}
-						role="button"
-						aria-label={`Open ${attachment.name}`}
-						onPress={() => setOpen(index)}
-						style={({ pressed }) => ({
-							width: single ? 260 : 140,
-							maxWidth: "100%",
-							aspectRatio: 1,
-							borderRadius: radius.medium,
-							borderCurve: "continuous",
-							overflow: "hidden",
-							backgroundColor: colors.surface,
-							opacity: pressed ? 0.7 : 1,
-						})}
-					>
-						<Image
-							accessibilityLabel={attachment.name}
-							source={{ uri: attachment.url }}
-							resizeMode="cover"
-							style={{ width: "100%", height: "100%" }}
-						/>
-					</Pressable>
-				))}
+				{attachments.map((attachment, index) => {
+					const picture = inlineImage(attachment.url);
+					return (
+						<Pressable
+							key={attachment.id}
+							role="button"
+							aria-label={`Open ${attachment.name}`}
+							onPress={() => setOpen(index)}
+							style={({ pressed }) => ({
+								width: single ? 260 : 140,
+								maxWidth: "100%",
+								aspectRatio: 1,
+								borderRadius: radius.medium,
+								borderCurve: "continuous",
+								overflow: "hidden",
+								backgroundColor: colors.surface,
+								opacity: pressed ? 0.7 : 1,
+							})}
+						>
+							{picture && isSvg(picture) ? (
+								<GeneratedImageView image={picture} label={attachment.name} />
+							) : (
+								<Image
+									accessibilityLabel={attachment.name}
+									source={{ uri: attachment.url }}
+									resizeMode="cover"
+									style={{ width: "100%", height: "100%" }}
+								/>
+							)}
+						</Pressable>
+					);
+				})}
 			</View>
 			<ImageViewer
 				images={attachments.map((attachment) => ({
@@ -202,12 +211,7 @@ function Reasoning({ children }: { children: string }) {
 
 /** Who wrote the reply. */
 export function Author({ model }: { model: string }) {
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const entry = findModel(models.data?.models, model);
 	return (
 		<View style={[styles.row, { gap: 8, minHeight: 26 }]}>

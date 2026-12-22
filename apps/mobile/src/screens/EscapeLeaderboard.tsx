@@ -13,6 +13,7 @@ import {
 	ModelMark,
 	styles,
 } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
 import { findModel, modelName } from "@/lib/models";
 import { fonts, readingWidth } from "@/lib/theme";
 
@@ -21,12 +22,7 @@ import { ESCAPE_LEVELS } from "@llmgateway/shared/sandbox-escape";
 
 export function EscapeLeaderboard() {
 	const [levelId, setLevelId] = useState<number>();
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const board = api.useQuery(
 		"get",
 		"/public/escape/leaderboard",

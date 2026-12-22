@@ -5,6 +5,7 @@ import { assertResponseOk } from "@/api/errors";
 import { steadyFetch } from "@/api/steady-fetch";
 import { config } from "@/config";
 
+import { generatedImageMediaType } from "@llmgateway/shared/image-generation-config";
 import { LOUNGE_SOURCE } from "@llmgateway/shared/lounge-source";
 
 import type { paths } from "@/lib/api/gateway";
@@ -28,11 +29,8 @@ export function imageMediaType(base64: string) {
 	if (base64.startsWith("/9j/")) {
 		return "image/jpeg";
 	}
-	if (base64.startsWith("PHN2Zy") || base64.startsWith("PD94bWw")) {
-		return "image/svg+xml";
-	}
 	if (base64.startsWith("UklGR")) {
 		return "image/webp";
 	}
-	return "image/png";
+	return generatedImageMediaType({ base64 });
 }

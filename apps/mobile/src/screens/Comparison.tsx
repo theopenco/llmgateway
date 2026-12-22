@@ -10,7 +10,6 @@ import {
 	useWindowDimensions,
 } from "react-native";
 
-import { api } from "@/api/client";
 import { withReply } from "@/api/reply-messages";
 import { Composer } from "@/components/Composer";
 import { MessageBubble } from "@/components/MessageBubble";
@@ -30,6 +29,7 @@ import {
 import { useAttachments } from "@/hooks/use-attachments";
 import { localMessage } from "@/hooks/use-chat-session";
 import { useComparison } from "@/hooks/use-comparison";
+import { useModels } from "@/hooks/use-models";
 import { attachmentLimit } from "@/lib/chat-files";
 import { usePalette } from "@/lib/colors";
 import { findModel, modelName } from "@/lib/models";
@@ -56,12 +56,7 @@ function PanelTab({
 	onPress: () => void;
 }) {
 	const palette = usePalette();
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	return (
 		<Pressable
 			role="button"

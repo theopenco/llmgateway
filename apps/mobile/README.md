@@ -114,7 +114,7 @@ Audio playback uses Audio API with FFmpeg for the studio's encoded formats.
 Its controls import Reanimated and Gesture Handler. The Audio API patch updates
 two C++ calls to Worklets 0.12's `runSync` API.
 
-## Redesign validation (1.1 build 12)
+## Redesign validation (1.1 build 13)
 
 Checked by hand on the iOS 26 simulator, from iPhone SE to iPad Pro 13-inch, in
 light and dark:
@@ -127,6 +127,8 @@ light and dark:
   sharing, skills, and conversations inside a project with a memory.
 - Studios against live models: pictures, video, decisions, canvas, comparison,
   group discussion, and Sandbox Escape with its replay and rankings.
+- Vector pictures from Arrow: drawn in Image Studio and in chat, edited with a
+  follow-up, reopened from history, and opened full screen.
 - Voice: the app's own call and transcription sessions, fed recorded speech, held
   live conversations and returned the right words. The microphone itself was only
   checked for level.

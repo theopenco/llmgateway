@@ -40,6 +40,7 @@ import {
 import { useVoiceCalls } from "@/components/VoiceCallsProvider";
 import { VoiceOrb } from "@/components/VoiceOrb";
 import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useModels } from "@/hooks/use-models";
 import { useCallTranscriptionModel } from "@/lib/call-transcription-model";
 import { haptic } from "@/lib/haptics";
 import { eligibleModels, mappingId } from "@/lib/models";
@@ -179,12 +180,7 @@ export function VoiceCalls({ organizationId }: { organizationId: string }) {
 	const transcription = preference.data || null;
 	// Calls wait for the saved choice, also when it could not be read.
 	const choosing = preference.data === undefined;
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const catalogue = models.data?.models ?? [];
 	const offered = eligibleModels(catalogue, "audio", "realtime");
 	// Gemini calls cannot be continued later, so they are not the default.

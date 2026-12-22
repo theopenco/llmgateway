@@ -2,7 +2,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { FlatList, View } from "react-native";
 
-import { api, client } from "@/api/client";
+import { client } from "@/api/client";
 import { parseEscapeLink } from "@/api/escape";
 import {
 	Button,
@@ -14,6 +14,7 @@ import {
 	Loading,
 	styles,
 } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
 import { relativeDate } from "@/lib/chat-dates";
 import { outcomeLabel } from "@/lib/escape-outcome";
 import { modelName } from "@/lib/models";
@@ -30,12 +31,7 @@ export function EscapeRuns({
 }) {
 	const [link, setLink] = useState("");
 	const [error, setError] = useState<unknown>();
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const runs = useInfiniteQuery({
 		queryKey: ["escape-runs", organizationId],
 		initialPageParam: 0,

@@ -10,7 +10,6 @@ import {
 import { AppState, ScrollView, Share, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api } from "@/api/client";
 import { mintTranscriptionSession } from "@/api/realtime";
 import { MicrophoneNotice } from "@/components/MicrophoneSettings";
 import { ModelPicker } from "@/components/ModelPicker";
@@ -27,6 +26,7 @@ import {
 	SwitchRow,
 } from "@/components/ui";
 import { VoiceOrb } from "@/components/VoiceOrb";
+import { useModels } from "@/hooks/use-models";
 import { haptic } from "@/lib/haptics";
 import { createMicrophone } from "@/lib/microphone";
 import { eligibleModels, mappingId } from "@/lib/models";
@@ -61,12 +61,7 @@ export function Transcription({ projectId }: { projectId: string }) {
 	// A new session starts empty, so earlier turns are kept here.
 	const [earlier, setEarlier] = useState<TranscriptSegment[]>([]);
 	const focused = useIsFocused();
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const session = useMemo(
 		() =>
 			new TranscriptionSession({

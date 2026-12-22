@@ -8,7 +8,6 @@ import {
 } from "react";
 import { AppState, Text, View } from "react-native";
 
-import { api } from "@/api/client";
 import { mintTranscriptionSession } from "@/api/realtime";
 import { MicrophoneNotice } from "@/components/MicrophoneSettings";
 import { ModelPicker } from "@/components/ModelPicker";
@@ -20,6 +19,7 @@ import {
 	styles,
 } from "@/components/ui";
 import { VoiceOrb } from "@/components/VoiceOrb";
+import { useModels } from "@/hooks/use-models";
 import { haptic } from "@/lib/haptics";
 import { createMicrophone } from "@/lib/microphone";
 import { eligibleModels, mappingId } from "@/lib/models";
@@ -55,12 +55,7 @@ export function DictationSheet({
 	const dismissedRef = useRef(false);
 	const [selectedModel, setSelectedModel] = useState("");
 	const [insertWhenReady, setInsertWhenReady] = useState(false);
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const first = eligibleModels(
 		models.data?.models ?? [],
 		"text",

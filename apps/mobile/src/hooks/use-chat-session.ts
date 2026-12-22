@@ -28,6 +28,7 @@ import {
 	ToolClaimRejectedError,
 } from "@/api/tool-parts";
 import { useFreeStart } from "@/hooks/use-free-models";
+import { useModels } from "@/hooks/use-models";
 import { useChatModel } from "@/lib/chat-model";
 import { findModel, selectedMappings } from "@/lib/models";
 import { defaultChatSettings, usePreferences } from "@/lib/preferences";
@@ -125,12 +126,7 @@ export function useChatSession({
 		{ enabled: !!id, select: readChat },
 	);
 	const freeStart = useFreeStart(organizationId);
-	const catalog = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const catalog = useModels();
 	const messages = temporary
 		? temporaryMessages
 		: (chat.data?.messages ?? []).map(

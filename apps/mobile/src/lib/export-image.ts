@@ -1,5 +1,7 @@
 import { exportFile } from "@/lib/export-file";
 
+import { generatedImageMediaType } from "@llmgateway/shared/image-generation-config";
+
 import type { GeneratedImage } from "@/api/images";
 import type { ExportTarget } from "@/lib/export-file";
 
@@ -27,5 +29,13 @@ export async function exportImage(image: GeneratedImage, target: ExportTarget) {
 /** Splits an inline picture into the parts an export needs. */
 export function inlineImage(url: string): GeneratedImage | undefined {
 	const match = url.match(/^data:(image\/[^;]+);base64,(.*)$/s);
-	return match ? { mediaType: match[1], base64: match[2] } : undefined;
+	return match
+		? {
+				mediaType: generatedImageMediaType({
+					mediaType: match[1],
+					base64: match[2],
+				}),
+				base64: match[2],
+			}
+		: undefined;
 }

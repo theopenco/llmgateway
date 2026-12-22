@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { FlatList, Keyboard, Share, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { api, queryClient } from "@/api/client";
+import { queryClient } from "@/api/client";
 import { DEBATE_TURNS, runDebate } from "@/api/debate";
 import { ChatSettings } from "@/components/ChatSettings";
 import { Composer } from "@/components/Composer";
@@ -23,6 +23,7 @@ import {
 	styles,
 } from "@/components/ui";
 import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useModels } from "@/hooks/use-models";
 import { findModel, modelName } from "@/lib/models";
 import { defaultChatSettings, usePreferences } from "@/lib/preferences";
 import { readingWidth } from "@/lib/theme";
@@ -63,12 +64,7 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 	const controllerRef = useRef<AbortController | null>(null);
 	const following = useFollowingList<DebateTurn>(turns.length > 0);
 	const preferences = usePreferences();
-	const catalogue = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	).data?.models;
+	const catalogue = useModels().data?.models;
 	useEffect(() => () => controllerRef.current?.abort(), []);
 	useEffect(() => {
 		queryClient.setQueryData<Council>(["council", projectId], {

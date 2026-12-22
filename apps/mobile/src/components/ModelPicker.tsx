@@ -23,6 +23,7 @@ import {
 	Sheet,
 	styles,
 } from "@/components/ui";
+import { useModels } from "@/hooks/use-models";
 import { usePalette } from "@/lib/colors";
 import { haptic } from "@/lib/haptics";
 import {
@@ -171,12 +172,7 @@ function ModelList({
 	const [search, setSearch] = useState("");
 	const [filter, setFilter] = useState(startWith);
 	const [providerModel, setProviderModel] = useState<CatalogModel>();
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const favorites = api.useQuery("get", "/user/favorites", {});
 	const refresh = () =>
 		queryClient.invalidateQueries({ queryKey: ["get", "/user/favorites"] });
@@ -391,12 +387,7 @@ export function ModelPicker({
 }) {
 	const palette = usePalette();
 	const [open, setOpen] = useState(false);
-	const models = api.useQuery(
-		"get",
-		"/internal/models",
-		{},
-		{ staleTime: 300_000 },
-	);
+	const models = useModels();
 	const selected = findModel(models.data?.models, value);
 	const name = modelName(models.data?.models, value);
 	const mark = (size: number) => (
