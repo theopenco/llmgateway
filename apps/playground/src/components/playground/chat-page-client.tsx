@@ -1106,7 +1106,7 @@ export default function ChatPageClient({
 								? alibabaImageSize !== "auto" && {
 										image_size: alibabaImageSize,
 									}
-								: alibabaImageSize !== "1024x1024" && {
+								: (svgOnly || alibabaImageSize !== "1024x1024") && {
 										image_size: alibabaImageSize,
 									}),
 							...(includeQuality && { image_quality: imageQuality }),
@@ -3524,7 +3524,7 @@ function ExtraChatPanel({
 								? alibabaImageSize !== "auto" && {
 										image_size: alibabaImageSize,
 									}
-								: alibabaImageSize !== "1024x1024" && {
+								: (svgOnly || alibabaImageSize !== "1024x1024") && {
 										image_size: alibabaImageSize,
 									}),
 							...(includeQuality && { image_quality: imageQuality }),

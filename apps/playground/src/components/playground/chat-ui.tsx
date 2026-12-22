@@ -121,7 +121,11 @@ import {
 	type HeroSuggestionGroup,
 	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
-import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
+import {
+	getModelImageConfig,
+	GPT_IMAGE_SIZES,
+	isSvgMediaType,
+} from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
 import {
 	parsePlaygroundMessageMetadata,
@@ -1269,7 +1273,10 @@ function ReplyImages({
 							alt={part.name ?? "Generated image"}
 							className={getMessageImageClass(
 								imageParts.length,
-								"max-h-[400px] object-contain",
+								// An icon's own size can be as small as 24px.
+								isSvgMediaType(mediaType)
+									? "h-[300px] p-4 object-contain"
+									: "max-h-[400px] object-contain",
 							)}
 						/>
 					</ImageZoom>
