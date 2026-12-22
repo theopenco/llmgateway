@@ -596,16 +596,19 @@ export async function findKeyCreatorVerification(
 	// short TTL, so a key works right after its owner opens the link. No SWR
 	// mirror: in an outage it would serve an old "unverified", while a failed
 	// read lets the request pass.
-	const [fresh] = await db
-		.select(columns)
-		.from(userTable)
-		.where(eq(userTable.id, userId))
-		.limit(1)
-		.$withCache({
-			tag: `user-verification-fresh:${userId}`,
-			autoInvalidate: false,
-			config: { ex: FRESH_TTL_SECONDS },
-		});
+	const [fresh] = await readFromPostgres(
+		async () =>
+			await db
+				.select(columns)
+				.from(userTable)
+				.where(eq(userTable.id, userId))
+				.limit(1)
+				.$withCache({
+					tag: `user-verification-fresh:${userId}`,
+					autoInvalidate: false,
+					config: { ex: FRESH_TTL_SECONDS },
+				}),
+	);
 	return fresh;
 }
 

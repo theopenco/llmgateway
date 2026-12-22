@@ -27,6 +27,19 @@ export async function readErrorCode(
 }
 
 /**
+ * {@link reportEmailNotVerified} for an error of which only the message is left:
+ * the Lounge's own routes pass that on, not the code.
+ */
+export function reportRefusalMessage(message: unknown): void {
+	if (
+		message === EMAIL_NOT_VERIFIED_MESSAGE ||
+		message === KEY_EMAIL_NOT_VERIFIED_MESSAGE
+	) {
+		window.dispatchEvent(new Event(EMAIL_NOT_VERIFIED_EVENT));
+	}
+}
+
+/**
  * Tells the page's {@link EmailVerificationDialog} that a response refused an
  * action because the account's email is not verified. Any other response is
  * left alone, and the caller can still read the body.
@@ -38,14 +51,15 @@ export async function reportEmailNotVerified(
 		return;
 	}
 	const { code, error } = await readErrorBody(response.clone());
-	// The Lounge's own routes pass on the message of a refusal, not its code.
-	if (
-		code === EMAIL_NOT_VERIFIED_CODE ||
-		error === EMAIL_NOT_VERIFIED_MESSAGE ||
-		error === KEY_EMAIL_NOT_VERIFIED_MESSAGE
-	) {
+	if (code === EMAIL_NOT_VERIFIED_CODE) {
 		window.dispatchEvent(new Event(EMAIL_NOT_VERIFIED_EVENT));
+		return;
 	}
+	reportRefusalMessage(
+		error && typeof error === "object" && "message" in error
+			? error.message
+			: error,
+	);
 }
 
 export function onEmailNotVerified(listener: () => void): () => void {
