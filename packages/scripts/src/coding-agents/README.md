@@ -3,7 +3,9 @@
 Drives the real Codex, OpenCode and Claude Code CLIs against a gateway and
 prints a pass/fail table. It bills real provider usage and needs the CLIs, so
 it never runs in CI. Each CLI gets an isolated home under the system temp dir;
-your own `~/.codex`, `~/.claude` and `~/.config/opencode` are never read or written.
+your own `~/.codex`, `~/.claude` and `~/.config/opencode` are never read or
+written. The CLIs run with approvals off, so they get only the gateway key and
+their own settings, not your shell's environment (`cli-env.ts`).
 
 | CLI id               | Wire format                                                |
 | -------------------- | ---------------------------------------------------------- |

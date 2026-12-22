@@ -3,13 +3,22 @@
 // a gateway API key and real provider spend, so it never runs in CI.
 // Usage: see README.md next to this file.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { deflateSync } from "node:zlib";
 
 import pg from "pg";
+
+import { buildCliEnv } from "./cli-env.js";
 
 type CliId = "codex" | "opencode-chat" | "opencode-responses" | "claude";
 type ScenarioId =
@@ -89,7 +98,7 @@ const { values } = parseArgs({
 
 const baseUrl = values["base-url"].replace(/\/$/, "");
 const keyEnv = values["key-env"];
-const apiKey = process.env[keyEnv];
+const apiKey = process.env[keyEnv] ?? "";
 if (!apiKey) {
 	throw new Error(`${keyEnv} is not set`);
 }
@@ -99,7 +108,7 @@ const pool = new pg.Pool({
 		process.env.DATABASE_URL ?? "postgres://postgres:pw@localhost:5432/db",
 	max: 2,
 });
-// ISO strings: created_at is UTC without a zone, and pg sends a Date in local time.
+// ISO strings: created_at has no zone, and pg sends a Date in local time.
 const runStartedAt = new Date().toISOString();
 const runId = `m${Date.now().toString(36)}`;
 const outDir = resolve(
@@ -124,7 +133,8 @@ function run(
 	args: string[],
 	opts: {
 		cwd: string;
-		env: Record<string, string | undefined>;
+		home: string;
+		vars: Record<string, string>;
 		stdin?: string;
 		killAfterMs?: number;
 		logFile: string;
@@ -142,15 +152,10 @@ function run(
 		let last = start;
 		let maxGapMs = 0;
 		let killed = false;
-		const env: Record<string, string> = {};
-		for (const [k, v] of Object.entries({ ...process.env, ...opts.env })) {
-			if (v !== undefined) {
-				env[k] = v;
-			}
-		}
-		// Some CLIs resolve the project from $PWD rather than the process cwd.
-		env.PWD = opts.cwd;
-		const child = spawn(cmd, args, { cwd: opts.cwd, env });
+		const child = spawn(cmd, args, {
+			cwd: opts.cwd,
+			env: buildCliEnv(process.env, opts),
+		});
 		let stdout = "";
 		let stderr = "";
 		child.stdout.on("data", (d: Buffer) => {
@@ -290,7 +295,8 @@ const codex: Adapter = {
 		}
 		const r = await run(bin("codex"), args, {
 			cwd,
-			env: { CODEX_HOME: home },
+			home,
+			vars: { CODEX_HOME: home, [keyEnv]: apiKey },
 			stdin: t.stdin,
 			killAfterMs: t.killAfterMs,
 			logFile,
@@ -351,8 +357,36 @@ const codex: Adapter = {
 	},
 };
 
+/**
+ * OpenCode installs its plugin package into every fresh config dir while the
+ * session runs, which freezes it for minutes on a busy machine. Install it once
+ * and copy it in, so stall checks measure the gateway.
+ */
+function opencodePackages(): string {
+	const env = buildCliEnv(process.env, {
+		home: workRoot,
+		cwd: workRoot,
+		vars: {},
+	});
+	const version = execFileSync(bin("opencode"), ["--version"], {
+		env,
+		encoding: "utf8",
+	}).trim();
+	const dir = join(tmpdir(), `llmgateway-coding-agents-opencode-${version}`);
+	if (!existsSync(join(dir, "package-lock.json"))) {
+		mkdirSync(dir, { recursive: true });
+		execFileSync(
+			"npm",
+			["install", "--ignore-scripts", `@opencode-ai/plugin@${version}`],
+			{ cwd: dir, env, stdio: "ignore" },
+		);
+	}
+	return dir;
+}
+
 function opencodeAdapter(provider: "llmgw" | "llmgw-resp"): Adapter {
-	const env = (home: string) => ({
+	const vars = (home: string) => ({
+		[keyEnv]: apiKey,
 		XDG_CONFIG_HOME: join(home, "config"),
 		XDG_DATA_HOME: join(home, "data"),
 		XDG_CACHE_HOME: join(home, "cache"),
@@ -364,7 +398,7 @@ function opencodeAdapter(provider: "llmgw" | "llmgw-resp"): Adapter {
 	return {
 		setup(home, model, tag) {
 			const dir = join(home, "config", "opencode");
-			mkdirSync(dir, { recursive: true });
+			cpSync(opencodePackages(), dir, { recursive: true });
 			const modelEntry = {
 				name: model,
 				reasoning: true,
@@ -416,7 +450,8 @@ function opencodeAdapter(provider: "llmgw" | "llmgw-resp"): Adapter {
 			args.push("--", t.prompt);
 			const r = await run(bin("opencode"), args, {
 				cwd,
-				env: env(home),
+				home,
+				vars: vars(home),
 				// OpenCode adds piped stdin to the message. An attached file would be cut
 				// to 2000 lines, and one argument this long fails with E2BIG on Linux.
 				stdin: t.stdin,
@@ -499,9 +534,9 @@ const claude: Adapter = {
 		args.push(prompt);
 		const r = await run(bin("claude"), args, {
 			cwd,
-			env: {
+			home,
+			vars: {
 				CLAUDE_CONFIG_DIR: home,
-				ANTHROPIC_API_KEY: undefined,
 				ANTHROPIC_BASE_URL: baseUrl,
 				ANTHROPIC_AUTH_TOKEN: apiKey,
 				ANTHROPIC_MODEL: model,
@@ -618,6 +653,8 @@ function testsPass(dir: string): boolean {
 	const r = spawnSync("python3", ["test_calc.py"], {
 		cwd: dir,
 		encoding: "utf8",
+		// The agent may have left an endless loop; a timeout leaves status null.
+		timeout: 60_000,
 	});
 	return r.status === 0 && /ALL TESTS PASSED/.test(r.stdout);
 }
@@ -1096,7 +1133,8 @@ async function accounting(tag: string): Promise<AccountingRow | null> {
 			count(*) filter (where canceled) as canceled,
 			count(*) filter (where abs(coalesce(cost, 0) - (coalesce(input_cost, 0) + coalesce(cached_input_cost, 0) + coalesce(cache_write_input_cost, 0) + coalesce(output_cost, 0) + coalesce(request_cost, 0) + coalesce(web_search_cost, 0) + coalesce(image_input_cost, 0))) > 1e-7 + 1e-5 * abs(coalesce(cost, 0))) as cost_mismatch
 		from log
-		where created_at >= $2 and created_at <= $3
+		where created_at >= ($2::timestamptz at time zone current_setting('TimeZone'))
+			and created_at <= ($3::timestamptz at time zone current_setting('TimeZone'))
 			and custom_headers->>'scenario' = $1`,
 		[tag, runStartedAt, new Date().toISOString()],
 	);
