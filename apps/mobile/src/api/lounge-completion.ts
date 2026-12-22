@@ -4,6 +4,7 @@ import { client } from "@/api/client";
 import { ensureGatewayKey } from "@/api/gateway-key";
 import { generateReply } from "@/api/reply";
 import { mergeSources, readSources } from "@/api/sources";
+import { steadyFetch } from "@/api/steady-fetch";
 import { readToolParts } from "@/api/tool-parts";
 import { xhrStreamFetch } from "@/api/xhr-stream";
 
@@ -301,7 +302,9 @@ export async function generateLoungeReply({
 			},
 			signal,
 			parseAs: "text",
-			fetch: xhrStreamFetch((payload) => onReply(stream.consume(payload))),
+			fetch: steadyFetch(
+				xhrStreamFetch((payload) => onReply(stream.consume(payload))),
+			),
 		});
 		if (
 			!stream.reply.content &&
