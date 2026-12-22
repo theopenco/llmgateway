@@ -1,6 +1,7 @@
 import { Text } from "react-native";
 
 import { api } from "@/api/client";
+import { drawsOne } from "@/api/images";
 import { Composer } from "@/components/Composer";
 import { ImageOptionChips } from "@/components/ImageOptions";
 import {
@@ -163,6 +164,7 @@ export function ChatComposer({
 				onChange={chat.setImageSettings}
 				count={chat.imageCount}
 				onCountChange={chat.setImageCount}
+				single={drawsOne(chat.drawing)}
 				hasReferences={chat.attachments.length > 0}
 			/>
 		),

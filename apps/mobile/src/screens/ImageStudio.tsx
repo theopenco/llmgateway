@@ -5,6 +5,7 @@ import { Pressable, View, useWindowDimensions } from "react-native";
 import { api, client, queryClient } from "@/api/client";
 import {
 	defaultImageSettings,
+	drawsOne,
 	fitImageSettings,
 	generateImages,
 } from "@/api/images";
@@ -132,7 +133,6 @@ export function ImageStudio({
 				throw new Error("This model edits pictures. Add one to start.");
 			}
 			const references = inputs.flatMap((item) => inlineImage(item.url) ?? []);
-			const amount = shared.format === "svg" ? 1 : count;
 			const base: Generation = {
 				prompt: words,
 				inputs: references,
@@ -141,7 +141,7 @@ export function ImageStudio({
 					modelName: modelName(catalogue, option.model),
 					imageSize: option.size,
 					images: [],
-					pending: amount,
+					pending: drawsOne(option) ? 1 : count,
 				})),
 			};
 			const controller = new AbortController();
@@ -162,7 +162,7 @@ export function ImageStudio({
 							words,
 							{ ...option, flex: !!shared.flex && hasFlex(option.model) },
 							references,
-							amount,
+							count,
 							controller.signal,
 						);
 						result = { ...entry, images: drawn.images };
@@ -292,6 +292,7 @@ export function ImageStudio({
 								onChange={setShared}
 								count={count}
 								onCountChange={setCount}
+								single={settings.every(drawsOne)}
 								hasReferences={inputs.length > 0}
 								supportsFlex={models.some(hasFlex)}
 								disabled={busy}

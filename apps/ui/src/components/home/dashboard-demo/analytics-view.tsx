@@ -68,7 +68,7 @@ const COPY: Record<
 
 const ROUTE_SHARES = [
 	{ routeKey: "claude-sonnet-5", share: 0.46 },
-	{ routeKey: "deepseek-v4.1-flash", share: 0.24 },
+	{ routeKey: "deepseek-v4.1-flash-1214", share: 0.24 },
 	{ routeKey: "kimi-k3", share: 0.18 },
 	{ routeKey: "glm-5.3", share: 0.12 },
 ];

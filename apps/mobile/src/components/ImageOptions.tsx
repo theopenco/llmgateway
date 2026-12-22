@@ -1,4 +1,3 @@
-import { defaultImageSettings } from "@/api/images";
 import { ChoiceChip } from "@/components/ui";
 
 import { getModelImageConfig } from "@llmgateway/shared/image-generation-config";
@@ -36,6 +35,7 @@ export function ImageOptionChips({
 	onChange,
 	count,
 	onCountChange,
+	single,
 	hasReferences = false,
 	supportsFlex = false,
 	disabled,
@@ -44,12 +44,13 @@ export function ImageOptionChips({
 	onChange: (value: ImageSettings) => void;
 	count: number;
 	onCountChange: (count: number) => void;
+	/** Every chosen model draws one picture at a time. */
+	single: boolean;
 	hasReferences?: boolean;
 	supportsFlex?: boolean;
 	disabled?: boolean;
 }) {
 	const config = getModelImageConfig(value.model);
-	const svg = config.supportsSvgOutput && value.format === "svg";
 	return (
 		<>
 			{!config.usesPixelDimensions && (
@@ -87,7 +88,7 @@ export function ImageOptionChips({
 					onChange={(quality) => onChange({ ...value, quality })}
 				/>
 			)}
-			{!svg && (
+			{!single && (
 				<ChoiceChip
 					label="Pictures"
 					icon="stack"
@@ -140,5 +141,3 @@ export function ImageOptionChips({
 		</>
 	);
 }
-
-export { defaultImageSettings };

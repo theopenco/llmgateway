@@ -33,7 +33,7 @@ export function defaultImageSettings(model = "auto"): ImageSettings {
 	return {
 		model,
 		size: config.defaultSize,
-		quality: config.defaultQuality === "medium" ? "medium" : "low",
+		quality: (config.defaultQuality ?? "low") as ImageSettings["quality"],
 		moderation: "auto",
 		aspectRatio: "auto",
 		format: "image",
@@ -64,6 +64,15 @@ export function fitImageSettings(
 		format: config.supportsSvgOutput ? shared.format : "image",
 	};
 }
+
+/** Vector drawings come one at a time. */
+export function drawsOne(settings: ImageSettings) {
+	const config = getModelImageConfig(settings.model);
+	return (
+		config.svgOnly || (settings.format === "svg" && config.supportsSvgOutput)
+	);
+}
+
 export async function generateImages(
 	projectId: string,
 	prompt: string,
@@ -84,7 +93,7 @@ export async function generateImages(
 	const body = {
 		model: settings.model,
 		prompt: prompt.trim(),
-		n: svg ? 1 : count,
+		n: svg || config.svgOnly ? 1 : count,
 		...(settings.model !== "auto" && { size: settings.size }),
 		...(!config.usesPixelDimensions &&
 			settings.aspectRatio !== "auto" && {

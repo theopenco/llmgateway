@@ -28,6 +28,7 @@ import { openaiModels } from "./models/openai.js";
 import { openbmbModels } from "./models/openbmb.js";
 import { perplexityModels } from "./models/perplexity.js";
 import { primeIntellectModels } from "./models/prime-intellect.js";
+import { quiverModels } from "./models/quiver.js";
 import { recraftModels } from "./models/recraft.js";
 import { reflectionModels } from "./models/reflection.js";
 import { sakanaModels } from "./models/sakana.js";
@@ -883,7 +884,9 @@ export interface ProviderModelMapping {
 	 */
 	stability?: StabilityLevel;
 	/**
-	 * Date when the model mapping will be deprecated (still usable but filtered from selection algorithms)
+	 * Date from which selection algorithms skip the mapping: auto, smart routing
+	 * and dynamic routes, even when it is their only model. Requests naming the
+	 * model still work. Never set a past date while callers may rely on those.
 	 */
 	deprecatedAt?: Date;
 	/**
@@ -901,6 +904,12 @@ export interface ProviderModelMapping {
 	 * rejected up front for mappings without this flag.
 	 */
 	svgOutput?: boolean;
+	/**
+	 * Whether every image is an SVG document the model writes as text in a chat
+	 * answer. The images endpoints then return SVG by default and reject other
+	 * formats. Set together with `svgOutput`.
+	 */
+	svgOnly?: boolean;
 	/**
 	 * Image `size` values in `WIDTHxHEIGHT` form this mapping accepts. The
 	 * list is exhaustive unless `supportsCustomImageSize` is set, in which
@@ -933,6 +942,13 @@ export interface ProviderModelMapping {
 	 * declared separately). 0 when the mapping accepts none.
 	 */
 	maxInputImages?: number;
+	/**
+	 * Maximum images a chat request may carry, counted across every message.
+	 * Routing skips the mapping for requests with more, since the upstream
+	 * rejects them with a 400 ("Too many images"). Unset means no known limit.
+	 * Separate from `maxInputImages`, which limits generation reference images.
+	 */
+	maxChatInputImages?: number;
 	/**
 	 * Maximum images one request can return (`n`). Omitted when the provider
 	 * has no fixed limit.
@@ -1268,4 +1284,5 @@ export const models = [
 	...amazonModels,
 	...cohereModels,
 	...primeIntellectModels,
+	...quiverModels,
 ] as const satisfies ModelDefinition[];

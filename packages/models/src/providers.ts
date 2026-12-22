@@ -2176,6 +2176,45 @@ export const providers: ProviderDefinition[] = [
 			gdpr: true,
 		},
 	},
+	{
+		id: "quiver",
+		name: "QuiverAI",
+		forwardsSafetyIdentifier: false,
+		description:
+			"QuiverAI builds the Arrow vector models, which write logos, icons and illustrations as editable SVG code.",
+		env: {
+			required: {
+				apiKey: "LLM_QUIVER_API_KEY",
+			},
+		},
+		cancellation: false,
+		color: "#000000",
+		website: "https://quiver.ai",
+		statusPageUrl: null,
+		announcement: null,
+		apiKeyInstructions:
+			"Create a production project key with the Responses capability and the Arrow models under API Keys in the QuiverAI API Platform.",
+		learnMore: "https://docs.quiver.ai/developers/platform/api-keys",
+		termsUrl: "https://quiver.ai/legal/terms",
+		privacyPolicyUrl: "https://quiver.ai/legal/privacy",
+		usagePolicyUrl: "https://quiver.ai/legal/acceptable-use",
+		legalEntity: "QuiverAI, Inc.",
+		headquarters: "CA",
+		dataPolicy: {
+			apiTraining: true,
+			promptLogging: true,
+			retentionPeriod: null,
+			soc2: null,
+			iso27001: false,
+			gdpr: null,
+		},
+		additionalLinks: [
+			{
+				desc: "Security and data handling",
+				link: "https://quiver.ai/security",
+			},
+		],
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];

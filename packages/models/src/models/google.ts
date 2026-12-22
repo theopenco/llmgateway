@@ -1374,6 +1374,7 @@ export const googleModels = [
 				providerId: "google-vertex",
 				externalId: "gemini-3.7-flash",
 				deactivatedAt: new Date("2027-01-28"),
+				supportsAssistantPrefill: false,
 				serviceTiers: ["flex", "priority"],
 				serviceTierRegions: ["global"],
 				inputPrice: "1.5e-6",

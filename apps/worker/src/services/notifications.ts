@@ -300,6 +300,13 @@ export async function processNotifications(now = new Date()): Promise<void> {
 						["deprecated", mapping.deprecatedAt],
 						["deactivated", mapping.deactivatedAt],
 					] as const) {
+						// One notice when both fall on the same instant.
+						if (
+							kind === "deprecated" &&
+							date?.getTime() === mapping.deactivatedAt?.getTime()
+						) {
+							continue;
+						}
 						if (
 							!date ||
 							date.getTime() <= now.getTime() ||

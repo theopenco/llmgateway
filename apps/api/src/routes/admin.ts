@@ -185,6 +185,7 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -204,7 +205,6 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
@@ -10520,23 +10520,25 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
 	}
-	// Lifted only through the review queue, which audits the decision.
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
-		});
-	}
 
 	const cancelledSubscriptionIds =
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update">,
 	): Promise<void> => {
+		// Lifted only through the review queue, which audits the decision. The
+		// case decides, not the stored reason: a block overwrites that, and it
+		// outlives the case when the organization was disabled.
+		if (
+			status === "active" &&
+			(await isHeldByChildSafetyReview(executor, orgId))
+		) {
+			throw new HTTPException(409, {
+				message:
+					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+			});
+		}
 		await executor
 			.update(tables.organization)
 			.set({
@@ -10551,7 +10553,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		if (status === "active" && org.status !== "active") {
 			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
 		} else {
-			await updateOrganization(db);
+			await db.transaction(updateOrganization);
 		}
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {

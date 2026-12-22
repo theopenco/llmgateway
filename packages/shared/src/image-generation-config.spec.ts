@@ -83,6 +83,18 @@ describe("getModelImageConfig", () => {
 			expect(prices.default).toBe(prices["1024x1024"]);
 		}
 	});
+	it("offers canvas shapes and no format choice for SVG-only models", () => {
+		for (const model of ["arrow-2.5", "quiver/arrow-2.5-telos"]) {
+			const config = getModelImageConfig(model);
+			expect(config.svgOnly).toBe(true);
+			expect(config.supportsSvgOutput).toBe(false);
+			expect(config.usesPixelDimensions).toBe(true);
+			expect(config.availableSizes).toContain(config.defaultSize);
+			expect(config.defaultQuality).toBe("auto");
+			expect(config.maxInputImages).toBe(14);
+		}
+		expect(getModelImageConfig("gpt-image-2.6-flare").svgOnly).toBe(false);
+	});
 	it("allows up to 10 reference images for Qwen Image 2.1", () => {
 		for (const model of [
 			"alibaba/qwen-image-2.1-pro",

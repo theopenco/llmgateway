@@ -121,7 +121,11 @@ import {
 	type HeroSuggestionGroup,
 	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
-import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
+import {
+	getModelImageConfig,
+	GPT_IMAGE_SIZES,
+	isSvgMediaType,
+} from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
 import {
 	parsePlaygroundMessageMetadata,
@@ -1269,7 +1273,10 @@ function ReplyImages({
 							alt={part.name ?? "Generated image"}
 							className={getMessageImageClass(
 								imageParts.length,
-								"max-h-[400px] object-contain",
+								// An icon's own size can be as small as 24px.
+								isSvgMediaType(mediaType)
+									? "h-[300px] p-4 object-contain"
+									: "max-h-[400px] object-contain",
 							)}
 						/>
 					</ImageZoom>
@@ -1412,6 +1419,7 @@ export const ChatUI = ({
 		usesPixelDimensions,
 		availableSizes,
 		supportsQuality,
+		svgOnly,
 		availableQualities: qualityOptions,
 		supportsModeration,
 		availableModerations: moderationOptions,
@@ -2526,23 +2534,42 @@ export const ChatUI = ({
 								</>
 							)}
 							{supportsImageGen && usesPixelDimensions && !isGptImage && (
-								<Select
-									value={alibabaImageSize}
-									onValueChange={setAlibabaImageSize}
-								>
-									<SelectTrigger size="sm" className="min-w-[130px]">
-										<SelectValue placeholder="Image Size" />
-									</SelectTrigger>
-									<SelectContent>
-										{availableSizes.map((size) => (
-											<SelectItem key={size} value={size}>
-												{size}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
+								<>
+									<Select
+										value={alibabaImageSize}
+										onValueChange={setAlibabaImageSize}
+									>
+										<SelectTrigger size="sm" className="min-w-[130px]">
+											<SelectValue placeholder="Image Size" />
+										</SelectTrigger>
+										<SelectContent>
+											{availableSizes.map((size) => (
+												<SelectItem key={size} value={size}>
+													{size}
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
+									{supportsQuality && (
+										<Select
+											value={imageQuality}
+											onValueChange={setImageQuality}
+										>
+											<SelectTrigger size="sm" className="min-w-[100px]">
+												<SelectValue placeholder="Quality" />
+											</SelectTrigger>
+											<SelectContent>
+												{qualityOptions.map((q) => (
+													<SelectItem key={q} value={q}>
+														{q.charAt(0).toUpperCase() + q.slice(1)}
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
+									)}
+								</>
 							)}
-							{supportsImageGen && (
+							{supportsImageGen && !svgOnly && (
 								<Select
 									value={String(imageCount)}
 									onValueChange={(val) =>
