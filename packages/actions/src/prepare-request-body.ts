@@ -4108,7 +4108,18 @@ export async function prepareRequestBody(
 				};
 			}
 			if (response_format) {
-				requestBody.response_format = response_format;
+				requestBody.response_format = response_format.json_schema?.schema
+					? {
+							...response_format,
+							json_schema: {
+								...response_format.json_schema,
+								schema: describeRefusedKeywords(
+									response_format.json_schema.schema,
+									(key) => ALIBABA_REFUSED_KEYWORDS.has(key),
+								),
+							},
+						}
+					: response_format;
 			}
 
 			if (webSearchTool?.forced && !webSearchFormat) {
@@ -4730,7 +4741,10 @@ export async function prepareRequestBody(
 					response_format.json_schema
 				) {
 					const schema = {
-						...response_format.json_schema.schema,
+						...describeRefusedKeywords(
+							response_format.json_schema.schema,
+							anthropicRefusesKeyword,
+						),
 						additionalProperties: false,
 					} as Record<string, unknown>;
 					// Keep the effort set above: output_config holds both effort and format.
@@ -5467,7 +5481,10 @@ export async function prepareRequestBody(
 				response_format.json_schema
 			) {
 				const schema = {
-					...response_format.json_schema.schema,
+					...describeRefusedKeywords(
+						response_format.json_schema.schema,
+						anthropicRefusesKeyword,
+					),
 					additionalProperties: false,
 				} as Record<string, unknown>;
 				requestBody.additionalModelRequestFields ??= {};
@@ -6234,6 +6251,95 @@ const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
 	"definitions",
 ] as const;
 
+/** Copies a schema object with `map` applied to each direct subschema. */
+function mapSubschemas(schema: any, map: (subschema: any) => any): any {
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = map(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [name, map(member)]),
+			);
+		}
+	}
+	return result;
+}
+
+// Claude's structured outputs answer 400 to numeric constraints and to array
+// constraints beyond `minItems` of 0 or 1:
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules
+const ANTHROPIC_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"minimum",
+	"maximum",
+	"exclusiveMinimum",
+	"exclusiveMaximum",
+	"multipleOf",
+	"maxItems",
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+function anthropicRefusesKeyword(key: string, value: unknown): boolean {
+	return (
+		ANTHROPIC_REFUSED_KEYWORDS.has(key) ||
+		(key === "minItems" && value !== 0 && value !== 1)
+	);
+}
+
+// DashScope's JSON Schema mode answers 400 to these array keywords:
+// https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output
+const ALIBABA_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+/**
+ * Moves schema keywords the upstream answers 400 to into the description, as
+ * the Anthropic SDKs do: the model still sees the constraint, but the upstream
+ * no longer enforces it.
+ */
+function describeRefusedKeywords(
+	schema: any,
+	refuses: (key: string, value: unknown) => boolean,
+): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => describeRefusedKeywords(item, refuses));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result = mapSubschemas(schema, (subschema) =>
+		describeRefusedKeywords(subschema, refuses),
+	);
+	const refused = Object.entries(result).filter(([key, value]) =>
+		refuses(key, value),
+	);
+	if (refused.length === 0) {
+		return result;
+	}
+	const constraints = refused
+		.map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+		.join(", ");
+	return {
+		...Object.fromEntries(
+			Object.entries(result).filter(([key, value]) => !refuses(key, value)),
+		),
+		description:
+			typeof result.description === "string" && result.description
+				? `${result.description} (${constraints})`
+				: constraints,
+	};
+}
+
 function pinJsonSchemaConst(schema: any): any {
 	if (Array.isArray(schema)) {
 		return schema.map((item) => pinJsonSchemaConst(item));
@@ -6241,23 +6347,7 @@ function pinJsonSchemaConst(schema: any): any {
 	if (!schema || typeof schema !== "object") {
 		return schema;
 	}
-	const result: any = { ...schema };
-	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
-		if (result[key] !== undefined) {
-			result[key] = pinJsonSchemaConst(result[key]);
-		}
-	}
-	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
-		const members = result[key];
-		if (members && typeof members === "object" && !Array.isArray(members)) {
-			result[key] = Object.fromEntries(
-				Object.entries(members).map(([name, member]) => [
-					name,
-					pinJsonSchemaConst(member),
-				]),
-			);
-		}
-	}
+	const result = mapSubschemas(schema, pinJsonSchemaConst);
 	const constType = pinnableConstType(result.const);
 	const declaredTypes: unknown[] = [result.type ?? constType].flat();
 	if (
