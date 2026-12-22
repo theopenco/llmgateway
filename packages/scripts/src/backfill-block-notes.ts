@@ -39,6 +39,7 @@ import {
 	isNull,
 	legacyBlockEvidence,
 	lockOrganizationBlocks,
+	lockOrganizationRows,
 	notExists,
 	recordOrganizationBlock,
 	tables,
@@ -212,13 +213,16 @@ async function main() {
 		// The lock every block and unblock takes, so none runs between this
 		// plan and its writes.
 		await lockOrganizationBlocks(tx);
-		// Row locks too: child-safety suspensions take only these.
-		await tx
-			.select({ id: tables.organization.id })
-			.from(tables.organization)
-			.where(inArray(tables.organization.id, organizationIds))
-			.orderBy(tables.organization.id)
-			.for("update");
+		// Row locks too, before the cases are read: a review decision takes
+		// its organization's row first. Also the organizations of pending
+		// suspensions, which get a record.
+		const pending = await loadPendingSuspensions(tx);
+		await lockOrganizationRows(tx, [
+			...new Set([
+				...organizationIds,
+				...pending.map((row) => row.organizationId),
+			]),
+		]);
 		const actions = await plan(tx);
 		report(actions);
 		// A member shared by two entries must end with one reason.

@@ -371,11 +371,32 @@ const SUSPENDED_STATE = {
 type StateWriter = Pick<typeof db, "select" | "update">;
 
 /**
+ * Locks the organizations' rows in id order. Every path that changes an
+ * organization's block state takes them before it reads the review cases,
+ * as a review decision locks its organization before its case, so the cases
+ * read are the committed ones. Must run inside a transaction.
+ */
+export async function lockOrganizationRows(
+	executor: Pick<typeof db, "select">,
+	organizationIds: string[],
+): Promise<void> {
+	if (organizationIds.length === 0) {
+		return;
+	}
+	await executor
+		.select({ id: organization.id })
+		.from(organization)
+		.where(inArray(organization.id, organizationIds))
+		.orderBy(organization.id)
+		.for("update");
+}
+
+/**
  * Every admin block, disable, cascade, unblock and reason change writes an
  * organization's status and visible reason through the three functions
  * below, so none of them changes a child-safety suspension: a suspended
  * organization keeps (or gets back) the suspension state. Returns the
- * suspended ones.
+ * suspended ones. Callers pass a transaction.
  */
 async function writeState(
 	executor: StateWriter,
@@ -389,6 +410,8 @@ async function writeState(
 	if (organizationIds.length === 0) {
 		return [];
 	}
+	// A decision committed while this waited is read below.
+	await lockOrganizationRows(executor, organizationIds);
 	const suspended = [
 		...(await childSafetySuspendedOrganizations(executor, organizationIds)),
 	];
