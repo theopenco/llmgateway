@@ -405,6 +405,7 @@ export function ModelCard({
 												.supportedVideoDurationsSeconds
 										}
 										imageInputRequired={model.imageInputRequired}
+										svgOnly={model.providerDetails[0]?.provider.svgOnly}
 									/>
 								</div>
 							</div>
@@ -980,6 +981,7 @@ export function ProviderSection({
 							output={output}
 							videoSeconds={activeMapping.supportedVideoDurationsSeconds}
 							imageInputRequired={imageInputRequired}
+							svgOnly={activeMapping.svgOnly}
 						/>
 					</div>
 				</div>

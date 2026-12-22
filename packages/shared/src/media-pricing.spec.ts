@@ -523,15 +523,27 @@ describe("pickMediaMappingFields", () => {
 
 // An image or video model without a price here renders as free.
 describe("catalogue coverage", () => {
-	const mediaMappings = (models as readonly ModelDefinition[]).flatMap(
-		(model) =>
+	const [svgOnlyMappings, mediaMappings] = [true, false].map((svgOnly) =>
+		(models as readonly ModelDefinition[]).flatMap((model) =>
 			model.output?.some((kind) => kind === "image" || kind === "video")
-				? model.providers.map((provider) => ({
-						key: `${provider.providerId}/${model.id}`,
-						mapping: { ...provider, modelId: model.id },
-						output: model.output,
-					}))
+				? model.providers
+						.filter((provider) => Boolean(provider.svgOnly) === svgOnly)
+						.map((provider) => ({
+							key: `${provider.providerId}/${model.id}`,
+							mapping: { ...provider, modelId: model.id },
+							output: model.output,
+						}))
 				: [],
+		),
+	);
+
+	// They write SVG as text, so the page prices them like any text model.
+	it.each(svgOnlyMappings)(
+		"$key bills text tokens, not images",
+		({ mapping, output }) => {
+			expect(getMediaPricing(mapping, output)).toBeNull();
+			expect(Number(mapping.outputPrice)).toBeGreaterThan(0);
+		},
 	);
 
 	// A price field the tables ignore would leave a charge off the page.

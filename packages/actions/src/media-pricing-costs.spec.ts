@@ -11,11 +11,14 @@ const DISCOUNT = "0.2";
 
 const mappings = (models as readonly ModelDefinition[]).flatMap((model) =>
 	model.output?.includes("image") && !model.output.includes("video")
-		? model.providers.map((provider) => ({
-				key: `${provider.providerId}/${model.id}`,
-				model,
-				provider,
-			}))
+		? model.providers
+				// SVG-only models bill the text tokens they write.
+				.filter(({ svgOnly }) => !svgOnly)
+				.map((provider) => ({
+					key: `${provider.providerId}/${model.id}`,
+					model,
+					provider,
+				}))
 		: [],
 );
 

@@ -212,6 +212,7 @@ const modelProviderMappingSchema = z.object({
 	supportedImageResolutions: z.array(z.string()).optional(),
 	supportsTransparentBackground: z.boolean().optional(),
 	svgOutput: z.boolean().optional(),
+	svgOnly: z.boolean().optional(),
 	supportsVideoStartFrame: z.boolean().optional(),
 	supportsVideoEndFrame: z.boolean().optional(),
 	supportsVideoDraft: z.boolean().optional(),

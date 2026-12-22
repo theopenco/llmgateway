@@ -50,6 +50,7 @@ export interface MediaPricingMapping {
 	supportedImageResolutions?: string[] | null;
 	supportsTransparentBackground?: boolean | null;
 	svgOutput?: boolean | null;
+	svgOnly?: boolean | null;
 	supportedVideoSizes?: string[] | null;
 	supportedVideoDurationsSeconds?: number[] | null;
 	supportedVideoDurationsSecondsImageToVideo?: number[] | null;
@@ -79,6 +80,7 @@ export const MEDIA_MAPPING_FIELDS = {
 	supportedImageResolutions: true,
 	supportsTransparentBackground: true,
 	svgOutput: true,
+	svgOnly: true,
 	supportsVideoStartFrame: true,
 	supportsVideoEndFrame: true,
 	supportsVideoDraft: true,
@@ -747,8 +749,9 @@ function getImagePricing(
 
 /**
  * Price table of an image or video mapping; null for every other model and for
- * mappings without a media price. `tokenMultiplier` is the service tier's: it
- * scales token rates, never flat ones.
+ * mappings without a media price, such as SVG-only ones, which bill the text
+ * tokens they write. `tokenMultiplier` is the service tier's: it scales token
+ * rates, never flat ones.
  */
 export function getMediaPricing(
 	mapping: MediaPricingMapping,

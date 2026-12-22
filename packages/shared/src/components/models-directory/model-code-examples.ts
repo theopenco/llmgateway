@@ -16,6 +16,8 @@ export interface ModelCodeExampleOptions {
 	/** Clip lengths the mapping accepts, ascending. */
 	videoSeconds?: readonly number[] | null;
 	imageInputRequired?: boolean | null;
+	/** The model returns SVG documents instead of raster images. */
+	svgOnly?: boolean | null;
 }
 
 function curl(path: string, body: Record<string, unknown>): string {
@@ -148,17 +150,19 @@ await writeFile(
 function imageExamples({
 	modelId,
 	imageInputRequired,
+	svgOnly,
 }: ModelCodeExampleOptions): ModelCodeExample[] {
 	if (imageInputRequired) {
 		return imageEditExamples(modelId);
 	}
+	const file = svgOnly ? "image.svg" : "image.png";
 	return [
 		{
 			id: "curl",
 			label: "cURL",
 			language: "bash",
 			code: `${curl("images/generations", { model: modelId, prompt: IMAGE_PROMPT })} \\
-  | jq -r '.data[0].b64_json' | base64 --decode > image.png`,
+  | jq -r '.data[0].b64_json' | base64 --decode > ${file}`,
 		},
 		{
 			id: "openai",
@@ -178,7 +182,7 @@ const response = await client.images.generate({
 });
 
 await writeFile(
-  "image.png",
+  "${file}",
   Buffer.from(response.data[0].b64_json, "base64"),
 );`,
 		},
@@ -197,7 +201,7 @@ const { image } = await generateImage({
   prompt: "${IMAGE_PROMPT}",
 });
 
-await writeFile("image.png", image.uint8Array);`,
+await writeFile("${file}", image.uint8Array);`,
 		},
 	];
 }

@@ -949,11 +949,12 @@ export async function generateMetadata({
 	}
 
 	const title = `${model.name ?? model.id} API Pricing, Providers & Benchmarks`;
-	const unit = model.output?.includes("video")
-		? "per-second"
-		: model.output?.includes("image")
-			? "per-image"
-			: "per-token";
+	const [mediaOffer] = listMediaOffers(model.id, model.output, model.providers);
+	const unit = !mediaOffer
+		? "per-token"
+		: mediaOffer.pricing.kind === "video"
+			? "per-second"
+			: "per-image";
 	const pitch = `Use ${model.name ?? model.id} via one OpenAI-compatible API with live ${unit} pricing across providers.`;
 	const shortPitch = `Live ${unit} pricing across providers via one API.`;
 	const description = !model.description
