@@ -35,9 +35,11 @@ interface SignInRecordInput {
 	userId: string;
 	ipAddress: string | null | undefined;
 	userAgent: string | null | undefined;
+	/** The session's creation; a refresh keeps it. */
+	sessionCreatedAt: Date;
 }
 
-const queue: (SignInRecordInput & { signedInAt: Date })[] = [];
+const queue: (SignInRecordInput & { seenAt: Date })[] = [];
 let running = 0;
 const idleWaiters: (() => void)[] = [];
 
@@ -124,17 +126,18 @@ async function flagIfBlockedAddress(record: {
 }
 
 async function writeSignInRecord({
-	signedInAt,
+	sessionCreatedAt,
+	seenAt,
 	...input
-}: SignInRecordInput & { signedInAt: Date }): Promise<void> {
+}: SignInRecordInput & { seenAt: Date }): Promise<void> {
 	try {
-		// Not a sign-in that queued while the switch was off.
+		// Not a session from before the switch, refreshed or still queued.
 		const enabledSince = await signInRecordsEnabledSince(db);
-		if (!enabledSince || signedInAt < enabledSince) {
+		if (!enabledSince || sessionCreatedAt < enabledSince) {
 			return;
 		}
 		const [record] = await upsertSignInRecords(db, [
-			{ ...input, firstSeenAt: signedInAt, lastSeenAt: signedInAt },
+			{ ...input, firstSeenAt: sessionCreatedAt, lastSeenAt: seenAt },
 		]);
 		if (record && (await isBlockedAddressFlagEnabled())) {
 			await flagIfBlockedAddress(record);
@@ -179,7 +182,7 @@ export function recordSignIn(input: SignInRecordInput): void {
 		);
 		return;
 	}
-	queue.push({ ...input, signedInAt: new Date() });
+	queue.push({ ...input, seenAt: new Date() });
 	startWrites();
 }
 

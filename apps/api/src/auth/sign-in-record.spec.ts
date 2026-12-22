@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "@/index.js";
 import {
 	drainSignInRecords,
+	recordSignIn,
 	setSignInRecordsEnabled,
 	SIGN_IN_RECORD_CONCURRENCY,
 } from "@/lib/sign-in-record.js";
@@ -93,6 +94,24 @@ describe("sign-in record write", () => {
 			release();
 		}
 	}, 30_000);
+
+	it("skips a refreshed session from before the switch", async () => {
+		const refresh = (ipAddress: string, sessionCreatedAt: Date) =>
+			recordSignIn({
+				userId: "test-user-id",
+				ipAddress,
+				userAgent: "test agent",
+				sessionCreatedAt,
+			});
+		refresh("198.51.100.1", new Date(Date.now() - 60_000));
+		refresh("198.51.100.2", new Date());
+		await drainSignInRecords(DRAIN_MS);
+		const records = await db.query.signInRecord.findMany({
+			where: { userId: { eq: "test-user-id" } },
+			columns: { ipAddress: true },
+		});
+		expect(records).toEqual([{ ipAddress: "198.51.100.2" }]);
+	});
 
 	it("records every address of a burst on a slow database", async () => {
 		write.slowMs = 500;

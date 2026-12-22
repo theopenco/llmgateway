@@ -36,6 +36,7 @@ export function signInRecorder() {
 								newSession.session.ipAddress ||
 								getClientIpFromHeaders(ctx.headers),
 							userAgent: newSession.session.userAgent,
+							sessionCreatedAt: new Date(newSession.session.createdAt),
 						});
 					}),
 				},
