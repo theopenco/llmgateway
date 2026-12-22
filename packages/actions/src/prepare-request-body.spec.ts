@@ -10805,7 +10805,6 @@ describe("prepareRequestBody - developer role normalization", () => {
 	test.each([
 		["alibaba", "qwen3.5-122b-a10b"],
 		["alibaba", "qwen4-max"],
-		["alibaba", "deepseek-v4-flash-0731"],
 		["tencent", "kimi-k2.6"],
 	] as const)(
 		"rewrites developer to system for %s/%s",

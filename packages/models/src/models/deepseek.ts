@@ -935,7 +935,6 @@ export const deepseekModels = [
 				vision: false,
 				tools: true,
 				jsonOutput: true,
-				supportsDeveloperRole: false,
 			},
 			{
 				providerId: "deepinfra",
@@ -1333,7 +1332,6 @@ export const deepseekModels = [
 				vision: false,
 				tools: true,
 				jsonOutput: true,
-				supportsDeveloperRole: false,
 			},
 			{
 				providerId: "deepinfra",
