@@ -205,8 +205,9 @@ newly priced knob isn't forwarded by
 
 These fields also build the price tables on model pages and cards
 (`getMediaPricing` in `packages/shared/src/media-pricing.ts`); its spec fails a
-mapping without a price. When a provider meters image tokens by quality, add
-`imageOutputTokenEstimates` from its published figures.
+mapping without a price. When a provider meters image tokens by quality, set
+`imageOutputTokenEstimates` from its published figures; the tables ignore it on
+a mapping that has `imageOutputTokensByResolution`.
 
 | Flag                | Prices                                                       | e2e                     |
 | ------------------- | ------------------------------------------------------------ | ----------------------- |
