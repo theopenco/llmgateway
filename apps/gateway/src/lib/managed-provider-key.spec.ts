@@ -1014,10 +1014,15 @@ describe("organization-dedicated managed credentials", () => {
 			id: "dedicated-key",
 			dedicatedOrganizationIds: [DEDICATED_ORG],
 		});
-		const shared = { provider: "openai", dedicatedOrganizationIds: null };
+		const shared = {
+			provider: "openai",
+			dedicatedOrganizationIds: null,
+			trafficScope: "all",
+		} as const;
 		const dedicated = {
 			provider: "openai",
 			dedicatedOrganizationIds: [DEDICATED_ORG],
+			trafficScope: "all" as const,
 		};
 
 		expect(await managedKeyServesOrganization(shared, OTHER_ORG)).toBe(true);
@@ -1234,7 +1239,11 @@ describe("organization-dedicated managed credentials", () => {
 			).rejects.toThrow(/No managed credential available for provider: openai/);
 			expect(
 				await managedKeyServesOrganization(
-					{ provider: "openai", dedicatedOrganizationIds: null },
+					{
+						provider: "openai",
+						dedicatedOrganizationIds: null,
+						trafficScope: "all",
+					},
 					DEDICATED_ORG,
 				),
 			).toBe(false);
@@ -1250,7 +1259,11 @@ describe("organization-dedicated managed credentials", () => {
 
 			expect(
 				await managedKeyServesOrganization(
-					{ provider: "openai", dedicatedOrganizationIds: null },
+					{
+						provider: "openai",
+						dedicatedOrganizationIds: null,
+						trafficScope: "all",
+					},
 					DEDICATED_ORG,
 				),
 			).toBe(true);
