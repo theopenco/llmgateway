@@ -958,6 +958,7 @@ interface AccountingRow {
 	agentCompletion: number;
 	providers: string;
 	costMismatch: number;
+	canceled: number;
 }
 
 async function accounting(tag: string): Promise<AccountingRow | null> {
@@ -976,6 +977,7 @@ async function accounting(tag: string): Promise<AccountingRow | null> {
 			coalesce(sum(cached_tokens) filter (where tools is not null), 0) as agent_cached,
 			coalesce(sum(completion_tokens) filter (where tools is not null), 0) as agent_completion,
 			string_agg(distinct used_provider, ',') as providers,
+			count(*) filter (where canceled) as canceled,
 			count(*) filter (where abs(coalesce(cost, 0) - (coalesce(input_cost, 0) + coalesce(cached_input_cost, 0) + coalesce(cache_write_input_cost, 0) + coalesce(output_cost, 0) + coalesce(request_cost, 0) + coalesce(web_search_cost, 0) + coalesce(image_input_cost, 0))) > 1e-7 + 1e-5 * abs(coalesce(cost, 0))) as cost_mismatch
 		from log where custom_headers->>'scenario' = $1`,
 		[tag],
@@ -992,6 +994,7 @@ async function accounting(tag: string): Promise<AccountingRow | null> {
 		agentCompletion: Number(row.agent_completion),
 		providers: row.providers ?? "",
 		costMismatch: Number(row.cost_mismatch),
+		canceled: Number(row.canceled),
 	};
 }
 
@@ -1017,6 +1020,13 @@ function accountingChecks(
 			detail: `${acc.costMismatch} rows differ`,
 		},
 	];
+	if (turns.some((t) => t.killed)) {
+		checks.push({
+			name: "interrupted request logged as canceled",
+			ok: acc.canceled > 0,
+			detail: `${acc.canceled} canceled rows; the gateway kept generating`,
+		});
+	}
 	if (
 		turns.length &&
 		turns.every((t) => t.usage) &&
