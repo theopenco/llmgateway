@@ -4183,19 +4183,94 @@ describe("prepareRequestBody - reasoning_effort max", () => {
 		expect(requestBody.reasoning.effort).toBe("max");
 	});
 
-	test("forwards max unchanged for models without a max tier (provider rejects it)", async () => {
+	test("lowers max to the top declared tier, since OpenAI rejects it", async () => {
 		const requestBody = await prepare({ provider: "openai", model: "gpt-5.5" });
-		expect(requestBody.reasoning_effort).toBe("max");
+		expect(requestBody.reasoning_effort).toBe("xhigh");
 	});
 
-	test("forwards max unchanged on the Responses API for models without a max tier", async () => {
+	test("lowers max to the top declared tier on the Responses API", async () => {
 		const requestBody = await prepare({
 			provider: "openai",
 			model: "gpt-5.5",
 			useResponsesApi: true,
 		});
-		expect(requestBody.reasoning.effort).toBe("max");
+		expect(requestBody.reasoning.effort).toBe("xhigh");
 	});
+});
+
+describe("prepareRequestBody - undeclared reasoning efforts", () => {
+	async function prepare(
+		provider: Parameters<typeof prepareRequestBody>[0],
+		model: string,
+		effort: Parameters<typeof prepareRequestBody>[14],
+	) {
+		const body = (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "Hello!" }],
+			false, // stream
+			undefined, // temperature
+			undefined, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			effort,
+			true, // supportsReasoning
+		)) as any;
+		return {
+			thinking: body.thinking,
+			// OpenAI and Azure models go through the Responses API here.
+			effort: body.reasoning_effort ?? body.reasoning?.effort,
+		};
+	}
+
+	test.each([
+		["zai", "glm-5.3-flash", "medium", "high"],
+		["zai", "glm-5.3-flash", "xhigh", "max"],
+		["zai", "glm-5.4", "medium", "high"],
+		["mistral", "mistral-5-nano", "medium", "high"],
+		["inference.net", "deepseek-v4.1-flash", "medium", "high"],
+		["openai", "gpt-6.3-astra", "none", "low"],
+		["openai", "gpt-6.3-astra", "minimal", "low"],
+		["openai", "gpt-6-luna", "minimal", "low"],
+		["openai", "gpt-5.2-pro", "none", "medium"],
+		["azure", "gpt-5-nano", "none", "minimal"],
+	] as const)(
+		"%s/%s sends %s as %s",
+		async (provider, model, requested, sent) => {
+			const body = await prepare(provider, model, requested);
+			expect(body.effort).toBe(sent);
+		},
+	);
+
+	test.each([
+		// Declared tiers are never moved.
+		["zai", "glm-5.3-flash", "low"],
+		["openai", "gpt-6.3-astra", "medium"],
+		// Accepted by the upstream although the mapping does not declare it.
+		["inference.net", "deepseek-v4.1-flash", "xhigh"],
+		// No refusal known for this upstream, so the tier passes through.
+		["tencent", "glm-5.3-flash", "medium"],
+	] as const)(
+		"%s/%s forwards %s unchanged",
+		async (provider, model, effort) => {
+			const body = await prepare(provider, model, effort);
+			expect(body.effort).toBe(effort);
+		},
+	);
+
+	test.each(["none", "minimal"] as const)(
+		"zai glm-5.2 still disables thinking for %s",
+		async (effort) => {
+			const body = await prepare("zai", "glm-5.2", effort);
+			expect(body.thinking).toEqual({ type: "disabled" });
+		},
+	);
 });
 
 describe("prepareRequestBody - xAI reasoning_effort", () => {

@@ -35,7 +35,7 @@ Add the `reasoning_effort` parameter directly to your request:
 - `medium` - Balanced reasoning for most tasks
 - `high` - Deep reasoning for complex problems
 - `xhigh` - Very deep reasoning for the most complex problems
-- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models. Effort tiers are never downgraded by the gateway: providers that accept an effort parameter receive the value unchanged (when several mappings are candidates, those that declare `reasoning_efforts` without the requested value are excluded from routing, and the request fails with a `400` when none remains; a request that resolves to a single mapping forwards the value and can surface a provider error, and built-in `auto` routing falls back to its default model instead of failing unless `no_reasoning` or `free_models_only` leaves no candidate, which returns a `400`), while providers that take a thinking budget instead (Anthropic, Gemini 2.5, Alibaba) have each tier translated to a native budget. Gemini 3+ models receive a thinking level: `xhigh` and `max` map to `xhigh` on models that list it in `reasoning_efforts` and to `high` otherwise, and a tier the model does not list rises to the next one it does
+- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models. Providers that accept an effort parameter receive the value unchanged, except that a level the provider is known to reject is replaced by [the nearest declared one](/features/routing#reasoning-effort-compatibility) (when several mappings are candidates, those that declare `reasoning_efforts` without the requested value are excluded from routing, and the request fails with a `400` when none remains; a request that resolves to a single mapping forwards the value and can surface a provider error, and built-in `auto` routing falls back to its default model instead of failing unless `no_reasoning` or `free_models_only` leaves no candidate, which returns a `400`), while providers that take a thinking budget instead (Anthropic, Gemini 2.5, Alibaba) have each tier translated to a native budget. Gemini 3+ models receive a thinking level: `xhigh` and `max` map to `xhigh` on models that list it in `reasoning_efforts` and to `high` otherwise, and a tier the model does not list rises to the next one it does
 
 <Callout type="info">
 	OpenAI's reasoning models do not all accept the same effort values. The
@@ -44,14 +44,15 @@ Add the `reasoning_effort` parameter directly to your request:
 	candidates, one that declares `reasoning_efforts` is skipped by routing when
 	it does not list your requested value, and the gateway returns a `400` when no
 	eligible mapping remains — instead of forwarding an unsupported value to the
-	provider. A mapping that declares no `reasoning_efforts`, or a request that
-	resolves to a single mapping, receives the value unchanged and can return a
-	provider error. Built-in `auto` routing is another exception: when filtering
-	removes every candidate it falls back to the default model (currently Claude
-	Haiku 4.5) instead of returning a `400` — unless `no_reasoning` or
-	`free_models_only` leaves no candidate, or the candidates come from a
-	configured smart-routing list, which is exhaustive; those cases return a
-	`400`. The exact values each provider mapping accepts are exposed as
+	provider. A mapping that declares no `reasoning_efforts` receives the value
+	unchanged and can return a provider error. So can a request that resolves to a
+	single mapping, unless the provider is known to reject undeclared levels: then
+	the gateway sends the nearest declared one. Built-in `auto` routing is another
+	exception: when filtering removes every candidate it falls back to the default
+	model (currently Claude Haiku 4.5) instead of returning a `400` — unless
+	`no_reasoning` or `free_models_only` leaves no candidate, or the candidates
+	come from a configured smart-routing list, which is exhaustive; those cases
+	return a `400`. The exact values each provider mapping accepts are exposed as
 	`reasoning_efforts` on the [`/v1/models`](https://api.llmgateway.io/v1/models)
 	endpoint.
 </Callout>
@@ -84,7 +85,7 @@ Use the unified `reasoning` configuration object with an `effort` field:
 - `medium` - Balanced reasoning for most tasks
 - `high` - Deep reasoning for complex problems
 - `xhigh` - Very deep reasoning for the most complex problems
-- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models. Effort tiers are never downgraded by the gateway: providers that accept an effort parameter receive the value unchanged (when several mappings are candidates, those that declare `reasoning_efforts` without the requested value are excluded from routing, and the request fails with a `400` when none remains; a request that resolves to a single mapping forwards the value and can surface a provider error, and built-in `auto` routing falls back to its default model instead of failing unless `no_reasoning` or `free_models_only` leaves no candidate, which returns a `400`), while providers that take a thinking budget instead (Anthropic, Gemini 2.5, Alibaba) have each tier translated to a native budget. Gemini 3+ models receive a thinking level: `xhigh` and `max` map to `xhigh` on models that list it in `reasoning_efforts` and to `high` otherwise, and a tier the model does not list rises to the next one it does
+- `max` - Highest reasoning tier, above `xhigh`. Supported by Anthropic thinking models and OpenAI GPT-5.6 and later models. Providers that accept an effort parameter receive the value unchanged, except that a level the provider is known to reject is replaced by [the nearest declared one](/features/routing#reasoning-effort-compatibility) (when several mappings are candidates, those that declare `reasoning_efforts` without the requested value are excluded from routing, and the request fails with a `400` when none remains; a request that resolves to a single mapping forwards the value and can surface a provider error, and built-in `auto` routing falls back to its default model instead of failing unless `no_reasoning` or `free_models_only` leaves no candidate, which returns a `400`), while providers that take a thinking budget instead (Anthropic, Gemini 2.5, Alibaba) have each tier translated to a native budget. Gemini 3+ models receive a thinking level: `xhigh` and `max` map to `xhigh` on models that list it in `reasoning_efforts` and to `high` otherwise, and a tier the model does not list rises to the next one it does
 
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
