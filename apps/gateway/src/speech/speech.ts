@@ -1793,11 +1793,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				const upstreamJson = parsedJson;
 				const status = upstreamResponse.status;
 				// A voice the key cannot use is a request error, not a bad key.
-				const reportsKeyHealth = !(
+				const voiceAccessDenied =
 					isElevenLabs &&
 					status === 403 &&
-					isElevenLabsVoiceAccessDenied(upstreamJson)
-				);
+					isElevenLabsVoiceAccessDenied(upstreamJson);
+				const reportsKeyHealth = !voiceAccessDenied;
 				if (reportsKeyHealth && attempt.envVarName !== undefined) {
 					reportKeyError(
 						attempt.envVarName,
@@ -1913,11 +1913,18 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					status,
 					statusText: upstreamResponse.statusText,
 					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
 					finishReason,
 					credentialSource,
+					// Our default voice or voice name mapping is ours to fix.
+					requestedResourceDenied: voiceAccessDenied && isRawElevenLabsVoiceId,
 				});
 				if (accountError) {
-					return c.json(accountError.body, accountError.status);
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
 				}
 
 				const errorType =

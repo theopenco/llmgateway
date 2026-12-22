@@ -1,3 +1,4 @@
+import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
 import { hasInvalidProviderCredentialError } from "@/lib/provider-auth-errors.js";
 import { hasExhaustedProviderAccountError } from "@/lib/provider-funding-errors.js";
 import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
@@ -11,24 +12,58 @@ import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemet
  * permission, conflict, rate limit), never about the customer's request.
  * Passed through, a customer reads them as LLM Gateway's own answer.
  */
-export const PROVIDER_ACCOUNT_ERROR_STATUSES: ReadonlySet<number> = new Set([
+const PROVIDER_ACCOUNT_ERROR_STATUSES: ReadonlySet<number> = new Set([
 	401, 402, 403, 409, 429,
 ]);
 
-export const PROVIDER_ACCOUNT_ERROR_HTTP_STATUS = 502;
+const PROVIDER_ACCOUNT_ERROR_HTTP_STATUS = 502;
 
 export const PLATFORM_PROVIDER_ERROR_MESSAGE =
 	"The upstream provider could not complete this request. Please retry later.";
 
+export const PLATFORM_PROVIDER_REJECTION_MESSAGE =
+	"The upstream provider rejected this request.";
+
+/** Matches the key health cooldown, after which a failing key is tried again. */
+const DEFAULT_RETRY_AFTER_SECONDS = 30;
+/** SDKs ignore a Retry-After of 60 seconds or more and retry at once. */
+const MAX_RETRY_AFTER_SECONDS = 55;
+
 /**
- * A 403 about a resource the customer named, which only they can change.
- * ElevenLabs answers this for a voice id the key cannot use.
+ * Wording about keys, billing or projects. A platform-key client error that
+ * carries it keeps its status but loses the provider's text.
  */
-const REQUEST_RESOURCE_DENIED_PATTERN = /"voice_access_denied"/;
+const ACCOUNT_WORDING_PATTERN =
+	/\bapi[ _-]?key\b|\bbilling\b|\bcredit balance\b|\bprojects?\/[\w-]+|\bproject (?:number|id)?\s*[:#]?\s*\d{6,}|\b(?:org|proj)[-_][A-Za-z0-9]{8,}/i;
 
 export interface ProviderAccountErrorResponse {
-	status: typeof PROVIDER_ACCOUNT_ERROR_HTTP_STATUS;
+	status: 400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504;
 	body: OpenAIErrorBody;
+	headers: Record<string, string>;
+}
+
+function retryHeaders(opts: {
+	status: number;
+	finishReason: string;
+	exhaustedAccount: boolean;
+	upstreamHeaders: Headers;
+}): Record<string, string> {
+	const headers: Record<string, string> = {};
+	if (opts.status === 429 || opts.status === 402 || opts.exhaustedAccount) {
+		const upstreamMs = parseRetryAfterMs(opts.upstreamHeaders);
+		const seconds = upstreamMs
+			? Math.ceil(upstreamMs / 1000)
+			: DEFAULT_RETRY_AFTER_SECONDS;
+		headers["Retry-After"] = String(Math.min(seconds, MAX_RETRY_AFTER_SECONDS));
+	}
+	// The same keys would refuse an immediate retry again.
+	if (
+		opts.status !== 429 &&
+		(opts.finishReason === "gateway_error" || opts.status === 404)
+	) {
+		headers["x-should-retry"] = "false";
+	}
+	return headers;
 }
 
 /**
@@ -37,12 +72,15 @@ export interface ProviderAccountErrorResponse {
  * null to keep the endpoint's own response (real client errors, content
  * filter blocks, a blocked safety identifier, a denied requested resource).
  *
- * Either way the answer is a 5xx, never the provider's 401/402/403/409/429:
- * - platform credential: our account, so neutral text and no provider wording.
- *   Also covers credential or funding text on another 4xx (e.g. Anthropic's
- *   400 "credit balance is too low").
- * - customer's own key (BYOK): their account to fix, so the provider's text is
- *   kept, attributed to their key (stealth providers stay redacted).
+ * - platform credential: every failure classed as ours (`gateway_error` or
+ *   `upstream_error`) is a 5xx with neutral text and no provider wording.
+ * - customer's own key (BYOK): their account to fix, so an account error is a
+ *   502 that keeps the provider's text, attributed to their key (stealth
+ *   providers stay redacted).
+ *
+ * `Retry-After` marks a rate limit or an account out of funds. The batch
+ * worker requeues a 502 that carries it without counting the attempt.
+ * `x-should-retry: false` stops SDK retries the same keys would refuse again.
  *
  * Logs keep the real upstream status and text.
  */
@@ -51,40 +89,68 @@ export function providerAccountErrorResponse(opts: {
 	status: number;
 	statusText: string;
 	responseText: string;
+	upstreamHeaders: Headers;
 	finishReason: string;
 	credentialSource: RoutingCredentialSource;
+	/** The upstream denied a resource the customer named, e.g. a raw voice id. */
+	requestedResourceDenied?: boolean;
 }): ProviderAccountErrorResponse | null {
 	if (
 		opts.finishReason === "content_filter" ||
-		REQUEST_RESOURCE_DENIED_PATTERN.test(opts.responseText) ||
+		opts.requestedResourceDenied ||
 		hasBlockedSafetyIdentifierError(opts.responseText)
 	) {
 		return null;
 	}
-	const isPlatform = opts.credentialSource === "platform";
-	const accountStatus = PROVIDER_ACCOUNT_ERROR_STATUSES.has(opts.status);
-	const accountText =
-		isPlatform &&
-		opts.status >= 400 &&
-		opts.status < 500 &&
-		(hasInvalidProviderCredentialError(opts.responseText) ||
-			hasExhaustedProviderAccountError(opts.responseText));
-	if (!accountStatus && !accountText) {
+	const exhaustedAccount = hasExhaustedProviderAccountError(opts.responseText);
+	const headers = retryHeaders({ ...opts, exhaustedAccount });
+
+	if (opts.credentialSource === "platform") {
+		if (
+			opts.finishReason === "gateway_error" ||
+			opts.finishReason === "upstream_error"
+		) {
+			return {
+				status: (opts.status >= 500
+					? opts.status
+					: PROVIDER_ACCOUNT_ERROR_HTTP_STATUS) as ProviderAccountErrorResponse["status"],
+				body: {
+					error: {
+						message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+						type: "upstream_error",
+						param: null,
+						code: "upstream_error",
+					},
+				},
+				headers,
+			};
+		}
+		if (ACCOUNT_WORDING_PATTERN.test(opts.responseText)) {
+			return {
+				status: opts.status as ProviderAccountErrorResponse["status"],
+				body: {
+					error: {
+						message: PLATFORM_PROVIDER_REJECTION_MESSAGE,
+						type: "invalid_request_error",
+						param: null,
+						code: null,
+					},
+				},
+				headers: {},
+			};
+		}
 		return null;
 	}
 
-	if (isPlatform) {
-		return {
-			status: PROVIDER_ACCOUNT_ERROR_HTTP_STATUS,
-			body: {
-				error: {
-					message: PLATFORM_PROVIDER_ERROR_MESSAGE,
-					type: "upstream_error",
-					param: null,
-					code: "upstream_error",
-				},
-			},
-		};
+	if (
+		opts.status >= 500 ||
+		!(
+			PROVIDER_ACCOUNT_ERROR_STATUSES.has(opts.status) ||
+			exhaustedAccount ||
+			hasInvalidProviderCredentialError(opts.responseText)
+		)
+	) {
+		return null;
 	}
 
 	const { message } = buildUpstreamErrorClientPayload(
@@ -103,5 +169,6 @@ export function providerAccountErrorResponse(opts: {
 				code: "provider_key_error",
 			},
 		},
+		headers,
 	};
 }

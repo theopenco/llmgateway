@@ -6,7 +6,10 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
-import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "./lib/provider-account-errors.js";
+import {
+	PLATFORM_PROVIDER_ERROR_MESSAGE,
+	PLATFORM_PROVIDER_REJECTION_MESSAGE,
+} from "./lib/provider-account-errors.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { waitForLogs } from "./test-utils/test-helpers.js";
 
@@ -123,13 +126,32 @@ const BAD_REQUEST_TEXT = "Invalid value for 'input': too short";
 interface Reply {
 	status: number;
 	message: string;
+	retryAfter?: string;
+	/** Replaces the default OpenAI-style error body. */
+	body?: unknown;
 }
 
 const REPLIES = {
-	rateLimit: { status: 429, message: QUOTA_TEXT },
+	rateLimit: { status: 429, message: QUOTA_TEXT, retryAfter: "17" },
 	invalidKey: { status: 401, message: KEY_TEXT },
 	conflict: { status: 409, message: "Conflict on the upstream account" },
 	badRequest: { status: 400, message: BAD_REQUEST_TEXT },
+	outOfFunds: { status: 402, message: "Insufficient Balance" },
+	expiredKey: {
+		status: 400,
+		message: "API key expired. Please renew the API key.",
+	},
+	hardLimit: { status: 400, message: "Billing hard limit has been reached" },
+	missingModel: {
+		status: 404,
+		message:
+			"Publisher Model projects/our-cloud-project/models/x was not found or your project does not have access to it",
+	},
+	wrongMethod: { status: 405, message: "Method not allowed for this project" },
+	serverError: {
+		status: 503,
+		message: "Billing backend down for projects/our-cloud-project",
+	},
 } satisfies Record<string, Reply>;
 
 describe("provider account errors on non-chat endpoints", () => {
@@ -211,12 +233,17 @@ describe("provider account errors on non-chat endpoints", () => {
 				return await originalFetch(input, init);
 			}
 			return new Response(
-				JSON.stringify({
-					error: { message: reply.message, type: "provider_error" },
-				}),
+				JSON.stringify(
+					reply.body ?? {
+						error: { message: reply.message, type: "provider_error" },
+					},
+				),
 				{
 					status: reply.status,
-					headers: { "Content-Type": "application/json" },
+					headers: {
+						"Content-Type": "application/json",
+						...(reply.retryAfter && { "Retry-After": reply.retryAfter }),
+					},
 				},
 			);
 		});
@@ -232,7 +259,12 @@ describe("provider account errors on non-chat endpoints", () => {
 			},
 			body: endpoint.body(),
 		});
-		return { status: res.status, text: await res.text() };
+		return {
+			status: res.status,
+			text: await res.text(),
+			retryAfter: res.headers.get("retry-after"),
+			shouldRetry: res.headers.get("x-should-retry"),
+		};
 	}
 
 	async function finalLog(expectedCount: number) {
@@ -268,6 +300,37 @@ describe("provider account errors on non-chat endpoints", () => {
 		expect((await res.json()).error.message).toBe("Forbidden");
 	});
 
+	it.each([
+		["our default voice", undefined],
+		["one of our voice names", "Sarah"],
+	])("answers a denied voice with a 502 for %s", async (_, voice) => {
+		const tokens = await seedPlatformKeys("elevenlabs");
+		const denied: Reply = {
+			status: 403,
+			message: "",
+			body: { detail: { code: "voice_access_denied", message: "No access" } },
+		};
+		mockUpstream(tokens, [denied, denied]);
+
+		const res = await send({
+			name: "speech",
+			path: "/v1/audio/speech",
+			provider: "elevenlabs",
+			json: true,
+			body: () =>
+				JSON.stringify({
+					model: "elevenlabs/eleven-multilingual-v2",
+					input: "Hello",
+					voice,
+				}),
+		});
+
+		expect(res.status, res.text).toBe(502);
+		expect(JSON.parse(res.text).error.message).toBe(
+			PLATFORM_PROVIDER_ERROR_MESSAGE,
+		);
+	});
+
 	describe.each(ENDPOINTS)("$name", (endpoint) => {
 		it("answers a platform-key 429 with a neutral 502 after trying the next key", async () => {
 			const tokens = await seedPlatformKeys(endpoint.provider);
@@ -284,6 +347,8 @@ describe("provider account errors on non-chat endpoints", () => {
 			);
 			expect(res.text).not.toContain("quota");
 			expect(attempts).toEqual(tokens);
+			expect(res.retryAfter).toBe("17");
+			expect(res.shouldRetry).toBeNull();
 
 			const log = await finalLog(2);
 			expect(log.hasError).toBe(true);
@@ -303,10 +368,65 @@ describe("provider account errors on non-chat endpoints", () => {
 				PLATFORM_PROVIDER_ERROR_MESSAGE,
 			);
 			expect(res.text).not.toContain("API key");
+			expect(res.shouldRetry).toBe("false");
+			expect(res.retryAfter).toBeNull();
 
 			const log = await finalLog(2);
 			expect(log.finishReason).toBe("gateway_error");
 			expect(log.errorDetails?.statusCode).toBe(401);
+		});
+
+		it.each([
+			["outOfFunds", 502, "30", "false"],
+			["expiredKey", 502, null, "false"],
+			["hardLimit", 502, "30", "false"],
+			["missingModel", 502, null, "false"],
+			["wrongMethod", 502, null, "false"],
+			["serverError", 503, null, null],
+		] as const)(
+			"hides the provider's text for a platform-key %s",
+			async (name, status, retryAfter, shouldRetry) => {
+				const reply = REPLIES[name];
+				const tokens = await seedPlatformKeys(endpoint.provider);
+				const attempts = mockUpstream(tokens, [reply, reply]);
+
+				const res = await send(endpoint);
+
+				expect(attempts).toEqual(tokens);
+				expect(res.status, res.text).toBe(status);
+				expect(JSON.parse(res.text)).toEqual({
+					error: {
+						message: PLATFORM_PROVIDER_ERROR_MESSAGE,
+						type: "upstream_error",
+						param: null,
+						code: "upstream_error",
+					},
+				});
+				expect(res.retryAfter).toBe(retryAfter);
+				expect(res.shouldRetry).toBe(shouldRetry);
+
+				const log = await finalLog(2);
+				expect(log.errorDetails?.statusCode).toBe(reply.status);
+				expect(log.errorDetails?.responseText).toContain(reply.message);
+			},
+		);
+
+		it("keeps the status but not the text of a platform-key 400 that names our project", async () => {
+			const tokens = await seedPlatformKeys(endpoint.provider);
+			mockUpstream(tokens, [
+				{
+					status: 400,
+					message: "Request rejected for projects/our-cloud-project",
+				},
+				null,
+			]);
+
+			const res = await send(endpoint);
+
+			expect(res.status, res.text).toBe(400);
+			expect(JSON.parse(res.text).error.message).toBe(
+				PLATFORM_PROVIDER_REJECTION_MESSAGE,
+			);
 		});
 
 		it("serves the request from the next platform key after a 429", async () => {
@@ -347,11 +467,13 @@ describe("provider account errors on non-chat endpoints", () => {
 		});
 
 		it.each([
-			["rateLimit", "upstream_error"],
-			["invalidKey", "gateway_error"],
+			["rateLimit", "upstream_error", "17", null],
+			["invalidKey", "gateway_error", null, "false"],
+			["outOfFunds", "gateway_error", "30", "false"],
+			["hardLimit", "gateway_error", "30", "false"],
 		] as const)(
 			"answers %s on the customer's own key with a 502 that keeps the provider's text",
-			async (reply, finishReason) => {
+			async (reply, finishReason, retryAfter, shouldRetry) => {
 				const tokens = await seedByokKey(endpoint.provider);
 				mockUpstream(tokens, [REPLIES[reply]]);
 
@@ -364,6 +486,8 @@ describe("provider account errors on non-chat endpoints", () => {
 					`your own ${endpoint.provider} provider key`,
 				);
 				expect(body.error.message).toContain(REPLIES[reply].message);
+				expect(res.retryAfter).toBe(retryAfter);
+				expect(res.shouldRetry).toBe(shouldRetry);
 
 				const log = await finalLog(1);
 				expect(log.finishReason).toBe(finishReason);

@@ -1285,11 +1285,16 @@ export async function handleDecisionRequest(
 					status,
 					statusText: upstreamResponse.statusText,
 					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
 					finishReason,
 					credentialSource,
 				});
 				if (accountError) {
-					return c.json(accountError.body, accountError.status);
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
 				}
 
 				if (shouldRedactProviderError(providerId)) {

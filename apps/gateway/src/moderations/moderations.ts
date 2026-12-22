@@ -935,11 +935,16 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 					status: upstreamResponse.status,
 					statusText: upstreamResponse.statusText,
 					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
 					finishReason,
 					credentialSource: providerKey ? "byok" : "platform",
 				});
 				if (accountError) {
-					return c.json(accountError.body, accountError.status);
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
 				}
 
 				return c.json(

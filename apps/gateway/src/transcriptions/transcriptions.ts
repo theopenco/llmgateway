@@ -1181,11 +1181,16 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 					status,
 					statusText: upstreamResponse.statusText,
 					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
 					finishReason,
 					credentialSource,
 				});
 				if (accountError) {
-					return c.json(accountError.body, accountError.status);
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
 				}
 
 				const normalizedUpstreamError: TranscriptionErrorBody = {

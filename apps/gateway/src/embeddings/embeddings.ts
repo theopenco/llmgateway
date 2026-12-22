@@ -1660,11 +1660,16 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					status,
 					statusText: upstreamResponse.statusText,
 					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
 					finishReason,
 					credentialSource,
 				});
 				if (accountError) {
-					return c.json(accountError.body, accountError.status);
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
 				}
 
 				// Stealth providers: never pass the raw upstream error body through
