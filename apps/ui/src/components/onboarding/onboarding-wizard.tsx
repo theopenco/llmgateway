@@ -81,7 +81,12 @@ export function OnboardingWizard() {
 		"post",
 		"/playground/ensure-key",
 		{ body: { projectId: project?.id ?? "" } },
-		{ enabled: !!project?.id, staleTime: Infinity },
+		{
+			enabled: !!project?.id,
+			staleTime: Infinity,
+			// The email may have been verified in another tab.
+			refetchOnWindowFocus: (query) => query.state.status === "error",
+		},
 	);
 	const apiKey = ensureKey.data?.token ?? null;
 	const ensureError: unknown = ensureKey.error;

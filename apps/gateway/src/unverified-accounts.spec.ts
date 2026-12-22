@@ -5,6 +5,7 @@ import { db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import {
 	EMAIL_NOT_VERIFIED_CODE,
+	KEY_EMAIL_NOT_VERIFIED_MESSAGE,
 	SIGN_IN_PROTECTION_SETTING_ID,
 } from "@llmgateway/shared/unverified-accounts";
 
@@ -12,6 +13,7 @@ import { app } from "./app.js";
 import { RealtimeConnectError } from "./realtime/errors.js";
 import { runRealtimePreflight } from "./realtime/preflight.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { inferencePaths } from "./test-utils/gateway-security-paths.js";
 import { clearCache } from "./test-utils/test-helpers.js";
 
 describe("model requests on keys of an unverified account", () => {
@@ -108,6 +110,25 @@ describe("model requests on keys of an unverified account", () => {
 			{ timeout: 10_000, interval: 500 },
 		);
 	});
+
+	test.each(inferencePaths)(
+		"$path is refused before any upstream call",
+		async ({ path, body, multipart }) => {
+			await setSetting({ unverifiedKeys: "enforce" });
+			const response = await app.request(path, {
+				method: "POST",
+				headers: {
+					Authorization: "Bearer regular-token",
+					...(body && { "Content-Type": "application/json" }),
+				},
+				body: multipart ? multipart() : JSON.stringify(body),
+			});
+			expect(response.status).toBe(403);
+			expect(JSON.stringify(await response.json())).toContain(
+				KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+			);
+		},
+	);
 
 	test("the account gate covers the Lounge key and leaves API keys working", async () => {
 		await setSetting({ unverifiedActions: "all" });

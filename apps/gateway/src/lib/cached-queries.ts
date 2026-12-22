@@ -593,24 +593,20 @@ export async function findKeyCreatorVerification(
 		return cached;
 	}
 	// The API verifies emails through the uncached client: read again with a
-	// short TTL, so a key works right after its owner opens the link.
-	return await swrWrap(
-		`userVerification:fresh:${userId}`,
-		[userTableName],
-		async () => {
-			const rows = await db
-				.select(columns)
-				.from(userTable)
-				.where(eq(userTable.id, userId))
-				.limit(1)
-				.$withCache({
-					tag: `user-verification-fresh:${userId}`,
-					autoInvalidate: false,
-					config: { ex: FRESH_TTL_SECONDS },
-				});
-			return rows[0];
-		},
-	);
+	// short TTL, so a key works right after its owner opens the link. No SWR
+	// mirror: in an outage it would serve an old "unverified", while a failed
+	// read lets the request pass.
+	const [fresh] = await db
+		.select(columns)
+		.from(userTable)
+		.where(eq(userTable.id, userId))
+		.limit(1)
+		.$withCache({
+			tag: `user-verification-fresh:${userId}`,
+			autoInvalidate: false,
+			config: { ex: FRESH_TTL_SECONDS },
+		});
+	return fresh;
 }
 
 /**

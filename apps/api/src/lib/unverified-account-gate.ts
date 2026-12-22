@@ -185,7 +185,7 @@ export async function platformKeyServingGate(
 	c: Context,
 	next: Next,
 ): Promise<void> {
-	const key = c.get("platformKey");
+	const key = READ_METHODS.has(c.req.method) ? undefined : c.get("platformKey");
 	const { unverifiedKeys } =
 		key && canVerifyEmails()
 			? await getSignInProtection()

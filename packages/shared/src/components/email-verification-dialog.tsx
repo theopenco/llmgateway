@@ -65,7 +65,7 @@ export function EmailVerificationDialog({
 			const { email } = data.user;
 			const { error } = await authClient.sendVerificationEmail({
 				email,
-				callbackURL: `${window.location.origin}${window.location.pathname}`,
+				callbackURL: `${window.location.origin}${window.location.pathname}${window.location.search}`,
 			});
 			setSend(
 				error

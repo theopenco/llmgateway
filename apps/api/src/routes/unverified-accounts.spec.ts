@@ -488,6 +488,17 @@ describe("management keys of an unverified account", () => {
 		expect((await mint()).status).toBe(201);
 		await setSignInProtection({ unverifiedKeys: "enforce" });
 		expect(await codeOf(await mint())).toBe(EMAIL_NOT_VERIFIED_CODE);
+		const wallet = await db.query.wallet.findFirst();
+		expect(
+			(
+				await request(
+					"GET",
+					`/v1/wallets/${wallet!.id}`,
+					undefined,
+					bearer("sk_unverified"),
+				)
+			).status,
+		).toBe(200);
 	});
 });
 
