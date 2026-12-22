@@ -2621,6 +2621,37 @@ describe("calculateCosts", () => {
 		expect(result.totalCost).toBeCloseTo(0.032);
 	});
 
+	it.each([
+		["arrow-2.5", 0.11939],
+		["arrow-2.5-telos", 0.179085],
+	] as const)(
+		"bills %s cache writes at their own rate",
+		async (model, total) => {
+			// Live usage: 2512 input (2502 written to cache), 5342 output.
+			const result = await calculateCosts(
+				model,
+				"quiver",
+				null,
+				2512,
+				5342,
+				0,
+				undefined,
+				5295,
+				0,
+				undefined,
+				0,
+				null,
+				null,
+				undefined,
+				null,
+				null,
+				{ cacheWriteTokens: 2502 },
+			);
+
+			expect(result.totalCost).toBeCloseTo(total, 8);
+		},
+	);
+
 	it("bills Muse at its flat per-image price", async () => {
 		const result = await calculateCosts(
 			"muse-image-1.0",

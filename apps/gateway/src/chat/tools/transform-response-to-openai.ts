@@ -835,6 +835,7 @@ export function transformResponseToOpenai(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "openai": {
 			// OpenAI / Azure / Meta Images API responses (e.g. gpt-image-2):
 			// { created: number, data: [{ b64_json?: string, url?: string }], usage?: {...} }

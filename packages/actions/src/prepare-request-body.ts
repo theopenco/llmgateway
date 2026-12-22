@@ -3439,11 +3439,12 @@ export async function prepareRequestBody(
 		temperature = 1;
 	}
 
-	// OpenAI family models and Meta's Model API require max_tokens >= 16
+	// OpenAI family models, Meta's Model API and QuiverAI require max_tokens >= 16
 	if (
 		(modelDef?.family === "openai" ||
 			usedProvider === "meta" ||
 			usedProvider === "meta-contributor" ||
+			usedProvider === "quiver" ||
 			vertexResponses) &&
 		max_tokens !== undefined &&
 		max_tokens < 16
@@ -3457,6 +3458,7 @@ export async function prepareRequestBody(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "openai": {
 			// Determine whether to use Responses API format.
 			// If useResponsesApi is explicitly passed (derived from endpoint URL), use it.
@@ -3479,8 +3481,22 @@ export async function prepareRequestBody(
 				// - Convert content types (text -> input_text/output_text, image_url -> input_image)
 				// - Convert assistant tool_calls to function_call items
 				// - Convert tool role messages to function_call_output items
+				// QuiverAI fails on encrypted reasoning another provider issued, so
+				// drop it, along with turns that carried nothing else.
+				const responsesMessages =
+					usedProvider === "quiver"
+						? messagesWithReasoningDetails.flatMap((m) => {
+								const { reasoning_details: reasoningDetails, ...rest } = m;
+								return reasoningDetails !== undefined &&
+									m.role === "assistant" &&
+									isBlankContent(m.content) &&
+									!m.tool_calls?.length
+									? []
+									: [rest];
+							})
+						: messagesWithReasoningDetails;
 				const transformedMessages = transformMessagesForResponsesApi(
-					messagesWithReasoningDetails,
+					responsesMessages,
 					isDeepseekV4,
 				);
 
@@ -3536,14 +3552,15 @@ export async function prepareRequestBody(
 				const reasoningSummaryField =
 					reasoningSummary === "omit" ? {} : { summary: reasoningSummary };
 
-				// Muse Spark reasons adaptively when effort is omitted and rejects
-				// "none", so only forward an effort the caller explicitly set.
+				// Muse Spark and Arrow pick their own effort when it is omitted and
+				// reject "none", so only forward one the caller explicitly set.
 				const responsesBody: OpenAIResponsesRequestBody = {
 					model: usedExternalId,
 					input: transformedMessages,
 					reasoning:
 						usedProvider === "meta" ||
 						usedProvider === "meta-contributor" ||
+						usedProvider === "quiver" ||
 						vertexResponses
 							? {
 									...(reasoning_effort !== undefined && {
@@ -3600,6 +3617,10 @@ export async function prepareRequestBody(
 					if (prefix) {
 						responsesBody.model = `${prefix}${usedExternalId}`;
 					}
+				}
+
+				if (usedProvider === "quiver") {
+					responsesBody.store = false;
 				}
 
 				if (usedProvider === "openai" || usedProvider === "azure") {
