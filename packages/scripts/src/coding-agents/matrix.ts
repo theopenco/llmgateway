@@ -99,7 +99,8 @@ const pool = new pg.Pool({
 		process.env.DATABASE_URL ?? "postgres://postgres:pw@localhost:5432/db",
 	max: 2,
 });
-const runStartedAt = new Date();
+// ISO strings: created_at is UTC without a zone, and pg sends a Date in local time.
+const runStartedAt = new Date().toISOString();
 const runId = `m${Date.now().toString(36)}`;
 const outDir = resolve(
 	values.out ?? join(tmpdir(), "llmgateway-coding-agents", runId),
@@ -1097,7 +1098,7 @@ async function accounting(tag: string): Promise<AccountingRow | null> {
 		from log
 		where created_at >= $2 and created_at <= $3
 			and custom_headers->>'scenario' = $1`,
-		[tag, runStartedAt, new Date()],
+		[tag, runStartedAt, new Date().toISOString()],
 	);
 	const row = rows[0];
 	return {
