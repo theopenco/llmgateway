@@ -10,7 +10,6 @@ import {
 	getMaxPerSecondPrice,
 	getMinPerImagePrice,
 	getMinPerSecondPrice,
-	hasPaidTier,
 	maxUnitPrice,
 	minUnitPrice,
 } from "./pricing-schedule";
@@ -209,13 +208,5 @@ describe("getInputAudioHourPrice", () => {
 		const mapping = { inputAudioHourPrice: "4.80" };
 		expect(minUnitPrice(mapping, "inputAudioHourPrice")).toBe(4.8);
 		expect(maxUnitPrice(mapping, "inputAudioHourPrice")).toBe(4.8);
-	});
-});
-
-describe("hasPaidTier", () => {
-	test("any priced tier counts, before discount", () => {
-		expect(hasPaidTier({ "512": "0", "1024": "0.075" })).toBe(true);
-		expect(hasPaidTier({ default: "0" })).toBe(false);
-		expect(hasPaidTier(null)).toBe(false);
 	});
 });

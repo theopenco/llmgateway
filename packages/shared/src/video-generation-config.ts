@@ -84,6 +84,27 @@ export interface VideoCatalogModel {
 	mappings: VideoCatalogMapping[];
 }
 
+/**
+ * `perSecondPrice` keys in the order billing tries them: the reference-video
+ * rate when the request carries one, then the rate for the requested audio
+ * setting at each resolution, then the plain resolution rate.
+ */
+export function videoPerSecondPriceKeys(
+	resolutions: readonly string[],
+	includesAudio: boolean | null,
+	hasVideoInput = false,
+): string[] {
+	const suffixed = (suffix: string) =>
+		resolutions.map((resolution) => `${resolution}_${suffix}`);
+	return [
+		...(hasVideoInput ? suffixed("video_input") : []),
+		...(includesAudio === null
+			? []
+			: suffixed(includesAudio ? "audio" : "video")),
+		...resolutions,
+	];
+}
+
 function parseVideoModel(modelId: string) {
 	const [selection, region] = modelId.split(":");
 	const [providerId, canonicalModelId] = selection.includes("/")
@@ -734,6 +755,11 @@ function isKlingOmniVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "kling-v3-0-omni";
 }
 
+/** Whether adding a reference video turns the output silent. */
+export function isVideoReferenceInputSilent(modelId: string): boolean {
+	return isKlingOmniVideoModel(parseVideoModel(modelId).canonicalModelId);
+}
+
 function isLumaRayVideoModel(canonicalModelId: string): boolean {
 	return canonicalModelId === "luma-ray-3-2";
 }
@@ -841,11 +867,20 @@ export function getSelectedVideoMappings(
 	);
 }
 
-function mappingSupportsVideoRequest(
-	mapping: VideoCatalogMapping,
+export function mappingSupportsVideoRequest(
+	mapping: Pick<
+		VideoCatalogMapping,
+		| "modelId"
+		| "providerId"
+		| "supportedVideoSizes"
+		| "supportedVideoDurationsSeconds"
+	> &
+		Partial<
+			Pick<VideoCatalogMapping, "supportedVideoDurationsSecondsImageToVideo">
+		>,
 	inputMode: VideoInputMode,
 	size: VideoSize,
-	duration: VideoDuration,
+	duration: number,
 ): boolean {
 	if (
 		mapping.supportedVideoSizes?.length &&

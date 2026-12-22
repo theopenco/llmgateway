@@ -58,15 +58,11 @@ import {
 } from "@/deactivation";
 import { discountFraction } from "@/lib/discount";
 import { cn } from "@/lib/utils";
+import { getMediaPricing } from "@/media-pricing";
 import { formatNumber } from "@/number-format";
 
 import { getDefaultProviderMapping } from "./default-provider-mapping";
-import {
-	formatContextSize,
-	formatDeprecationDate,
-	formatPerSecondPriceLabel,
-	formatPerUnitPrice,
-} from "./format";
+import { formatContextSize, formatDeprecationDate } from "./format";
 import {
 	InferenceLocationBadge,
 	isEuMapping,
@@ -79,10 +75,10 @@ import {
 	getMappingCapabilities,
 	hasBatchSupport,
 } from "./mapping-capabilities";
+import { MediaPricingPanel } from "./media-pricing-panel";
 import { ModelCodeExampleDialog } from "./model-code-example-dialog";
 import { ModelStatusBadge } from "./model-status-badge";
 import {
-	effectiveUnitPrice,
 	formatLocalPeakWindows,
 	formatPeakPricingSchedule,
 } from "./pricing-schedule";
@@ -185,16 +181,6 @@ function LocalPeakPricingSchedule({
 			<p>Peak: {formatLocalPeakWindows(peakPricing, utcOffsetMinutes)}.</p>
 			<p>All other times are off-peak.</p>
 		</div>
-	);
-}
-
-function isImageGenModel(model: Pick<ApiModel, "output">): boolean {
-	return Array.isArray(model.output) && model.output.includes("image");
-}
-
-function hasEstimatedImageCost(mapping: ApiModelProviderMapping): boolean {
-	return Boolean(
-		mapping.imageOutputPrice && mapping.imageOutputTokensByResolution,
 	);
 }
 
@@ -411,7 +397,15 @@ export function ModelCard({
 									onClick={(e) => e.stopPropagation()}
 									onMouseDown={(e) => e.stopPropagation()}
 								>
-									<ModelCodeExampleDialog modelId={model.id} />
+									<ModelCodeExampleDialog
+										modelId={model.id}
+										output={model.output}
+										videoSeconds={
+											model.providerDetails[0]?.provider
+												.supportedVideoDurationsSeconds
+										}
+										imageInputRequired={model.imageInputRequired}
+									/>
 								</div>
 							</div>
 						</div>
@@ -581,7 +575,8 @@ export function ModelCard({
 									formatPrice={formatPrice}
 									copyToClipboard={copyToClipboard}
 									copiedModel={copiedModel}
-									isImageGen={isImageGenModel(model)}
+									output={model.output}
+									imageInputRequired={model.imageInputRequired}
 								/>
 							);
 						})}
@@ -713,7 +708,8 @@ export function ProviderSection({
 	formatPrice,
 	copyToClipboard,
 	copiedModel,
-	isImageGen = false,
+	output,
+	imageInputRequired,
 	detailed = false,
 	providerHref,
 	headerExtra,
@@ -733,7 +729,8 @@ export function ProviderSection({
 	) => string | React.JSX.Element;
 	copyToClipboard: (text: string) => void;
 	copiedModel: string | null;
-	isImageGen?: boolean;
+	output?: readonly string[] | null;
+	imageInputRequired?: boolean | null;
 	detailed?: boolean;
 	/** Links the provider name to the provider's page when set. */
 	providerHref?: string;
@@ -743,7 +740,6 @@ export function ProviderSection({
 		string | null | undefined
 	>();
 	const mappingDetailsId = useId();
-	const [showTokenPricing, setShowTokenPricing] = useState(false);
 	const [showMappingDetails, setShowMappingDetails] = useState(false);
 	const [timeBasedPricingMode, setTimeBasedPricingMode] = useState<
 		"peak" | "offPeak"
@@ -785,9 +781,15 @@ export function ProviderSection({
 	const providerModelId = activeMapping.region
 		? `${providerId}/${modelId}:${activeMapping.region}`
 		: `${providerId}/${modelId}`;
-	const hasImageCostEstimate = hasEstimatedImageCost(activeMapping);
-	const shouldShowTokenPricing =
-		!isImageGen || showTokenPricing || !hasImageCostEstimate;
+	const mediaPricing = useMemo(
+		() => getMediaPricing(activeMapping, output, serviceTierMultiplier),
+		[activeMapping, output, serviceTierMultiplier],
+	);
+	// Flat-priced media mappings carry a nominal prompt limit, not a context
+	// window worth showing.
+	const showsContext =
+		mediaPricing === null ||
+		(mediaPricing.tokenRates.length > 0 && Boolean(activeMapping.contextSize));
 	const ocrPagePrice = parseFloat(activeMapping.ocrPagePrice ?? "0");
 	// OCR is billed per page; its zero token prices would read as "free".
 	const isOcrPagePriced =
@@ -973,7 +975,12 @@ export function ProviderSection({
 						onClick={(e) => e.stopPropagation()}
 						onMouseDown={(e) => e.stopPropagation()}
 					>
-						<ModelCodeExampleDialog modelId={providerModelId} />
+						<ModelCodeExampleDialog
+							modelId={providerModelId}
+							output={output}
+							videoSeconds={activeMapping.supportedVideoDurationsSeconds}
+							imageInputRequired={imageInputRequired}
+						/>
 					</div>
 				</div>
 			</div>
@@ -1023,25 +1030,29 @@ export function ProviderSection({
 			{/* Content */}
 			<div className="px-3 py-3 space-y-3">
 				{/* Context + deprecation info */}
-				<div className="flex items-center justify-between text-xs">
-					<span className="flex items-center gap-3 text-muted-foreground">
-						<span>
-							Context:{" "}
-							<span className="text-foreground font-medium">
-								{activeMapping.contextSize
-									? formatContextSize(activeMapping.contextSize)
-									: "—"}
-							</span>
-						</span>
-						{activeMapping.quantization && (
-							<span>
-								Quant:{" "}
-								<span className="text-foreground font-medium uppercase">
-									{activeMapping.quantization}
+				<div className="flex items-center justify-between text-xs empty:hidden">
+					{(showsContext || activeMapping.quantization) && (
+						<span className="flex items-center gap-3 text-muted-foreground">
+							{showsContext && (
+								<span>
+									Context:{" "}
+									<span className="text-foreground font-medium">
+										{activeMapping.contextSize
+											? formatContextSize(activeMapping.contextSize)
+											: "—"}
+									</span>
 								</span>
-							</span>
-						)}
-					</span>
+							)}
+							{activeMapping.quantization && (
+								<span>
+									Quant:{" "}
+									<span className="text-foreground font-medium uppercase">
+										{activeMapping.quantization}
+									</span>
+								</span>
+							)}
+						</span>
+					)}
 					{activeMapping.discount && parseFloat(activeMapping.discount) > 0 && (
 						<Badge className="text-[10px] px-1.5 py-0 h-4 font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
 							{Math.round(parseFloat(activeMapping.discount) * 100)}% off
@@ -1091,97 +1102,16 @@ export function ProviderSection({
 					</div>
 				)}
 
-				{/* Per-image summary for image-gen models */}
-				{isImageGen &&
-					(() => {
-						const discountNum = discountFraction(activeMapping.discount);
-						const requestPriceNum =
-							activeMapping.requestPrice !== null &&
-							activeMapping.requestPrice !== undefined
-								? parseFloat(activeMapping.requestPrice)
-								: 0;
-						let perImage: number | null = null;
-						let label = "Per image";
-						let outputCost = 0;
-						let resolutionKey: string | null = null;
-						if (
-							activeMapping.imageOutputPrice &&
-							activeMapping.imageOutputTokensByResolution
-						) {
-							const outPrice = parseFloat(activeMapping.imageOutputPrice);
-							const entries = Object.entries(
-								activeMapping.imageOutputTokensByResolution,
-							);
-							const preferred =
-								entries.find(([k]) => k !== "default") ?? entries[0];
-							if (preferred) {
-								outputCost = preferred[1] * outPrice;
-								resolutionKey = preferred[0];
-							}
-							if (requestPriceNum > 0 || outputCost > 0) {
-								perImage =
-									(requestPriceNum + outputCost) * serviceTierMultiplier;
-								if (resolutionKey) {
-									label = `Per image (${resolutionKey})`;
-								}
-							}
-						}
-						if (perImage === null && activeMapping.perImagePrice) {
-							const tierEntries = Object.entries(
-								activeMapping.perImagePrice,
-							).filter(([k]) => k !== "default");
-							const entries =
-								tierEntries.length > 0
-									? tierEntries
-									: Object.entries(activeMapping.perImagePrice);
-							const values = entries
-								.map(([, v]) => parseFloat(v))
-								.filter(Number.isFinite);
-							if (values.length > 0) {
-								const min = Math.min(...values);
-								const max = Math.max(...values);
-								perImage = max * serviceTierMultiplier;
-								if (min !== max) {
-									const maxKey = entries.find(
-										([, v]) => parseFloat(v) === max,
-									)?.[0];
-									label = maxKey
-										? `Per image (${maxKey}, cheaper at lower resolutions)`
-										: "Per image";
-								}
-							}
-						}
-						if (perImage === null) {
-							return null;
-						}
-						const discounted = perImage * (1 - discountNum);
-						return (
-							<div className="rounded-md bg-muted/40 border border-border/30 p-3">
-								<div className="flex items-center justify-between gap-2">
-									<div className="text-[10px] uppercase tracking-wider text-muted-foreground">
-										{label}
-									</div>
-									<div className="font-semibold tabular-nums text-sm">
-										{discountNum > 0 ? (
-											<>
-												<span className="line-through text-muted-foreground mr-1 text-xs">
-													${perImage.toFixed(5)}
-												</span>
-												<span className="text-green-600">
-													${discounted.toFixed(5)}
-												</span>
-											</>
-										) : (
-											`$${perImage.toFixed(5)}`
-										)}
-									</div>
-								</div>
-							</div>
-						);
-					})()}
+				{mediaPricing && (
+					<MediaPricingPanel
+						mapping={activeMapping}
+						pricing={mediaPricing}
+						imageInputRequired={imageInputRequired}
+					/>
+				)}
 
 				{/* Per-character pricing for character-billed speech models */}
-				{shouldShowTokenPricing &&
+				{!mediaPricing &&
 					activeMapping.inputCharacterPrice &&
 					parseFloat(activeMapping.inputCharacterPrice) > 0 &&
 					(() => {
@@ -1221,69 +1151,11 @@ export function ProviderSection({
 						);
 					})()}
 
-				{/* Token pricing (hidden by default for image-gen models) */}
-				{!shouldShowTokenPricing ||
+				{/* Token pricing */}
+				{mediaPricing ||
 				(activeMapping.inputCharacterPrice &&
 					parseFloat(activeMapping.inputCharacterPrice) >
-						0) ? null : activeMapping.perSecondPrice &&
-				  Object.keys(activeMapping.perSecondPrice).length > 0 ? (
-					<div className="rounded-md bg-muted/40 border border-border/30 p-2.5">
-						<div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
-							Per Second Pricing
-						</div>
-						<div className="space-y-1">
-							{(() => {
-								const prices = activeMapping.perSecondPrice!;
-								const discounted = discountFraction(activeMapping.discount) > 0;
-								const label = formatPerSecondPriceLabel(
-									prices,
-									activeMapping.discount,
-									serviceTierMultiplier,
-								);
-								if (label) {
-									return (
-										<div className="flex justify-between text-sm">
-											<span className="text-muted-foreground">
-												{label.tiers.length > 1 ? "Video / Audio" : "Default"}
-											</span>
-											<span className="font-semibold tabular-nums">
-												{discounted ? (
-													<>
-														<span className="line-through text-muted-foreground mr-1 text-xs">
-															{label.original}
-														</span>
-														<span className="text-green-600">
-															{label.value}
-														</span>
-													</>
-												) : (
-													label.value
-												)}
-												<span className="text-muted-foreground text-xs ml-0.5">
-													/sec
-												</span>
-											</span>
-										</div>
-									);
-								}
-								return Object.entries(prices).map(([key, value]) => {
-									const price = effectiveUnitPrice(
-										value,
-										activeMapping.discount,
-									);
-									return price === null ? null : (
-										<div key={key} className="flex justify-between text-xs">
-											<span className="text-muted-foreground">{key}</span>
-											<span className="font-mono tabular-nums">
-												{formatPerUnitPrice(price * serviceTierMultiplier)}/sec
-											</span>
-										</div>
-									);
-								});
-							})()}
-						</div>
-					</div>
-				) : isOcrPagePriced ? (
+						0) ? null : isOcrPagePriced ? (
 					(() => {
 						const discountNum = discountFraction(activeMapping.discount);
 						const perThousandPages =
@@ -1619,149 +1491,8 @@ export function ProviderSection({
 					</div>
 				)}
 
-				{/* Image pricing (if applicable) */}
-				{(activeMapping.imageInputTokensByResolution ??
-					activeMapping.imageOutputTokensByResolution ??
-					activeMapping.imageOutputPrice) && (
-					<div className="rounded-md bg-muted/40 border border-border/30 p-2.5">
-						<div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
-							{activeMapping.imageOutputTokensByResolution
-								? "Image Pricing (est. per image)"
-								: "Image Pricing"}
-						</div>
-						{activeMapping.imageInputPrice &&
-							activeMapping.imageInputTokensByResolution &&
-							(() => {
-								const imageInputPriceNum = parseFloat(
-									activeMapping.imageInputPrice!,
-								);
-								const named = Object.entries(
-									activeMapping.imageInputTokensByResolution!,
-								).filter(([k]) => k !== "default");
-								const defaultTokens =
-									activeMapping.imageInputTokensByResolution!["default"];
-								const entries: Array<[string, number]> =
-									named.length > 0
-										? named
-										: defaultTokens !== undefined
-											? [["any size", defaultTokens]]
-											: [];
-								if (entries.length === 0) {
-									return null;
-								}
-								const discountNum = discountFraction(activeMapping.discount);
-								return (
-									<div className="mb-1.5">
-										<div className="text-[10px] text-muted-foreground mb-0.5">
-											Input
-										</div>
-										{entries.map(([res, tokensPerImage]) => {
-											const raw =
-												tokensPerImage *
-												imageInputPriceNum *
-												serviceTierMultiplier;
-											const discounted = raw * (1 - discountNum);
-											return (
-												<div
-													key={res}
-													className="flex justify-between items-center text-xs py-0.5"
-												>
-													<span className="text-muted-foreground">{res}</span>
-													<span className="font-mono tabular-nums">
-														{discountNum > 0 ? (
-															<>
-																<span className="line-through text-muted-foreground mr-1">
-																	~${raw.toFixed(5)}
-																</span>
-																<span className="text-green-600 font-semibold">
-																	~${discounted.toFixed(5)}
-																</span>
-															</>
-														) : (
-															`~$${raw.toFixed(5)}`
-														)}
-													</span>
-												</div>
-											);
-										})}
-									</div>
-								);
-							})()}
-						{activeMapping.imageOutputPrice &&
-							!activeMapping.imageOutputTokensByResolution && (
-								<div>
-									<div className="text-[10px] text-muted-foreground mb-0.5">
-										Image Output
-									</div>
-									<div className="flex justify-between items-center text-xs py-0.5">
-										<span className="text-muted-foreground">Tokens</span>
-										<div className="font-mono tabular-nums flex items-center gap-1">
-											{formatPrice(
-												activeMapping.imageOutputPrice,
-												activeMapping.discount,
-												"end",
-												serviceTierMultiplier,
-											)}
-											<span className="text-muted-foreground">/M tokens</span>
-										</div>
-									</div>
-								</div>
-							)}
-						{activeMapping.imageOutputPrice &&
-							activeMapping.imageOutputTokensByResolution &&
-							(() => {
-								const imageOutputPriceNum = parseFloat(
-									activeMapping.imageOutputPrice!,
-								);
-								const entries = Object.entries(
-									activeMapping.imageOutputTokensByResolution!,
-								).filter(([k]) => k !== "default");
-								if (entries.length === 0) {
-									return null;
-								}
-								const discountNum = discountFraction(activeMapping.discount);
-								return (
-									<div>
-										<div className="text-[10px] text-muted-foreground mb-0.5">
-											Output
-										</div>
-										{entries.map(([res, tokensPerImage]) => {
-											const raw =
-												tokensPerImage *
-												imageOutputPriceNum *
-												serviceTierMultiplier;
-											const discounted = raw * (1 - discountNum);
-											return (
-												<div
-													key={res}
-													className="flex justify-between items-center text-xs py-0.5"
-												>
-													<span className="text-muted-foreground">{res}</span>
-													<span className="font-mono tabular-nums">
-														{discountNum > 0 ? (
-															<>
-																<span className="line-through text-muted-foreground mr-1">
-																	~${raw.toFixed(5)}
-																</span>
-																<span className="text-green-600 font-semibold">
-																	~${discounted.toFixed(5)}
-																</span>
-															</>
-														) : (
-															`~$${raw.toFixed(5)}`
-														)}
-													</span>
-												</div>
-											);
-										})}
-									</div>
-								);
-							})()}
-					</div>
-				)}
-
 				{/* Per-request / per-search price (if applicable) */}
-				{(!isImageGen &&
+				{(!mediaPricing &&
 					activeMapping.requestPrice !== null &&
 					activeMapping.requestPrice !== undefined &&
 					parseFloat(activeMapping.requestPrice) > 0) ||
@@ -1769,7 +1500,7 @@ export function ProviderSection({
 					activeMapping.webSearchPrice !== undefined &&
 					parseFloat(activeMapping.webSearchPrice) > 0) ? (
 					<div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-						{!isImageGen &&
+						{!mediaPricing &&
 							activeMapping.requestPrice !== null &&
 							activeMapping.requestPrice !== undefined &&
 							parseFloat(activeMapping.requestPrice) > 0 &&
@@ -1827,29 +1558,6 @@ export function ProviderSection({
 							})()}
 					</div>
 				) : null}
-
-				{isImageGen && hasImageCostEstimate && (
-					<button
-						type="button"
-						className="w-full flex items-center justify-center gap-1.5 py-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
-						onClick={(e) => {
-							e.stopPropagation();
-							setShowTokenPricing((v) => !v);
-						}}
-					>
-						{showTokenPricing ? (
-							<>
-								<ChevronUp className="h-3 w-3" />
-								Hide token pricing
-							</>
-						) : (
-							<>
-								<ChevronDown className="h-3 w-3" />
-								Expand details
-							</>
-						)}
-					</button>
-				)}
 
 				{/* Mapping metadata, collapsed by default */}
 				{hasMappingDetails && (

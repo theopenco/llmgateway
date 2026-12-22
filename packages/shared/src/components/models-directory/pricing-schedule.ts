@@ -121,14 +121,6 @@ function maxOf(values: number[]): number | null {
 	return values.length > 0 ? Math.max(...values) : null;
 }
 
-/** True when any tier of the record is priced above zero before discounts. */
-export function hasPaidTier(record: PriceRecord | null | undefined): boolean {
-	return (
-		!!record &&
-		Object.values(record).some((v) => (parseStrictPrice(v) ?? 0) > 0)
-	);
-}
-
 export function getMinPerImagePrice(mapping: PerUnitPricing): number | null {
 	return mapping.perImagePrice
 		? minOf(discountedPriceValues(mapping.perImagePrice, mapping.discount))

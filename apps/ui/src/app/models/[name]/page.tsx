@@ -2,6 +2,7 @@ import {
 	Activity,
 	AlertTriangle,
 	ArrowLeft,
+	ArrowUpRight,
 	Zap,
 	Eye,
 	FileJson2,
@@ -29,6 +30,7 @@ import { Navbar } from "@/components/landing/navbar";
 import { adaptModel } from "@/components/models/adapt-model";
 import { CopyModelName } from "@/components/models/copy-model-name";
 import { GlobalDiscountBanner } from "@/components/models/global-discount-banner";
+import { MediaPricingSection } from "@/components/models/media-pricing-section";
 import { ModelBenchmarks } from "@/components/models/model-benchmarks";
 import {
 	ModelCtaButton,
@@ -58,6 +60,14 @@ import {
 	perMillion,
 } from "@/lib/discount";
 import { fetchModelDiscounts, fetchProviders } from "@/lib/fetch-models";
+import {
+	buildMediaFacts,
+	buildMediaPricing,
+	buildMediaPricingNotes,
+	describeMediaPricing,
+	getMediaOffer,
+	STANDARD_TIER,
+} from "@/lib/media-pricing";
 import { blendedPrice } from "@/lib/model-comparisons";
 import { buildFaqSchema, buildModelFaqs } from "@/lib/model-faq";
 import { getCheapestOgMapping } from "@/lib/model-og";
@@ -79,13 +89,18 @@ import {
 import {
 	BATCH_DOCS_URL,
 	batchSupportDescription,
-	formatPerUnitPrice,
-	getMinPerSecondPrice,
 	isMappingDeactivated,
+	MEDIA_SPEC_ICONS,
 } from "@llmgateway/shared/components";
+import {
+	getMediaPricing,
+	getMediaSpecs,
+	takesDiscounts,
+} from "@llmgateway/shared/media-pricing";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { ModelSection } from "@/components/models/model-section-tabs";
+import type { ModelFact } from "@/lib/media-pricing";
 import type { Metadata } from "next";
 
 interface PageProps {
@@ -114,7 +129,8 @@ export default async function ModelPage({ params }: PageProps) {
 		notFound();
 	}
 
-	const [allDiscounts, ratingsData, apiProviders] = await pageDataPromise;
+	const [publicDiscounts, ratingsData, apiProviders] = await pageDataPromise;
+	const allDiscounts = takesDiscounts(modelDef.output) ? publicDiscounts : [];
 
 	const getStabilityBadgeProps = (stability?: StabilityLevel) => {
 		switch (stability) {
@@ -231,16 +247,35 @@ export default async function ModelPage({ params }: PageProps) {
 		],
 	};
 
-	const providerPrices = visibleProviders
-		.filter((p) => (isOcrModel ? p.ocrPagePrice : p.inputPrice))
-		.map((p) =>
-			applyDiscount(
-				isOcrModel ? Number(p.ocrPagePrice) : perMillion(p.inputPrice)!,
-				p.discount,
-			),
-		);
-	const lowestInputPrice = Math.min(...providerPrices);
-	const highestInputPrice = Math.max(...providerPrices);
+	// Image and video models: every priced combination, read the way billing
+	// does. Their token prices are zero or only part of the bill.
+	const mediaMappings = visibleProviders.flatMap((p) => {
+		const mapping = { ...p, modelId: canonicalName };
+		const pricing = getMediaPricing(mapping, modelDef.output);
+		return pricing ? [{ mapping, pricing }] : [];
+	});
+	const mediaPricing = buildMediaPricing(
+		modelDef,
+		adaptedModel.providerDetails.filter((_, index) =>
+			visibleProviders.includes(modelProviders[index]),
+		),
+	);
+
+	const offer = mediaPricing
+		? getMediaOffer(mediaPricing)
+		: {
+				prices: visibleProviders
+					.filter((p) => (isOcrModel ? p.ocrPagePrice : p.inputPrice))
+					.map((p) =>
+						applyDiscount(
+							isOcrModel ? Number(p.ocrPagePrice) : perMillion(p.inputPrice)!,
+							p.discount,
+						),
+					),
+				unit: isOcrModel ? "per page" : null,
+			};
+	const lowestPrice = Math.min(...offer.prices);
+	const highestPrice = Math.max(...offer.prices);
 
 	const primaryProviderId =
 		getCheapestOgMapping(modelDef, allDiscounts)?.providerId ?? "default";
@@ -259,16 +294,16 @@ export default async function ModelPage({ params }: PageProps) {
 		offers: {
 			"@type": "AggregateOffer",
 			priceCurrency: "USD",
-			lowPrice: isFinite(lowestInputPrice) ? lowestInputPrice : 0,
-			highPrice: isFinite(highestInputPrice) ? highestInputPrice : 0,
+			lowPrice: isFinite(lowestPrice) ? lowestPrice : 0,
+			highPrice: isFinite(highestPrice) ? highestPrice : 0,
 			offerCount: visibleProviders.length,
-			...(isOcrModel && isFinite(lowestInputPrice)
+			...(offer.unit && isFinite(lowestPrice)
 				? {
 						priceSpecification: {
 							"@type": "UnitPriceSpecification",
-							price: lowestInputPrice,
+							price: lowestPrice,
 							priceCurrency: "USD",
-							unitText: "per page",
+							unitText: offer.unit,
 						},
 					}
 				: {}),
@@ -333,7 +368,8 @@ export default async function ModelPage({ params }: PageProps) {
 				color: "text-blue-500",
 			});
 		}
-		if (hasVision) {
+		// Media models list their image inputs one by one below.
+		if (hasVision && mediaMappings.length === 0) {
 			items.push({
 				key: "vision",
 				icon: Eye,
@@ -453,6 +489,23 @@ export default async function ModelPage({ params }: PageProps) {
 				color: "text-sky-500",
 			});
 		}
+		// Already on a header tile.
+		const tiledSpecs = new Set<string>([
+			"length",
+			"audio",
+			...(hasImageGen ? ["reference_images"] : []),
+		]);
+		const mediaSpecs = new Map(
+			mediaMappings
+				.flatMap(({ mapping, pricing }) =>
+					getMediaSpecs(mapping, pricing, modelDef.imageInputRequired),
+				)
+				.filter(({ id }) => !tiledSpecs.has(id))
+				.map(({ id, label }) => [id, label]),
+		);
+		mediaSpecs.forEach((label, id) => {
+			items.push({ key: id, icon: MEDIA_SPEC_ICONS[id], label, color: "" });
+		});
 		const batchEndpoints = Array.from(
 			new Set(visibleProviders.flatMap((p) => getBatchEndpoints(p, modelDef))),
 		);
@@ -474,9 +527,7 @@ export default async function ModelPage({ params }: PageProps) {
 	const isTiered = visibleProviders.some(
 		(p) => (p.pricingTiers?.length ?? 0) > 1,
 	);
-	const cheapestTokenPrice = (
-		field: "inputPrice" | "outputPrice" | "imageOutputPrice",
-	) => {
+	const cheapestTokenPrice = (field: "inputPrice" | "outputPrice") => {
 		const prices = visibleProviders
 			.filter((p) => p[field] !== undefined)
 			.map((p) => ({
@@ -493,25 +544,31 @@ export default async function ModelPage({ params }: PageProps) {
 			hint: [
 				"per 1M tokens",
 				cheapest.discount > 0 && `${(cheapest.discount * 100).toFixed(0)}% off`,
-				field !== "imageOutputPrice" && isTiered && "tiered",
+				isTiered && "tiered",
 			]
 				.filter(Boolean)
 				.join(" · "),
 		};
 	};
-	const imageOutput = cheapestTokenPrice("imageOutputPrice");
-	const facts: Array<{ label: string; value: string; hint?: string }> = [];
-	if (!hideTokenInfo) {
-		const maxContext = Math.max(
-			...visibleProviders.map((p) => p.contextSize ?? 0),
-		);
-		if (maxContext > 0) {
-			facts.push({
-				label: "Context",
-				value: formatNumber(maxContext),
-				hint: "tokens",
-			});
-		}
+	const facts: ModelFact[] =
+		mediaMappings.length > 0
+			? buildMediaFacts(mediaMappings, modelDef.maxVideoDurationSeconds)
+			: [];
+	// A flat-priced media mapping only declares a nominal prompt limit.
+	const showsContext =
+		mediaMappings.length === 0 ||
+		mediaMappings.some(({ pricing }) => pricing.tokenRates.length > 0);
+	const maxContext = Math.max(
+		...visibleProviders.map((p) => p.contextSize ?? 0),
+	);
+	if (!hideTokenInfo && showsContext && maxContext > 0) {
+		facts.push({
+			label: "Context",
+			value: formatNumber(maxContext),
+			hint: "tokens",
+		});
+	}
+	if (!hideTokenInfo && mediaMappings.length === 0) {
 		const maxOutput = Math.max(
 			...visibleProviders.map((p) => p.maxOutput ?? 0),
 		);
@@ -531,35 +588,9 @@ export default async function ModelPage({ params }: PageProps) {
 		const output = visibleProviders.some((p) => p.outputPrice)
 			? cheapestTokenPrice("outputPrice")
 			: null;
-		if (output && (output.value !== "$0.00" || !imageOutput)) {
+		if (output) {
 			facts.push({ label: "Output from", ...output });
 		}
-	}
-	if (imageOutput) {
-		facts.push({ label: "Image output from", ...imageOutput });
-	}
-	const perSecondPrices = visibleProviders
-		.map((p) => getMinPerSecondPrice(p))
-		.filter((v): v is number => v !== null);
-	if (perSecondPrices.length > 0) {
-		facts.push({
-			label: "Video from",
-			value: formatPerUnitPrice(Math.min(...perSecondPrices)),
-			hint: "per second",
-		});
-	}
-	const perImagePrices = visibleProviders.flatMap((p) =>
-		Object.values(p.perImagePrice ?? {})
-			.map((v) => (typeof v === "number" ? v : parseFloat(String(v))))
-			.filter((raw) => Number.isFinite(raw))
-			.map((raw) => applyDiscount(raw, p.discount)),
-	);
-	if (perImagePrices.length > 0) {
-		facts.push({
-			label: "Image from",
-			value: `$${parseFloat(Math.min(...perImagePrices).toFixed(4))}`,
-			hint: "per image",
-		});
 	}
 	if (isSearchModel) {
 		facts.push({
@@ -602,7 +633,7 @@ export default async function ModelPage({ params }: PageProps) {
 		});
 	}
 	const pricingRows: ModelPricingRow[] =
-		hideTokenInfo || imageOutput
+		hideTokenInfo || mediaPricing
 			? []
 			: visibleProviders
 					.flatMap((p) => {
@@ -629,6 +660,39 @@ export default async function ModelPage({ params }: PageProps) {
 					.sort((a, b) => blendedPrice(a) - blendedPrice(b));
 	const stabilityBadge = getStabilityBadgeProps(modelDef.stability);
 	const pageSections: ModelSection[] = [
+		...(mediaPricing
+			? [
+					{
+						id: "pricing",
+						label: "Pricing",
+						content: (
+							<section>
+								<MediaPricingSection
+									modelName={modelDef.name ?? modelDef.id}
+									summary={describeMediaPricing(
+										modelDef.name ?? modelDef.id,
+										mediaPricing.providers[0].pricing[STANDARD_TIER],
+									)}
+									data={mediaPricing}
+									notes={buildMediaPricingNotes(
+										mediaPricing,
+										mediaMappings.map(({ mapping }) => mapping),
+									)}
+								>
+									<a
+										href={`https://docs.llmgateway.io/features/${modelDef.output?.includes("video") ? "video" : "image"}-generation`}
+										className="inline-flex items-center gap-1 text-sm font-medium underline-offset-4 hover:underline"
+									>
+										{modelDef.output?.includes("video") ? "Video" : "Image"}{" "}
+										generation docs
+										<ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+									</a>
+								</MediaPricingSection>
+							</section>
+						),
+					},
+				]
+			: []),
 		{
 			id: "providers",
 			label: `Providers (${uniqueProviderCount})`,
@@ -810,7 +874,9 @@ export default async function ModelPage({ params }: PageProps) {
 									<dt className="text-xs text-muted-foreground">
 										{fact.label}
 									</dt>
-									<dd className="mt-1 text-lg font-semibold tabular-nums leading-tight">
+									<dd
+										className={`mt-1 font-semibold tabular-nums leading-tight ${mediaPricing ? "sm:text-lg" : "text-lg"}`}
+									>
 										{fact.value}
 									</dd>
 									{fact.hint && (
@@ -894,8 +960,13 @@ export async function generateMetadata({
 	}
 
 	const title = `${model.name ?? model.id} API Pricing, Providers & Benchmarks`;
-	const pitch = `Use ${model.name ?? model.id} via one OpenAI-compatible API with live per-token pricing across providers.`;
-	const shortPitch = "Live per-token pricing across providers via one API.";
+	const unit = model.output?.includes("video")
+		? "per-second"
+		: model.output?.includes("image")
+			? "per-image"
+			: "per-token";
+	const pitch = `Use ${model.name ?? model.id} via one OpenAI-compatible API with live ${unit} pricing across providers.`;
+	const shortPitch = `Live ${unit} pricing across providers via one API.`;
 	const description = !model.description
 		? pitch
 		: ([pitch, shortPitch]

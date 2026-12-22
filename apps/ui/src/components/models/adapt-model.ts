@@ -1,5 +1,6 @@
 import { getBatchEndpoints } from "@llmgateway/models";
 import { isPremiumModel, discountLookupFromMappings } from "@llmgateway/shared";
+import { pickMediaMappingFields } from "@llmgateway/shared/media-pricing";
 
 import type {
 	ApiModel,
@@ -100,6 +101,7 @@ export function adaptProviderMapping(
 			supportsVideoWithoutAudio: p.supportsVideoWithoutAudio ?? null,
 			perSecondPrice: toStrRecord(p.perSecondPrice),
 			perImagePrice: toStrRecord(p.perImagePrice),
+			...pickMediaMappingFields(p),
 			pricingTiers: p.pricingTiers
 				? p.pricingTiers.map((t) => ({
 						name: t.name,
@@ -190,6 +192,7 @@ export function adaptModel(
 		description: modelDef.description ?? null,
 		stability: modelDef.stability ?? null,
 		output: modelDef.output ?? null,
+		imageInputRequired: modelDef.imageInputRequired ?? null,
 		free: modelDef.free ?? false,
 		status: "active" as const,
 		mappings: [],

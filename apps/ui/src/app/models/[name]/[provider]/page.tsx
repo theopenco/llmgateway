@@ -49,6 +49,7 @@ import {
 	findEffectiveProviderDiscount,
 } from "@/lib/discount";
 import { fetchProviders } from "@/lib/fetch-models";
+import { buildMediaPricing, getMediaOffer } from "@/lib/media-pricing";
 import { isLoungeChatModel } from "@/lib/model-utils";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
 import { decodeRouteParam } from "@/lib/route-params";
@@ -65,6 +66,7 @@ import {
 	getDefaultProviderMapping,
 	isMappingDeactivated,
 } from "@llmgateway/shared/components";
+import { takesDiscounts } from "@llmgateway/shared/media-pricing";
 
 import type { Metadata } from "next";
 
@@ -126,7 +128,9 @@ export default async function ModelProviderPage({ params }: PageProps) {
 
 	const providerInfo = await providerInfoPromise;
 	const [discountData, ratingsData] = await modelDataPromise;
-	const discounts = discountData?.discounts ?? [];
+	const discounts = takesDiscounts(modelDef.output)
+		? (discountData?.discounts ?? [])
+		: [];
 	// A provider whose mappings are all deactivated still renders this page, but
 	// nothing can be routed to it — so it must not advertise a discounted price.
 	const hasRoutableMapping = providerMappings.some(
@@ -207,20 +211,47 @@ export default async function ModelProviderPage({ params }: PageProps) {
 		],
 	};
 
-	// OCR bills per page; its zero token prices must not advertise a free offer.
+	const adaptedModel = adaptModel(
+		modelDef,
+		providerMappings.map((p) => ({
+			...p,
+			providerInfo,
+			// Regions deactivate independently, and the cards can reveal a
+			// deactivated one — it must not show a discounted price.
+			discount: isMappingDeactivated(p)
+				? undefined
+				: bannerDiscount?.discountPercent,
+		})),
+	);
+	const mediaPricing = buildMediaPricing(
+		modelDef,
+		adaptedModel.providerDetails,
+	);
+
+	// OCR bills per page and media per image or second; their zero token prices
+	// must not advertise a free offer.
 	const ocrPagePrice = new Decimal(providerMapping.ocrPagePrice ?? 0);
 	const isPerPage = ocrPagePrice.greaterThan(0);
 	const listPrice = isPerPage
 		? ocrPagePrice
 		: new Decimal(providerMapping.inputPrice || 0).times(1_000_000);
-	const offerPrice = Number(
-		listPrice
-			.times(
-				new Decimal(1).minus(discountFraction(bannerDiscount?.discountPercent)),
-			)
-			.toFixed(6),
-	);
-	const offerUnit = isPerPage ? "per page" : "per 1M input tokens";
+	const offer = mediaPricing
+		? getMediaOffer(mediaPricing)
+		: {
+				prices: [
+					Number(
+						listPrice
+							.times(
+								new Decimal(1).minus(
+									discountFraction(bannerDiscount?.discountPercent),
+								),
+							)
+							.toFixed(6),
+					),
+				],
+				unit: isPerPage ? "per page" : "per 1M input tokens",
+			};
+	const lowestPrice = Math.min(...offer.prices);
 
 	const productSchema = {
 		"@context": "https://schema.org",
@@ -241,14 +272,14 @@ export default async function ModelProviderPage({ params }: PageProps) {
 		offers: {
 			"@type": "AggregateOffer",
 			priceCurrency: "USD",
-			lowPrice: offerPrice,
-			highPrice: offerPrice,
+			lowPrice: lowestPrice,
+			highPrice: Math.max(...offer.prices),
 			offerCount: 1,
 			priceSpecification: {
 				"@type": "UnitPriceSpecification",
-				price: offerPrice,
+				price: lowestPrice,
 				priceCurrency: "USD",
-				unitText: offerUnit,
+				unitText: offer.unit,
 			},
 			availability: "https://schema.org/InStock",
 			url: `https://llmgateway.io/models/${encodeURIComponent(decodedName)}/${encodeURIComponent(decodedProvider)}`,
@@ -572,18 +603,7 @@ export default async function ModelProviderPage({ params }: PageProps) {
 
 						<DetailProviderCards
 							performanceModelId={canonicalName}
-							model={adaptModel(
-								modelDef,
-								providerMappings.map((p) => ({
-									...p,
-									providerInfo,
-									// Regions deactivate independently, and the cards can reveal a
-									// deactivated one — it must not show a discounted price.
-									discount: isMappingDeactivated(p)
-										? undefined
-										: bannerDiscount?.discountPercent,
-								})),
-							)}
+							model={adaptedModel}
 						/>
 						<WhereItRuns
 							modelId={canonicalName}

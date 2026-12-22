@@ -47,6 +47,10 @@ import {
 	type ModelSearchEntry,
 	type ModelSearchProvider,
 } from "@llmgateway/shared";
+import {
+	pickMediaMappingFields,
+	takesDiscounts,
+} from "@llmgateway/shared/media-pricing";
 
 import type { ServerTypes } from "@/vars.js";
 
@@ -192,6 +196,26 @@ const modelProviderMappingSchema = z.object({
 	supportsVideoWithoutAudio: z.boolean().nullable(),
 	perSecondPrice: z.record(z.string(), z.string()).nullable(),
 	perImagePrice: z.record(z.string(), z.string()).nullable(),
+	// Image and video mappings only; absent where the mapping declares none.
+	videoOutputPrice: z
+		.union([z.string(), z.record(z.string(), z.string())])
+		.optional(),
+	imageOutputTokenEstimates: z.record(z.string(), z.number()).optional(),
+	perImagePriceByPixels: z
+		.array(z.object({ upToPixels: z.number(), price: z.string() }))
+		.optional(),
+	perInputImagePrice: z.string().optional(),
+	freeInputImages: z.number().optional(),
+	maxInputImages: z.number().optional(),
+	maxImagesPerRequest: z.number().optional(),
+	supportedImageResolutions: z.array(z.string()).optional(),
+	supportsTransparentBackground: z.boolean().optional(),
+	svgOutput: z.boolean().optional(),
+	supportsVideoStartFrame: z.boolean().optional(),
+	supportsVideoEndFrame: z.boolean().optional(),
+	supportsVideoDraft: z.boolean().optional(),
+	supportsVideoAutoDuration: z.boolean().optional(),
+	videoDurationFollowsAudio: z.boolean().optional(),
 	pricingTiers: z.array(pricingTierSchema).nullable(),
 	peakPricing: peakPricingSchema.nullable(),
 	serviceTiers: z.array(z.string()).nullable(),
@@ -303,7 +327,8 @@ internalModels.openapi(getModelsRoute, async (c) => {
 						(provider) => provider.providerId === mapping.providerId,
 					) ?? null;
 			const publicDiscount =
-				mapping.deactivatedAt && mapping.deactivatedAt <= now
+				!takesDiscounts(model.output) ||
+				(mapping.deactivatedAt && mapping.deactivatedAt <= now)
 					? null
 					: getPublicDiscount(mapping.providerId, model.id);
 			return {
@@ -404,6 +429,7 @@ internalModels.openapi(getModelsRoute, async (c) => {
 							),
 						)
 					: null,
+				...pickMediaMappingFields(sharedMapping),
 				// Airside-owned rows bill one flat filed price pair; the gateway drops
 				// inherited tiers and peak windows, so the directory must too.
 				pricingTiers: (() => {
