@@ -15,6 +15,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { randomToken } from "@llmgateway/shared/random";
 
 import { app } from "./app.js";
+import { waitForPendingWork } from "./lib/pending-work.js";
 import {
 	resetMockCheckpoints,
 	startMockServer,
@@ -250,6 +251,8 @@ describe("client cancellation logging", () => {
 		controller.abort();
 		await reader.read().catch(() => {});
 		await expectCanceledLog(requestId);
+		// Storage runs in the outer stream callback, after the inner log row.
+		expect(await waitForPendingWork(5000)).toBe(0);
 
 		const stored = await fetch(`${gatewayUrl}/v1/responses/${responseId}`, {
 			headers: { Authorization: "Bearer real-token" },
