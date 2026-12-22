@@ -105,6 +105,7 @@ import { cachedInputPriceWarning } from "@llmgateway/shared/prompt-cache";
 import { assertProviderBaseUrlAllowed } from "./keys-provider.js";
 
 import type { ServerTypes } from "@/vars.js";
+import type { ModelDefinition } from "@llmgateway/models";
 
 /**
  * Admin review queue for Airside price filings. Approving an `initial` filing
@@ -1415,6 +1416,8 @@ const adminListingSchema = z.object({
 	// Below the model's full-window tier, so requests without a provider prefix
 	// skip it.
 	autoRouteExcluded: z.boolean(),
+	// Images one chat request may carry before routing skips the listing.
+	maxChatInputImages: z.number().nullable(),
 	mappingIds: z.array(z.string()),
 	company: z.object({ id: z.string(), name: z.string() }),
 	delistedAt: z.string().nullable(),
@@ -1506,6 +1509,7 @@ async function adminListings(filter: {
 					(mapping) =>
 						mapping.contextSize !== null && mapping.contextSize < minSize,
 				),
+			maxChatInputImages: row.catalogueMetadata?.maxChatInputImages ?? null,
 			mappingIds: own.map((mapping) => mapping.id),
 			company: {
 				id: row.providerCompanyId,
@@ -1551,6 +1555,79 @@ adminAirside.openapi(listListings, async (c) => {
 			relistRequested: relistRequested === "true",
 		}),
 	});
+});
+
+const updateListingLimits = createRoute({
+	method: "patch",
+	path: "/airside/listings/{id}",
+	request: {
+		params: z.object({ id: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						maxChatInputImages: z
+							.number()
+							.int()
+							.positive()
+							.max(10_000)
+							.nullable(),
+					}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({ listing: adminListingSchema }),
+				},
+			},
+			description:
+				"The updated listing. The image limit applies to every live row of the listing at once; null removes it.",
+		},
+	},
+});
+
+adminAirside.openapi(updateListingLimits, async (c) => {
+	const { id } = c.req.valid("param");
+	const { maxChatInputImages } = c.req.valid("json");
+	// cdb: the gateway caches listing resolution off these tables.
+	await cdb.transaction(async (tx) => {
+		const [locked] = await tx
+			.select()
+			.from(tables.providerDraftModel)
+			.where(eq(tables.providerDraftModel.id, id))
+			.for("update")
+			.$withCache(false);
+		if (!locked) {
+			throw new HTTPException(404, { message: "Listing not found" });
+		}
+		// The worker sync restores the catalogue's limit, so an edit would not
+		// last.
+		const catalogueMapping = (catalogueModels as readonly ModelDefinition[])
+			.find((model) => model.id === locked.modelName)
+			?.providers.find((mapping) => mapping.providerId === locked.providerId);
+		if (catalogueMapping?.maxChatInputImages !== undefined) {
+			throw new HTTPException(409, {
+				message: `The model catalogue sets this limit to ${catalogueMapping.maxChatInputImages}. Change it there.`,
+			});
+		}
+		const [updated] = await tx
+			.update(tables.providerDraftModel)
+			.set({
+				catalogueMetadata: {
+					...locked.catalogueMetadata,
+					maxChatInputImages: maxChatInputImages ?? undefined,
+				},
+			})
+			.where(eq(tables.providerDraftModel.id, id))
+			.returning();
+		await syncAirsideModelMetadata(updated, tx);
+	});
+	const [listing] = await adminListings({ listingId: id });
+	return c.json({ listing });
 });
 
 const delistListing = createRoute({

@@ -232,6 +232,7 @@ export async function syncAirsideModelMetadata(
 				tools: model.tools,
 				supportedToolChoices: model.supportedToolChoices,
 				requiresBase64Images: model.requiresBase64Images,
+				maxChatInputImages: model.catalogueMetadata?.maxChatInputImages ?? null,
 				jsonOutput: model.jsonOutput,
 				jsonOutputSchema: model.jsonOutputSchema,
 				reasoning: model.reasoning,

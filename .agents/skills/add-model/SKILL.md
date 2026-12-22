@@ -124,6 +124,8 @@ Probe the deployment. The same model differs between providers, and an
 - `vision` / `audio` / `document` — routing skips mappings lacking them. A
   deployment that 400s on images gets `vision: false`, never an error-text
   classification rule. `audio.e2e.ts` covers audio input.
+- `maxChatInputImages` — set it when the upstream caps images per chat request
+  (counted across every message), so routing skips the mapping above the cap.
 - `supportedToolChoices` — probe `auto`, `none`, `required`, named function.
   Unlisted modes are downgraded to `auto`. Some deployments accept `required`
   only with thinking off.

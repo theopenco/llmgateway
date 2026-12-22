@@ -95,6 +95,19 @@ requested effort: they serve it only when no declared mapping remains. See the
 live [models page](https://llmgateway.io/models) for each deployment's supported
 efforts.
 
+## Image-count compatibility
+
+Some deployments cap how many images one chat request may carry, counted across
+every message. Provider selection skips a deployment whose declared cap the
+request exceeds, including for `auto`, session reuse, and fallback, so a session
+that crosses the cap mid-conversation moves to a provider that accepts it. The
+session moves once and stays there, and the turn that moves it pays the full input
+price because the new provider's prompt cache starts cold. When the gateway picks the provider, the log lists each skipped one under filtered
+providers with the reason `more images than the provider accepts per request`;
+providers skipped after a rate limit are not listed. A request that names a capped
+provider, or a model without another deployment, fails with a `400` that states
+the cap before reaching the provider.
+
 ## Global Provider Rate Limits
 
 Administrators can set global or organization-specific caps on requests per

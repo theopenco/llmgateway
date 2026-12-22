@@ -134,9 +134,13 @@ export async function syncProvidersAndModels() {
 					continue;
 				}
 				const catalogueMetadata = catalogueMetadataFromMapping(mapping);
+				// Admins can set an image limit on the listing; it stays unless the
+				// catalogue declares one.
 				await cdb
 					.update(providerDraftModel)
-					.set({ catalogueMetadata })
+					.set({
+						catalogueMetadata: sql`jsonb_strip_nulls(jsonb_build_object('maxChatInputImages', ${providerDraftModel.catalogueMetadata} -> 'maxChatInputImages')) || ${JSON.stringify(catalogueMetadata)}::jsonb`,
+					})
 					.where(
 						and(
 							eq(providerDraftModel.providerId, mapping.providerId),
@@ -145,7 +149,10 @@ export async function syncProvidersAndModels() {
 					);
 				await cdb
 					.update(modelProviderMapping)
-					.set(catalogueMetadataColumns(catalogueMetadata))
+					.set({
+						...catalogueMetadataColumns(catalogueMetadata),
+						maxChatInputImages: catalogueMetadata.maxChatInputImages,
+					})
 					.where(
 						and(
 							eq(modelProviderMapping.modelId, modelDef.id),

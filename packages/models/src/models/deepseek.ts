@@ -1549,6 +1549,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
+				maxChatInputImages: 30,
 				inputPrice: "0.44e-6",
 				// DeepInfra lists a cache-read rate but never reports cache hits
 				// for this model (cached_tokens stays 0), so caching is undeclared.
@@ -1806,6 +1807,7 @@ export const deepseekModels = [
 				externalId: "deepseek-ai/DeepSeek-V4.1-Flash",
 				deprecatedAt: new Date("2027-01-21T16:00:00Z"),
 				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
+				maxChatInputImages: 30,
 				inputPrice: "0.2e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "0.6e-6",
@@ -2276,6 +2278,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+				maxChatInputImages: 30,
 				inputPrice: "0.2e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "0.6e-6",
@@ -2590,6 +2593,7 @@ export const deepseekModels = [
 			{
 				providerId: "cloudflare",
 				externalId: "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+				maxChatInputImages: 32,
 				inputPrice: "0.3e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "1.2e-6",
@@ -2618,6 +2622,7 @@ export const deepseekModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+				maxChatInputImages: 30,
 				inputPrice: "0.2e-6",
 				cachedInputPrice: "0.006e-6",
 				outputPrice: "0.6e-6",

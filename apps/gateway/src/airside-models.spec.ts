@@ -689,6 +689,51 @@ describe("airside-listed models", () => {
 		expect(captured[0].body.temperature).toBe(0.7);
 	});
 
+	test("holds a listing to the image limit in its DB row", async () => {
+		await setup("airside-image-limit-token", { modelName: "carrier-images" });
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ vision: true, maxChatInputImages: 8 })
+			.where(
+				and(
+					eq(tables.modelProviderMapping.modelId, "carrier-images"),
+					eq(tables.modelProviderMapping.providerId, "mistral"),
+				),
+			);
+		await clearCache();
+
+		const send = async (count: number) =>
+			await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer airside-image-limit-token",
+					"x-no-fallback": "true",
+				},
+				body: JSON.stringify({
+					model: "mistral/carrier-images",
+					messages: [
+						{
+							role: "user",
+							content: Array.from({ length: count }, () => ({
+								type: "image_url",
+								image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+							})),
+						},
+					],
+				}),
+			});
+
+		const over = await send(9);
+		expect(over.status).toBe(400);
+		expect(await over.text()).toContain("at most 8 images per request");
+		expect(captured).toHaveLength(0);
+
+		const atLimit = await send(8);
+		expect(atLimit.status).toBe(200);
+		expect(captured).toHaveLength(1);
+	});
+
 	test("routes a region-pinned listing and bills its regional fare", async () => {
 		await setup("airside-region-token");
 		await db.insert(tables.modelProviderMapping).values({

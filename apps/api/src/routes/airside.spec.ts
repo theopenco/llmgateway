@@ -3597,6 +3597,11 @@ describe("airside provider portal", () => {
 			json(cookie, { inputPrice: "4e-6", outputPrice: "9e-6" }),
 		);
 		const updateFiling = (await update.json()).filing;
+		// The rebuilt row must take the image limit from the listing.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ catalogueMetadata: { maxChatInputImages: 8 } })
+			.where(eq(tables.providerDraftModel.id, model.id));
 		await db
 			.delete(tables.modelProviderMapping)
 			.where(eq(tables.modelProviderMapping.id, mapping!.id));
@@ -3608,6 +3613,7 @@ describe("airside provider portal", () => {
 			where: { modelId: { eq: "mistral-large-3" } },
 		});
 		expect(Number(repriced!.inputPrice)).toBeCloseTo(4e-6);
+		expect(repriced!.maxChatInputImages).toBe(8);
 		const afterPriceUpdate = await app.request("/internal/models");
 		const updatedPrice = (await afterPriceUpdate.json()).models.find(
 			(entry: { id: string }) => entry.id === "mistral-large-3",
@@ -3792,6 +3798,101 @@ describe("airside provider portal", () => {
 			json(cookie, { tools: false }, "PATCH"),
 		);
 		expect(fenced.status).toBe(409);
+	});
+
+	it("keeps an admin's image limit on every live row across price changes and relists", async () => {
+		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const pricing = {
+			inputPrice: "2e-6",
+			outputPrice: "6e-6",
+			regionPrices: [{ region: "au", inputPrice: "3e-6", outputPrice: "8e-6" }],
+		};
+		const created = await createModel(cookie, company.id, { pricing });
+		const { model } = await created.json();
+		const approve = async (filingId: string) => {
+			const res = await app.request(
+				`/admin/airside/filings/${filingId}/approve`,
+				json(cookie),
+			);
+			expect(res.status).toBe(200);
+		};
+		await approve(model.pendingFiling.id);
+		await db
+			.update(tables.providerDraftModel)
+			.set({ catalogueMetadata: { maxTemperature: 1 } })
+			.where(eq(tables.providerDraftModel.id, model.id));
+
+		const setLimit = async (maxChatInputImages: unknown) =>
+			await app.request(
+				`/admin/airside/listings/${model.id}`,
+				json(cookie, { maxChatInputImages }, "PATCH"),
+			);
+		const liveLimits = async () => {
+			const rows = await db.query.modelProviderMapping.findMany({
+				where: { modelId: { eq: "mistral-large-3" } },
+			});
+			return Object.fromEntries(
+				rows.map((row) => [row.region ?? "default", row.maxChatInputImages]),
+			);
+		};
+
+		for (const invalid of [0, -1, 1.5, "8"]) {
+			expect((await setLimit(invalid)).status).toBe(400);
+		}
+		expect(await liveLimits()).toEqual({ default: null, au: null });
+
+		const saved = await setLimit(8);
+		expect(saved.status).toBe(200);
+		expect((await saved.json()).listing.maxChatInputImages).toBe(8);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+		const listing = await db.query.providerDraftModel.findFirst({
+			where: { id: { eq: model.id } },
+		});
+		expect(listing!.catalogueMetadata).toEqual({
+			maxTemperature: 1,
+			maxChatInputImages: 8,
+		});
+
+		const update = await app.request(
+			`/airside/models/${model.id}/price-filings`,
+			json(cookie, { ...pricing, inputPrice: "4e-6" }),
+		);
+		await approve((await update.json()).filing.id);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+
+		await app.request(
+			`/admin/airside/listings/${model.id}/delist`,
+			json(cookie),
+		);
+		expect(await liveLimits()).toEqual({});
+		await passPreflight(model.id);
+		const requested = await app.request(
+			`/airside/models/${model.id}/relist`,
+			json(cookie),
+		);
+		expect(requested.status).toBe(200);
+		const relisted = await app.request(
+			`/admin/airside/listings/${model.id}/relist/approve`,
+			json(cookie),
+		);
+		expect(relisted.status).toBe(200);
+		expect(await liveLimits()).toEqual({ default: 8, au: 8 });
+
+		expect((await setLimit(null)).status).toBe(200);
+		expect(await liveLimits()).toEqual({ default: null, au: null });
+
+		// deepinfra's limit for this model is declared in the catalogue.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ providerId: "deepinfra", modelName: "hy4-flash" })
+			.where(eq(tables.providerDraftModel.id, model.id));
+		const declared = await setLimit(100);
+		expect(declared.status).toBe(409);
+		expect(await declared.text()).toContain("sets this limit to 30");
 	});
 
 	it("materializes and replaces per-region fares", async () => {
