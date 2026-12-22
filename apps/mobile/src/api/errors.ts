@@ -14,6 +14,9 @@ export class ApiError extends Error {
 export const allowanceMessage =
 	"This workspace has no allowance left for this model.";
 
+const unavailableMessage =
+	"This model could not answer right now. Try again, or choose another model.";
+
 export function errorMessage(payload: unknown, fallback: string): string {
 	if (!payload || typeof payload !== "object") {
 		return fallback;
@@ -37,13 +40,37 @@ export function errorMessage(payload: unknown, fallback: string): string {
 	return fallback;
 }
 
+/**
+ * The gateway passes on what an AI company answered, often as raw JSON. Keeps
+ * its reason when the request itself was at fault, and stays plain otherwise.
+ */
+export function readableMessage(message: string) {
+	if (message.startsWith("No API key set in environment")) {
+		return unavailableMessage;
+	}
+	const [provider, status, detail] =
+		message.match(/^Error from provider [^:]+: (\d{3})[^{]*(\{[\s\S]*\})?/) ??
+		[];
+	if (!provider) {
+		return message;
+	}
+	if (detail && ["400", "413", "422"].includes(status)) {
+		try {
+			return errorMessage(JSON.parse(detail), unavailableMessage);
+		} catch {
+			/* The answer was cut short, so there is no reason to show. */
+		}
+	}
+	return unavailableMessage;
+}
+
 export function responseError(status: number, body: string) {
 	if (status === 402) {
 		return new ApiError(allowanceMessage, status);
 	}
 	let message = `Request failed (${status}). Please try again.`;
 	try {
-		message = errorMessage(JSON.parse(body), message);
+		message = readableMessage(errorMessage(JSON.parse(body), message));
 	} catch {
 		/* Non-JSON errors retain their HTTP status. */
 	}

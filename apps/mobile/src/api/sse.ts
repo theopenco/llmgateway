@@ -1,3 +1,4 @@
+import { readableMessage } from "@/api/errors";
 import { citationSources } from "@/api/sources";
 
 import type { Source } from "@/api/sources";
@@ -71,7 +72,7 @@ export function parseDelta(payload: string): CompletionDelta | null {
 	if (data.error) {
 		throw new Error(
 			record(data.error) && typeof data.error.message === "string"
-				? data.error.message
+				? readableMessage(data.error.message)
 				: "The model could not complete this response.",
 		);
 	}

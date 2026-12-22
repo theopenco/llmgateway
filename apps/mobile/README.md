@@ -114,12 +114,12 @@ Audio playback uses Audio API with FFmpeg for the studio's encoded formats.
 Its controls import Reanimated and Gesture Handler. The Audio API patch updates
 two C++ calls to Worklets 0.12's `runSync` API.
 
-## Redesign validation (1.1 build 9)
+## Redesign validation (1.1 build 10)
 
 Checked by hand on the iOS 26 simulator, iPhone 17 Pro, iPhone 16e and iPad Pro
 11-inch, in light and dark:
 
-- Jest: 71 suites, 420 tests. Production bundle and signed device archive.
+- Jest: 71 suites, 426 tests. Production bundle and signed device archive.
 - Account: sign-up, sign-in, consent, sign-out, and permanent deletion.
 - Chat: streaming, model search, photo attachments, editing, temporary chats,
   sharing, skills, and conversations inside a project with a memory.
