@@ -458,6 +458,28 @@ export const zaiModels = [
 				jsonOutput: true,
 				jsonOutputSchema: true,
 			},
+			{
+				providerId: "perplexity",
+				externalId: "perplexity/glm-5.3-flash",
+				usesPerplexityAgentApi: true,
+				inputPrice: "0.15e-6",
+				cachedInputPrice: "0.03e-6",
+				outputPrice: "0.5e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				// The Agent API reports reasoning tokens but returns no reasoning
+				// text.
+				reasoningOutput: "omit",
+				reasoningEfforts: ["low", "high", "max"],
+				vision: true,
+				tools: false,
+				// `json_object` comes back as an empty object.
+				jsonOutput: false,
+				jsonOutputSchema: true,
+			},
 		],
 	},
 	{
