@@ -64,6 +64,10 @@ key. An `http://` base URL also needs `ALLOW_INSECURE_PROVIDER_URLS=true`.
 
 e2e does not run in CI; run it locally with your own credentials.
 
+To check the real Codex, OpenCode and Claude Code CLIs against a gateway (all
+three wire formats, sessions, cancel, faults, token accounting), run the opt-in
+matrix in `packages/scripts/src/coding-agents/` (see its README); it bills real usage.
+
 ## Writing tests
 
 - `createGatewayApiTestHarness()` (`apps/gateway/src/test-utils/gateway-api-test-harness.ts`) deletes and re-seeds all data before every test; the shared org is `retentionLevel: "retain"`, `plan: "pro"`, `credits: "100.00"`. Mutate shared state freely without restoring it, and set any value a test depends on explicitly or rely on those defaults.
