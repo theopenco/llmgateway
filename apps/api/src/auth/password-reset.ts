@@ -104,6 +104,7 @@ async function createVerifiedSession(
 // Keyed by the call's own result, which its after hooks get as
 // `ctx.context.returned`: that holds for a direct `auth.api` call without a
 // request (PUT /user/password) and keeps nested calls apart.
+// An earlier after hook that replaces the result makes this miss silently.
 const credentialHashes = new WeakMap<object, string>();
 
 /** The password hash the endpoint call that returned this signed in with or set. */
