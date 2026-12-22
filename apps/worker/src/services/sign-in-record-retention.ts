@@ -6,8 +6,11 @@ import {
 	gte,
 	inArray,
 	lt,
+	notExists,
+	or,
 	SIGN_IN_RECORD_RETENTION_MONTHS,
 	signInRecordsEnabledSince,
+	sql,
 	tables,
 	upsertSignInRecords,
 } from "@llmgateway/db";
@@ -99,16 +102,34 @@ export async function copyNewSessionsToSignInRecords(
 
 /**
  * Deletes sign-in records last seen more than
- * {@link SIGN_IN_RECORD_RETENTION_MONTHS} months ago, except those of a
- * deactivated (blocked) account. Returns the number of rows deleted.
+ * {@link SIGN_IN_RECORD_RETENTION_MONTHS} months ago. Those of a deactivated
+ * account stay until its deactivation is that long ago too. The block that
+ * deactivated it holds the date; without one only the last use counts. Returns
+ * the number of rows deleted.
  */
 export async function cleanupExpiredSignInRecords(
 	now = new Date(),
 	isStopRequested: () => boolean = () => false,
 ): Promise<number> {
 	const r = tables.signInRecord;
+	const u = tables.user;
+	const b = tables.organizationBlock;
 	const cutoff = new Date(now);
 	cutoff.setUTCMonth(cutoff.getUTCMonth() - SIGN_IN_RECORD_RETENTION_MONTHS);
+	const activeOrDeactivatedBeforeCutoff = or(
+		eq(u.status, "active"),
+		notExists(
+			db
+				.select({ id: b.id })
+				.from(b)
+				.where(
+					and(
+						gte(b.createdAt, cutoff),
+						sql`${u.id} = any(${b.deactivatedUserIds})`,
+					),
+				),
+		),
+	);
 	let deleted = 0;
 	for (let batch = 0; batch < MAX_BATCHES_PER_RUN; batch++) {
 		if (isStopRequested()) {
@@ -117,8 +138,8 @@ export async function cleanupExpiredSignInRecords(
 		const expired = await db
 			.select({ id: r.id })
 			.from(r)
-			.innerJoin(tables.user, eq(tables.user.id, r.userId))
-			.where(and(lt(r.lastSeenAt, cutoff), eq(tables.user.status, "active")))
+			.innerJoin(u, eq(u.id, r.userId))
+			.where(and(lt(r.lastSeenAt, cutoff), activeOrDeactivatedBeforeCutoff))
 			.limit(PURGE_BATCH_SIZE);
 		if (expired.length === 0) {
 			break;
@@ -134,9 +155,9 @@ export async function cleanupExpiredSignInRecords(
 				inArray(
 					r.userId,
 					db
-						.select({ id: tables.user.id })
-						.from(tables.user)
-						.where(eq(tables.user.status, "active")),
+						.select({ id: u.id })
+						.from(u)
+						.where(activeOrDeactivatedBeforeCutoff),
 				),
 			),
 		);

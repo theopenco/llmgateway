@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import {
 	db,
+	eq,
 	inArray,
 	SIGN_IN_RECORDS_SETTING_ID,
 	tables,
@@ -14,6 +15,7 @@ import {
 } from "./sign-in-record-retention.js";
 
 const USERS = ["sir-active", "sir-blocked"];
+const ORG_ID = "sir-org";
 const HOUR_MS = 60 * 60 * 1000;
 
 async function insertUsers() {
@@ -92,23 +94,97 @@ describe("sign-in records", () => {
 		expect(await recorded()).toEqual(["192.0.2.12"]);
 	});
 
-	test("deletes records past retention except a blocked account's", async () => {
-		await insertUsers();
+	describe("cleanup", () => {
 		const now = new Date("2026-12-20T00:00:00Z");
 		const old = new Date("2024-11-01T00:00:00Z");
-		await db.insert(tables.signInRecord).values([
-			{ userId: "sir-active", ipAddress: "192.0.2.1", lastSeenAt: old },
-			{ userId: "sir-active", ipAddress: "192.0.2.2", lastSeenAt: now },
-			{ userId: "sir-blocked", ipAddress: "192.0.2.3", lastSeenAt: old },
-		]);
+		const recent = new Date("2025-01-10T00:00:00Z");
 
-		expect(await cleanupExpiredSignInRecords(now)).toBe(1);
-		const left = await db.query.signInRecord.findMany({
-			where: { userId: { in: USERS } },
+		async function blockedAt(createdAt: Date) {
+			await db.insert(tables.organizationBlock).values({
+				createdAt,
+				organizationId: ORG_ID,
+				category: "other",
+				internalComment: "Test",
+				source: "admin",
+				deactivatedUserIds: ["sir-blocked"],
+			});
+		}
+
+		async function left() {
+			const rows = await db.query.signInRecord.findMany({
+				where: { userId: { in: USERS } },
+			});
+			return rows.map((row) => row.ipAddress).sort();
+		}
+
+		beforeEach(async () => {
+			await insertUsers();
+			await db
+				.insert(tables.organization)
+				.values({ id: ORG_ID, name: ORG_ID, billingEmail: "sir@example.com" });
+			await db.insert(tables.signInRecord).values([
+				{ userId: "sir-active", ipAddress: "192.0.2.1", lastSeenAt: old },
+				{ userId: "sir-active", ipAddress: "192.0.2.2", lastSeenAt: recent },
+				{ userId: "sir-blocked", ipAddress: "192.0.2.3", lastSeenAt: old },
+				{ userId: "sir-blocked", ipAddress: "192.0.2.4", lastSeenAt: recent },
+			]);
 		});
-		expect(left.map((row) => row.ipAddress).sort()).toEqual([
-			"192.0.2.2",
-			"192.0.2.3",
-		]);
+
+		afterEach(async () => {
+			await db
+				.delete(tables.organization)
+				.where(eq(tables.organization.id, ORG_ID));
+		});
+
+		test("keeps a deactivated account's records for 24 months after the deactivation", async () => {
+			await blockedAt(new Date("2024-12-21T00:00:00Z"));
+			expect(await cleanupExpiredSignInRecords(now)).toBe(1);
+			expect(await left()).toEqual(["192.0.2.2", "192.0.2.3", "192.0.2.4"]);
+		});
+
+		test("then deletes them, except those last used within 24 months", async () => {
+			await blockedAt(new Date("2024-12-19T00:00:00Z"));
+			expect(await cleanupExpiredSignInRecords(now)).toBe(2);
+			expect(await left()).toEqual(["192.0.2.2", "192.0.2.4"]);
+		});
+
+		test("counts from the latest deactivation", async () => {
+			await blockedAt(new Date("2024-11-02T00:00:00Z"));
+			await blockedAt(new Date("2025-06-01T00:00:00Z"));
+			expect(await cleanupExpiredSignInRecords(now)).toBe(1);
+			expect(await left()).toContain("192.0.2.3");
+		});
+
+		test("counts from the last use without a known deactivation date", async () => {
+			expect(await cleanupExpiredSignInRecords(now)).toBe(2);
+			expect(await left()).toEqual(["192.0.2.2", "192.0.2.4"]);
+		});
+
+		test("brings nothing back when the account is reactivated", async () => {
+			await db.insert(tables.systemSetting).values({
+				id: SIGN_IN_RECORDS_SETTING_ID,
+				enabled: true,
+				value: new Date("2024-10-01T00:00:00Z").toISOString(),
+			});
+			await blockedAt(new Date("2024-12-19T00:00:00Z"));
+			await cleanupExpiredSignInRecords(now);
+			await db
+				.update(tables.user)
+				.set({ status: "active" })
+				.where(eq(tables.user.id, "sir-blocked"));
+			await copyNewSessionsToSignInRecords(undefined, now);
+			expect(await cleanupExpiredSignInRecords(now)).toBe(0);
+			expect(await left()).toEqual(["192.0.2.2", "192.0.2.4"]);
+		});
+
+		test("counts only the last use once a blocked account is active again", async () => {
+			await blockedAt(new Date("2025-06-01T00:00:00Z"));
+			await db
+				.update(tables.user)
+				.set({ status: "active" })
+				.where(eq(tables.user.id, "sir-blocked"));
+			expect(await cleanupExpiredSignInRecords(now)).toBe(2);
+			expect(await left()).toEqual(["192.0.2.2", "192.0.2.4"]);
+		});
 	});
 });

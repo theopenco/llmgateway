@@ -29,8 +29,8 @@ export async function signInRecordsEnabledSince(
 export const SIGN_IN_RECORD_USER_AGENT_MAX_LENGTH = 512;
 
 /**
- * Months a sign-in record is kept after it was last seen. Records of a
- * deactivated (blocked) account are kept while it stays deactivated.
+ * Months a sign-in record is kept after it was last seen or, for a deactivated
+ * (blocked) account, after the deactivation, whichever is later.
  */
 export const SIGN_IN_RECORD_RETENTION_MONTHS = 24;
 
