@@ -24,7 +24,9 @@ import {
 	hashSignInEmail,
 	isKnownSignInClient,
 	KNOWN_DEVICE_COOKIE,
+	knownIpMember,
 	knownIpsKey,
+	passwordFingerprint,
 	recordSignInFailure,
 } from "@/auth/sign-in-protection.js";
 import { app } from "@/index.js";
@@ -117,6 +119,11 @@ function deviceCookie(response: Response): string {
 		.find((value) => value.startsWith(`${KNOWN_DEVICE_COOKIE}=`));
 	expect(cookie).toBeDefined();
 	return cookie!.split(";")[0]!;
+}
+
+/** Whether a Redis EVAL is the device epoch update for this email. */
+function isDeviceEpochCall(args: unknown[], emailHash: string): boolean {
+	return String(args[2]) === `auth:sign-in:device-epoch:${emailHash}`;
 }
 
 /** The value of a `name=value` cookie pair. */
@@ -675,7 +682,11 @@ describe("per-account sign-in limit", () => {
 					.delete(tables.session)
 					.where(eq(tables.session.userId, userId));
 				await forgetSignInClients(redisClient, email);
-				await redisClient.zadd(knownIpsKey(emailHash), Date.now(), sharedIp);
+				await redisClient.zadd(
+					knownIpsKey(emailHash),
+					Date.now(),
+					knownIpMember(passwordFingerprint(newHash), sharedIp),
+				);
 				return await zscore(...args);
 			});
 		let signedIn: Response;
@@ -798,7 +809,7 @@ describe("per-account sign-in limit", () => {
 			});
 		});
 
-		test("the reset lands inside the change's hook, after its forget", async () => {
+		test("the reset lands inside the change's hook", async () => {
 			const email = await createUser("race-change-inside");
 			const userId = `sip-race-change-inside-${run}`;
 			const emailHash = hashSignInEmail(email);
@@ -807,22 +818,22 @@ describe("per-account sign-in limit", () => {
 			const signedIn = await signIn(email, password, intruderIp);
 			expect(signedIn.status).toBe(200);
 
-			const del = redisClient.del.bind(redisClient);
+			const evaluate = redisClient.eval.bind(redisClient);
 			let pending: Promise<Response> | undefined;
 			const spy = vi
-				.spyOn(redisClient, "del")
-				.mockImplementation(async (...args: Parameters<typeof del>) => {
-					const result = await del(...args);
-					if (!pending && args.flat().includes(knownIpsKey(emailHash))) {
-						// The owner's reset starts right after the hook's forget. It
-						// waits for the user lock if the hook holds it.
+				.spyOn(redisClient, "eval")
+				.mockImplementation(async (...args: Parameters<typeof evaluate>) => {
+					if (!pending && isDeviceEpochCall(args, emailHash)) {
+						// The owner's reset starts inside the hook's remember, after
+						// its address write. It waits for the user lock if the hook
+						// holds one.
 						pending = resetFrom(userId, ownerIp);
 						await Promise.race([
 							pending,
 							new Promise((resolve) => setTimeout(resolve, 1000)),
 						]);
 					}
-					return result;
+					return await evaluate(...args);
 				});
 			let changed: Response;
 			let reset: Response;
@@ -843,6 +854,150 @@ describe("per-account sign-in limit", () => {
 				ownerCookie: cookieFrom(reset)!,
 				intruderIp,
 				intruderCookie: cookieFrom(changed),
+			});
+		});
+
+		describe("a slow or stuck Redis holds no database lock", () => {
+			const later = (ms: number) =>
+				new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+			test("parallel sign-ins to one account do not wait on each other", async () => {
+				const email = await createUser("slow-redis-parallel");
+				const emailHash = hashSignInEmail(email);
+				const evaluate = redisClient.eval.bind(redisClient);
+				// Every remember of this email takes a second in Redis.
+				const spy = vi
+					.spyOn(redisClient, "eval")
+					.mockImplementation(async (...args: Parameters<typeof evaluate>) => {
+						if (isDeviceEpochCall(args, emailHash)) {
+							await later(1000);
+						}
+						return await evaluate(...args);
+					});
+				const start = Date.now();
+				let answers: Response[];
+				try {
+					answers = await Promise.all(
+						Array.from({ length: 4 }, () => signIn(email, password, freshIp())),
+					);
+				} finally {
+					spy.mockRestore();
+				}
+				expect(answers.map((answer) => answer.status)).toEqual([
+					200, 200, 200, 200,
+				]);
+				// One after another, behind a lock, they would take four seconds.
+				expect(Date.now() - start).toBeLessThan(2500);
+			});
+
+			test("a password change answers at once while another transaction holds the user row", async () => {
+				const email = await createUser("locked-change");
+				const userId = `sip-locked-change-${run}`;
+				const signedIn = await signIn(email, password, freshIp());
+				expect(signedIn.status).toBe(200);
+
+				let release = () => {};
+				let locked: Promise<void> | undefined;
+				const original = vi
+					.mocked(getSignInProtection)
+					.getMockImplementation()!;
+				// The hook's first step: another transaction takes the user row
+				// and keeps it for up to 3 s.
+				vi.mocked(getSignInProtection).mockImplementationOnce(async () => {
+					await new Promise<void>((held) => {
+						locked = db.transaction(async (tx) => {
+							await tx
+								.select({ id: tables.user.id })
+								.from(tables.user)
+								.where(eq(tables.user.id, userId))
+								.for("update");
+							held();
+							await Promise.race([
+								new Promise<void>((resolve) => {
+									release = resolve;
+								}),
+								later(3000),
+							]);
+						});
+					});
+					return await original();
+				});
+				const start = Date.now();
+				const changed = await changePassword(
+					sessionCookies(signedIn),
+					freshIp(),
+				);
+				const took = Date.now() - start;
+				release();
+				await locked;
+				expect(changed.status).toBe(200);
+				expect(took).toBeLessThan(2000);
+				// The browser that changed it is known under the new password.
+				expect(
+					await isKnownSignInClient({
+						redis: redisClient,
+						email,
+						emailHash: hashSignInEmail(email),
+						ip: freshIp(),
+						deviceCookie: cookieValue(deviceCookie(changed)),
+					}),
+				).toBe(true);
+			});
+
+			test("an old-password sign-in stuck in Redis does not hold up the owner's reset", async () => {
+				const email = await createUser("stuck-sign-in");
+				const userId = `sip-stuck-sign-in-${run}`;
+				const emailHash = hashSignInEmail(email);
+				const intruderIp = freshIp();
+				const ownerIp = freshIp();
+				const evaluate = redisClient.eval.bind(redisClient);
+				let hung = false;
+				let unstick = () => {};
+				let reached = () => {};
+				const inRemember = new Promise<void>((resolve) => {
+					reached = resolve;
+				});
+				// The intruder's remember hangs in Redis for up to 5 s.
+				const spy = vi
+					.spyOn(redisClient, "eval")
+					.mockImplementation(async (...args: Parameters<typeof evaluate>) => {
+						if (!hung && isDeviceEpochCall(args, emailHash)) {
+							hung = true;
+							reached();
+							await Promise.race([
+								new Promise<void>((resolve) => {
+									unstick = resolve;
+								}),
+								later(5000),
+							]);
+						}
+						return await evaluate(...args);
+					});
+				let intruder: Response;
+				let reset: Response;
+				let took: number;
+				try {
+					const signingIn = signIn(email, password, intruderIp);
+					await inRemember;
+					const start = Date.now();
+					reset = await resetFrom(userId, ownerIp);
+					took = Date.now() - start;
+					unstick();
+					intruder = await signingIn;
+				} finally {
+					spy.mockRestore();
+				}
+				expect(reset.status).toBe(200);
+				expect(took).toBeLessThan(1500);
+				// Its session went with the reset, and what it wrote is dead.
+				await expectOwnerKeepsAndIntruderLoses({
+					email,
+					userId,
+					ownerIp,
+					ownerCookie: cookieFrom(reset)!,
+					intruderIp,
+					intruderCookie: cookieFrom(intruder),
+				});
 			});
 		});
 	});

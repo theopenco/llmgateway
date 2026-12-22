@@ -14,6 +14,7 @@ import {
 import { deleteSessionCookie } from "better-auth/cookies";
 import { z } from "zod";
 
+import { credentialHashOf } from "@/auth/password-reset.js";
 import {
 	getSignInProtection,
 	type SignInProtectionSettings,
@@ -198,11 +199,10 @@ export async function consumeAccountAttempt(
 }
 
 /**
- * After a password change or reset: lifts the email's backoff and forgets
- * every known device and address, since any of them may be an intruder's. The
- * client that completes the change is remembered again by the caller, so a
- * flood cannot lock the owner out. Live sessions from before the change stop
- * vouching on their own: see {@link isKnownSignInClient}.
+ * Lifts the email's backoff and drops every known device and address. Runs
+ * after a password change or reset while every measure is off; with one on,
+ * entries under the old password stop counting by themselves (see
+ * {@link passwordFingerprint}).
  */
 export async function forgetSignInClients(
 	redis: Redis,
@@ -355,8 +355,35 @@ export async function verifySignInChallenge(
 	}
 }
 
-function deviceToken(emailHash: string, epoch: string): string {
-	return sign("sign-in-known-device:v1", `${emailHash}:${epoch}`).slice(0, 22);
+/**
+ * Keyed fingerprint of a password hash. Every remembered address and device
+ * token carries the one it was earned with and counts only while it matches
+ * the account's current hash, so a write by an old-password or intruder
+ * client that lands after a change or reset is dead on arrival. The server
+ * secret keeps a Redis reader from relating it to the hash.
+ */
+export function passwordFingerprint(passwordHash: string): string {
+	return sign("sign-in-password:v1", passwordHash).slice(0, 22);
+}
+
+// Stands in when the email has no password, so the lookups still run and the
+// answer takes the same time; never written.
+const NO_PASSWORD_FINGERPRINT = "-";
+
+/** A known address entry: the password fingerprint, then the IP bucket. */
+export function knownIpMember(fingerprint: string, ip: string): string {
+	return `${fingerprint}:${getIpRateLimitBucket(ip)}`;
+}
+
+function deviceToken(
+	emailHash: string,
+	epoch: string,
+	fingerprint: string,
+): string {
+	return sign(
+		"sign-in-known-device:v2",
+		`${emailHash}:${epoch}:${fingerprint}`,
+	).slice(0, 22);
 }
 
 /** The email's device epoch, or null when none exists (or Redis failed). */
@@ -412,15 +439,12 @@ function cookieTokens(cookie: string | null | undefined): string[] {
 // every password change and reset, and creates the row on a first reset.
 const passwordSetAt = sql<Date>`coalesce(${tables.account.updatedAt}, ${tables.account.createdAt})`;
 
-type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
 /** Whether the user's password was set after `since` (epoch ms). */
 async function passwordSetSince(
-	tx: Transaction,
 	userId: string,
 	since: number,
 ): Promise<boolean> {
-	const rows = await tx
+	const rows = await db
 		.select({ id: tables.account.id })
 		.from(tables.account)
 		.where(
@@ -441,11 +465,29 @@ async function passwordSetSince(
 	return rows.length > 0;
 }
 
+/** Fingerprint of the email's current credential password hash, if any. */
+async function currentPasswordFingerprint(
+	email: string,
+): Promise<string | null> {
+	const [account] = await db
+		.select({ password: tables.account.password })
+		.from(tables.account)
+		.innerJoin(tables.user, eq(tables.user.id, tables.account.userId))
+		.where(
+			and(
+				eq(tables.user.email, email),
+				eq(tables.account.providerId, "credential"),
+			),
+		)
+		.limit(1);
+	return account?.password ? passwordFingerprint(account.password) : null;
+}
+
 /**
- * A device or address the account has signed in from before: the browser
- * holds this email's device token, or the IP (per /64 for IPv6) completed a
- * sign-in in the last 90 days or owns a live session. Unknown emails are
- * never known, so the answer reveals nothing.
+ * A device or address the account has signed in from before with its current
+ * password: the browser holds this email's device token, or the IP (per /64
+ * for IPv6) completed a sign-in in the last 90 days or owns a live session.
+ * Unknown emails are never known, so the answer reveals nothing.
  */
 export async function isKnownSignInClient(params: {
 	redis: Redis;
@@ -455,13 +497,25 @@ export async function isKnownSignInClient(params: {
 	deviceCookie: string | null | undefined;
 	/** The session this sign-in just created, which must not vouch for itself. */
 	excludeSessionId?: string;
+	/** The current password's fingerprint when the caller has it; else read. */
+	passwordFingerprint?: string | null;
 }): Promise<boolean> {
 	const { redis, email, emailHash, ip, deviceCookie, excludeSessionId } =
 		params;
+	if (!deviceCookie && !ip) {
+		return false;
+	}
+	const fingerprint =
+		(params.passwordFingerprint === undefined
+			? await currentPasswordFingerprint(email)
+			: params.passwordFingerprint) ?? NO_PASSWORD_FINGERPRINT;
 	const epoch = deviceCookie ? await readDeviceEpoch(redis, emailHash) : null;
 	if (
 		epoch &&
-		holdsToken(cookieTokens(deviceCookie), deviceToken(emailHash, epoch))
+		holdsToken(
+			cookieTokens(deviceCookie),
+			deviceToken(emailHash, epoch, fingerprint),
+		)
 	) {
 		return true;
 	}
@@ -471,7 +525,7 @@ export async function isKnownSignInClient(params: {
 	try {
 		const score = await redis.zscore(
 			knownIpsKey(emailHash),
-			getIpRateLimitBucket(ip),
+			knownIpMember(fingerprint, ip),
 		);
 		// Each address expires on its own, not with the whole set.
 		if (score !== null && Number(score) > Date.now() - KNOWN_IP_TTL_MS) {
@@ -522,23 +576,28 @@ export async function isKnownSignInClient(params: {
 }
 
 /**
- * Remembers the address, clears the backoff and returns the device cookie
- * value, or null when no device token could be minted.
+ * Remembers the address under the password it was earned with, clears the
+ * backoff and returns the device cookie value, or null when no device token
+ * could be minted. No lock: a write under a password that is no longer
+ * current never counts (see {@link passwordFingerprint}).
  */
 async function rememberSignInClient(params: {
 	redis: Redis;
 	emailHash: string;
 	ip: string | null;
 	deviceCookie: string | null | undefined;
+	/** Hash of the password this client signed in with or just set. */
+	passwordHash: string;
 }): Promise<string | null> {
 	const { redis, emailHash, ip, deviceCookie } = params;
+	const fingerprint = passwordFingerprint(params.passwordHash);
 	try {
 		const pipeline = redis.multi().del(accountAttemptsKey(emailHash));
 		if (ip) {
 			const key = knownIpsKey(emailHash);
 			const now = Date.now();
 			pipeline
-				.zadd(key, now, getIpRateLimitBucket(ip))
+				.zadd(key, now, knownIpMember(fingerprint, ip))
 				.zremrangebyscore(key, 0, now - KNOWN_IP_TTL_MS)
 				.zremrangebyrank(key, 0, -(KNOWN_IPS_PER_ACCOUNT + 1))
 				.expire(key, KNOWN_IP_TTL_SECONDS);
@@ -554,61 +613,10 @@ async function rememberSignInClient(params: {
 	if (!epoch) {
 		return null;
 	}
-	const token = deviceToken(emailHash, epoch);
+	const token = deviceToken(emailHash, epoch, fingerprint);
 	return [token, ...cookieTokens(deviceCookie).filter((t) => t !== token)]
 		.slice(0, KNOWN_DEVICE_TOKENS_PER_COOKIE)
 		.join(".");
-}
-
-/**
- * Runs `remember` under the user's row lock, only while `isCurrent` says the
- * password is still the one this request used. Password changes and resets
- * write under the same lock (password-reset.ts), so one either landed first
- * (nothing is written, and what it earned stays) or lands after and forgets
- * this client itself. Returns whether the password was current.
- */
-async function rememberWhilePasswordCurrent(
-	userId: string,
-	isCurrent: (tx: Transaction) => Promise<boolean>,
-	remember: () => Promise<void>,
-): Promise<boolean> {
-	return await db.transaction(async (tx) => {
-		await tx
-			.select({ id: tables.user.id })
-			.from(tables.user)
-			.where(eq(tables.user.id, userId))
-			.for("update");
-		if (!(await isCurrent(tx))) {
-			return false;
-		}
-		await remember();
-		return true;
-	});
-}
-
-/** Whether the user's credential password still verifies as `password`. */
-async function passwordIsStill(
-	tx: Transaction,
-	userId: string,
-	password: unknown,
-	verify: (input: { hash: string; password: string }) => Promise<boolean>,
-): Promise<boolean> {
-	if (typeof password !== "string") {
-		return false;
-	}
-	const [account] = await tx
-		.select({ password: tables.account.password })
-		.from(tables.account)
-		.where(
-			and(
-				eq(tables.account.userId, userId),
-				eq(tables.account.providerId, "credential"),
-			),
-		)
-		.limit(1);
-	return (
-		!!account?.password && (await verify({ hash: account.password, password }))
-	);
 }
 
 // The user a password reset request is for, from the before hook (while the
@@ -864,15 +872,42 @@ export function signInProtection(
 			) => unknown;
 		},
 		emailHash: string,
+		passwordHash: string,
 	) => {
 		const value = await rememberSignInClient({
 			redis,
 			emailHash,
 			ip: getClientIpFromHeaders(ctx.headers),
 			deviceCookie: ctx.getCookie(KNOWN_DEVICE_COOKIE),
+			passwordHash,
 		});
 		if (value) {
 			ctx.setCookie(KNOWN_DEVICE_COOKIE, value, deviceCookieAttributes);
+		}
+	};
+
+	/**
+	 * After a password change or reset. With every measure off, only forgets
+	 * the email's clients, as before. Otherwise remembers the browser that set
+	 * the password under the hash it wrote, and forgets nothing: entries under
+	 * the old password stop counting by themselves, and a forget that runs late
+	 * would wipe what a later reset earned.
+	 */
+	const rememberPasswordSetter = async (
+		ctx: Parameters<typeof rememberAndSetCookie>[0] & { request?: Request },
+		email: string,
+	) => {
+		if (!tracksKnownClients(await getSignInProtection())) {
+			await forgetSignInClients(redis, email);
+			return;
+		}
+		const passwordHash = credentialHashOf(ctx.request);
+		if (passwordHash) {
+			await rememberAndSetCookie(
+				ctx,
+				hashSignInEmail(email.toLowerCase()),
+				passwordHash,
+			);
 		}
 	};
 
@@ -1121,6 +1156,9 @@ export function signInProtection(
 						const emailHash = hashSignInEmail(email);
 						const ip = getClientIpFromHeaders(ctx.headers);
 						const deviceCookie = ctx.getCookie(KNOWN_DEVICE_COOKIE);
+						// The hash this sign-in's password matched when its session was
+						// created (password-reset.ts).
+						const passwordHash = credentialHashOf(ctx.request);
 						const wasKnown = settings.newDeviceAlerts
 							? await isKnownSignInClient({
 									redis,
@@ -1129,34 +1167,19 @@ export function signInProtection(
 									ip,
 									deviceCookie,
 									excludeSessionId: newSession.session.id,
+									passwordFingerprint: passwordHash
+										? passwordFingerprint(passwordHash)
+										: undefined,
 								})
 							: true;
 						if (tracking) {
 							// A reset or change that landed while this sign-in ran means
-							// it used the old password: remember nothing, and leave no
-							// session that could vouch for the address.
-							const current = await rememberWhilePasswordCurrent(
-								user.id,
-								async (tx) =>
-									start === undefined ||
-									!(await passwordSetSince(tx, user.id, start)),
-								async () => {
-									const value = await rememberSignInClient({
-										redis,
-										emailHash,
-										ip,
-										deviceCookie,
-									});
-									if (value) {
-										ctx.setCookie(
-											KNOWN_DEVICE_COOKIE,
-											value,
-											deviceCookieAttributes,
-										);
-									}
-								},
-							);
-							if (!current) {
+							// it used the old password: answer like a wrong one and leave
+							// no session that could vouch for the address.
+							if (
+								start !== undefined &&
+								(await passwordSetSince(user.id, start))
+							) {
 								await ctx.context.internalAdapter.deleteSession(
 									newSession.session.token,
 								);
@@ -1165,6 +1188,24 @@ export function signInProtection(
 									code: "INVALID_EMAIL_OR_PASSWORD",
 									message: "Invalid email or password",
 								});
+							}
+							// One that lands after this check makes the entries written
+							// here dead, since they carry the old password's fingerprint.
+							if (passwordHash) {
+								const value = await rememberSignInClient({
+									redis,
+									emailHash,
+									ip,
+									deviceCookie,
+									passwordHash,
+								});
+								if (value) {
+									ctx.setCookie(
+										KNOWN_DEVICE_COOKIE,
+										value,
+										deviceCookieAttributes,
+									);
+								}
 							}
 						}
 
@@ -1204,36 +1245,11 @@ export function signInProtection(
 				{
 					matcher: (ctx) => ctx.path === "/change-password",
 					handler: createAuthMiddleware(async (ctx) => {
-						const user = ctx.context.session?.user;
-						if (!user?.email || isAPIError(ctx.context.returned)) {
+						const email = ctx.context.session?.user.email;
+						if (!email || isAPIError(ctx.context.returned)) {
 							return;
 						}
-						const { email } = user;
-						if (!tracksKnownClients(await getSignInProtection())) {
-							await forgetSignInClients(redis, email);
-							return;
-						}
-						// Only while this change's password is still the account's: a
-						// reset that landed since keeps what it earned.
-						await rememberWhilePasswordCurrent(
-							user.id,
-							async (tx) =>
-								await passwordIsStill(
-									tx,
-									user.id,
-									(ctx.body as { newPassword?: unknown } | undefined)
-										?.newPassword,
-									(input) => ctx.context.password.verify(input),
-								),
-							async () => {
-								await forgetSignInClients(redis, email);
-								// The browser that changed it knew the old password.
-								await rememberAndSetCookie(
-									ctx,
-									hashSignInEmail(email.toLowerCase()),
-								);
-							},
-						);
+						await rememberPasswordSetter(ctx, email);
 					}),
 				},
 				{
@@ -1243,16 +1259,9 @@ export function signInProtection(
 						if (!user || isAPIError(ctx.context.returned)) {
 							return;
 						}
-						const track = tracksKnownClients(await getSignInProtection());
-						await forgetSignInClients(redis, user.email);
 						// The browser that completed the reset proved the mailbox,
 						// so a flood on the email cannot lock its owner out.
-						if (track) {
-							await rememberAndSetCookie(
-								ctx,
-								hashSignInEmail(user.email.toLowerCase()),
-							);
-						}
+						await rememberPasswordSetter(ctx, user.email);
 					}),
 				},
 				{

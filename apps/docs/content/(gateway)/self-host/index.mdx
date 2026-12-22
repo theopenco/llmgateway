@@ -279,8 +279,8 @@ admin, DevPass, Playground, Airside and Lounge apps solve it automatically.
 A solution answers one attempt, for the email and address it was issued for. It
 stops tools that cannot solve it; an attacker with a native solver pays CPU time
 per guess and is slowed, not stopped. A password change or reset lifts the
-per-account backoff and forgets every known device and address, since one may
-be an intruder's; only sessions created after it vouch for their address. Only the
+per-account backoff, and every device and address known under the old password
+stops counting, since one may be an intruder's; only sessions created after it vouch for their address. Only the
 browser that completed the change or reset is known again. Users can sign out of every session
 in **Settings → Security**.
 
