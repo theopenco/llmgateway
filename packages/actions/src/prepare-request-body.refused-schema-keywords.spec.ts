@@ -23,6 +23,7 @@ const schema = {
 async function prepare(
 	provider: Parameters<typeof prepareRequestBody>[0],
 	model: string,
+	requested: Record<string, unknown> = schema,
 ) {
 	return (await prepareRequestBody(
 		provider,
@@ -36,7 +37,10 @@ async function prepare(
 		undefined, // top_p
 		undefined, // frequency_penalty
 		undefined, // presence_penalty
-		{ type: "json_schema", json_schema: { name: "rating", schema } },
+		{
+			type: "json_schema",
+			json_schema: { name: "rating", schema: requested },
+		},
 	)) as any;
 }
 
@@ -57,6 +61,44 @@ describe("prepareRequestBody - schema keywords the provider refuses", () => {
 		expect(body.output_config.format.schema).toEqual({
 			...schema,
 			properties: claudeProperties,
+		});
+	});
+
+	test.each([
+		["vertex-anthropic", "claude-haiku-5-5"],
+		["azure-anthropic", "claude-fable-5"],
+	] as const)("does the same for Claude on %s", async (provider, model) => {
+		const body = await prepare(provider, model);
+		expect(body.output_config.format.schema.properties).toEqual(
+			claudeProperties,
+		);
+	});
+
+	test.each([
+		["anyOf", (sub: object) => ({ anyOf: [sub] })],
+		["allOf", (sub: object) => ({ allOf: [sub] })],
+		["$defs", (sub: object) => ({ $defs: { a: sub } })],
+		["definitions", (sub: object) => ({ definitions: { a: sub } })],
+	])("reaches keywords under %s", async (_location, wrap) => {
+		const body = await prepare(
+			"anthropic",
+			"claude-haiku-5-5",
+			wrap({ type: "number", minimum: 2 }),
+		);
+		expect(body.output_config.format.schema).toEqual({
+			...wrap({ type: "number", description: "minimum: 2" }),
+			additionalProperties: false,
+		});
+	});
+
+	// Dropping a limit there would change which values the schema accepts:
+	// `not: { type: number, minimum: 2 }` would refuse every number.
+	test.each(["not", "if"])("leaves keywords under %s alone", async (key) => {
+		const conditional = { [key]: { type: "number", minimum: 2 } };
+		const body = await prepare("anthropic", "claude-haiku-5-5", conditional);
+		expect(body.output_config.format.schema).toEqual({
+			...conditional,
+			additionalProperties: false,
 		});
 	});
 
