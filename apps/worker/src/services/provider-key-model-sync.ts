@@ -169,6 +169,9 @@ export async function syncProviderKeyModels(
 				managed: { eq: true },
 				status: { eq: "active" },
 				modelSyncEnabled: { eq: true },
+				// Internal checks ignore allowed models, so probing spends the quota
+				// kept for them for nothing.
+				trafficScope: { ne: "internal" },
 				provider: { in: [...MODEL_SYNC_PROVIDERS] },
 			},
 		})

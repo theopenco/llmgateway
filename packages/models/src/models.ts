@@ -28,6 +28,7 @@ import { openaiModels } from "./models/openai.js";
 import { openbmbModels } from "./models/openbmb.js";
 import { perplexityModels } from "./models/perplexity.js";
 import { primeIntellectModels } from "./models/prime-intellect.js";
+import { quiverModels } from "./models/quiver.js";
 import { recraftModels } from "./models/recraft.js";
 import { reflectionModels } from "./models/reflection.js";
 import { sakanaModels } from "./models/sakana.js";
@@ -1268,4 +1269,5 @@ export const models = [
 	...amazonModels,
 	...cohereModels,
 	...primeIntellectModels,
+	...quiverModels,
 ] as const satisfies ModelDefinition[];

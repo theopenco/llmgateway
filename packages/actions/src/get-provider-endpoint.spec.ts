@@ -195,6 +195,12 @@ describe("getProviderEndpoint", () => {
 		expect(endpoint("muse-image-1.0")).toBe("https://api.meta.ai/v1/responses");
 	});
 
+	it("routes QuiverAI to its Responses API", () => {
+		expect(getProviderEndpoint("quiver", undefined, "arrow-2.5")).toBe(
+			"https://api.quiver.ai/v1/responses",
+		);
+	});
+
 	it("rejects unsupported Runpod models", () => {
 		expect(() =>
 			getProviderEndpoint("runpod", undefined, "unregistered-model"),

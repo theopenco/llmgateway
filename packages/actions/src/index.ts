@@ -18,6 +18,8 @@ export * from "./costs.js";
 export * from "./routing-baseline.js";
 export * from "./prepare-request-body.js";
 export * from "./applied-reasoning-effort.js";
+export { dropEmptyAssistantTurns } from "./drop-empty-assistant-turns.js";
+export { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 export * from "./get-provider-endpoint.js";
 export * from "./eu-residency.js";
 export * from "./vertex-api-key-project.js";

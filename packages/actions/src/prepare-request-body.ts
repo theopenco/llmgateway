@@ -3531,11 +3531,12 @@ export async function prepareRequestBody(
 		temperature = 1;
 	}
 
-	// OpenAI family models and Meta's Model API require max_tokens >= 16
+	// OpenAI family models, Meta's Model API and QuiverAI require max_tokens >= 16
 	if (
 		(modelDef?.family === "openai" ||
 			usedProvider === "meta" ||
 			usedProvider === "meta-contributor" ||
+			usedProvider === "quiver" ||
 			vertexResponses) &&
 		max_tokens !== undefined &&
 		max_tokens < 16
@@ -3549,6 +3550,7 @@ export async function prepareRequestBody(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "openai": {
 			// Determine whether to use Responses API format.
 			// If useResponsesApi is explicitly passed (derived from endpoint URL), use it.
@@ -3571,8 +3573,22 @@ export async function prepareRequestBody(
 				// - Convert content types (text -> input_text/output_text, image_url -> input_image)
 				// - Convert assistant tool_calls to function_call items
 				// - Convert tool role messages to function_call_output items
+				// QuiverAI fails on encrypted reasoning another provider issued, so
+				// drop it, along with turns that carried nothing else.
+				const responsesMessages =
+					usedProvider === "quiver"
+						? messagesWithReasoningDetails.flatMap((m) => {
+								const { reasoning_details: reasoningDetails, ...rest } = m;
+								return reasoningDetails !== undefined &&
+									m.role === "assistant" &&
+									isBlankContent(m.content) &&
+									!m.tool_calls?.length
+									? []
+									: [rest];
+							})
+						: messagesWithReasoningDetails;
 				const transformedMessages = transformMessagesForResponsesApi(
-					messagesWithReasoningDetails,
+					responsesMessages,
 					isDeepseekV4,
 				);
 
@@ -3628,14 +3644,15 @@ export async function prepareRequestBody(
 				const reasoningSummaryField =
 					reasoningSummary === "omit" ? {} : { summary: reasoningSummary };
 
-				// Muse Spark reasons adaptively when effort is omitted and rejects
-				// "none", so only forward an effort the caller explicitly set.
+				// Muse Spark and Arrow pick their own effort when it is omitted and
+				// reject "none", so only forward one the caller explicitly set.
 				const responsesBody: OpenAIResponsesRequestBody = {
 					model: usedExternalId,
 					input: transformedMessages,
 					reasoning:
 						usedProvider === "meta" ||
 						usedProvider === "meta-contributor" ||
+						usedProvider === "quiver" ||
 						vertexResponses
 							? {
 									...(reasoning_effort !== undefined && {
@@ -3692,6 +3709,10 @@ export async function prepareRequestBody(
 					if (prefix) {
 						responsesBody.model = `${prefix}${usedExternalId}`;
 					}
+				}
+
+				if (usedProvider === "quiver") {
+					responsesBody.store = false;
 				}
 
 				if (usedProvider === "openai" || usedProvider === "azure") {
@@ -4175,7 +4196,18 @@ export async function prepareRequestBody(
 				};
 			}
 			if (response_format) {
-				requestBody.response_format = response_format;
+				requestBody.response_format = response_format.json_schema?.schema
+					? {
+							...response_format,
+							json_schema: {
+								...response_format.json_schema,
+								schema: describeRefusedKeywords(
+									response_format.json_schema.schema,
+									(key) => ALIBABA_REFUSED_KEYWORDS.has(key),
+								),
+							},
+						}
+					: response_format;
 			}
 
 			if (webSearchTool?.forced && !webSearchFormat) {
@@ -4797,7 +4829,10 @@ export async function prepareRequestBody(
 					response_format.json_schema
 				) {
 					const schema = {
-						...response_format.json_schema.schema,
+						...describeRefusedKeywords(
+							response_format.json_schema.schema,
+							anthropicRefusesKeyword,
+						),
 						additionalProperties: false,
 					} as Record<string, unknown>;
 					// Keep the effort set above: output_config holds both effort and format.
@@ -5534,7 +5569,10 @@ export async function prepareRequestBody(
 				response_format.json_schema
 			) {
 				const schema = {
-					...response_format.json_schema.schema,
+					...describeRefusedKeywords(
+						response_format.json_schema.schema,
+						anthropicRefusesKeyword,
+					),
 					additionalProperties: false,
 				} as Record<string, unknown>;
 				requestBody.additionalModelRequestFields ??= {};
@@ -6301,6 +6339,95 @@ const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
 	"definitions",
 ] as const;
 
+/** Copies a schema object with `map` applied to each direct subschema. */
+function mapSubschemas(schema: any, map: (subschema: any) => any): any {
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = map(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [name, map(member)]),
+			);
+		}
+	}
+	return result;
+}
+
+// Claude's structured outputs answer 400 to numeric constraints and to array
+// constraints beyond `minItems` of 0 or 1:
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules
+const ANTHROPIC_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"minimum",
+	"maximum",
+	"exclusiveMinimum",
+	"exclusiveMaximum",
+	"multipleOf",
+	"maxItems",
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+function anthropicRefusesKeyword(key: string, value: unknown): boolean {
+	return (
+		ANTHROPIC_REFUSED_KEYWORDS.has(key) ||
+		(key === "minItems" && value !== 0 && value !== 1)
+	);
+}
+
+// DashScope's JSON Schema mode answers 400 to these array keywords:
+// https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output
+const ALIBABA_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+/**
+ * Moves schema keywords the upstream answers 400 to into the description, as
+ * the Anthropic SDKs do: the model still sees the constraint, but the upstream
+ * no longer enforces it.
+ */
+function describeRefusedKeywords(
+	schema: any,
+	refuses: (key: string, value: unknown) => boolean,
+): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => describeRefusedKeywords(item, refuses));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result = mapSubschemas(schema, (subschema) =>
+		describeRefusedKeywords(subschema, refuses),
+	);
+	const refused = Object.entries(result).filter(([key, value]) =>
+		refuses(key, value),
+	);
+	if (refused.length === 0) {
+		return result;
+	}
+	const constraints = refused
+		.map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+		.join(", ");
+	return {
+		...Object.fromEntries(
+			Object.entries(result).filter(([key, value]) => !refuses(key, value)),
+		),
+		description:
+			typeof result.description === "string" && result.description
+				? `${result.description} (${constraints})`
+				: constraints,
+	};
+}
+
 function pinJsonSchemaConst(schema: any): any {
 	if (Array.isArray(schema)) {
 		return schema.map((item) => pinJsonSchemaConst(item));
@@ -6308,23 +6435,7 @@ function pinJsonSchemaConst(schema: any): any {
 	if (!schema || typeof schema !== "object") {
 		return schema;
 	}
-	const result: any = { ...schema };
-	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
-		if (result[key] !== undefined) {
-			result[key] = pinJsonSchemaConst(result[key]);
-		}
-	}
-	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
-		const members = result[key];
-		if (members && typeof members === "object" && !Array.isArray(members)) {
-			result[key] = Object.fromEntries(
-				Object.entries(members).map(([name, member]) => [
-					name,
-					pinJsonSchemaConst(member),
-				]),
-			);
-		}
-	}
+	const result = mapSubschemas(schema, pinJsonSchemaConst);
 	const constType = pinnableConstType(result.const);
 	const declaredTypes: unknown[] = [result.type ?? constType].flat();
 	if (

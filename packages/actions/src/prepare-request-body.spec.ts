@@ -9980,6 +9980,119 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 		});
 	});
 
+	describe("quiver", () => {
+		async function prepareArrow(
+			messages: BaseMessage[],
+			options: { maxTokens?: number; effort?: "low" } = {},
+		) {
+			return (await prepareRequestBody(
+				"quiver",
+				"arrow-2.5",
+				null,
+				"arrow-2.5",
+				messages,
+				true, // stream
+				undefined, // temperature
+				options.maxTokens,
+				undefined, // top_p
+				undefined, // frequency_penalty
+				undefined, // presence_penalty
+				undefined, // response_format
+				undefined, // tools
+				undefined, // tool_choice
+				options.effort,
+				true, // supportsReasoning
+				false, // isProd
+			)) as OpenAIResponsesRequestBody;
+		}
+
+		test("sends a stateless Responses body without fields Arrow rejects", async () => {
+			const requestBody = await prepareArrow(
+				[{ role: "user", content: "A blue circle icon" }],
+				{ maxTokens: 1 },
+			);
+
+			expect(requestBody).toEqual({
+				model: "arrow-2.5",
+				input: [
+					{
+						role: "user",
+						content: [{ type: "input_text", text: "A blue circle icon" }],
+					},
+				],
+				reasoning: { summary: "detailed" },
+				store: false,
+				stream: true,
+				max_output_tokens: 16,
+			});
+		});
+
+		test("maps a reference image and a follow-up edit", async () => {
+			const image = "data:image/png;base64,iVBORw0KGgo=";
+			const svg = '<svg viewBox="0 0 24 24"><circle r="10"/></svg>';
+			const requestBody = await prepareArrow(
+				[
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Trace this" },
+							{ type: "image_url", image_url: { url: image } },
+						],
+					},
+					{ role: "assistant", content: svg },
+					{ role: "user", content: "Make it green" },
+				],
+				{ effort: "low" },
+			);
+
+			expect(requestBody.reasoning?.effort).toBe("low");
+			expect(requestBody.input).toEqual([
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "Trace this" },
+						expect.objectContaining({ type: "input_image", image_url: image }),
+					],
+				},
+				expect.objectContaining({ role: "assistant" }),
+				{
+					role: "user",
+					content: [{ type: "input_text", text: "Make it green" }],
+				},
+			]);
+			expect(JSON.stringify(requestBody.input)).toContain("circle r=");
+		});
+
+		test("drops foreign encrypted reasoning but keeps the message phase", async () => {
+			const reasoning_details = [
+				{
+					type: "reasoning.encrypted",
+					id: "rs_1",
+					data: "foreign",
+					format: "openai-responses-v1",
+				},
+			];
+			const requestBody = await prepareArrow([
+				{ role: "user", content: "Hi" },
+				{ role: "assistant", content: "", reasoning_details },
+				{
+					role: "assistant",
+					content: "Hello",
+					phase: "final_answer",
+					reasoning_details,
+				},
+				{ role: "user", content: "A blue circle icon" },
+			]);
+
+			expect(requestBody.input).toHaveLength(3);
+			expect(requestBody.input[1]).toMatchObject({
+				role: "assistant",
+				phase: "final_answer",
+			});
+			expect(JSON.stringify(requestBody.input)).not.toContain("foreign");
+		});
+	});
+
 	describe("Meta Muse on Vertex", () => {
 		const vertexMapping = models
 			.find((m) => m.id === "muse-wonder-1.0")!
@@ -10905,6 +11018,20 @@ describe("prepareRequestBody - developer role normalization", () => {
 		expect(requestBody.messages[0].role).toBe("system");
 		expect(requestBody.messages[1].role).toBe("user");
 	});
+
+	// These deployments answer 400 to `developer`, so it must arrive as `system`.
+	test.each([
+		["alibaba", "qwen3.5-122b-a10b"],
+		["alibaba", "qwen4-max"],
+		["tencent", "kimi-k2.6"],
+	] as const)(
+		"rewrites developer to system for %s/%s",
+		async (provider, model) => {
+			const requestBody = await prepare(provider, model);
+			expect(requestBody.messages[0].role).toBe("system");
+			expect(requestBody.messages[1].role).toBe("user");
+		},
+	);
 
 	test("preserves developer role for another deepseek-v4-pro provider (deepinfra)", async () => {
 		const requestBody = await prepare("deepinfra", "deepseek-v4-pro");

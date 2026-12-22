@@ -4,6 +4,7 @@ import { HTTPException } from "hono/http-exception";
 import Stripe from "stripe";
 import { z } from "zod";
 
+import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
 	DEVPASS_CHARGE_MODE,
 	releaseDevPassTopUpGate,
@@ -2140,22 +2141,10 @@ async function recordCreditTopUp({
 				paymentFailureCount: 0,
 				lastPaymentFailureAt: null,
 				paymentFailureStartedAt: null,
-				lastTopUpAmount: creditAmount.toString(),
 			})
 			.where(eq(tables.organization.id, organizationId));
 
-		// Reset low-balance email dedup so alerts can fire again on next cycle
-		await tx
-			.delete(tables.followUpEmail)
-			.where(
-				and(
-					eq(tables.followUpEmail.organizationId, organizationId),
-					inArray(tables.followUpEmail.emailType, [
-						"low_balance_20",
-						"low_balance_5",
-					]),
-				),
-			);
+		await resetLowBalanceBaseline(tx, organizationId, creditAmount.toString());
 
 		if (pendingTransaction) {
 			const [updated] = await tx

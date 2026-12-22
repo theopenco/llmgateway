@@ -186,7 +186,9 @@ function environmentToken(providerId: string): string | undefined {
 function managedKey(providerId: string, id?: string) {
 	return db.query.providerKey.findFirst({
 		where: {
-			...(id ? { id: { eq: id } } : {}),
+			// Without an id this is the platform's credential: never one kept for
+			// our own internal checks.
+			...(id ? { id: { eq: id } } : { trafficScope: { ne: "internal" } }),
 			provider: { eq: providerId },
 			managed: { eq: true },
 			organizationId: { isNull: true },

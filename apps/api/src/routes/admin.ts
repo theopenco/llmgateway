@@ -38,6 +38,7 @@ import {
 	setContentFilterSettings,
 	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
+import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
 	isCreditPurchaseBlockEnabled,
@@ -9588,6 +9589,8 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			})
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
+
+		await resetLowBalanceBaseline(tx, orgId, creditAmount.toString());
 
 		return {
 			txn,

@@ -1124,6 +1124,20 @@ export const PrimeIntellectIcon: React.FC<React.SVGProps<SVGSVGElement>> = (
 		<path d="M55.13 131.3c-1.07 7.15 1.66 13.27 12.83 13.19 9.53-.4 20.33-6.17 30.88-13.55 6.96-4.88 12.98-10.03 16.89-17.63 2.87-5.59 1.4-10.07-2.94-14-1.9-1.72-3.73-1.91-5.86.17-7.59 7.43-17.03 11.48-26.72 15.55-2.48 1.04-5.29 1.56-8.12 2.09-7.55 1.39-15.25 2.8-16.96 14.17" />
 	</svg>
 );
+export const QuiverIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
+	<svg
+		xmlns="http://www.w3.org/2000/svg"
+		viewBox="0 0 325 325"
+		fill="currentColor"
+		{...props}
+	>
+		<path
+			fillRule="evenodd"
+			clipRule="evenodd"
+			d="M162.184 0C251.755 0 324.366 72.6125 324.366 162.184V324.366H162.184C72.6125 324.366 0 251.755 0 162.184C0 72.6123 72.6123 0 162.184 0ZM86.7959 77.1211C80.8505 75.1287 75.191 80.7986 77.1943 86.7402L143.065 282.081C145.811 290.223 157.844 288.249 157.844 279.656V157.267H279.43C288.03 157.266 289.995 145.217 281.84 142.484L86.7959 77.1211Z"
+		/>
+	</svg>
+);
 export const CohereIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
 	<svg
 		xmlns="http://www.w3.org/2000/svg"
@@ -1409,6 +1423,7 @@ export const ProviderIcons = {
 	cloudflare: CloudflareIcon,
 	hetzner: HetznerIcon,
 	"prime-intellect": PrimeIntellectIcon,
+	quiver: QuiverIcon,
 	cohere: CohereIcon,
 	"fal-ai": FalIcon,
 } as const;
@@ -1496,6 +1511,7 @@ const bundledProviderLogos: Partial<
 	cloudflare: ProviderIcons.cloudflare,
 	hetzner: ProviderIcons.hetzner,
 	"prime-intellect": ProviderIcons["prime-intellect"],
+	quiver: ProviderIcons.quiver,
 	cohere: ProviderIcons.cohere,
 	"fal-ai": ProviderIcons["fal-ai"],
 };
@@ -1556,6 +1572,7 @@ export const ModelFamilyIcons: Record<
 	nvidia: NvidiaIcon,
 	openai: OpenAIIcon,
 	perplexity: PerplexityIcon,
+	quiver: QuiverIcon,
 	sakana: SakanaIcon,
 	tencent: TencentCloudIcon,
 	typesafe: TypeSafeIcon,

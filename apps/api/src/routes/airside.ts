@@ -652,6 +652,8 @@ async function credentialedProviderIds(
 			managed: { eq: true },
 			status: { notIn: [...REMOVED_PROVIDER_KEY_STATUSES] },
 			provider: { in: providerIds },
+			// The gateway's own checks only; serves no customer.
+			trafficScope: { ne: "internal" },
 		},
 		columns: { provider: true },
 	});

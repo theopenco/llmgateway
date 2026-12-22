@@ -393,6 +393,8 @@ export async function managedVerificationProviderKeys(
 			managed: { eq: true },
 			organizationId: { isNull: true },
 			status: { eq: "active" },
+			// Customers are never served by an internal-only key.
+			trafficScope: { ne: "internal" },
 		},
 		orderBy: { sortOrder: "asc", createdAt: "asc", id: "asc" },
 	});

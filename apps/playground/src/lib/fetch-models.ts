@@ -1,5 +1,6 @@
 import { cache } from "react";
 
+import { expandVirtualModels, getVirtualAliasName } from "@llmgateway/models";
 import {
 	fetchModelsResponseFromApi,
 	pickKeys,
@@ -195,12 +196,15 @@ async function loadModels(): Promise<ApiModel[]> {
 			return modelsMemo?.data ?? [];
 		}
 		const data = await response.json();
-		const models = ((data.models ?? []) as ApiModel[]).map((model) => ({
-			...pickKeys(model, API_MODEL_KEYS),
-			mappings: model.mappings.map((mapping) =>
-				pickKeys(mapping, API_MAPPING_KEYS),
-			),
-		}));
+		const models: ApiModel[] = expandVirtualModels(
+			((data.models ?? []) as ApiModel[]).map((model) => ({
+				...pickKeys(model, API_MODEL_KEYS),
+				mappings: model.mappings.map((mapping) =>
+					pickKeys(mapping, API_MAPPING_KEYS),
+				),
+			})),
+			getVirtualAliasName,
+		);
 		modelsMemo = { data: models, fetchedAt: Date.now() };
 		return models;
 	} catch (error) {
