@@ -478,10 +478,10 @@ describe("admin child-safety review", () => {
 				// Commit only once the request waits for the organization's lock.
 				await vi.waitFor(
 					async () => {
-						const { rows } = await db.execute(
-							sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+						const waiting = await db.execute<{ count: number }>(
+							sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike 'select%from "organization"%for update%'`,
 						);
-						expect(rows).toHaveLength(1);
+						expect(waiting.rows[0]?.count).toBe(1);
 					},
 					{ timeout: 10_000, interval: 20 },
 				);
