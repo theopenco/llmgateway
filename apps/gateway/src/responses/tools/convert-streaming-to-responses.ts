@@ -3,6 +3,7 @@ import { shortid } from "@llmgateway/db";
 
 import {
 	buildWebSearchCallItem,
+	getDataImageBase64,
 	normalizeAnnotationsToResponses,
 	normalizeEchoedTools,
 	resolveReasoningContext,
@@ -94,6 +95,11 @@ interface StreamingState {
 		outputIndex: number;
 		item?: Record<string, unknown>;
 	}>;
+	imageGenerationCalls: Array<{
+		id: string;
+		outputIndex: number;
+		result: string;
+	}>;
 	messageId: string;
 	reasoningId: string;
 	fullReasoning: string[];
@@ -157,6 +163,7 @@ export function createStreamingState(
 		createdAt: Math.floor(Date.now() / 1000),
 		outputItemIndex: 0,
 		messageItems: [],
+		imageGenerationCalls: [],
 		webSearchUrlsSeen: new Set(),
 		webSearchUrls: [],
 		webSearchCalls: [],
@@ -346,6 +353,10 @@ export function processStreamChunk(
 					phase?: string;
 					message_start?: boolean;
 					annotations?: Array<Record<string, unknown>>;
+					images?: Array<{
+						image_url?: { url?: string };
+						url?: string;
+					}>;
 					tool_calls?: Array<{
 						index: number;
 						id?: string;
@@ -724,6 +735,52 @@ export function processStreamChunk(
 		}
 	}
 
+	// Handle generated images (e.g. Gemini image models emitting delta.images).
+	if (delta.images?.length) {
+		for (const image of delta.images) {
+			const url = image.image_url?.url ?? image.url;
+			if (typeof url !== "string") {
+				continue;
+			}
+			const base64 = getDataImageBase64(url);
+			if (!base64) {
+				continue;
+			}
+			flushPendingReasoningItem(state, events);
+			closeWebSearchCall(state, events);
+			const call = {
+				id: `ig_${shortid(24)}`,
+				outputIndex: state.outputItemIndex++,
+				result: base64,
+			};
+			state.imageGenerationCalls.push(call);
+			events.push(
+				emitEvent(state, "response.output_item.added", {
+					type: "response.output_item.added",
+					output_index: call.outputIndex,
+					item: {
+						type: "image_generation_call",
+						id: call.id,
+						status: "in_progress",
+						result: null,
+					},
+				}),
+			);
+			events.push(
+				emitEvent(state, "response.output_item.done", {
+					type: "response.output_item.done",
+					output_index: call.outputIndex,
+					item: {
+						type: "image_generation_call",
+						id: call.id,
+						status: "completed",
+						result: call.result,
+					},
+				}),
+			);
+		}
+	}
+
 	// Check for usage in the chunk
 	if (chunk.usage) {
 		applyChunkUsage(state, chunk.usage);
@@ -947,6 +1004,18 @@ export function buildFinalOutputItems(
 					? { reasoning_details: message.reasoningDetails }
 					: {}),
 				status: "completed",
+			},
+		});
+	}
+
+	for (const image of state.imageGenerationCalls) {
+		indexed.push({
+			index: image.outputIndex,
+			item: {
+				type: "image_generation_call",
+				id: image.id,
+				status: "completed",
+				result: image.result,
 			},
 		});
 	}

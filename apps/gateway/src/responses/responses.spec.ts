@@ -3175,3 +3175,78 @@ describe("model refusals in Responses output", () => {
 		]);
 	});
 });
+
+describe("streaming image generation in Responses output", () => {
+	it("emits image_generation_call items from streaming delta.images", () => {
+		const state = createStreamingState(
+			"google-ai-studio/gemini-2.5-flash-image",
+		);
+		const pngBase64 = "iVBORw0KGgoAAAANSUhEUg==";
+		const events = [
+			...processStreamChunk(
+				{ choices: [{ delta: { content: "Here is your image." } }] },
+				state,
+			),
+			...processStreamChunk(
+				{
+					choices: [
+						{
+							delta: {
+								images: [
+									{
+										type: "image_url",
+										image_url: { url: `data:image/png;base64,${pngBase64}` },
+									},
+									{
+										type: "image_url",
+										image_url: { url: "https://example.com/ignored.png" },
+									},
+								],
+							},
+						},
+					],
+				},
+				state,
+			),
+			...processStreamChunk(
+				{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				state,
+			),
+			...createCompletionEvents(state),
+		];
+
+		const parsed = events.map((e) => JSON.parse(e.data));
+		const added = parsed.find(
+			(e) =>
+				e.type === "response.output_item.added" &&
+				e.item.type === "image_generation_call",
+		);
+		const done = parsed.find(
+			(e) =>
+				e.type === "response.output_item.done" &&
+				e.item.type === "image_generation_call",
+		);
+		expect(added).toBeDefined();
+		expect(done).toBeDefined();
+		expect(added.output_index).toBe(1);
+		expect(done.output_index).toBe(1);
+		expect(added.item).toMatchObject({
+			type: "image_generation_call",
+			status: "in_progress",
+			result: null,
+		});
+		expect(done.item).toEqual({
+			type: "image_generation_call",
+			id: added.item.id,
+			status: "completed",
+			result: pngBase64,
+		});
+
+		const completed = parsed.find((e) => e.type === "response.completed");
+		expect(completed.response.output.map((i: any) => i.type)).toEqual([
+			"message",
+			"image_generation_call",
+		]);
+		expect(completed.response.output[1]).toEqual(done.item);
+	});
+});
