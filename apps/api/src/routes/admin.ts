@@ -184,6 +184,7 @@ import {
 	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
 	type OrganizationBlockDetails,
 	lockOrganizationBlocks,
+	membersOfLegacyBlock,
 	recordOrganizationBlock,
 	retainSessionAddresses,
 	writeBlockedState,
@@ -10495,10 +10496,15 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 			.where(eq(tables.userOrganization.organizationId, orgId));
 		// Disabling deactivates nobody, but keeps holding members an earlier
 		// block of this organization deactivated.
-		const held = await membersHeldByBlocks(
-			tx,
-			memberLinks.map((link) => link.userId),
-		);
+		const held = [
+			...new Set([
+				...(await membersHeldByBlocks(
+					tx,
+					memberLinks.map((link) => link.userId),
+				)),
+				...(await membersOfLegacyBlock(tx, orgId)),
+			]),
+		];
 		// A child-safety suspension keeps its own status and reason.
 		await writeBlockedState(tx, [orgId], {
 			status,
@@ -10846,8 +10852,13 @@ async function blockOrganizationById(
 			.from(tables.organization)
 			.where(eq(tables.organization.id, orgId))
 			.for("update");
-		// Members already deactivated by a block stay held by this one too.
-		const held = await membersHeldByBlocks(tx, memberUserIds);
+		// Members already deactivated by a block stay held by this one too:
+		// held by another block, or left by this organization's block from
+		// before block records.
+		const held = [
+			...(await membersHeldByBlocks(tx, memberUserIds)),
+			...(await membersOfLegacyBlock(tx, orgId)),
+		];
 
 		// A child-safety suspension keeps its own status and reason.
 		await writeBlockedState(tx, [orgId], { status: "deleted", blockReason });

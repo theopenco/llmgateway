@@ -10,7 +10,6 @@ import {
 	and,
 	assertOrganizationBlockDetails,
 	db,
-	desc,
 	eq,
 	childSafetySuspendedOrganizations,
 	findBlockHolders,
@@ -20,6 +19,7 @@ import {
 	isNull,
 	lockOrganizationBlocks,
 	lte,
+	membersOfLegacyBlock,
 	notInArray,
 	OrganizationBlockDetailsError,
 	tables,
@@ -196,17 +196,41 @@ async function assertNotUnderChildSafetyReview(
 }
 
 /**
- * Reactivates the candidates no other block holds and clears their reason.
- * Held ones stay deactivated and are shown the reason of a block holding
- * them; without `keepHeldMembers` they refuse the whole action.
+ * Reactivates the candidates no other block holds and clears their reason:
+ * the members the lifted records list, and the members assumed deactivated by
+ * a block from before records (every deactivated member). Held ones stay
+ * deactivated and are shown the reason of a block holding them; without
+ * `keepHeldMembers` they refuse the whole action.
  */
 async function restoreMembers(
 	tx: DbTransaction,
-	candidateUserIds: string[],
+	candidates: { listed: string[]; assumed: string[] },
 	exclude: { organizationIds: string[]; blockIds: string[] },
 	keepHeldMembers: boolean,
 ): Promise<{ restoredUserIds: string[]; heldUserIds: string[] }> {
+	const candidateUserIds = [
+		...new Set([...candidates.listed, ...candidates.assumed]),
+	];
 	const holders = await findBlockHolders(tx, candidateUserIds, exclude);
+	// A block from before records cannot say whom it deactivated, so any open
+	// block of another organization of theirs holds those members.
+	const assumedOnly = candidates.assumed.filter(
+		(id) => !candidates.listed.includes(id),
+	);
+	for (const [userId, heldBy] of await findBlockHolders(
+		tx,
+		assumedOnly,
+		exclude,
+		{ byMembership: true },
+	)) {
+		const known = holders.get(userId) ?? [];
+		holders.set(userId, [
+			...known,
+			...heldBy.filter(
+				(h) => !known.some((k) => k.organizationId === h.organizationId),
+			),
+		]);
+	}
 	const held = candidateUserIds.flatMap((userId) => {
 		const heldBy = holders.get(userId);
 		return heldBy ? [{ userId, heldBy }] : [];
@@ -346,18 +370,15 @@ export async function unblockOrganization(
 				];
 
 				// A block from before block records deactivated every member.
-				const candidateUserIds = [
-					...new Set([
-						...closing.flatMap((block) => block.deactivatedUserIds),
-						...(await deactivatedMembers(tx, [
-							...(own.length ? [] : [organizationId]),
-							...legacyCascadeIds,
-						])),
-					]),
-				];
 				const members = await restoreMembers(
 					tx,
-					candidateUserIds,
+					{
+						listed: closing.flatMap((block) => block.deactivatedUserIds),
+						assumed: await deactivatedMembers(tx, [
+							...(own.length ? [] : [organizationId]),
+							...legacyCascadeIds,
+						]),
+					},
 					{ organizationIds: liftedOrganizationIds, blockIds: closingIds },
 					keepHeldMembers,
 				);
@@ -463,11 +484,11 @@ export async function unblockOrganization(
 }
 
 /**
- * Repairs an organization re-enabled before unblock restored members: its
- * members that its last block deactivated (members by then, still
- * deactivated) and that no other blocked organization holds are reactivated
- * with their reason cleared. Held members refuse it unless
- * `keepHeldMembers` is set.
+ * Repairs an organization re-enabled before unblock restored members (its
+ * last lift was not an unblock made here): its members that its last block
+ * deactivated (members by then, still deactivated) and that no other blocked
+ * organization holds are reactivated with their reason cleared. Held members
+ * refuse it unless `keepHeldMembers` is set.
  */
 export async function restoreMembersOfReenabledOrganization(
 	organizationId: string,
@@ -502,31 +523,27 @@ export async function restoreMembersOfReenabledOrganization(
 						message: "Organization is blocked; unblock it instead",
 					});
 				}
-				const a = tables.auditLog;
-				const [lastBlock] = await tx
-					.select({ createdAt: a.createdAt })
-					.from(a)
+				// Unblocks made here restore their members; this repairs blocks
+				// from before block records only.
+				const candidates = await membersOfLegacyBlock(tx, organizationId);
+				const [legacyBlock] = await tx
+					.select({ id: tables.auditLog.id })
+					.from(tables.auditLog)
 					.where(
 						and(
-							eq(a.organizationId, organizationId),
-							eq(a.action, "organization.block"),
+							eq(tables.auditLog.organizationId, organizationId),
+							eq(tables.auditLog.action, "organization.block"),
 						),
 					)
-					.orderBy(desc(a.createdAt))
 					.limit(1);
-				if (!lastBlock) {
+				if (!legacyBlock) {
 					throw new HTTPException(409, {
 						message: "No block of this organization is on record",
 					});
 				}
-				const candidates = await deactivatedMembers(
-					tx,
-					[organizationId],
-					lastBlock.createdAt,
-				);
 				return await restoreMembers(
 					tx,
-					candidates,
+					{ listed: [], assumed: candidates },
 					{ organizationIds: [organizationId], blockIds: [] },
 					keepHeldMembers,
 				);

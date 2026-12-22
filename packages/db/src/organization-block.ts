@@ -18,6 +18,7 @@ import {
 	organization,
 	organizationBlock,
 	organizationNote,
+	user,
 	userOrganization,
 } from "./schema.js";
 
@@ -140,17 +141,20 @@ const DEACTIVATING_SOURCES = [
 
 /**
  * Which blocked organizations hold each member deactivated, from block state
- * only, never from reason texts: an organization of theirs with an open block
- * that deactivates members (only blocks deactivate members, so it holds every
- * deactivated member, also one deactivated before it), an open record that
- * lists them (a disable keeps holding those), or a block from before block
- * records. Excluded organizations and records (the ones an unblock lifts) do
- * not count.
+ * only, never from reason texts: an open record that lists them (the members
+ * its block deactivated, or that another block held then; a disable keeps
+ * holding those), or a block from before block records (those deactivated
+ * every member). `byMembership` also counts an open block that deactivates
+ * members as holding every member of its organization: only for members
+ * assumed deactivated by a block from before records, whose own block cannot
+ * say. Excluded organizations and records (the ones an unblock lifts) do not
+ * count.
  */
 export async function findBlockHolders(
 	executor: Pick<typeof db, "select">,
 	userIds: string[],
 	exclude: { organizationIds?: string[]; blockIds?: string[] } = {},
+	{ byMembership = false }: { byMembership?: boolean } = {},
 ): Promise<Map<string, BlockHolder[]>> {
 	const holders = new Map<string, BlockHolder[]>();
 	if (userIds.length === 0) {
@@ -193,26 +197,28 @@ export async function findBlockHolders(
 					sql`${b.deactivatedUserIds} && ${sql.param(userIds)}::text[]`,
 				),
 			),
-		executor
-			.select({
-				userId: userOrganization.userId,
-				organizationId: b.organizationId,
-				organizationName: organization.name,
-				customerReason: b.customerReason,
-			})
-			.from(b)
-			.innerJoin(organization, eq(organization.id, b.organizationId))
-			.innerJoin(
-				userOrganization,
-				eq(userOrganization.organizationId, b.organizationId),
-			)
-			.where(
-				and(
-					openBlock,
-					inArray(b.source, [...DEACTIVATING_SOURCES]),
-					inArray(userOrganization.userId, userIds),
-				),
-			),
+		byMembership
+			? executor
+					.select({
+						userId: userOrganization.userId,
+						organizationId: b.organizationId,
+						organizationName: organization.name,
+						customerReason: b.customerReason,
+					})
+					.from(b)
+					.innerJoin(organization, eq(organization.id, b.organizationId))
+					.innerJoin(
+						userOrganization,
+						eq(userOrganization.organizationId, b.organizationId),
+					)
+					.where(
+						and(
+							openBlock,
+							inArray(b.source, [...DEACTIVATING_SOURCES]),
+							inArray(userOrganization.userId, userIds),
+						),
+					)
+			: [],
 		executor
 			.select({
 				userId: userOrganization.userId,
@@ -247,6 +253,38 @@ export async function findBlockHolders(
 		add(row.userId, row);
 	}
 	return holders;
+}
+
+/**
+ * Members a block from before block records deactivated, as far as the data
+ * tells: the organization's deactivated members that had joined by its last
+ * block entry older than its first block record. Those blocks deactivated
+ * every member, so one deactivated for another reason is included too.
+ */
+export async function membersOfLegacyBlock(
+	executor: Pick<typeof db, "select">,
+	organizationId: string,
+): Promise<string[]> {
+	const rows = await executor
+		.select({ id: user.id })
+		.from(userOrganization)
+		.innerJoin(user, eq(user.id, userOrganization.userId))
+		.where(
+			and(
+				eq(userOrganization.organizationId, organizationId),
+				eq(user.status, "deactivated"),
+				sql`${userOrganization.createdAt} <= (
+					select max(${auditLog.createdAt}) from ${auditLog}
+					where ${auditLog.organizationId} = ${organizationId}
+						and ${auditLog.action} = 'organization.block'
+						and ${auditLog.createdAt} < coalesce((
+							select min(${organizationBlock.createdAt}) from ${organizationBlock}
+							where ${organizationBlock.organizationId} = ${organizationId}
+						), 'infinity')
+				)`,
+			),
+		);
+	return rows.map((row) => row.id);
 }
 
 /**
@@ -292,12 +330,21 @@ export async function findLegacyCascadeOrganizations(
 }
 
 /**
- * Organizations under a child-safety suspension: a review case holds one
- * (confirmed, or open with a suspension), an open suspension record, or the
- * suspension state itself. Read from the case and the organization, so a
- * suspension made before block records, or overwritten by an older admin
- * block, still counts. Only the review queue lifts one.
+ * A review case holds a suspension of its organization: confirmed, or open
+ * with an automatic suspension. The one definition of "suspended" for the
+ * admin routes, the review queue, the owner restriction and the backfill; a
+ * suspension made before block records, or overwritten by an admin block,
+ * still counts, and the queue lifts every one it holds.
  */
+export const caseHoldsSuspension = or(
+	eq(childSafetyReviewCase.status, "suspended"),
+	and(
+		eq(childSafetyReviewCase.status, "open"),
+		isNotNull(childSafetyReviewCase.suspendedAt),
+	),
+);
+
+/** Organizations a review case holds suspended (caseHoldsSuspension). */
 export async function childSafetySuspendedOrganizations(
 	executor: Pick<typeof db, "select">,
 	organizationIds: string[],
@@ -306,42 +353,13 @@ export async function childSafetySuspendedOrganizations(
 		return new Set();
 	}
 	const c = childSafetyReviewCase;
-	const b = organizationBlock;
-	const [cases, records, states] = await Promise.all([
-		executor
-			.select({ id: c.organizationId })
-			.from(c)
-			.where(
-				and(
-					inArray(c.organizationId, organizationIds),
-					or(
-						eq(c.status, "suspended"),
-						and(eq(c.status, "open"), isNotNull(c.suspendedAt)),
-					),
-				),
-			),
-		executor
-			.select({ id: b.organizationId })
-			.from(b)
-			.where(
-				and(
-					inArray(b.organizationId, organizationIds),
-					eq(b.source, "child_safety_review"),
-					isNull(b.unblockedAt),
-				),
-			),
-		executor
-			.select({ id: organization.id })
-			.from(organization)
-			.where(
-				and(
-					inArray(organization.id, organizationIds),
-					eq(organization.status, "inactive"),
-					eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
-				),
-			),
-	]);
-	return new Set([...cases, ...records, ...states].map((row) => row.id));
+	const rows = await executor
+		.select({ id: c.organizationId })
+		.from(c)
+		.where(
+			and(inArray(c.organizationId, organizationIds), caseHoldsSuspension),
+		);
+	return new Set(rows.map((row) => row.id));
 }
 
 /** Status and reason of a suspension; the owner restriction matches them. */

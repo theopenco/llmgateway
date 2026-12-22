@@ -22,11 +22,11 @@ import {
 import { invalidateOrganizationsCache } from "./cache-helpers.js";
 import { db } from "./db.js";
 import {
+	caseHoldsSuspension,
 	closeOrganizationBlocksBySource,
 	recordOrganizationBlock,
 } from "./organization-block.js";
 import {
-	auditLog,
 	childSafetyReviewCase,
 	childSafetyReviewHit,
 	organization,
@@ -251,10 +251,7 @@ async function isHeldByAnotherCase(
 			and(
 				eq(c.organizationId, organizationId),
 				ne(c.id, caseId),
-				or(
-					eq(c.status, "suspended"),
-					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
-				),
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);
@@ -297,9 +294,10 @@ async function wasRecentlyCleared(
 }
 
 /**
- * Lift a child-safety suspension; never another kind of block. Its record
- * closes; an admin block placed over it keeps the organization blocked, with
- * that block's reason, until the block is lifted.
+ * Lift a child-safety suspension; never another kind of block. Its records
+ * close; an admin block still open keeps the organization blocked, with that
+ * block's reason, until it is lifted. Decided from the open records only: an
+ * organization suspended while active had no admin block in force.
  */
 async function restoreOrganization(
 	executor: Executor,
@@ -318,15 +316,14 @@ async function restoreOrganization(
 		})
 		.from(organization)
 		.where(eq(organization.id, organizationId));
-	// Any other state (e.g. deleted by the customer) is not the suspension's.
+	// Any other state (an admin block's, or deleted by the customer) stays.
 	if (
 		current?.status !== "inactive" ||
 		current.blockReason !== CHILD_SAFETY_REVIEW_BLOCK_REASON
 	) {
 		return false;
 	}
-	// Another block holds it: an open record, or an admin block from before
-	// block records that nothing lifted since.
+	// An admin block placed over the suspension is open as a record.
 	const [open] = await executor
 		.select({ customerReason: organizationBlock.customerReason })
 		.from(organizationBlock)
@@ -338,41 +335,13 @@ async function restoreOrganization(
 		)
 		.orderBy(desc(organizationBlock.createdAt))
 		.limit(1);
-	const [lastStatusEntry] = open
-		? []
-		: await executor
-				.select({
-					action: auditLog.action,
-					blockReason: sql<
-						string | null
-					>`${auditLog.metadata} ->> 'blockReason'`,
-				})
-				.from(auditLog)
-				.where(
-					and(
-						eq(auditLog.organizationId, organizationId),
-						or(
-							inArray(auditLog.action, [
-								"organization.block",
-								"organization.unblock",
-							]),
-							and(
-								eq(auditLog.action, "organization.update"),
-								sql`${auditLog.metadata} ->> 'newStatus' = 'active'`,
-							),
-						),
-					),
-				)
-				.orderBy(desc(auditLog.createdAt))
-				.limit(1);
-	const next = open
-		? { status: "deleted" as const, blockReason: open.customerReason }
-		: lastStatusEntry?.action === "organization.block"
-			? { status: "deleted" as const, blockReason: lastStatusEntry.blockReason }
-			: { status: "active" as const, blockReason: null };
 	await executor
 		.update(organization)
-		.set(next)
+		.set(
+			open
+				? { status: "deleted", blockReason: open.customerReason }
+				: { status: "active", blockReason: null },
+		)
 		.where(eq(organization.id, organizationId));
 	return true;
 }
@@ -745,8 +714,8 @@ export async function decideChildSafetyReviewCase(
 				`Case is ${existing.status}, expected ${rule.from}`,
 			);
 		}
-		// Lift only a suspension this case set, and only when no other case
-		// holds one.
+		// Lift what this case holds (caseHoldsSuspension: every confirmed case,
+		// an open one only with a suspension), unless another case holds it.
 		let organizationChanged = false;
 		if (decision === "suspend") {
 			organizationChanged = await suspendOrganization(
@@ -759,7 +728,7 @@ export async function decideChildSafetyReviewCase(
 				["active", "inactive"],
 			);
 		} else if (
-			existing.suspendedAt &&
+			(existing.status === "suspended" || existing.suspendedAt) &&
 			!(await isHeldByAnotherCase(tx, existing.organizationId, caseId))
 		) {
 			organizationChanged = await restoreOrganization(
@@ -836,18 +805,14 @@ export async function findChildSafetyRestriction(
 						eq(organization.status, "inactive"),
 						eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
 					),
-					// Also when an older admin block overwrote the suspension state.
-					sql`exists (
-						select 1 from ${childSafetyReviewCase}
-						where ${childSafetyReviewCase.organizationId} = ${organization.id}
-							and (
-								${childSafetyReviewCase.status} = 'suspended'
-								or (
-									${childSafetyReviewCase.status} = 'open'
-									and ${childSafetyReviewCase.suspendedAt} is not null
-								)
-							)
-					)`,
+					// Also when an admin block wrote its own state over it.
+					inArray(
+						organization.id,
+						db
+							.select({ id: childSafetyReviewCase.organizationId })
+							.from(childSafetyReviewCase)
+							.where(caseHoldsSuspension),
+					),
 				),
 			),
 		)

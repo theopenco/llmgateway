@@ -852,6 +852,167 @@ describe("organization block and unblock flow", () => {
 		});
 	});
 
+	describe("round 3", () => {
+		const reviewer = { userId: "test-user-id", email: "admin@example.com" };
+
+		async function caseOn(orgId: string, autoSuspend: boolean) {
+			return await openChildSafetyReviewCase(
+				{
+					organizationId: orgId,
+					source: "content_filter",
+					trigger: "minors_and_csam",
+					requestId: `req-${orgId}-${autoSuspend}`,
+					score: 0.99,
+				},
+				autoSuspend ? { autoSuspend: true } : {},
+			);
+		}
+
+		// Finding 1: a case confirmed on an admin-blocked organization was never
+		// lifted by the queue, and every admin route refused it.
+		it.each([
+			"cascade unblock",
+			"second block",
+			"disable",
+			"suspension record",
+		])(
+			"a confirmation under an admin block ends where a route can leave (%s)",
+			async (between) => {
+				const p = `r3f1-${between.replace(/ /g, "-")}`;
+				await insertOrg(`${p}-a`);
+				await insertOrg(`${p}-s`);
+				await insertMember(`${p}-owner`, `${p}-s`);
+				await db
+					.insert(tables.userOrganization)
+					.values({ userId: `${p}-owner`, organizationId: `${p}-a` });
+				const { caseId } = await caseOn(`${p}-s`, false);
+				expect((await block(`${p}-a`)).status).toBe(200);
+				expect((await org(`${p}-s`))?.status).toBe("deleted");
+				await decideChildSafetyReviewCase(caseId, "suspend", reviewer, null);
+				if (between === "cascade unblock") {
+					expect((await unblock(`${p}-a`)).status).toBe(200);
+				} else if (between === "second block") {
+					expect((await block(`${p}-s`)).status).toBe(200);
+				} else if (between === "disable") {
+					const res = await adminRequest(
+						`/organizations/${p}-s/status`,
+						"PATCH",
+						{
+							status: "deleted",
+							category: "other",
+							internalComment: MARKER,
+						},
+					);
+					expect(res.status).toBe(200);
+				} else {
+					await recordOrganizationBlock(db, {
+						organizationId: `${p}-s`,
+						category: "child_safety",
+						internalComment: "backfill",
+						source: "child_safety_review",
+						customerReason: "child_safety_review",
+					});
+				}
+				await decideChildSafetyReviewCase(caseId, "restore", reviewer, null);
+				const open = await db.query.organizationBlock.findMany({
+					where: {
+						organizationId: { eq: `${p}-s` },
+						source: { eq: "child_safety_review" },
+						unblockedAt: { isNull: true },
+					},
+				});
+				expect(open).toHaveLength(0);
+				const s = await org(`${p}-s`);
+				if (s?.status !== "active") {
+					expect(s?.blockReason).not.toBe("child_safety_review");
+					expect((await unblock(`${p}-s`, true)).status).toBe(200);
+				}
+				if ((await org(`${p}-a`))?.status !== "active") {
+					expect((await unblock(`${p}-a`, true)).status).toBe(200);
+				}
+				expect((await org(`${p}-s`))?.status).toBe("active");
+				expect(await findChildSafetyRestriction(`${p}-owner`)).toBeNull();
+			},
+		);
+
+		// Finding 2: a dismissal read an old block entry and left it blocked.
+		it("a dismissal ends active after an unblock with no audit entry", async () => {
+			await insertOrg("r3f2");
+			await insertMember("r3f2-member", "r3f2");
+			await legacyBlock("r3f2", "Content that violates our Terms of Use");
+			// Unblocked without an audit entry (by hand, or a lost entry).
+			await db
+				.update(tables.organization)
+				.set({ status: "active", blockReason: null })
+				.where(eq(tables.organization.id, "r3f2"));
+			const opened = await caseOn("r3f2", true);
+			expect(opened.suspended).toBe(true);
+			await decideChildSafetyReviewCase(
+				opened.caseId,
+				"dismiss",
+				reviewer,
+				null,
+			);
+			expect(await org("r3f2")).toMatchObject({
+				status: "active",
+				blockReason: null,
+			});
+		});
+
+		// Finding 3: a member deactivated for another reason was reactivated or
+		// relabelled once two of their organizations were unblocked.
+		it.each([
+			["a", "b"],
+			["b", "a"],
+		])(
+			"keeps a member deactivated for another reason (unblock %s then %s)",
+			async (first, second) => {
+				const p = `r3f3-${first}${second}`;
+				const dispute = "A payment dispute on this account";
+				await insertOrg(`${p}-a`);
+				await insertOrg(`${p}-b`);
+				await insertMember(`${p}-a-owner`, `${p}-a`);
+				await insertMember(`${p}-b-owner`, `${p}-b`);
+				await insertMember(`${p}-disputed`, `${p}-a`, {
+					status: "deactivated",
+					blockReason: dispute,
+				});
+				await db
+					.insert(tables.userOrganization)
+					.values({ userId: `${p}-disputed`, organizationId: `${p}-b` });
+				expect((await block(`${p}-a`)).status).toBe(200);
+				expect((await block(`${p}-b`)).status).toBe(200);
+				expect((await unblock(`${p}-${first}`, true)).status).toBe(200);
+				expect((await unblock(`${p}-${second}`, true)).status).toBe(200);
+				expect(await user(`${p}-disputed`)).toMatchObject({
+					status: "deactivated",
+					blockReason: dispute,
+				});
+			},
+		);
+
+		it("restore-members leaves alone a member an unblock here did not restore", async () => {
+			await insertOrg("r3-lifted");
+			await insertMember("r3-lifted-owner", "r3-lifted");
+			await insertMember("r3-lifted-disputed", "r3-lifted", {
+				status: "deactivated",
+				blockReason: "A payment dispute on this account",
+			});
+			expect((await block("r3-lifted")).status).toBe(200);
+			expect((await unblock("r3-lifted")).status).toBe(200);
+			const res = await adminRequest(
+				"/organizations/r3-lifted/restore-members",
+				"POST",
+				{ internalComment: "Repair" },
+			);
+			expect(res.status).toBe(200);
+			expect(await user("r3-lifted-disputed")).toMatchObject({
+				status: "deactivated",
+				blockReason: "A payment dispute on this account",
+			});
+		});
+	});
+
 	// Finding: restore-members released a member another block holds.
 	it("restore-members keeps a member an unlisting block of another organization holds", async () => {
 		await insertOrg("rm-reenabled");

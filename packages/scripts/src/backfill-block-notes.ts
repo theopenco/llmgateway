@@ -30,17 +30,16 @@ import { readFileSync } from "node:fs";
 
 import {
 	and,
+	caseHoldsSuspension,
 	childSafetySuspendedOrganizations,
 	db,
 	eq,
 	inArray,
 	invalidateOrganizationsCache,
-	isNotNull,
 	isNull,
 	legacyBlockEvidence,
 	lockOrganizationBlocks,
 	notExists,
-	or,
 	recordOrganizationBlock,
 	tables,
 	writeBlockReason,
@@ -142,10 +141,7 @@ async function loadPendingSuspensions(
 		.from(c)
 		.where(
 			and(
-				or(
-					eq(c.status, "suspended"),
-					and(eq(c.status, "open"), isNotNull(c.suspendedAt)),
-				),
+				caseHoldsSuspension,
 				notExists(
 					executor
 						.select({ id: b.id })

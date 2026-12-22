@@ -24,6 +24,7 @@ import {
 	startDailyBeacon,
 	stopDailyBeacon,
 } from "./lib/beacon.js";
+import { drainSignInRecords } from "./lib/sign-in-record.js";
 
 import type { NodeSDK } from "@opentelemetry/sdk-node";
 import type { Server } from "node:http";
@@ -177,6 +178,9 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 
 		logger.info("Stopping daily beacon schedule");
 		stopDailyBeacon();
+
+		// No sign-in starts any more; finish the records of the last ones.
+		await drainSignInRecords();
 
 		logger.info("Closing database connection");
 		await closeDatabase();
