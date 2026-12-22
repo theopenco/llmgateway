@@ -40,7 +40,7 @@ export async function getOrCreatePersonalOrg(user: PersonalOrgUser) {
 				// DevPass never retains request/response payloads — only metadata.
 				// There is no setting to opt in.
 				retentionLevel: "none",
-				riskFlagged: await isUserHighRisk(user.id),
+				riskFlagged: await isUserHighRisk(user.id, tx),
 			})
 			.returning();
 
