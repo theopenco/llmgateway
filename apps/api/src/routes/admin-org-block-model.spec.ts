@@ -16,16 +16,32 @@
  * - owner-restricted: the owner of a suspended organization stays restricted.
  * - held-member: a member of an organization a block (not a disable) holds
  *   stays deactivated.
- * - manual-member: a member deactivated for another reason keeps that status
- *   and reason (main's own block relabelled every member, so not after one).
+ * - released: after an unblock or re-enable, a member of a lifted
+ *   organization that no block in force holds is active again. Exempt: a
+ *   member a block made on main of another organization left deactivated.
+ * - manual-member: a member deactivated by hand keeps that status and reason,
+ *   in every state. What is knowable: main's own block overwrote the status
+ *   and reason of every member, so a member deactivated by hand before a
+ *   block made on main is indistinguishable from one it deactivated; the
+ *   check holds for every member deactivated by hand after that.
  * - customer-visible: visible reasons are the fixed customer texts; no
  *   internal comment or category in the customer audit log.
  * - sign-in-retained: every successful sign-in's address is recorded.
- * - route-out: the queue and the admin routes return everything to active.
+ * - route-out: the queue and the admin routes return everything to active,
+ *   except members deactivated by hand.
  *
- * BLOCK_MODEL_SEED and BLOCK_MODEL_SEQUENCES override the defaults.
- * BLOCK_MODEL_REPORT=<file> collects the first violation of every sequence
- * into that file instead of failing at the first.
+ * Operations include a customer deleting its organization, a member
+ * deactivated by hand mid-sequence, and concurrent operations: a reviewer's
+ * decision interleaved with an admin operation (the decision holds the
+ * organization row while the admin operation reads), and two admin
+ * operations on organizations sharing a member.
+ *
+ * CI runs one seed. BLOCK_MODEL_SEEDS=all runs the nine seeds of ALL_SEEDS
+ * (or a comma-separated list); BLOCK_MODEL_SEED and BLOCK_MODEL_SEQUENCES
+ * override the defaults. BLOCK_MODEL_REPORT=<file.json> collects the first
+ * violation of every sequence (per seed, <file>-<seed>.json when several)
+ * instead of failing at the first:
+ *   BLOCK_MODEL_SEEDS=all pnpm exec vitest run apps/api/src/routes/admin-org-block-model.spec.ts
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -46,6 +62,7 @@ import {
 	inArray,
 	isNull,
 	openChildSafetyReviewCase,
+	sql,
 	tables,
 } from "@llmgateway/db";
 import { ACCOUNT_BLOCK_REASONS } from "@llmgateway/shared/account-block";
@@ -62,7 +79,15 @@ vi.mock("@/routes/payments.js", async (importOriginal) => {
 	return { ...original, getStripe: () => stripeMock };
 });
 
-const SEED = Number(process.env.BLOCK_MODEL_SEED ?? 20261221);
+const ALL_SEEDS = [
+	20261221, 424242, 20261222, 987654321, 196608, 5000000, 1, 7, 31337000,
+];
+const SEEDS =
+	process.env.BLOCK_MODEL_SEEDS === "all"
+		? ALL_SEEDS
+		: process.env.BLOCK_MODEL_SEEDS
+			? process.env.BLOCK_MODEL_SEEDS.split(",").map(Number)
+			: [Number(process.env.BLOCK_MODEL_SEED ?? ALL_SEEDS[0])];
 const SEQUENCES = Number(process.env.BLOCK_MODEL_SEQUENCES ?? 200);
 const REPORT = process.env.BLOCK_MODEL_REPORT;
 
@@ -75,10 +100,12 @@ const SCRIPTS_DIR = resolve("packages/scripts");
 const BURST = 60;
 
 type OrgKey = "A" | "B" | "S";
-type UserKey = "O" | "M" | "Q";
+type UserKey = "O" | "M" | "Q" | "N";
+const USER_KEYS: UserKey[] = ["O", "M", "Q", "N"];
 const ORG_KEYS: OrgKey[] = ["A", "B", "S"];
 // O owns A and S; M owns B and is a member of A; Q, deactivated for another
-// reason, is a member of A and B. Blocking A blocks B and S with it.
+// reason, is a member of A and B. Blocking A blocks S with it, and B too
+// unless N, in half the sequences, is a member of B only.
 type Role = NonNullable<(typeof tables.userOrganization.$inferInsert)["role"]>;
 const MEMBERSHIPS: [UserKey, OrgKey, Role][] = [
 	["O", "A", "owner"],
@@ -88,6 +115,7 @@ const MEMBERSHIPS: [UserKey, OrgKey, Role][] = [
 	["Q", "B", "developer"],
 	["O", "S", "owner"],
 ];
+const N_IN_B: [UserKey, OrgKey, Role] = ["N", "B", "developer"];
 const OWNER: Record<OrgKey, UserKey> = { A: "O", B: "M", S: "O" };
 
 interface Ctx {
@@ -95,7 +123,15 @@ interface Ctx {
 	rand: () => number;
 	/** Admin blocks in force: "own", "disable" or "cascade:<parent>". */
 	tokens: Record<OrgKey, Set<string>>;
-	qTouchedByMain: boolean;
+	memberships: [UserKey, OrgKey, Role][];
+	/** Members deactivated by hand; they keep that status and reason. */
+	manual: Set<UserKey>;
+	/** Organizations whose block made on main deactivated the member. */
+	mainBlockedBy: Record<UserKey, Set<OrgKey>>;
+	/** Organizations the last step lifted (unblock or re-enable). */
+	lifted: OrgKey[];
+	/** Members a disable keeps holding: deactivated by a block when it was made. */
+	disableHeld: Record<OrgKey, Set<UserKey>>;
 	log: string[];
 	last?: { org?: OrgKey; status: number; message: string };
 }
@@ -124,6 +160,21 @@ function pick<T>(ctx: Ctx, items: readonly T[]): T {
 	return items[Math.floor(ctx.rand() * items.length)]!;
 }
 
+/** Mostly an organization in the wanted state; any one otherwise. */
+async function pickOrg(ctx: Ctx, blocked: boolean): Promise<OrgKey> {
+	const orgs = await db.query.organization.findMany({
+		where: { id: { in: ORG_KEYS.map((key) => orgId(ctx, key)) } },
+		columns: { id: true, status: true },
+	});
+	const wanted = ORG_KEYS.filter(
+		(key) =>
+			((orgs.find((o) => o.id === orgId(ctx, key))?.status ?? "active") !==
+				"active") ===
+			blocked,
+	);
+	return pick(ctx, wanted.length > 0 && ctx.rand() < 0.8 ? wanted : ORG_KEYS);
+}
+
 const orgId = (ctx: Ctx, key: OrgKey) => `${ctx.p}-${key}`;
 const userId = (ctx: Ctx, key: UserKey) => `${ctx.p}-${key.toLowerCase()}`;
 
@@ -140,7 +191,7 @@ async function setUp(ctx: Ctx) {
 			credits: "0",
 		})),
 	);
-	for (const key of ["O", "M", "Q"] as const) {
+	for (const key of USER_KEYS) {
 		const id = userId(ctx, key);
 		await db.insert(tables.user).values({
 			id,
@@ -158,7 +209,7 @@ async function setUp(ctx: Ctx) {
 		});
 	}
 	await db.insert(tables.userOrganization).values(
-		MEMBERSHIPS.map(([user, org, role]) => ({
+		ctx.memberships.map(([user, org, role]) => ({
 			userId: userId(ctx, user),
 			organizationId: orgId(ctx, org),
 			role,
@@ -194,10 +245,22 @@ async function adminRequest(
 
 function lift(ctx: Ctx, org: OrgKey) {
 	ctx.tokens[org].clear();
+	ctx.disableHeld[org].clear();
+	ctx.lifted.push(org);
 	for (const key of ORG_KEYS) {
-		ctx.tokens[key].delete(`cascade:${org}`);
+		if (
+			ctx.tokens[key].delete(`cascade:${org}`) &&
+			ctx.tokens[key].size === 0
+		) {
+			ctx.lifted.push(key);
+		}
 	}
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const membersOf = (ctx: Ctx, org: OrgKey) =>
+	ctx.memberships.filter(([, o]) => o === org).map(([u]) => u);
 
 /** Organizations an open block of `org` cascaded to. */
 async function cascadedFrom(ctx: Ctx, org: OrgKey): Promise<OrgKey[]> {
@@ -356,7 +419,7 @@ async function blockOnMain(ctx: Ctx, org: OrgKey) {
 				blocked.map((key) => orgId(ctx, key)),
 			),
 		);
-	const members = MEMBERSHIPS.filter(([, o]) => o === org).map(([u]) => u);
+	const members = membersOf(ctx, org);
 	await db
 		.update(tables.user)
 		.set({ status: "deactivated", blockReason: REASONS[0] })
@@ -366,8 +429,10 @@ async function blockOnMain(ctx: Ctx, org: OrgKey) {
 				members.map((key) => userId(ctx, key)),
 			),
 		);
-	if (members.includes("Q")) {
-		ctx.qTouchedByMain = true;
+	for (const member of members) {
+		// Main overwrote the member's status and reason: unknowable from now.
+		ctx.manual.delete(member);
+		ctx.mainBlockedBy[member].add(org);
 	}
 	ctx.tokens[org].add("own");
 	for (const child of children) {
@@ -377,7 +442,12 @@ async function blockOnMain(ctx: Ctx, org: OrgKey) {
 }
 
 /** Main's re-enable: the organization only; its audit entry may be lost. */
-async function reenableOnMain(ctx: Ctx, org: OrgKey, audited: boolean) {
+async function reenableOnMain(
+	ctx: Ctx,
+	org: OrgKey,
+	audited: boolean,
+	membersByHand: boolean,
+) {
 	const [row] = await db
 		.select({ status: tables.organization.status })
 		.from(tables.organization)
@@ -400,10 +470,74 @@ async function reenableOnMain(ctx: Ctx, org: OrgKey, audited: boolean) {
 		});
 	}
 	ctx.tokens[org].clear();
-	return audited ? "audited" : "no audit entry";
+	// Staff reactivated its members by hand, those nothing else holds.
+	if (membersByHand) {
+		for (const member of membersOf(ctx, org)) {
+			const free = ctx.memberships
+				.filter(([u]) => u === member)
+				.every(([, o]) => ![...ctx.tokens[o]].some(DEACTIVATING));
+			if (free && !ctx.manual.has(member)) {
+				await db
+					.update(tables.user)
+					.set({ status: "active", blockReason: null })
+					.where(eq(tables.user.id, userId(ctx, member)));
+				ctx.mainBlockedBy[member].clear();
+			}
+		}
+	}
+	return `${audited ? "audited" : "no audit entry"}${membersByHand ? ", members by hand" : ""}`;
 }
 
-function backfill(ctx: Ctx) {
+/** Staff deactivate an active member by hand, for another reason. */
+async function deactivateByHand(ctx: Ctx) {
+	const users = await db.query.user.findMany({
+		where: { id: { in: USER_KEYS.map((k) => userId(ctx, k)) } },
+		columns: { id: true, status: true },
+	});
+	const active = USER_KEYS.filter(
+		(k) => users.find((u) => u.id === userId(ctx, k))?.status === "active",
+	);
+	if (active.length === 0) {
+		return "by hand: nobody active";
+	}
+	const key = pick(ctx, active);
+	await db
+		.update(tables.user)
+		.set({ status: "deactivated", blockReason: DISPUTE })
+		.where(eq(tables.user.id, userId(ctx, key)));
+	ctx.manual.add(key);
+	ctx.mainBlockedBy[key].clear();
+	return `deactivate ${key} by hand`;
+}
+
+/** The owner deletes the organization through the customer route. */
+async function customerDelete(ctx: Ctx, org: OrgKey) {
+	const login = await app.request("/auth/sign-in/email", {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			"X-Forwarded-For": "198.51.100.7",
+		},
+		body: JSON.stringify({
+			email: `${userId(ctx, OWNER[org])}@block-model.test`,
+			password: PASSWORD,
+		}),
+	});
+	if (login.status !== 200) {
+		return `customer delete ${org}: owner cannot sign in`;
+	}
+	const res = await app.request(`/orgs/${orgId(ctx, org)}`, {
+		method: "DELETE",
+		headers: { Cookie: login.headers.get("set-cookie") ?? "" },
+	});
+	ctx.last = { org, status: res.status, message: await res.text() };
+	if (res.status === 200) {
+		ctx.tokens[org].add("customer");
+	}
+	return `customer delete ${org}: ${res.status}`;
+}
+
+async function backfill(ctx: Ctx) {
 	ctx.last = undefined;
 	const input = join(tmp, `${ctx.p}.json`);
 	writeFileSync(
@@ -422,10 +556,36 @@ function backfill(ctx: Ctx) {
 			["src/backfill-block-notes.ts", "--input", input, "--apply"],
 			{ cwd: SCRIPTS_DIR, env: process.env, stdio: "pipe" },
 		);
-		return "applied";
 	} catch {
 		return "refused";
 	}
+	// By design the backfill records a block from before records as the
+	// organization's own, also one it was blocked with: it is unblocked
+	// separately from then on.
+	const recorded = await db
+		.select({ organizationId: tables.organizationBlock.organizationId })
+		.from(tables.organizationBlock)
+		.where(
+			and(
+				inArray(
+					tables.organizationBlock.organizationId,
+					ORG_KEYS.map((key) => orgId(ctx, key)),
+				),
+				eq(tables.organizationBlock.source, "backfill"),
+				isNull(tables.organizationBlock.unblockedAt),
+			),
+		);
+	for (const key of ORG_KEYS) {
+		if (recorded.some((row) => row.organizationId === orgId(ctx, key))) {
+			for (const token of [...ctx.tokens[key]]) {
+				if (token.startsWith("cascade:")) {
+					ctx.tokens[key].delete(token);
+				}
+			}
+			ctx.tokens[key].add("own");
+		}
+	}
+	return "applied";
 }
 
 /** Parallel sign-ins of an active member from distinct addresses. */
@@ -512,7 +672,7 @@ async function check(ctx: Ctx): Promise<Violation[]> {
 	});
 	const users = await db.query.user.findMany({
 		where: {
-			id: { in: (["O", "M", "Q"] as const).map((k) => userId(ctx, k)) },
+			id: { in: USER_KEYS.map((k) => userId(ctx, k)) },
 		},
 		columns: { id: true, status: true, blockReason: true },
 	});
@@ -557,25 +717,41 @@ async function check(ctx: Ctx): Promise<Violation[]> {
 	) {
 		add("refused-without-hold", `${ctx.last.org}: ${ctx.last.message}`);
 	}
-	for (const key of ["O", "M"] as const) {
+	for (const key of USER_KEYS) {
 		const u = userOf(key);
-		const holding = MEMBERSHIPS.filter(([m]) => m === key).find(([, o]) =>
-			[...ctx.tokens[o]].some(DEACTIVATING),
-		);
+		if (ctx.manual.has(key)) {
+			if (u.status !== "deactivated" || u.blockReason !== DISPUTE) {
+				add("manual-member", `${key} ${u.status}/${u.blockReason}`);
+			}
+			continue;
+		}
+		const holding = ctx.memberships
+			.filter(([m]) => m === key)
+			.find(
+				([, o]) =>
+					[...ctx.tokens[o]].some(DEACTIVATING) ||
+					(ctx.tokens[o].has("disable") && ctx.disableHeld[o].has(key)),
+			);
 		if (holding && u.status !== "deactivated") {
 			add("held-member", `${key} active while ${holding[1]} is blocked`);
+		}
+		// Lifted to active: a case may still hold one lifted along.
+		const liftedNow = ctx.lifted.filter((o) => !held[o]);
+		const lifted = liftedNow.find((o) => membersOf(ctx, o).includes(key));
+		const leftByMain = [...ctx.mainBlockedBy[key]].some(
+			(o) => !liftedNow.includes(o),
+		);
+		if (lifted && !holding && !leftByMain && u.status === "deactivated") {
+			add("released", `${key} still deactivated after lifting ${lifted}`);
+		}
+		if (u.status === "active") {
+			ctx.mainBlockedBy[key].clear();
 		}
 		if (u.blockReason !== null && !REASONS.includes(u.blockReason)) {
 			add("customer-visible", `${key} reason ${u.blockReason}`);
 		}
 	}
-	const q = userOf("Q");
-	if (
-		!ctx.qTouchedByMain &&
-		(q.status !== "deactivated" || q.blockReason !== DISPUTE)
-	) {
-		add("manual-member", `Q ${q.status}/${q.blockReason}`);
-	}
+	ctx.lifted = [];
 	const audit = await db.query.auditLog.findMany({
 		where: { organizationId: { in: ORG_KEYS.map((key) => orgId(ctx, key)) } },
 		columns: { metadata: true },
@@ -625,12 +801,12 @@ async function drain(ctx: Ctx): Promise<Violation[]> {
 			});
 		}
 	}
-	for (const key of ["O", "M"] as const) {
+	for (const key of USER_KEYS) {
 		const u = await db.query.user.findFirst({
 			where: { id: { eq: userId(ctx, key) } },
 			columns: { status: true },
 		});
-		if (u?.status !== "active") {
+		if (!ctx.manual.has(key) && u?.status !== "active") {
 			violations.push({
 				invariant: "route-out",
 				detail: `${key} ${u?.status}`,
@@ -645,6 +821,155 @@ async function drain(ctx: Ctx): Promise<Violation[]> {
 }
 
 type Op = [weight: number, run: (ctx: Ctx) => Promise<string | number>];
+
+async function disable(ctx: Ctx, org: OrgKey) {
+	const status = await adminRequest(ctx, org, "/status", "PATCH", {
+		status: "deleted",
+		category: "other",
+		internalComment: MARKER,
+	});
+	if (status === 200) {
+		// Read after it: a concurrent operation may have changed them before.
+		const users = await db.query.user.findMany({
+			where: { id: { in: membersOf(ctx, org).map((k) => userId(ctx, k)) } },
+			columns: { id: true, status: true },
+		});
+		ctx.tokens[org].add("disable");
+		// A disable deactivates nobody but keeps holding the members a block
+		// kept deactivated when it was made.
+		for (const key of membersOf(ctx, org)) {
+			const deactivated =
+				users.find((u) => u.id === userId(ctx, key))?.status === "deactivated";
+			const blocked = ctx.memberships.some(
+				([u, o]) => u === key && [...ctx.tokens[o]].some(DEACTIVATING),
+			);
+			if (deactivated && blocked && !ctx.manual.has(key)) {
+				ctx.disableHeld[org].add(key);
+			}
+		}
+	}
+	return status;
+}
+
+async function reenable(ctx: Ctx, org: OrgKey, keep: boolean) {
+	const before = await db.query.organization.findFirst({
+		where: { id: { eq: orgId(ctx, org) } },
+		columns: { status: true },
+	});
+	const status = await adminRequest(ctx, org, "/status", "PATCH", {
+		status: "active",
+		internalComment: UNBLOCK_MARKER,
+		...(keep ? { keepHeldMembers: true } : {}),
+	});
+	// Re-enabling an active organization changes nothing.
+	if (status === 200 && (before?.status ?? "active") !== "active") {
+		lift(ctx, org);
+	}
+	return status;
+}
+
+/** Admin operations that run concurrently with another operation. */
+const RACERS: [string, (ctx: Ctx, org: OrgKey) => Promise<number>][] = [
+	["block", block],
+	["unblock", async (ctx, org) => await unblock(ctx, org, false)],
+	["unblock keep", async (ctx, org) => await unblock(ctx, org, true)],
+	["disable", disable],
+	["re-enable keep", async (ctx, org) => await reenable(ctx, org, true)],
+];
+
+async function lockWaiters(): Promise<number> {
+	const result = await db.execute(
+		sql`select count(*)::int as n from pg_stat_activity
+			where datname = current_database() and wait_event_type = 'Lock'`,
+	);
+	const [first] = Array.isArray(result) ? result : [result];
+	return Number(first?.rows[0]?.n ?? 0);
+}
+
+async function waitUntil(done: () => Promise<boolean>, ms: number) {
+	const until = Date.now() + ms;
+	while (Date.now() < until && !(await done())) {
+		await sleep(5);
+	}
+}
+
+/**
+ * A reviewer's decision interleaved with an admin operation: the decision
+ * holds the organization row and waits on its case row (held here), the
+ * admin operation runs meanwhile, then the decision goes on.
+ */
+async function raceDecision(ctx: Ctx) {
+	const decision = pick(ctx, ["suspend", "dismiss", "restore"] as const);
+	const state = decision === "restore" ? "suspended" : "open";
+	const x = await orgWithCase(ctx, state);
+	// Mostly an organization whose block cascaded to it, lifted at once.
+	const parents = ORG_KEYS.filter((k) => ctx.tokens[x].has(`cascade:${k}`));
+	const lifting = parents.length > 0 && ctx.rand() < 0.7;
+	const y = lifting ? pick(ctx, parents) : pick(ctx, ORG_KEYS);
+	const [name, run] = lifting
+		? pick(
+				ctx,
+				RACERS.filter(([n]) => n !== "block" && n !== "disable"),
+			)
+		: pick(ctx, RACERS);
+	const caseId = await decidableCase(ctx, x, state);
+	if (!caseId) {
+		return `race ${decision}: no case`;
+	}
+	let release = () => {};
+	const released = new Promise<void>((r) => (release = r));
+	let locked = () => {};
+	const isLocked = new Promise<void>((r) => (locked = r));
+	const holder = db.transaction(async (tx) => {
+		await tx
+			.select({ id: tables.childSafetyReviewCase.id })
+			.from(tables.childSafetyReviewCase)
+			.where(eq(tables.childSafetyReviewCase.id, caseId))
+			.for("update");
+		locked();
+		await released;
+	});
+	await isLocked;
+	const decided = decideChildSafetyReviewCase(
+		caseId,
+		decision,
+		{ userId: "test-user-id", email: "admin@example.com" },
+		null,
+	).then(
+		() => "decided",
+		(error: Error) => `failed: ${error.message}`,
+	);
+	await waitUntil(async () => (await lockWaiters()) >= 1, 1000);
+	let adminDone = false;
+	const admin = run(ctx, y).finally(() => {
+		adminDone = true;
+	});
+	await waitUntil(async () => adminDone || (await lockWaiters()) >= 2, 1000);
+	release();
+	const [d, a] = await Promise.all([decided, admin]);
+	await holder;
+	ctx.last = undefined;
+	return `race ${decision} ${x} (${d}) with ${name} ${y}: ${a}`;
+}
+
+/** Two admin operations at once on organizations sharing a member. */
+async function raceAdmin(ctx: Ctx) {
+	const [x, y] = pick(ctx, [
+		["A", "B"],
+		["B", "A"],
+		["A", "S"],
+		["S", "A"],
+	] as const);
+	const [n1, r1] = pick(ctx, RACERS);
+	const [n2, r2] = pick(ctx, RACERS);
+	const delay = Math.floor(ctx.rand() * 10);
+	const [s1, s2] = await Promise.all([
+		r1(ctx, x),
+		sleep(delay).then(async () => await r2(ctx, y)),
+	]);
+	ctx.last = undefined;
+	return `concurrently ${n1} ${x}: ${s1} and ${n2} ${y}: ${s2}`;
+}
 
 /** A suspension as main made it: no block record. */
 async function suspendOnMain(ctx: Ctx, org: OrgKey) {
@@ -664,14 +989,14 @@ const OPS: Op[] = [
 	[
 		4,
 		async (ctx) => {
-			const org = pick(ctx, ORG_KEYS);
+			const org = await pickOrg(ctx, false);
 			return `block ${org}: ${await block(ctx, org)}`;
 		},
 	],
 	[
 		4,
 		async (ctx) => {
-			const org = pick(ctx, ORG_KEYS);
+			const org = await pickOrg(ctx, true);
 			const keep = ctx.rand() < 0.5;
 			return `unblock ${org}${keep ? " keep" : ""}: ${await unblock(ctx, org, keep)}`;
 		},
@@ -679,37 +1004,16 @@ const OPS: Op[] = [
 	[
 		1,
 		async (ctx) => {
-			const org = pick(ctx, ORG_KEYS);
-			const status = await adminRequest(ctx, org, "/status", "PATCH", {
-				status: "deleted",
-				category: "other",
-				internalComment: MARKER,
-			});
-			if (status === 200) {
-				ctx.tokens[org].add("disable");
-			}
-			return `disable ${org}: ${status}`;
+			const org = await pickOrg(ctx, false);
+			return `disable ${org}: ${await disable(ctx, org)}`;
 		},
 	],
 	[
 		1,
 		async (ctx) => {
-			const org = pick(ctx, ORG_KEYS);
+			const org = await pickOrg(ctx, true);
 			const keep = ctx.rand() < 0.5;
-			const before = await db.query.organization.findFirst({
-				where: { id: { eq: orgId(ctx, org) } },
-				columns: { status: true },
-			});
-			const status = await adminRequest(ctx, org, "/status", "PATCH", {
-				status: "active",
-				internalComment: UNBLOCK_MARKER,
-				...(keep ? { keepHeldMembers: true } : {}),
-			});
-			// Re-enabling an active organization changes nothing.
-			if (status === 200 && (before?.status ?? "active") !== "active") {
-				lift(ctx, org);
-			}
-			return `re-enable ${org}${keep ? " keep" : ""}: ${status}`;
+			return `re-enable ${org}${keep ? " keep" : ""}: ${await reenable(ctx, org, keep)}`;
 		},
 	],
 	[
@@ -756,7 +1060,11 @@ const OPS: Op[] = [
 			return `restore ${org}: ${await decide(ctx, org, "restore")}`;
 		},
 	],
-	[0.15, async (ctx) => `backfill: ${backfill(ctx)}`],
+	[1, async (ctx) => `backfill: ${await backfill(ctx)}`],
+	[1, async (ctx) => await deactivateByHand(ctx)],
+	[1, async (ctx) => await customerDelete(ctx, pick(ctx, ORG_KEYS))],
+	[2, async (ctx) => await raceDecision(ctx)],
+	[2, async (ctx) => await raceAdmin(ctx)],
 ];
 
 function choose(ctx: Ctx, ops: Op[]): Op[1] {
@@ -772,15 +1080,25 @@ function choose(ctx: Ctx, ops: Op[]): Op[1] {
 }
 
 async function runSequence(
+	seed: number,
 	index: number,
 ): Promise<{ log: string[]; violation?: Violation }> {
 	const ctx: Ctx = {
-		p: `model-${SEED}-${index}`,
-		rand: mulberry32(Math.imul(SEED ^ index, 2654435761)),
+		p: `model-${seed}-${index}`,
+		rand: mulberry32(
+			Math.imul(seed, 2654435761) ^ Math.imul(index + 1, 2246822519),
+		),
 		tokens: { A: new Set(), B: new Set(), S: new Set() },
-		qTouchedByMain: false,
+		memberships: [...MEMBERSHIPS],
+		manual: new Set(["Q"]),
+		mainBlockedBy: { O: new Set(), M: new Set(), Q: new Set(), N: new Set() },
+		lifted: [],
+		disableHeld: { A: new Set(), B: new Set(), S: new Set() },
 		log: [],
 	};
+	if (ctx.rand() < 0.5) {
+		ctx.memberships.push(N_IN_B);
+	}
 	await setUp(ctx);
 	// History from before this change: per organization, maybe blocked on
 	// main (and maybe re-enabled, its audit entry maybe lost), maybe suspended.
@@ -792,9 +1110,10 @@ async function runSequence(
 			);
 			if (ctx.rand() < 0.5) {
 				const audited = ctx.rand() < 0.5;
+				const membersByHand = ctx.rand() < 0.5;
 				main.push(
 					async () =>
-						`main re-enable ${org}: ${await reenableOnMain(ctx, org, audited)}`,
+						`main re-enable ${org}: ${await reenableOnMain(ctx, org, audited, membersByHand)}`,
 				);
 			}
 		}
@@ -846,43 +1165,52 @@ describe("organization blocks, model-based", () => {
 		await deleteAll();
 	});
 
-	it(`keeps every invariant over ${SEQUENCES} sequences (seed ${SEED})`, async () => {
-		const found: { sequence: number; log: string[]; violation: Violation }[] =
-			[];
-		const samples: string[][] = [];
-		for (let index = 0; index < SEQUENCES; index++) {
-			const { log, violation } = await runSequence(index);
-			if (samples.length < 8) {
-				samples.push(log);
+	it.each(SEEDS)(
+		`keeps every invariant over ${SEQUENCES} sequences (seed %i)`,
+		async (seed) => {
+			const found: {
+				sequence: number;
+				log: string[];
+				violation: Violation;
+			}[] = [];
+			const samples: string[][] = [];
+			for (let index = 0; index < SEQUENCES; index++) {
+				const { log, violation } = await runSequence(seed, index);
+				if (samples.length < 8) {
+					samples.push(log);
+				}
+				if (!violation) {
+					continue;
+				}
+				found.push({ sequence: index, log, violation });
+				if (!REPORT) {
+					break;
+				}
 			}
-			if (!violation) {
-				continue;
+			if (REPORT) {
+				const byInvariant: Record<string, number> = {};
+				for (const f of found) {
+					byInvariant[f.violation.invariant] =
+						(byInvariant[f.violation.invariant] ?? 0) + 1;
+				}
+				writeFileSync(
+					SEEDS.length > 1
+						? REPORT.replace(/(\.json)?$/, `-${seed}.json`)
+						: REPORT,
+					JSON.stringify(
+						{ seed, sequences: SEQUENCES, byInvariant, found, samples },
+						null,
+						2,
+					),
+				);
 			}
-			found.push({ sequence: index, log, violation });
-			if (!REPORT) {
-				break;
-			}
-		}
-		if (REPORT) {
-			const byInvariant: Record<string, number> = {};
-			for (const f of found) {
-				byInvariant[f.violation.invariant] =
-					(byInvariant[f.violation.invariant] ?? 0) + 1;
-			}
-			writeFileSync(
-				REPORT,
-				JSON.stringify(
-					{ seed: SEED, sequences: SEQUENCES, byInvariant, found, samples },
-					null,
-					2,
-				),
-			);
-		}
-		const first = found[0];
-		expect(
-			first,
-			first &&
-				`seed ${SEED}, sequence ${first.sequence}: ${first.violation.invariant} (${first.violation.detail}) after\n${first.log.join("\n")}`,
-		).toBeUndefined();
-	}, 1_800_000);
+			const first = found[0];
+			expect(
+				first,
+				first &&
+					`seed ${seed}, sequence ${first.sequence}: ${first.violation.invariant} (${first.violation.detail}) after\n${first.log.join("\n")}`,
+			).toBeUndefined();
+		},
+		1_800_000,
+	);
 });
