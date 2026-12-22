@@ -135,6 +135,15 @@ describe("getFinishReasonFromError", () => {
 		);
 	});
 
+	it("returns gateway_error for an Azure deployment without quota on 400", () => {
+		expect(
+			getFinishReasonFromError(
+				400,
+				'{"error":{"message":"Insufficient quota available for instant inference."}}',
+			),
+		).toBe("gateway_error");
+	});
+
 	it("returns gateway_error for Fireworks monthly spending limit", () => {
 		expect(
 			getFinishReasonFromError(

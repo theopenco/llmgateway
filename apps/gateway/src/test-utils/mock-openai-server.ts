@@ -64,6 +64,17 @@ function extractTimeoutDelay(content: string): number | null {
 function extractStatusCodeTrigger(
 	content: string,
 ): { statusCode: number; errorResponse: object } | null {
+	// Azure's 400 for a deployment that has no quota left.
+	if (content.includes("TRIGGER_NO_QUOTA_400")) {
+		return {
+			statusCode: 400,
+			errorResponse: {
+				error: {
+					message: "Insufficient quota available for instant inference.",
+				},
+			},
+		};
+	}
 	const match = content.match(/TRIGGER_STATUS_(\d{3})/);
 	if (!match) {
 		return null;

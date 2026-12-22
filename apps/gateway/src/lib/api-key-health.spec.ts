@@ -72,6 +72,15 @@ describe("api-key-health", () => {
 			expect(isKeyHealthy("LLM_ANTHROPIC_API_KEY", 0)).toBe(false);
 		});
 
+		it("should count an Azure deployment without quota against the key", () => {
+			const body =
+				'{"error":{"message":"Insufficient quota available for instant inference."}}';
+			reportKeyError("LLM_AZURE_API_KEY", 0, 400, body);
+			reportKeyError("LLM_AZURE_API_KEY", 0, 400, body);
+			reportKeyError("LLM_AZURE_API_KEY", 0, 400, body);
+			expect(isKeyHealthy("LLM_AZURE_API_KEY", 0)).toBe(false);
+		});
+
 		it("should not permanently blacklist an out-of-funds key", () => {
 			reportKeyError("LLM_TENCENT_API_KEY", 0, 402);
 			expect(

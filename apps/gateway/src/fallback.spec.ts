@@ -924,6 +924,31 @@ describe("fallback and error status code handling", () => {
 			expect(log.errorDetails?.responseText).toContain("model_not_found");
 		});
 
+		test("a provider 400 for missing quota is a gateway_error, not passed through as 400", async () => {
+			await setupCustomKeys();
+
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "llmgateway/custom",
+					messages: [{ role: "user", content: "TRIGGER_NO_QUOTA_400" }],
+				}),
+			});
+
+			expect(res.status).toBe(500);
+			const json = await res.json();
+			expect(json.error.type).toBe("gateway_error");
+
+			const logs = await waitForLogs(1);
+			expect(logs.length).toBe(1);
+			expect(logs[0].finishReason).toBe("gateway_error");
+			expect(logs[0].errorDetails?.statusCode).toBe(400);
+		});
+
 		test("401 auth error is classified as gateway_error with correct error details in DB log", async () => {
 			await setupCustomKeys();
 
