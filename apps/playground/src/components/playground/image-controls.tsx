@@ -133,6 +133,9 @@ export function ImageControls({
 	const primaryModel = selectedModels[0] ?? "";
 	const config = getModelImageConfig(primaryModel);
 	const svgSelected = supportsSvgOutput && imageFormat === "svg";
+	const svgOnly =
+		selectedModels.length > 0 &&
+		selectedModels.every((model) => getModelImageConfig(model).svgOnly);
 	// SVG output takes no reference images, so attachments are off while it is on.
 	const acceptsImages = isEditModel && !svgSelected;
 	const limitMessage = `The selected models accept at most ${maxInputImages} reference image${maxInputImages === 1 ? "" : "s"}.`;
@@ -508,15 +511,19 @@ export function ImageControls({
 						</Select>
 					)}
 					<Select
-						value={String(imageCount)}
+						value={svgOnly ? "1" : String(imageCount)}
 						onValueChange={(val) => setImageCount(Number(val) as 1 | 2 | 3 | 4)}
-						disabled={svgSelected}
+						disabled={svgSelected || svgOnly}
 					>
 						<SelectTrigger
 							size="sm"
 							className="min-w-[90px]"
 							aria-label="Number of images"
-							title={svgSelected ? "SVG output returns one image" : undefined}
+							title={
+								svgSelected || svgOnly
+									? "SVG output returns one image"
+									: undefined
+							}
 						>
 							<SelectValue placeholder="Count" />
 						</SelectTrigger>

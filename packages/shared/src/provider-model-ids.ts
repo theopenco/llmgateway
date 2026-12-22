@@ -46,7 +46,11 @@ export function getProviderModelKind(
 	if (mapping.embeddings || output.includes("embedding")) {
 		return "embedding";
 	}
-	if (mapping.imageGenerations || output.includes("image")) {
+	// SVG-only mappings answer ordinary chat requests, so the chat probe fits.
+	if (
+		mapping.imageGenerations ||
+		(output.includes("image") && !mapping.svgOnly)
+	) {
 		return "image";
 	}
 	if (mapping.decisions || output.includes("decision")) {

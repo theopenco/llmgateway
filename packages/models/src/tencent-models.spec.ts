@@ -44,6 +44,23 @@ describe("Tencent Singapore catalogue", () => {
 		);
 	});
 
+	it("serves deepseek/deepseek-flash as 1214 only", () => {
+		const live = catalogue
+			.filter((model) =>
+				model.providers.some(
+					(mapping) =>
+						mapping.providerId === "tencent" &&
+						mapping.externalId === "deepseek/deepseek-flash" &&
+						!mapping.deactivatedAt,
+				),
+			)
+			.map((model) => model.id);
+		expect(live).toEqual(["deepseek-v4.1-flash-1214"]);
+		expect(tencentMapping("deepseek-v4.1-flash-1017")?.deactivatedAt).toEqual(
+			new Date("2026-12-22"),
+		);
+	});
+
 	it("never duplicates a provider mapping within a model", () => {
 		for (const model of catalogue) {
 			const providerIds = model.providers.map((mapping) => mapping.providerId);
@@ -83,6 +100,15 @@ describe("Tencent DeepSeek peak pricing", () => {
 		],
 		[
 			"deepseek-v4.1-flash-1017",
+			"0.15e-6",
+			"0.6e-6",
+			"0.003e-6",
+			"0.3e-6",
+			"1.2e-6",
+			"0.006e-6",
+		],
+		[
+			"deepseek-v4.1-flash-1214",
 			"0.15e-6",
 			"0.6e-6",
 			"0.003e-6",

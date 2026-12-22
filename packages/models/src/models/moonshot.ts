@@ -587,6 +587,7 @@ export const moonshotModels = [
 				supportedToolChoices: ["auto", "none"],
 				jsonOutput: true,
 				jsonOutputSchema: true,
+				supportsDeveloperRole: false,
 			},
 		],
 	},

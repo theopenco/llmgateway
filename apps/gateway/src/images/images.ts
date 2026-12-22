@@ -114,7 +114,7 @@ const imageGenerationsRequestSchema = z
 		}),
 		background: z.enum(["transparent", "opaque", "auto"]).optional().openapi({
 			description:
-				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5 and Gemini Nano Banana 3. `transparent` requires `png` output (or `webp` on GPT Image). Ignored by other models.",
+				"Background behavior for models with a native background control: GPT Image (OpenAI and Azure), Seedream 5.5 and Gemini Nano Banana 3. `transparent` requires `png` output (or `webp` on GPT Image). QuiverAI Arrow receives it as a prompt hint. Ignored by other models.",
 			example: "transparent",
 		}),
 		output_format: z
@@ -122,7 +122,7 @@ const imageGenerationsRequestSchema = z
 			.optional()
 			.openapi({
 				description:
-					"The file format of the generated image for GPT Image models and Seedream 5.5 (`png` or `jpeg`). `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
+					"The file format of the generated image for GPT Image models and Seedream 5.5 (`png` or `jpeg`). `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, QuiverAI Arrow, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
 				example: "svg",
 			}),
 		svg: svgOptionsSchema.nullable().optional().openapi({
@@ -342,7 +342,10 @@ function sizeToAspectRatio(size: string): string | undefined {
  * Build the prompt text for the chat completions model.
  * Incorporates quality and style hints so the model knows what to generate.
  */
-function buildImagePrompt(request: ImageGenerationsRequest): string {
+function buildImagePrompt(
+	request: ImageGenerationsRequest,
+	backgroundInPrompt: boolean,
+): string {
 	let prompt = `Generate an image based on the following description: ${request.prompt}`;
 
 	if (request.style === "vivid") {
@@ -353,6 +356,14 @@ function buildImagePrompt(request: ImageGenerationsRequest): string {
 
 	if (request.quality === "hd" || request.quality === "high") {
 		prompt += "\n\nQuality: high quality, detailed.";
+	}
+
+	if (
+		backgroundInPrompt &&
+		request.background &&
+		request.background !== "auto"
+	) {
+		prompt += `\n\nBackground: ${request.background}.`;
 	}
 
 	if (request.n && request.n > 1) {
@@ -789,7 +800,10 @@ const svgOutputModelIds = models
 // SVG output is only served by mappings declaring `svgOutput`. A model
 // requested without a provider prefix must declare it on every active mapping,
 // so routing cannot land on one that rejects the format.
-function modelSupportsSvgOutput(model: string): boolean {
+function everyMappingDeclares(
+	model: string,
+	flag: "svgOutput" | "svgOnly",
+): boolean {
 	const { providerId, modelId } = parseImageModelRef(model);
 	const now = new Date();
 	const mappings = providerMappings(modelId).filter(
@@ -797,7 +811,17 @@ function modelSupportsSvgOutput(model: string): boolean {
 			(!providerId || p.providerId === providerId) &&
 			(!p.deactivatedAt || p.deactivatedAt > now),
 	);
-	return mappings.length > 0 && mappings.every((p) => p.svgOutput === true);
+	return mappings.length > 0 && mappings.every((p) => p[flag] === true);
+}
+
+// A model that only draws SVG returns it without being asked.
+function defaultOutputFormat(
+	request: Pick<ImageGenerationsRequest, "output_format">,
+	model: string,
+): void {
+	if (everyMappingDeclares(model, "svgOnly")) {
+		request.output_format ??= "svg";
+	}
 }
 
 function getSvgOutputError(
@@ -808,9 +832,12 @@ function getSvgOutputError(
 	model: string,
 ): string | undefined {
 	if (request.output_format !== "svg") {
+		if (everyMappingDeclares(model, "svgOnly")) {
+			return `Model ${model} returns only SVG. Omit output_format or set it to "svg".`;
+		}
 		return request.svg ? "svg requires output_format=svg." : undefined;
 	}
-	if (!modelSupportsSvgOutput(model)) {
+	if (!everyMappingDeclares(model, "svgOutput")) {
 		return `Model ${model} does not support SVG output. Use one of: ${svgOutputModelIds.join(", ")}.`;
 	}
 	if ((request.n ?? 1) !== 1) {
@@ -1011,6 +1038,7 @@ images.openapi(generations, async (c): Promise<any> => {
 
 	assertImageModel(model);
 
+	defaultOutputFormat(request, model);
 	const svgOutputError = getSvgOutputError(request, model);
 	if (svgOutputError) {
 		await logImageClientError(
@@ -1044,7 +1072,10 @@ images.openapi(generations, async (c): Promise<any> => {
 	}
 
 	// Build the chat completions request
-	const chatPrompt = buildImagePrompt(request);
+	const chatPrompt = buildImagePrompt(
+		request,
+		everyMappingDeclares(model, "svgOnly"),
+	);
 	const aspectRatio =
 		request.aspect_ratio ??
 		(request.size ? sizeToAspectRatio(request.size) : undefined);
@@ -1204,7 +1235,7 @@ const imageEditsRequestSchema = z
 			.optional()
 			.openapi({
 				description:
-					"Output image format. `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
+					"Output image format. `svg` returns a base64-encoded SVG document in `b64_json`; it requires a model with SVG output (GPT Image 2.6, QuiverAI Arrow, or Gemini Nano Banana 3 for a layered SVG with editable text) and `n` of 1, and does not accept `output_compression`.",
 				example: "png",
 			}),
 		svg: svgOptionsSchema.nullable().optional().openapi({
@@ -1576,6 +1607,7 @@ async function processImageEdit(
 	const model = resolveImageRequestModel(request.model);
 
 	assertImageModel(model);
+	defaultOutputFormat(request, model);
 	const svgOutputError = getSvgOutputError(request, model);
 	if (svgOutputError) {
 		await logImageClientError(
