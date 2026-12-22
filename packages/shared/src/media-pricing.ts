@@ -722,6 +722,24 @@ export function getMediaPricing(
 	return null;
 }
 
+/** Formatted prices with the labels of the rows that share them, in order. */
+export function groupRowsByPrice(
+	rows: readonly MediaPricingRow[],
+	priceOf: (row: MediaPricingRow) => MediaPrice | null | undefined,
+	digits?: number,
+): [price: string, labels: string[]][] {
+	const labelsByPrice = new Map<string, string[]>();
+	for (const row of rows) {
+		const price = priceOf(row);
+		if (price) {
+			const formatted = formatMediaPrice(price.price, digits);
+			const labels = labelsByPrice.get(formatted) ?? [];
+			labelsByPrice.set(formatted, [...labels, row.label]);
+		}
+	}
+	return Array.from(labelsByPrice);
+}
+
 /** Cheapest and priciest unit price, leaving out the reference-video rates. */
 export function getMediaPriceRange(
 	pricing: MediaPricing,

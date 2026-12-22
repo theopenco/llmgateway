@@ -1107,6 +1107,7 @@ export function ProviderSection({
 						mapping={activeMapping}
 						pricing={mediaPricing}
 						imageInputRequired={imageInputRequired}
+						detailed={detailed}
 					/>
 				)}
 

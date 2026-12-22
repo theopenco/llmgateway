@@ -16,6 +16,7 @@ import {
 	formatMediaPrice,
 	getMediaPriceDigits,
 	getMediaSpecs,
+	groupRowsByPrice,
 	VIDEO_INPUT_COLUMN,
 } from "@/media-pricing";
 
@@ -108,8 +109,27 @@ export function MediaPriceValue({
 	);
 }
 
-/** What the table leaves out: input charges and how the provider meters. */
-export function getMediaPricingNotes(pricing: MediaPricing): string[] {
+/** "With audio: $2.40 per 1M tokens at 720p, 1080p", one per column. */
+function describeTokenPrices({ columns, rows }: MediaPricing): string[] {
+	return columns.map(
+		({ label }, column) =>
+			`${label}: ${groupRowsByPrice(rows, (row) => row.tokenPrices?.[column])
+				.map(
+					([price, labels], index) =>
+						`${price}${index === 0 ? " per 1M tokens" : ""} at ${labels.join(", ")}`,
+				)
+				.join("; ")}`,
+	);
+}
+
+/**
+ * What the table leaves out: input charges and how the provider meters.
+ * `detailed` adds the token rate behind every estimate.
+ */
+export function getMediaPricingNotes(
+	pricing: MediaPricing,
+	detailed = false,
+): string[] {
 	const { inputImage, tokenRates, rows, columns, kind, estimated } = pricing;
 	const notes: string[] = [];
 	if (inputImage) {
@@ -141,6 +161,9 @@ export function getMediaPricingNotes(pricing: MediaPricing): string[] {
 						)
 						.join(", ")}`
 				: "Estimates, billed by tokens",
+			...(detailed && rows.every(({ tokenPrices }) => tokenPrices)
+				? describeTokenPrices(pricing)
+				: []),
 		);
 	}
 	return notes;
@@ -347,15 +370,17 @@ export function MediaPricingPanel({
 	pricing,
 	imageInputRequired,
 	dense,
+	detailed,
 	className,
 }: {
 	mapping: MediaPricingMapping;
 	pricing: MediaPricing;
 	imageInputRequired?: boolean | null;
 	dense?: boolean;
+	detailed?: boolean;
 	className?: string;
 }) {
-	const notes = getMediaPricingNotes(pricing);
+	const notes = getMediaPricingNotes(pricing, detailed);
 	const specs = getMediaSpecs(mapping, pricing, imageInputRequired);
 	return (
 		<div className={cn("space-y-2.5", className)}>

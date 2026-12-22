@@ -6,6 +6,7 @@ import {
 	getMediaPricing,
 	getVideoInputLengths,
 	getVideoLengths,
+	groupRowsByPrice,
 	VIDEO_INPUT_COLUMN,
 } from "@llmgateway/shared/media-pricing";
 import { estimateVideoInputDurationSeconds } from "@llmgateway/shared/video-generation-config";
@@ -148,27 +149,15 @@ const listFormat = new Intl.ListFormat("en-US", { type: "conjunction" });
 
 /** "$0.103 per second at 480p, $0.231 at 720p, and $0.569 at 1080p" */
 function describeColumn(pricing: MediaPricing, columnIndex: number): string {
-	const digits = getMediaPriceDigits(pricing);
-	const labelsByPrice = new Map<string, string[]>();
-	for (const row of pricing.rows) {
-		const price = row.prices[columnIndex];
-		if (price) {
-			const formatted = formatMediaPrice(price.price, digits);
-			const label = row.label.startsWith("Any ")
-				? row.label.toLowerCase()
-				: row.label;
-			labelsByPrice.set(formatted, [
-				...(labelsByPrice.get(formatted) ?? []),
-				label,
-			]);
-		}
-	}
 	const unit = pricing.kind === "video" ? "second" : "image";
 	return listFormat.format(
-		Array.from(
-			labelsByPrice,
+		groupRowsByPrice(
+			pricing.rows,
+			(row) => row.prices[columnIndex],
+			getMediaPriceDigits(pricing),
+		).map(
 			([price, labels], index) =>
-				`${price}${index === 0 ? ` per ${unit}` : ""} at ${listFormat.format(labels)}`,
+				`${price}${index === 0 ? ` per ${unit}` : ""} at ${listFormat.format(labels.map((label) => (label.startsWith("Any ") ? label.toLowerCase() : label)))}`,
 		),
 	);
 }

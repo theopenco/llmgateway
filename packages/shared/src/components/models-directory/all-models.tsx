@@ -127,10 +127,10 @@ import {
 	getInputCharacterPricePer1K,
 	inputPriceInUnit,
 	isPriceUnitField,
-	minUnitPrice,
 	outputPriceInUnit,
 	parseStrictPrice,
 	PRICE_UNIT_FIELDS,
+	unitPriceRange,
 } from "./pricing-schedule";
 import { normalizeSearchText } from "./search-normalize";
 import { isVisibleMapping, isPublicDirectoryProvider } from "./status-filters";
@@ -996,6 +996,7 @@ const ModelTableRow = React.memo(
 										pricing={row.mediaPricing}
 										imageInputRequired={row.model.imageInputRequired}
 										dense={false}
+										detailed
 										className="max-w-2xl"
 									/>
 								)}
@@ -1483,7 +1484,7 @@ export function AllModels({
 				inScope(model) &&
 				model.mappings.some((mapping) =>
 					PRICE_UNIT_FIELDS.some(
-						(unit) => minUnitPrice(mapping, unit) !== null,
+						(unit) => unitPriceRange(mapping, unit, model.output) !== null,
 					),
 				),
 		);
@@ -1647,12 +1648,12 @@ export function AllModels({
 							category: filters.category,
 						}) &&
 						withinBounds(
-							inputPriceInUnit(mapping, priceUnit),
+							inputPriceInUnit(mapping, priceUnit, model.output),
 							filters.inputPrice.min,
 							filters.inputPrice.max,
 						) &&
 						withinBounds(
-							outputPriceInUnit(mapping, priceUnit),
+							outputPriceInUnit(mapping, priceUnit, model.output),
 							filters.outputPrice.min,
 							filters.outputPrice.max,
 						) &&
@@ -1661,7 +1662,8 @@ export function AllModels({
 							filters.contextSize.min,
 							filters.contextSize.max,
 						) &&
-						(!priceUnit || minUnitPrice(mapping, priceUnit) !== null) &&
+						(!priceUnit ||
+							unitPriceRange(mapping, priceUnit, model.output) !== null) &&
 						isVisibleMapping(
 							mapping,
 							{
@@ -1830,12 +1832,20 @@ export function AllModels({
 			// Price bounds apply to the selected per-unit price, else $/M tokens
 			const hasInputPrice = (min: string, max: string) =>
 				model.providerDetails.some((p) =>
-					withinBounds(inputPriceInUnit(p.provider, priceUnit), min, max),
+					withinBounds(
+						inputPriceInUnit(p.provider, priceUnit, model.output),
+						min,
+						max,
+					),
 				);
 
 			const hasOutputPrice = (min: string, max: string) =>
 				model.providerDetails.some((p) =>
-					withinBounds(outputPriceInUnit(p.provider, priceUnit), min, max),
+					withinBounds(
+						outputPriceInUnit(p.provider, priceUnit, model.output),
+						min,
+						max,
+					),
 				);
 
 			const hasContextSize = (min: string, max: string) => {
@@ -1874,7 +1884,7 @@ export function AllModels({
 			if (
 				priceUnit &&
 				!model.providerDetails.some(
-					(p) => minUnitPrice(p.provider, priceUnit) !== null,
+					(p) => unitPriceRange(p.provider, priceUnit, model.output) !== null,
 				)
 			) {
 				return false;
@@ -1900,11 +1910,11 @@ export function AllModels({
 					return (model.name ?? model.id).toLowerCase();
 				case "inputPrice":
 					return minAcross(model.providerDetails, (p) =>
-						inputPriceInUnit(p.provider, priceUnit),
+						inputPriceInUnit(p.provider, priceUnit, model.output),
 					);
 				case "outputPrice":
 					return minAcross(model.providerDetails, (p) =>
-						outputPriceInUnit(p.provider, priceUnit),
+						outputPriceInUnit(p.provider, priceUnit, model.output),
 					);
 				case "cachedInputPrice":
 					return minAcross(model.providerDetails, (p) =>
@@ -2009,7 +2019,10 @@ export function AllModels({
 				) {
 					continue;
 				}
-				if (priceUnit && minUnitPrice(provider, priceUnit) === null) {
+				if (
+					priceUnit &&
+					unitPriceRange(provider, priceUnit, model.output) === null
+				) {
 					continue;
 				}
 
@@ -2050,9 +2063,9 @@ export function AllModels({
 				case "name":
 					return (row.model.name ?? row.model.id).toLowerCase();
 				case "inputPrice":
-					return inputPriceInUnit(row.provider, priceUnit);
+					return inputPriceInUnit(row.provider, priceUnit, row.model.output);
 				case "outputPrice":
-					return outputPriceInUnit(row.provider, priceUnit);
+					return outputPriceInUnit(row.provider, priceUnit, row.model.output);
 				case "cachedInputPrice":
 					return effectiveTokenPrice(
 						row.provider.cachedInputPrice,
