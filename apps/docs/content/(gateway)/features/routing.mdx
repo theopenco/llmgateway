@@ -68,9 +68,25 @@ An organization can also carry a provider access restriction set by LLM Gateway.
 Automatic provider selection checks `reasoning_effort` (or `reasoning.effort`)
 against each mapping's declared `reasoningEfforts` before scoring. A mapping that
 does not accept the requested level is excluded, including for `auto`, `smart`,
-dynamic routes, session reuse, and fallback. The gateway does not substitute
-another level for an effort you supplied. If no eligible mapping remains, the
+dynamic routes, session reuse, and fallback. If no eligible mapping remains, the
 request fails before reaching a provider.
+
+A request that names a provider skips that check. OpenAI, Azure, Mistral and Z.ai
+are known to reject levels a mapping does not declare, and so is inference.net for
+some DeepSeek levels. There the gateway sends the next higher declared level, or
+the highest one when none is higher. For example, `medium` becomes `high` on a
+deployment that accepts `low`, `high` and `max`, and `none` becomes `low` on a
+model that always reasons. On these providers a level below everything the model
+accepts is raised to `minimal` or `low` at most. When the model's lowest level is
+`medium` or higher, the request fails with a `400` that names the supported
+levels, so switching reasoning off does not bill for `medium` or `high`.
+
+Other providers do not have that limit. Some receive a thinking budget or a
+thinking level instead, and a level the model does not list can rise to `high`
+there: `low` does on a Gemini model that only lists `high`. The rest receive the
+level unchanged and can answer with an error. See
+[Applied effort](/features/reasoning#applied-effort) for each case and for how the
+response reports the level that was applied.
 
 `none` can use a non-reasoning mapping; a reasoning mapping with declared efforts
 must explicitly accept `none`. Mappings without declared efforts retain the
@@ -778,7 +794,8 @@ Retries are triggered by failures classified as **provider-side or gateway-side 
 - **Timeouts** (upstream provider took too long to respond)
 - **Connection failures** (network errors, DNS failures, etc.)
 - **Upstream rate limits** (a `429` from the provider)
-- **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
+- **Upstream failures reported as a 4xx** — a `408` (the provider timed out reading the request) or a `424` (something the provider depends on failed)
+- **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds or quota), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
 
 Retries are **not** triggered by:
 

@@ -13,6 +13,7 @@ export * from "./sign-in-record.js";
 export * from "./schema-cache-version.js";
 export * from "./discount-helpers.js";
 export * from "./email-recipients.js";
+export * from "./credit-alerts.js";
 export * from "./airside-routing.js";
 export * from "./airside-payouts.js";
 export * from "./airside-catalogue-metadata.js";

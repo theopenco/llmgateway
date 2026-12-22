@@ -1985,6 +1985,8 @@ export const anthropicModels = [
 				test: "skip",
 				providerId: "vertex-anthropic",
 				externalId: "claude-opus-4-5",
+				deprecatedAt: new Date("2026-11-23"),
+				deactivatedAt: new Date("2027-01-22"),
 				regions: [
 					{ id: "global" },
 					{

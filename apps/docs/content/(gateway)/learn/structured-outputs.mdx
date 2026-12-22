@@ -34,6 +34,18 @@ provider guarantees the output conforms to it.
 	missing feature.
 </Callout>
 
+### Schema keywords a provider refuses
+
+Some providers answer `400` when a schema uses certain constraints. The gateway
+moves those into the `description` of the same field, so the model still sees
+them, but the provider no longer enforces them. Check these values yourself:
+
+- **Claude**: `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+  `multipleOf`, `maxItems`, `uniqueItems`, `contains`, `minContains`,
+  `maxContains`, and `minItems` above 1.
+- **Alibaba Cloud**: `uniqueItems`, `contains`, `minContains` and
+  `maxContains`.
+
 ## Refusals
 
 A model can decline a request instead of filling the schema. The gateway
@@ -88,7 +100,7 @@ curl -s https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-- `200` → the upstream provider enforces the schema; the model should declare `structured_outputs: true`.
+- `200` → the upstream provider enforces the schema, except for [keywords it refuses](#schema-keywords-a-provider-refuses); the model should declare `structured_outputs: true`.
 - `400 does not support JSON schema output mode` → soft-only; the model should expose `json_output` without `structured_outputs`.
 
 The probe above can be run for any model listed in `GET /v1/models`; a

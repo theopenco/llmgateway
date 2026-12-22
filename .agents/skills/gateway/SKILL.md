@@ -49,6 +49,14 @@ retain ordered degradation for the request and use the existing uptime-aware
 selector. Import counters in low-level helpers from
 `@llmgateway/instrumentation/metrics` to avoid initializing tracing.
 
+`provider_key.traffic_scope` splits managed credentials between customers and the
+gateway's own calls. `listManagedProviderKeys` hides internal-only rows unless
+`traffic` is passed; only `resolveContentFilterCredential` passes it. It tries
+internal-only credentials first, then the shared ones, because an unchecked
+request is worse than sharing. A caller reports the upstream answer with
+`reportContentFilterCredentialResult`, because no customer traffic tracks the
+health of an internal-only credential.
+
 ## Errors
 
 Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
@@ -131,7 +139,7 @@ the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists, logging retried attempts
-at `warn`. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
+at `warn`; a rejected internal-only key is swapped once. Final failures log at `contentFilterErrorLogLevel`: `warn` for a 4xx
 other than 401/403, else `error`. Each moderation call rotates over every
 managed OpenAI key (`rotateEveryCall`), whatever its selection strategy; text
 verdicts are cached per chunk in Redis

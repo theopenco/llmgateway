@@ -17,6 +17,7 @@ import { adminContentFilterClassifiers } from "./admin-content-filter-classifier
 import { adminContentFilterErrors } from "./admin-content-filter-errors.js";
 import { adminContentFilterScores } from "./admin-content-filter-scores.js";
 import { adminContentFilter } from "./admin-content-filter.js";
+import { adminCreditAlerts } from "./admin-credit-alerts.js";
 import { adminCrmCalls } from "./admin-crm-calls.js";
 import { adminCrmIntegrations } from "./admin-crm-integrations.js";
 import { adminCrm } from "./admin-crm.js";
@@ -45,6 +46,7 @@ import { chat } from "./chat.js";
 import { chats } from "./chats.js";
 import { complianceAlerts } from "./compliance-alerts.js";
 import { connectors } from "./connectors.js";
+import { creditAlerts } from "./credit-alerts.js";
 import { customModels } from "./custom-models.js";
 import { dataStreams } from "./data-streams.js";
 import { devPlanCancellationFeedback } from "./dev-plan-cancellation-feedback.js";
@@ -143,6 +145,7 @@ routes.route("/admin", adminCrm);
 routes.route("/admin", adminCrmIntegrations);
 routes.route("/admin", adminCrmCalls);
 routes.route("/admin", adminGrowth);
+routes.route("/admin", adminCreditAlerts);
 
 routes.route("/airside", airside);
 
@@ -160,6 +163,7 @@ routes.route("/orgs", organizationProjects);
 routes.route("/orgs", organizationWrapped);
 routes.route("/orgs", organizationSkills);
 routes.route("/orgs", complianceAlerts);
+routes.route("/orgs", creditAlerts);
 routes.route("/team", team);
 routes.route("/team", organizationTeams);
 routes.route("/payments", payments);

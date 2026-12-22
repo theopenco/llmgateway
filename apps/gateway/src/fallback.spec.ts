@@ -924,6 +924,60 @@ describe("fallback and error status code handling", () => {
 			expect(log.errorDetails?.responseText).toContain("model_not_found");
 		});
 
+		test.each([408, 424])(
+			"a provider %i is an upstream_error, not passed through",
+			async (statusCode) => {
+				await setupCustomKeys();
+
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+					},
+					body: JSON.stringify({
+						model: "llmgateway/custom",
+						messages: [
+							{ role: "user", content: `TRIGGER_STATUS_${statusCode}` },
+						],
+					}),
+				});
+
+				expect(res.status).toBe(500);
+				expect((await res.json()).error.type).toBe("upstream_error");
+
+				const logs = await waitForLogs(1);
+				expect(logs).toHaveLength(1);
+				expect(logs[0].finishReason).toBe("upstream_error");
+				expect(logs[0].errorDetails?.statusCode).toBe(statusCode);
+			},
+		);
+
+		test("a provider 400 for missing quota is a gateway_error, not passed through as 400", async () => {
+			await setupCustomKeys();
+
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "llmgateway/custom",
+					messages: [{ role: "user", content: "TRIGGER_NO_QUOTA_400" }],
+				}),
+			});
+
+			expect(res.status).toBe(500);
+			const json = await res.json();
+			expect(json.error.type).toBe("gateway_error");
+
+			const logs = await waitForLogs(1);
+			expect(logs.length).toBe(1);
+			expect(logs[0].finishReason).toBe("gateway_error");
+			expect(logs[0].errorDetails?.statusCode).toBe(400);
+		});
+
 		test("401 auth error is classified as gateway_error with correct error details in DB log", async () => {
 			await setupCustomKeys();
 
@@ -3483,6 +3537,117 @@ describe("fallback and error status code handling", () => {
 				json.metadata.routing[json.metadata.routing.length - 1],
 			).toMatchObject({
 				succeeded: true,
+			});
+		});
+
+		describe.each([
+			["NO_QUOTA", 400, "gateway_error"],
+			["408", 408, "upstream_error"],
+			["424", 424, "upstream_error"],
+		] as const)("upstream condition %s", (trigger, statusCode, reason) => {
+			test.each([false, true])(
+				"falls back to another provider (stream: %s)",
+				async (stream) => {
+					await setupMultiProviderKeys();
+
+					const res = await app.request("/v1/chat/completions", {
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							Authorization: "Bearer real-token",
+						},
+						body: JSON.stringify({
+							model: "glm-4.7",
+							stream,
+							messages: [
+								{ role: "user", content: `TRIGGER_FAIL_ONCE_${trigger} hello` },
+							],
+						}),
+					});
+
+					expect(res.status).toBe(200);
+					if (stream) {
+						expect(await readAll(res.body)).toMatchObject({
+							hasError: false,
+							hasContent: true,
+						});
+					} else {
+						expect(await res.json()).toHaveProperty([
+							"choices",
+							0,
+							"message",
+							"content",
+						]);
+					}
+
+					const logs = await waitForLogs(2);
+					const failedLog = logs.find((log) => log.hasError);
+					const successLog = logs.find((log) => !log.hasError);
+					expect(successLog).toBeDefined();
+					expect(failedLog).toMatchObject({
+						finishReason: reason,
+						errorDetails: { statusCode },
+						retried: true,
+						retriedByLogId: successLog?.id,
+					});
+					expect(successLog?.usedProvider).not.toBe(failedLog?.usedProvider);
+				},
+			);
+
+			test("retries another key of a pinned provider", async () => {
+				await setupSingleProviderWithMultipleKeys("together-ai");
+
+				const res = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+					},
+					body: JSON.stringify({
+						model: "together-ai/glm-4.7",
+						messages: [
+							{ role: "user", content: `TRIGGER_FAIL_ONCE_${trigger} hello` },
+						],
+					}),
+				});
+
+				expect(res.status).toBe(200);
+				const json = await res.json();
+				expect(json.metadata.routing).toMatchObject([
+					{
+						provider: "together-ai",
+						status_code: statusCode,
+						succeeded: false,
+					},
+					{ provider: "together-ai", succeeded: true },
+				]);
+				expect(json.metadata.routing[0].apiKeyHash).not.toBe(
+					json.metadata.routing[1].apiKeyHash,
+				);
+			});
+		});
+
+		test("does not retry a genuine client 400", async () => {
+			await setupMultiProviderKeys();
+
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "glm-4.7",
+					messages: [{ role: "user", content: "TRIGGER_STATUS_400" }],
+				}),
+			});
+
+			expect(res.status).toBe(400);
+			const logs = await waitForLogs(1);
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				finishReason: "client_error",
+				retried: false,
 			});
 		});
 

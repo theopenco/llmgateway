@@ -26,6 +26,7 @@ import {
 	type ProviderCacheControlMode,
 	type ProviderRequestBody,
 	type ReasoningDetail,
+	REASONING_EFFORTS,
 	type ResponsesToolChoice,
 	supportsOpenAIExplicitPromptCache,
 	supportsOpenAIExtendedPromptCache,
@@ -1231,6 +1232,76 @@ function getGoogleThinkingLevel(
 	);
 }
 
+/**
+ * Whether the upstream answers 400 to an effort its mapping does not declare.
+ * Only refusals seen from the provider or documented by it belong here: other
+ * upstreams accept undeclared tiers, and moving those would change requests
+ * that work.
+ */
+function refusesUndeclaredEffort(
+	provider: ProviderId,
+	family: string | undefined,
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): boolean {
+	switch (provider) {
+		case "openai":
+		case "azure":
+		case "mistral":
+			return true;
+		case "zai":
+			// Models that can turn thinking off get a toggle, never an effort.
+			return !declared.includes("none");
+		case "inference.net":
+			// Its DeepSeek chat template takes low, high, xhigh and max.
+			return (
+				family === "deepseek" && (effort === "minimal" || effort === "medium")
+			);
+		default:
+			return false;
+	}
+}
+
+/**
+ * The declared effort closest to `effort`: the next one up, capped at the
+ * highest declared, like `getGoogleThinkingLevel`.
+ */
+function nearestDeclaredEffort(
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): ReasoningEffort {
+	const supported = REASONING_EFFORTS.filter((e) => declared.includes(e));
+	const index = REASONING_EFFORTS.indexOf(effort);
+	return (
+		supported.find((e) => REASONING_EFFORTS.indexOf(e) >= index) ??
+		supported[supported.length - 1] ??
+		effort
+	);
+}
+
+/**
+ * A caller who asks for less reasoning than the model can do is raised to its
+ * lowest effort only up to this one. Above it the request is refused, so nobody
+ * pays for `medium` or `high` reasoning after switching it off.
+ */
+const HIGHEST_RAISED_TO: ReasoningEffort = "low";
+
+/** Whether `effort` is below a lowest declared effort it may not be raised to. */
+function isRefusedRaise(
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): boolean {
+	const rank = (e: ReasoningEffort) => REASONING_EFFORTS.indexOf(e);
+	const lowest = REASONING_EFFORTS.find(
+		(e) => e !== "none" && declared.includes(e),
+	);
+	return (
+		lowest !== undefined &&
+		rank(effort) < rank(lowest) &&
+		rank(lowest) > rank(HIGHEST_RAISED_TO)
+	);
+}
+
 function mapGoogleImageSize(imageSize: string): string {
 	if (imageSize === "0.5K") {
 		return "512";
@@ -2369,6 +2440,34 @@ export async function prepareRequestBody(
 		usedProvider === "azure-anthropic" ||
 		usesBedrockClaudeConverse ||
 		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
+	// Automatic routing skips mappings that do not declare the requested effort,
+	// but a request that names the provider still arrives here. Where the
+	// upstream is known to answer 400 to an undeclared tier, send the nearest
+	// declared one instead; everywhere else tiers are forwarded as-is. Providers
+	// that take a thinking budget instead of an effort enum (Anthropic, Google)
+	// translate each tier to a budget below. Runs before `none` is dropped: a
+	// model that always reasons would then use its default, often its highest.
+	const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
+	if (
+		reasoning_effort !== undefined &&
+		declaredEfforts?.length &&
+		!declaredEfforts.includes(reasoning_effort) &&
+		// The provider serving the request, not the transport it is shaped for:
+		// Meta Muse on Vertex arrives here as "openai".
+		refusesUndeclaredEffort(
+			optionsProvider,
+			modelDef?.family,
+			reasoning_effort,
+			declaredEfforts,
+		)
+	) {
+		if (isRefusedRaise(reasoning_effort, declaredEfforts)) {
+			throw new RequestError(
+				`Model ${usedInternalModel} on ${optionsProvider} does not support reasoning_effort "${reasoning_effort}". Supported values are: ${declaredEfforts.join(", ")}.`,
+			);
+		}
+		reasoning_effort = nearestDeclaredEffort(reasoning_effort, declaredEfforts);
+	}
 	if (reasoning_effort === "none" && !handlesNoneNatively) {
 		reasoning_effort = undefined;
 	}
@@ -2383,13 +2482,6 @@ export async function prepareRequestBody(
 	) {
 		verbosity = undefined;
 	}
-
-	// Effort tiers are forwarded to the provider as-is — there is no
-	// downgrading of unsupported values (e.g. `max` on a model that tops out
-	// at `xhigh`). Providers reject unsupported values with a 4xx, and the
-	// values each mapping accepts are published as `reasoningEfforts` in the
-	// model catalog. Providers that take a thinking budget instead of an
-	// effort enum (Anthropic, Google) translate each tier to a budget below.
 
 	// Handle OpenAI / Azure image generation models (e.g. gpt-image-2)
 	if (
@@ -3439,11 +3531,12 @@ export async function prepareRequestBody(
 		temperature = 1;
 	}
 
-	// OpenAI family models and Meta's Model API require max_tokens >= 16
+	// OpenAI family models, Meta's Model API and QuiverAI require max_tokens >= 16
 	if (
 		(modelDef?.family === "openai" ||
 			usedProvider === "meta" ||
 			usedProvider === "meta-contributor" ||
+			usedProvider === "quiver" ||
 			vertexResponses) &&
 		max_tokens !== undefined &&
 		max_tokens < 16
@@ -3457,6 +3550,7 @@ export async function prepareRequestBody(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "openai": {
 			// Determine whether to use Responses API format.
 			// If useResponsesApi is explicitly passed (derived from endpoint URL), use it.
@@ -3479,8 +3573,22 @@ export async function prepareRequestBody(
 				// - Convert content types (text -> input_text/output_text, image_url -> input_image)
 				// - Convert assistant tool_calls to function_call items
 				// - Convert tool role messages to function_call_output items
+				// QuiverAI fails on encrypted reasoning another provider issued, so
+				// drop it, along with turns that carried nothing else.
+				const responsesMessages =
+					usedProvider === "quiver"
+						? messagesWithReasoningDetails.flatMap((m) => {
+								const { reasoning_details: reasoningDetails, ...rest } = m;
+								return reasoningDetails !== undefined &&
+									m.role === "assistant" &&
+									isBlankContent(m.content) &&
+									!m.tool_calls?.length
+									? []
+									: [rest];
+							})
+						: messagesWithReasoningDetails;
 				const transformedMessages = transformMessagesForResponsesApi(
-					messagesWithReasoningDetails,
+					responsesMessages,
 					isDeepseekV4,
 				);
 
@@ -3536,14 +3644,15 @@ export async function prepareRequestBody(
 				const reasoningSummaryField =
 					reasoningSummary === "omit" ? {} : { summary: reasoningSummary };
 
-				// Muse Spark reasons adaptively when effort is omitted and rejects
-				// "none", so only forward an effort the caller explicitly set.
+				// Muse Spark and Arrow pick their own effort when it is omitted and
+				// reject "none", so only forward one the caller explicitly set.
 				const responsesBody: OpenAIResponsesRequestBody = {
 					model: usedExternalId,
 					input: transformedMessages,
 					reasoning:
 						usedProvider === "meta" ||
 						usedProvider === "meta-contributor" ||
+						usedProvider === "quiver" ||
 						vertexResponses
 							? {
 									...(reasoning_effort !== undefined && {
@@ -3600,6 +3709,10 @@ export async function prepareRequestBody(
 					if (prefix) {
 						responsesBody.model = `${prefix}${usedExternalId}`;
 					}
+				}
+
+				if (usedProvider === "quiver") {
+					responsesBody.store = false;
 				}
 
 				if (usedProvider === "openai" || usedProvider === "azure") {
@@ -3998,18 +4111,14 @@ export async function prepareRequestBody(
 				// selected via the native `reasoning_effort` field (low/high/max,
 				// default max). A zai mapping whose declared reasoningEfforts
 				// exclude "none" is such an always-on model: keep thinking
-				// enabled, forward the effort tier as-is, and collapse disable
-				// requests (none/minimal) onto the provider default.
+				// enabled and forward the effort tier, which was raised to a
+				// declared one above (none/minimal become low).
 				const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
 				const alwaysThinks =
 					declaredEfforts !== undefined && !declaredEfforts.includes("none");
 				if (alwaysThinks) {
 					requestBody.thinking = { type: "enabled" };
-					if (
-						reasoning_effort !== undefined &&
-						reasoning_effort !== "none" &&
-						reasoning_effort !== "minimal"
-					) {
+					if (reasoning_effort !== undefined) {
 						requestBody.reasoning_effort = reasoning_effort;
 					}
 				} else if (reasoning_effort === "none") {
@@ -4087,7 +4196,18 @@ export async function prepareRequestBody(
 				};
 			}
 			if (response_format) {
-				requestBody.response_format = response_format;
+				requestBody.response_format = response_format.json_schema?.schema
+					? {
+							...response_format,
+							json_schema: {
+								...response_format.json_schema,
+								schema: describeRefusedKeywords(
+									response_format.json_schema.schema,
+									(key) => ALIBABA_REFUSED_KEYWORDS.has(key),
+								),
+							},
+						}
+					: response_format;
 			}
 
 			if (webSearchTool?.forced && !webSearchFormat) {
@@ -4709,7 +4829,10 @@ export async function prepareRequestBody(
 					response_format.json_schema
 				) {
 					const schema = {
-						...response_format.json_schema.schema,
+						...describeRefusedKeywords(
+							response_format.json_schema.schema,
+							anthropicRefusesKeyword,
+						),
 						additionalProperties: false,
 					} as Record<string, unknown>;
 					// Keep the effort set above: output_config holds both effort and format.
@@ -5446,7 +5569,10 @@ export async function prepareRequestBody(
 				response_format.json_schema
 			) {
 				const schema = {
-					...response_format.json_schema.schema,
+					...describeRefusedKeywords(
+						response_format.json_schema.schema,
+						anthropicRefusesKeyword,
+					),
 					additionalProperties: false,
 				} as Record<string, unknown>;
 				requestBody.additionalModelRequestFields ??= {};
@@ -5790,7 +5916,7 @@ export async function prepareRequestBody(
 
 			// Together AI is OpenAI-compatible on `reasoning_effort`, so graded
 			// tiers are forwarded verbatim (unsupported ones surface the provider's
-			// 4xx per the no-downgrade rule). Turning thinking *off* is not uniform:
+			// 4xx). Turning thinking *off* is not uniform:
 			// Together runs reasoning models on two serving stacks, each with its
 			// own switch (verified live against the API). The gpt-oss and Gemma
 			// deployments validate `reasoning_effort` — they name their accepted
@@ -6013,7 +6139,7 @@ export async function prepareRequestBody(
 			// live: high consistently thinks longer than low) but rejects every
 			// other tier with a 400, and thinking models think by default. Forward
 			// the native tiers verbatim (unsupported ones surface the provider's
-			// 4xx per the no-downgrade rule) and translate `none` to the documented
+			// 4xx) and translate `none` to the documented
 			// binary disable (`thinking: { type: "disabled" }`, verified to zero
 			// out reasoning tokens).
 			applyBinaryThinkingDisable(requestBody);
@@ -6213,6 +6339,95 @@ const JSON_SCHEMA_SUBSCHEMA_MAP_KEYS = [
 	"definitions",
 ] as const;
 
+/** Copies a schema object with `map` applied to each direct subschema. */
+function mapSubschemas(schema: any, map: (subschema: any) => any): any {
+	const result: any = { ...schema };
+	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
+		if (result[key] !== undefined) {
+			result[key] = map(result[key]);
+		}
+	}
+	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
+		const members = result[key];
+		if (members && typeof members === "object" && !Array.isArray(members)) {
+			result[key] = Object.fromEntries(
+				Object.entries(members).map(([name, member]) => [name, map(member)]),
+			);
+		}
+	}
+	return result;
+}
+
+// Claude's structured outputs answer 400 to numeric constraints and to array
+// constraints beyond `minItems` of 0 or 1:
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules
+const ANTHROPIC_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"minimum",
+	"maximum",
+	"exclusiveMinimum",
+	"exclusiveMaximum",
+	"multipleOf",
+	"maxItems",
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+function anthropicRefusesKeyword(key: string, value: unknown): boolean {
+	return (
+		ANTHROPIC_REFUSED_KEYWORDS.has(key) ||
+		(key === "minItems" && value !== 0 && value !== 1)
+	);
+}
+
+// DashScope's JSON Schema mode answers 400 to these array keywords:
+// https://www.alibabacloud.com/help/en/model-studio/qwen-structured-output
+const ALIBABA_REFUSED_KEYWORDS: ReadonlySet<string> = new Set([
+	"uniqueItems",
+	"contains",
+	"minContains",
+	"maxContains",
+]);
+
+/**
+ * Moves schema keywords the upstream answers 400 to into the description, as
+ * the Anthropic SDKs do: the model still sees the constraint, but the upstream
+ * no longer enforces it.
+ */
+function describeRefusedKeywords(
+	schema: any,
+	refuses: (key: string, value: unknown) => boolean,
+): any {
+	if (Array.isArray(schema)) {
+		return schema.map((item) => describeRefusedKeywords(item, refuses));
+	}
+	if (!schema || typeof schema !== "object") {
+		return schema;
+	}
+	const result = mapSubschemas(schema, (subschema) =>
+		describeRefusedKeywords(subschema, refuses),
+	);
+	const refused = Object.entries(result).filter(([key, value]) =>
+		refuses(key, value),
+	);
+	if (refused.length === 0) {
+		return result;
+	}
+	const constraints = refused
+		.map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+		.join(", ");
+	return {
+		...Object.fromEntries(
+			Object.entries(result).filter(([key, value]) => !refuses(key, value)),
+		),
+		description:
+			typeof result.description === "string" && result.description
+				? `${result.description} (${constraints})`
+				: constraints,
+	};
+}
+
 function pinJsonSchemaConst(schema: any): any {
 	if (Array.isArray(schema)) {
 		return schema.map((item) => pinJsonSchemaConst(item));
@@ -6220,23 +6435,7 @@ function pinJsonSchemaConst(schema: any): any {
 	if (!schema || typeof schema !== "object") {
 		return schema;
 	}
-	const result: any = { ...schema };
-	for (const key of JSON_SCHEMA_SUBSCHEMA_KEYS) {
-		if (result[key] !== undefined) {
-			result[key] = pinJsonSchemaConst(result[key]);
-		}
-	}
-	for (const key of JSON_SCHEMA_SUBSCHEMA_MAP_KEYS) {
-		const members = result[key];
-		if (members && typeof members === "object" && !Array.isArray(members)) {
-			result[key] = Object.fromEntries(
-				Object.entries(members).map(([name, member]) => [
-					name,
-					pinJsonSchemaConst(member),
-				]),
-			);
-		}
-	}
+	const result = mapSubschemas(schema, pinJsonSchemaConst);
 	const constType = pinnableConstType(result.const);
 	const declaredTypes: unknown[] = [result.type ?? constType].flat();
 	if (

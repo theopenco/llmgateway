@@ -10,6 +10,7 @@ import { randomFloatBetween } from "@llmgateway/shared/random";
 import {
 	hasContentFilterCredential,
 	markContentFilterCredentialRateLimited,
+	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
 	type ContentFilterCredential,
 } from "./content-filter-credential.js";
@@ -485,6 +486,21 @@ function isTransientModerationError(
 	return error.kind === "network" || error.kind === "upstream_5xx";
 }
 
+/**
+ * An internal-only credential the provider refuses to serve. The call moves to
+ * another credential; a shared one is left as is, customer traffic reports it.
+ */
+function isRejectedInternalCredential(
+	credential: ContentFilterCredential,
+	error: ContentFilterModerationError,
+): boolean {
+	return (
+		credential.internalOnly === true &&
+		error.kind === "upstream_4xx" &&
+		(error.status === 401 || error.status === 402 || error.status === 403)
+	);
+}
+
 /** Milliseconds a 429 asks to wait, from `retry-after-ms` or `retry-after`. */
 export function parseRetryAfterMs(
 	headers: Headers,
@@ -575,7 +591,8 @@ export async function hasOpenAIContentFilterCredential(): Promise<boolean> {
 /**
  * One moderation call, each attempt on a credential picked for it. A network
  * error or 5xx retries once on the same credential; a 429 retries up to twice,
- * on another credential when one exists; at most three attempts in all.
+ * on another credential when one exists; at most three attempts in all. A
+ * rejected internal-only credential is replaced by another one.
  * Retried attempts only warn; a failure that survives the retries logs at its
  * kind's level.
  */
@@ -587,6 +604,8 @@ async function runOpenAIContentFilterRequest(
 ): Promise<OpenAIContentFilterRequestResult> {
 	/** Credentials that answered 429 in this call, by when they may retry. */
 	const retryAt = new Map<string, number>();
+	/** Internal-only credentials the provider refused in this call. */
+	const rejectedIds = new Set<string>();
 	const retriesLeft = { rateLimit: 2, transient: 1 };
 	let credential = await resolveOpenAIModerationCredential(new Set());
 	for (let attempt = 1; ; attempt++) {
@@ -601,9 +620,13 @@ async function runOpenAIContentFilterRequest(
 		}
 
 		const rateLimited = isRateLimitedModerationError(result.error);
+		const rejected = isRejectedInternalCredential(credential, result.error);
+		if (rejected) {
+			rejectedIds.add(credential.id);
+		}
 		const retryKind = rateLimited
 			? "rateLimit"
-			: isTransientModerationError(result.error)
+			: rejected || isTransientModerationError(result.error)
 				? "transient"
 				: null;
 		if (rateLimited) {
@@ -620,9 +643,17 @@ async function runOpenAIContentFilterRequest(
 			retriesLeft[retryKind] > 0 &&
 			attempt < OPENAI_MODERATION_MAX_ATTEMPTS
 		) {
-			next = rateLimited
-				? await resolveRetryCredential(new Set(retryAt.keys()), context, signal)
-				: credential;
+			next =
+				rateLimited || rejected
+					? await resolveRetryCredential(
+							new Set([...retryAt.keys(), ...rejectedIds]),
+							context,
+							signal,
+						)
+					: credential;
+			if (next && rejectedIds.has(next.id)) {
+				next = undefined;
+			}
 			if (next) {
 				// A credential that already answered 429 keeps its own retry-after.
 				const nextRetryAt = retryAt.get(next.id);
@@ -856,6 +887,9 @@ async function attemptOpenAIContentFilterRequest(
 		});
 		upstreamText = await upstreamResponse.text();
 	} catch (error) {
+		if (!isCancellationError(error)) {
+			reportContentFilterCredentialResult(credential, 0);
+		}
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
 		}
@@ -876,6 +910,12 @@ async function attemptOpenAIContentFilterRequest(
 			upstreamRequestId: null,
 		};
 	}
+
+	reportContentFilterCredentialResult(
+		credential,
+		upstreamResponse.status,
+		upstreamText,
+	);
 
 	let responseJson: unknown = null;
 	if (upstreamText.length > 0) {

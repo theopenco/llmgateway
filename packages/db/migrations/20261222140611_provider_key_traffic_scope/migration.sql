@@ -1,0 +1,1 @@
+ALTER TABLE "provider_key" ADD COLUMN "traffic_scope" text DEFAULT 'all' NOT NULL;
