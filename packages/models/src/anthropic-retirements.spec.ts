@@ -39,6 +39,14 @@ describe("Anthropic Claude API retirements", () => {
 		expect(vertex?.deprecatedAt).toEqual(new Date("2026-11-23"));
 		expect(vertex?.deactivatedAt).toEqual(deactivatedAt);
 		expect(isLiveMapping(vertex!, new Date("2026-11-22"))).toBe(true);
-		expect(isLiveMapping(vertex!, deactivatedAt)).toBe(false);
+		expect(
+			isLiveMapping(
+				{ ...vertex!, deprecatedAt: undefined },
+				new Date(deactivatedAt.getTime() - 1),
+			),
+		).toBe(true);
+		expect(
+			isLiveMapping({ ...vertex!, deprecatedAt: undefined }, deactivatedAt),
+		).toBe(false);
 	});
 });
