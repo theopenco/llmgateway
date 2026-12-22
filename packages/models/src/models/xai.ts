@@ -1528,9 +1528,6 @@ export const xaiModels = [
 			{
 				providerId: "xai",
 				externalId: "grok-stt-1.0",
-				// xAI made grok-voice-transcribe-2.0 the default on 2026-09-17 and
-				// ended 1.0 on 2026-10-02; this mapping never sent a model id, so it
-				// has served 2.0 (grok-stt-2-0) since the default switched.
 				deactivatedAt: new Date("2026-09-17"),
 				inputPrice: "0",
 				outputPrice: "0",

@@ -140,6 +140,22 @@ describe("transcriptions", () => {
 		expect(json.text).toBe("The balance is $167,983.15.");
 	});
 
+	test("/v1/audio/transcriptions rejects a deactivated mapping", async () => {
+		await seedKeys("real-token-stt-retired", "token-id-stt-retired");
+
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: {
+				Authorization: "Bearer real-token-stt-retired",
+			},
+			body: buildForm("grok-stt-1-0"),
+		});
+
+		expect(res.status).toBe(400);
+		const json = await res.json();
+		expect(json.error.code).toBe("model_not_found");
+	});
+
 	test("/v1/audio/transcriptions maps ElevenLabs Scribe requests and responses", async () => {
 		await seedKeys("real-token-scribe", "token-id-scribe");
 		await seedElevenLabsKey("token-id-scribe");

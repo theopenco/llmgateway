@@ -198,10 +198,14 @@ function findTranscriptionMapping(modelId: string): {
 		requestedProvider = modelId.slice(0, slashIdx);
 		modelKey = modelId.slice(slashIdx + 1);
 	}
+	const now = new Date();
 	for (const model of modelDefinitions) {
 		for (const mapping of model.providers) {
 			const candidate = mapping as ProviderModelMapping;
 			if (!candidate.transcriptions) {
+				continue;
+			}
+			if (candidate.deactivatedAt && candidate.deactivatedAt <= now) {
 				continue;
 			}
 			if (requestedProvider && candidate.providerId !== requestedProvider) {
