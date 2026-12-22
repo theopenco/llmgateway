@@ -258,7 +258,7 @@ describe("managed key traffic scope through the gateway", () => {
 			);
 		});
 
-		// A 402 or 403 does not mark the key unhealthy at once, a 401 does.
+		// Unlike a 401 or 403, a 402 does not mark the key unhealthy at once.
 		it.each([402, 403])(
 			"finishes a check on the shared key after a %d",
 			async (status) => {

@@ -200,7 +200,8 @@ Managed credentials cover the same axes as the environment variables they replac
   fall back to the credentials set to **Everything** (or, when no managed
   credential serves customers, the environment) while it is unhealthy or rate
   limited. With only customer-only credentials left, internal checks fail
-  rather than use the environment. Give it a separate upstream project or account: credentials that
+  rather than use the environment. A change that would leave the content filter
+  without a credential is refused until you confirm it. Give it a separate upstream project or account: credentials that
   share a quota still compete.
 
 A request that resolves no region is served from the provider's default region,

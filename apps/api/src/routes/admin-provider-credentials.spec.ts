@@ -32,6 +32,7 @@ import {
 	models as catalogueModels,
 	providers as catalogueProviders,
 } from "@llmgateway/models";
+import { CONTENT_FILTER_SETTING_ID } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
 
@@ -236,6 +237,144 @@ describe("admin provider credentials", () => {
 				})
 			).status,
 		).toBe(400);
+	});
+
+	describe("last credential of the content filter", () => {
+		type Scope = Credential["trafficScope"];
+
+		const send = async (method: string, path: string, body?: unknown) =>
+			await app.request(`/admin/provider-credentials/${path}`, {
+				method,
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: body === undefined ? undefined : JSON.stringify(body),
+			});
+
+		async function add(trafficScope: Scope, provider = "openai") {
+			const res = await create({
+				provider,
+				token: `test-coverage-token-${trafficScope}`,
+				trafficScope,
+				skipValidation: true,
+			});
+			expect(res.status).toBe(201);
+			return ((await res.json()) as { credential: Credential }).credential.id;
+		}
+
+		async function saveSettings(settings: Record<string, unknown>) {
+			const value = JSON.stringify({
+				lowTrustSexualImages: { enabled: false },
+				...settings,
+			});
+			await db
+				.insert(tables.systemSetting)
+				.values({ id: CONTENT_FILTER_SETTING_ID, value })
+				.onConflictDoUpdate({
+					target: tables.systemSetting.id,
+					set: { value },
+				});
+		}
+
+		beforeEach(async () => {
+			for (const variant of ["", "__ENTERPRISE", "__PLANS"]) {
+				vi.stubEnv(`LLM_OPENAI_API_KEY${variant}`, "");
+			}
+			await saveSettings({ providerIds: ["openai"] });
+		});
+
+		afterEach(async () => {
+			await db
+				.delete(tables.systemSetting)
+				.where(eq(tables.systemSetting.id, CONTENT_FILTER_SETTING_ID));
+		});
+
+		const removals = [
+			["made customer-only", { trafficScope: "customer" }],
+			["deactivated", { status: "inactive" }],
+			["limited to a plan", { variant: "enterprise" }],
+			["deleted", null],
+		] as const;
+
+		test.each(removals)(
+			"refuses the last one being %s unless confirmed",
+			async (_, change) => {
+				await add("customer");
+				const id = await add("all");
+				const attempt = async (confirmed: boolean) =>
+					change
+						? await send("PATCH", id, {
+								...change,
+								allowUncheckedRequests: confirmed,
+							})
+						: await send(
+								"DELETE",
+								confirmed ? `${id}?allowUncheckedRequests=true` : id,
+							);
+
+				const refused = await attempt(false);
+				expect(refused.status).toBe(409);
+				const body = (await refused.json()) as {
+					code: string;
+					message: string;
+				};
+				expect(body.code).toBe("unchecked_requests");
+				expect(body.message).toContain("unchecked");
+				const row = await db.query.providerKey.findFirst({
+					where: { id: { eq: id } },
+				});
+				expect(row).toMatchObject({
+					status: "active",
+					trafficScope: "all",
+					variant: "default",
+				});
+
+				expect((await attempt(true)).status).toBe(200);
+			},
+		);
+
+		test.each(removals)(
+			"allows one being %s while another serves internal checks",
+			async (_, change) => {
+				await add("internal");
+				const id = await add("all");
+				const res = change
+					? await send("PATCH", id, change)
+					: await send("DELETE", id);
+				expect(res.status).toBe(200);
+			},
+		);
+
+		test("counts the env var only while no credential serves customers", async () => {
+			vi.stubEnv("LLM_OPENAI_API_KEY", "test-env-token");
+			// A first customer-only credential retires the env var for the filter.
+			const body = {
+				provider: "openai",
+				token: "test-coverage-token",
+				trafficScope: "customer",
+				skipValidation: true,
+			};
+			expect((await create(body)).status).toBe(409);
+			const id = await add("all");
+			expect((await send("DELETE", id)).status).toBe(200);
+			expect(
+				(await create({ ...body, allowUncheckedRequests: true })).status,
+			).toBe(201);
+		});
+
+		test("does not guard providers the content filter does not use", async () => {
+			const mistral = await add("all", "mistral");
+			expect((await send("DELETE", mistral)).status).toBe(200);
+
+			const openai = await add("all");
+			await saveSettings({ enabled: false, providerIds: ["openai"] });
+			expect((await send("DELETE", openai)).status).toBe(200);
+		});
+
+		test("does not block edits that change nothing for internal checks", async () => {
+			const id = await add("all");
+			expect((await send("PATCH", id, { comment: "renamed" })).status).toBe(
+				200,
+			);
+		});
 	});
 
 	test("forwards the safety identifier by default and toggles it", async () => {

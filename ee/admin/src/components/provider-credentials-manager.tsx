@@ -445,7 +445,7 @@ const TRAFFIC_SCOPES: Record<
 	customer: {
 		label: "Customer traffic only",
 		description:
-			"Never used for internal checks, not even as a fallback. Keep one other credential for those, or they fail.",
+			"Never used for internal checks, not even as a fallback. Without another credential for those, the content filter lets requests through unchecked.",
 	},
 	internal: {
 		label: "Internal checks only",
@@ -453,6 +453,19 @@ const TRAFFIC_SCOPES: Record<
 			"Serves only our content filter, request classifier and gateway web search, never customers. While it is down or rate limited, checks fall back to credentials set to Everything.",
 	},
 };
+
+/**
+ * Whether the API refused a change because it leaves the content filter without
+ * a credential. Repeating it with `allowUncheckedRequests` goes ahead.
+ */
+function isUncheckedRequestsRefusal(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"code" in error &&
+		error.code === "unchecked_requests"
+	);
+}
 
 /** Rotation position, or a dash for a credential the gateway skips. */
 function RotationPosition({
@@ -1168,7 +1181,14 @@ export function ProviderCredentialsManager({
 		if (!deleting) {
 			return;
 		}
-		deleteMutation.mutate({ params: { path: { id: deleting.id } } });
+		deleteMutation.mutate({
+			params: {
+				path: { id: deleting.id },
+				query: isUncheckedRequestsRefusal(deleteMutation.error)
+					? { allowUncheckedRequests: "true" }
+					: undefined,
+			},
+		});
 	}
 
 	return (
@@ -1485,6 +1505,7 @@ export function ProviderCredentialsManager({
 								)
 							: null
 					}
+					confirmUnchecked={isUncheckedRequestsRefusal(createMutation.error)}
 					onSubmit={(values) =>
 						createMutation.mutate({
 							body: {
@@ -1508,6 +1529,7 @@ export function ProviderCredentialsManager({
 								),
 								dedicatedFallback: values.dedicatedFallback,
 								trafficScope: values.trafficScope,
+								allowUncheckedRequests: values.allowUncheckedRequests,
 							},
 						})
 					}
@@ -1531,6 +1553,7 @@ export function ProviderCredentialsManager({
 								)
 							: null
 					}
+					confirmUnchecked={isUncheckedRequestsRefusal(updateMutation.error)}
 					onSubmit={(values) =>
 						updateMutation.mutate({
 							params: { path: { id: editing.id } },
@@ -1558,6 +1581,7 @@ export function ProviderCredentialsManager({
 								),
 								dedicatedFallback: values.dedicatedFallback,
 								trafficScope: values.trafficScope,
+								allowUncheckedRequests: values.allowUncheckedRequests,
 							},
 						})
 					}
@@ -1577,7 +1601,7 @@ export function ProviderCredentialsManager({
 						<DialogTitle>Remove credential</DialogTitle>
 						<DialogDescription>
 							{deleting?.trafficScope === "internal"
-								? `Internal checks on ${deleting.provider} will use its remaining credentials. Customer requests are not affected.`
+								? `Customer requests are not affected. Internal checks move to the ${deleting.provider} credentials left for them, if any.`
 								: deleting
 									? `Requests routed to ${deleting.provider} will use the remaining managed credentials, or its LLM_* environment variables if this was the last one.`
 									: null}
@@ -1603,7 +1627,9 @@ export function ProviderCredentialsManager({
 							{deleteMutation.isPending ? (
 								<Loader2 className="mr-1 h-4 w-4 animate-spin" />
 							) : null}
-							Remove
+							{isUncheckedRequestsRefusal(deleteMutation.error)
+								? "Remove anyway"
+								: "Remove"}
 						</Button>
 					</DialogFooter>
 				</DialogContent>
@@ -1638,6 +1664,8 @@ interface CredentialFormValues {
 	/** Dedicated only: fall back to the shared fleet instead of locking to it. */
 	dedicatedFallback: boolean;
 	trafficScope: TrafficScope;
+	/** The admin confirmed leaving the content filter without a credential. */
+	allowUncheckedRequests: boolean;
 }
 
 const nonNegativeDecimalPattern = /^\d+(?:\.\d+)?$/;
@@ -1821,6 +1849,7 @@ function CredentialDialog({
 	onSubmit,
 	saving,
 	saveError,
+	confirmUnchecked,
 }: {
 	catalog: ProviderCredentialCatalogEntry[];
 	credential?: ProviderCredential;
@@ -1834,6 +1863,8 @@ function CredentialDialog({
 	saving: boolean;
 	/** Why the last save failed, cleared when the dialog opens. */
 	saveError: string | null;
+	/** The last save was refused for leaving the content filter uncovered. */
+	confirmUnchecked: boolean;
 }) {
 	const isEdit = credential !== undefined;
 	const [provider, setProvider] = useState(
@@ -2210,6 +2241,7 @@ function CredentialDialog({
 			dedicatedOrganizations,
 			dedicatedFallback,
 			trafficScope,
+			allowUncheckedRequests: confirmUnchecked,
 		});
 	}
 
@@ -2921,6 +2953,7 @@ function CredentialDialog({
 						Cancel
 					</Button>
 					<Button
+						variant={confirmUnchecked ? "destructive" : "default"}
 						onClick={handleSubmit}
 						disabled={
 							saving ||
@@ -2930,6 +2963,7 @@ function CredentialDialog({
 					>
 						{saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
 						{isEdit ? "Save" : "Create"}
+						{confirmUnchecked ? " anyway" : ""}
 					</Button>
 				</DialogFooter>
 			</DialogContent>

@@ -8,6 +8,7 @@ import {
 	listAirsideModelIds,
 	validateAirsideKey,
 } from "@/lib/airside-provider-key.js";
+import { findUncheckedRequestsRisk } from "@/lib/internal-check-coverage.js";
 import {
 	buildErrorTimeline,
 	errorTimelineSchema,
@@ -127,6 +128,20 @@ import type {
 
 const usageWindowSchema = z.enum(["all", "4h", "1d", "7d", "30d"]);
 const selectionStrategySchema = z.enum(["ordered", "round_robin"]);
+
+/** Refusal of a change that would leave the content filter without a credential. */
+const uncheckedRequestsResponse = {
+	content: {
+		"application/json": {
+			schema: z.object({
+				code: z.literal("unchecked_requests"),
+				message: z.string(),
+			}),
+		},
+	},
+	description:
+		"The change leaves the content filter without a credential. Repeat it with `allowUncheckedRequests` to go ahead.",
+};
 
 export const adminProviderCredentials = new OpenAPIHono<ServerTypes>();
 
@@ -2362,6 +2377,8 @@ const createCredential = createRoute({
 						dedicatedFallback: z.boolean().optional(),
 						/** What the credential may serve. Default "all". */
 						trafficScope: trafficScopeSchema.optional(),
+						/** Go ahead even if no credential is left for the content filter. */
+						allowUncheckedRequests: z.boolean().optional(),
 						/**
 						 * Custom carriers only: serve the carrier with this key,
 						 * retiring its current provider key. A carrier without one
@@ -2382,6 +2399,7 @@ const createCredential = createRoute({
 			},
 			description: "Created credential.",
 		},
+		409: uncheckedRequestsResponse,
 	},
 });
 
@@ -2415,6 +2433,23 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		managedCredentialValidationOptions(body.provider, config, region),
 	);
 
+	// Generate the id up front so the AAD — which binds the ciphertext to the
+	// row id and the managed scope — can be computed before the INSERT.
+	const id = shortid();
+	// A first managed credential retires the env vars, so even adding one can
+	// leave the filter without a credential.
+	const risk = await findUncheckedRequestsRisk(body.provider, id, {
+		id,
+		provider: body.provider,
+		status: "active",
+		variant: body.variant ?? "default",
+		trafficScope: body.trafficScope ?? "all",
+		dedicatedOrganizationIds,
+	});
+	if (risk && !body.allowUncheckedRequests) {
+		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
+	}
+
 	if (!body.skipValidation) {
 		await validateCredentialToken(
 			body.provider,
@@ -2426,9 +2461,6 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 		);
 	}
 
-	// Generate the id up front so the AAD — which binds the ciphertext to the
-	// row id and the managed scope — can be computed before the INSERT.
-	const id = shortid();
 	const carrier =
 		body.provider === "custom"
 			? undefined
@@ -2489,6 +2521,7 @@ adminProviderCredentials.openapi(createCredential, async (c) => {
 			? created.dedicatedFallback
 			: undefined,
 		trafficScope: created.trafficScope,
+		leavesRequestsUnchecked: risk ? true : undefined,
 		region: created.region ?? undefined,
 		userId: user.id,
 	});
@@ -2537,6 +2570,8 @@ const updateCredential = createRoute({
 						dedicatedFallback: z.boolean().optional(),
 						/** What the credential may serve. */
 						trafficScope: trafficScopeSchema.optional(),
+						/** Go ahead even if no credential is left for the content filter. */
+						allowUncheckedRequests: z.boolean().optional(),
 					}),
 				},
 			},
@@ -2551,6 +2586,7 @@ const updateCredential = createRoute({
 			},
 			description: "Updated credential.",
 		},
+		409: uncheckedRequestsResponse,
 	},
 });
 
@@ -2787,6 +2823,14 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		});
 	}
 
+	const risk = await findUncheckedRequestsRisk(existing.provider, id, {
+		...existing,
+		...updates,
+	});
+	if (risk && !body.allowUncheckedRequests) {
+		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
+	}
+
 	// A dedicated credential must keep the default variant. When only one of the
 	// two is written, pin the other to a compatible value so a concurrent
 	// update of it cannot commit the combination validated against above.
@@ -2854,6 +2898,7 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		provider: updated.provider,
 		fields: Object.keys(updates),
 		trafficScope: updates.trafficScope,
+		leavesRequestsUnchecked: risk ? true : undefined,
 		userId: user.id,
 	});
 
@@ -3329,6 +3374,9 @@ const deleteCredential = createRoute({
 	path: "/provider-credentials/{id}",
 	request: {
 		params: z.object({ id: z.string() }),
+		query: z.object({
+			allowUncheckedRequests: z.enum(["true", "false"]).optional(),
+		}),
 	},
 	responses: {
 		200: {
@@ -3339,6 +3387,7 @@ const deleteCredential = createRoute({
 			},
 			description: "Credential deleted.",
 		},
+		409: uncheckedRequestsResponse,
 	},
 });
 
@@ -3361,6 +3410,10 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 	});
 	if (!existing) {
 		throw new HTTPException(404, { message: "Credential not found" });
+	}
+	const risk = await findUncheckedRequestsRisk(existing.provider, id, null);
+	if (risk && c.req.valid("query").allowUncheckedRequests !== "true") {
+		return c.json({ code: "unchecked_requests" as const, message: risk }, 409);
 	}
 	const status = deletedProviderKeyStatus(existing);
 	const [deleted] = await cdb
@@ -3396,6 +3449,7 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 
 	logger.info("Managed provider credential deleted", {
 		credentialId: deleted.id,
+		leavesRequestsUnchecked: risk ? true : undefined,
 		userId: user.id,
 	});
 
