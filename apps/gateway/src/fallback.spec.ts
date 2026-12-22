@@ -3627,6 +3627,137 @@ describe("fallback and error status code handling", () => {
 			});
 		});
 
+		describe("after the gateway reroutes a pinned provider", () => {
+			async function setupRerouted(reroute: "cap" | "uptime") {
+				await setupMultiProviderKeys();
+				await db.insert(tables.providerKey).values({
+					id: "provider-key-cerebras",
+					...encryptProviderKeyForStorage(
+						"sk-cerebras-key",
+						"provider-key-cerebras",
+						"org-id",
+					),
+					provider: "cerebras",
+					organizationId: "org-id",
+					baseUrl: mockServerUrl,
+				});
+				if (reroute === "cap") {
+					// How an operator switches a provider off.
+					await db.insert(tables.rateLimit).values({
+						id: "rate-limit-together",
+						provider: "together-ai",
+						maxRpd: 0,
+						enforcement: "global",
+					});
+				} else {
+					await ensureProviders(["together-ai", "novita", "cerebras"]);
+					await setRoutingMetrics("glm-4.7", "together-ai", 0);
+					await setRoutingMetrics("glm-4.7", "novita", 100);
+					await setRoutingMetrics("glm-4.7", "cerebras", 100);
+				}
+			}
+
+			const pinned = (content: string, stream = false, headers = {}) =>
+				app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+						...headers,
+					},
+					body: JSON.stringify({
+						model: "together-ai/glm-4.7",
+						stream,
+						messages: [{ role: "user", content }],
+					}),
+				});
+
+			test.each([
+				["cap", false],
+				["cap", true],
+				["uptime", false],
+				["uptime", true],
+			] as const)(
+				"a failing substitute falls back again (%s, stream: %s)",
+				async (reroute, stream) => {
+					await setupRerouted(reroute);
+
+					const res = await pinned("TRIGGER_FAIL_ONCE_NO_QUOTA hello", stream);
+					expect(res.status).toBe(200);
+					if (stream) {
+						expect(await readAll(res.body)).toMatchObject({
+							hasError: false,
+							hasContent: true,
+						});
+					} else {
+						expect(await res.json()).toHaveProperty([
+							"choices",
+							0,
+							"message",
+							"content",
+						]);
+					}
+
+					const logs = await waitForLogs(2);
+					const failedLog = logs.find((log) => log.hasError);
+					const successLog = logs.find((log) => !log.hasError);
+					expect(failedLog).toMatchObject({
+						retried: true,
+						retriedByLogId: successLog?.id,
+					});
+					expect(successLog?.routingMetadata).toMatchObject({
+						selectionReason:
+							reroute === "cap" ? "rate-limit-fallback" : "low-uptime-fallback",
+						originalProvider: "together-ai",
+					});
+					expect(
+						[failedLog?.usedProvider, successLog?.usedProvider].sort(),
+					).toEqual(["cerebras", "novita"]);
+				},
+			);
+
+			test("answers 5xx, not the substitute's 400, when nothing can serve it", async () => {
+				await setupRerouted("cap");
+
+				const res = await pinned("TRIGGER_NO_QUOTA_400");
+				expect(res.status).toBeGreaterThanOrEqual(500);
+
+				const logs = await waitForLogs(2);
+				expect(logs.map((log) => log.usedProvider).sort()).toEqual([
+					"cerebras",
+					"novita",
+				]);
+			});
+
+			test("X-No-Fallback still rejects instead of rerouting", async () => {
+				await setupRerouted("cap");
+
+				const res = await pinned("hello", false, { "X-No-Fallback": "true" });
+				expect(res.status).toBe(429);
+			});
+		});
+
+		test("a pin the gateway did not reroute stays on its provider", async () => {
+			await setupMultiProviderKeys();
+
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+				},
+				body: JSON.stringify({
+					model: "together-ai/glm-4.7",
+					messages: [{ role: "user", content: "TRIGGER_NO_QUOTA_400" }],
+				}),
+			});
+
+			expect(res.status).toBe(500);
+			const logs = await waitForLogs(1);
+			expect(logs).toHaveLength(1);
+			expect(logs[0].usedProvider).toBe("together-ai");
+		});
+
 		test("does not retry a genuine client 400", async () => {
 			await setupMultiProviderKeys();
 

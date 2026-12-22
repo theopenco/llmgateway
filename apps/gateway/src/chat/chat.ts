@@ -3775,6 +3775,9 @@ chat.openapi(completions, async (c) => {
 
 	// Snapshot the existing pin before any routing can create or replace it.
 	let initialProviderFallback = modelChain?.fallback ?? false;
+	// The gateway moved this request off its pinned provider (cap or low uptime),
+	// so a failure on the substitute may fall back like an unpinned request.
+	let pinRerouted = false;
 	const providerRateLimitExemption = (
 		providerId: string,
 		fallback = false,
@@ -3846,6 +3849,15 @@ chat.openapi(completions, async (c) => {
 	const isProviderPinned = () =>
 		hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
 		usedProviderEncryptsReasoning();
+
+	const retryRequestedProvider = () =>
+		pinRerouted ? undefined : requestedProvider;
+	// A low-uptime reroute keeps the pinned provider in the scores, ranked first;
+	// a retry must not go back to it.
+	const retryProviderScores = () =>
+		(routingMetadata?.providerScores ?? []).filter(
+			(score) => !pinRerouted || score.providerId !== requestedProvider,
+		);
 
 	const retryProjectContext = {
 		mode: project.mode,
@@ -6544,8 +6556,8 @@ chat.openapi(completions, async (c) => {
 								requestedProvider,
 								[exclusionReason("rate_limited")],
 							);
-							initialProviderFallback ||=
-								cheapestResult.provider.providerId !== usedProvider;
+							pinRerouted = cheapestResult.provider.providerId !== usedProvider;
+							initialProviderFallback ||= pinRerouted;
 							usedProvider = cheapestResult.provider.providerId;
 							usedInternalModel = modelInfo.id;
 							usedExternalId = cheapestResult.provider.externalId;
@@ -6819,8 +6831,9 @@ chat.openapi(completions, async (c) => {
 							};
 
 							if (cheapestResult) {
-								initialProviderFallback ||=
+								pinRerouted ||=
 									cheapestResult.provider.providerId !== usedProvider;
+								initialProviderFallback ||= pinRerouted;
 								usedProvider = cheapestResult.provider.providerId;
 								usedInternalModel = modelInfo.id;
 								usedExternalId = cheapestResult.provider.externalId;
@@ -11316,7 +11329,7 @@ chat.openapi(completions, async (c) => {
 
 					if (retryAttempt > 0) {
 						const nextProvider = selectNextProvider(
-							routingMetadata?.providerScores ?? [],
+							retryProviderScores(),
 							failedProviderIds,
 							iamFilteredModelProviders,
 							dynamicRouteSelection?.providers,
@@ -11565,15 +11578,13 @@ chat.openapi(completions, async (c) => {
 
 							// Check if we should retry before logging so we can mark the log as retried
 							const willRetryTimeout = shouldRetryRequest({
-								requestedProvider,
+								requestedProvider: retryRequestedProvider(),
 								noFallback,
 								providerPinned: isProviderPinned(),
 								errorType: "upstream_timeout",
 								retryCount: retryAttempt,
 								remainingProviders:
-									(routingMetadata?.providerScores.length ?? 0) -
-									failedProviderIds.size -
-									1,
+									retryProviderScores().length - failedProviderIds.size - 1,
 								usedProvider,
 								maxRetries: providerRetryLimit(),
 							});
@@ -11777,15 +11788,13 @@ chat.openapi(completions, async (c) => {
 
 							// Check if we should retry before logging so we can mark the log as retried
 							const willRetryFetch = shouldRetryRequest({
-								requestedProvider,
+								requestedProvider: retryRequestedProvider(),
 								noFallback,
 								providerPinned: isProviderPinned(),
 								errorType: "network_error",
 								retryCount: retryAttempt,
 								remainingProviders:
-									(routingMetadata?.providerScores.length ?? 0) -
-									failedProviderIds.size -
-									1,
+									retryProviderScores().length - failedProviderIds.size - 1,
 								usedProvider,
 								maxRetries: providerRetryLimit(),
 							});
@@ -12082,15 +12091,13 @@ chat.openapi(completions, async (c) => {
 
 						// Check if we should retry before logging so we can mark the log as retried
 						const willRetryHttpError = shouldRetryRequest({
-							requestedProvider,
+							requestedProvider: retryRequestedProvider(),
 							noFallback,
 							providerPinned: isProviderPinned(),
 							errorType: finishReason,
 							retryCount: retryAttempt,
 							remainingProviders:
-								(routingMetadata?.providerScores.length ?? 0) -
-								failedProviderIds.size -
-								1,
+								retryProviderScores().length - failedProviderIds.size - 1,
 							usedProvider,
 							maxRetries: providerRetryLimit(),
 						});
@@ -12476,15 +12483,13 @@ chat.openapi(completions, async (c) => {
 							);
 
 						const willRetryStreamingError = shouldRetryRequest({
-							requestedProvider,
+							requestedProvider: retryRequestedProvider(),
 							noFallback,
 							providerPinned: isProviderPinned(),
 							errorType,
 							retryCount: retryAttempt,
 							remainingProviders:
-								(routingMetadata?.providerScores.length ?? 0) -
-								failedProviderIds.size -
-								1,
+								retryProviderScores().length - failedProviderIds.size - 1,
 							usedProvider,
 							maxRetries: providerRetryLimit(),
 						});
@@ -15869,7 +15874,7 @@ chat.openapi(completions, async (c) => {
 
 		if (retryAttempt > 0) {
 			const nextProvider = selectNextProvider(
-				routingMetadata?.providerScores ?? [],
+				retryProviderScores(),
 				failedProviderIds,
 				iamFilteredModelProviders,
 				dynamicRouteSelection?.providers,
@@ -16135,15 +16140,13 @@ chat.openapi(completions, async (c) => {
 			}
 
 			const willRetryFetchNonStreaming = shouldRetryRequest({
-				requestedProvider,
+				requestedProvider: retryRequestedProvider(),
 				noFallback,
 				providerPinned: isProviderPinned(),
 				errorType: "network_error",
 				retryCount: retryAttempt,
 				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
+					retryProviderScores().length - failedProviderIds.size - 1,
 				usedProvider,
 				maxRetries: providerRetryLimit(),
 			});
@@ -16438,15 +16441,13 @@ chat.openapi(completions, async (c) => {
 
 			// Check if we should retry before logging so we can mark the log as retried
 			const willRetryHttpNonStreaming = shouldRetryRequest({
-				requestedProvider,
+				requestedProvider: retryRequestedProvider(),
 				noFallback,
 				providerPinned: isProviderPinned(),
 				errorType: finishReason,
 				retryCount: retryAttempt,
 				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
+					retryProviderScores().length - failedProviderIds.size - 1,
 				usedProvider,
 				maxRetries: providerRetryLimit(),
 			});
