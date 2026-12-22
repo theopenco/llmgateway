@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
 	db,
 	eq,
 	inArray,
 	SIGN_IN_RECORDS_SETTING_ID,
+	sql,
 	tables,
 } from "@llmgateway/db";
 
@@ -132,6 +133,9 @@ describe("sign-in records", () => {
 
 		afterEach(async () => {
 			await db
+				.delete(tables.childSafetyReviewCase)
+				.where(eq(tables.childSafetyReviewCase.organizationId, ORG_ID));
+			await db
 				.delete(tables.organization)
 				.where(eq(tables.organization.id, ORG_ID));
 		});
@@ -185,6 +189,107 @@ describe("sign-in records", () => {
 				.where(eq(tables.user.id, "sir-blocked"));
 			expect(await cleanupExpiredSignInRecords(now)).toBe(2);
 			expect(await left()).toEqual(["192.0.2.2", "192.0.2.4"]);
+		});
+
+		describe("holds", () => {
+			beforeEach(async () => {
+				await db.insert(tables.userOrganization).values({
+					userId: "sir-active",
+					organizationId: ORG_ID,
+					role: "developer",
+				});
+			});
+
+			const KEPT = ["192.0.2.1", "192.0.2.2", "192.0.2.4"];
+			const NOT_KEPT = ["192.0.2.2", "192.0.2.4"];
+
+			async function holdUntil(legalHoldUntil: Date) {
+				await db
+					.update(tables.organization)
+					.set({ legalHoldUntil })
+					.where(eq(tables.organization.id, ORG_ID));
+			}
+
+			async function insertCase(
+				values: Partial<typeof tables.childSafetyReviewCase.$inferInsert>,
+			) {
+				await db.insert(tables.childSafetyReviewCase).values({
+					organizationId: ORG_ID,
+					hitCount: 1,
+					firstSeenAt: now,
+					lastSeenAt: now,
+					topRequestId: "req-1",
+					...values,
+				});
+			}
+
+			test("keeps the records of a member of an organization on legal hold", async () => {
+				await holdUntil(new Date("2026-12-21T00:00:00Z"));
+				// The other account is not a member, so its old record goes.
+				expect(await cleanupExpiredSignInRecords(now)).toBe(1);
+				expect(await left()).toEqual(KEPT);
+			});
+
+			test("keeps those of a deactivated member too", async () => {
+				await db.insert(tables.userOrganization).values({
+					userId: "sir-blocked",
+					organizationId: ORG_ID,
+					role: "owner",
+				});
+				await blockedAt(new Date("2024-12-19T00:00:00Z"));
+				await holdUntil(new Date("2026-12-21T00:00:00Z"));
+				expect(await cleanupExpiredSignInRecords(now)).toBe(0);
+				expect(await left()).toHaveLength(4);
+			});
+
+			test("deletes them once the legal hold has expired", async () => {
+				await holdUntil(new Date("2026-12-19T00:00:00Z"));
+				expect(await cleanupExpiredSignInRecords(now)).toBe(2);
+				expect(await left()).toEqual(NOT_KEPT);
+			});
+
+			test("a legal hold placed while the cleanup runs keeps an aged-out record", async () => {
+				const placed = db.transaction(async (tx) => {
+					await tx
+						.update(tables.organization)
+						.set({ legalHoldUntil: new Date("2027-12-20T00:00:00Z") })
+						.where(eq(tables.organization.id, ORG_ID));
+					const cleanup = cleanupExpiredSignInRecords(now);
+					// Commit only once the cleanup waits for the organization.
+					await vi.waitFor(
+						async () => {
+							const waiting = await db.execute<{ count: number }>(
+								sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike 'select%from "organization"%for share%'`,
+							);
+							expect(waiting.rows[0]?.count).toBe(1);
+						},
+						{ timeout: 10_000, interval: 20 },
+					);
+					return { cleanup };
+				});
+				const { cleanup } = await placed;
+				expect(await cleanup).toBe(1);
+				expect(await left()).toEqual(KEPT);
+				expect(await cleanupExpiredSignInRecords(now)).toBe(0);
+			});
+
+			test.each([
+				["a confirmed case", { status: "suspended" as const }],
+				["an automatic suspension", { suspendedAt: now }],
+			])(
+				"keeps them while %s holds the organization",
+				async (_name, values) => {
+					await insertCase(values);
+					expect(await cleanupExpiredSignInRecords(now)).toBe(1);
+					expect(await left()).toEqual(KEPT);
+				},
+			);
+
+			test("deletes them once the child-safety case is closed", async () => {
+				await insertCase({ status: "restored", suspendedAt: now });
+				expect(await cleanupExpiredSignInRecords(now)).toBe(2);
+				expect(await left()).toEqual(NOT_KEPT);
+			});
 		});
 	});
 });

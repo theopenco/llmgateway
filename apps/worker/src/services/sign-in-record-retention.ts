@@ -1,10 +1,12 @@
 import {
 	and,
+	caseHoldsSuspension,
 	db,
 	eq,
 	gt,
 	gte,
 	inArray,
+	isNotNull,
 	lt,
 	notExists,
 	or,
@@ -104,8 +106,9 @@ export async function copyNewSessionsToSignInRecords(
  * Deletes sign-in records last seen more than
  * {@link SIGN_IN_RECORD_RETENTION_MONTHS} months ago. Those of a deactivated
  * account stay until its deactivation is that long ago too. The block that
- * deactivated it holds the date; without one only the last use counts. Returns
- * the number of rows deleted.
+ * deactivated it holds the date; without one only the last use counts. Skips
+ * every member of an organization on legal hold or held suspended by a
+ * child-safety review case. Returns the number of rows deleted.
  */
 export async function cleanupExpiredSignInRecords(
 	now = new Date(),
@@ -114,6 +117,9 @@ export async function cleanupExpiredSignInRecords(
 	const r = tables.signInRecord;
 	const u = tables.user;
 	const b = tables.organizationBlock;
+	const o = tables.organization;
+	const uo = tables.userOrganization;
+	const c = tables.childSafetyReviewCase;
 	const cutoff = new Date(now);
 	cutoff.setUTCMonth(cutoff.getUTCMonth() - SIGN_IN_RECORD_RETENTION_MONTHS);
 	const activeOrDeactivatedBeforeCutoff = or(
@@ -130,39 +136,78 @@ export async function cleanupExpiredSignInRecords(
 				),
 		),
 	);
+	const notOnHold = notExists(
+		db
+			.select({ id: uo.id })
+			.from(uo)
+			.innerJoin(o, eq(o.id, uo.organizationId))
+			.leftJoin(c, and(eq(c.organizationId, o.id), caseHoldsSuspension))
+			.where(
+				and(
+					eq(uo.userId, u.id),
+					or(gt(o.legalHoldUntil, now), isNotNull(c.id)),
+				),
+			),
+	);
+	const expired = and(
+		lt(r.lastSeenAt, cutoff),
+		inArray(
+			r.userId,
+			db
+				.select({ id: u.id })
+				.from(u)
+				.where(and(activeOrDeactivatedBeforeCutoff, notOnHold)),
+		),
+	);
 	let deleted = 0;
 	for (let batch = 0; batch < MAX_BATCHES_PER_RUN; batch++) {
 		if (isStopRequested()) {
 			break;
 		}
-		const expired = await db
-			.select({ id: r.id })
-			.from(r)
-			.innerJoin(u, eq(u.id, r.userId))
-			.where(and(lt(r.lastSeenAt, cutoff), activeOrDeactivatedBeforeCutoff))
-			.limit(PURGE_BATCH_SIZE);
-		if (expired.length === 0) {
-			break;
-		}
-		// Re-checked on delete: a sign-in or a block in between keeps the row.
-		await db.delete(r).where(
-			and(
-				inArray(
-					r.id,
-					expired.map((row) => row.id),
-				),
-				lt(r.lastSeenAt, cutoff),
-				inArray(
-					r.userId,
-					db
-						.select({ id: u.id })
-						.from(u)
-						.where(activeOrDeactivatedBeforeCutoff),
-				),
-			),
-		);
-		deleted += expired.length;
-		if (expired.length < PURGE_BATCH_SIZE) {
+		const result = await db.transaction(async (tx) => {
+			const rows = await tx
+				.select({ id: r.id, userId: r.userId })
+				.from(r)
+				.where(expired)
+				.limit(PURGE_BATCH_SIZE);
+			if (rows.length === 0) {
+				return { found: 0, deleted: 0 };
+			}
+			// Both holds are written under the organization's row lock, so one in
+			// flight commits before the check below or waits for this delete.
+			await tx
+				.select({ id: o.id })
+				.from(o)
+				.where(
+					inArray(
+						o.id,
+						tx
+							.select({ id: uo.organizationId })
+							.from(uo)
+							.where(
+								inArray(uo.userId, [...new Set(rows.map((row) => row.userId))]),
+							),
+					),
+				)
+				.orderBy(o.id)
+				.for("share");
+			// Checked again: a hold, a sign-in or a block in between keeps the row.
+			const gone = await tx
+				.delete(r)
+				.where(
+					and(
+						inArray(
+							r.id,
+							rows.map((row) => row.id),
+						),
+						expired,
+					),
+				)
+				.returning({ id: r.id });
+			return { found: rows.length, deleted: gone.length };
+		});
+		deleted += result.deleted;
+		if (result.found < PURGE_BATCH_SIZE) {
 			break;
 		}
 	}

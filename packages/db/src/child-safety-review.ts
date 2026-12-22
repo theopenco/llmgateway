@@ -4,6 +4,7 @@ import {
 	gt,
 	gte,
 	inArray,
+	isNotNull,
 	lt,
 	ne,
 	notInArray,
@@ -217,6 +218,15 @@ async function suspendOrganization(
 	return rows.length > 0;
 }
 
+/** A confirmed case, or an open one with an automatic suspension. */
+export const caseHoldsSuspension = or(
+	eq(childSafetyReviewCase.status, "suspended"),
+	and(
+		eq(childSafetyReviewCase.status, "open"),
+		isNotNull(childSafetyReviewCase.suspendedAt),
+	),
+);
+
 /** Whether a case of the organization, one aside, holds a suspension. */
 async function isHeldByCase(
 	executor: Executor,
@@ -231,10 +241,7 @@ async function isHeldByCase(
 			and(
 				eq(c.organizationId, organizationId),
 				exceptCaseId ? ne(c.id, exceptCaseId) : undefined,
-				or(
-					eq(c.status, "suspended"),
-					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
-				),
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);
