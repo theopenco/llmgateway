@@ -81,6 +81,7 @@ import {
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
@@ -1905,6 +1906,18 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				if (willRetry && nextAttempt) {
 					attempt = nextAttempt;
 					continue;
+				}
+
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(accountError.body, accountError.status);
 				}
 
 				const errorType =

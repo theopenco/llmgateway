@@ -66,6 +66,7 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 import { providerRateLimitWindows } from "@/lib/rate-limit-windows.js";
 import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
@@ -1277,6 +1278,18 @@ export async function handleDecisionRequest(
 				if (willRetry && nextAttempt) {
 					attempt = nextAttempt;
 					continue;
+				}
+
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(accountError.body, accountError.status);
 				}
 
 				if (shouldRedactProviderError(providerId)) {

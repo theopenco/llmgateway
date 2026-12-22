@@ -79,6 +79,7 @@ import {
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { reportBlockedSafetyIdentifier } from "@/lib/report-blocked-safety-identifier.js";
 import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { forwardedSafetyIdentifier } from "@/lib/safety-identifier.js";
@@ -1652,6 +1653,18 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 				if (willRetry && nextAttempt) {
 					attempt = nextAttempt;
 					continue;
+				}
+
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(accountError.body, accountError.status);
 				}
 
 				// Stealth providers: never pass the raw upstream error body through

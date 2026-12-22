@@ -54,6 +54,7 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
@@ -927,6 +928,18 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 
 				if (willRetry) {
 					continue;
+				}
+
+				const accountError = providerAccountErrorResponse({
+					provider: "openai",
+					status: upstreamResponse.status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					finishReason,
+					credentialSource: providerKey ? "byok" : "platform",
+				});
+				if (accountError) {
+					return c.json(accountError.body, accountError.status);
 				}
 
 				return c.json(

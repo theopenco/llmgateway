@@ -54,16 +54,21 @@ selector. Import counters in low-level helpers from
 Keep `apps/gateway/src/chat/tools/get-finish-reason-from-error.ts` conservative.
 
 A provider's 409 or 429 should never reach the customer as 409/429; only LLM
-Gateway's own limits answer 429. In chat a provider 429 is `upstream_error`
-(`get-finish-reason-from-error.ts:50-52`), so the gateway retries and falls back;
-with nothing left, non-streaming chat answers 500 (`chat.ts:16758-16781`) or
-502 "All provider attempts failed" (`chat.ts:16813-16828`), and streaming chat
-sends an SSE `error` event. That is intended. Exception: a blocked safety
-identifier is `client_error` whatever the status (see below) and is never
-retried. Not yet aligned: a provider 409 is `client_error` and passed through
-(`chat.ts:16743-16755`), and transcriptions return the upstream status,
-429 included, when no other credential is left
-(`transcriptions/transcriptions.ts:1182-1188`).
+Gateway's own limits answer 429. In chat a provider 409 or 429 is
+`upstream_error` (`getFinishReasonFromError`), so the gateway retries and falls
+back; with nothing left, non-streaming chat answers 500 or 502 "All provider
+attempts failed", and streaming chat sends an SSE `error` event. That is
+intended. Exception: a blocked safety identifier is `client_error` whatever the
+status (see below) and is never retried.
+
+The non-chat endpoints (moderations, embeddings, speech, transcriptions, OCR,
+rerank, search, decisions) rotate to the provider's other keys, then pass the
+terminal upstream answer through `providerAccountErrorResponse`
+(`lib/provider-account-errors.ts`): a 401/402/403/409/429 (or credential or
+funding text on another 4xx, platform keys only) becomes a 502. A platform key
+gets neutral text; a customer's own key keeps the provider's text, attributed to
+their key. Real client errors (400, 404, 413, 422) pass through. New endpoints
+call it the same way. Not yet aligned: `/v1/videos` (`fetchUpstreamJson`).
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests

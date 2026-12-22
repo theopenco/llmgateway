@@ -1,0 +1,322 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { db, tables } from "@llmgateway/db";
+import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
+
+import { app } from "./app.js";
+import { resetKeyHealth } from "./lib/api-key-health.js";
+import { PLATFORM_PROVIDER_ERROR_MESSAGE } from "./lib/provider-account-errors.js";
+import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { waitForLogs } from "./test-utils/test-helpers.js";
+
+interface EndpointCase {
+	name: string;
+	path: string;
+	provider: string;
+	body: () => BodyInit;
+	json: boolean;
+}
+
+const QUESTIONS = [
+	{
+		type: "predicate" as const,
+		name: "urgent",
+		instructions: "Is the request urgent?",
+	},
+];
+
+const ENDPOINTS: EndpointCase[] = [
+	{
+		name: "moderations",
+		path: "/v1/moderations",
+		provider: "openai",
+		json: true,
+		body: () => JSON.stringify({ input: "hello" }),
+	},
+	{
+		name: "embeddings",
+		path: "/v1/embeddings",
+		provider: "openai",
+		json: true,
+		body: () =>
+			JSON.stringify({ model: "openai/text-embedding-3-small", input: "hi" }),
+	},
+	{
+		name: "speech",
+		path: "/v1/audio/speech",
+		provider: "openai",
+		json: true,
+		body: () =>
+			JSON.stringify({ model: "openai/tts-1", voice: "alloy", input: "Hi" }),
+	},
+	{
+		name: "transcriptions",
+		path: "/v1/audio/transcriptions",
+		provider: "xai",
+		json: false,
+		body: () => {
+			const form = new FormData();
+			form.append("model", "xai/grok-stt-2-0");
+			form.append(
+				"file",
+				new File([Buffer.from("MOCK_AUDIO_BYTES")], "audio.mp3", {
+					type: "audio/mpeg",
+				}),
+			);
+			return form;
+		},
+	},
+	{
+		name: "ocr",
+		path: "/v1/ocr",
+		provider: "mistral",
+		json: true,
+		body: () =>
+			JSON.stringify({
+				model: "mistral/mistral-ocr-latest",
+				document: {
+					type: "image_url",
+					image_url: "https://example.com/doc.png",
+				},
+			}),
+	},
+	{
+		name: "rerank",
+		path: "/v1/rerank",
+		provider: "deepinfra",
+		json: true,
+		body: () =>
+			JSON.stringify({
+				model: "deepinfra/qwen3-reranker-0.6b",
+				query: "query",
+				documents: ["first", "second"],
+			}),
+	},
+	{
+		name: "search",
+		path: "/v1/search",
+		provider: "perplexity",
+		json: true,
+		body: () =>
+			JSON.stringify({ model: "perplexity/perplexity-search", query: "q" }),
+	},
+	{
+		name: "decisions",
+		path: "/v1/decisions",
+		provider: "openai",
+		json: true,
+		body: () =>
+			JSON.stringify({
+				model: "openai/gpt-6-luna-decisions",
+				input: "Our integration returns 500s.",
+				questions: QUESTIONS,
+			}),
+	},
+];
+
+// Provider wording about our own account that must never reach a customer.
+const QUOTA_TEXT = "You exceeded your current quota, please check your plan";
+const KEY_TEXT = "Incorrect API key provided: sk-abc. Your API key is invalid";
+const BAD_REQUEST_TEXT = "Invalid value for 'input': too short";
+
+interface Reply {
+	status: number;
+	message: string;
+}
+
+const REPLIES = {
+	rateLimit: { status: 429, message: QUOTA_TEXT },
+	invalidKey: { status: 401, message: KEY_TEXT },
+	conflict: { status: 409, message: "Conflict on the upstream account" },
+	badRequest: { status: 400, message: BAD_REQUEST_TEXT },
+} satisfies Record<string, Reply>;
+
+describe("provider account errors on non-chat endpoints", () => {
+	const harness = createGatewayApiTestHarness();
+
+	beforeEach(async () => {
+		resetKeyHealth();
+		// Only the seeded keys may serve these requests.
+		for (const name of Object.keys(process.env)) {
+			if (name.startsWith("LLM_")) {
+				vi.stubEnv(name, "");
+			}
+		}
+		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
+		await db.insert(tables.apiKey).values({
+			id: "account-errors-api-key",
+			...hashApiKeyForStorage("account-errors-token"),
+			projectId: "project-id",
+			description: "Provider account error test key",
+			createdBy: "user-id",
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+	});
+
+	async function seedPlatformKeys(provider: string) {
+		await harness.setProjectMode("credits");
+		await harness.setOrganizationCredits("100");
+		for (const sortOrder of [0, 1]) {
+			const id = `platform-${provider}-${sortOrder}`;
+			await db.insert(tables.providerKey).values({
+				id,
+				provider,
+				managed: true,
+				organizationId: null,
+				sortOrder,
+				selectionStrategy: "ordered",
+				config: { baseUrl: harness.mockServerUrl },
+				...encryptProviderKeyForStorage(`token-${id}`, id, null),
+			});
+		}
+		return [`token-platform-${provider}-0`, `token-platform-${provider}-1`];
+	}
+
+	async function seedByokKey(provider: string) {
+		await harness.setProjectMode("api-keys");
+		const id = `byok-${provider}`;
+		await db.insert(tables.providerKey).values({
+			id,
+			provider,
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+			...encryptProviderKeyForStorage(`token-${id}`, id, "org-id"),
+		});
+		return [`token-${id}`];
+	}
+
+	// Answers every upstream call made with one of `tokens` with the reply at
+	// the same index, and records which token each attempt used.
+	function mockUpstream(tokens: string[], replies: Reply[]) {
+		const attempts: string[] = [];
+		const originalFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			const headers = [...new Headers(init?.headers).values()].join(" ");
+			const index = tokens.findIndex(
+				(token) => headers.includes(token) || url.includes(token),
+			);
+			if (index === -1) {
+				return await originalFetch(input, init);
+			}
+			attempts.push(tokens[index]);
+			const reply = replies[index];
+			return new Response(
+				JSON.stringify({
+					error: { message: reply.message, type: "provider_error" },
+				}),
+				{
+					status: reply.status,
+					headers: { "Content-Type": "application/json" },
+				},
+			);
+		});
+		return attempts;
+	}
+
+	async function send(endpoint: EndpointCase) {
+		const res = await app.request(endpoint.path, {
+			method: "POST",
+			headers: {
+				Authorization: "Bearer account-errors-token",
+				...(endpoint.json && { "Content-Type": "application/json" }),
+			},
+			body: endpoint.body(),
+		});
+		return { status: res.status, text: await res.text() };
+	}
+
+	async function finalLog(expectedCount: number) {
+		const logs = await waitForLogs(expectedCount);
+		expect(logs).toHaveLength(expectedCount);
+		for (const log of logs) {
+			expect(Number(log.cost ?? 0)).toBe(0);
+		}
+		const last = logs.find((log) => !log.retried);
+		if (!last) {
+			throw new Error("No final log");
+		}
+		return last;
+	}
+
+	describe.each(ENDPOINTS)("$name", (endpoint) => {
+		it("answers a platform-key 429 with a neutral 502 after trying the next key", async () => {
+			const tokens = await seedPlatformKeys(endpoint.provider);
+			const attempts = mockUpstream(tokens, [
+				REPLIES.rateLimit,
+				REPLIES.rateLimit,
+			]);
+
+			const res = await send(endpoint);
+
+			expect(res.status, res.text).toBe(502);
+			expect(JSON.parse(res.text).error.message).toBe(
+				PLATFORM_PROVIDER_ERROR_MESSAGE,
+			);
+			expect(res.text).not.toContain("quota");
+			expect(attempts).toEqual(tokens);
+
+			const log = await finalLog(2);
+			expect(log.hasError).toBe(true);
+			expect(log.finishReason).toBe("upstream_error");
+			expect(log.errorDetails?.statusCode).toBe(429);
+			expect(log.errorDetails?.responseText).toContain(QUOTA_TEXT);
+		});
+
+		it("answers a platform-key 401 with a neutral 502", async () => {
+			const tokens = await seedPlatformKeys(endpoint.provider);
+			mockUpstream(tokens, [REPLIES.invalidKey, REPLIES.invalidKey]);
+
+			const res = await send(endpoint);
+
+			expect(res.status, res.text).toBe(502);
+			expect(JSON.parse(res.text).error.message).toBe(
+				PLATFORM_PROVIDER_ERROR_MESSAGE,
+			);
+			expect(res.text).not.toContain("API key");
+
+			const log = await finalLog(2);
+			expect(log.finishReason).toBe("gateway_error");
+			expect(log.errorDetails?.statusCode).toBe(401);
+		});
+
+		it("retries a platform-key 409 on the next key and passes a real 400 through", async () => {
+			const tokens = await seedPlatformKeys(endpoint.provider);
+			const attempts = mockUpstream(tokens, [
+				REPLIES.conflict,
+				REPLIES.badRequest,
+			]);
+
+			const res = await send(endpoint);
+
+			expect(attempts).toEqual(tokens);
+			expect(res.status, res.text).toBe(400);
+			expect(res.text).toContain(BAD_REQUEST_TEXT);
+			const log = await finalLog(2);
+			expect(log.finishReason).toBe("client_error");
+		});
+
+		it("answers a 429 on the customer's own key with a 502 that keeps the provider's text", async () => {
+			const tokens = await seedByokKey(endpoint.provider);
+			mockUpstream(tokens, [REPLIES.rateLimit]);
+
+			const res = await send(endpoint);
+
+			expect(res.status, res.text).toBe(502);
+			const body = JSON.parse(res.text);
+			expect(body.error.code).toBe("provider_key_error");
+			expect(body.error.message).toContain(
+				`your own ${endpoint.provider} provider key`,
+			);
+			expect(body.error.message).toContain(QUOTA_TEXT);
+
+			const log = await finalLog(1);
+			expect(log.finishReason).toBe("upstream_error");
+		});
+	});
+});

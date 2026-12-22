@@ -60,6 +60,7 @@ import { throwIamException, validateRequestModelAccess } from "@/lib/iam.js";
 import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import {
 	getClientSafetyIdentifierParams,
 	clientSafetyIdentifierFields,
@@ -1173,6 +1174,18 @@ transcriptions.openapi(createTranscription, async (c): Promise<any> => {
 				if (willRetry && nextAttempt) {
 					attempt = nextAttempt;
 					continue;
+				}
+
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					finishReason,
+					credentialSource,
+				});
+				if (accountError) {
+					return c.json(accountError.body, accountError.status);
 				}
 
 				const normalizedUpstreamError: TranscriptionErrorBody = {

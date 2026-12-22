@@ -13,6 +13,10 @@ describe("getFinishReasonFromError", () => {
 		expect(getFinishReasonFromError(429)).toBe("upstream_error");
 	});
 
+	it("returns upstream_error for a 409 conflict", () => {
+		expect(getFinishReasonFromError(409, "Conflict")).toBe("upstream_error");
+	});
+
 	it("returns upstream_error for 404 not found", () => {
 		expect(getFinishReasonFromError(404)).toBe("upstream_error");
 	});
