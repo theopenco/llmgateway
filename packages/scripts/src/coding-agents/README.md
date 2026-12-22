@@ -29,7 +29,8 @@ turns), `cancel` (interrupt mid-stream, then continue the session), `fault` and
 A=$(mktemp -d)
 # The real node directory: version-manager shims need your own HOME.
 N=$(dirname "$(node -p process.execPath)")
-# Install scripts run code, so they get no secrets either.
+# The CLIs' install scripts run with whatever environment the installing shell
+# has, so install them from a clean one too.
 env -i PATH="$N:$PATH" HOME="$A" npm install --prefix "$A" \
   @openai/codex@0.179.0 opencode-ai@1.19.6 @anthropic-ai/claude-code@2.1.355
 cd packages/scripts
