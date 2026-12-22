@@ -15,6 +15,7 @@ import {
 import {
 	dueThresholds,
 	paysOutsideStripe,
+	processCreditThresholdAlerts,
 } from "./services/credit-balance-alerts.js";
 import { renderCreditThresholdEmail } from "./services/follow-up-emails.js";
 import {
@@ -300,6 +301,36 @@ describe("credit balance threshold alerts", () => {
 		expect(second.idempotencyKey).not.toBe(first.idempotencyKey);
 	});
 
+	test("a check that read an older epoch does not claim the alert", async () => {
+		await configure(["2000"], [OWNER_EMAIL, MEMBER_EMAIL]);
+		await debitWithoutCheck(20);
+		const stale = await db.query.organization.findFirst({
+			where: { id: { eq: orgId } },
+			with: { creditBalanceAlerts: true },
+		});
+		await db
+			.update(tables.creditBalanceAlert)
+			.set({ epoch: sql`${tables.creditBalanceAlert.epoch} + 1` })
+			.where(eq(tables.creditBalanceAlert.organizationId, orgId));
+
+		if (!stale) {
+			throw new Error("organization missing");
+		}
+		await processCreditThresholdAlerts(stale, stale.creditBalanceAlerts);
+		expect(sendCreditThresholdEmail).not.toHaveBeenCalled();
+
+		await checkLowBalanceAlerts([orgId]);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
+		const keys = sendCreditThresholdEmail.mock.calls.map(
+			([opts]) => opts.idempotencyKey,
+		);
+		expect(keys.every((key) => key && key.length <= 256)).toBe(true);
+		expect(keys.join()).not.toContain(OWNER_EMAIL);
+		const [row] = await alertRows();
+		expect(row.firedAt).not.toBeNull();
+		expect(row.claimToken).toBeNull();
+	});
+
 	test("an expired send lease is taken over", async () => {
 		await configure(["2000"]);
 		await db
@@ -485,9 +516,9 @@ describe("credit balance threshold alerts", () => {
 describe("dueThresholds", () => {
 	const fired = new Date();
 	const rows = [
-		{ id: "5000", threshold: "5000", firedAt: fired },
-		{ id: "2000", threshold: "2000", firedAt: null },
-		{ id: "100.50", threshold: "100.50", firedAt: null },
+		{ id: "5000", threshold: "5000", firedAt: fired, epoch: 0 },
+		{ id: "2000", threshold: "2000", firedAt: null, epoch: 0 },
+		{ id: "100.50", threshold: "100.50", firedAt: null, epoch: 0 },
 	];
 
 	test("armed thresholds above the balance", () => {

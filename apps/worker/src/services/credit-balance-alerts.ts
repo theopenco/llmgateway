@@ -32,6 +32,7 @@ interface ThresholdRow {
 	id: string;
 	threshold: string;
 	firedAt: Date | null;
+	epoch: number;
 }
 
 /** Thresholds that are armed and above the balance. */
@@ -129,9 +130,12 @@ export async function processCreditThresholdAlerts(
 		})
 		.where(
 			and(
-				inArray(
-					alertTable.id,
-					due.map((row) => row.id),
+				// Only the epoch this check read, so a stale check cannot attach its
+				// balance to a crossing that re-armed after it read.
+				or(
+					...due.map((row) =>
+						and(eq(alertTable.id, row.id), eq(alertTable.epoch, row.epoch)),
+					),
 				),
 				isNull(alertTable.firedAt),
 				or(
@@ -174,7 +178,8 @@ export async function processCreditThresholdAlerts(
 					threshold,
 					currentBalance: alertBalance,
 					invoiced,
-					idempotencyKey: `credit-threshold:${lowest.id}:${lowest.epoch}:${payloadTag}:${to}`,
+					// Hashed recipient keeps the key within the provider's 256 chars.
+					idempotencyKey: `credit-threshold:${lowest.id}:${lowest.epoch}:${payloadTag}:${createHash("sha256").update(to).digest("hex").slice(0, 24)}`,
 				});
 				sent++;
 				posthog.capture({
@@ -191,25 +196,38 @@ export async function processCreditThresholdAlerts(
 			}
 		}
 	} finally {
-		for (const row of claimed) {
-			await db
-				.update(alertTable)
-				.set(
-					sent > 0
-						? {
-								claimedAt: null,
-								claimToken: null,
-								firedAt: sql`case when ${alertTable.epoch} = ${row.epoch} then now() else null end`,
-								pendingBalance: null,
-								lastAlertedAt: sql`now()`,
-								lastAlertedBalance: alertBalance,
-							}
-						: { claimedAt: null, claimToken: null },
-				)
-				// A successor that took over an expired lease owns the row now.
-				.where(
-					and(eq(alertTable.id, row.id), eq(alertTable.claimToken, claimToken)),
-				);
-		}
+		// One statement for every claimed row, so a failure leaves them all
+		// claimed together; a row re-armed meanwhile (epoch moved) stays armed.
+		const claimedEpoch = sql`case ${sql.join(
+			claimed.map(
+				(row) =>
+					sql`when ${alertTable.id} = ${row.id} then ${row.epoch}::integer`,
+			),
+			sql` `,
+		)} end`;
+		await db
+			.update(alertTable)
+			.set(
+				sent > 0
+					? {
+							claimedAt: null,
+							claimToken: null,
+							firedAt: sql`case when ${alertTable.epoch} = ${claimedEpoch} then now() else null end`,
+							pendingBalance: null,
+							lastAlertedAt: sql`now()`,
+							lastAlertedBalance: alertBalance,
+						}
+					: { claimedAt: null, claimToken: null },
+			)
+			// A successor that took over an expired lease owns the row now.
+			.where(
+				and(
+					inArray(
+						alertTable.id,
+						claimed.map((row) => row.id),
+					),
+					eq(alertTable.claimToken, claimToken),
+				),
+			);
 	}
 }
