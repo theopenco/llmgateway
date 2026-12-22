@@ -9,8 +9,9 @@ Use this workflow for database schema changes and migration conflicts.
 
 ## What belongs in a migration
 
-Schema, and changes that apply to every install. Every self-hosted install runs
-every migration, so never write one for:
+Schema, and changes that apply to every install; a data backfill still goes
+through application code or a script (see Locking). Every self-hosted install
+runs every migration, so never write one for:
 
 - Catalogue, model, provider, mapping or Airside data: listings, claims, delisting, retirement dates, prices, provider ids in saved settings.
 - A one-off production data fix, even when it names no provider.
