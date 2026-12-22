@@ -440,6 +440,8 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 			staticMapping?.cacheWriteInputPrice1h,
 		cacheReadInputPrice:
 			listed.mapping.cacheReadInputPrice ?? staticMapping?.cacheReadInputPrice,
+		// The listing's own lifecycle, never the static entry's dates.
+		deprecatedAt: listed.mapping.deprecatedAt ?? undefined,
 		deactivatedAt: listed.mapping.deactivatedAt ?? undefined,
 	};
 	const modelInfo: ModelDefinition = {

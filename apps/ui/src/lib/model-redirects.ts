@@ -5,7 +5,6 @@ export const renamedModelRedirects: Record<string, string> = {
 	"seedream-4.0": "seedream-4-0",
 	"grok-4-fast": "grok-4-fast-reasoning",
 	"grok-4-1-fast": "grok-4-1-fast-reasoning",
-	"deepseek-v4-1-flash": "deepseek-v4.1-flash-latest",
 	"glm-5-2": "glm-5.2",
 	"nemotron-3-5-lightning": "nemotron-3.5-lightning",
 };
@@ -25,6 +24,8 @@ export const removedModelRedirects: Record<string, string> = {
 	"mistral-7b-instruct-together": "/models",
 	"mixtral-8x7b-instruct-together": "/models",
 	"nemotron-nano-9b-v2": "/models",
+	// Old spelling of a retired id; its successor has fewer provider pages.
+	"deepseek-v4-1-flash": "/models/deepseek-v4.1-flash-latest",
 };
 
 export function isRedirectedModelId(id: string): boolean {
