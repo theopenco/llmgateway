@@ -256,6 +256,7 @@ function CostEstimate({
 						step={1}
 						value={countText}
 						onChange={(event) => onCountChange(event.target.value)}
+						onBlur={() => onCountChange(String(Math.max(1, order.count)))}
 						className="w-28 text-right tabular-nums"
 					/>
 				</div>

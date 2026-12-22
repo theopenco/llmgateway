@@ -18,8 +18,8 @@ export interface ModelCodeExampleOptions {
 	imageInputRequired?: boolean | null;
 }
 
-function curl(path: string, body: Record<string, unknown>): string {
-	return `curl -X POST https://api.llmgateway.io/v1/${path} \\
+function curl(path: string, body: Record<string, unknown>, flags = ""): string {
+	return `curl${flags} -X POST https://api.llmgateway.io/v1/${path} \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \\
   -d '${JSON.stringify(body, null, 2)}'`;
@@ -39,25 +39,39 @@ function videoExamples({
 			id: "curl",
 			label: "cURL",
 			language: "bash",
-			code: `${curl("videos", {
-				model: modelId,
-				prompt,
-				seconds,
-				...(imageInputRequired
-					? { image: { image_url: "https://example.com/first-frame.png" } }
-					: {}),
-				...(lipSync
-					? {
-							input_reference: {
-								image_url: "https://example.com/presenter.png",
-							},
-							reference_audios: ["https://example.com/script.mp3"],
-						}
-					: {}),
-			})}
+			code: `VIDEO_ID=$(${curl(
+				"videos",
+				{
+					model: modelId,
+					prompt,
+					seconds,
+					...(imageInputRequired
+						? { image: { image_url: "https://example.com/first-frame.png" } }
+						: {}),
+					...(lipSync
+						? {
+								input_reference: {
+									image_url: "https://example.com/presenter.png",
+								},
+								reference_audios: ["https://example.com/script.mp3"],
+							}
+						: {}),
+				},
+				" -sS --fail",
+			)} | jq -r .id)
 
-# Poll the returned id until the job is completed, then download it
-curl https://api.llmgateway.io/v1/videos/$VIDEO_ID/content \\
+# Wait for the job to finish
+while true; do
+  STATUS=$(curl -sS --fail "https://api.llmgateway.io/v1/videos/$VIDEO_ID" \\
+    -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" | jq -r .status)
+  case "$STATUS" in
+    queued | in_progress) sleep 5 ;;
+    *) break ;;
+  esac
+done
+
+# Writes nothing unless the video is ready
+curl --fail "https://api.llmgateway.io/v1/videos/$VIDEO_ID/content" \\
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \\
   --output video.mp4`,
 		},

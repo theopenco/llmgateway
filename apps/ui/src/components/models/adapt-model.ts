@@ -97,6 +97,8 @@ export function adaptProviderMapping(
 			batchEndpoints: getBatchEndpoints(p, { output }),
 			supportedVideoSizes: p.supportedVideoSizes ?? null,
 			supportedVideoDurationsSeconds: p.supportedVideoDurationsSeconds ?? null,
+			supportedVideoDurationsSecondsImageToVideo:
+				p.supportedVideoDurationsSecondsImageToVideo ?? null,
 			supportsVideoAudio: p.supportsVideoAudio ?? null,
 			supportsVideoWithoutAudio: p.supportsVideoWithoutAudio ?? null,
 			perSecondPrice: toStrRecord(p.perSecondPrice),

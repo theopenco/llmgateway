@@ -100,6 +100,8 @@ interface Column {
 	label: string;
 	/** Name in running text; the label when unset. */
 	name?: string;
+	/** Some provider bills tokens, so its price here is an estimate. */
+	estimated?: boolean;
 	unit?: string;
 	better: "low" | "high";
 	performance?: boolean;
@@ -283,11 +285,16 @@ function buildMediaColumns(
 	const digits = Math.max(...pricings.map(getMediaPriceDigits));
 	const [{ kind, columns }] = pricings;
 	const variants = columns.filter(({ id }) => id !== VIDEO_INPUT_COLUMN);
-	const unit = kind === "video" ? "$/sec" : "$/image";
+	const estimated = pricings.some((pricing) => pricing.estimated);
+	const qualifier = pricings.every((pricing) => pricing.estimated)
+		? "est. "
+		: "";
+	const unit = `${qualifier}${kind === "video" ? "$/sec" : "$/image"}`;
 	return Array.from(tiers, ([id, label]) => ({
 		key: `tier:${id}` as const,
 		label,
 		name: `${label} price`,
+		estimated,
 		unit:
 			variants.length > 1
 				? `${unit}, ${variants[0].label.toLowerCase()}`
@@ -808,6 +815,8 @@ export function ProviderComparisonTable({
 				{mediaColumns.length > 0
 					? "Open a row for every rate and accepted input."
 					: "Open a row for regions, tiers and cache pricing."}{" "}
+				{mediaColumns.some(({ estimated }) => estimated) &&
+					"Prices are estimates where a provider bills tokens. "}
 				Performance requires more than {formatNumber(MIN_REQUESTS_FOR_STATS)}{" "}
 				valid provider requests in 24 hours.
 				{columns.some(({ key }) => key === "latency") &&

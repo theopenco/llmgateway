@@ -280,7 +280,7 @@ export function buildMediaPricingNotes(
 	const notes: string[] = [];
 	if (pricings.some(({ rows }) => rows.some((row) => row.tokenPrices))) {
 		notes.push(
-			"The provider meters tokens, not seconds. The per-second rates assume 16:9 video at 24 fps, and the final charge follows the tokens it reports. If it reports none, the per-second rate applies.",
+			"The provider meters tokens, not seconds. The per-second rates assume 16:9 video at 24 fps, and the final charge follows the tokens it reports. If it still reports none after retries, the per-second rate applies.",
 		);
 	} else if (pricings.some(({ estimated, rows }) => estimated && rows.length)) {
 		notes.push(
@@ -295,7 +295,7 @@ export function buildMediaPricingNotes(
 		)
 	) {
 		notes.push(
-			`The provider counts a reference video as at least two thirds of the clip's length, even when it is shorter. If it reports no tokens, the reference is billed as ${data.providers[0].maxInputVideoSeconds} seconds at the rate without one.`,
+			`The provider counts a reference video as at least two thirds of the clip's length, even when it is shorter. Without a token report, the reference is billed as ${data.providers[0].maxInputVideoSeconds} seconds at the rate without one.`,
 		);
 	}
 	if (mappings.some(({ supportsVideoDraft }) => supportsVideoDraft)) {
