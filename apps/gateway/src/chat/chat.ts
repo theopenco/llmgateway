@@ -1028,6 +1028,7 @@ function filterEligibleModelProviders(
 		webSearchTool?: WebSearchTool;
 		responseFormatType?: string;
 		hasImages: boolean;
+		inputImageCount?: number;
 		hasAudio: boolean;
 		audioFormats?: string[];
 		hasDocuments: boolean;
@@ -2580,6 +2581,7 @@ chat.openapi(completions, async (c) => {
 
 	// Check if messages contain images for vision capability filtering
 	const hasImages = messagesContainImages(messages as BaseMessage[]);
+	const inputImageCount = countInputImages(messages);
 	const hasAudio = messagesContainAudio(messages as BaseMessage[]);
 	const audioFormats = hasAudio
 		? getAudioFormatsFromMessages(messages as BaseMessage[])
@@ -4087,6 +4089,7 @@ chat.openapi(completions, async (c) => {
 			tool_choice,
 			webSearchTool,
 			hasImages,
+			inputImageCount,
 			hasDocuments,
 			hasAssistantPrefill,
 		});
@@ -5086,6 +5089,7 @@ chat.openapi(completions, async (c) => {
 			webSearchForced: !!webSearchTool?.forced,
 			responseFormatType: response_format?.type,
 			hasImages,
+			inputImageCount,
 			hasAudio,
 			audioFormats,
 			hasDocuments,
@@ -6095,6 +6099,7 @@ chat.openapi(completions, async (c) => {
 					webSearchTool,
 					responseFormatType: response_format?.type,
 					hasImages,
+					inputImageCount,
 					hasAudio,
 					audioFormats,
 					hasDocuments,
@@ -6463,6 +6468,14 @@ chat.openapi(completions, async (c) => {
 					if (hasImages && provider.vision !== true) {
 						return false;
 					}
+					const maxChatInputImages = (provider as ProviderModelMapping)
+						.maxChatInputImages;
+					if (
+						maxChatInputImages !== undefined &&
+						inputImageCount > maxChatInputImages
+					) {
+						return false;
+					}
 					if (hasAudio && provider.audio !== true) {
 						return false;
 					}
@@ -6674,6 +6687,7 @@ chat.openapi(completions, async (c) => {
 						webSearchTool,
 						responseFormatType: response_format?.type,
 						hasImages,
+						inputImageCount,
 						hasAudio,
 						audioFormats,
 						hasDocuments,
@@ -6880,9 +6894,15 @@ chat.openapi(completions, async (c) => {
 		// region (AWS Bedrock) are collapsed straight back to it there by
 		// `applyPinnedDefaultRegions`, so their routing is unchanged.
 		// Under max_price the routing branch below applies key region locks and
-		// the context-tier filter to the affordable regions.
+		// the context-tier filter to the affordable regions. It also answers a
+		// request whose only candidate takes fewer images than it carries.
 		if (
 			!max_price &&
+			!iamFilteredModelProviders.some(
+				(provider) =>
+					provider.maxChatInputImages !== undefined &&
+					inputImageCount > provider.maxChatInputImages,
+			) &&
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
@@ -6955,6 +6975,7 @@ chat.openapi(completions, async (c) => {
 				webSearchTool,
 				responseFormatType: response_format?.type,
 				hasImages,
+				inputImageCount,
 				hasAudio,
 				audioFormats,
 				hasDocuments,
@@ -7056,6 +7077,14 @@ chat.openapi(completions, async (c) => {
 						stream,
 						hasAssistantPrefill: false,
 					}).length > 0;
+				const excludedOnlyByImageCount =
+					inputImageCount > 0 &&
+					filterEligibleModelProviders(preparedModelProviders, {
+						...eligibilityOptions,
+						n,
+						stream,
+						inputImageCount: undefined,
+					}).length > 0;
 				const smallerWindowMappings =
 					eligibilityOptions.contextTierMinSize === undefined
 						? []
@@ -7078,13 +7107,15 @@ chat.openapi(completions, async (c) => {
 				throw new HTTPException(400, {
 					message: hasAudio
 						? `No provider with audio support is available for model ${usedInternalModel}. The request contains audio but none of the ${audience} providers support audio input.`
-						: hasImages
-							? `No provider with vision support is available for model ${usedInternalModel}. The request contains images but none of the ${audience} providers support vision.`
-							: excludedOnlyByAssistantPrefill
-								? `No provider that accepts a trailing assistant message is available for model ${usedInternalModel}. The conversation ends on an assistant turn but none of the ${audience} providers support assistant prefill.`
-								: project.mode === "api-keys"
-									? `No provider key set for any of the providers that support model ${usedInternalModel}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`
-									: `No available provider could be found for model ${usedInternalModel}`,
+						: excludedOnlyByImageCount
+							? `No provider that accepts ${inputImageCount} images in one request is available for model ${usedInternalModel}. Send fewer images, or use another model.`
+							: hasImages
+								? `No provider with vision support is available for model ${usedInternalModel}. The request contains images but none of the ${audience} providers support vision.`
+								: excludedOnlyByAssistantPrefill
+									? `No provider that accepts a trailing assistant message is available for model ${usedInternalModel}. The conversation ends on an assistant turn but none of the ${audience} providers support assistant prefill.`
+									: project.mode === "api-keys"
+										? `No provider key set for any of the providers that support model ${usedInternalModel}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`
+										: `No available provider could be found for model ${usedInternalModel}`,
 				});
 			}
 
@@ -7490,6 +7521,7 @@ chat.openapi(completions, async (c) => {
 					webSearchTool,
 					responseFormatType: response_format?.type,
 					hasImages,
+					inputImageCount,
 					hasAudio,
 					audioFormats,
 					hasDocuments,

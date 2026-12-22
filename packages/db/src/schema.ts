@@ -4210,6 +4210,8 @@ export const modelProviderMapping = snakeCase.table(
 		maxTemperature: real(),
 		supportsDeveloperRole: boolean(),
 		supportsAssistantPrefill: boolean(),
+		// Most images a chat request may carry; null means no known limit.
+		maxChatInputImages: integer(),
 		streaming: boolean().notNull().default(false),
 		vision: boolean(),
 		audio: boolean(),
@@ -7145,6 +7147,7 @@ export const providerInferenceProof = snakeCase.table(
 export interface AirsideCatalogueMetadata {
 	supportsDeveloperRole?: boolean;
 	supportsAssistantPrefill?: boolean;
+	maxChatInputImages?: number;
 	maxTemperature?: number;
 	minCacheableTokens?: number;
 	supportedParameters?: string[];

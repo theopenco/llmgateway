@@ -934,6 +934,13 @@ export interface ProviderModelMapping {
 	 */
 	maxInputImages?: number;
 	/**
+	 * Maximum images a chat request may carry, counted across every message.
+	 * Routing skips the mapping for requests with more, since the upstream
+	 * rejects them with a 400 ("Too many images"). Unset means no known limit.
+	 * Separate from `maxInputImages`, which limits generation reference images.
+	 */
+	maxChatInputImages?: number;
+	/**
 	 * Maximum images one request can return (`n`). Omitted when the provider
 	 * has no fixed limit.
 	 */

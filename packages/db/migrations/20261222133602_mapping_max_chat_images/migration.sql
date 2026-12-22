@@ -1,0 +1,1 @@
+ALTER TABLE "model_provider_mapping" ADD COLUMN "max_chat_input_images" integer;
