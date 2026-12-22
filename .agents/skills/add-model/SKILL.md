@@ -203,6 +203,11 @@ newly priced knob isn't forwarded by
 `prepare-request-body.ts`, you price tiers you never serve. Cover it in
 `image-gen.spec.ts` and `costs.spec.ts`.
 
+These fields also build the price tables on model pages and cards
+(`getMediaPricing` in `packages/shared/src/media-pricing.ts`); its spec fails a
+mapping without a price. When a provider meters image tokens by quality, add
+`imageOutputTokenEstimates` from its published figures.
+
 | Flag                | Prices                                                       | e2e                     |
 | ------------------- | ------------------------------------------------------------ | ----------------------- |
 | `imageGenerations`  | above                                                        | `images.e2e.ts`         |
