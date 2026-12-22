@@ -1034,6 +1034,7 @@ const chatCompletionPaths = [
 	"/openai/v1/chat/completions",
 	"/openai/deployments/:deployment/chat/completions",
 	"/chat/completions",
+	"/api/paas/v4/chat/completions",
 ];
 mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 	const body = await c.req.json();

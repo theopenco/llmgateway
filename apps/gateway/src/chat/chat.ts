@@ -493,6 +493,10 @@ import {
 	pickFallbackReasoningEffort,
 } from "./tools/pick-auto-reasoning-effort.js";
 import {
+	PINNED_PROVIDER_UNAVAILABLE,
+	pinnedProviderUnavailableMessage,
+} from "./tools/pinned-provider-error.js";
+import {
 	exclusionReason,
 	getProviderFilterReasons,
 	mergeFilteredProvider,
@@ -3318,6 +3322,7 @@ chat.openapi(completions, async (c) => {
 		responseText?: string;
 		/** Drop the request's images from the log (unscreened images). */
 		redactImages?: boolean;
+		finishReason?: "client_error" | "gateway_error";
 	}) => {
 		try {
 			await _insertLog(
@@ -3360,7 +3365,7 @@ chat.openapi(completions, async (c) => {
 					sessionId: sessionId ?? null,
 					content: null,
 					responseSize: 0,
-					finishReason: "client_error",
+					finishReason: rejection.finishReason ?? "client_error",
 					promptTokens: null,
 					completionTokens: null,
 					totalTokens: null,
@@ -3792,6 +3797,9 @@ chat.openapi(completions, async (c) => {
 
 	// Snapshot the existing pin before any routing can create or replace it.
 	let initialProviderFallback = modelChain?.fallback ?? false;
+	// The gateway moved this request off its pinned provider (cap or low uptime),
+	// so a failure on the substitute may fall back like an unpinned request.
+	let pinRerouted = false;
 	const providerRateLimitExemption = (
 		providerId: string,
 		fallback = false,
@@ -3821,6 +3829,26 @@ chat.openapi(completions, async (c) => {
 	const rejectProviderRateLimit = async (
 		result: ProviderRateLimitResult,
 	): Promise<never> => {
+		// A cap of 0 is how we switch a provider off: our outage for whoever
+		// pinned it, not a rate limit the caller can wait out.
+		if (
+			requestedProvider &&
+			result.blockedBy.some((window) => result.limits[window].limit === 0)
+		) {
+			const message = pinnedProviderUnavailableMessage(
+				requestedProvider,
+				modelInfo.id,
+				noFallback,
+			);
+			await logGatewayRejection({
+				message,
+				statusCode: 503,
+				statusText: "Service Unavailable",
+				cause: PINNED_PROVIDER_UNAVAILABLE,
+				finishReason: "gateway_error",
+			});
+			throw new HTTPException(503, { message });
+		}
 		if (result.retryAfter) {
 			c.header("Retry-After", result.retryAfter.toString());
 			c.header("RateLimit-Reset", result.retryAfter.toString());
@@ -3863,6 +3891,32 @@ chat.openapi(completions, async (c) => {
 	const isProviderPinned = () =>
 		hasProviderBoundReasoning(stripAccountBoundReasoning(messages).messages) &&
 		usedProviderEncryptsReasoning();
+
+	// Spread last into the final error of a rerouted request: the caller asked
+	// for the pinned provider, so a substitute's fault text would only confuse.
+	const reroutedPinError = () =>
+		pinRerouted && requestedProvider
+			? {
+					message: pinnedProviderUnavailableMessage(
+						requestedProvider,
+						modelInfo.id,
+						noFallback,
+					),
+					type: "upstream_error",
+					code: PINNED_PROVIDER_UNAVAILABLE,
+					responseText: undefined,
+					details: undefined,
+				}
+			: undefined;
+
+	const retryRequestedProvider = () =>
+		pinRerouted ? undefined : requestedProvider;
+	// A low-uptime reroute keeps the pinned provider in the scores, ranked first;
+	// a retry must not go back to it.
+	const retryProviderScores = () =>
+		(routingMetadata?.providerScores ?? []).filter(
+			(score) => !pinRerouted || score.providerId !== requestedProvider,
+		);
 
 	const retryProjectContext = {
 		mode: project.mode,
@@ -6561,8 +6615,8 @@ chat.openapi(completions, async (c) => {
 								requestedProvider,
 								[exclusionReason("rate_limited")],
 							);
-							initialProviderFallback ||=
-								cheapestResult.provider.providerId !== usedProvider;
+							pinRerouted = cheapestResult.provider.providerId !== usedProvider;
+							initialProviderFallback ||= pinRerouted;
 							usedProvider = cheapestResult.provider.providerId;
 							usedInternalModel = modelInfo.id;
 							usedExternalId = cheapestResult.provider.externalId;
@@ -6836,8 +6890,9 @@ chat.openapi(completions, async (c) => {
 							};
 
 							if (cheapestResult) {
-								initialProviderFallback ||=
+								pinRerouted ||=
 									cheapestResult.provider.providerId !== usedProvider;
+								initialProviderFallback ||= pinRerouted;
 								usedProvider = cheapestResult.provider.providerId;
 								usedInternalModel = modelInfo.id;
 								usedExternalId = cheapestResult.provider.externalId;
@@ -11336,7 +11391,7 @@ chat.openapi(completions, async (c) => {
 
 					if (retryAttempt > 0) {
 						const nextProvider = selectNextProvider(
-							routingMetadata?.providerScores ?? [],
+							retryProviderScores(),
 							failedProviderIds,
 							iamFilteredModelProviders,
 							dynamicRouteSelection?.providers,
@@ -11585,15 +11640,13 @@ chat.openapi(completions, async (c) => {
 
 							// Check if we should retry before logging so we can mark the log as retried
 							const willRetryTimeout = shouldRetryRequest({
-								requestedProvider,
+								requestedProvider: retryRequestedProvider(),
 								noFallback,
 								providerPinned: isProviderPinned(),
 								errorType: "upstream_timeout",
 								retryCount: retryAttempt,
 								remainingProviders:
-									(routingMetadata?.providerScores.length ?? 0) -
-									failedProviderIds.size -
-									1,
+									retryProviderScores().length - failedProviderIds.size - 1,
 								usedProvider,
 								maxRetries: providerRetryLimit(),
 							});
@@ -11750,6 +11803,7 @@ chat.openapi(completions, async (c) => {
 										),
 										type: "upstream_timeout",
 										code: "timeout",
+										...reroutedPinError(),
 									},
 								}),
 								id: String(eventId++),
@@ -11797,15 +11851,13 @@ chat.openapi(completions, async (c) => {
 
 							// Check if we should retry before logging so we can mark the log as retried
 							const willRetryFetch = shouldRetryRequest({
-								requestedProvider,
+								requestedProvider: retryRequestedProvider(),
 								noFallback,
 								providerPinned: isProviderPinned(),
 								errorType: "network_error",
 								retryCount: retryAttempt,
 								remainingProviders:
-									(routingMetadata?.providerScores.length ?? 0) -
-									failedProviderIds.size -
-									1,
+									retryProviderScores().length - failedProviderIds.size - 1,
 								usedProvider,
 								maxRetries: providerRetryLimit(),
 							});
@@ -11982,6 +12034,7 @@ chat.openapi(completions, async (c) => {
 										),
 										type: "upstream_error",
 										code: "fetch_failed",
+										...reroutedPinError(),
 									},
 								}),
 								id: String(eventId++),
@@ -12102,15 +12155,13 @@ chat.openapi(completions, async (c) => {
 
 						// Check if we should retry before logging so we can mark the log as retried
 						const willRetryHttpError = shouldRetryRequest({
-							requestedProvider,
+							requestedProvider: retryRequestedProvider(),
 							noFallback,
 							providerPinned: isProviderPinned(),
 							errorType: finishReason,
 							retryCount: retryAttempt,
 							remainingProviders:
-								(routingMetadata?.providerScores.length ?? 0) -
-								failedProviderIds.size -
-								1,
+								retryProviderScores().length - failedProviderIds.size - 1,
 							usedProvider,
 							maxRetries: providerRetryLimit(),
 						});
@@ -12383,6 +12434,7 @@ chat.openapi(completions, async (c) => {
 										param: null,
 										code: finishReason,
 										responseText: clientPayload.responseText,
+										...reroutedPinError(),
 									},
 								};
 							}
@@ -12496,15 +12548,13 @@ chat.openapi(completions, async (c) => {
 							);
 
 						const willRetryStreamingError = shouldRetryRequest({
-							requestedProvider,
+							requestedProvider: retryRequestedProvider(),
 							noFallback,
 							providerPinned: isProviderPinned(),
 							errorType,
 							retryCount: retryAttempt,
 							remainingProviders:
-								(routingMetadata?.providerScores.length ?? 0) -
-								failedProviderIds.size -
-								1,
+								retryProviderScores().length - failedProviderIds.size - 1,
 							usedProvider,
 							maxRetries: providerRetryLimit(),
 						});
@@ -12704,6 +12754,9 @@ chat.openapi(completions, async (c) => {
 																errorResponseText,
 															),
 													}),
+													...(errorType !== "client_error" &&
+														errorType !== "content_filter" &&
+														reroutedPinError()),
 												},
 									...(apiOrigin === "messages" &&
 										errorType === "client_error" &&
@@ -12768,6 +12821,7 @@ chat.openapi(completions, async (c) => {
 								message: "All provider attempts failed",
 								type: "upstream_error",
 								code: "all_providers_failed",
+								...reroutedPinError(),
 							},
 						}),
 						id: String(eventId++),
@@ -15889,7 +15943,7 @@ chat.openapi(completions, async (c) => {
 
 		if (retryAttempt > 0) {
 			const nextProvider = selectNextProvider(
-				routingMetadata?.providerScores ?? [],
+				retryProviderScores(),
 				failedProviderIds,
 				iamFilteredModelProviders,
 				dynamicRouteSelection?.providers,
@@ -16155,15 +16209,13 @@ chat.openapi(completions, async (c) => {
 			}
 
 			const willRetryFetchNonStreaming = shouldRetryRequest({
-				requestedProvider,
+				requestedProvider: retryRequestedProvider(),
 				noFallback,
 				providerPinned: isProviderPinned(),
 				errorType: "network_error",
 				retryCount: retryAttempt,
 				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
+					retryProviderScores().length - failedProviderIds.size - 1,
 				usedProvider,
 				maxRetries: providerRetryLimit(),
 			});
@@ -16344,6 +16396,7 @@ chat.openapi(completions, async (c) => {
 						usedProvider,
 						requestedModel: initialRequestedModel,
 						usedInternalModel,
+						...reroutedPinError(),
 					},
 				},
 				isTimeoutFetchError ? 504 : 502,
@@ -16458,15 +16511,13 @@ chat.openapi(completions, async (c) => {
 
 			// Check if we should retry before logging so we can mark the log as retried
 			const willRetryHttpNonStreaming = shouldRetryRequest({
-				requestedProvider,
+				requestedProvider: retryRequestedProvider(),
 				noFallback,
 				providerPinned: isProviderPinned(),
 				errorType: finishReason,
 				retryCount: retryAttempt,
 				remainingProviders:
-					(routingMetadata?.providerScores.length ?? 0) -
-					failedProviderIds.size -
-					1,
+					retryProviderScores().length - failedProviderIds.size - 1,
 				usedProvider,
 				maxRetries: providerRetryLimit(),
 			});
@@ -16797,6 +16848,7 @@ chat.openapi(completions, async (c) => {
 							requestedModel: initialRequestedModel,
 							usedInternalModel,
 							responseText: clientPayload.responseText,
+							...reroutedPinError(),
 						},
 					},
 					500,
@@ -16844,6 +16896,7 @@ chat.openapi(completions, async (c) => {
 					type: "upstream_error",
 					param: null,
 					code: "all_providers_failed",
+					...reroutedPinError(),
 				},
 			},
 			502,
@@ -17240,6 +17293,7 @@ chat.openapi(completions, async (c) => {
 						usedProvider,
 						requestedModel: initialRequestedModel,
 						usedInternalModel,
+						...(failureReason !== "client_error" && reroutedPinError()),
 					},
 				},
 				isTimeoutBody ? 504 : failureReason === "client_error" ? 400 : 502,

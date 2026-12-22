@@ -134,8 +134,8 @@ A limit of `0` permits only requests exempt under its mode: **strict** blocks
 all matching requests, **soft** allows existing session pins, and **lax** also
 allows explicit provider requests. Zero caps cannot be used as a last resort
 for non-exempt traffic. Routing can choose an available alternative; if no
-eligible initial route remains, the gateway returns `429`. Exempt requests
-still increment both configured counters.
+eligible initial route remains, the gateway returns `429`, or `503` if the
+request named the provider. Exempt requests still increment both configured counters.
 
 Lax caps apply to automatic provider selection under every routing strategy,
 including dynamic provider ordering. Auto model selection excludes exhausted
@@ -582,7 +582,7 @@ session and DevPass routing is unchanged.
 
 ### Provider-Specific Routing
 
-To use a specific provider without any fallbacks, prefix the model name with the provider name followed by a slash. This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
+To request a specific provider, prefix the model name with the provider name followed by a slash. This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
 
 ```bash
 # Use OpenAI specifically
@@ -604,7 +604,19 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
   }'
 ```
 
-A pin is never rerouted: if the provider's mapping for the model has been deactivated, the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider.
+<Callout type="warn">
+	**A provider prefix alone does not guarantee that only this provider sees your
+	request.** Another provider can serve it when the one you named has [low
+	uptime](#low-uptime-protection), is over a platform limit, or is switched off
+	on our side. If you pin for data residency or because of a contract with the
+	provider, also send [`X-No-Fallback:
+	true`](#disabling-fallback-with-x-no-fallback-header): the request then goes
+	to the provider you named or fails.
+</Callout>
+
+The response shows both: `metadata.requested_provider` is the provider you named, `metadata.used_provider` the one that answered. While the provider you named is healthy, the request goes there, and if it fails there, it is not retried on another provider.
+
+A pin to a deactivated mapping is not rerouted: the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider.
 
 <Callout type="info">
 	Provider-specific routing is not available on **DevPass coding plans** —
@@ -677,7 +689,9 @@ On the [EU endpoint](/features/eu-endpoint) (`eu.llmgateway.io`), every candidat
 
 When you specify a provider explicitly, LLMGateway checks the provider's recent uptime (from the time-decayed metrics window described above). If the uptime falls below %routing.retry.lowUptimeFallbackThreshold%%, the system automatically routes your request to the best available alternative provider to ensure reliability. This protects your application from providers experiencing temporary issues. The fallback threshold (default `90%`) is configurable. Models with [provider-bound reasoning](#smart-routing-algorithm) skip this reroute, since the alternative provider would reject the conversation's reasoning payloads.
 
-An explicitly requested provider that has exhausted a [global provider rate limit](#global-provider-rate-limits) without an applicable exemption is likewise rerouted to the best available alternative. With `X-No-Fallback: true` the request is rejected with a `429` instead. When no alternative is available, the request proceeds on the requested provider anyway — unless the exceeded cap is lax-mode or zero, which is still enforced with a `429`.
+An explicitly requested provider that has exhausted a [global provider rate limit](#global-provider-rate-limits) without an applicable exemption is likewise rerouted to the best available alternative. With `X-No-Fallback: true` the request is rejected with a `429` instead. When no alternative is available, the request proceeds on the requested provider anyway — unless the exceeded cap is lax-mode, which is still enforced with a `429`. A cap of zero means the provider is switched off: if the request cannot be moved, it returns a `503` that names the provider.
+
+After either reroute, the request is no longer tied to the provider you named: if the substitute fails, it [falls back](#automatic-retry--fallback) to the remaining providers like a request without a provider. It does not go back to the provider it was moved away from. If every substitute fails too, the error names the provider you requested, with `code: "pinned_provider_unavailable"`.
 
 <Callout type="info">
 	If the requested provider has low uptime but no alternative providers are
@@ -808,7 +822,7 @@ Retries are **not** triggered by:
 Automatic retry to a different provider is disabled when:
 
 - The `X-No-Fallback: true` header is set
-- A specific provider is requested (e.g., `openai/gpt-4o`)
+- A specific provider is requested (e.g., `openai/gpt-4o`), unless the gateway [already moved the request](#low-uptime-protection) to another one
 - The request replays signed Gemini thought parts on a model that returns them — another provider would reject them. Image models and other models without reasoning keep fallback. OpenAI encrypted reasoning does not block fallback: the retry is sent without it (see below).
 - No alternative providers are available for the requested model
 - The maximum retry count (default 2) has been exhausted

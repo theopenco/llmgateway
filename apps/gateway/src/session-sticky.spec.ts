@@ -531,7 +531,8 @@ describe("session stickiness across candidate changes", () => {
 							);
 							const allowed =
 								sessionId === "zero-existing" || (mode === "lax" && explicit);
-							expect(res.status).toBe(allowed ? 200 : 429);
+							const blocked = explicit ? 503 : 429;
+							expect(res.status).toBe(allowed ? 200 : blocked);
 							await res.text();
 						}
 					}
