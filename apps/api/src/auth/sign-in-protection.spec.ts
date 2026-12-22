@@ -813,7 +813,7 @@ describe("per-account sign-in limit", () => {
 				.spyOn(redisClient, "del")
 				.mockImplementation(async (...args: Parameters<typeof del>) => {
 					const result = await del(...args);
-					if (!pending && args.includes(knownIpsKey(emailHash))) {
+					if (!pending && args.flat().includes(knownIpsKey(emailHash))) {
 						// The owner's reset starts right after the hook's forget. It
 						// waits for the user lock if the hook holds it.
 						pending = resetFrom(userId, ownerIp);
@@ -872,14 +872,16 @@ describe("per-account sign-in limit", () => {
 					String(args[2]).includes(emailHash) &&
 					String(args[2]).includes("epoch")
 				) {
-					pending = app.request("/auth/reset-password", {
-						method: "POST",
-						headers: {
-							"Content-Type": "application/json",
-							"X-Client-Ip": sharedIp,
-						},
-						body: JSON.stringify({ token, newPassword: "NewPassword123!" }),
-					});
+					pending = Promise.resolve(
+						app.request("/auth/reset-password", {
+							method: "POST",
+							headers: {
+								"Content-Type": "application/json",
+								"X-Client-Ip": sharedIp,
+							},
+							body: JSON.stringify({ token, newPassword: "NewPassword123!" }),
+						}),
+					);
 					await Promise.race([
 						pending,
 						new Promise((resolve) => setTimeout(resolve, 1000)),
