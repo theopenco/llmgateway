@@ -94,9 +94,6 @@ export async function getOrCreateDefaultOrganization(
 	}
 
 	await assertNotChildSafetyRestricted(user.id, "create_organization");
-	// Read before the transaction: a global-pool query inside it would hold
-	// one pooled connection while waiting for another.
-	const riskFlagged = await isUserHighRisk(user.id);
 
 	return await db.transaction(async (tx) => {
 		// Serialize first-time creation per user so concurrent callers cannot
@@ -127,7 +124,7 @@ export async function getOrCreateDefaultOrganization(
 			.values({
 				name: "Default Organization",
 				billingEmail: user.email,
-				riskFlagged,
+				riskFlagged: await isUserHighRisk(user.id, tx),
 			})
 			.returning();
 

@@ -133,9 +133,16 @@ export async function syncUserRiskFlagToOrganizations(
 	return soleMemberOrganizationIds;
 }
 
-/** Whether a newly created organization must start out flagged. */
-export async function isUserHighRisk(userId: string): Promise<boolean> {
-	const user = await db.query.user.findFirst({
+/**
+ * Whether a newly created organization must start out flagged. Pass the
+ * creating transaction so the read does not wait for a second pooled
+ * connection while that transaction holds one.
+ */
+export async function isUserHighRisk(
+	userId: string,
+	executor: Pick<typeof db, "query"> = db,
+): Promise<boolean> {
+	const user = await executor.query.user.findFirst({
 		where: { id: { eq: userId } },
 		columns: { riskStatus: true },
 	});
