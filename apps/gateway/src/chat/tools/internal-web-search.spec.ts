@@ -18,6 +18,7 @@ const credential = vi.hoisted(() => ({
 }));
 vi.mock("./content-filter-credential.js", () => ({
 	hasContentFilterCredential: credential.has,
+	reportContentFilterCredentialResult: vi.fn(),
 	resolveContentFilterCredential: credential.resolve,
 }));
 
