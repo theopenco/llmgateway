@@ -9916,7 +9916,12 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 
 			expect(requestBody).toEqual({
 				model: "arrow-2.5",
-				input: [{ role: "user", content: "A blue circle icon" }],
+				input: [
+					{
+						role: "user",
+						content: [{ type: "input_text", text: "A blue circle icon" }],
+					},
+				],
 				reasoning: { summary: "detailed" },
 				store: false,
 				stream: true,
@@ -9952,7 +9957,10 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 					],
 				},
 				expect.objectContaining({ role: "assistant" }),
-				{ role: "user", content: "Make it green" },
+				{
+					role: "user",
+					content: [{ type: "input_text", text: "Make it green" }],
+				},
 			]);
 			expect(JSON.stringify(requestBody.input)).toContain("circle r=");
 		});
