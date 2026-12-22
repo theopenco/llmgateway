@@ -974,7 +974,7 @@ team.openapi(updateMember, async (c) => {
 		});
 	}
 
-	assertMembershipNotFrozen(userOrganization.organization);
+	await assertMembershipNotFrozen(userOrganization.organization);
 
 	// Only a raise to admin or owner; demotions stay allowed.
 	const isRaise =
@@ -1416,7 +1416,7 @@ team.openapi(removeMember, async (c) => {
 		});
 	}
 
-	assertMembershipNotFrozen(userOrganization.organization);
+	await assertMembershipNotFrozen(userOrganization.organization);
 
 	if (targetMember.role === "owner") {
 		const ownerCount = await db.query.userOrganization.findMany({

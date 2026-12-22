@@ -4,6 +4,7 @@ import {
 	gt,
 	gte,
 	inArray,
+	isNotNull,
 	lt,
 	ne,
 	notInArray,
@@ -217,8 +218,17 @@ async function suspendOrganization(
 	return rows.length > 0;
 }
 
+/** A confirmed case, or an open one with an automatic suspension. */
+const caseHoldsSuspension = or(
+	eq(childSafetyReviewCase.status, "suspended"),
+	and(
+		eq(childSafetyReviewCase.status, "open"),
+		isNotNull(childSafetyReviewCase.suspendedAt),
+	),
+);
+
 /** Whether a case of the organization, one aside, holds a suspension. */
-async function isHeldByCase(
+export async function isHeldByCase(
 	executor: Executor,
 	organizationId: string,
 	exceptCaseId?: string,
@@ -231,10 +241,7 @@ async function isHeldByCase(
 			and(
 				eq(c.organizationId, organizationId),
 				exceptCaseId ? ne(c.id, exceptCaseId) : undefined,
-				or(
-					eq(c.status, "suspended"),
-					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
-				),
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);
@@ -734,10 +741,11 @@ export type ChildSafetyEvasionAttempt =
 	| "accept_owner_or_admin_invite";
 
 /**
- * The organization suspended for child-safety review in which the user is an
- * owner or admin, or null. While one exists the user may not create an
- * organization or become an owner or admin of another; restoring or
- * dismissing the case lifts it.
+ * The organization held suspended by a child-safety review case in which the
+ * user is an owner or admin, or null. While one exists the user may not create
+ * an organization or become an owner or admin of another; restoring or
+ * dismissing the case lifts it. The case decides, so an admin block or disable
+ * of the organization does not lift it.
  */
 export async function findChildSafetyRestriction(
 	userId: string,
@@ -749,12 +757,16 @@ export async function findChildSafetyRestriction(
 			organization,
 			eq(organization.id, userOrganization.organizationId),
 		)
+		.innerJoin(
+			childSafetyReviewCase,
+			eq(childSafetyReviewCase.organizationId, organization.id),
+		)
 		.where(
 			and(
 				eq(userOrganization.userId, userId),
 				inArray(userOrganization.role, ["owner", "admin"]),
-				eq(organization.status, "inactive"),
-				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+				ne(organization.status, "active"),
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);
