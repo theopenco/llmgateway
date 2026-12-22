@@ -29,7 +29,8 @@ describe("speech", () => {
 			| "elevenlabs"
 			| "alibaba"
 			| "groq"
-			| "together-ai" = "google-ai-studio",
+			| "together-ai"
+			| "mistral" = "google-ai-studio",
 	) {
 		await db.insert(tables.apiKey).values({
 			id: apiKeyId,
@@ -983,6 +984,179 @@ describe("speech", () => {
 					...params,
 				}),
 			});
+
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.code).toBe(code);
+		},
+	);
+
+	function mockMistralSpeech(body: unknown, status = 200) {
+		return vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(Response.json(body, { status }));
+	}
+
+	function mistralSpeechRequest(params: Record<string, unknown>) {
+		return app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-speech-mistral",
+			},
+			body: JSON.stringify({
+				model: "mistral/voxtral-mini-tts-3-1",
+				...params,
+			}),
+		});
+	}
+
+	test("/v1/audio/speech proxies Mistral Voxtral TTS and bills by code points", async () => {
+		await seedKeys(
+			"real-token-speech-mistral",
+			"token-id-speech-mistral",
+			"mistral",
+		);
+		const mp3 = Buffer.from("ID3\u0004\u0000\u0000mistral-audio", "latin1");
+		const spy = mockMistralSpeech({ audio_data: mp3.toString("base64") });
+		try {
+			// The emoji is one code point but two UTF-16 units.
+			const input = "Hello from Mistral 😀";
+			const res = await mistralSpeechRequest({ input, speed: 1.25 });
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
+			expect(Buffer.from(await res.arrayBuffer())).toEqual(mp3);
+
+			const [url, init] = spy.mock.calls[0]!;
+			expect(String(url)).toBe(`${harness.mockServerUrl}/v1/audio/speech`);
+			expect(JSON.parse(String(init?.body))).toEqual({
+				model: "voxtral-mini-tts-3-1",
+				input,
+				voice_id: "en_paul_neutral",
+				response_format: "mp3",
+			});
+
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(false);
+			expect(log.usedModel).toBe("mistral/voxtral-mini-tts-3-1");
+			// Voxtral Mini TTS 3.1 bills $13 / 1M input characters.
+			expect(Array.from(input).length).toBe(input.length - 1);
+			expect(Number(log.inputCost)).toBeCloseTo(
+				Array.from(input).length * 13e-6,
+				12,
+			);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("/v1/audio/speech converts Mistral float PCM to 16-bit PCM", async () => {
+		await seedKeys(
+			"real-token-speech-mistral",
+			"token-id-speech-mistral",
+			"mistral",
+		);
+		const float = Buffer.alloc(16);
+		[0, 0.5, -1, 2].forEach((sample, i) => float.writeFloatLE(sample, i * 4));
+		const spy = mockMistralSpeech({ audio_data: float.toString("base64") });
+		try {
+			const res = await mistralSpeechRequest({
+				input: "Hi",
+				voice: "gb_jane_neutral",
+				response_format: "pcm",
+				stream_format: "sse",
+			});
+
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("text/event-stream");
+			const events = (await res.text())
+				.split("\n\n")
+				.filter((frame) => frame.startsWith("data: "))
+				.map(
+					(frame) =>
+						JSON.parse(frame.slice(6)) as {
+							type: string;
+							audio?: string;
+							usage?: { input_characters?: number; cost?: number };
+						},
+				);
+			const pcm = Buffer.from(events[0]!.audio!, "base64");
+			expect([0, 1, 2, 3].map((i) => pcm.readInt16LE(i * 2))).toEqual([
+				0, 16384, -32768, 32767,
+			]);
+			expect(events.at(-1)).toMatchObject({
+				type: "speech.audio.done",
+				usage: { input_characters: 2 },
+			});
+			expect(events.at(-1)?.usage?.cost).toBeCloseTo(2 * 13e-6, 12);
+			expect(JSON.parse(String(spy.mock.calls[0]![1]?.body))).toMatchObject({
+				voice_id: "gb_jane_neutral",
+				response_format: "pcm",
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("/v1/audio/speech fails a Mistral response without audio", async () => {
+		await seedKeys(
+			"real-token-speech-mistral",
+			"token-id-speech-mistral",
+			"mistral",
+		);
+		const spy = mockMistralSpeech({ audio_data: "" });
+		try {
+			const res = await mistralSpeechRequest({ input: "Hello" });
+
+			expect(res.status).toBe(502);
+			expect((await res.json()).error.code).toBe("no_audio");
+			const [log] = await waitForLogs(1);
+			expect(log.hasError).toBe(true);
+			expect(Number(log.cost)).toBe(0);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("/v1/audio/speech surfaces Mistral's top-level error message", async () => {
+		await seedKeys(
+			"real-token-speech-mistral",
+			"token-id-speech-mistral",
+			"mistral",
+		);
+		const spy = mockMistralSpeech(
+			{
+				object: "error",
+				message: "Either ref_audio or voice must be provided.",
+				type: "invalid_request_error",
+			},
+			400,
+		);
+		try {
+			const res = await mistralSpeechRequest({ input: "Hello" });
+
+			expect(res.status).toBe(400);
+			expect((await res.json()).error.message).toBe(
+				"Either ref_audio or voice must be provided.",
+			);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test.each([
+		[{ response_format: "aac" }, "unsupported_response_format"],
+		[{ voice: "alloy" }, "unsupported_voice"],
+	])(
+		"/v1/audio/speech rejects %o on Mistral Voxtral TTS",
+		async (params, code) => {
+			await seedKeys(
+				"real-token-speech-mistral",
+				"token-id-speech-mistral",
+				"mistral",
+			);
+
+			const res = await mistralSpeechRequest({ input: "Hello", ...params });
 
 			expect(res.status).toBe(400);
 			expect((await res.json()).error.code).toBe(code);

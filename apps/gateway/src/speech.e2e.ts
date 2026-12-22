@@ -28,6 +28,9 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 		async ({ model, provider }) => {
 			const isMusic = provider.musicGenerations === true;
 			const requestId = generateTestRequestId();
+			const input = isMusic
+				? "A short, calm instrumental piano melody."
+				: "Hello from the LLM Gateway end-to-end speech test.";
 			const res = await app.request("/v1/audio/speech", {
 				method: "POST",
 				headers: {
@@ -37,12 +40,8 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 				},
 				body: JSON.stringify({
 					model,
-					...(isMusic
-						? { input: "A short, calm instrumental piano melody." }
-						: {
-								input: "Hello from the LLM Gateway end-to-end speech test.",
-								response_format: "wav",
-							}),
+					input,
+					...(isMusic ? {} : { response_format: "wav" }),
 				}),
 			});
 
@@ -97,6 +96,15 @@ describe("e2e speech", getConcurrentTestOptions(), () => {
 					Number(provider.outputAudioPrice ?? provider.outputPrice);
 				expect(Number(log.cost)).toBeCloseTo(inputCost + outputCost, 12);
 			}
+			if (provider.providerId === "mistral") {
+				// Billed per input character; the input is ASCII.
+				const log = await waitForLogByRequestId(requestId);
+				expect(log.hasError).toBe(false);
+				expect(Number(log.cost)).toBeCloseTo(
+					input.length * Number(provider.inputCharacterPrice),
+					12,
+				);
+			}
 		},
 	);
 });
@@ -137,6 +145,25 @@ const speechCapabilityCases =
 							]
 						: []),
 				])
+				.concat(
+					speechModels
+						.filter(({ provider }) => provider.providerId === "mistral")
+						.flatMap((entry) => [
+							// Every preset voice was probed live; these cover each kind.
+							...["gb_jane_neutral", "voice_3150", "fr_marie_happy"].map(
+								(voice) => ({
+									...entry,
+									capability: voice,
+									params: { voice, response_format: "wav" },
+								}),
+							),
+							...["mp3", "opus", "flac", "pcm"].map((response_format) => ({
+								...entry,
+								capability: response_format,
+								params: { response_format },
+							})),
+						]),
+				)
 				.concat(
 					speechModels
 						.filter(({ provider }) => provider.speechTextPrompt)
