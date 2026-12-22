@@ -258,8 +258,6 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 					onLayout={({ nativeEvent }) => setDock(nativeEvent.layout.height)}
 					style={{
 						position: "absolute",
-						left: 0,
-						right: 0,
 						bottom: 0,
 						paddingHorizontal: 12,
 						paddingBottom: Math.max(12, insets.bottom),

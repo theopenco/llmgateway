@@ -358,8 +358,6 @@ export function Canvas({ projectId }: { projectId: string }) {
 					onLayout={({ nativeEvent }) => setDock(nativeEvent.layout.height)}
 					style={{
 						position: "absolute",
-						left: 0,
-						right: 0,
 						bottom: 0,
 						paddingTop: 8,
 						paddingHorizontal: 12,
