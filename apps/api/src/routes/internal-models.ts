@@ -26,9 +26,11 @@ import {
 } from "@llmgateway/db";
 import {
 	BATCH_ENDPOINTS,
+	expandVirtualModels,
 	getBatchEndpoints,
 	getInferenceLocation,
 	getRegionLabel,
+	getVirtualAliasName,
 	INFERENCE_LOCATIONS,
 	models as modelDefinitions,
 	providers as providerDefinitions,
@@ -658,7 +660,7 @@ export function buildModelSearchEntries(
 			activeMappingsByModel.set(mapping.modelId, [mapping]);
 		}
 	}
-	return rows.models.flatMap((model) => {
+	const entries = rows.models.flatMap((model) => {
 		const active = activeMappingsByModel.get(model.id);
 		if (model.id === "custom" || !active) {
 			return [];
@@ -686,6 +688,13 @@ export function buildModelSearchEntries(
 			},
 		];
 	});
+	const expanded = expandVirtualModels(entries, getVirtualAliasName);
+	// An alias with its own row must not also match its target, or the two tie.
+	const ids = new Set(expanded.map((entry) => entry.id));
+	return expanded.map((entry) => ({
+		...entry,
+		aliases: entry.aliases.filter((alias) => !ids.has(alias)),
+	}));
 }
 
 internalModels.openapi(searchModelsRoute, async (c) => {
