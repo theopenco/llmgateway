@@ -7090,13 +7090,14 @@ chat.openapi(completions, async (c) => {
 						hasAssistantPrefill: false,
 					}).length > 0;
 				const excludedOnlyByImageCount =
-					inputImageCount > 0 &&
-					filterEligibleModelProviders(preparedModelProviders, {
-						...eligibilityOptions,
-						n,
-						stream,
-						inputImageCount: undefined,
-					}).length > 0;
+					inputImageCount > 0
+						? filterEligibleModelProviders(preparedModelProviders, {
+								...eligibilityOptions,
+								n,
+								stream,
+								inputImageCount: undefined,
+							})
+						: [];
 				const smallerWindowMappings =
 					eligibilityOptions.contextTierMinSize === undefined
 						? []
@@ -7116,8 +7117,11 @@ chat.openapi(completions, async (c) => {
 						message: `No provider serving the full context window of model ${usedInternalModel} is available. Deployments with a smaller window only serve requests that name them: ${pinnable}.`,
 					});
 				}
-				if (excludedOnlyByImageCount && !hasAudio) {
-					const message = `No provider that accepts ${inputImageCount} images in one request is available for model ${usedInternalModel}. Send fewer images, or use another model.`;
+				if (excludedOnlyByImageCount.length > 0 && !hasAudio) {
+					const limit = Math.max(
+						...excludedOnlyByImageCount.map((p) => p.maxChatInputImages ?? 0),
+					);
+					const message = `The ${audience} providers for model ${usedInternalModel} accept at most ${limit} images per request, counted across every message; this request carries ${inputImageCount}. Send fewer images, or use another model.`;
 					await logGatewayRejection({
 						message,
 						statusCode: 400,

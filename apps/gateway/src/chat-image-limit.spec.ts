@@ -44,7 +44,10 @@ describe("chat routing honours maxChatInputImages", () => {
 		expect(deepinfra?.maxChatInputImages).toBe(30);
 	});
 
-	async function seed(suffix: string) {
+	async function seed(
+		suffix: string,
+		providers: readonly ("deepinfra" | "tencent")[] = ["deepinfra", "tencent"],
+	) {
 		token = `real-token-image-limit-${suffix}`;
 		await db.insert(tables.apiKey).values({
 			id: `token-id-image-limit-${suffix}`,
@@ -54,7 +57,7 @@ describe("chat routing honours maxChatInputImages", () => {
 			createdBy: "user-id",
 		});
 		await db.insert(tables.providerKey).values(
-			(["deepinfra", "tencent"] as const).map((provider) => {
+			providers.map((provider) => {
 				const id = `provider-key-image-limit-${provider}-${suffix}`;
 				return {
 					id,
@@ -141,7 +144,7 @@ describe("chat routing honours maxChatInputImages", () => {
 			messages: messagesWithImages(31),
 		});
 		expect(over.status).toBe(400);
-		expect(await over.text()).toContain("accepts 31 images in one request");
+		expect(await over.text()).toContain("accept at most 30 images per request");
 		await expectLoggedRejection();
 
 		const atLimit = await chat({
@@ -149,6 +152,15 @@ describe("chat routing honours maxChatInputImages", () => {
 			messages: messagesWithImages(30),
 		});
 		expect(atLimit.status).toBe(200);
+	});
+
+	test("the 400 names the limit when only deepinfra has a provider key", async () => {
+		await seed("one-key", ["deepinfra"]);
+
+		const res = await chat({ model: MODEL, messages: messagesWithImages(31) });
+		expect(res.status).toBe(400);
+		expect(await res.text()).toContain("accept at most 30 images per request");
+		await expectLoggedRejection();
 	});
 
 	test("a request that names deepinfra gets our own 400 instead of an upstream one", async () => {
