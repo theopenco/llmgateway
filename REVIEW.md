@@ -7,7 +7,7 @@ review loads this file; keep it short and keep it true.
 
 - `apps/gateway` — it misroutes, double-bills, leaks a provider key or another org's data, or blocks the request path on the `log` table.
 - `apps/api` — it exposes data across organizations, skips server-side permission checks, or breaks a webhook idempotently retried by Stripe or a provider.
-- `packages/db/migrations` — it locks a live table, rewrites it, or breaks the deployed code that runs before and after the migration.
+- `packages/db/migrations` — it locks a live table, rewrites it, breaks the deployed code that runs before and after the migration, or carries catalogue, provider, Airside or one-off production data.
 - `packages/models` — it misprices, mislabels a capability, or removes a model instead of deactivating it.
 - `packages/actions` — it builds a request the provider rejects, or costs it wrong (money math without `Decimal`).
 - `apps/worker` — it double-charges, skips a period, or deletes data retention should keep.

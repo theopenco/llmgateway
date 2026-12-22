@@ -7,6 +7,22 @@ description: Generate, review, edit, apply, or resolve conflicts for Drizzle dat
 
 Use this workflow for database schema changes and migration conflicts.
 
+## What belongs in a migration
+
+Schema, and changes that apply to every install. Every self-hosted install runs
+every migration, so never write one for:
+
+- Catalogue, model, provider, mapping or Airside data: listings, claims, delisting, retirement dates, prices, provider ids in saved settings.
+- A one-off production data fix, even when it names no provider.
+
+Do those instead:
+
+- Catalogue models and mappings: edit `packages/models` (`add-model` skill); the worker syncs them to the database.
+- Airside listings and claims: a maintainer uses admin (delist under **Providers → the provider → Airside listings**).
+- Anything admin cannot do: hand the maintainer the exact statement to run by hand, outside this repository.
+
+Older migrations that break this rule are not a precedent.
+
 ## Default: use generated SQL
 
 Assume Drizzle applies migrations cleanly and tracks which have run.
