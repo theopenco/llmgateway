@@ -114,7 +114,7 @@ const transcriptionFormSchema = z
 	.object({
 		model: z.string().openapi({
 			description: "ID of the transcription (speech-to-text) model to use.",
-			example: "grok-stt-1-0",
+			example: "grok-stt-2-0",
 		}),
 		file: z.any().optional().openapi({
 			type: "string",

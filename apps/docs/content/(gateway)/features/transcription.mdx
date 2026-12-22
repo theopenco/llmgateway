@@ -91,7 +91,7 @@ timestamps:
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/audio/transcriptions" \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
-  -F model=grok-stt-1-0 \
+  -F model=grok-stt-2-0 \
   -F language=en \
   -F file=@audio.mp3
 ```
@@ -101,6 +101,6 @@ curl -X POST "https://api.llmgateway.io/v1/audio/transcriptions" \
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/audio/transcriptions" \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
-  -F model=grok-stt-1-0 \
+  -F model=grok-stt-2-0 \
   -F url="https://example.com/audio.mp3"
 ```

@@ -1528,6 +1528,35 @@ export const xaiModels = [
 			{
 				providerId: "xai",
 				externalId: "grok-stt-1.0",
+				// xAI made grok-voice-transcribe-2.0 the default on 2026-09-17 and
+				// ended 1.0 on 2026-10-02; this mapping never sent a model id, so it
+				// has served 2.0 (grok-stt-2-0) since the default switched.
+				deactivatedAt: new Date("2026-09-17"),
+				inputPrice: "0",
+				outputPrice: "0",
+				// Billed on input audio duration at $0.10 per hour, against the
+				// `duration` (seconds) reported by the xAI /v1/stt response.
+				inputAudioHourPrice: "0.10",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
+			},
+		],
+	},
+	{
+		id: "grok-stt-2-0",
+		name: "Grok STT 2.0",
+		description:
+			"xAI's second-generation speech-to-text model. Transcribes audio files into text with word-level timestamps, speaker diarization, multichannel transcription, and keyterm prompting across 38+ languages via the /v1/audio/transcriptions endpoint.",
+		family: "xai",
+		output: ["transcription"],
+		releasedAt: new Date("2026-09-17"),
+		providers: [
+			{
+				providerId: "xai",
+				externalId: "grok-voice-transcribe-2.0",
 				inputPrice: "0",
 				outputPrice: "0",
 				// Billed on input audio duration at $0.10 per hour, against the

@@ -828,7 +828,7 @@ claude`,
 			mode: "transcription",
 			title: "POST /v1/audio/transcriptions",
 			words: ["Hello,", "welcome", "to", "LLM", "Gateway."],
-			meta: "grok-stt-1-0 · 3.49s of audio",
+			meta: "grok-stt-2-0 · 3.49s of audio",
 			src: "/features/welcome-speech.m4a",
 			times: [
 				[0.261, 0.482],
@@ -860,7 +860,7 @@ claude`,
 			language: "bash",
 			code: `curl https://api.llmgateway.io/v1/audio/transcriptions \\
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \\
-  -F model=grok-stt-1-0 \\
+  -F model=grok-stt-2-0 \\
   -F file=@call.mp3`,
 		},
 	},

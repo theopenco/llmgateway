@@ -104,7 +104,7 @@ describe("transcriptions", () => {
 			headers: {
 				Authorization: "Bearer real-token-stt",
 			},
-			body: buildForm("grok-stt-1-0"),
+			body: buildForm("grok-stt-2-0"),
 		});
 
 		expect(res.status).toBe(200);
@@ -114,12 +114,12 @@ describe("transcriptions", () => {
 		expect(Array.isArray(json.words)).toBe(true);
 
 		const logs = await waitForLogs(1);
-		const log = logs.find((l) => l.usedModel === "xai/grok-stt-1-0");
+		const log = logs.find((l) => l.usedModel === "xai/grok-stt-2-0");
 		expect(log).toBeDefined();
 		expect(log?.hasError).toBe(false);
 		expect(log?.finishReason).toBe("stop");
 		expect(log?.estimatedCost).toBe(false);
-		// grok-stt-1.0 bills $0.10 per hour of input audio.
+		// grok-stt-2.0 bills $0.10 per hour of input audio.
 		expect(Number(log?.inputCost)).toBeCloseTo((3.45 / 3600) * 0.1, 10);
 		expect(Number(log?.cost)).toBeCloseTo((3.45 / 3600) * 0.1, 10);
 	});
@@ -132,7 +132,7 @@ describe("transcriptions", () => {
 			headers: {
 				Authorization: "Bearer real-token-stt-pinned",
 			},
-			body: buildForm("xai/grok-stt-1-0"),
+			body: buildForm("xai/grok-stt-2-0"),
 		});
 
 		expect(res.status).toBe(200);
@@ -199,6 +199,18 @@ describe("transcriptions", () => {
 		).toEqual({ text: "x", duration: 1 });
 	});
 
+	test("buildTranscriptionForm pins the xAI model before the file", () => {
+		const form = buildTranscriptionForm("xai", "grok-voice-transcribe-2.0", {
+			language: "en",
+			diarize: false,
+			fillerWords: false,
+			keyterms: [],
+			file: new File(["x"], "a.wav", { type: "audio/wav" }),
+		});
+		expect([...form.keys()]).toEqual(["model", "format", "language", "file"]);
+		expect(form.get("model")).toBe("grok-voice-transcribe-2.0");
+	});
+
 	test("/v1/audio/transcriptions rejects keyterms for ElevenLabs Scribe", async () => {
 		await seedKeys("real-token-scribe-kt", "token-id-scribe-kt");
 		await seedElevenLabsKey("token-id-scribe-kt");
@@ -218,7 +230,7 @@ describe("transcriptions", () => {
 	});
 
 	test.each([
-		{ model: "grok-stt-1-0", payload: { channels: [null], duration: 1 } },
+		{ model: "grok-stt-2-0", payload: { channels: [null], duration: 1 } },
 		{
 			model: "google-ai-studio/gemini-transcribe-1",
 			payload: {
@@ -629,7 +641,7 @@ describe("transcriptions", () => {
 		await seedKeys("real-token-stt-nofile", "token-id-stt-nofile");
 
 		const form = new FormData();
-		form.append("model", "grok-stt-1-0");
+		form.append("model", "grok-stt-2-0");
 		const res = await app.request("/v1/audio/transcriptions", {
 			method: "POST",
 			headers: {
@@ -652,7 +664,7 @@ describe("transcriptions", () => {
 				"Content-Type": "application/json",
 				Authorization: "Bearer real-token-stt-json",
 			},
-			body: JSON.stringify({ model: "grok-stt-1-0" }),
+			body: JSON.stringify({ model: "grok-stt-2-0" }),
 		});
 
 		expect(res.status).toBe(400);
@@ -669,7 +681,7 @@ describe("transcriptions", () => {
 				"Content-Type": 'application/json; note="multipart/form-data"',
 				Authorization: "Bearer real-token-stt-param",
 			},
-			body: JSON.stringify({ model: "grok-stt-1-0" }),
+			body: JSON.stringify({ model: "grok-stt-2-0" }),
 		});
 
 		expect(res.status).toBe(400);
@@ -683,7 +695,7 @@ describe("transcriptions", () => {
 		const req = new Request("http://localhost/v1/audio/transcriptions", {
 			method: "POST",
 			headers: { Authorization: "Bearer real-token-stt-case" },
-			body: buildForm("grok-stt-1-0"),
+			body: buildForm("grok-stt-2-0"),
 		});
 		req.headers.set(
 			"Content-Type",
@@ -707,13 +719,13 @@ describe("transcriptions", () => {
 			headers: {
 				Authorization: "Bearer real-token-stt-error",
 			},
-			body: buildForm("grok-stt-1-0", "TRIGGER_ERROR.mp3"),
+			body: buildForm("grok-stt-2-0", "TRIGGER_ERROR.mp3"),
 		});
 
 		expect(res.status).toBe(500);
 
 		const logs = await waitForLogs(1);
-		const log = logs.find((l) => l.usedModel === "xai/grok-stt-1-0");
+		const log = logs.find((l) => l.usedModel === "xai/grok-stt-2-0");
 		expect(log).toBeDefined();
 		expect(log?.hasError).toBe(true);
 	});
@@ -726,13 +738,13 @@ describe("transcriptions", () => {
 			headers: {
 				Authorization: "Bearer real-token-stt-retain",
 			},
-			body: buildForm("grok-stt-1-0"),
+			body: buildForm("grok-stt-2-0"),
 		});
 
 		expect(res.status).toBe(200);
 
 		const logs = await waitForLogs(1);
-		const log = logs.find((l) => l.usedModel === "xai/grok-stt-1-0");
+		const log = logs.find((l) => l.usedModel === "xai/grok-stt-2-0");
 		expect(log).toBeDefined();
 		expect(log?.hasError).toBe(false);
 		// The org retains payloads, so the transcript summary survives insertLog.
@@ -752,13 +764,13 @@ describe("transcriptions", () => {
 			headers: {
 				Authorization: "Bearer real-token-stt-none",
 			},
-			body: buildForm("grok-stt-1-0"),
+			body: buildForm("grok-stt-2-0"),
 		});
 
 		expect(res.status).toBe(200);
 
 		const logs = await waitForLogs(1);
-		const log = logs.find((l) => l.usedModel === "xai/grok-stt-1-0");
+		const log = logs.find((l) => l.usedModel === "xai/grok-stt-2-0");
 		expect(log).toBeDefined();
 		expect(log?.hasError).toBe(false);
 		expect(log?.content).toBeNull();
@@ -772,7 +784,7 @@ describe("transcriptions", () => {
 			.where(eq(tables.organization.id, "org-id"));
 		await seedKeys("real-token-stt-safety", "token-id-stt-safety");
 
-		const form = buildForm("grok-stt-1-0");
+		const form = buildForm("grok-stt-2-0");
 		form.append("safety_identifier", "stt-end-user");
 		form.append("user", "spoofed-user");
 		const res = await app.request("/v1/audio/transcriptions", {

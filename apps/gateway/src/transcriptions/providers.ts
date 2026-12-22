@@ -325,6 +325,8 @@ export function buildTranscriptionForm(
 
 	// Option fields must precede the file in the multipart body — the upstream
 	// xAI /v1/stt endpoint ignores fields sent after `file` on streamed uploads.
+	// Without `model` xAI serves its current default, so pin the mapping's.
+	form.append("model", upstreamModel);
 	if (language) {
 		form.append("format", "true");
 		form.append("language", language);
