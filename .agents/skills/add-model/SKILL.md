@@ -29,6 +29,13 @@ needed. Missing Airside models stop being offered. Keep shared canonical models
 and historical DB rows. Remove provider-specific adapters only when no longer
 needed.
 
+Never write a database migration for catalogue, model, provider, mapping or
+Airside listing data. Static mappings change in `packages/models`. An Airside
+listing changes in Airside or admin; a maintainer delists one under **Admin →
+Providers → the provider → Airside listings**; there is no scheduled delist.
+Deactivating a static mapping does not stop an Airside listing under the same
+model id, so list the active ones in the PR.
+
 Configure new production platform credentials in **Admin → Provider credentials**.
 Use `LLM_*` environment keys for local testing, not production credential setup.
 
