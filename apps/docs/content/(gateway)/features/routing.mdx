@@ -76,6 +76,7 @@ known to reject levels its mapping does not declare, the gateway sends the next
 higher declared level, or the highest one when none is higher. For example,
 `medium` becomes `high` on a deployment that accepts `low`, `high` and `max`,
 and `none` becomes the lowest level on an OpenAI model that always reasons.
+Every other provider receives the level unchanged and can answer with an error.
 
 `none` can use a non-reasoning mapping; a reasoning mapping with declared efforts
 must explicitly accept `none`. Mappings without declared efforts retain the

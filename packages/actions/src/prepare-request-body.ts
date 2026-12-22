@@ -2442,7 +2442,9 @@ export async function prepareRequestBody(
 		reasoning_effort !== undefined &&
 		declaredEfforts?.length &&
 		!declaredEfforts.includes(reasoning_effort) &&
-		refusesUndeclaredEffort(usedProvider, modelDef?.family, reasoning_effort)
+		// The provider serving the request, not the transport it is shaped for:
+		// Meta Muse on Vertex arrives here as "openai".
+		refusesUndeclaredEffort(optionsProvider, modelDef?.family, reasoning_effort)
 	) {
 		reasoning_effort = nearestDeclaredEffort(reasoning_effort, declaredEfforts);
 	}

@@ -9962,7 +9962,7 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			.find((m) => m.id === "muse-wonder-1.0")!
 			.providers.find((p) => p.providerId === "vertex-openai")!;
 
-		async function prepareVertexMuse(reasoningEffort?: "low") {
+		async function prepareVertexMuse(reasoningEffort?: "low" | "max") {
 			return (await prepareRequestBody(
 				"openai", // transport of the openai-responses apiFormat
 				"muse-wonder-1.0",
@@ -10019,6 +10019,13 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			const requestBody = await prepareVertexMuse("low");
 
 			expect(requestBody.reasoning?.effort).toBe("low");
+		});
+
+		test("does not apply OpenAI's effort rule to an undeclared effort", async () => {
+			expect(vertexMapping.reasoningEfforts).not.toContain("max");
+			const requestBody = await prepareVertexMuse("max");
+
+			expect(requestBody.reasoning?.effort).toBe("max");
 		});
 	});
 });
