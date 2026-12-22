@@ -12,7 +12,10 @@ import {
 } from "vitest";
 
 import { apiAuth, redisClient } from "@/auth/config.js";
-import { SIGN_IN_PROTECTION_SETTING_ID } from "@/auth/sign-in-protection-settings.js";
+import {
+	getSignInProtection,
+	SIGN_IN_PROTECTION_SETTING_ID,
+} from "@/auth/sign-in-protection-settings.js";
 import {
 	accountAttemptsKey,
 	ACCOUNT_FREE_ATTEMPTS,
@@ -33,6 +36,18 @@ import {
 	SIGN_IN_CHALLENGE_REQUIRED_CODE,
 	solveSignInChallenge,
 } from "@llmgateway/shared/sign-in-challenge";
+
+// A pass-through, so a spec can run the owner's reset at the start of a hook.
+vi.mock(
+	import("@/auth/sign-in-protection-settings.js"),
+	async (importOriginal) => {
+		const original = await importOriginal();
+		return {
+			...original,
+			getSignInProtection: vi.fn(original.getSignInProtection),
+		};
+	},
+);
 
 // Hoisted above the imports: the auth config names the header at module load.
 vi.hoisted(() => {
@@ -102,6 +117,11 @@ function deviceCookie(response: Response): string {
 		.find((value) => value.startsWith(`${KNOWN_DEVICE_COOKIE}=`));
 	expect(cookie).toBeDefined();
 	return cookie!.split(";")[0]!;
+}
+
+/** The value of a `name=value` cookie pair. */
+function cookieValue(pair: string): string {
+	return pair.slice(pair.indexOf("=") + 1);
 }
 
 function sessionCookies(response: Response): string {
@@ -677,6 +697,227 @@ describe("per-account sign-in limit", () => {
 				deviceCookie: null,
 			}),
 		).toBe(true);
+	});
+
+	describe("an intruder's password change racing the owner's reset", () => {
+		const newPassword = "NewPassword123!";
+		const intruderPassword = "IntruderPassword123!";
+		let resets = 0;
+
+		async function resetFrom(userId: string, ip: string): Promise<Response> {
+			const token = `race-reset-${run}-${++resets}`;
+			await db.insert(tables.verification).values({
+				id: `verification-${token}`,
+				identifier: `reset-password:${token}`,
+				value: userId,
+				expiresAt: new Date(Date.now() + HOUR_MS),
+			});
+			return await app.request("/auth/reset-password", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "X-Client-Ip": ip },
+				body: JSON.stringify({ token, newPassword }),
+			});
+		}
+
+		function changePassword(sessionCookie: string, ip: string) {
+			return app.request("/auth/change-password", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: sessionCookie,
+					"X-Client-Ip": ip,
+				},
+				body: JSON.stringify({
+					currentPassword: password,
+					newPassword: intruderPassword,
+				}),
+			});
+		}
+
+		async function expectOwnerKeepsAndIntruderLoses(params: {
+			email: string;
+			userId: string;
+			ownerIp: string;
+			ownerCookie: string;
+			intruderIp: string;
+			intruderCookie: string | undefined;
+		}) {
+			const emailHash = hashSignInEmail(params.email);
+			const known = (ip: string, cookie: string | null) =>
+				isKnownSignInClient({
+					redis: redisClient,
+					email: params.email,
+					emailHash,
+					ip,
+					deviceCookie: cookie && cookieValue(cookie),
+				});
+			expect(await known(params.ownerIp, null)).toBe(true);
+			expect(await known(freshIp(), params.ownerCookie)).toBe(true);
+			expect(await known(params.intruderIp, null)).toBe(false);
+			if (params.intruderCookie) {
+				expect(await known(freshIp(), params.intruderCookie)).toBe(false);
+			}
+			expect(await sessionCountFor(params.userId)).toBe(0);
+		}
+
+		const cookieFrom = (response: Response) =>
+			response.headers
+				.getSetCookie()
+				.find((value) => value.startsWith(`${KNOWN_DEVICE_COOKIE}=`))
+				?.split(";")[0];
+
+		test("the reset lands before the change's hook", async () => {
+			const email = await createUser("race-change-before");
+			const userId = `sip-race-change-before-${run}`;
+			const intruderIp = freshIp();
+			const ownerIp = freshIp();
+			const signedIn = await signIn(email, password, intruderIp);
+			expect(signedIn.status).toBe(200);
+
+			let reset: Response | undefined;
+			const original = vi.mocked(getSignInProtection).getMockImplementation()!;
+			// The hook's first step: the owner's reset commits and finishes here.
+			vi.mocked(getSignInProtection).mockImplementationOnce(async () => {
+				reset = await resetFrom(userId, ownerIp);
+				return await original();
+			});
+			const changed = await changePassword(
+				sessionCookies(signedIn),
+				intruderIp,
+			);
+			expect(changed.status).toBe(200);
+			expect(reset?.status).toBe(200);
+
+			await expectOwnerKeepsAndIntruderLoses({
+				email,
+				userId,
+				ownerIp,
+				ownerCookie: cookieFrom(reset!)!,
+				intruderIp,
+				intruderCookie: cookieFrom(changed),
+			});
+		});
+
+		test("the reset lands inside the change's hook, after its forget", async () => {
+			const email = await createUser("race-change-inside");
+			const userId = `sip-race-change-inside-${run}`;
+			const emailHash = hashSignInEmail(email);
+			const intruderIp = freshIp();
+			const ownerIp = freshIp();
+			const signedIn = await signIn(email, password, intruderIp);
+			expect(signedIn.status).toBe(200);
+
+			const del = redisClient.del.bind(redisClient);
+			let pending: Promise<Response> | undefined;
+			const spy = vi
+				.spyOn(redisClient, "del")
+				.mockImplementation(async (...args: Parameters<typeof del>) => {
+					const result = await del(...args);
+					if (!pending && args.includes(knownIpsKey(emailHash))) {
+						// The owner's reset starts right after the hook's forget. It
+						// waits for the user lock if the hook holds it.
+						pending = resetFrom(userId, ownerIp);
+						await Promise.race([
+							pending,
+							new Promise((resolve) => setTimeout(resolve, 1000)),
+						]);
+					}
+					return result;
+				});
+			let changed: Response;
+			let reset: Response;
+			try {
+				changed = await changePassword(sessionCookies(signedIn), intruderIp);
+				expect(pending).toBeDefined();
+				reset = await pending!;
+			} finally {
+				spy.mockRestore();
+			}
+			expect(changed.status).toBe(200);
+			expect(reset.status).toBe(200);
+
+			await expectOwnerKeepsAndIntruderLoses({
+				email,
+				userId,
+				ownerIp,
+				ownerCookie: cookieFrom(reset)!,
+				intruderIp,
+				intruderCookie: cookieFrom(changed),
+			});
+		});
+	});
+
+	test("an old-password sign-in keeps the address of a reset from it that lands after its remember", async () => {
+		const email = await createUser("late-reset-after");
+		const userId = `sip-late-reset-after-${run}`;
+		const emailHash = hashSignInEmail(email);
+		const sharedIp = freshIp();
+		const token = `late-reset-after-${run}`;
+		await db.insert(tables.verification).values({
+			id: `verification-${token}`,
+			identifier: `reset-password:${token}`,
+			value: userId,
+			expiresAt: new Date(Date.now() + HOUR_MS),
+		});
+		const evaluate = redisClient.eval.bind(redisClient);
+		let pending: Promise<Response> | undefined;
+		// Inside the sign-in's remember (its device epoch), after its address
+		// write: the owner's reset from the same address starts and, unless the
+		// user lock holds it, finishes.
+		const spy = vi
+			.spyOn(redisClient, "eval")
+			.mockImplementation(async (...args: Parameters<typeof evaluate>) => {
+				if (
+					!pending &&
+					String(args[2]).includes(emailHash) &&
+					String(args[2]).includes("epoch")
+				) {
+					pending = app.request("/auth/reset-password", {
+						method: "POST",
+						headers: {
+							"Content-Type": "application/json",
+							"X-Client-Ip": sharedIp,
+						},
+						body: JSON.stringify({ token, newPassword: "NewPassword123!" }),
+					});
+					await Promise.race([
+						pending,
+						new Promise((resolve) => setTimeout(resolve, 1000)),
+					]);
+				}
+				return await evaluate(...args);
+			});
+		let signedIn: Response;
+		let reset: Response;
+		try {
+			signedIn = await signIn(email, password, sharedIp);
+			expect(pending).toBeDefined();
+			reset = await pending!;
+		} finally {
+			spy.mockRestore();
+		}
+		expect(reset.status).toBe(200);
+		const resetCookie = deviceCookie(reset);
+		const known = (ip: string, cookie: string | null) =>
+			isKnownSignInClient({
+				redis: redisClient,
+				email,
+				emailHash,
+				ip,
+				deviceCookie: cookie && cookieValue(cookie),
+			});
+		// The reset earned the address and its cookie; the sign-in's cookie,
+		// if any, is dead and its session gone.
+		expect(await known(sharedIp, null)).toBe(true);
+		expect(await known(freshIp(), resetCookie)).toBe(true);
+		const signInCookie = signedIn.headers
+			.getSetCookie()
+			.find((value) => value.startsWith(`${KNOWN_DEVICE_COOKIE}=`))
+			?.split(";")[0];
+		if (signInCookie) {
+			expect(await known(freshIp(), signInCookie)).toBe(false);
+		}
+		expect(await sessionCountFor(userId)).toBe(0);
 	});
 
 	test("with no configuration, nothing sets a cookie or writes to Redis", async () => {

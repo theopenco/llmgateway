@@ -412,12 +412,15 @@ function cookieTokens(cookie: string | null | undefined): string[] {
 // every password change and reset, and creates the row on a first reset.
 const passwordSetAt = sql<Date>`coalesce(${tables.account.updatedAt}, ${tables.account.createdAt})`;
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 /** Whether the user's password was set after `since` (epoch ms). */
 async function passwordSetSince(
+	tx: Transaction,
 	userId: string,
 	since: number,
 ): Promise<boolean> {
-	const rows = await db
+	const rows = await tx
 		.select({ id: tables.account.id })
 		.from(tables.account)
 		.where(
@@ -519,18 +522,16 @@ export async function isKnownSignInClient(params: {
 }
 
 /**
- * Remembers the address and clears the backoff. Returns the device cookie
- * value (null when no device token could be minted) and whether the address
- * was new to the email (true when unsure).
+ * Remembers the address, clears the backoff and returns the device cookie
+ * value, or null when no device token could be minted.
  */
 async function rememberSignInClient(params: {
 	redis: Redis;
 	emailHash: string;
 	ip: string | null;
 	deviceCookie: string | null | undefined;
-}): Promise<{ cookie: string | null; addedAddress: boolean }> {
+}): Promise<string | null> {
 	const { redis, emailHash, ip, deviceCookie } = params;
-	let addedAddress = true;
 	try {
 		const pipeline = redis.multi().del(accountAttemptsKey(emailHash));
 		if (ip) {
@@ -542,9 +543,7 @@ async function rememberSignInClient(params: {
 				.zremrangebyrank(key, 0, -(KNOWN_IPS_PER_ACCOUNT + 1))
 				.expire(key, KNOWN_IP_TTL_SECONDS);
 		}
-		const results = await pipeline.exec();
-		// ZADD answers 0 for an address the email already knew.
-		addedAddress = !ip || results?.[1]?.[1] !== 0;
+		await pipeline.exec();
 	} catch (error) {
 		logger.error(
 			"Failed to remember sign-in client",
@@ -553,35 +552,63 @@ async function rememberSignInClient(params: {
 	}
 	const epoch = await ensureDeviceEpoch(redis, emailHash);
 	if (!epoch) {
-		return { cookie: null, addedAddress };
+		return null;
 	}
 	const token = deviceToken(emailHash, epoch);
-	const cookie = [
-		token,
-		...cookieTokens(deviceCookie).filter((t) => t !== token),
-	]
+	return [token, ...cookieTokens(deviceCookie).filter((t) => t !== token)]
 		.slice(0, KNOWN_DEVICE_TOKENS_PER_COOKIE)
 		.join(".");
-	return { cookie, addedAddress };
 }
 
-/** Removes one address (per /64 for IPv6) from the email's known addresses. */
-async function forgetSignInAddress(
-	redis: Redis,
-	emailHash: string,
-	ip: string | null,
-): Promise<void> {
-	if (!ip) {
-		return;
+/**
+ * Runs `remember` under the user's row lock, only while `isCurrent` says the
+ * password is still the one this request used. Password changes and resets
+ * write under the same lock (password-reset.ts), so one either landed first
+ * (nothing is written, and what it earned stays) or lands after and forgets
+ * this client itself. Returns whether the password was current.
+ */
+async function rememberWhilePasswordCurrent(
+	userId: string,
+	isCurrent: (tx: Transaction) => Promise<boolean>,
+	remember: () => Promise<void>,
+): Promise<boolean> {
+	return await db.transaction(async (tx) => {
+		await tx
+			.select({ id: tables.user.id })
+			.from(tables.user)
+			.where(eq(tables.user.id, userId))
+			.for("update");
+		if (!(await isCurrent(tx))) {
+			return false;
+		}
+		await remember();
+		return true;
+	});
+}
+
+/** Whether the user's credential password still verifies as `password`. */
+async function passwordIsStill(
+	tx: Transaction,
+	userId: string,
+	password: unknown,
+	verify: (input: { hash: string; password: string }) => Promise<boolean>,
+): Promise<boolean> {
+	if (typeof password !== "string") {
+		return false;
 	}
-	try {
-		await redis.zrem(knownIpsKey(emailHash), getIpRateLimitBucket(ip));
-	} catch (error) {
-		logger.error(
-			"Failed to forget sign-in address",
-			error instanceof Error ? error : new Error(String(error)),
-		);
-	}
+	const [account] = await tx
+		.select({ password: tables.account.password })
+		.from(tables.account)
+		.where(
+			and(
+				eq(tables.account.userId, userId),
+				eq(tables.account.providerId, "credential"),
+			),
+		)
+		.limit(1);
+	return (
+		!!account?.password && (await verify({ hash: account.password, password }))
+	);
 }
 
 // The user a password reset request is for, from the before hook (while the
@@ -838,14 +865,14 @@ export function signInProtection(
 		},
 		emailHash: string,
 	) => {
-		const { cookie } = await rememberSignInClient({
+		const value = await rememberSignInClient({
 			redis,
 			emailHash,
 			ip: getClientIpFromHeaders(ctx.headers),
 			deviceCookie: ctx.getCookie(KNOWN_DEVICE_COOKIE),
 		});
-		if (cookie) {
-			ctx.setCookie(KNOWN_DEVICE_COOKIE, cookie, deviceCookieAttributes);
+		if (value) {
+			ctx.setCookie(KNOWN_DEVICE_COOKIE, value, deviceCookieAttributes);
 		}
 	};
 
@@ -1105,28 +1132,31 @@ export function signInProtection(
 								})
 							: true;
 						if (tracking) {
-							// Remember first, then check the password date: a reset that
-							// commits after the check forgets this client again, and one
-							// that committed before it is caught here.
-							const { cookie, addedAddress } = await rememberSignInClient({
-								redis,
-								emailHash,
-								ip,
-								deviceCookie,
-							});
-							if (
-								start !== undefined &&
-								(await passwordSetSince(user.id, start))
-							) {
-								// The password changed while this sign-in ran, so it used
-								// the old one: undo the remember, send no cookie, and
-								// leave no session that could vouch for the address. An
-								// address it did not add stays: the reset's own forget
-								// removes an old one, and one known again since was earned
-								// after the change (the reset's browser).
-								if (addedAddress) {
-									await forgetSignInAddress(redis, emailHash, ip);
-								}
+							// A reset or change that landed while this sign-in ran means
+							// it used the old password: remember nothing, and leave no
+							// session that could vouch for the address.
+							const current = await rememberWhilePasswordCurrent(
+								user.id,
+								async (tx) =>
+									start === undefined ||
+									!(await passwordSetSince(tx, user.id, start)),
+								async () => {
+									const value = await rememberSignInClient({
+										redis,
+										emailHash,
+										ip,
+										deviceCookie,
+									});
+									if (value) {
+										ctx.setCookie(
+											KNOWN_DEVICE_COOKIE,
+											value,
+											deviceCookieAttributes,
+										);
+									}
+								},
+							);
+							if (!current) {
 								await ctx.context.internalAdapter.deleteSession(
 									newSession.session.token,
 								);
@@ -1135,13 +1165,6 @@ export function signInProtection(
 									code: "INVALID_EMAIL_OR_PASSWORD",
 									message: "Invalid email or password",
 								});
-							}
-							if (cookie) {
-								ctx.setCookie(
-									KNOWN_DEVICE_COOKIE,
-									cookie,
-									deviceCookieAttributes,
-								);
 							}
 						}
 
@@ -1181,19 +1204,36 @@ export function signInProtection(
 				{
 					matcher: (ctx) => ctx.path === "/change-password",
 					handler: createAuthMiddleware(async (ctx) => {
-						const email = ctx.context.session?.user.email;
-						if (!email || isAPIError(ctx.context.returned)) {
+						const user = ctx.context.session?.user;
+						if (!user?.email || isAPIError(ctx.context.returned)) {
 							return;
 						}
-						const track = tracksKnownClients(await getSignInProtection());
-						await forgetSignInClients(redis, email);
-						// The browser that changed it knew the old password.
-						if (track) {
-							await rememberAndSetCookie(
-								ctx,
-								hashSignInEmail(email.toLowerCase()),
-							);
+						const { email } = user;
+						if (!tracksKnownClients(await getSignInProtection())) {
+							await forgetSignInClients(redis, email);
+							return;
 						}
+						// Only while this change's password is still the account's: a
+						// reset that landed since keeps what it earned.
+						await rememberWhilePasswordCurrent(
+							user.id,
+							async (tx) =>
+								await passwordIsStill(
+									tx,
+									user.id,
+									(ctx.body as { newPassword?: unknown } | undefined)
+										?.newPassword,
+									(input) => ctx.context.password.verify(input),
+								),
+							async () => {
+								await forgetSignInClients(redis, email);
+								// The browser that changed it knew the old password.
+								await rememberAndSetCookie(
+									ctx,
+									hashSignInEmail(email.toLowerCase()),
+								);
+							},
+						);
 					}),
 				},
 				{

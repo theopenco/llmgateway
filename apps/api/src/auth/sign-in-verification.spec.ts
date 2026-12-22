@@ -393,13 +393,18 @@ describe("sign-up while verification is required", () => {
 	});
 
 	test("verification off: a new sign-up still awaits the abuse lookup", async () => {
+		// Longer than the sign-up itself, so only an awaited lookup can have
+		// finished when the answer arrives.
+		let finished = false;
 		vi.mocked(checkIpAbuse).mockImplementationOnce(
 			async () =>
 				await new Promise<null>((resolve) =>
-					setTimeout(() => resolve(null), 300),
+					setTimeout(() => {
+						finished = true;
+						resolve(null);
+					}, 1500),
 				),
 		);
-		const start = Date.now();
 		const response = await post(
 			"/auth/sign-up/email",
 			{ email: emailFor("new-off-abuse"), password, name: "New User" },
@@ -407,7 +412,8 @@ describe("sign-up while verification is required", () => {
 		);
 		expect(response.status).toBe(200);
 		expect(checkIpAbuse).toHaveBeenCalledTimes(1);
-		expect(Date.now() - start).toBeGreaterThanOrEqual(300);
+		expect(finished).toBe(true);
+		await drainBackgroundTasks(3000);
 	});
 
 	test("a failed background verification mail is logged and does not change the answer", async () => {
