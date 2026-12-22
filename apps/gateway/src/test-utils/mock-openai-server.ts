@@ -1076,6 +1076,29 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 			});
 		}
 		// Subsequent requests succeed - fall through to normal response
+	} else if (/TRIGGER_FAIL_ONCE_(408|424|NO_QUOTA)/.test(userMessage)) {
+		failOnceCounter++;
+		if (failOnceCounter === 1) {
+			// Upstream conditions a provider reports with a 4xx status.
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_408")) {
+				return c.json(
+					{ error: { message: "Reading the request body timed out" } },
+					408,
+				);
+			}
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_424")) {
+				return c.json({ error: { message: "Failed Dependency" } }, 424);
+			}
+			return c.json(
+				{
+					error: {
+						message: "Insufficient quota available for instant inference.",
+					},
+				},
+				400,
+			);
+		}
+		// Subsequent requests succeed - fall through to normal response
 	} else if (userMessage.includes("TRIGGER_FAIL_ONCE_ANTHROPIC_ACCESS")) {
 		failOnceCounter++;
 		if (failOnceCounter === 1) {

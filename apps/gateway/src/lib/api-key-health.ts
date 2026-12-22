@@ -104,6 +104,9 @@ const UPTIME_RELEVANT_4XX_CODES = new Set([
 	402,
 	404,
 	429,
+	// The provider timed out reading the request, or a dependency of it failed.
+	408,
+	424,
 ]);
 
 /**
