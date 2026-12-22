@@ -234,6 +234,28 @@ describe("getProviderFilterReasons", () => {
 		);
 	});
 
+	it("flags mappings whose chat image limit the request exceeds", () => {
+		const limited = mapping({ vision: true, maxChatInputImages: 30 });
+		expect(
+			getProviderFilterReasons(limited, {
+				hasImages: true,
+				inputImageCount: 31,
+			}),
+		).toEqual([exclusionReason("image_count")]);
+		expect(
+			getProviderFilterReasons(limited, {
+				hasImages: true,
+				inputImageCount: 30,
+			}),
+		).toEqual([]);
+		expect(
+			getProviderFilterReasons(mapping({ vision: true }), {
+				hasImages: true,
+				inputImageCount: 500,
+			}),
+		).toEqual([]);
+	});
+
 	it("flags mappings that reject a trailing assistant message", () => {
 		expect(
 			getProviderFilterReasons(mapping({ supportsAssistantPrefill: false }), {

@@ -410,6 +410,8 @@ export function airsideListingToModelDefinition(listed: AirsideListedModel): {
 		supportsAssistantPrefill:
 			listed.mapping.supportsAssistantPrefill ??
 			staticMapping?.supportsAssistantPrefill,
+		maxChatInputImages:
+			listed.mapping.maxChatInputImages ?? staticMapping?.maxChatInputImages,
 		maxTemperature:
 			listed.mapping.maxTemperature ?? staticMapping?.maxTemperature,
 		minCacheableTokens:

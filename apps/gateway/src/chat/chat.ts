@@ -1034,6 +1034,7 @@ function filterEligibleModelProviders(
 		webSearchTool?: WebSearchTool;
 		responseFormatType?: string;
 		hasImages: boolean;
+		inputImageCount?: number;
 		hasAudio: boolean;
 		audioFormats?: string[];
 		hasDocuments: boolean;
@@ -2587,6 +2588,7 @@ chat.openapi(completions, async (c) => {
 
 	// Check if messages contain images for vision capability filtering
 	const hasImages = messagesContainImages(messages as BaseMessage[]);
+	const inputImageCount = countInputImages(messages);
 	const hasAudio = messagesContainAudio(messages as BaseMessage[]);
 	const audioFormats = hasAudio
 		? getAudioFormatsFromMessages(messages as BaseMessage[])
@@ -4158,6 +4160,7 @@ chat.openapi(completions, async (c) => {
 			tool_choice,
 			webSearchTool,
 			hasImages,
+			inputImageCount,
 			hasDocuments,
 			hasAssistantPrefill,
 		});
@@ -4201,6 +4204,20 @@ chat.openapi(completions, async (c) => {
 				cause: "unsupported_reasoning_budget",
 			});
 			throw new HTTPException(400, { message });
+		}
+		// The provider used to answer this one, so the caller saw it in history.
+		if (
+			capabilityError instanceof HTTPException &&
+			capabilityError.message.includes("images per request")
+		) {
+			await logGatewayRejection({
+				message: capabilityError.message,
+				statusCode: 400,
+				statusText: "Bad Request",
+				cause: "too_many_images",
+				// Image screening has not run yet.
+				redactImages: true,
+			});
 		}
 		throw capabilityError;
 	}
@@ -5157,6 +5174,7 @@ chat.openapi(completions, async (c) => {
 			webSearchForced: !!webSearchTool?.forced,
 			responseFormatType: response_format?.type,
 			hasImages,
+			inputImageCount,
 			hasAudio,
 			audioFormats,
 			hasDocuments,
@@ -6166,6 +6184,7 @@ chat.openapi(completions, async (c) => {
 					webSearchTool,
 					responseFormatType: response_format?.type,
 					hasImages,
+					inputImageCount,
 					hasAudio,
 					audioFormats,
 					hasDocuments,
@@ -6534,6 +6553,14 @@ chat.openapi(completions, async (c) => {
 					if (hasImages && provider.vision !== true) {
 						return false;
 					}
+					const maxChatInputImages = (provider as ProviderModelMapping)
+						.maxChatInputImages;
+					if (
+						maxChatInputImages !== undefined &&
+						inputImageCount > maxChatInputImages
+					) {
+						return false;
+					}
 					if (hasAudio && provider.audio !== true) {
 						return false;
 					}
@@ -6745,6 +6772,7 @@ chat.openapi(completions, async (c) => {
 						webSearchTool,
 						responseFormatType: response_format?.type,
 						hasImages,
+						inputImageCount,
 						hasAudio,
 						audioFormats,
 						hasDocuments,
@@ -6952,9 +6980,15 @@ chat.openapi(completions, async (c) => {
 		// region (AWS Bedrock) are collapsed straight back to it there by
 		// `applyPinnedDefaultRegions`, so their routing is unchanged.
 		// Under max_price the routing branch below applies key region locks and
-		// the context-tier filter to the affordable regions.
+		// the context-tier filter to the affordable regions. It also answers a
+		// request whose only candidate takes fewer images than it carries.
 		if (
 			!max_price &&
+			!iamFilteredModelProviders.some(
+				(provider) =>
+					provider.maxChatInputImages !== undefined &&
+					inputImageCount > provider.maxChatInputImages,
+			) &&
 			iamFilteredModelProviders.length === 1 &&
 			expandedIamFilteredModelProviders.length === 1
 		) {
@@ -7027,6 +7061,7 @@ chat.openapi(completions, async (c) => {
 				webSearchTool,
 				responseFormatType: response_format?.type,
 				hasImages,
+				inputImageCount,
 				hasAudio,
 				audioFormats,
 				hasDocuments,
@@ -7128,6 +7163,15 @@ chat.openapi(completions, async (c) => {
 						stream,
 						hasAssistantPrefill: false,
 					}).length > 0;
+				const excludedOnlyByImageCount =
+					inputImageCount > 0
+						? filterEligibleModelProviders(preparedModelProviders, {
+								...eligibilityOptions,
+								n,
+								stream,
+								inputImageCount: undefined,
+							})
+						: [];
 				const smallerWindowMappings =
 					eligibilityOptions.contextTierMinSize === undefined
 						? []
@@ -7146,6 +7190,19 @@ chat.openapi(completions, async (c) => {
 					throw new HTTPException(400, {
 						message: `No provider serving the full context window of model ${usedInternalModel} is available. Deployments with a smaller window only serve requests that name them: ${pinnable}.`,
 					});
+				}
+				if (excludedOnlyByImageCount.length > 0 && !hasAudio) {
+					const limit = Math.max(
+						...excludedOnlyByImageCount.map((p) => p.maxChatInputImages ?? 0),
+					);
+					const message = `The ${audience} providers for model ${usedInternalModel} accept at most ${limit} images per request, counted across every message; this request carries ${inputImageCount}. Send fewer images, or use another model.`;
+					await logGatewayRejection({
+						message,
+						statusCode: 400,
+						statusText: "Bad Request",
+						cause: "too_many_images",
+					});
+					throw new HTTPException(400, { message });
 				}
 				throw new HTTPException(400, {
 					message: hasAudio
@@ -7562,6 +7619,7 @@ chat.openapi(completions, async (c) => {
 					webSearchTool,
 					responseFormatType: response_format?.type,
 					hasImages,
+					inputImageCount,
 					hasAudio,
 					audioFormats,
 					hasDocuments,

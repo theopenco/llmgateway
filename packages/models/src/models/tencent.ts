@@ -314,6 +314,7 @@ export const tencentModels = [
 			{
 				providerId: "deepinfra",
 				externalId: "tencent/Hy4-flash",
+				maxChatInputImages: 30,
 				inputPrice: "0.07e-6",
 				cachedInputPrice: "0.003e-6",
 				outputPrice: "0.281e-6",
