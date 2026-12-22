@@ -357,6 +357,21 @@ describe("convertResponsesInputToMessages", () => {
 		]);
 	});
 
+	it.each([
+		["image/png", "iVBORw0KGgo="],
+		["image/jpeg", "/9j/4AAQSkY="],
+	])("labels a replayed %s image with its own type", (mimeType, result) => {
+		const input = [
+			{ type: "image_generation_call", id: "ig_123", result },
+			{ role: "user", content: "Make the background blue" },
+		] as Parameters<typeof convertResponsesInputToMessages>[0];
+
+		expect(convertResponsesInputToMessages(input)[0]!.content).toContainEqual({
+			type: "image_url",
+			image_url: { url: `data:${mimeType};base64,${result}` },
+		});
+	});
+
 	it("keeps an explicit prompt cache breakpoint on a replayed output_text part", () => {
 		// Only a marker that survives request validation can reach the provider,
 		// so this goes through the schema the route parses with. The sibling
