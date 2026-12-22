@@ -35,6 +35,21 @@ describe("extractSvgImages", () => {
 		expect(documents(`\`\`\`svg\n${code}\n\`\`\``)).toEqual([code]);
 	});
 
+	it("ignores tags inside comments and CDATA", () => {
+		const commented =
+			"<svg><!-- </svg> --><style><![CDATA[</svg>]]></style><path/></svg>";
+		expect(documents(commented)).toEqual([commented]);
+		expect(documents("<svg><!-- </svg>")).toEqual([]);
+	});
+
+	it("closes a fence with a longer one", () => {
+		expect(
+			documents(
+				"```svg\n<svg></svg>\n````\nAn <svg> icon:\n```svg\n<svg/><svg>2</svg>\n```",
+			),
+		).toEqual(["<svg></svg>", "<svg>2</svg>"]);
+	});
+
 	it("returns nothing for a cut-off drawing, plain text or no text", () => {
 		expect(documents("```svg\n<svg><svg></svg>")).toEqual([]);
 		expect(documents('```svg\n<svg viewBox="0 0 24 24"><path')).toEqual([]);
