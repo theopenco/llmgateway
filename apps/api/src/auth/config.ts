@@ -1588,15 +1588,6 @@ The LLM Gateway Team`.trim();
 						);
 					}
 
-					// After the refusal above: only completed sign-ins are recorded.
-					recordSignIn({
-						userId,
-						ipAddress:
-							newSession.session.ipAddress ||
-							getClientIpFromHeaders(ctx.headers),
-						userAgent: newSession.session.userAgent,
-					});
-
 					// Audit enterprise SSO sign-ins. These arrive on the plugin's
 					// `/sso/...` callback paths; resolve the org from the SSO provider
 					// whose slug matches one of the user's linked accounts (the same
@@ -1725,6 +1716,15 @@ The LLM Gateway Team`.trim();
 							.where(eq(tables.session.id, newSession.session.id));
 						return ssoRequiredResponse();
 					}
+
+					// After every refusal above: only completed sign-ins are recorded.
+					recordSignIn({
+						userId,
+						ipAddress:
+							newSession.session.ipAddress ||
+							getClientIpFromHeaders(ctx.headers),
+						userAgent: newSession.session.userAgent,
+					});
 
 					// Runs before the early returns below so returning users are covered
 					// too. Enterprise SSO logins arrive on the plugin's `/sso/...` callback

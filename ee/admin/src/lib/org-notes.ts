@@ -1,8 +1,9 @@
-import type { useApi } from "@/lib/fetch-client";
+import type { paths } from "@/lib/api/v1";
 
-/** Query key of an organization's notes, refreshed after a block or unblock. */
-export function notesQueryKey($api: ReturnType<typeof useApi>, orgId: string) {
-	return $api.queryOptions("get", "/admin/organizations/{orgId}/notes", {
-		params: { path: { orgId } },
-	}).queryKey;
-}
+const NOTES_PATH: keyof paths = "/admin/organizations/{orgId}/notes";
+
+/**
+ * Prefix of every organization's notes query. Refreshed as a whole after a
+ * block or re-enable, because a block can also block other organizations.
+ */
+export const ORG_NOTES_QUERY_KEY = ["get", NOTES_PATH];

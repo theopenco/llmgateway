@@ -31,7 +31,7 @@ import {
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 import { getPositiveCreditBalance } from "@/lib/org-deletion";
-import { notesQueryKey } from "@/lib/org-notes";
+import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 interface BlockOrgButtonProps {
 	orgId: string;
@@ -66,9 +66,7 @@ export function BlockOrgButton({
 		{
 			meta: { inlineError: true },
 			onSuccess: () => {
-				void queryClient.invalidateQueries({
-					queryKey: notesQueryKey($api, orgId),
-				});
+				void queryClient.invalidateQueries({ queryKey: ORG_NOTES_QUERY_KEY });
 				setOpen(false);
 				setDetails(EMPTY_BLOCK_DETAILS);
 				setCreditsConfirmed(false);

@@ -36,7 +36,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi, useFetchClient } from "@/lib/fetch-client";
-import { notesQueryKey } from "@/lib/org-notes";
+import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 import type { paths } from "@/lib/api/v1";
 
@@ -98,12 +98,8 @@ export function BulkBlockOrgsButton({
 		"post",
 		"/admin/organizations/bulk-block",
 		{
-			onSuccess: (data) => {
-				for (const org of data.blocked) {
-					void queryClient.invalidateQueries({
-						queryKey: notesQueryKey($api, org.id),
-					});
-				}
+			onSuccess: () => {
+				void queryClient.invalidateQueries({ queryKey: ORG_NOTES_QUERY_KEY });
 				router.refresh();
 			},
 			// The dialog stays on the confirmation step instead of showing a

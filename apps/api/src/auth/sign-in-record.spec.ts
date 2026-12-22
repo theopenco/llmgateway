@@ -74,21 +74,24 @@ describe("sign-in record write", () => {
 		write.hold = new Promise<void>((resolve) => {
 			release = resolve;
 		});
-		const res = await app.request("/auth/sign-in/email", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"X-Forwarded-For": "203.0.113.77",
-			},
-			body: JSON.stringify({
-				email: "admin@example.com",
-				password: "admin@example.com1A",
-			}),
-		});
-		// Answered although its write cannot finish.
-		expect(res.status).toBe(200);
-		expect(write.done).toBe(0);
-		release();
+		try {
+			const res = await app.request("/auth/sign-in/email", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"X-Forwarded-For": "203.0.113.77",
+				},
+				body: JSON.stringify({
+					email: "admin@example.com",
+					password: "admin@example.com1A",
+				}),
+			});
+			// Answered although its write cannot finish.
+			expect(res.status).toBe(200);
+			expect(write.done).toBe(0);
+		} finally {
+			release();
+		}
 	}, 30_000);
 
 	it("records every address of a burst on a slow database", async () => {

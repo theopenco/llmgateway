@@ -28,7 +28,7 @@ import {
 } from "@/components/ui/tooltip";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
-import { notesQueryKey } from "@/lib/org-notes";
+import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 interface OrgStatusToggleButtonProps {
 	orgId: string;
@@ -69,7 +69,7 @@ function ReenableOrgButton({
 		{
 			onSuccess: () => {
 				void queryClient.invalidateQueries({
-					queryKey: notesQueryKey($api, orgId),
+					queryKey: ORG_NOTES_QUERY_KEY,
 				});
 				router.refresh();
 			},
@@ -134,7 +134,7 @@ function DisableOrgButton({
 			meta: { inlineError: true },
 			onSuccess: () => {
 				void queryClient.invalidateQueries({
-					queryKey: notesQueryKey($api, orgId),
+					queryKey: ORG_NOTES_QUERY_KEY,
 				});
 				setOpen(false);
 				setDetails(EMPTY_BLOCK_DETAILS);

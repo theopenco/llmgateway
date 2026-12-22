@@ -20,7 +20,7 @@ import { canWrite } from "@/lib/admin-role";
 import { useAdminRole } from "@/lib/admin-role-context";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
-import { notesQueryKey } from "@/lib/org-notes";
+import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 import {
 	ORGANIZATION_BLOCK_CATEGORIES,
@@ -150,9 +150,7 @@ export function NotesTab({ orgId }: { orgId: string }) {
 		params: { path: { orgId } },
 	});
 	const refresh = () => {
-		void queryClient.invalidateQueries({
-			queryKey: notesQueryKey($api, orgId),
-		});
+		void queryClient.invalidateQueries({ queryKey: ORG_NOTES_QUERY_KEY });
 		router.refresh();
 	};
 
