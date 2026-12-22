@@ -462,6 +462,12 @@ export interface ProviderModelMapping {
 	 */
 	imageOutputTokensByResolution?: Record<string, number>;
 	/**
+	 * Image output tokens the provider publishes per `<quality>/<size>`, for
+	 * models whose usage varies with quality. Shown as price estimates only:
+	 * billing uses the tokens each response reports.
+	 */
+	imageOutputTokenEstimates?: Record<string, number>;
+	/**
 	 * Resolution-based token counts for image input.
 	 * Maps resolution keys (e.g., "1K", "2K", "4K", "default") to tokens per image.
 	 * The per-token price comes from imageInputPrice.

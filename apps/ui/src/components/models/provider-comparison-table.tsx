@@ -37,13 +37,17 @@ import {
 	getDefaultProviderMapping,
 	getInputAudioHourPrice,
 	getInputCharacterPricePer1K,
-	getMinPerImagePrice,
-	getMinPerSecondPrice,
 	getProviderIcon,
 	InferenceLocationBadge,
 	isEuMapping,
 	isMappingDeactivated,
 } from "@llmgateway/shared/components";
+import {
+	formatMediaPrice,
+	getMediaPriceDigits,
+	getMediaPricing,
+	VIDEO_INPUT_COLUMN,
+} from "@llmgateway/shared/media-pricing";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import { formatDetailPrice } from "./detail-price";
@@ -82,19 +86,22 @@ type ColumnKey =
 	| "output"
 	| "cache"
 	| "imageOutput"
-	| "image"
-	| "video"
 	| "speech"
 	| "transcription"
 	| "request"
 	| "ocr"
 	| "throughput"
 	| "latency"
-	| "uptime";
+	| "uptime"
+	| `tier:${string}`;
 
 interface Column {
 	key: ColumnKey;
 	label: string;
+	/** Name in running text; the label when unset. */
+	name?: string;
+	/** Some provider bills tokens, so its price here is an estimate. */
+	estimated?: boolean;
 	unit?: string;
 	better: "low" | "high";
 	performance?: boolean;
@@ -171,22 +178,6 @@ const COLUMNS: Column[] = [
 		value: ({ mapping }) =>
 			effectiveTokenPrice(mapping.imageOutputPrice, mapping.discount),
 		format: formatUsd,
-	},
-	{
-		key: "image",
-		label: "Image",
-		unit: "from $/image",
-		better: "low",
-		value: ({ mapping }) => getMinPerImagePrice(mapping),
-		format: formatPerUnitPrice,
-	},
-	{
-		key: "video",
-		label: "Video",
-		unit: "from $/sec",
-		better: "low",
-		value: ({ mapping }) => getMinPerSecondPrice(mapping),
-		format: formatPerUnitPrice,
 	},
 	{
 		key: "speech",
@@ -266,9 +257,61 @@ function parseSortKey(value: string | null): ColumnKey | null {
 		return null;
 	}
 	const key = LEGACY_SORT_KEYS[value] ?? value;
-	return COLUMNS.some((column) => column.key === key)
+	return key.startsWith("tier:") || COLUMNS.some((column) => column.key === key)
 		? (key as ColumnKey)
 		: null;
+}
+
+/**
+ * One column per resolution for image and video models, priced for the default
+ * request. Empty when no provider publishes a price per image or second.
+ */
+function buildMediaColumns(
+	groups: ProviderGroup[],
+	output: readonly string[] | null,
+): Column[] {
+	const pricings = groups.flatMap(({ mapping }) => {
+		const pricing = getMediaPricing(mapping, output);
+		return pricing ? [pricing] : [];
+	});
+	const tiers = new Map(
+		pricings.flatMap(({ rows }) =>
+			rows.map(({ id, label }): [string, string] => [id, label]),
+		),
+	);
+	if (tiers.size === 0) {
+		return [];
+	}
+	const digits = Math.max(...pricings.map(getMediaPriceDigits));
+	const [{ kind, columns }] = pricings;
+	const variants = columns.filter(({ id }) => id !== VIDEO_INPUT_COLUMN);
+	const estimated = pricings.some((pricing) => pricing.estimated);
+	const qualifier = pricings.every((pricing) => pricing.estimated)
+		? "est. "
+		: "";
+	const unit = `${qualifier}${kind === "video" ? "$/sec" : "$/image"}`;
+	return Array.from(tiers, ([id, label]) => ({
+		key: `tier:${id}` as const,
+		label,
+		name: `${label} price`,
+		estimated,
+		unit:
+			variants.length > 1
+				? `${unit}, ${variants[0].label.toLowerCase()}`
+				: unit,
+		better: "low" as const,
+		value: ({ mapping }: ProviderGroup) => {
+			const pricing = getMediaPricing(mapping, output);
+			const row = pricing?.rows.find((candidate) => candidate.id === id);
+			// The unit names an option once there are several, so match it by id.
+			const index =
+				variants.length > 1
+					? pricing?.columns.findIndex(({ id: key }) => key === variants[0].id)
+					: 0;
+			return row?.prices[index ?? 0]?.price ?? null;
+		},
+		format: (value: number) => formatMediaPrice(value, digits, true),
+	}));
 }
 
 const hasProviderStabilityWarning = (
@@ -296,7 +339,6 @@ export function ProviderComparisonTable({
 	} | null>(null);
 	const { data: benchmarks, isLoading: benchmarksLoading } =
 		useModelBenchmarks(performanceModelId);
-	const isImageGen = model.output?.includes("image") ?? false;
 
 	const changeSort = useCallback(
 		(next: { key: ColumnKey; reversed: boolean } | null) => {
@@ -387,18 +429,30 @@ export function ProviderComparisonTable({
 		[performanceByProvider],
 	);
 
-	const columns = useMemo(
-		() =>
-			COLUMNS.filter(
-				(column) =>
-					column.performance ||
-					groups.some((group) => {
-						const value = valueOf(column, group);
-						return value !== null && (value > 0 || model.free === true);
-					}),
-			),
-		[groups, valueOf, model.free],
+	const mediaColumns = useMemo(
+		() => buildMediaColumns(groups, model.output),
+		[groups, model.output],
 	);
+
+	const columns = useMemo(() => {
+		const hasValue = (column: Column) =>
+			groups.some((group) => {
+				const value = valueOf(column, group);
+				return value !== null && (value > 0 || model.free === true);
+			});
+		if (mediaColumns.length > 0) {
+			// Token limits and rates say little about an image or a clip, and most
+			// of these providers never stream, so speed only shows once measured.
+			return [
+				...mediaColumns,
+				...COLUMNS.filter(
+					(column) =>
+						column.performance && (column.key === "uptime" || hasValue(column)),
+				),
+			];
+		}
+		return COLUMNS.filter((column) => column.performance || hasValue(column));
+	}, [groups, mediaColumns, valueOf, model.free]);
 
 	// The best value per column, only where providers actually differ.
 	const bestByColumn = useMemo(() => {
@@ -460,7 +514,8 @@ export function ProviderComparisonTable({
 							{" · "}
 							{sortColumn ? (
 								<>
-									sorted by {sortColumn.label.toLowerCase()}{" "}
+									sorted by{" "}
+									{(sortColumn.name ?? sortColumn.label).toLowerCase()}{" "}
 									<button
 										type="button"
 										onClick={() => changeSort(null)}
@@ -495,7 +550,7 @@ export function ProviderComparisonTable({
 						<tr className="border-b bg-muted/40 text-xs text-muted-foreground">
 							<th
 								scope="col"
-								className="sticky left-0 z-10 bg-muted px-2 py-2.5 sm:px-4 text-left font-medium"
+								className="sticky left-0 z-10 bg-[color-mix(in_oklab,var(--muted)_40%,var(--background))] px-2 py-2.5 sm:px-4 text-left font-medium"
 							>
 								Provider
 							</th>
@@ -650,7 +705,7 @@ export function ProviderComparisonTable({
 													)}
 													title={
 														isBest
-															? `Best ${column.label.toLowerCase()} for this model`
+															? `Best ${(column.name ?? column.label).toLowerCase()} for this model`
 															: undefined
 													}
 												>
@@ -727,7 +782,8 @@ export function ProviderComparisonTable({
 														formatPrice={formatDetailPrice}
 														copyToClipboard={copyToClipboard}
 														copiedModel={copied}
-														isImageGen={isImageGen}
+														output={model.output}
+														imageInputRequired={model.imageInputRequired}
 														detailed
 														providerHref={`/providers/${encodeURIComponent(providerId)}`}
 													/>
@@ -763,10 +819,15 @@ export function ProviderComparisonTable({
 				</table>
 			</div>
 			<p className="mt-2 text-xs text-muted-foreground">
-				Open a row for regions, tiers and cache pricing. Performance requires
-				more than {formatNumber(MIN_REQUESTS_FOR_STATS)} valid provider requests
-				in 24 hours. Latency also requires more than{" "}
-				{formatNumber(MIN_TTFT_SAMPLES_FOR_STATS)} timed streams.
+				{mediaColumns.length > 0
+					? "Open a row for every rate and accepted input."
+					: "Open a row for regions, tiers and cache pricing."}{" "}
+				{mediaColumns.some(({ estimated }) => estimated) &&
+					"Prices are estimates where a provider bills tokens. "}
+				Performance requires more than {formatNumber(MIN_REQUESTS_FOR_STATS)}{" "}
+				valid provider requests in 24 hours.
+				{columns.some(({ key }) => key === "latency") &&
+					` Latency also requires more than ${formatNumber(MIN_TTFT_SAMPLES_FOR_STATS)} timed streams.`}
 			</p>
 		</TooltipProvider>
 	);
