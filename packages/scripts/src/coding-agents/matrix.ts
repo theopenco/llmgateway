@@ -142,13 +142,13 @@ const workRoot = mkdtempSync(join(tmpdir(), "llmgateway-coding-agents-work-"));
 
 let activeCli: ChildProcess | undefined;
 
-/** Kills the CLI with everything it started; it leads its own process group. */
-function killActiveCli(): void {
-	if (!activeCli?.pid) {
+/** Kills a CLI with everything it started; it leads its own process group. */
+function killCli(cli: ChildProcess | undefined): void {
+	if (!cli?.pid) {
 		return;
 	}
 	try {
-		process.kill(-activeCli.pid, "SIGKILL");
+		process.kill(-cli.pid, "SIGKILL");
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "ESRCH") {
 			throw err;
@@ -160,7 +160,7 @@ process.on("SIGINT", () => process.exit(130));
 process.on("SIGTERM", () => process.exit(143));
 process.on("exit", () => {
 	// A CLI that outlives the run would recreate its home.
-	killActiveCli();
+	killCli(activeCli);
 	if (!values["keep-work"]) {
 		rmSync(workRoot, {
 			recursive: true,
@@ -225,10 +225,16 @@ function run(
 		// A CLI that exits early closes its stdin; "close" reports the outcome.
 		child.stdin.on("error", () => undefined);
 		child.stdin.end(opts.stdin ?? NO_STDIN);
-		const hardLimit = setTimeout(killActiveCli, 15 * 60_000);
+		const hardLimit = setTimeout(() => killCli(child), 15 * 60_000);
 		let killTimer: NodeJS.Timeout | undefined;
+		// "close" can arrive after "error", when the next CLI already runs.
+		const release = () => {
+			if (activeCli === child) {
+				activeCli = undefined;
+			}
+		};
 		child.on("error", (err: Error) => {
-			activeCli = undefined;
+			release();
 			clearTimeout(hardLimit);
 			clearTimeout(killTimer);
 			fail(err);
@@ -241,7 +247,7 @@ function run(
 			}, opts.killAfterMs);
 		}
 		child.on("close", (code) => {
-			activeCli = undefined;
+			release();
 			clearTimeout(hardLimit);
 			if (killTimer) {
 				clearTimeout(killTimer);
