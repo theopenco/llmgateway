@@ -19,6 +19,7 @@ import {
 	signInProtection,
 	signUpHidesExistingAccounts,
 } from "@/auth/sign-in-protection.js";
+import { signInRecorder } from "@/auth/sign-in-recorder.js";
 import {
 	resolveSignupMethod,
 	isSelfServeSignupMethod,
@@ -29,7 +30,6 @@ import { getApiBaseUrl } from "@/lib/api-url.js";
 import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
-import { recordSignIn } from "@/lib/sign-in-record.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
@@ -1011,7 +1011,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					// instead of using the plugin's DNS-TXT verification flow.
 					domainVerification: { enabled: true },
 				}),
-				// Registered last so its hooks run after the app's own.
+				// Registered after the app's plugins so its hooks run after the app's
+				// own.
 				signInProtection({
 					redis: redisClient,
 					isHosted,
@@ -1021,6 +1022,8 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					consumeAccountCreationSlot: recordAccountCreationForIp,
 					accountCreationLimitError,
 				}),
+				// Last: it records only what every hook above accepted.
+				signInRecorder(),
 			],
 			emailAndPassword: {
 				enabled: true,
@@ -1716,15 +1719,6 @@ The LLM Gateway Team`.trim();
 							.where(eq(tables.session.id, newSession.session.id));
 						return ssoRequiredResponse();
 					}
-
-					// After every refusal above: only completed sign-ins are recorded.
-					recordSignIn({
-						userId,
-						ipAddress:
-							newSession.session.ipAddress ||
-							getClientIpFromHeaders(ctx.headers),
-						userAgent: newSession.session.userAgent,
-					});
 
 					// Runs before the early returns below so returning users are covered
 					// too. Enterprise SSO logins arrive on the plugin's `/sso/...` callback
