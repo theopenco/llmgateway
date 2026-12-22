@@ -217,6 +217,46 @@ describe("client cancellation logging", () => {
 		15000,
 	);
 
+	test("a /v1/responses stream canceled by the client is not stored", async () => {
+		const requestId = crypto.randomUUID();
+		const controller = new AbortController();
+		const res = await fetch(`${gatewayUrl}/v1/responses`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token",
+				"x-request-id": requestId,
+			},
+			body: JSON.stringify({
+				model: "llmgateway/custom",
+				stream: true,
+				input: `TRIGGER_STALLED_STREAM ${randomToken()}`,
+			}),
+			signal: controller.signal,
+		});
+		const reader = res.body!.getReader();
+		const decoder = new TextDecoder();
+		let text = "";
+		let responseId: string | undefined;
+		while (!responseId) {
+			const { done, value } = await reader.read();
+			if (done) {
+				break;
+			}
+			text += decoder.decode(value, { stream: true });
+			responseId = /"id":"(resp_[^"]+)"/.exec(text)?.[1];
+		}
+		expect(responseId).toBeDefined();
+		controller.abort();
+		await reader.read().catch(() => {});
+		await expectCanceledLog(requestId);
+
+		const stored = await fetch(`${gatewayUrl}/v1/responses/${responseId}`, {
+			headers: { Authorization: "Bearer real-token" },
+		});
+		expect(stored.status).toBe(404);
+	}, 15000);
+
 	test.each([
 		["TRIGGER_NO_STREAM_BODY", 502, "upstream_error"],
 		["TRIGGER_5XX_BODY_HANG", 500, "upstream_error"],
