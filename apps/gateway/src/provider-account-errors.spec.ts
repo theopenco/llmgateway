@@ -191,8 +191,9 @@ describe("provider account errors on non-chat endpoints", () => {
 	}
 
 	// Answers every upstream call made with one of `tokens` with the reply at
-	// the same index, and records which token each attempt used.
-	function mockUpstream(tokens: string[], replies: Reply[]) {
+	// the same index (null reaches the mock server, which succeeds), and records
+	// which token each attempt used.
+	function mockUpstream(tokens: string[], replies: (Reply | null)[]) {
 		const attempts: string[] = [];
 		const originalFetch = globalThis.fetch;
 		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -206,6 +207,9 @@ describe("provider account errors on non-chat endpoints", () => {
 			}
 			attempts.push(tokens[index]);
 			const reply = replies[index];
+			if (!reply) {
+				return await originalFetch(input, init);
+			}
 			return new Response(
 				JSON.stringify({
 					error: { message: reply.message, type: "provider_error" },
@@ -285,6 +289,27 @@ describe("provider account errors on non-chat endpoints", () => {
 			expect(log.errorDetails?.statusCode).toBe(401);
 		});
 
+		it("serves the request from the next platform key after a 429", async () => {
+			const tokens = await seedPlatformKeys(endpoint.provider);
+			const attempts = mockUpstream(tokens, [REPLIES.rateLimit, null]);
+
+			const res = await send(endpoint);
+
+			expect(attempts).toEqual(tokens);
+			expect(res.status, res.text).toBe(200);
+		});
+
+		it("passes a real 400 through without trying another key", async () => {
+			const tokens = await seedPlatformKeys(endpoint.provider);
+			const attempts = mockUpstream(tokens, [REPLIES.badRequest, null]);
+
+			const res = await send(endpoint);
+
+			expect(attempts).toEqual([tokens[0]]);
+			expect(res.status, res.text).toBe(400);
+			expect(res.text).toContain(BAD_REQUEST_TEXT);
+		});
+
 		it("retries a platform-key 409 on the next key and passes a real 400 through", async () => {
 			const tokens = await seedPlatformKeys(endpoint.provider);
 			const attempts = mockUpstream(tokens, [
@@ -301,22 +326,28 @@ describe("provider account errors on non-chat endpoints", () => {
 			expect(log.finishReason).toBe("client_error");
 		});
 
-		it("answers a 429 on the customer's own key with a 502 that keeps the provider's text", async () => {
-			const tokens = await seedByokKey(endpoint.provider);
-			mockUpstream(tokens, [REPLIES.rateLimit]);
+		it.each([
+			["rateLimit", "upstream_error"],
+			["invalidKey", "gateway_error"],
+		] as const)(
+			"answers %s on the customer's own key with a 502 that keeps the provider's text",
+			async (reply, finishReason) => {
+				const tokens = await seedByokKey(endpoint.provider);
+				mockUpstream(tokens, [REPLIES[reply]]);
 
-			const res = await send(endpoint);
+				const res = await send(endpoint);
 
-			expect(res.status, res.text).toBe(502);
-			const body = JSON.parse(res.text);
-			expect(body.error.code).toBe("provider_key_error");
-			expect(body.error.message).toContain(
-				`your own ${endpoint.provider} provider key`,
-			);
-			expect(body.error.message).toContain(QUOTA_TEXT);
+				expect(res.status, res.text).toBe(502);
+				const body = JSON.parse(res.text);
+				expect(body.error.code).toBe("provider_key_error");
+				expect(body.error.message).toContain(
+					`your own ${endpoint.provider} provider key`,
+				);
+				expect(body.error.message).toContain(REPLIES[reply].message);
 
-			const log = await finalLog(1);
-			expect(log.finishReason).toBe("upstream_error");
-		});
+				const log = await finalLog(1);
+				expect(log.finishReason).toBe(finishReason);
+			},
+		);
 	});
 });
