@@ -185,7 +185,9 @@ it("labels a generated SVG the AI SDK took for a PNG", () => {
 		});
 
 	expect(typeOf("<svg></svg>")).toBe("image/svg+xml");
-	expect(typeOf('<?xml version="1.0"?><svg></svg>')).toBe("image/svg+xml");
+	expect(typeOf('\uFEFF<?xml version="1.0"?>\n<!-- logo --><svg></svg>')).toBe(
+		"image/svg+xml",
+	);
 	expect(typeOf("\x89PNG")).toBe("image/png");
 });
 

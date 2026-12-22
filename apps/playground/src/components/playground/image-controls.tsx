@@ -511,9 +511,9 @@ export function ImageControls({
 						</Select>
 					)}
 					<Select
-						value={String(imageCount)}
+						value={svgOnly ? "1" : String(imageCount)}
 						onValueChange={(val) => setImageCount(Number(val) as 1 | 2 | 3 | 4)}
-						disabled={svgSelected}
+						disabled={svgSelected || svgOnly}
 					>
 						<SelectTrigger
 							size="sm"

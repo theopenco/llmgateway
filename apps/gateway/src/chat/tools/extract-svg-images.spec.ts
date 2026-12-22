@@ -30,7 +30,13 @@ describe("extractSvgImages", () => {
 		expect(documents(svg)).toEqual([svg]);
 	});
 
+	it("keeps backticks inside the drawing", () => {
+		const code = "<svg><text>```</text></svg>";
+		expect(documents(`\`\`\`svg\n${code}\n\`\`\``)).toEqual([code]);
+	});
+
 	it("returns nothing for a cut-off drawing, plain text or no text", () => {
+		expect(documents("```svg\n<svg><svg></svg>")).toEqual([]);
 		expect(documents('```svg\n<svg viewBox="0 0 24 24"><path')).toEqual([]);
 		expect(documents("Hello")).toEqual([]);
 		expect(documents(null)).toEqual([]);

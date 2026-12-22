@@ -15,21 +15,22 @@ interface InputItem {
 	content?: unknown;
 }
 
-/** Canvas in user units for an image size or, without one, an aspect ratio. */
+/**
+ * Canvas in user units for an image size or aspect ratio. A ratio that differs
+ * from the size wins, as on the images endpoints, and keeps its longer side.
+ */
 export function svgCanvas(
 	size: string | undefined,
 	aspectRatio: string | undefined,
 ): { width: number; height: number } | undefined {
-	const pixels = size?.match(PIXEL_SIZE);
-	if (pixels) {
-		return { width: Number(pixels[1]), height: Number(pixels[2]) };
+	const pixels = size?.match(PIXEL_SIZE)?.slice(1).map(Number);
+	const ratio = aspectRatio?.match(ASPECT_RATIO)?.slice(1).map(Number);
+	const [w, h] = ratio ?? [0, 0];
+	if (w <= 0 || h <= 0 || (pixels && w * pixels[1] === h * pixels[0])) {
+		return pixels && { width: pixels[0], height: pixels[1] };
 	}
-	const ratio = aspectRatio?.match(ASPECT_RATIO);
-	const [w, h] = ratio ? [Number(ratio[1]), Number(ratio[2])] : [0, 0];
-	if (w <= 0 || h <= 0) {
-		return undefined;
-	}
-	const scale = CANVAS_LONG_SIDE / Math.max(w, h);
+	const longSide = pixels ? Math.max(...pixels) : CANVAS_LONG_SIDE;
+	const scale = longSide / Math.max(w, h);
 	return { width: Math.round(w * scale), height: Math.round(h * scale) };
 }
 

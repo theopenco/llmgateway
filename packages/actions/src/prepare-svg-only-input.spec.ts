@@ -5,7 +5,9 @@ import { prepareSvgOnlyInput, svgCanvas } from "./prepare-svg-only-input.js";
 describe("svgCanvas", () => {
 	it.each([
 		["1536x1024", undefined, { width: 1536, height: 1024 }],
-		["1536x1024", "1:1", { width: 1536, height: 1024 }],
+		["1536x1024", "3:2", { width: 1536, height: 1024 }],
+		["1536x1024", "1:1", { width: 1536, height: 1536 }],
+		["1536x1024", "auto", { width: 1536, height: 1024 }],
 		[undefined, "9:16", { width: 576, height: 1024 }],
 		["1K", "3:2", { width: 1024, height: 683 }],
 		["auto", "auto", undefined],

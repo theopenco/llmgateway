@@ -58,13 +58,16 @@ export function isSvgMediaType(mediaType: string | undefined): boolean {
 	return mediaType === "image/svg+xml";
 }
 
+// What may precede the root element, as in the gateway's format check.
+const SVG_PROLOG = /^(?:\s+|<\?xml[^>]*\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*/i;
+
 /** The AI SDK sniffs raster signatures only and labels an SVG a PNG. */
 export function generatedImageMediaType(image: {
 	base64: string;
 	mediaType?: string;
 }): string {
-	// Base64 of "<svg" and "<?xml".
-	return /^(PHN2Z|PD94bW)/.test(image.base64)
+	const head = atob(image.base64.slice(0, 2048)).replace(/^\xEF\xBB\xBF/, "");
+	return /^<svg[\s/>]/i.test(head.replace(SVG_PROLOG, ""))
 		? "image/svg+xml"
 		: image.mediaType || "image/png";
 }

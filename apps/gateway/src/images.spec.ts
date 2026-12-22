@@ -1863,6 +1863,16 @@ describe("SVG-only models", () => {
 		]);
 	});
 
+	test("returns the code only on the Responses API", async () => {
+		const { res, json } = await post("/v1/responses", { input: "A cat icon" });
+
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(JSON.stringify(json.output)).toContain("circle r=");
+		expect(
+			json.output.map((item: { type: string }) => item.type),
+		).not.toContain("image_generation_call");
+	});
+
 	test.each([
 		[{ output_format: "png" }, "returns only SVG"],
 		[{ n: 2 }, "SVG output supports only n=1."],
