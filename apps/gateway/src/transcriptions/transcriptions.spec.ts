@@ -412,6 +412,95 @@ describe("transcriptions", () => {
 		},
 	);
 
+	test("/v1/audio/transcriptions maps Voxtral on mistral and bills metered seconds", async () => {
+		await seedKeys("real-token-voxtral", "token-id-voxtral");
+		await seedProviderKey("mistral", "token-id-voxtral");
+		const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			Response.json({
+				model: "voxtral-small-transcribe-3-1",
+				text: "Hello world.",
+				language: null,
+				segments: [
+					{
+						type: "transcription_segment",
+						text: "Hello world.",
+						start: 0.1,
+						end: 2.5,
+						speaker_id: "speaker_1",
+					},
+				],
+				usage: {
+					prompt_audio_seconds: 2,
+					prompt_tokens: 9,
+					completion_tokens: 20,
+					total_tokens: 404,
+					prompt_tokens_details: { audio_tokens: 375 },
+				},
+			}),
+		);
+		try {
+			const form = buildForm("mistral/voxtral-small-transcribe-3-1");
+			form.append("diarize", "true");
+			form.append("keyterm", "LLM Gateway");
+			const res = await app.request("/v1/audio/transcriptions", {
+				method: "POST",
+				headers: { Authorization: "Bearer real-token-voxtral" },
+				body: form,
+			});
+
+			expect(res.status).toBe(200);
+			const json = await res.json();
+			expect(json).toMatchObject({
+				text: "Hello world.",
+				duration: 2,
+				words: [],
+				segments: [{ text: "Hello world.", start: 0.1, end: 2.5, speaker: 1 }],
+				usage: { type: "duration", seconds: 2 },
+			});
+
+			const [url, init] = spy.mock.calls[0] ?? [];
+			expect(String(url)).toBe(
+				`${harness.mockServerUrl}/v1/audio/transcriptions`,
+			);
+			const sent = init?.body as FormData;
+			expect(sent.get("model")).toBe("voxtral-small-transcribe-3-1");
+			expect(sent.get("language")).toBe("en");
+			expect(sent.get("diarize")).toBe("true");
+			expect(sent.getAll("timestamp_granularities")).toEqual(["segment"]);
+			expect(sent.getAll("context_bias")).toEqual(["LLM Gateway"]);
+			expect(sent.get("file")).toBeInstanceOf(File);
+
+			const logs = await waitForLogs(1);
+			const log = logs.find(
+				(l) => l.usedModel === "mistral/voxtral-small-transcribe-3-1",
+			);
+			expect(log?.hasError).toBe(false);
+			// $0.24 per hour of audio, on the 2 metered seconds.
+			expect(Number(log?.cost)).toBeCloseTo((2 / 3600) * 0.24, 10);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	test("/v1/audio/transcriptions rejects filler_words for Voxtral", async () => {
+		await seedKeys("real-token-voxtral-fw", "token-id-voxtral-fw");
+		await seedProviderKey("mistral", "token-id-voxtral-fw");
+
+		const form = buildForm("mistral/voxtral-mini-transcribe-3-1");
+		form.append("filler_words", "true");
+		const res = await app.request("/v1/audio/transcriptions", {
+			method: "POST",
+			headers: { Authorization: "Bearer real-token-voxtral-fw" },
+			body: form,
+		});
+
+		expect(res.status).toBe(400);
+		expect((await res.json()).error).toMatchObject({
+			param: "filler_words",
+			code: "unsupported_parameter",
+		});
+	});
+
 	test("buildTranscriptionForm forwards a Groq Whisper url", () => {
 		const form = buildTranscriptionForm("groq", "whisper-large-v3-turbo", {
 			diarize: false,

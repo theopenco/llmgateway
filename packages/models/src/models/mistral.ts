@@ -511,4 +511,54 @@ export const mistralModels = [
 			},
 		],
 	},
+	{
+		id: "voxtral-mini-transcribe-3-1",
+		name: "Voxtral Mini Transcribe 3.1",
+		description:
+			"Mistral's fast, cost-effective speech-to-text model for offline transcription and speaker diarization across 54 languages, with context biasing, via the /v1/audio/transcriptions endpoint.",
+		family: "mistral",
+		output: ["transcription"],
+		releasedAt: new Date("2026-12-21"),
+		providers: [
+			{
+				providerId: "mistral",
+				externalId: "voxtral-mini-transcribe-3-1",
+				inputPrice: "0",
+				outputPrice: "0",
+				// Billed on the whole seconds Mistral meters
+				// (`usage.prompt_audio_seconds`).
+				inputAudioHourPrice: "0.21",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
+			},
+		],
+	},
+	{
+		id: "voxtral-small-transcribe-3-1",
+		name: "Voxtral Small Transcribe 3.1",
+		description:
+			"Mistral's flagship speech-to-text model for offline transcription and speaker diarization across 54 languages, with context biasing, via the /v1/audio/transcriptions endpoint.",
+		family: "mistral",
+		output: ["transcription"],
+		releasedAt: new Date("2026-12-21"),
+		providers: [
+			{
+				providerId: "mistral",
+				externalId: "voxtral-small-transcribe-3-1",
+				inputPrice: "0",
+				outputPrice: "0",
+				// Billed on the whole seconds Mistral meters
+				// (`usage.prompt_audio_seconds`).
+				inputAudioHourPrice: "0.24",
+				requestPrice: "0",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				transcriptions: true,
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];
