@@ -9,7 +9,7 @@ description: "How LLM Gateway collects, uses, shares, and protects your data: co
 # Privacy Policy
 
 **Effective Date:** October 21, 2025  
-**Last Updated:** December 16, 2026
+**Last Updated:** December 22, 2026
 
 LLM Gateway (“we”, “our”, or “us”) provides a unified AI gateway platform that enables users to connect, manage, and analyze AI models across multiple providers. This Privacy Policy explains how we collect, use, share, and protect personal information when you use our website, APIs, SDKs, dashboards, and related services (collectively, the “Service”).
 
@@ -135,7 +135,7 @@ We keep personal data only as long as necessary for the purposes it was collecte
 - **AI request content and metadata:** request and response content is stored only for Enterprise organizations that enable Retain All Data (and, until November 8, 2026, for other organizations that enabled it before October 9, 2026), and is cleared **30 days** after the request; request metadata, including content filter verdicts, and aggregated usage and cost metadata are retained for analytics and billing accuracy. Independently of the retention setting, Responses API input and output items are stored for up to 30 days to support response retrieval and `previous_response_id` chaining (send `store: false` to opt out), Batch API files are kept for 30 days or until you delete them, and cached responses are kept for the cache duration you configure.
 - **Flagged content** (see [Section 2c](#c-ai-request-data-customer-data)): kept encrypted and generally deleted automatically **90 days** after it was flagged. When we report it to NCMEC, we keep it for **one year after the report**, as 18 U.S.C. § 2258A requires. We may keep a copy longer where the law requires it, or where reasonably necessary to investigate abuse, to protect the Service, our AI providers, or others from harm, or to establish, exercise, or defend legal claims. This applies even if you delete your account.
 - **Image hashes** (see [Section 2c](#c-ai-request-data-customer-data)): deleted automatically **30 days** after the request, unless the law requires us to keep them longer.
-- **Sign-in records** (the IP addresses and browser details used to sign in to your account): kept for up to **24 months** after they were last used, and for longer while your account is deactivated, to protect your account and the Service against fraud and abuse. We delete them when you delete your account.
+- **Sign-in records** (the IP addresses and browser details used to sign in to your account): kept for up to **24 months** after they were last used or, if your account is deactivated, after the deactivation, whichever is later, to protect your account and the Service against fraud and abuse. We delete them when you delete your account.
 - **Billing and accounting records** (purchases of credits, payments, invoices, and the transaction history of credits bought and spent): retained for **10 years** to comply with applicable tax and accounting law, even after account deletion, after which they are deleted or anonymized.
 
 Where we retain billing records after account deletion, we restrict processing of that data to what the law requires and anonymize personal identifiers not needed for the accounting record.
