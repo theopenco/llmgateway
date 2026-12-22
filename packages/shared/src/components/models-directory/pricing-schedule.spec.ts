@@ -144,13 +144,13 @@ describe("unitPriceRange", () => {
 		expect(
 			unitPriceRange(
 				mapping({
-					imageOutputPrice: "30e-6",
-					imageOutputTokensByResolution: { "1K": 1000, "4K": 2000 },
+					imageOutputPrice: "60e-6",
+					imageOutputTokensByResolution: { "0.5K": 747, "4K": 2520 },
 				}),
 				"perImagePrice",
 				["text", "image"],
 			),
-		).toEqual({ min: 0.03, max: 0.06 });
+		).toEqual({ min: 0.0448, max: 0.1512 });
 	});
 	test("a request price is not an image price on other models", () => {
 		expect(

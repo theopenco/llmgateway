@@ -1,5 +1,9 @@
 import { discountFraction } from "@/lib/discount";
-import { getMediaPriceRange, getMediaPricing } from "@/media-pricing";
+import {
+	getMediaPriceDigits,
+	getMediaPriceRange,
+	getMediaPricing,
+} from "@/media-pricing";
 
 import type { ApiModelProviderMapping } from "./api-types";
 
@@ -161,9 +165,12 @@ export function unitPriceRange(
 		const pricing = getMediaPricing(mapping, output);
 		const kind = unit === "perImagePrice" ? "image" : "video";
 		const range = pricing?.kind === kind ? getMediaPriceRange(pricing) : null;
-		return (
-			range && { min: roundPerUnit(range.min), max: roundPerUnit(range.max) }
-		);
+		if (!pricing || !range) {
+			return null;
+		}
+		const digits = getMediaPriceDigits(pricing);
+		const shown = (price: number) => Number(price.toFixed(digits));
+		return { min: shown(range.min), max: shown(range.max) };
 	}
 	const price =
 		unit === "inputCharacterPrice"
