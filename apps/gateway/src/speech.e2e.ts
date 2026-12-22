@@ -149,7 +149,7 @@ const speechCapabilityCases =
 					speechModels
 						.filter(({ provider }) => provider.providerId === "mistral")
 						.flatMap((entry) => [
-							// Every preset voice was probed live; these cover each kind.
+							// One voice per kind.
 							...["gb_jane_neutral", "voice_3150", "fr_marie_happy"].map(
 								(voice) => ({
 									...entry,
