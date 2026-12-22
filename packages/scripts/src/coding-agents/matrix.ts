@@ -2,7 +2,7 @@
 // CLIs against an LLM Gateway and prints a pass/fail table. Needs the CLIs,
 // a gateway API key and real provider spend, so it never runs in CI.
 // Usage: see README.md next to this file.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -99,6 +99,7 @@ const pool = new pg.Pool({
 		process.env.DATABASE_URL ?? "postgres://postgres:pw@localhost:5432/db",
 	max: 2,
 });
+const runStartedAt = new Date();
 const runId = `m${Date.now().toString(36)}`;
 const outDir = resolve(
 	values.out ?? join(tmpdir(), "llmgateway-coding-agents", runId),
@@ -135,7 +136,7 @@ function run(
 	maxGapMs: number;
 	killed: boolean;
 }> {
-	return new Promise((done) => {
+	return new Promise((done, fail) => {
 		const start = Date.now();
 		let last = start;
 		let maxGapMs = 0;
@@ -160,9 +161,16 @@ function run(
 		child.stderr.on("data", (d: Buffer) => {
 			stderr += d.toString();
 		});
+		// A CLI that exits early closes its stdin; "close" reports the outcome.
+		child.stdin.on("error", () => undefined);
 		child.stdin.end(opts.stdin ?? NO_STDIN);
 		const hardLimit = setTimeout(() => child.kill("SIGKILL"), 15 * 60_000);
 		let killTimer: NodeJS.Timeout | undefined;
+		child.on("error", (err: Error) => {
+			clearTimeout(hardLimit);
+			clearTimeout(killTimer);
+			fail(err);
+		});
 		if (opts.killAfterMs) {
 			killTimer = setTimeout(() => {
 				killed = true;
@@ -404,12 +412,13 @@ function opencodeAdapter(provider: "llmgw" | "llmgw-resp"): Adapter {
 			if (t.image) {
 				args.push("-f", t.image);
 			}
-			// OpenCode reads at most 2000 lines of an attached file, so long
-			// context goes into the message itself.
-			args.push("--", t.stdin ? `${t.stdin}\n\n${t.prompt}` : t.prompt);
+			args.push("--", t.prompt);
 			const r = await run(bin("opencode"), args, {
 				cwd,
 				env: env(home),
+				// OpenCode adds piped stdin to the message. An attached file would be cut
+				// to 2000 lines, and one argument this long fails with E2BIG on Linux.
+				stdin: t.stdin,
 				killAfterMs: t.killAfterMs,
 				logFile,
 			});
@@ -601,6 +610,15 @@ function makeRepo(dir: string): void {
 	);
 	writeFileSync(join(dir, "AGENTS.md"), "Keep answers short.\n");
 	execFileSync("git", ["init", "-q"], { cwd: dir });
+}
+
+/** Runs the fixture's tests on whatever the agent left behind. */
+function testsPass(dir: string): boolean {
+	const r = spawnSync("python3", ["test_calc.py"], {
+		cwd: dir,
+		encoding: "utf8",
+	});
+	return r.status === 0 && /ALL TESTS PASSED/.test(r.stdout);
 }
 
 function crc32(buf: Buffer): number {
@@ -796,9 +814,7 @@ const scenarios: Record<
 				},
 				{
 					name: "tests pass at the end",
-					ok: [...t1.tools, ...t2.tools].some((t) =>
-						/ALL TESTS PASSED/.test(t.output),
-					),
+					ok: testsPass(repo),
 				},
 				{
 					name: "parallel tool calls (informational)",
@@ -973,7 +989,10 @@ const scenarios: Record<
 				checks.push(
 					{
 						name: `${mode}: CLI stops with an error`,
-						ok: r.exitCode !== null && !has(r.text, /PONG/),
+						ok:
+							r.exitCode !== null &&
+							(r.exitCode !== 0 || r.error !== "") &&
+							!has(r.text, /PONG/),
 						detail: seen.replace(/\s+/g, " ").slice(0, 240),
 					},
 					{
@@ -1075,8 +1094,10 @@ async function accounting(tag: string): Promise<AccountingRow | null> {
 			string_agg(distinct used_provider, ',') as providers,
 			count(*) filter (where canceled) as canceled,
 			count(*) filter (where abs(coalesce(cost, 0) - (coalesce(input_cost, 0) + coalesce(cached_input_cost, 0) + coalesce(cache_write_input_cost, 0) + coalesce(output_cost, 0) + coalesce(request_cost, 0) + coalesce(web_search_cost, 0) + coalesce(image_input_cost, 0))) > 1e-7 + 1e-5 * abs(coalesce(cost, 0))) as cost_mismatch
-		from log where custom_headers->>'scenario' = $1`,
-		[tag],
+		from log
+		where created_at >= $2 and created_at <= $3
+			and custom_headers->>'scenario' = $1`,
+		[tag, runStartedAt, new Date()],
 	);
 	const row = rows[0];
 	return {

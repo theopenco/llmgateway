@@ -134,10 +134,14 @@ const server = createServer((req, res) => {
 				headers.set(k, v);
 			}
 		}
+		// A caller that leaves must stop Azure too, or it keeps generating.
+		const abort = new AbortController();
+		res.on("close", () => abort.abort());
 		void fetch(`${upstream}${url.pathname}${url.search}`, {
 			method: req.method,
 			headers,
 			body: chunks.length ? Buffer.concat(chunks) : undefined,
+			signal: abort.signal,
 		})
 			.then(async (up) => {
 				const out: Record<string, string> = {};
