@@ -237,7 +237,7 @@ describe("API key compliance endpoint enforcement", () => {
 
 	test("transcriptions enforce key policy before sending audio", async () => {
 		const body = new FormData();
-		body.set("model", "grok-stt-1-0");
+		body.set("model", "grok-stt-2-0");
 		body.set(
 			"file",
 			new File(["MOCK_AUDIO_BYTES"], "audio.mp3", { type: "audio/mpeg" }),

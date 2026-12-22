@@ -114,7 +114,7 @@ const transcriptionFormSchema = z
 	.object({
 		model: z.string().openapi({
 			description: "ID of the transcription (speech-to-text) model to use.",
-			example: "grok-stt-1-0",
+			example: "grok-stt-2-0",
 		}),
 		file: z.any().optional().openapi({
 			type: "string",
@@ -198,10 +198,14 @@ function findTranscriptionMapping(modelId: string): {
 		requestedProvider = modelId.slice(0, slashIdx);
 		modelKey = modelId.slice(slashIdx + 1);
 	}
+	const now = new Date();
 	for (const model of modelDefinitions) {
 		for (const mapping of model.providers) {
 			const candidate = mapping as ProviderModelMapping;
 			if (!candidate.transcriptions) {
+				continue;
+			}
+			if (candidate.deactivatedAt && candidate.deactivatedAt <= now) {
 				continue;
 			}
 			if (requestedProvider && candidate.providerId !== requestedProvider) {
