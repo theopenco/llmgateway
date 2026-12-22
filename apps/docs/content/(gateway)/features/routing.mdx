@@ -75,8 +75,13 @@ A request that names a provider skips that check. When the named provider is
 known to reject levels its mapping does not declare, the gateway sends the next
 higher declared level, or the highest one when none is higher. For example,
 `medium` becomes `high` on a deployment that accepts `low`, `high` and `max`,
-and `none` becomes the lowest level on an OpenAI model that always reasons.
-Every other provider receives the level unchanged and can answer with an error.
+and `none` becomes `low` on an OpenAI, Mistral or Z.ai model that always reasons.
+A level below everything the model accepts is raised to `minimal` or `low` at
+most. On a model whose lowest level is `medium` or higher, the request fails with
+a `400` that names the supported levels, so switching reasoning off never bills
+for `medium` or `high`. Every other provider receives the level unchanged and can
+answer with an error. The response
+[reports the level that was applied](/features/reasoning#applied-effort).
 
 `none` can use a non-reasoning mapping; a reasoning mapping with declared efforts
 must explicitly accept `none`. Mappings without declared efforts retain the

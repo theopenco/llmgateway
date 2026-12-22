@@ -4120,13 +4120,13 @@ describe("prepareRequestBody - Z.ai thinking", () => {
 		expect(requestBody.reasoning_effort).toBeUndefined();
 	});
 
-	test("glm-5.3 collapses none onto the provider default instead of disabling", async () => {
+	test("glm-5.3 sends low for none, since Z.ai defaults to max", async () => {
 		const requestBody = await prepare({
 			model: "glm-5.3",
 			reasoningEffort: "none",
 		});
 		expect(requestBody.thinking).toEqual({ type: "enabled" });
-		expect(requestBody.reasoning_effort).toBeUndefined();
+		expect(requestBody.reasoning_effort).toBe("low");
 	});
 });
 
@@ -4238,8 +4238,12 @@ describe("prepareRequestBody - undeclared reasoning efforts", () => {
 		["openai", "gpt-6.3-astra", "none", "low"],
 		["openai", "gpt-6.3-astra", "minimal", "low"],
 		["openai", "gpt-6-luna", "minimal", "low"],
-		["openai", "gpt-5.2-pro", "none", "medium"],
 		["azure", "gpt-5-nano", "none", "minimal"],
+		// Always-on models whose provider default is their highest effort.
+		["zai", "glm-5.3-flash", "none", "low"],
+		["zai", "glm-5.4", "minimal", "low"],
+		["mistral", "mistral-large-latest", "none", "low"],
+		["mistral", "mistral-5-nano", "none", "low"],
 	] as const)(
 		"%s/%s sends %s as %s",
 		async (provider, model, requested, sent) => {
@@ -4247,6 +4251,25 @@ describe("prepareRequestBody - undeclared reasoning efforts", () => {
 			expect(body.effort).toBe(sent);
 		},
 	);
+
+	test.each([
+		["openai", "gpt-5.2-pro", "none", "medium, high, xhigh"],
+		["openai", "gpt-5.2-pro", "minimal", "medium, high, xhigh"],
+		["openai", "gpt-5.2-pro", "low", "medium, high, xhigh"],
+		["azure", "gpt-5-pro", "none", "high"],
+	] as const)(
+		"%s/%s refuses %s instead of raising it above low",
+		async (provider, model, requested, supported) => {
+			await expect(prepare(provider, model, requested)).rejects.toThrow(
+				`does not support reasoning_effort "${requested}". Supported values are: ${supported}.`,
+			);
+		},
+	);
+
+	test("zai glm-5.2 takes low, which Z.ai maps itself", async () => {
+		const body = await prepare("zai", "glm-5.2", "low");
+		expect(body.thinking).toEqual({ type: "enabled" });
+	});
 
 	test.each([
 		// Declared tiers are never moved.

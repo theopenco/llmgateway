@@ -220,6 +220,7 @@ import {
 	assumeServedServiceTier,
 	calculateCosts as _calculateCosts,
 	computeRoutingBaseline,
+	getAppliedReasoningEffort,
 	getDynamicRouteBaselineCandidates,
 	isRoutedRequestedModel,
 	prefetchRoutingBaselineDiscounts,
@@ -586,6 +587,7 @@ import {
 } from "./tools/tokenizer.js";
 import {
 	applyExtendedUsageFields,
+	type ResponseMetadataExtras,
 	stripRequestScopedMetadataFromOpenAiResponse,
 	toResponseMetadataExtras,
 	transformResponseToOpenai,
@@ -2549,8 +2551,9 @@ chat.openapi(completions, async (c) => {
 	// "none" is preserved and forwarded to OpenAI (its newer reasoning models
 	// accept it); for other providers it is normalized to "off" downstream in
 	// prepareRequestBody.
-	let reasoning_effort =
+	const requestedReasoningEffort =
 		reasoning_object_effort ?? validationResult.data.reasoning_effort;
+	let reasoning_effort = requestedReasoningEffort;
 
 	// Reject n > 1 with streaming + function tools: the streaming tool-call
 	// aggregator keys deltas only by tc.index (the tool position within a
@@ -3179,6 +3182,19 @@ chat.openapi(completions, async (c) => {
 		underlying_used_model: usedInternalModel,
 	});
 
+	// Set once a request body exists, and again when a retry builds a new one.
+	let reportedReasoningEffort: ResponseMetadataExtras["reasoningEffort"];
+	const recordAppliedReasoningEffort = (
+		body: ProviderRequestBody | FormData,
+	) => {
+		if (requestedReasoningEffort !== undefined) {
+			reportedReasoningEffort = {
+				requested: requestedReasoningEffort,
+				applied: getAppliedReasoningEffort(body, requestedReasoningEffort),
+			};
+		}
+	};
+
 	const buildFinalResponseMetadata = (discount?: number | null) =>
 		toResponseMetadataExtras({
 			logId: finalLogId,
@@ -3190,6 +3206,7 @@ chat.openapi(completions, async (c) => {
 			// resolved from the upstream response.
 			requestedServiceTier,
 			usedServiceTier: servedServiceTier,
+			reasoningEffort: reportedReasoningEffort,
 		});
 
 	let configIndex = 0; // Index for round-robin environment variables
@@ -10299,6 +10316,8 @@ chat.openapi(completions, async (c) => {
 		throw e;
 	}
 
+	recordAppliedReasoningEffort(requestBody);
+
 	if (forceImageStreamUpstream) {
 		requestBody = injectImageStreamParams(requestBody);
 	}
@@ -10560,6 +10579,7 @@ chat.openapi(completions, async (c) => {
 		envVarName = ctx.envVarName;
 		url = ctx.url;
 		requestBody = ctx.requestBody;
+		recordAppliedReasoningEffort(requestBody);
 		useResponsesApi = ctx.useResponsesApi;
 		requestCanBeCanceled = ctx.requestCanBeCanceled;
 		isImageGeneration = ctx.isImageGeneration;

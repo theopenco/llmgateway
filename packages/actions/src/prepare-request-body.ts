@@ -1242,6 +1242,7 @@ function refusesUndeclaredEffort(
 	provider: ProviderId,
 	family: string | undefined,
 	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
 ): boolean {
 	switch (provider) {
 		case "openai":
@@ -1249,8 +1250,8 @@ function refusesUndeclaredEffort(
 		case "mistral":
 			return true;
 		case "zai":
-			// none/minimal become a thinking toggle, never an effort.
-			return effort !== "none" && effort !== "minimal";
+			// Models that can turn thinking off get a toggle, never an effort.
+			return !declared.includes("none");
 		case "inference.net":
 			// Its DeepSeek chat template takes low, high, xhigh and max.
 			return (
@@ -1275,6 +1276,29 @@ function nearestDeclaredEffort(
 		supported.find((e) => REASONING_EFFORTS.indexOf(e) >= index) ??
 		supported[supported.length - 1] ??
 		effort
+	);
+}
+
+/**
+ * A caller who asks for less reasoning than the model can do is raised to its
+ * lowest effort only up to this one. Above it the request is refused, so nobody
+ * pays for `medium` or `high` reasoning after switching it off.
+ */
+const HIGHEST_RAISED_TO: ReasoningEffort = "low";
+
+/** Whether `effort` is below a lowest declared effort it may not be raised to. */
+function isRefusedRaise(
+	effort: ReasoningEffort,
+	declared: readonly ReasoningEffort[],
+): boolean {
+	const rank = (e: ReasoningEffort) => REASONING_EFFORTS.indexOf(e);
+	const lowest = REASONING_EFFORTS.find(
+		(e) => e !== "none" && declared.includes(e),
+	);
+	return (
+		lowest !== undefined &&
+		rank(effort) < rank(lowest) &&
+		rank(lowest) > rank(HIGHEST_RAISED_TO)
 	);
 }
 
@@ -2416,6 +2440,34 @@ export async function prepareRequestBody(
 		usedProvider === "azure-anthropic" ||
 		usesBedrockClaudeConverse ||
 		(providerMappingForOptions?.reasoningEfforts?.includes("none") ?? false);
+	// Automatic routing skips mappings that do not declare the requested effort,
+	// but a request that names the provider still arrives here. Where the
+	// upstream is known to answer 400 to an undeclared tier, send the nearest
+	// declared one instead; everywhere else tiers are forwarded as-is. Providers
+	// that take a thinking budget instead of an effort enum (Anthropic, Google)
+	// translate each tier to a budget below. Runs before `none` is dropped: a
+	// model that always reasons would then use its default, often its highest.
+	const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
+	if (
+		reasoning_effort !== undefined &&
+		declaredEfforts?.length &&
+		!declaredEfforts.includes(reasoning_effort) &&
+		// The provider serving the request, not the transport it is shaped for:
+		// Meta Muse on Vertex arrives here as "openai".
+		refusesUndeclaredEffort(
+			optionsProvider,
+			modelDef?.family,
+			reasoning_effort,
+			declaredEfforts,
+		)
+	) {
+		if (isRefusedRaise(reasoning_effort, declaredEfforts)) {
+			throw new RequestError(
+				`Model ${usedInternalModel} on ${optionsProvider} does not support reasoning_effort "${reasoning_effort}". Supported values are: ${declaredEfforts.join(", ")}.`,
+			);
+		}
+		reasoning_effort = nearestDeclaredEffort(reasoning_effort, declaredEfforts);
+	}
 	if (reasoning_effort === "none" && !handlesNoneNatively) {
 		reasoning_effort = undefined;
 	}
@@ -2429,24 +2481,6 @@ export async function prepareRequestBody(
 		providerMappingForOptions?.verbosity !== true
 	) {
 		verbosity = undefined;
-	}
-
-	// Automatic routing skips mappings that do not declare the requested effort,
-	// but a request that names the provider still arrives here. Where the
-	// upstream is known to answer 400 to an undeclared tier, send the nearest
-	// declared one instead; everywhere else tiers are forwarded as-is. Providers
-	// that take a thinking budget instead of an effort enum (Anthropic, Google)
-	// translate each tier to a budget below.
-	const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
-	if (
-		reasoning_effort !== undefined &&
-		declaredEfforts?.length &&
-		!declaredEfforts.includes(reasoning_effort) &&
-		// The provider serving the request, not the transport it is shaped for:
-		// Meta Muse on Vertex arrives here as "openai".
-		refusesUndeclaredEffort(optionsProvider, modelDef?.family, reasoning_effort)
-	) {
-		reasoning_effort = nearestDeclaredEffort(reasoning_effort, declaredEfforts);
 	}
 
 	// Handle OpenAI / Azure image generation models (e.g. gpt-image-2)
@@ -4056,18 +4090,14 @@ export async function prepareRequestBody(
 				// selected via the native `reasoning_effort` field (low/high/max,
 				// default max). A zai mapping whose declared reasoningEfforts
 				// exclude "none" is such an always-on model: keep thinking
-				// enabled, forward the (declared) effort tier, and collapse disable
-				// requests (none/minimal) onto the provider default.
+				// enabled and forward the effort tier, which was raised to a
+				// declared one above (none/minimal become low).
 				const declaredEfforts = providerMappingForOptions?.reasoningEfforts;
 				const alwaysThinks =
 					declaredEfforts !== undefined && !declaredEfforts.includes("none");
 				if (alwaysThinks) {
 					requestBody.thinking = { type: "enabled" };
-					if (
-						reasoning_effort !== undefined &&
-						reasoning_effort !== "none" &&
-						reasoning_effort !== "minimal"
-					) {
+					if (reasoning_effort !== undefined) {
 						requestBody.reasoning_effort = reasoning_effort;
 					}
 				} else if (reasoning_effort === "none") {
