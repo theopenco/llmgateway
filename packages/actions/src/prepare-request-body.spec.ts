@@ -9594,6 +9594,58 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			expect(requestBody.max_tokens).toBeUndefined();
 		});
 
+		test("sends no forced search for GLM on the Agent API", async () => {
+			const requestBody = (await prepareRequestBody(
+				"perplexity",
+				"glm-5.3-flash",
+				null,
+				"perplexity/glm-5.3-flash",
+				[{ role: "user", content: "Hello!" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"max",
+				true,
+				false,
+			)) as any;
+
+			expect(requestBody.model).toBe("perplexity/glm-5.3-flash");
+			expect(requestBody.tools).toBeUndefined();
+			expect(requestBody.tool_choice).toBeUndefined();
+			expect(requestBody.reasoning).toEqual({ effort: "max" });
+		});
+
+		test("omits reasoning for GLM on the Agent API without an effort", async () => {
+			const requestBody = (await prepareRequestBody(
+				"perplexity",
+				"glm-5.3-flash",
+				null,
+				"perplexity/glm-5.3-flash",
+				[{ role: "user", content: "Hello!" }],
+				false,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				true,
+				false,
+			)) as any;
+
+			expect(requestBody.tools).toBeUndefined();
+			expect(requestBody.reasoning).toBeUndefined();
+		});
+
 		test("maps web search options onto the Agent web_search tool", async () => {
 			const requestBody = (await prepareRequestBody(
 				"perplexity",
