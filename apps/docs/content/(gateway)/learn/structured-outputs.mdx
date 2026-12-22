@@ -100,7 +100,7 @@ curl -s https://api.llmgateway.io/v1/chat/completions \
   }'
 ```
 
-- `200` → the upstream provider enforces the schema; the model should declare `structured_outputs: true`.
+- `200` → the upstream provider enforces the schema, except for [keywords it refuses](#schema-keywords-a-provider-refuses); the model should declare `structured_outputs: true`.
 - `400 does not support JSON schema output mode` → soft-only; the model should expose `json_output` without `structured_outputs`.
 
 The probe above can be run for any model listed in `GET /v1/models`; a
