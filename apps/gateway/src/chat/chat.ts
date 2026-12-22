@@ -5119,7 +5119,7 @@ chat.openapi(completions, async (c) => {
 		let anyPostComplianceCandidate = false;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
 		let excludedByPrice = false;
-		// Candidates whose every mapping is past its deactivation date.
+		// Route or list models whose every mapping is past its deactivation date.
 		const retiredModelIds = new Set<string>();
 
 		for (const staticModelDef of models) {
@@ -5136,6 +5136,26 @@ chat.openapi(completions, async (c) => {
 				modelDef.id === "smart" ||
 				modelDef.id === "custom"
 			) {
+				continue;
+			}
+
+			// Checked before every filter below, so none of them hides the reason.
+			const isConfiguredTarget = dynamicRouteSelection
+				? modelDef.id === dynamicRouteSelection.model
+				: configuredSmartModels?.includes(modelDef.id);
+			if (
+				isConfiguredTarget &&
+				(mergedModel?.allModelProviders ?? modelDef.providers).length > 0 &&
+				!activeCustomModelsByName
+					.get(modelDef.id)
+					?.some(customModelHasRoutingPrice) &&
+				expandAllProviderRegions(
+					modelDef.providers as ProviderModelMapping[],
+				).every(
+					(mapping) => mapping.deactivatedAt && now > mapping.deactivatedAt,
+				)
+			) {
+				retiredModelIds.add(modelDef.id);
 				continue;
 			}
 
@@ -5218,9 +5238,6 @@ chat.openapi(completions, async (c) => {
 				activeMappings.length === 0 &&
 				!activeCustomModelsByName.has(modelDef.id)
 			) {
-				if ((mergedModel?.allModelProviders ?? modelDef.providers).length > 0) {
-					retiredModelIds.add(modelDef.id);
-				}
 				continue;
 			}
 
@@ -5775,6 +5792,14 @@ chat.openapi(completions, async (c) => {
 					);
 			}
 		} else {
+			// Before the rejections below: a retired model stays unavailable
+			// whatever the caller changes in the request.
+			const configuredTargets = dynamicRouteSelection
+				? [dynamicRouteSelection.model]
+				: configuredSmartModels;
+			if (configuredTargets?.every((id) => retiredModelIds.has(id))) {
+				throw deactivatedModelError(configuredTargets[0], configuredTargets[0]);
+			}
 			// Compliance removed every otherwise-available candidate: fail closed
 			// with the policy 403 + security event rather than the generic errors or
 			// the hardcoded fallback below.
@@ -5810,12 +5835,6 @@ chat.openapi(completions, async (c) => {
 			// A dynamic route must never silently fall back to the hardcoded
 			// default model — fail with the route's resolved target instead.
 			if (dynamicRouteSelection) {
-				if (retiredModelIds.has(dynamicRouteSelection.model)) {
-					throw deactivatedModelError(
-						dynamicRouteSelection.model,
-						dynamicRouteSelection.model,
-					);
-				}
 				throw new HTTPException(400, {
 					message: effectiveFreeModelsOnly
 						? `Dynamic route "${dynamicRouteSelection.name}" resolved to model "${dynamicRouteSelection.model}" which is not available with free_models_only`
@@ -5826,12 +5845,6 @@ chat.openapi(completions, async (c) => {
 			// built-in default would route to a model the organization did not
 			// allow, so fail instead.
 			if (configuredSmartModels) {
-				if (configuredSmartModels.every((id) => retiredModelIds.has(id))) {
-					throw deactivatedModelError(
-						configuredSmartModels[0],
-						configuredSmartModels[0],
-					);
-				}
 				throw new HTTPException(400, {
 					message: effectiveFreeModelsOnly
 						? "None of the configured smart-routing models are free. Remove free_models_only or use a specific model."
