@@ -12,22 +12,25 @@ import {
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
-/** Marks the copy of pre-existing sessions as done; `value` is when it began. */
+/**
+ * Marks the copy of pre-existing sessions as done; `value` is when the last
+ * copy began.
+ */
 export const SIGN_IN_RECORD_BACKFILL_SETTING_ID =
 	"sign_in_record_session_backfill";
 const BACKFILL_BATCH_SIZE = 1000;
-// After the full copy, keep copying recent sessions this long: API replicas
-// from before the rollout still create sessions without a sign-in record.
-const CATCH_UP_MS = 24 * 60 * 60 * 1000;
+// Each pass re-reads this much before the previous one began.
 const CATCH_UP_OVERLAP_MS = 10 * 60 * 1000;
 const PURGE_BATCH_SIZE = 5000;
 const MAX_BATCHES_PER_RUN = 50;
 
 /**
  * Copies every existing session into the retained sign-in records once, in
- * batches, then for a day copies the sessions updated since; sign-ins on the
- * new release write their record directly. Returns the number of sessions
- * read.
+ * batches, then on every pass the sessions updated since the previous one.
+ * Sign-ins write their record from the API; this covers those an API process
+ * did not write (from before the rollout, queue full, or the process died
+ * with the record still queued), as long as the session row still exists.
+ * Returns the number of sessions read.
  */
 export async function backfillSignInRecordsFromSessions(
 	isStopRequested: () => boolean = () => false,
@@ -39,9 +42,6 @@ export async function backfillSignInRecordsFromSessions(
 	});
 	const startedAt = done?.enabled && done.value ? new Date(done.value) : null;
 	if (done?.enabled && !startedAt) {
-		return 0;
-	}
-	if (startedAt && now.getTime() - startedAt.getTime() > CATCH_UP_MS) {
 		return 0;
 	}
 	const since = startedAt
@@ -65,15 +65,18 @@ export async function backfillSignInRecordsFromSessions(
 			.orderBy(s.id)
 			.limit(BACKFILL_BATCH_SIZE);
 		if (sessions.length === 0) {
+			await db
+				.insert(tables.systemSetting)
+				.values({
+					id: SIGN_IN_RECORD_BACKFILL_SETTING_ID,
+					enabled: true,
+					value: now.toISOString(),
+				})
+				.onConflictDoUpdate({
+					target: tables.systemSetting.id,
+					set: { value: now.toISOString(), updatedAt: now },
+				});
 			if (!startedAt) {
-				await db
-					.insert(tables.systemSetting)
-					.values({
-						id: SIGN_IN_RECORD_BACKFILL_SETTING_ID,
-						enabled: true,
-						value: now.toISOString(),
-					})
-					.onConflictDoNothing();
 				logger.info("Backfilled sign-in records from sessions", { read });
 			}
 			break;

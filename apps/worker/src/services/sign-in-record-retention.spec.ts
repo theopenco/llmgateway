@@ -10,6 +10,7 @@ import {
 
 const USERS = ["sir-active", "sir-blocked"];
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 
 async function insertUsers() {
 	await db.insert(tables.user).values([
@@ -60,7 +61,7 @@ describe("sign-in records", () => {
 			}),
 		).toHaveLength(1);
 
-		// For a day, sessions an older API replica creates are still copied.
+		// Sessions an older API replica creates are copied too.
 		await db.insert(tables.session).values({
 			id: "sir-late-session",
 			token: "sir-late-session-token",
@@ -74,8 +75,28 @@ describe("sign-in records", () => {
 				where: { userId: { eq: "sir-active" } },
 			}),
 		).toHaveLength(2);
+		// Every pass after copies the sessions updated since the previous one,
+		// e.g. a sign-in whose record its API process did not write.
 		const later = new Date(Date.now() + TWO_DAYS_MS);
-		expect(await backfillSignInRecordsFromSessions(undefined, later)).toBe(0);
+		await db.insert(tables.session).values({
+			id: "sir-unrecorded-session",
+			token: "sir-unrecorded-session-token",
+			userId: "sir-active",
+			ipAddress: "192.0.2.12",
+			userAgent: "test agent",
+			createdAt: later,
+			updatedAt: later,
+		});
+		expect(await backfillSignInRecordsFromSessions(undefined, later)).toBe(2);
+		expect(
+			await db.query.signInRecord.findMany({
+				where: { userId: { eq: "sir-active" } },
+			}),
+		).toHaveLength(3);
+		const afterwards = new Date(later.getTime() + HOUR_MS);
+		expect(await backfillSignInRecordsFromSessions(undefined, afterwards)).toBe(
+			1,
+		);
 	});
 
 	test("deletes records past retention except a blocked account's", async () => {
