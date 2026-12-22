@@ -2,6 +2,7 @@ import { logger, toError } from "@llmgateway/logger";
 
 import {
 	hasContentFilterCredential,
+	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
 } from "./content-filter-credential.js";
 
@@ -183,11 +184,13 @@ export async function planWebSearch(
 			}
 			res = await send();
 		}
-		if (!res.ok) {
+		const errorBody = res.ok ? undefined : await res.text();
+		reportContentFilterCredentialResult(credential, res.status, errorBody);
+		if (errorBody !== undefined) {
 			logger.warn("Web search planner failed", {
 				requestId,
 				status: res.status,
-				body: (await res.text()).slice(0, 500),
+				body: errorBody.slice(0, 500),
 				durationMs: Date.now() - startTime,
 			});
 			return null;

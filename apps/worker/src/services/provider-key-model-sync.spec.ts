@@ -21,6 +21,7 @@ async function createKey(
 		allowedModels?: string[] | null;
 		modelSyncExcluded?: string[];
 		modelSyncEnabled?: boolean;
+		trafficScope?: "all" | "internal";
 	} = {},
 ) {
 	const id = `model-sync-key-${randomUUID()}`;
@@ -35,6 +36,7 @@ async function createKey(
 				: values.allowedModels,
 		modelSyncExcluded: values.modelSyncExcluded,
 		modelSyncEnabled: values.modelSyncEnabled,
+		trafficScope: values.trafficScope,
 	});
 	return id;
 }
@@ -139,6 +141,13 @@ describe("syncProviderKeyModels", () => {
 		expect(await allowedModelsOf(id)).toEqual([allowedModel]);
 		expect(probe).not.toHaveBeenCalled();
 		expect(await historyOf(id)).toEqual([]);
+	});
+
+	it("skips an internal-only key", async () => {
+		await createKey({ trafficScope: "internal" });
+
+		expect(await syncProviderKeyModels({ probe })).toBe(0);
+		expect(probe).not.toHaveBeenCalled();
 	});
 
 	it("counts models without a live probe as skipped", async () => {
