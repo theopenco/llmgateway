@@ -119,26 +119,28 @@ OpenAI draws a reference image with the image model, then a separate authoring m
 
 In chat completions, set `image_config.output_format` to `"svg"` and pass author settings in `image_config.svg`; the image arrives as a `data:image/svg+xml;base64,...` URL.
 
-### SVG through chat completions
+### SVG with QuiverAI Arrow
 
-QuiverAI's Arrow models (`arrow-2.5`, and `arrow-2.5-telos` for complex illustrations and technical drawings) write SVG code as text, so call them on `/v1/chat/completions`, `/v1/responses` or `/v1/messages` instead of the images endpoints. The answer holds the document in a fenced `svg` block.
+QuiverAI's Arrow models (`arrow-2.5`, and `arrow-2.5-telos` for complex illustrations and technical drawings) draw nothing but SVG, so `/v1/images/generations` and `/v1/images/edits` return an SVG document in `b64_json` without `output_format`.
 
 ```bash
-curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
+curl -X POST "https://api.llmgateway.io/v1/images/generations" \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "arrow-2.5",
-    "messages": [
-      { "role": "user", "content": "A minimal navy compass icon on a 24px grid" }
-    ]
-  }' | jq -r '.choices[0].message.content'
+    "prompt": "A minimal navy compass icon",
+    "size": "1024x1024"
+  }' | jq -r '.data[0].b64_json' | base64 --decode > compass.svg
 ```
 
-- **Reference images and vectorization:** add `image_url` parts next to the prompt, such as "Trace this logo as SVG". Up to 14 images per request work.
-- **Edits:** send the previous answer back as the `assistant` message and describe the change in the next `user` message, or paste an existing SVG into the prompt.
-- **Streaming:** progress arrives as reasoning, then the finished SVG in one chunk. A drawing takes from about 15 seconds to over a minute.
-- **Billing:** tokens only, with no price per image. Reasoning counts as output, so even a simple icon can use several thousand output tokens, and `max_tokens` can cut a drawing off before any SVG is returned.
+- **Size:** `size` (`WIDTHxHEIGHT`) or `aspect_ratio` sets the shape of the canvas. An SVG has no resolution, so tiers such as `2K` are rejected.
+- **Quality:** `low` to `max` sets the reasoning effort. Higher levels cost more output tokens. Leave it out to let the model decide.
+- **Limits:** `n` must be `1`, and other output formats return a `400`.
+- **Edits and vectorization:** `/v1/images/edits` takes up to 14 reference images, for example "Trace this logo". An SVG works as an input too and keeps the parts you do not ask to change.
+- **Chat:** `/v1/chat/completions` returns the SVG code in a fenced `svg` block, and the same drawing as a `data:image/svg+xml;base64,...` URL in `message.images`. `/v1/responses` and `/v1/messages` return the code only. To refine a drawing, send the answer back as the `assistant` message and describe the change.
+- **Streaming (chat only):** progress arrives as reasoning, then the finished SVG in one chunk. A drawing takes from about 15 seconds to over a minute.
+- **Billing:** tokens only, with no price per image. Reasoning counts as output, so even a simple icon can use several thousand output tokens, and `max_tokens` in chat can cut a drawing off before any SVG is returned.
 - `temperature`, `top_p` and the penalty parameters are ignored.
 
 ### OpenAI SDK

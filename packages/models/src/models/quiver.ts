@@ -7,6 +7,7 @@ export const quiverModels = [
 		description:
 			"QuiverAI's vector model for everyday SVG work. Draws icons, logos and illustrations as editable SVG code, follows reference images, vectorizes raster images, and edits an SVG over follow-up turns.",
 		family: "quiver",
+		output: ["text", "image"],
 		releasedAt: new Date("2026-12-15"),
 		providers: [
 			{
@@ -25,6 +26,21 @@ export const quiverModels = [
 				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
 				reasoningOutput: "omit",
 				vision: true,
+				svgOutput: true,
+				svgOnly: true,
+				supportsCustomImageSize: true,
+				supportedImageQualities: [
+					"auto",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				supportsTransparentBackground: true,
+				supportsImageEdit: true,
+				maxInputImages: 14,
+				maxImagesPerRequest: 1,
 				tools: true,
 				parallelToolCalls: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],
@@ -47,6 +63,7 @@ export const quiverModels = [
 		description:
 			"QuiverAI's most precise vector model, for detailed illustrations, technical drawings and multi-part diagrams. Returns editable SVG code from prompts, reference images, and existing SVGs.",
 		family: "quiver",
+		output: ["text", "image"],
 		releasedAt: new Date("2026-12-15"),
 		providers: [
 			{
@@ -65,6 +82,21 @@ export const quiverModels = [
 				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
 				reasoningOutput: "omit",
 				vision: true,
+				svgOutput: true,
+				svgOnly: true,
+				supportsCustomImageSize: true,
+				supportedImageQualities: [
+					"auto",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				supportsTransparentBackground: true,
+				supportsImageEdit: true,
+				maxInputImages: 14,
+				maxImagesPerRequest: 1,
 				tools: true,
 				parallelToolCalls: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],
@@ -87,6 +119,7 @@ export const quiverModels = [
 		description:
 			"QuiverAI's previous general vector model, returning editable SVG code from prompts and reference images. Succeeded by Arrow 2.5.",
 		family: "quiver",
+		output: ["text", "image"],
 		releasedAt: new Date("2026-09-07"),
 		providers: [
 			{
@@ -106,6 +139,21 @@ export const quiverModels = [
 				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
 				reasoningOutput: "omit",
 				vision: true,
+				svgOutput: true,
+				svgOnly: true,
+				supportsCustomImageSize: true,
+				supportedImageQualities: [
+					"auto",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				supportsTransparentBackground: true,
+				supportsImageEdit: true,
+				maxInputImages: 14,
+				maxImagesPerRequest: 1,
 				tools: true,
 				parallelToolCalls: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],
@@ -128,6 +176,7 @@ export const quiverModels = [
 		description:
 			"QuiverAI's previous high-precision vector model, for complex SVG artwork with a 1M context window. Succeeded by Arrow 2.5 Telos.",
 		family: "quiver",
+		output: ["text", "image"],
 		releasedAt: new Date("2026-09-07"),
 		providers: [
 			{
@@ -147,6 +196,21 @@ export const quiverModels = [
 				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
 				reasoningOutput: "omit",
 				vision: true,
+				svgOutput: true,
+				svgOnly: true,
+				supportsCustomImageSize: true,
+				supportedImageQualities: [
+					"auto",
+					"low",
+					"medium",
+					"high",
+					"xhigh",
+					"max",
+				],
+				supportsTransparentBackground: true,
+				supportsImageEdit: true,
+				maxInputImages: 14,
+				maxImagesPerRequest: 1,
 				tools: true,
 				parallelToolCalls: true,
 				supportedToolChoices: ["auto", "none", "required", "function"],

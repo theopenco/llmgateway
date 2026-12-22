@@ -1742,3 +1742,148 @@ describe("Nano Banana 3 native output options", () => {
 		expect(json.data[0].b64_json).toBe(svgBase64);
 	});
 });
+
+describe("SVG-only models", () => {
+	const harness = createGatewayApiTestHarness();
+	const svg = Buffer.from(svgBase64, "base64").toString("utf8");
+	const upstreamBodies: any[] = [];
+
+	beforeEach(async () => {
+		upstreamBodies.length = 0;
+		await db.insert(tables.apiKey).values({
+			id: "token-id",
+			...hashApiKeyForStorage("test-token"),
+			projectId: "project-id",
+			createdBy: "user-id",
+			description: "Test API Key",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-quiver",
+			...encryptProviderKeyForStorage(
+				"quiver-key",
+				"provider-key-quiver",
+				"org-id",
+			),
+			provider: "quiver",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+
+		const originalFetch = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const url = new URL(
+				typeof input === "string" || input instanceof URL ? input : input.url,
+			);
+			if (!url.href.startsWith(harness.mockServerUrl)) {
+				return await originalFetch(input, init);
+			}
+			upstreamBodies.push(JSON.parse(String(init?.body)));
+			const message = (phase: string, text: string) => ({
+				type: "message",
+				role: "assistant",
+				phase,
+				content: [{ type: "output_text", text }],
+			});
+			return Response.json({
+				id: "resp_1",
+				object: "response",
+				created_at: 1,
+				status: "completed",
+				model: "arrow-2.5",
+				output: [
+					message("commentary", "Drawing the icon."),
+					message("final_answer", `\`\`\`svg\n${svg}\n\`\`\``),
+				],
+				usage: { input_tokens: 10, output_tokens: 100, total_tokens: 110 },
+			});
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const post = async (path: string, body: Record<string, unknown>) => {
+		const res = await app.request(path, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer test-token",
+				"x-no-fallback": "true",
+			},
+			body: JSON.stringify({ model: "quiver/arrow-2.5", ...body }),
+		});
+		return { res, json: await res.json() };
+	};
+
+	test("returns SVG without being asked for the format", async () => {
+		const { res, json } = await post("/v1/images/generations", {
+			prompt: "A cat icon",
+			size: "1536x1024",
+			quality: "low",
+			background: "transparent",
+		});
+
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.output_format).toBe("svg");
+		expect(json.data).toHaveLength(1);
+		expect(json.data[0].b64_json).toBe(svgBase64);
+		expect(upstreamBodies[0].reasoning.effort).toBe("low");
+		const sent = JSON.stringify(upstreamBodies[0].input);
+		expect(sent).toContain("0 0 1536 1024");
+		expect(sent).toContain("Background: transparent.");
+	});
+
+	test("edits an existing SVG from its source", async () => {
+		const { res, json } = await post("/v1/images/edits", {
+			prompt: "Make it green",
+			images: [{ image_url: `data:image/svg+xml;base64,${svgBase64}` }],
+		});
+
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.output_format).toBe("svg");
+		expect(json.data[0].b64_json).toBe(svgBase64);
+		const parts = upstreamBodies[0].input[0].content;
+		expect(parts[0].text).toContain(svg);
+		expect(JSON.stringify(parts)).not.toContain("input_image");
+	});
+
+	test("returns the drawing as text and as an image in chat", async () => {
+		const { res, json } = await post("/v1/chat/completions", {
+			messages: [{ role: "user", content: "A cat icon" }],
+		});
+
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(json.choices[0].message.content).toContain(svg);
+		expect(json.choices[0].message.images).toEqual([
+			{
+				type: "image_url",
+				image_url: { url: `data:image/svg+xml;base64,${svgBase64}` },
+			},
+		]);
+	});
+
+	test("returns the code only on the Responses API", async () => {
+		const { res, json } = await post("/v1/responses", { input: "A cat icon" });
+
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(JSON.stringify(json.output)).toContain("circle r=");
+		expect(
+			json.output.map((item: { type: string }) => item.type),
+		).not.toContain("image_generation_call");
+	});
+
+	test.each([
+		[{ output_format: "png" }, "returns only SVG"],
+		[{ n: 2 }, "SVG output supports only n=1."],
+	])("rejects %j", async (params, message) => {
+		const { res, json } = await post("/v1/images/generations", {
+			prompt: "A cat icon",
+			...params,
+		});
+
+		expect(res.status).toBe(400);
+		expect(JSON.stringify(json)).toContain(message);
+		expect(upstreamBodies).toHaveLength(0);
+	});
+});
