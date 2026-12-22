@@ -11,6 +11,9 @@ export const MAX_HASHED_VIDEO_BYTES = 256 * 1024 * 1024;
 export const MAX_CONCURRENT_VIDEO_DOWNLOADS = 4;
 /** Base64 characters decoded and hashed between yields (a multiple of 4). */
 const HASH_CHUNK_CHARS = 1024 * 1024;
+/** Hashing time after which a background hash pauses, and for how long. */
+const BACKGROUND_WORK_MS = 2;
+const BACKGROUND_PAUSE_RATIO = 4;
 
 const VIDEO_DATA_URL = /^data:(video\/[\w.+-]+)(?:;[^,]*)?;base64,/i;
 
@@ -26,6 +29,12 @@ export interface VideoHashes {
 	md5: string;
 	bytes: number;
 	mimeType: string | null;
+}
+
+export interface HashVideoOptions {
+	maxBytes?: number;
+	/** Nothing waits for the hashes: leave the event loop to live requests. */
+	background?: boolean;
 }
 
 export class VideoTooLargeError extends Error {
@@ -92,14 +101,15 @@ export async function openVideo(
 }
 
 /**
- * Hands a response body to `onChunk` as it arrives, at most `maxBytes`;
- * cancelled on abort. Returns the bytes read.
+ * Hands a response body to `onChunk` as it arrives, at most `maxBytes`; a
+ * pending `onChunk` pauses the download. Cancelled on abort. Returns the bytes
+ * read.
  */
 export async function consumeVideoBody(
 	response: Response,
 	maxBytes: number,
 	signal: AbortSignal,
-	onChunk: (chunk: Uint8Array) => void,
+	onChunk: (chunk: Uint8Array) => void | Promise<void>,
 ): Promise<number> {
 	const length = Number(response.headers.get("content-length"));
 	if (Number.isFinite(length) && length > maxBytes) {
@@ -134,7 +144,7 @@ export async function consumeVideoBody(
 				await reader.cancel();
 				throw new VideoTooLargeError();
 			}
-			onChunk(value);
+			await onChunk(value);
 		}
 	} finally {
 		signal.removeEventListener("abort", onAbort);
@@ -143,15 +153,28 @@ export async function consumeVideoBody(
 	return total;
 }
 
-function createVideoHasher() {
+/**
+ * Hashing shares the event loop with every live request. In the background it
+ * pauses `BACKGROUND_PAUSE_RATIO` times as long as it just worked, so one video
+ * takes at most a fifth of the loop.
+ */
+function createVideoHasher(background: boolean) {
 	const sha256 = createHash("sha256");
 	const sha1 = createHash("sha1");
 	const md5 = createHash("md5");
+	let workedMs = 0;
 	return {
-		update(chunk: Uint8Array) {
+		async update(chunk: Uint8Array): Promise<void> {
+			const startedAt = performance.now();
 			sha256.update(chunk);
 			sha1.update(chunk);
 			md5.update(chunk);
+			workedMs += performance.now() - startedAt;
+			if (background && workedMs >= BACKGROUND_WORK_MS) {
+				const pauseMs = workedMs * BACKGROUND_PAUSE_RATIO;
+				workedMs = 0;
+				await new Promise((resolve) => setTimeout(resolve, pauseMs));
+			}
 		},
 		digest: () => ({
 			sha256: sha256.digest("hex"),
@@ -202,18 +225,18 @@ async function withDownloadSlot<T>(
 async function hashInlineVideo(
 	url: string,
 	{ mimeType, start }: { mimeType: string; start: number },
-	maxBytes: number,
+	{ maxBytes, background }: Required<HashVideoOptions>,
 	signal: AbortSignal,
 ): Promise<VideoHashes> {
 	if (base64Bytes(url, start) > maxBytes) {
 		throw new VideoTooLargeError();
 	}
-	const hasher = createVideoHasher();
+	const hasher = createVideoHasher(background);
 	let bytes = 0;
-	const add = (base64: string) => {
+	const add = async (base64: string) => {
 		const chunk = Buffer.from(base64, "base64");
 		bytes += chunk.length;
-		hasher.update(chunk);
+		await hasher.update(chunk);
 	};
 	// Whitespace in the base64 shifts the 4-character groups: drop it and
 	// carry an incomplete group into the next slice.
@@ -227,9 +250,9 @@ async function hashInlineVideo(
 			carry + url.slice(offset, offset + HASH_CHUNK_CHARS).replace(/\s+/g, "");
 		const whole = slice.length - (slice.length % 4);
 		carry = slice.slice(whole);
-		add(slice.slice(0, whole));
+		await add(slice.slice(0, whole));
 	}
-	add(carry);
+	await add(carry);
 	return { ...hasher.digest(), bytes, mimeType };
 }
 
@@ -241,15 +264,23 @@ async function hashInlineVideo(
 export async function hashVideo(
 	video: RequestVideo,
 	signal: AbortSignal,
-	maxBytes = MAX_HASHED_VIDEO_BYTES,
+	{
+		maxBytes = MAX_HASHED_VIDEO_BYTES,
+		background = false,
+	}: HashVideoOptions = {},
 ): Promise<VideoHashes> {
 	const inline = "url" in video ? parseVideoDataUrl(video.url) : null;
 	if (inline && "url" in video) {
-		return await hashInlineVideo(video.url, inline, maxBytes, signal);
+		return await hashInlineVideo(
+			video.url,
+			inline,
+			{ maxBytes, background },
+			signal,
+		);
 	}
 	return await withDownloadSlot(signal, async () => {
 		const { response, mimeType } = await openVideo(video, signal);
-		const hasher = createVideoHasher();
+		const hasher = createVideoHasher(background);
 		const bytes = await consumeVideoBody(response, maxBytes, signal, (chunk) =>
 			hasher.update(chunk),
 		);

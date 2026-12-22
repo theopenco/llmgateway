@@ -88,12 +88,16 @@ describe("hashVideo", () => {
 		);
 	});
 
-	test("hashes a linked video as it streams", async () => {
+	test("hashes a linked video as it streams, paused or not", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
 		for (const path of ["/video.mp4", "/chunked.mp4"]) {
-			expect(
-				await hashVideo({ index: 0, url: `${origin}${path}` }, soon()),
-			).toEqual(EXPECTED);
+			for (const background of [false, true]) {
+				expect(
+					await hashVideo({ index: 0, url: `${origin}${path}` }, soon(), {
+						background,
+					}),
+				).toEqual(EXPECTED);
+			}
 		}
 	});
 
@@ -106,7 +110,7 @@ describe("hashVideo", () => {
 		];
 		for (const url of urls) {
 			await expect(
-				hashVideo({ index: 0, url }, soon(), FILE.length - 1),
+				hashVideo({ index: 0, url }, soon(), { maxBytes: FILE.length - 1 }),
 			).rejects.toBeInstanceOf(VideoTooLargeError);
 		}
 	});

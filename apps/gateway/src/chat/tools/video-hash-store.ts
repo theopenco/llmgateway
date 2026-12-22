@@ -142,7 +142,11 @@ function unhashed(
 
 async function hashJob({ video, base, chars }: Job): Promise<MediaHashRow> {
 	try {
-		const hashes = await hashVideo(video, AbortSignal.timeout(HASH_TIMEOUT_MS));
+		const hashes = await hashVideo(
+			video,
+			AbortSignal.timeout(HASH_TIMEOUT_MS),
+			{ background: true },
+		);
 		videoHashVideosTotal.inc({ outcome: "hashed" });
 		return { ...base, imageIndex: video.index, ...hashes, ...urlHash(video) };
 	} catch (error) {
