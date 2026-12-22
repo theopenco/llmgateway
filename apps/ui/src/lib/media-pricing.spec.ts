@@ -7,6 +7,7 @@ import {
 	buildMediaPricingNotes,
 	describeMediaPricing,
 	listMediaOffers,
+	startingMediaPrice,
 } from "./media-pricing";
 import { buildModelFaqs } from "./model-faq";
 
@@ -83,6 +84,22 @@ describe("describeMediaPricing", () => {
 	});
 });
 
+describe("startingMediaPrice", () => {
+	it.each([
+		["seedance-2-6", "From $0.253 per second"],
+		["kling-v3-0", "From $0.084 per second"],
+		["seedream-5-5", "From $0.02 per image"],
+		["seedream-5-0-flash", "$0.018 per image"],
+		["gemini-3-pro-image", "From $0.134 per image"],
+	])("prices a compact card for %s", (id, expected) => {
+		expect(startingMediaPrice(offersOf(id))).toBe(expected);
+	});
+
+	it("has none for other models", () => {
+		expect(startingMediaPrice(offersOf("gpt-4o-mini"))).toBeNull();
+	});
+});
+
 describe("buildMediaPricingNotes", () => {
 	it("attributes a rule only some providers have", () => {
 		const notes = buildMediaPricingNotes(
@@ -104,6 +121,16 @@ describe("buildMediaPricingNotes", () => {
 		expect(notes("minimax-h3-image")).toContain("the same as at 4K");
 		expect(notes("seedream-5-0-pro")).toContain("at most $0.09");
 		expect(notes("gpt-image-2")).toContain("the provider picks them");
+	});
+
+	it("only claims an input charge where one exists", () => {
+		const notes = (id: string) =>
+			buildMediaPricingNotes(offersOf(id), undefined).join("\n");
+		expect(notes("gemini-3-pro-image")).toContain("add input tokens");
+		expect(notes("hy-image-v3.5-preview")).toContain(
+			"Prompts and reference images are free.",
+		);
+		expect(notes("hy-image-v3.5-preview")).not.toContain("add input tokens");
 	});
 
 	it("covers the charges outside the table", () => {

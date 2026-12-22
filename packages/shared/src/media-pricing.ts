@@ -672,7 +672,13 @@ function getImagePricing(
 		tokenRates: metersTokens
 			? toTokenRates(
 					[
-						["text_input", "Text input", mapping.inputPrice],
+						[
+							"text_input",
+							!mapping.imageInputPrice && (mapping.maxInputImages ?? 0) > 0
+								? "Text and image input"
+								: "Text input",
+							mapping.inputPrice,
+						],
 						[
 							"cached_input",
 							mapping.cachedImageInputPrice

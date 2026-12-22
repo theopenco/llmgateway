@@ -366,6 +366,32 @@ describe("video and session pricing", () => {
 	});
 });
 
+describe("image pricing", () => {
+	const card = (modelId: string, providerId: string, discount?: string) => {
+		const model: ModelDefinition = models.find(({ id }) => id === modelId)!;
+		const mapping = model.providers.find(
+			(provider) => provider.providerId === providerId,
+		)!;
+		return formatModelOgPricing(mapping, model.output, discount);
+	};
+	it("adds the reference image charge", () => {
+		expect(card("seedream-5-5", "bytedance")).toBe(
+			"From $0.02 / image\n+ $0.008 / reference image",
+		);
+		expect(card("seedream-5-0-pro", "bytedance", "0.5")).toBe(
+			"From $0.0225 / image\n+ $0.0015 / reference image after the first",
+		);
+	});
+	it("estimates the price of an image billed by tokens", () => {
+		expect(card("gemini-3-pro-image", "google-vertex")).toMatch(
+			/^Estimate from \$0\.1344 \/ image\nText input /,
+		);
+		expect(card("gemini-3.1-flash-lite-image", "google-vertex")).toMatch(
+			/^Estimate \$0\.0336 \/ image\n/,
+		);
+	});
+});
+
 describe("model card availability", () => {
 	const retired = {
 		...liveModel.providers[0],

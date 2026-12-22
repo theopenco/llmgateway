@@ -110,6 +110,20 @@ export function listMediaOffers(
 		);
 }
 
+/** "From $0.103 per second" for a compact card; null without a unit price. */
+export function startingMediaPrice(offers: MediaOffer[]): string | null {
+	const cheapest = offers[0]?.pricing;
+	const range = cheapest && getMediaPriceRange(cheapest);
+	if (!range) {
+		return null;
+	}
+	const varies = offers.some(
+		({ pricing }) => (getMediaPriceRange(pricing)?.max ?? 0) > range.min,
+	);
+	const price = formatMediaPrice(range.min, getMediaPriceDigits(cheapest));
+	return `${varies ? "From " : ""}${price} per ${cheapest.kind === "video" ? "second" : "image"}`;
+}
+
 /** Price tables of an image or video model; null for every other model. */
 export function buildMediaPricing(
 	model: MediaModel,
@@ -388,18 +402,23 @@ function billingNotes(
 	{ mapping, pricing }: MediaOffer,
 	maxVideoDurationSeconds: number | undefined,
 ): string[] {
-	const { rows, columns, estimated, unsizedPrice, areaPrices } = pricing;
+	const { rows, columns, estimated, unsizedPrice, areaPrices, tokenRates } =
+		pricing;
 	const isVideo = pricing.kind === "video";
 	const notes: string[] = [];
 	if (rows.some((row) => row.tokenPrices)) {
 		notes.push(
 			"The provider meters tokens, not seconds. The per-second rates assume 16:9 video at 24 fps, and the final charge follows the tokens it reports. If it still reports none after retries, the per-second rate applies.",
 		);
+	} else if (estimated && isVideo) {
+		notes.push(
+			"The provider meters tokens. Each clip is billed for the tokens it reports, at the token rates above.",
+		);
 	} else if (estimated && rows.length > 0) {
 		notes.push(
-			isVideo
-				? "The provider meters tokens. Each clip is billed for the tokens it reports, at the token rates above."
-				: "The provider meters tokens, and the prices above cover the image alone. Prompts and reference images add input tokens, billed at the token rates above.",
+			tokenRates.some(({ id }) => id === "text_input" || id === "image_input")
+				? "The provider meters tokens, and the prices above cover the image alone. Prompts and reference images add input tokens, billed at the token rates above."
+				: "The provider meters tokens and the bill follows the count it reports. Prompts and reference images are free.",
 		);
 	}
 	if (columns.some(({ billsInputVideo }) => billsInputVideo)) {

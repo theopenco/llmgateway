@@ -356,6 +356,14 @@ describe("image price table", () => {
 		expect(rates({})).toContainEqual(["Cached input", 1.25]);
 	});
 
+	it("says when the text rate also covers reference images", () => {
+		const label = (modelId: string) =>
+			cataloguePricing(modelId).tokenRates.find(({ id }) => id === "text_input")
+				?.label;
+		expect(label("gemini-2.5-flash-image")).toBe("Text and image input");
+		expect(label("gemini-3-pro-image")).toBe("Text input");
+	});
+
 	it("does not call a metered default size any size", () => {
 		const { rows } = cataloguePricing("hy-image-v3.5-preview");
 		expect(rows).toMatchObject([

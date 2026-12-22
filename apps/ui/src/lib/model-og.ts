@@ -5,7 +5,11 @@ import {
 	type ProviderModelMapping,
 } from "@llmgateway/models";
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
-import { takesDiscounts } from "@llmgateway/shared/media-pricing";
+import {
+	getMediaPriceRange,
+	getMediaPricing,
+	takesDiscounts,
+} from "@llmgateway/shared/media-pricing";
 
 import { findPublicModelDefinition } from "./airside-model-fallback";
 import {
@@ -138,6 +142,21 @@ export function formatModelOgPricing(
 				: "";
 		prices.push(`${prefix}${rate(Math.min(...amounts))} / ${unit}`);
 	}
+	const metersImages = !amounts.length && Number(mapping.imageOutputPrice) > 0;
+	const imagePricing = metersImages
+		? getMediaPricing({ ...mapping, modelId: mapping.externalId }, output)
+		: null;
+	const imageRange = imagePricing && getMediaPriceRange(imagePricing);
+	if (imageRange && !video) {
+		prices.push(
+			`Estimate ${imageRange.min < imageRange.max ? "from " : ""}${rate(imageRange.min)} / image`,
+		);
+	}
+	if (Number(mapping.perInputImagePrice) > 0) {
+		prices.push(
+			`+ ${rate(Number(mapping.perInputImagePrice))} / reference image${mapping.freeInputImages ? " after the first" : ""}`,
+		);
+	}
 	if (video && Number(mapping.imageInputPrice) > 0) {
 		const requirement = imageInputRequired ? "required" : "optional";
 		prices.push(
@@ -216,5 +235,5 @@ export function formatModelOgPricing(
 	if (tokens && !mapping.ocr) {
 		prices.push(`${prefix}${tokens} / 1M tokens`);
 	}
-	return prices.join(video ? "\n" : " · ");
+	return prices.join(video || output?.includes("image") ? "\n" : " · ");
 }
