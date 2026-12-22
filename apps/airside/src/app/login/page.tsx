@@ -26,6 +26,7 @@ import { useAuth } from "@/lib/auth-client";
 import { useAuthErrorToast } from "@/lib/auth-errors";
 
 import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
+import { withSignInChallenge } from "@llmgateway/shared/sign-in-challenge";
 
 const formSchema = z.object({
 	email: z.string().email({ message: "Please enter a valid email address" }),
@@ -56,10 +57,12 @@ function LoginForm() {
 	async function onSubmit(values: z.infer<typeof formSchema>) {
 		setIsLoading(true);
 		try {
-			const res = await signIn.email({
-				email: values.email,
-				password: values.password,
-			});
+			const res = await withSignInChallenge((headers) =>
+				signIn.email(
+					{ email: values.email, password: values.password },
+					{ headers },
+				),
+			);
 			if (res.error) {
 				toast.error(res.error.message ?? "Failed to sign in");
 				return;

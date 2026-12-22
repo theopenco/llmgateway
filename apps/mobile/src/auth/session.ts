@@ -11,6 +11,8 @@ import { clearEscapeModel } from "@/lib/escape-model";
 import { clearPreferences } from "@/lib/preferences";
 import { clearWorkspace } from "@/lib/workspace";
 
+import { withSignInChallenge } from "@llmgateway/shared/sign-in-challenge";
+
 const service = "io.llmgateway.lounge.session";
 export const auth = createAuthClient({
 	baseURL: `${config.apiUrl}/auth`,
@@ -28,7 +30,10 @@ export async function restoreSession() {
 }
 
 export async function signIn(email: string, password: string) {
-	const result = await auth.signIn.email({ email: email.trim(), password });
+	const body = { email: email.trim(), password };
+	const result = await withSignInChallenge((headers) =>
+		headers ? auth.signIn.email(body, { headers }) : auth.signIn.email(body),
+	);
 	if (result.error) {
 		throw new Error(result.error.message ?? "Sign-in failed.");
 	}

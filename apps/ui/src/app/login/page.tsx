@@ -40,6 +40,8 @@ import { toast } from "@/lib/components/use-toast";
 import { useAppConfig } from "@/lib/config";
 import { usePostHog } from "@/lib/posthog";
 
+import { withSignInChallenge } from "@llmgateway/shared/sign-in-challenge";
+
 import type { Route } from "next";
 
 const formSchema = z.object({
@@ -125,32 +127,30 @@ export default function Login() {
 		// Abort the pending conditional (autofill) passkey ceremony so it can't pop a
 		// native passkey/biometric prompt after a successful email sign-in + redirect.
 		WebAuthnAbortService.cancelCeremony();
-		const { error } = await signIn.email(
-			{
-				email: values.email,
-				password: values.password,
-			},
-			{
-				onSuccess: (ctx) => {
-					queryClient.clear();
-					posthog.identify(ctx.data.user.id, {
-						email: ctx.data.user.email,
-						name: ctx.data.user.name,
-					});
-					posthog.capture("user_logged_in", {
-						method: "email",
-						email: values.email,
-					});
-					toast({ title: "Login successful" });
-					router.push(redirectTarget as Route);
+		// A wrong password or a 429 is toasted once, below.
+		const { error } = await withSignInChallenge((headers) =>
+			signIn.email(
+				{
+					email: values.email,
+					password: values.password,
 				},
-				onError: (ctx) => {
-					toast({
-						title: ctx?.error?.message ?? "An unknown error occurred",
-						variant: "destructive",
-					});
+				{
+					headers,
+					onSuccess: (ctx) => {
+						queryClient.clear();
+						posthog.identify(ctx.data.user.id, {
+							email: ctx.data.user.email,
+							name: ctx.data.user.name,
+						});
+						posthog.capture("user_logged_in", {
+							method: "email",
+							email: values.email,
+						});
+						toast({ title: "Login successful" });
+						router.push(redirectTarget as Route);
+					},
 				},
-			},
+			),
 		);
 
 		if (error) {

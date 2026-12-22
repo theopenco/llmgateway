@@ -1,3 +1,4 @@
+import { hashPassword } from "better-auth/crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
@@ -83,6 +84,14 @@ describe("admin organization deletion credit guard", () => {
 			await db.insert(tables.user).values({
 				id: "reason-member",
 				email: "member@example.com",
+			});
+			// The deactivation reason is shown only once the password is right.
+			await db.insert(tables.account).values({
+				id: "reason-member-credential",
+				accountId: "reason-member",
+				providerId: "credential",
+				userId: "reason-member",
+				password: await hashPassword("password123"),
 			});
 			await db.insert(tables.userOrganization).values({
 				userId: "reason-member",

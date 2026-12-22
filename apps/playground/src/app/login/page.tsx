@@ -33,6 +33,7 @@ import { useAuthErrorToast } from "@/lib/auth-errors";
 
 import { getSafeAuthRedirect } from "@llmgateway/shared/auth-redirect";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { withSignInChallenge } from "@llmgateway/shared/sign-in-challenge";
 
 const formSchema = z.object({
 	email: z.string().email({ message: "Please enter a valid email address" }),
@@ -110,26 +111,29 @@ function Login() {
 		// Abort the pending conditional (autofill) passkey ceremony so it can't pop a
 		// native passkey/biometric prompt after a successful email sign-in + redirect.
 		WebAuthnAbortService.cancelCeremony();
-		const { error } = await signIn.email(
-			{
-				email: values.email,
-				password: values.password,
-			},
-			{
-				onSuccess: (ctx) => {
-					queryClient.clear();
-					posthog.identify(ctx.data.user.id, {
-						email: ctx.data.user.email,
-						name: ctx.data.user.name,
-					});
-					posthog.capture("user_logged_in", {
-						method: "email",
-						email: values.email,
-					});
-					toast.success("Login successful");
-					router.push(returnUrl);
+		const { error } = await withSignInChallenge((headers) =>
+			signIn.email(
+				{
+					email: values.email,
+					password: values.password,
 				},
-			},
+				{
+					headers,
+					onSuccess: (ctx) => {
+						queryClient.clear();
+						posthog.identify(ctx.data.user.id, {
+							email: ctx.data.user.email,
+							name: ctx.data.user.name,
+						});
+						posthog.capture("user_logged_in", {
+							method: "email",
+							email: values.email,
+						});
+						toast.success("Login successful");
+						router.push(returnUrl);
+					},
+				},
+			),
 		);
 
 		if (error) {
