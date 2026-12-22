@@ -57,6 +57,7 @@ import {
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { deriveCallTitle, formatCallDuration } from "@/lib/call-history";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import {
 	getModelPreferenceCookie,
 	REALTIME_CALL_TRANSCRIPTION_MODEL_COOKIE,
@@ -724,12 +725,7 @@ export default function RealtimePageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-					signal: controller.signal,
-				});
+				const response = await requestEnsuredKey(projectId, controller.signal);
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
 				}

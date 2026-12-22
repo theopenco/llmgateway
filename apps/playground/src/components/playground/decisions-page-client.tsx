@@ -44,6 +44,7 @@ import {
 	normalizeDecisionQuestions,
 	toQuestionDrafts,
 } from "@/lib/decisions";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import {
 	DECISIONS_MODEL_COOKIE,
@@ -373,11 +374,7 @@ export default function DecisionsPageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
+				const response = await requestEnsuredKey(projectId);
 				if (response.ok && !cancelled) {
 					ensuredProjectRef.current = projectId;
 				}

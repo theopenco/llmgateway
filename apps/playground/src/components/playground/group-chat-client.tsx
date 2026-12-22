@@ -15,6 +15,7 @@ import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { councilInstruction, readCouncil } from "@/lib/council-session";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
@@ -246,11 +247,7 @@ function Council({
 		try {
 			// Refreshes this project's key when another browser rotated it; the
 			// server keeps the key and every seat below names the project.
-			const ensured = await fetch("/api/ensure-playground-key", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ projectId: selectedProject.id }),
-			});
+			const ensured = await requestEnsuredKey(selectedProject.id);
 			if (!ensured.ok) {
 				throw new Error(
 					"Could not prepare this organization for chat. Please try again.",

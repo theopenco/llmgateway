@@ -27,6 +27,7 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { useApi } from "@/lib/fetch-client";
 import {
 	ESCAPE_MODEL_COOKIE,
@@ -173,11 +174,7 @@ export function EscapeClient({
 		}
 		const ensureKey = async () => {
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
+				const response = await requestEnsuredKey(projectId);
 				if (response.ok) {
 					ensuredProjectRef.current = projectId;
 				}

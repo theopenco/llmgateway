@@ -33,6 +33,7 @@ import {
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { useFetchClient } from "@/lib/fetch-client";
 import { mapModels } from "@/lib/mapmodels";
 import {
@@ -439,12 +440,7 @@ export default function VideoPageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-					signal: controller.signal,
-				});
+				const response = await requestEnsuredKey(projectId, controller.signal);
 				if (response.ok && !controller.signal.aborted) {
 					ensuredProjectRef.current = projectId;
 				}

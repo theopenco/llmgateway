@@ -6,9 +6,13 @@ import { ThemeProvider } from "next-themes";
 import { useEffect, useState } from "react";
 
 import { Toaster } from "@/components/ui/sonner";
+import { useAuthClient } from "@/lib/auth-client";
 import { AppConfigProvider } from "@/lib/config";
 
-import { ProviderMarksProvider } from "@llmgateway/shared/components";
+import {
+	EmailVerificationDialog,
+	ProviderMarksProvider,
+} from "@llmgateway/shared/components";
 import { disablePostHog, initPostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { AppConfig } from "@/lib/config-server";
@@ -17,6 +21,10 @@ import type { ReactNode } from "react";
 interface ProvidersProps {
 	children: ReactNode;
 	config: AppConfig;
+}
+
+function VerifyEmailDialog() {
+	return <EmailVerificationDialog authClient={useAuthClient()} />;
 }
 
 export function Providers({ children, config }: ProvidersProps) {
@@ -86,6 +94,7 @@ export function Providers({ children, config }: ProvidersProps) {
 						<ReactQueryDevtools buttonPosition="top-right" />
 					)}
 				</QueryClientProvider>
+				<VerifyEmailDialog />
 				<Toaster />
 			</ThemeProvider>
 		</AppConfigProvider>

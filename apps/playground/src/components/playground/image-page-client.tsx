@@ -35,6 +35,7 @@ import {
 	isInsufficientCreditsError,
 	organizationCreditErrorMessage,
 } from "@/lib/credit-error";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { toGeneratedImage } from "@/lib/image-download";
 import {
 	getModelImageConfig,
@@ -381,11 +382,7 @@ export default function ImagePageClient({
 				return;
 			}
 			try {
-				const response = await fetch("/api/ensure-playground-key", {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ projectId }),
-				});
+				const response = await requestEnsuredKey(projectId);
 				if (response.ok && selectedProject.id === projectId) {
 					ensuredProjectRef.current = projectId;
 				}

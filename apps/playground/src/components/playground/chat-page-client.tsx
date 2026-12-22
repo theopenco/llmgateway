@@ -55,6 +55,7 @@ import { useUser } from "@/hooks/useUser";
 import { createChatSettingsPersister } from "@/lib/chat-settings";
 import { playgroundProjectHeaders } from "@/lib/constants";
 import { organizationCreditErrorMessage } from "@/lib/credit-error";
+import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { getModelImageConfig } from "@/lib/image-gen";
 import { parseImageFile } from "@/lib/image-utils";
 import { rememberChat } from "@/lib/last-chat";
@@ -1689,11 +1690,7 @@ export default function ChatPageClient({
 
 		const generation = ensureKeyGenerationRef.current;
 		const request = (async () => {
-			const response = await fetch("/api/ensure-playground-key", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ projectId }),
-			});
+			const response = await requestEnsuredKey(projectId);
 			if (!response.ok) {
 				throw new Error(
 					`Failed to prepare chat credentials (${response.status}).`,
