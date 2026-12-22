@@ -1,20 +1,10 @@
 import { parseRetryAfterMs } from "@/chat/tools/openai-content-filter.js";
-import { hasInvalidProviderCredentialError } from "@/lib/provider-auth-errors.js";
 import { hasExhaustedProviderAccountError } from "@/lib/provider-funding-errors.js";
 import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
 import { buildUpstreamErrorClientPayload } from "@/lib/stealth-provider-errors.js";
 
 import type { OpenAIErrorBody } from "@/lib/error-response.js";
 import type { RoutingCredentialSource } from "@llmgateway/shared/routing-telemetry";
-
-/**
- * Upstream statuses about the account behind the credential (auth, billing,
- * permission, conflict, rate limit), never about the customer's request.
- * Passed through, a customer reads them as LLM Gateway's own answer.
- */
-const PROVIDER_ACCOUNT_ERROR_STATUSES: ReadonlySet<number> = new Set([
-	401, 402, 403, 409, 429,
-]);
 
 const PROVIDER_ACCOUNT_ERROR_HTTP_STATUS = 502;
 
@@ -68,15 +58,14 @@ function retryHeaders(opts: {
 
 /**
  * Client response for a terminal upstream error (retries and alternate keys
- * exhausted) that describes the provider account rather than the request, or
- * null to keep the endpoint's own response (real client errors, content
- * filter blocks, a blocked safety identifier, a denied requested resource).
+ * exhausted) that is not about the request, or null to keep the endpoint's own
+ * response (real client errors, content filter blocks, a blocked safety
+ * identifier, a denied requested resource). `getFinishReasonFromError` decides:
+ * `gateway_error` and `upstream_error` are never the customer's request.
  *
- * - platform credential: every failure classed as ours (`gateway_error` or
- *   `upstream_error`) is a 5xx with neutral text and no provider wording.
- * - customer's own key (BYOK): their account to fix, so an account error is a
- *   502 that keeps the provider's text, attributed to their key (stealth
- *   providers stay redacted).
+ * - platform credential: a 5xx with neutral text and no provider wording.
+ * - customer's own key (BYOK): theirs to fix, so a 502 that keeps the
+ *   provider's text, attributed to their key (stealth providers stay redacted).
  *
  * `Retry-After` marks a rate limit or an account out of funds. The batch
  * worker requeues a 502 that carries it without counting the attempt.
@@ -104,12 +93,12 @@ export function providerAccountErrorResponse(opts: {
 	}
 	const exhaustedAccount = hasExhaustedProviderAccountError(opts.responseText);
 	const headers = retryHeaders({ ...opts, exhaustedAccount });
+	const isProviderFailure =
+		opts.finishReason === "gateway_error" ||
+		opts.finishReason === "upstream_error";
 
 	if (opts.credentialSource === "platform") {
-		if (
-			opts.finishReason === "gateway_error" ||
-			opts.finishReason === "upstream_error"
-		) {
+		if (isProviderFailure) {
 			return {
 				status: (opts.status >= 500
 					? opts.status
@@ -142,13 +131,12 @@ export function providerAccountErrorResponse(opts: {
 		return null;
 	}
 
+	// A 404 or 405 tells the customer which model their own account lacks.
 	if (
+		!isProviderFailure ||
 		opts.status >= 500 ||
-		!(
-			PROVIDER_ACCOUNT_ERROR_STATUSES.has(opts.status) ||
-			exhaustedAccount ||
-			hasInvalidProviderCredentialError(opts.responseText)
-		)
+		opts.status === 404 ||
+		opts.status === 405
 	) {
 		return null;
 	}

@@ -148,6 +148,12 @@ const REPLIES = {
 			"Publisher Model projects/our-cloud-project/models/x was not found or your project does not have access to it",
 	},
 	wrongMethod: { status: 405, message: "Method not allowed for this project" },
+	bodyTimeout: { status: 408, message: "Reading the request body timed out" },
+	failedDependency: { status: 424, message: "Failed Dependency" },
+	noDeploymentQuota: {
+		status: 400,
+		message: "Insufficient quota available for instant inference.",
+	},
 	serverError: {
 		status: 503,
 		message: "Billing backend down for projects/our-cloud-project",
@@ -382,6 +388,9 @@ describe("provider account errors on non-chat endpoints", () => {
 			["hardLimit", 502, "30", "false"],
 			["missingModel", 502, null, "false"],
 			["wrongMethod", 502, null, "false"],
+			["bodyTimeout", 502, null, null],
+			["failedDependency", 502, null, null],
+			["noDeploymentQuota", 502, "30", "false"],
 			["serverError", 503, null, null],
 		] as const)(
 			"hides the provider's text for a platform-key %s",
@@ -471,6 +480,7 @@ describe("provider account errors on non-chat endpoints", () => {
 			["invalidKey", "gateway_error", null, "false"],
 			["outOfFunds", "gateway_error", "30", "false"],
 			["hardLimit", "gateway_error", "30", "false"],
+			["bodyTimeout", "upstream_error", null, null],
 		] as const)(
 			"answers %s on the customer's own key with a 502 that keeps the provider's text",
 			async (reply, finishReason, retryAfter, shouldRetry) => {
