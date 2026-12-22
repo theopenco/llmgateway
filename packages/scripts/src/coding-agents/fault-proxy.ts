@@ -12,6 +12,8 @@ const MODES = [
 	"content_filter",
 	"404",
 	"no_quota",
+	"408",
+	"424",
 	"500",
 	"stream_cut",
 ] as const;
@@ -110,6 +112,14 @@ const server = createServer((req, res) => {
 						},
 					}),
 				);
+				return;
+			case "408":
+				res.writeHead(408, { "content-type": "application/json" });
+				res.end(azureError("408", "Reading the request body timed out"));
+				return;
+			case "424":
+				res.writeHead(424, { "content-type": "application/json" });
+				res.end(azureError("424", "Failed Dependency"));
 				return;
 			case "500":
 				res.writeHead(500, { "content-type": "application/json" });

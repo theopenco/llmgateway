@@ -13,7 +13,13 @@ import pg from "pg";
 
 type CliId = "codex" | "opencode-chat" | "opencode-responses" | "claude";
 type ScenarioId =
-	"session" | "image" | "large-context" | "reasoning" | "cancel" | "fault";
+	| "session"
+	| "image"
+	| "large-context"
+	| "reasoning"
+	| "cancel"
+	| "fault"
+	| "fallback";
 
 interface ToolCall {
 	name: string;
@@ -74,7 +80,10 @@ const { values } = parseArgs({
 		label: { type: "string", default: "" },
 		accounting: { type: "boolean", default: false },
 		"fault-control": { type: "string" },
-		faults: { type: "string", default: "429,timeout,content_filter,404" },
+		faults: {
+			type: "string",
+			default: "429,no_quota,408,424,404,content_filter,timeout",
+		},
 	},
 });
 
@@ -677,17 +686,56 @@ interface ScenarioCtx {
 	log: (n: string) => string;
 }
 
-async function setFault(mode: string): Promise<void> {
+interface FaultState {
+	mode: string;
+	hits: Record<string, number>;
+}
+
+async function faultProxy(query: string, method: string): Promise<FaultState> {
 	if (!values["fault-control"]) {
-		throw new Error("--fault-control is required for the fault scenario");
+		throw new Error("--fault-control is required for fault scenarios");
 	}
-	const res = await fetch(`${values["fault-control"]}/__fault?mode=${mode}`, {
-		method: "POST",
+	const res = await fetch(`${values["fault-control"]}/__fault${query}`, {
+		method,
 	});
 	if (!res.ok) {
-		throw new Error(`fault proxy refused mode ${mode}: ${res.status}`);
+		throw new Error(`fault proxy answered ${res.status}`);
 	}
+	return (await res.json()) as FaultState;
 }
+
+async function setFault(mode: string): Promise<FaultState> {
+	const state = await faultProxy(`?mode=${mode}`, "POST");
+	if (state.mode !== mode) {
+		throw new Error(`fault proxy does not know mode ${mode}`);
+	}
+	return state;
+}
+
+/** Status of a plain (not streamed) request on the CLI's own wire format. */
+async function probeStatus(cli: CliId, model: string): Promise<number> {
+	const content = `Reply with the word PONG ${crypto.randomUUID()}`;
+	const messages = [{ role: "user", content }];
+	const [path, body] =
+		cli === "claude"
+			? ["/v1/messages", { model, max_tokens: 50, messages }]
+			: cli === "opencode-chat"
+				? ["/v1/chat/completions", { model, messages }]
+				: ["/v1/responses", { model, input: content }];
+	const res = await fetch(`${baseUrl}${path as string}`, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			authorization: `Bearer ${apiKey}`,
+		},
+		body: JSON.stringify(body),
+	});
+	await res.text();
+	return res.status;
+}
+
+/** Provider-side failures a provider reports with a 4xx status. */
+const UPSTREAM_4XX_FAULTS = ["429", "no_quota", "408", "424", "404"];
 
 const scenarios: Record<
 	ScenarioId,
@@ -906,7 +954,7 @@ const scenarios: Record<
 			],
 		};
 	},
-	async fault({ adapter, home, repo, model, tag, log }) {
+	async fault({ adapter, cli, home, repo, model, tag, log }) {
 		const checks: Check[] = [];
 		const turns: TurnResult[] = [];
 		for (const mode of values.faults.split(",")) {
@@ -937,6 +985,54 @@ const scenarios: Record<
 							/\b429\b|too many requests/i,
 						),
 						detail: seen.replace(/\s+/g, " ").slice(0, 240),
+					},
+				);
+				if (UPSTREAM_4XX_FAULTS.includes(mode)) {
+					const status = await probeStatus(cli, model);
+					checks.push({
+						name: `${mode}: gateway answers 5xx, not the provider's 4xx`,
+						ok: status >= 500,
+						detail: `HTTP ${status}`,
+					});
+				}
+			} finally {
+				await setFault("pass");
+			}
+		}
+		return { checks, turns };
+	},
+	// Needs a model id without a provider prefix and the faulted provider
+	// ranked first; see README.md.
+	async fallback({ adapter, home, repo, model, tag, log }) {
+		if (model.includes("/")) {
+			throw new Error("fallback needs a model id without a provider prefix");
+		}
+		const checks: Check[] = [];
+		const turns: TurnResult[] = [];
+		for (const mode of values.faults.split(",")) {
+			const before = await setFault(mode);
+			try {
+				const r = await adapter.turn(
+					home,
+					repo,
+					model,
+					`${tag}-${mode}`,
+					{ prompt: `Reply with the word PONG (${mode}).` },
+					log(mode),
+				);
+				turns.push(r);
+				const after = await faultProxy("", "GET");
+				const hits = (after.hits[mode] ?? 0) - (before.hits[mode] ?? 0);
+				checks.push(
+					{
+						name: `${mode}: faulted provider was tried`,
+						ok: hits > 0,
+						detail: "routed elsewhere from the start, so this proves nothing",
+					},
+					{
+						name: `${mode}: another provider answered`,
+						ok: r.exitCode === 0 && !r.error && has(r.text, /PONG/),
+						detail: `${r.error} ${r.text}`.replace(/\s+/g, " ").slice(0, 240),
 					},
 				);
 			} finally {
@@ -1097,7 +1193,7 @@ async function main() {
 						tag,
 						log: (n) => join(outDir, `${slug}-${n}.jsonl`),
 					});
-					if (scenario !== "fault") {
+					if (scenario !== "fault" && scenario !== "fallback") {
 						checks.push(
 							...accountingChecks(turns, await accounting(tag), model, cli),
 						);
