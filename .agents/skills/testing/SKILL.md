@@ -66,7 +66,8 @@ e2e does not run in CI; run it locally with your own credentials.
 
 To check the real Codex, OpenCode and Claude Code CLIs against a gateway (all
 three wire formats, sessions, cancel, faults, token accounting), run the opt-in
-matrix in `packages/scripts/src/coding-agents/` (see its README); it bills real usage.
+matrix in `packages/scripts/src/coding-agents/` (see its README). It bills real usage
+and runs the CLIs without a sandbox: use a local gateway, and ask before a paid run.
 
 ## Writing tests
 

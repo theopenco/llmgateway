@@ -30,3 +30,25 @@ export function buildCliEnv(
 		...cli.vars,
 	};
 }
+
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASS|CREDENTIAL|DATABASE_URL|DSN/i;
+
+/**
+ * Secret-looking variables the harness holds without needing them. A clean child
+ * environment does not hide these: a CLI runs as the same user, so it can read
+ * its parent's environment with `ps`.
+ */
+export function unneededSecrets(
+	source: NodeJS.ProcessEnv,
+	needed: string[],
+): string[] {
+	return Object.keys(source)
+		.filter((name) => SECRET_NAME.test(name) && !needed.includes(name))
+		.sort();
+}
+
+/** True when the gateway runs on this machine. */
+export function isLocalGateway(baseUrl: string): boolean {
+	const { hostname } = new URL(baseUrl);
+	return ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
+}

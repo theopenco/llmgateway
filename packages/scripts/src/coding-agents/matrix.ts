@@ -2,11 +2,17 @@
 // CLIs against an LLM Gateway and prints a pass/fail table. Needs the CLIs,
 // a gateway API key and real provider spend, so it never runs in CI.
 // Usage: see README.md next to this file.
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import {
+	type ChildProcess,
+	execFileSync,
+	spawn,
+	spawnSync,
+} from "node:child_process";
 import {
 	cpSync,
 	existsSync,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -18,7 +24,7 @@ import { deflateSync } from "node:zlib";
 
 import pg from "pg";
 
-import { buildCliEnv } from "./cli-env.js";
+import { buildCliEnv, isLocalGateway, unneededSecrets } from "./cli-env.js";
 
 type CliId = "codex" | "opencode-chat" | "opencode-responses" | "claude";
 type ScenarioId =
@@ -74,6 +80,8 @@ interface Check {
 const { values } = parseArgs({
 	options: {
 		"base-url": { type: "string", default: "http://localhost:4001" },
+		"allow-remote": { type: "boolean", default: false },
+		"keep-work": { type: "boolean", default: false },
 		"key-env": { type: "string", default: "LLM_GATEWAY_API_KEY" },
 		models: { type: "string", default: "azure/gpt-6-luna" },
 		clis: {
@@ -102,6 +110,20 @@ const apiKey = process.env[keyEnv] ?? "";
 if (!apiKey) {
 	throw new Error(`${keyEnv} is not set`);
 }
+if (!isLocalGateway(baseUrl) && !values["allow-remote"]) {
+	throw new Error(
+		`${baseUrl} is not a local gateway; pass --allow-remote to spend real money there`,
+	);
+}
+const secrets = unneededSecrets(process.env, [
+	keyEnv,
+	...(values.accounting ? ["DATABASE_URL"] : []),
+]);
+if (secrets.length) {
+	throw new Error(
+		`start with a clean environment (env -i, see README.md); the CLIs could read ${secrets.join(", ")}`,
+	);
+}
 // Only --accounting reads log rows; pg connects on the first query.
 const pool = new pg.Pool({
 	connectionString:
@@ -112,11 +134,42 @@ const pool = new pg.Pool({
 const runStartedAt = new Date().toISOString();
 const runId = `m${Date.now().toString(36)}`;
 const outDir = resolve(
-	values.out ?? join(tmpdir(), "llmgateway-coding-agents", runId),
+	values.out ?? join(tmpdir(), `llmgateway-coding-agents-${runId}`),
 );
-mkdirSync(outDir, { recursive: true });
-const workRoot = join(tmpdir(), "llmgateway-coding-agents-work", runId);
-mkdirSync(workRoot, { recursive: true });
+// Transcripts and homes can hold the gateway key, and /tmp may be shared.
+mkdirSync(outDir, { recursive: true, mode: 0o700 });
+const workRoot = mkdtempSync(join(tmpdir(), "llmgateway-coding-agents-work-"));
+
+let activeCli: ChildProcess | undefined;
+
+/** Kills the CLI with everything it started; it leads its own process group. */
+function killActiveCli(): void {
+	if (!activeCli?.pid) {
+		return;
+	}
+	try {
+		process.kill(-activeCli.pid, "SIGKILL");
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ESRCH") {
+			throw err;
+		}
+	}
+}
+
+process.on("SIGINT", () => process.exit(130));
+process.on("SIGTERM", () => process.exit(143));
+process.on("exit", () => {
+	// A CLI that outlives the run would recreate its home.
+	killActiveCli();
+	if (!values["keep-work"]) {
+		rmSync(workRoot, {
+			recursive: true,
+			force: true,
+			maxRetries: 5,
+			retryDelay: 200,
+		});
+	}
+});
 
 function bin(name: string): string {
 	return values["bin-dir"] ? join(values["bin-dir"], name) : name;
@@ -155,7 +208,9 @@ function run(
 		const child = spawn(cmd, args, {
 			cwd: opts.cwd,
 			env: buildCliEnv(process.env, opts),
+			detached: true,
 		});
+		activeCli = child;
 		let stdout = "";
 		let stderr = "";
 		child.stdout.on("data", (d: Buffer) => {
@@ -170,9 +225,10 @@ function run(
 		// A CLI that exits early closes its stdin; "close" reports the outcome.
 		child.stdin.on("error", () => undefined);
 		child.stdin.end(opts.stdin ?? NO_STDIN);
-		const hardLimit = setTimeout(() => child.kill("SIGKILL"), 15 * 60_000);
+		const hardLimit = setTimeout(killActiveCli, 15 * 60_000);
 		let killTimer: NodeJS.Timeout | undefined;
 		child.on("error", (err: Error) => {
+			activeCli = undefined;
 			clearTimeout(hardLimit);
 			clearTimeout(killTimer);
 			fail(err);
@@ -185,6 +241,7 @@ function run(
 			}, opts.killAfterMs);
 		}
 		child.on("close", (code) => {
+			activeCli = undefined;
 			clearTimeout(hardLimit);
 			if (killTimer) {
 				clearTimeout(killTimer);
@@ -645,7 +702,10 @@ function makeRepo(dir: string): void {
 		"# calc\n\nRelease codename: PELICAN-27.\n",
 	);
 	writeFileSync(join(dir, "AGENTS.md"), "Keep answers short.\n");
-	execFileSync("git", ["init", "-q"], { cwd: dir });
+	execFileSync("git", ["init", "-q"], {
+		cwd: dir,
+		env: buildCliEnv(process.env, { home: dir, cwd: dir, vars: {} }),
+	});
 }
 
 /** Runs the fixture's tests on whatever the agent left behind. */

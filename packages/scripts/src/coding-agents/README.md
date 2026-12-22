@@ -4,8 +4,14 @@ Drives the real Codex, OpenCode and Claude Code CLIs against a gateway and
 prints a pass/fail table. It bills real provider usage and needs the CLIs, so
 it never runs in CI. Each CLI gets an isolated home under the system temp dir;
 your own `~/.codex`, `~/.claude` and `~/.config/opencode` are never read or
-written. The CLIs run with approvals off, so they get only the gateway key and
-their own settings, not your shell's environment (`cli-env.ts`).
+written.
+
+The CLIs run without a sandbox and with approvals off. They get only the gateway
+key and their own settings (`cli-env.ts`), but they run as your user, so they can
+still read your files by absolute path and the environment of your other
+processes. Use a container or a separate user when that matters. The matrix
+refuses to start while its own environment holds secrets it does not need, hence
+`env -i` below.
 
 | CLI id               | Wire format                                                |
 | -------------------- | ---------------------------------------------------------- |
@@ -20,15 +26,25 @@ turns), `cancel` (interrupt mid-stream, then continue the session), `fault` and
 `fallback` (need the fault proxy below).
 
 ```bash
-npm install --prefix /tmp/agents @openai/codex opencode-ai @anthropic-ai/claude-code
+A=$(mktemp -d)
+# The real node directory: version-manager shims need your own HOME.
+N=$(dirname "$(node -p process.execPath)")
+# Install scripts run code, so they get no secrets either.
+env -i PATH="$N:$PATH" HOME="$A" npm install --prefix "$A" \
+  @openai/codex@0.179.0 opencode-ai@1.19.6 @anthropic-ai/claude-code@2.1.355
 cd packages/scripts
-LLM_GATEWAY_API_KEY=... pnpm coding-agents-matrix \
-  --base-url https://api.llmgateway.io --bin-dir /tmp/agents/node_modules/.bin \
-  --models azure/gpt-6-luna --out ../../.context/agents
+env -i PATH="$PATH" HOME="$HOME" LLM_GATEWAY_API_KEY=test-token \
+  pnpm coding-agents-matrix --base-url http://localhost:4001 \
+  --bin-dir "$A/node_modules/.bin" --models azure/gpt-6-luna --out ../../.context/agents
 ```
 
-Against a local gateway add `--accounting` (with `DATABASE_URL` set) to compare
-the tokens each CLI reports with the gateway's log rows. Rows are matched on
+This spends money when the local gateway has a real provider key. Any other
+address, production included, also needs `--allow-remote`: ask before a paid run
+and use a key made for the test. The CLIs' homes and repos are deleted at the
+end (`--keep-work` keeps them); the transcripts in `--out` stay.
+
+Against a local gateway add `--accounting` (and `DATABASE_URL` to the `env -i`
+line) to compare the tokens each CLI reports with the gateway's log rows. Rows are matched on
 the `x-llmgateway-scenario` header the harness sends.
 
 ## Faults
@@ -40,9 +56,14 @@ stream. Run a second local gateway with `LLM_AZURE_BASE_URL=http://localhost:141
 
 ```bash
 LLM_AZURE_RESOURCE=<resource> pnpm exec tsx src/coding-agents/fault-proxy.ts
-pnpm coding-agents-matrix --base-url http://localhost:<fault-gateway-port> \
-  --scenarios fault --fault-control http://localhost:14199 --faults 429,content_filter,404,timeout
+env -i PATH="$PATH" HOME="$HOME" LLM_GATEWAY_API_KEY=test-token \
+  pnpm coding-agents-matrix --base-url http://localhost:<fault-gateway-port> \
+  --bin-dir "$A/node_modules/.bin" --scenarios fault \
+  --fault-control http://localhost:14199 --faults 429,content_filter,404,timeout
 ```
+
+The proxy listens on 127.0.0.1 only and stops after 30 minutes without a request
+(`--idle-minutes`).
 
 `fault` takes a pinned model (`azure/gpt-6-luna`) and checks that the CLI stops
 with an error and that a provider's 4xx reaches the caller as a 5xx.

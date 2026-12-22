@@ -23,6 +23,7 @@ const { values } = parseArgs({
 	options: {
 		port: { type: "string", default: "14199" },
 		upstream: { type: "string" },
+		"idle-minutes": { type: "string", default: "30" },
 	},
 });
 
@@ -35,6 +36,18 @@ if (!upstream) {
 	throw new Error("pass --upstream or set LLM_AZURE_RESOURCE");
 }
 
+const idleMinutes = Number(values["idle-minutes"]);
+if (!(idleMinutes > 0)) {
+	throw new Error("--idle-minutes must be a positive number");
+}
+const idleMs = idleMinutes * 60_000;
+
+// A forgotten proxy must not keep running.
+const idleTimer = setTimeout(() => {
+	process.stdout.write(`no request for ${idleMinutes} minutes, stopping\n`);
+	process.exit(0);
+}, idleMs);
+
 let mode: Mode = "pass";
 const hits: Record<string, number> = {};
 
@@ -43,6 +56,7 @@ function azureError(code: string, message: string) {
 }
 
 const server = createServer((req, res) => {
+	idleTimer.refresh();
 	const url = new URL(req.url ?? "/", "http://proxy");
 	if (url.pathname === "/__fault") {
 		const next = url.searchParams.get("mode") as Mode | null;
@@ -172,6 +186,9 @@ const server = createServer((req, res) => {
 	});
 });
 
-server.listen(Number(values.port), () => {
-	process.stdout.write(`fault proxy on :${values.port} -> ${upstream}\n`);
+// Loopback only: anyone who reaches it can switch faults and relay to Azure.
+server.listen(Number(values.port), "127.0.0.1", () => {
+	process.stdout.write(
+		`fault proxy on 127.0.0.1:${values.port} -> ${upstream}\n`,
+	);
 });
