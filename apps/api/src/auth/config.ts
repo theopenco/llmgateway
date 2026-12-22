@@ -26,6 +26,7 @@ import {
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
@@ -337,6 +338,8 @@ export async function checkAndRecordSignupAttempt(
 // small proxy pool sends thousands per IP while slipping under the short
 // per-IP window.
 export const SIGN_IN_DAILY_LIMIT = 100;
+// A sign-up verification mail sent after the answer gives up after this long.
+const BACKGROUND_MAIL_TIMEOUT_MS = 10_000;
 const DAY_SECONDS = 24 * 60 * 60;
 
 /**
@@ -1196,24 +1199,28 @@ If you didn't create this account, feel free to ignore this.
 Cheers,
 The LLM Gateway Team`.trim();
 
-							const send = () =>
+							const send = (timeoutMs?: number) =>
 								sendTransactionalEmail({
 									to: user.email,
 									subject: "Welcome to LLM Gateway — verify your email",
 									text,
+									timeoutMs,
 								});
 							// While sign-up hides existing accounts, a new email must take
 							// as long as a taken one whatever the mail provider does:
-							// send in the background and log a failure.
+							// send in the background (shutdown waits for it), with a
+							// timeout, and log a failure.
 							if (
 								request &&
 								new URL(request.url).pathname.endsWith("/sign-up/email") &&
 								(await signUpHidesExistingAccounts(user.email))
 							) {
-								void send().catch((error: unknown) =>
-									logger.error(
-										"Failed to send verification email",
-										error instanceof Error ? error : new Error(String(error)),
+								runInBackground("sign-up verification email", () =>
+									send(BACKGROUND_MAIL_TIMEOUT_MS).catch((error: unknown) =>
+										logger.error(
+											"Failed to send verification email",
+											error instanceof Error ? error : new Error(String(error)),
+										),
 									),
 								);
 								return;
@@ -1903,11 +1910,24 @@ The LLM Gateway Team`.trim();
 					// authenticated by an IdP their organization controls, and a shared
 					// corporate egress IP with a poor reputation must not gate them.
 					if (!ctx.path.startsWith("/sso/")) {
-						await flagUserIfAbusiveIp({
-							userId,
-							source: "signup",
-							headers: ctx.headers,
-						});
+						const flagIfAbusive = () =>
+							flagUserIfAbusiveIp({
+								userId,
+								source: "signup",
+								headers: ctx.headers,
+							});
+						// The lookup only records a flag and a taken email never gets
+						// here: while sign-up hides existing accounts, keep its time out
+						// of the answer.
+						if (
+							isHosted &&
+							ctx.path === "/sign-up/email" &&
+							(await signUpHidesExistingAccounts(newSession.user.email))
+						) {
+							runInBackground("sign-up abuse IP check", flagIfAbusive);
+						} else {
+							await flagIfAbusive();
+						}
 					}
 
 					// Check if this is a social login by querying the account table

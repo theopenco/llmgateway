@@ -112,7 +112,7 @@ export function hashSignInEmail(email: string): string {
 
 export const accountAttemptsKey = (emailHash: string) =>
 	`auth:sign-in:account:${emailHash}`;
-const knownIpsKey = (emailHash: string) =>
+export const knownIpsKey = (emailHash: string) =>
 	`auth:sign-in:known-ips:${emailHash}`;
 const failureBucketKey = (bucket: number) => `auth:sign-in:failures:${bucket}`;
 // A random value that device tokens are derived from. Deleted when the
@@ -519,16 +519,18 @@ export async function isKnownSignInClient(params: {
 }
 
 /**
- * Remembers the address, clears the backoff and returns the device cookie
- * value, or null when no device token could be minted.
+ * Remembers the address and clears the backoff. Returns the device cookie
+ * value (null when no device token could be minted) and whether the address
+ * was new to the email (true when unsure).
  */
 async function rememberSignInClient(params: {
 	redis: Redis;
 	emailHash: string;
 	ip: string | null;
 	deviceCookie: string | null | undefined;
-}): Promise<string | null> {
+}): Promise<{ cookie: string | null; addedAddress: boolean }> {
 	const { redis, emailHash, ip, deviceCookie } = params;
+	let addedAddress = true;
 	try {
 		const pipeline = redis.multi().del(accountAttemptsKey(emailHash));
 		if (ip) {
@@ -540,7 +542,9 @@ async function rememberSignInClient(params: {
 				.zremrangebyrank(key, 0, -(KNOWN_IPS_PER_ACCOUNT + 1))
 				.expire(key, KNOWN_IP_TTL_SECONDS);
 		}
-		await pipeline.exec();
+		const results = await pipeline.exec();
+		// ZADD answers 0 for an address the email already knew.
+		addedAddress = !ip || results?.[1]?.[1] !== 0;
 	} catch (error) {
 		logger.error(
 			"Failed to remember sign-in client",
@@ -549,12 +553,16 @@ async function rememberSignInClient(params: {
 	}
 	const epoch = await ensureDeviceEpoch(redis, emailHash);
 	if (!epoch) {
-		return null;
+		return { cookie: null, addedAddress };
 	}
 	const token = deviceToken(emailHash, epoch);
-	return [token, ...cookieTokens(deviceCookie).filter((t) => t !== token)]
+	const cookie = [
+		token,
+		...cookieTokens(deviceCookie).filter((t) => t !== token),
+	]
 		.slice(0, KNOWN_DEVICE_TOKENS_PER_COOKIE)
 		.join(".");
+	return { cookie, addedAddress };
 }
 
 /** Removes one address (per /64 for IPv6) from the email's known addresses. */
@@ -830,14 +838,14 @@ export function signInProtection(
 		},
 		emailHash: string,
 	) => {
-		const value = await rememberSignInClient({
+		const { cookie } = await rememberSignInClient({
 			redis,
 			emailHash,
 			ip: getClientIpFromHeaders(ctx.headers),
 			deviceCookie: ctx.getCookie(KNOWN_DEVICE_COOKIE),
 		});
-		if (value) {
-			ctx.setCookie(KNOWN_DEVICE_COOKIE, value, deviceCookieAttributes);
+		if (cookie) {
+			ctx.setCookie(KNOWN_DEVICE_COOKIE, cookie, deviceCookieAttributes);
 		}
 	};
 
@@ -1100,7 +1108,7 @@ export function signInProtection(
 							// Remember first, then check the password date: a reset that
 							// commits after the check forgets this client again, and one
 							// that committed before it is caught here.
-							const value = await rememberSignInClient({
+							const { cookie, addedAddress } = await rememberSignInClient({
 								redis,
 								emailHash,
 								ip,
@@ -1112,8 +1120,13 @@ export function signInProtection(
 							) {
 								// The password changed while this sign-in ran, so it used
 								// the old one: undo the remember, send no cookie, and
-								// leave no session that could vouch for the address.
-								await forgetSignInAddress(redis, emailHash, ip);
+								// leave no session that could vouch for the address. An
+								// address it did not add stays: the reset's own forget
+								// removes an old one, and one known again since was earned
+								// after the change (the reset's browser).
+								if (addedAddress) {
+									await forgetSignInAddress(redis, emailHash, ip);
+								}
 								await ctx.context.internalAdapter.deleteSession(
 									newSession.session.token,
 								);
@@ -1123,10 +1136,10 @@ export function signInProtection(
 									message: "Invalid email or password",
 								});
 							}
-							if (value) {
+							if (cookie) {
 								ctx.setCookie(
 									KNOWN_DEVICE_COOKIE,
-									value,
+									cookie,
 									deviceCookieAttributes,
 								);
 							}

@@ -21,6 +21,7 @@ import {
 	hashSignInEmail,
 	isKnownSignInClient,
 	KNOWN_DEVICE_COOKIE,
+	knownIpsKey,
 	recordSignInFailure,
 } from "@/auth/sign-in-protection.js";
 import { app } from "@/index.js";
@@ -626,6 +627,56 @@ describe("per-account sign-in limit", () => {
 				deviceCookie: null,
 			}),
 		).toBe(false);
+	});
+
+	test("an old-password sign-in caught late keeps an address the reset earned", async () => {
+		vi.stubEnv("SIGN_IN_NEW_DEVICE_ALERTS", "true");
+		const email = await createUser("late-reset-shared");
+		const userId = `sip-late-reset-shared-${run}`;
+		const emailHash = hashSignInEmail(email);
+		const newHash = await hashPassword("NewPassword123!");
+		const sharedIp = freshIp();
+		const zscore = redisClient.zscore.bind(redisClient);
+		// As above, but the reset's browser shares the address: the reset
+		// forgets, then remembers that address as earned with the new password.
+		let reads = 0;
+		const spy = vi
+			.spyOn(redisClient, "zscore")
+			.mockImplementation(async (...args: Parameters<typeof zscore>) => {
+				reads++;
+				if (reads !== 2) {
+					return await zscore(...args);
+				}
+				await db
+					.update(tables.account)
+					.set({ password: newHash, updatedAt: new Date() })
+					.where(eq(tables.account.userId, userId));
+				await db
+					.delete(tables.session)
+					.where(eq(tables.session.userId, userId));
+				await forgetSignInClients(redisClient, email);
+				await redisClient.zadd(knownIpsKey(emailHash), Date.now(), sharedIp);
+				return await zscore(...args);
+			});
+		let signedIn: Response;
+		try {
+			signedIn = await signIn(email, password, sharedIp);
+			expect(reads).toBeGreaterThanOrEqual(2);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(signedIn.status).toBe(401);
+		expect(sessionCookies(signedIn)).not.toContain(`${KNOWN_DEVICE_COOKIE}=`);
+		expect(await sessionCountFor(userId)).toBe(0);
+		expect(
+			await isKnownSignInClient({
+				redis: redisClient,
+				email,
+				emailHash,
+				ip: sharedIp,
+				deviceCookie: null,
+			}),
+		).toBe(true);
 	});
 
 	test("with no configuration, nothing sets a cookie or writes to Redis", async () => {

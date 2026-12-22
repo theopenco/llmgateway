@@ -15,6 +15,8 @@ import {
 	isReservedDomain,
 } from "@/auth/signup-domain-guard.js";
 import { app } from "@/index.js";
+import { drainBackgroundTasks } from "@/lib/background-tasks.js";
+import { checkIpAbuse } from "@/utils/abuse-ip.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
 import { db, eq, inArray, tables } from "@llmgateway/db";
@@ -32,6 +34,12 @@ vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
 	...(await importOriginal()),
 	sendTransactionalEmail: vi.fn(async () => true),
 }));
+
+// The real lookup returns null without an API key; specs slow it down.
+vi.mock(import("@/utils/abuse-ip.js"), async (importOriginal) => {
+	const original = await importOriginal();
+	return { ...original, checkIpAbuse: vi.fn(original.checkIpAbuse) };
+});
 
 const password = "Password123!";
 const MONTH_MS = 30 * 24 * 60 * 60 * 1000;
@@ -129,6 +137,7 @@ function sentSubjects(): string[] {
 
 beforeEach(async () => {
 	vi.mocked(sendTransactionalEmail).mockClear();
+	vi.mocked(checkIpAbuse).mockClear();
 	vi.stubEnv("SIGN_IN_BRAKE", "off");
 	const keys = await redisClient.keys("auth:sign-in:*");
 	if (keys.length > 0) {
@@ -308,10 +317,14 @@ describe("sign-up while verification is required", () => {
 			verified: true,
 			createdAt: monthAgo(),
 		});
+		let delivered = false;
 		vi.mocked(sendTransactionalEmail).mockImplementationOnce(
 			async () =>
 				await new Promise<boolean>((resolve) =>
-					setTimeout(() => resolve(true), 1500),
+					setTimeout(() => {
+						delivered = true;
+						resolve(true);
+					}, 1500),
 				),
 		);
 		const timed = async (email: string) => {
@@ -325,6 +338,10 @@ describe("sign-up while verification is required", () => {
 			return Date.now() - start;
 		};
 		const newMs = await timed(emailFor("new-slow-mail"));
+		// Still sending after the answer; shutdown waits for it.
+		expect(delivered).toBe(false);
+		await drainBackgroundTasks(3000);
+		expect(delivered).toBe(true);
 		const takenMs = await timed(existing.email);
 
 		// The mail goes out in the background; both answers take the floor.
@@ -335,6 +352,62 @@ describe("sign-up while verification is required", () => {
 			expect(ms).toBeGreaterThanOrEqual(SIGN_UP_ANSWER_MS - 5);
 			expect(ms).toBeLessThan(1400);
 		}
+		// The background send has a timeout.
+		expect(sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({ timeoutMs: expect.any(Number) }),
+		);
+	});
+
+	test("a slow abuse lookup does not tell a new email from a taken one", async () => {
+		vi.stubEnv("SIGN_IN_EMAIL_VERIFICATION", "all");
+		const existing = await createUser("taken-slow-abuse", {
+			verified: true,
+			createdAt: monthAgo(),
+		});
+		vi.mocked(checkIpAbuse).mockImplementationOnce(
+			async () =>
+				await new Promise<null>((resolve) =>
+					setTimeout(() => resolve(null), 1500),
+				),
+		);
+		const timed = async (email: string) => {
+			const start = Date.now();
+			const response = await post(
+				"/auth/sign-up/email",
+				{ email, password, name: "New User" },
+				freshIp(),
+			);
+			expect(response.status).toBe(200);
+			return Date.now() - start;
+		};
+		const newMs = await timed(emailFor("new-slow-abuse"));
+		const takenMs = await timed(existing.email);
+
+		// The lookup still runs for the new account, after the answer.
+		expect(checkIpAbuse).toHaveBeenCalledTimes(1);
+		for (const ms of [newMs, takenMs]) {
+			expect(ms).toBeGreaterThanOrEqual(SIGN_UP_ANSWER_MS - 5);
+			expect(ms).toBeLessThan(1400);
+		}
+		await drainBackgroundTasks(3000);
+	});
+
+	test("verification off: a new sign-up still awaits the abuse lookup", async () => {
+		vi.mocked(checkIpAbuse).mockImplementationOnce(
+			async () =>
+				await new Promise<null>((resolve) =>
+					setTimeout(() => resolve(null), 300),
+				),
+		);
+		const start = Date.now();
+		const response = await post(
+			"/auth/sign-up/email",
+			{ email: emailFor("new-off-abuse"), password, name: "New User" },
+			freshIp(),
+		);
+		expect(response.status).toBe(200);
+		expect(checkIpAbuse).toHaveBeenCalledTimes(1);
+		expect(Date.now() - start).toBeGreaterThanOrEqual(300);
 	});
 
 	test("a failed background verification mail is logged and does not change the answer", async () => {
