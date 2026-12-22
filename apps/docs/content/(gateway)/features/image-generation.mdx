@@ -119,6 +119,28 @@ OpenAI draws a reference image with the image model, then a separate authoring m
 
 In chat completions, set `image_config.output_format` to `"svg"` and pass author settings in `image_config.svg`; the image arrives as a `data:image/svg+xml;base64,...` URL.
 
+### SVG through chat completions
+
+QuiverAI's Arrow models (`arrow-2.5`, and `arrow-2.5-telos` for complex illustrations and technical drawings) write SVG code as text, so call them on `/v1/chat/completions`, `/v1/responses` or `/v1/messages` instead of the images endpoints. The answer holds the document in a fenced `svg` block.
+
+```bash
+curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
+  -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "arrow-2.5",
+    "messages": [
+      { "role": "user", "content": "A minimal navy compass icon on a 24px grid" }
+    ]
+  }' | jq -r '.choices[0].message.content'
+```
+
+- **Reference images and vectorization:** add `image_url` parts next to the prompt, such as "Trace this logo as SVG". Up to 14 images per request work.
+- **Edits:** send the previous answer back as the `assistant` message and describe the change in the next `user` message, or paste an existing SVG into the prompt.
+- **Streaming:** progress arrives as reasoning, then the finished SVG in one chunk. A drawing takes from about 15 seconds to over a minute.
+- **Billing:** tokens only, with no price per image. Reasoning counts as output, so even a simple icon can use several thousand output tokens, and `max_tokens` can cut a drawing off before any SVG is returned.
+- `temperature`, `top_p` and the penalty parameters are ignored.
+
 ### OpenAI SDK
 
 Works with the standard OpenAI client library — just point the base URL to LLMGateway.

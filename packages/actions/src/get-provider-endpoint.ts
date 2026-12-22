@@ -1262,6 +1262,8 @@ function resolveProviderEndpoint(
 			}
 			return `${url}/v1/chat/completions`;
 		}
+		case "quiver":
+			return `${url}/v1/responses`;
 		case "minimax":
 			if (imageGenerations) {
 				return `${url}/v1/images/generations`;

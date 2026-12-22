@@ -1024,6 +1024,31 @@ describe("transformStreamingToOpenai", () => {
 		]);
 	});
 
+	it("separates Arrow commentary from the SVG answer that follows it", () => {
+		const commentaryDone = {
+			type: "response.output_item.done",
+			output_index: 0,
+			item: {
+				type: "message",
+				role: "assistant",
+				phase: "commentary",
+				content: [{ type: "output_text", text: "Drawing the icon." }],
+			},
+		};
+		const contentFor = (provider: Provider, data: object) =>
+			transformStreamingToOpenai(provider, "arrow-2.5", data, []).choices[0]
+				.delta.content;
+
+		expect(contentFor("quiver", commentaryDone)).toBe("\n\n");
+		expect(
+			contentFor("quiver", {
+				...commentaryDone,
+				item: { ...commentaryDone.item, phase: "final_answer" },
+			}),
+		).toBeUndefined();
+		expect(contentFor("openai", commentaryDone)).toBeUndefined();
+	});
+
 	it("emits a plain delta for output_item.done without encrypted reasoning", () => {
 		const result = transformStreamingToOpenai(
 			"openai",

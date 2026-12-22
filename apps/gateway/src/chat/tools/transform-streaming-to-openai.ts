@@ -1058,6 +1058,7 @@ export function transformStreamingToOpenai(
 		case "meta":
 		case "meta-contributor":
 		case "aws-mantle":
+		case "quiver":
 		case "perplexity":
 		case "openai": {
 			// Perplexity's Agent API streams the same `response.*` events, so it
@@ -1273,6 +1274,14 @@ export function transformStreamingToOpenai(
 										...(encryptedReasoning && {
 											reasoning_details: encryptedReasoning,
 										}),
+										// Arrow streams a commentary message, then the answer as a
+										// fenced SVG block, which must open on its own line.
+										...(usedProvider === "quiver" &&
+											data.type === "response.output_item.done" &&
+											doneItem?.type === "message" &&
+											doneItem.phase === "commentary" && {
+												content: "\n\n",
+											}),
 										...(data.type === "response.output_item.done" &&
 											doneItem?.type === "message" &&
 											typeof doneItem.phase === "string" && {
