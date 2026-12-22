@@ -3954,7 +3954,7 @@ describe("airside provider portal", () => {
 					.set({ carrierMaxChatInputImages: value })
 					.where(eq(tables.providerDraftModel.id, model.id))
 					.returning();
-				await db.transaction((tx) => syncAirsideModelMetadata(updated, tx));
+				await syncAirsideModelMetadata(updated);
 			}
 		};
 		const imageLimit = async () => {

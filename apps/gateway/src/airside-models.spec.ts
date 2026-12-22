@@ -664,7 +664,7 @@ describe("airside-listed models", () => {
 			.set({ carrierMaxChatInputImages: 8 })
 			.where(eq(tables.providerDraftModel.modelName, "carrier-images"))
 			.returning();
-		await db.transaction((tx) => syncAirsideModelMetadata(listing, tx));
+		await syncAirsideModelMetadata(listing);
 		await clearCache();
 
 		const send = async (count: number) =>
