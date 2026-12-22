@@ -44,6 +44,7 @@ export interface MediaPricingMapping {
 	freeInputImages?: number | null;
 	perSecondPrice?: PriceRecord | null;
 	videoOutputPrice?: string | PriceRecord | null;
+	vision?: boolean | null;
 	maxInputImages?: number | null;
 	maxImagesPerRequest?: number | null;
 	supportedImageResolutions?: string[] | null;
@@ -561,6 +562,19 @@ function mergeOrientations(rows: MediaPricingRow[]): MediaPricingRow[] {
 	return merged;
 }
 
+/** Input images without a rate of their own are billed as text tokens. */
+export function getTextInputLabel(
+	mapping: Pick<
+		MediaPricingMapping,
+		"imageInputPrice" | "maxInputImages" | "vision"
+	>,
+): string {
+	const takesImages = (mapping.maxInputImages ?? (mapping.vision ? 1 : 0)) > 0;
+	return takesImages && !mapping.imageInputPrice
+		? "Text and image input"
+		: "Text input";
+}
+
 const QUALITY_NAMES: Record<string, string> = {
 	low: "Low",
 	medium: "Medium",
@@ -672,13 +686,7 @@ function getImagePricing(
 		tokenRates: metersTokens
 			? toTokenRates(
 					[
-						[
-							"text_input",
-							!mapping.imageInputPrice && (mapping.maxInputImages ?? 0) > 0
-								? "Text and image input"
-								: "Text input",
-							mapping.inputPrice,
-						],
+						["text_input", getTextInputLabel(mapping), mapping.inputPrice],
 						[
 							"cached_input",
 							mapping.cachedImageInputPrice
@@ -751,6 +759,55 @@ export function getMediaPricing(
 		return getImagePricing(mapping, tokenMultiplier);
 	}
 	return null;
+}
+
+const sentenceList = new Intl.ListFormat("en-US", { type: "conjunction" });
+
+function describeUnsizedImage(
+	mapping: MediaPricingMapping,
+	{ columns, rows, estimated, unsizedPrice }: MediaPricing,
+): string | null {
+	if (columns.length > 1) {
+		return mapping.providerId === "xai"
+			? "Without a quality, an image is rendered and billed at medium. Without a size, at 1K."
+			: "Without a size or quality, the provider picks them.";
+	}
+	if (!unsizedPrice) {
+		return null;
+	}
+	if (!estimated) {
+		return `Without a size, an image costs at most ${formatMediaPrice(unsizedPrice.price)}.`;
+	}
+	const same = rows.find(
+		({ prices }) => prices[0]?.price === unsizedPrice.price,
+	);
+	return rows.length > 1 && same
+		? `Without a size, an image costs the same as at ${same.label}.`
+		: null;
+}
+
+/** What images cost beyond the listed sizes, in plain sentences. */
+export function describeUnlistedImages(
+	mapping: MediaPricingMapping,
+	pricing: MediaPricing,
+): string[] {
+	if (pricing.kind !== "image" || pricing.rows.length === 0) {
+		return [];
+	}
+	const { areaPrices } = pricing;
+	return [
+		describeUnsizedImage(mapping, pricing),
+		areaPrices.length > 0 &&
+			`Custom sizes are priced by area: ${sentenceList.format(
+				areaPrices.map(
+					({ upToPixels, price }) =>
+						`${formatMediaPrice(price.price)} up to ${upToPixels / 1_000_000} megapixels`,
+				),
+			)}.`,
+		mapping.svgOutput &&
+			mapping.providerId === "openai" &&
+			"SVG output also bills the tokens of the model that writes the SVG, at that model's rates.",
+	].filter((sentence): sentence is string => Boolean(sentence));
 }
 
 /** Formatted prices with the labels of the rows that share them, in order. */

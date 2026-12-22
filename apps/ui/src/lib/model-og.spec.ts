@@ -389,6 +389,9 @@ describe("image pricing", () => {
 		expect(card("gemini-3.1-flash-lite-image", "google-vertex")).toMatch(
 			/^Estimate \$0\.0336 \/ image\n/,
 		);
+		expect(card("gemini-2.5-flash-image", "google-ai-studio")).toContain(
+			"Text and image input $0.3",
+		);
 	});
 });
 

@@ -13,6 +13,7 @@ import {
 
 import { cn } from "@/lib/utils";
 import {
+	describeUnlistedImages,
 	formatMediaPrice,
 	getMediaPriceDigits,
 	getMediaSpecs,
@@ -124,9 +125,11 @@ function describeTokenPrices({ columns, rows }: MediaPricing): string[] {
 
 /**
  * What the table leaves out: input charges and how the provider meters.
- * `detailed` adds the token rate behind every estimate.
+ * `detailed` adds the token rate behind every estimate and the prices of
+ * images outside the listed sizes.
  */
-export function getMediaPricingNotes(
+function getMediaPricingNotes(
+	mapping: MediaPricingMapping,
 	pricing: MediaPricing,
 	detailed = false,
 ): string[] {
@@ -166,11 +169,22 @@ export function getMediaPricingNotes(
 				: []),
 		);
 	}
+	if (detailed) {
+		notes.push(...describeUnlistedImages(mapping, pricing));
+	}
 	return notes;
 }
 
-/** More options than this do not fit a card, which then spans each row. */
-const MAX_DENSE_COLUMNS = 3;
+/**
+ * Whether the options outgrow a card, counting struck list prices as one more
+ * column. A dense table then spans each row, a full one scrolls.
+ */
+function outgrowsCard({ columns, rows }: MediaPricing): boolean {
+	const discounted = rows.some(({ prices }) =>
+		prices.some((price) => price !== null && price.price < price.list),
+	);
+	return columns.length + Number(discounted) > 3;
+}
 
 /** The row's cheapest to priciest option, after the discount. */
 function MediaPriceSpan({
@@ -254,7 +268,7 @@ export function MediaPriceTable({
 		);
 	}
 
-	if (dense && columns.length > MAX_DENSE_COLUMNS) {
+	if (dense && outgrowsCard(pricing)) {
 		return (
 			<table className="w-full text-xs">
 				<thead>
@@ -300,7 +314,7 @@ export function MediaPriceTable({
 				<tr className="text-[10px] text-muted-foreground">
 					<th
 						scope="col"
-						className="w-px whitespace-nowrap pb-1 pr-3 text-left font-normal uppercase tracking-wider"
+						className="w-px whitespace-nowrap pb-1 pr-2 text-left font-normal uppercase tracking-wider"
 					>
 						{columns.length > 1 ? (
 							UNIT_LABEL[kind]
@@ -315,7 +329,7 @@ export function MediaPriceTable({
 							key={column.id}
 							scope="col"
 							className={cn(
-								"pb-1 pl-2 text-right font-normal",
+								"pb-1 pl-1 text-right font-normal",
 								columns.length === 1 && "uppercase tracking-wider",
 							)}
 						>
@@ -330,13 +344,13 @@ export function MediaPriceTable({
 						<th
 							scope="row"
 							title={row.detail ?? undefined}
-							className="w-px whitespace-nowrap py-px pr-3 text-left font-medium text-foreground"
+							className="w-px whitespace-nowrap py-px pr-2 text-left font-medium text-foreground"
 						>
 							{row.label}
 						</th>
 						{row.prices.map((price, index) => (
-							<td key={columns[index].id} className="py-px pl-2">
-								<span className="relative flex h-5 items-center justify-end whitespace-nowrap px-1.5 tabular-nums">
+							<td key={columns[index].id} className="py-px pl-1">
+								<span className="relative flex h-5 items-center justify-end whitespace-nowrap px-1 tabular-nums">
 									{price ? (
 										<>
 											<MediaPriceHeat
@@ -369,7 +383,7 @@ export function MediaPricingPanel({
 	mapping,
 	pricing,
 	imageInputRequired,
-	dense,
+	dense = true,
 	detailed,
 	className,
 }: {
@@ -380,12 +394,22 @@ export function MediaPricingPanel({
 	detailed?: boolean;
 	className?: string;
 }) {
-	const notes = getMediaPricingNotes(pricing, detailed);
+	const notes = getMediaPricingNotes(mapping, pricing, detailed);
+	const scrolls = !dense && outgrowsCard(pricing);
 	const specs = getMediaSpecs(mapping, pricing, imageInputRequired);
 	return (
 		<div className={cn("space-y-2.5", className)}>
 			<div className="rounded-md border border-border/30 bg-muted/40 p-2.5">
-				<MediaPriceTable pricing={pricing} dense={dense} />
+				<div
+					className="relative overflow-x-auto"
+					{...(scrolls && {
+						role: "group",
+						"aria-label": "Price per size and quality",
+						tabIndex: 0,
+					})}
+				>
+					<MediaPriceTable pricing={pricing} dense={dense} />
+				</div>
 				{notes.length > 0 && (
 					<ul className="mt-2 space-y-0.5 border-t border-border/40 pt-2 text-[11px] leading-snug text-muted-foreground">
 						{notes.map((note) => (

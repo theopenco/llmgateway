@@ -8,6 +8,7 @@ import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 import {
 	getMediaPriceRange,
 	getMediaPricing,
+	getTextInputLabel,
 	takesDiscounts,
 } from "@llmgateway/shared/media-pricing";
 
@@ -214,7 +215,8 @@ export function formatModelOgPricing(
 		audio || image
 			? [
 					tokenRow({
-						"Text input": mapping.inputPrice,
+						[image ? getTextInputLabel(mapping) : "Text input"]:
+							mapping.inputPrice,
 						"Text output":
 							!speechOnly && Number(mapping.outputPrice) > 0
 								? mapping.outputPrice

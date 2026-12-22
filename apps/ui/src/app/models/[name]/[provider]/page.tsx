@@ -31,6 +31,7 @@ import {
 	GlobalDiscountBanner,
 	type DiscountData,
 } from "@/components/models/global-discount-banner";
+import { MediaPricingSection } from "@/components/models/media-pricing-section";
 import {
 	ModelCtaButton,
 	TryInLoungeLink,
@@ -49,7 +50,13 @@ import {
 	findEffectiveProviderDiscount,
 } from "@/lib/discount";
 import { fetchProviders } from "@/lib/fetch-models";
-import { buildMediaPricing, getMediaOffer } from "@/lib/media-pricing";
+import {
+	buildMediaPricing,
+	buildMediaPricingNotes,
+	describeMediaPricing,
+	getMediaOffer,
+	listMediaOffers,
+} from "@/lib/media-pricing";
 import { isLoungeChatModel } from "@/lib/model-utils";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
 import { decodeRouteParam } from "@/lib/route-params";
@@ -211,21 +218,24 @@ export default async function ModelProviderPage({ params }: PageProps) {
 		],
 	};
 
-	const adaptedModel = adaptModel(
-		modelDef,
-		providerMappings.map((p) => ({
-			...p,
-			providerInfo,
-			// Regions deactivate independently, and the cards can reveal a
-			// deactivated one — it must not show a discounted price.
-			discount: isMappingDeactivated(p)
-				? undefined
-				: bannerDiscount?.discountPercent,
-		})),
-	);
+	const pricedMappings = providerMappings.map((p) => ({
+		...p,
+		providerInfo,
+		// Regions deactivate independently, and the cards can reveal a
+		// deactivated one — it must not show a discounted price.
+		discount: isMappingDeactivated(p)
+			? undefined
+			: bannerDiscount?.discountPercent,
+	}));
+	const adaptedModel = adaptModel(modelDef, pricedMappings);
 	const mediaPricing = buildMediaPricing(
 		modelDef,
 		adaptedModel.providerDetails,
+	);
+	const mediaOffers = listMediaOffers(
+		canonicalName,
+		modelDef.output,
+		pricedMappings,
 	);
 
 	// OCR bills per page and media per image or second; their zero token prices
@@ -589,17 +599,35 @@ export default async function ModelProviderPage({ params }: PageProps) {
 					</div>
 
 					<div className="mb-8">
-						<div className="flex flex-col md:flex-row md:items-center md:justify-between mb-6 gap-2">
-							<div>
-								<h2 className="text-xl md:text-2xl font-semibold mb-2">
-									{providerInfo?.name ?? decodedProvider} Pricing for{" "}
-									{modelDef.name}
-								</h2>
-								<p className="text-muted-foreground">
-									View detailed pricing and capabilities for this provider.
-								</p>
+						{mediaPricing ? (
+							<div className="mb-8">
+								<MediaPricingSection
+									modelName={modelDef.name ?? modelDef.id}
+									title={`${providerInfo?.name ?? decodedProvider} pricing for ${modelDef.name ?? modelDef.id}`}
+									summary={describeMediaPricing(
+										modelDef.name ?? modelDef.id,
+										mediaOffers,
+									)}
+									data={mediaPricing}
+									notes={buildMediaPricingNotes(
+										mediaOffers,
+										modelDef.maxVideoDurationSeconds,
+									)}
+								/>
 							</div>
-						</div>
+						) : (
+							<div className="flex flex-col md:flex-row md:items-center md:justify-between mb-6 gap-2">
+								<div>
+									<h2 className="text-xl md:text-2xl font-semibold mb-2">
+										{providerInfo?.name ?? decodedProvider} Pricing for{" "}
+										{modelDef.name}
+									</h2>
+									<p className="text-muted-foreground">
+										View detailed pricing and capabilities for this provider.
+									</p>
+								</div>
+							</div>
+						)}
 
 						<DetailProviderCards
 							performanceModelId={canonicalName}

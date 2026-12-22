@@ -1,4 +1,5 @@
 import {
+	describeUnlistedImages,
 	formatMediaPrice,
 	formatVideoLengths,
 	getMediaPriceDigits,
@@ -390,20 +391,11 @@ export function describeInputLengths(mapping: MediaPricingMapping): string[] {
 	});
 }
 
-/** "1K" for the listed size an image without one costs as much as. */
-function unsizedRowLabel({ rows, unsizedPrice }: MediaPricing): string | null {
-	return rows.length > 1 && unsizedPrice
-		? (rows.find(({ prices }) => prices[0]?.price === unsizedPrice.price)
-				?.label ?? null)
-		: null;
-}
-
 function billingNotes(
 	{ mapping, pricing }: MediaOffer,
 	maxVideoDurationSeconds: number | undefined,
 ): string[] {
-	const { rows, columns, estimated, unsizedPrice, areaPrices, tokenRates } =
-		pricing;
+	const { rows, columns, estimated, tokenRates } = pricing;
 	const isVideo = pricing.kind === "video";
 	const notes: string[] = [];
 	if (rows.some((row) => row.tokenPrices)) {
@@ -445,35 +437,7 @@ function billingNotes(
 	if (inputLengths) {
 		notes.push(inputLengths);
 	}
-	if (unsizedPrice && !estimated) {
-		notes.push(
-			`Without a size, an image costs at most ${formatMediaPrice(unsizedPrice.price)}.`,
-		);
-	}
-	const unsizedLabel = estimated ? unsizedRowLabel(pricing) : null;
-	if (unsizedLabel) {
-		notes.push(
-			`Without a size, an image costs the same as at ${unsizedLabel}.`,
-		);
-	}
-	if (estimated && columns.length > 1 && !isVideo) {
-		notes.push("Without a size or quality, the provider picks them.");
-	}
-	if (areaPrices.length > 0) {
-		notes.push(
-			`Custom sizes are priced by area: ${listFormat.format(
-				areaPrices.map(
-					({ upToPixels, price }) =>
-						`${formatMediaPrice(price.price)} up to ${upToPixels / 1_000_000} megapixels`,
-				),
-			)}.`,
-		);
-	}
-	if (mapping.svgOutput && mapping.providerId === "openai") {
-		notes.push(
-			"SVG output also bills the tokens of the model that writes the SVG, at that model's rates.",
-		);
-	}
+	notes.push(...describeUnlistedImages(mapping, pricing));
 	const webSearch = Number(mapping.webSearchPrice ?? 0);
 	if (webSearch > 0) {
 		notes.push(

@@ -1,5 +1,6 @@
 "use client";
 
+import { ArrowUpRight } from "lucide-react";
 import { useId, useState } from "react";
 
 import {
@@ -29,7 +30,6 @@ import type {
 	PricingCell,
 } from "@/components/models/media-rate-matrix";
 import type { MediaPricingData } from "@/lib/media-pricing";
-import type { ReactNode } from "react";
 
 /** Up to this many clip lengths are buttons; more get a slider. */
 const MAX_LENGTH_BUTTONS = 4;
@@ -292,18 +292,17 @@ function CostEstimate({
 
 export function MediaPricingSection({
 	modelName,
+	title = `${modelName} pricing`,
 	summary,
 	data,
 	notes,
-	children,
 }: {
 	modelName: string;
+	title?: string;
 	summary: string;
 	data: MediaPricingData;
 	/** Billing rules in plain text; code goes in backticks. */
 	notes: string[];
-	/** Shown under the prices, e.g. a link to the docs. */
-	children?: ReactNode;
 }) {
 	const isVideo = data.providers[0].pricing[STANDARD_TIER].kind === "video";
 	const [tierId, setTierId] = useState(STANDARD_TIER);
@@ -367,14 +366,20 @@ export function MediaPricingSection({
 					</li>
 				))}
 			</ul>
-			{children}
+			<a
+				href={`https://docs.llmgateway.io/features/${isVideo ? "video" : "image"}-generation`}
+				className="inline-flex items-center gap-1 text-sm font-medium underline-offset-4 hover:underline"
+			>
+				{isVideo ? "Video" : "Image"} generation docs
+				<ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+			</a>
 		</div>
 	);
 
 	return (
 		<div>
 			<h2 className="text-xl font-semibold text-balance md:text-2xl">
-				{modelName} pricing
+				{title}
 			</h2>
 			<p className="mb-5 mt-1 max-w-3xl text-muted-foreground text-pretty">
 				{summary}

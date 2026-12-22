@@ -2,7 +2,6 @@ import {
 	Activity,
 	AlertTriangle,
 	ArrowLeft,
-	ArrowUpRight,
 	Zap,
 	Eye,
 	FileJson2,
@@ -677,16 +676,7 @@ export default async function ModelPage({ params }: PageProps) {
 										mediaOffers,
 										modelDef.maxVideoDurationSeconds,
 									)}
-								>
-									<a
-										href={`https://docs.llmgateway.io/features/${modelDef.output?.includes("video") ? "video" : "image"}-generation`}
-										className="inline-flex items-center gap-1 text-sm font-medium underline-offset-4 hover:underline"
-									>
-										{modelDef.output?.includes("video") ? "Video" : "Image"}{" "}
-										generation docs
-										<ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-									</a>
-								</MediaPricingSection>
+								/>
 							</section>
 						),
 					},

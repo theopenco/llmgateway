@@ -3,6 +3,7 @@ import { describe, expect, it, test } from "vitest";
 import { models } from "@llmgateway/models";
 
 import {
+	describeUnlistedImages,
 	estimateMediaCost,
 	formatMediaPrice,
 	formatVideoLengths,
@@ -361,7 +362,44 @@ describe("image price table", () => {
 			cataloguePricing(modelId).tokenRates.find(({ id }) => id === "text_input")
 				?.label;
 		expect(label("gemini-2.5-flash-image")).toBe("Text and image input");
+		// Declares vision, but no reference image limit.
+		expect(label("gemini-2.5-flash-image-preview")).toBe(
+			"Text and image input",
+		);
 		expect(label("gemini-3-pro-image")).toBe("Text input");
+	});
+
+	it.each([
+		[
+			"seedream-5-5",
+			[
+				"Without a size, an image costs at most $0.035.",
+				"Custom sizes are priced by area: $0.02 up to 2.61 megapixels and $0.035 up to 4.63 megapixels.",
+			],
+		],
+		["minimax-h3-image", ["Without a size, an image costs the same as at 4K."]],
+		[
+			"grok-imagine-image-2-0",
+			[
+				"Without a quality, an image is rendered and billed at medium. Without a size, at 1K.",
+			],
+		],
+		[
+			"gpt-image-2.6-flare",
+			[
+				"Without a size or quality, the provider picks them.",
+				"SVG output also bills the tokens of the model that writes the SVG, at that model's rates.",
+			],
+		],
+		["seedream-5-0-flash", []],
+		["seedance-2-5", []],
+	])("says what %s costs beyond the listed sizes", (modelId, expected) => {
+		expect(
+			describeUnlistedImages(
+				catalogueMapping(modelId).mapping,
+				cataloguePricing(modelId),
+			),
+		).toEqual(expected);
 	});
 
 	it("does not call a metered default size any size", () => {
