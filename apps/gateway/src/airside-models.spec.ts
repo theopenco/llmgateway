@@ -406,6 +406,36 @@ describe("airside-listed models", () => {
 		expect(mapping.requiresBase64Images).toBe(true);
 	});
 
+	test("does not inherit the retirement dates of a static catalogue entry", async () => {
+		const retired = models
+			.find((model) => model.id === "deepseek-v4.1-flash")!
+			.providers.find((mapping) => mapping.providerId === "novita");
+		expect(retired).toHaveProperty("deprecatedAt");
+		try {
+			await materializeTestMapping({
+				providerId: "novita",
+				modelId: "deepseek-v4.1-flash",
+				inputPrice: "1e-6",
+				outputPrice: "2e-6",
+			});
+			const listed = await findAirsideModel("novita", "deepseek-v4.1-flash");
+			const { mapping } = airsideListingToModelDefinition(listed!);
+			expect(mapping.deprecatedAt).toBeUndefined();
+			expect(mapping.deactivatedAt).toBeUndefined();
+		} finally {
+			// The catalogue tables outlive the harness reset.
+			await db
+				.delete(tables.modelProviderMapping)
+				.where(
+					and(
+						eq(tables.modelProviderMapping.modelId, "deepseek-v4.1-flash"),
+						eq(tables.modelProviderMapping.providerId, "novita"),
+					),
+				);
+			await clearCache();
+		}
+	});
+
 	test("resolves an Airside listing registered under a static alias", async () => {
 		await materializeTestMapping({
 			providerId: "quartz",
