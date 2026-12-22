@@ -9,6 +9,8 @@ const EXHAUSTED_PROVIDER_ACCOUNT_PATTERNS = [
 	/insufficient balance/i,
 	/reaching the monthly spending limit/i,
 	/free trial quota for the service has been exhausted/i,
+	// Azure's 400 for a deployment with no quota left on our resource.
+	/insufficient quota available for instant inference/i,
 ];
 
 export function hasExhaustedProviderAccountError(errorText?: string): boolean {
