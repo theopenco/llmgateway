@@ -2802,8 +2802,13 @@ describe("airside-listed models", () => {
 							messages: [{ role: "user", content: "Say hi" }],
 						}),
 					});
-					expect(response.status).toBe(429);
-					expect(await response.text()).toContain("maximum 0 requests per day");
+					const pinned = model !== "sky-large";
+					expect(response.status).toBe(pinned ? 503 : 429);
+					expect(await response.text()).toContain(
+						pinned
+							? "Provider acme-sky is currently unavailable"
+							: "maximum 0 requests per day",
+					);
 				}
 			}
 			expect(captured).toHaveLength(0);

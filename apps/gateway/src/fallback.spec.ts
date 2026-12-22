@@ -11,7 +11,7 @@ import {
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { db, eq, tables, type Log } from "@llmgateway/db";
+import { db, eq, ne, tables, type Log } from "@llmgateway/db";
 import { getProviderDefinition } from "@llmgateway/models";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import { maskToken } from "@llmgateway/shared/mask-token";
@@ -3657,8 +3657,13 @@ describe("fallback and error status code handling", () => {
 				}
 			}
 
-			const pinned = (content: string, stream = false, headers = {}) =>
-				app.request("/v1/chat/completions", {
+			const pinned = (
+				content: string,
+				stream = false,
+				headers = {},
+				path = "/v1/chat/completions",
+			) =>
+				app.request(path, {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/json",
@@ -3667,6 +3672,7 @@ describe("fallback and error status code handling", () => {
 					},
 					body: JSON.stringify({
 						model: "together-ai/glm-4.7",
+						max_tokens: 100,
 						stream,
 						messages: [{ role: "user", content }],
 					}),
@@ -3716,24 +3722,91 @@ describe("fallback and error status code handling", () => {
 				},
 			);
 
-			test("answers 5xx, not the substitute's 400, when nothing can serve it", async () => {
+			test.each([
+				["/v1/chat/completions", false],
+				["/v1/chat/completions", true],
+				["/v1/messages", false],
+				["/v1/messages", true],
+			] as const)(
+				"names the pinned provider when every substitute fails (%s, stream: %s)",
+				async (path, stream) => {
+					await setupRerouted("cap");
+
+					const res = await pinned("TRIGGER_NO_QUOTA_400", stream, {}, path);
+					if (stream) {
+						expect(res.status).toBe(200);
+					} else {
+						expect(res.status).toBeGreaterThanOrEqual(500);
+					}
+					const body = await res.text();
+					expect(body).toContain(
+						"Provider together-ai is currently unavailable for glm-4.7",
+					);
+					expect(body).not.toContain("Insufficient quota");
+					expect(body).not.toContain("Error from provider");
+
+					const logs = await waitForLogs(2);
+					expect(logs.map((log) => log.usedProvider).sort()).toEqual([
+						"novita",
+						"zai",
+					]);
+				},
+			);
+
+			test("a substitute's genuine client error is passed through", async () => {
 				await setupRerouted("cap");
 
-				const res = await pinned("TRIGGER_NO_QUOTA_400");
-				expect(res.status).toBeGreaterThanOrEqual(500);
-
-				const logs = await waitForLogs(2);
-				expect(logs.map((log) => log.usedProvider).sort()).toEqual([
-					"novita",
-					"zai",
-				]);
+				const res = await pinned("TRIGGER_STATUS_400");
+				expect(res.status).toBe(400);
+				expect(await res.text()).not.toContain("currently unavailable");
 			});
 
-			test("X-No-Fallback still rejects instead of rerouting", async () => {
-				await setupRerouted("cap");
+			test.each(["/v1/chat/completions", "/v1/messages"])(
+				"X-No-Fallback answers a switched-off pin with a 503 that names it (%s)",
+				async (path) => {
+					await setupRerouted("cap");
 
-				const res = await pinned("hello", false, { "X-No-Fallback": "true" });
-				expect(res.status).toBe(429);
+					const res = await pinned(
+						"hello",
+						false,
+						{ "X-No-Fallback": "true" },
+						path,
+					);
+					expect(res.status).toBe(503);
+					expect(await res.text()).toContain(
+						"Provider together-ai is currently unavailable for glm-4.7. X-No-Fallback is set",
+					);
+					const [log] = await waitForLogs(1);
+					expect(log).toMatchObject({
+						finishReason: "gateway_error",
+						requestedProvider: "together-ai",
+					});
+				},
+			);
+
+			test("X-No-Fallback answers a used-up cap with a 429", async () => {
+				await setupRerouted("cap");
+				await db
+					.update(tables.rateLimit)
+					.set({ maxRpd: 1 })
+					.where(eq(tables.rateLimit.id, "rate-limit-together"));
+
+				const headers = { "X-No-Fallback": "true" };
+				expect((await pinned("hello", false, headers)).status).toBe(200);
+				expect((await pinned("hello", false, headers)).status).toBe(429);
+			});
+
+			test("a switched-off pin without a substitute answers 503", async () => {
+				await setupRerouted("cap");
+				await db
+					.delete(tables.providerKey)
+					.where(ne(tables.providerKey.provider, "together-ai"));
+
+				const res = await pinned("hello");
+				expect(res.status).toBe(503);
+				expect(await res.text()).toContain(
+					"Provider together-ai is currently unavailable for glm-4.7. No other provider",
+				);
 			});
 		});
 
