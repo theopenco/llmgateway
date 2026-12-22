@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { models } from "@llmgateway/models";
 
+import { messagesEndWithAssistant } from "./messages-end-with-assistant.js";
 import { validateModelCapabilities } from "./validate-model-capabilities.js";
 
 import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
@@ -152,6 +153,22 @@ describe("validateModelCapabilities - assistant prefill", () => {
 			).toThrow(/conversation ending on an assistant message/);
 		},
 	);
+
+	it("accepts a conversation ending on an empty assistant message for gemini-3.7-flash", () => {
+		expect(() =>
+			validateModelCapabilities(
+				getModel("gemini-3.7-flash"),
+				"gemini-3.7-flash",
+				"google-vertex",
+				{
+					hasAssistantPrefill: messagesEndWithAssistant([
+						{ role: "user", content: "Hello" },
+						{ role: "assistant", content: "" },
+					]),
+				},
+			),
+		).not.toThrow();
+	});
 
 	it("allows when a sibling provider accepts a trailing assistant message", () => {
 		expect(() =>
