@@ -63,6 +63,7 @@ import { liftToolResultImages } from "./lift-tool-result-images.js";
 import { orderToolResultReminders } from "./order-tool-result-reminders.js";
 import { parseDataUrl } from "./parse-data-url.js";
 import { parseToolCallArguments } from "./parse-tool-call-arguments.js";
+import { prepareSvgOnlyInput } from "./prepare-svg-only-input.js";
 import { processImageUrl } from "./process-image-url.js";
 import { usesAwsBedrockConverse } from "./provider-api-format.js";
 import { RequestError } from "./request-error.js";
@@ -3495,10 +3496,14 @@ export async function prepareRequestBody(
 									: [rest];
 							})
 						: messagesWithReasoningDetails;
-				const transformedMessages = transformMessagesForResponsesApi(
+				const responsesInput = transformMessagesForResponsesApi(
 					responsesMessages,
 					isDeepseekV4,
 				);
+				const transformedMessages =
+					usedProvider === "quiver"
+						? prepareSvgOnlyInput(responsesInput, image_config)
+						: responsesInput;
 
 				// Bedrock Mantle only accepts `data:` (or `s3://`) image URLs and
 				// rejects remote http(s) references outright, so fetch user-supplied
@@ -3621,6 +3626,16 @@ export async function prepareRequestBody(
 
 				if (usedProvider === "quiver") {
 					responsesBody.store = false;
+					// Effort is Arrow's quality control.
+					const quality = providerMappingForOptions?.reasoningEfforts?.find(
+						(effort) => effort === image_config?.image_quality,
+					);
+					if (quality && reasoning_effort === undefined) {
+						responsesBody.reasoning = {
+							...responsesBody.reasoning,
+							effort: quality,
+						};
+					}
 				}
 
 				if (usedProvider === "openai" || usedProvider === "azure") {

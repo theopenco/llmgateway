@@ -58,6 +58,17 @@ export function isSvgMediaType(mediaType: string | undefined): boolean {
 	return mediaType === "image/svg+xml";
 }
 
+/** The AI SDK sniffs raster signatures only and labels an SVG a PNG. */
+export function generatedImageMediaType(image: {
+	base64: string;
+	mediaType?: string;
+}): string {
+	// Base64 of "<svg" and "<?xml".
+	return /^(PHN2Z|PD94bW)/.test(image.base64)
+		? "image/svg+xml"
+		: image.mediaType || "image/png";
+}
+
 export function historyInputImage(
 	apiUrl: string,
 	itemId: string,

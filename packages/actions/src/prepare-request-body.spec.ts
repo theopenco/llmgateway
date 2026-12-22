@@ -9885,7 +9885,11 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 	describe("quiver", () => {
 		async function prepareArrow(
 			messages: BaseMessage[],
-			options: { maxTokens?: number; effort?: "low" } = {},
+			options: {
+				maxTokens?: number;
+				effort?: "low";
+				imageConfig?: { image_size?: string; image_quality?: string };
+			} = {},
 		) {
 			return (await prepareRequestBody(
 				"quiver",
@@ -9905,8 +9909,36 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 				options.effort,
 				true, // supportsReasoning
 				false, // isProd
+				undefined, // maxImageSizeMB
+				undefined, // userPlan
+				undefined, // sensitive_word_check
+				options.imageConfig,
 			)) as OpenAIResponsesRequestBody;
 		}
+
+		test("maps image quality to effort unless the caller set one", async () => {
+			const messages: BaseMessage[] = [{ role: "user", content: "A cat" }];
+			const effortFor = async (image_quality: string, effort?: "low") =>
+				(
+					await prepareArrow(messages, {
+						effort,
+						imageConfig: { image_quality },
+					})
+				).reasoning?.effort;
+
+			expect(await effortFor("high")).toBe("high");
+			expect(await effortFor("high", "low")).toBe("low");
+			expect(await effortFor("auto")).toBeUndefined();
+		});
+
+		test("sends the image size as a canvas", async () => {
+			const requestBody = await prepareArrow(
+				[{ role: "user", content: "A cat" }],
+				{ imageConfig: { image_size: "1536x1024" } },
+			);
+
+			expect(JSON.stringify(requestBody.input)).toContain("0 0 1536 1024");
+		});
 
 		test("sends a stateless Responses body without fields Arrow rejects", async () => {
 			const requestBody = await prepareArrow(

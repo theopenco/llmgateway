@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	generatedImageMediaType,
 	getModelImageConfig,
 	historyImage,
 	selectionSupportsSvgOutput,
@@ -175,6 +176,18 @@ it.each([
 		expect(selectionSupportsSvgOutput(models, compare)).toBe(expected);
 	},
 );
+
+it("labels a generated SVG the AI SDK took for a PNG", () => {
+	const typeOf = (text: string) =>
+		generatedImageMediaType({
+			base64: Buffer.from(text).toString("base64"),
+			mediaType: "image/png",
+		});
+
+	expect(typeOf("<svg></svg>")).toBe("image/svg+xml");
+	expect(typeOf('<?xml version="1.0"?><svg></svg>')).toBe("image/svg+xml");
+	expect(typeOf("\x89PNG")).toBe("image/png");
+});
 
 it("keeps saved SVGs vector with their media type", () => {
 	const image = historyImage(

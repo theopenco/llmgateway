@@ -1412,6 +1412,7 @@ export const ChatUI = ({
 		usesPixelDimensions,
 		availableSizes,
 		supportsQuality,
+		svgOnly,
 		availableQualities: qualityOptions,
 		supportsModeration,
 		availableModerations: moderationOptions,
@@ -2526,23 +2527,42 @@ export const ChatUI = ({
 								</>
 							)}
 							{supportsImageGen && usesPixelDimensions && !isGptImage && (
-								<Select
-									value={alibabaImageSize}
-									onValueChange={setAlibabaImageSize}
-								>
-									<SelectTrigger size="sm" className="min-w-[130px]">
-										<SelectValue placeholder="Image Size" />
-									</SelectTrigger>
-									<SelectContent>
-										{availableSizes.map((size) => (
-											<SelectItem key={size} value={size}>
-												{size}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
+								<>
+									<Select
+										value={alibabaImageSize}
+										onValueChange={setAlibabaImageSize}
+									>
+										<SelectTrigger size="sm" className="min-w-[130px]">
+											<SelectValue placeholder="Image Size" />
+										</SelectTrigger>
+										<SelectContent>
+											{availableSizes.map((size) => (
+												<SelectItem key={size} value={size}>
+													{size}
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
+									{supportsQuality && (
+										<Select
+											value={imageQuality}
+											onValueChange={setImageQuality}
+										>
+											<SelectTrigger size="sm" className="min-w-[100px]">
+												<SelectValue placeholder="Quality" />
+											</SelectTrigger>
+											<SelectContent>
+												{qualityOptions.map((q) => (
+													<SelectItem key={q} value={q}>
+														{q.charAt(0).toUpperCase() + q.slice(1)}
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
+									)}
+								</>
 							)}
-							{supportsImageGen && (
+							{supportsImageGen && !svgOnly && (
 								<Select
 									value={String(imageCount)}
 									onValueChange={(val) =>

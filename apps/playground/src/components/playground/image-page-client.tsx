@@ -596,7 +596,7 @@ export default function ImagePageClient({
 					modelName: getModelName(modelId),
 					imageSize: requestedSize,
 					images: [],
-					imageCount,
+					imageCount: getModelImageConfig(modelId).svgOnly ? 1 : imageCount,
 					isLoading: true,
 				})),
 			};
@@ -651,7 +651,7 @@ export default function ImagePageClient({
 								model: modelId,
 								image_config: useSvg
 									? { ...imageConfigBody, output_format: "svg", n: 1 }
-									: imageConfigBody,
+									: { ...imageConfigBody, n: result.imageCount },
 								...(useFlex ? { service_tier: "flex" } : {}),
 								...(inputImages.length > 0
 									? {

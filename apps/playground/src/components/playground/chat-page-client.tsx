@@ -1082,7 +1082,7 @@ export default function ChatPageClient({
 			const useImageGen =
 				supportsImageGen && !(supportsImages && hasImageAttachments);
 
-			const { isGptImage, usesPixelDimensions } =
+			const { isGptImage, usesPixelDimensions, svgOnly } =
 				getModelImageConfig(selectedModel);
 
 			// Always forward the user's quality choice (including "auto") so it
@@ -1111,7 +1111,7 @@ export default function ChatPageClient({
 									}),
 							...(includeQuality && { image_quality: imageQuality }),
 							...(includeModeration && { moderation: imageModeration }),
-							n: imageCount,
+							n: svgOnly ? 1 : imageCount,
 						}
 					: {
 							...(imageAspectRatio !== "auto" && {
@@ -3500,7 +3500,7 @@ function ExtraChatPanel({
 			const useImageGen =
 				supportsImageGen && !(supportsImages && hasImageAttachments);
 
-			const { isGptImage, usesPixelDimensions } =
+			const { isGptImage, usesPixelDimensions, svgOnly } =
 				getModelImageConfig(selectedModel);
 
 			// Always forward the user's quality choice (including "auto") so it
@@ -3529,7 +3529,7 @@ function ExtraChatPanel({
 									}),
 							...(includeQuality && { image_quality: imageQuality }),
 							...(includeModeration && { moderation: imageModeration }),
-							n: imageCount,
+							n: svgOnly ? 1 : imageCount,
 						}
 					: {
 							...(imageAspectRatio !== "auto" && {
