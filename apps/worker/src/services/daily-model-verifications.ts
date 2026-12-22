@@ -5,6 +5,7 @@ import {
 	DAILY_MODEL_VERIFICATION_PREFIX,
 	DAILY_KEY_CHECK_PREFIX,
 	createQueuedModelVerificationChecks,
+	imageLimitVerificationTarget,
 	mappingTarget,
 	buildVerificationTarget,
 	modelVerificationEnvironmentToken,
@@ -253,6 +254,92 @@ export async function scheduleDailyModelVerifications(
 	}
 }
 
+/**
+ * A carrier's image limit was proven on one endpoint and key. When either
+ * changes, test it again; the limit stays in force whatever the result.
+ */
+export async function scheduleImageLimitReverifications(): Promise<number> {
+	const listings = await db.query.providerDraftModel.findMany({
+		where: {
+			status: { eq: "active" },
+			pausedAt: { isNull: true },
+			vision: { eq: true },
+			carrierMaxChatInputImages: { isNotNull: true },
+			imageLimitVerification: {
+				status: { eq: "passed" },
+				credentialSource: { eq: "carrier" },
+			},
+		},
+		with: { imageLimitVerification: true },
+	});
+	let queued = 0;
+	for (const listing of listings) {
+		const proof = listing.imageLimitVerification;
+		const limit = listing.carrierMaxChatInputImages;
+		const mapping = await db.query.modelProviderMapping.findFirst({
+			where: {
+				providerId: { eq: listing.providerId },
+				modelId: { eq: listing.modelName },
+				source: { eq: "airside" },
+				region: { isNull: true },
+			},
+			columns: { id: true },
+		});
+		const live = mapping && (await liveVerificationMapping(mapping.id));
+		if (!proof || !limit || !live) {
+			continue;
+		}
+		const current = await currentVerificationTarget(live, db);
+		if (
+			!current.credentialFingerprint ||
+			current.credentialFingerprint === proof.target.credentialFingerprint
+		) {
+			continue;
+		}
+		const target = imageLimitVerificationTarget(
+			{ ...current, gatewayExecutionVersion: undefined },
+			limit,
+		);
+		queued += await db.transaction(async (tx) => {
+			const [locked] = await tx
+				.select({ id: tables.providerDraftModel.id })
+				.from(tables.providerDraftModel)
+				.where(
+					and(
+						eq(tables.providerDraftModel.id, listing.id),
+						eq(tables.providerDraftModel.imageLimitVerificationId, proof.id),
+					),
+				)
+				.for("update", { skipLocked: true });
+			if (!locked) {
+				return 0;
+			}
+			// A run already active on the listing leaves this for a later scan.
+			const [created] = await tx
+				.insert(tables.providerModelVerification)
+				.values({
+					providerCompanyId: listing.providerCompanyId,
+					initiatedBy: "admin",
+					draftModelId: listing.id,
+					target,
+					checks: createQueuedModelVerificationChecks(target),
+					credentialSource: "carrier",
+				})
+				.onConflictDoNothing()
+				.returning({ id: tables.providerModelVerification.id });
+			if (!created) {
+				return 0;
+			}
+			await tx
+				.update(tables.providerDraftModel)
+				.set({ imageLimitVerificationId: created.id })
+				.where(eq(tables.providerDraftModel.id, listing.id));
+			return 1;
+		});
+	}
+	return queued;
+}
+
 /** Scheduled runs never reuse the terminal history's erased ciphertext. */
 export async function resolveDailyVerificationCredential(
 	job: Pick<Verification, "modelProviderMappingId" | "target">,
@@ -291,7 +378,11 @@ export function sameVerificationDeclaration(
 ): boolean {
 	const reduce = daily
 		? dailyVerificationTarget
-		: (target: ProviderModelVerificationTarget) => target;
+		: // Preflights never test the image limit.
+			(target: ProviderModelVerificationTarget) => ({
+				...target,
+				maxChatInputImages: null,
+			});
 	return isDeepStrictEqual(
 		buildVerificationTarget(reduce(left)),
 		buildVerificationTarget(reduce(right)),

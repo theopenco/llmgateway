@@ -6978,6 +6978,13 @@ export const providerDraftModel = snakeCase.table(
 		// that the listing form does not manage. Materialized with the listing
 		// so it keeps serving the same way once the static entry is removed.
 		catalogueMetadata: jsonb().$type<AirsideCatalogueMetadata>(),
+		// The carrier's own cap on images per chat request, written only once a
+		// test request with that many images passed. A cap in
+		// `catalogueMetadata` (model catalogue or admin) takes precedence.
+		carrierMaxChatInputImages: integer(),
+		// The run testing, or that last tested, the carrier's image cap. No FK:
+		// the run already references this row.
+		imageLimitVerificationId: text(),
 		// Set while the carrier has taken an active listing out of service; its
 		// catalogue mappings are inactive until resumed. No review involved.
 		pausedAt: timestamp(),
@@ -7068,6 +7075,13 @@ export interface ProviderModelVerificationTarget {
 	maxOutput?: number | null;
 	/** The listing declares a cached input price, so repeats must report cache hits. */
 	promptCaching?: boolean;
+	/** Images one chat request may carry; tested with exactly that many. */
+	maxChatInputImages?: number | null;
+	/**
+	 * Set on a run that sends only these checks. It proves nothing else about
+	 * the listing, so it never counts as a preflight.
+	 */
+	onlyChecks?: string[];
 	/** Proposed prices before a new listing has a filing. */
 	pricing?: {
 		inputPrice: string;

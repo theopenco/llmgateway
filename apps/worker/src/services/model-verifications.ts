@@ -12,6 +12,7 @@ import {
 	providerVerificationCredentialFingerprint,
 	airsideInferencePricing,
 	environmentVerificationCredentialFingerprint,
+	syncAirsideModelMetadata,
 } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { and, asc, cdb, db, eq, lt, tables, sql } from "@llmgateway/db";
@@ -514,6 +515,49 @@ async function narrowReasoningEfforts(
 	});
 }
 
+/**
+ * Records an image-limit test and, when it passed, puts the limit in force.
+ * One transaction, so a run never reads as passed without its limit serving.
+ */
+async function completeImageLimitTest(
+	job: VerificationRow,
+	passed: boolean,
+	complete: (tx: Pick<typeof db, "update">) => Promise<boolean>,
+): Promise<void> {
+	const { maxChatInputImages } = job.target;
+	const applied = await cdb.transaction(async (tx) => {
+		// The listing before the run, the order the API takes when queueing one.
+		const [model] = await tx
+			.select()
+			.from(tables.providerDraftModel)
+			.where(eq(tables.providerDraftModel.id, job.draftModelId ?? ""))
+			.for("update")
+			.$withCache(false);
+		if (!(await complete(tx)) || !passed) {
+			return false;
+		}
+		// The carrier removed or replaced the limit while the test ran.
+		if (model?.imageLimitVerificationId !== job.id || !maxChatInputImages) {
+			return false;
+		}
+		const [updated] = await tx
+			.update(tables.providerDraftModel)
+			.set({ carrierMaxChatInputImages: maxChatInputImages })
+			.where(eq(tables.providerDraftModel.id, model.id))
+			.returning();
+		await syncAirsideModelMetadata(updated, tx);
+		return true;
+	});
+	logger.info("An Airside image limit test completed", {
+		verificationId: job.id,
+		draftModelId: job.draftModelId,
+		providerId: job.target.providerId,
+		maxChatInputImages,
+		passed,
+		applied,
+	});
+}
+
 export async function processNextModelVerification(
 	runner: VerificationRunner = runProviderModelVerification,
 ): Promise<boolean> {
@@ -571,7 +615,8 @@ export async function processNextModelVerification(
 			providerKeyOptions: credential.providerKeyOptions,
 			skipEnvVars: credential.skipEnvVars,
 			// Carrier listings are checked for a post-quantum key exchange.
-			checkPostQuantumTls: job.providerCompanyId !== null,
+			checkPostQuantumTls:
+				job.providerCompanyId !== null && !job.target.onlyChecks,
 			fetchImplementation: async (input, init) => {
 				const response = await gatewayFetch(input, init);
 				gatewayExecuted = true;
@@ -615,30 +660,37 @@ export async function processNextModelVerification(
 		if (infrastructureError) {
 			throw infrastructureError;
 		}
-		const completed = await db
-			.update(tables.providerModelVerification)
-			.set({
-				status: result.passed ? "passed" : "failed",
-				target: {
-					...job.target,
-					providerKeyId: credential.providerKeyId,
-					credentialFingerprint: credential.credentialFingerprint,
-					gatewayExecutionVersion: gatewayExecuted ? 1 : undefined,
-				},
-				checks: result.checks,
-				summary: result.summary,
-				completedAt: new Date(),
-				credentialCiphertext: null,
-			})
-			.where(
-				and(
-					eq(tables.providerModelVerification.id, job.id),
-					eq(tables.providerModelVerification.status, "running"),
-					eq(tables.providerModelVerification.attempts, job.attempts),
-				),
-			)
-			.returning({ id: tables.providerModelVerification.id });
-		if (completed.length === 0) {
+		const complete = async (tx: Pick<typeof db, "update">) => {
+			const completed = await tx
+				.update(tables.providerModelVerification)
+				.set({
+					status: result.passed ? "passed" : "failed",
+					target: {
+						...job.target,
+						providerKeyId: credential.providerKeyId,
+						credentialFingerprint: credential.credentialFingerprint,
+						gatewayExecutionVersion: gatewayExecuted ? 1 : undefined,
+					},
+					checks: result.checks,
+					summary: result.summary,
+					completedAt: new Date(),
+					credentialCiphertext: null,
+				})
+				.where(
+					and(
+						eq(tables.providerModelVerification.id, job.id),
+						eq(tables.providerModelVerification.status, "running"),
+						eq(tables.providerModelVerification.attempts, job.attempts),
+					),
+				)
+				.returning({ id: tables.providerModelVerification.id });
+			return completed.length > 0;
+		};
+		if (job.target.onlyChecks) {
+			await completeImageLimitTest(job, result.passed, complete);
+			return true;
+		}
+		if (!(await complete(db))) {
 			return true;
 		}
 		if (!result.passed) {

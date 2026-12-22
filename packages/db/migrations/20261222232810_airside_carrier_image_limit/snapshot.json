@@ -1,0 +1,83 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "8a15c466-d789-4d4e-9880-ffbdda412489",
+  "prevIds": [
+    "8ee9d783-7afa-4687-98d5-81e5a7c75ef6",
+    "8cbab645-2c59-4c0f-9b45-b6deec61fa19",
+    "ca42f170-97c9-460a-9b87-d4b3f1eb9f9f"
+  ],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_draft_model",
+        "carrier_max_chat_input_images"
+      ],
+      "writes": [
+        "s|col|public.provider_draft_model.carrier_max_chat_input_images",
+        "n|col|public.provider_draft_model.carrier_max_chat_input_images",
+        "e|col|public.provider_draft_model.carrier_max_chat_input_images"
+      ],
+      "reads": [
+        "n|tbl|public.provider_draft_model",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "provider_draft_model",
+        "image_limit_verification_id"
+      ],
+      "writes": [
+        "s|col|public.provider_draft_model.image_limit_verification_id",
+        "n|col|public.provider_draft_model.image_limit_verification_id",
+        "e|col|public.provider_draft_model.image_limit_verification_id"
+      ],
+      "reads": [
+        "n|tbl|public.provider_draft_model",
+        "n|sch|public"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_draft_model",
+        "name": "carrier_max_chat_input_images",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "provider_draft_model",
+        "name": "image_limit_verification_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

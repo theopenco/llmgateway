@@ -39,6 +39,7 @@ export * from "./org-activity.js";
 export * from "./decision-questions.js";
 export * from "./decision-verification.js";
 export * from "./model-verification.js";
+export { MAX_VERIFIED_CHAT_IMAGES } from "./verification-image.js";
 export * from "./provider-api-format.js";
 export * from "./web-search-format.js";
 
