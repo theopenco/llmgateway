@@ -33,7 +33,7 @@ export interface VideoHashes {
 
 export interface HashVideoOptions {
 	maxBytes?: number;
-	/** Nothing waits for the hashes: leave the event loop to live requests. */
+	/** Nothing waits for the hashes: a download leaves the event loop to live requests. */
 	background?: boolean;
 }
 
@@ -221,17 +221,20 @@ async function withDownloadSlot<T>(
 	}
 }
 
-/** Decodes and hashes base64 a slice at a time, yielding between slices. */
+/**
+ * Decodes and hashes base64 a slice at a time, yielding between slices. Never
+ * paused: the whole video is in memory until this is done.
+ */
 async function hashInlineVideo(
 	url: string,
 	{ mimeType, start }: { mimeType: string; start: number },
-	{ maxBytes, background }: Required<HashVideoOptions>,
+	maxBytes: number,
 	signal: AbortSignal,
 ): Promise<VideoHashes> {
 	if (base64Bytes(url, start) > maxBytes) {
 		throw new VideoTooLargeError();
 	}
-	const hasher = createVideoHasher(background);
+	const hasher = createVideoHasher(false);
 	let bytes = 0;
 	const add = async (base64: string) => {
 		const chunk = Buffer.from(base64, "base64");
@@ -271,12 +274,7 @@ export async function hashVideo(
 ): Promise<VideoHashes> {
 	const inline = "url" in video ? parseVideoDataUrl(video.url) : null;
 	if (inline && "url" in video) {
-		return await hashInlineVideo(
-			video.url,
-			inline,
-			{ maxBytes, background },
-			signal,
-		);
+		return await hashInlineVideo(video.url, inline, maxBytes, signal);
 	}
 	return await withDownloadSlot(signal, async () => {
 		const { response, mimeType } = await openVideo(video, signal);
