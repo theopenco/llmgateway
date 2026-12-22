@@ -9,6 +9,12 @@ import {
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import {
+	BlockDetailsFields,
+	blockDetailsComplete,
+	EMPTY_BLOCK_DETAILS,
+	type BlockDetails,
+} from "@/components/block-details-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -53,6 +59,7 @@ export function BulkBlockOrgsButton({
 	const [previewLoading, setPreviewLoading] = useState(false);
 	const [preview, setPreview] = useState<BulkBlockPreview | null>(null);
 	const [confirmation, setConfirmation] = useState("");
+	const [details, setDetails] = useState<BlockDetails>(EMPTY_BLOCK_DETAILS);
 	// Preview and block failures are tracked separately: a failed block re-resolves
 	// the preview, and that reload must not clear the block error it accompanies.
 	const [previewError, setPreviewError] = useState<string | null>(null);
@@ -106,6 +113,7 @@ export function BulkBlockOrgsButton({
 	const resetState = () => {
 		setPreview(null);
 		setConfirmation("");
+		setDetails(EMPTY_BLOCK_DETAILS);
 		setPreviewError(null);
 		blockMutation.reset();
 		setPreviewLoading(false);
@@ -118,11 +126,17 @@ export function BulkBlockOrgsButton({
 	};
 
 	const handleConfirm = () => {
-		if (!preview) {
+		if (!preview || !details.category) {
 			return;
 		}
 		blockMutation.mutate({
-			body: { search: preview.search, expectedCount: preview.blockable },
+			body: {
+				search: preview.search,
+				expectedCount: preview.blockable,
+				category: details.category,
+				internalComment: details.internalComment.trim(),
+				reason: details.reason,
+			},
 		});
 	};
 
@@ -244,6 +258,13 @@ export function BulkBlockOrgsButton({
 										</ul>
 									</div>
 
+									<BlockDetailsFields
+										idPrefix="bulk-block"
+										value={details}
+										onChange={setDetails}
+										disabled={blocking}
+									/>
+
 									<div className="space-y-2">
 										<Label htmlFor="bulk-block-confirmation">
 											Type <strong>{preview.blockable}</strong> to confirm the
@@ -309,7 +330,11 @@ export function BulkBlockOrgsButton({
 							<Button
 								variant="destructive"
 								onClick={handleConfirm}
-								disabled={blocking || !confirmationMatches}
+								disabled={
+									blocking ||
+									!confirmationMatches ||
+									!blockDetailsComplete(details)
+								}
 							>
 								{blocking && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
 								{preview

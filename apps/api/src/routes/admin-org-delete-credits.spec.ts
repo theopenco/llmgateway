@@ -32,10 +32,13 @@ async function insertOrg(id: string, credits: string) {
 	});
 }
 
+const BLOCK_NOTE = { category: "other", internalComment: "Test block" };
+
 async function block(orgId: string, token: string): Promise<Response> {
 	return await app.request(`/admin/organizations/${orgId}/block`, {
 		method: "POST",
-		headers: { Cookie: token },
+		headers: { Cookie: token, "Content-Type": "application/json" },
+		body: JSON.stringify(BLOCK_NOTE),
 	});
 }
 
@@ -47,7 +50,7 @@ async function setStatus(
 	return await app.request(`/admin/organizations/${orgId}/status`, {
 		method: "PATCH",
 		headers: { Cookie: token, "Content-Type": "application/json" },
-		body: JSON.stringify({ status }),
+		body: JSON.stringify({ status, ...BLOCK_NOTE }),
 	});
 }
 
@@ -77,9 +80,15 @@ describe("admin organization deletion credit guard", () => {
 		await deleteAll();
 	});
 
-	it.each(["Key sharing violates our terms.", "", "   "])(
+	it.each([
+		[undefined, "Content that violates our Terms of Use"],
+		[
+			"Sharing or reselling of account access",
+			"Sharing or reselling of account access",
+		],
+	])(
 		"persists and displays the block reason %j",
-		async (reason) => {
+		async (reason, blockReason) => {
 			await insertOrg("reason-org", "0");
 			await db.insert(tables.user).values({
 				id: "reason-member",
@@ -102,11 +111,10 @@ describe("admin organization deletion credit guard", () => {
 				{
 					method: "POST",
 					headers: { Cookie: cookie, "Content-Type": "application/json" },
-					body: JSON.stringify({ reason: `  ${reason}  ` }),
+					body: JSON.stringify({ ...BLOCK_NOTE, reason }),
 				},
 			);
 			expect(response.status).toBe(200);
-			const blockReason = reason.trim() || null;
 			expect(
 				await db.query.organization.findFirst({
 					where: { id: { eq: "reason-org" } },
@@ -128,9 +136,7 @@ describe("admin organization deletion credit guard", () => {
 			expect(login.status).toBe(403);
 			expect(await login.json()).toMatchObject({
 				error: "account_deactivated",
-				message: blockReason
-					? `Your account has been blocked. Reason: ${blockReason}`
-					: "Your account has been deactivated. Please contact support.",
+				message: `Your account has been blocked. Reason: ${blockReason}`,
 			});
 			expect((await setStatus("reason-org", "active", cookie)).status).toBe(
 				200,
@@ -148,14 +154,14 @@ describe("admin organization deletion credit guard", () => {
 		},
 	);
 
-	it("rejects oversized reasons without blocking the account", async () => {
+	it("rejects a free-text reason without blocking the account", async () => {
 		await insertOrg("reason-org", "0");
 		const response = await app.request(
 			"/admin/organizations/reason-org/block",
 			{
 				method: "POST",
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify({ reason: "a".repeat(1001) }),
+				body: JSON.stringify({ ...BLOCK_NOTE, reason: "the flagship stuff" }),
 			},
 		);
 		expect(response.status).toBe(400);
@@ -168,7 +174,7 @@ describe("admin organization deletion credit guard", () => {
 			.update(tables.user)
 			.set({
 				status: "deactivated",
-				blockReason: "Key sharing violates our terms.",
+				blockReason: "Sharing or reselling of account access",
 			})
 			.where(eq(tables.user.id, "test-user-id"));
 		const response = await app.request("/user/me", {
@@ -177,7 +183,7 @@ describe("admin organization deletion credit guard", () => {
 		expect(response.status).toBe(403);
 		expect(await response.json()).toMatchObject({
 			message:
-				"Your account has been blocked. Reason: Key sharing violates our terms.",
+				"Your account has been blocked. Reason: Sharing or reselling of account access",
 		});
 	});
 
@@ -283,7 +289,7 @@ describe("admin organization deletion credit guard", () => {
 			{
 				method: "POST",
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify({ confirmForfeitCredits: "10" }),
+				body: JSON.stringify({ ...BLOCK_NOTE, confirmForfeitCredits: "10" }),
 			},
 		);
 		expect(res.status).toBe(200);
@@ -313,7 +319,7 @@ describe("admin organization deletion credit guard", () => {
 		const res = await app.request("/admin/organizations/credit-changed/block", {
 			method: "POST",
 			headers: { Cookie: cookie, "Content-Type": "application/json" },
-			body: JSON.stringify({ confirmForfeitCredits: "10.00" }),
+			body: JSON.stringify({ ...BLOCK_NOTE, confirmForfeitCredits: "10.00" }),
 		});
 		expect(res.status).toBe(409);
 		expect(await getStatus("credit-changed")).toBe("active");
@@ -396,7 +402,10 @@ describe("admin organization deletion credit guard", () => {
 			{
 				method: "POST",
 				headers: { Cookie: cookie, "Content-Type": "application/json" },
-				body: JSON.stringify({ reason: "Payment fraud" }),
+				body: JSON.stringify({
+					...BLOCK_NOTE,
+					reason: "A payment dispute on this account",
+				}),
 			},
 		);
 		expect(res.status).toBe(200);
@@ -413,7 +422,10 @@ describe("admin organization deletion credit guard", () => {
 			await db.query.organization.findFirst({
 				where: { id: { eq: "other-solo-org" } },
 			}),
-		).toMatchObject({ status: "deleted", blockReason: "Payment fraud" });
+		).toMatchObject({
+			status: "deleted",
+			blockReason: "A payment dispute on this account",
+		});
 		const audit = await db.query.auditLog.findFirst({
 			where: {
 				organizationId: { eq: "other-solo-org" },

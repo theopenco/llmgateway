@@ -92,9 +92,10 @@ asking you to [contact us](mailto:contact@llmgateway.io) about enterprise, and
 ## Blocked Accounts
 
 When an administrator blocks an account, gateway requests return HTTP `410`.
-If a reason was provided, it appears in `error.message`. The same reason is shown
-when affected members try to sign in (HTTP `403`) and in authenticated API errors.
-Older blocks and blocks without a reason retain the generic error message.
+A short standard reason appears in `error.message`, for example "Content that violates
+our Terms of Use". The same reason is shown when affected members try to sign in
+(HTTP `403`) and in authenticated API errors. An organization disabled without a reason
+gets a generic error message. Contact support for the details of a block.
 Blocking also signs out all members and cancels the organization's subscriptions.
 Re-enabling the organization does not reactivate its members or restore subscriptions.
 

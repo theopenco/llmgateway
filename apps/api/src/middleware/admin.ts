@@ -104,11 +104,14 @@ function isStaffRedactedKey(key: string): boolean {
 }
 
 // Full-access admins only, reads included: preserved customer payloads flagged
-// by the content filter, and public abuse reports.
+// by the content filter, public abuse reports, and internal block notes.
 const ADMIN_ONLY_ROUTES: RegExp[] = [
 	/^\/content-filter\/flagged-payloads(\/.*)?$/,
 	/^\/content-filter\/child-safety-review(\/.*)?$/,
 	/^\/abuse-reports(\/.*)?$/,
+	/^\/organizations\/[^/]+\/notes$/,
+	/^\/sign-in-flags(\/.*)?$/,
+	/^\/settings\/(blocked-address-flag|sign-in-records)$/,
 ];
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
