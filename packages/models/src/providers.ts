@@ -2200,8 +2200,10 @@ export const providers: ProviderDefinition[] = [
 		usagePolicyUrl: "https://quiver.ai/legal/acceptable-use",
 		legalEntity: "QuiverAI, Inc.",
 		headquarters: "CA",
+		// Quiver trains on new organizations' traffic until they turn it off, which
+		// ours has. Content may still be stored, and Quiver states no period.
 		dataPolicy: {
-			apiTraining: true,
+			apiTraining: false,
 			promptLogging: true,
 			retentionPeriod: null,
 			soc2: null,

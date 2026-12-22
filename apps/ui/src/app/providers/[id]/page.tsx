@@ -524,7 +524,7 @@ function buildProviderFaqs(
 			question: `Does ${provider.name} train on API data?`,
 			answer: provider.dataPolicy.apiTraining
 				? `Yes. ${provider.name}'s published policy allows training on API traffic. Use provider routing rules in LLM Gateway to keep sensitive workloads on providers that do not.`
-				: `No. ${provider.name}'s published policy states that API traffic is not used for model training.`,
+				: `No. API traffic sent with LLM Gateway's credentials is not used to train ${provider.name}'s models. With your own provider key, your account's data settings apply.`,
 		});
 	}
 	if (provider.headquarters) {
