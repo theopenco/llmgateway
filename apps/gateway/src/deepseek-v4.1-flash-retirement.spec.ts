@@ -6,6 +6,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { waitForLogs } from "./test-utils/test-helpers.js";
 
 import type { IamRuleValue } from "@llmgateway/db";
 import type { DynamicRouteGraph } from "@llmgateway/shared/dynamic-route";
@@ -187,14 +188,17 @@ describe("unsuffixed DeepSeek V4.1 Flash on the request path", () => {
 		await expectRetired(await requestAt(AFTER, model, body));
 	});
 
-	const rules = [
+	const rules: Array<{
+		ruleType: (typeof tables.apiKeyIamRule.$inferInsert)["ruleType"];
+		ruleValue: IamRuleValue;
+	}> = [
 		{
 			ruleType: "allow_providers",
 			ruleValue: { providers: ["llmgateway", "openai"] },
 		},
 		{ ruleType: "deny_providers", ruleValue: { providers: ["together-ai"] } },
 		{ ruleType: "deny_models", ruleValue: { models: [RETIRED] } },
-	] as const;
+	];
 
 	test.each(
 		listed.flatMap(([how, model]) =>
@@ -205,7 +209,7 @@ describe("unsuffixed DeepSeek V4.1 Flash on the request path", () => {
 		await db.insert(tables.apiKeyIamRule).values({
 			apiKeyId: "token-flash-retirement",
 			ruleType: rule.ruleType,
-			ruleValue: rule.ruleValue as IamRuleValue,
+			ruleValue: rule.ruleValue,
 		});
 		await expectRetired(await requestAt(AFTER, model));
 	});
@@ -230,5 +234,8 @@ describe("unsuffixed DeepSeek V4.1 Flash on the request path", () => {
 	test("answers 410 through a dynamic route limited to one provider", async () => {
 		await seed(["together-ai"]);
 		await expectRetired(await requestAt(AFTER, "dynamic/flash-only"));
+		vi.useRealTimers();
+		const [log] = await waitForLogs(1);
+		expect(log.errorDetails?.statusCode).toBe(410);
 	});
 });

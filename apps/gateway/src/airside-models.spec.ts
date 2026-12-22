@@ -330,6 +330,7 @@ describe("airside-listed models", () => {
 			vision: options.vision ?? false,
 			requiresBase64Images: options.requiresBase64Images ?? false,
 			status: "active" as const,
+			deprecatedAt: null,
 			deactivatedAt: null,
 		};
 		const existing = await db.query.modelProviderMapping.findFirst({
@@ -411,6 +412,15 @@ describe("airside-listed models", () => {
 			.find((model) => model.id === "deepseek-v4.1-flash")!
 			.providers.find((mapping) => mapping.providerId === "novita");
 		expect(retired).toHaveProperty("deprecatedAt");
+		// The catalogue tables outlive the harness reset, so put back what was there.
+		const pair = and(
+			eq(tables.modelProviderMapping.modelId, "deepseek-v4.1-flash"),
+			eq(tables.modelProviderMapping.providerId, "novita"),
+		);
+		const before = await db
+			.select()
+			.from(tables.modelProviderMapping)
+			.where(pair);
 		try {
 			await materializeTestMapping({
 				providerId: "novita",
@@ -423,15 +433,10 @@ describe("airside-listed models", () => {
 			expect(mapping.deprecatedAt).toBeUndefined();
 			expect(mapping.deactivatedAt).toBeUndefined();
 		} finally {
-			// The catalogue tables outlive the harness reset.
-			await db
-				.delete(tables.modelProviderMapping)
-				.where(
-					and(
-						eq(tables.modelProviderMapping.modelId, "deepseek-v4.1-flash"),
-						eq(tables.modelProviderMapping.providerId, "novita"),
-					),
-				);
+			await db.delete(tables.modelProviderMapping).where(pair);
+			if (before.length > 0) {
+				await db.insert(tables.modelProviderMapping).values(before);
+			}
 			await clearCache();
 		}
 	});
