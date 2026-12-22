@@ -11,6 +11,7 @@ const MODES = [
 	"timeout",
 	"content_filter",
 	"404",
+	"no_quota",
 	"500",
 	"stream_cut",
 ] as const;
@@ -98,6 +99,16 @@ const server = createServer((req, res) => {
 						"DeploymentNotFound",
 						"The API deployment for this resource does not exist. If you created the deployment within the last 5 minutes, please wait a moment and try again.",
 					),
+				);
+				return;
+			case "no_quota":
+				res.writeHead(400, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						error: {
+							message: "Insufficient quota available for instant inference.",
+						},
+					}),
 				);
 				return;
 			case "500":

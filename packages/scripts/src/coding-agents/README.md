@@ -32,7 +32,7 @@ the `x-llmgateway-scenario` header the harness sends.
 ## Faults
 
 `fault-proxy.ts` sits in front of an Azure resource and injects 429, timeout,
-content filter, missing deployment (404), 500 or a cut stream. Run a second
+content filter, missing deployment (404), no quota (400), 500 or a cut stream. Run a second
 local gateway with `LLM_AZURE_BASE_URL=http://localhost:14199`, an empty
 `LLM_AZURE_RESOURCE` and `ALLOW_INSECURE_PROVIDER_URLS=true`, then:
 
