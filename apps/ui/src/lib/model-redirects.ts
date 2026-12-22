@@ -5,7 +5,7 @@ export const renamedModelRedirects: Record<string, string> = {
 	"seedream-4.0": "seedream-4-0",
 	"grok-4-fast": "grok-4-fast-reasoning",
 	"grok-4-1-fast": "grok-4-1-fast-reasoning",
-	"deepseek-v4-1-flash": "deepseek-v4.1-flash",
+	"deepseek-v4-1-flash": "deepseek-v4.1-flash-latest",
 	"glm-5-2": "glm-5.2",
 	"nemotron-3-5-lightning": "nemotron-3.5-lightning",
 };

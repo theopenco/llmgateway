@@ -2186,7 +2186,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const referenceContextSize = getReferenceContextSize(modelName)!;
 		expect(referenceContextSize).toBeGreaterThan(400_000);
 
@@ -2230,7 +2230,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const contextSize = getReferenceContextSize(modelName)!;
 		const reference = getReferenceMaxOutput(modelName)!;
 		expect(reference).toBeLessThan(contextSize);
@@ -2268,7 +2268,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		// Filed before submissions were checked.
 		await db.insert(tables.providerDraftModel).values({
 			id: "legacy-short-window",
