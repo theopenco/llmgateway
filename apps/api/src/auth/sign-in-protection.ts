@@ -894,14 +894,16 @@ export function signInProtection(
 	 * would wipe what a later reset earned.
 	 */
 	const rememberPasswordSetter = async (
-		ctx: Parameters<typeof rememberAndSetCookie>[0] & { request?: Request },
+		ctx: Parameters<typeof rememberAndSetCookie>[0] & {
+			context: { returned?: unknown };
+		},
 		email: string,
 	) => {
 		if (!tracksKnownClients(await getSignInProtection())) {
 			await forgetSignInClients(redis, email);
 			return;
 		}
-		const passwordHash = credentialHashOf(ctx.request);
+		const passwordHash = credentialHashOf(ctx.context.returned);
 		if (passwordHash) {
 			await rememberAndSetCookie(
 				ctx,
@@ -1158,7 +1160,7 @@ export function signInProtection(
 						const deviceCookie = ctx.getCookie(KNOWN_DEVICE_COOKIE);
 						// The hash this sign-in's password matched when its session was
 						// created (password-reset.ts).
-						const passwordHash = credentialHashOf(ctx.request);
+						const passwordHash = credentialHashOf(returned);
 						const wasKnown = settings.newDeviceAlerts
 							? await isKnownSignInClient({
 									redis,

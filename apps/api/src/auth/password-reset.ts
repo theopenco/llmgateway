@@ -99,23 +99,23 @@ async function createVerifiedSession(
 	});
 }
 
-// The credential password hash a request signed in with (matched when its
-// session was created) or wrote (change, reset), for sign-in protection.
-const credentialHashes = new WeakMap<Request, string>();
+// The credential password hash an endpoint call signed in with (matched when
+// its session was created) or wrote (change, reset), for sign-in protection.
+// Keyed by the call's own result, which its after hooks get as
+// `ctx.context.returned`: that holds for a direct `auth.api` call without a
+// request (PUT /user/password) and keeps nested calls apart.
+const credentialHashes = new WeakMap<object, string>();
 
-/** The password hash this request signed in with or set, if any. */
-export function credentialHashOf(
-	request: Request | undefined,
-): string | undefined {
-	return request ? credentialHashes.get(request) : undefined;
+/** The password hash the endpoint call that returned this signed in with or set. */
+export function credentialHashOf(returned: unknown): string | undefined {
+	return returned && typeof returned === "object"
+		? credentialHashes.get(returned)
+		: undefined;
 }
 
-function recordCredentialHash(
-	request: Request | undefined,
-	hash: string | undefined,
-) {
-	if (request && hash) {
-		credentialHashes.set(request, hash);
+function recordCredentialHash(returned: unknown, hash: string | undefined) {
+	if (hash && returned && typeof returned === "object") {
+		credentialHashes.set(returned, hash);
 	}
 }
 
@@ -203,7 +203,7 @@ export function serializedPasswordReset({
 					if (newSession) {
 						ctx.context.setNewSession(newSession);
 					}
-					recordCredentialHash(ctx.request, written);
+					recordCredentialHash(result.response, written);
 					forwardHeaders(ctx.responseHeaders, result.headers);
 					return result.response;
 				},
@@ -294,7 +294,7 @@ export function serializedPasswordReset({
 						returnHeaders: true,
 						returnStatus: false,
 					});
-					recordCredentialHash(ctx.request, verifiedPassword);
+					recordCredentialHash(result.response, verifiedPassword);
 					forwardHeaders(ctx.responseHeaders, result.headers);
 					return result.response;
 				},
@@ -328,7 +328,7 @@ export function serializedPasswordReset({
 								returnStatus: false,
 							}),
 					);
-					recordCredentialHash(ctx.request, written);
+					recordCredentialHash(result, written);
 					return result;
 				},
 			),

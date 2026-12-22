@@ -857,6 +857,95 @@ describe("per-account sign-in limit", () => {
 			});
 		});
 
+		// The dashboard, playground and admin change passwords through the API's
+		// own route, which calls Better Auth without a request.
+		function changeThroughRoute(sessionCookie: string, ip: string) {
+			return app.request("/user/password", {
+				method: "PUT",
+				headers: {
+					"Content-Type": "application/json",
+					Cookie: sessionCookie,
+					"X-Client-Ip": ip,
+				},
+				body: JSON.stringify({
+					currentPassword: password,
+					newPassword: intruderPassword,
+				}),
+			});
+		}
+
+		test("PUT /user/password earns its browser and lifts the backoff", async () => {
+			const email = await createUser("route-change");
+			const emailHash = hashSignInEmail(email);
+			const signedIn = await signIn(email, password, freshIp());
+			expect(signedIn.status).toBe(200);
+			await flood(email);
+			expect(await redisClient.exists(accountAttemptsKey(emailHash))).toBe(1);
+
+			const changed = await changeThroughRoute(
+				sessionCookies(signedIn),
+				freshIp(),
+			);
+			expect(changed.status).toBe(200);
+			expect(await redisClient.exists(accountAttemptsKey(emailHash))).toBe(0);
+
+			// During a flood, that browser still gets in from a new address.
+			await flood(email);
+			const again = await signIn(email, intruderPassword, freshIp(), {
+				Cookie: deviceCookie(changed),
+			});
+			expect(again.status).toBe(200);
+		});
+
+		test("the reset lands inside an intruder's change through PUT /user/password", async () => {
+			const email = await createUser("race-route-inside");
+			const userId = `sip-race-route-inside-${run}`;
+			const emailHash = hashSignInEmail(email);
+			const intruderIp = freshIp();
+			const ownerIp = freshIp();
+			const signedIn = await signIn(email, password, intruderIp);
+			expect(signedIn.status).toBe(200);
+
+			const evaluate = redisClient.eval.bind(redisClient);
+			let pending: Promise<Response> | undefined;
+			const spy = vi
+				.spyOn(redisClient, "eval")
+				.mockImplementation(async (...args: Parameters<typeof evaluate>) => {
+					if (!pending && isDeviceEpochCall(args, emailHash)) {
+						// Inside the change's remember, after its address write.
+						pending = resetFrom(userId, ownerIp);
+						await Promise.race([
+							pending,
+							new Promise((resolve) => setTimeout(resolve, 1000)),
+						]);
+					}
+					return await evaluate(...args);
+				});
+			let changed: Response;
+			let reset: Response;
+			try {
+				changed = await changeThroughRoute(
+					sessionCookies(signedIn),
+					intruderIp,
+				);
+				expect(pending).toBeDefined();
+				reset = await pending!;
+			} finally {
+				spy.mockRestore();
+			}
+			expect(changed.status).toBe(200);
+			expect(reset.status).toBe(200);
+
+			await expectOwnerKeepsAndIntruderLoses({
+				email,
+				userId,
+				ownerIp,
+				ownerCookie: cookieFrom(reset)!,
+				intruderIp,
+				intruderCookie: cookieFrom(changed),
+			});
+		});
+
 		describe("a slow or stuck Redis holds no database lock", () => {
 			const later = (ms: number) =>
 				new Promise<void>((resolve) => setTimeout(resolve, ms));
