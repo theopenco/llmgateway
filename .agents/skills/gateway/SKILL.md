@@ -66,7 +66,9 @@ Gateway's own limits answer 429. In chat a provider 429 is `upstream_error`
 (`get-finish-reason-from-error.ts:50-52`), so the gateway retries and falls back;
 with nothing left, non-streaming chat answers 500 (`chat.ts:16758-16781`) or
 502 "All provider attempts failed" (`chat.ts:16813-16828`), and streaming chat
-sends an SSE `error` event. That is intended. Exception: a blocked safety
+sends an SSE `error` event. That is intended. A request pinned to a provider we
+switched off (cap of 0) is our failure too: 5xx naming the pin
+(`pinned-provider-error.ts`), never a 429. Exception: a blocked safety
 identifier is `client_error` whatever the status (see below) and is never
 retried. Not yet aligned: a provider 409 is `client_error` and passed through
 (`chat.ts:16743-16755`), and transcriptions return the upstream status,

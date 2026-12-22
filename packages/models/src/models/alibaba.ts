@@ -2332,6 +2332,7 @@ export const alibabaModels = [
 				tools: true,
 				jsonOutput: true,
 				jsonOutputSchema: true,
+				supportsDeveloperRole: false,
 				supportedParameters: [
 					"temperature",
 					"max_tokens",
@@ -4911,6 +4912,7 @@ export const alibabaModels = [
 				vision: true,
 				tools: true,
 				jsonOutput: true,
+				supportsDeveloperRole: false,
 				supportedParameters: [
 					"temperature",
 					"max_tokens",

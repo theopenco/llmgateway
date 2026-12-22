@@ -905,6 +905,12 @@ export interface ProviderModelMapping {
 	 */
 	svgOutput?: boolean;
 	/**
+	 * Whether every image is an SVG document the model writes as text in a chat
+	 * answer. The images endpoints then return SVG by default and reject other
+	 * formats. Set together with `svgOutput`.
+	 */
+	svgOnly?: boolean;
+	/**
 	 * Image `size` values in `WIDTHxHEIGHT` form this mapping accepts. The
 	 * list is exhaustive unless `supportsCustomImageSize` is set, in which
 	 * case it lists presets covering common aspect ratios. Omitted when the
