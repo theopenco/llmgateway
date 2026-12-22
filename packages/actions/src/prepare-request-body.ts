@@ -5894,31 +5894,37 @@ export async function prepareRequestBody(
 				// the model unless the search is forced, so force it here to keep
 				// these model ids grounded the way callers already rely on. Verified
 				// live: without a forced tool_choice the same prompt comes back with
-				// no search_results item and no search charge.
-				const webSearch: NonNullable<
-					PerplexityAgentRequestBody["tools"]
-				>[number] = { type: "web_search" };
-				if (webSearchTool?.max_uses !== undefined) {
-					webSearch.max_results = webSearchTool.max_uses;
+				// no search_results item and no search charge. Third-party models on
+				// the Agent API (`webSearch` unset) answer without a search.
+				if (providerMappingForOptions.webSearch) {
+					const webSearch: NonNullable<
+						PerplexityAgentRequestBody["tools"]
+					>[number] = { type: "web_search" };
+					if (webSearchTool?.max_uses !== undefined) {
+						webSearch.max_results = webSearchTool.max_uses;
+					}
+					if (webSearchTool?.user_location) {
+						webSearch.user_location = webSearchTool.user_location;
+					}
+					if (webSearchTool?.search_context_size) {
+						webSearch.search_context_size = webSearchTool.search_context_size;
+					}
+					// Only `allowed_domains` maps cleanly: Perplexity's
+					// `search_domain_filter` takes a "-example.com" entry to exclude, so
+					// blocked domains go through with the documented minus prefix.
+					const domainFilter = [
+						...(webSearchTool?.allowed_domains ?? []),
+						...(webSearchTool?.blocked_domains ?? []).map((d) => `-${d}`),
+					];
+					if (domainFilter.length > 0) {
+						webSearch.filters = { search_domain_filter: domainFilter };
+					}
+					agentBody.tools = [webSearch];
+					agentBody.tool_choice = "required";
 				}
-				if (webSearchTool?.user_location) {
-					webSearch.user_location = webSearchTool.user_location;
+				if (supportsReasoning && reasoning_effort !== undefined) {
+					agentBody.reasoning = { effort: reasoning_effort };
 				}
-				if (webSearchTool?.search_context_size) {
-					webSearch.search_context_size = webSearchTool.search_context_size;
-				}
-				// Only `allowed_domains` maps cleanly: Perplexity's
-				// `search_domain_filter` takes a "-example.com" entry to exclude, so
-				// blocked domains go through with the documented minus prefix.
-				const domainFilter = [
-					...(webSearchTool?.allowed_domains ?? []),
-					...(webSearchTool?.blocked_domains ?? []).map((d) => `-${d}`),
-				];
-				if (domainFilter.length > 0) {
-					webSearch.filters = { search_domain_filter: domainFilter };
-				}
-				agentBody.tools = [webSearch];
-				agentBody.tool_choice = "required";
 
 				if (stream) {
 					agentBody.stream = true;
