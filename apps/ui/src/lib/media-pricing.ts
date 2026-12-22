@@ -60,13 +60,15 @@ function inputImageLimits(
 	};
 }
 
-/** The price a table is ranked by: its lowest rate, or its output tokens. */
-export function getLowestMediaPrice(pricing: MediaPricing): number {
-	return (
-		getMediaPriceRange(pricing)?.min ??
-		pricing.tokenRates.find(({ id }) => id === "image_output")?.price.price ??
-		Infinity
-	);
+/** Cheapest first: by the lowest price, then by the highest. */
+function compareMediaPricing(a: MediaPricing, b: MediaPricing): number {
+	const [x, y] = [a, b].map((pricing) => {
+		const output =
+			pricing.tokenRates.find(({ id }) => id === "image_output")?.price.price ??
+			Infinity;
+		return getMediaPriceRange(pricing) ?? { min: output, max: output };
+	});
+	return x.min - y.min || x.max - y.max || 0;
 }
 
 interface MediaOfferMapping extends MediaPricingMapping {
@@ -107,9 +109,7 @@ export function listMediaOffers(
 					]
 				: [];
 		})
-		.sort(
-			(a, b) => getLowestMediaPrice(a.pricing) - getLowestMediaPrice(b.pricing),
-		);
+		.sort((a, b) => compareMediaPricing(a.pricing, b.pricing));
 }
 
 /** "From $0.103 per second" for a compact card; null without a unit price. */
@@ -164,12 +164,10 @@ export function buildMediaPricing(
 	if (providers.length === 0) {
 		return null;
 	}
-	const lowest = (provider: MediaPricingProvider) =>
-		getLowestMediaPrice(provider.pricing[STANDARD_TIER]);
 	return {
 		tiers: Array.from(tiers, ([id, name]) => ({ id, name })),
 		providers: providers.sort((x, y) =>
-			lowest(x) === lowest(y) ? 0 : lowest(x) - lowest(y),
+			compareMediaPricing(x.pricing[STANDARD_TIER], y.pricing[STANDARD_TIER]),
 		),
 	};
 }

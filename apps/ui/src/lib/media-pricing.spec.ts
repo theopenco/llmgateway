@@ -37,6 +37,17 @@ function offersOf(id: string, discounts: Record<string, string> = {}) {
 	);
 }
 
+describe("listMediaOffers", () => {
+	it("ranks providers by their highest price when the lowest is equal", () => {
+		const { id, output, providers } = catalogueModel("gemini-nano-banana-2.1");
+		const names = (sources: MediaOfferSource[]) =>
+			listMediaOffers(id, output, sources).map(({ name }) => name);
+		const expected = ["google-ai-studio", "google-vertex"];
+		expect(names(providers)).toEqual(expected);
+		expect(names([...providers].reverse())).toEqual(expected);
+	});
+});
+
 describe("describeMediaPricing", () => {
 	it("states one price when every provider charges the same", () => {
 		expect(describeMediaPricing("Model", offersOf("gemini-3-pro-image"))).toBe(
