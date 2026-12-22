@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, openChildSafetyReviewCase, tables } from "@llmgateway/db";
+import { db, eq, openChildSafetyReviewCase, sql, tables } from "@llmgateway/db";
 import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
 const ORG_ID = "child-safety-org";
@@ -475,7 +475,16 @@ describe("admin child-safety review", () => {
 					.set({ status: "suspended" })
 					.where(eq(tables.childSafetyReviewCase.id, caseId));
 				reenabled = setStatus("active");
-				await new Promise((resolve) => setTimeout(resolve, 300));
+				// Commit only once the request waits for the organization's lock.
+				await vi.waitFor(
+					async () => {
+						const { rows } = await db.execute(
+							sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
+						);
+						expect(rows).toHaveLength(1);
+					},
+					{ timeout: 10_000, interval: 20 },
+				);
 			});
 			expect((await reenabled)?.status).toBe(409);
 			expect((await organization())?.status).toBe("deleted");
