@@ -11,6 +11,7 @@ import {
 	sql,
 	tables,
 } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 import {
 	dueThresholds,
@@ -144,6 +145,12 @@ describe("credit balance threshold alerts", () => {
 
 	/** Bills one request through the worker's deduction path. */
 	async function spend(cost: number) {
+		await bill(cost);
+		await flushBalanceAlertChecks();
+	}
+
+	/** Bills one request without waiting for the alert check it starts. */
+	async function bill(cost: number) {
 		await db.insert(tables.log).values({
 			requestId: `credit-alerts-${randomUUID()}`,
 			organizationId: orgId,
@@ -161,7 +168,6 @@ describe("credit balance threshold alerts", () => {
 			mode: "credits",
 		});
 		await batchProcessLogs();
-		await flushBalanceAlertChecks();
 	}
 
 	/** Adds credits the way the admin manual-credits route does. */
@@ -178,6 +184,36 @@ describe("credit balance threshold alerts", () => {
 			.update(organization)
 			.set({ credits: sql`${organization.credits} - ${amount}` })
 			.where(eq(organization.id, orgId));
+	}
+
+	/** The re-arm a debit starting above the threshold applies. */
+	async function rearm() {
+		await db
+			.update(tables.creditBalanceAlert)
+			.set({
+				firedAt: null,
+				pendingBalance: null,
+				epoch: sql`${tables.creditBalanceAlert.epoch} + 1`,
+			})
+			.where(eq(tables.creditBalanceAlert.organizationId, orgId));
+	}
+
+	function failTimes(n: number) {
+		for (let i = 0; i < n; i++) {
+			sendCreditThresholdEmail.mockRejectedValueOnce(
+				new Error("provider down"),
+			);
+		}
+	}
+
+	function failFor(email: string, n: number) {
+		let failures = 0;
+		sendCreditThresholdEmail.mockImplementation(async (opts) => {
+			if (opts.to === email && failures < n) {
+				failures++;
+				throw new Error("Too many requests");
+			}
+		});
 	}
 
 	async function alertRows() {
@@ -250,26 +286,158 @@ describe("credit balance threshold alerts", () => {
 		expect(new Set(keys).size).toBe(2);
 	});
 
-	test("a failed send stays due and goes out with the next debit", async () => {
+	test("a send failing all three tries stays due and goes out with the next debit", async () => {
 		await configure(["2000"]);
-		sendCreditThresholdEmail.mockRejectedValueOnce(new Error("provider down"));
+		failTimes(3);
 
 		await spend(20);
-		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(3);
 		let [row] = await alertRows();
 		expect(row.firedAt).toBeNull();
 		expect(row.lastAlertedAt).toBeNull();
 		expect(row.claimedAt).toBeNull();
 
 		await spend(10);
-		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(4);
 		[row] = await alertRows();
 		expect(row.firedAt).not.toBeNull();
 		// The retry names the balance of the first attempt.
 		expect(Number(row.lastAlertedBalance)).toBe(1990);
 
 		await spend(5);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(4);
+	});
+
+	test("a recipient whose send fails is retried in the same check under the same key", async () => {
+		await configure(["2000"], [OWNER_EMAIL, MEMBER_EMAIL]);
+		failFor(MEMBER_EMAIL, 2);
+
+		await spend(20);
+		const calls = sendCreditThresholdEmail.mock.calls.map(([opts]) => opts);
+		expect(calls.map((opts) => opts.to)).toEqual([
+			OWNER_EMAIL,
+			MEMBER_EMAIL,
+			MEMBER_EMAIL,
+			MEMBER_EMAIL,
+		]);
+		const memberKeys = new Set(
+			calls.filter((o) => o.to === MEMBER_EMAIL).map((o) => o.idempotencyKey),
+		);
+		expect(memberKeys.size).toBe(1);
+		const [row] = await alertRows();
+		expect(row.firedAt).not.toBeNull();
+	});
+
+	test("a recipient failing every try is logged once another got the alert", async () => {
+		await configure(["2000"], [OWNER_EMAIL, MEMBER_EMAIL]);
+		failFor(MEMBER_EMAIL, 3);
+		const errors = vi.spyOn(logger, "error");
+
+		await spend(20);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(4);
+		expect(errors).toHaveBeenCalledWith(
+			"Credit threshold alert not delivered to some recipients; not retried",
+			expect.objectContaining({ organizationId: orgId, undelivered: 1 }),
+		);
+		errors.mockRestore();
+		const [row] = await alertRows();
+		expect(row.firedAt).not.toBeNull();
+
+		await spend(10);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(4);
+	});
+
+	test("a failing provider with retries does not hold up the next batch", async () => {
+		await configure(["2000"]);
+		sendCreditThresholdEmail.mockRejectedValue(new Error("provider down"));
+
+		await bill(20);
+		const started = Date.now();
+		await bill(10);
+		expect(Date.now() - started).toBeLessThan(1000);
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: orgId } },
+		});
+		expect(Number(org?.credits)).toBe(1980);
+		await flushBalanceAlertChecks();
+	});
+
+	test("a re-arm while a send is held keeps the threshold armed", async () => {
+		await configure(["2000"]);
+		await debitWithoutCheck(20);
+		sendCreditThresholdEmail.mockImplementationOnce(async () => {
+			// What a top-up above plus a new crossing debit do meanwhile.
+			await rearm();
+			await debitWithoutCheck(100);
+		});
+
+		await checkLowBalanceAlerts([orgId]);
+		let [row] = await alertRows();
+		expect(row.firedAt).toBeNull();
+
+		await checkLowBalanceAlerts([orgId]);
 		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2);
+		expect(sendCreditThresholdEmail.mock.calls[1][0].currentBalance).toBe(
+			"1890.00",
+		);
+		[row] = await alertRows();
+		expect(row.firedAt).not.toBeNull();
+	});
+
+	test("a worker returning after its lease was taken over changes nothing", async () => {
+		await configure(["2000"]);
+		await debitWithoutCheck(20);
+		const first = deferred();
+		const second = deferred();
+		sendCreditThresholdEmail
+			.mockImplementationOnce(() => first.promise)
+			.mockImplementationOnce(() => second.promise)
+			.mockRejectedValueOnce(new Error("provider down"))
+			.mockRejectedValueOnce(new Error("provider down"));
+
+		const late = checkLowBalanceAlerts([orgId]);
+		await vi.waitFor(() =>
+			expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(1),
+		);
+		await db
+			.update(tables.creditBalanceAlert)
+			.set({ claimedAt: new Date(Date.now() - HOUR_MS) })
+			.where(eq(tables.creditBalanceAlert.organizationId, orgId));
+		const successor = checkLowBalanceAlerts([orgId]);
+		await vi.waitFor(() =>
+			expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(2),
+		);
+
+		// The late worker fails all its tries and finalizes while the
+		// successor still holds the claim.
+		first.reject(new Error("provider down"));
+		await late;
+		await checkLowBalanceAlerts([orgId]);
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(4);
+
+		second.resolve();
+		await successor;
+		const [row] = await alertRows();
+		expect(row.firedAt).not.toBeNull();
+		expect(sendCreditThresholdEmail).toHaveBeenCalledTimes(4);
+	});
+
+	test("a dead worker's leftover claim does not re-arm on every debit", async () => {
+		await configure(["2000"]);
+		await db
+			.update(tables.creditBalanceAlert)
+			.set({
+				claimedAt: new Date(Date.now() - HOUR_MS),
+				claimToken: "dead-worker",
+			})
+			.where(eq(tables.creditBalanceAlert.organizationId, orgId));
+
+		await spend(1);
+		await spend(1);
+		await spend(1);
+		const [row] = await alertRows();
+		expect(row.epoch).toBe(0);
+		expect(sendCreditThresholdEmail).not.toHaveBeenCalled();
 	});
 
 	test("a retried send repeats the same email under the same key", async () => {
@@ -288,14 +456,13 @@ describe("credit balance threshold alerts", () => {
 
 	test("a pending retry is re-armed by a top-up and names the new crossing", async () => {
 		await configure(["2000"]);
-		sendCreditThresholdEmail.mockRejectedValueOnce(new Error("timeout"));
+		failTimes(3);
 
 		await spend(20);
 		await addCredits(100);
 		await spend(200);
-		const [first, second] = sendCreditThresholdEmail.mock.calls.map(
-			([opts]) => opts,
-		);
+		const calls = sendCreditThresholdEmail.mock.calls.map(([opts]) => opts);
+		const [first, second] = [calls[0], calls[3]];
 		expect(first.currentBalance).toBe("1990.00");
 		expect(second.currentBalance).toBe("1890.00");
 		expect(second.idempotencyKey).not.toBe(first.idempotencyKey);
@@ -512,6 +679,16 @@ describe("credit balance threshold alerts", () => {
 		});
 	});
 });
+
+function deferred() {
+	let resolve!: () => void;
+	let reject!: (error: Error) => void;
+	const promise = new Promise<void>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
 
 describe("dueThresholds", () => {
 	const fired = new Date();

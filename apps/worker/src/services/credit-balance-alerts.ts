@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Decimal } from "decimal.js";
 
 import { posthog } from "@/posthog.js";
+import { interruptibleSleep } from "@/shutdown.js";
 
 import {
 	and,
@@ -27,6 +28,10 @@ const alertTable = tables.creditBalanceAlert;
 
 /** How long a worker may hold a send before another one takes it over. */
 const CLAIM_LEASE = sql`interval '10 minutes'`;
+
+/** Tries per recipient within one check, and the pause between them. */
+const SEND_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 1000;
 
 interface ThresholdRow {
 	id: string;
@@ -167,33 +172,64 @@ export async function processCreditThresholdAlerts(
 		.update(`${org.name}\0${invoiced}`)
 		.digest("hex")
 		.slice(0, 12);
+	const keyFor = (to: string) =>
+		// Hashed recipient keeps the key within the provider's 256 chars.
+		`credit-threshold:${lowest.id}:${lowest.epoch}:${payloadTag}:${createHash("sha256").update(to).digest("hex").slice(0, 24)}`;
 	let sent = 0;
+	let pending = sendable;
 	try {
-		for (const to of sendable) {
-			try {
-				await sendCreditThresholdEmail({
-					to,
-					organizationId: org.id,
-					organizationName: org.name,
-					threshold,
-					currentBalance: alertBalance,
-					invoiced,
-					// Hashed recipient keeps the key within the provider's 256 chars.
-					idempotencyKey: `credit-threshold:${lowest.id}:${lowest.epoch}:${payloadTag}:${createHash("sha256").update(to).digest("hex").slice(0, 24)}`,
-				});
-				sent++;
-				posthog.capture({
-					distinctId: "organization",
-					event: "credit_threshold_alert_sent",
-					groups: { organization: org.id },
-					properties: { threshold: Number(threshold), organization: org.id },
-				});
-			} catch (error) {
-				logger.error(
-					`Error sending credit threshold alert for org ${org.id}`,
-					error instanceof Error ? error : new Error(String(error)),
-				);
+		// Failed recipients are retried in this check, paced like other
+		// follow-up emails; it runs after the debit committed, off billing.
+		for (
+			let attempt = 1;
+			attempt <= SEND_ATTEMPTS && pending.length > 0;
+			attempt++
+		) {
+			if (attempt > 1) {
+				await interruptibleSleep(RETRY_DELAY_MS);
 			}
+			const failed: string[] = [];
+			for (const to of pending) {
+				try {
+					await sendCreditThresholdEmail({
+						to,
+						organizationId: org.id,
+						organizationName: org.name,
+						threshold,
+						currentBalance: alertBalance,
+						invoiced,
+						idempotencyKey: keyFor(to),
+					});
+					sent++;
+					posthog.capture({
+						distinctId: "organization",
+						event: "credit_threshold_alert_sent",
+						groups: { organization: org.id },
+						properties: { threshold: Number(threshold), organization: org.id },
+					});
+				} catch (error) {
+					failed.push(to);
+					logger.warn("Credit threshold alert send failed", {
+						organizationId: org.id,
+						attempt,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			pending = failed;
+		}
+		if (pending.length > 0) {
+			logger.error(
+				sent > 0
+					? "Credit threshold alert not delivered to some recipients; not retried"
+					: "Credit threshold alert failed for every recipient; stays due",
+				{
+					organizationId: org.id,
+					undelivered: pending.length,
+					recipients: sendable.length,
+					attempts: SEND_ATTEMPTS,
+				},
+			);
 		}
 	} finally {
 		// One statement for every claimed row, so a failure leaves them all
