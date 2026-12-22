@@ -20,6 +20,12 @@ export const PROVIDER_ACCOUNT_ERROR_HTTP_STATUS = 502;
 export const PLATFORM_PROVIDER_ERROR_MESSAGE =
 	"The upstream provider could not complete this request. Please retry later.";
 
+/**
+ * A 403 about a resource the customer named, which only they can change.
+ * ElevenLabs answers this for a voice id the key cannot use.
+ */
+const REQUEST_RESOURCE_DENIED_PATTERN = /"voice_access_denied"/;
+
 export interface ProviderAccountErrorResponse {
 	status: typeof PROVIDER_ACCOUNT_ERROR_HTTP_STATUS;
 	body: OpenAIErrorBody;
@@ -29,7 +35,7 @@ export interface ProviderAccountErrorResponse {
  * Client response for a terminal upstream error (retries and alternate keys
  * exhausted) that describes the provider account rather than the request, or
  * null to keep the endpoint's own response (real client errors, content
- * filter blocks, a blocked safety identifier).
+ * filter blocks, a blocked safety identifier, a denied requested resource).
  *
  * Either way the answer is a 5xx, never the provider's 401/402/403/409/429:
  * - platform credential: our account, so neutral text and no provider wording.
@@ -50,6 +56,7 @@ export function providerAccountErrorResponse(opts: {
 }): ProviderAccountErrorResponse | null {
 	if (
 		opts.finishReason === "content_filter" ||
+		REQUEST_RESOURCE_DENIED_PATTERN.test(opts.responseText) ||
 		hasBlockedSafetyIdentifierError(opts.responseText)
 	) {
 		return null;

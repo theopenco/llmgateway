@@ -67,7 +67,8 @@ terminal upstream answer through `providerAccountErrorResponse`
 (`lib/provider-account-errors.ts`): a 401/402/403/409/429 (or credential or
 funding text on another 4xx, platform keys only) becomes a 502. A platform key
 gets neutral text; a customer's own key keeps the provider's text, attributed to
-their key. Real client errors (400, 404, 413, 422) pass through. New endpoints
+their key. Real client errors (400, 404, 413, 422) pass through, as does a 403
+for a resource the customer named (`voice_access_denied`). New endpoints
 call it the same way. Not yet aligned: `/v1/videos` (`fetchUpstreamJson`).
 
 Generic 4xx wording such as "X is not supported for this model" or

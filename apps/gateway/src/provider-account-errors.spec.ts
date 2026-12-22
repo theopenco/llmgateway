@@ -248,6 +248,26 @@ describe("provider account errors on non-chat endpoints", () => {
 		return last;
 	}
 
+	it("keeps the 403 for a requested voice the platform key cannot use", async () => {
+		await seedPlatformKeys("elevenlabs");
+
+		const res = await app.request("/v1/audio/speech", {
+			method: "POST",
+			headers: {
+				Authorization: "Bearer account-errors-token",
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				model: "elevenlabs/eleven-multilingual-v2",
+				input: "Hello",
+				voice: "NoAccessVoiceId00000",
+			}),
+		});
+
+		expect(res.status).toBe(403);
+		expect((await res.json()).error.message).toBe("Forbidden");
+	});
+
 	describe.each(ENDPOINTS)("$name", (endpoint) => {
 		it("answers a platform-key 429 with a neutral 502 after trying the next key", async () => {
 			const tokens = await seedPlatformKeys(endpoint.provider);
