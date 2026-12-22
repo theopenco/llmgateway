@@ -339,6 +339,11 @@ export interface ProviderDefinition {
 	headquarters?: string | null;
 	/** Data usage and privacy policy details */
 	dataPolicy?: ProviderDataPolicy | null;
+	/**
+	 * Overrides for requests on a customer's own key, where `dataPolicy` holds
+	 * only because of a setting in LLM Gateway's account.
+	 */
+	ownKeyDataPolicy?: MappingDataPolicy;
 	/** Additional provider policy links shown in the Data & Privacy card */
 	additionalLinks?: ProviderAdditionalLink[];
 }
@@ -2200,8 +2205,9 @@ export const providers: ProviderDefinition[] = [
 		usagePolicyUrl: "https://quiver.ai/legal/acceptable-use",
 		legalEntity: "QuiverAI, Inc.",
 		headquarters: "CA",
-		// Quiver trains on new organizations' traffic until they turn it off, which
-		// ours has. Content may still be stored, and Quiver states no period.
+		// Quiver trains on an organization's traffic until it turns that off, which
+		// LLM Gateway has: https://docs.quiver.ai/developers/platform/data-controls.
+		// Content may still be stored, and Quiver states no period.
 		dataPolicy: {
 			apiTraining: false,
 			promptLogging: true,
@@ -2210,6 +2216,7 @@ export const providers: ProviderDefinition[] = [
 			iso27001: false,
 			gdpr: null,
 		},
+		ownKeyDataPolicy: { apiTraining: true },
 		additionalLinks: [
 			{
 				desc: "Security and data handling",
@@ -2614,6 +2621,19 @@ export function withMappingDataPolicy(
 		return provider;
 	}
 	return { ...provider, dataPolicy: { ...provider.dataPolicy, ...override } };
+}
+
+/**
+ * Public one-liner for a provider that lets each account decide about training
+ * and does not train on LLM Gateway's. Undefined for all others.
+ */
+export function getOwnKeyTrainingNote(
+	provider: ProviderDefinition | undefined,
+): string | undefined {
+	return provider?.dataPolicy?.apiTraining === false &&
+		provider.ownKeyDataPolicy?.apiTraining
+		? `No training on LLM Gateway's key. With your own ${provider.name} key, your ${provider.name} account's setting applies.`
+		: undefined;
 }
 
 export interface ModelMappingAvailability {

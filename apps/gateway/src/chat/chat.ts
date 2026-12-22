@@ -62,11 +62,13 @@ import {
 	getActiveCompliancePolicy,
 	getComplianceFailureReasons,
 	getEffectiveRetentionLevel,
+	getOwnKeyProviders,
 	isModelIdCompliant,
 	isProviderIdCompliant,
 	isWebSearchEngineCompliant,
 	isZeroDataRetentionEnabled,
 	logComplianceBlock,
+	ownKeyBlockReason,
 	type ComplianceCheckContext,
 } from "@/lib/compliance.js";
 import { customModelToProviderMapping } from "@/lib/custom-model.js";
@@ -4578,9 +4580,23 @@ chat.openapi(completions, async (c) => {
 			message: `Provider '${customProviderName}' not found.`,
 		});
 	}
-	const effectiveProviders = getActiveCompliancePolicy(organization, apiKey)
-		? await getEffectiveProviders()
-		: undefined;
+	const [effectiveProviders, ownProviderKeys] = getActiveCompliancePolicy(
+		organization,
+		apiKey,
+	)
+		? await Promise.all([
+				getEffectiveProviders(),
+				project.mode === "credits"
+					? []
+					: findActiveProviderKeys(project.organizationId),
+			])
+		: [undefined, []];
+	const ownKeyProvidersFor = (modelId: string) =>
+		getOwnKeyProviders(
+			project.mode,
+			withReasoningPinnedKey(ownProviderKeys, modelId),
+			modelId,
+		);
 	let complianceContext: ComplianceCheckContext = {
 		effectiveProviders,
 		customAttestation: customProviderKey?.complianceAttestation ?? null,
@@ -4594,6 +4610,7 @@ chat.openapi(completions, async (c) => {
 
 	const complianceContextFor = (
 		provider: ProviderModelMapping,
+		modelId = modelInfo.id,
 	): ComplianceCheckContext =>
 		isCustomAutoRoutingMapping(provider)
 			? {
@@ -4602,7 +4619,11 @@ chat.openapi(completions, async (c) => {
 							?.complianceAttestation ?? null,
 					customProviderName: provider.customProviderName,
 				}
-			: { ...complianceContext, mappingDataPolicy: provider.dataPolicy };
+			: {
+					...complianceContext,
+					mappingDataPolicy: provider.dataPolicy,
+					ownKeyProviders: ownKeyProvidersFor(modelId),
+				};
 
 	// Which policy rules a dropped mapping failed, recorded next to the coarse
 	// "compliance" code so the routing analytics can break the total down by rule
@@ -4621,10 +4642,11 @@ chat.openapi(completions, async (c) => {
 
 	const applyCompliancePolicy = <T extends ProviderModelMapping>(
 		list: T[],
+		servedModelId = modelInfo.id,
 	): T[] =>
 		compliancePolicy
 			? list.filter((provider) => {
-					const context = complianceContextFor(provider);
+					const context = complianceContextFor(provider, servedModelId);
 					return (
 						isProviderIdCompliant(
 							provider.providerId,
@@ -4639,7 +4661,8 @@ chat.openapi(completions, async (c) => {
 		if (!compliancePolicy) {
 			return;
 		}
-		const compliantProviders = applyCompliancePolicy(iamFilteredModelProviders);
+		const candidates = iamFilteredModelProviders;
+		const compliantProviders = applyCompliancePolicy(candidates);
 		recordPreRoutingDrops(
 			iamFilteredModelProviders,
 			compliantProviders,
@@ -4663,6 +4686,7 @@ chat.openapi(completions, async (c) => {
 				mappingDataPolicy: modelInfo.providers.find(
 					(provider) => provider.providerId === usedProvider,
 				)?.dataPolicy,
+				ownKeyProviders: ownKeyProvidersFor(modelInfo.id),
 			});
 		if (iamFilteredModelProviders.length === 0 || pinnedBlocked) {
 			await logComplianceBlock(project.organizationId, {
@@ -4670,7 +4694,21 @@ chat.openapi(completions, async (c) => {
 				model: requestedModel,
 			});
 			throw new HTTPException(403, {
-				message: complianceBlockMessage(modelInfo.id),
+				message: complianceBlockMessage(
+					modelInfo.id,
+					ownKeyBlockReason(
+						pinnedBlocked
+							? candidates.filter(
+									(provider) => provider.providerId === usedProvider,
+								)
+							: candidates,
+						compliancePolicy,
+						{
+							...complianceContext,
+							ownKeyProviders: ownKeyProvidersFor(modelInfo.id),
+						},
+					),
+				),
 			});
 		}
 	};
@@ -5427,7 +5465,7 @@ chat.openapi(completions, async (c) => {
 			const catalogueComplianceFilteredProviders =
 				compliancePolicy && !isModelIdCompliant(modelDef.id, compliancePolicy)
 					? []
-					: applyCompliancePolicy(cachedFilteredProviders);
+					: applyCompliancePolicy(cachedFilteredProviders, modelDef.id);
 			const customComplianceFilteredProviders = compliancePolicy
 				? customAvailableProviders.filter((provider) => {
 						const providerKey = customProviderKeysById.get(
@@ -5484,10 +5522,7 @@ chat.openapi(completions, async (c) => {
 													)?.complianceAttestation ?? null,
 												customProviderName: provider.customProviderName,
 											}
-										: {
-												...complianceContext,
-												mappingDataPolicy: provider.dataPolicy,
-											},
+										: complianceContextFor(provider, modelDef.id),
 								).map((failure) =>
 									exclusionReason(complianceExclusionReason(failure)),
 								)

@@ -507,7 +507,9 @@ export function ProvidersGrid({
 											{dataPolicy?.apiTraining === false && (
 												<span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
 													<ShieldCheck className="h-3 w-3" />
-													No training
+													{provider.ownKeyDataPolicy?.apiTraining
+														? "No training on our key"
+														: "No training"}
 												</span>
 											)}
 											{website && (

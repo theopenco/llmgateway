@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
-import { db, tables } from "@llmgateway/db";
+import { db, tables, eq } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -1747,9 +1747,11 @@ describe("SVG-only models", () => {
 	const harness = createGatewayApiTestHarness();
 	const svg = Buffer.from(svgBase64, "base64").toString("utf8");
 	const upstreamBodies: any[] = [];
+	const upstreamKeys: (string | null)[] = [];
 
 	beforeEach(async () => {
 		upstreamBodies.length = 0;
+		upstreamKeys.length = 0;
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
 			...hashApiKeyForStorage("test-token"),
@@ -1774,9 +1776,13 @@ describe("SVG-only models", () => {
 			const url = new URL(
 				typeof input === "string" || input instanceof URL ? input : input.url,
 			);
-			if (!url.href.startsWith(harness.mockServerUrl)) {
+			if (
+				!url.href.startsWith(harness.mockServerUrl) &&
+				url.host !== "api.quiver.ai"
+			) {
 				return await originalFetch(input, init);
 			}
+			upstreamKeys.push(new Headers(init?.headers).get("authorization"));
 			upstreamBodies.push(JSON.parse(String(init?.body)));
 			const message = (phase: string, text: string) => ({
 				type: "message",
@@ -1801,6 +1807,7 @@ describe("SVG-only models", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 	});
 
 	const post = async (path: string, body: Record<string, unknown>) => {
@@ -1871,6 +1878,90 @@ describe("SVG-only models", () => {
 		expect(
 			json.output.map((item: { type: string }) => item.type),
 		).not.toContain("image_generation_call");
+	});
+
+	describe("with training on prompts blocked", () => {
+		const chat = { messages: [{ role: "user", content: "A cat icon" }] };
+
+		beforeEach(async () => {
+			vi.stubEnv("LLM_QUIVER_API_KEY", "managed-key");
+			await db
+				.update(tables.organization)
+				.set({
+					providerCompliancePolicy: { enabled: true, blockApiTraining: true },
+				})
+				.where(eq(tables.organization.id, "org-id"));
+		});
+
+		test("serves credits projects on the managed key", async () => {
+			await harness.setProjectMode("credits");
+			const { res, json } = await post("/v1/chat/completions", chat);
+
+			expect(res.status, JSON.stringify(json)).toBe(200);
+			expect(upstreamKeys).toEqual(["Bearer managed-key"]);
+		});
+
+		test("serves hybrid projects without an own key on the managed key", async () => {
+			await harness.setProjectMode("hybrid");
+			await db.delete(tables.providerKey);
+			const { res, json } = await post("/v1/chat/completions", chat);
+
+			expect(res.status, JSON.stringify(json)).toBe(200);
+			expect(upstreamKeys).toEqual(["Bearer managed-key"]);
+		});
+
+		test("ignores an own key that may not serve the model", async () => {
+			await harness.setProjectMode("hybrid");
+			await db.update(tables.providerKey).set({ allowedModels: ["arrow-2"] });
+			const { res, json } = await post("/v1/chat/completions", chat);
+
+			expect(res.status, JSON.stringify(json)).toBe(200);
+			expect(upstreamKeys).toEqual(["Bearer managed-key"]);
+		});
+
+		test.each([
+			["api-keys", "/v1/chat/completions", chat],
+			["hybrid", "/v1/chat/completions", chat],
+			["hybrid", "/v1/chat/completions", { ...chat, model: "arrow-2.5" }],
+			["hybrid", "/v1/chat/completions", { ...chat, stream: true }],
+			["api-keys", "/v1/images/generations", { prompt: "A cat icon" }],
+			["api-keys", "/v1/responses", { input: "A cat icon" }],
+			["api-keys", "/v1/messages", { ...chat, max_tokens: 100 }],
+		] as const)(
+			"refuses the own key in %s mode on %s with %j",
+			async (mode, path, body) => {
+				await harness.setProjectMode(mode);
+				const { res, json } = await post(path, body);
+
+				expect(res.status, JSON.stringify(json)).toBe(403);
+				expect(JSON.stringify(json)).toContain("your own QuiverAI key");
+				expect(upstreamBodies).toHaveLength(0);
+			},
+		);
+
+		test("applies a policy set on the API key", async () => {
+			await db
+				.update(tables.organization)
+				.set({ providerCompliancePolicy: null });
+			await db.update(tables.apiKey).set({
+				providerCompliancePolicy: { enabled: true, blockApiTraining: true },
+			});
+			const { res, json } = await post("/v1/chat/completions", chat);
+
+			expect(res.status, JSON.stringify(json)).toBe(403);
+			expect(upstreamBodies).toHaveLength(0);
+		});
+	});
+
+	test("uses the own key while training is not blocked", async () => {
+		vi.stubEnv("LLM_QUIVER_API_KEY", "managed-key");
+		await harness.setProjectMode("hybrid");
+		const { res, json } = await post("/v1/chat/completions", {
+			messages: [{ role: "user", content: "A cat icon" }],
+		});
+
+		expect(res.status, JSON.stringify(json)).toBe(200);
+		expect(upstreamKeys).toEqual(["Bearer quiver-key"]);
 	});
 
 	test.each([

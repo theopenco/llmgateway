@@ -15,6 +15,7 @@ import {
 } from "@/lib/coding-models.js";
 import {
 	getActiveCompliancePolicy,
+	getOwnKeyProviders,
 	isModelIdCompliant,
 	isProviderIdCompliant,
 } from "@/lib/compliance.js";
@@ -28,7 +29,7 @@ import { findRequestIamRules, validateRequestModelAccess } from "@/lib/iam.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 
 import { getEffectiveProviders } from "@llmgateway/db";
-import { customModelRef } from "@llmgateway/models";
+import { customModelRef, getProviderDefinition } from "@llmgateway/models";
 import { isChatPlanModelAllowed } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
@@ -181,6 +182,11 @@ export async function filterAccessibleModels(
 		if (validation && !validation.allowed) {
 			continue;
 		}
+		const ownKeyProviders = getOwnKeyProviders(
+			wallet ? "credits" : project.mode,
+			providerKeys,
+			model.id,
+		);
 		const allowedProviders = [];
 		for (const provider of activeModel.providers) {
 			if (
@@ -192,7 +198,12 @@ export async function filterAccessibleModels(
 						...context,
 						effectiveProviders,
 						mappingDataPolicy: provider.dataPolicy,
+						ownKeyProviders,
 					})) ||
+				(options.noTraining &&
+					ownKeyProviders.has(provider.providerId) &&
+					getProviderDefinition(provider.providerId)?.ownKeyDataPolicy
+						?.apiTraining) ||
 				(isDevPlan && !providerSupportsCachedInput(provider)) ||
 				(!wallet &&
 					project.mode === "api-keys" &&

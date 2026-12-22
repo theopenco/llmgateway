@@ -58,6 +58,7 @@ import {
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	expandAllProviderRegions,
+	getOwnKeyTrainingNote,
 	type StabilityLevel,
 	getVirtualModelTarget,
 } from "@llmgateway/models";
@@ -125,6 +126,7 @@ export default async function ModelProviderPage({ params }: PageProps) {
 	const staticProviderMapping = getDefaultProviderMapping(providerMappings);
 
 	const providerInfo = await providerInfoPromise;
+	const trainingNote = getOwnKeyTrainingNote(providerInfo);
 	const [discountData, ratingsData] = await modelDataPromise;
 	const discounts = discountData?.discounts ?? [];
 	// A provider whose mappings are all deactivated still renders this page, but
@@ -585,6 +587,11 @@ export default async function ModelProviderPage({ params }: PageProps) {
 								})),
 							)}
 						/>
+						{trainingNote ? (
+							<p className="mt-4 text-sm text-muted-foreground">
+								{trainingNote}
+							</p>
+						) : null}
 						<WhereItRuns
 							modelId={canonicalName}
 							showProviderLinks={false}
