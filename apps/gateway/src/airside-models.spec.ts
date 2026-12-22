@@ -330,6 +330,7 @@ describe("airside-listed models", () => {
 			vision: options.vision ?? false,
 			requiresBase64Images: options.requiresBase64Images ?? false,
 			status: "active" as const,
+			deprecatedAt: null,
 			deactivatedAt: null,
 		};
 		const existing = await db.query.modelProviderMapping.findFirst({
@@ -404,6 +405,40 @@ describe("airside-listed models", () => {
 		const listed = await findAirsideModel("meta", "muse-wonder-1.0");
 		const { mapping } = airsideListingToModelDefinition(listed!);
 		expect(mapping.requiresBase64Images).toBe(true);
+	});
+
+	test("does not inherit the retirement dates of a static catalogue entry", async () => {
+		const retired = models
+			.find((model) => model.id === "deepseek-v4.1-flash")!
+			.providers.find((mapping) => mapping.providerId === "novita");
+		expect(retired).toHaveProperty("deprecatedAt");
+		// The catalogue tables outlive the harness reset, so put back what was there.
+		const pair = and(
+			eq(tables.modelProviderMapping.modelId, "deepseek-v4.1-flash"),
+			eq(tables.modelProviderMapping.providerId, "novita"),
+		);
+		const before = await db
+			.select()
+			.from(tables.modelProviderMapping)
+			.where(pair);
+		try {
+			await materializeTestMapping({
+				providerId: "novita",
+				modelId: "deepseek-v4.1-flash",
+				inputPrice: "1e-6",
+				outputPrice: "2e-6",
+			});
+			const listed = await findAirsideModel("novita", "deepseek-v4.1-flash");
+			const { mapping } = airsideListingToModelDefinition(listed!);
+			expect(mapping.deprecatedAt).toBeUndefined();
+			expect(mapping.deactivatedAt).toBeUndefined();
+		} finally {
+			await db.delete(tables.modelProviderMapping).where(pair);
+			if (before.length > 0) {
+				await db.insert(tables.modelProviderMapping).values(before);
+			}
+			await clearCache();
+		}
 	});
 
 	test("resolves an Airside listing registered under a static alias", async () => {

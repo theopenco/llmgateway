@@ -884,7 +884,9 @@ export interface ProviderModelMapping {
 	 */
 	stability?: StabilityLevel;
 	/**
-	 * Date when the model mapping will be deprecated (still usable but filtered from selection algorithms)
+	 * Date from which selection algorithms skip the mapping: auto, smart routing
+	 * and dynamic routes, even when it is their only model. Requests naming the
+	 * model still work. Never set a past date while callers may rely on those.
 	 */
 	deprecatedAt?: Date;
 	/**
