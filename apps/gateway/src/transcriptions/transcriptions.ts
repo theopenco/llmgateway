@@ -164,6 +164,10 @@ const transcriptionResponseSchema = z
 		language: z.string().optional(),
 		duration: z.number().optional(),
 		words: z.array(transcriptionWordSchema).optional(),
+		segments: z.array(transcriptionWordSchema).optional().openapi({
+			description:
+				"Diarized segments with `speaker`, for models without word-level timestamps.",
+		}),
 		channels: z.array(z.record(z.string(), z.unknown())).optional(),
 		usage: usageWithCostSchema.optional(),
 	})
