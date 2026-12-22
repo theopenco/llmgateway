@@ -3672,9 +3672,13 @@ describe("fallback and error status code handling", () => {
 					},
 					body: JSON.stringify({
 						model: "together-ai/glm-4.7",
-						max_tokens: 100,
 						stream,
-						messages: [{ role: "user", content }],
+						...(path === "/v1/responses"
+							? { input: content }
+							: {
+									max_tokens: 100,
+									messages: [{ role: "user", content }],
+								}),
 					}),
 				});
 
@@ -3727,6 +3731,8 @@ describe("fallback and error status code handling", () => {
 				["/v1/chat/completions", true],
 				["/v1/messages", false],
 				["/v1/messages", true],
+				["/v1/responses", false],
+				["/v1/responses", true],
 			] as const)(
 				"names the pinned provider when every substitute fails (%s, stream: %s)",
 				async (path, stream) => {
@@ -3750,6 +3756,12 @@ describe("fallback and error status code handling", () => {
 						"novita",
 						"zai",
 					]);
+					// Our logs keep what each substitute answered.
+					for (const log of logs) {
+						expect(log.errorDetails?.responseText).toContain(
+							"Insufficient quota",
+						);
+					}
 				},
 			);
 
@@ -3761,7 +3773,7 @@ describe("fallback and error status code handling", () => {
 				expect(await res.text()).not.toContain("currently unavailable");
 			});
 
-			test.each(["/v1/chat/completions", "/v1/messages"])(
+			test.each(["/v1/chat/completions", "/v1/messages", "/v1/responses"])(
 				"X-No-Fallback answers a switched-off pin with a 503 that names it (%s)",
 				async (path) => {
 					await setupRerouted("cap");
@@ -3796,18 +3808,21 @@ describe("fallback and error status code handling", () => {
 				expect((await pinned("hello", false, headers)).status).toBe(429);
 			});
 
-			test("a switched-off pin without a substitute answers 503", async () => {
-				await setupRerouted("cap");
-				await db
-					.delete(tables.providerKey)
-					.where(ne(tables.providerKey.provider, "together-ai"));
+			test.each(["/v1/chat/completions", "/v1/messages", "/v1/responses"])(
+				"a switched-off pin without a substitute answers 503 (%s)",
+				async (path) => {
+					await setupRerouted("cap");
+					await db
+						.delete(tables.providerKey)
+						.where(ne(tables.providerKey.provider, "together-ai"));
 
-				const res = await pinned("hello");
-				expect(res.status).toBe(503);
-				expect(await res.text()).toContain(
-					"Provider together-ai is currently unavailable for glm-4.7. No other provider",
-				);
-			});
+					const res = await pinned("hello", false, {}, path);
+					expect(res.status).toBe(503);
+					expect(await res.text()).toContain(
+						"Provider together-ai is currently unavailable for glm-4.7. No other provider",
+					);
+				},
+			);
 		});
 
 		test("a pin the gateway did not reroute stays on its provider", async () => {

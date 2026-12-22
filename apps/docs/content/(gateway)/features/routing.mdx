@@ -566,7 +566,7 @@ session and DevPass routing is unchanged.
 
 ### Provider-Specific Routing
 
-To request a specific provider, prefix the model name with the provider name followed by a slash. A failed request is not retried on another provider, but the gateway can move it before sending it when that provider has low uptime or is over a platform limit (see [Low-Uptime Protection](#low-uptime-protection)). For strict pinning, also send [`X-No-Fallback: true`](#disabling-fallback-with-x-no-fallback-header). This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
+To request a specific provider, prefix the model name with the provider name followed by a slash. This also reaches deployments with a smaller context window than the model's largest, which routing by model ID skips:
 
 ```bash
 # Use OpenAI specifically
@@ -587,6 +587,18 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
+
+<Callout type="warn">
+	**A provider prefix alone does not guarantee that only this provider sees your
+	request.** Another provider can serve it when the one you named has [low
+	uptime](#low-uptime-protection), is over a platform limit, or is switched off
+	on our side. If you pin for data residency or because of a contract with the
+	provider, also send [`X-No-Fallback:
+	true`](#disabling-fallback-with-x-no-fallback-header): the request then goes
+	to the provider you named or fails.
+</Callout>
+
+The response shows both: `metadata.requested_provider` is the provider you named, `metadata.used_provider` the one that answered. While the provider you named is healthy, the request goes there, and if it fails there, it is not retried on another provider.
 
 A pin to a deactivated mapping is not rerouted: the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider.
 
