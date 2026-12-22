@@ -2815,12 +2815,15 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 	}
 
 	if (Object.keys(updates).length === 0) {
-		return c.json({
-			credential: toCredential(
-				existing,
-				await loadCredentialContext([existing]),
-			),
-		});
+		return c.json(
+			{
+				credential: toCredential(
+					existing,
+					await loadCredentialContext([existing]),
+				),
+			},
+			200,
+		);
 	}
 
 	const risk = await findUncheckedRequestsRisk(existing.provider, id, {
@@ -2902,9 +2905,12 @@ adminProviderCredentials.openapi(updateCredential, async (c) => {
 		userId: user.id,
 	});
 
-	return c.json({
-		credential: toCredential(updated, await loadCredentialContext([updated])),
-	});
+	return c.json(
+		{
+			credential: toCredential(updated, await loadCredentialContext([updated])),
+		},
+		200,
+	);
 });
 
 /**
@@ -3453,7 +3459,7 @@ adminProviderCredentials.openapi(deleteCredential, async (c) => {
 		userId: user.id,
 	});
 
-	return c.json({ success: true });
+	return c.json({ success: true }, 200);
 });
 
 const reorderCredentials = createRoute({

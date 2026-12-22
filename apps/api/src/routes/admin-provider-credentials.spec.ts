@@ -267,7 +267,7 @@ describe("admin provider credentials", () => {
 			});
 			await db
 				.insert(tables.systemSetting)
-				.values({ id: CONTENT_FILTER_SETTING_ID, value })
+				.values({ id: CONTENT_FILTER_SETTING_ID, enabled: true, value })
 				.onConflictDoUpdate({
 					target: tables.systemSetting.id,
 					set: { value },
