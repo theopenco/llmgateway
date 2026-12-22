@@ -150,7 +150,7 @@ function getMediaPricingNotes(
 	const videoInput = columns.find(({ id }) => id === VIDEO_INPUT_COLUMN);
 	if (videoInput?.billsInputVideo) {
 		notes.push(
-			`With a reference video, its seconds count too${detailed ? ", at least two thirds of the clip's" : ""}`,
+			`With a reference video, its seconds count too${detailed ? " (at least two thirds of the clip length)" : ""}`,
 		);
 	} else if (videoInput?.detail) {
 		notes.push(`With a reference video: ${videoInput.detail.toLowerCase()}`);
