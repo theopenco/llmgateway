@@ -8,6 +8,7 @@ import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
+import { waitForLogs } from "./test-utils/test-helpers.js";
 
 // deepinfra answers `400 Too many images in request: 31 > 30` once a chat
 // request carries more than 30 images across its messages. Routing must send
@@ -81,6 +82,15 @@ describe("chat routing honours maxChatInputImages", () => {
 		});
 	}
 
+	async function expectLoggedRejection() {
+		const [log] = await waitForLogs(1);
+		expect(log).toMatchObject({
+			usedProvider: "llmgateway",
+			finishReason: "client_error",
+			errorDetails: { statusCode: 400, cause: "too_many_images" },
+		});
+	}
+
 	const pinKey = (sessionId: string) =>
 		`session_provider:org-id:${MODEL}:${sessionId}`;
 
@@ -132,6 +142,7 @@ describe("chat routing honours maxChatInputImages", () => {
 		});
 		expect(over.status).toBe(400);
 		expect(await over.text()).toContain("accepts 31 images in one request");
+		await expectLoggedRejection();
 
 		const atLimit = await chat({
 			model: MODEL,
@@ -153,5 +164,6 @@ describe("chat routing honours maxChatInputImages", () => {
 		expect(JSON.stringify(json)).toContain(
 			"accepts at most 30 images per request",
 		);
+		await expectLoggedRejection();
 	});
 });

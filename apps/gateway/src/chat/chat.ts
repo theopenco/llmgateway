@@ -4134,6 +4134,18 @@ chat.openapi(completions, async (c) => {
 			});
 			throw new HTTPException(400, { message });
 		}
+		// The provider used to answer this one, so the caller saw it in history.
+		if (
+			capabilityError instanceof HTTPException &&
+			capabilityError.message.includes("images per request")
+		) {
+			await logGatewayRejection({
+				message: capabilityError.message,
+				statusCode: 400,
+				statusText: "Bad Request",
+				cause: "too_many_images",
+			});
+		}
 		throw capabilityError;
 	}
 
@@ -7104,18 +7116,26 @@ chat.openapi(completions, async (c) => {
 						message: `No provider serving the full context window of model ${usedInternalModel} is available. Deployments with a smaller window only serve requests that name them: ${pinnable}.`,
 					});
 				}
+				if (excludedOnlyByImageCount && !hasAudio) {
+					const message = `No provider that accepts ${inputImageCount} images in one request is available for model ${usedInternalModel}. Send fewer images, or use another model.`;
+					await logGatewayRejection({
+						message,
+						statusCode: 400,
+						statusText: "Bad Request",
+						cause: "too_many_images",
+					});
+					throw new HTTPException(400, { message });
+				}
 				throw new HTTPException(400, {
 					message: hasAudio
 						? `No provider with audio support is available for model ${usedInternalModel}. The request contains audio but none of the ${audience} providers support audio input.`
-						: excludedOnlyByImageCount
-							? `No provider that accepts ${inputImageCount} images in one request is available for model ${usedInternalModel}. Send fewer images, or use another model.`
-							: hasImages
-								? `No provider with vision support is available for model ${usedInternalModel}. The request contains images but none of the ${audience} providers support vision.`
-								: excludedOnlyByAssistantPrefill
-									? `No provider that accepts a trailing assistant message is available for model ${usedInternalModel}. The conversation ends on an assistant turn but none of the ${audience} providers support assistant prefill.`
-									: project.mode === "api-keys"
-										? `No provider key set for any of the providers that support model ${usedInternalModel}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`
-										: `No available provider could be found for model ${usedInternalModel}`,
+						: hasImages
+							? `No provider with vision support is available for model ${usedInternalModel}. The request contains images but none of the ${audience} providers support vision.`
+							: excludedOnlyByAssistantPrefill
+								? `No provider that accepts a trailing assistant message is available for model ${usedInternalModel}. The conversation ends on an assistant turn but none of the ${audience} providers support assistant prefill.`
+								: project.mode === "api-keys"
+									? `No provider key set for any of the providers that support model ${usedInternalModel}. Please add the provider key in the settings or switch the project mode to credits or hybrid.`
+									: `No available provider could be found for model ${usedInternalModel}`,
 				});
 			}
 

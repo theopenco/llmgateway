@@ -3597,6 +3597,11 @@ describe("airside provider portal", () => {
 			json(cookie, { inputPrice: "4e-6", outputPrice: "9e-6" }),
 		);
 		const updateFiling = (await update.json()).filing;
+		// The rebuilt row must take the image limit from the listing.
+		await db
+			.update(tables.providerDraftModel)
+			.set({ catalogueMetadata: { maxChatInputImages: 8 } })
+			.where(eq(tables.providerDraftModel.id, model.id));
 		await db
 			.delete(tables.modelProviderMapping)
 			.where(eq(tables.modelProviderMapping.id, mapping!.id));
@@ -3608,6 +3613,7 @@ describe("airside provider portal", () => {
 			where: { modelId: { eq: "mistral-large-3" } },
 		});
 		expect(Number(repriced!.inputPrice)).toBeCloseTo(4e-6);
+		expect(repriced!.maxChatInputImages).toBe(8);
 		const afterPriceUpdate = await app.request("/internal/models");
 		const updatedPrice = (await afterPriceUpdate.json()).models.find(
 			(entry: { id: string }) => entry.id === "mistral-large-3",
