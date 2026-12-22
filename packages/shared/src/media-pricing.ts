@@ -507,6 +507,9 @@ function imageSizeArea(size: string): number {
 	return Number.isFinite(side) ? side * side : 0;
 }
 
+/** The one size a metered provider publishes a token count for. */
+export const DEFAULT_SIZE_LABEL = "Default size";
+
 /** `tokens` is the count behind an estimate, null for a flat price. */
 function describeImageSize(
 	size: string,
@@ -526,7 +529,7 @@ function describeImageSize(
 		return { label: resolutions[0], detail: count };
 	}
 	if (count) {
-		return { label: "Default size", detail: `${count}, more at larger sizes` };
+		return { label: DEFAULT_SIZE_LABEL, detail: count };
 	}
 	return {
 		label: "Any size",
@@ -772,6 +775,9 @@ function describeUnsizedImage(
 			? "Without a quality, an image is rendered and billed at medium. Without a size, at 1K."
 			: "Without a size or quality, the provider picks them.";
 	}
+	if (estimated && rows[0]?.label === DEFAULT_SIZE_LABEL) {
+		return "Larger sizes use more tokens and cost more.";
+	}
 	if (!unsizedPrice) {
 		return null;
 	}
@@ -897,27 +903,103 @@ export function getVideoLengths(pricing: MediaPricing): number[] {
 	);
 }
 
+type VideoInput = "frames" | "reference";
+
+function supportsVideoInput(
+	mapping: MediaPricingMapping,
+	inputMode: VideoInput,
+	size: VideoSize,
+	length: number,
+): boolean {
+	return mappingSupportsVideoRequest(
+		{
+			modelId: mapping.modelId,
+			providerId: mapping.providerId,
+			supportedVideoSizes: mapping.supportedVideoSizes ?? null,
+			supportedVideoDurationsSeconds:
+				mapping.supportedVideoDurationsSeconds ?? null,
+			supportedVideoDurationsSecondsImageToVideo:
+				mapping.supportedVideoDurationsSecondsImageToVideo ?? null,
+		},
+		inputMode,
+		size,
+		length,
+	);
+}
+
 /** Clip lengths of requests that carry frames or reference images. */
 export function getVideoInputLengths(
 	mapping: MediaPricingMapping,
-	inputMode: "frames" | "reference",
+	inputMode: VideoInput,
 ): number[] {
-	const seconds = mapping.supportedVideoDurationsSeconds ?? [];
-	const request = {
-		modelId: mapping.modelId,
-		providerId: mapping.providerId,
-		supportedVideoSizes: mapping.supportedVideoSizes ?? null,
-		supportedVideoDurationsSeconds: seconds,
-		supportedVideoDurationsSecondsImageToVideo:
-			mapping.supportedVideoDurationsSecondsImageToVideo ?? null,
-	};
-	return seconds.filter((length) =>
+	const sizes = (mapping.supportedVideoSizes ?? []).filter(isVideoSize);
+	return (mapping.supportedVideoDurationsSeconds ?? []).filter((length) =>
+		sizes.some((size) => supportsVideoInput(mapping, inputMode, size, length)),
+	);
+}
+
+/** "6 or 10 seconds" for running text; null without lengths. */
+export function spellVideoLengths(seconds: readonly number[]): string | null {
+	return formatVideoLengths(seconds)?.replace(/ s$/, " seconds") ?? null;
+}
+
+const VIDEO_INPUTS = [
+	{ mode: "frames", label: "a first frame" },
+	{ mode: "reference", label: "reference images" },
+] as const;
+
+/** A sentence per image input that limits the clip length further. */
+export function describeInputLengths(mapping: MediaPricingMapping): string[] {
+	const textLengths = spellVideoLengths(
+		mapping.supportedVideoDurationsSeconds ?? [],
+	);
+	return VIDEO_INPUTS.flatMap(({ mode, label }) => {
+		const lengths = spellVideoLengths(getVideoInputLengths(mapping, mode));
+		return lengths && lengths !== textLengths
+			? [`With ${label}, clips are ${lengths} long.`]
+			: [];
+	});
+}
+
+/** Limits on clips that the table and the chips leave out, in sentences. */
+export function describeVideoLimits(
+	mapping: MediaPricingMapping,
+	pricing: MediaPricing,
+): string[] {
+	if (pricing.kind !== "video") {
+		return [];
+	}
+	const { rows } = pricing;
+	const longest = spellVideoLengths(getVideoLengths(pricing));
+	const shorter = rows.filter(
+		({ seconds }) => spellVideoLengths(seconds) !== longest,
+	);
+	const takesReferences = (row: MediaPricingRow) =>
 		(mapping.supportedVideoSizes ?? [])
 			.filter(isVideoSize)
-			.some((size) =>
-				mappingSupportsVideoRequest(request, inputMode, size, length),
-			),
-	);
+			.some(
+				(size) =>
+					getVideoResolution(size) === row.id &&
+					row.seconds.some((length) =>
+						supportsVideoInput(mapping, "reference", size, length),
+					),
+			);
+	const withReferences = rows.filter(takesReferences);
+	return [
+		...shorter.map(
+			({ label, seconds }) =>
+				`At ${label}, clips are ${spellVideoLengths(seconds)} long.`,
+		),
+		...describeInputLengths(mapping),
+		...(withReferences.length > 0 && withReferences.length < rows.length
+			? [
+					`Reference inputs work at ${sentenceList.format(withReferences.map(({ label }) => label))} only.`,
+				]
+			: []),
+		...(isVideoReferenceInputSilent(mapping.modelId)
+			? ["With a reference video, up to 4 reference images fit."]
+			: []),
+	];
 }
 
 export type MediaSpecId =
@@ -981,9 +1063,9 @@ export function getMediaSpecs(
 					typeof mapping.maxInputImages === "number" && {
 						id: "reference_images",
 						label:
-							maxInputImages > 0
-								? `Up to ${plural(maxInputImages, "reference image")}`
-								: "Text prompts only",
+							maxInputImages === 0
+								? "Text prompts only"
+								: `${maxInputImages > 1 ? "Up to " : ""}${plural(maxInputImages, "reference image")}`,
 					},
 					(mapping.maxImagesPerRequest ?? 1) > 1 && {
 						id: "per_request",

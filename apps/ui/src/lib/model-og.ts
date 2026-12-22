@@ -134,11 +134,12 @@ export function formatModelOgPricing(
 		.filter((value) => value !== null);
 	if (amounts.length) {
 		const unit = perSecond ? "second" : "image";
+		const varies = new Set(amounts).size > 1;
 		const prefix = videoAmounts.length
-			? amounts.length > 1
+			? varies
 				? "Estimate from "
 				: "Estimate "
-			: amounts.length > 1
+			: varies
 				? "From "
 				: "";
 		prices.push(`${prefix}${rate(Math.min(...amounts))} / ${unit}`);

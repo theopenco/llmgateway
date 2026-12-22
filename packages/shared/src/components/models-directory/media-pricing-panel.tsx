@@ -14,6 +14,7 @@ import {
 import { cn } from "@/lib/utils";
 import {
 	describeUnlistedImages,
+	describeVideoLimits,
 	formatMediaPrice,
 	getMediaPriceDigits,
 	getMediaSpecs,
@@ -125,8 +126,8 @@ function describeTokenPrices({ columns, rows }: MediaPricing): string[] {
 
 /**
  * What the table leaves out: input charges and how the provider meters.
- * `detailed` adds the token rate behind every estimate and the prices of
- * images outside the listed sizes.
+ * `detailed` adds the token rate behind every estimate, clip limits and the
+ * prices of images outside the listed sizes.
  */
 function getMediaPricingNotes(
 	mapping: MediaPricingMapping,
@@ -148,7 +149,9 @@ function getMediaPricingNotes(
 	}
 	const videoInput = columns.find(({ id }) => id === VIDEO_INPUT_COLUMN);
 	if (videoInput?.billsInputVideo) {
-		notes.push("With a reference video, its seconds count too");
+		notes.push(
+			`With a reference video, its seconds count too${detailed ? ", at least two thirds of the clip's" : ""}`,
+		);
 	} else if (videoInput?.detail) {
 		notes.push(`With a reference video: ${videoInput.detail.toLowerCase()}`);
 	}
@@ -170,7 +173,10 @@ function getMediaPricingNotes(
 		);
 	}
 	if (detailed) {
-		notes.push(...describeUnlistedImages(mapping, pricing));
+		notes.push(
+			...describeVideoLimits(mapping, pricing),
+			...describeUnlistedImages(mapping, pricing),
+		);
 	}
 	return notes;
 }

@@ -4,6 +4,7 @@ import { models } from "@llmgateway/models";
 
 import {
 	describeUnlistedImages,
+	describeVideoLimits,
 	estimateMediaCost,
 	formatMediaPrice,
 	formatVideoLengths,
@@ -153,6 +154,35 @@ describe("video price table", () => {
 			["768p", [6, 10]],
 			["1080p", [6]],
 		]);
+	});
+
+	it.each([
+		["minimax-hailuo-2-3", ["At 1080p, clips are 6 seconds long."]],
+		["luma-ray-3-2", ["With a first frame, clips are 5 seconds long."]],
+		[
+			"veo-3.1-generate-preview",
+			[
+				"With a first frame, clips are 4, 6 or 8 seconds long.",
+				"With reference images, clips are 8 seconds long.",
+			],
+		],
+		[
+			"kling-v3-0-omni",
+			[
+				"Reference inputs work at 720p and 1080p only.",
+				"With a reference video, up to 4 reference images fit.",
+			],
+		],
+		["seedance-2-5", []],
+		["veed-fabric-1-0", []],
+		["gemini-3-pro-image", []],
+	])("states the clip limits of %s", (modelId, expected) => {
+		expect(
+			describeVideoLimits(
+				catalogueMapping(modelId).mapping,
+				cataloguePricing(modelId),
+			),
+		).toEqual(expected);
 	});
 
 	it("ignores discounts, which video jobs are billed without", () => {
@@ -391,6 +421,8 @@ describe("image price table", () => {
 				"SVG output also bills the tokens of the model that writes the SVG, at that model's rates.",
 			],
 		],
+		["hy-image-v3.5-preview", ["Larger sizes use more tokens and cost more."]],
+		["gemini-2.5-flash-image", []],
 		["seedream-5-0-flash", []],
 		["seedance-2-5", []],
 	])("says what %s costs beyond the listed sizes", (modelId, expected) => {
@@ -407,7 +439,7 @@ describe("image price table", () => {
 		expect(rows).toMatchObject([
 			{
 				label: "Default size",
-				detail: "20,000 tokens, more at larger sizes",
+				detail: "20,000 tokens",
 				prices: [{ price: 0.032 }],
 			},
 		]);

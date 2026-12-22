@@ -950,7 +950,8 @@ export function mappingSupportsVideoRequest(
 		if (mapping.providerId === "atlascloud") {
 			return (
 				isVeedFabricVideoModel(mapping.modelId) ||
-				isKlingOmniVideoModel(mapping.modelId)
+				(isKlingOmniVideoModel(mapping.modelId) &&
+					getVideoResolution(size) !== "4k")
 			);
 		}
 

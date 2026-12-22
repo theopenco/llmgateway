@@ -310,6 +310,14 @@ describe("video and session pricing", () => {
 			].join("\n"),
 		);
 	});
+	it("does not say from when every clip costs the same", () => {
+		const model: ModelDefinition = models.find(
+			({ id }) => id === "muse-video-2.0",
+		)!;
+		expect(formatModelOgPricing(model.providers[0], model.output)).toBe(
+			"$0.08 / second",
+		);
+	});
 	it("shows the range of resolution-specific video rates", () => {
 		const prices = formatModelOgPricing(
 			{

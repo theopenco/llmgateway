@@ -1,12 +1,14 @@
 import { perMillion, applyDiscount } from "@/lib/discount";
 import {
-	describeInputLengths,
 	describeMediaPricing,
 	describeOffers,
 	listMediaOffers,
 } from "@/lib/media-pricing";
 
-import { formatVideoLengths } from "@llmgateway/shared/media-pricing";
+import {
+	describeInputLengths,
+	spellVideoLengths,
+} from "@llmgateway/shared/media-pricing";
 import { formatNumber } from "@llmgateway/shared/number-format";
 import { isVideoReferenceInputSilent } from "@llmgateway/shared/video-generation-config";
 
@@ -44,10 +46,6 @@ const MAX_EDIT_IMAGES = 16;
 
 const orList = new Intl.ListFormat("en-US", { type: "disjunction" });
 
-function spellLengths(seconds: readonly number[]): string | null {
-	return formatVideoLengths(seconds)?.replace(/ s$/, " seconds") ?? null;
-}
-
 function imageEditAnswer(displayName: string, maxImages: number): string {
 	if (maxImages === 0) {
 		return `No. ${displayName} generates images from text prompts only.`;
@@ -71,7 +69,7 @@ function videoLengthAnswer(
 	}
 	const resolutionsByLength = new Map<string, string[]>();
 	for (const { label, seconds } of pricing.rows) {
-		const length = spellLengths(seconds) ?? "any length";
+		const length = spellVideoLengths(seconds) ?? "any length";
 		resolutionsByLength.set(length, [
 			...(resolutionsByLength.get(length) ?? []),
 			label,

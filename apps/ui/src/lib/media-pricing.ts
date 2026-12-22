@@ -1,11 +1,12 @@
 import {
+	DEFAULT_SIZE_LABEL,
 	describeUnlistedImages,
+	describeVideoLimits,
 	formatMediaPrice,
 	formatVideoLengths,
 	getMediaPriceDigits,
 	getMediaPriceRange,
 	getMediaPricing,
-	getVideoInputLengths,
 	getVideoLengths,
 	groupRowsByPrice,
 	VIDEO_INPUT_COLUMN,
@@ -254,7 +255,7 @@ export function describeOffers(
 
 /** A row's label in running text. */
 function rowName(label: string): string {
-	return label === "Default size"
+	return label === DEFAULT_SIZE_LABEL
 		? "the default size"
 		: label.replace(/^Any /, "any ");
 }
@@ -373,24 +374,6 @@ export function getMediaOffer(data: MediaPricingData): {
 	};
 }
 
-const VIDEO_INPUTS = [
-	{ mode: "frames", label: "a first frame" },
-	{ mode: "reference", label: "reference images" },
-] as const;
-
-/** A sentence per image input that limits the clip length further. */
-export function describeInputLengths(mapping: MediaPricingMapping): string[] {
-	const textLengths = formatVideoLengths(
-		mapping.supportedVideoDurationsSeconds ?? [],
-	);
-	return VIDEO_INPUTS.flatMap(({ mode, label }) => {
-		const lengths = formatVideoLengths(getVideoInputLengths(mapping, mode));
-		return lengths && lengths !== textLengths
-			? [`With ${label}, clips are ${lengths.replace(/ s$/, " seconds")} long.`]
-			: [];
-	});
-}
-
 function billingNotes(
 	{ mapping, pricing }: MediaOffer,
 	maxVideoDurationSeconds: number | undefined,
@@ -433,11 +416,10 @@ function billingNotes(
 			"Send `seconds: -1` to let the model pick the length. Credits are held for the longest clip, and the charge follows what the provider reports.",
 		);
 	}
-	const inputLengths = describeInputLengths(mapping).join(" ");
-	if (inputLengths) {
-		notes.push(inputLengths);
-	}
-	notes.push(...describeUnlistedImages(mapping, pricing));
+	notes.push(
+		...describeVideoLimits(mapping, pricing),
+		...describeUnlistedImages(mapping, pricing),
+	);
 	const webSearch = Number(mapping.webSearchPrice ?? 0);
 	if (webSearch > 0) {
 		notes.push(
