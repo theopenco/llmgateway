@@ -184,6 +184,7 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -10518,22 +10519,32 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		assertOrganizationDeletable(org);
 	}
 	// Lifted only through the review queue, which audits the decision.
+	const childSafetyHold = () =>
+		new HTTPException(409, {
+			message:
+				"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+		});
 	if (
 		status === "active" &&
 		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
 	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
-		});
+		throw childSafetyHold();
 	}
 
 	const cancelledSubscriptionIds =
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update">,
 	): Promise<void> => {
+		// The stored reason is not enough: a block or disable overwrites it, and
+		// a case confirmed afterwards leaves it as it is.
+		if (
+			status === "active" &&
+			(await isHeldByChildSafetyReview(executor, orgId))
+		) {
+			throw childSafetyHold();
+		}
 		await executor
 			.update(tables.organization)
 			.set({
@@ -10548,7 +10559,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		if (status === "active" && org.status !== "active") {
 			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
 		} else {
-			await updateOrganization(db);
+			await db.transaction(updateOrganization);
 		}
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {
