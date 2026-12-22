@@ -3482,11 +3482,21 @@ export async function prepareRequestBody(
 				// - Convert assistant tool_calls to function_call items
 				// - Convert tool role messages to function_call_output items
 				// QuiverAI fails on encrypted reasoning another provider issued, so
-				// it gets the messages without it.
-				const transformedMessages = transformMessagesForResponsesApi(
+				// drop it, along with turns that carried nothing else.
+				const responsesMessages =
 					usedProvider === "quiver"
-						? processedMessages
-						: messagesWithReasoningDetails,
+						? messagesWithReasoningDetails.flatMap((m) => {
+								const { reasoning_details: reasoningDetails, ...rest } = m;
+								return reasoningDetails !== undefined &&
+									m.role === "assistant" &&
+									isBlankContent(m.content) &&
+									!m.tool_calls?.length
+									? []
+									: [rest];
+							})
+						: messagesWithReasoningDetails;
+				const transformedMessages = transformMessagesForResponsesApi(
+					responsesMessages,
 					isDeepseekV4,
 				);
 

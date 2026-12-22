@@ -9965,25 +9965,32 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			expect(JSON.stringify(requestBody.input)).toContain("circle r=");
 		});
 
-		test("drops encrypted reasoning another provider issued", async () => {
+		test("drops foreign encrypted reasoning but keeps the message phase", async () => {
+			const reasoning_details = [
+				{
+					type: "reasoning.encrypted",
+					id: "rs_1",
+					data: "foreign",
+					format: "openai-responses-v1",
+				},
+			];
 			const requestBody = await prepareArrow([
 				{ role: "user", content: "Hi" },
+				{ role: "assistant", content: "", reasoning_details },
 				{
 					role: "assistant",
 					content: "Hello",
-					reasoning_details: [
-						{
-							type: "reasoning.encrypted",
-							id: "rs_1",
-							data: "foreign",
-							format: "openai-responses-v1",
-						},
-					],
+					phase: "final_answer",
+					reasoning_details,
 				},
 				{ role: "user", content: "A blue circle icon" },
 			]);
 
 			expect(requestBody.input).toHaveLength(3);
+			expect(requestBody.input[1]).toMatchObject({
+				role: "assistant",
+				phase: "final_answer",
+			});
 			expect(JSON.stringify(requestBody.input)).not.toContain("foreign");
 		});
 	});
