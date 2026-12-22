@@ -55,7 +55,7 @@ describe("unsuffixed DeepSeek V4.1 Flash on the request path", () => {
 		expect(JSON.stringify(json)).toContain("deepseek-v4.1-flash-latest");
 	}
 
-	async function seed(providers?: string[]) {
+	async function seed(providers?: string[], keyProvider = "together-ai") {
 		await db
 			.update(tables.organization)
 			.set({
@@ -73,11 +73,11 @@ describe("unsuffixed DeepSeek V4.1 Flash on the request path", () => {
 		await db.insert(tables.providerKey).values({
 			id: "pk-flash-retirement",
 			...encryptProviderKeyForStorage(
-				"sk-together-test-key",
+				"sk-upstream-test-key",
 				"pk-flash-retirement",
 				"org-id",
 			),
-			provider: "together-ai",
+			provider: keyProvider,
 			organizationId: "org-id",
 			baseUrl: mockServerUrl,
 		});
@@ -187,6 +187,21 @@ describe("unsuffixed DeepSeek V4.1 Flash on the request path", () => {
 		await seed();
 		await expectRetired(await requestAt(AFTER, model, body));
 	});
+
+	// DeepInfra takes 30 images per request, so with only its key the image limit
+	// leaves no provider. That is the answer before the date, not after it.
+	test.each(listed)(
+		"answers 410 %s with more images than its provider takes",
+		async (_how, model) => {
+			await seed(undefined, "deepinfra");
+			const body = {
+				messages: [{ role: "user", content: Array(31).fill(IMAGE) }],
+			};
+			const before = await requestAt("2027-01-21T15:59:59Z", model, body);
+			expect(before.status).toBe(400);
+			await expectRetired(await requestAt(AFTER, model, body));
+		},
+	);
 
 	const rules: Array<{
 		ruleType: (typeof tables.apiKeyIamRule.$inferInsert)["ruleType"];
