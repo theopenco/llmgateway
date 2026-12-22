@@ -2,7 +2,7 @@ import { isUserHighRisk } from "@/lib/account-risk.js";
 import { assertNotChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
 import { checkReferralAllowed } from "@/lib/referral-eligibility.js";
 
-import { db, tables } from "@llmgateway/db";
+import { db, tables, sql } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
 interface DefaultOrganizationUser {
@@ -94,12 +94,17 @@ export async function getOrCreateDefaultOrganization(
 	}
 
 	await assertNotChildSafetyRestricted(user.id, "create_organization");
-	// Read outside the transaction: a global-pool query inside it holds one
-	// pooled connection while waiting for another, and a burst of first
-	// sign-ins then exhausts the pool.
+	// Read before the transaction: a global-pool query inside it would hold
+	// one pooled connection while waiting for another.
 	const riskFlagged = await isUserHighRisk(user.id);
 
 	return await db.transaction(async (tx) => {
+		// Serialize first-time creation per user so concurrent callers cannot
+		// each pass the check below and create a default org.
+		await tx.execute(
+			sql`SELECT pg_advisory_xact_lock(hashtext(${`default-org:${user.id}`}))`,
+		);
+
 		const currentUserOrganizations = await tx.query.userOrganization.findMany({
 			where: {
 				userId: user.id,
