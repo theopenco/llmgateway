@@ -652,6 +652,8 @@ function makeRepo(dir: string): void {
 function testsPass(dir: string): boolean {
 	const r = spawnSync("python3", ["test_calc.py"], {
 		cwd: dir,
+		// The agent wrote this code, so it gets no more than the agent did.
+		env: buildCliEnv(process.env, { home: dir, cwd: dir, vars: {} }),
 		encoding: "utf8",
 		// The agent may have left an endless loop; a timeout leaves status null.
 		timeout: 60_000,
@@ -1240,10 +1242,10 @@ async function main() {
 				const home = join(workRoot, "homes", slug);
 				const repo = join(workRoot, "repos", slug);
 				makeRepo(repo);
-				adapter.setup(home, model, tag);
 				const started = Date.now();
 				process.stdout.write(`${slug} ... `);
 				try {
+					adapter.setup(home, model, tag);
 					const { checks, turns } = await scenarios[scenario]({
 						adapter,
 						cli,
