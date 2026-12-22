@@ -62,3 +62,39 @@ describe("Tencent TokenHub January 2027 retirements", () => {
 		},
 	);
 });
+
+describe("Tencent TokenHub DeepSeek V4.1 Flash retirement", () => {
+	const deprecatedAt = new Date("2026-12-21");
+	const deactivatedAt = new Date("2027-01-21T16:00:00.000Z");
+
+	it("retires tencent/deepseek-v4.1-flash at Beijing midnight 2027-01-22", () => {
+		const tencent = mapping("deepseek-v4.1-flash", "tencent");
+
+		expect(tencent).toBeDefined();
+		expect(tencent?.externalId).toBe("deepseek-v4.1-flash");
+		expect(tencent?.deprecatedAt).toEqual(deprecatedAt);
+		expect(tencent?.deactivatedAt).toEqual(deactivatedAt);
+		expect(
+			isLiveMapping(
+				{ ...tencent!, deprecatedAt: undefined },
+				new Date(deactivatedAt.getTime() - 1),
+			),
+		).toBe(true);
+		expect(
+			isLiveMapping({ ...tencent!, deprecatedAt: undefined }, deactivatedAt),
+		).toBe(false);
+	});
+
+	it("keeps every other deepseek-v4.1-flash mapping on its own dates", () => {
+		const others =
+			catalogue
+				.find((model) => model.id === "deepseek-v4.1-flash")
+				?.providers.filter((entry) => entry.providerId !== "tencent") ?? [];
+
+		expect(others.length).toBeGreaterThan(0);
+		for (const other of others) {
+			expect(other.deactivatedAt, other.providerId).not.toEqual(deactivatedAt);
+			expect(other.deprecatedAt, other.providerId).not.toEqual(deprecatedAt);
+		}
+	});
+});

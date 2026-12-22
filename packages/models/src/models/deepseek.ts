@@ -1579,6 +1579,8 @@ export const deepseekModels = [
 			{
 				providerId: "tencent",
 				externalId: "deepseek-v4.1-flash",
+				deprecatedAt: new Date("2026-12-21"),
+				deactivatedAt: new Date("2027-01-21T16:00:00Z"),
 				inputPrice: "0.15e-6",
 				outputPrice: "0.6e-6",
 				cachedInputPrice: "0.003e-6",
