@@ -1098,25 +1098,44 @@ describe("speech", () => {
 		}
 	});
 
-	test("/v1/audio/speech fails a Mistral response without audio", async () => {
-		await seedKeys(
-			"real-token-speech-mistral",
-			"token-id-speech-mistral",
-			"mistral",
-		);
-		const spy = mockMistralSpeech({ audio_data: "" });
-		try {
-			const res = await mistralSpeechRequest({ input: "Hello" });
+	const wavHeaderOnly = Buffer.alloc(44);
+	wavHeaderOnly.write("RIFF", 0, "latin1");
+	wavHeaderOnly.write("WAVEfmt ", 8, "latin1");
+	wavHeaderOnly.write("data", 36, "latin1");
 
-			expect(res.status).toBe(502);
-			expect((await res.json()).error.code).toBe("no_audio");
-			const [log] = await waitForLogs(1);
-			expect(log.hasError).toBe(true);
-			expect(Number(log.cost)).toBe(0);
-		} finally {
-			spy.mockRestore();
-		}
-	});
+	test.each([
+		{ name: "empty audio", body: { audio_data: "" }, format: undefined },
+		{ name: "non-string audio", body: { audio_data: true }, format: undefined },
+		{
+			name: "a WAV header without samples",
+			body: { audio_data: wavHeaderOnly.toString("base64") },
+			format: "wav",
+		},
+	])(
+		"/v1/audio/speech fails a Mistral response with $name",
+		async ({ body, format }) => {
+			await seedKeys(
+				"real-token-speech-mistral",
+				"token-id-speech-mistral",
+				"mistral",
+			);
+			const spy = mockMistralSpeech(body);
+			try {
+				const res = await mistralSpeechRequest({
+					input: "Hello",
+					...(format ? { response_format: format } : {}),
+				});
+
+				expect(res.status).toBe(502);
+				expect((await res.json()).error.code).toBe("no_audio");
+				const [log] = await waitForLogs(1);
+				expect(log.hasError).toBe(true);
+				expect(Number(log.cost)).toBe(0);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
 
 	test("/v1/audio/speech surfaces Mistral's top-level error message", async () => {
 		await seedKeys(

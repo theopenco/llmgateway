@@ -387,8 +387,10 @@ const MISTRAL_RESPONSE_FORMATS = new Set(["mp3", "wav", "pcm", "flac", "opus"]);
 
 /** Minimal shape of a Mistral `/v1/audio/speech` response. */
 interface MistralSpeechResponse {
-	audio_data?: string;
+	audio_data?: unknown;
 }
+
+const WAV_HEADER_BYTES = 44;
 
 /**
  * Convert little-endian 32-bit float PCM (Mistral's `pcm`) to the signed
@@ -2176,8 +2178,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 			// Mistral returns the encoded audio base64-encoded in JSON and bills
 			// per input character (Unicode code point).
 			if (isMistral) {
+				const audioData = (parsedJson as MistralSpeechResponse | undefined)
+					?.audio_data;
 				const decoded = decodeBase64(
-					(parsedJson as MistralSpeechResponse | undefined)?.audio_data,
+					typeof audioData === "string" ? audioData : undefined,
 				);
 				const audio =
 					decoded && speechPayloadPrefix(decoded, true) !== "invalid"
@@ -2185,7 +2189,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 							? float32PcmToInt16(decoded)
 							: decoded
 						: undefined;
-				const billable = audio !== undefined && audio.length > 0;
+				// A WAV header alone (44 bytes) carries no samples.
+				const minAudioBytes = responseFormat === "wav" ? WAV_HEADER_BYTES : 0;
+				const billable = audio !== undefined && audio.length > minAudioBytes;
 				const characters = Array.from(request.input).length;
 				const inputCostDecimal = billable
 					? new Decimal(characters).mul(mapping.inputCharacterPrice ?? "0")
