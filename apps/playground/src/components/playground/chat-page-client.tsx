@@ -84,6 +84,7 @@ import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type {
 	ApiModel,
@@ -2082,6 +2083,7 @@ export default function ChatPageClient({
 				},
 				body: JSON.stringify({ model: ocrModel, document }),
 			});
+			await reportEmailNotVerified(response);
 			const data = await response.json();
 
 			if (!response.ok) {

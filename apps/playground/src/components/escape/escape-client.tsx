@@ -44,6 +44,7 @@ import {
 	getLevel,
 	scoreGame,
 } from "@llmgateway/shared/sandbox-escape";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { TraceEntry } from "@/components/escape/escape-trace";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
@@ -305,6 +306,7 @@ export function EscapeClient({
 					model,
 				}),
 			});
+			await reportEmailNotVerified(response);
 
 			if (!response.ok) {
 				const payload = (await response.json().catch(() => null)) as {

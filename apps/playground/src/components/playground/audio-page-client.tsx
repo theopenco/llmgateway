@@ -42,6 +42,7 @@ import { estimateAudioCost } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { AudioBackup } from "@/hooks/usePendingAudio";
 import type { AudioFormat, AudioGalleryItem } from "@/lib/audio-gen";
@@ -481,6 +482,7 @@ export default function AudioPageClient({
 										: {}),
 								}),
 							});
+							await reportEmailNotVerified(response);
 
 							if (!response.ok) {
 								const errorData = await response.json().catch(() => null);

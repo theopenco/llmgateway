@@ -56,6 +56,7 @@ import { writeSearchParams } from "@/lib/write-search-params";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type {
 	DecisionAnswer,
@@ -616,6 +617,7 @@ export default function DecisionsPageClient({
 							questions: normalizedQuestions,
 						}),
 					});
+					await reportEmailNotVerified(response);
 
 					if (!response.ok) {
 						const errorData = await response.json().catch(() => null);

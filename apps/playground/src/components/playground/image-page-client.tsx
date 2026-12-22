@@ -63,6 +63,7 @@ import { studioRate } from "@/lib/studio-rate";
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { AspectRatio, GalleryImage, GalleryItem } from "@/lib/image-gen";
@@ -660,6 +661,7 @@ export default function ImagePageClient({
 									: {}),
 							}),
 						});
+						await reportEmailNotVerified(response);
 
 						let generatedImages: { base64: string; mediaType: string }[];
 						try {

@@ -74,6 +74,7 @@ import {
 
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { DraftRender } from "@/components/playground/video-draft-action";
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
@@ -1084,6 +1085,7 @@ export default function VideoPageClient({
 						),
 						signal,
 					});
+					await reportEmailNotVerified(response);
 
 					if (!response.ok) {
 						const errorData = await response.json().catch(() => null);

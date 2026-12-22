@@ -83,6 +83,7 @@ import {
 import { getErrorMessage } from "@/lib/utils";
 
 import { emptySpec, templates } from "@llmgateway/canvas/templates";
+import { reportEmailNotVerified } from "@llmgateway/shared/unverified-accounts-client";
 
 import type { ApiModel, ApiProvider } from "@/lib/fetch-models";
 import type { Organization, Project } from "@/lib/types";
@@ -539,6 +540,7 @@ export default function CanvasPageClient({
 					}),
 					signal: controller.signal,
 				});
+				await reportEmailNotVerified(response);
 
 				if (!response.ok) {
 					throw new Error(await getResponseErrorMessage(response));
