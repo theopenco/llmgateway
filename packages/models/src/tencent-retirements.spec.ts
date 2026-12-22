@@ -80,7 +80,9 @@ describe("Tencent TokenHub DeepSeek V4.1 Flash retirement", () => {
 				new Date(deactivatedAt.getTime() - 1),
 			),
 		).toBe(true);
-		expect(isLiveMapping(tencent!, deactivatedAt)).toBe(false);
+		expect(
+			isLiveMapping({ ...tencent!, deprecatedAt: undefined }, deactivatedAt),
+		).toBe(false);
 	});
 
 	it("keeps every other deepseek-v4.1-flash mapping on its own dates", () => {
