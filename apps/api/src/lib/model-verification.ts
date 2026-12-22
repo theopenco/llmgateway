@@ -321,6 +321,8 @@ export async function resolveVerificationCredential(
 			managed: { eq: true },
 			organizationId: { isNull: true },
 			status: { eq: "active" },
+			// Verification covers what customers are served with.
+			trafficScope: { ne: "internal" },
 		},
 		orderBy: { createdAt: "asc", id: "asc" },
 	});

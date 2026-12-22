@@ -64,6 +64,17 @@ function extractTimeoutDelay(content: string): number | null {
 function extractStatusCodeTrigger(
 	content: string,
 ): { statusCode: number; errorResponse: object } | null {
+	// Azure's 400 for a deployment that has no quota left.
+	if (content.includes("TRIGGER_NO_QUOTA_400")) {
+		return {
+			statusCode: 400,
+			errorResponse: {
+				error: {
+					message: "Insufficient quota available for instant inference.",
+				},
+			},
+		};
+	}
 	const match = content.match(/TRIGGER_STATUS_(\d{3})/);
 	if (!match) {
 		return null;
@@ -1063,6 +1074,29 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 					code: "model_not_found",
 				},
 			});
+		}
+		// Subsequent requests succeed - fall through to normal response
+	} else if (/TRIGGER_FAIL_ONCE_(408|424|NO_QUOTA)/.test(userMessage)) {
+		failOnceCounter++;
+		if (failOnceCounter === 1) {
+			// Upstream conditions a provider reports with a 4xx status.
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_408")) {
+				return c.json(
+					{ error: { message: "Reading the request body timed out" } },
+					408,
+				);
+			}
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_424")) {
+				return c.json({ error: { message: "Failed Dependency" } }, 424);
+			}
+			return c.json(
+				{
+					error: {
+						message: "Insufficient quota available for instant inference.",
+					},
+				},
+				400,
+			);
 		}
 		// Subsequent requests succeed - fall through to normal response
 	} else if (userMessage.includes("TRIGGER_FAIL_ONCE_ANTHROPIC_ACCESS")) {

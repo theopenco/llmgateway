@@ -225,6 +225,8 @@ type SerializedOrganizationBase = Omit<
 	| "chatPlanExpiresAt"
 	| "chatPlanCardFingerprint"
 	| "lastTopUpAmount"
+	// Served by GET /orgs/{id}/credit-alerts.
+	| "creditAlertRecipients"
 	// LLM SDK internals — not part of the dashboard-facing API surface.
 	| "endUserMarginBalance"
 	| "stripeConnectAccountId"

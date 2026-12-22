@@ -23,6 +23,21 @@ describe("provider key selection positions", () => {
 			["c", 3],
 		]);
 	});
+	test("gives an internal-only key no position among customer keys", () => {
+		expect(
+			Array.from(
+				providerKeySelectionPositions([
+					{ ...key("a"), trafficScope: "internal" },
+					{ ...key("b"), trafficScope: "all" },
+					{ ...key("c"), trafficScope: "customer" },
+				]),
+			),
+		).toEqual([
+			["a", 1],
+			["b", 1],
+			["c", 2],
+		]);
+	});
 	test("pools nonadjacent round-robin members at the earliest member", () => {
 		expect(
 			Array.from(

@@ -69,6 +69,8 @@ const internalOrganizationFields = [
 	"legalHoldUntil",
 	// Served by GET /orgs/{id}/compliance-alerts.
 	"complianceAlertSettings",
+	// Served by GET /orgs/{id}/credit-alerts.
+	"creditAlertRecipients",
 	// GET /orgs returns the effective list instead.
 	"enterpriseFeatures",
 ];
