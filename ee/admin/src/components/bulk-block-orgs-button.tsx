@@ -132,7 +132,7 @@ export function BulkBlockOrgsButton({
 	};
 
 	const handleConfirm = () => {
-		if (!preview || !details.category) {
+		if (!preview || !details.category || !details.reason) {
 			return;
 		}
 		blockMutation.mutate({
@@ -339,7 +339,8 @@ export function BulkBlockOrgsButton({
 								disabled={
 									blocking ||
 									!confirmationMatches ||
-									!blockDetailsComplete(details)
+									!blockDetailsComplete(details) ||
+									!details.reason
 								}
 							>
 								{blocking && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

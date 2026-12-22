@@ -102,6 +102,7 @@ async function block(orgId: string, body: Record<string, unknown> = {}) {
 	return await adminRequest(`/organizations/${orgId}/block`, "POST", {
 		category: "content_policy",
 		internalComment: MARKER,
+		reason: "Content that violates our Terms of Use",
 		...body,
 	});
 }
@@ -290,7 +291,15 @@ describe("organization block notes", () => {
 			["blank comment", { category: "fraud", internalComment: "   " }],
 			["no category", { internalComment: "Abuse" }],
 			["unknown category", { category: "flagship", internalComment: "x" }],
-		])("single block: %s", async (_label, body) => {
+			[
+				"no customer reason",
+				{ category: "fraud", internalComment: "x", reason: undefined },
+			],
+		])("single block: %s", async (_label, details) => {
+			const body = {
+				reason: "Activity that violates our Terms of Use",
+				...details,
+			};
 			await insertOrg("refuse-org");
 			const res = await adminRequest(
 				"/organizations/refuse-org/block",
@@ -304,12 +313,18 @@ describe("organization block notes", () => {
 
 		it("bulk block", async () => {
 			await insertOrg("refuse-bulk-org");
-			const res = await adminRequest("/organizations/bulk-block", "POST", {
-				search: "refuse-bulk",
-				expectedCount: 1,
-				category: "fraud",
-			});
-			expect(res.status).toBe(400);
+			for (const details of [
+				{ reason: "Activity that violates our Terms of Use" },
+				{ internalComment: "No customer reason" },
+			]) {
+				const res = await adminRequest("/organizations/bulk-block", "POST", {
+					search: "refuse-bulk",
+					expectedCount: 1,
+					category: "fraud",
+					...details,
+				});
+				expect(res.status).toBe(400);
+			}
 			expect((await org("refuse-bulk-org"))?.status).toBe("active");
 		});
 
@@ -388,7 +403,7 @@ describe("organization block notes", () => {
 		}
 	});
 
-	it("shows free text of an older block as the standard reason, unchanged in the database", async () => {
+	it("shows free text of an older block as the general reason, unchanged in the database", async () => {
 		await insertOrg("old-org");
 		await insertMember("old-member", "old-org", {
 			status: "deactivated",
@@ -398,9 +413,30 @@ describe("organization block notes", () => {
 		expect(refused.status).toBe(403);
 		expect(await refused.json()).toMatchObject({
 			message:
-				"Your account has been blocked. Reason: Content that violates our Terms of Use",
+				"Your account has been blocked. Reason: Activity that violates our Terms of Use",
 		});
 		expect((await user("old-member"))?.blockReason).toBe(OLD_FREE_TEXT);
+	});
+
+	it("shows old free text as the general reason in /orgs", async () => {
+		await insertOrg("listed-org");
+		await insertMember("listed-member", "listed-org");
+		await db
+			.update(tables.organization)
+			.set({ status: "inactive", blockReason: OLD_FREE_TEXT })
+			.where(eq(tables.organization.id, "listed-org"));
+		const login = await signIn("listed-member");
+		expect(login.status).toBe(200);
+		const res = await app.request("/orgs", {
+			headers: { Cookie: login.headers.get("set-cookie")! },
+		});
+		expect(res.status).toBe(200);
+		const { organizations } = (await res.json()) as {
+			organizations: { id: string; blockReason: string | null }[];
+		};
+		expect(
+			organizations.find((row) => row.id === "listed-org")?.blockReason,
+		).toBe("Activity that violates our Terms of Use");
 	});
 
 	it("records no sign-in address by default", async () => {
@@ -448,6 +484,50 @@ describe("organization block notes", () => {
 		expect((await signIn("keep-member", "198.51.100.24")).status).toBe(403);
 		expect(await signInRecords("keep-member")).toHaveLength(2);
 	});
+
+	it.each(["ADMIN_SUPPORT_EMAILS", "ADMIN_VIEWER_EMAILS"])(
+		"keeps notes, flags, settings and stored addresses from %s",
+		async (allowlist) => {
+			await insertOrg("role-org");
+			await insertMember("role-member", "role-org");
+			await keepSignInRecords();
+			expect((await signIn("role-member", "198.51.100.31")).status).toBe(200);
+			expect((await signIn("role-member", "198.51.100.32")).status).toBe(200);
+			expect(await signInRecords("role-member")).toHaveLength(2);
+			// One session is still current, the other address is only stored.
+			await db
+				.delete(tables.session)
+				.where(eq(tables.session.ipAddress, "198.51.100.31"));
+			const linkedAddresses = async () => {
+				const res = await adminRequest(
+					"/organizations/role-org/linked-accounts",
+					"GET",
+				);
+				expect(res.status).toBe(200);
+				return ((await res.json()) as { ipAddresses: string[] }).ipAddresses;
+			};
+			expect((await linkedAddresses()).sort()).toEqual([
+				"198.51.100.31",
+				"198.51.100.32",
+			]);
+
+			process.env.ADMIN_FULL_ACCESS_EMAILS = "";
+			vi.stubEnv(allowlist, "admin@example.com");
+			try {
+				for (const path of [
+					"/organizations/role-org/notes",
+					"/sign-in-flags",
+					"/settings/sign-in-records",
+					"/settings/blocked-address-flag",
+				]) {
+					expect((await adminRequest(path, "GET")).status, path).toBe(403);
+				}
+				expect(await linkedAddresses()).toEqual(["198.51.100.32"]);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		},
+	);
 
 	it("flags a sign-in from a blocked account's address only when switched on", async () => {
 		const sharedIp = "198.51.100.77";

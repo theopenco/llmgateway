@@ -77,9 +77,9 @@ export default async function SignInFlagsPage({
 					<CardDescription>
 						When on, the address and browser of each sign-in are kept for 24
 						months after they were last seen, and longer while the account is
-						deactivated. Linked Accounts then still shows them after a block.
-						Off by default; sessions from before it was turned on are copied
-						only when their account is blocked.
+						deactivated. Linked Accounts then still shows them to full admins
+						after a block. Off by default; sessions from before it was turned on
+						are copied only when their account is blocked.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>

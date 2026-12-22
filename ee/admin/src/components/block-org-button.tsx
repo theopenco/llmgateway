@@ -80,7 +80,7 @@ export function BlockOrgButton({
 		: null;
 
 	const handleConfirm = () => {
-		if (!details.category) {
+		if (!details.category || !details.reason) {
 			return;
 		}
 		blockMutation.mutate({
@@ -221,6 +221,7 @@ export function BlockOrgButton({
 						disabled={
 							loading ||
 							!blockDetailsComplete(details) ||
+							!details.reason ||
 							(creditBalance !== null && !creditsConfirmed)
 						}
 					>

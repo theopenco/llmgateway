@@ -4,7 +4,7 @@ import Stripe from "stripe";
 import { z } from "zod";
 
 import { signInAddresses } from "@/lib/sign-in-addresses.js";
-import { adminMiddleware } from "@/middleware/admin.js";
+import { adminMiddleware, getAdminRole } from "@/middleware/admin.js";
 import { getStripe } from "@/routes/payments.js";
 import { createRoute } from "@/utils/create-route.js";
 import { findDevPlanCardFingerprintOwner } from "@/utils/dev-plan-card-fingerprints.js";
@@ -1610,7 +1610,8 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 		return c.json({ members: [], ipAddresses: [], sharedIpAccounts: [] });
 	}
 
-	const signIns = signInAddresses({ userIds: memberIds });
+	const role = getAdminRole(c.get("user")!);
+	const signIns = signInAddresses(role, { userIds: memberIds });
 	// Latest sign-ins per member, so one busy member cannot crowd out the rest.
 	const rankedSessions = db
 		.select({
@@ -1660,7 +1661,7 @@ adminOrgDetails.openapi(getOrganizationLinkedAccounts, async (c) => {
 		sessionsByUser.set(session.userId, list);
 	}
 
-	const others = signInAddresses({ ipAddresses });
+	const others = signInAddresses(role, { ipAddresses });
 	const shared = ipAddresses.length
 		? await db
 				.select({

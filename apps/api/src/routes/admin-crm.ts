@@ -12,7 +12,7 @@ import {
 	parseUserAgent,
 } from "@/lib/crm.js";
 import { signInAddresses } from "@/lib/sign-in-addresses.js";
-import { adminMiddleware } from "@/middleware/admin.js";
+import { adminMiddleware, getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
@@ -473,7 +473,7 @@ adminCrm.openapi(getAccount, async (c) => {
 				.where(inArray(sql`lower(${tables.user.email})`, emails))
 		: [];
 	const userIds = users.map((u) => u.id);
-	const signIns = signInAddresses({ userIds });
+	const signIns = signInAddresses(getAdminRole(c.get("user")!), { userIds });
 	const thirtyAgo = new Date(now.getTime() - THIRTY_DAYS_MS);
 	const sixtyAgo = new Date(now.getTime() - SIXTY_DAYS_MS);
 	const ninetyAgo = now.getTime() - NINETY_DAYS_MS;

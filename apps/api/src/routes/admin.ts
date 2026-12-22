@@ -231,7 +231,6 @@ import {
 import {
 	ACCOUNT_BLOCK_REASONS,
 	type AccountBlockReason,
-	DEFAULT_ACCOUNT_BLOCK_REASON,
 } from "@llmgateway/shared/account-block";
 import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
 import {
@@ -10640,10 +10639,9 @@ const blockOrganizationRoute = createRoute({
 							.trim()
 							.min(1)
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
-						// Shown to the members at sign-in and in API errors.
-						reason: z
-							.enum(ACCOUNT_BLOCK_REASONS)
-							.default(DEFAULT_ACCOUNT_BLOCK_REASON),
+						// Shown to the members at sign-in and in API errors. No
+						// default: it has to be true for this block.
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
 						// Second admin confirmation: the balance the admin agreed to
 						// forfeit. Blocks an organization with credits only when it
 						// still matches the current balance.
@@ -11208,9 +11206,7 @@ const bulkBlockOrganizationsRoute = createRoute({
 							.trim()
 							.min(1)
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
-						reason: z
-							.enum(ACCOUNT_BLOCK_REASONS)
-							.default(DEFAULT_ACCOUNT_BLOCK_REASON),
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
 						// The number of organizations the admin confirmed in the UI. The
 						// server re-resolves the set and refuses to act unless it matches
 						// exactly, so a filter that widened between preview and confirm

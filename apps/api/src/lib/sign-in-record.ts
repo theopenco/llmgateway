@@ -31,6 +31,9 @@ export const SIGN_IN_RECORD_CONCURRENCY = 2;
  */
 export const SIGN_IN_RECORD_QUEUE_MAX = 10_000;
 
+/** One account's share of the queue, so it cannot use it up for everyone. */
+export const SIGN_IN_RECORD_QUEUE_MAX_PER_USER = 100;
+
 interface SignInRecordInput {
 	userId: string;
 	ipAddress: string | null | undefined;
@@ -40,6 +43,8 @@ interface SignInRecordInput {
 }
 
 const queue: (SignInRecordInput & { seenAt: Date })[] = [];
+/** Queued records per account; an entry goes once none waits. */
+const waitingByUser = new Map<string, number>();
 let running = 0;
 const idleWaiters: (() => void)[] = [];
 
@@ -154,6 +159,12 @@ async function writeSignInRecord({
 function startWrites(): void {
 	while (running < SIGN_IN_RECORD_CONCURRENCY && queue.length > 0) {
 		const next = queue.shift()!;
+		const waiting = (waitingByUser.get(next.userId) ?? 1) - 1;
+		if (waiting > 0) {
+			waitingByUser.set(next.userId, waiting);
+		} else {
+			waitingByUser.delete(next.userId);
+		}
 		running++;
 		void writeSignInRecord(next).finally(() => {
 			running--;
@@ -174,14 +185,24 @@ function startWrites(): void {
  * once.
  */
 export function recordSignIn(input: SignInRecordInput): void {
+	const { userId } = input;
+	const waiting = waitingByUser.get(userId) ?? 0;
+	if (waiting >= SIGN_IN_RECORD_QUEUE_MAX_PER_USER) {
+		logger.warn(
+			"One account's sign-in records fill their share of the queue; the worker copies this sign-in from its session",
+			{ userId, waiting },
+		);
+		return;
+	}
 	if (queue.length >= SIGN_IN_RECORD_QUEUE_MAX) {
 		logger.error(
 			"Sign-in record queue is full; the worker copies this sign-in from its session",
 			new Error("Sign-in record queue full"),
-			{ userId: input.userId, queued: queue.length },
+			{ userId, queued: queue.length },
 		);
 		return;
 	}
+	waitingByUser.set(userId, waiting + 1);
 	queue.push({ ...input, seenAt: new Date() });
 	startWrites();
 }

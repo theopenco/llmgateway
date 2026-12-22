@@ -1,16 +1,22 @@
 import { db, inArray, sql, tables } from "@llmgateway/db";
 
+import type { AdminRole } from "@/middleware/admin.js";
 import type { SQL } from "@llmgateway/db";
 
 /**
  * Staff only: one row per user, address and user agent, from the current
- * sessions and the retained sign-in records (which survive a block, sign-out
- * and session expiry). `by` narrows both sources to users or addresses.
+ * sessions and, for the role that can block accounts, the retained sign-in
+ * records (which survive a block, sign-out and session expiry). Support and
+ * viewers get the current sessions only. `by` narrows both sources to users or
+ * addresses.
  */
-export function signInAddresses(by: {
-	userIds?: string[];
-	ipAddresses?: string[];
-}) {
+export function signInAddresses(
+	role: AdminRole | null,
+	by: {
+		userIds?: string[];
+		ipAddresses?: string[];
+	},
+) {
 	const s = tables.session;
 	const r = tables.signInRecord;
 	const where = (column: {
@@ -48,7 +54,7 @@ export function signInAddresses(by: {
 					lastSeenAt: sql<Date>`${r.lastSeenAt}`.as("last_seen_at"),
 				})
 				.from(r)
-				.where(where(r)),
+				.where(role === "admin" ? where(r) : sql`false`),
 		)
 		.as("sign_in_sources");
 	return db

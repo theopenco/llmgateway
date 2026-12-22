@@ -8,6 +8,7 @@ import {
 	recordSignIn,
 	setSignInRecordsEnabled,
 	SIGN_IN_RECORD_CONCURRENCY,
+	SIGN_IN_RECORD_QUEUE_MAX_PER_USER,
 } from "@/lib/sign-in-record.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
@@ -53,6 +54,31 @@ vi.mock("@llmgateway/db", async (importOriginal) => {
 		},
 	};
 });
+
+/** Accounts that sign in with the seeded admin's password. */
+async function insertAccounts(ids: string[]): Promise<void> {
+	const admin = await db.query.account.findFirst({
+		where: { id: { eq: "test-account-id" } },
+		columns: { password: true },
+	});
+	await db.insert(tables.user).values(
+		ids.map((id) => ({
+			id,
+			name: id,
+			email: `${id}@example.com`,
+			emailVerified: true,
+		})),
+	);
+	await db.insert(tables.account).values(
+		ids.map((id) => ({
+			id: `${id}-account`,
+			providerId: "credential",
+			accountId: id,
+			userId: id,
+			password: admin!.password,
+		})),
+	);
+}
 
 describe("sign-in record write", () => {
 	beforeEach(async () => {
@@ -113,6 +139,44 @@ describe("sign-in record write", () => {
 		expect(records).toEqual([{ ipAddress: "198.51.100.2" }]);
 	});
 
+	it("bounds one account's share of the queue and still records the others", async () => {
+		await insertAccounts(["other-user"]);
+		let release = () => {};
+		write.hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const signIn = (userId: string, ipAddress: string) =>
+			recordSignIn({
+				userId,
+				ipAddress,
+				userAgent: "test agent",
+				sessionCreatedAt: new Date(),
+			});
+		for (let i = 1; i <= SIGN_IN_RECORD_QUEUE_MAX_PER_USER * 2; i++) {
+			signIn("test-user-id", `198.18.${Math.floor(i / 250)}.${i % 250}`);
+		}
+		signIn("other-user", "198.51.100.9");
+		release();
+		await drainSignInRecords(DRAIN_MS);
+		const records = await db.query.signInRecord.findMany({
+			columns: { userId: true },
+		});
+		const count = (id: string) =>
+			records.filter((row) => row.userId === id).length;
+		expect(count("test-user-id")).toBe(
+			SIGN_IN_RECORD_QUEUE_MAX_PER_USER + SIGN_IN_RECORD_CONCURRENCY,
+		);
+		expect(count("other-user")).toBe(1);
+		// The share is free again once the queue drained.
+		signIn("test-user-id", "198.51.100.10");
+		await drainSignInRecords(DRAIN_MS);
+		expect(
+			await db.query.signInRecord.findMany({
+				where: { ipAddress: { eq: "198.51.100.10" } },
+			}),
+		).toHaveLength(1);
+	}, 60_000);
+
 	it("records every address of a burst on a slow database", async () => {
 		write.slowMs = 500;
 		const ips = Array.from({ length: 80 }, (_, i) => `198.18.200.${i + 1}`);
@@ -150,6 +214,16 @@ describe("sign-in record write", () => {
 		write.slowMs = 1000;
 		const seconds = Number(process.env.SIGN_IN_LOAD_SECONDS ?? 10);
 		const perSecond = 15;
+		// Enough accounts that none reaches its share of the queue.
+		const accounts = Array.from(
+			{
+				length: Math.ceil(
+					(2 * seconds * perSecond) / SIGN_IN_RECORD_QUEUE_MAX_PER_USER,
+				),
+			},
+			(_, i) => `surge-${i}`,
+		);
+		await insertAccounts(accounts);
 		const probes: number[] = [];
 		let surging = true;
 		const probe = (async () => {
@@ -172,7 +246,7 @@ describe("sign-in record write", () => {
 						"X-Forwarded-For": ip,
 					},
 					body: JSON.stringify({
-						email: "admin@example.com",
+						email: `${accounts[i % accounts.length]}@example.com`,
 						password: "admin@example.com1A",
 					}),
 				});
@@ -189,7 +263,7 @@ describe("sign-in record write", () => {
 		write.slowMs = 0;
 		await drainSignInRecords(DRAIN_MS);
 		const records = await db.query.signInRecord.findMany({
-			where: { userId: { eq: "test-user-id" } },
+			where: { userId: { in: accounts } },
 			columns: { ipAddress: true },
 		});
 		const recorded = new Set(records.map((r) => r.ipAddress));
