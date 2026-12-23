@@ -31,12 +31,14 @@ if (process.env.LOUNGE_TEST_VIDEO_SIGNING_KEY) {
 	process.env.LLM_VIDEO_CONTENT_JWT_SECRET =
 		process.env.LOUNGE_TEST_VIDEO_SIGNING_KEY;
 }
+process.env.LLM_MISTRAL_API_KEY = "test-token";
 process.env.ALLOW_INSECURE_PROVIDER_URLS = "true";
-// Chat requests ignore that setting, so they are sent to the mock here.
+// Chat requests ignore that setting, and Mistral has none, so both are sent
+// to the mock here.
 const send = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
 	const url = new URL(input instanceof Request ? input.url : input);
-	if (!url.hostname.endsWith(".x.ai")) {
+	if (!/\.(x|mistral)\.ai$/.test(url.hostname)) {
 		return await send(input, init);
 	}
 	const target = new URL(

@@ -6,7 +6,7 @@ import { eligibleModels, modelId } from "@/lib/models";
 
 import type { ModelOutput } from "@/lib/models";
 
-type StudioOutput = Exclude<ModelOutput, "text" | "writing">;
+type StudioOutput = Exclude<ModelOutput, "text" | "writing" | "transcription">;
 
 function savedModels(output: StudioOutput) {
 	return createLocalSetting<string[]>(`loungeModels.${output}`, (value) => {

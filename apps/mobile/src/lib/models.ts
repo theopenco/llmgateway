@@ -8,7 +8,13 @@ export type CatalogMapping = CatalogModel["mappings"][number];
 
 /** "writing" leaves out chat models that also draw. */
 export type ModelOutput =
-	"text" | "writing" | "image" | "video" | "audio" | "decision";
+	| "text"
+	| "writing"
+	| "image"
+	| "video"
+	| "audio"
+	| "transcription"
+	| "decision";
 export type ModelCapability = "realtime" | "realtimeTranscription";
 
 export const modelFilters = [
@@ -149,7 +155,9 @@ export function eligibleModels(
 						isLive(mapping) &&
 						(capability
 							? supports(mapping, capability)
-							: output !== "audio" || !!mapping.speechGenerations),
+							: output === "audio"
+								? !!mapping.speechGenerations
+								: output !== "transcription" || !mapping.realtimeTranscription),
 				)
 				// A model's own maker comes before companies that resell it.
 				.sort(

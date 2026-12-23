@@ -8,7 +8,6 @@ import {
 } from "react";
 import { AppState, Text, View } from "react-native";
 
-import { mintTranscriptionSession } from "@/api/realtime";
 import { MicrophoneNotice } from "@/components/MicrophoneSettings";
 import { ModelPicker } from "@/components/ModelPicker";
 import {
@@ -21,10 +20,9 @@ import {
 import { VoiceOrb } from "@/components/VoiceOrb";
 import { useModels } from "@/hooks/use-models";
 import { haptic } from "@/lib/haptics";
-import { createMicrophone } from "@/lib/microphone";
-import { eligibleModels, mappingId } from "@/lib/models";
+import { eligibleModels } from "@/lib/models";
 import { playbackTime } from "@/lib/playback-time";
-import { connectRealtime } from "@/lib/realtime-socket";
+import { recordedTurns } from "@/lib/recorded-turns";
 import { TranscriptionSession } from "@/lib/transcription-session";
 
 import type { TranscriptionStatus } from "@/lib/transcription-session";
@@ -56,21 +54,10 @@ export function DictationSheet({
 	const [selectedModel, setSelectedModel] = useState("");
 	const [insertWhenReady, setInsertWhenReady] = useState(false);
 	const models = useModels();
-	const first = eligibleModels(
-		models.data?.models ?? [],
-		"text",
-		"realtimeTranscription",
-	)[0];
-	const model =
-		selectedModel || (first ? mappingId(first, first.mappings[0]) : "");
+	const [first] = eligibleModels(models.data?.models ?? [], "transcription");
+	const model = selectedModel || first?.id || "";
 	const session = useMemo(
-		() =>
-			new TranscriptionSession({
-				microphone: createMicrophone,
-				mint: (selection, signal) =>
-					mintTranscriptionSession(projectId, selection, signal),
-				connect: connectRealtime,
-			}),
+		() => new TranscriptionSession(recordedTurns(projectId)),
 		[projectId],
 	);
 	const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
@@ -236,7 +223,7 @@ export function DictationSheet({
 				<ModelPicker
 					value={model}
 					onChange={setSelectedModel}
-					capability="realtimeTranscription"
+					output="transcription"
 					label="Dictation model"
 				/>
 			)}

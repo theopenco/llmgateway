@@ -106,3 +106,27 @@ export async function generateSpeech(
 		};
 	}
 }
+
+/** Turns a WAV recording into text. */
+export async function transcribeRecording(
+	projectId: string,
+	model: string,
+	base64: string,
+	signal: AbortSignal,
+) {
+	const gateway = await gatewayClient(projectId, model);
+	signal.throwIfAborted();
+	const form = new FormData();
+	form.append("model", model);
+	form.append("file", {
+		uri: `data:audio/wav;base64,${base64}`,
+		type: "audio/wav",
+		name: "dictation.wav",
+	});
+	const { data } = await gateway.POST("/v1/audio/transcriptions", {
+		signal,
+		body: { model },
+		bodySerializer: () => form,
+	});
+	return data?.text?.trim() ?? "";
+}
