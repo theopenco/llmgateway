@@ -1301,6 +1301,35 @@ describe("speech", () => {
 		},
 	);
 
+	test.each([409, 429])(
+		"/v1/audio/speech answers 502 when the provider returns %i",
+		async (status) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () =>
+					Response.json({ detail: "Model busy" }, { status }),
+				);
+			try {
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+				});
+
+				expect(res.status).toBe(502);
+				expect((await res.json()).error).toMatchObject({
+					message: "Model busy",
+					type: "upstream_error",
+				});
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
 	test.each([
 		{ detail: "Voice ID 'x' not found", message: "Voice ID 'x' not found" },
 		{

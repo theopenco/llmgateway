@@ -1986,8 +1986,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					continue;
 				}
 
+				// A provider's 409 or 429 is our failure: callers would read it as LLM
+				// Gateway's own rate limit.
+				const isProviderLimit = status === 409 || status === 429;
 				const errorType =
-					finishReason === "client_error"
+					finishReason === "client_error" && !isProviderLimit
 						? "invalid_request_error"
 						: "upstream_error";
 				const normalizedUpstreamError: SpeechErrorBody = {
@@ -2004,7 +2007,9 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 				return c.json(
 					normalizedUpstreamError,
-					status as 400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504,
+					isProviderLimit
+						? 502
+						: (status as 400 | 401 | 403 | 404 | 410 | 500 | 502 | 503 | 504),
 				);
 			}
 
