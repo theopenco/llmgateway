@@ -149,7 +149,11 @@ async function cleanup() {
 
 async function createBatch(
 	lines: string[],
-	options: { expiresAt?: Date; status?: "validating" | "cancelling" } = {},
+	options: {
+		expiresAt?: Date;
+		status?: "validating" | "cancelling";
+		endpoint?: "/v1/chat/completions" | "/v1/embeddings";
+	} = {},
 ) {
 	await db.insert(tables.batchFile).values({
 		id: fileId,
@@ -167,7 +171,7 @@ async function createBatch(
 		organizationId,
 		projectId,
 		apiKeyId,
-		endpoint: "/v1/chat/completions",
+		endpoint: options.endpoint ?? "/v1/chat/completions",
 		inputFileId: fileId,
 		status: options.status ?? "validating",
 		clientIp: "203.0.113.7",
@@ -359,6 +363,85 @@ describe("batch worker", () => {
 				);
 		expect(output?.bytes).toBe(bytes(["completed"]));
 		expect(errors?.bytes).toBe(bytes(["failed"]));
+	});
+
+	describe("embeddings while the provider refuses", () => {
+		// The gateway's answer to a provider account error on /v1/embeddings.
+		function providerError(headers: Record<string, string>) {
+			return new Response(
+				JSON.stringify({
+					error: {
+						message: "The upstream provider could not complete this request.",
+						type: "upstream_error",
+						param: null,
+						code: "upstream_error",
+					},
+				}),
+				{
+					status: 502,
+					headers: { "content-type": "application/json", ...headers },
+				},
+			);
+		}
+
+		async function startEmbeddingBatch() {
+			await createBatch(
+				[
+					JSON.stringify({
+						custom_id: "e",
+						method: "POST",
+						url: "/v1/embeddings",
+						body: { model: "text-embedding-3-small", input: "hi" },
+					}),
+				],
+				{ endpoint: "/v1/embeddings" },
+			);
+			await runBatchHousekeeping();
+		}
+
+		test("a provider rate limit waits without using up attempts", async () => {
+			await startEmbeddingBatch();
+			fetchMock.mockImplementation(async () =>
+				providerError({ "retry-after": "5" }),
+			);
+
+			for (let round = 0; round < 5; round++) {
+				await makeRetriesDue();
+				expect(await processOnce()).toBe(1);
+				const { e } = await requestsByCustomId();
+				expect(e).toMatchObject({ status: "pending", attempts: 0 });
+				expect(e.nextAttemptAt.getTime()).toBeGreaterThan(Date.now() + 55_000);
+			}
+
+			fetchMock.mockImplementation(async () =>
+				Response.json({ object: "list", data: [] }),
+			);
+			await makeRetriesDue();
+			await processOnce();
+			expect((await requestsByCustomId()).e).toMatchObject({
+				status: "completed",
+				attempts: 1,
+			});
+		});
+
+		test("a rejected provider key fails the line but keeps the credential", async () => {
+			await startEmbeddingBatch();
+			fetchMock.mockImplementation(async () =>
+				providerError({ "x-should-retry": "false" }),
+			);
+
+			for (let round = 0; round < 3; round++) {
+				await makeRetriesDue();
+				expect(await processOnce()).toBe(1);
+			}
+
+			expect((await requestsByCustomId()).e).toMatchObject({
+				status: "failed",
+				attempts: 3,
+				responseStatus: 502,
+			});
+			expect(await credentialExists()).toBe(true);
+		});
 	});
 
 	test("the worker loop bounds in-flight requests and finishes the batch", async () => {

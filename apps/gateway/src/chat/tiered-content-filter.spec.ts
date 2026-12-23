@@ -9,6 +9,7 @@ import {
 } from "vitest";
 
 import { app } from "@/app.js";
+import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { readAll, waitForLogByRequestId } from "@/test-utils/test-helpers.js";
@@ -974,6 +975,7 @@ describe("tiered gateway content filter", () => {
 				videoSafety: {
 					enabled,
 					enforce: true,
+					sendVideos: false,
 					timeoutMs: 20_000,
 					failMode: "open" as const,
 					allowInEu: false,
@@ -981,17 +983,14 @@ describe("tiered gateway content filter", () => {
 			});
 
 			test("a matched video blocks the request", async () => {
-				const bodies: Record<string, unknown>[] = [];
-				imageSafetyResponse = () =>
-					Response.json({
+				let calls = 0;
+				imageSafetyResponse = () => {
+					calls += 1;
+					return Response.json({
 						decision: "block",
 						videos: [{ index: 0, verdict: "match", category: "csam" }],
 						incomplete: false,
 					});
-				const original = imageSafetyResponse;
-				imageSafetyResponse = async () => {
-					bodies.push({});
-					return await original();
 				};
 				await harness.setContentFilterSettings(videoSettings(true));
 
@@ -1002,11 +1001,41 @@ describe("tiered gateway content filter", () => {
 				expect(json.choices[0].message.content).toBe(
 					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 				);
-				expect(bodies).toHaveLength(1);
+				expect(calls).toBe(1);
 				await waitForPendingWork(10_000);
 			});
 
-			test("videos are not screened without video bytes on", async () => {
+			test("a chat video's hashes are recorded, only with their switch on", async () => {
+				const stored = async (requestId: string) => {
+					await waitForPendingWork(10_000);
+					await settleVideoHashStore();
+					return await db.query.imageHashRecord.findMany({
+						where: { requestId: { eq: requestId } },
+					});
+				};
+				await harness.setContentFilterSettings({ storeImageHashes: true });
+				const off = await chat("video-hash-off", withVideo("hash-off"));
+				expect(off.status).toBe(200);
+				expect(await stored("video-hash-off")).toEqual([]);
+
+				await harness.setContentFilterSettings({ storeVideoHashes: true });
+				const on = await chat("video-hash-on", withVideo("hash-on"));
+				expect(on.status).toBe(200);
+				expect(await stored("video-hash-on")).toMatchObject([
+					{
+						media: "video",
+						endpoint: "chat",
+						direction: "input",
+						md5: "08d6c05a21512a79a1dfeb9d2a8f262f",
+						bytes: 4,
+					},
+				]);
+				await db
+					.delete(tables.imageHashRecord)
+					.where(eq(tables.imageHashRecord.requestId, "video-hash-on"));
+			});
+
+			test("videos are not screened with video safety off", async () => {
 				let calls = 0;
 				imageSafetyResponse = () => {
 					calls += 1;

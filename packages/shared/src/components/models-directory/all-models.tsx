@@ -99,6 +99,7 @@ import {
 import { useIsMobile } from "@/hooks/use-mobile";
 import { discountFraction } from "@/lib/discount";
 import { cn } from "@/lib/utils";
+import { getMediaPricing } from "@/media-pricing";
 
 import { expandVirtualModels } from "@llmgateway/models";
 
@@ -106,12 +107,7 @@ import {
 	matchesCapability,
 	matchesOutputCapabilities,
 } from "./capability-filters";
-import {
-	formatDeprecationDate,
-	formatPerImagePriceRange,
-	formatPerSecondPriceLabel,
-	formatPerUnitPrice,
-} from "./format";
+import { formatDeprecationDate, formatPerUnitPrice } from "./format";
 import {
 	InferenceLocationBadge,
 	isEuMapping,
@@ -121,6 +117,7 @@ import {
 	REGION_FILTERS,
 } from "./inference-location";
 import { hasBatchSupport } from "./mapping-capabilities";
+import { MediaPriceStrip, MediaPricingPanel } from "./media-pricing-panel";
 import { ModelCard } from "./model-card";
 import { applyCategoryFilter } from "./model-category-filters";
 import {
@@ -128,15 +125,12 @@ import {
 	effectiveTokenPrice,
 	getInputAudioHourPrice,
 	getInputCharacterPricePer1K,
-	getMaxPerSecondPrice,
-	getMinPerSecondPrice,
-	hasPaidTier,
 	inputPriceInUnit,
 	isPriceUnitField,
-	minUnitPrice,
 	outputPriceInUnit,
 	parseStrictPrice,
 	PRICE_UNIT_FIELDS,
+	unitPriceRange,
 } from "./pricing-schedule";
 import { normalizeSearchText } from "./search-normalize";
 import { isVisibleMapping, isPublicDirectoryProvider } from "./status-filters";
@@ -155,6 +149,7 @@ import type {
 } from "./api-types";
 import type { ModelCategoryFilter } from "./model-category-filters";
 import type { PriceUnitField } from "./pricing-schedule";
+import type { MediaPricing } from "@/media-pricing";
 import type { StabilityLevel } from "@llmgateway/models";
 
 interface ModelWithProviders extends ApiModel {
@@ -301,6 +296,7 @@ interface FlattenedModelRow {
 	provider: ApiModelProviderMapping;
 	providerInfo: ApiProvider;
 	hasAdditionalPricing: boolean;
+	mediaPricing: MediaPricing | null;
 	rowKey: string;
 	capabilities: CapabilityIcon[];
 	ProviderIcon: React.ComponentType<{ className?: string }> | null;
@@ -571,8 +567,6 @@ const ModelTableRow = React.memo(
 			row.provider.outputPrice,
 			row.provider.discount,
 		);
-		const minPerSecond = getMinPerSecondPrice(row.provider);
-		const maxPerSecond = getMaxPerSecondPrice(row.provider);
 		const perThousandChars = getInputCharacterPricePer1K(row.provider);
 		const hasCharacterPricing =
 			(parseStrictPrice(row.provider.inputCharacterPrice) ?? 0) > 0;
@@ -582,12 +576,6 @@ const ModelTableRow = React.memo(
 			ocrPagePrice > 0 && !inputTokenPrice && !outputTokenPrice
 				? ocrPagePrice * 1000 * (1 - discountFraction(row.provider.discount))
 				: null;
-		const perSecondPrices = row.provider.perSecondPrice;
-		const perSecondLabel = perSecondPrices
-			? (formatPerSecondPriceLabel(perSecondPrices, row.provider.discount)
-					?.value ??
-				(minPerSecond !== null ? formatPerUnitPrice(minPerSecond) : null))
-			: null;
 		const audioHourPrice = getInputAudioHourPrice(row.provider);
 
 		return (
@@ -837,134 +825,104 @@ const ModelTableRow = React.memo(
 						</div>
 					</TableCell>
 
-					{/* Input Price Column */}
-					<TableCell className="text-right font-mono text-sm">
-						{minPerSecond !== null && !inputTokenPrice ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span className="text-violet-500 cursor-help">
-										{formatPerUnitPrice(minPerSecond)}/sec
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>
-									<p className="text-xs">Video per-second pricing</p>
-								</TooltipContent>
-							</Tooltip>
-						) : ocrPerThousandPages !== null ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span className="text-sky-500 cursor-help">
-										${ocrPerThousandPages.toFixed(2)}/1K pages
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>
-									<p className="text-xs">
-										Per-page OCR pricing (not per token)
-									</p>
-								</TooltipContent>
-							</Tooltip>
-						) : hasCharacterPricing &&
-						  perThousandChars !== null &&
-						  !inputTokenPrice ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span className="text-sky-500 cursor-help">
-										{formatPerUnitPrice(perThousandChars)}/1K chars
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>
-									<p className="text-xs">
-										Per-character pricing (not per token)
-									</p>
-								</TooltipContent>
-							</Tooltip>
-						) : (!row.provider.inputPrice ||
-								parseFloat(row.provider.inputPrice) === 0) &&
-						  row.provider.requestPrice &&
-						  parseFloat(row.provider.requestPrice) > 0 ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span className="text-amber-500 cursor-help">
-										${parseFloat(row.provider.requestPrice).toFixed(3)}/req
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>
-									<p className="text-xs">Per-request pricing (not per token)</p>
-								</TooltipContent>
-							</Tooltip>
-						) : (!row.provider.inputPrice ||
-								parseFloat(row.provider.inputPrice) === 0) &&
-						  row.provider.perImagePrice &&
-						  Object.keys(row.provider.perImagePrice).length > 0 ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span className="text-amber-500 cursor-help">
-										{(() => {
-											const range = formatPerImagePriceRange(
-												row.provider.perImagePrice,
-												row.provider.discount,
-											);
-											return range ? `${range}/image` : "—";
-										})()}
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>
-									<p className="text-xs">
-										Per-image pricing by output resolution (not per token)
-									</p>
-								</TooltipContent>
-							</Tooltip>
-						) : audioHourPrice !== null && !inputTokenPrice ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span className="text-sky-500 cursor-help">
-										{formatPerUnitPrice(audioHourPrice)}/hour
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>
-									<p className="text-xs">
-										Audio transcription per-hour pricing (not per token)
-									</p>
-								</TooltipContent>
-							</Tooltip>
-						) : (
-							formatPrice(row.provider.inputPrice, row.provider.discount)
-						)}
-					</TableCell>
+					{row.mediaPricing ? (
+						<TableCell colSpan={3} className="font-mono text-sm">
+							<MediaPriceStrip
+								mapping={row.provider}
+								pricing={row.mediaPricing}
+							/>
+						</TableCell>
+					) : (
+						<>
+							{/* Input Price Column */}
+							<TableCell className="text-right font-mono text-sm">
+								{ocrPerThousandPages !== null ? (
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<span className="text-sky-500 cursor-help">
+												${ocrPerThousandPages.toFixed(2)}/1K pages
+											</span>
+										</TooltipTrigger>
+										<TooltipContent>
+											<p className="text-xs">
+												Per-page OCR pricing (not per token)
+											</p>
+										</TooltipContent>
+									</Tooltip>
+								) : hasCharacterPricing &&
+								  perThousandChars !== null &&
+								  !inputTokenPrice ? (
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<span className="text-sky-500 cursor-help">
+												{formatPerUnitPrice(perThousandChars)}/1K chars
+											</span>
+										</TooltipTrigger>
+										<TooltipContent>
+											<p className="text-xs">
+												Per-character pricing (not per token)
+											</p>
+										</TooltipContent>
+									</Tooltip>
+								) : (!row.provider.inputPrice ||
+										parseFloat(row.provider.inputPrice) === 0) &&
+								  row.provider.requestPrice &&
+								  parseFloat(row.provider.requestPrice) > 0 ? (
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<span className="text-amber-500 cursor-help">
+												${parseFloat(row.provider.requestPrice).toFixed(3)}/req
+											</span>
+										</TooltipTrigger>
+										<TooltipContent>
+											<p className="text-xs">
+												Per-request pricing (not per token)
+											</p>
+										</TooltipContent>
+									</Tooltip>
+								) : audioHourPrice !== null && !inputTokenPrice ? (
+									<Tooltip>
+										<TooltipTrigger asChild>
+											<span className="text-sky-500 cursor-help">
+												{formatPerUnitPrice(audioHourPrice)}/hour
+											</span>
+										</TooltipTrigger>
+										<TooltipContent>
+											<p className="text-xs">
+												Audio transcription per-hour pricing (not per token)
+											</p>
+										</TooltipContent>
+									</Tooltip>
+								) : (
+									formatPrice(row.provider.inputPrice, row.provider.discount)
+								)}
+							</TableCell>
 
-					{/* Output Price Column */}
-					<TableCell className="text-right font-mono text-sm">
-						{maxPerSecond !== null && !outputTokenPrice ? (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<span className="text-violet-500 cursor-help">
-										{formatPerUnitPrice(maxPerSecond)}/sec
-									</span>
-								</TooltipTrigger>
-								<TooltipContent>
-									<p className="text-xs">Video per-second pricing</p>
-								</TooltipContent>
-							</Tooltip>
-						) : ocrPerThousandPages !== null ||
-						  ((!row.provider.outputPrice ||
-								parseFloat(row.provider.outputPrice) === 0) &&
-								((row.provider.requestPrice &&
-									parseFloat(row.provider.requestPrice) > 0) ||
-									(row.provider.perImagePrice &&
-										Object.keys(row.provider.perImagePrice).length > 0) ||
-									(row.provider.inputCharacterPrice &&
-										parseFloat(row.provider.inputCharacterPrice) > 0) ||
-									audioHourPrice !== null)) ? (
-							<span className="text-muted-foreground">—</span>
-						) : (
-							formatPrice(row.provider.outputPrice, row.provider.discount)
-						)}
-					</TableCell>
+							{/* Output Price Column */}
+							<TableCell className="text-right font-mono text-sm">
+								{ocrPerThousandPages !== null ||
+								((!row.provider.outputPrice ||
+									parseFloat(row.provider.outputPrice) === 0) &&
+									((row.provider.requestPrice &&
+										parseFloat(row.provider.requestPrice) > 0) ||
+										(row.provider.inputCharacterPrice &&
+											parseFloat(row.provider.inputCharacterPrice) > 0) ||
+										audioHourPrice !== null)) ? (
+									<span className="text-muted-foreground">—</span>
+								) : (
+									formatPrice(row.provider.outputPrice, row.provider.discount)
+								)}
+							</TableCell>
 
-					{/* Cache Read Price Column */}
-					<TableCell className="text-right font-mono text-sm">
-						{formatPrice(row.provider.cachedInputPrice, row.provider.discount)}
-					</TableCell>
+							{/* Cache Read Price Column */}
+							<TableCell className="text-right font-mono text-sm">
+								{formatPrice(
+									row.provider.cachedInputPrice,
+									row.provider.discount,
+								)}
+							</TableCell>
+						</>
+					)}
 
 					{/* Features Column */}
 					<TableCell className="text-center">
@@ -1030,9 +988,19 @@ const ModelTableRow = React.memo(
 						<TableCell colSpan={6} className="py-3">
 							<div className="pl-8">
 								<div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
-									Additional Pricing
+									{row.mediaPricing ? "All rates" : "Additional Pricing"}
 								</div>
-								<div className="flex gap-3">
+								{row.mediaPricing && (
+									<MediaPricingPanel
+										mapping={row.provider}
+										pricing={row.mediaPricing}
+										imageInputRequired={row.model.imageInputRequired}
+										dense={false}
+										detailed
+										className="max-w-2xl"
+									/>
+								)}
+								<div className="flex gap-3 empty:hidden not-first:mt-2.5">
 									{row.provider.webSearch && (
 										<Badge
 											variant="outline"
@@ -1045,7 +1013,8 @@ const ModelTableRow = React.memo(
 												` $${parseFloat(row.provider.webSearchPrice).toFixed(3)}/search`}
 										</Badge>
 									)}
-									{row.provider.requestPrice &&
+									{!row.mediaPricing &&
+										row.provider.requestPrice &&
 										parseFloat(row.provider.requestPrice) > 0 && (
 											<Badge
 												variant="outline"
@@ -1053,28 +1022,6 @@ const ModelTableRow = React.memo(
 											>
 												Per Request $
 												{parseFloat(row.provider.requestPrice).toFixed(3)}
-											</Badge>
-										)}
-									{perSecondLabel !== null && (
-										<Badge
-											variant="outline"
-											className="text-sm px-3 py-1.5 bg-background"
-										>
-											<Video className="h-4 w-4 mr-2 text-violet-500" />
-											Video {perSecondLabel}/sec
-										</Badge>
-									)}
-									{row.provider.perImagePrice &&
-										Object.keys(row.provider.perImagePrice).length > 0 && (
-											<Badge
-												variant="outline"
-												className="text-sm px-3 py-1.5 bg-background"
-											>
-												Per Image{" "}
-												{formatPerImagePriceRange(
-													row.provider.perImagePrice!,
-													row.provider.discount,
-												) ?? ""}
 											</Badge>
 										)}
 								</div>
@@ -1537,7 +1484,7 @@ export function AllModels({
 				inScope(model) &&
 				model.mappings.some((mapping) =>
 					PRICE_UNIT_FIELDS.some(
-						(unit) => minUnitPrice(mapping, unit) !== null,
+						(unit) => unitPriceRange(mapping, unit, model.output) !== null,
 					),
 				),
 		);
@@ -1546,6 +1493,10 @@ export function AllModels({
 	const priceUnitOption = PRICE_UNIT_OPTIONS.find(
 		(option) => option.field === priceUnit,
 	);
+	// Media prices span resolutions: these columns hold the cheapest and the
+	// priciest one, not an input and an output rate.
+	const hasPriceTiers =
+		priceUnit === "perImagePrice" || priceUnit === "perSecondPrice";
 
 	const updateUrlWithFilters = useCallback(
 		(newParams: Record<string, string | undefined>) => {
@@ -1697,12 +1648,12 @@ export function AllModels({
 							category: filters.category,
 						}) &&
 						withinBounds(
-							inputPriceInUnit(mapping, priceUnit),
+							inputPriceInUnit(mapping, priceUnit, model.output),
 							filters.inputPrice.min,
 							filters.inputPrice.max,
 						) &&
 						withinBounds(
-							outputPriceInUnit(mapping, priceUnit),
+							outputPriceInUnit(mapping, priceUnit, model.output),
 							filters.outputPrice.min,
 							filters.outputPrice.max,
 						) &&
@@ -1711,7 +1662,8 @@ export function AllModels({
 							filters.contextSize.min,
 							filters.contextSize.max,
 						) &&
-						(!priceUnit || minUnitPrice(mapping, priceUnit) !== null) &&
+						(!priceUnit ||
+							unitPriceRange(mapping, priceUnit, model.output) !== null) &&
 						isVisibleMapping(
 							mapping,
 							{
@@ -1880,12 +1832,20 @@ export function AllModels({
 			// Price bounds apply to the selected per-unit price, else $/M tokens
 			const hasInputPrice = (min: string, max: string) =>
 				model.providerDetails.some((p) =>
-					withinBounds(inputPriceInUnit(p.provider, priceUnit), min, max),
+					withinBounds(
+						inputPriceInUnit(p.provider, priceUnit, model.output),
+						min,
+						max,
+					),
 				);
 
 			const hasOutputPrice = (min: string, max: string) =>
 				model.providerDetails.some((p) =>
-					withinBounds(outputPriceInUnit(p.provider, priceUnit), min, max),
+					withinBounds(
+						outputPriceInUnit(p.provider, priceUnit, model.output),
+						min,
+						max,
+					),
 				);
 
 			const hasContextSize = (min: string, max: string) => {
@@ -1924,7 +1884,7 @@ export function AllModels({
 			if (
 				priceUnit &&
 				!model.providerDetails.some(
-					(p) => minUnitPrice(p.provider, priceUnit) !== null,
+					(p) => unitPriceRange(p.provider, priceUnit, model.output) !== null,
 				)
 			) {
 				return false;
@@ -1950,11 +1910,11 @@ export function AllModels({
 					return (model.name ?? model.id).toLowerCase();
 				case "inputPrice":
 					return minAcross(model.providerDetails, (p) =>
-						inputPriceInUnit(p.provider, priceUnit),
+						inputPriceInUnit(p.provider, priceUnit, model.output),
 					);
 				case "outputPrice":
 					return minAcross(model.providerDetails, (p) =>
-						outputPriceInUnit(p.provider, priceUnit),
+						outputPriceInUnit(p.provider, priceUnit, model.output),
 					);
 				case "cachedInputPrice":
 					return minAcross(model.providerDetails, (p) =>
@@ -2059,21 +2019,25 @@ export function AllModels({
 				) {
 					continue;
 				}
-				if (priceUnit && minUnitPrice(provider, priceUnit) === null) {
+				if (
+					priceUnit &&
+					unitPriceRange(provider, priceUnit, model.output) === null
+				) {
 					continue;
 				}
 
+				const mediaPricing = getMediaPricing(provider, model.output);
 				const hasAdditionalPricing =
+					mediaPricing !== null ||
 					provider.webSearch === true ||
-					(parseStrictPrice(provider.requestPrice) ?? 0) > 0 ||
-					hasPaidTier(provider.perSecondPrice) ||
-					hasPaidTier(provider.perImagePrice);
+					(parseStrictPrice(provider.requestPrice) ?? 0) > 0;
 
 				rows.push({
 					model,
 					provider,
 					providerInfo,
 					hasAdditionalPricing,
+					mediaPricing,
 					rowKey: `${provider.providerId}-${model.id}-${provider.region ?? ""}`,
 					capabilities: computeCapabilities(provider, model),
 					ProviderIcon: getProviderIcon(provider.providerId),
@@ -2099,9 +2063,9 @@ export function AllModels({
 				case "name":
 					return (row.model.name ?? row.model.id).toLowerCase();
 				case "inputPrice":
-					return inputPriceInUnit(row.provider, priceUnit);
+					return inputPriceInUnit(row.provider, priceUnit, row.model.output);
 				case "outputPrice":
-					return outputPriceInUnit(row.provider, priceUnit);
+					return outputPriceInUnit(row.provider, priceUnit, row.model.output);
 				case "cachedInputPrice":
 					return effectiveTokenPrice(
 						row.provider.cachedInputPrice,
@@ -2971,7 +2935,8 @@ export function AllModels({
 
 					<div className="space-y-3">
 						<div className="font-medium text-sm">
-							Input Price ({priceUnitOption?.unit ?? "$/M tokens"})
+							{hasPriceTiers ? "Cheapest option" : "Input Price"} (
+							{priceUnitOption?.unit ?? "$/M tokens"})
 						</div>
 						<div className="space-y-2">
 							<Input
@@ -3054,7 +3019,8 @@ export function AllModels({
 
 					<div className="space-y-3">
 						<div className="font-medium text-sm">
-							Output Price ({priceUnitOption?.unit ?? "$/M tokens"})
+							{hasPriceTiers ? "Priciest option" : "Output Price"} (
+							{priceUnitOption?.unit ?? "$/M tokens"})
 						</div>
 						<div className="space-y-2">
 							<Input
@@ -3210,7 +3176,8 @@ export function AllModels({
 										onClick={() => handleSort("inputPrice")}
 										className="h-auto p-0 font-semibold hover:bg-transparent uppercase text-xs tracking-wider"
 									>
-										Input {priceUnitOption?.unit ?? "$/M"}
+										{hasPriceTiers ? "From" : "Input"}{" "}
+										{priceUnitOption?.unit ?? "$/M"}
 										{getSortIcon("inputPrice")}
 									</Button>
 								</TableHead>
@@ -3220,7 +3187,8 @@ export function AllModels({
 										onClick={() => handleSort("outputPrice")}
 										className="h-auto p-0 font-semibold hover:bg-transparent uppercase text-xs tracking-wider"
 									>
-										Output {priceUnitOption?.unit ?? "$/M"}
+										{hasPriceTiers ? "Up to" : "Output"}{" "}
+										{priceUnitOption?.unit ?? "$/M"}
 										{getSortIcon("outputPrice")}
 									</Button>
 								</TableHead>

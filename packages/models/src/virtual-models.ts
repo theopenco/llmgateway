@@ -89,10 +89,16 @@ export function listingModelIdProblem(id: string): string | null {
 	return modelIdProblem(id);
 }
 
-/** Presentation rows inherit the current cut; routing and billing keep its ID. */
+/**
+ * Presentation rows inherit the current cut; routing and billing keep its ID.
+ * `nameAlias` names the alias rows (default: the alias itself).
+ */
 export function expandVirtualModels<
 	T extends { id: string; name?: string | null; source?: "catalog" | "custom" },
->(catalogue: T[]): (T & { virtualModelTarget?: string })[] {
+>(
+	catalogue: T[],
+	nameAlias: (alias: string) => string = (alias) => alias,
+): (T & { virtualModelTarget?: string })[] {
 	const ids = new Set(catalogue.map((model) => model.id));
 	return catalogue.flatMap((model) => {
 		const definition = (models as ModelDefinition[]).find(
@@ -110,7 +116,7 @@ export function expandVirtualModels<
 					return {
 						...model,
 						id: alias,
-						name: alias,
+						name: nameAlias(alias),
 						aliases: [],
 						virtualModelTarget: model.id,
 					};

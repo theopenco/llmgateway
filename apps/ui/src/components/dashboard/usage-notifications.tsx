@@ -98,7 +98,7 @@ export function UsageNotifications() {
 								href={item.href}
 								onClick={() => {
 									if (!item.readAt) {
-										markRead.mutate({ body: { ids: [item.id] } });
+										markRead.mutate({ body: { ids: item.ids } });
 									}
 									setOpen(false);
 								}}
@@ -110,7 +110,7 @@ export function UsageNotifications() {
 									)}
 									{item.title}
 								</p>
-								<p className="text-muted-foreground text-xs leading-relaxed">
+								<p className="text-muted-foreground text-xs leading-relaxed break-words whitespace-pre-line">
 									{item.message}
 								</p>
 								<time

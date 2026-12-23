@@ -216,11 +216,11 @@ export default async function FlaggedPayloadPage({
 			{item.imageHashes?.length ? (
 				<Card>
 					<CardHeader>
-						<CardTitle>Images</CardTitle>
+						<CardTitle>Images and videos</CardTitle>
 						<CardDescription>
 							{item.imagesStored
-								? "Kept encrypted because the request raised a minor signal. Each reveal is audited."
-								: "Hashes only; the images were not kept."}
+								? "Kept encrypted because the request raised a minor signal or matched a hash list. Each reveal is audited."
+								: "Hashes only; the files were not kept."}
 						</CardDescription>
 					</CardHeader>
 					<CardContent className="flex flex-col gap-4">
@@ -230,7 +230,7 @@ export default async function FlaggedPayloadPage({
 								className="flex flex-col gap-2 break-all rounded-md border border-dashed p-2 font-mono text-xs"
 							>
 								<div>
-									image {image.index}
+									{image.media ?? "image"} {image.index}
 									{image.mimeType ? ` · ${image.mimeType}` : ""}
 									{image.bytes !== undefined ? ` · ${image.bytes} bytes` : ""}
 									{image.error ? ` · ${image.error}` : ""}
@@ -246,7 +246,11 @@ export default async function FlaggedPayloadPage({
 									</div>
 								) : null}
 								{image.stored ? (
-									<FlaggedPayloadImage id={item.id} index={image.index} />
+									<FlaggedPayloadImage
+										id={item.id}
+										index={image.index}
+										media={image.media}
+									/>
 								) : null}
 							</div>
 						))}

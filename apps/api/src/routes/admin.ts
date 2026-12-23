@@ -38,6 +38,7 @@ import {
 	setContentFilterSettings,
 	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
+import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
 	isCreditPurchaseBlockEnabled,
@@ -184,6 +185,7 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -203,7 +205,6 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
@@ -3374,23 +3375,23 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 					),
 				...modeSplitFields(projectHourlyStats),
 				inputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 						"inputTokens",
 					),
 				outputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 						"outputTokens",
 					),
 				cachedTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 						"cachedTokens",
 					),
 				cacheWriteTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 						"cacheWriteTokens",
 					),
 				totalTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 						"totalTokens",
 					),
 				totalCost:
@@ -4254,23 +4255,23 @@ admin.openapi(getProjectMetrics, async (c) => {
 				),
 			...modeSplitFields(projectHourlyStats),
 			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 					"inputTokens",
 				),
 			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 					"outputTokens",
 				),
 			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 					"cachedTokens",
 				),
 			cacheWriteTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 					"cacheWriteTokens",
 				),
 			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"totalTokens",
 				),
 			totalCost:
@@ -6721,6 +6722,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
 		storeImageHashes: z.boolean(),
+		storeVideoHashes: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
 		videoSafety: videoSafetySettingsSchema,
@@ -6771,6 +6773,7 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedImages: z.boolean().optional(),
 						hashFlaggedPayloadImages: z.boolean().optional(),
 						storeImageHashes: z.boolean().optional(),
+						storeVideoHashes: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6831,6 +6834,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		storeImageHashes: settings.storeImageHashes,
+		storeVideoHashes: settings.storeVideoHashes,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
 		videoSafety: settings.videoSafety,
@@ -6866,6 +6870,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
+		storeVideoHashes: input.storeVideoHashes ?? stored.storeVideoHashes,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
 		videoSafety: input.videoSafety ?? stored.videoSafety,
@@ -9589,6 +9594,8 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
+		await resetLowBalanceBaseline(tx, orgId, creditAmount.toString());
+
 		return {
 			txn,
 			updatedCredits: String(updatedOrg.credits),
@@ -10517,23 +10524,25 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
 	}
-	// Lifted only through the review queue, which audits the decision.
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
-		});
-	}
 
 	const cancelledSubscriptionIds =
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update">,
 	): Promise<void> => {
+		// Lifted only through the review queue, which audits the decision. The
+		// case decides, not the stored reason: a block overwrites that, and it
+		// outlives the case when the organization was disabled.
+		if (
+			status === "active" &&
+			(await isHeldByChildSafetyReview(executor, orgId))
+		) {
+			throw new HTTPException(409, {
+				message:
+					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+			});
+		}
 		await executor
 			.update(tables.organization)
 			.set({
@@ -10548,7 +10557,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		if (status === "active" && org.status !== "active") {
 			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
 		} else {
-			await updateOrganization(db);
+			await db.transaction(updateOrganization);
 		}
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {

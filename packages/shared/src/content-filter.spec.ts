@@ -42,6 +42,7 @@ describe("parseContentFilterSettings", () => {
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
 			storeImageHashes: false,
+			storeVideoHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
@@ -84,6 +85,7 @@ describe("parseContentFilterSettings", () => {
 			preserveImagesMinorsThreshold: 0.9,
 			hashFlaggedPayloadImages: false,
 			storeImageHashes: false,
+			storeVideoHashes: false,
 			childSafetyReview: defaultChildSafetyReviewSettings(),
 			imageSafety: DEFAULT_IMAGE_SAFETY_SETTINGS,
 			videoSafety: DEFAULT_VIDEO_SAFETY_SETTINGS,
@@ -191,6 +193,7 @@ describe("EU content filter settings", () => {
 		preserveFlaggedImages: false,
 		hashFlaggedPayloadImages: false,
 		storeImageHashes: false,
+		storeVideoHashes: false,
 	};
 
 	test("defaults to off with the internal classifier only", () => {
@@ -369,6 +372,19 @@ describe("structured guardrail types", () => {
 		JSON.stringify(["guardrail_violation"]),
 	])("ignores a token outside a parsed error type: %s", (text) => {
 		expect(isContentFilterErrorText(text)).toBe(false);
+	});
+});
+
+describe("video safety's file switch", () => {
+	const sendVideos = (videoSafety: object) =>
+		parseContentFilterSettings(JSON.stringify({ videoSafety })).videoSafety
+			.sendVideos;
+
+	test("stays on for screening saved before it existed, off otherwise", () => {
+		expect(sendVideos({ enabled: true, timeoutMs: 5000 })).toBe(true);
+		expect(sendVideos({ enabled: true, sendVideos: false })).toBe(false);
+		expect(sendVideos({ enabled: false })).toBe(false);
+		expect(sendVideos({})).toBe(false);
 	});
 });
 

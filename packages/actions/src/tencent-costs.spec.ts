@@ -26,6 +26,7 @@ describe("Tencent observed usage costs", () => {
 		["step-5-preview", 15, 24, 0, 0.0000798],
 		["deepseek-v4.1-flash", 34, 16, 14, 0.0000147],
 		["deepseek-v4.1-flash-1017", 34, 11, 9, 0.0000117],
+		["deepseek-v4.1-flash-1214", 34, 11, 9, 0.0000117],
 		["deepseek-v4-pro", 87, 15, 13, 0.00008712],
 		["deepseek-v4-flash", 34, 12, 10, 0.0000123],
 	] as const)(

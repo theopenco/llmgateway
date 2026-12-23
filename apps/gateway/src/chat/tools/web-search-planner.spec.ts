@@ -8,6 +8,7 @@ import {
 
 const credential = vi.hoisted(() => ({
 	has: vi.fn(async () => true),
+	report: vi.fn(),
 	resolve: vi.fn(async (_provider: string, path: string) => ({
 		id: "env:0",
 		providerToken: "gk",
@@ -17,6 +18,7 @@ const credential = vi.hoisted(() => ({
 
 vi.mock("./content-filter-credential.js", () => ({
 	hasContentFilterCredential: credential.has,
+	reportContentFilterCredentialResult: credential.report,
 	resolveContentFilterCredential: credential.resolve,
 }));
 
@@ -139,6 +141,11 @@ describe("planWebSearch", () => {
 
 		fetchMock.mockResolvedValueOnce(new Response("boom", { status: 500 }));
 		expect(await planWebSearch(messages, true, "req")).toBeNull();
+		expect(credential.report).toHaveBeenLastCalledWith(
+			expect.objectContaining({ id: "env:0" }),
+			500,
+			"boom",
+		);
 
 		fetchMock
 			.mockRejectedValueOnce(new TypeError("fetch failed"))

@@ -149,7 +149,7 @@ describe("api", () => {
 	test.each([
 		["openai/gpt-4o-transcribe", "/v1/realtime"],
 		["elevenlabs/scribe-v3-live", "/v1/realtime"],
-		["xai/grok-stt-1-0", "/v1/audio/transcriptions"],
+		["xai/grok-stt-2-0", "/v1/audio/transcriptions"],
 	])(
 		"/v1/chat/completions rejects transcription model %s with a pointer to %s",
 		async (model, endpoint) => {

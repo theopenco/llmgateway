@@ -5,6 +5,7 @@ import { z } from "zod";
 import { getApiKeyScope, getUserProjectIds } from "@/utils/authorization.js";
 import { createRoute } from "@/utils/create-route.js";
 
+import { groupRetirementNotices } from "@llmgateway/actions";
 import {
 	and,
 	db,
@@ -77,8 +78,14 @@ const preferenceSchema = z.object({
 	/** Provider issue alerts: how recently a mapping must have been used. */
 	issueUsageHours: oneOf(PROVIDER_ISSUE_USAGE_HOURS).nullable().optional(),
 });
+/** Alerts shown in the inbox, and the rows read to fill it before grouping. */
+const INBOX_SIZE = 50;
+const INBOX_ROWS = 500;
+
 const notificationSchema = z.object({
 	id: z.string(),
+	/** Every alert merged into this entry; send them all to mark it read. */
+	ids: z.array(z.string()),
 	type: z.enum(notificationTypes),
 	title: z.string(),
 	message: z.string(),
@@ -358,29 +365,40 @@ notifications.openapi(
 	}),
 	async (c) => {
 		const filter = await visibility(c.get("user")!.id);
-		const [items, [count]] = await Promise.all([
-			db
-				.select()
-				.from(notification)
-				.where(filter)
-				.orderBy(sql`${notification.createdAt} DESC`)
-				.limit(50),
-			db
-				.select({ value: sql<number>`count(*)::int` })
-				.from(notification)
-				.where(and(filter, isNull(notification.readAt))),
-		]);
+		// Count in the same query, so a concurrent read cannot skew the total.
+		const results = await db
+			.select({
+				row: notification,
+				unread: sql<number>`(count(*) filter (where ${notification.readAt} is null) over ())::int`,
+			})
+			.from(notification)
+			.where(filter)
+			.orderBy(sql`${notification.createdAt} DESC`)
+			.limit(INBOX_ROWS);
+		const rows = results.map((result) => result.row);
+		const unreadRows = results[0]?.unread ?? 0;
+		const groups = await groupRetirementNotices(rows);
+		// A merged entry counts as one unread alert.
+		const mergedUnread = groups.reduce((total, group) => {
+			const unread = group.rows.filter((row) => !row.readAt).length;
+			return total + Math.max(unread - 1, 0);
+		}, 0);
 		return c.json({
-			notifications: items.map((item) => ({
-				id: item.id,
-				type: item.type,
-				title: item.title,
-				message: item.message,
-				href: item.href,
-				createdAt: item.createdAt.toISOString(),
-				readAt: item.readAt?.toISOString() ?? null,
-			})),
-			unreadCount: count.value,
+			notifications: groups.slice(0, INBOX_SIZE).map((group) => {
+				const [item] = group.rows;
+				const unread = group.rows.some((row) => !row.readAt);
+				return {
+					id: item.id,
+					ids: group.rows.map((row) => row.id),
+					type: item.type,
+					title: item.title,
+					message: group.message,
+					href: item.href,
+					createdAt: item.createdAt.toISOString(),
+					readAt: unread ? null : (item.readAt?.toISOString() ?? null),
+				};
+			}),
+			unreadCount: unreadRows - mergedUnread,
 		});
 	},
 );
@@ -394,7 +412,7 @@ notifications.openapi(
 				content: {
 					"application/json": {
 						schema: z.union([
-							z.object({ ids: z.array(z.string()).min(1).max(50) }),
+							z.object({ ids: z.array(z.string()).min(1).max(INBOX_ROWS) }),
 							z.object({ all: z.literal(true) }),
 						]),
 					},

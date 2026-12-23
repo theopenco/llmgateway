@@ -526,6 +526,9 @@ export const organization = snakeCase.table(
 		chatPlanCardFingerprint: text(),
 		// Last top-up amount (used for low balance alert thresholds)
 		lastTopUpAmount: decimal(),
+		// Addresses for credit balance alerts (members' verified emails or the
+		// billing email). Null or empty = the default org recipient.
+		creditAlertRecipients: text().array(),
 		// Accrued developer margin from end-user credit top-ups (embeddable SDK).
 		// Internal liability tracked here; paid out to the developer's connected
 		// Stripe account via Stripe Connect transfers.
@@ -1115,6 +1118,45 @@ export const followUpEmail = snakeCase.table(
 		sentTo: text().notNull(),
 	},
 	(table) => [unique().on(table.organizationId, table.emailType)],
+);
+
+/**
+ * Dollar credit balance thresholds an organization is alerted at. A threshold
+ * is due while the balance is below it and `firedAt` is null; it is marked
+ * fired once an alert email went out, and re-armed (`firedAt` cleared,
+ * `epoch` bumped) by a debit that starts at or above it. No rows = no
+ * threshold alerts.
+ */
+export const creditBalanceAlert = snakeCase.table(
+	"credit_balance_alert",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		threshold: decimal().notNull(),
+		// Set when an alert went out, or on save when the balance is already
+		// below; null = armed.
+		firedAt: timestamp(),
+		// Bumped on every re-arm; keys the email so a retried send dedupes.
+		epoch: integer().notNull().default(0),
+		// Lease held while one worker sends, so two never send the same alert;
+		// the token fences the sender's final update against a successor.
+		claimedAt: timestamp(),
+		claimToken: text(),
+		// Balance named in the pending alert, fixed per epoch so a retried send
+		// repeats the same email under the same idempotency key.
+		pendingBalance: decimal(),
+		// Last alert that was actually sent.
+		lastAlertedAt: timestamp(),
+		lastAlertedBalance: decimal(),
+	},
+	(table) => [unique().on(table.organizationId, table.threshold)],
 );
 
 export const paymentFailure = snakeCase.table(
@@ -2505,6 +2547,13 @@ export interface ProviderKeyOptions {
 export type ProviderKeyVariant = "default" | "enterprise" | "plans";
 
 /**
+ * What a managed credential may serve: "customer" is every request a customer
+ * sends, "internal" the calls the gateway makes itself (content filter,
+ * request classifier, gateway web search), "all" is both.
+ */
+export type ProviderKeyTrafficScope = "all" | "customer" | "internal";
+
+/**
  * Org-supplied compliance posture for a custom provider key. LLMGateway does
  * not verify these claims — they are the organization's own attestation about
  * infrastructure it operates, evaluated against its provider compliance
@@ -2597,6 +2646,11 @@ export const providerKey = snakeCase.table(
 		// False locks the organizations to their dedicated credentials, and any
 		// one locked dedicated credential locks the provider for them.
 		dedicatedFallback: boolean().notNull().default(false),
+		// Managed only: see ProviderKeyTrafficScope. An "internal" credential
+		// never serves customers, nor counts as a managed credential for them.
+		trafficScope: text({ enum: ["all", "customer", "internal"] })
+			.notNull()
+			.default("all"),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -4210,6 +4264,8 @@ export const modelProviderMapping = snakeCase.table(
 		maxTemperature: real(),
 		supportsDeveloperRole: boolean(),
 		supportsAssistantPrefill: boolean(),
+		// Most images a chat request may carry; null means no known limit.
+		maxChatInputImages: integer(),
 		streaming: boolean().notNull().default(false),
 		vision: boolean(),
 		audio: boolean(),
@@ -5259,16 +5315,20 @@ export const imageHashRecord = snakeCase.table(
 		organizationId: text().notNull(),
 		projectId: text().notNull(),
 		apiKeyId: text().notNull(),
-		// Gateway endpoint family: chat or videos.
+		// Gateway endpoint family: chat, videos or decisions.
 		endpoint: text().notNull(),
 		// "input" or "output" (generated).
 		direction: text().notNull(),
-		// Position among the request's images, in message order.
+		// "image" or "video". A video has no PDQ; its hashes are of the file.
+		media: text().notNull().default("image"),
+		// Position among the request's images (or videos), in message order.
 		imageIndex: integer().notNull(),
-		// SHA-256 and MD5 of the image bytes; null without bytes (a remote
-		// image, which is never fetched for this).
+		// SHA-256 and MD5 of the bytes; null without bytes (a remote image,
+		// which is never fetched for this, unlike a remote video).
 		sha256: text(),
 		md5: text(),
+		// Videos only.
+		sha1: text(),
 		// PDQ (64 hex digits) and its quality (0-100); null when not computed.
 		pdq: text(),
 		pdqQuality: integer(),
@@ -5277,7 +5337,7 @@ export const imageHashRecord = snakeCase.table(
 		mimeType: text(),
 		bytes: integer(),
 		// Why a hash is missing: "remote", "too_large", "skipped_busy",
-		// "pdq_busy" or "decode_failed".
+		// "pdq_busy", "decode_failed" or "fetch_failed".
 		skipped: text(),
 	},
 	(table) => [index("image_hash_record_created_at_idx").on(table.createdAt)],
@@ -5541,6 +5601,7 @@ export const auditLogActions = [
 	"compliance_alert.watch_create",
 	"compliance_alert.watch_delete",
 	"compliance_alert.settings_update",
+	"credit_alert.settings_update",
 	// Data streams (SIEM forwarding and log export)
 	"data_stream.create",
 	"data_stream.update",
@@ -6921,6 +6982,16 @@ export const providerDraftModel = snakeCase.table(
 		// that the listing form does not manage. Materialized with the listing
 		// so it keeps serving the same way once the static entry is removed.
 		catalogueMetadata: jsonb().$type<AirsideCatalogueMetadata>(),
+		// The carrier's own cap on images per chat request, written only once a
+		// test request with that many images passed. A cap in
+		// `catalogueMetadata` (model catalogue or admin) takes precedence.
+		carrierMaxChatInputImages: integer(),
+		// The run testing, or that last tested, the carrier's image cap. No FK:
+		// the run already references this row.
+		imageLimitVerificationId: text(),
+		// Fingerprint of the key and endpoint `carrierMaxChatInputImages` was
+		// last tested on. The worker tests again when the current one differs.
+		imageLimitFingerprint: text(),
 		// Set while the carrier has taken an active listing out of service; its
 		// catalogue mappings are inactive until resumed. No review involved.
 		pausedAt: timestamp(),
@@ -7011,6 +7082,13 @@ export interface ProviderModelVerificationTarget {
 	maxOutput?: number | null;
 	/** The listing declares a cached input price, so repeats must report cache hits. */
 	promptCaching?: boolean;
+	/** Images one chat request may carry; tested with exactly that many. */
+	maxChatInputImages?: number | null;
+	/**
+	 * Set on a run that sends only these checks. It proves nothing else about
+	 * the listing, so it never counts as a preflight.
+	 */
+	onlyChecks?: string[];
 	/** Proposed prices before a new listing has a filing. */
 	pricing?: {
 		inputPrice: string;
@@ -7145,6 +7223,7 @@ export const providerInferenceProof = snakeCase.table(
 export interface AirsideCatalogueMetadata {
 	supportsDeveloperRole?: boolean;
 	supportsAssistantPrefill?: boolean;
+	maxChatInputImages?: number;
 	maxTemperature?: number;
 	minCacheableTokens?: number;
 	supportedParameters?: string[];

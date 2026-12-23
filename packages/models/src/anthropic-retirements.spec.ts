@@ -32,11 +32,21 @@ describe("Anthropic Claude API retirements", () => {
 		expect(isLiveMapping(bedrock!, deactivatedAt)).toBe(false);
 	});
 
-	it("keeps vertex-anthropic/claude-opus-4-5-20251101 active", () => {
-		const entry = mapping("vertex-anthropic");
+	it("retires vertex-anthropic/claude-opus-4-5-20251101 on January 22, 2027", () => {
+		const vertex = mapping("vertex-anthropic");
+		const deactivatedAt = new Date("2027-01-22");
 
-		expect(entry).toBeDefined();
-		expect(entry?.deprecatedAt).toBeUndefined();
-		expect(entry?.deactivatedAt).toBeUndefined();
+		expect(vertex?.deprecatedAt).toEqual(new Date("2026-11-23"));
+		expect(vertex?.deactivatedAt).toEqual(deactivatedAt);
+		expect(isLiveMapping(vertex!, new Date("2026-11-22"))).toBe(true);
+		expect(
+			isLiveMapping(
+				{ ...vertex!, deprecatedAt: undefined },
+				new Date(deactivatedAt.getTime() - 1),
+			),
+		).toBe(true);
+		expect(
+			isLiveMapping({ ...vertex!, deprecatedAt: undefined }, deactivatedAt),
+		).toBe(false);
 	});
 });

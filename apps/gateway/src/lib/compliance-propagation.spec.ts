@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import ts from "typescript";
+import ts from "typescript-legacy";
 import { describe, expect, it } from "vitest";
 
 const sourceRoot = join(dirname(fileURLToPath(import.meta.url)), "..");

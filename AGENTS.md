@@ -28,6 +28,8 @@ Run all `pnpm` commands from the repository root, not from app directories.
 
 `apps/api` and `apps/gateway` build with plain `tsc` (`tsc && resolve-tspaths`) and run `node dist/serve.js` — there is no bundler. Only the Next.js frontends have one.
 
+TypeScript is v7 (native), which has no JS compiler API. Tools that still need that API (typescript-eslint and other ESLint plugins, `openapi-typescript`, `resolve-tspaths`) are pinned to 5.9 in the root `package.json`: a `pnpm.overrides` entry removes their `typescript` peer and `pnpm.packageExtensions` adds the 5.9 dependency (`npm:` spec required). Import `typescript-legacy` in code that parses TypeScript.
+
 ### Code Quality
 
 ALWAYS run `pnpm format` before committing. It auto-fixes, so prefer it over `pnpm lint`. `format` runs prettier after `eslint --fix` without re-running eslint, so run `pnpm lint` once before pushing; fix rules the two disagree on (e.g. `no-mixed-operators`) by restructuring, such as hoisting `SECONDS * 1000` into a named const.
