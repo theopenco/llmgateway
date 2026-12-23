@@ -770,9 +770,10 @@ type VideoJobFailureCause = "provider" | "poll_error_limit" | "timeout";
 function clientFacingVideoJobError(
 	job: VideoJobRecord,
 	status: VideoJobRecord["status"],
-	error: VideoJobRecord["error"],
+	upstream: Record<string, unknown>,
 	cause: VideoJobFailureCause,
 ): VideoJobRecord["error"] {
+	const error = extractError(upstream);
 	if (!error) {
 		return error;
 	}
@@ -791,7 +792,7 @@ function clientFacingVideoJobError(
 	if (status === "completed" || !TERMINAL_VIDEO_STATUSES.has(status)) {
 		return null;
 	}
-	return platformVideoJobError(error);
+	return platformVideoJobError(error, job.usedProvider, upstream);
 }
 
 function toUnixTimestamp(value: Date | null): number | null {
@@ -2810,7 +2811,7 @@ export async function processPendingVideoJobs(): Promise<void> {
 					error: clientFacingVideoJobError(
 						job,
 						status,
-						extractError(enrichedUpstreamStatus),
+						enrichedUpstreamStatus,
 						isTimedOut ? "timeout" : "provider",
 					),
 					contentUrl:
@@ -2961,7 +2962,7 @@ export async function processPendingVideoJobs(): Promise<void> {
 							error: clientFacingVideoJobError(
 								job,
 								"failed",
-								extractError(failedResponse),
+								failedResponse,
 								isTimedOut ? "timeout" : "poll_error_limit",
 							),
 							completedAt: now,

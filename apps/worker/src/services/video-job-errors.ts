@@ -1,5 +1,7 @@
+import { isContentFilterErrorText } from "@llmgateway/shared";
 import {
 	ACCOUNT_WORDING_PATTERN,
+	classifyMinimaxError,
 	getFinishReasonFromError,
 	PLATFORM_PROVIDER_ERROR_MESSAGE,
 	PLATFORM_PROVIDER_REJECTION_MESSAGE,
@@ -35,23 +37,22 @@ const ECHOED_INPUT_KEYS = new Set([
 ]);
 
 // A failed job arrives in an HTTP 200, so its codes stand in for the status.
-// Order matters: Alibaba reports a bad parameter as
-// "InternalError.Algo.InvalidParameter".
+// The first match wins: a code that blames the account is never a bad request,
+// but Alibaba reports a bad parameter as "InternalError.Algo.InvalidParameter".
 const CODE_STATUSES: Array<[pattern: RegExp, status: number]> = [
-	[
-		/invalid(?:parameter|argument|request|input|image|video|audio|url|value)|badrequest|datainspection|missingparameter|failedprecondition|outofrange/,
-		400,
-	],
 	[
 		/ratelimit|toomanyrequests|throttl|burst|quota|resourceexhausted|overload|overdue|arrear|setlimitexceeded/,
 		429,
 	],
+	[/apikey|unauthori[sz]ed|unauthenticated|authentication/, 401],
+	[/permissiondenied|accessdenied|forbidden|modelnotopen|operationdenied/, 403],
 	[
-		/apikey|unauthori[sz]ed|unauthenticated|authentication|permissiondenied|accessdenied|forbidden|modelnotopen|operationdenied/,
-		401,
+		/invalid(?:parameter|argument|request|input|image|video|audio|url|value)|badrequest|datainspection|moderationblocked|riskdetection|infringement|missingparameter|outofrange/,
+		400,
 	],
 	[
-		/^internal|internal(?:server|service)?error|servererror|serviceerror|systemerror|unavailable|^unknown(?:error)?$|deadlineexceeded|^(?:generation|task|request)?timeout$/,
+		// Google answers a project without billing with a failed precondition.
+		/^internal|internal(?:server|service)?error|servererror|serviceerror|systemerror|unavailable|failedprecondition|^unknown(?:error)?$|deadlineexceeded|^(?:generation|task|request)?timeout$/,
 		500,
 	],
 ];
@@ -64,29 +65,28 @@ const GRPC_STATUSES: Record<number, number> = {
 	5: 404,
 	7: 403,
 	8: 429,
-	9: 400,
+	9: 500,
 	11: 400,
 	13: 500,
 	14: 503,
 	16: 401,
 };
 
+/** Statuses that say the request itself was refused. */
+const REQUEST_STATUSES: ReadonlySet<number> = new Set([400, 413, 415, 422]);
+
 // Submissions carry an HTTP status that settles these; a job failure may not.
 // Tested with underscores as spaces, so codes inside a text match too.
 const ACCOUNT_LIMIT_PATTERN =
-	/\baccounts?\b|\bquotas?\b|\b(?:rate|usage)[ -]?limit|\btoo many requests\b|\bresource exhausted\b|\b(?:insufficient|exhausted|not enough) (?:credits?|funds|balance)\b|\bbalance (?:is )?(?:insufficient|exhausted|not enough|too low)\b|\bapi secret\b|\bgs:\/\//i;
-/** Without a code, wording that blames a credential or the provider itself. */
-const PROVIDER_FAILURE_PATTERNS = [
-	/\bunauthori[sz]ed\b|\bnot authori[sz]ed\b|\bauthentication\b|\bforbidden\b|\b(?:permission|access) denied\b|\binvalid (?:token|credentials?)\b/i,
-	/\b(?:internal|system|server|service|gateway|unknown|unexpected) (?:server |service |system )?error\b|\boverloaded\b|\bbad gateway\b/i,
-	/\b(?:service|server|system) (?:is )?(?:currently |temporarily )?(?:unavailable|busy)\b/i,
-	/\b(?:gateway|request|generation|upstream) (?:time-?out|timed out)\b/i,
-	/\b(?:status(?: code)?|returned|http|error)[ :=]+(?:40[1235-9]|429|5\d\d)\b/i,
-];
+	/\baccounts?\b|\bquotas?\b|\b(?:rate|usage)[ -]?limit|\btoo many requests\b|\bconcurren(?:t|cy)\b|\bresource exhausted\b|\bcredits\b|\b(?:insufficient|exhausted|not enough) (?:credit|funds|balance)\b|\bbalance (?:is )?(?:insufficient|exhausted|not enough|too low)\b|\brecharge\b|\bsubscription\b|\b(?:your|current|token) plan\b|\bapi secret\b/i;
+/** Our cloud identity and storage, and the provider's network. */
+const INFRASTRUCTURE_PATTERN =
+	/\bgs:\/\/|gserviceaccount|\bservice agent\b|\bstorage\.(?:objects|buckets)\b|\bE(?:CONN|HOST|NET|AI_)[A-Z_]+\b|\bETIMEDOUT\b|\b(?:\d{1,3}\.){3}\d{1,3}\b/i;
 
 function hasAccountWording(text: string): boolean {
 	return (
 		ACCOUNT_WORDING_PATTERN.test(text) ||
+		INFRASTRUCTURE_PATTERN.test(text) ||
 		ACCOUNT_LIMIT_PATTERN.test(text.replaceAll("_", " "))
 	);
 }
@@ -113,7 +113,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 		: undefined;
 }
 
-function codeStatus(value: unknown): number | undefined {
+function codeStatus(value: unknown, provider?: string): number | undefined {
 	if (typeof value !== "string" && typeof value !== "number") {
 		return undefined;
 	}
@@ -121,7 +121,11 @@ function codeStatus(value: unknown): number | undefined {
 	if (numeric >= 400 && numeric <= 599) {
 		return numeric;
 	}
-	if (numeric in GRPC_STATUSES) {
+	if (provider === "minimax" && numeric > 0) {
+		const { status, aboutRequest } = classifyMinimaxError(numeric);
+		return aboutRequest ? 400 : status;
+	}
+	if (provider?.startsWith("google-") && numeric in GRPC_STATUSES) {
 		return GRPC_STATUSES[numeric];
 	}
 	const normalized = String(value)
@@ -130,62 +134,74 @@ function codeStatus(value: unknown): number | undefined {
 	return CODE_STATUSES.find(([pattern]) => pattern.test(normalized))?.[1];
 }
 
-/** HTTP status equivalent of the first telling code the provider reported. */
-function reportedStatus(error: VideoJobError): number | undefined {
+/** HTTP status equivalents of every code in the answer that has one. */
+function reportedStatuses(
+	error: VideoJobError,
+	provider?: string,
+	upstream?: Record<string, unknown>,
+): number[] {
+	// `details` is the error as the worker's status reader built it; its own
+	// `details` is the provider's answer.
 	const details = asRecord(error.details);
-	const firstDetail = Array.isArray(details?.detail)
-		? details.detail[0]
-		: undefined;
-	for (const source of [
+	const answer = asRecord(details?.details);
+	const statuses = [
 		error,
 		details,
 		asRecord(details?.error),
-		asRecord(details?.details),
-		asRecord(firstDetail),
-	]) {
-		const { code, status, type } = (source ?? {}) as Record<string, unknown>;
-		for (const value of [code, status, type]) {
-			const reported = codeStatus(value);
-			if (reported !== undefined) {
-				return reported;
-			}
-		}
+		answer,
+		asRecord(asRecord(answer?.data)?.error),
+		// Older MiniMax models report the code next to the job, not in the error.
+		{ code: asRecord(upstream?.base_resp)?.status_code },
+	]
+		.flatMap((source) => {
+			const { code, status, type } = (source ?? {}) as Record<string, unknown>;
+			return [code, status, type];
+		})
+		.map((value) => codeStatus(value, provider));
+	const validationErrors = Array.isArray(answer?.detail) ? answer.detail : [];
+	for (const entry of validationErrors.map(asRecord)) {
+		// `loc` is ["body", "duration"] for a field, ["body"] for the whole job.
+		const pointsAtField = Array.isArray(entry?.loc) && entry.loc.length > 1;
+		statuses.push(
+			codeStatus(entry?.type, provider) ?? (pointsAtField ? 422 : undefined),
+		);
 	}
-	return undefined;
+	return statuses.filter((status) => status !== undefined);
 }
 
 /**
  * What the customer reads when a provider reports a job on our own credential
- * as failed. A reason about the request survives without the provider's
- * object; account, rate limit and provider failures become neutral.
+ * as failed. The provider's text survives, without its object, only when a
+ * code or a moderation block says the request was refused; anything else could
+ * be about our account or the provider and becomes neutral.
  */
-export function platformVideoJobError(error: VideoJobError): VideoJobError {
+export function platformVideoJobError(
+	error: VideoJobError,
+	provider?: string,
+	upstream?: Record<string, unknown>,
+): VideoJobError {
 	const body = JSON.stringify(error, (key, value: unknown) =>
 		ECHOED_INPUT_KEYS.has(key) ? undefined : value,
 	);
-	const text = collectText(error);
-	const { code, message } = error;
-	const kept = code === undefined ? { message } : { code, message };
-	const reason = hasAccountWording(`${code ?? ""} ${message}`)
-		? PLATFORM_VIDEO_JOB_REJECTION
-		: kept;
-
-	// A moderation block wins over the code: some arrive as an internal error.
-	if (getFinishReasonFromError(400, body) === "content_filter") {
-		return reason;
-	}
-	const status = reportedStatus(error);
-	// The text also has errors that arrive as JSON inside a string.
-	if ([body, text].some((value) => isProviderFailure(status ?? 400, value))) {
+	const statuses = reportedStatuses(error, provider, upstream);
+	// Some moderation blocks arrive as an internal error.
+	const isModerationBlock = (statuses.length ? statuses : [400]).every(
+		(status) =>
+			status >= 500
+				? isContentFilterErrorText(body)
+				: getFinishReasonFromError(status, body) === "content_filter",
+	);
+	const isRequestError =
+		statuses.length > 0 &&
+		statuses.every((status) => REQUEST_STATUSES.has(status)) &&
+		// The text also has errors that arrive as JSON inside a string.
+		![body, collectText(error)].some((text) => isProviderFailure(400, text));
+	if (!isModerationBlock && !isRequestError) {
 		return PLATFORM_VIDEO_JOB_ERROR;
 	}
-	if (status !== undefined) {
-		return reason;
+	const { code, message } = error;
+	if (hasAccountWording(`${code ?? ""} ${message}`)) {
+		return PLATFORM_VIDEO_JOB_REJECTION;
 	}
-	// Without a code the wording decides, details included.
-	const words = text.replaceAll("_", " ");
-	return hasAccountWording(text) ||
-		PROVIDER_FAILURE_PATTERNS.some((pattern) => pattern.test(words))
-		? PLATFORM_VIDEO_JOB_ERROR
-		: kept;
+	return code === undefined ? { message } : { code, message };
 }

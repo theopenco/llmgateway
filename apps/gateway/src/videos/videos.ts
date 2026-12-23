@@ -207,6 +207,7 @@ import {
 	parseGcsUri,
 } from "@llmgateway/shared/gcs";
 import { readImageInfo } from "@llmgateway/shared/image-dimensions";
+import { classifyMinimaxError } from "@llmgateway/shared/provider-errors";
 import {
 	assertSafeUserContentUrl,
 	HostResolutionError,
@@ -4187,22 +4188,6 @@ interface VideoApplicationError {
 	aboutRequest?: boolean;
 }
 
-/** MiniMax codes that name a cause other than an upstream failure. */
-const MINIMAX_ERROR_STATUS: ReadonlyMap<number, ContentfulStatusCode> = new Map(
-	[
-		[1002, 429], // rate limit
-		[1004, 401], // authentication failed
-		[1008, 402], // insufficient balance
-		[1041, 429], // connection limit
-		[2049, 401], // invalid API key
-		[2056, 429], // usage limit
-	],
-);
-/** Sensitive input or output, invisible characters, invalid parameters. */
-const MINIMAX_REQUEST_ERRORS: ReadonlySet<number> = new Set([
-	1026, 1027, 1042, 2013,
-]);
-
 function readMinimaxVideoError(
 	body: Record<string, unknown>,
 ): VideoApplicationError | null {
@@ -4213,9 +4198,8 @@ function readMinimaxVideoError(
 	}
 	const code = baseResp.status_code ?? -1;
 	return {
-		status: MINIMAX_ERROR_STATUS.get(code) ?? 502,
+		...classifyMinimaxError(code),
 		message: `MiniMax video API error: ${baseResp.status_msg ?? "unknown error"} (code ${baseResp.status_code})`,
-		aboutRequest: MINIMAX_REQUEST_ERRORS.has(code),
 	};
 }
 

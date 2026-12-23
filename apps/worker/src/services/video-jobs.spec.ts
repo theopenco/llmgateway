@@ -1408,13 +1408,15 @@ describe("error of a failed video job", () => {
 	async function createFailingJob({
 		usedMode,
 		provider = "xai",
+		model = "grok-imagine-video-1-5",
 		createdAt = new Date(),
 	}: {
 		usedMode: "credits" | "api-keys";
 		provider?: string;
+		model?: string;
 		createdAt?: Date;
 	}) {
-		await createJob({ provider, model: "grok-imagine-video-1-5" });
+		await createJob({ provider, model });
 		if (usedMode === "credits") {
 			const env = getProviderEnvConfig(provider as ProviderId)!.required;
 			for (const [key, name] of Object.entries(env)) {
@@ -1473,12 +1475,12 @@ describe("error of a failed video job", () => {
 		expect(job).toMatchObject({ status: "failed", cost: 0 });
 		expect(logs).toHaveLength(1);
 		expect(callback).toMatchObject({ status: "failed" });
-		// The customer reads the stored error everywhere.
+		// The API answers with the same stored error.
 		expect(callback?.error).toEqual(job?.error);
 		return { job: job!, log: logs[0], polls };
 	}
 
-	test("our key: polling errors about our account stay with us", async () => {
+	test("our key: polling errors about our account stay out of the job error and the callback", async () => {
 		await createFailingJob({ usedMode: "credits" });
 		const warn = vi.spyOn(logger, "warn");
 		try {
@@ -1570,6 +1572,77 @@ describe("error of a failed video job", () => {
 			expect(job.upstreamStatusResponse).toMatchObject({ error });
 			expect(log.upstreamResponse).toMatchObject({ error });
 			expect(log.errorDetails?.responseText).toBe(error.message);
+		},
+	);
+
+	test.each([
+		{ usedMode: "credits", code: 1041, message: "conn limit", kept: false },
+		{ usedMode: "credits", code: 2013, message: "invalid params", kept: true },
+		{ usedMode: "api-keys", code: 1041, message: "conn limit", kept: true },
+	] as const)(
+		"MiniMax status code $code on usedMode $usedMode, text kept: $kept",
+		async ({ usedMode, code, message, kept }) => {
+			await createFailingJob({
+				usedMode,
+				provider: "minimax",
+				model: "minimax-hailuo-2-3",
+			});
+			const base_resp = { status_code: code, status_msg: message };
+			const { job, log } = await failJob([
+				() => Response.json({ status: "Fail", base_resp }),
+			]);
+
+			if (!kept) {
+				expect(job.error).toEqual(neutralError);
+			} else if (usedMode === "credits") {
+				expect(job.error).toEqual({ message });
+			} else {
+				expect(job.error).toEqual({ message, details: { message } });
+			}
+			expect(job.upstreamStatusResponse).toMatchObject({ base_resp });
+			expect(log.errorDetails?.responseText).toBe(message);
+		},
+	);
+
+	test.each([
+		{ loc: ["body", "duration"], type: "literal_error", kept: true },
+		{ loc: ["body", "prompt"], type: "downstream_service_error", kept: false },
+		{ loc: ["body"], type: "no_media_generated", kept: false },
+	])(
+		"our key: a fal $type at $loc, text kept: $kept",
+		async ({ kept, ...entry }) => {
+			await createFailingJob({
+				usedMode: "credits",
+				provider: "fal-ai",
+				model: "flux-3-max",
+			});
+			const msg = "Input should be 5 or 10";
+			const { job } = await failJob([
+				() => Response.json({ status: "COMPLETED" }),
+				() => Response.json({ detail: [{ ...entry, msg }] }, { status: 422 }),
+			]);
+			expect(job.error).toEqual(kept ? { message: msg } : neutralError);
+		},
+	);
+
+	test.each([
+		{ code: "InvalidParameter", kept: true },
+		{ code: "Throttling", kept: false },
+	])(
+		"our key: an AtlasCloud error object with code $code, text kept: $kept",
+		async ({ code, kept }) => {
+			await createFailingJob({
+				usedMode: "credits",
+				provider: "atlascloud",
+				model: "kling-v3-0",
+			});
+			const error = { code, message: "The image was refused" };
+			const { job } = await failJob([
+				() => Response.json({ code: 200, data: { status: "failed", error } }),
+			]);
+			expect(job.error).toEqual(
+				kept ? { message: error.message } : neutralError,
+			);
 		},
 	);
 

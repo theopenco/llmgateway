@@ -573,7 +573,7 @@ A failed job reports why in `error`, in this response and in the callback. It is
 }
 ```
 
-- **On an LLM Gateway key**, a provider-side failure (an outage, a rate limit, a problem with the provider account) has the generic error above. A failure caused by your request, such as an invalid parameter or a content policy block, keeps the provider's reason in `message`. If that reason would expose details of our provider account, `code` is `invalid_request_error` and `message` is generic.
+- **On an LLM Gateway key**, `message` has the provider's reason only when the provider reports the failure as caused by your request, such as an invalid parameter or a content policy block. If that reason would expose details of our provider account, `code` is `invalid_request_error` and `message` is generic. Every other failure (an outage, a rate limit, a problem with the provider account, or a failure without a clear cause) has the generic error above.
 - **On your own [provider key](/learn/provider-keys)**, `error` carries the provider's text and its raw error object in `details`.
 - A job that does not finish in time has `code` `timeout`.
 

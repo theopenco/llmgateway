@@ -97,9 +97,12 @@ failure may already be charged.
 
 A job that fails after submission gets its `error` from the worker
 (`clientFacingVideoJobError` in `apps/worker/src/services/video-jobs.ts`). On a
-platform key, account, rate limit and provider failures and the poll error limit
-become the neutral text without `details`; a reason about the request stays. The
-provider's answer stays in `upstreamStatusResponse` and on the log row.
+platform key the provider's text survives, without `details`, only when a code or
+a moderation block says the request was refused (`platformVideoJobError`);
+everything else, unknown codes and wording included, becomes the neutral text. A
+provider with its own codes needs them mapped there, or its request errors read
+as neutral. The provider's answer stays in `upstreamStatusResponse` and on the
+log row.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
