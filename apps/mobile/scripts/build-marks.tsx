@@ -15,15 +15,17 @@ import {
 
 import type { ComponentType, ReactNode, SVGProps } from "react";
 
+type Mark = ComponentType<SVGProps<SVGSVGElement>>;
+
 const shared = createRequire(
 	new URL("../../playground/package.json", import.meta.url),
 );
-const { createElement } = shared("react") as typeof import("react");
+const { createElement } = shared("react") as {
+	createElement: (icon: Mark, props: SVGProps<SVGSVGElement>) => ReactNode;
+};
 const { renderToStaticMarkup } = shared("react-dom/server") as {
 	renderToStaticMarkup: (element: ReactNode) => string;
 };
-
-type Mark = ComponentType<SVGProps<SVGSVGElement>>;
 
 const SIZE = 96;
 const output = fileURLToPath(new URL("../src/assets/marks/", import.meta.url));
