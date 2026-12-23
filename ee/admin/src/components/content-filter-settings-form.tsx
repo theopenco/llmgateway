@@ -310,10 +310,14 @@ export function ContentFilterSettingsForm({
 	const [hashImages, setHashImages] = useState(
 		settings.hashFlaggedPayloadImages,
 	);
-	const storedImageHashes = settings.storeImageHashes ?? false;
-	const [storeImageHashes, setStoreImageHashes] = useState(storedImageHashes);
-	const storedVideoHashes = settings.storeVideoHashes ?? false;
-	const [storeVideoHashes, setStoreVideoHashes] = useState(storedVideoHashes);
+	// Null until edited, so another admin's newer value shows after a refresh and
+	// is never saved over.
+	const [imageHashesEdit, setImageHashesEdit] = useState<boolean | null>(null);
+	const storeImageHashes =
+		imageHashesEdit ?? settings.storeImageHashes ?? false;
+	const [videoHashesEdit, setVideoHashesEdit] = useState<boolean | null>(null);
+	const storeVideoHashes =
+		videoHashesEdit ?? settings.storeVideoHashes ?? false;
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
@@ -570,6 +574,8 @@ export function ContentFilterSettingsForm({
 		const options = {
 			onSuccess: () => {
 				setEnforceEnterprise(savedEnforceEnterprise);
+				setImageHashesEdit(null);
+				setVideoHashesEdit(null);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
 				router.refresh();
@@ -609,12 +615,8 @@ export function ContentFilterSettingsForm({
 					...(hashImages !== settings.hashFlaggedPayloadImages
 						? { hashFlaggedPayloadImages: hashImages }
 						: {}),
-					...(storeImageHashes !== storedImageHashes
-						? { storeImageHashes }
-						: {}),
-					...(storeVideoHashes !== storedVideoHashes
-						? { storeVideoHashes }
-						: {}),
+					...(imageHashesEdit !== null ? { storeImageHashes } : {}),
+					...(videoHashesEdit !== null ? { storeVideoHashes } : {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
 						settings.preserveImagesMinorsThreshold
@@ -943,7 +945,7 @@ export function ContentFilterSettingsForm({
 							disabled={pending || readOnly}
 							onCheckedChange={(checked) => {
 								setSaved(false);
-								setStoreImageHashes(checked);
+								setImageHashesEdit(checked);
 							}}
 						/>
 						<div className="space-y-0.5">
@@ -967,7 +969,7 @@ export function ContentFilterSettingsForm({
 							disabled={pending || readOnly}
 							onCheckedChange={(checked) => {
 								setSaved(false);
-								setStoreVideoHashes(checked);
+								setVideoHashesEdit(checked);
 							}}
 						/>
 						<div className="space-y-0.5">

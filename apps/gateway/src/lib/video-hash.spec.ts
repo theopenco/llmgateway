@@ -130,6 +130,22 @@ describe("hashVideo", () => {
 		}
 	});
 
+	test("the deadline ends the wait for an opener and drops a late response", async () => {
+		const cancel = vi.fn();
+		let respond = (_response: Response) => {};
+		const opening = new Promise<Response>((resolve) => {
+			respond = resolve;
+		});
+		await expect(
+			hashVideo(
+				{ index: 0, open: async () => await opening },
+				AbortSignal.timeout(50),
+			),
+		).rejects.toThrow();
+		respond(new Response(new ReadableStream({ cancel })));
+		await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+	});
+
 	test("never fetches an internal address", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "false");
 		await expect(

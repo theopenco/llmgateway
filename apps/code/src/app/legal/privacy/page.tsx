@@ -119,10 +119,11 @@ export default function PrivacyPage() {
 				encrypted copy, readable only by authorized staff with full
 				administrative access, generally for 90 days, or one year after a report
 				to NCMEC. When a request that contains images shows signs of sexual
-				content involving a minor, or an image or video matches a list of known
-				child sexual abuse material, the images or the matched video, including
-				linked ones, are kept as well, encrypted and up to a size limit; other
-				flagged requests keep only hashes of their images.
+				content involving a minor, or our screening flags an image or video (for
+				example, because it matches a list of known child sexual abuse
+				material), the images or flagged videos, including linked ones, are kept
+				as well, encrypted and up to a size limit; other flagged requests keep
+				only hashes of their images.
 			</p>
 			<h3>c. Cookies and Local Storage</h3>
 			<p>

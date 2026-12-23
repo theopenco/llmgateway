@@ -259,7 +259,11 @@ export interface ScanOptions {
 	signal?: AbortSignal;
 }
 
-export type ScanResult = ImageSafetyOutcome & { screened?: ScreenedImages };
+export type ScanResult = ImageSafetyOutcome & {
+	screened?: ScreenedImages;
+	/** SHA-256 of each submitted item, by index. */
+	hashes?: ReadonlyMap<number, string>;
+};
 
 function imageMediaScan(
 	images: RequestImage[],
@@ -406,6 +410,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
 			incomplete: result.incomplete,
 			durationMs: Math.round(performance.now() - startTime),
 			...(flagged && screened ? { screened } : {}),
+			...(flagged && hashes ? { hashes } : {}),
 		};
 		if (blocked || flagged) {
 			return { ...outcome, action: blocked ? "blocked" : "logged" };

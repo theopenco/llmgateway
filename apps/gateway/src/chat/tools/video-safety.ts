@@ -34,9 +34,9 @@ import {
 	scan,
 	sleep,
 	type ImageSafetyOutcome,
-	type ImageSafetyVerdict,
 	type MediaScan,
 	type SafetyCaseOptions,
+	type ScanResult,
 } from "./image-safety.js";
 
 import type { GatewayContentFilterContext } from "./openai-content-filter.js";
@@ -275,18 +275,20 @@ const EVIDENCE_FETCH_TIMEOUT_MS = 15_000;
  * the one that matched.
  */
 async function loadFlaggedVideos(
-	flagged: ImageSafetyVerdict[],
+	result: ScanResult,
 	videos: RequestVideo[],
 ): Promise<FlaggedVideo[]> {
 	const evidence: FlaggedVideo[] = [];
 	let remaining = MAX_FLAGGED_PAYLOAD_VIDEO_BYTES;
-	for (const item of flagged) {
+	for (const item of result.images.filter(isFinding)) {
 		const video = videos.find((candidate) => candidate.index === item.index);
 		if (!video) {
 			continue;
 		}
+		const screenedHash = result.hashes?.get(item.index);
 		const known = {
-			...(item.sha256 ? { sha256: item.sha256 } : {}),
+			index: item.index,
+			...(screenedHash ? { sha256: screenedHash } : {}),
 			...("url" in video && !parseVideoDataUrl(video.url)
 				? { urlSha256: sha256(Buffer.from(video.url, "utf8")) }
 				: {}),
@@ -298,7 +300,7 @@ async function loadFlaggedVideos(
 				AbortSignal.timeout(EVIDENCE_FETCH_TIMEOUT_MS),
 			);
 			const hash = sha256(bytes);
-			if (item.sha256 && item.sha256 !== hash) {
+			if (screenedHash && screenedHash !== hash) {
 				throw new Error("The video changed since it was screened");
 			}
 			remaining -= bytes.length;
@@ -330,7 +332,7 @@ async function loadFlaggedVideos(
  * and the request is preserved with the videos where images would be.
  */
 function recordVideoSafetyFinding(
-	result: ImageSafetyOutcome,
+	result: ScanResult,
 	options: VideoSafetyScanOptions,
 ): void {
 	const { context, settings } = options;
@@ -369,10 +371,7 @@ function recordVideoSafetyFinding(
 			(async () => {
 				await preserveSafetyFinding(result, options, "video", {
 					messages: options.preserveMessages,
-					videos: await loadFlaggedVideos(
-						result.images.filter(isFinding),
-						options.videos,
-					),
+					videos: await loadFlaggedVideos(result, options.videos),
 				});
 			})().catch(logFailure("preserve the payload")),
 		);

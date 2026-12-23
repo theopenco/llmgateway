@@ -249,6 +249,46 @@ describe("video safety", () => {
 		expect(hits[0]).toMatchObject({ trigger: "video_csam_match" });
 	});
 
+	test("a suspected video that changed since the scan is not kept", async () => {
+		mockService(() =>
+			Response.json({
+				decision: "allow",
+				videos: [
+					{ index: 0, verdict: "clear" },
+					{ index: 1, verdict: "suspected", score: 0.5 },
+				],
+				incomplete: false,
+			}),
+		);
+		let opened = 0;
+		await start({ ...settings(), preserveFlaggedImages: true }, [
+			{ index: 0, url: VIDEO_URL },
+			{
+				index: 1,
+				open: async () => await Promise.resolve(new Response(`v${opened++}`)),
+			},
+		])!.outcome;
+		await waitForPendingWork(10_000);
+		const [payload] = await db.query.contentFilterFlaggedPayload.findMany({
+			where: { organizationId: { eq: ORG_ID } },
+		});
+		expect(opened).toBe(2);
+		// The clear first video keeps its place: this one is video 1.
+		expect(payload).toMatchObject({
+			matchedCategories: ["video_csam/1/suspected"],
+			imagesCiphertext: null,
+			imageHashes: [
+				{
+					index: 1,
+					media: "video",
+					stored: false,
+					error: "fetch_failed",
+					sha256: createHash("sha256").update("v0").digest("hex"),
+				},
+			],
+		});
+	});
+
 	test("nothing is kept while image keeping is off", async () => {
 		mockService(() => verdict("block", { verdict: "match" }));
 		await start(settings())!.outcome;

@@ -280,6 +280,27 @@ export type ContentFilterSettings = z.infer<typeof contentFilterSettingsSchema>;
 export const DEFAULT_CONTENT_FILTER_SETTINGS: ContentFilterSettings =
 	contentFilterSettingsSchema.parse({});
 
+/**
+ * Video screening saved before `sendVideos` existed sent the files: keep doing
+ * so until an admin saves a choice.
+ */
+function keepVideoFileScreening(stored: unknown): unknown {
+	const legacy = z
+		.object({
+			videoSafety: z.looseObject({
+				enabled: z.literal(true),
+				sendVideos: z.undefined().optional(),
+			}),
+		})
+		.safeParse(stored);
+	return legacy.success
+		? {
+				...(stored as object),
+				videoSafety: { ...legacy.data.videoSafety, sendVideos: true },
+			}
+		: stored;
+}
+
 function safeParseContentFilterSettings(
 	value: string | null | undefined,
 ): ContentFilterSettings | null {
@@ -292,7 +313,9 @@ function safeParseContentFilterSettings(
 	} catch {
 		return null;
 	}
-	const result = contentFilterSettingsSchema.safeParse(parsed);
+	const result = contentFilterSettingsSchema.safeParse(
+		keepVideoFileScreening(parsed),
+	);
 	return result.success ? result.data : null;
 }
 

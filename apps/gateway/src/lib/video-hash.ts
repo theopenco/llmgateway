@@ -59,16 +59,24 @@ export function base64Bytes(value: string, start: number): number {
 	return Math.floor(((value.length - start) * 3) / 4) - padding;
 }
 
-/** Stops waiting on `promise` (a DNS check cannot be cancelled) at the abort. */
-async function abortable(promise: Promise<void>, signal: AbortSignal) {
-	signal.throwIfAborted();
+/**
+ * Stops waiting on `promise` at the abort: a DNS check or a signed-URL lookup
+ * cannot be cancelled.
+ */
+async function abortable<T>(
+	promise: Promise<T>,
+	signal: AbortSignal,
+): Promise<T> {
 	let onAbort: (() => void) | undefined;
 	const aborted = new Promise<never>((_resolve, reject) => {
 		onAbort = () => reject(toError(signal.reason));
 		signal.addEventListener("abort", onAbort, { once: true });
+		if (signal.aborted) {
+			onAbort();
+		}
 	});
 	try {
-		await Promise.race([promise, aborted]);
+		return await Promise.race([promise, aborted]);
 	} finally {
 		signal.removeEventListener("abort", onAbort!);
 	}
@@ -84,7 +92,19 @@ export async function openVideo(
 ): Promise<{ response: Response; mimeType: string | null }> {
 	let response: Response;
 	if ("open" in video) {
-		response = await video.open(signal);
+		const opening = video.open(signal);
+		try {
+			response = await abortable(opening, signal);
+		} catch (error) {
+			// A response that still arrives must not hold its connection.
+			void opening.then(
+				async (late) => await late.body?.cancel(),
+				(late: unknown) => {
+					logger.debug("Video opener failed", { error: toError(late) });
+				},
+			);
+			throw error;
+		}
 	} else {
 		await abortable(assertSafeUserContentUrl(video.url), signal);
 		response = await fetchProviderIssuedUrl(video.url, { signal });

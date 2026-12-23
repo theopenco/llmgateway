@@ -375,6 +375,19 @@ describe("structured guardrail types", () => {
 	});
 });
 
+describe("video safety's file switch", () => {
+	const sendVideos = (videoSafety: object) =>
+		parseContentFilterSettings(JSON.stringify({ videoSafety })).videoSafety
+			.sendVideos;
+
+	test("stays on for screening saved before it existed, off otherwise", () => {
+		expect(sendVideos({ enabled: true, timeoutMs: 5000 })).toBe(true);
+		expect(sendVideos({ enabled: true, sendVideos: false })).toBe(false);
+		expect(sendVideos({ enabled: false })).toBe(false);
+		expect(sendVideos({})).toBe(false);
+	});
+});
+
 describe("getGatewayContentFilterMessage", () => {
 	test("points a child-safety block to help resources", () => {
 		expect(getGatewayContentFilterMessage(["csam"])).toBe(

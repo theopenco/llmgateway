@@ -704,6 +704,8 @@ export interface FlaggedVideo extends Pick<
 	FlaggedPayloadImageHash,
 	"sha256" | "md5" | "urlSha256" | "mimeType" | "bytes" | "error"
 > {
+	/** Position among the request's videos, as in the finding's categories. */
+	index: number;
 	/** The file, when it is kept; the caller applies the size cap. */
 	data?: Buffer;
 }
@@ -760,10 +762,8 @@ export async function storeFlaggedPayload(
 					options.priorityImageIndices,
 				)
 			: { hashes: [], images: [] };
-	for (const [position, { data, ...video }] of (
-		options.videos ?? []
-	).entries()) {
-		const index = payload.imageCount + position;
+	for (const { index: videoIndex, data, ...video } of options.videos ?? []) {
+		const index = payload.imageCount + videoIndex;
 		hashes.push({ index, media: "video", ...video, stored: Boolean(data) });
 		if (data) {
 			images.push({
