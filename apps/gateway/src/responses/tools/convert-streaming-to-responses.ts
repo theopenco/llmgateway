@@ -4,6 +4,7 @@ import { shortid } from "@llmgateway/db";
 import {
 	buildWebSearchCallItem,
 	getDataImageBase64,
+	isSvgInText,
 	normalizeAnnotationsToResponses,
 	normalizeEchoedTools,
 	resolveReasoningContext,
@@ -747,13 +748,17 @@ export function processStreamChunk(
 
 	// Handle generated images (e.g. Gemini image models emitting delta.images).
 	if (delta.images?.length) {
+		const text = state.messageItems
+			.filter((message) => !message.refusal)
+			.flatMap((message) => message.parts)
+			.join("");
 		for (const image of delta.images) {
 			const url = image.image_url?.url ?? image.url;
 			if (typeof url !== "string") {
 				continue;
 			}
 			const base64 = getDataImageBase64(url);
-			if (!base64) {
+			if (!base64 || isSvgInText(url, base64, text)) {
 				continue;
 			}
 			flushPendingReasoningItem(state, events);

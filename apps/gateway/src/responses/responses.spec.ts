@@ -3249,4 +3249,42 @@ describe("streaming image generation in Responses output", () => {
 		]);
 		expect(completed.response.output[1]).toEqual(done.item);
 	});
+
+	it("skips a streamed SVG image that the text already contains", () => {
+		const state = createStreamingState("quiver/arrow-2.5");
+		const svg = '<svg viewBox="0 0 8 8"><text>né</text></svg>';
+		const text = `\`\`\`svg\n${svg}\n\`\`\``;
+		const deltas = [
+			{ content: text.slice(0, 20) },
+			{ content: text.slice(20) },
+			{
+				images: [
+					{
+						type: "image_url",
+						image_url: {
+							url: `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`,
+						},
+					},
+				],
+			},
+		];
+		const events = [
+			...deltas.flatMap((delta) =>
+				processStreamChunk({ choices: [{ delta }] }, state),
+			),
+			...createCompletionEvents(state),
+		].map((e) => JSON.parse(e.data));
+
+		expect(
+			events
+				.filter((e) => e.type === "response.output_item.added")
+				.map((e) => e.item.type),
+		).toEqual(["message"]);
+		const completed = events.find((e) => e.type === "response.completed");
+		expect(completed.response.output).toHaveLength(1);
+		expect(completed.response.output[0]).toMatchObject({
+			type: "message",
+			content: [{ type: "output_text", text }],
+		});
+	});
 });

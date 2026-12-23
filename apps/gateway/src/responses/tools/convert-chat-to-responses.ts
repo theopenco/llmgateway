@@ -406,6 +406,18 @@ export function getDataImageBase64(url: string): string | null {
 	return base64.length > 0 ? base64 : null;
 }
 
+/** Arrow's drawing is already in the text as code. */
+export function isSvgInText(
+	url: string,
+	base64: string,
+	text: string | null | undefined,
+): boolean {
+	return (
+		url.startsWith("data:image/svg+xml") &&
+		!!text?.includes(Buffer.from(base64, "base64").toString("utf8"))
+	);
+}
+
 /**
  * Converts a chat completions response to Responses API format.
  */
@@ -592,14 +604,7 @@ export function convertChatResponseToResponses(
 			continue;
 		}
 		const base64 = getDataImageBase64(url);
-		if (!base64) {
-			continue;
-		}
-		// Arrow's drawing is already in the text as code.
-		if (
-			url.startsWith("data:image/svg+xml") &&
-			message?.content?.includes(Buffer.from(base64, "base64").toString("utf8"))
-		) {
+		if (!base64 || isSvgInText(url, base64, message?.content)) {
 			continue;
 		}
 		output.push({
