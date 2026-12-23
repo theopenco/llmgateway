@@ -4,6 +4,7 @@ import { and, db, eq, sql, tables } from "@llmgateway/db";
 import {
 	getEnterpriseLicenseStatus,
 	hasOrganizationEnterpriseAccessForLicense,
+	hasWhiteLabelAccessForLicense,
 	type EnterpriseLicenseStatus,
 } from "@llmgateway/shared/enterprise-license";
 
@@ -148,7 +149,11 @@ export async function withEnterpriseSeatForOrganization<T>(
 			if (organization?.status === "deleted") {
 				throw new DeletedOrganizationError(organizationId);
 			}
-			await assertUserOrganizationCapacity(tx, userId, organizationId);
+			// Without white-label access there is no admin dashboard to raise the
+			// limit in, so self-hosted joins stay uncapped.
+			if (hasWhiteLabelAccessForLicense(license)) {
+				await assertUserOrganizationCapacity(tx, userId, organizationId);
+			}
 		},
 	);
 }

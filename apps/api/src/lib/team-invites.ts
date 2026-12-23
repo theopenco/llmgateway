@@ -55,6 +55,8 @@ export async function acceptPendingInvitesForUser(user: {
 		with: {
 			organization: true,
 		},
+		// Oldest first, so the user's organization limit cuts off the newest.
+		orderBy: { createdAt: "asc" },
 	});
 
 	const now = new Date();

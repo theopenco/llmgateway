@@ -3,7 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "@/index.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
 import { createTestUser, deleteAll } from "@/testing.js";
-import { autoJoinSsoProviderOrganization } from "@/utils/sso-domain.js";
+import {
+	autoJoinByEmailDomain,
+	autoJoinSsoProviderOrganization,
+} from "@/utils/sso-domain.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
@@ -131,6 +134,25 @@ describe("user organization limit", () => {
 		});
 	});
 
+	it("cannot be exceeded by creating and joining at once", async () => {
+		await db.insert(tables.organizationInvite).values({
+			organizationId: TEAM_ORG,
+			email: EMAIL,
+			role: "admin",
+			invitedBy: TEAM_OWNER,
+			expiresAt: new Date(Date.now() + 86_400_000),
+		});
+		await Promise.all([
+			createOrganization(),
+			acceptPendingInvitesForUser({ id: USER_ID, email: EMAIL }),
+		]);
+		expect(
+			await db.query.userOrganization.findMany({
+				where: { userId: { eq: USER_ID } },
+			}),
+		).toHaveLength(3);
+	});
+
 	describe("joining an organization at the limit", () => {
 		beforeEach(async () => {
 			await addOrganization("limit-org-3", USER_ID);
@@ -182,6 +204,23 @@ describe("user organization limit", () => {
 			expect(await join()).toBe(TEAM_ORG);
 		});
 
+		it("skips the email domain join", async () => {
+			await db
+				.update(tables.organization)
+				.set({
+					ssoAutoJoinDomain: "example.com",
+					ssoAutoJoinVerifiedDomain: "example.com",
+				})
+				.where(eq(tables.organization.id, TEAM_ORG));
+			const join = () =>
+				autoJoinByEmailDomain({ userId: USER_ID, email: EMAIL });
+			expect(await join()).toBeNull();
+			expect(await membership(TEAM_ORG)).toBeUndefined();
+
+			await setLimit(4);
+			expect(await join()).toBe(TEAM_ORG);
+		});
+
 		it("rejects SCIM provisioning and activation", async () => {
 			await db.insert(tables.scimToken).values({
 				tokenHash: getApiKeyFingerprint(SCIM_TOKEN),
@@ -189,14 +228,18 @@ describe("user organization limit", () => {
 				organizationId: TEAM_ORG,
 				createdBy: TEAM_OWNER,
 			});
-			const scim = (method: string, path: string) =>
+			const scim = (
+				method: string,
+				path: string,
+				body: unknown = { userName: EMAIL, active: true },
+			) =>
 				app.request(`/scim/v2${path}`, {
 					method,
 					headers: {
 						Authorization: `Bearer ${SCIM_TOKEN}`,
 						"Content-Type": "application/scim+json",
 					},
-					body: JSON.stringify({ userName: EMAIL, active: true }),
+					body: JSON.stringify(body),
 				});
 
 			const created = await scim("POST", "/Users");
@@ -205,6 +248,13 @@ describe("user organization limit", () => {
 				"The user has reached their organization limit",
 			);
 			expect((await scim("PUT", `/Users/${USER_ID}`)).status).toBe(409);
+			expect(
+				(
+					await scim("PATCH", `/Users/${USER_ID}`, {
+						Operations: [{ op: "replace", path: "active", value: true }],
+					})
+				).status,
+			).toBe(409);
 			expect(await membership(TEAM_ORG)).toBeUndefined();
 
 			const failures = await db.query.auditLog.findMany({
@@ -213,9 +263,10 @@ describe("user organization limit", () => {
 					action: { eq: "scim.user.provision_failed" },
 				},
 			});
-			expect(failures.map((log) => log.metadata)).toEqual([
-				expect.objectContaining({ reason: "organization_limit" }),
-				expect.objectContaining({ reason: "organization_limit" }),
+			expect(failures.map((log) => log.metadata?.reason)).toEqual([
+				"organization_limit",
+				"organization_limit",
+				"organization_limit",
 			]);
 
 			await setLimit(4);

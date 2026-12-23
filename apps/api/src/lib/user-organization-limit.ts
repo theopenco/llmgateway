@@ -58,6 +58,16 @@ export async function countUserOrganizations(
 	return new Map(rows.map((row) => [row.userId, row.count]));
 }
 
+/** Serializes everything that adds an organization membership for one user. */
+export async function lockUserOrganizations(
+	tx: Pick<DbTransaction, "execute">,
+	userId: string,
+): Promise<void> {
+	await tx.execute(
+		sql`SELECT pg_advisory_xact_lock(hashtext(${`user-organizations:${userId}`}))`,
+	);
+}
+
 /**
  * Throws when the user cannot take one more membership. Holds a per-user lock
  * until commit, so insert the membership in the same transaction. Existing
@@ -68,9 +78,7 @@ export async function assertUserOrganizationCapacity(
 	userId: string,
 	joiningOrganizationId?: string,
 ): Promise<void> {
-	await tx.execute(
-		sql`SELECT pg_advisory_xact_lock(hashtext(${`user-organizations:${userId}`}))`,
-	);
+	await lockUserOrganizations(tx, userId);
 	const user = await tx.query.user.findFirst({
 		where: { id: { eq: userId } },
 		columns: { organizationLimit: true },
