@@ -71,7 +71,7 @@ describe("usage of a canceled stream", () => {
 			description: "Test API Key",
 			createdBy: "user-id",
 		});
-		for (const provider of ["anthropic", "openai", "google-ai-studio"]) {
+		for (const provider of ["anthropic", "openai", "google-ai-studio", "xai"]) {
 			const id = `canceled-${provider}`;
 			await db.insert(tables.providerKey).values({
 				id,
@@ -108,11 +108,17 @@ describe("usage of a canceled stream", () => {
 			}),
 			signal: abort.signal,
 		});
+		expect(res.status).toBe(200);
 		const read = () => res.text().catch(() => "");
 		const text = readLate ? null : read();
 		await allSent;
 		abort.abort();
-		await (text ?? read());
+		const rest = text ?? read();
+		// fetch can miss an abort while a body is in transit; the gateway then reads
+		// on until the provider ends the stream.
+		await Promise.race([rest, wait(500)]);
+		upstream.closeAllConnections();
+		await rest;
 		const logs = await waitForLogs(1);
 		expect(logs).toHaveLength(1);
 		expect(logs[0]).toMatchObject({
@@ -375,6 +381,236 @@ describe("usage of a canceled stream", () => {
 			const outputCost = output * 1e-5;
 			expect(log.cost).toBeCloseTo(0.0025 + outputCost, 10);
 		});
+	});
+
+	describe("a count that does not cover the delivered output", () => {
+		// 4,000 characters, estimated at 1,000 tokens.
+		const longText = "x".repeat(4000);
+		const gemini = (parts: unknown[], usage?: Record<string, unknown>) => ({
+			candidates: [{ content: { role: "model", parts } }],
+			...(usage ? { usageMetadata: { promptTokenCount: 1000, ...usage } } : {}),
+		});
+		const text = { text: longText };
+		const thought = { text: longText, thought: true };
+		const call = { functionCall: { name: "save", args: { a: longText } } };
+
+		test.each<[string, unknown[], number]>([
+			[
+				"later text whose usage has no output count",
+				[
+					gemini([text], { candidatesTokenCount: 700, totalTokenCount: 1700 }),
+					gemini([text], { totalTokenCount: 1000 }),
+				],
+				1700,
+			],
+			[
+				"text after hidden reasoning",
+				[
+					gemini([], { thoughtsTokenCount: 600, totalTokenCount: 1600 }),
+					gemini([text]),
+				],
+				1600,
+			],
+			[
+				"text after more hidden reasoning",
+				[
+					gemini([], { thoughtsTokenCount: 5000, totalTokenCount: 6000 }),
+					gemini([text]),
+				],
+				6000,
+			],
+			[
+				"text next to a count of reasoning",
+				[gemini([text], { thoughtsTokenCount: 600, totalTokenCount: 1600 })],
+				1600,
+			],
+			[
+				"text and a tool call without an output count",
+				[gemini([text, call], { totalTokenCount: 1000 })],
+				2003,
+			],
+			[
+				"visible reasoning and text without an output count",
+				[gemini([thought, text], { totalTokenCount: 1000 })],
+				2000,
+			],
+			[
+				"a final count",
+				[
+					gemini([thought, text], { totalTokenCount: 1000 }),
+					{
+						candidates: [{ finishReason: "STOP" }],
+						usageMetadata: {
+							promptTokenCount: 1000,
+							candidatesTokenCount: 800,
+							thoughtsTokenCount: 650,
+							totalTokenCount: 2450,
+						},
+					},
+				],
+				1450,
+			],
+		])("Gemini: bills %s", async (_name, upstream, output) => {
+			const log = await cancelAfter(upstream, {
+				model: "google-ai-studio/gemini-3.6-flash",
+			});
+			expect(log).toMatchObject({
+				promptTokens: "1000",
+				completionTokens: String(output),
+				totalTokens: String(1000 + output),
+			});
+			expect(log.inputCost).toBeCloseTo(0.0015, 10);
+			expect(log.outputCost).toBeCloseTo(output * 7.5e-6, 10);
+		});
+
+		const chunk = (
+			delta: Record<string, unknown>,
+			usage?: { output: number; reasoning: number },
+		) => ({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 1,
+			model: "grok",
+			choices: [{ index: 0, delta, finish_reason: null }],
+			...(usage
+				? {
+						usage: {
+							prompt_tokens: 1000,
+							completion_tokens: usage.output,
+							total_tokens: 1000 + usage.output + usage.reasoning,
+							completion_tokens_details: { reasoning_tokens: usage.reasoning },
+						},
+					}
+				: {}),
+		});
+		const role = { role: "assistant", content: "" };
+
+		test.each<[string, unknown[], number]>([
+			[
+				"text after hidden reasoning",
+				[
+					chunk(role, { output: 0, reasoning: 600 }),
+					chunk({ content: longText }),
+				],
+				1600,
+			],
+			[
+				"text after more hidden reasoning",
+				[
+					chunk(role, { output: 0, reasoning: 5000 }),
+					chunk({ content: longText }),
+				],
+				6000,
+			],
+			[
+				"hidden reasoning before a zero",
+				[
+					chunk(role, { output: 0, reasoning: 500 }),
+					chunk(role, { output: 0, reasoning: 0 }),
+				],
+				500,
+			],
+			[
+				"text next to a count of reasoning",
+				[chunk({ content: longText }, { output: 0, reasoning: 600 })],
+				1600,
+			],
+			[
+				"a final count",
+				[
+					chunk(role, { output: 0, reasoning: 600 }),
+					chunk({ content: longText }),
+					chunk({}, { output: 900, reasoning: 600 }),
+				],
+				1500,
+			],
+		])("xAI: bills %s", async (_name, upstream, output) => {
+			const log = await cancelAfter(upstream, { model: "xai/grok-4-6" });
+			expect(log).toMatchObject({
+				promptTokens: "1000",
+				completionTokens: String(output),
+				totalTokens: String(1000 + output),
+			});
+			expect(log.inputCost).toBeCloseTo(0.002, 10);
+			expect(log.outputCost).toBeCloseTo(output * 6e-6, 10);
+		});
+
+		const image = {
+			inlineData: {
+				mimeType: "image/png",
+				data: Buffer.alloc(1_000_000).toString("base64"),
+			},
+		};
+		// A count of 700 text tokens and what the images hold.
+		const imageUsage = (imageTokens: number) => {
+			const output = 700 + imageTokens;
+			return {
+				candidatesTokenCount: output,
+				totalTokenCount: 1000 + output,
+				...(imageTokens
+					? {
+							candidatesTokensDetails: [
+								{ modality: "IMAGE", tokenCount: imageTokens },
+							],
+						}
+					: {}),
+			};
+		};
+
+		test.each<
+			[string, unknown[], Record<string, unknown>, number, number, number]
+		>([
+			[
+				"an image after a count",
+				[gemini([text], imageUsage(0)), gemini([image])],
+				{},
+				700,
+				1,
+				1120,
+			],
+			[
+				"an image without a count",
+				[gemini([text]), gemini([image])],
+				{},
+				1000,
+				1,
+				1120,
+			],
+			[
+				"a 4K image after a count",
+				[gemini([text], imageUsage(0)), gemini([image])],
+				{ image_config: { image_size: "4K" } },
+				700,
+				1,
+				2000,
+			],
+			[
+				"a second image after a count of the first",
+				[gemini([text, image], imageUsage(1120)), gemini([image])],
+				{},
+				700,
+				2,
+				1120,
+			],
+		])(
+			"bills %s at the image price",
+			async (_name, upstream, body, textTokens, images, perImage) => {
+				const log = await cancelAfter(upstream, {
+					model: "google-ai-studio/gemini-3-pro-image",
+					...body,
+				});
+				const imageTokens = images * perImage;
+				expect(log).toMatchObject({
+					completionTokens: String(textTokens + imageTokens),
+					imageOutputTokens: String(imageTokens),
+				});
+				// $12 per million text tokens, $120 per million image tokens.
+				const textCost = textTokens * 12e-6;
+				const imageCost = imageTokens * 120e-6;
+				expect(log.imageOutputCost).toBeCloseTo(imageCost, 10);
+				expect(log.outputCost).toBeCloseTo(textCost + imageCost, 10);
+			},
+		);
 	});
 
 	test.each([
