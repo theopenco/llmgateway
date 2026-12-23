@@ -23,7 +23,7 @@ export default function PrivacyPage() {
 			<p>
 				<strong>Effective Date:</strong> April 26, 2026
 				<br />
-				<strong>Last Updated:</strong> December 23, 2026
+				<strong>Last Updated:</strong> December 24, 2026
 			</p>
 			<LegalSummary variant="privacy" />
 			<p>
