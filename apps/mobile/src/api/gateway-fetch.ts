@@ -19,3 +19,27 @@ export function gatewayFetch(projectId: string, send?: Send): Send {
 		return await steady(request);
 	};
 }
+
+/**
+ * For calls to our API that pass the key on, where a refused key comes back as
+ * a general error. If another device renewed it meanwhile and nothing has
+ * arrived yet, the call goes out once more.
+ */
+export async function withGatewayKey<T>(
+	projectId: string,
+	send: (token: string) => Promise<T>,
+	mayRepeat: () => boolean = () => true,
+): Promise<T> {
+	const token = await ensureGatewayKey(projectId);
+	try {
+		return await send(token);
+	} catch (error) {
+		const current = mayRepeat()
+			? await ensureGatewayKey(projectId).catch(() => token)
+			: token;
+		if (current === token) {
+			throw error;
+		}
+		return await send(current);
+	}
+}

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Text } from "react-native";
 
 import { client } from "@/api/client";
-import { ensureGatewayKey } from "@/api/gateway-key";
+import { withGatewayKey } from "@/api/gateway-fetch";
 import { Thinking } from "@/components/Thinking";
 import { Button, ErrorNotice, Field, Sheet, styles } from "@/components/ui";
 
@@ -30,12 +30,16 @@ export function GenerateSkill({
 			requestRef.current = controller;
 			const timeout = setTimeout(() => controller.abort(), 125_000);
 			try {
-				const token = await ensureGatewayKey(projectId);
-				const { data } = await client.POST("/skills/generate", {
-					body: { prompt: prompt.trim() },
-					headers: { "x-llmgateway-key": token },
-					signal: controller.signal,
-				});
+				const { data } = await withGatewayKey(
+					projectId,
+					(token) =>
+						client.POST("/skills/generate", {
+							body: { prompt: prompt.trim() },
+							headers: { "x-llmgateway-key": token },
+							signal: controller.signal,
+						}),
+					() => !controller.signal.aborted,
+				);
 				if (!data) {
 					throw new Error(
 						"The skill draft was not returned. Please try again.",

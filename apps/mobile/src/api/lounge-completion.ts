@@ -1,7 +1,8 @@
 import { z } from "zod";
 
 import { client } from "@/api/client";
-import { ensureGatewayKey } from "@/api/gateway-key";
+import { readableMessage } from "@/api/errors";
+import { withGatewayKey } from "@/api/gateway-fetch";
 import { generateReply } from "@/api/reply";
 import { mergeSources, readSources } from "@/api/sources";
 import { steadyFetch } from "@/api/steady-fetch";
@@ -168,7 +169,7 @@ export class LoungeReplyStream {
 				break;
 			}
 			case "error":
-				throw new Error(stringField(event, "errorText"));
+				throw new Error(readableMessage(stringField(event, "errorText")));
 			case "abort":
 				throw new Error("Response stopped.");
 		}
@@ -282,30 +283,34 @@ export async function generateLoungeReply({
 				onReply,
 			});
 		}
-		const token = await ensureGatewayKey(projectId);
-		await client.POST("/lounge/chat", {
-			body: {
-				model,
-				messages,
-				connectors,
-
-				temperature: settings.temperature,
-				maxTokens: settings.maxTokens,
-				webSearch: settings.webSearch,
-				...(settings.reasoningEffort !== "auto" && {
-					reasoningEffort: settings.reasoningEffort,
+		const before = stream.reply;
+		await withGatewayKey(
+			projectId,
+			(token) =>
+				client.POST("/lounge/chat", {
+					body: {
+						model,
+						messages,
+						connectors,
+						temperature: settings.temperature,
+						maxTokens: settings.maxTokens,
+						webSearch: settings.webSearch,
+						...(settings.reasoningEffort !== "auto" && {
+							reasoningEffort: settings.reasoningEffort,
+						}),
+					},
+					headers: {
+						"x-llmgateway-key": token,
+						...(plainTurn && { "x-lounge-connector-fallback": "true" }),
+					},
+					signal,
+					parseAs: "text",
+					fetch: steadyFetch(
+						xhrStreamFetch((payload) => onReply(stream.consume(payload))),
+					),
 				}),
-			},
-			headers: {
-				"x-llmgateway-key": token,
-				...(plainTurn && { "x-lounge-connector-fallback": "true" }),
-			},
-			signal,
-			parseAs: "text",
-			fetch: steadyFetch(
-				xhrStreamFetch((payload) => onReply(stream.consume(payload))),
-			),
-		});
+			() => !signal.aborted && stream.reply === before,
+		);
 		if (
 			!stream.reply.content &&
 			!stream.reply.reasoning &&

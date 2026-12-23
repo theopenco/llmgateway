@@ -61,6 +61,7 @@ test("surfaces unavailable knowledge instead of silently omitting it", async () 
 	jest
 		.mocked(client.GET)
 		.mockResolvedValue({ data: { skills: [] }, response: new Response() });
+	jest.mocked(ensureGatewayKey).mockResolvedValue("fixture-key");
 	jest
 		.mocked(client.POST)
 		.mockRejectedValue(new Error("Knowledge unavailable"));
