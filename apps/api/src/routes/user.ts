@@ -496,13 +496,17 @@ user.openapi(updateUser, async (c) => {
 		);
 	}
 
+	const clearsUsername = "username" in changes && !changes.username;
 	const [updatedUser] = await db
 		.update(tables.user)
 		.set({
 			...changes,
-			// Written even if unchanged: a public profile needs it.
-			...(changes.profilePublic &&
-				updateData.username && { username: updateData.username }),
+			// Written as a pair, so that a save in between can't leave a public
+			// profile without a username.
+			...((changes.profilePublic || clearsUsername) && {
+				username: finalUsername,
+				profilePublic: finalProfilePublic,
+			}),
 			updatedAt: new Date(),
 		})
 		.where(eq(tables.user.id, authUser.id))
