@@ -77,7 +77,7 @@ function speechContentFilterTests() {
 					results: [{ flagged: true, category_scores: moderationScores }],
 				});
 			}
-			if (url.startsWith(INTERNAL_CLASSIFIER_URL)) {
+			if (new URL(url).origin === INTERNAL_CLASSIFIER_URL) {
 				return Response.json({
 					tags: ["child_exploitation"],
 					reasons: ["minor_sexual_content"],
