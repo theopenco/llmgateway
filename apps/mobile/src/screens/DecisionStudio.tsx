@@ -202,6 +202,8 @@ export function DecisionStudio({
 		});
 	};
 	const safety = useSafety();
+	/** History names a decision itself: what it was called here, and there. */
+	const savedAsRef = useRef(new Map<string, string>());
 	const generation = useGeneration<DecisionRun>(
 		historyPath,
 		async (value, id) => {
@@ -217,8 +219,11 @@ export function DecisionStudio({
 			await queryClient.invalidateQueries({
 				queryKey: ["get", "/lounge/points/me"],
 			});
-			if (data && isHidden(`decision:${id}`)) {
-				hideItem(`decision:${data.item.id}`);
+			if (data) {
+				savedAsRef.current.set(id, data.item.id);
+				if (isHidden(`decision:${id}`)) {
+					hideItem(`decision:${data.item.id}`);
+				}
 			}
 			return data?.item.id;
 		},
@@ -488,7 +493,13 @@ export function DecisionStudio({
 									run={shown}
 									reference={`decision:${selectedId ?? generation.id}`}
 									onHidden={() => {
-										generation.hide(selectedId ?? generation.id);
+										const id = selectedId ?? generation.id ?? "";
+										const savedAs = savedAsRef.current.get(id);
+										if (savedAs) {
+											hideItem(`decision:${savedAs}`);
+										}
+										generation.hide(id);
+										generation.hide(savedAs);
 										setSelectedId(undefined);
 									}}
 								/>

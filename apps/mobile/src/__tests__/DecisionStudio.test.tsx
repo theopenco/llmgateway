@@ -11,6 +11,8 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { client } from "@/api/client";
 import { runDecision } from "@/api/decisions";
+import { ReportSheet } from "@/components/ReportSheet";
+import { hideItem, isHidden } from "@/lib/safety";
 import { DecisionStudio } from "@/screens/DecisionStudio";
 
 jest.mock("@react-native-clipboard/clipboard", () => ({
@@ -67,6 +69,9 @@ jest.mock("@/api/decisions", () => ({
 	runDecision: jest.fn(),
 }));
 jest.mock("@/api/gateway", () => ({ gatewayClient: jest.fn() }));
+jest.mock("@/components/ReportSheet", () => ({
+	ReportSheet: jest.fn(() => null),
+}));
 jest.mock("@/lib/chat-files", () => ({ pickAttachments: jest.fn() }));
 jest.mock("@/lib/export-file", () => ({ exportFile: jest.fn() }));
 jest.useFakeTimers();
@@ -153,6 +158,39 @@ test("runs a preset, shows probabilities and saves the run", async () => {
 			}),
 		}),
 	);
+});
+
+test("a decision hidden while it was being saved stays out of history", async () => {
+	jest.mocked(runDecision).mockResolvedValue({
+		modelId: "jev",
+		modelName: "jev",
+		answers: [{ type: "predicate", name: "q1", probability: 0.4 }],
+	});
+	let file = (_value: unknown) => {};
+	(client.POST as jest.Mock).mockImplementationOnce(
+		() =>
+			new Promise((resolve) => {
+				file = resolve;
+			}),
+	);
+	await renderStudio();
+	const user = userEvent.setup();
+	await user.type(screen.getByLabelText("Text to decide on"), "Hello");
+	await writeQuestion(user, "Hi?");
+	await user.press(screen.getByRole("button", { name: "Run decision" }));
+	expect(await screen.findByLabelText("Yes: 40%")).toBeOnTheScreen();
+	await user.press(screen.getByRole("button", { name: "Options for Jev" }));
+	await user.press(screen.getByRole("menuitem", { name: "Report" }));
+	const { subject, onHidden } = jest
+		.mocked(ReportSheet)
+		.mock.calls.filter(([props]) => props.subject)
+		.at(-1)![0];
+	expect(subject).toMatchObject({ kind: "decision", name: "jev" });
+	await act(async () => file({ data: { item: { id: "row" } } }));
+	hideItem(subject!.reference);
+	await act(async () => onHidden?.());
+	expect(isHidden("decision:row")).toBe(true);
+	expect(screen.queryByLabelText("Yes: 40%")).toBeNull();
 });
 
 async function writeQuestion(

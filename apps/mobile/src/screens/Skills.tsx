@@ -240,6 +240,7 @@ export function Skills({
 							iconSize={18}
 							color="muted"
 							accessibilityLabel="Report this draft"
+							disabled={create.isPending}
 							onPress={() => setReporting(true)}
 						/>
 					)
