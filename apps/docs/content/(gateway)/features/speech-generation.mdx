@@ -28,15 +28,16 @@ Browse all speech generation models, with up-to-date pricing, on the
 
 ## Parameters
 
-| Parameter         | Type   | Default  | Description                                                                                                                                                                                                                                                                                |
-| ----------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `model`           | string | required | The speech model to use                                                                                                                                                                                                                                                                    |
-| `input`           | string | required | The text to synthesize into speech                                                                                                                                                                                                                                                         |
-| `voice`           | string | model    | A prebuilt voice. Defaults to `Kore` (Gemini), `alloy` (OpenAI), `Sarah` (ElevenLabs), or the model's first voice on Qwen (`longanlingxin` on 3.0 Plus, `longanhuan_v3.6` on 3.0 Flash, `longanlingxin_v3.1` on 3.1 Plus and Flash), `en_paul_neutral` (Voxtral). Qwen 3.1 Next takes none |
-| `response_format` | string | model    | Audio format. OpenAI: `mp3` (default), `opus`, `aac`, `flac`, `wav`, `pcm`. ElevenLabs: `mp3` (default), `wav`, `pcm`, `opus`. Voxtral: `mp3` (default), `wav`, `pcm`, `flac`, `opus`. Gemini: `wav` (default), `pcm`. Qwen and Orpheus: `wav`                                             |
-| `stream_format`   | string | `audio`  | Binary `audio`, or `sse` events ending with usage and cost; see Streaming below                                                                                                                                                                                                            |
-| `instructions`    | string | —        | Optional delivery style, such as `"Say cheerfully"`. Gemini 3.8 sends this as style metadata. Support varies by model.                                                                                                                                                                     |
-| `speed`           | number | —        | The gateway accepts 0.25–4 and forwards it to OpenAI, Azure and ElevenLabs. Provider limits may be narrower. Gemini, Voxtral, Qwen and Orpheus ignore it.                                                                                                                                  |
+| Parameter         | Type   | Default  | Description                                                                                                                                                                                                                                                                                                               |
+| ----------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`           | string | required | The speech model to use                                                                                                                                                                                                                                                                                                   |
+| `input`           | string | required | The text to synthesize into speech                                                                                                                                                                                                                                                                                        |
+| `voice`           | string | model    | A prebuilt voice. Defaults to `Kore` (Gemini), `alloy` (OpenAI), `Sarah` (ElevenLabs), or the model's first voice on Qwen (`longanlingxin` on 3.0 Plus, `longanhuan_v3.6` on 3.0 Flash, `longanlingxin_v3.1` on 3.1 Plus and Flash), `en_paul_neutral` (Voxtral). Chatterbox has only `default`. Qwen 3.1 Next takes none |
+| `response_format` | string | model    | Audio format. OpenAI: `mp3` (default), `opus`, `aac`, `flac`, `wav`, `pcm`. ElevenLabs: `mp3` (default), `wav`, `pcm`, `opus`. Voxtral and models on DeepInfra: `mp3` (default), `wav`, `pcm`, `flac`, `opus`. Gemini: `wav` (default), `pcm`. Qwen-Audio and Orpheus: `wav`                                              |
+| `stream_format`   | string | `audio`  | Binary `audio`, or `sse` events ending with usage and cost; see Streaming below                                                                                                                                                                                                                                           |
+| `language`        | string | model    | ISO 639-1 code of the `input` language. Used by Chatterbox Multilingual (default `en`); other models ignore it.                                                                                                                                                                                                           |
+| `instructions`    | string | —        | Optional delivery style, such as `"Say cheerfully"`. Gemini 3.8 sends this as style metadata. Support varies by model.                                                                                                                                                                                                    |
+| `speed`           | number | —        | The gateway accepts 0.25–4 and forwards it to OpenAI, Azure and ElevenLabs. Provider limits may be narrower. Gemini, Voxtral, Qwen-Audio, Orpheus and models on DeepInfra ignore it.                                                                                                                                      |
 
 <Callout type="info">
 	Gemini speech defaults to WAV. Request `response_format: "pcm"` for raw audio
@@ -193,6 +194,16 @@ and `aisha`. Groq limits Orpheus `input` to 200 characters per request.
 Qwen3 TTS 1.7B on Together offers nine voices: `vivian` (default), `serena`,
 `ryan`, `aiden`, `dylan`, `eric`, `ono_anna`, `sohee`, and `uncle_fu`. It
 returns `mp3` (default), `wav`, or `pcm`, forwards `speed` (up to 4), and is
+billed per input character. On DeepInfra (`deepinfra/qwen3-tts-1.7b`) the same
+voices are capitalized (`Vivian`, `Ono_Anna`, `Uncle_Fu`), `flac` and `opus` are
+also available, `speed` is ignored, and `input` is limited to 4,000 characters.
+
+Chatterbox Turbo (English) and Chatterbox Multilingual have one built-in voice,
+`default`, and accept up to 5,000 characters per request. Turbo renders inline
+tags in `input` such as `[laugh]`, `[chuckle]`, or `[cough]`. For Multilingual,
+set `language` to one of `en` (default), `ar`, `da`, `de`, `el`, `es`, `fi`,
+`fr`, `he`, `hi`, `it`, `ja`, `ko`, `ms`, `nl`, `no`, `pl`, `pt`, `ru`, `sv`,
+`sw`, `tr`, or `zh`; without it, other languages are read as English. Both are
 billed per input character.
 
 Voxtral Mini TTS 3.1 on Mistral accepts Mistral's preset voice slugs, such as
