@@ -19,14 +19,19 @@ import {
 
 import type { ContentFilterSettings } from "@llmgateway/shared";
 
-/** Videos hashed at once per process; downloads also take a shared slot. */
+/** Videos hashed at once per process. */
 const LANES = 2;
 /** Videos waiting to be hashed; more are recorded without (`skipped_busy`). */
 export const MAX_QUEUED_VIDEOS = 32;
 /** Characters of inline video the queue may hold. */
 export const MAX_QUEUED_CHARS = 128 * 1024 * 1024;
-/** Longest one video may take, waiting for a download slot included. */
+/** Longest one video may take. */
 const HASH_TIMEOUT_MS = 60_000;
+/**
+ * A video that waited this long is recorded without hashes: a queue full of
+ * slow links clears in about two minutes, also at shutdown.
+ */
+export const MAX_QUEUE_WAIT_MS = 60_000;
 
 type Skipped = "too_large" | "skipped_busy" | "fetch_failed" | "decode_failed";
 type Base = Omit<MediaHashRow, "imageIndex">;
@@ -62,6 +67,7 @@ interface Job {
 	video: RequestVideo;
 	base: Base;
 	chars: number;
+	queuedAt: number;
 }
 
 const queue: Job[] = [];
@@ -102,7 +108,7 @@ export function recordVideoHashes(options: VideoHashRecordOptions): void {
 			enqueueRow(unhashed(base, video, "skipped_busy"));
 			continue;
 		}
-		queue.push({ video, base, chars });
+		queue.push({ video, base, chars, queuedAt: performance.now() });
 		queuedChars += chars;
 		if (activeLanes < LANES) {
 			activeLanes++;
@@ -116,7 +122,11 @@ async function drain(): Promise<void> {
 		// Off the request's stack before any hashing.
 		await new Promise((resolve) => setImmediate(resolve));
 		for (let job = queue.shift(); job; job = queue.shift()) {
-			enqueueRow(await hashJob(job));
+			enqueueRow(
+				performance.now() - job.queuedAt > MAX_QUEUE_WAIT_MS
+					? unhashed(job.base, job.video, "skipped_busy")
+					: await hashJob(job),
+			);
 			queuedChars -= job.chars;
 		}
 	} finally {

@@ -9,6 +9,7 @@ import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
 
 import {
 	isVideoHashStoreActive,
+	MAX_QUEUE_WAIT_MS,
 	MAX_QUEUED_VIDEOS,
 	recordVideoHashes,
 	settleVideoHashStore,
@@ -161,6 +162,44 @@ describe("video hash store", () => {
 		expect(stored).toHaveLength(MAX_QUEUED_VIDEOS + 1);
 		expect(stored.at(-1)!.skipped).toBe("skipped_busy");
 		expect(stored.slice(0, -1).every((row) => row.skipped === null)).toBe(true);
+	});
+
+	test("a video that waited too long is skipped, not downloaded", async () => {
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const started = vi.fn(async () => {
+			await gate;
+			return new Response(FILE);
+		});
+		const late = vi.fn(async () => await Promise.resolve(new Response(FILE)));
+		// Two slow links hold both lanes while the third video waits.
+		recordVideoHashes(
+			options({
+				videos: [
+					{ index: 0, open: started },
+					{ index: 1, open: started },
+					{ index: 2, open: late },
+				],
+			}),
+		);
+		await vi.waitFor(() => expect(started).toHaveBeenCalledTimes(2));
+		const now = performance.now.bind(performance);
+		const clock = vi
+			.spyOn(performance, "now")
+			.mockImplementation(() => now() + MAX_QUEUE_WAIT_MS + 1);
+		try {
+			release();
+			expect((await rows()).map((row) => row.skipped)).toEqual([
+				null,
+				null,
+				"skipped_busy",
+			]);
+		} finally {
+			clock.mockRestore();
+		}
+		expect(late).not.toHaveBeenCalled();
 	});
 
 	test("never records the EU gateway, zero data retention or Enterprise", () => {

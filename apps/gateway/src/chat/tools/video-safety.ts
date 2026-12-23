@@ -6,9 +6,11 @@ import {
 	base64Bytes,
 	consumeVideoBody,
 	hashVideo,
+	isInlineVideo,
 	openVideo,
 	parseVideoDataUrl,
 	VideoTooLargeError,
+	withDownloadSlot,
 	type RequestVideo,
 } from "@/lib/video-hash.js";
 
@@ -42,7 +44,10 @@ import {
 import type { GatewayContentFilterContext } from "./openai-content-filter.js";
 import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
 import type { BaseMessage } from "@llmgateway/models";
-import type { ContentFilterSettings } from "@llmgateway/shared";
+import type {
+	ContentFilterSettings,
+	VideoSafetySettings,
+} from "@llmgateway/shared";
 
 /**
  * Video safety: with `videoSafety.enabled` on, the hashes of request and
@@ -134,12 +139,26 @@ export async function loadVideoBytes(
 	return { bytes: Buffer.concat(chunks), mimeType };
 }
 
-/** The videos' hashes only; each file is hashed as it streams in. */
+/**
+ * The videos' hashes only; each file is hashed as it streams in. In the
+ * background the hashing is paced and downloads take a shared slot; a blocking
+ * scan, which a request waits for, does neither.
+ */
 function videoHashScan(
 	videos: RequestVideo[],
 	overflow: boolean,
-	timeoutMs: number,
+	{ timeoutMs, enforce }: VideoSafetySettings,
 ): MediaScan {
+	const hash = async (video: RequestVideo, signal: AbortSignal) => {
+		if (enforce) {
+			return await hashVideo(video, signal);
+		}
+		const work = async () =>
+			await hashVideo(video, signal, { background: true });
+		return isInlineVideo(video)
+			? await work()
+			: await withDownloadSlot(signal, work);
+	};
 	return {
 		path: "/v1/videos/match",
 		field: "videos",
@@ -152,7 +171,7 @@ function videoHashScan(
 			const hashes = new Map<number, string>();
 			for (const video of videos) {
 				signal.throwIfAborted();
-				const { sha256, md5, bytes, mimeType } = await hashVideo(video, signal);
+				const { sha256, md5, bytes, mimeType } = await hash(video, signal);
 				items.push({ index: video.index, mimeType, bytes, sha256, md5 });
 				hashes.set(video.index, sha256);
 			}
@@ -164,7 +183,7 @@ function videoHashScan(
 function videoMediaScan(
 	videos: RequestVideo[],
 	overflow: boolean,
-	timeoutMs: number,
+	{ timeoutMs }: VideoSafetySettings,
 ): MediaScan {
 	return {
 		path: "/v1/videos/scan",
@@ -236,7 +255,7 @@ export function startVideoSafetyScan(
 			media: (videoSafety.sendVideos ? videoMediaScan : videoHashScan)(
 				selected,
 				videos.length > selected.length,
-				videoSafety.timeoutMs,
+				videoSafety,
 			),
 			direction: options.direction ?? "input",
 			settings: videoSafety,
@@ -329,7 +348,8 @@ async function loadFlaggedVideos(
 /**
  * Log a finding and handle it like an image finding: a hash match, or a
  * classifier score at the image threshold, opens a child-safety review case,
- * and the request is preserved with the videos where images would be.
+ * and the request is preserved with the videos where images would be. Unlike
+ * an image match, it never counts toward automatic suspension.
  */
 function recordVideoSafetyFinding(
 	result: ScanResult,

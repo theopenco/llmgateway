@@ -15,6 +15,7 @@ import {
 	hashVideo,
 	MAX_CONCURRENT_VIDEO_DOWNLOADS,
 	VideoTooLargeError,
+	withDownloadSlot,
 } from "./video-hash.js";
 
 import type { AddressInfo } from "node:net";
@@ -154,14 +155,46 @@ describe("hashVideo", () => {
 		expect(open).toBe(0);
 	});
 
-	test("bounds concurrent downloads", async () => {
+	test("hashes a body that arrives in one piece a slice at a time", async () => {
+		const megabytes = 16;
+		const body = Buffer.alloc(megabytes * 1024 * 1024, 7);
+		for (const background of [false, true]) {
+			let turns = 0;
+			let running = true;
+			const count = () => {
+				turns++;
+				if (running) {
+					setImmediate(count);
+				}
+			};
+			setImmediate(count);
+			const { md5 } = await hashVideo(
+				{
+					index: 0,
+					open: async () => await Promise.resolve(new Response(body)),
+				},
+				soon(),
+				{ background },
+			);
+			running = false;
+			expect(md5).toBe(createHash("md5").update(body).digest("hex"));
+			// The event loop turned between slices.
+			expect(turns).toBeGreaterThanOrEqual(megabytes - 1);
+		}
+	});
+
+	test("bounds concurrent downloads in the shared slots", async () => {
 		vi.stubEnv("ALLOW_INSECURE_PROVIDER_URLS", "true");
 		maxOpen = 0;
 		const all = await Promise.all(
 			Array.from(
 				{ length: MAX_CONCURRENT_VIDEO_DOWNLOADS * 3 },
 				async () =>
-					await hashVideo({ index: 0, url: `${origin}/video.mp4` }, soon()),
+					await withDownloadSlot(
+						soon(),
+						async () =>
+							await hashVideo({ index: 0, url: `${origin}/video.mp4` }, soon()),
+					),
 			),
 		);
 		expect(all.every(({ md5 }) => md5 === EXPECTED.md5)).toBe(true);

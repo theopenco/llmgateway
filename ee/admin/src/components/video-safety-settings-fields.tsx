@@ -76,7 +76,7 @@ export function VideoSafetySettingsFields({
 				disabled={disabled}
 				onChange={(enabled) => set({ enabled })}
 				label="Screen videos"
-				description="On, the hashes of request and generated videos (up to 256 MiB) go to the moderation service, which matches exact copies of a listed file. A finding is handled like an image finding. Off, videos are not screened."
+				description="On, the hashes of request and generated videos (up to 256 MiB) go to the moderation service, which matches exact copies of a listed file. A finding opens a review case, but never suspends an organization by itself. Off, videos are not screened."
 			/>
 
 			<SwitchRow

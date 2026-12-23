@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { waitForPendingWork } from "@/lib/pending-work.js";
+import { MAX_CONCURRENT_VIDEO_DOWNLOADS } from "@/lib/video-hash.js";
 
 import { db, eq, tables } from "@llmgateway/db";
 import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
@@ -180,6 +181,79 @@ describe("video safety", () => {
 			},
 		]);
 	});
+
+	test("slow links in the background never hold up a blocking scan", async () => {
+		mockService(() => verdict("allow", { verdict: "clear" }));
+		const stalled = Array.from(
+			{ length: MAX_CONCURRENT_VIDEO_DOWNLOADS + 1 },
+			() =>
+				start(
+					settings({ sendVideos: false, enforce: false, timeoutMs: 1500 }),
+					[{ index: 0, open: async () => await new Promise(() => {}) }],
+				)!.outcome,
+		);
+		const startedAt = performance.now();
+		const outcome = await start(settings({ sendVideos: false }), [
+			{
+				index: 0,
+				open: async () => await Promise.resolve(new Response(VIDEO_BYTES)),
+			},
+		])!.outcome;
+		expect(outcome.action).toBe("passed");
+		expect(performance.now() - startedAt).toBeLessThan(1000);
+		for (const { action } of await Promise.all(stalled)) {
+			expect(action).toBe("failed_open");
+		}
+	});
+
+	test("slow blocking scans never hold up each other", async () => {
+		mockService(() => verdict("allow", { verdict: "clear" }));
+		const enforced = settings({ sendVideos: false, timeoutMs: 1500 });
+		const stalled = Array.from(
+			{ length: MAX_CONCURRENT_VIDEO_DOWNLOADS },
+			() =>
+				start(enforced, [
+					{ index: 0, open: async () => await new Promise(() => {}) },
+				])!.outcome,
+		);
+		const outcome = await start(enforced, [
+			{
+				index: 0,
+				open: async () => await Promise.resolve(new Response(VIDEO_BYTES)),
+			},
+		])!.outcome;
+		expect(outcome.action).toBe("passed");
+		await Promise.all(stalled);
+	});
+
+	test.each([
+		[true, 0],
+		[false, 1],
+	])(
+		"hashing pauses only when no request waits (blocking %s)",
+		async (enforce, minimum) => {
+			mockService(() => verdict("allow", { verdict: "clear" }));
+			// Every hashed slice seems to take 5 ms.
+			let clock = 0;
+			const now = vi
+				.spyOn(performance, "now")
+				.mockImplementation(() => (clock += 5));
+			const timers = vi.spyOn(globalThis, "setTimeout");
+			try {
+				await start(settings({ sendVideos: false, enforce }), [
+					{
+						index: 0,
+						open: async () => await Promise.resolve(new Response(VIDEO_BYTES)),
+					},
+				])!.outcome;
+			} finally {
+				now.mockRestore();
+			}
+			const pauses = timers.mock.calls.filter(([, ms]) => ms === 20);
+			timers.mockRestore();
+			expect(pauses).toHaveLength(minimum);
+		},
+	);
 
 	test("a match keeps the request and the video, encrypted, like an image", async () => {
 		const big = Buffer.alloc(MAX_FLAGGED_PAYLOAD_VIDEO_BYTES + 1);

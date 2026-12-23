@@ -763,13 +763,12 @@ export async function openImageSafetyCase(
 	const { context, origin } = options;
 	// Suspension before review follows the existing pattern rules (young,
 	// low-spend organization, repeated hits), and only for a confirmed CSAM
-	// match or an image classifier hit. Unconfirmed matches and a video
-	// classifier's suspicion only open a case.
+	// match or a classifier hit. Unconfirmed matches and video findings only
+	// open a case.
 	const trigger = findingTrigger(result, kind);
 	const autoSuspend =
-		(trigger === "image_csam_match" ||
-			trigger === "video_csam_match" ||
-			trigger === "image_csam_classifier") &&
+		kind === "image" &&
+		trigger !== "image_unconfirmed_match" &&
 		(await isAutoSuspendEligible(context.organizationId, review))
 			? review
 			: false;

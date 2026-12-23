@@ -7,10 +7,12 @@ import { fetchProviderIssuedUrl } from "./fetch-provider.js";
 
 /** A video over this size is not hashed. */
 export const MAX_HASHED_VIDEO_BYTES = 256 * 1024 * 1024;
-/** Videos downloaded for hashing at once, per process; more wait. */
+/** Downloads {@link withDownloadSlot} runs at once, per process; more wait. */
 export const MAX_CONCURRENT_VIDEO_DOWNLOADS = 4;
 /** Base64 characters decoded and hashed between yields (a multiple of 4). */
 const HASH_CHUNK_CHARS = 1024 * 1024;
+/** Bytes hashed in one go: a body can arrive as a single chunk. */
+const HASH_SLICE_BYTES = 1024 * 1024;
 /** Hashing time after which a background hash pauses, and for how long. */
 const BACKGROUND_WORK_MS = 2;
 const BACKGROUND_PAUSE_RATIO = 4;
@@ -51,6 +53,10 @@ export function parseVideoDataUrl(
 	return match
 		? { mimeType: match[1]!.toLowerCase(), start: match[0].length }
 		: null;
+}
+
+export function isInlineVideo(video: RequestVideo): boolean {
+	return "url" in video && parseVideoDataUrl(video.url) !== null;
 }
 
 /** Decoded size of the base64 from `start` on. */
@@ -174,9 +180,9 @@ export async function consumeVideoBody(
 }
 
 /**
- * Hashing shares the event loop with every live request. In the background it
- * pauses `BACKGROUND_PAUSE_RATIO` times as long as it just worked, so one video
- * takes at most a fifth of the loop.
+ * Hashing shares the event loop with every live request, so it goes a slice at
+ * a time. In the background it pauses `BACKGROUND_PAUSE_RATIO` times as long as
+ * it just worked: one video takes at most a fifth of the loop.
  */
 function createVideoHasher(background: boolean) {
 	const sha256 = createHash("sha256");
@@ -185,15 +191,21 @@ function createVideoHasher(background: boolean) {
 	let workedMs = 0;
 	return {
 		async update(chunk: Uint8Array): Promise<void> {
-			const startedAt = performance.now();
-			sha256.update(chunk);
-			sha1.update(chunk);
-			md5.update(chunk);
-			workedMs += performance.now() - startedAt;
-			if (background && workedMs >= BACKGROUND_WORK_MS) {
-				const pauseMs = workedMs * BACKGROUND_PAUSE_RATIO;
-				workedMs = 0;
-				await new Promise((resolve) => setTimeout(resolve, pauseMs));
+			for (let start = 0; start < chunk.length; start += HASH_SLICE_BYTES) {
+				if (start > 0) {
+					await new Promise((resolve) => setImmediate(resolve));
+				}
+				const slice = chunk.subarray(start, start + HASH_SLICE_BYTES);
+				const startedAt = performance.now();
+				sha256.update(slice);
+				sha1.update(slice);
+				md5.update(slice);
+				workedMs += performance.now() - startedAt;
+				if (background && workedMs >= BACKGROUND_WORK_MS) {
+					const pauseMs = workedMs * BACKGROUND_PAUSE_RATIO;
+					workedMs = 0;
+					await new Promise((resolve) => setTimeout(resolve, pauseMs));
+				}
 			}
 		},
 		digest: () => ({
@@ -207,7 +219,12 @@ function createVideoHasher(background: boolean) {
 let activeDownloads = 0;
 const waitingDownloads: (() => void)[] = [];
 
-async function withDownloadSlot<T>(
+/**
+ * Runs `work` in one of the few slots for downloads no request waits for. A
+ * slow link holds its slot until the deadline, so a request that does wait
+ * must never take one: other customers' links could hold them all.
+ */
+export async function withDownloadSlot<T>(
 	signal: AbortSignal,
 	work: () => Promise<T>,
 ): Promise<T> {
@@ -296,15 +313,16 @@ export async function hashVideo(
 	if (inline && "url" in video) {
 		return await hashInlineVideo(video.url, inline, maxBytes, signal);
 	}
-	return await withDownloadSlot(signal, async () => {
-		const { response, mimeType } = await openVideo(video, signal);
-		const hasher = createVideoHasher(background);
-		const bytes = await consumeVideoBody(response, maxBytes, signal, (chunk) =>
-			hasher.update(chunk),
-		);
-		if (bytes === 0) {
-			throw new Error("Video download was empty");
-		}
-		return { ...hasher.digest(), bytes, mimeType };
-	});
+	const { response, mimeType } = await openVideo(video, signal);
+	const hasher = createVideoHasher(background);
+	const bytes = await consumeVideoBody(
+		response,
+		maxBytes,
+		signal,
+		async (chunk) => await hasher.update(chunk),
+	);
+	if (bytes === 0) {
+		throw new Error("Video download was empty");
+	}
+	return { ...hasher.digest(), bytes, mimeType };
 }
