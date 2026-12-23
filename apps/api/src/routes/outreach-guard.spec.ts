@@ -2607,6 +2607,26 @@ describe("outreach send guard", () => {
 			expect(await statusOf(target.id)).toBe("replied");
 		});
 
+		it("finds a reply that another contact's flood of auto-replies hides", async () => {
+			const noisy = await contacted("bot@noisy.example", "bot@noisy.example");
+			const target = await contacted(THEM, THEM);
+			fakeGmail([
+				elsewhere(between("real-answer", THEM, US, DAY)),
+				...Array.from({ length: 1001 }, (_, i) =>
+					elsewhere(
+						between(`flood-${i}`, "bot@noisy.example", US, HOUR + i, ooo),
+					),
+				),
+			]);
+			// The flood itself is past the limit, which the sync reports.
+			expect(await sync()).toMatchObject({
+				matched: 1,
+				errors: [{ message: expect.stringContaining("bot@noisy.example") }],
+			});
+			expect(await statusOf(target.id)).toBe("replied");
+			expect(await statusOf(noisy.id)).toBe("contacted");
+		});
+
 		it("matches a reply from the mailbox behind a +tag address", async () => {
 			const target = await contacted("vp+intro@globex.dev", null);
 			fakeGmail([elsewhere(between("real-answer", THEM, US, DAY))]);

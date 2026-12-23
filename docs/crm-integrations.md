@@ -87,8 +87,8 @@ unless it is a free mail provider's domain.
 Outreach replies land in `GROWTH_REPLY_TO`. `POST /admin/growth/replies/sync`
 (run when the outreach page opens and before every Growth send) matches them
 to contacted prospects by sender mailbox or by the Gmail thread of a CRM send,
-reading up to 1,000 matches per search (past that it reports an error), marks
-the prospect replied, clears its follow-up and logs a `gmail-in:` activity on
+marks the prospect replied, clears its follow-up and logs a `gmail-in:`
+activity on
 its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
 (by header only: `Auto-Submitted`, `X-Autoreply`, `X-Autorespond`,
 `Precedence: auto_reply` or a null `Return-Path`; a subject proves nothing)
@@ -96,6 +96,8 @@ are noted on the prospect, not counted; a bounce marks the prospect bounced,
 unless the bounced send went to a contact the prospect has since replaced.
 An out-of-office without those headers counts as a reply on purpose: it only
 stops the sequence (and makes a cold prospect a CRM lead), and nothing is sent.
+The sync reads up to 1,000 messages per search. Past that it searches each
+address alone, and reports an error for one that is still over the limit.
 
 ## Google Calendar and call briefings
 

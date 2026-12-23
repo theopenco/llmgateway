@@ -244,7 +244,7 @@ export async function syncGrowthReplies(
 	const errors: ReplySyncResult["errors"] = [];
 	for (const row of integrations) {
 		try {
-			for (const batch of chunks([...addresses], ADDRESSES_PER_SEARCH)) {
+			const search = async (batch: string[]): Promise<void> => {
 				const since = Math.min(
 					...batch.flatMap((email) =>
 						byMailbox
@@ -261,12 +261,23 @@ export async function syncGrowthReplies(
 						consider(prospect, message, row.accountEmail, "address");
 					}
 				}
-				if (!found.complete) {
-					errors.push({
-						mailbox: row.accountEmail,
-						message: `Too much mail from ${batch.length} contacts to read it all; older replies may be missing.`,
-					});
+				if (found.complete) {
+					return;
 				}
+				if (batch.length > 1) {
+					// One noisy sender must not hide the others' replies.
+					for (const email of batch) {
+						await search([email]);
+					}
+					return;
+				}
+				errors.push({
+					mailbox: row.accountEmail,
+					message: `Too much mail from ${batch[0]} to read it all; an older reply may be missing.`,
+				});
+			};
+			for (const batch of chunks([...addresses], ADDRESSES_PER_SEARCH)) {
+				await search(batch);
 			}
 			const own = row.accountEmail.toLowerCase();
 			for (const t of threads.values()) {
