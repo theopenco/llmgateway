@@ -216,6 +216,7 @@ describe("video safety", () => {
 					{ index: 0, open: async () => await new Promise(() => {}) },
 				])!.outcome,
 		);
+		const startedAt = performance.now();
 		const outcome = await start(enforced, [
 			{
 				index: 0,
@@ -223,6 +224,7 @@ describe("video safety", () => {
 			},
 		])!.outcome;
 		expect(outcome.action).toBe("passed");
+		expect(performance.now() - startedAt).toBeLessThan(1000);
 		await Promise.all(stalled);
 	});
 
