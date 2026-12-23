@@ -1489,12 +1489,14 @@ function sendKey(
 // A Gmail send answers within its request timeout; a lock older than this
 // belongs to an attempt that ended without confirming.
 const GMAIL_LOCK_STALE_MS = 60_000;
+const GMAIL_SENT_FOLDER = "the Sent folder of the CRM mailbox it was sent from";
 
 /** Only a stale lock may go, never one a concurrent send just took. */
 function refuseGmailInProgress(lock: { createdAt: Date }): void {
 	if (lock.createdAt.getTime() > Date.now() - GMAIL_LOCK_STALE_MS) {
 		throw new HTTPException(409, {
-			message: "A send at this step is in progress. Reload in a minute.",
+			message:
+				"A send at this step started less than a minute ago. Try again in a minute.",
 		});
 	}
 }
@@ -1559,7 +1561,7 @@ async function reserveLiveSend(
 			if (!force) {
 				throw new HTTPException(428, {
 					message: viaGmail
-						? "An earlier send at this step through a CRM mailbox was not confirmed. Check its Sent folder: if it went out, use Mark as sent elsewhere; if not, send anyway."
+						? `An earlier send at this step was not confirmed. Check ${GMAIL_SENT_FOLDER}: if it went out, use Mark as sent elsewhere; if not, send anyway.`
 						: "An attempt at this step more than a day ago may have been delivered. Check the Resend logs: if it went out, use Mark as sent elsewhere; if not, send anyway.",
 				});
 			}
@@ -1711,11 +1713,10 @@ async function deliverViaGmail(
 		if (existing) {
 			if (!input.force) {
 				// The earlier attempt may predate the move into the CRM and have
-				// gone through Resend.
+				// gone through Resend, or have used another mailbox than this one,
+				// so no mailbox is named.
 				const where =
-					existing.mode === "live"
-						? "the Resend logs"
-						: `the Sent folder of ${mailbox.accountEmail}`;
+					existing.mode === "live" ? "the Resend logs" : GMAIL_SENT_FOLDER;
 				throw new HTTPException(428, {
 					message: `An earlier send at this step was not confirmed. Check ${where}: if it went out, use Mark as sent elsewhere; if not, send anyway.`,
 				});

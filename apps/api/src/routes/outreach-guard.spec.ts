@@ -1789,6 +1789,26 @@ describe("outreach send guard", () => {
 			},
 		);
 
+		it("never points at another mailbox than the one the attempt used", async () => {
+			const target = await seedLead();
+			const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
+			expect((await growthSend(target.id)).status).toBe(502);
+			// Sends now default to another shared mailbox.
+			await db
+				.update(tables.crmIntegration)
+				.set({ accountEmail: "sales@llmgateway.io" })
+				.where(eq(tables.crmIntegration.id, "gmail-contact"));
+
+			const second = await growthSend(target.id);
+			expect(second.status).toBe(428);
+			const message = await messageOf(second);
+			expect(message).toContain(
+				"Sent folder of the CRM mailbox it was sent from",
+			);
+			expect(message).not.toContain("sales@llmgateway.io");
+			expect(mail.sendCalls).toHaveLength(1);
+		});
+
 		it("does not send the step through Resend once the lead left the CRM", async () => {
 			const target = await seedLead();
 			const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
