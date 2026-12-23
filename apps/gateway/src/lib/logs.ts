@@ -2,7 +2,9 @@ import { Decimal } from "decimal.js";
 
 import { publishToQueue, LOG_QUEUE } from "@llmgateway/cache";
 import {
+	shortenRejectedLog,
 	stripRetentionSensitiveLogFields,
+	withoutLogPayload,
 	UnifiedFinishReason,
 	type LogInsertData,
 	type QueuedLogData,
@@ -550,6 +552,7 @@ export async function insertLog(
 		logData.hasError = true;
 	}
 	logData.errorCategory ??= getLogErrorCategory(logData);
+	logData = shortenRejectedLog(logData);
 
 	// Record Prometheus metrics for chat completion requests
 	const errorType = getErrorTypeFromUnifiedFinishReason(
@@ -616,7 +619,7 @@ export async function insertLog(
 		enqueuedAt: Date.now(),
 	};
 	try {
-		await publishToQueue(LOG_QUEUE, queued);
+		await publishToQueue(LOG_QUEUE, queued, () => withoutLogPayload(queued));
 	} catch (error) {
 		// The queue may have taken the row before the reply was lost, so a
 		// background response treats its hop's billed usage as unknown.
