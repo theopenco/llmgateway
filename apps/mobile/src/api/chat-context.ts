@@ -1,25 +1,32 @@
 import { client } from "./client";
-import { ensureGatewayKey } from "./gateway-key";
+import { withGatewayKey } from "./gateway-fetch";
 
+export interface ActiveSkill {
+	id: string;
+	name: string;
+	instructions: string;
+}
+
+/** Instructions the app adds to a turn: chosen skills, then the project. */
 export async function chatContext(
 	query: string,
 	billingProjectId: string,
 	knowledgeProjectId?: string,
+	skills: readonly ActiveSkill[] = [],
 ) {
-	const sections: string[] = [];
-	const { data: skills } = await client.GET("/skills");
-	for (const skill of skills?.skills ?? []) {
-		if (skill.enabled) {
-			sections.push(`Skill: ${skill.name}\n${skill.instructions}`);
-		}
-	}
+	const sections = skills.map(
+		(skill) => `Skill: ${skill.name}\n${skill.instructions}`,
+	);
 	if (knowledgeProjectId) {
-		const token = await ensureGatewayKey(billingProjectId);
-		const { data } = await client.POST("/chat-projects/{id}/retrieve", {
-			params: { path: { id: knowledgeProjectId } },
-			body: { query: query.slice(0, 10_000) },
-			headers: { "x-llmgateway-key": token },
-		});
+		const { data } = await withGatewayKey(billingProjectId, (token) =>
+			client.POST("/chat-projects/{id}/retrieve", {
+				params: { path: { id: knowledgeProjectId } },
+				body: {
+					query: query.trim().slice(0, 10_000) || "Project knowledge overview",
+				},
+				headers: { "x-llmgateway-key": token },
+			}),
+		);
 		if (!data) {
 			throw new Error("Could not load project knowledge. Please try again.");
 		}

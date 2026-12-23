@@ -7,7 +7,7 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
+- pressKey: Enter
 - runFlow:
     when:
       visible: "Disconnect Gmail"
@@ -18,5 +18,5 @@ appId: io.llmgateway.lounge
 - runFlow: connector-browser.yaml
 - tapOn: "Allow access"
 - extendedWaitUntil:
-    visible: "Connected to Gmail."
+    visible: "Reconnect Gmail"
     timeout: 20000

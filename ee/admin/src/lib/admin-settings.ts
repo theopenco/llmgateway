@@ -64,6 +64,8 @@ export interface ContentFilterSettingsInput {
 	enforceEnterprise: boolean;
 	classifier: "openai" | "jev" | "internal";
 	shadowClassifiers: ("openai" | "jev" | "internal")[];
+	decidingFailureFallback?: "off" | "monitor" | "enforce";
+	decidingFailureFallbackGroups?: ("csam" | "sexual" | "cyber")[];
 	internalScope: "full" | "latest_turn";
 	openaiScope: "full" | "latest_turn";
 	moderateImages: boolean;

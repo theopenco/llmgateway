@@ -1,15 +1,19 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Switch, Text, View } from "react-native";
+import { Text, View } from "react-native";
 
 import { api } from "@/api/client";
-import { colors, Button, ErrorNotice, Field, styles } from "@/components/ui";
+import {
+	Button,
+	Card,
+	ErrorNotice,
+	Field,
+	ListSection,
+	styles,
+	SwitchRow,
+} from "@/components/ui";
 
-export function PublicProfile({
-	onLeaderboard,
-}: {
-	onLeaderboard: () => void;
-}) {
+export function PublicProfile() {
 	const queryClient = useQueryClient();
 	const user = api.useQuery("get", "/user/me", {});
 	const [username, setUsername] = useState("");
@@ -32,46 +36,61 @@ export function PublicProfile({
 		return null;
 	}
 	const isPublic = Boolean(member.profilePublic && member.username);
+	const join = () => {
+		const normalized = (member.username ?? username).trim().toLowerCase();
+		if (!/^[a-z0-9_-]{3,30}$/.test(normalized)) {
+			update.reset();
+			setValidation("Use 3–30 letters, numbers, hyphens, or underscores.");
+			return;
+		}
+		setValidation(undefined);
+		update.mutate({
+			body: member.username
+				? { profilePublic: true }
+				: { username: normalized, profilePublic: true },
+		});
+	};
 	return (
-		<View style={styles.card}>
-			<Text style={styles.heading}>Public profile</Text>
-			<Text style={styles.muted}>
-				Joining makes your username, name, picture, level, and points public.
-				Your chats stay private.
-			</Text>
+		<View style={{ gap: 12 }}>
 			<ErrorNotice
 				error={update.error ?? (validation ? new Error(validation) : undefined)}
 			/>
 			{isPublic ? (
 				<>
-					<Text style={styles.body}>
-						Your profile is public as @{member.username}.
-					</Text>
-					<View style={styles.row}>
-						<Text style={[styles.body, { flex: 1 }]}>
-							Hide my profile picture
-						</Text>
-						<Switch
-							trackColor={{ false: colors.subtle, true: colors.accent }}
+					<ListSection
+						title="Public profile"
+						footer="Your username, name, picture, level, and points are public. Your chats stay private."
+					>
+						<SwitchRow
+							icon="visible"
+							title={`Public as @${member.username}`}
+							accessibilityLabel="Public profile"
+							testID="profile-public-switch"
+							value
+							disabled={update.isPending}
+							onValueChange={() =>
+								update.mutate({ body: { profilePublic: false } })
+							}
+						/>
+						<SwitchRow
+							icon="hidden"
+							title="Hide my profile picture"
 							testID="profile-picture-switch"
-							accessibilityLabel="Hide my profile picture"
 							value={member.profileHidePicture}
 							disabled={update.isPending}
 							onValueChange={(profileHidePicture) =>
 								update.mutate({ body: { profileHidePicture } })
 							}
 						/>
-					</View>
-					<Button
-						title="Make profile private"
-						secondary
-						busy={update.isPending}
-						onPress={() => update.mutate({ body: { profilePublic: false } })}
-					/>
+					</ListSection>
 				</>
 			) : (
-				<>
-					<Text style={styles.body}>Your profile is private.</Text>
+				<Card>
+					<Text style={styles.heading}>Join the leaderboard</Text>
+					<Text style={styles.muted}>
+						Joining makes your username, name, picture, level, and points
+						public. Your chats stay private.
+					</Text>
 					{member.username ? (
 						<Text style={styles.muted}>Username: @{member.username}</Text>
 					) : (
@@ -92,28 +111,10 @@ export function PublicProfile({
 					<Button
 						title="Join the leaderboard"
 						busy={update.isPending}
-						onPress={() => {
-							const normalized = (member.username ?? username)
-								.trim()
-								.toLowerCase();
-							if (!/^[a-z0-9_-]{3,30}$/.test(normalized)) {
-								update.reset();
-								setValidation(
-									"Use 3–30 letters, numbers, hyphens, or underscores.",
-								);
-								return;
-							}
-							setValidation(undefined);
-							update.mutate({
-								body: member.username
-									? { profilePublic: true }
-									: { username: normalized, profilePublic: true },
-							});
-						}}
+						onPress={join}
 					/>
-				</>
+				</Card>
 			)}
-			<Button title="View leaderboard" secondary onPress={onLeaderboard} />
 		</View>
 	);
 }

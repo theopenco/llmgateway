@@ -1,92 +1,107 @@
 appId: io.llmgateway.lounge
 ---
-- evalScript: ${output.skillName = "Native writing " + Date.now()}
+- evalScript: ${output.skillStamp = String(Date.now())}
+- evalScript: ${output.skillName = "Native writing " + output.skillStamp}
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Skills"
-- tapOn: "Generate skill"
+- scrollUntilVisible:
+    element: "Describe a skill to AI"
+    direction: DOWN
+- tapOn: "Describe a skill to AI"
 - tapOn:
     id: "field-what-should-this-skill-do-"
 - inputText: ${"SKILL_CANCEL_PROBE " + output.skillName}
 - tapOn: "Done typing"
 - tapOn:
-    text: "Generate draft"
+    text: "Write a draft"
     waitToSettleTimeoutMs: 200
 - tapOn:
     text: "Cancel generation"
     waitToSettleTimeoutMs: 200
-- assertVisible: "Generate skill"
-- tapOn: "Generate skill"
+- extendedWaitUntil:
+    visible: "Describe a skill to AI"
+    timeout: 10000
+- tapOn: "Describe a skill to AI"
 - tapOn:
     id: "field-what-should-this-skill-do-"
+- eraseText: 100
 - inputText: "Create a clear writing skill for short explanations."
 - tapOn: "Done typing"
-- tapOn: "Generate draft"
+- tapOn: "Write a draft"
 - extendedWaitUntil:
     visible:
       id: "field-skill-name"
     timeout: 30000
-- assertVisible: "Use the word HARBOR when answering."
+- assertVisible: ".*Use the word HARBOR when answering.*"
 - tapOn:
     id: "field-skill-name"
-    point: "95%,50%"
 - eraseText: 100
 - inputText: ${output.skillName}
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element: "Save skill"
-    direction: DOWN
-    centerElement: true
+- pressKey: Enter
 - tapOn: "Save skill"
 - extendedWaitUntil:
-    notVisible: "Save skill"
+    visible: ${"Edit " + output.skillName}
     timeout: 15000
-- assertVisible: ${output.skillName}
 - launchApp
 - runFlow: helpers/organization.yaml
 - tapOn: "New conversation"
-- runFlow: helpers/chat-model.yaml
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${"SKILL_ENABLED_PROBE " + output.skillName}
-- tapOn: "Send message"
-- extendedWaitUntil:
-    visible: "Enabled skill verified.*HARBOR."
-    timeout: 30000
-- launchApp
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- tapOn:
+    id: "field-message"
+- inputText: ${"@" + output.skillStamp}
+- tapOn: ${"Use skill " + output.skillName}
+- assertVisible: ${"Remove skill " + output.skillName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${"SKILL_ENABLED_PROBE " + output.skillName}
+- assertVisible: "Enabled skill verified.*HARBOR.*"
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Skills"
+- scrollUntilVisible:
+    element: ${"Enable " + output.skillName}
+    direction: DOWN
 - tapOn: ${"Enable " + output.skillName}
 - launchApp
 - runFlow: helpers/organization.yaml
 - tapOn: "New conversation"
-- runFlow: helpers/chat-model.yaml
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${"SKILL_DISABLED_PROBE " + output.skillName}
-- tapOn: "Send message"
-- extendedWaitUntil:
-    visible: "Skill excluded from context."
-    timeout: 30000
-- launchApp
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- tapOn:
+    id: "field-message"
+- inputText: ${"@" + output.skillStamp}
+- assertNotVisible: ${"Use skill " + output.skillName}
+- eraseText: 20
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${"SKILL_DISABLED_PROBE " + output.skillName}
+- assertVisible: "Skill excluded from context."
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Skills"
-- tapOn: ${"Edit " + output.skillName}
 - scrollUntilVisible:
-    element:
-      id: "field-instructions"
+    element: ${"Edit " + output.skillName}
     direction: DOWN
-    centerElement: true
+- tapOn: ${"Edit " + output.skillName}
 - tapOn:
     id: "field-instructions"
-    point: "95%,90%"
 - eraseText: 200
 - inputText: "Use the word LIGHTHOUSE when answering."
 - tapOn: "Done typing"
@@ -98,30 +113,73 @@ appId: io.llmgateway.lounge
 - launchApp
 - runFlow: helpers/organization.yaml
 - tapOn: "New conversation"
-- runFlow: helpers/chat-model.yaml
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${"SKILL_EDITED_PROBE " + output.skillName}
-- tapOn: "Send message"
-- extendedWaitUntil:
-    visible: "Enabled skill verified.*LIGHTHOUSE."
-    timeout: 30000
-- launchApp
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- tapOn: "Add to message"
+- tapOn: "Skills"
+- tapOn: ${output.skillName + ".*"}
+- assertVisible: ${"Remove skill " + output.skillName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${"SKILL_EDITED_PROBE " + output.skillName}
+- assertVisible: "Enabled skill verified.*LIGHTHOUSE.*"
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Skills"
+- scrollUntilVisible:
+    element: ${"Use " + output.skillName + " in chat"}
+    direction: DOWN
+- tapOn: ${"Use " + output.skillName + " in chat"}
+- assertVisible: ${"Remove skill " + output.skillName}
+# Compared models take the same skills.
+- runFlow: helpers/comparison.yaml
+- tapOn: "Add to message"
+- tapOn: "Skills"
+- tapOn: ${output.skillName + ".*"}
+- assertVisible: ${"Remove skill " + output.skillName}
+- tapOn:
+    id: "field-message-to-all-models"
+- inputText: ${"SKILL_EDITED_PROBE " + output.skillName}
+- tapOn: "Send to all models"
+- extendedWaitUntil:
+    visible: "Enabled skill verified.*LIGHTHOUSE.*"
+    timeout: 45000
+- launchApp
+- runFlow: helpers/organization.yaml
+- runFlow:
+    file: helpers/navigate.yaml
+    env:
+      DESTINATION: "Skills"
+- scrollUntilVisible:
+    element: ${"Delete " + output.skillName}
+    direction: DOWN
 - tapOn: ${"Delete " + output.skillName}
 - tapOn: "Delete"
-- assertNotVisible: ${output.skillName}
+- extendedWaitUntil:
+    notVisible: ${"Edit " + output.skillName}
+    timeout: 15000
 - launchApp
 - runFlow: helpers/organization.yaml
 - tapOn: "New conversation"
-- runFlow: helpers/chat-model.yaml
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Message.*"
-- inputText: ${"SKILL_DELETED_PROBE " + output.skillName}
-- tapOn: "Send message"
-- extendedWaitUntil:
-    visible: "Skill excluded from context."
-    timeout: 30000
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- tapOn:
+    id: "field-message"
+- inputText: ${"@" + output.skillStamp}
+- assertNotVisible: ${"Use skill " + output.skillName}
+- eraseText: 20
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${"SKILL_DELETED_PROBE " + output.skillName}
+- assertVisible: "Skill excluded from context."

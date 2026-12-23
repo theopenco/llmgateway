@@ -82,6 +82,7 @@ import {
 	staticCarrierProfile,
 } from "@/lib/airside-profile.js";
 import { lockRelistableListing } from "@/lib/airside-relist.js";
+import { isEmailConfirmed } from "@/lib/email-confirmed.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -1046,7 +1047,7 @@ const listCompanies = createRoute({
 });
 
 /**
- * Attach crew invites addressed to this verified email: the invitee just
+ * Attach crew invites addressed to this confirmed email: the invitee just
  * signs up and opens the portal — no invite-email round trip. Safe to run on
  * every listing; the pending status and unique member index make it a no-op
  * after the first time.
@@ -1056,7 +1057,7 @@ async function attachPendingCrewInvites(user: {
 	email: string;
 	emailVerified: boolean;
 }) {
-	if (!user.emailVerified) {
+	if (!isEmailConfirmed(user)) {
 		return;
 	}
 	const invites = await db.query.providerCompanyInvite.findMany({
@@ -1913,7 +1914,7 @@ const inviteCrewMember = createRoute({
 				"application/json": {
 					schema: z.object({
 						// Exactly one is set: `member` when an account with that
-						// email already exists, `invite` when it has to wait.
+						// email exists and is confirmed, `invite` when it has to wait.
 						member: crewMemberSchema.nullable(),
 						invite: crewInviteSchema.nullable(),
 					}),
@@ -1990,6 +1991,20 @@ airside.openapi(inviteCrewMember, async (c) => {
 		existingUser ? "/login" : "/signup",
 		process.env.AIRSIDE_URL ?? "https://airside.llmgateway.io",
 	).toString();
+	// Like a new signup, an unverified account joins once its email is verified.
+	const verifiedUser =
+		existingUser && isEmailConfirmed(existingUser) ? existingUser : null;
+	let inviteAction = "Create an account and verify your email";
+	let resetHint = "";
+	if (verifiedUser) {
+		inviteAction = "Sign in";
+	} else if (existingUser) {
+		inviteAction = "Sign in and verify your email";
+		resetHint = `
+
+Don't remember this account? Reset its password first, then sign in and verify your email:
+${process.env.UI_URL ?? "https://llmgateway.io"}/forgot-password`;
+	}
 	const sendInvite = async () => {
 		try {
 			await sendTransactionalEmail({
@@ -1997,8 +2012,8 @@ airside.openapi(inviteCrewMember, async (c) => {
 				subject: `You've been invited to ${company.name} on AirSide`,
 				text: `You've been invited to join ${company.name} on AirSide.
 
-${existingUser ? "Sign in" : "Create an account and verify your email"} with ${email} to access the crew:
-${inviteUrl}
+${inviteAction} with ${email} to access the crew:
+${inviteUrl}${resetHint}
 
 If you weren't expecting this invitation, you can ignore this email.`,
 				strict: true,
@@ -2013,12 +2028,12 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	};
 	try {
 		return await db.transaction(async (tx) => {
-			if (existingUser) {
+			if (verifiedUser) {
 				const [member] = await tx
 					.insert(tables.providerCompanyMember)
 					.values({
 						providerCompanyId: id,
-						userId: existingUser.id,
+						userId: verifiedUser.id,
 						role: "member",
 					})
 					.returning();
@@ -2028,8 +2043,8 @@ If you weren't expecting this invitation, you can ignore this email.`,
 						member: {
 							id: member.id,
 							role: member.role,
-							email: existingUser.email,
-							name: existingUser.name ?? null,
+							email: verifiedUser.email,
+							name: verifiedUser.name ?? null,
 							createdAt: member.createdAt.toISOString(),
 						},
 						invite: null,
@@ -2057,7 +2072,7 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	} catch (err) {
 		if (isUniqueViolation(err)) {
 			throw new HTTPException(409, {
-				message: existingUser
+				message: verifiedUser
 					? "That person is already a crew member."
 					: "That email has already been invited.",
 			});

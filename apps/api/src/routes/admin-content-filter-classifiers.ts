@@ -79,6 +79,17 @@ const classifiersResponseSchema = z
 				violationCount: z.number(),
 			}),
 		),
+		// Requests a shadow classifier decided because the deciding one returned
+		// no verdict; not part of the counts above.
+		fallback: z.array(
+			z.object({
+				...classifierKey,
+				decidedCount: z.number(),
+				violationCount: z.number(),
+				blockedCount: z.number(),
+				organizationCount: z.number(),
+			}),
+		),
 	})
 	.openapi({});
 
@@ -106,26 +117,30 @@ adminContentFilterClassifiers.openapi(getClassifiers, async (c) => {
 	const bucketUnit = getBucketUnitForWindow(statsWindow);
 	const inWindow = gte(stats.hourTimestamp, windowStart);
 	const isTotal = eq(stats.category, CONTENT_FILTER_STATS_ALL_CATEGORY);
+	// A fallback verdict is already counted under its shadow role.
+	const notFallback = ne(stats.role, "fallback");
+	const blockedCount = sql<number>`coalesce(sum(${stats.blockedCount}), 0)::int`;
+	const organizationCount = sql<number>`count(distinct ${stats.organizationId})::int`;
 	const bucketExpr = sql<string>`to_char(date_trunc(${bucketUnit}, ${stats.hourTimestamp}), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 
 	// Grouped by classifier, not role: a classifier's verdicts count the same
 	// whether it decided or shadowed, so rates stay comparable across setups.
-	const [totals, categories, series] = await Promise.all([
+	const [totals, categories, series, fallback] = await Promise.all([
 		db
 			.select({
 				classifier: stats.classifier,
 				internalScope: stats.internalScope,
 				sampledCount,
 				violationCount,
-				blockedCount: sql<number>`coalesce(sum(${stats.blockedCount}), 0)::int`,
+				blockedCount,
 				decidingSampledCount: sql<number>`coalesce(sum(${stats.sampledCount}) filter (where ${stats.role} = 'deciding'), 0)::int`,
 				shadowSampledCount: sql<number>`coalesce(sum(${stats.sampledCount}) filter (where ${stats.role} = 'shadow'), 0)::int`,
 				durationSumMs: sql<number>`coalesce(sum(${stats.durationSumMs}), 0)::double precision`,
 				durationCount: sql<number>`coalesce(sum(${stats.durationCount}), 0)::int`,
-				organizationCount: sql<number>`count(distinct ${stats.organizationId})::int`,
+				organizationCount,
 			})
 			.from(stats)
-			.where(and(inWindow, isTotal))
+			.where(and(inWindow, isTotal, notFallback))
 			.groupBy(stats.classifier, stats.internalScope)
 			.orderBy(desc(sampledCount)),
 		db
@@ -137,7 +152,11 @@ adminContentFilterClassifiers.openapi(getClassifiers, async (c) => {
 			})
 			.from(stats)
 			.where(
-				and(inWindow, ne(stats.category, CONTENT_FILTER_STATS_ALL_CATEGORY)),
+				and(
+					inWindow,
+					ne(stats.category, CONTENT_FILTER_STATS_ALL_CATEGORY),
+					notFallback,
+				),
 			)
 			.groupBy(stats.classifier, stats.internalScope, stats.category)
 			.orderBy(desc(violationCount)),
@@ -150,9 +169,22 @@ adminContentFilterClassifiers.openapi(getClassifiers, async (c) => {
 				violationCount,
 			})
 			.from(stats)
-			.where(and(inWindow, isTotal))
+			.where(and(inWindow, isTotal, notFallback))
 			.groupBy(stats.classifier, stats.internalScope, sql`3`)
 			.orderBy(sql`3`),
+		db
+			.select({
+				classifier: stats.classifier,
+				internalScope: stats.internalScope,
+				decidedCount: sampledCount,
+				violationCount,
+				blockedCount,
+				organizationCount,
+			})
+			.from(stats)
+			.where(and(inWindow, isTotal, eq(stats.role, "fallback")))
+			.groupBy(stats.classifier, stats.internalScope)
+			.orderBy(desc(sampledCount)),
 	]);
 
 	return c.json({
@@ -194,6 +226,14 @@ adminContentFilterClassifiers.openapi(getClassifiers, async (c) => {
 			bucket: row.bucket,
 			sampledCount: Number(row.sampledCount),
 			violationCount: Number(row.violationCount),
+		})),
+		fallback: fallback.map((row) => ({
+			classifier: row.classifier,
+			internalScope: row.internalScope,
+			decidedCount: Number(row.decidedCount),
+			violationCount: Number(row.violationCount),
+			blockedCount: Number(row.blockedCount),
+			organizationCount: Number(row.organizationCount),
 		})),
 	});
 });

@@ -136,10 +136,20 @@ classifier runs, with no shadows, image moderation, flagged payload copies or
 stored fingerprints; the OpenAI and Jev call sites refuse in EU mode.
 
 Shadow classifiers (`shadowClassifiers` setting) score the same requests
-detached from the client and never block or delay a request; the log row waits
-for them. Their verdicts land in the evaluation's `shadows` and in the hourly
+detached from the client and, the fallback below aside, never block or delay a
+request; the log row waits for them. Their verdicts land in the evaluation's `shadows` and in the hourly
 stats under role `shadow`. Compare classifiers by grouping on `classifier`,
-not role.
+not role, and leave out role `fallback`.
+
+`decidingFailureFallback` (`off` | `monitor` | `enforce`) lets the first shadow
+with a verdict decide when the deciding classifier left the text without one
+(`chat/tools/content-filter-fallback.ts`). It lands in `evaluation.fallback`;
+the evaluation's own `violation` and `action` stay the deciding classifier's,
+so check a block with `isContentFilterBlocked`, never `action`. It reads text
+scores only and must not feed child-safety review, suspension, child-safety
+stats or the low-trust image gate. Hourly stats count it under role `fallback`,
+on top of the same verdict's `shadow` row; flagged payloads store it as
+classifier `fallback:<name>` (`parsePayloadClassifier`).
 
 With `preserveFlaggedPayloads` on, a deciding verdict matching a `preserveFlaggedGroups` group (default `csam`, `sexual`; only `csam` under ZDR; Enterprise
 orgs only with `preserveFlaggedPayloadsEnterprise`, since their agreements

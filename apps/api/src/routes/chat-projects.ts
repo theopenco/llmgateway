@@ -532,12 +532,14 @@ chatProjects.openapi(uploadFile, async (c) => {
 		const buffer = Buffer.from(body.contentBase64, "base64");
 		fileSize = buffer.length;
 		try {
-			textContent = await extractFileText(
+			const extracted = await extractFileText(
 				body.name,
 				body.mimeType,
 				buffer,
 				MAX_FILE_CONTENT_CHARS,
 			);
+			// PDF text can hold NUL characters, which text columns refuse.
+			textContent = extracted.replaceAll("\0", "");
 		} catch (error) {
 			throw new HTTPException(400, {
 				message:

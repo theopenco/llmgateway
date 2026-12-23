@@ -4,74 +4,103 @@ import { EnrichedMarkdownText } from "react-native-enriched-markdown";
 
 import { ErrorNotice } from "@/components/ui";
 import { palettes, usePalette } from "@/lib/colors";
+import { fonts } from "@/lib/theme";
 
+import type { Palette } from "@/lib/colors";
 import type { MarkdownStyle } from "react-native-enriched-markdown";
 
-function createMarkdownStyle(colors: typeof palettes.light): MarkdownStyle {
+function createMarkdownStyle(colors: Palette): MarkdownStyle {
+	const dark = colors === palettes.dark;
+	const blue = dark ? "#8CC8FF" : "#0B5C8F";
+	const violet = dark ? "#D2B4FF" : "#623E99";
+	const heading = (fontSize: number) => ({
+		color: colors.text,
+		fontFamily: fonts.display,
+		fontWeight: "normal",
+		fontSize,
+		lineHeight: Math.round(fontSize * 1.28),
+	});
 	return {
-		paragraph: { color: colors.text, fontSize: 16, lineHeight: 24 },
-		h1: { color: colors.text, fontSize: 28 },
-		h2: { color: colors.text, fontSize: 24 },
-		h3: { color: colors.text, fontSize: 21 },
-		h4: { color: colors.text, fontSize: 19 },
-		h5: { color: colors.text, fontSize: 17 },
-		h6: { color: colors.text, fontSize: 16 },
-		link: { color: colors.accent, underline: true },
+		paragraph: { color: colors.text, fontSize: 16.5, lineHeight: 25 },
+		h1: heading(27),
+		h2: heading(23),
+		h3: heading(20),
+		h4: { color: colors.text, fontSize: 18, fontWeight: "600" },
+		h5: { color: colors.text, fontSize: 17, fontWeight: "600" },
+		h6: { color: colors.muted, fontSize: 16, fontWeight: "600" },
+		link: { color: colors.gold, underline: true },
 		strong: { color: colors.text },
 		em: { color: colors.text },
-		list: { color: colors.text, bulletColor: colors.accent, fontSize: 16 },
+		list: {
+			color: colors.text,
+			bulletColor: colors.gold,
+			markerColor: colors.gold,
+			fontSize: 16.5,
+			lineHeight: 25,
+			itemSpacing: 3,
+		},
 		blockquote: {
 			color: colors.muted,
-			borderColor: colors.accent,
-			fontSize: 16,
+			borderColor: colors.goldFill,
+			borderWidth: 3,
+			fontSize: 16.5,
+			lineHeight: 25,
 		},
 		code: {
-			color: colors.accent,
-			backgroundColor: colors.background,
-			fontFamily: "Menlo",
+			color: colors.text,
+			backgroundColor: colors.surface,
+			borderColor: colors.subtle,
+			fontFamily: fonts.mono,
+			fontSize: 14.5,
 		},
 		codeBlock: {
 			color: colors.text,
-			backgroundColor: colors.background,
-			borderColor: colors.border,
-			borderRadius: 10,
-			fontFamily: "Menlo",
+			backgroundColor: colors.panel,
+			borderColor: colors.subtle,
+			borderWidth: 1,
+			borderRadius: 14,
+			fontFamily: fonts.mono,
 			fontSize: 13,
-			padding: 12,
+			padding: 14,
 			syntaxColors: {
-				keyword: colors.error,
-				string: colors.accent,
-				number: colors === palettes.dark ? "#79C0FF" : "#075985",
-				constant: colors === palettes.dark ? "#79C0FF" : "#075985",
+				keyword: dark ? "#FFB08A" : "#A63A14",
+				string: colors.gold,
+				number: blue,
+				constant: blue,
 				comment: colors.muted,
-				function: colors === palettes.dark ? "#D2A8FF" : "#623E99",
-				type: colors === palettes.dark ? "#FFA657" : "#8A4B13",
-				property: colors === palettes.dark ? "#79C0FF" : "#075985",
-				tag: colors.accent,
-				attribute: colors === palettes.dark ? "#79C0FF" : "#075985",
+				function: violet,
+				type: dark ? "#8FD19E" : "#2E6B3F",
+				property: blue,
+				tag: colors.gold,
+				attribute: blue,
 			},
 		},
 		table: {
 			color: colors.text,
-			borderColor: colors.border,
-			headerBackgroundColor: colors.background,
+			borderColor: colors.subtle,
+			borderRadius: 12,
+			headerBackgroundColor: colors.surface,
 			headerTextColor: colors.text,
 			rowEvenBackgroundColor: colors.panel,
 			rowOddBackgroundColor: colors.background,
-			fontSize: 14,
+			fontSize: 14.5,
 		},
+		image: { maxHeight: 320, borderRadius: 14, resizeMode: "contain" },
 		math: { color: colors.text },
 		inlineMath: { color: colors.text },
 		strikethrough: { color: colors.muted },
 		underline: { color: colors.text },
-		thematicBreak: { color: colors.border },
+		thematicBreak: { color: colors.subtle },
 		taskList: {
-			checkedColor: colors.accent,
-			checkmarkColor: colors.ink,
-			borderColor: colors.muted,
+			checkedColor: colors.goldFill,
+			checkmarkColor: colors.onGold,
+			borderColor: colors.border,
 			checkedTextColor: colors.muted,
 		},
-		highlight: { color: palettes.light.text, backgroundColor: "#FEF08A" },
+		highlight: {
+			color: palettes.light.text,
+			backgroundColor: palettes.light.goldFill,
+		},
 	};
 }
 const lightStyle = createMarkdownStyle(palettes.light);

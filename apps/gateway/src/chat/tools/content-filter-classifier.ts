@@ -14,6 +14,7 @@ import {
 import {
 	buildOpenAIContentFilterImageInputs,
 	checkOpenAIContentFilter,
+	type ContentFilterTextCheck,
 	hasOpenAIContentFilterCredential,
 	type GatewayContentFilterContext,
 	type OpenAIContentFilterCheckResult,
@@ -157,6 +158,11 @@ interface ContentFilterRunOptions {
 	 * to OpenAI moderation, whatever the classifier.
 	 */
 	imagesCleared?: () => Promise<boolean>;
+	/**
+	 * Called with the text scoring as soon as it is in, images or not; null
+	 * when the classifier has no text to read.
+	 */
+	onTextCheck?: (check: ContentFilterTextCheck | null) => void;
 }
 
 /**
@@ -211,6 +217,7 @@ async function runClassifierChecks(
 			requestSignal,
 			{
 				scope: options.openaiScope,
+				onTextCheck: options.onTextCheck,
 				...(cleared ? {} : { kinds: ["text" as const] }),
 			},
 		);
@@ -222,7 +229,12 @@ async function runClassifierChecks(
 	// Only the delegation waits for image safety.
 	const moderateImages = options.moderateImages !== false && hasImages;
 	const [text, image] = await Promise.all([
-		runTextCheck(classifier, messages, context, requestSignal, options),
+		runTextCheck(classifier, messages, context, requestSignal, options).then(
+			(result) => {
+				options.onTextCheck?.(result.textCheck ?? null);
+				return result;
+			},
+		),
 		moderateImages && options.imagesAllowed
 			? imagesCleared().then(async (cleared) =>
 					cleared
@@ -294,6 +306,7 @@ async function runClassifierChecks(
 		classifier,
 		...timings,
 		imageDurationMs,
+		...(textResult.textCheck ? { textCheck: textResult.textCheck } : {}),
 		flagged: textResult.flagged || imageResult.flagged,
 		model: textResult.model,
 		upstreamRequestId:
@@ -375,7 +388,7 @@ export async function evaluateContentFilterWithClassifiers(options: {
 	};
 }
 
-interface ContentFilterOutcome {
+export interface ContentFilterOutcome {
 	evaluation: GatewayContentFilterEvaluation;
 	results: ContentFilterCheckResult[];
 }
@@ -385,36 +398,53 @@ interface ContentFilterOutcome {
  * from the client's signal. Each runs as it would if it decided (same scope,
  * same image delegation), so a classifier's flag rate stays comparable across
  * setups. A shadow that cannot run for this organization, or fails, is left
- * out; it never affects the request.
+ * out and never fails the request. `onTextCheck` gets each shadow's text
+ * scoring as soon as it is in, or null once it is certain there is none.
  */
 export async function runShadowContentFilters(
 	options: Omit<
 		Parameters<typeof evaluateContentFilterWithClassifiers>[0],
 		"signal"
 	>,
+	onTextCheck?: (
+		classifier: ContentFilterClassifier,
+		check: ContentFilterTextCheck | null,
+	) => void,
 ): Promise<ContentFilterCheckResult[]> {
 	const { plan, messages, context, existing } = options;
 	const settled = await Promise.allSettled(
 		plan.shadowClassifiers.map(async (classifier) => {
 			if (existing?.classifier === classifier) {
+				onTextCheck?.(classifier, existing.textCheck ?? null);
 				return existing;
 			}
-			if (!(await isClassifierAvailable(classifier, options))) {
-				return null;
+			try {
+				if (!(await isClassifierAvailable(classifier, options))) {
+					return null;
+				}
+				return await runContentFilterClassifier(
+					classifier,
+					messages,
+					context,
+					undefined,
+					{
+						imagesAllowed: options.imagesAllowed,
+						moderateImages: plan.moderateImages,
+						internalScope: plan.internalScope,
+						openaiScope: plan.openaiScope,
+						imagesCleared: options.imagesCleared,
+						...(onTextCheck
+							? {
+									onTextCheck: (check: ContentFilterTextCheck | null) =>
+										onTextCheck(classifier, check),
+								}
+							: {}),
+					},
+				);
+			} finally {
+				// Only counts when no text check was reported before.
+				onTextCheck?.(classifier, null);
 			}
-			return await runContentFilterClassifier(
-				classifier,
-				messages,
-				context,
-				undefined,
-				{
-					imagesAllowed: options.imagesAllowed,
-					moderateImages: plan.moderateImages,
-					internalScope: plan.internalScope,
-					openaiScope: plan.openaiScope,
-					imagesCleared: options.imagesCleared,
-				},
-			);
 		}),
 	);
 	const results: ContentFilterCheckResult[] = [];

@@ -1,6 +1,7 @@
-import { and, eq, inArray, lt, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, notInArray, notLike, sql } from "drizzle-orm";
 
 import { models } from "@llmgateway/models";
+import { toFallbackPayloadClassifier } from "@llmgateway/shared/flagged-payload";
 
 import { db } from "./db.js";
 import {
@@ -190,7 +191,8 @@ function record(value: unknown): Record<string, unknown> | null {
 
 /**
  * Rebuild hourly counts before `until` from what is already stored:
- * - text tier: preserved payloads in the csam group (text classifiers only);
+ * - text tier: preserved payloads in the csam group (deciding text classifiers
+ *   only: the live count leaves fallback verdicts out too);
  * - media tiers: image and video review hits (their per-image verdicts).
  * Anything never stored (log-only hits, unpreserved or expired payloads,
  * findings that opened no case) cannot be rebuilt.
@@ -221,6 +223,7 @@ export async function computeChildSafetyBackfill(
 				lt(p.createdAt, until),
 				sql`${p.matchedGroups} @> '["csam"]'::jsonb`,
 				notInArray(p.classifier, ["image_safety", "video_safety"]),
+				notLike(p.classifier, toFallbackPayloadClassifier("%")),
 			),
 		)
 		.groupBy(
