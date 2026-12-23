@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { isOwnAddress, sealCredentials } from "@/lib/crm-integrations.js";
+import { promoteProspectToCrm } from "@/lib/growth-replies.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
 import { redisClient } from "@llmgateway/cache";
@@ -2755,6 +2756,28 @@ describe("outreach send guard", () => {
 			expect(res.status).toBe(400);
 			expect(await messageOf(res)).toContain("reserved test address");
 			expect(mail.sent).toHaveLength(0);
+		});
+
+		it("does not link a prospect edited meanwhile to the old contact's company", async () => {
+			const { id } = await contacted(THEM, THEM);
+			// As the sync read it, before the edit.
+			const answered = await db.query.growthProspect.findFirst({
+				where: { id },
+			});
+			await db
+				.update(tables.growthProspect)
+				.set({ contactEmail: "cto@initech.dev" })
+				.where(eq(tables.growthProspect.id, id));
+			expect(await promoteProspectToCrm(answered!, null)).toBe("globex.dev");
+			const current = await db.query.growthProspect.findFirst({
+				where: { id },
+			});
+			expect(current?.crmAccountId).toBeNull();
+			// Whoever answered is still a lead.
+			const contact = await db.query.crmContact.findFirst({
+				where: { accountId: "globex.dev" },
+			});
+			expect(contact?.email).toBe(THEM);
 		});
 
 		it("still stops the sequence when a replaced contact answers", async () => {

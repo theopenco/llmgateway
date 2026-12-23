@@ -20,6 +20,7 @@ import {
 	eq,
 	inArray,
 	isNotNull,
+	isNull,
 	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -98,7 +99,15 @@ export async function promoteProspectToCrm(
 		await tx
 			.update(tables.growthProspect)
 			.set({ crmAccountId: domain })
-			.where(eq(tables.growthProspect.id, prospect.id));
+			.where(
+				and(
+					eq(tables.growthProspect.id, prospect.id),
+					// A contact replaced since this row was read is not from here.
+					prospect.contactEmail
+						? eq(tables.growthProspect.contactEmail, prospect.contactEmail)
+						: isNull(tables.growthProspect.contactEmail),
+				),
+			);
 	});
 	return domain;
 }
