@@ -43,10 +43,12 @@ describe("an open live session", () => {
 		vi.unstubAllEnvs();
 	});
 
-	const disableKey = async () => {
+	const disableKey = async (
+		change: Partial<typeof tables.apiKey.$inferInsert> = { status: "inactive" },
+	) => {
 		await db
 			.update(tables.apiKey)
-			.set({ status: "inactive" })
+			.set(change)
 			.where(eq(tables.apiKey.id, "live-key"));
 		await clearCache();
 		const now = Date.now();
@@ -144,6 +146,24 @@ describe("an open live session", () => {
 			await vi.waitFor(async () =>
 				expect(await db.query.log.findMany()).toHaveLength(1),
 			);
+		});
+	}, 20_000);
+
+	test("delivers no more model output once its key has expired", async () => {
+		await connect(async ({ client, received, events, send }) => {
+			client.send(JSON.stringify({ type: "session.start" }));
+			await vi.waitFor(() => expect(events).toHaveLength(1));
+
+			await disableKey({ expiresAt: new Date() });
+			send("session.input_audio.append");
+			await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
+			expect(received).toEqual(["session.start", "session.close"]);
+			expect(events.map(({ type }) => type)).toEqual([
+				"session.started",
+				"error",
+				"session.closed",
+			]);
+			expect(events[1].error?.code).toBe("api_key_limit");
 		});
 	}, 20_000);
 

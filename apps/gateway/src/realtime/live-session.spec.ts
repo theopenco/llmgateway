@@ -560,6 +560,24 @@ describe("LiveProxySession", () => {
 		},
 	);
 
+	it.each(["session.close", "disconnect"])(
+		"does not start a session with a %s already behind the start",
+		async (end) => {
+			const { clientSends, upstream, client } = createSession();
+			clientSends({ type: "session.start" });
+			clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+			if (end === "disconnect") {
+				client.emit("close");
+			} else {
+				clientSends({ type: end });
+			}
+			await flush();
+			expect(upstream.sent).toEqual([]);
+			expect(client.sent).toEqual([]);
+			expect(client.closed).toHaveLength(1);
+		},
+	);
+
 	it("ends the connection on a close although no session runs", async () => {
 		const { clientSends, upstream, client, errorCodes } = createSession(0);
 		vi.mocked(authorizeAccount).mockResolvedValueOnce({
@@ -605,6 +623,46 @@ describe("LiveProxySession", () => {
 		}
 		expect(errorCodes()).toEqual(["api_key_revoked"]);
 		session.shutdown(1000, "test");
+	});
+
+	it("forwards nothing once a refusal overtakes a check that passed", async () => {
+		// The refusal may land in any step between the check and the forwarding.
+		for (let steps = 0; steps <= 10; steps++) {
+			const { clientSends, upstreamSends, upstreamEvents, session } =
+				await startedSession();
+			let noCredits: () => void = () => undefined;
+			vi.mocked(availableCredits).mockReturnValueOnce(
+				new Promise((resolve) => {
+					noCredits = () => resolve(new Decimal(0));
+				}),
+			);
+			upstreamSends({ type: "session.usage.updated", usage: { seconds: 5 } });
+			await flush();
+			let pass: () => void = () => undefined;
+			vi.mocked(authorizeAccount).mockReturnValueOnce(
+				new Promise((resolve) => {
+					pass = () =>
+						resolve({ ok: true, organization: {} } as Awaited<
+							ReturnType<typeof authorizeAccount>
+						>);
+				}),
+			);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			try {
+				clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+				await flush();
+				pass();
+				for (let step = 0; step < steps; step++) {
+					await Promise.resolve();
+				}
+				noCredits();
+				await flush();
+			} finally {
+				now.mockRestore();
+			}
+			expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+			session.shutdown(1000, "test");
+		}
 	});
 
 	it("checks the first event when connecting took too long", async () => {
@@ -749,6 +807,20 @@ describe("LiveProxySession", () => {
 			now.mockRestore();
 			vi.unstubAllEnvs();
 		}
+		session.shutdown(1000, "test");
+	});
+
+	it("lets a small message wait whatever the configured size", async () => {
+		vi.stubEnv("REALTIME_MAX_MESSAGE_BYTES", "256");
+		const { clientSends, upstream, client, session } = createSession(0);
+		try {
+			clientSends({ type: "session.start" });
+			await flush();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		expect(client.closed).toEqual([]);
+		expect(upstream.sent).toHaveLength(1);
 		session.shutdown(1000, "test");
 	});
 

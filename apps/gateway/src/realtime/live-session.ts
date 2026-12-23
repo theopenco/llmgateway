@@ -57,10 +57,11 @@ const pingIntervalMs = () =>
  */
 const REAUTHORIZE_INTERVAL_MS = 5000;
 
-/** Client content that may wait for an account check: two of the largest messages. */
-const maxWaitingBytes = () => 2 * maxMessageBytes();
 /** What a waiting message counts at least, so empty ones are bounded too. */
 const MIN_WAITING_MESSAGE_BYTES = 1024;
+/** Client content that may wait for an account check: two of the largest messages. */
+const maxWaitingBytes = () =>
+	2 * Math.max(maxMessageBytes(), MIN_WAITING_MESSAGE_BYTES);
 
 /**
  * Client events the gateway forwards once the session has started. Anything
@@ -395,11 +396,18 @@ export class LiveProxySession {
 		const clientEventId =
 			typeof event.event_id === "string" ? event.event_id : undefined;
 		const type = event.type;
+		if (!this.startSent && type !== "session.close" && this.closeIsQueued()) {
+			return;
+		}
 		if (
 			(this.startSent ? type !== "session.close" : type === "session.start") &&
 			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS &&
 			!(await this.mayForward(clientEventId))
 		) {
+			return;
+		}
+		// A usage report's own check may have ended the session meanwhile.
+		if (this.finalized || this.pendingClose) {
 			return;
 		}
 
@@ -442,12 +450,16 @@ export class LiveProxySession {
 		this.forwardToUpstream(text);
 	}
 
+	/** Whether a close waits behind the current event, which is then dropped. */
+	private closeIsQueued(): boolean {
+		return this.clientGone || this.queuedCloses > 0;
+	}
+
 	/** Recheck the account for an event that is about to be forwarded. */
 	private async mayForward(
 		clientEventId: string | undefined,
 	): Promise<boolean> {
-		if (this.clientGone || this.queuedCloses > 0) {
-			// Dropped: the close behind it in the queue ends the session.
+		if (this.closeIsQueued()) {
 			return false;
 		}
 		if (this.waitingBytes > maxWaitingBytes()) {
@@ -719,7 +731,10 @@ export class LiveProxySession {
 		if (authorization.ok || authorization.severity !== "transient") {
 			this.authorizedAt = Math.max(this.authorizedAt, checkedAt);
 		}
-		if (!authorization.ok && authorization.severity === "close") {
+		if (
+			!authorization.ok &&
+			(authorization.severity === "close" || authorization.keyExpired)
+		) {
 			this.cutOff = true;
 		}
 		if (!authorization.ok && authorization.severity !== "transient") {

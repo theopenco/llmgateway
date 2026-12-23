@@ -10,6 +10,7 @@ import {
 	findProjectById,
 } from "@/lib/cached-queries.js";
 import { assertProviderCompliant } from "@/lib/compliance.js";
+import { CodedHTTPException } from "@/lib/error-response.js";
 import { validateRequestModelAccess } from "@/lib/iam.js";
 import { getOrganizationBlockReason } from "@/lib/organization-access.js";
 import { checkSpendLimit } from "@/lib/spend-limit.js";
@@ -33,6 +34,8 @@ export type AuthorizeAccountResult =
 			code: string;
 			message: string;
 			severity: "transient" | "deny" | "close";
+			/** Refused like a reached limit, but the key has no access any more. */
+			keyExpired?: boolean;
 	  };
 
 export interface AuthorizeAccountInput {
@@ -102,6 +105,8 @@ export async function authorizeAccount(
 			message:
 				error instanceof Error ? error.message : "API key usage limit reached.",
 			severity: "deny",
+			// Unlike an expired key, a reached limit carries a code.
+			keyExpired: !(error instanceof CodedHTTPException),
 		};
 	}
 
