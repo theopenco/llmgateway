@@ -444,6 +444,27 @@ describe("Authenticated model discovery", () => {
 		},
 	);
 
+	test.each([
+		["api-keys", false],
+		["hybrid", true],
+	] as const)(
+		"a Quiver key restricted to another model in %s mode lists Arrow 2.5: %s",
+		async (mode, listed) => {
+			await db.insert(tables.providerKey).values({
+				id: "quiver-key",
+				organizationId: "org-id",
+				provider: "quiver",
+				allowedModels: ["arrow-2"],
+				...encryptProviderKeyForStorage("test-token", "quiver-key", "org-id"),
+			});
+			await harness.setProjectMode(mode);
+			await setPolicy({ enabled: true, blockApiTraining: true });
+			expect((await list()).some((model) => model.id === "arrow-2.5")).toBe(
+				listed,
+			);
+		},
+	);
+
 	test("credits projects cannot discover custom models", async () => {
 		await seedCustomModels();
 		await harness.setProjectMode("credits");

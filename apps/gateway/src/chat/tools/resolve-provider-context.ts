@@ -7,6 +7,7 @@ import {
 	findProviderKey,
 	listEligibleProviderKeys,
 } from "@/lib/cached-queries.js";
+import { ownKeyMayTrain } from "@/lib/compliance.js";
 import { getLicensedOrganizationEnvVariant } from "@/lib/enterprise.js";
 import { usesServiceAccountAccessToken } from "@/lib/gcp-token.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
@@ -161,6 +162,8 @@ export interface ProviderContextOptions {
 	 * the flaky-provider branch, so it fails intermittently and invisibly.
 	 */
 	sponsoredOnboarding?: boolean;
+	/** The compliance policy blocks providers that may train on prompts. */
+	blockApiTraining?: boolean;
 	stream: boolean;
 	effectiveStream: boolean;
 	messages: BaseMessage[];
@@ -601,6 +604,8 @@ export { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
  * served, so a key that cannot satisfy the request upstream is never picked
  * over a sibling key (or the credits fallback in hybrid mode) that can, and
  * layers on the service-tier filter when the request asks for a premium tier.
+ * `blockApiTraining` repeats the compliance rule on the key itself: admission
+ * read the keys earlier, and one added since must not slip through.
  *
  * Shared with the routing metadata so the "your keys" list can never disagree
  * with the set the gateway actually chose from. Custom provider keys are
@@ -611,9 +616,11 @@ export function buildByokKeyFilter(
 	serviceTierKeyFilter?: (
 		key: InferSelectModel<typeof tables.providerKey>,
 	) => boolean,
+	blockApiTraining?: boolean,
 ): (key: InferSelectModel<typeof tables.providerKey>) => boolean {
 	return (key) =>
 		providerKeyAllowsModel(key.allowedModels, usedInternalModel) &&
+		!(blockApiTraining && ownKeyMayTrain(key.provider)) &&
 		(serviceTierKeyFilter ? serviceTierKeyFilter(key) : true);
 }
 
@@ -634,6 +641,7 @@ export async function resolveEligibleProviderKeys(args: {
 	serviceTierKeyFilter?: (
 		key: InferSelectModel<typeof tables.providerKey>,
 	) => boolean;
+	blockApiTraining?: boolean;
 }): Promise<Array<{ id: string; label?: string }> | undefined> {
 	if (
 		(args.projectMode !== "api-keys" && args.projectMode !== "hybrid") ||
@@ -645,7 +653,11 @@ export async function resolveEligibleProviderKeys(args: {
 	const keys = await listEligibleProviderKeys(
 		args.organizationId,
 		args.provider,
-		buildByokKeyFilter(args.usedInternalModel, args.serviceTierKeyFilter),
+		buildByokKeyFilter(
+			args.usedInternalModel,
+			args.serviceTierKeyFilter,
+			args.blockApiTraining,
+		),
 	);
 
 	if (keys.length === 0) {
@@ -718,6 +730,7 @@ export async function resolveProviderContext(
 	const byokKeyFilter = buildByokKeyFilter(
 		usedInternalModel,
 		serviceTierKeyFilter,
+		options.blockApiTraining,
 	);
 
 	const eligibleProviderKeys = await resolveEligibleProviderKeys({
@@ -726,6 +739,7 @@ export async function resolveProviderContext(
 		provider: usedProvider,
 		usedInternalModel,
 		serviceTierKeyFilter,
+		blockApiTraining: options.blockApiTraining,
 	});
 
 	const findByokKey = async () =>

@@ -18,6 +18,7 @@ import {
 	getOwnKeyProviders,
 	isModelIdCompliant,
 	isProviderIdCompliant,
+	ownKeyMayTrain,
 } from "@/lib/compliance.js";
 import { customModelToProviderMapping } from "@/lib/custom-model.js";
 import {
@@ -29,7 +30,7 @@ import { findRequestIamRules, validateRequestModelAccess } from "@/lib/iam.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 
 import { getEffectiveProviders } from "@llmgateway/db";
-import { customModelRef, getProviderDefinition } from "@llmgateway/models";
+import { customModelRef } from "@llmgateway/models";
 import { isChatPlanModelAllowed } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
@@ -202,13 +203,14 @@ export async function filterAccessibleModels(
 					})) ||
 				(options.noTraining &&
 					ownKeyProviders.has(provider.providerId) &&
-					getProviderDefinition(provider.providerId)?.ownKeyDataPolicy
-						?.apiTraining) ||
+					ownKeyMayTrain(provider.providerId)) ||
 				(isDevPlan && !providerSupportsCachedInput(provider)) ||
 				(!wallet &&
 					project.mode === "api-keys" &&
 					provider.providerId !== "llmgateway" &&
-					!providerIds.has(provider.providerId))
+					!(
+						ownKeyMayTrain(provider.providerId) ? ownKeyProviders : providerIds
+					).has(provider.providerId))
 			) {
 				continue;
 			}

@@ -5223,6 +5223,7 @@ chat.openapi(completions, async (c) => {
 		// instead of the generic errors / hardcoded fallback below.
 		let anyPreComplianceCandidate = false;
 		let anyPostComplianceCandidate = false;
+		let autoOwnKeyBlockReason: string | undefined;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
 		let excludedByPrice = false;
 
@@ -5493,6 +5494,18 @@ chat.openapi(completions, async (c) => {
 				anyPreComplianceCandidate = true;
 				if (complianceFilteredProviders.length > 0) {
 					anyPostComplianceCandidate = true;
+				} else if (
+					compliancePolicy &&
+					isModelIdCompliant(modelDef.id, compliancePolicy)
+				) {
+					autoOwnKeyBlockReason ??= ownKeyBlockReason(
+						cachedFilteredProviders,
+						compliancePolicy,
+						{
+							...complianceContext,
+							ownKeyProviders: ownKeyProvidersFor(modelDef.id),
+						},
+					);
 				}
 			}
 			// Filter by context size requirement, reasoning capability, and deprecation status
@@ -5885,7 +5898,7 @@ chat.openapi(completions, async (c) => {
 					model: requestedModel,
 				});
 				throw new HTTPException(403, {
-					message: complianceBlockMessage(modelInfo.id),
+					message: complianceBlockMessage(modelInfo.id, autoOwnKeyBlockReason),
 				});
 			}
 			if (anthropicSafeguards) {
@@ -8073,6 +8086,7 @@ chat.openapi(completions, async (c) => {
 	const byokKeyFilter = buildByokKeyFilter(
 		usedInternalModel,
 		serviceTierKeyFilter,
+		compliancePolicy?.blockApiTraining,
 	);
 	if (
 		project.mode === "credits" &&
@@ -10542,6 +10556,7 @@ chat.openapi(completions, async (c) => {
 				// credential, so the waiver has to travel with the retry or the
 				// sponsored call 402s the moment the first provider misbehaves.
 				sponsoredOnboarding,
+				blockApiTraining: compliancePolicy?.blockApiTraining,
 				stream: streamValue,
 				effectiveStream,
 				messages: replay.messages as BaseMessage[],

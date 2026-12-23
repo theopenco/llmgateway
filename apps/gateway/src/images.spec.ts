@@ -9,8 +9,19 @@ import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { findActiveProviderKeys } from "./lib/cached-queries.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { waitForLogByRequestId } from "./test-utils/test-helpers.js";
+
+import type * as CachedQueries from "./lib/cached-queries.js";
+
+vi.mock("@/lib/cached-queries.js", async (importOriginal) => {
+	const original = await importOriginal<typeof CachedQueries>();
+	return {
+		...original,
+		findActiveProviderKeys: vi.fn(original.findActiveProviderKeys),
+	};
+});
 
 const inputImage = "data:image/png;base64,aGVsbG8=";
 const pngBytes = Buffer.from([
@@ -1748,10 +1759,12 @@ describe("SVG-only models", () => {
 	const svg = Buffer.from(svgBase64, "base64").toString("utf8");
 	const upstreamBodies: any[] = [];
 	const upstreamKeys: (string | null)[] = [];
+	let failUpstream = 0;
 
 	beforeEach(async () => {
 		upstreamBodies.length = 0;
 		upstreamKeys.length = 0;
+		failUpstream = 0;
 		await db.insert(tables.apiKey).values({
 			id: "token-id",
 			...hashApiKeyForStorage("test-token"),
@@ -1784,6 +1797,10 @@ describe("SVG-only models", () => {
 			}
 			upstreamKeys.push(new Headers(init?.headers).get("authorization"));
 			upstreamBodies.push(JSON.parse(String(init?.body)));
+			if (failUpstream > 0) {
+				failUpstream--;
+				return new Response("{}", { status: 500 });
+			}
 			const message = (phase: string, text: string) => ({
 				type: "message",
 				role: "assistant",
@@ -1908,6 +1925,57 @@ describe("SVG-only models", () => {
 
 			expect(res.status, JSON.stringify(json)).toBe(200);
 			expect(upstreamKeys).toEqual(["Bearer managed-key"]);
+		});
+
+		describe("with an own key added after admission", () => {
+			beforeEach(() => {
+				vi.mocked(findActiveProviderKeys).mockImplementation(async () => []);
+			});
+
+			afterEach(async () => {
+				const original = await vi.importActual<typeof CachedQueries>(
+					"./lib/cached-queries.js",
+				);
+				vi.mocked(findActiveProviderKeys).mockImplementation(
+					original.findActiveProviderKeys,
+				);
+			});
+
+			test("keeps hybrid projects on the managed key, retries included", async () => {
+				await harness.setProjectMode("hybrid");
+				failUpstream = 1;
+				await post("/v1/chat/completions", chat);
+
+				expect(upstreamKeys.length).toBeGreaterThan(0);
+				expect(new Set(upstreamKeys)).toEqual(new Set(["Bearer managed-key"]));
+			});
+
+			test("sends nothing in api-keys mode", async () => {
+				await harness.setProjectMode("api-keys");
+				const { res } = await post("/v1/chat/completions", chat);
+
+				expect(res.status).toBe(400);
+				expect(upstreamKeys).toEqual([]);
+			});
+		});
+
+		test("names the own key when smart routing has only Arrow", async () => {
+			await harness.setProjectMode("hybrid");
+			await db
+				.update(tables.organization)
+				.set({
+					plan: "enterprise",
+					smartRoutingConfig: { classifier: "none", models: ["arrow-2.5"] },
+				})
+				.where(eq(tables.organization.id, "org-id"));
+			const { res, json } = await post("/v1/chat/completions", {
+				...chat,
+				model: "smart",
+			});
+
+			expect(res.status, JSON.stringify(json)).toBe(403);
+			expect(JSON.stringify(json)).toContain("your own QuiverAI key");
+			expect(upstreamKeys).toEqual([]);
 		});
 
 		test("ignores an own key that may not serve the model", async () => {

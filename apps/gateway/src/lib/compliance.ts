@@ -121,6 +121,13 @@ export function getOwnKeyProviders(
 	);
 }
 
+/** Whether a customer's own key at the provider may be on a training account. */
+export function ownKeyMayTrain(providerId: string): boolean {
+	return (
+		getProviderDefinition(providerId)?.ownKeyDataPolicy?.apiTraining === true
+	);
+}
+
 function resolveProviderDefinition(
 	providerId: string,
 	context?: ComplianceCheckContext,
