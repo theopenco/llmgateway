@@ -2889,7 +2889,7 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	if (!isEmailConfirmed(nextOwner)) {
 		throw new HTTPException(409, {
 			message:
-				"The email address of that account is not verified. The person must verify it first; anyone who does not remember the account resets its password before that.",
+				"The email address of that account is not verified. The person must verify it first; resetting the password does that too.",
 		});
 	}
 	await db.transaction(async (tx) => {

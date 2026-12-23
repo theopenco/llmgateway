@@ -7671,7 +7671,7 @@ describe("airside provider portal", () => {
 			expect.objectContaining({
 				to: "pilot@mistral.ai",
 				text: expect.stringMatching(
-					/Sign in and verify your email[^]*\/login[^]*Reset its password first[^]*\/forgot-password/,
+					/Sign in and verify your email[^]*\/login[^]*Reset its password, which also verifies your email[^]*\/forgot-password/,
 				),
 			}),
 		);

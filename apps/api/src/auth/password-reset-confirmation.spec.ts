@@ -1,0 +1,412 @@
+import { hashPassword } from "better-auth/crypto";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { app } from "@/index.js";
+import { getApiBaseUrl } from "@/lib/api-url.js";
+import { isolatePasswordResetQuota } from "@/testing-password-reset.js";
+import {
+	readSamlRequest,
+	signedSamlResponse,
+	testIdp,
+} from "@/testing-saml.js";
+import { createTestUser, deleteAll } from "@/testing.js";
+import { checkIpAbuse } from "@/utils/abuse-ip.js";
+import { notifyUserSignup } from "@/utils/discord.js";
+import { sendTransactionalEmail } from "@/utils/email.js";
+
+import { db, eq, sql, tables } from "@llmgateway/db";
+import { getApiKeyFingerprint } from "@llmgateway/shared/api-key-hash";
+
+// Hoisted above the imports: the auth config reads it at module load.
+vi.hoisted(() => {
+	process.env.HOSTED = "true";
+});
+
+vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
+	...(await importOriginal()),
+	sendTransactionalEmail: vi.fn(async () => true),
+}));
+vi.mock(import("@/utils/abuse-ip.js"), async (importOriginal) => ({
+	...(await importOriginal()),
+	checkIpAbuse: vi.fn(async () => null),
+}));
+vi.mock(import("@/utils/discord.js"), async (importOriginal) => ({
+	...(await importOriginal()),
+	notifyUserSignup: vi.fn(async () => {}),
+}));
+
+const userId = "erin";
+const address = "erin@example.com";
+const orgId = "reset-org";
+const oldPassword = "old-test-password1A";
+const newPassword = "new-test-password1A";
+const providerId = "reset-sso";
+const apiUrl = getApiBaseUrl();
+const scimToken = ["scim", "reset", "test"].join("_");
+let adminCookie: string;
+
+async function post(
+	path: string,
+	body: unknown,
+	headers: Record<string, string> = {},
+) {
+	return await app.request(path, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...headers },
+		body: JSON.stringify(body),
+	});
+}
+
+/** Asks for a reset and returns the token in the mail. */
+async function requestLink(): Promise<string> {
+	const response = await post("/auth/request-password-reset", {
+		email: address,
+	});
+	expect(response.status).toBe(200);
+	const mail = vi.mocked(sendTransactionalEmail).mock.lastCall?.[0];
+	expect(mail?.to).toBe(address);
+	const token = mail?.text?.match(/\/reset-password\/([^?\s]+)/)?.[1];
+	expect(token).toBeTruthy();
+	return token!;
+}
+
+async function reset(token: string, password = newPassword) {
+	return await post("/auth/reset-password", { token, newPassword: password });
+}
+
+async function signIn(password: string) {
+	return await post("/auth/sign-in/email", { email: address, password });
+}
+
+async function isConfirmed() {
+	const user = await db.query.user.findFirst({ where: { id: userId } });
+	return user?.emailVerified;
+}
+
+async function membership() {
+	return await db.query.userOrganization.findFirst({
+		where: { userId, organizationId: orgId },
+	});
+}
+
+async function auditActions() {
+	const entries = await db.query.auditLog.findMany({
+		where: { organizationId: orgId },
+	});
+	return entries.map((entry) => entry.action);
+}
+
+async function invite(status: "pending" | "accepted" = "pending") {
+	await db.insert(tables.organizationInvite).values({
+		organizationId: orgId,
+		email: address,
+		role: "developer",
+		status,
+		expiresAt: new Date(Date.now() + 60_000),
+	});
+}
+
+isolatePasswordResetQuota(address);
+
+beforeEach(async () => {
+	adminCookie = await createTestUser();
+	vi.mocked(sendTransactionalEmail).mockClear();
+	vi.mocked(checkIpAbuse).mockClear();
+	vi.mocked(notifyUserSignup).mockClear();
+	await db.insert(tables.organization).values({
+		id: orgId,
+		name: "Reset Org",
+		billingEmail: "billing@example.com",
+		plan: "enterprise",
+		enterpriseFeatures: ["sso", "access_control"],
+	});
+	await db.insert(tables.userOrganization).values({
+		userId: "test-user-id",
+		organizationId: orgId,
+		role: "owner",
+	});
+	await db
+		.insert(tables.user)
+		.values({ id: userId, email: address, name: "Erin" });
+	await db.insert(tables.account).values({
+		accountId: userId,
+		providerId: "credential",
+		userId,
+		password: await hashPassword(oldPassword),
+	});
+});
+
+afterEach(async () => {
+	vi.unstubAllEnvs();
+	await deleteAll();
+});
+
+describe("password reset confirms the address", () => {
+	test("a completed reset confirms it and does what the confirmation link does", async () => {
+		await invite();
+		const token = await requestLink();
+		expect(await isConfirmed()).toBe(false);
+
+		expect((await reset(token)).status).toBe(200);
+
+		expect(await isConfirmed()).toBe(true);
+		expect((await membership())?.role).toBe("developer");
+		expect(checkIpAbuse).toHaveBeenCalledOnce();
+		expect(notifyUserSignup).toHaveBeenCalledExactlyOnceWith(
+			address,
+			"Erin",
+			"Email",
+			undefined,
+		);
+
+		// Neither another reset nor the next sign-in repeats any of it.
+		expect((await reset(await requestLink(), oldPassword)).status).toBe(200);
+		expect((await signIn(oldPassword)).status).toBe(200);
+		expect(
+			(await auditActions()).filter((a) => a === "team_member.invite_accept"),
+		).toHaveLength(1);
+		expect(notifyUserSignup).toHaveBeenCalledOnce();
+	});
+
+	test("the sign-in after a reset joins the organization of the address's domain once", async () => {
+		await db
+			.update(tables.organization)
+			.set({ ssoAutoJoinDomain: "example.com" })
+			.where(eq(tables.organization.id, orgId));
+		await insertProvider({ enforced: false });
+		await db
+			.insert(tables.account)
+			.values({ accountId: "google-erin", providerId: "google", userId });
+
+		expect((await reset(await requestLink())).status).toBe(200);
+		expect((await signIn(newPassword)).status).toBe(200);
+		expect((await signIn(newPassword)).status).toBe(200);
+
+		expect((await membership())?.role).toBe("developer");
+		expect(
+			(await auditActions()).filter((a) => a === "team_member.auto_join"),
+		).toHaveLength(1);
+	});
+
+	test("a link sent before the address changed does not confirm the new address", async () => {
+		const token = await requestLink();
+		await db
+			.update(tables.user)
+			.set({ email: "erin.new@example.com" })
+			.where(eq(tables.user.id, userId));
+
+		expect((await reset(token)).status).toBe(200);
+		expect(await isConfirmed()).toBe(false);
+		expect(notifyUserSignup).not.toHaveBeenCalled();
+	});
+
+	test("a used or expired link confirms nothing", async () => {
+		const used = await requestLink();
+		expect((await reset(used)).status).toBe(200);
+		await db
+			.update(tables.user)
+			.set({ emailVerified: false })
+			.where(eq(tables.user.id, userId));
+		expect((await reset(used)).status).toBe(400);
+		expect(await isConfirmed()).toBe(false);
+
+		const expired = await requestLink();
+		await db
+			.update(tables.verification)
+			.set({ expiresAt: new Date(Date.now() - 1000) })
+			.where(eq(tables.verification.identifier, `reset-password:${expired}`));
+		expect((await reset(expired)).status).toBe(400);
+		expect(await isConfirmed()).toBe(false);
+	});
+
+	test("a token that was not mailed to the address confirms nothing", async () => {
+		await db.insert(tables.verification).values({
+			identifier: "reset-password:not-mailed",
+			value: userId,
+			expiresAt: new Date(Date.now() + 60_000),
+		});
+		expect((await reset("not-mailed")).status).toBe(200);
+		expect(await isConfirmed()).toBe(false);
+	});
+
+	test("one link opened twice at once confirms once", async () => {
+		await invite();
+		const token = await requestLink();
+		const responses = await Promise.all([reset(token), reset(token)]);
+
+		expect(responses.map((r) => r.status).sort()).toEqual([200, 400]);
+		expect(await isConfirmed()).toBe(true);
+		expect(notifyUserSignup).toHaveBeenCalledOnce();
+	});
+
+	test("two links opened at once confirm once", async () => {
+		const tokens = [await requestLink(), await requestLink()];
+		const responses = await Promise.all(tokens.map((token) => reset(token)));
+
+		expect(responses.map((r) => r.status)).toEqual([200, 200]);
+		expect(await isConfirmed()).toBe(true);
+		expect(notifyUserSignup).toHaveBeenCalledOnce();
+	});
+
+	test("the password stays and the link still works when the address cannot be confirmed", async () => {
+		const token = await requestLink();
+		await db.execute(sql`create function refuse_confirmation() returns trigger
+			language plpgsql as $$ begin raise exception 'refused'; end $$`);
+		await db.execute(sql`create trigger refuse_confirmation
+			before update of email_verified on "user"
+			for each row execute function refuse_confirmation()`);
+		try {
+			expect((await reset(token)).status).toBe(500);
+		} finally {
+			await db.execute(sql`drop function refuse_confirmation cascade`);
+		}
+		expect(await isConfirmed()).toBe(false);
+		expect((await signIn(newPassword)).status).toBe(401);
+		expect((await signIn(oldPassword)).status).toBe(200);
+
+		expect((await reset(token)).status).toBe(200);
+		expect(await isConfirmed()).toBe(true);
+	});
+
+	test("a blocked account stays blocked and unconfirmed", async () => {
+		await invite();
+		const token = await requestLink();
+		await db
+			.update(tables.user)
+			.set({ status: "deactivated" })
+			.where(eq(tables.user.id, userId));
+
+		expect((await reset(token)).status).toBe(200);
+
+		expect(await isConfirmed()).toBe(false);
+		expect(await membership()).toBeUndefined();
+		expect((await signIn(newPassword)).status).toBe(403);
+	});
+
+	test("a removed member stays out", async () => {
+		await invite("accepted");
+		const [member] = await db
+			.insert(tables.userOrganization)
+			.values({ userId, organizationId: orgId, role: "developer" })
+			.returning();
+		const removal = await app.request(`/team/${orgId}/members/${member.id}`, {
+			method: "DELETE",
+			headers: { Cookie: adminCookie },
+		});
+		expect(removal.status).toBe(200);
+
+		expect((await reset(await requestLink())).status).toBe(200);
+		expect((await signIn(newPassword)).status).toBe(200);
+
+		expect(await isConfirmed()).toBe(true);
+		expect(await membership()).toBeUndefined();
+	});
+});
+
+async function insertProvider({ enforced }: { enforced: boolean }) {
+	await db.insert(tables.ssoProvider).values({
+		issuer: `${apiUrl}/auth/sso/saml2/sp/metadata?providerId=${providerId}`,
+		domain: "example.com",
+		providerId,
+		organizationId: orgId,
+		enforced,
+		domainVerified: true,
+		samlConfig: JSON.stringify({
+			entryPoint: testIdp.entryPoint,
+			cert: testIdp.certificate,
+			callbackUrl: `${apiUrl}/auth/sso/saml2/sp/acs/${providerId}`,
+			spMetadata: {},
+			idpMetadata: { entityID: testIdp.entityId },
+			wantAssertionsSigned: true,
+			identifierFormat:
+				"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+		}),
+	});
+}
+
+function cookies(response: Response) {
+	return response.headers
+		.getSetCookie()
+		.map((cookie) => cookie.split(";")[0])
+		.join("; ");
+}
+
+async function signInWithSso() {
+	const started = await post("/auth/sign-in/sso", {
+		email: address,
+		callbackURL: "http://localhost:3002/dashboard",
+	});
+	expect(started.status).toBe(200);
+	const { url } = (await started.json()) as { url: string };
+	const request = readSamlRequest(url);
+	const relayState = new URL(url).searchParams.get("RelayState");
+	const acsUrl = `${apiUrl}/auth/sso/saml2/sp/acs/${providerId}`;
+	return await app.request(new URL(acsUrl).pathname, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/x-www-form-urlencoded",
+			Cookie: cookies(started),
+		},
+		body: new URLSearchParams({
+			SAMLResponse: signedSamlResponse({
+				email: address,
+				acsUrl,
+				audience: request.issuer,
+				inResponseTo: request.id,
+			}),
+			...(relayState ? { RelayState: relayState } : {}),
+		}).toString(),
+	});
+}
+
+describe("directory sync after a password reset", () => {
+	beforeEach(async () => {
+		vi.stubEnv("SSO_ENABLED", "true");
+		await db.insert(tables.scimToken).values({
+			tokenHash: getApiKeyFingerprint(scimToken),
+			maskedToken: "scim…",
+			organizationId: orgId,
+			createdBy: "test-user-id",
+		});
+	});
+
+	async function push() {
+		return await post(
+			"/scim/v2/Users",
+			{ userName: address, active: true },
+			{ Authorization: `Bearer ${scimToken}` },
+		);
+	}
+
+	async function currentUser(response: Response) {
+		const me = await app.request("/user/me", {
+			headers: { Cookie: cookies(response) },
+		});
+		expect(me.status).toBe(200);
+		return ((await me.json()) as { user: { id: string } }).user.id;
+	}
+
+	test.each([true, false])(
+		"the push succeeds and the person signs in with SSO (Require SSO: %s)",
+		async (enforced) => {
+			await insertProvider({ enforced });
+			const refused = await push();
+			expect(refused.status).toBe(409);
+			expect(((await refused.json()) as { detail: string }).detail).toBe(
+				"The email address of the existing account is not confirmed. Ask the person to reset their password, then retry.",
+			);
+
+			expect((await reset(await requestLink())).status).toBe(200);
+
+			expect((await push()).status).toBe(201);
+			expect((await membership())?.role).toBe("developer");
+			expect((await signIn(newPassword)).status).toBe(enforced ? 403 : 200);
+
+			const signedIn = await signInWithSso();
+			expect(signedIn.headers.get("location")).toBe(
+				"http://localhost:3002/dashboard",
+			);
+			expect(await currentUser(signedIn)).toBe(userId);
+		},
+	);
+});

@@ -2002,7 +2002,7 @@ airside.openapi(inviteCrewMember, async (c) => {
 		inviteAction = "Sign in and verify your email";
 		resetHint = `
 
-Don't remember this account? Reset its password first, then sign in and verify your email:
+Don't remember this account? Reset its password, which also verifies your email, then sign in:
 ${process.env.UI_URL ?? "https://llmgateway.io"}/forgot-password`;
 	}
 	const sendInvite = async () => {

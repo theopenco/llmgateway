@@ -1,3 +1,5 @@
+import { createHmac } from "node:crypto";
+
 import {
 	getCurrentAdapter,
 	runWithTransaction,
@@ -12,27 +14,31 @@ import {
 	verifyEmail,
 } from "better-auth/api";
 
-import { createAuthDatabase } from "@/auth/database.js";
+import { createAuthDatabase, type AuthDatabase } from "@/auth/database.js";
+import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
 
 import { and, db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
 
 import type { Account, AuthContext, BetterAuthPlugin, User } from "better-auth";
 
 async function withUserTransaction<T>(
 	userId: string | undefined,
 	context: AuthContext,
-	callback: () => Promise<T>,
+	callback: (database: AuthDatabase) => Promise<T>,
 ): Promise<T> {
 	if (!userId) {
-		return await callback();
+		return await callback(db);
 	}
+	let database: AuthDatabase = db;
 	// Serialize credential and session writes with email confirmation.
 	return await runWithTransaction(
 		{
 			...context.adapter,
 			transaction: async (run) =>
 				await db.transaction(async (tx) => {
+					database = tx;
 					await tx
 						.select({ id: tables.user.id })
 						.from(tables.user)
@@ -51,8 +57,52 @@ async function withUserTransaction<T>(
 					return await run(createAuthDatabase(tx)(context.options));
 				}),
 		},
-		callback,
+		() => callback(database),
 	);
+}
+
+/**
+ * The id of a reset link's row. It names the address the link was mailed to,
+ * so the row shows whether that is still the address of the account.
+ */
+function resetLinkId(token: string, email: string): string {
+	return createHmac("sha256", getApiKeyHashSecret())
+		.update(`password-reset-link:v1:${token}:${email}`)
+		.digest("base64url");
+}
+
+/**
+ * Confirms the account's address if the reset link was mailed to it, in the
+ * transaction that holds the user lock. Returns the user when this call
+ * confirmed it. Blocked accounts are left alone. So are admin-allowlisted
+ * addresses of self-hosted installs, where a confirmed one grants admin and an
+ * operator confirms it.
+ */
+async function confirmMailedAddress(
+	database: AuthDatabase,
+	context: AuthContext,
+	link: { id: string; userId: string; token: string },
+): Promise<User | undefined> {
+	const [user] = await database
+		.select({
+			email: tables.user.email,
+			emailVerified: tables.user.emailVerified,
+			status: tables.user.status,
+		})
+		.from(tables.user)
+		.where(eq(tables.user.id, link.userId));
+	if (
+		!user ||
+		user.emailVerified ||
+		user.status !== "active" ||
+		link.id !== resetLinkId(link.token, user.email) ||
+		(process.env.HOSTED !== "true" && isAdminAllowlistedEmail(user.email))
+	) {
+		return undefined;
+	}
+	return await context.internalAdapter.updateUser(link.userId, {
+		emailVerified: true,
+	});
 }
 
 async function createVerifiedSession(
@@ -317,18 +367,42 @@ export function serializedPasswordReset({
 							written = hash;
 						}),
 					};
+					let confirmed: User | undefined;
 					const result = await withUserTransaction(
 						verification?.value,
 						context,
-						() =>
-							resetPassword({
+						async (database) => {
+							const response = await resetPassword({
 								...ctx,
 								context,
 								asResponse: false,
 								returnHeaders: false,
 								returnStatus: false,
-							}),
+							});
+							if (token && verification) {
+								confirmed = await confirmMailedAddress(database, ctx.context, {
+									id: verification.id,
+									userId: verification.value,
+									token,
+								});
+							}
+							return response;
+						},
 					);
+					if (confirmed) {
+						try {
+							await ctx.context.options.emailVerification?.afterEmailVerification?.(
+								confirmed,
+								ctx.request,
+							);
+						} catch (error) {
+							// The reset is committed; the next sign-in accepts invites.
+							logger.error(
+								"Follow-up of a confirmed address failed",
+								error instanceof Error ? error : new Error(String(error)),
+							);
+						}
+					}
 					recordCredentialHash(result, written);
 					return result;
 				},
@@ -368,14 +442,31 @@ export function serializedPasswordReset({
 							},
 						};
 					}
-					const result = await withUserTransaction(user?.id, context, () =>
-						requestPasswordReset({
-							...ctx,
-							context,
-							asResponse: false,
-							returnHeaders: false,
-							returnStatus: false,
-						}),
+					const result = await withUserTransaction(
+						user?.id,
+						context,
+						async (database) => {
+							const response = await requestPasswordReset({
+								...ctx,
+								context,
+								asResponse: false,
+								returnHeaders: false,
+								returnStatus: false,
+							});
+							if (delivery) {
+								const [{ token, user: recipient }] = delivery;
+								await database
+									.update(tables.verification)
+									.set({ id: resetLinkId(token, recipient.email) })
+									.where(
+										eq(
+											tables.verification.identifier,
+											`reset-password:${token}`,
+										),
+									);
+							}
+							return response;
+						},
 					);
 					// Mail delivery must not hold the user lock or a database connection.
 					if (delivery && sendResetPassword) {
