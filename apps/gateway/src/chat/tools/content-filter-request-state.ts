@@ -12,9 +12,12 @@ interface RateLimitedKey {
 	until: number;
 }
 
-/** Keys that answered 429 to any moderation call of one request. */
+/**
+ * Keys that answered 429 to a moderation call: one set for a request's deciding
+ * checks and one for each run of a shadow.
+ */
 export class ModerationRateLimits {
-	/** The latest 429 of the request. */
+	/** The latest 429. */
 	public last: ContentFilterFailure | undefined;
 	private readonly keys = new Map<string, RateLimitedKey>();
 
@@ -55,6 +58,7 @@ export class ModerationRateLimits {
  */
 export class ContentFilterRequestState {
 	public errors = new ContentFilterErrorSummary();
+	/** Of the deciding checks; a shadow brings its own. */
 	public readonly rateLimits = new ModerationRateLimits();
 	private holds = 0;
 

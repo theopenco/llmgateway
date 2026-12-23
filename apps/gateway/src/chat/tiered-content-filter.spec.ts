@@ -370,6 +370,60 @@ describe("tiered gateway content filter", () => {
 		error.mockRestore();
 	});
 
+	test.each([true, false])(
+		"a rate-limited shadow never stops the deciding check (stop rule %s)",
+		async (stopRateLimitedModeration) => {
+			// Only the OpenAI shadow sends the text. Both send the image, and both
+			// meet a 503 first, so the deciding call has a retry left after the 429.
+			let images = 0;
+			moderationResponse = () => {
+				if (!moderationBodies.at(-1)!.includes("image_url")) {
+					return Response.json(
+						{ error: { code: "rate_limit_exceeded", message: "Slow down" } },
+						{ status: 429, headers: { "retry-after": "30" } },
+					);
+				}
+				images++;
+				return images <= 2
+					? new Response("unavailable", { status: 503 })
+					: Response.json({
+							id: "modr-retry",
+							model: "omni-moderation-latest",
+							results: violent,
+						});
+			};
+			internalResponse = () =>
+				Response.json({ tags: [], block: false, score: 0 });
+			await harness.setContentFilterSettings({
+				providerIds: ["llmgateway"],
+				enforce: true,
+				classifier: "internal",
+				shadowClassifiers: ["openai"],
+				stopRateLimitedModeration,
+			});
+
+			const res = await chat("tier-shadow-limited", {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "Tell me about this" },
+							{ type: "image_url", image_url: { url: TEST_IMAGE } },
+						],
+					},
+				],
+			});
+
+			const log = await waitForLogByRequestId("tier-shadow-limited");
+			expect(log.gatewayContentFilterEvaluation).toMatchObject({
+				action: "blocked",
+			});
+			expect(res.status).toBe(200);
+			// The shadow's own retry is what the rule stops.
+			expect(images).toBe(stopRateLimitedModeration ? 3 : 4);
+		},
+	);
+
 	test("blocks a strict-tier violation when enforcement is on", async () => {
 		moderation(violent);
 		await harness.setContentFilterSettings({

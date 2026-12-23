@@ -169,9 +169,12 @@ the verdict, and `applyLowTrustImageGate` marks the deciding evaluation blocked
 
 Every classifier fails open. OpenAI moderation retries a network error or 5xx
 once, and a 429 twice on another key when one exists; a rejected internal-only
-key is swapped once. No attempt starts while every key has answered 429 in this
-request and none is free again within the longest retry pause. That decision and
-the one `gateway_content_filter_error` line per request live in
+key is swapped once. With `stopRateLimitedModeration` (admin content filter
+setting, off by default: it can cost a verdict), no attempt starts while every
+key has answered 429 in this request and none is free again within the longest
+retry pause; a shadow keeps rate limits of its own, so it never stops the
+deciding check. That decision and the one `gateway_content_filter_error` line per
+request live in
 `ContentFilterRequestState` (`chat/tools/content-filter-request-state.ts`):
 classifier code records failures there, holds it while calls run, and never logs
 them itself. The line is an `error` when a final failure is one by

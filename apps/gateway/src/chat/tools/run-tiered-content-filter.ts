@@ -60,6 +60,7 @@ export async function startTieredContentFilter(
 	const { plan, context } = options;
 	// Shared by the deciding classifier and the shadows, so that a request's
 	// failed calls make one log line, written when the last of them has ended.
+	// Its rate limits belong to the deciding classifier alone.
 	const requestState = getContentFilterRequestState(context);
 	const checkOptions = { ...options, context: { ...context, requestState } };
 	const run = async (signal: AbortSignal | undefined) => {

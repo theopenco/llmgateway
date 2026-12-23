@@ -3,6 +3,7 @@ import { isEuGatewayMode } from "@/lib/eu-mode.js";
 
 import { logger, toError } from "@llmgateway/logger";
 
+import { ModerationRateLimits } from "./content-filter-request-state.js";
 import {
 	checkInternalContentFilter,
 	hasInternalContentFilterCredential,
@@ -425,7 +426,8 @@ export async function runShadowContentFilters(
 				return await runContentFilterClassifier(
 					classifier,
 					messages,
-					context,
+					// A shadow's 429s must never stop the deciding check's calls.
+					{ ...context, rateLimits: new ModerationRateLimits() },
 					undefined,
 					{
 						imagesAllowed: options.imagesAllowed,
