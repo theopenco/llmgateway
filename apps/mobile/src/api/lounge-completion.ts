@@ -336,7 +336,7 @@ export async function generateLoungeReply({
 						xhrStreamFetch((payload) => onReply(stream.consume(payload))),
 					),
 				}),
-			() => !signal.aborted && stream.reply === before,
+			{ mayRepeat: () => !signal.aborted && stream.reply === before },
 		);
 		if (
 			!stream.reply.content &&

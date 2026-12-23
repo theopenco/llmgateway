@@ -38,7 +38,7 @@ export function GenerateSkill({
 							headers: { "x-llmgateway-key": token },
 							signal: controller.signal,
 						}),
-					() => !controller.signal.aborted,
+					{ mayRepeat: () => !controller.signal.aborted },
 				);
 				if (!data) {
 					throw new Error(

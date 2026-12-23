@@ -3,7 +3,8 @@ import { useState } from "react";
 import { Alert, Text, View } from "react-native";
 
 import { api, client, queryClient } from "@/api/client";
-import { ensureGatewayKey } from "@/api/gateway-key";
+import { readableMessage } from "@/api/errors";
+import { addKnowledgeFile } from "@/api/knowledge";
 import { ProjectForm } from "@/components/ProjectForm";
 import { toast } from "@/components/Toast";
 import {
@@ -82,15 +83,11 @@ export function ProjectDetail({
 			if (!file) {
 				return;
 			}
-			const token = await ensureGatewayKey(billingProjectId);
-			await client.POST("/chat-projects/{id}/files", {
-				params,
-				body: {
-					name: file.name,
-					mimeType: file.mimeType,
-					contentBase64: file.base64,
-				},
-				headers: { "x-llmgateway-key": token },
+			await addKnowledgeFile({
+				projectId: id,
+				billingProjectId,
+				file,
+				listed: detail.data?.files.map((entry) => entry.id) ?? [],
 			});
 			toast(`Added ${file.name}`, "document");
 		},
@@ -214,8 +211,9 @@ export function ProjectDetail({
 								icon="document"
 								title={file.name}
 								subtitle={
-									file.error ??
-									`${fileStates[file.status] ?? file.status} · ${file.chunkCount} ${file.chunkCount === 1 ? "excerpt" : "excerpts"}`
+									file.error
+										? readableMessage(file.error)
+										: `${fileStates[file.status] ?? file.status} · ${file.chunkCount} ${file.chunkCount === 1 ? "excerpt" : "excerpts"}`
 								}
 								trailing={
 									<IconButton

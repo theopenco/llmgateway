@@ -28,7 +28,14 @@ export function gatewayFetch(projectId: string, send?: Send): Send {
 export async function withGatewayKey<T>(
 	projectId: string,
 	send: (token: string) => Promise<T>,
-	mayRepeat: () => boolean = () => true,
+	{
+		mayRepeat = () => true,
+		clearFailed = async () => true,
+	}: {
+		mayRepeat?: () => boolean;
+		/** Clears what the refused call left behind. The call repeats only then. */
+		clearFailed?: () => Promise<boolean>;
+	} = {},
 ): Promise<T> {
 	const token = await ensureGatewayKey(projectId);
 	try {
@@ -37,7 +44,7 @@ export async function withGatewayKey<T>(
 		const current = mayRepeat()
 			? await ensureGatewayKey(projectId).catch(() => token)
 			: token;
-		if (current === token) {
+		if (current === token || !(await clearFailed().catch(() => false))) {
 			throw error;
 		}
 		return await send(current);
