@@ -949,6 +949,8 @@ Each provider attempt creates its own log entry. Failed attempts that were retri
 
 This allows you to distinguish between unrecovered failures and failures that were transparently recovered via retry. In the dashboard, retried logs display a "Retried" badge with a link to the successful log.
 
+[`/v1/moderations`](/features/moderations) is different: a request writes one log entry. When an attempt failed, the entry lists the failed attempts and the one that succeeded under `routingMetadata.routing`.
+
 ### Impact on Provider Health
 
 Failed attempts still count against the provider's uptime score, even when the request was successfully retried on another provider. This means:
