@@ -27,6 +27,7 @@ import {
 } from "@llmgateway/db";
 import { LOG_RETENTION_DAYS } from "@llmgateway/shared/log-retention";
 
+import { logProcessEvent } from "./services/log-process-event.js";
 import {
 	batchProcessLogs,
 	LOG_QUEUE_BATCH_SIZE,
@@ -37,6 +38,7 @@ import {
 	recoverAbandonedLogBatches,
 } from "./worker.js";
 
+import type * as LogProcessEvents from "./services/log-process-event.js";
 import type * as Shutdown from "./shutdown.js";
 import type { QueuedLogData } from "@llmgateway/db";
 
@@ -45,6 +47,11 @@ vi.mock("./shutdown.js", async (importOriginal) => ({
 	...(await importOriginal<typeof Shutdown>()),
 	interruptibleSleep: async () => {},
 }));
+
+vi.mock("./services/log-process-event.js", async (importOriginal) => {
+	const original = await importOriginal<typeof LogProcessEvents>();
+	return { ...original, logProcessEvent: vi.fn(original.logProcessEvent) };
+});
 
 // Bypasses the per-process sweep interval: each call is far past the last.
 let sweepClock = Date.now();
@@ -658,6 +665,71 @@ describe("log ingestion idempotency", () => {
 			expect(await orgCredits()).toBe("99.99");
 		},
 	);
+
+	it("bills rows with long model names and errors without loading them in full", async () => {
+		const name = (index: number) => `${index}/${"m".repeat(4_000_000)}`;
+		const rows = Array.from({ length: 8 }, (_, index) =>
+			queuedLog({
+				id: `idem-log-${randomUUID()}`,
+				requestedModel: name(index),
+				usedModel: name(index),
+				usedModelMapping: name(index),
+				usedProvider: "custom",
+				finishReason: "upstream_error",
+				errorDetails: {
+					statusCode: 500,
+					statusText: "Error",
+					responseText: `"${"e".repeat(4_000_000)}`,
+				},
+			}),
+		);
+		const healthy = queuedLog({
+			id: `idem-log-${randomUUID()}`,
+			errorDetails: { statusCode: 429, statusText: "", responseText: "busy" },
+		});
+		for (const row of [...rows, healthy]) {
+			await publishToQueue(LOG_QUEUE, row);
+		}
+		while ((await processLogQueue()) > 0) {
+			// The queue is claimed in parts.
+		}
+		// Stored before NUL characters were left out.
+		await db.execute(
+			sql`update ${log} set error_details = replace(error_details::text, '"Error"', '"E\\u0000"')::json where id = ${rows[0].id}`,
+		);
+
+		vi.mocked(logProcessEvent).mockClear();
+		await batchProcessLogs();
+
+		expect(await orgCredits()).toBe("99.91");
+		const events = new Map(
+			vi
+				.mocked(logProcessEvent)
+				.mock.calls.map(([event]) => [event.logId, event]),
+		);
+		expect(events.size).toBe(9);
+		for (const [index, row] of rows.entries()) {
+			const event = events.get(row.id!)!;
+			expect(event.requestedModel).toBe(name(index).slice(0, 512));
+			expect(event.usedModelMapping).toBe(name(index).slice(0, 512));
+			expect(event.errorDetails).toMatchObject({ statusCode: 500 });
+			expect(event.errorDetails?.responseText).toHaveLength(10_000);
+		}
+		expect(events.get(healthy.id!)?.errorDetails).toEqual(healthy.errorDetails);
+
+		const stored = await db
+			.select({
+				requested: sql<number>`length(${log.requestedModel})`,
+				mapping: sql<number>`length(${log.usedModelMapping})`,
+				used: sql<number>`length(${log.usedModel})`,
+			})
+			.from(log)
+			.where(eq(log.usedProvider, "custom"));
+		const length = name(0).length;
+		expect(stored).toEqual(
+			rows.map(() => ({ requested: length, mapping: length, used: 512 })),
+		);
+	});
 
 	it("shortens long ids and model names to what an index holds", async () => {
 		const long = randomBytes(6_000).toString("base64");

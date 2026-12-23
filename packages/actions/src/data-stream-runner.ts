@@ -8,6 +8,7 @@ import {
 	inArray,
 	lte,
 	or,
+	shortLogColumns,
 	sql,
 	tables,
 } from "@llmgateway/db";
@@ -161,7 +162,7 @@ async function fetchBatch(
 			organizationId: t.organizationId,
 			projectId: t.projectId,
 			apiKeyId: t.apiKeyId,
-			requestedModel: t.requestedModel,
+			requestedModel: shortLogColumns.requestedModel,
 			requestedProvider: t.requestedProvider,
 			usedModel: t.usedModel,
 			usedProvider: t.usedProvider,

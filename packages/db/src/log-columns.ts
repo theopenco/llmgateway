@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 
+import { sql } from "drizzle-orm";
+
 import { stripRetentionSensitiveLogFields } from "./log-retention.js";
+import { log } from "./schema.js";
 
 import type { LogInsertData } from "./types.js";
 
@@ -116,18 +119,69 @@ function fitColumns<T extends LogInsertData>(
 
 const MAX_ERROR_TEXT_LENGTH = 10_000;
 
+function shortenErrorText(value: unknown): unknown {
+	if (typeof value === "string") {
+		return value.slice(0, MAX_ERROR_TEXT_LENGTH);
+	}
+	if (typeof value !== "object" || value === null) {
+		return value;
+	}
+	const text = JSON.stringify(value);
+	return text.length > MAX_ERROR_TEXT_LENGTH
+		? text.slice(0, MAX_ERROR_TEXT_LENGTH)
+		: value;
+}
+
+/** Shortens every field: some details carry more than their declared type. */
+export function shortenErrorDetails<T extends LogInsertData["errorDetails"]>(
+	details: T,
+): T {
+	return (
+		details &&
+		(Object.fromEntries(
+			Object.entries(details).map(([key, value]) => [
+				key,
+				shortenErrorText(value),
+			]),
+		) as T)
+	);
+}
+
 function shortenErrors<T extends LogInsertData>(data: T): T {
-	const shorten = (details: T["errorDetails"]) =>
-		details && {
-			...details,
-			responseText: details.responseText?.slice(0, MAX_ERROR_TEXT_LENGTH),
-			cause: details.cause?.slice(0, MAX_ERROR_TEXT_LENGTH),
-		};
 	return {
 		...data,
-		errorDetails: shorten(data.errorDetails),
-		internalErrorDetails: shorten(data.internalErrorDetails),
+		errorDetails: shortenErrorDetails(data.errorDetails),
+		internalErrorDetails: shortenErrorDetails(data.internalErrorDetails),
 	};
+}
+
+const MAX_LOADED_ERROR_BYTES = 32_768;
+
+/**
+ * Columns to select in place of the stored ones where many rows are loaded at
+ * once: a model name and an error can each be many megabytes long.
+ */
+export const shortLogColumns = {
+	requestedModel: sql<string>`left(${log.requestedModel}, ${sql.raw(String(MAX_INDEXED_LENGTH))})`,
+	usedModelMapping: sql<
+		string | null
+	>`left(${log.usedModelMapping}, ${sql.raw(String(MAX_INDEXED_LENGTH))})`,
+	// A long error is read as text: JSON operators fail on an escaped NUL.
+	errorDetails: sql<LogInsertData["errorDetails"]>`case
+		when octet_length(${log.errorDetails}::text) > ${sql.raw(String(MAX_LOADED_ERROR_BYTES))} then json_build_object(
+			'statusCode', coalesce(substring(${log.errorDetails}::text from '"statusCode": ?([0-9]{1,5})')::int, 0),
+			'statusText', '',
+			'responseText', left(${log.errorDetails}::text, ${sql.raw(String(MAX_ERROR_TEXT_LENGTH))})
+		)
+		else ${log.errorDetails}
+	end`.mapWith(log.errorDetails),
+};
+
+/** Shortens a model name for a log line. */
+export function shortModelName<T extends string | null | undefined>(
+	name: T,
+): T | string {
+	return typeof name === "string" ? name.slice(0, MAX_INDEXED_LENGTH) : name;
 }
 
 function shortenModels<T extends LogInsertData>(data: T): T {

@@ -64,7 +64,13 @@ describe("fitLogColumns", () => {
 	});
 
 	it("shortens the model name and error text of a rejected request", () => {
-		const details = { statusCode: 400, statusText: "", responseText: long };
+		const details = {
+			statusCode: 400,
+			statusText: "",
+			responseText: long,
+			message: long,
+			nested: { long },
+		};
 		const stored = fitLogColumns(
 			row({
 				finishReason: "client_error",
@@ -77,6 +83,8 @@ describe("fitLogColumns", () => {
 		expect(stored.requestedModel).toBe(toIndexedText(long));
 		expect(stored.errorDetails?.responseText).toHaveLength(10_000);
 		expect(stored.errorDetails?.cause).toHaveLength(10_000);
+		expect(stored.errorDetails).toHaveProperty("message.length", 10_000);
+		expect(stored.errorDetails).toHaveProperty("nested.length", 10_000);
 		expect(stored.internalErrorDetails?.responseText).toHaveLength(10_000);
 	});
 

@@ -27,7 +27,7 @@ export function queueConsumersKey(queue: string): string {
 
 /**
  * UTF-8 bytes after which a claim takes no further item, and that a list of
- * items is sent in. Redis and Postgres both end the connection at 1 GB.
+ * items is sent in.
  */
 export const QUEUE_CHUNK_BYTES = 64 * 1024 * 1024;
 
