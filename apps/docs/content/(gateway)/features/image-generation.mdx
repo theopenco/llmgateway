@@ -74,6 +74,8 @@ Both `/v1/images/generations` and `/v1/images/edits` return a `usage` object wit
 
 `cost_details` has the same fields as `usage.cost_details` on [chat completions](#response-format).
 
+To estimate a cost before sending a request, open the model from the [models page](https://llmgateway.io/models?filters=1&imageGeneration=true). Its Pricing tab lists the price per image for the listed sizes and qualities, plus the token rates of models billed by tokens.
+
 ### GIF output
 
 GPT Image 2.6 Sunburst and Flare support `output_format: "gif"` on generations and edits, including multipart edits. Set `frame_count` (2–16) and `frame_duration_ms` (20–2000) to control the animation. Omit them to use OpenAI's defaults. `output_compression` is not supported for GIF.

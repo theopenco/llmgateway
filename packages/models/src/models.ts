@@ -462,6 +462,12 @@ export interface ProviderModelMapping {
 	 */
 	imageOutputTokensByResolution?: Record<string, number>;
 	/**
+	 * Image output tokens the provider publishes per `<quality>/<size>`, for
+	 * models whose usage varies with quality. Shown as price estimates only:
+	 * billing uses the tokens each response reports.
+	 */
+	imageOutputTokenEstimates?: Record<string, number>;
+	/**
 	 * Resolution-based token counts for image input.
 	 * Maps resolution keys (e.g., "1K", "2K", "4K", "default") to tokens per image.
 	 * The per-token price comes from imageInputPrice.
@@ -884,7 +890,9 @@ export interface ProviderModelMapping {
 	 */
 	stability?: StabilityLevel;
 	/**
-	 * Date when the model mapping will be deprecated (still usable but filtered from selection algorithms)
+	 * Date from which selection algorithms skip the mapping: auto, smart routing
+	 * and dynamic routes, even when it is their only model. Requests naming the
+	 * model still work. Never set a past date while callers may rely on those.
 	 */
 	deprecatedAt?: Date;
 	/**

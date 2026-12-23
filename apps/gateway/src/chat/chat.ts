@@ -535,7 +535,10 @@ import {
 	resolveAirsideProviderBaseUrl,
 } from "./tools/resolve-airside-model.js";
 import { resolveDynamicRouteClassification } from "./tools/resolve-dynamic-route-classification.js";
-import { resolveModelInfo } from "./tools/resolve-model-info.js";
+import {
+	deactivatedModelError,
+	resolveModelInfo,
+} from "./tools/resolve-model-info.js";
 import {
 	hasServiceTierEligiblePlatformCredential,
 	resolvePlatformCredential,
@@ -5205,20 +5208,48 @@ chat.openapi(completions, async (c) => {
 		let anyPostComplianceCandidate = false;
 		let blockedAutoRateLimit: ProviderRateLimitResult | undefined;
 		let excludedByPrice = false;
+		// Route or list models whose every mapping is past its deactivation date.
+		const retiredModelIds = new Set<string>();
 
 		for (const staticModelDef of models) {
-			const modelDef = airsideOwnedModelIds.has(staticModelDef.id)
+			const mergedModel = airsideOwnedModelIds.has(staticModelDef.id)
 				? mergeAirsideListingsIntoModel(
 						staticModelDef,
 						airsideListingsByModel.get(staticModelDef.id) ?? [],
 						airsidePairs.unlisted,
-					).modelInfo
-				: staticModelDef;
+					)
+				: undefined;
+			const modelDef = mergedModel?.modelInfo ?? staticModelDef;
 			if (
 				modelDef.id === "auto" ||
 				modelDef.id === "smart" ||
 				modelDef.id === "custom"
 			) {
+				continue;
+			}
+
+			// Checked before every filter below, so none of them hides the reason.
+			// Reads the catalogue's own mappings: a live model without an EU
+			// deployment is not retired.
+			const isConfiguredTarget = dynamicRouteSelection
+				? modelDef.id === dynamicRouteSelection.model
+				: configuredSmartModels?.includes(modelDef.id);
+			const targetMappings = isConfiguredTarget
+				? expandAllCatalogueProviderRegions(
+						(mergedModel?.allModelProviders ??
+							modelDef.providers) as ProviderModelMapping[],
+					)
+				: [];
+			if (
+				targetMappings.length > 0 &&
+				targetMappings.every(
+					(mapping) => mapping.deactivatedAt && now > mapping.deactivatedAt,
+				) &&
+				!activeCustomModelsByName
+					.get(modelDef.id)
+					?.some(customModelHasRoutingPrice)
+			) {
+				retiredModelIds.add(modelDef.id);
 				continue;
 			}
 
@@ -5855,6 +5886,24 @@ chat.openapi(completions, async (c) => {
 					);
 			}
 		} else {
+			// Before the rejections below: a retired model stays unavailable
+			// whatever the caller changes in the request.
+			const configuredTargets = dynamicRouteSelection
+				? [dynamicRouteSelection.model]
+				: configuredSmartModels;
+			if (configuredTargets?.every((id) => retiredModelIds.has(id))) {
+				const retired = deactivatedModelError(
+					configuredTargets[0],
+					configuredTargets[0],
+				);
+				await logGatewayRejection({
+					message: retired.message,
+					statusCode: 410,
+					statusText: "Gone",
+					cause: "model_deactivated",
+				});
+				throw retired;
+			}
 			// Compliance removed every otherwise-available candidate: fail closed
 			// with the policy 403 + security event rather than the generic errors or
 			// the hardcoded fallback below.

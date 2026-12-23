@@ -221,6 +221,18 @@ describe("usage notifications", () => {
 		await processNotifications(now);
 		expect(await db.query.notification.findMany()).toHaveLength(0);
 	});
+	it("sends one retirement notice when both dates are the same", async () => {
+		await enable("model_retirement");
+		await insertUsage();
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deprecatedAt: daysFromNow(7) });
+		await processNotifications(now);
+		const sent = await db.query.notification.findMany();
+		expect(sent.map((entry) => entry.title)).toEqual([
+			"Model deactivation approaching",
+		]);
+	});
 	it("matches the used mapping region when scheduling retirement alerts", async () => {
 		await enable("model_retirement");
 		await insertUsage();

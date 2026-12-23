@@ -2187,7 +2187,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const referenceContextSize = getReferenceContextSize(modelName)!;
 		expect(referenceContextSize).toBeGreaterThan(400_000);
 
@@ -2231,7 +2231,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		const contextSize = getReferenceContextSize(modelName)!;
 		const reference = getReferenceMaxOutput(modelName)!;
 		expect(reference).toBeLessThan(contextSize);
@@ -2269,7 +2269,7 @@ describe("airside provider portal", () => {
 		const company = await createCompany(cookie);
 		await claimProvider(cookie, company.id);
 		await activateClaim();
-		const modelName = "deepseek-v4.1-flash";
+		const modelName = "deepseek-v4.1-flash-1214";
 		// Filed before submissions were checked.
 		await db.insert(tables.providerDraftModel).values({
 			id: "legacy-short-window",
@@ -4122,6 +4122,11 @@ describe("airside provider portal", () => {
 			streaming: true,
 			status: "active",
 		});
+		// Left over from the catalogue row the listing took over.
+		await db
+			.update(tables.modelProviderMapping)
+			.set({ deprecatedAt: new Date("2026-01-01") })
+			.where(eq(tables.modelProviderMapping.modelId, "mistral-large-3"));
 		const update = await app.request(
 			`/airside/models/${model.id}/price-filings`,
 			json(cookie, {
@@ -4153,6 +4158,10 @@ describe("airside provider portal", () => {
 		expect(replaced.every((mapping) => mapping.quantization === "fp8")).toBe(
 			true,
 		);
+		expect(replaced.map((mapping) => mapping.deprecatedAt)).toEqual([
+			null,
+			null,
+		]);
 		const euRow = replaced.find((mapping) => mapping.region === "eu-frankfurt");
 		expect(Number(euRow!.inputPrice)).toBeCloseTo(4e-6);
 		expect(Number(euRow!.cachedInputPrice)).toBeCloseTo(1e-6);
