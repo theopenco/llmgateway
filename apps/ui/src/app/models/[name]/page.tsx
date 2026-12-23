@@ -82,6 +82,7 @@ import {
 	providers as providerDefinitions,
 	expandAllProviderRegions,
 	getBatchEndpoints,
+	getOwnKeyTrainingNote,
 	type StabilityLevel,
 	getVirtualModelTarget,
 } from "@llmgateway/models";
@@ -197,6 +198,13 @@ export default async function ModelPage({ params }: PageProps) {
 	);
 	const visibleProviders =
 		activeProviders.length > 0 ? activeProviders : modelProviders;
+	const trainingNotes = Array.from(
+		new Set(
+			visibleProviders.flatMap(
+				(p) => getOwnKeyTrainingNote(providerInfoById.get(p.providerId)) ?? [],
+			),
+		),
+	);
 	// Search models bill per request only, so token and context stats are noise.
 	const isSearchModel = modelDef.output?.includes("search") ?? false;
 	// OCR models bill per page; their zero token prices would read as "free".
@@ -699,6 +707,11 @@ export default async function ModelPage({ params }: PageProps) {
 						model={adaptedModel}
 						performanceModelId={canonicalName}
 					/>
+					{trainingNotes.map((note) => (
+						<p key={note} className="mt-4 text-sm text-muted-foreground">
+							{note}
+						</p>
+					))}
 					<WhereItRuns
 						modelId={canonicalName}
 						mappings={activeProviders.map((p) => ({
