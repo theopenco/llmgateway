@@ -8,7 +8,11 @@ import {
 	costComponentSchema,
 	mapCostComponents,
 } from "@/lib/cost-components.js";
-import { resolveDateRange } from "@/lib/date-range.js";
+import {
+	dayKeyField,
+	rangeDaysInclusive,
+	resolveDateRange,
+} from "@/lib/date-range.js";
 import {
 	mapModeSplit,
 	modeSplitFields,
@@ -33,7 +37,8 @@ import {
 import { createRoute } from "@/utils/create-route.js";
 import {
 	bucketDate,
-	generateTimeSlots,
+	generateDaySlots,
+	generateHourSlots,
 	isValidTimeZone,
 	timezoneQueryField,
 	zonedTimeToUtc,
@@ -191,7 +196,9 @@ function padActivity(
 	isHourly: boolean,
 	timeZone: string,
 ): ActivityRow[] {
-	const slots = generateTimeSlots(startDate, endDate, isHourly, timeZone);
+	const slots = isHourly
+		? generateHourSlots(startDate, endDate, timeZone)
+		: generateDaySlots(startDate, endDate, timeZone);
 	const byDate = new Map(rows.map((r) => [r.date, r]));
 	return slots.map((slot) => byDate.get(slot) ?? buildEmptyActivityRow(slot));
 }
@@ -356,6 +363,9 @@ async function loadApiKeyBreakdownByDate({
 	return apiKeyBreakdownByDate;
 }
 
+// Ten years: the dashboard's "All time" preset starts in 2020.
+const MAX_ACTIVITY_RANGE_DAYS = 3660;
+
 // Define the route for getting activity data
 const getActivity = createRoute({
 	method: "get",
@@ -365,10 +375,10 @@ const getActivity = createRoute({
 			days: z
 				.string()
 				.transform((val) => parseInt(val, 10))
-				.pipe(z.number().int().positive())
+				.pipe(z.number().int().positive().max(MAX_ACTIVITY_RANGE_DAYS))
 				.optional(),
-			from: z.string().optional(),
-			to: z.string().optional(),
+			from: dayKeyField.optional(),
+			to: dayKeyField.optional(),
 			projectId: z.string().optional(),
 			apiKeyId: z.string().optional(),
 			timeRange: z.enum(["1h", "4h", "24h", "7d", "30d", "365d"]).optional(),
@@ -446,6 +456,11 @@ activity.openapi(getActivity, async (c) => {
 		}
 		startDate.setUTCMinutes(0, 0, 0);
 	} else if (from && to) {
+		if (rangeDaysInclusive(from, to) > MAX_ACTIVITY_RANGE_DAYS) {
+			throw new HTTPException(400, {
+				message: `Date range too large (max ${MAX_ACTIVITY_RANGE_DAYS} days)`,
+			});
+		}
 		startDate = zonedTimeToUtc(from + "T00:00:00.000", timeZone);
 		endDate = zonedTimeToUtc(to + "T23:59:59.999", timeZone);
 	} else {

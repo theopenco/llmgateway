@@ -463,6 +463,39 @@ describe("activity endpoint", () => {
 		expect(emptyDay.modelBreakdown).toEqual([]);
 	});
 
+	test("GET /activity covers the dashboard's all-time range day by day", async () => {
+		const res = await app.request(
+			"/activity?from=2020-01-01&to=2026-12-31&timezone=Europe/Berlin",
+			{ headers: { Cookie: token } },
+		);
+
+		expect(res.status).toBe(200);
+		const { activity } = (await res.json()) as {
+			activity: { date: string }[];
+		};
+		const dates = activity.map((day) => day.date);
+		expect(dates[0]).toBe("2020-01-01");
+		expect(dates.at(-1)).toBe("2026-12-31");
+		// Seven years with two leap days.
+		expect(new Set(dates).size).toBe(2557);
+		expect(dates).toHaveLength(2557);
+	});
+
+	test.each([
+		["a range over ten years", "from=2000-01-01&to=2020-01-01"],
+		["a day count over ten years", "days=3661"],
+		[
+			"a from date that is not a calendar date",
+			"from=2024-02-31&to=2024-03-01",
+		],
+		["a to date in another format", "from=2024-01-01&to=01/02/2024"],
+	])("GET /activity answers 400 for %s", async (_case, query) => {
+		const res = await app.request(`/activity?${query}`, {
+			headers: { Cookie: token },
+		});
+		expect(res.status).toBe(400);
+	});
+
 	test("GET /activity should filter by projectId", async () => {
 		const params = new URLSearchParams({
 			days: "7",

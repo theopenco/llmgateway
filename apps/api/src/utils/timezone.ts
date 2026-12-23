@@ -22,8 +22,8 @@ export const timezoneQueryField = z
 	.refine(isValidTimeZone, { message: "Invalid IANA timezone" })
 	.optional();
 
-// Intl.DateTimeFormat construction is expensive and generateTimeSlots calls it
-// in a loop (up to ~8800 iterations for 365d), so reuse one formatter per zone.
+// Intl.DateTimeFormat construction is expensive and generateHourSlots calls it
+// in a loop (once per hour of the range), so reuse one formatter per zone.
 const timeZoneFormatters = new Map<string, Intl.DateTimeFormat>();
 
 function getTimeZoneFormatter(timeZone: string): Intl.DateTimeFormat {
@@ -89,23 +89,49 @@ export function zonedTimeToUtc(localIso: string, timeZone: string): Date {
 }
 
 // Walk UTC hour boundaries (matching the hourly rollup buckets) and label each
-// in the requested timezone, deduping consecutive labels for daily granularity
-// and DST fall-back overlaps.
-export function generateTimeSlots(
+// in the requested timezone, deduping DST fall-back overlaps.
+export function generateHourSlots(
 	startDate: Date,
 	endDate: Date,
-	isHourly: boolean,
 	timeZone: string,
 ): string[] {
 	const slots: string[] = [];
 	const cur = new Date(startDate);
 	cur.setUTCMinutes(0, 0, 0);
 	while (cur.getTime() <= endDate.getTime()) {
-		const slot = formatInTimeZone(cur, timeZone, isHourly);
+		const slot = formatInTimeZone(cur, timeZone, true);
 		if (slots[slots.length - 1] !== slot) {
 			slots.push(slot);
 		}
 		cur.setUTCHours(cur.getUTCHours() + 1);
+	}
+	return slots;
+}
+
+// The calendar days, in the requested timezone, of the hourly buckets the range
+// covers. Steps a day at a time, so long ranges stay cheap.
+export function generateDaySlots(
+	startDate: Date,
+	endDate: Date,
+	timeZone: string,
+): string[] {
+	const slots: string[] = [];
+	const firstHour = new Date(startDate);
+	firstHour.setUTCMinutes(0, 0, 0);
+	const lastHour = new Date(endDate);
+	lastHour.setUTCMinutes(0, 0, 0);
+	if (firstHour > lastHour) {
+		return slots;
+	}
+	const last = formatInTimeZone(lastHour, timeZone, false);
+	const cur = new Date(
+		`${formatInTimeZone(firstHour, timeZone, false)}T00:00:00Z`,
+	);
+	let day = cur.toISOString().slice(0, 10);
+	while (day <= last) {
+		slots.push(day);
+		cur.setUTCDate(cur.getUTCDate() + 1);
+		day = cur.toISOString().slice(0, 10);
 	}
 	return slots;
 }
