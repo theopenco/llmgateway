@@ -267,7 +267,9 @@ describe("Log Processing", () => {
 				await billing;
 			});
 
-			test("others can add rows for the organization meanwhile", async () => {
+			test("others can add rows for the organization and wallet meanwhile", async () => {
+				// Billed first; the batch then waits for the other wallet.
+				const billed = await addUsage("5", [1]);
 				const wallet = await addUsage("5", [1]);
 				let billing: Promise<unknown> = Promise.resolve();
 				await db.transaction(async (tx) => {
@@ -285,9 +287,39 @@ describe("Log Processing", () => {
 							projectId: testProject.id,
 							externalId: randomUUID(),
 						});
+						const owner = {
+							organizationId: testOrg.id,
+							projectId: testProject.id,
+						};
+						await other.insert(tables.endUserSession).values({
+							...owner,
+							endCustomerId: billed.endCustomerId,
+							walletId: billed.id,
+							createdBy: testApiKey.createdBy,
+							tokenHash: randomUUID(),
+							expiresAt: new Date(Date.now() + 60_000),
+						});
+						await other.insert(tables.videoJob).values({
+							...owner,
+							apiKeyId: testApiKey.id,
+							endCustomerWalletId: billed.id,
+							requestId: randomUUID(),
+							mode: "credits",
+							usedMode: "credits",
+							model: "veo-3.1-generate-preview",
+							usedProvider: "google-vertex",
+							usedModel: "veo-3.1-generate-preview",
+							upstreamId: randomUUID(),
+							prompt: "A quiet lake",
+						});
 					});
 				});
 				await billing;
+				const [paid] = await db
+					.select({ balance: tables.wallet.balance })
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, billed.id));
+				expect(Number(paid.balance)).toBe(4);
 			});
 
 			test("a wallet pays for what its balance covers", async () => {

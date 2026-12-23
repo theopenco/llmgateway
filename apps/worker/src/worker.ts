@@ -1664,7 +1664,7 @@ export async function batchProcessLogs(): Promise<number> {
 					.select()
 					.from(tables.wallet)
 					.where(eq(tables.wallet.id, walletId))
-					.for("update");
+					.for("no key update");
 
 				if (!lockedWallet) {
 					logger.warn(

@@ -95,8 +95,9 @@ import type { ServerTypes } from "./vars.js";
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /**
- * Lock a wallet's organization. Every path that changes a wallet does this
- * before it touches the wallet, as the worker does, so they cannot deadlock.
+ * Lock a wallet's organization. Every path that changes both does this before
+ * it touches the wallet, as the worker does, so they cannot deadlock. A path
+ * that changes only the wallet, such as a test-mode grant, locks only that.
  * NO KEY UPDATE lets others insert rows that reference the organization.
  */
 async function lockWalletOrganization(
