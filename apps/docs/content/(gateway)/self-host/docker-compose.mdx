@@ -114,6 +114,27 @@ installation, verification, expiry behavior, and key rotation.
 The admin organization page prefetches its tabs in the background for faster
 switching, preserving pagination and filters.
 
+## Content filter fallback
+
+The [content filter](/resources/error-handling#gateway-content-filter) has one deciding classifier; shadow classifiers score the same requests and only record their verdicts. When the deciding classifier returns no verdict on a request's text, a shadow classifier's can stand in. In the admin dashboard, under **Content filter**, set **When the deciding classifier returns no verdict**:
+
+- **Off** (default): nothing else decides. The request goes through and is recorded as having no verdict.
+- **Monitor**: the shadow verdict is recorded and counted as the fallback verdict. It never blocks or delays a request.
+- **Enforce**: the shadow verdict also blocks, wherever the deciding classifier would have: the same providers and sample rate, the same exemptions, the same response. Requests that are only logged behave as on **Monitor**.
+
+With **Enforce**, the deciding check can take up to its full timeout before the fallback decides: 60 seconds for OpenAI moderation, all retries together, 60 seconds for Jev, and 5 seconds for the internal classifier. A text-only deciding classifier also waits for the image check it hands to OpenAI, so a request with images can take up to OpenAI's timeout. A shadow verdict that is not in by then is awaited for up to 2 more seconds.
+
+How it decides:
+
+- It needs at least one shadow classifier. The first one, in the order they are configured, that returned a verdict counts.
+- "No verdict" means that part of the request's text was never scored, and nothing that was scored is a violation. A violation in the scored part stands as the deciding verdict. A failed image check alone does not count, and neither does a request without text.
+- **Groups the fallback may block** defaults to child safety and cyber abuse. If **Block only selected groups** is on, the group must be selected there too. Other matches are only recorded.
+- It reads text, never images. It does not open child-safety review cases, count toward automatic suspension or child-safety statistics, or decide for the low-trust image policy.
+- If no shadow classifier has a verdict either, the request goes through and is recorded as having no verdict.
+- Flagged requests are preserved under the same rules as the deciding classifier's, marked as decided by the fallback. **Content filter → Classifier comparison** lists what the fallback decided, flagged and blocked, separately from the deciding numbers.
+
+The EU gateway runs no shadow classifiers, so the setting has no effect there.
+
 ## Image safety
 
 The gateway can screen image inputs (Chat Completions, Messages, Responses, Images and Videos) and generated images for known and suspected child sexual abuse material (CSAM) before any other classifier or the provider sees them. It hashes each image (SHA-256, MD5 and [PDQ](https://github.com/facebook/ThreatExchange/tree/main/pdq)) and sends the hashes, and optionally the image, to a moderation service you run, which answers `allow` or `block` per request. The gateway holds no vendor credentials. Hash lists and image classifiers for this purpose are only available to approved organizations; configure them in that service.

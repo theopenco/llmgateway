@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { saveEscapeRun, takeEscapeTurn } from "@/api/escape";
 import { EscapeBoard, EscapeHud } from "@/components/EscapeBoard";
 import { ModelPicker } from "@/components/ModelPicker";
+import { ReportSheet } from "@/components/ReportSheet";
 import { Thinking } from "@/components/Thinking";
 import {
 	Button,
@@ -20,6 +21,7 @@ import {
 	styles,
 } from "@/components/ui";
 import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useLeaveGuard } from "@/hooks/use-leave-guard";
 import { useEscapeModel } from "@/lib/escape-model";
 import { outcomeLabel } from "@/lib/escape-outcome";
 import { EscapeSession } from "@/lib/escape-session";
@@ -60,6 +62,7 @@ export function Escape({
 	const model = useEscapeModel();
 	const focused = useIsFocused();
 	const [dock, setDock] = useState(120);
+	const [reporting, setReporting] = useState(false);
 	const turn = useMutation({
 		mutationFn: ({
 			body,
@@ -106,6 +109,13 @@ export function Escape({
 	const level = getLevel(run.game.levelId);
 	const selected = model.data ?? "openai/gpt-6.1-terra";
 	const finished = outcome !== "running";
+	useLeaveGuard(run.game.step > 0 && !run.saved && !run.saving, {
+		title: "Leave this run?",
+		message: finished
+			? "It has not been saved yet. Retry saving it to keep it."
+			: "A run that is not finished is not kept.",
+		agree: "Leave",
+	});
 	const unavailable = model.isPending || model.isError || model.save.isPending;
 	const reset = (levelId = run.game.levelId) => {
 		if (!run.game.step && !run.thinking) {
@@ -139,6 +149,11 @@ export function Escape({
 				actions={[
 					{ title: "Saved runs", icon: "history", onPress: onHistory },
 					{ title: "New run", icon: "retry", onPress: () => reset() },
+					run.trace.length > 0 && {
+						title: "Report",
+						icon: "flag",
+						onPress: () => setReporting(true),
+					},
 				]}
 			>
 				<View
@@ -153,7 +168,13 @@ export function Escape({
 				</View>
 			</Menu>
 		</View>,
-		[run.game.step > 0, run.thinking, !!run.saveError, run.game.levelId],
+		[
+			run.game.step > 0,
+			run.trace.length > 0,
+			run.thinking,
+			!!run.saveError,
+			run.game.levelId,
+		],
 	);
 	return (
 		<View style={styles.screen}>
@@ -380,6 +401,22 @@ export function Escape({
 					)}
 				</Glass>
 			</View>
+			<ReportSheet
+				subject={
+					reporting
+						? {
+								kind: "escape",
+								name: run.model ?? selected,
+								reference: `escape:${run.id}`,
+								excerpt: run.trace
+									.map((entry) => `${entry.id}. ${entry.thought}`)
+									.join("\n"),
+							}
+						: undefined
+				}
+				onClose={() => setReporting(false)}
+				onHidden={() => session.reset()}
+			/>
 		</View>
 	);
 }

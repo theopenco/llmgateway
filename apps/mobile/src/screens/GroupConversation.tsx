@@ -24,6 +24,7 @@ import {
 } from "@/components/ui";
 import { useHeaderActions } from "@/hooks/use-header-actions";
 import { useModels } from "@/hooks/use-models";
+import { askFirst } from "@/lib/ask-first";
 import { findModel, modelName } from "@/lib/models";
 import { defaultChatSettings, usePreferences } from "@/lib/preferences";
 import { readingWidth } from "@/lib/theme";
@@ -114,12 +115,21 @@ export function GroupConversation({ projectId }: { projectId: string }) {
 		models.length > 1 &&
 		!preferences.isPending &&
 		!preferences.isError;
-	const startOver = () => {
-		setTurns([]);
-		setTopic("");
-		run.reset();
-		share.reset();
-	};
+	const startOver = () =>
+		askFirst(
+			turns.length > 0,
+			{
+				title: "Start a new discussion?",
+				message: "This clears the transcript. Share it first to keep a copy.",
+				agree: "Start over",
+			},
+			() => {
+				setTurns([]);
+				setTopic("");
+				run.reset();
+				share.reset();
+			},
+		);
 	const headerActions = useHeaderActions(
 		<View style={[styles.row, { gap: 0 }]}>
 			{turns.length > 0 && !run.isPending && (

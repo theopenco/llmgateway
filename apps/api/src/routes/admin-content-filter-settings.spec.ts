@@ -112,6 +112,8 @@ describe("admin content filter settings", () => {
 			enforceEnterprise: false,
 			classifier: "openai",
 			shadowClassifiers: [],
+			decidingFailureFallback: "off",
+			decidingFailureFallbackGroups: ["csam", "cyber"],
 			internalScope: "full",
 			openaiScope: "full",
 			moderateImages: true,
@@ -185,6 +187,39 @@ describe("admin content filter settings", () => {
 		expect((await save({ preserveImagesMinorsThreshold: 0.1 })).status).toBe(
 			400,
 		);
+	});
+
+	test("stores the fallback setting and keeps it when a save omits it", async () => {
+		const save = (extra: Record<string, unknown>) =>
+			app.request("/admin/settings/content-filter", {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({
+					enabled: true,
+					providerIds: [],
+					sampleRatePercent: 100,
+					enforce: false,
+					enforceEnterprise: false,
+					shadowClassifiers: ["internal"],
+					...extra,
+				}),
+			});
+		const fallback = {
+			decidingFailureFallback: "enforce",
+			decidingFailureFallbackGroups: ["csam"],
+		};
+
+		const initial = await save({});
+		expect(await initial.json()).toMatchObject({
+			decidingFailureFallback: "off",
+			decidingFailureFallbackGroups: ["csam", "cyber"],
+		});
+		const saved = await save(fallback);
+		expect(saved.status).toBe(200);
+		expect(await saved.json()).toMatchObject(fallback);
+		expect((await save({})).status).toBe(200);
+		expect(await getContentFilterSettings()).toMatchObject(fallback);
+		expect((await save({ decidingFailureFallback: "on" })).status).toBe(400);
 	});
 
 	test("sets, keeps and clears the child-safety block and image gate bars", async () => {

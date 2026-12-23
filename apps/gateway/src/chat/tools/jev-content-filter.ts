@@ -218,6 +218,10 @@ export async function checkJevContentFilter(
 			])
 		: AbortSignal.timeout(JEV_MODERATION_TIMEOUT_MS);
 
+	const failed = (error: ContentFilterModerationError) => ({
+		...createFailedJevResult([error]),
+		textCheck: { expected: 1, scored: 0, results: [] },
+	});
 	let upstreamRequestId: string | null = null;
 	let credential: ContentFilterCredential | undefined;
 	try {
@@ -280,7 +284,7 @@ export async function checkJevContentFilter(
 				upstreamRequestId,
 				response: responseJson,
 			});
-			return createFailedJevResult([moderationError]);
+			return failed(moderationError);
 		}
 
 		const threshold = getJevModerationScoreThreshold();
@@ -324,6 +328,12 @@ export async function checkJevContentFilter(
 				},
 			],
 			errors: [],
+			// An answer without a single usable score judged nothing.
+			textCheck: {
+				expected: 1,
+				scored: Object.keys(categoryScores).length > 0 ? 1 : 0,
+				results: [{ categories, category_scores: categoryScores }],
+			},
 		};
 	} catch (error) {
 		if (requestSignal?.aborted || isCancellationError(error)) {
@@ -350,6 +360,6 @@ export async function checkJevContentFilter(
 			},
 			error,
 		);
-		return createFailedJevResult([moderationError]);
+		return failed(moderationError);
 	}
 }

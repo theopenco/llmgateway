@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, View, useWindowDimensions } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -40,6 +40,13 @@ export function Drawer({
 	const progress = useSharedValue(open ? 1 : 0);
 	const start = useSharedValue(0);
 	const [mounted, setMounted] = useState(open);
+	const openRef = useRef(open);
+	openRef.current = open;
+	const putAway = () => {
+		if (!openRef.current) {
+			setMounted(false);
+		}
+	};
 	useEffect(() => {
 		if (open) {
 			setMounted(true);
@@ -47,7 +54,7 @@ export function Drawer({
 		} else {
 			progress.value = withTiming(0, { duration: 210 }, (finished) => {
 				if (finished) {
-					scheduleOnRN(setMounted, false);
+					scheduleOnRN(putAway);
 				}
 			});
 		}
@@ -56,7 +63,11 @@ export function Drawer({
 		"worklet";
 		const opens =
 			Math.abs(velocity) > 500 ? velocity > 0 : progress.value > 0.5;
-		progress.value = withSpring(opens ? 1 : 0, spring);
+		progress.value = withSpring(opens ? 1 : 0, spring, (finished) => {
+			if (finished && !opens) {
+				scheduleOnRN(putAway);
+			}
+		});
 		scheduleOnRN(onOpenChange, opens);
 	};
 	const drag = (gesture: ReturnType<typeof Gesture.Pan>) =>
@@ -78,11 +89,18 @@ export function Drawer({
 			});
 	const edge = drag(
 		Gesture.Pan()
+			.withTestId("drawer-edge")
 			.enabled(!split && swipeToOpen && !open)
 			.hitSlop({ left: 0, width: 28 })
 			.activeOffsetX(12)
 			.failOffsetY([-14, 14])
-			.onBegin(() => scheduleOnRN(setMounted, true)),
+			// Drawn ahead of the swipe, and put away when the touch was not one.
+			.onBegin(() => scheduleOnRN(setMounted, true))
+			.onFinalize((_event, swiped) => {
+				if (!swiped) {
+					scheduleOnRN(putAway);
+				}
+			}),
 	);
 	const close = drag(
 		Gesture.Pan()
@@ -127,9 +145,14 @@ export function Drawer({
 						{children}
 					</Animated.View>
 				</GestureDetector>
-				{!split && mounted && (
+				{!split && (open || mounted) && (
 					<GestureDetector gesture={close}>
-						<View style={StyleSheet.absoluteFill} accessibilityViewIsModal>
+						<View
+							testID="drawer-overlay"
+							pointerEvents={open ? "auto" : "none"}
+							style={StyleSheet.absoluteFill}
+							accessibilityViewIsModal={open}
+						>
 							<Animated.View
 								style={[
 									StyleSheet.absoluteFill,
@@ -138,6 +161,7 @@ export function Drawer({
 								]}
 							>
 								<Pressable
+									testID="drawer-scrim"
 									accessible={false}
 									style={{ flex: 1 }}
 									onPress={() => onOpenChange(false)}

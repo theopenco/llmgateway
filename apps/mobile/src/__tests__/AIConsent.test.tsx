@@ -6,9 +6,9 @@ import {
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
-import { Settings, Text } from "react-native";
+import { Alert, Settings, Text } from "react-native";
 
-import { api } from "@/api/client";
+import { api, client } from "@/api/client";
 import { ApiError } from "@/api/errors";
 import { AIConsentGate } from "@/components/AIConsent";
 import { withdrawAISharing } from "@/lib/ai-consent";
@@ -16,7 +16,9 @@ import { withdrawAISharing } from "@/lib/ai-consent";
 jest.mock("@/api/client", () => ({
 	...jest.requireActual("@/api/errors"),
 	api: { useQuery: jest.fn() },
+	client: { DELETE: jest.fn() },
 }));
+jest.mock("@/auth/session", () => ({ clearSession: jest.fn() }));
 jest.useFakeTimers();
 
 const onDecline = jest.fn();
@@ -32,7 +34,12 @@ beforeEach(() => {
 		(_method: string, path: string) =>
 			path === "/user/me"
 				? session
-				: { data: { providers: [{ id: "openai", name: "OpenAI" }] } },
+				: {
+						data: {
+							providers: [{ id: "openai", name: "OpenAI" }],
+							organizations: [],
+						},
+					},
 	);
 });
 
@@ -68,6 +75,23 @@ test("refusing keeps the app closed", async () => {
 		.press(screen.getByRole("button", { name: "Not now, sign out" }));
 	expect(onDecline).toHaveBeenCalledTimes(1);
 	expect(screen.queryByText("The app")).not.toBeOnTheScreen();
+});
+
+test("someone who refuses can still delete the account", async () => {
+	await render(gate());
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Delete account" }));
+	await user.press(screen.getByRole("button", { name: "Keep my account" }));
+	expect(screen.getByText("What is sent")).toBeOnTheScreen();
+	await user.press(screen.getByRole("button", { name: "Delete account" }));
+	await user.type(screen.getByLabelText("Type DELETE to confirm"), "DELETE");
+	const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
+	await user.press(
+		screen.getByRole("button", { name: "Permanently delete account" }),
+	);
+	await act(async () => ask.mock.lastCall?.[2]?.at(-1)?.onPress?.());
+	expect(client.DELETE).toHaveBeenCalledWith("/user/me", {});
+	expect(onExpired).toHaveBeenCalledTimes(1);
 });
 
 test("withdrawing closes the app again and another account is asked for itself", async () => {

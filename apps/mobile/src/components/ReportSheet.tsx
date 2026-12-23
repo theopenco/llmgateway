@@ -94,6 +94,7 @@ export function ReportSheet({
 				subject &&
 				(findModel(models.data?.models, subject.name)?.name ?? subject.name)
 			}
+			closeDisabled={send.isPending}
 			onClose={close}
 			footer={
 				<>

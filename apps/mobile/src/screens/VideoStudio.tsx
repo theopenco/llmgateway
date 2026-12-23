@@ -222,11 +222,12 @@ export function VideoStudio({
 					throw new Error(result.error ?? "Could not start the 1080p render.");
 				}
 				setSelectedId(undefined);
-				generation.finish({
+				const render: VideoGeneration = {
 					organizationId,
 					prompt: `1080p · ${draft.prompt}`,
 					models: [{ ...result, modelName: modelName(catalogue, draft.model) }],
-				});
+				};
+				generation.finish(generation.show(render), render);
 				return;
 			}
 			const problem = video.problem();
@@ -250,7 +251,7 @@ export function VideoStudio({
 				}),
 			};
 			setSelectedId(undefined);
-			generation.show(value);
+			const id = generation.show(value);
 			scrollRef.current?.scrollTo({ y: 0, animated: true });
 			const named = (results: VideoGeneration["models"]) => ({
 				...value,
@@ -259,19 +260,20 @@ export function VideoStudio({
 					modelName: modelName(catalogue, result.modelId),
 				})),
 			});
-			let id: string | undefined;
+			let filed = false;
 			const started = named(
 				await startVideos(projectId, models.map(video.build), (results) => {
-					if (id) {
-						generation.extend(id, named(results));
+					if (filed) {
+						generation.finish(id, named(results));
 					}
 				}),
 			);
 			if (started.models.some((result) => result.jobId)) {
 				video.clear();
-				id = generation.finish(started);
+				generation.finish(id, started);
+				filed = true;
 			} else {
-				generation.show(started);
+				generation.update(id, started);
 			}
 		},
 	});
@@ -307,15 +309,16 @@ export function VideoStudio({
 				<IconButton
 					name="plus"
 					accessibilityLabel="New video"
-					onPress={() => {
-						setSelectedId(undefined);
-						generation.show(undefined);
-						inputRef.current?.focus();
-					}}
+					onPress={() =>
+						generation.startOver(() => {
+							setSelectedId(undefined);
+							inputRef.current?.focus();
+						})
+					}
 				/>
 			)}
 		</View>,
-		[!!shown, busy],
+		[!!shown, busy, generation.atRisk],
 	);
 	const historyProps = {
 		noun: "video",
@@ -490,8 +493,11 @@ export function VideoStudio({
 									prompt={shown.prompt}
 									waiting={!selected}
 									onHidden={() => {
+										const made = generation.current?.models;
+										if (made?.some(({ jobId }) => jobId === result.jobId)) {
+											generation.hide(generation.id);
+										}
 										setSelectedId(undefined);
-										generation.show(undefined);
 									}}
 									projectId={projectId}
 									onFinishDraft={

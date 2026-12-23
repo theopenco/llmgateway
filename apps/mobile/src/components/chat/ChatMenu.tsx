@@ -1,7 +1,9 @@
+import { useEffect, useRef } from "react";
 import { Alert, View } from "react-native";
 
 import { refreshChatHistory } from "@/api/chat-history";
 import { api } from "@/api/client";
+import { toast } from "@/components/Toast";
 import { Icon, Menu } from "@/components/ui";
 
 import type { ChatSession } from "@/hooks/use-chat-session";
@@ -23,17 +25,52 @@ export function ChatMenu({
 }) {
 	const { id, update } = chat;
 	const details = chat.chat.data?.chat;
+	// The person may have gone on to another conversation by the time it is done.
+	const hereRef = useRef(true);
+	useEffect(() => {
+		hereRef.current = true;
+		return () => {
+			hereRef.current = false;
+		};
+	}, []);
+	const closed = () => {
+		if (hereRef.current) {
+			onClosed?.();
+		}
+	};
+	const failed = (done: string) =>
+		toast(
+			`This conversation could not be ${done}. Try again.`,
+			"warning",
+			"error",
+		);
 	const remove = api.useMutation("delete", "/chats/{id}", {
 		onSuccess: async () => {
-			onClosed?.();
+			closed();
 			await refreshChatHistory();
 		},
+		onError: () => failed("deleted"),
 	});
 	const change = (
 		body: NonNullable<Parameters<typeof update.mutate>[0]["body"]>,
 	) => {
 		if (id) {
 			update.mutate({ params: { path: { id } }, body });
+		}
+	};
+	// Its own promise: a later change would replace callbacks given to mutate.
+	const archive = async () => {
+		if (!id) {
+			return;
+		}
+		try {
+			await update.mutateAsync({
+				params: { path: { id } },
+				body: { status: "archived" },
+			});
+			closed();
+		} catch {
+			failed("archived");
 		}
 	};
 	const rename = () =>
@@ -107,10 +144,7 @@ export function ChatMenu({
 					icon: "archive",
 					section: "end",
 					disabled: chat.answering,
-					onPress: () => {
-						change({ status: "archived" });
-						onClosed?.();
-					},
+					onPress: () => void archive(),
 				},
 				!!id && {
 					title: "Delete",

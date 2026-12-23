@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import { createTestUser } from "@/testing.js";
@@ -116,6 +116,7 @@ describe("admin provider detail for airside carriers", () => {
 	});
 
 	afterEach(async () => {
+		vi.unstubAllEnvs();
 		await clearFixtures();
 		process.env.ADMIN_FULL_ACCESS_EMAILS = originalAdminEmails;
 	});
@@ -499,6 +500,45 @@ describe("admin provider detail for airside carriers", () => {
 			).status,
 		).toBe(404);
 	});
+
+	test.each([
+		["true", "next@airside-detail.example", 409],
+		[undefined, "next@airside-detail.example", 200],
+		[undefined, "viewer@airside-detail.example", 409],
+	])(
+		"transfers ownership to a confirmed address (hosted=%s, %s): %i",
+		async (hosted, email, status) => {
+			vi.stubEnv("HOSTED", hosted);
+			vi.stubEnv("ADMIN_VIEWER_EMAILS", "viewer@airside-detail.example");
+			await db.insert(tables.user).values({
+				id: NEXT_OWNER_USER_ID,
+				name: "Next Owner",
+				email,
+				emailVerified: false,
+			});
+
+			const response = await app.request(
+				`/admin/airside/companies/${COMPANY_ID}/owner`,
+				{
+					method: "PUT",
+					headers: { Cookie: cookie, "Content-Type": "application/json" },
+					body: JSON.stringify({ email }),
+				},
+			);
+
+			expect(response.status).toBe(status);
+			if (status === 409) {
+				expect((await response.json()).message).toContain(
+					"must verify it first",
+				);
+			}
+			expect(
+				await db.query.providerCompanyMember.findMany({
+					where: { providerCompanyId: { eq: COMPANY_ID } },
+				}),
+			).toHaveLength(status === 200 ? 1 : 0);
+		},
+	);
 
 	test("falls back to the default margin when no routing row exists", async () => {
 		const response = await app.request(`/admin/providers/${CARRIER_ID}`, {

@@ -15,7 +15,14 @@ import {
 	styles,
 } from "@/components/ui";
 
-export function DeleteAccount({ onDeleted }: { onDeleted: () => void }) {
+export function DeleteAccount({
+	onDeleted,
+	onCancel,
+}: {
+	onDeleted: () => void;
+	/** Given where there is no navigation bar to go back with. */
+	onCancel?: () => void;
+}) {
 	const preview = api.useQuery("get", "/user/me/deletion-preview", {});
 	const [confirmation, setConfirmation] = useState("");
 	const remove = useMutation({
@@ -27,7 +34,12 @@ export function DeleteAccount({ onDeleted }: { onDeleted: () => void }) {
 	});
 	const subscriptions = preview.data?.activeSubscriptions ?? 0;
 	return (
-		<Screen>
+		<Screen fullScreen={!!onCancel}>
+			{!!onCancel && (
+				<Text role="heading" style={styles.display}>
+					Delete account
+				</Text>
+			)}
 			<Text style={styles.body}>
 				This permanently deletes your LLM Gateway account across all its
 				products, including The Lounge. It cannot be undone.
@@ -81,6 +93,14 @@ export function DeleteAccount({ onDeleted }: { onDeleted: () => void }) {
 						}
 					/>
 				</>
+			)}
+			{!!onCancel && (
+				<Button
+					title="Keep my account"
+					quiet
+					disabled={remove.isPending}
+					onPress={onCancel}
+				/>
 			)}
 		</Screen>
 	);

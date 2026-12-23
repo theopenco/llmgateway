@@ -1,16 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+	act,
 	render,
 	screen,
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
+import { Alert } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { client } from "@/api/client";
 import { runDecision } from "@/api/decisions";
+import { ReportSheet } from "@/components/ReportSheet";
+import { hideItem, showHiddenItems } from "@/lib/safety";
 import { DecisionStudio } from "@/screens/DecisionStudio";
 
+const mockHistory: { id: string; title: string }[] = [];
 jest.mock("@react-native-clipboard/clipboard", () => ({
 	setString: jest.fn(),
 }));
@@ -41,17 +46,14 @@ jest.mock("@/api/client", () => ({
 						}
 					: path === "/playground/decision-history"
 						? {
-								items: [
-									{
-										id: "saved",
-										prompt: "Old ticket",
-										title: "Billing triage",
-										createdAt: "2026-11-01T10:00:00.000Z",
-										inputImageCount: 0,
-										questions: [],
-										models: [],
-									},
-								],
+								items: mockHistory.map((entry) => ({
+									...entry,
+									prompt: "Old ticket",
+									createdAt: "2026-11-01T10:00:00.000Z",
+									inputImageCount: 0,
+									questions: [],
+									models: [],
+								})),
 							}
 						: { favorites: [] },
 		}),
@@ -65,11 +67,18 @@ jest.mock("@/api/decisions", () => ({
 	runDecision: jest.fn(),
 }));
 jest.mock("@/api/gateway", () => ({ gatewayClient: jest.fn() }));
+jest.mock("@/components/ReportSheet", () => ({
+	ReportSheet: jest.fn(() => null),
+}));
 jest.mock("@/lib/chat-files", () => ({ pickAttachments: jest.fn() }));
 jest.mock("@/lib/export-file", () => ({ exportFile: jest.fn() }));
 jest.useFakeTimers();
 
-beforeEach(() => jest.clearAllMocks());
+beforeEach(() => {
+	jest.clearAllMocks();
+	showHiddenItems();
+	mockHistory.splice(0, Infinity, { id: "saved", title: "Billing triage" });
+});
 
 async function renderStudio() {
 	await render(
@@ -153,6 +162,57 @@ test("runs a preset, shows probabilities and saves the run", async () => {
 	);
 });
 
+test.each(["after", "before"])(
+	"a decision that is hidden %s it is saved stays out of history",
+	async (moment) => {
+		jest.mocked(runDecision).mockResolvedValue({
+			modelId: "jev",
+			modelName: "jev",
+			answers: [{ type: "predicate", name: "q1", probability: 0.4 }],
+		});
+		let file = (_value: unknown) => {};
+		(client.POST as jest.Mock).mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					file = resolve;
+				}),
+		);
+		const save = () =>
+			act(async () => {
+				mockHistory.push({ id: "row", title: "Fresh ticket" });
+				file({ data: { item: { id: "row" } } });
+			});
+		const sheet = () =>
+			jest
+				.mocked(ReportSheet)
+				.mock.calls.filter(([props]) => props.subject)
+				.at(-1)![0];
+		await renderStudio();
+		const user = userEvent.setup();
+		await user.type(screen.getByLabelText("Text to decide on"), "Hello");
+		await writeQuestion(user, "Hi?");
+		await user.press(screen.getByRole("button", { name: "Run decision" }));
+		await user.press(
+			await screen.findByRole("button", { name: "Options for Jev" }),
+		);
+		await user.press(screen.getByRole("menuitem", { name: "Report" }));
+		// The report is on its way under the name the decision has now.
+		const { reference } = sheet().subject!;
+		if (moment === "after") {
+			await save();
+		}
+		hideItem(reference);
+		await act(async () => sheet().onHidden?.());
+		if (moment === "before") {
+			await save();
+		}
+		expect(screen.queryByLabelText("Yes: 40%")).toBeNull();
+		await user.press(screen.getByRole("button", { name: "Your decisions" }));
+		expect(screen.getAllByText("Billing triage").length).toBeGreaterThan(0);
+		expect(screen.queryByText("Fresh ticket")).toBeNull();
+	},
+);
+
 async function writeQuestion(
 	user: ReturnType<typeof userEvent.setup>,
 	question: string,
@@ -184,7 +244,11 @@ test("keeps answers when saving fails and allows a new run once they are let go"
 	expect(
 		screen.getByRole("button", { name: "Retry saving to history" }),
 	).toBeOnTheScreen();
+	const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
 	await user.press(screen.getByRole("button", { name: "Edit and run again" }));
+	expect(screen.getByLabelText("Yes: 40%")).toBeOnTheScreen();
+	await act(async () => ask.mock.lastCall?.[2]?.at(-1)?.onPress?.());
+	expect(screen.queryByLabelText("Yes: 40%")).toBeNull();
 	expect(screen.getByRole("button", { name: "Run decision" })).toBeEnabled();
 });
 

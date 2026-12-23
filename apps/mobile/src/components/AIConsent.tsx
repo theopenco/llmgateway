@@ -17,6 +17,7 @@ import {
 } from "@/components/ui";
 import { config } from "@/config";
 import { allowAISharing, useAISharing } from "@/lib/ai-consent";
+import { DeleteAccount } from "@/screens/DeleteAccount";
 
 import type { PropsWithChildren } from "react";
 
@@ -115,9 +116,10 @@ export function AIConsentGate({
 	children,
 }: PropsWithChildren<{
 	onDecline: () => void;
-	/** The saved session no longer works. */
+	/** The saved session no longer works, or its account is gone. */
 	onExpired: () => void;
 }>) {
+	const [deleting, setDeleting] = useState(false);
 	const user = api.useQuery("get", "/user/me", {});
 	const userId = user.data?.user.id;
 	const allowed = useAISharing(userId);
@@ -148,6 +150,14 @@ export function AIConsentGate({
 			</Screen>
 		);
 	}
+	if (deleting) {
+		return (
+			<DeleteAccount
+				onDeleted={onExpired}
+				onCancel={() => setDeleting(false)}
+			/>
+		);
+	}
 	return (
 		<Screen
 			fullScreen
@@ -176,6 +186,14 @@ export function AIConsentGate({
 				</Text>
 			</View>
 			<AIDisclosure />
+			<ListSection>
+				<ListRow
+					icon="trash"
+					title="Delete account"
+					tint="error"
+					onPress={() => setDeleting(true)}
+				/>
+			</ListSection>
 		</Screen>
 	);
 }

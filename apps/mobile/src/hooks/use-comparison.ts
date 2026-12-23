@@ -106,6 +106,9 @@ export function useComparison({
 		return {
 			primary,
 			draft,
+			/** The id the draft gets, or keeps, once it is saved. */
+			draftId:
+				writing?.replyId ?? (primary ? continuingId : undefined) ?? "writing",
 			error,
 			unsaved: unsaved.includes(panelId),
 			messages: messages.filter(

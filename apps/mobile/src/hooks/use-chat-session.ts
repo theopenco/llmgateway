@@ -436,8 +436,10 @@ export function useChatSession({
 					throw reply.error;
 				}
 			} finally {
-				if (action.kind === "send" && !replying) {
+				if (action.kind !== "retry" && !replying) {
 					setPrompt((current) => current || content);
+				}
+				if (action.kind === "send" && !replying) {
 					setAttachments((current) => (current.length ? current : files));
 				}
 				setPending(undefined);

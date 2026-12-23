@@ -3,7 +3,7 @@ import { Text } from "react-native";
 import { drawsOne } from "@/api/images";
 import { Composer } from "@/components/Composer";
 import { ImageOptionChips } from "@/components/ImageOptions";
-import { IconButton, styles } from "@/components/ui";
+import { ErrorNotice, IconButton, styles } from "@/components/ui";
 import { useAttachments } from "@/hooks/use-attachments";
 import { useTurnOptions } from "@/hooks/use-turn-options";
 import { attachmentLimit } from "@/lib/chat-files";
@@ -81,6 +81,7 @@ export function ChatComposer({
 			notice={
 				<>
 					{notice}
+					<ErrorNotice error={attach.error} />
 					{abilities.readsDocuments && (
 						<Text style={[styles.muted, { textAlign: "center" }]}>
 							Add a picture or PDF to read its text.
