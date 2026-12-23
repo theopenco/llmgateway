@@ -28,20 +28,20 @@ export const MEMBER_RETURN_ACTIONS = [
 
 /**
  * Stores a removal for each of a person's mailboxes, unless that mailbox
- * already has a newer removal or return.
+ * already has a newer removal or return. Returns the number of stored rows.
  */
 export async function saveMemberRemoval(
 	database: Pick<typeof db, "insert">,
 	mailboxHashes: readonly string[],
 	removal: Pick<
 		Removal,
-		"organizationId" | "userId" | "source" | "externalIdHash"
+		"organizationId" | "userId" | "source" | "externalIdHash" | "reportedAt"
 	> & { removedAt: Date | SQL },
-): Promise<void> {
+): Promise<number> {
 	if (mailboxHashes.length === 0) {
-		return;
+		return 0;
 	}
-	await database
+	const stored = await database
 		.insert(organizationMemberRemoval)
 		.values(
 			[...new Set(mailboxHashes)]
@@ -64,5 +64,7 @@ export async function saveMemberRemoval(
 				updatedAt: new Date(),
 			},
 			setWhere: sql`coalesce(${organizationMemberRemoval.endedAt}, ${organizationMemberRemoval.removedAt}) < excluded.removed_at`,
-		});
+		})
+		.returning({ id: organizationMemberRemoval.id });
+	return stored.length;
 }

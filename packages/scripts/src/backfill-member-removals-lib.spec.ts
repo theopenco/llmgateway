@@ -60,7 +60,7 @@ describe("backfillMemberRemovals", () => {
 			{ id: "backfill-back", email: "back@acme.test" },
 		]);
 		await db
-			.insert(tables.userFormerMailbox)
+			.insert(tables.userOtherMailbox)
 			.values({ userId: "backfill-changed", mailboxHash: hash("former") });
 		await db.insert(tables.userOrganization).values({
 			userId: "backfill-back",
@@ -87,6 +87,7 @@ describe("backfillMemberRemovals", () => {
 		await audit(2, "team_member.remove", "returned");
 		await audit(3, "team_member.invite_accept", "returned");
 		await audit(2, "team_member.remove", "back");
+		await audit(1, "scim.user.deactivate", "admin");
 		await audit(2, "team_member.remove", "admin"); // by themselves
 		await audit(2, "team_member.remove", "gone", {
 			organizationId: "backfill-closed",
@@ -97,7 +98,9 @@ describe("backfillMemberRemovals", () => {
 		});
 		expect(await stored()).toEqual([]);
 
-		await backfillMemberRemovals({ commit: true, batchSize: 1 });
+		expect(
+			await backfillMemberRemovals({ commit: true, batchSize: 1 }),
+		).toMatchObject({ removals: 3 });
 		const expected = [
 			`backfill-a backfill-gone ${hash("gone")} team 2`,
 			`backfill-a backfill-changed ${hash("changed")} team 2`,
@@ -107,7 +110,9 @@ describe("backfillMemberRemovals", () => {
 		].sort();
 		expect(await stored()).toEqual(expected);
 
-		await backfillMemberRemovals({ commit: true });
+		expect(await backfillMemberRemovals({ commit: true })).toMatchObject({
+			removals: 0,
+		});
 		expect(await stored()).toEqual(expected);
 	});
 

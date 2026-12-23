@@ -56,9 +56,9 @@ Pending invitations reserve a seat. The Members card shows the current seat coun
 
 ### Remove a member
 
-Removing a member ends their access and deactivates the API keys they created. Pending invitations for the person are revoked. Signing in with SSO or Google does not add them again, and neither does a directory sync that still lists them; [Audit logs](/features/audit-logs) show when that happened, at most once a week per person. Members who remove themselves can join again.
+Removing a member ends their access and deactivates their personal API keys. Pending invitations for the person are revoked. Signing in with SSO or Google does not add them again, and neither does a directory sync that still lists them; [Audit logs](/features/audit-logs) show when that happened, at most once a week per person. Members who remove themselves can join again.
 
-LLM Gateway recognizes a removed person by their account, by the email addresses that account has used, and by the ID your directory (SCIM) has for them. A separate account with an address that was never seen before cannot be recognized, so also end the person's access to the domain in your identity provider.
+LLM Gateway recognizes a removed person by their account, by the email addresses that account has used or your directory (SCIM) sent for it, and by the directory's ID for them if it was recorded with the removal. A separate account with an address that was never seen before cannot be recognized, so also end the person's access to the domain in your identity provider.
 
 To bring someone back, send a new invitation with **Add Member**; a directory sync then applies the invited role and projects as well, once the address is confirmed or on a verified SSO domain. If your directory (SCIM) removed the person, assigning them there again is enough.
 

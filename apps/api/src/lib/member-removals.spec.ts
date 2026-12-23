@@ -10,8 +10,10 @@ import {
 } from "@/lib/email-change.js";
 import { lockOrganizationMembership } from "@/lib/enterprise-seats.js";
 import {
+	deleteMemberRemovals,
 	endMemberRemoval,
 	MemberRemovedError,
+	readAuditedHistory,
 	recordEmailChange,
 	recordMemberRemoval,
 } from "@/lib/member-removals.js";
@@ -555,6 +557,287 @@ describe("return of a removed member", () => {
 		},
 	);
 
+	const patchJane = async (...operations: object[]) =>
+		await scim("PATCH", "/jane", { Operations: operations });
+	// Each way a directory sends a new address for an account.
+	const renames = {
+		PUT: syncs.PUT,
+		"PUT with userName": async () =>
+			await scim("PUT", "/jane", {
+				...payload(),
+				emails: [{ value: email, primary: true }],
+			}),
+		"PATCH of userName": async () =>
+			await patchJane({ op: "Replace", path: "userName", value: identity }),
+		"PATCH of an email": async () =>
+			await patchJane({
+				op: "Add",
+				path: 'emails[type eq "work"].value',
+				value: identity,
+			}),
+		"PATCH with a value": async () =>
+			await patchJane({ op: "replace", value: payload() }),
+	};
+	type Rename = keyof typeof renames;
+
+	test.each(
+		(Object.keys(renames) as Rename[]).flatMap((rename) =>
+			joiningSignIns.flatMap((signIn) => [
+				[rename, "before", signIn] as const,
+				[rename, "after", signIn] as const,
+			]),
+		),
+	)(
+		"an address the directory sent (%s) %s the removal needs an invite (%s)",
+		async (rename, when, signIn) => {
+			await configure(signIn);
+			await createAccount();
+			await syncs.POST();
+			if (when === "before") {
+				identity = newEmail;
+				expect((await renames[rename]()).status).toBe(200);
+				identity = email;
+				expect(await membership()).toBeDefined();
+			}
+			await removeOnTeamPage();
+			identity = newEmail;
+			if (when === "after") {
+				expect((await renames[rename]()).ok).toBe(false);
+			}
+			await db
+				.delete(tables.account)
+				.where(eq(tables.account.id, "jane-google"));
+			await signIns[signIn]();
+			expect(await signedUp()).toBe(1);
+			expect(await membership()).toBeUndefined();
+
+			await invite();
+			await signIns[signIn]();
+			expect((await membership())?.role).toBe("admin");
+		},
+	);
+
+	test("a userName that is not the email counts from the first push on", async () => {
+		await configure("SSO");
+		const response = await scim("POST", "", {
+			...payload(),
+			userName: newEmail,
+			active: true,
+		});
+		expect(response.status).toBe(201);
+		await removeOnTeamPage();
+		identity = newEmail;
+		await signIns.SSO();
+		expect(await signedUp()).toBe(1);
+		expect(await membership()).toBeUndefined();
+	});
+
+	test("a member whose address the directory changes stays", async () => {
+		await configure("SSO");
+		await createAccount();
+		await syncs.POST();
+		identity = newEmail;
+		expect((await syncs.PUT()).status).toBe(200);
+		await signIns.SSO();
+		expect((await membership())?.role).toBe("developer");
+		identity = email;
+		expect(await membership()).toBeDefined();
+		await signIns.SSO();
+		expect(await removals()).toEqual([]);
+		expect(await audited("team_member.auto_join_skipped")).toEqual([]);
+	});
+
+	test("an address a directory sent counts in its organization only", async () => {
+		await createAccount();
+		await syncs.POST();
+		identity = newEmail;
+		await syncs.PUT();
+		await db
+			.insert(tables.organization)
+			.values({ id: "other-org", name: "Other", billingEmail: email });
+		await db.transaction(async (tx) => {
+			await recordMemberRemoval(tx, "other-org", "jane", "team");
+			await recordMemberRemoval(tx, ORG_ID, "jane", "team");
+		});
+		const hashes = async (organizationId: string) =>
+			(
+				await db.query.organizationMemberRemoval.findMany({
+					where: { organizationId: { eq: organizationId } },
+				})
+			)
+				.map((row) => row.mailboxHash)
+				.sort();
+		expect(await hashes("other-org")).toEqual([getMailboxHashes(email)[0]]);
+		expect(await hashes(ORG_ID)).toEqual(
+			[email, newEmail].map((address) => getMailboxHashes(address)[0]).sort(),
+		);
+	});
+
+	test.each<[string, () => Promise<Response>, number]>([
+		["POST", async () => await renamed.POST(), 409],
+		[
+			"PATCH of the attribute",
+			async () =>
+				await patchJane({ op: "add", path: "externalId", value: externalId }),
+			200,
+		],
+		[
+			"PATCH with a value",
+			async () => await patchJane({ op: "replace", value: { externalId } }),
+			200,
+		],
+	])(
+		"the directory's id of a current member is kept (%s)",
+		async (_name, push, status) => {
+			await configure("SSO");
+			await createAccount();
+			await signIns.SSO();
+			expect((await push()).status).toBe(status);
+			expect((await membership())?.scimExternalId).toBe(externalId);
+
+			await removeOnTeamPage();
+			identity = newEmail;
+			expect((await renamed.POST()).status).toBe(409);
+			expect(await signedUp()).toBe(0);
+		},
+	);
+
+	test("a second removal holds the earlier account, too", async () => {
+		await configure("SSO");
+		await createAccount();
+		await renamed.POST();
+		await removeOnTeamPage();
+		identity = newEmail;
+		await invite();
+		expect((await renamed.POST()).status).toBe(201);
+		await removeOnTeamPage();
+
+		identity = email;
+		await signIns.SSO();
+		expect(await membership()).toBeUndefined();
+	});
+
+	test("a deactivation keeps the id and the address sent with it", async () => {
+		const deactivate = async () =>
+			await scim("PUT", "/jane", { ...payload(), externalId, active: false });
+		const known = async () =>
+			(await removals()).map((row) => row.externalIdHash);
+		const [idHash] = getExternalIdHashes(externalId);
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		expect(await known()).toEqual([null]);
+		expect((await deactivate()).status).toBe(404);
+		expect(await known()).toEqual([idHash]);
+
+		await db.delete(tables.organizationMemberRemoval);
+		await db.delete(tables.auditLog);
+		await syncs.POST();
+		identity = newEmail;
+		expect((await deactivate()).status).toBe(200);
+		expect(await known()).toEqual([idHash, idHash]);
+		await db.delete(tables.account).where(eq(tables.account.id, "jane-google"));
+		await signIns.Google();
+		expect(await signedUp()).toBe(1);
+		expect(await membership()).toBeUndefined();
+	});
+
+	test("a deactivation leaves an invitation to the new address", async () => {
+		await configure("Google");
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		await db.delete(tables.account).where(eq(tables.account.id, "jane-google"));
+		identity = newEmail;
+		await invite();
+		const response = await scim("PUT", "/jane", {
+			...payload(),
+			active: false,
+		});
+		expect(response.status).toBe(404);
+		await signIns.Google();
+		expect((await membership())?.role).toBe("admin");
+	});
+
+	// Entries as they are without a stored removal.
+	async function auditRemoval(
+		targetUserEmail: string,
+		daysAgo: number,
+		by = "",
+	) {
+		await db.insert(tables.auditLog).values({
+			organizationId: ORG_ID,
+			userId: by || "test-user-id",
+			action: "team_member.remove",
+			resourceType: "team_member",
+			createdAt: sql`${databaseNow} - make_interval(days => ${daysAgo})`,
+			metadata: { targetUserId: by || "earlier", targetUserEmail },
+		});
+	}
+
+	test.each([
+		[`Jane+old@${DOMAIN}`, email],
+		["j.a.ne+old@googlemail.com", "jane@gmail.com"],
+	])(
+		"an entry of the audit log counts for each alias (%s)",
+		async (removed, address) => {
+			await auditRemoval(removed, 30);
+			identity = address;
+			expect((await syncs.POST()).status).toBe(409);
+			expect(await signedUp()).toBe(0);
+		},
+	);
+
+	test("a removal known from the audit log only holds at the join, too", async () => {
+		await createAccount();
+		await auditRemoval(email, 30);
+		const person = { id: "jane", email };
+		const history = await readAuditedHistory(ORG_ID, person);
+		await expect(
+			db.transaction(async (tx) => {
+				await endMemberRemoval(tx, ORG_ID, person, history);
+			}),
+		).rejects.toThrow(MemberRemovedError);
+	});
+
+	test("who left by themselves after an earlier removal joins again", async () => {
+		await configure("Google");
+		await createAccount();
+		await auditRemoval(email, 30);
+		await auditRemoval(email, 20, "jane");
+		await signIns.Google();
+		expect((await membership())?.role).toBe("developer");
+	});
+
+	test.each([
+		[0, 8],
+		[-8, 0],
+	])(
+		"the week between audit entries is the database's (%i and %i days off)",
+		async (first, second) => {
+			await createAccount();
+			await syncs.POST();
+			await removeOnTeamPage();
+			const { rows } = await db.execute<{ now: number }>(
+				sql`SELECT extract(epoch FROM now())::float8 * 1000 AS now`,
+			);
+			for (const days of [first, second]) {
+				const offsetMs = days * 86_400_000;
+				vi.useFakeTimers({
+					toFake: ["Date"],
+					now: rows[0].now + offsetMs,
+				});
+				try {
+					expect((await syncs.POST()).status).toBe(409);
+				} finally {
+					vi.useRealTimers();
+				}
+			}
+			expect(await audited("scim.user.provision_failed")).toHaveLength(1);
+		},
+	);
+
 	test("another person of the directory is added", async () => {
 		await createAccount();
 		await renamed.POST();
@@ -842,6 +1125,54 @@ describe("return of a removed member", () => {
 		expect(await audited("team_member.auto_join_skipped")).toHaveLength(1);
 	});
 
+	test("a changed address keeps its audit entry without the account", async () => {
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		expect((await syncs.POST()).status).toBe(409);
+		await changeAddress(email, newEmail);
+		await deleteAccount(newEmail);
+		identity = newEmail;
+		expect((await syncs.POST()).status).toBe(409);
+		expect(await audited("scim.user.provision_failed")).toHaveLength(1);
+	});
+
+	test("a pushed address keeps the audit entry without the account", async () => {
+		await createAccount();
+		await syncs.POST();
+		await removeOnTeamPage();
+		expect((await syncs.POST()).status).toBe(409);
+		identity = newEmail;
+		expect((await syncs.PUT()).status).toBe(409);
+		await deleteAccount(email);
+		expect((await syncs.POST()).status).toBe(409);
+		expect(await audited("scim.user.provision_failed")).toHaveLength(1);
+	});
+
+	test.each([
+		"team_member.invite_accept",
+		"scim.user.provision",
+		"scim.user.activate",
+	] as const)(
+		"an entry of an earlier %s written after a removal does not end it",
+		async (action) => {
+			await configure("Google");
+			await createAccount();
+			await syncs.POST();
+			await removeOnTeamPage();
+			await db.insert(tables.auditLog).values({
+				organizationId: ORG_ID,
+				userId: "jane",
+				action,
+				resourceType: "team_member",
+				metadata: { targetUserId: "jane", targetUserEmail: email },
+			});
+			expect((await syncs.POST()).status).toBe(409);
+			await signIns.Google();
+			expect(await membership()).toBeUndefined();
+		},
+	);
+
 	test("joining with a new invitation ends the removal", async () => {
 		await configure("Google");
 		await createAccount();
@@ -966,6 +1297,14 @@ describe("return of a removed member", () => {
 		},
 	);
 
+	const waitForBlockedQuery = async () =>
+		await vi.waitFor(async () => {
+			const waiting = await db.execute<{ pid: number }>(
+				sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+			);
+			expect(waiting.rows).toHaveLength(1);
+		});
+
 	// Runs a change of the membership while `join` waits for its turn.
 	async function whileWaiting(
 		join: () => Promise<unknown>,
@@ -1012,8 +1351,71 @@ describe("return of a removed member", () => {
 				await recordMemberRemoval(tx, ORG_ID, "jane", "team");
 			});
 			expect((response as Response).status).toBe(409);
+			// Counts as this week's audit entry.
+			expect((await syncs[sync]()).status).toBe(409);
+			expect(await audited("scim.user.provision_failed")).toHaveLength(1);
 		},
 	);
+
+	test("a new address is kept when the member is removed at the same time", async () => {
+		await configure("SSO");
+		await createAccount();
+		await syncs.POST();
+		identity = newEmail;
+		const response = await whileWaiting(syncs.PUT, async (tx) => {
+			await recordMemberRemoval(tx, ORG_ID, "jane", "team");
+			await tx
+				.delete(tables.userOrganization)
+				.where(eq(tables.userOrganization.userId, "jane"));
+		});
+		expect((response as Response).status).toBe(409);
+		await signIns.SSO();
+		expect(await membership()).toBeUndefined();
+	});
+
+	test("a new address with a known directory id gets one audit entry, too", async () => {
+		await createAccount();
+		const push = async () =>
+			await scim("POST", "", { ...payload(), externalId, active: true });
+		expect((await push()).status).toBe(201);
+		identity = newEmail;
+		const response = await whileWaiting(push, async (tx) => {
+			await recordMemberRemoval(tx, ORG_ID, "jane", "team");
+		});
+		expect((response as Response).status).toBe(409);
+		expect((await push()).status).toBe(409);
+		expect(await audited("scim.user.provision_failed")).toHaveLength(1);
+	});
+
+	test("a removal waits for the organization to close and stores nothing", async () => {
+		await createAccount();
+		await db.insert(tables.organizationMemberRemoval).values({
+			organizationId: ORG_ID,
+			userId: "jane",
+			mailboxHash: getMailboxHashes(email)[0],
+			source: "team",
+			removedAt: new Date(0),
+			endedAt: new Date(0),
+		});
+		let removing: Promise<void> | undefined;
+		await db.transaction(async (tx) => {
+			await tx
+				.update(tables.organization)
+				.set({ status: "deleted" })
+				.where(eq(tables.organization.id, ORG_ID));
+			await deleteMemberRemovals(tx, ORG_ID);
+			removing = db.transaction(async (other) => {
+				await recordMemberRemoval(other, ORG_ID, "jane", "team");
+			});
+			await waitForBlockedQuery();
+			await tx
+				.update(tables.user)
+				.set({ status: "deactivated" })
+				.where(eq(tables.user.id, "jane"));
+		});
+		await removing;
+		expect(await removals()).toEqual([]);
+	});
 
 	test("a removal waits for an address change and holds the new address", async () => {
 		await createAccount();
@@ -1025,20 +1427,10 @@ describe("return of a removed member", () => {
 				.update(tables.user)
 				.set({ email: newEmail })
 				.where(eq(tables.user.id, "jane"));
-			let settled = false;
-			removing = db
-				.transaction(async (other) => {
-					await recordMemberRemoval(other, ORG_ID, "jane", "team");
-				})
-				.finally(() => {
-					settled = true;
-				});
-			await vi.waitFor(async () => {
-				const waiting = await db.execute<{ pid: number }>(
-					sql`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
-				);
-				expect(settled || waiting.rows.length > 0).toBe(true);
+			removing = db.transaction(async (other) => {
+				await recordMemberRemoval(other, ORG_ID, "jane", "team");
 			});
+			await waitForBlockedQuery();
 		});
 		await removing;
 		expect((await removals()).map((row) => row.mailboxHash).sort()).toEqual(
@@ -1221,6 +1613,13 @@ describe("return of a removed member", () => {
 				removedAt: new Date(),
 			})),
 		);
+		await db.insert(tables.userOtherMailbox).values(
+			[null, ORG_ID, "removal-open"].map((organizationId) => ({
+				userId: "test-user-id",
+				organizationId,
+				mailboxHash: "hash",
+			})),
+		);
 
 		const response = await close();
 		expect(response.status, await response.clone().text()).toBe(200);
@@ -1230,5 +1629,7 @@ describe("return of a removed member", () => {
 		expect(organization?.status).toBe("deleted");
 		const left = await db.query.organizationMemberRemoval.findMany();
 		expect(left.map((row) => row.organizationId)).toEqual(["removal-open"]);
+		const addresses = await db.query.userOtherMailbox.findMany();
+		expect(addresses.map((row) => row.organizationId)).not.toContain(ORG_ID);
 	});
 });

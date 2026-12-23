@@ -2,7 +2,7 @@
   "type": "diff",
   "version": "9",
   "dialect": "postgres",
-  "id": "75f1b489-471e-4e1b-ba73-1e98abebb267",
+  "id": "aa6cab21-4864-4b0d-87ec-0624e9abe996",
   "prevIds": [
     "e49fe5b9-bbcd-4291-abe0-0de3e411f3c9",
     "344a226d-f8ea-4bbb-b293-19117f0ff488"
@@ -32,15 +32,16 @@
       "statementTarget": [
         "table",
         "public",
-        "user_former_mailbox"
+        "user_other_mailbox"
       ],
       "writes": [
-        "s|tbl|public.user_former_mailbox",
-        "n|tbl|public.user_former_mailbox",
-        "e|tbl|public.user_former_mailbox",
-        "n|rel|public.user_former_mailbox",
-        "n|type|public.user_former_mailbox",
-        "n|rel|public.user_former_mailbox_pkey"
+        "s|tbl|public.user_other_mailbox",
+        "n|tbl|public.user_other_mailbox",
+        "e|tbl|public.user_other_mailbox",
+        "n|rel|public.user_other_mailbox",
+        "n|type|public.user_other_mailbox",
+        "n|rel|public.user_other_mailbox_pkey",
+        "n|rel|public.user_other_mailbox_user_id_organization_id_mailbox_unique"
       ],
       "reads": [
         "n|sch|public"
@@ -114,20 +115,19 @@
       "statementTarget": [
         "index",
         "public",
-        "user_former_mailbox",
-        "user_former_mailbox_user_id_mailbox_uidx"
+        "user_other_mailbox",
+        "user_other_mailbox_organization_id_idx"
       ],
       "writes": [
-        "s|idx|public.user_former_mailbox_user_id_mailbox_uidx",
-        "n|idx|public.user_former_mailbox_user_id_mailbox_uidx",
-        "e|idx|public.user_former_mailbox_user_id_mailbox_uidx",
-        "n|rel|public.user_former_mailbox_user_id_mailbox_uidx"
+        "s|idx|public.user_other_mailbox_organization_id_idx",
+        "n|idx|public.user_other_mailbox_organization_id_idx",
+        "e|idx|public.user_other_mailbox_organization_id_idx",
+        "n|rel|public.user_other_mailbox_organization_id_idx"
       ],
       "reads": [
-        "n|tbl|public.user_former_mailbox",
+        "n|tbl|public.user_other_mailbox",
         "n|sch|public",
-        "n|col|public.user_former_mailbox.user_id",
-        "n|col|public.user_former_mailbox.mailbox_hash"
+        "n|col|public.user_other_mailbox.organization_id"
       ]
     },
     {
@@ -158,22 +158,45 @@
       "statementTarget": [
         "table",
         "public",
-        "user_former_mailbox"
+        "user_other_mailbox"
       ],
       "writes": [
-        "s|fk|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey",
-        "n|fk|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey",
-        "e|fk|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey",
-        "n|con|public.user_former_mailbox.user_former_mailbox_user_id_user_id_fkey"
+        "s|fk|public.user_other_mailbox.user_other_mailbox_user_id_user_id_fkey",
+        "n|fk|public.user_other_mailbox.user_other_mailbox_user_id_user_id_fkey",
+        "e|fk|public.user_other_mailbox.user_other_mailbox_user_id_user_id_fkey",
+        "n|con|public.user_other_mailbox.user_other_mailbox_user_id_user_id_fkey"
       ],
       "reads": [
-        "n|tbl|public.user_former_mailbox",
+        "n|tbl|public.user_other_mailbox",
         "n|sch|public",
         "n|tbl|public.user",
         "n|sch|public",
-        "n|col|public.user_former_mailbox.user_id",
+        "n|col|public.user_other_mailbox.user_id",
         "n|col|public.user.id",
         "e|uniqueness|public.user.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "user_other_mailbox"
+      ],
+      "writes": [
+        "s|fk|public.user_other_mailbox.user_other_mailbox_organization_id_organization_id_fkey",
+        "n|fk|public.user_other_mailbox.user_other_mailbox_organization_id_organization_id_fkey",
+        "e|fk|public.user_other_mailbox.user_other_mailbox_organization_id_organization_id_fkey",
+        "n|con|public.user_other_mailbox.user_other_mailbox_organization_id_organization_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.user_other_mailbox",
+        "n|sch|public",
+        "n|tbl|public.organization",
+        "n|sch|public",
+        "n|col|public.user_other_mailbox.organization_id",
+        "n|col|public.organization.id",
+        "e|uniqueness|public.organization.id"
       ]
     }
   ],
@@ -191,7 +214,7 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "name": "user_former_mailbox",
+        "name": "user_other_mailbox",
         "isRlsEnabled": false,
         "entityType": "tables"
       }
@@ -376,7 +399,7 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "table": "user_former_mailbox",
+        "table": "user_other_mailbox",
         "name": "id",
         "type": "text",
         "typeSchema": null,
@@ -392,7 +415,7 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "table": "user_former_mailbox",
+        "table": "user_other_mailbox",
         "name": "created_at",
         "type": "timestamp",
         "typeSchema": null,
@@ -408,7 +431,7 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "table": "user_former_mailbox",
+        "table": "user_other_mailbox",
         "name": "user_id",
         "type": "text",
         "typeSchema": null,
@@ -424,7 +447,23 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "table": "user_former_mailbox",
+        "table": "user_other_mailbox",
+        "name": "organization_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_other_mailbox",
         "name": "mailbox_hash",
         "type": "text",
         "typeSchema": null,
@@ -533,26 +572,19 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "table": "user_former_mailbox",
-        "name": "user_former_mailbox_user_id_mailbox_uidx",
+        "table": "user_other_mailbox",
+        "name": "user_other_mailbox_organization_id_idx",
         "nameExplicit": true,
         "columns": [
           {
-            "value": "user_id",
-            "isExpression": false,
-            "asc": true,
-            "nullsFirst": false,
-            "opclass": null
-          },
-          {
-            "value": "mailbox_hash",
+            "value": "organization_id",
             "isExpression": false,
             "asc": true,
             "nullsFirst": false,
             "opclass": null
           }
         ],
-        "isUnique": true,
+        "isUnique": false,
         "where": null,
         "with": "",
         "method": "btree",
@@ -584,14 +616,34 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "table": "user_former_mailbox",
-        "name": "user_former_mailbox_user_id_user_id_fkey",
+        "table": "user_other_mailbox",
+        "name": "user_other_mailbox_user_id_user_id_fkey",
         "nameExplicit": false,
         "columns": [
           "user_id"
         ],
         "schemaTo": "public",
         "tableTo": "user",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_other_mailbox",
+        "name": "user_other_mailbox_organization_id_organization_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "organization_id"
+        ],
+        "schemaTo": "public",
+        "tableTo": "organization",
         "columnsTo": [
           "id"
         ],
@@ -617,13 +669,29 @@
       "op": "create",
       "row": {
         "schema": "public",
-        "table": "user_former_mailbox",
-        "name": "user_former_mailbox_pkey",
+        "table": "user_other_mailbox",
+        "name": "user_other_mailbox_pkey",
         "columns": [
           "id"
         ],
         "nameExplicit": false,
         "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "user_other_mailbox",
+        "name": "user_other_mailbox_user_id_organization_id_mailbox_unique",
+        "nameExplicit": true,
+        "columns": [
+          "user_id",
+          "organization_id",
+          "mailbox_hash"
+        ],
+        "nullsNotDistinct": true,
+        "entityType": "uniques"
       }
     }
   ]

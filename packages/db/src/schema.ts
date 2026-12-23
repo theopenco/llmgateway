@@ -1838,22 +1838,28 @@ export const organizationMemberRemoval = snakeCase.table(
 	],
 );
 
-// Mailboxes an account used before its address changed, as `getMailboxHashes`.
-export const userFormerMailbox = snakeCase.table(
-	"user_former_mailbox",
+// Mailboxes of an account besides its own address, as `getMailboxHashes`: those
+// it used before its address changed and those a directory (SCIM) sent for it.
+export const userOtherMailbox = snakeCase.table(
+	"user_other_mailbox",
 	{
 		id: text().primaryKey().notNull().$defaultFn(shortid),
 		createdAt: timestamp().notNull().defaultNow(),
 		userId: text()
 			.notNull()
 			.references(() => user.id, { onDelete: "cascade" }),
+		// The directory's organization, for which alone the mailbox counts. Null
+		// for an earlier address of the account.
+		organizationId: text().references(() => organization.id, {
+			onDelete: "cascade",
+		}),
 		mailboxHash: text().notNull(),
 	},
 	(table) => [
-		uniqueIndex("user_former_mailbox_user_id_mailbox_uidx").on(
-			table.userId,
-			table.mailboxHash,
-		),
+		unique("user_other_mailbox_user_id_organization_id_mailbox_unique")
+			.on(table.userId, table.organizationId, table.mailboxHash)
+			.nullsNotDistinct(),
+		index("user_other_mailbox_organization_id_idx").on(table.organizationId),
 	],
 );
 

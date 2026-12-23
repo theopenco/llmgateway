@@ -9,10 +9,14 @@ import {
 import {
 	claimRemovalReport,
 	endMemberRemoval,
+	extendMemberRemoval,
 	findMemberRemoval,
+	isInvitedSince,
 	MemberRemovedError,
 	readAuditedHistory,
 	recordMemberRemoval,
+	saveOtherMailboxes,
+	savePushedIdentity,
 	type Person,
 } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
@@ -206,7 +210,7 @@ async function rejectRemovedMember(
 // Why adding the person failed, as a response; other errors propagate.
 async function rejectFailedJoin(
 	c: Context<ScimVars>,
-	user: { id: string; email: string },
+	user: Person & { id: string },
 	operation: "create" | "activate",
 	error: unknown,
 ): Promise<Response> {
@@ -214,14 +218,18 @@ async function rejectFailedJoin(
 		return await rejectProvisioning(c, user, operation, error);
 	}
 	if (error instanceof MemberRemovedError) {
-		return await rejectProvisioning(c, user, operation, null, "removed_member");
+		return (
+			(await rejectRemovedMember(c, user, operation)) ??
+			(await rejectProvisioning(c, user, operation, null, "removed_member"))
+		);
 	}
 	throw error;
 }
 
 // The directory agrees that someone removed on the Team page is out, so its next
 // activation is a new decision and adds them again. Repeats the revocation of
-// their API keys in case an earlier one was interrupted.
+// their API keys in case an earlier one was interrupted, and keeps what the
+// directory sent for them.
 async function confirmRemovedMember(
 	organizationId: string,
 	user: Person & { id: string },
@@ -232,16 +240,31 @@ async function confirmRemovedMember(
 		// An invitation may let them back in at the same time.
 		await lockOrganizationMembership(tx, organizationId);
 		const removal = await findMemberRemoval(organizationId, user, history, tx);
-		if (removal?.source === "team") {
-			await recordMemberRemoval(
-				tx,
+		if (
+			removal?.source === "team" &&
+			!(await isInvitedSince(
 				organizationId,
-				user.id,
-				"directory",
-				user.externalId,
-			);
+				user.otherEmails ?? [],
+				removal.removedAt,
+				tx,
+			))
+		) {
+			await recordMemberRemoval(tx, organizationId, user.id, "directory", user);
 		}
 	});
+	await extendRemovedMember(organizationId, user);
+}
+
+// Lets the removal of someone, if there is one, cover what the directory sends
+// for them now.
+async function extendRemovedMember(
+	organizationId: string,
+	user: Person & { id: string },
+): Promise<void> {
+	const removal = await findMemberRemoval(organizationId, user);
+	if (removal) {
+		await extendMemberRemoval(organizationId, user, removal);
+	}
 }
 
 // Whether someone can use an account whose email was never confirmed. Accounts
@@ -613,6 +636,50 @@ interface ScimUserPayload {
 	emails?: { value?: string; primary?: boolean }[];
 }
 
+/** Every address in a SCIM value: a string, `{ value }` or a list of these. */
+function findAddresses(value: unknown): string[] {
+	if (Array.isArray(value)) {
+		return value.flatMap(findAddresses);
+	}
+	if (value && typeof value === "object") {
+		return "value" in value ? findAddresses(value.value) : [];
+	}
+	return typeof value === "string" && value.includes("@")
+		? [value.trim().toLowerCase()]
+		: [];
+}
+
+/** What a pushed user says about who they are. */
+function resolveIdentity(payload: ScimUserPayload) {
+	return {
+		externalId: payload.externalId,
+		otherEmails: findAddresses([payload.userName, payload.emails]),
+	};
+}
+
+/** The same for a PATCH, whose operations name one attribute or hold several. */
+function resolvePatchedIdentity(operations: ScimPatchOp[]) {
+	let externalId: string | undefined;
+	const otherEmails: string[] = [];
+	for (const { op, path, value } of operations) {
+		if ((op ?? "").toLowerCase() === "remove") {
+			continue;
+		}
+		const attributes: [string, unknown][] = path
+			? [[path, value]]
+			: Object.entries(value ?? {});
+		for (const [name, content] of attributes) {
+			const attribute = name.toLowerCase().replace(/^urn:.*:user:/, "");
+			if (attribute === "externalid" && typeof content === "string") {
+				externalId = content;
+			} else if (/^(username|emails(\[.*\])?(\.value)?)$/.test(attribute)) {
+				otherEmails.push(...findAddresses(content));
+			}
+		}
+	}
+	return { externalId, otherEmails };
+}
+
 function resolveEmail(payload: ScimUserPayload): string | null {
 	const primary = payload.emails?.find((e) => e.primary)?.value;
 	const first = payload.emails?.[0]?.value;
@@ -694,7 +761,9 @@ scim.post("/Users", async (c) => {
 		columns: { id: true, email: true, name: true },
 	});
 
-	if (user && (await isMember(user.id, orgId))) {
+	const identity = resolveIdentity(payload);
+
+	if (user && (await savePushedIdentity(orgId, { ...user, ...identity }))) {
 		return await rejectProvisioning(c, user, "create", null);
 	}
 
@@ -710,7 +779,7 @@ scim.post("/Users", async (c) => {
 		active &&
 		(await rejectRemovedMember(
 			c,
-			{ id: user?.id, email, externalId: payload.externalId },
+			{ id: user?.id, email, ...identity },
 			"create",
 		));
 	if (removed) {
@@ -760,12 +829,14 @@ scim.post("/Users", async (c) => {
 			);
 		}
 		try {
-			await ensureMembership(
-				{ ...user, externalId: payload.externalId },
-				orgId,
-			);
+			await ensureMembership({ ...user, ...identity }, orgId);
 		} catch (error) {
-			return await rejectFailedJoin(c, user, "create", error);
+			return await rejectFailedJoin(
+				c,
+				{ ...user, ...identity },
+				"create",
+				error,
+			);
 		}
 
 		await logScimAudit(c, {
@@ -779,10 +850,7 @@ scim.post("/Users", async (c) => {
 		// Apply any role mapping in case the user is already referenced by a group.
 		await recomputeUserAccess(c, user.id, orgId);
 	} else {
-		await confirmRemovedMember(orgId, {
-			...user,
-			externalId: payload.externalId,
-		});
+		await confirmRemovedMember(orgId, { ...user, ...identity });
 	}
 
 	// A SCIM-created user may never go through a signup flow, so honor any
@@ -819,9 +887,10 @@ async function grantDefaultProjects(
 // Returns true when the membership was removed, false when it was skipped
 // (last owner) so callers don't record a deactivation that didn't happen.
 async function removeMembership(
-	userId: string,
+	user: Person & { id: string },
 	organizationId: string,
 ): Promise<boolean> {
+	const userId = user.id;
 	// Mirror the team-removal guard: never let SCIM deprovisioning delete the
 	// org's last owner, which would leave nobody able to manage billing, SSO or
 	// team settings. Skip (rather than error) so the IdP sync doesn't loop.
@@ -850,7 +919,7 @@ async function removeMembership(
 	}
 
 	await db.transaction(async (tx) => {
-		await recordMemberRemoval(tx, organizationId, userId, "directory");
+		await recordMemberRemoval(tx, organizationId, userId, "directory", user);
 		await tx
 			.delete(tables.userOrganization)
 			.where(
@@ -887,6 +956,7 @@ async function ensureMembership(
 			userId,
 			async (tx) => {
 				await endMemberRemoval(tx, organizationId, user, history, "directory");
+				await saveOtherMailboxes(tx, organizationId, user);
 				return await tx
 					.insert(tables.userOrganization)
 					.values({
@@ -901,13 +971,10 @@ async function ensureMembership(
 		await grantDefaultProjects(membership.id, organizationId);
 		return true;
 	}
-	if (externalId !== undefined && existing.scimExternalId !== externalId) {
-		await db
-			.update(tables.userOrganization)
-			.set({ scimExternalId: externalId })
-			.where(eq(tables.userOrganization.id, existing.id));
-	}
-	return isNewMember;
+	return (await savePushedIdentity(organizationId, user))
+		? isNewMember
+		: // Removed in the meantime, so they join again or are rejected.
+			await ensureMembership(user, organizationId);
 }
 
 // Recompute role and team together so group changes cannot leave a privileged
@@ -993,11 +1060,7 @@ scim.put("/Users/:id", async (c) => {
 	const active =
 		payload.active === undefined ? true : parseScimBoolean(payload.active);
 
-	const pushed = {
-		...user,
-		externalId: payload.externalId,
-		otherEmail: resolveEmail(payload) ?? undefined,
-	};
+	const pushed = { ...user, ...resolveIdentity(payload) };
 
 	// Deactivation targets an existing member; reject unknown users so a token
 	// can't probe or mutate users outside its org.
@@ -1006,7 +1069,7 @@ scim.put("/Users/:id", async (c) => {
 			await confirmRemovedMember(orgId, pushed);
 			return scimError(404, "User not found");
 		}
-		if (await removeMembership(user.id, orgId)) {
+		if (await removeMembership(pushed, orgId)) {
 			await logScimAudit(c, {
 				action: "scim.user.deactivate",
 				resourceType: "scim_user",
@@ -1041,7 +1104,7 @@ scim.put("/Users/:id", async (c) => {
 	try {
 		membershipCreated = await ensureMembership(pushed, orgId);
 	} catch (error) {
-		return await rejectFailedJoin(c, user, "activate", error);
+		return await rejectFailedJoin(c, pushed, "activate", error);
 	}
 	if (membershipCreated) {
 		await logScimAudit(c, {
@@ -1105,6 +1168,7 @@ scim.patch("/Users/:id", async (c) => {
 		return scimError(404, "User not found");
 	}
 
+	const pushed = { ...user, ...resolvePatchedIdentity(payload.Operations) };
 	const wasMember = await isMember(user.id, orgId);
 	let requested: boolean | undefined;
 
@@ -1136,13 +1200,15 @@ scim.patch("/Users/:id", async (c) => {
 	// the user to a foreign token.
 	if (!wasMember && !active) {
 		if (requested === false) {
-			await confirmRemovedMember(orgId, user);
+			await confirmRemovedMember(orgId, pushed);
+		} else {
+			await extendRemovedMember(orgId, pushed);
 		}
 		return scimError(404, "User not found");
 	}
 
 	if (active) {
-		const removed = await rejectRemovedMember(c, user, "activate");
+		const removed = await rejectRemovedMember(c, pushed, "activate");
 		if (removed) {
 			return removed;
 		}
@@ -1157,9 +1223,9 @@ scim.patch("/Users/:id", async (c) => {
 		}
 		let membershipCreated: boolean;
 		try {
-			membershipCreated = await ensureMembership(user, orgId);
+			membershipCreated = await ensureMembership(pushed, orgId);
 		} catch (error) {
-			return await rejectFailedJoin(c, user, "activate", error);
+			return await rejectFailedJoin(c, pushed, "activate", error);
 		}
 		if (membershipCreated) {
 			await logScimAudit(c, {
@@ -1173,7 +1239,7 @@ scim.patch("/Users/:id", async (c) => {
 		// New/reactivated membership defaults to `developer`; re-apply mappings.
 		await recomputeUserAccess(c, user.id, orgId);
 	} else if (wasMember) {
-		if (await removeMembership(user.id, orgId)) {
+		if (await removeMembership(pushed, orgId)) {
 			await logScimAudit(c, {
 				action: "scim.user.deactivate",
 				resourceType: "scim_user",
@@ -1202,7 +1268,7 @@ scim.delete("/Users/:id", async (c) => {
 	}
 
 	if (await isMember(user.id, orgId)) {
-		if (await removeMembership(user.id, orgId)) {
+		if (await removeMembership(user, orgId)) {
 			await logScimAudit(c, {
 				action: "scim.user.deprovision",
 				resourceType: "scim_user",

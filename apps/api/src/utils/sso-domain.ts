@@ -116,7 +116,11 @@ async function joinOrganizationAsDeveloper(
 		return null;
 	}
 
-	const person = { id: userId, email, otherEmail: googleEmail };
+	const person = {
+		id: userId,
+		email,
+		otherEmails: googleEmail ? [googleEmail] : [],
+	};
 	const history = await readAuditedHistory(organization.id, person);
 	const removal = await findMemberRemoval(organization.id, person, history);
 	if (removal) {

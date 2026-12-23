@@ -10849,7 +10849,6 @@ async function blockOrganizationById(
 			})
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
-		await deleteMemberRemovals(tx, orgId);
 
 		if (memberUserIds.length > 0) {
 			await tx
@@ -10861,6 +10860,8 @@ async function blockOrganizationById(
 				.delete(tables.session)
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
+		// Address changes lock the user before the removals, too.
+		await deleteMemberRemovals(tx, orgId);
 
 		return blocked?.credits ?? org.credits;
 	});

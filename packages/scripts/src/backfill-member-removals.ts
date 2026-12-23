@@ -28,7 +28,7 @@ async function main() {
 	console.log(
 		commit
 			? `Copied ${removals} removals of ${organizations} organizations.`
-			: `Dry run: ${removals} removals of ${organizations} organizations; pass --commit to write.`,
+			: `Dry run: up to ${removals} removals of ${organizations} organizations; pass --commit to write.`,
 	);
 }
 
