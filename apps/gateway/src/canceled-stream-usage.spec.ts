@@ -204,40 +204,178 @@ describe("usage of a canceled stream", () => {
 		});
 	});
 
-	test.each([
-		["no separate tool-use tokens", 3, {}, 6000],
-		["separate tool-use tokens", 10, { toolUsePromptTokenCount: 100 }, 6100],
-		["tool-use tokens only", 0, { toolUsePromptTokenCount: 100 }, 6100],
-	])(
-		"bills delivered text above an interim count with %s",
-		async (_name, interim, toolUse, total) => {
-			const log = await cancelAfter(
+	describe("a count sent along with the output", () => {
+		// 4,000 characters, estimated at 1,000 tokens.
+		const longText = "x".repeat(4000);
+		const gemini = (part: Record<string, unknown>, usage?: unknown) => ({
+			candidates: [{ content: { role: "model", parts: [part] } }],
+			...(usage ? { usageMetadata: usage } : {}),
+		});
+		const geminiUsage = (output: number, toolUse?: number) => ({
+			promptTokenCount: 5000,
+			cachedContentTokenCount: 4000,
+			candidatesTokenCount: output,
+			...(toolUse ? { toolUsePromptTokenCount: toolUse } : {}),
+			totalTokenCount: 5000 + output + (toolUse ?? 0),
+		});
+
+		test.each<[string, unknown[], number, number]>([
+			[
+				"covers the text of its own event",
+				[gemini({ text: longText }, geminiUsage(700))],
+				700,
+				5700,
+			],
+			[
+				"is raised by the estimate of later text only",
 				[
-					{
-						candidates: [
-							{
-								content: { role: "model", parts: [{ text: "x".repeat(4000) }] },
-							},
-						],
-						usageMetadata: {
-							promptTokenCount: 5000,
-							cachedContentTokenCount: 4000,
-							candidatesTokenCount: interim,
-							...toolUse,
-							totalTokenCount: total - 1000 + interim,
-						},
-					},
+					gemini({ text: longText }, geminiUsage(700)),
+					gemini({ text: longText }),
 				],
-				{ model: "google-ai-studio/gemini-3.6-flash" },
-			);
+				1700,
+				6700,
+			],
+			[
+				"keeps separate tool-use tokens in the total",
+				[
+					gemini({ text: longText }, geminiUsage(700, 100)),
+					gemini({ text: longText }),
+				],
+				1700,
+				6800,
+			],
+			[
+				"is raised by a later tool call",
+				[
+					gemini({ text: longText }, geminiUsage(700)),
+					gemini({ functionCall: { name: "save", args: { a: longText } } }),
+				],
+				// The name and {"a":"…"}.
+				1703,
+				6703,
+			],
+			[
+				"is no count when it is zero",
+				[gemini({ text: longText }, geminiUsage(0, 100))],
+				1000,
+				6100,
+			],
+			[
+				"stays when a zero follows",
+				[
+					gemini({ text: longText }, geminiUsage(700)),
+					gemini({ text: longText }, geminiUsage(0)),
+				],
+				1700,
+				6700,
+			],
+		])("%s", async (_name, upstream, output, total) => {
+			const log = await cancelAfter(upstream, {
+				model: "google-ai-studio/gemini-3.6-flash",
+			});
 			expect(log).toMatchObject({
 				promptTokens: "5000",
-				completionTokens: "1000",
+				completionTokens: String(output),
 				totalTokens: String(total),
 				cachedTokens: "4000",
 			});
-		},
-	);
+		});
+
+		const chunk = (
+			delta: Record<string, unknown>,
+			output?: number,
+			index = 0,
+		) => ({
+			id: "chatcmpl-1",
+			object: "chat.completion.chunk",
+			created: 1,
+			model: "grok",
+			choices: [{ index, delta, finish_reason: null }],
+			...(output === undefined
+				? {}
+				: {
+						usage: {
+							prompt_tokens: 1000,
+							completion_tokens: output,
+							total_tokens: 1000 + output,
+						},
+					}),
+		});
+
+		test.each<[string, unknown[], Record<string, unknown>, number]>([
+			[
+				"every chunk",
+				[chunk({ content: longText }, 700), chunk({ content: longText }, 1400)],
+				{},
+				1400,
+			],
+			[
+				"a chunk before more text and reasoning",
+				[
+					chunk({ content: longText }, 700),
+					chunk({ reasoning_content: longText }),
+					chunk({ content: longText }),
+				],
+				{},
+				2700,
+			],
+			[
+				"a chunk before a refusal",
+				[chunk({ content: longText }, 700), chunk({ refusal: longText })],
+				{},
+				1700,
+			],
+			[
+				"a chunk of one choice before more text of both",
+				[
+					chunk({ content: longText }, 700),
+					chunk({ content: longText }),
+					chunk({ content: longText }, undefined, 1),
+				],
+				{ n: 2 },
+				2700,
+			],
+			[
+				"the last chunk of one choice before more text of the other",
+				[
+					{
+						...chunk({ content: longText }, 700),
+						choices: [
+							{ index: 0, delta: { content: longText }, finish_reason: "stop" },
+						],
+					},
+					chunk({ content: longText }, undefined, 1),
+				],
+				{ n: 2 },
+				1700,
+			],
+			[
+				"a chunk, up to max_tokens",
+				[chunk({ content: longText }, 700), chunk({ content: longText })],
+				{ max_tokens: 900 },
+				900,
+			],
+			[
+				"a chunk above max_tokens",
+				[chunk({ content: longText }, 700), chunk({ content: longText })],
+				{ max_tokens: 600 },
+				700,
+			],
+		])("bills a count in %s", async (_name, upstream, body, output) => {
+			const log = await cancelAfter(upstream, {
+				model: "openai/gpt-4o",
+				...body,
+			});
+			expect(log).toMatchObject({
+				promptTokens: "1000",
+				completionTokens: String(output),
+				totalTokens: String(1000 + output),
+			});
+			// $2.50 and $10 per million tokens.
+			const outputCost = output * 1e-5;
+			expect(log.cost).toBeCloseTo(0.0025 + outputCost, 10);
+		});
+	});
 
 	test.each([
 		["the model's output limit", {}, 30_000],

@@ -1,15 +1,19 @@
 import { describe, expect, test } from "vitest";
 
-import { canceledStreamOutputTokens } from "./canceled-stream-output-tokens.js";
+import {
+	canceledStreamOutputTokens,
+	measureStreamedOutput,
+	nextStreamedOutputCount,
+} from "./canceled-stream-output-tokens.js";
 
-const none = {
-	reported: null,
-	reportedFinal: false,
-	text: "",
-	reasoning: "",
-	toolCalls: null,
-	imageTokens: 0,
-	maxOutput: undefined,
+const output = (characters: number, imageTokens = 0) => ({
+	characters,
+	imageTokens,
+});
+const base = {
+	lastCount: null,
+	delivered: output(0),
+	maxOutput: Infinity,
 };
 
 describe("canceledStreamOutputTokens", () => {
@@ -21,30 +25,88 @@ describe("canceledStreamOutputTokens", () => {
 		]
 	>([
 		["nothing reported or delivered", {}, null],
-		["an opening count, nothing delivered", { reported: 1 }, 1],
-		["delivered text", { reported: 1, text: "x".repeat(400) }, 100],
+		["delivered output", { delivered: output(400, 300) }, 400],
 		[
-			"delivered text and reasoning",
-			{ text: "x".repeat(400), reasoning: "x".repeat(200) },
-			150,
+			"an opening count, nothing delivered",
+			{ lastCount: { tokens: 1, delivered: output(0) } },
+			1,
 		],
 		[
-			"an interim count above the estimate",
-			{ reported: 120, text: "x".repeat(400) },
-			120,
+			"an opening count before the output",
+			{
+				lastCount: { tokens: 1, delivered: output(0) },
+				delivered: output(400),
+			},
+			100,
 		],
 		[
-			"a final count below the estimate",
-			{ reported: 90, reportedFinal: true, text: "x".repeat(400) },
-			90,
+			"a count of all output",
+			{
+				lastCount: { tokens: 10, delivered: output(400) },
+				delivered: output(400),
+			},
+			10,
 		],
-		["images", { text: "x".repeat(400), imageTokens: 300 }, 400],
 		[
-			"an estimate above the model's limit",
-			{ text: "x".repeat(400), maxOutput: 64 },
+			"a count and what came after it",
+			{
+				lastCount: { tokens: 10, delivered: output(400) },
+				delivered: output(800, 300),
+			},
+			410,
+		],
+		[
+			"a count of an image and text after it",
+			{
+				lastCount: { tokens: 250, delivered: output(0, 300) },
+				delivered: output(400, 300),
+			},
+			350,
+		],
+		[
+			"an estimate above the limit",
+			{
+				lastCount: { tokens: 10, delivered: output(400) },
+				delivered: output(800),
+				maxOutput: 64,
+			},
 			64,
 		],
+		[
+			"a count above the limit",
+			{
+				lastCount: { tokens: 90, delivered: output(400) },
+				delivered: output(800),
+				maxOutput: 64,
+			},
+			90,
+		],
 	])("%s", (_name, stream, expected) => {
-		expect(canceledStreamOutputTokens({ ...none, ...stream })).toBe(expected);
+		expect(canceledStreamOutputTokens({ ...base, ...stream })).toBe(expected);
 	});
+});
+
+test("a zero next to delivered output keeps the previous count", () => {
+	const previous = { tokens: 10, delivered: output(400) };
+	expect(nextStreamedOutputCount(previous, 0, output(800))).toBe(previous);
+	expect(nextStreamedOutputCount(null, 0, output(800))).toBeNull();
+	expect(nextStreamedOutputCount(null, 0, output(0))).toEqual({
+		tokens: 0,
+		delivered: output(0),
+	});
+	expect(nextStreamedOutputCount(previous, 20, output(800))).toEqual({
+		tokens: 20,
+		delivered: output(800),
+	});
+});
+
+test("measures text, reasoning, tool calls and images", () => {
+	expect(
+		measureStreamedOutput({
+			text: "ab",
+			reasoning: "c",
+			toolCalls: [null, { function: { name: "de", arguments: "fgh" } }],
+			imageByteSize: 1500,
+		}),
+	).toEqual(output(8, 260));
 });

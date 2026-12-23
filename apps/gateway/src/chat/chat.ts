@@ -382,7 +382,12 @@ import {
 	mappingSupportsAnthropicSafeguards,
 } from "./tools/anthropic-safeguards.js";
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
-import { canceledStreamOutputTokens } from "./tools/canceled-stream-output-tokens.js";
+import {
+	canceledStreamOutputTokens,
+	measureStreamedOutput,
+	nextStreamedOutputCount,
+	type StreamedOutputCount,
+} from "./tools/canceled-stream-output-tokens.js";
 import {
 	checkContentFilter,
 	getContentFilterMethod,
@@ -13066,7 +13071,14 @@ chat.openapi(completions, async (c) => {
 				let finishReason: string | null = null;
 				let promptTokens = null;
 				let completionTokens: number | null = null;
-				let finalUsageReported = false;
+				let lastOutputCount: StreamedOutputCount | null = null;
+				const streamedOutput = () =>
+					measureStreamedOutput({
+						text: fullContent + fullRefusal,
+						reasoning: fullReasoningContent,
+						toolCalls: streamingToolCalls,
+						imageByteSize,
+					});
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
 				let cachedTokens: number | null = null;
@@ -14544,7 +14556,12 @@ chat.openapi(completions, async (c) => {
 								}
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
-									finalUsageReported = finishReason !== null;
+									// The event's own output was added above, so it is covered.
+									lastOutputCount = nextStreamedOutputCount(
+										lastOutputCount,
+										usage.completionTokens,
+										streamedOutput(),
+									);
 								}
 								if (usage.totalTokens !== null) {
 									totalTokens = usage.totalTokens;
@@ -14578,6 +14595,8 @@ chat.openapi(completions, async (c) => {
 								}
 								if (
 									usage.totalTokens === null &&
+									(usage.promptTokens !== null ||
+										usage.completionTokens !== null) &&
 									promptTokens !== null &&
 									completionTokens !== null
 								) {
@@ -14891,13 +14910,8 @@ chat.openapi(completions, async (c) => {
 
 					if (canceled) {
 						const outputTokens = canceledStreamOutputTokens({
-							reported: completionTokens,
-							reportedFinal: finalUsageReported,
-							text: withRefusal(fullContent, fullRefusal),
-							reasoning: fullReasoningContent,
-							toolCalls: streamingToolCalls,
-							imageTokens:
-								imageByteSize > 0 ? 258 + Math.ceil(imageByteSize / 750) : 0,
+							lastCount: lastOutputCount,
+							delivered: streamedOutput(),
 							maxOutput:
 								Math.min(
 									preparedMaxOutputTokens(requestBody) ?? Infinity,
