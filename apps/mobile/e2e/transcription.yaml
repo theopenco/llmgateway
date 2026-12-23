@@ -45,15 +45,7 @@ appId: io.llmgateway.lounge
 - extendedWaitUntil:
     visible: "Keep transcribing"
     timeout: 20000
-# The note can be gone before a slow machine looks for it.
-- retry:
-    maxRetries: 3
-    commands:
-      - tapOn:
-          text: "Copy transcript"
-          waitToSettleTimeoutMs: 100
-      - takeScreenshot: artifacts/transcription-copied
-      - assertVisible: "Transcript copied"
+- tapOn: "Copy transcript"
 - tapOn: "Clear transcript"
 - runFlow:
     when:
@@ -90,3 +82,11 @@ appId: io.llmgateway.lounge
 - extendedWaitUntil:
     visible: "Keep transcribing"
     timeout: 20000
+# What was copied earlier pastes into a message.
+- tapOn: "Back"
+- longPressOn:
+    id: "field-message"
+- tapOn: "Paste"
+- assertVisible:
+    id: "field-message"
+    text: "Welcome to the Lounge.*Welcome to the Lounge.*"

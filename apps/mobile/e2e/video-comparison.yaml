@@ -37,6 +37,11 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Video Studio"
+- scrollUntilVisible:
+    element: ${"Open " + output.videoPrompt}
+    direction: DOWN
+    centerElement: true
+    timeout: 20000
 - tapOn: ${"Open " + output.videoPrompt}
 - scrollUntilVisible:
     element:
