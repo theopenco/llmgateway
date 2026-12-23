@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
+import { readModerationSettings } from "@/lib/moderation-settings.js";
 import { readOpenAIRateLimitHeaders } from "@/lib/openai-rate-limit-headers.js";
 import { isCancellationError, isTimeoutError } from "@/lib/timeout-config.js";
 
@@ -22,6 +23,7 @@ import {
 import {
 	getContentFilterRequestState,
 	type ContentFilterRequestState,
+	type ModerationRateLimits,
 } from "./content-filter-request-state.js";
 import {
 	moderationCacheKey,
@@ -49,6 +51,8 @@ export interface GatewayContentFilterContext {
 	childSafetyCounted?: Set<string>;
 	/** See {@link getContentFilterRequestState}. */
 	requestState?: ContentFilterRequestState;
+	/** Rate limits this check keeps apart from the request's: a shadow's. */
+	rateLimits?: ModerationRateLimits;
 }
 
 interface OpenAIModerationImagePart {
@@ -598,13 +602,13 @@ function maxModerationRetryPauseMs(remainingMs: number): number {
  * 429 and none may be used again within the longest retry pause.
  */
 async function isEveryCredentialRateLimited(
-	state: ContentFilterRequestState,
+	rateLimits: ModerationRateLimits,
 	rejectedIds: ReadonlySet<string>,
 	context: GatewayContentFilterContext,
 	signal: AbortSignal,
 	deadline: number,
 ): Promise<boolean> {
-	const blockedIds = state.rateLimits.blockedFor(
+	const blockedIds = rateLimits.blockedFor(
 		maxModerationRetryPauseMs(deadline - Date.now()),
 	);
 	if (blockedIds.size === 0) {
@@ -623,9 +627,10 @@ async function isEveryCredentialRateLimited(
  * error or 5xx retries once on the same credential; a 429 retries up to twice,
  * on another credential when one exists; at most three attempts in all. A
  * rejected internal-only credential is replaced by another one.
- * No attempt starts, the first included, while every credential is rate
- * limited for this request: the call then ends with its own last failure, or
- * with the request's last 429 when it made no attempt.
+ * With the `stopRateLimitedModeration` setting, no attempt starts, the first
+ * included, while every credential is rate limited for this request: the call
+ * then ends with its own last failure, or with the request's last 429 when it
+ * made no attempt.
  */
 async function runOpenAIContentFilterRequest(
 	request: OpenAIModerationRequest,
@@ -648,20 +653,23 @@ async function runOpenAIContentFilterRequest(
 	/** Internal-only credentials the provider refused in this call. */
 	const rejectedIds = new Set<string>();
 	const retriesLeft = { rateLimit: 2, transient: 1 };
+	const { stopWhenRateLimited } = await readModerationSettings();
+	const rateLimits = context.rateLimits ?? state.rateLimits;
 	let credential: ContentFilterCredential | undefined;
 	let previous: ContentFilterFailure | undefined;
 	let upstreamRequestId: string | null = null;
 	for (let attempt = 1; ; attempt++) {
 		if (
-			await isEveryCredentialRateLimited(
-				state,
+			stopWhenRateLimited &&
+			(await isEveryCredentialRateLimited(
+				rateLimits,
 				rejectedIds,
 				context,
 				signal,
 				deadline,
-			)
+			))
 		) {
-			const last = previous ?? state.rateLimits.last;
+			const last = previous ?? rateLimits.last;
 			if (last) {
 				const failure = {
 					...last,
@@ -684,7 +692,7 @@ async function runOpenAIContentFilterRequest(
 			state,
 		);
 		if (result.success) {
-			state.rateLimits.recordVerdict(credential.id, sentAt);
+			rateLimits.recordVerdict(credential.id, sentAt);
 			return result;
 		}
 
@@ -708,7 +716,7 @@ async function runOpenAIContentFilterRequest(
 				result.retryAfterMs,
 			);
 			retryAt.set(credential.id, Date.now() + (result.retryAfterMs ?? 0));
-			state.rateLimits.record(credential.id, result.retryAfterMs, failure);
+			rateLimits.record(credential.id, result.retryAfterMs, failure);
 		}
 		let next: ContentFilterCredential | undefined;
 		let delayMs: number | null = null;

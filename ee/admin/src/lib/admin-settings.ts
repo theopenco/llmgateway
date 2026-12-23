@@ -68,6 +68,7 @@ export interface ContentFilterSettingsInput {
 	decidingFailureFallbackGroups?: ("csam" | "sexual" | "cyber")[];
 	internalScope: "full" | "latest_turn";
 	openaiScope: "full" | "latest_turn";
+	stopRateLimitedModeration?: boolean;
 	moderateImages: boolean;
 	moderateEmbeddings: boolean;
 	blockGroups: ("csam" | "sexual" | "cyber")[] | null;

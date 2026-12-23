@@ -238,6 +238,7 @@ interface ContentFilterSettingsFormProps {
 		decidingFailureFallbackGroups?: BlockGroup[];
 		internalScope: Scope;
 		openaiScope: Scope;
+		stopRateLimitedModeration?: boolean;
 		moderateImages: boolean;
 		moderateEmbeddings: boolean;
 		blockGroups: BlockGroup[] | null;
@@ -356,6 +357,11 @@ export function ContentFilterSettingsForm({
 	const [videoHashesEdit, setVideoHashesEdit] = useState<boolean | null>(null);
 	const storeVideoHashes =
 		videoHashesEdit ?? settings.storeVideoHashes ?? false;
+	const [stopRateLimitedEdit, setStopRateLimitedEdit] = useState<
+		boolean | null
+	>(null);
+	const stopRateLimitedModeration =
+		stopRateLimitedEdit ?? settings.stopRateLimitedModeration ?? false;
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
@@ -616,6 +622,7 @@ export function ContentFilterSettingsForm({
 				setFallbackGroupsEdit(null);
 				setImageHashesEdit(null);
 				setVideoHashesEdit(null);
+				setStopRateLimitedEdit(null);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
 				router.refresh();
@@ -663,6 +670,9 @@ export function ContentFilterSettingsForm({
 						: {}),
 					...(imageHashesEdit !== null ? { storeImageHashes } : {}),
 					...(videoHashesEdit !== null ? { storeVideoHashes } : {}),
+					...(stopRateLimitedEdit !== null
+						? { stopRateLimitedModeration }
+						: {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
 						settings.preserveImagesMinorsThreshold
@@ -1441,6 +1451,33 @@ export function ContentFilterSettingsForm({
 						KiB). Whole conversation sends the newest 256 KiB and takes longer
 						on long agent histories. Images are always checked.
 					</p>
+				</div>
+			)}
+
+			{!eu && (
+				<div className="flex items-center gap-3">
+					<Switch
+						id="content-filter-stop-rate-limited"
+						checked={stopRateLimitedModeration}
+						disabled={pending || readOnly}
+						onCheckedChange={(checked) => {
+							setSaved(false);
+							setStopRateLimitedEdit(checked);
+						}}
+					/>
+					<div className="space-y-0.5">
+						<Label htmlFor="content-filter-stop-rate-limited">
+							Stop OpenAI moderation once every key is rate limited
+						</Label>
+						<p className="text-xs text-muted-foreground">
+							Off by default. Once every OpenAI key has answered a request with
+							a 429 and none is free again within two seconds, the filter sends
+							no more OpenAI calls for that request. This saves calls, but it
+							can cost a verdict that another try would still have got. Shadow
+							classifiers count separately and never stop the deciding one. Does
+							not apply to /v1/moderations.
+						</p>
+					</div>
 				</div>
 			)}
 

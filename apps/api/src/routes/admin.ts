@@ -6711,6 +6711,7 @@ const contentFilterSettingsResponseSchema = z
 		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
+		stopRateLimitedModeration: z.boolean(),
 		moderateImages: z.boolean(),
 		moderateEmbeddings: z.boolean(),
 		blockGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)).nullable(),
@@ -6769,6 +6770,7 @@ const updateContentFilterSettingsRoute = createRoute({
 					schema: contentFilterSettingsSchema.extend({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						stopRateLimitedModeration: z.boolean().optional(),
 						decidingFailureFallback: z
 							.enum(CONTENT_FILTER_FALLBACK_MODES)
 							.optional(),
@@ -6831,6 +6833,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
+		stopRateLimitedModeration: settings.stopRateLimitedModeration,
 		moderateImages: settings.moderateImages,
 		moderateEmbeddings: settings.moderateEmbeddings,
 		blockGroups: settings.blockGroups,
@@ -6868,6 +6871,8 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		stopRateLimitedModeration:
+			input.stopRateLimitedModeration ?? stored.stopRateLimitedModeration,
 		decidingFailureFallback:
 			input.decidingFailureFallback ?? stored.decidingFailureFallback,
 		decidingFailureFallbackGroups:

@@ -10,13 +10,19 @@ import {
 
 import {
 	findManagedProviderKey,
+	getContentFilterSettings,
 	hasManagedProviderCredential,
 } from "@/lib/cached-queries.js";
+import { resetModerationSettingsWarning } from "@/lib/moderation-settings.js";
 import { requestLogContext } from "@/lib/request-log-context.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { redisClient } from "@llmgateway/cache";
 import { logger } from "@llmgateway/logger";
+import {
+	DEFAULT_CONTENT_FILTER_SETTINGS,
+	type ContentFilterSettings,
+} from "@llmgateway/shared";
 
 import { resetContentFilterCredentialCooldowns } from "./content-filter-credential.js";
 import { ContentFilterRequestState } from "./content-filter-request-state.js";
@@ -44,6 +50,7 @@ vi.mock("@/lib/cached-queries.js", async (importOriginal) => ({
 	...(await importOriginal<typeof CachedQueries>()),
 	hasManagedProviderCredential: vi.fn(async () => false),
 	findManagedProviderKey: vi.fn(async () => undefined),
+	getContentFilterSettings: vi.fn(async () => DEFAULT_CONTENT_FILTER_SETTINGS),
 }));
 
 describe("buildOpenAIContentFilterTextInput", () => {
@@ -1390,6 +1397,9 @@ describe("moderation throughput", () => {
 			async () => false,
 		);
 		vi.mocked(findManagedProviderKey).mockImplementation(async () => undefined);
+		vi.mocked(getContentFilterSettings).mockImplementation(
+			async () => DEFAULT_CONTENT_FILTER_SETTINGS,
+		);
 		if (originalOpenAIKey === undefined) {
 			delete process.env.LLM_OPENAI_API_KEY;
 		} else {
@@ -1616,7 +1626,16 @@ describe("moderation throughput", () => {
 		let warnSpy: MockInstance<typeof logger.warn>;
 		let errorSpy: MockInstance<typeof logger.error>;
 
+		function saveStopRule(stopRateLimitedModeration: boolean | undefined) {
+			vi.mocked(getContentFilterSettings).mockResolvedValue({
+				...DEFAULT_CONTENT_FILTER_SETTINGS,
+				stopRateLimitedModeration,
+			} as ContentFilterSettings);
+		}
+
 		beforeEach(() => {
+			resetModerationSettingsWarning();
+			saveStopRule(true);
 			warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
 			vi.mocked(hasManagedProviderCredential).mockResolvedValue(true);
@@ -1721,6 +1740,55 @@ describe("moderation throughput", () => {
 			});
 			expect(JSON.stringify(payload)).not.toContain("token-key");
 		});
+
+		it.each([
+			["off", () => saveStopRule(false)],
+			["missing from an older cached value", () => saveStopRule(undefined)],
+			[
+				"unreadable",
+				() =>
+					vi
+						.mocked(getContentFilterSettings)
+						.mockRejectedValue(new Error("settings down")),
+			],
+			[
+				"not read in time",
+				() =>
+					vi
+						.mocked(getContentFilterSettings)
+						.mockImplementation(async () => await new Promise(() => {})),
+			],
+		])(
+			"tries both keys for every call while the setting is %s",
+			async (_name, set) => {
+				set();
+				// The second key takes images again before its retry-after is over.
+				let textEnded = false;
+				const { keys, onTextCheck } = imagesAfterText((key, init) => {
+					textEnded ||= !isText(init);
+					return key === "key-b" && textEnded
+						? moderationResponse([{ violence: 0.9 }])
+						: rateLimited({ "retry-after": "30" });
+				});
+
+				const result = await checkOpenAIContentFilter(
+					MANY_IMAGES,
+					CONTEXT,
+					undefined,
+					{ onTextCheck },
+				);
+
+				expect(keys()).toHaveLength(2 * (IMAGES + 1));
+				expect(result.results).toHaveLength(IMAGES);
+				expect(result.errors).toHaveLength(1);
+				expect(result.flagged).toBe(true);
+				expect(
+					warnSpy.mock.calls.find(
+						([event]) => event === "gateway_content_filter_error",
+					)![1],
+				).not.toHaveProperty("stoppedCalls");
+			},
+		);
 
 		it("still moves every image to a key that is free", async () => {
 			const { keys, onTextCheck } = imagesAfterText((key, init) =>
