@@ -17,12 +17,15 @@ import {
 import { fonts } from "@/lib/theme";
 
 import {
+	DAILY_POINT_CAPS,
 	LOUNGE_ACTIVITIES,
+	LOUNGE_LEVEL_TITLES,
 	loungeActivity,
 } from "@llmgateway/shared/lounge-points";
 import { formatNumber } from "@llmgateway/shared/number-format";
 
 import type { IconName } from "@/components/ui";
+import type { LoungePointKind } from "@llmgateway/shared/lounge-points";
 
 const activityIcons: Record<string, IconName> = {
 	chat_message: "chat",
@@ -170,14 +173,24 @@ export function Points({ onLeaderboard }: { onLeaderboard: () => void }) {
 			<PublicProfile />
 			<ListSection
 				title="How to earn points"
-				footer="Daily caps apply per activity. Streaks grow for every day you show up."
+				footer="Streaks grow for every day you show up."
 			>
 				{Object.entries(LOUNGE_ACTIVITIES).map(([kind, activity]) => (
 					<ListRow
 						key={kind}
 						icon={activityIcons[kind] ?? "sparkles"}
 						title={activity.action}
+						subtitle={`Up to ${formatNumber(DAILY_POINT_CAPS[kind as LoungePointKind])} points a day`}
 						value={`+${activity.points}`}
+					/>
+				))}
+			</ListSection>
+			<ListSection title="Levels">
+				{LOUNGE_LEVEL_TITLES.map((title, index) => (
+					<ListRow
+						key={title}
+						title={`Level ${index + 1} · ${title}`}
+						value={`${formatNumber(100 * index * index)} points`}
 					/>
 				))}
 			</ListSection>

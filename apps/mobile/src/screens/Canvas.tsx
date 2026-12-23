@@ -122,17 +122,18 @@ export function Canvas({ projectId }: { projectId: string }) {
 			format,
 			target,
 		}: {
-			format: "png" | "pdf";
+			format: "png" | "pdf" | "json";
 			target: ExportTarget;
 		}) => {
-			if (!previewRef.current) {
+			if (!previewRef.current || !canvas) {
 				throw new Error("Create a canvas before exporting.");
 			}
-			const base64 = await previewRef.current.export(format);
-			if (
-				(await exportFile({ base64, name: `canvas.${format}` }, target)) &&
-				target !== "share"
-			) {
+			const name = `canvas.${format}`;
+			const file =
+				format === "json"
+					? { name, text: JSON.stringify(canvas.spec, null, 2) }
+					: { name, base64: await previewRef.current.export(format) };
+			if ((await exportFile(file, target)) && target !== "share") {
 				toast(target === "photos" ? "Saved to Photos" : "Saved to Files");
 			}
 		},
@@ -176,6 +177,13 @@ export function Canvas({ projectId }: { projectId: string }) {
 							section: "save",
 							onPress: () =>
 								exporting.mutate({ format: "pdf", target: "files" }),
+						},
+						{
+							title: "Save JSON to Files",
+							icon: "code",
+							section: "save",
+							onPress: () =>
+								exporting.mutate({ format: "json", target: "files" }),
 						},
 						{
 							title: "Share picture",

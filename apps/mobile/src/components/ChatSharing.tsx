@@ -1,13 +1,14 @@
 import Clipboard from "@react-native-clipboard/clipboard";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
-import { Alert, Share, Text } from "react-native";
+import { Alert, Share, Text, View } from "react-native";
 
 import { refreshChatHistory } from "@/api/chat-history";
 import { api, client, queryClient } from "@/api/client";
 import {
 	Button,
 	Card,
+	ChoiceChip,
 	ErrorNotice,
 	ListSection,
 	Segmented,
@@ -36,10 +37,15 @@ function SharingForm({
 	const [allowForking, setAllowForking] = useState(false);
 	const [allowDiscovery, setAllowDiscovery] = useState(false);
 	const [copied, setCopied] = useState(false);
+	const [chosen, setChosen] = useState(organizationId);
+	const organizations = api.useQuery("get", "/orgs", {});
+	const workspaces = organizations.data?.organizations ?? [];
+	const workspace =
+		workspaces.find((item) => item.id === chosen) ?? workspaces[0];
 	const shareId =
 		visibility === "public"
 			? publicShareId
-			: orgShares.find((share) => share.organizationId === organizationId)?.id;
+			: orgShares.find((share) => share.organizationId === workspace?.id)?.id;
 	const snapshot = api.useQuery(
 		"get",
 		"/public/chats/share/{shareId}",
@@ -56,7 +62,7 @@ function SharingForm({
 		visibility === "public" ? snapshot.data?.share : orgSnapshot.data?.share;
 	const url = shareUrl(
 		shareId ?? "",
-		visibility === "public" ? undefined : organizationId,
+		visibility === "public" ? undefined : workspace?.id,
 	);
 	const refresh = async () => {
 		await queryClient.invalidateQueries({ queryKey: ["native-share"] });
@@ -75,7 +81,9 @@ function SharingForm({
 					visibility,
 					allowForking,
 					allowDiscovery: visibility === "public" && allowDiscovery,
-					...(visibility === "organization" && { organizationId }),
+					...(visibility === "organization" && {
+						organizationId: workspace?.id,
+					}),
 				},
 			});
 		},
@@ -115,7 +123,7 @@ function SharingForm({
 				value={visibility}
 				options={[
 					{ value: "public", label: "Anyone with the link" },
-					{ value: "organization", label: "This workspace" },
+					{ value: "organization", label: "A workspace" },
 				]}
 				disabled={busy}
 				onChange={(value) => {
@@ -123,7 +131,34 @@ function SharingForm({
 					setCopied(false);
 				}}
 			/>
-			{shareId ? (
+			{visibility === "organization" && workspaces.length > 1 && (
+				<View style={styles.wrap}>
+					<ChoiceChip
+						label="Workspace"
+						icon="building"
+						value={workspace.id}
+						options={workspaces.map((item) => item.id)}
+						format={(id) =>
+							workspaces.find((item) => item.id === id)?.name ?? id
+						}
+						describe={(id) =>
+							orgShares.some((share) => share.organizationId === id)
+								? "Shared"
+								: undefined
+						}
+						disabled={busy}
+						onChange={(id) => {
+							setChosen(id);
+							setCopied(false);
+						}}
+					/>
+				</View>
+			)}
+			{visibility === "organization" && !workspace ? (
+				organizations.data && (
+					<Text style={styles.body}>You are not in a workspace yet.</Text>
+				)
+			) : shareId ? (
 				<>
 					<Card>
 						<Text style={styles.heading}>Snapshot is shared</Text>
@@ -133,7 +168,7 @@ function SharingForm({
 						<Text style={styles.muted}>
 							{visibility === "public"
 								? "Anyone with this link can read the snapshot."
-								: "Members of this workspace can read the snapshot."}
+								: `Members of ${workspace.name} can read the snapshot.`}
 							{existing &&
 								(existing.allowForking
 									? " Readers can fork this conversation."
@@ -189,7 +224,7 @@ function SharingForm({
 					<Text style={styles.body}>
 						{visibility === "public"
 							? "Anyone with the link will be able to read these messages and attachments."
-							: "This workspace's members will be able to read these messages and attachments."}
+							: `Members of ${workspace.name} will be able to read these messages and attachments.`}
 					</Text>
 					<ListSection>
 						<SwitchRow
@@ -222,7 +257,9 @@ function SharingForm({
 					create.error ??
 					revoke.error ??
 					sendLink.error ??
-					(visibility === "public" ? snapshot.error : orgSnapshot.error)
+					(visibility === "public"
+						? snapshot.error
+						: (organizations.error ?? orgSnapshot.error))
 				}
 			/>
 		</>

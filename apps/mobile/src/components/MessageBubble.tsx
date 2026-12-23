@@ -254,6 +254,14 @@ export function MessageBubble({
 	const share = useMutation({
 		mutationFn: () => Share.share({ message: message.content ?? "" }),
 	});
+	const save = useMutation({
+		mutationFn: async () => {
+			const file = { name: "answer.md", text: message.content ?? "" };
+			if (await exportFile(file, "files")) {
+				toast("Saved to Files");
+			}
+		},
+	});
 	const isUser = message.role === "user";
 	const model =
 		text(message.metadata?.usedModel) ?? text(message.metadata?.model);
@@ -408,6 +416,11 @@ export function MessageBubble({
 								icon: "share",
 								onPress: () => share.mutate(),
 							},
+							!!message.content && {
+								title: "Save as Markdown",
+								icon: "download",
+								onPress: () => save.mutate(),
+							},
 							onFork && {
 								title: "Fork from here",
 								subtitle: "Continue in a copy",
@@ -439,7 +452,7 @@ export function MessageBubble({
 					</Menu>
 				)}
 			</View>
-			<ErrorNotice error={share.error} />
+			<ErrorNotice error={share.error ?? save.error} />
 			<ReportSheet
 				subject={reporting}
 				onClose={() => setReporting(undefined)}

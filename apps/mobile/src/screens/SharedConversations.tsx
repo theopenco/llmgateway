@@ -16,6 +16,7 @@ import {
 	ListRow,
 	ListSection,
 	Loading,
+	SearchField,
 	Sheet,
 	styles,
 } from "@/components/ui";
@@ -182,15 +183,20 @@ export function SharedConversations({
 	const [link, setLink] = useState("");
 	const [selected, setSelected] = useState<SharedLink>();
 	const [error, setError] = useState<unknown>();
+	const [search, setSearch] = useState("");
 	const shares = api.useQuery("get", "/chats/org/{organizationId}/shares", {
 		params: { path: { organizationId } },
 	});
+	const visible = (shares.data?.shares ?? []).filter(
+		(item) => !safety.items.includes(shareReference(item.id)),
+	);
+	const found = visible.filter((item) =>
+		item.title.toLowerCase().includes(search.trim().toLowerCase()),
+	);
 	return (
 		<View style={styles.screen}>
 			<FlatList
-				data={(shares.data?.shares ?? []).filter(
-					(item) => !safety.items.includes(shareReference(item.id)),
-				)}
+				data={found}
 				keyExtractor={(item) => item.id}
 				keyboardShouldPersistTaps="handled"
 				refreshing={shares.isRefetching}
@@ -245,12 +251,26 @@ export function SharedConversations({
 						<Text role="heading" style={[styles.eyebrow, { paddingTop: 10 }]}>
 							From your workspace
 						</Text>
+						{visible.length > 0 && (
+							<SearchField
+								label="Search shared conversations"
+								placeholder="Find by title"
+								value={search}
+								onChangeText={setSearch}
+							/>
+						)}
 					</View>
 				}
 				ListEmptyComponent={
 					shares.isPending ? (
 						<Loading />
-					) : shares.isError ? undefined : (
+					) : shares.isError ? undefined : visible.length > 0 ? (
+						<EmptyState
+							icon="search"
+							title="Nothing matches"
+							message="Try another word."
+						/>
+					) : (
 						<EmptyState
 							icon="link"
 							title="Nothing shared yet"

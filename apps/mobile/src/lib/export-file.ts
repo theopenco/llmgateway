@@ -38,11 +38,13 @@ export async function exportRemoteFile(
 }
 
 export async function exportFile(
-	file: { base64: string; name: string },
+	file: { name: string } & ({ base64: string } | { text: string }),
 	target: ExportTarget,
 ) {
 	const path = temporaryPath(file.name);
-	await FileSystem.writeFile(path, file.base64, "base64");
+	await ("text" in file
+		? FileSystem.writeFile(path, file.text, "utf8")
+		: FileSystem.writeFile(path, file.base64, "base64"));
 	try {
 		return await exportLocalFile(path, target);
 	} finally {

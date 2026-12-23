@@ -8,6 +8,7 @@ import { toast } from "@/components/Toast";
 import {
 	Button,
 	Card,
+	Chip,
 	EmptyState,
 	ErrorNotice,
 	Field,
@@ -23,11 +24,19 @@ import {
 import { useHeaderActions } from "@/hooks/use-header-actions";
 import { pickSkill } from "@/lib/skill-file";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { SkillDraft } from "@/lib/skill-file";
 
 const blank: SkillDraft = { name: "", description: "", instructions: "" };
 
-export function Skills({ projectId }: { projectId: string }) {
+export function Skills({
+	projectId,
+	onUse,
+}: {
+	projectId: string;
+	/** Starts a chat with the skill ready. */
+	onUse: (skill: ActiveSkill) => void;
+}) {
 	const list = api.useQuery("get", "/skills", {});
 	const [editing, setEditing] = useState<{ id?: string; draft: SkillDraft }>();
 	const [generating, setGenerating] = useState(false);
@@ -160,6 +169,22 @@ export function Skills({ projectId }: { projectId: string }) {
 								])
 							}
 						/>
+						{skill.enabled && (
+							<View style={{ flex: 1, alignItems: "flex-end" }}>
+								<Chip
+									icon="chat"
+									title="Use in chat"
+									accessibilityLabel={`Use ${skill.name} in chat`}
+									onPress={() =>
+										onUse({
+											id: skill.id,
+											name: skill.name,
+											instructions: skill.instructions,
+										})
+									}
+								/>
+							</View>
+						)}
 					</View>
 				</Card>
 			))}

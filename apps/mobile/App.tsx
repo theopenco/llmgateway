@@ -50,6 +50,7 @@ import { VideoStudio } from "@/screens/VideoStudio";
 import { VoiceCalls } from "@/screens/VoiceCalls";
 import { Workspaces } from "@/screens/Workspaces";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { Workspace } from "@/lib/workspace";
 
 // Navigation route maps must be type aliases to preserve their exact keys.
@@ -68,7 +69,12 @@ type Routes = {
 	Transcription: undefined;
 	VoiceCalls: undefined;
 	Workspaces: undefined;
-	Chat: { id?: string; knowledgeProjectId?: string; single?: boolean };
+	Chat: {
+		id?: string;
+		knowledgeProjectId?: string;
+		skill?: ActiveSkill;
+		single?: boolean;
+	};
 	Comparison: { id?: string } | undefined;
 	ProjectDetail: { id: string };
 	History: undefined;
@@ -232,6 +238,7 @@ function Lounge({
 											: navigation.push("Chat", { id, single: true })
 									}
 									knowledgeProjectId={current.params.knowledgeProjectId}
+									skill={current.params.skill}
 									organizationId={organizationId}
 									projectId={projectId}
 								/>
@@ -362,7 +369,12 @@ function Lounge({
 							{() => <VoiceCalls organizationId={organizationId} />}
 						</Stack.Screen>
 						<Stack.Screen name="Skills">
-							{() => <Skills projectId={projectId} />}
+							{({ navigation }) => (
+								<Skills
+									projectId={projectId}
+									onUse={(skill) => navigation.push("Chat", { skill })}
+								/>
+							)}
 						</Stack.Screen>
 						<Stack.Screen
 							name="Connectors"

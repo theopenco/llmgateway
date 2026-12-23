@@ -5,11 +5,14 @@ import { ErrorNotice, Loading, Screen } from "@/components/ui";
 import { Chat } from "@/screens/Chat";
 import { Comparison } from "@/screens/Comparison";
 
+import type { ActiveSkill } from "@/api/chat-context";
+
 export function Conversation(props: {
 	chatId?: string;
 	organizationId: string;
 	projectId: string;
 	knowledgeProjectId?: string;
+	skill?: ActiveSkill;
 	single?: boolean;
 	onVoice?: () => void;
 	onNewChat?: () => void;

@@ -30,6 +30,7 @@ import { useFreeModels } from "@/hooks/use-free-models";
 import { readingWidth } from "@/lib/theme";
 import { useFollowingList } from "@/lib/use-following-list";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { ChatMessage } from "@/api/chat-messages";
 import type { ComponentRef } from "react";
 import type { TextInput } from "react-native";
@@ -39,6 +40,7 @@ export function Chat({
 	organizationId,
 	projectId,
 	knowledgeProjectId,
+	skill,
 	onVoice,
 	onNewChat,
 	onCompare,
@@ -49,6 +51,7 @@ export function Chat({
 	organizationId: string;
 	projectId: string;
 	knowledgeProjectId?: string;
+	skill?: ActiveSkill;
 	onVoice?: () => void;
 	onNewChat?: () => void;
 	onCompare?: () => void;
@@ -71,6 +74,7 @@ export function Chat({
 		organizationId,
 		projectId,
 		knowledgeProjectId,
+		skill,
 		onTurn: following.startFollowing,
 	});
 	const { id, model, visibleMessages, draft, busy } = chat;

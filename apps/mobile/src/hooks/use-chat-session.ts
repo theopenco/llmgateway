@@ -87,6 +87,8 @@ export interface ChatSessionOptions {
 	organizationId: string;
 	projectId: string;
 	knowledgeProjectId?: string;
+	/** A skill the first message already carries. */
+	skill?: ActiveSkill;
 	/** Called when a turn starts, so the list can follow the reply. */
 	onTurn: () => void;
 }
@@ -97,6 +99,7 @@ export function useChatSession({
 	organizationId,
 	projectId,
 	knowledgeProjectId,
+	skill,
 	onTurn,
 }: ChatSessionOptions) {
 	const [id, setId] = useState(chatId);
@@ -105,7 +108,7 @@ export function useChatSession({
 	const [selectedModel, setSelectedModel] = useState<string>();
 	const [overrides, setOverrides] = useState<Partial<TurnSettings>>({});
 	const [fast, setFast] = useState(false);
-	const [skills, setSkills] = useState<ActiveSkill[]>([]);
+	const [skills, setSkills] = useState<ActiveSkill[]>(skill ? [skill] : []);
 	const [imageSettings, setImageSettings] = useState<ImageSettings>();
 	const [imageCount, setImageCount] = useState(1);
 	const [temporary, setTemporary] = useState(false);
