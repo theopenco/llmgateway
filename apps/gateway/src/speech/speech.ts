@@ -81,7 +81,7 @@ import {
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { parseBufferedResponse } from "@/lib/parse-buffered-response.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
-import { hasBlockedSafetyIdentifierError } from "@/lib/safety-identifier-errors.js";
+import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import { createCombinedSignal, isTimeoutError } from "@/lib/timeout-config.js";
@@ -1872,11 +1872,11 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 				const upstreamJson = parsedJson;
 				const status = upstreamResponse.status;
 				// A voice the key cannot use is a request error, not a bad key.
-				const reportsKeyHealth = !(
+				const voiceAccessDenied =
 					isElevenLabs &&
 					status === 403 &&
-					isElevenLabsVoiceAccessDenied(upstreamJson)
-				);
+					isElevenLabsVoiceAccessDenied(upstreamJson);
+				const reportsKeyHealth = !voiceAccessDenied;
 				if (reportsKeyHealth && attempt.envVarName !== undefined) {
 					reportKeyError(
 						attempt.envVarName,
@@ -1987,14 +1987,27 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 					continue;
 				}
 
-				// A provider's 409 or 429 is our failure: callers would read it as LLM
-				// Gateway's own rate limit. A blocked safety identifier stays a client
-				// error.
-				const isProviderLimit =
-					(status === 409 || status === 429) &&
-					!hasBlockedSafetyIdentifierError(upstreamText);
+				const accountError = providerAccountErrorResponse({
+					provider: providerId,
+					status,
+					statusText: upstreamResponse.statusText,
+					responseText: upstreamText,
+					upstreamHeaders: upstreamResponse.headers,
+					finishReason,
+					credentialSource,
+					// Our default voice or voice name mapping is ours to fix.
+					requestedResourceDenied: voiceAccessDenied && isRawElevenLabsVoiceId,
+				});
+				if (accountError) {
+					return c.json(
+						accountError.body,
+						accountError.status,
+						accountError.headers,
+					);
+				}
+
 				const errorType =
-					finishReason === "client_error" && !isProviderLimit
+					finishReason === "client_error"
 						? "invalid_request_error"
 						: "upstream_error";
 				const normalizedUpstreamError: SpeechErrorBody = {
@@ -2011,10 +2024,7 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 
 				return c.json(
 					normalizedUpstreamError,
-					isProviderLimit
-						? 502
-						: (status as
-								400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504),
+					status as 400 | 401 | 403 | 404 | 410 | 429 | 500 | 502 | 503 | 504,
 				);
 			}
 

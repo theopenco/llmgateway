@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { speechModels, initialAudioModels } from "./audio-models";
+import {
+	initialAudioModels,
+	speechModels,
+	voiceForModel,
+} from "./audio-models";
 
 import type { ApiModel } from "@/lib/fetch-models";
 
@@ -79,5 +83,23 @@ describe("initialAudioModels", () => {
 
 	it("selects nothing when the picker offers nothing", () => {
 		expect(initialAudioModels(["tts-1"], [])).toEqual([]);
+	});
+});
+
+describe("voiceForModel", () => {
+	it("returns the model's own spelling", () => {
+		const config = { voices: ["Vivian", "Serena"], defaultVoice: "Vivian" };
+		expect(voiceForModel("serena", config)).toBe("Serena");
+	});
+
+	it("prefers an exact match over one that differs in case", () => {
+		const config = { voices: ["Serena", "serena"], defaultVoice: "Serena" };
+		expect(voiceForModel("serena", config)).toBe("serena");
+	});
+
+	it("falls back to the default for a voice the model lacks", () => {
+		const config = { voices: ["alloy", "nova"], defaultVoice: "alloy" };
+		expect(voiceForModel("Serena", config)).toBe("alloy");
+		expect(voiceForModel("Serena", { voices: [], defaultVoice: "" })).toBe("");
 	});
 });
