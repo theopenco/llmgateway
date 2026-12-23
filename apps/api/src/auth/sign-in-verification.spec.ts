@@ -429,10 +429,9 @@ describe("sign-up while verification is required", () => {
 		);
 		expect(response.status).toBe(200);
 		await vi.waitFor(() =>
-			expect(error).toHaveBeenCalledWith(
-				"Failed to send verification email",
-				expect.any(Error),
-			),
+			expect(error).toHaveBeenCalledWith("Verification email not sent", {
+				flow: "sign-up",
+			}),
 		);
 		error.mockRestore();
 	});

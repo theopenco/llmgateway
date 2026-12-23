@@ -325,16 +325,27 @@ off before removing it.
 - **Dashboard and Lounge actions**: until its email is verified, an account can
   read but not create, change or buy anything, chat in the Lounge, or write
   through its management keys. Covers accounts created after the switch, or
-  every unverified account.
+  every unverified account. Monitoring refuses nothing and logs
+  `Action of an unverified account` with the user ID, organization ID, method
+  and route.
 - **Requests on their existing API keys**: refuses model requests on keys an
-  unverified account created, or only logs them.
+  unverified account created, or only logs them with the key's organization ID.
+  That organization can be a verified, paying one whose member created the key.
 
 A refused request gets a 403 with the code `email_not_verified`. An unverified
 account can still verify or change its email address, request a new link, change
-its password, revoke keys, remove a card, cancel a plan, sign out and delete the
-account. Verifying takes effect at once and also accepts any pending team
+its password, sign out and delete the account. It can also stop a charge or a
+leak: cancel a plan, remove a card, switch off automatic top-ups, delete or
+deactivate keys, disconnect connectors, stop sharing chats and coding sessions,
+and withdraw invites. Verifying takes effect at once and also accepts any pending team
 invites. Google and GitHub sign-ups count as verified when the provider says the
 address is.
+
+A new address counts only once the link sent to it is opened, which signs the
+account out everywhere. The change needs the current password; an unverified
+account without one signs in again with its provider within the last 15 minutes
+instead. A verification link the mail provider refused is logged as
+`Verification email not sent`.
 
 ### Reserved sign-up domains
 
@@ -346,7 +357,8 @@ address is on an admin allowlist or, with `HOSTED=true`, holds a pending team
 invite. With `HOSTED=true`, a refused address gets the same answer as an
 allowed one, and an unverified account at a reserved domain gets a verification
 link instead of a session at sign-up and sign-in, whatever
-`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected.
+`SIGN_IN_EMAIL_VERIFICATION` says. Social sign-up is unaffected. No account can
+change its email address to one at these domains.
 
 ## Provider base URL overrides
 

@@ -12,10 +12,16 @@ async function readErrorBody(
 	if (!response.headers.get("content-type")?.includes("application/json")) {
 		return {};
 	}
-	const body: unknown = await response.json();
-	return body && typeof body === "object"
-		? (body as Record<string, unknown>)
-		: {};
+	try {
+		const body: unknown = await response.json();
+		return body && typeof body === "object"
+			? (body as Record<string, unknown>)
+			: {};
+	} catch {
+		// An empty or broken body has no code. The caller, which reads the
+		// response itself, reports the error.
+		return {};
+	}
 }
 
 /** The `code` of a JSON error body, if it has one. Consumes the body. */

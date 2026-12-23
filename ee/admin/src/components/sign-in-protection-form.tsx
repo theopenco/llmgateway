@@ -70,6 +70,7 @@ const fields: {
 		label: "Unverified accounts: dashboard and Lounge actions",
 		options: {
 			off: "Off (default)",
+			monitor: "Monitor — log what “All unverified accounts” would refuse",
 			new: "New accounts — read-only until verified, if created from now on",
 			all: "All unverified accounts — read-only until verified, signed-in ones too",
 		},

@@ -14,13 +14,19 @@ export const EMAIL_NOT_VERIFIED_MESSAGE =
 export const KEY_EMAIL_NOT_VERIFIED_MESSAGE =
 	"The email address of the account behind this API key is not verified yet. Sign in to your dashboard, verify the email address, then try again.";
 
-export const UNVERIFIED_ACTION_MODES = ["off", "new", "all"] as const;
+export const UNVERIFIED_ACTION_MODES = [
+	"off",
+	"monitor",
+	"new",
+	"all",
+] as const;
 export const UNVERIFIED_KEY_MODES = ["off", "monitor", "enforce"] as const;
 
 /**
  * - `unverifiedActions`: refuse account actions (dashboard, Lounge, management
  *   keys) until the email is verified; `new` covers accounts created after
- *   `unverifiedActionsSince`, `all` every account.
+ *   `unverifiedActionsSince`, `all` every account. `monitor` only logs what
+ *   `all` would refuse.
  * - `unverifiedKeys`: model requests on API keys an unverified account created.
  *   `monitor` only logs what `enforce` would refuse.
  */
@@ -97,4 +103,21 @@ export function coversUnverifiedAccount(
 	}
 	const start = mode === "new" && since ? Date.parse(since) : Number.NaN;
 	return Number.isNaN(start) || new Date(user.createdAt).getTime() >= start;
+}
+
+/** What `unverifiedActions` says about an account action of this user. */
+export function unverifiedActionVerdict(
+	{
+		unverifiedActions: mode,
+		unverifiedActionsSince: since,
+	}: Pick<
+		UnverifiedAccountSettings,
+		"unverifiedActions" | "unverifiedActionsSince"
+	>,
+	user: { emailVerified: boolean; createdAt: Date | string },
+): "allow" | "monitor" | "refuse" {
+	if (mode === "monitor") {
+		return user.emailVerified ? "allow" : "monitor";
+	}
+	return coversUnverifiedAccount(mode, since, user) ? "refuse" : "allow";
 }

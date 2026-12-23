@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 
 import { Toaster } from "@/components/ui/sonner";
 import { useAuthClient } from "@/lib/auth-client";
-import { AppConfigProvider } from "@/lib/config";
+import { AppConfigProvider, useAppConfig } from "@/lib/config";
 
 import { TimeZoneProvider } from "@llmgateway/shared";
 import {
@@ -29,7 +29,10 @@ interface ProvidersProps {
 }
 
 function VerifyEmailDialog() {
-	return <EmailVerificationDialog authClient={useAuthClient()} />;
+	const { apiUrl } = useAppConfig();
+	return (
+		<EmailVerificationDialog authClient={useAuthClient()} apiUrl={apiUrl} />
+	);
 }
 
 export function Providers({ children, config, timeZone }: ProvidersProps) {

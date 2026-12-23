@@ -13,7 +13,7 @@ import { classifyChannel } from "@/lib/attribution";
 import { useAuthClient } from "@/lib/auth-client";
 import { Toaster } from "@/lib/components/toaster";
 import { toast } from "@/lib/components/use-toast";
-import { AppConfigProvider } from "@/lib/config";
+import { AppConfigProvider, useAppConfig } from "@/lib/config";
 import { disablePostHog, initPostHog } from "@/lib/posthog";
 import { SystemBannerProvider } from "@/lib/system-banner-context";
 
@@ -58,7 +58,10 @@ function extractErrorMessage(error: unknown): string {
 }
 
 function VerifyEmailDialog() {
-	return <EmailVerificationDialog authClient={useAuthClient()} />;
+	const { apiUrl } = useAppConfig();
+	return (
+		<EmailVerificationDialog authClient={useAuthClient()} apiUrl={apiUrl} />
+	);
 }
 
 export function Providers({

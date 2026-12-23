@@ -159,10 +159,13 @@ export type SignInProtectionUpdate = Partial<
 
 /**
  * `new` covers accounts created from the moment a measure was switched on, so
- * the start is recorded once and cleared when it is switched off.
+ * the start is recorded once and cleared when it is switched off or only
+ * monitored.
  */
 function sinceSwitchedOn(mode: string, since: string | null): string | null {
-	return mode === "off" ? null : (since ?? new Date().toISOString());
+	return mode === "off" || mode === "monitor"
+		? null
+		: (since ?? new Date().toISOString());
 }
 
 export async function setSignInProtection(

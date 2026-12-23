@@ -1314,7 +1314,7 @@ describe("email change confirmation", () => {
 			}
 			sendEmail.mockRejectedValueOnce(new Error("Email delivery unavailable"));
 			expect((await patch({ email: newEmail, currentPassword })).status).toBe(
-				500,
+				503,
 			);
 			expect(
 				await db.query.verification.findFirst({

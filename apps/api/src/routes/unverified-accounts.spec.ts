@@ -1,21 +1,34 @@
-import { createSign, generateKeyPairSync } from "node:crypto";
+import { createHash } from "node:crypto";
 
-import { hashPassword } from "better-auth/crypto";
+import { getEndpoints } from "better-auth/api";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { apiAuth } from "@/auth/config.js";
 import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
-import { VERIFIED_ONLY_AUTH_PATHS } from "@/auth/sign-in-protection.js";
 import { app } from "@/index.js";
+import { issueCliAuthCode } from "@/lib/cli-auth-code.js";
 import {
-	isExemptForUnverified,
+	UNVERIFIED_EXEMPT_AUTH_ENDPOINTS,
+	UNVERIFIED_EXEMPT_KEY_ROUTES,
 	UNVERIFIED_EXEMPT_ROUTES,
 } from "@/lib/unverified-account-gate.js";
 import { routes } from "@/routes/index.js";
+import {
+	codeOf,
+	createUnverifiedUser as createUser,
+	expectRefused,
+	MONTH_MS,
+	openSession,
+	send,
+	signInWithGoogle,
+	TEST_PASSWORD as password,
+} from "@/testing-unverified.js";
 import { deleteAll } from "@/testing.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
+import { encryptProviderKeyForStorage } from "@llmgateway/actions";
 import { db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import {
 	getApiKeyFingerprint,
 	hashApiKeyForStorage,
@@ -36,9 +49,7 @@ vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
 	sendTransactionalEmail: vi.fn(async () => true),
 }));
 
-const password = "Password123!";
 const email = "unverified@example.com";
-const MONTH_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * Mutating routes outside the session group, by path prefix. A new one fails
@@ -61,38 +72,37 @@ const OUTSIDE_SESSION_GROUP: Record<string, string> = {
 	"/referral": "exempt: sets a cookie before sign-up",
 };
 
+/**
+ * Better Auth endpoints refused before verification. One that is neither here
+ * nor in the exempt list fails the coverage test until somebody decides.
+ */
+const REFUSED_AUTH_ENDPOINTS = [
+	"/account-info",
+	"/change-email",
+	"/device/approve",
+	"/get-access-token",
+	"/link-social",
+	"/passkey/generate-register-options",
+	"/passkey/update-passkey",
+	"/passkey/verify-registration",
+	"/refresh-token",
+	"/update-session",
+	"/update-user",
+];
+
+/** Answered 404 to everybody; `/sso` routes of the API replace them. */
+const REPLACED_AUTH_ENDPOINTS = [
+	"/sso/delete-provider",
+	"/sso/get-provider",
+	"/sso/providers",
+	"/sso/register",
+	"/sso/request-domain-verification",
+	"/sso/update-provider",
+	"/sso/verify-domain",
+];
+
 let cookie: string;
-
-async function createUser(
-	id: string,
-	address: string,
-	{ verified = false, createdAt = new Date(Date.now() - MONTH_MS) } = {},
-) {
-	await db.insert(tables.user).values({
-		id,
-		name: "Test User",
-		email: address,
-		emailVerified: verified,
-		createdAt,
-	});
-	await db.insert(tables.account).values({
-		id: `${id}-credential`,
-		providerId: "credential",
-		accountId: id,
-		userId: id,
-		password: await hashPassword(password),
-	});
-}
-
-async function signIn(address: string): Promise<string> {
-	const response = await app.request("/auth/sign-in/email", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ email: address, password }),
-	});
-	expect(response.status).toBe(200);
-	return response.headers.get("set-cookie")!;
-}
+let session: Awaited<ReturnType<typeof openSession>>;
 
 function request(
 	method: string,
@@ -100,20 +110,7 @@ function request(
 	body?: unknown,
 	headers: Record<string, string> = { Cookie: cookie },
 ) {
-	return app.request(path, {
-		method,
-		headers: { "Content-Type": "application/json", ...headers },
-		...(body !== undefined && { body: JSON.stringify(body) }),
-	});
-}
-
-async function codeOf(response: Response): Promise<unknown> {
-	const text = await response.text();
-	try {
-		return (JSON.parse(text) as { code?: unknown }).code;
-	} catch {
-		return undefined;
-	}
+	return send(method, path, body, headers);
 }
 
 async function organizationOf(userId: string): Promise<string> {
@@ -134,14 +131,6 @@ const createProject = async (
 		headers,
 	);
 
-async function expectRefused(response: Response) {
-	expect(response.status).toBe(403);
-	expect(await response.json()).toMatchObject({
-		code: EMAIL_NOT_VERIFIED_CODE,
-		message: expect.stringContaining("verify your email address"),
-	});
-}
-
 /** `METHOD /path` of every handler of an app that may write. */
 function mutatingRoutes(owner: { routes: { method: string; path: string }[] }) {
 	return [
@@ -159,7 +148,8 @@ beforeEach(async () => {
 	await deleteAll();
 	vi.mocked(sendTransactionalEmail).mockClear();
 	await createUser("unverified", email);
-	cookie = await signIn(email);
+	session = await openSession(email);
+	cookie = session.cookie.Cookie;
 });
 
 afterEach(async () => {
@@ -189,7 +179,7 @@ describe("account actions before the email is verified", () => {
 		await createUser("newcomer", "newcomer@example.com", {
 			createdAt: new Date(Date.now() + 1000),
 		});
-		const newcomer = { Cookie: await signIn("newcomer@example.com") };
+		const { cookie: newcomer } = await openSession("newcomer@example.com");
 		await expectRefused(await createProject("newcomer", newcomer));
 	});
 
@@ -251,10 +241,13 @@ describe("route coverage", () => {
 	test("every mutating session route is refused unless it is exempt", async () => {
 		await setSignInProtection({ unverifiedActions: "all" });
 		const passed: string[] = [];
-		const gated = mutatingRoutes(routes).filter((route) => {
-			const [method, path] = route.split(" ");
-			return !isExemptForUnverified(method, path);
-		});
+		// Routes exempt for some bodies only are refused with an empty one.
+		const exempt = new Set(
+			UNVERIFIED_EXEMPT_ROUTES.filter(({ when }) => !when).map(
+				({ method, path }) => `${method} ${path}`,
+			),
+		);
+		const gated = mutatingRoutes(routes).filter((route) => !exempt.has(route));
 		expect(gated.length).toBeGreaterThan(300);
 		for (const route of gated) {
 			const [method, path] = route.split(" ");
@@ -278,6 +271,58 @@ describe("route coverage", () => {
 		for (const { method, path } of UNVERIFIED_EXEMPT_ROUTES) {
 			expect(existing).toContain(`${method} ${path}`);
 		}
+		const all = mutatingRoutes(app);
+		for (const { method, path } of UNVERIFIED_EXEMPT_KEY_ROUTES) {
+			expect(all).toContain(`${method} ${path}`);
+		}
+	});
+
+	test("every Better Auth endpoint is refused, however the session is sent, unless it is exempt", async () => {
+		const { api } = getEndpoints(apiAuth.$context, apiAuth.options);
+		const endpoints = Object.values(api).flatMap((endpoint) => {
+			const { path, options } = endpoint as {
+				path?: string;
+				options?: { method?: string | string[] };
+			};
+			return path
+				? [{ path, methods: [options?.method ?? "POST"].flat() }]
+				: [];
+		});
+		const live = [...new Set(endpoints.map(({ path }) => path))].sort();
+		expect(live).toEqual(
+			[
+				...Object.keys(UNVERIFIED_EXEMPT_AUTH_ENDPOINTS),
+				...REFUSED_AUTH_ENDPOINTS,
+				...REPLACED_AUTH_ENDPOINTS,
+			].sort(),
+		);
+
+		await setSignInProtection({ unverifiedActions: "all" });
+		for (const { path, methods } of endpoints) {
+			if (!REFUSED_AUTH_ENDPOINTS.includes(path)) {
+				continue;
+			}
+			for (const method of methods) {
+				for (const [way, headers] of Object.entries(session)) {
+					const response = await request(
+						method,
+						`/auth${path}`,
+						method === "GET" ? undefined : { name: "Other" },
+						headers,
+					);
+					expect(
+						[response.status, await codeOf(response)],
+						`${method} ${path} (${way})`,
+					).toEqual([403, EMAIL_NOT_VERIFIED_CODE]);
+				}
+			}
+		}
+		for (const path of REPLACED_AUTH_ENDPOINTS) {
+			expect((await request("POST", `/auth${path}`, {})).status).toBe(404);
+		}
+		expect(
+			(await db.query.user.findFirst({ where: { id: "unverified" } }))!.name,
+		).toBe("Test User");
 	});
 
 	test("every mutating route outside the session group is accounted for", () => {
@@ -337,54 +382,78 @@ describe("what an unverified account keeps", () => {
 			await db.query.user.findFirst({ where: { id: { eq: "unverified" } } }),
 		).toBeUndefined();
 	});
+});
 
-	test.each([...VERIFIED_ONLY_AUTH_PATHS])("not %s", async (path) => {
-		await expectRefused(
-			await request(
-				path.includes("generate") ? "GET" : "POST",
-				`/auth${path}`,
-				path.includes("generate") ? undefined : { name: "Other" },
-			),
-		);
+describe("while only monitored", () => {
+	test("nothing is refused and every action is logged without personal data", async () => {
+		await setSignInProtection({ unverifiedActions: "monitor" });
+		const organizationId = await organizationOf("unverified");
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			expect((await createProject()).status).toBe(201);
+			expect(
+				(
+					await request("POST", "/auth/update-user", {
+						name: "Renamed Person",
+					})
+				).status,
+			).toBe(200);
+			expect(
+				(
+					await request("PATCH", `/orgs/${organizationId}`, {
+						name: "Renamed organization",
+					})
+				).status,
+			).toBe(200);
+			const logged = warn.mock.calls.filter(
+				([message]) => message === "Action of an unverified account",
+			);
+			const entry = { userId: "unverified", refused: false };
+			expect(logged.map(([, fields]) => fields)).toEqual([
+				expect.objectContaining({
+					...entry,
+					method: "POST",
+					route: "/projects",
+				}),
+				expect.objectContaining({
+					...entry,
+					method: "POST",
+					route: "/auth/update-user",
+				}),
+				expect.objectContaining({
+					...entry,
+					method: "PATCH",
+					route: "/orgs/:id",
+					organizationId,
+				}),
+			]);
+			expect(JSON.stringify(logged)).not.toMatch(/@|Renamed|New project/);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test("an exempt action is not logged", async () => {
+		await setSignInProtection({ unverifiedActions: "monitor" });
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			expect(
+				(await request("POST", "/user/me/complete-onboarding", {})).status,
+			).toBe(200);
+			expect(warn).not.toHaveBeenCalledWith(
+				"Action of an unverified account",
+				expect.anything(),
+			);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });
 
 describe("Google sign-up", () => {
 	async function signUpWithGoogle(emailVerified: boolean) {
-		const context = await apiAuth.$context;
-		const google = context.socialProviders.find(({ id }) => id === "google")!;
-		// Google's signing key is ours here; the rest of the check is real.
-		const { privateKey, publicKey } = generateKeyPairSync("rsa", {
-			modulusLength: 2048,
-		});
-		Object.assign(google.idToken!, { jwks: async () => publicKey });
-		const now = Math.floor(Date.now() / 1000);
-		const unsigned = [
-			{ alg: "RS256", kid: "test" },
-			{
-				iss: "https://accounts.google.com",
-				aud: "test-google-client",
-				sub: "google-account",
-				name: "Google User",
-				email: "google@example.com",
-				email_verified: emailVerified,
-				iat: now,
-				exp: now + 600,
-			},
-		]
-			.map((part) => Buffer.from(JSON.stringify(part)).toString("base64url"))
-			.join(".");
-		const signature = createSign("RSA-SHA256")
-			.update(unsigned)
-			.sign(privateKey, "base64url");
-		const response = await app.request("/auth/sign-in/social", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				provider: "google",
-				requestSignUp: true,
-				idToken: { token: `${unsigned}.${signature}` },
-			}),
+		const response = await signInWithGoogle("google@example.com", {
+			emailVerified,
 		});
 		expect(response.status).toBe(200);
 		const user = await db.query.user.findFirst({
@@ -468,10 +537,172 @@ describe("management keys of an unverified account", () => {
 			).status,
 		).toBe(200);
 		for (const path of ["/v1/webhooks", "/v1/connect/onboard"]) {
-			expect(
-				await codeOf(await request("POST", path, {}, bearer("sk_unverified"))),
-			).toBe(EMAIL_NOT_VERIFIED_CODE);
+			for (const headers of [
+				bearer("sk_unverified"),
+				{ "x-api-key": "sk_unverified" },
+			]) {
+				expect(await codeOf(await request("POST", path, {}, headers))).toBe(
+					EMAIL_NOT_VERIFIED_CODE,
+				);
+			}
 		}
+	});
+
+	test("name the organization that owns the key while monitored", async () => {
+		await setSignInProtection({
+			unverifiedActions: "monitor",
+			unverifiedKeys: "monitor",
+		});
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			expect(
+				(
+					await request(
+						"POST",
+						"/v1/master/projects",
+						{ name: "Through a key" },
+						bearer("mk-unverified"),
+					)
+				).status,
+			).toBe(201);
+			expect(
+				(
+					await request(
+						"POST",
+						"/v1/sessions",
+						{ customer: "customer-a" },
+						bearer("sk_unverified"),
+					)
+				).status,
+			).toBe(201);
+			expect(warn).toHaveBeenCalledWith("Action of an unverified account", {
+				userId: "unverified",
+				organizationId: "key-org",
+				method: "POST",
+				route: "/v1/master/projects",
+				refused: false,
+			});
+			expect(warn).toHaveBeenCalledWith(
+				"API key of an unverified account used",
+				expect.objectContaining({ organizationId: "key-org" }),
+			);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test("can still revoke what may have leaked", async () => {
+		await setSignInProtection({ unverifiedActions: "all" });
+		await db.insert(tables.apiKey).values({
+			id: "leaked-key",
+			...hashApiKeyForStorage("leaked-token"),
+			projectId: "key-project",
+			description: "Leaked",
+			createdBy: "unverified",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "leaked-provider",
+			...encryptProviderKeyForStorage(
+				"leaked-provider-token",
+				"leaked-provider",
+				"key-org",
+			),
+			provider: "custom",
+			name: "leaked",
+			baseUrl: "https://provider.example.com",
+			organizationId: "key-org",
+		});
+		await db.insert(tables.webhookEndpoint).values({
+			id: "webhook",
+			organizationId: "key-org",
+			projectId: "key-project",
+			url: "https://receiver.example.com",
+			secret: "whsec_test",
+		});
+		const remove = async (path: string, token: string) =>
+			(await request("DELETE", path, undefined, bearer(token))).status;
+		expect(await remove("/v1/master/keys/leaked-key", "mk-unverified")).toBe(
+			200,
+		);
+		expect(
+			await remove(
+				"/v1/master/custom-providers/leaked-provider",
+				"mk-unverified",
+			),
+		).toBe(200);
+		expect(await remove("/v1/webhooks/webhook", "sk_unverified")).toBe(200);
+		expect(
+			(await db.query.apiKey.findFirst({ where: { id: "leaked-key" } }))!
+				.status,
+		).toBe("deleted");
+		expect(
+			(await db.query.providerKey.findFirst({
+				where: { id: "leaked-provider" },
+			}))!.status,
+		).toBe("deleted");
+		expect(await db.query.webhookEndpoint.findFirst()).toBeUndefined();
+	});
+
+	test("do not stop the identity provider or an end user, who are not the account", async () => {
+		await setSignInProtection({ unverifiedActions: "all" });
+		await db.insert(tables.scimToken).values({
+			tokenHash: getApiKeyFingerprint("scim_unverified"),
+			maskedToken: "scim_****",
+			organizationId: "key-org",
+			createdBy: "unverified",
+		});
+		expect(
+			(
+				await request(
+					"POST",
+					"/scim/v2/Groups",
+					{ displayName: "Engineering", members: [] },
+					bearer("scim_unverified"),
+				)
+			).status,
+		).toBe(201);
+		const minted = (await (
+			await request(
+				"POST",
+				"/v1/sessions",
+				{ customer: "customer-a" },
+				bearer("sk_unverified"),
+			)
+		).json()) as { sessionToken: string };
+		expect(
+			await codeOf(
+				await request(
+					"POST",
+					"/v1/sessions/refresh",
+					{},
+					{
+						Authorization: `Bearer ${minted.sessionToken}`,
+					},
+				),
+			),
+		).toBeUndefined();
+	});
+
+	test("a login code issued before the switch only hands over the key it was issued for", async () => {
+		const verifier = "v".repeat(64);
+		const code = await issueCliAuthCode({
+			token: "issued-before",
+			codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
+			expiresAt: null,
+		});
+		await setSignInProtection({ unverifiedActions: "all" });
+		const keys = (await db.query.apiKey.findMany()).length;
+		const response = await send("POST", "/public/cli-auth/token", {
+			code,
+			code_verifier: verifier,
+		});
+		expect(await response.json()).toMatchObject({ api_key: "issued-before" });
+		expect(await db.query.apiKey.findMany()).toHaveLength(keys);
+	});
+
+	test("chat support stays closed", async () => {
+		const response = await request("GET", "/public/chat-support/eligibility");
+		expect(response.status).toBe(403);
 	});
 
 	test("mint end-user sessions until keys themselves are refused", async () => {
@@ -521,6 +752,22 @@ describe("the admin setting", () => {
 		expect(Date.parse(on.stored.unverifiedActionsSince!)).not.toBeNaN();
 		const off = await (await put({ unverifiedActions: "off" })).json();
 		expect(off).toMatchObject({ stored: { unverifiedActionsSince: null } });
+	});
+
+	test("monitoring first does not date `new` back", async () => {
+		const monitored = await (
+			await put({ unverifiedActions: "monitor" })
+		).json();
+		expect(monitored).toMatchObject({
+			stored: { unverifiedActions: "monitor", unverifiedActionsSince: null },
+		});
+		const before = Date.now();
+		const on = (await (await put({ unverifiedActions: "new" })).json()) as {
+			stored: { unverifiedActionsSince: string };
+		};
+		expect(Date.parse(on.stored.unverifiedActionsSince)).toBeGreaterThanOrEqual(
+			before,
+		);
 	});
 
 	test("cannot be switched on without email delivery", async () => {

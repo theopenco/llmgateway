@@ -1,7 +1,11 @@
+import { createServer, request as httpRequest } from "node:http";
+
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 import {
 	EMAIL_NOT_VERIFIED_CODE,
@@ -10,11 +14,59 @@ import {
 } from "@llmgateway/shared/unverified-accounts";
 
 import { app } from "./app.js";
-import { RealtimeConnectError } from "./realtime/errors.js";
-import { runRealtimePreflight } from "./realtime/preflight.js";
+import { createClientSecret } from "./realtime/client-secrets.js";
+import { attachRealtimeServer } from "./realtime/server.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { inferencePaths } from "./test-utils/gateway-security-paths.js";
 import { clearCache } from "./test-utils/test-helpers.js";
+
+import type { AddressInfo } from "node:net";
+
+const REALTIME_MODEL = "gpt-realtime-2.1-mini";
+
+/** Opens a realtime socket and returns the refusal, or "connected". */
+async function connectRealtime(headers: Record<string, string>) {
+	const server = createServer();
+	attachRealtimeServer(server);
+	await new Promise<void>((resolve) => {
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	try {
+		return await new Promise<{ status: number; body: string } | "connected">(
+			(resolve, reject) => {
+				const upgrade = httpRequest({
+					host: "127.0.0.1",
+					port: (server.address() as AddressInfo).port,
+					path: `/v1/realtime?model=${REALTIME_MODEL}`,
+					headers: {
+						Connection: "Upgrade",
+						Upgrade: "websocket",
+						"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+						"Sec-WebSocket-Version": "13",
+						...headers,
+					},
+				});
+				upgrade.on("response", (res) => {
+					let body = "";
+					res.setEncoding("utf8");
+					res.on("data", (chunk: string) => {
+						body += chunk;
+					});
+					res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+				});
+				upgrade.on("upgrade", (_res, socket) => {
+					socket.destroy();
+					resolve("connected");
+				});
+				upgrade.on("error", reject);
+				upgrade.end();
+			},
+		);
+	} finally {
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+	}
+}
 
 describe("model requests on keys of an unverified account", () => {
 	const harness = createGatewayApiTestHarness();
@@ -63,6 +115,17 @@ describe("model requests on keys of an unverified account", () => {
 				set: { value: JSON.stringify(value) },
 			});
 		await clearCache();
+	}
+
+	/** Switches the setting while credentials issued earlier stay in Redis. */
+	async function enforceKeysKeeping(pattern: string) {
+		const names = await redisClient.keys(pattern);
+		expect(names).not.toEqual([]);
+		const values = await redisClient.mget(names);
+		await setSetting({ unverifiedKeys: "enforce" });
+		for (const [index, name] of names.entries()) {
+			await redisClient.set(name, values[index]!, "EX", 60);
+		}
 	}
 
 	const complete = async (kind: "regular" | "playground") =>
@@ -142,14 +205,145 @@ describe("model requests on keys of an unverified account", () => {
 		expect((await complete("playground")).status).toBe(200);
 	});
 
-	test("realtime sessions are refused before they connect", async () => {
-		await setSetting({ unverifiedKeys: "enforce" });
-		const error = await runRealtimePreflight({
+	test("monitoring actions refuses nobody, not even in the Lounge", async () => {
+		await setSetting({ unverifiedActions: "monitor" });
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			expect((await complete("playground")).status).toBe(200);
+			expect((await complete("regular")).status).toBe(200);
+			expect(
+				warn.mock.calls.filter(
+					([message]) => message === "API key of an unverified account used",
+				),
+			).toEqual([
+				[
+					expect.any(String),
+					{
+						apiKeyId: "playground-key",
+						organizationId: "org-id",
+						refused: false,
+						path: "/v1/chat/completions",
+					},
+				],
+			]);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test("monitoring keys names the organization that owns them", async () => {
+		await setSetting({ unverifiedKeys: "monitor" });
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			expect((await complete("regular")).status).toBe(200);
+			expect(warn).toHaveBeenCalledWith(
+				"API key of an unverified account used",
+				expect.objectContaining({ organizationId: "org-id", refused: false }),
+			);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test("realtime sessions are refused before they connect, whatever carries the key", async () => {
+		// Issued while the key still worked; browsers send it as a subprotocol.
+		const secret = await createClientSecret({
 			token: "regular-token",
-			requestedModel: "gpt-realtime-2.1-mini",
-		}).catch((reason: unknown) => reason);
-		expect(error).toBeInstanceOf(RealtimeConnectError);
-		expect(error).toMatchObject({ status: 403, code: EMAIL_NOT_VERIFIED_CODE });
+			model: `openai/${REALTIME_MODEL}`,
+			sessionType: "realtime",
+			transcriptionModel: null,
+			instructions: null,
+			voice: null,
+			source: null,
+			safetyIdentifier: null,
+			ttlSeconds: 60,
+		});
+		const ways: Record<string, string>[] = [
+			{ Authorization: "Bearer regular-token" },
+			{ "x-api-key": "regular-token" },
+			{
+				"Sec-WebSocket-Protocol": `realtime, openai-insecure-api-key.${secret.value}`,
+			},
+		];
+		await enforceKeysKeeping("realtime:client-secrets:*");
+		for (const headers of ways) {
+			const refusal = await connectRealtime(headers);
+			expect(refusal).toMatchObject({
+				status: 403,
+				body: expect.stringContaining(EMAIL_NOT_VERIFIED_CODE),
+			});
+		}
+	});
+
+	test("MCP registration checks a key sent in the body, and its tokens stay refused", async () => {
+		const register = async (headers: Record<string, string>, body: object) =>
+			await app.request("/oauth/register", {
+				method: "POST",
+				headers: { "Content-Type": "application/json", ...headers },
+				body: JSON.stringify({
+					client_name: "test-client",
+					redirect_uris: ["http://127.0.0.1:53682/callback"],
+					...body,
+				}),
+			});
+		const before = await register({}, { api_key: "regular-token" });
+		expect(before.status).toBe(201);
+		const client = (await before.json()) as {
+			client_id: string;
+			client_secret: string;
+		};
+		const token = await app.request("/oauth/token", {
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "client_credentials",
+				client_id: client.client_id,
+				client_secret: client.client_secret,
+			}).toString(),
+		});
+		const { access_token: accessToken } = (await token.json()) as {
+			access_token: string;
+		};
+
+		await enforceKeysKeeping("*oauth*");
+		await expectRefused(await register({}, { api_key: "regular-token" }));
+		await expectRefused(
+			await register({ Authorization: "Bearer regular-token" }, {}),
+		);
+		// The tool calls the API back over HTTPS; send that to the same app.
+		vi.stubEnv("MCP_GATEWAY_URL", "https://gateway.test");
+		const realFetch = globalThis.fetch;
+		const fetchSpy = vi
+			.spyOn(globalThis, "fetch")
+			.mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				return url.startsWith("https://gateway.test/")
+					? await app.request(url, init)
+					: await realFetch(input, init);
+			});
+		const call = await app.request("https://gateway.test/mcp", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json, text/event-stream",
+				Authorization: `Bearer ${accessToken}`,
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: {
+					name: "chat",
+					arguments: {
+						model: "openai/gpt-4o-mini",
+						messages: [{ role: "user", content: "Hello" }],
+					},
+				},
+			}),
+		});
+		const answer = await call.text();
+		fetchSpy.mockRestore();
+		expect(answer).toContain(KEY_EMAIL_NOT_VERIFIED_MESSAGE);
 	});
 
 	test("keep working on a self-hosted deployment whatever the setting says", async () => {

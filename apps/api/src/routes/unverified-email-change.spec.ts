@@ -1,0 +1,189 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { redisClient } from "@/auth/config.js";
+import { setSignInProtection } from "@/auth/sign-in-protection-settings.js";
+import {
+	getEmailChangeProofRateLimitKeys,
+	getEmailChangeRateLimitKeys,
+} from "@/lib/email-change.js";
+import {
+	createUnverifiedUser,
+	expectRefused,
+	send,
+	signInWithGoogle,
+} from "@/testing-unverified.js";
+import { deleteAll } from "@/testing.js";
+import { sendTransactionalEmail } from "@/utils/email.js";
+
+import { db, eq, tables } from "@llmgateway/db";
+
+vi.hoisted(() => {
+	process.env.HOSTED = "true";
+	process.env.GOOGLE_CLIENT_ID = "test-google-client";
+	process.env.GOOGLE_CLIENT_SECRET = "test-google-client-value";
+});
+
+vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
+	...(await importOriginal()),
+	sendTransactionalEmail: vi.fn(async () => true),
+}));
+
+const wrong = "typo@example.com";
+const right = "right@example.com";
+
+describe("an unverified account without a password", () => {
+	let cookie: { Cookie: string };
+	let userId: string;
+
+	const user = async () =>
+		(await db.query.user.findFirst({ where: { id: { eq: userId } } }))!;
+	const correct = async (email = right, headers = cookie) =>
+		await send("PATCH", "/user/me", { email }, headers);
+	const mails = () =>
+		vi.mocked(sendTransactionalEmail).mock.calls.map(([mail]) => mail);
+	const token = () =>
+		mails()
+			.filter(({ to, text }) => to === right && text?.includes("#"))
+			.at(-1)
+			?.text?.match(/#([a-f0-9]{64})/)?.[1];
+	const confirm = async (value: string) =>
+		await send("POST", "/user/email/confirm", { token: value });
+	const removePending = async () =>
+		await redisClient.del(
+			...getEmailChangeRateLimitKeys(userId, right),
+			...getEmailChangeProofRateLimitKeys(userId, new Headers()),
+		);
+
+	beforeEach(async () => {
+		await deleteAll();
+		await setSignInProtection({ unverifiedActions: "all" });
+		const response = await signInWithGoogle(wrong);
+		expect(response.status).toBe(200);
+		cookie = { Cookie: response.headers.get("set-cookie")! };
+		userId = (await db.query.user.findFirst({
+			where: { email: { eq: wrong } },
+		}))!.id;
+		vi.mocked(sendTransactionalEmail).mockReset().mockResolvedValue(true);
+	});
+
+	afterEach(async () => {
+		vi.unstubAllEnvs();
+		await removePending();
+		await deleteAll();
+	});
+
+	test("corrects its address, verifies only by the link there, and signs in again", async () => {
+		expect((await correct()).status).toBe(200);
+		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
+		await expectRefused(await send("POST", "/projects", {}, cookie));
+
+		expect((await confirm(token()!)).status).toBe(200);
+		expect(await user()).toMatchObject({ email: right, emailVerified: true });
+		expect((await send("GET", "/user/me", undefined, cookie)).status).toBe(401);
+
+		// The provider still reports the old address; the account is the same.
+		const again = await signInWithGoogle(wrong);
+		expect(again.status).toBe(200);
+		const me = await send("GET", "/user/me", undefined, {
+			Cookie: again.headers.get("set-cookie")!,
+		});
+		expect((await me.json()).user).toMatchObject({ id: userId, email: right });
+		expect(await db.query.user.findMany()).toHaveLength(1);
+	});
+
+	test("needs a recent sign-in with the provider, not just a session", async () => {
+		const session = await db.query.session.findFirst({
+			where: { userId: { eq: userId } },
+		});
+		await redisClient.del(`email-change:provider-sign-in:${session!.id}`);
+		const response = await correct();
+		expect(response.status).toBe(403);
+		expect((await response.json()).message).toContain("sign in again");
+		expect(mails()).toEqual([]);
+	});
+
+	test("cannot take another account's address, nor learn that it exists", async () => {
+		await createUnverifiedUser("other", right, { verified: true });
+		const taken = await correct();
+		const takenBody = await taken.text();
+		const free = await correct("free@example.com");
+		expect([taken.status, takenBody]).toEqual([
+			free.status,
+			(await free.text()).replaceAll("free@example.com", right),
+		]);
+		expect(taken.status).toBe(200);
+		expect(token()).toBeUndefined();
+		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
+	});
+
+	test("cannot confirm an address somebody registered meanwhile", async () => {
+		await correct();
+		await createUnverifiedUser("other", right);
+		expect((await confirm(token()!)).status).toBe(400);
+		expect((await user()).email).toBe(wrong);
+	});
+
+	test("cannot move to an address that sign-up refuses", async () => {
+		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "reserved-domain.test");
+		for (const address of [
+			"someone@mailinator.com",
+			"someone+alias@example.com",
+			"someone@mail.reserved-domain.test",
+		]) {
+			expect((await correct(address)).status, address).toBe(400);
+		}
+		expect(mails()).toEqual([]);
+	});
+
+	test("cannot free its address or come back through the link once blocked", async () => {
+		await correct();
+		await db
+			.update(tables.user)
+			.set({ status: "deactivated" })
+			.where(eq(tables.user.id, userId));
+		expect((await confirm(token()!)).status).toBe(400);
+		expect((await user()).email).toBe(wrong);
+	});
+
+	test("a changed sign-in method voids the pending link", async () => {
+		await correct();
+		await db.insert(tables.account).values({
+			id: "another",
+			providerId: "github",
+			accountId: "another",
+			userId,
+		});
+		expect((await confirm(token()!)).status).toBe(400);
+		expect((await user()).email).toBe(wrong);
+	});
+
+	test("is limited to a few requests an hour", async () => {
+		const statuses = [];
+		for (let attempt = 0; attempt < 4; attempt++) {
+			statuses.push((await correct()).status);
+		}
+		expect(statuses).toEqual([200, 200, 200, 429]);
+	});
+
+	test("can no longer change the address once it is verified", async () => {
+		await db
+			.update(tables.user)
+			.set({ emailVerified: true })
+			.where(eq(tables.user.id, userId));
+		expect((await correct()).status).toBe(400);
+		expect(mails()).toEqual([]);
+	});
+
+	test("hears when the link could not be sent, and nothing stays pending", async () => {
+		vi.mocked(sendTransactionalEmail).mockImplementation(async ({ to }) => {
+			if (to === right) {
+				throw new Error("mail provider down");
+			}
+			return true;
+		});
+		const response = await correct();
+		expect(response.status).toBe(503);
+		expect((await response.json()).message).toContain("could not send");
+		expect(await db.query.verification.findMany()).toEqual([]);
+	});
+});

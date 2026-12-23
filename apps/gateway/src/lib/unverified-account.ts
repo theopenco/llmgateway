@@ -1,20 +1,23 @@
 import {
 	findApiKeyByToken,
 	findKeyCreatorVerification,
+	findProjectById,
 	getUnverifiedAccountSettings,
 } from "@/lib/cached-queries.js";
 import { CodedHTTPException } from "@/lib/error-response.js";
 
 import { logger, toError } from "@llmgateway/logger";
 import {
-	coversUnverifiedAccount,
 	EMAIL_NOT_VERIFIED_CODE,
 	EMAIL_NOT_VERIFIED_MESSAGE,
 	KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+	unverifiedActionVerdict,
 } from "@llmgateway/shared/unverified-accounts";
 
 interface Restriction {
 	apiKeyId: string;
+	/** Who pays for the key: that may be a verified, paying organization. */
+	organizationId: string | undefined;
 	refuse: boolean;
 	message: string;
 }
@@ -40,20 +43,22 @@ async function loadRestriction(token: string): Promise<Restriction | null> {
 	if (!creator || creator.emailVerified) {
 		return null;
 	}
-	if (coversUnverifiedAccount(actionsMode, unverifiedActionsSince, creator)) {
-		return {
-			apiKeyId: key.id,
-			refuse: true,
-			message: EMAIL_NOT_VERIFIED_MESSAGE,
-		};
+	const verdict = unverifiedActionVerdict(
+		{ unverifiedActions: actionsMode, unverifiedActionsSince },
+		creator,
+	);
+	if (verdict === "allow" && unverifiedKeys === "off") {
+		return null;
 	}
-	return unverifiedKeys === "off"
-		? null
-		: {
-				apiKeyId: key.id,
-				refuse: unverifiedKeys === "enforce",
-				message: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
-			};
+	const refusedAsAction = verdict === "refuse";
+	return {
+		apiKeyId: key.id,
+		organizationId: (await findProjectById(key.projectId))?.organizationId,
+		refuse: refusedAsAction || unverifiedKeys === "enforce",
+		message: refusedAsAction
+			? EMAIL_NOT_VERIFIED_MESSAGE
+			: KEY_EMAIL_NOT_VERIFIED_MESSAGE,
+	};
 }
 
 /**
@@ -81,6 +86,7 @@ export async function assertKeyCreatorVerified(
 	}
 	logger.warn("API key of an unverified account used", {
 		apiKeyId: restriction.apiKeyId,
+		organizationId: restriction.organizationId,
 		refused: restriction.refuse,
 		path,
 	});

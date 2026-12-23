@@ -204,7 +204,7 @@ v1Master.use("*", async (c, next) => {
 		});
 	}
 
-	await assertKeyCreatorMayAct(c, row.createdBy);
+	await assertKeyCreatorMayAct(c, row);
 
 	c.set("masterKey", {
 		id: row.id,

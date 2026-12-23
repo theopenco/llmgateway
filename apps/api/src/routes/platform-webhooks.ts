@@ -27,7 +27,7 @@ platformWebhooks.use("*", platformSecretAuth);
 platformWebhooks.use("*", async (c, next) => {
 	const platformKey = c.get("platformKey");
 	if (platformKey) {
-		await assertKeyCreatorMayAct(c, platformKey.createdBy);
+		await assertKeyCreatorMayAct(c, platformKey);
 	}
 	if (platformKey?.mode === "test") {
 		throw new HTTPException(403, {

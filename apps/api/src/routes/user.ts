@@ -418,19 +418,26 @@ user.openapi(updateUser, async (c) => {
 		});
 	}
 
-	// Before verification only the email itself may change. Forms resend the
-	// other fields as they are, so unchanged values pass.
+	// Before verification only the email itself may change, and a public profile
+	// may be taken down. Forms resend the other fields as they are, so unchanged
+	// values pass.
 	const changesProfile = Object.entries(updateData).some(
 		([field, value]) =>
 			(value || null) !==
-			(userRecord[field as keyof typeof updateData] || null),
+				(userRecord[field as keyof typeof updateData] || null) &&
+			!(field === "profilePublic" && value === false),
 	);
 	if (changesProfile) {
-		await assertMayAct(userRecord);
+		await assertMayAct(c, userRecord);
 	}
 
-	// Block email changes for users without password authentication
-	if (email && !authInfo.hasCredentialAccount) {
+	// Without a password the email comes from the sign-in provider. It can only
+	// be corrected while nobody has proven it, and never for a company's SSO.
+	if (
+		email &&
+		!authInfo.hasCredentialAccount &&
+		(userRecord.emailVerified || authInfo.isSsoUser)
+	) {
 		throw new HTTPException(400, {
 			message:
 				"Email cannot be changed for accounts without password authentication",
@@ -477,6 +484,7 @@ user.openapi(updateUser, async (c) => {
 			email,
 			currentPassword,
 			c.req.raw.headers,
+			c.get("session")?.id,
 		);
 	}
 

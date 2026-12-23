@@ -2774,7 +2774,8 @@ const withdrawProviderKey = createRoute({
 });
 
 airside.openapi(withdrawProviderKey, async (c) => {
-	const user = requireVerifiedUser(c.get("user"));
+	// Open before the email is verified: it only takes a filed key back.
+	const user = requireUser(c.get("user"));
 	const { id } = c.req.valid("param");
 	const claim = await requireOwnedCustomClaim(user.id, id);
 	if (claim.pendingProviderKeyId) {

@@ -8,7 +8,6 @@ import {
 import {
 	APIError,
 	createAuthMiddleware,
-	getSessionFromCtx,
 	isAPIError,
 	sendVerificationEmailFn,
 } from "better-auth/api";
@@ -25,7 +24,6 @@ import {
 	isReservedDomain,
 	isReservedSignupEmail,
 } from "@/auth/signup-domain-guard.js";
-import { mustVerifyEmailToAct } from "@/lib/unverified-account-gate.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
@@ -54,11 +52,7 @@ import {
 	SIGN_IN_CHALLENGE_HEADER,
 	SIGN_IN_CHALLENGE_REQUIRED_CODE,
 } from "@llmgateway/shared/sign-in-challenge";
-import {
-	coversUnverifiedAccount,
-	EMAIL_NOT_VERIFIED_CODE,
-	EMAIL_NOT_VERIFIED_MESSAGE,
-} from "@llmgateway/shared/unverified-accounts";
+import { coversUnverifiedAccount } from "@llmgateway/shared/unverified-accounts";
 
 import type { BetterAuthPlugin } from "better-auth";
 import type { Redis } from "ioredis";
@@ -678,6 +672,22 @@ async function consumeQuota(
 	}
 }
 
+/** Gives a slot back; an expired key must not return without its TTL. */
+async function refundQuota(redis: Redis, key: string): Promise<void> {
+	try {
+		await redis.eval(
+			"if redis.call('exists', KEYS[1]) == 1 then redis.call('decr', KEYS[1]) end",
+			1,
+			key,
+		);
+	} catch (error) {
+		logger.error(
+			"Sign-in email quota refund failed",
+			error instanceof Error ? error : new Error(String(error)),
+		);
+	}
+}
+
 function newDeviceAlertText(params: {
 	name: string | null | undefined;
 	ip: string | null;
@@ -819,18 +829,6 @@ function randomUserId(ctx: {
 	);
 }
 
-/**
- * Auth endpoints that change the account rather than sign it in, verify it or
- * lock an intruder out, so an unverified account is refused them like any
- * other action (see unverified-account-gate).
- */
-export const VERIFIED_ONLY_AUTH_PATHS: ReadonlySet<string> = new Set([
-	"/update-user",
-	"/passkey/generate-register-options",
-	"/passkey/verify-registration",
-	"/passkey/update-passkey",
-]);
-
 export interface SignInProtectionOptions {
 	redis: Redis;
 	isHosted: boolean;
@@ -930,18 +928,6 @@ export function signInProtection(
 		id: "llmgateway-sign-in-protection",
 		hooks: {
 			before: [
-				{
-					matcher: (ctx) => VERIFIED_ONLY_AUTH_PATHS.has(ctx.path ?? ""),
-					handler: createAuthMiddleware(async (ctx) => {
-						const session = await getSessionFromCtx(ctx);
-						if (session && (await mustVerifyEmailToAct(session.user))) {
-							throw APIError.from("FORBIDDEN", {
-								code: EMAIL_NOT_VERIFIED_CODE,
-								message: EMAIL_NOT_VERIFIED_MESSAGE,
-							});
-						}
-					}),
-				},
 				{
 					matcher: (ctx) => ctx.path === "/sign-in/email",
 					handler: createAuthMiddleware(async (ctx) => {
@@ -1155,10 +1141,12 @@ export function signInProtection(
 								newSession.session.token,
 							);
 							deleteSessionCookie(ctx);
+							let sent = true;
+							const quotaKey = `auth:sign-in:verification-email:${hashSignInEmail(user.email.toLowerCase())}`;
 							if (
 								await consumeQuota(
 									redis,
-									`auth:sign-in:verification-email:${hashSignInEmail(user.email.toLowerCase())}`,
+									quotaKey,
 									VERIFICATION_EMAILS_PER_HOUR,
 									60 * 60,
 								)
@@ -1167,6 +1155,9 @@ export function signInProtection(
 									await sendVerificationEmailFn(ctx, user);
 								} catch (error) {
 									// Still answer 403: the session is gone either way.
+									sent = false;
+									// Or a used-up quota would claim mails nobody got.
+									await refundQuota(redis, quotaKey);
 									logger.error(
 										"Failed to send sign-in verification email",
 										error instanceof Error ? error : new Error(String(error)),
@@ -1175,8 +1166,9 @@ export function signInProtection(
 							}
 							throw APIError.from("FORBIDDEN", {
 								code: "EMAIL_NOT_VERIFIED",
-								message:
-									"Please verify your email address to sign in. We sent a verification link to your inbox.",
+								message: sent
+									? "Please verify your email address to sign in. We sent a verification link to your inbox."
+									: "Please verify your email address to sign in. We could not send the verification link. Please try again in a few minutes.",
 							});
 						}
 
