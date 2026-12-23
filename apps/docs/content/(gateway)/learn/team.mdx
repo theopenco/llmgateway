@@ -54,6 +54,12 @@ Use **Project admin** for someone who needs to manage a project's settings and a
 
 Pending invitations reserve a seat. The Members card shows the current seat count and plan limit, and **Add Member** is disabled when the limit is reached. The default limit is **5 seats**, raised to **100** with [Enterprise](https://llmgateway.io/enterprise) access (an organization-specific override may apply; [contact us](mailto:contact@llmgateway.io) if you need more).
 
+### Remove a member
+
+Removing a member ends their access and deactivates the API keys they created. They cannot join again by themselves: signing in with SSO or Google, or with a new account for the same address, no longer adds them, and neither does a directory sync that still lists them.
+
+To bring someone back, send a new invitation with **Add Member**. If your directory (SCIM) removed the person, assigning them there again is enough.
+
 ## Organization teams
 
 Open **Teams** to group developers under a shared project, IAM, and budget policy. One developer can belong to one organization team; other roles cannot be assigned. Promoting a Developer to Project admin clears their team assignment.

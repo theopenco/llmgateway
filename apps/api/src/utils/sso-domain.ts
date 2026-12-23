@@ -2,6 +2,7 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
+import { findMemberRemoval } from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
@@ -81,7 +82,7 @@ interface JoinableOrganization {
 /**
  * Adds a user to an organization as a developer with the org's default project
  * grants, then audits the join and notifies the user. Returns the organization
- * id, or null when the user is already a member.
+ * id, or null when the user is already a member or was removed before.
  */
 async function joinOrganizationAsDeveloper(
 	organization: JoinableOrganization,
@@ -96,6 +97,14 @@ async function joinOrganizationAsDeveloper(
 	});
 
 	if (existingMembership) {
+		return null;
+	}
+
+	if (await findMemberRemoval(organization.id, { id: userId, email })) {
+		logger.info("Skipped auto-join for a removed member", {
+			userId,
+			organizationId: organization.id,
+		});
 		return null;
 	}
 

@@ -5,6 +5,10 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
+import {
+	findMemberRemoval,
+	recordMemberRemoval,
+} from "@/lib/member-removals.js";
 import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
 import { revokeMemberApiKeys } from "@/lib/revoke-member-api-keys.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
@@ -126,8 +130,10 @@ async function rejectProvisioning(
 	user: { id: string; email: string },
 	operation: "create" | "activate",
 	error: EnterpriseSeatLimitError | null,
+	reason: "seat_limit" | "already_provisioned" | "removed_member" = error
+		? "seat_limit"
+		: "already_provisioned",
 ): Promise<Response> {
-	const reason = error ? "seat_limit" : "already_provisioned";
 	logger.warn("SCIM: user provisioning rejected", {
 		organizationId: c.get("scimOrgId"),
 		userId: user.id,
@@ -149,9 +155,38 @@ async function rejectProvisioning(
 		targetUser: user,
 		metadata: { resourceName: user.email, operation, reason },
 	});
-	return error
-		? scimError(409, error.message, "tooMany")
-		: scimError(409, "User already provisioned in this organization");
+	if (error) {
+		return scimError(409, error.message, "tooMany");
+	}
+	return scimError(
+		409,
+		reason === "removed_member"
+			? "This person was removed on the Team page. Invite them there to add them again."
+			: "User already provisioned in this organization",
+	);
+}
+
+// Someone removed on the Team page is not added again by a directory sync that
+// still lists them.
+async function isRemovedByTeam(
+	user: { id: string; email: string },
+	organizationId: string,
+): Promise<boolean> {
+	return (
+		!(await isMember(user.id, organizationId)) &&
+		(await findMemberRemoval(organizationId, user)) === "team"
+	);
+}
+
+// The directory agrees that someone removed on the Team page is out, so its next
+// activation is a new decision and adds them again.
+async function confirmRemovedMember(
+	organizationId: string,
+	user: { id: string; email: string },
+): Promise<void> {
+	if ((await findMemberRemoval(organizationId, user)) === "team") {
+		await recordMemberRemoval(db, organizationId, user, "directory");
+	}
 }
 
 function scimJson(body: unknown, status = 200) {
@@ -584,6 +619,15 @@ scim.post("/Users", async (c) => {
 	const active =
 		payload.active === undefined ? true : parseScimBoolean(payload.active);
 	if (active) {
+		if (await isRemovedByTeam(user, orgId)) {
+			return await rejectProvisioning(
+				c,
+				user,
+				"create",
+				null,
+				"removed_member",
+			);
+		}
 		let membership: { id: string };
 		try {
 			[membership] = await withEnterpriseSeatForOrganization(
@@ -655,9 +699,10 @@ async function grantDefaultProjects(
 // Returns true when the membership was removed, false when it was skipped
 // (last owner) so callers don't record a deactivation that didn't happen.
 async function removeMembership(
-	userId: string,
+	user: { id: string; email: string },
 	organizationId: string,
 ): Promise<boolean> {
+	const userId = user.id;
 	// Mirror the team-removal guard: never let SCIM deprovisioning delete the
 	// org's last owner, which would leave nobody able to manage billing, SSO or
 	// team settings. Skip (rather than error) so the IdP sync doesn't loop.
@@ -685,14 +730,17 @@ async function removeMembership(
 		}
 	}
 
-	await db
-		.delete(tables.userOrganization)
-		.where(
-			and(
-				eq(tables.userOrganization.userId, userId),
-				eq(tables.userOrganization.organizationId, organizationId),
-			),
-		);
+	await db.transaction(async (tx) => {
+		await tx
+			.delete(tables.userOrganization)
+			.where(
+				and(
+					eq(tables.userOrganization.userId, userId),
+					eq(tables.userOrganization.organizationId, organizationId),
+				),
+			);
+		await recordMemberRemoval(tx, organizationId, user, "directory");
+	});
 	// Revoke the deprovisioned member's API keys so access actually stops; the
 	// gateway does not re-check org membership on each request.
 	await revokeMemberApiKeys(userId, organizationId);
@@ -821,9 +869,10 @@ scim.put("/Users/:id", async (c) => {
 	// can't probe or mutate users outside its org.
 	if (!active) {
 		if (!(await isMember(user.id, orgId))) {
+			await confirmRemovedMember(orgId, user);
 			return scimError(404, "User not found");
 		}
-		if (await removeMembership(user.id, orgId)) {
+		if (await removeMembership(user, orgId)) {
 			await logScimAudit(c, {
 				action: "scim.user.deactivate",
 				resourceType: "scim_user",
@@ -838,6 +887,15 @@ scim.put("/Users/:id", async (c) => {
 	// Activation provisions (or keeps) membership in this org — only then is it
 	// safe to mutate the shared user row, so a foreign token can't rename users
 	// in other orgs.
+	if (await isRemovedByTeam(user, orgId)) {
+		return await rejectProvisioning(
+			c,
+			user,
+			"activate",
+			null,
+			"removed_member",
+		);
+	}
 	let membershipCreated: boolean;
 	try {
 		membershipCreated = await ensureMembership(
@@ -914,12 +972,12 @@ scim.patch("/Users/:id", async (c) => {
 	}
 
 	const wasMember = await isMember(user.id, orgId);
-	let active = wasMember;
+	let requested: boolean | undefined;
 
 	for (const op of payload.Operations) {
 		const operation = (op.op ?? "").toLowerCase();
 		if (operation === "remove" && op.path === "active") {
-			active = false;
+			requested = false;
 			continue;
 		}
 
@@ -927,24 +985,38 @@ scim.patch("/Users/:id", async (c) => {
 		// or { op: "replace", path: "active", value }. Entra sends "True"/"False".
 		if (operation === "replace") {
 			if (op.path === "active") {
-				active = parseScimBoolean(op.value);
+				requested = parseScimBoolean(op.value);
 			} else if (
 				op.value &&
 				typeof op.value === "object" &&
 				"active" in op.value
 			) {
-				active = parseScimBoolean((op.value as { active: unknown }).active);
+				requested = parseScimBoolean((op.value as { active: unknown }).active);
 			}
 		}
 	}
 
+	const active = requested ?? wasMember;
+
 	// A PATCH that neither targets a member nor activates one shouldn't reveal
 	// the user to a foreign token.
 	if (!wasMember && !active) {
+		if (requested === false) {
+			await confirmRemovedMember(orgId, user);
+		}
 		return scimError(404, "User not found");
 	}
 
 	if (active) {
+		if (await isRemovedByTeam(user, orgId)) {
+			return await rejectProvisioning(
+				c,
+				user,
+				"activate",
+				null,
+				"removed_member",
+			);
+		}
 		let membershipCreated: boolean;
 		try {
 			membershipCreated = await ensureMembership(user.id, orgId);
@@ -966,7 +1038,7 @@ scim.patch("/Users/:id", async (c) => {
 		// New/reactivated membership defaults to `developer`; re-apply mappings.
 		await recomputeUserAccess(c, user.id, orgId);
 	} else if (wasMember) {
-		if (await removeMembership(user.id, orgId)) {
+		if (await removeMembership(user, orgId)) {
 			await logScimAudit(c, {
 				action: "scim.user.deactivate",
 				resourceType: "scim_user",
@@ -995,7 +1067,7 @@ scim.delete("/Users/:id", async (c) => {
 	}
 
 	if (await isMember(user.id, orgId)) {
-		if (await removeMembership(user.id, orgId)) {
+		if (await removeMembership(user, orgId)) {
 			await logScimAudit(c, {
 				action: "scim.user.deprovision",
 				resourceType: "scim_user",
@@ -1004,6 +1076,8 @@ scim.delete("/Users/:id", async (c) => {
 				metadata: { resourceName: user.email },
 			});
 		}
+	} else {
+		await confirmRemovedMember(orgId, user);
 	}
 	return new Response(null, { status: 204 });
 });

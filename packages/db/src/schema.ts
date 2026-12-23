@@ -1792,6 +1792,39 @@ export const organizationInvite = snakeCase.table(
 	],
 );
 
+// The last removal of a person from an organization, kept after they return.
+// Auto-join skips non-members listed here. There is no reference to the user, so
+// that the row outlives a deleted account; the email then identifies the person.
+export const organizationMemberRemoval = snakeCase.table(
+	"organization_member_removal",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		userId: text().notNull(),
+		// Stored lowercased.
+		email: text().notNull(),
+		// "directory" removals end when the directory (SCIM) activates the person.
+		source: text({ enum: ["team", "directory"] }).notNull(),
+	},
+	(table) => [
+		uniqueIndex("organization_member_removal_organization_id_email_uidx").on(
+			table.organizationId,
+			table.email,
+		),
+		index("organization_member_removal_organization_id_user_id_idx").on(
+			table.organizationId,
+			table.userId,
+		),
+	],
+);
+
 // Project-level access grants for project-scoped members. Owners/admins have
 // implicit access to every project in their org (no rows here); "developer"
 // members are limited to the projects granted via this table. Keyed on the
