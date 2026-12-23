@@ -14,7 +14,6 @@ const originalVertexProject = process.env.LLM_GOOGLE_CLOUD_PROJECT;
 const originalVertexRegion = process.env.LLM_GOOGLE_VERTEX_REGION;
 const originalVertexTokenType = process.env.LLM_GOOGLE_VERTEX_TOKEN_TYPE;
 const originalXiaomiBaseUrl = process.env.LLM_XIAOMI_BASE_URL;
-const originalRunpodBaseUrl = process.env.LLM_RUNPOD_BASE_URL;
 const originalOpenaiBaseUrl = process.env.LLM_OPENAI_BASE_URL;
 const originalBedrockBaseUrl = process.env.LLM_AWS_BEDROCK_BASE_URL;
 const originalBedrockRegion = process.env.LLM_AWS_BEDROCK_REGION;
@@ -60,12 +59,6 @@ afterEach(() => {
 		process.env.LLM_XIAOMI_BASE_URL = originalXiaomiBaseUrl;
 	}
 
-	if (originalRunpodBaseUrl === undefined) {
-		delete process.env.LLM_RUNPOD_BASE_URL;
-	} else {
-		process.env.LLM_RUNPOD_BASE_URL = originalRunpodBaseUrl;
-	}
-
 	if (originalOpenaiBaseUrl === undefined) {
 		delete process.env.LLM_OPENAI_BASE_URL;
 	} else {
@@ -92,32 +85,6 @@ afterEach(() => {
 });
 
 describe("getProviderEndpoint", () => {
-	it("routes Runpod through its serverless OpenAI endpoint", () => {
-		delete process.env.LLM_RUNPOD_BASE_URL;
-
-		expect(getProviderDefaultBaseUrl("runpod")).toBe("https://api.runpod.ai");
-		expect(getProviderEndpoint("runpod", undefined, "kimi-k3")).toBe(
-			"https://api.runpod.ai/v2/moonshot-kimi/openai/v1/chat/completions",
-		);
-	});
-
-	it("uses the Runpod base URL override unless a key URL is provided", () => {
-		process.env.LLM_RUNPOD_BASE_URL = "https://runpod-override.example";
-
-		expect(getProviderEndpoint("runpod", undefined, "kimi-k3")).toBe(
-			"https://runpod-override.example/v2/moonshot-kimi/openai/v1/chat/completions",
-		);
-		expect(
-			getProviderEndpoint(
-				"runpod",
-				"https://proxy.example.com/runpod/",
-				"kimi-k3",
-			),
-		).toBe(
-			"https://proxy.example.com/runpod/v2/moonshot-kimi/openai/v1/chat/completions",
-		);
-	});
-
 	it("routes Tencent image generation to the Hy Image endpoint", () => {
 		const base = "https://tokenhub-intl.tencentcloudmaas.com";
 		const endpoint = (imageGenerations: boolean, model: string) =>
@@ -199,12 +166,6 @@ describe("getProviderEndpoint", () => {
 		expect(getProviderEndpoint("quiver", undefined, "arrow-2.5")).toBe(
 			"https://api.quiver.ai/v1/responses",
 		);
-	});
-
-	it("rejects unsupported Runpod models", () => {
-		expect(() =>
-			getProviderEndpoint("runpod", undefined, "unregistered-model"),
-		).toThrow("Unsupported Runpod model: unregistered-model");
 	});
 
 	function getCustomEndpoint(
@@ -1935,25 +1896,6 @@ it("routes GPT-6 Astra chat requests through Responses for tool support", () => 
 	).toBe("https://example.com/v1/responses");
 });
 
-it.each([
-	["kimi-k3.1-pro", "moonshot-kimi"],
-	["kimi-k3.1-pro-highspeed", "moonshot-kimi"],
-	["glm-5.3", "b1dd8hy2hqo1nb"],
-])("routes Runpod %s to its public endpoint", (model, endpoint) => {
-	delete process.env.LLM_RUNPOD_BASE_URL;
-	expect(getProviderEndpoint("runpod", undefined, model)).toBe(
-		`https://api.runpod.ai/v2/${endpoint}/openai/v1/chat/completions`,
-	);
-	process.env.LLM_RUNPOD_BASE_URL = "https://runpod-override.example";
-	expect(getProviderEndpoint("runpod", undefined, model)).toBe(
-		`https://runpod-override.example/v2/${endpoint}/openai/v1/chat/completions`,
-	);
-	expect(
-		getProviderEndpoint("runpod", "https://proxy.example.com/runpod/", model),
-	).toBe(
-		`https://proxy.example.com/runpod/v2/${endpoint}/openai/v1/chat/completions`,
-	);
-});
 function azureSlashRuns() {
 	const path = "https://proxy.example.com/" + "/".repeat(20_000) + "path";
 	for (const baseUrl of [path, path + "/".repeat(20_000)]) {
