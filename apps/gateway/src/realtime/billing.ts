@@ -11,6 +11,7 @@ import {
 	cdb,
 	db,
 	eq,
+	fitLogColumns,
 	getTableName,
 	isNotNull,
 	isNull,
@@ -273,7 +274,7 @@ async function insertRealtimeUsageRow(
 	const inserted = await db.transaction(async (tx) => {
 		const rows = await tx
 			.insert(log)
-			.values(values)
+			.values(fitLogColumns(values))
 			.onConflictDoNothing({
 				target: [log.realtimeSessionId, log.realtimeUsageKey],
 				// Pinning the arbiter keeps any other unique violation loud rather

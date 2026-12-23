@@ -11,6 +11,27 @@ export const FLAGGED_PAYLOAD_RETENTION_DAYS = 90;
 /** 18 U.S.C. 2258A(h): report contents are preserved for one year after a report. */
 export const FLAGGED_PAYLOAD_REPORTED_RETENTION_DAYS = 365;
 
+const FALLBACK_CLASSIFIER_PREFIX = "fallback:";
+
+/** Stored `classifier` of a payload that a fallback verdict flagged. */
+export function toFallbackPayloadClassifier(classifier: string): string {
+	return `${FALLBACK_CLASSIFIER_PREFIX}${classifier}`;
+}
+
+/** Split a stored `classifier` into its name and whether it was the fallback. */
+export function parsePayloadClassifier(stored: string): {
+	classifier: string;
+	decidedByFallback: boolean;
+} {
+	const decidedByFallback = stored.startsWith(FALLBACK_CLASSIFIER_PREFIX);
+	return {
+		classifier: decidedByFallback
+			? stored.slice(FALLBACK_CLASSIFIER_PREFIX.length)
+			: stored,
+		decidedByFallback,
+	};
+}
+
 /** Cap on the stored plaintext; the oldest messages are dropped first. */
 export const MAX_FLAGGED_PAYLOAD_BYTES = 1024 * 1024;
 

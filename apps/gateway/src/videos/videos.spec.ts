@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 
 import { Decimal } from "decimal.js";
@@ -6072,6 +6072,64 @@ describe("videos", () => {
 			}
 		});
 
+		test("blocks on the fallback verdict when the deciding check fails", async () => {
+			await seedXai();
+			await harness.setContentFilterSettings({
+				providerIds: ["xai"],
+				enforce: true,
+				shadowClassifiers: ["internal"],
+				decidingFailureFallback: "enforce",
+			});
+			vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai-test");
+			vi.stubEnv("LLM_CONTENT_FILTER_INTERNAL_URL", "https://classifier.test");
+			const originalFetch = globalThis.fetch;
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = new URL(
+						typeof input === "string" || input instanceof URL
+							? input
+							: input.url,
+					);
+					if (url.href === MODERATION_URL) {
+						return Response.json({ error: "down" }, { status: 503 });
+					}
+					if (url.origin === "https://classifier.test") {
+						return Response.json({
+							tags: ["child_exploitation"],
+							reasons: ["minor_sexual_content"],
+							block: true,
+							score: 0.97,
+						});
+					}
+					return await originalFetch(input, init);
+				});
+
+			try {
+				const res = await createVideo("video-tier-fallback");
+				expect(res.status).toBe(403);
+				expect((await res.json()).error.message).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(await db.query.videoJob.findFirst()).toBeUndefined();
+				expect(await waitForPendingWork(5000)).toBe(0);
+				const logs = await db.query.log.findMany({
+					where: { requestId: { eq: "video-tier-fallback" } },
+				});
+				// The block's row alone: the 403 is not logged a second time.
+				expect(logs).toHaveLength(1);
+				const [log] = logs;
+				expect(log?.finishReason).toBe("llmgateway_content_filter");
+				expect(log?.gatewayContentFilterEvaluation).toMatchObject({
+					action: "passed",
+					fallback: { classifier: "internal", action: "blocked" },
+				});
+			} finally {
+				fetchSpy.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		});
+
 		test("points a child-safety block to help resources", async () => {
 			await seedXai();
 			await harness.setContentFilterSettings({
@@ -6315,6 +6373,134 @@ describe("videos", () => {
 				delete process.env.LLM_GOOGLE_VERTEX_TEST_SIGNED_URL_BASE_URL;
 			}
 		}
+	});
+
+	describe("text a job row stores", () => {
+		beforeEach(async () => {
+			vi.stubEnv("LLM_GOOGLE_CLOUD_PROJECT", "provider-project");
+			vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+			vi.stubEnv("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET", "vertex-test-bucket");
+			await db
+				.update(tables.organization)
+				.set({ retentionLevel: "retain" })
+				.where(eq(tables.organization.id, "org-id"));
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"vertex-test-token",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "google-vertex",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { google_vertex_project_id: "provider-project" },
+			});
+		});
+
+		async function submit(
+			fields: Record<string, unknown>,
+			headers: Record<string, string> = {},
+		) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-debug": "true",
+					...headers,
+				},
+				body: JSON.stringify({
+					model: "google-vertex/veo-3.1-generate-preview",
+					prompt: "An alpine lake at sunrise",
+					seconds: 8,
+					...fields,
+				}),
+			});
+		}
+
+		test.each([
+			{ prompt: "a\0b" },
+			{ callback_url: "https://example.com/hook", callback_secret: "a\0b" },
+		])("rejects a NUL character before submitting %j", async (fields) => {
+			const response = await submit(fields);
+			expect(response.status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+			expect(await db.query.videoJob.findMany()).toHaveLength(0);
+		});
+
+		test("rejects a deeply nested body before submitting it", async () => {
+			let nested: unknown = 1;
+			for (let level = 0; level < 300; level++) {
+				nested = { "1": nested };
+			}
+			const response = await submit({ extra: nested });
+			expect(response.status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+		});
+
+		test("stores a submitted job without debug payload when the insert fails", async () => {
+			const realInsert = db.insert.bind(db);
+			let failures = 0;
+			vi.spyOn(db, "insert").mockImplementation(((
+				table: typeof tables.videoJob,
+			) => {
+				if (table === tables.videoJob && failures++ === 0) {
+					throw new RangeError("Maximum call stack size exceeded");
+				}
+				return realInsert(table);
+			}) as never);
+
+			const response = await submit({});
+
+			expect(response.status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+			const [job] = await db.query.videoJob.findMany();
+			expect(job.id).toBe((await response.json()).id);
+			expect(job.upstreamCreateResponse).not.toHaveProperty(
+				"llmgateway_raw_request",
+			);
+			expect(job.upstreamCreateResponse).toHaveProperty(
+				"llmgateway_requested_duration_seconds",
+				8,
+			);
+		});
+
+		test("logs the finished video of a request with a long id", async () => {
+			const requestId = randomBytes(6_000).toString("base64");
+			const response = await submit({}, { "x-request-id": requestId });
+			expect(response.status).toBe(200);
+			const echoed = response.headers.get("x-request-id")!;
+			expect(echoed).toHaveLength(512);
+
+			setMockVideoStatus(getMockVideos()[0].id, "completed");
+			await processPendingVideoJobs();
+
+			const logs = await db.query.log.findMany();
+			expect(logs).toMatchObject([{ requestId: echoed }]);
+			expect(logs[0].cost).toBeGreaterThan(0);
+		});
+
+		test("stores the job of a prompt with a lone surrogate", async () => {
+			const response = await submit({ prompt: "A lake \ud83d" });
+			expect(response.status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+			expect(await db.query.videoJob.findMany()).toMatchObject([
+				{
+					prompt: "A lake \ufffd",
+					upstreamCreateResponse: {
+						llmgateway_raw_request: { prompt: "A lake \ufffd" },
+					},
+				},
+			]);
+		});
 	});
 
 	test("/v1/videos accepts 10 second google-vertex jobs", async () => {

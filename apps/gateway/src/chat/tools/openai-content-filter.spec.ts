@@ -1133,6 +1133,7 @@ describe("checkOpenAIContentFilter", () => {
 		);
 
 		expect(result).toEqual({
+			textCheck: { expected: 1, scored: 0, results: [] },
 			flagged: false,
 			model: "omni-moderation-latest",
 			upstreamRequestId: null,
@@ -1183,6 +1184,7 @@ describe("checkOpenAIContentFilter", () => {
 		);
 
 		expect(result).toEqual({
+			textCheck: { expected: 1, scored: 0, results: [] },
 			flagged: false,
 			model: "omni-moderation-latest",
 			upstreamRequestId: null,
@@ -1269,6 +1271,7 @@ describe("checkOpenAIContentFilter", () => {
 		);
 
 		expect(result).toEqual({
+			textCheck: { expected: 1, scored: 0, results: [] },
 			flagged: false,
 			model: "omni-moderation-latest",
 			upstreamRequestId: null,

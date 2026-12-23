@@ -1,13 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import {
-	Alert,
-	Keyboard,
-	ScrollView,
-	Text,
-	View,
-	useColorScheme,
-} from "react-native";
+import { Keyboard, ScrollView, Text, View, useColorScheme } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { generateCanvas } from "@/api/canvas";
@@ -33,6 +26,8 @@ import {
 	styles,
 } from "@/components/ui";
 import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useLeaveGuard } from "@/hooks/use-leave-guard";
+import { askFirst } from "@/lib/ask-first";
 import { defaultCanvasModel, useCanvasModel } from "@/lib/canvas-model";
 import { exportFile } from "@/lib/export-file";
 import { readingWidth } from "@/lib/theme";
@@ -139,6 +134,11 @@ export function Canvas({ projectId }: { projectId: string }) {
 		},
 	});
 	const busy = generate.isPending || exporting.isPending;
+	useLeaveGuard(!!canvas && !!requestId, {
+		title: "Leave this canvas?",
+		message: "Canvases are not kept. Export it first to keep a copy.",
+		agree: "Leave",
+	});
 	const applyTemplate = (name: string) => {
 		const template = templates.find((item) => item.name === name);
 		if (template) {
@@ -225,17 +225,15 @@ export function Canvas({ projectId }: { projectId: string }) {
 					accessibilityLabel="New canvas"
 					disabled={busy}
 					onPress={() =>
-						Alert.alert(
-							"Start a new canvas?",
-							"This clears the canvas on screen. Export it first to keep a copy.",
-							[
-								{ text: "Cancel", style: "cancel" },
-								{
-									text: "Start over",
-									style: "destructive",
-									onPress: reset,
-								},
-							],
+						askFirst(
+							true,
+							{
+								title: "Start a new canvas?",
+								message:
+									"This clears the canvas on screen. Export it first to keep a copy.",
+								agree: "Start over",
+							},
+							reset,
 						)
 					}
 				/>

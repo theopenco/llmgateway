@@ -102,7 +102,7 @@ export function AudioStudio({
 				models: [],
 			};
 			setSelectedId(undefined);
-			generation.show(value);
+			const id = generation.show(value);
 			scrollRef.current?.scrollTo({ y: 0, animated: true });
 			const results = await Promise.all(
 				models.map(async (model) => ({
@@ -118,9 +118,9 @@ export function AudioStudio({
 			);
 			if (results.some((result) => result.audio)) {
 				setPrompt("");
-				generation.finish({ ...value, models: results });
+				generation.finish(id, { ...value, models: results });
 			} else {
-				generation.show({ ...value, models: results });
+				generation.update(id, { ...value, models: results });
 			}
 		},
 	});
@@ -153,15 +153,16 @@ export function AudioStudio({
 				<IconButton
 					name="plus"
 					accessibilityLabel="New audio"
-					onPress={() => {
-						setSelectedId(undefined);
-						generation.show(undefined);
-						inputRef.current?.focus();
-					}}
+					onPress={() =>
+						generation.startOver(() => {
+							setSelectedId(undefined);
+							inputRef.current?.focus();
+						})
+					}
 				/>
 			)}
 		</View>,
-		[!!shown, busy],
+		[!!shown, busy, generation.atRisk],
 	);
 	const historyProps = {
 		noun: "recording",
@@ -347,8 +348,8 @@ export function AudioStudio({
 									prompt={shown.prompt}
 									reference={`audio:${selectedId ?? generation.id}`}
 									onHidden={() => {
+										generation.hide(selectedId ?? generation.id);
 										setSelectedId(undefined);
-										generation.show(undefined);
 									}}
 								/>
 							))}

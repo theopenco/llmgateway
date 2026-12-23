@@ -42,6 +42,7 @@ import { useVoiceCalls } from "@/components/VoiceCallsProvider";
 import { VoiceOrb } from "@/components/VoiceOrb";
 import { useHeaderActions } from "@/hooks/use-header-actions";
 import { useModels } from "@/hooks/use-models";
+import { askFirst } from "@/lib/ask-first";
 import { useCallTranscriptionModel } from "@/lib/call-transcription-model";
 import { haptic } from "@/lib/haptics";
 import { eligibleModels, mappingId, starterFirst } from "@/lib/models";
@@ -432,12 +433,30 @@ export function VoiceCalls({
 							another one.
 						</Text>
 						<ErrorNotice error={calls.saveError} />
-						<Button
-							title="Retry saving call"
-							secondary
-							compact
-							onPress={calls.retrySave}
-						/>
+						<View style={styles.wrap}>
+							<Button
+								title="Retry saving call"
+								secondary
+								compact
+								onPress={calls.retrySave}
+							/>
+							<Button
+								title="Discard call"
+								quiet
+								compact
+								onPress={() =>
+									askFirst(
+										true,
+										{
+											title: "Discard this call?",
+											message: "Its transcript will be lost.",
+											agree: "Discard",
+										},
+										calls.discard,
+									)
+								}
+							/>
+						</View>
 					</Card>
 				)}
 				{!busy && !!viewedId && detail.isPending && <Loading />}

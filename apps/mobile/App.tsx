@@ -128,6 +128,16 @@ function Lounge({
 		setHomeKey((value) => value + 1);
 		navigationRef.resetRoot({ index: 0, routes: [{ name: "Home" }] });
 	};
+	const follow = () => {
+		const current = navigationRef.getCurrentRoute();
+		setRoute({
+			name: current?.name ?? "Home",
+			chatId:
+				current?.name === "Chat"
+					? (current.params as Routes["Chat"] | undefined)?.id
+					: undefined,
+		});
+	};
 	const openMenu = () => {
 		Keyboard.dismiss();
 		setMenuOpen(true);
@@ -177,16 +187,8 @@ function Lounge({
 					ref={navigationRef}
 					theme={theme}
 					key={organizationId}
-					onStateChange={() => {
-						const current = navigationRef.getCurrentRoute();
-						setRoute({
-							name: current?.name ?? "Home",
-							chatId:
-								current?.name === "Chat"
-									? (current.params as Routes["Chat"] | undefined)?.id
-									: undefined,
-						});
-					}}
+					onReady={follow}
+					onStateChange={follow}
 				>
 					<Stack.Navigator
 						screenOptions={{

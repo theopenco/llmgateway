@@ -135,23 +135,25 @@ export function Connectors() {
 							keyboardType="url"
 						/>
 					)}
-					{entry.available && (
+					{(entry.available || entry.connected) && (
 						<View style={styles.wrap}>
-							<Button
-								title={entry.connected ? "Reconnect" : "Connect"}
-								accessibilityLabel={`${entry.connected ? "Reconnect" : "Connect"} ${entry.name}`}
-								compact
-								secondary={entry.connected}
-								busy={connect.isPending && connect.variables?.id === entry.id}
-								disabled={
-									busy ||
-									(entry.id === "shopify" && !entry.connected && !shop.trim())
-								}
-								onPress={() => {
-									clear();
-									connect.mutate({ id: entry.id, name: entry.name });
-								}}
-							/>
+							{entry.available && (
+								<Button
+									title={entry.connected ? "Reconnect" : "Connect"}
+									accessibilityLabel={`${entry.connected ? "Reconnect" : "Connect"} ${entry.name}`}
+									compact
+									secondary={entry.connected}
+									busy={connect.isPending && connect.variables?.id === entry.id}
+									disabled={
+										busy ||
+										(entry.id === "shopify" && !entry.connected && !shop.trim())
+									}
+									onPress={() => {
+										clear();
+										connect.mutate({ id: entry.id, name: entry.name });
+									}}
+								/>
+							)}
 							{entry.connected && (
 								<Button
 									title="Disconnect"

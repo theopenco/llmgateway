@@ -22,6 +22,7 @@ import {
 } from "@/lib/airside-metadata.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import { relistAirsideListing } from "@/lib/airside-relist.js";
+import { isEmailConfirmed } from "@/lib/email-confirmed.js";
 import {
 	buildErrorMessageMatchExpr,
 	buildIgnoredErrorsClause,
@@ -2877,12 +2878,18 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	}
 	const nextOwner = await db.query.user.findFirst({
 		where: { email: { eq: email } },
-		columns: { id: true },
+		columns: { id: true, email: true, emailVerified: true },
 	});
 	if (!nextOwner) {
 		throw new HTTPException(404, {
 			message:
 				"No account exists for that email. The person must sign up first.",
+		});
+	}
+	if (!isEmailConfirmed(nextOwner)) {
+		throw new HTTPException(409, {
+			message:
+				"The email address of that account is not verified. The person must verify it first; anyone who does not remember the account resets its password before that.",
 		});
 	}
 	await db.transaction(async (tx) => {

@@ -37,6 +37,7 @@ jest.mock("@react-navigation/native", () => ({
 		.requireActual<{ createContext: (value: undefined) => unknown }>("react")
 		.createContext(undefined),
 	useIsFocused: jest.fn(() => true),
+	usePreventRemove: jest.fn(),
 }));
 jest.mock("@/native/NativeLoungeDevice", () => ({
 	__esModule: true,

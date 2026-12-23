@@ -36,7 +36,10 @@ jest.mock("@/api/client", () => ({
 	queryClient: { invalidateQueries: jest.fn() },
 }));
 jest.mock("@/api/gateway-key", () => ({ ensureGatewayKey: jest.fn() }));
-jest.mock("@/components/Toast", () => ({ toast: jest.fn() }));
+jest.mock("@/components/Toast", () => ({
+	toast: jest.fn(),
+	ToastHost: () => null,
+}));
 jest.mock("@/lib/knowledge-files", () => ({ pickKnowledgeFile: jest.fn() }));
 jest.useFakeTimers();
 
@@ -57,9 +60,12 @@ const refused = new ApiError("The key was refused", 401);
 const earlier = { id: "earlier", name: "notes.md", status: "error" };
 
 beforeEach(() => {
-	jest.resetAllMocks();
+	jest.clearAllMocks();
 	mockFiles.length = 0;
-	jest.mocked(ensureGatewayKey).mockResolvedValue("test-token");
+	for (const request of [client.GET, client.POST, client.DELETE]) {
+		(request as jest.Mock).mockReset();
+	}
+	jest.mocked(ensureGatewayKey).mockReset().mockResolvedValue("test-token");
 	jest.mocked(pickKnowledgeFile).mockResolvedValue({
 		name: "notes.md",
 		mimeType: "text/markdown",
@@ -162,6 +168,33 @@ describe("when another device renewed the key on the way", () => {
 		expect(post).toHaveBeenCalledTimes(1);
 		expect(client.DELETE).not.toHaveBeenCalled();
 	});
+});
+
+test("a memory that could not be saved does not leave its error for the next one", async () => {
+	post.mockRejectedValue(new Error("Offline"));
+	await showProject();
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Add memory" }));
+	await user.type(screen.getByLabelText("Memory"), "Metric units");
+	await user.press(
+		screen.getAllByRole("button", { name: "Add memory" }).at(-1)!,
+	);
+	expect(await screen.findByRole("alert")).toHaveTextContent("Offline");
+	await user.press(screen.getByRole("button", { name: "Cancel" }));
+	await user.press(screen.getByRole("button", { name: "Add memory" }));
+	expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a memory stays open while it is being saved", async () => {
+	post.mockReturnValue(new Promise(() => undefined));
+	await showProject();
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Add memory" }));
+	await user.type(screen.getByLabelText("Memory"), "Metric units");
+	await user.press(
+		screen.getAllByRole("button", { name: "Add memory" }).at(-1)!,
+	);
+	expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
 });
 
 test("explains a file that failed without words meant for developers", async () => {
