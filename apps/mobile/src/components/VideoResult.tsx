@@ -136,11 +136,13 @@ export function VideoResult({
 			<ResultHeading
 				model={result.modelId}
 				detail={
-					preparingPlayback && !playbackUnavailable
-						? "Preparing playback"
-						: status && status !== "completed"
-							? stages[status]
-							: undefined
+					unstarted && waiting
+						? "Starts when another video is done"
+						: preparingPlayback && !playbackUnavailable
+							? "Preparing playback"
+							: status && status !== "completed"
+								? stages[status]
+								: undefined
 				}
 				trailing={
 					url && (
@@ -181,10 +183,7 @@ export function VideoResult({
 				}
 			/>
 			{unstarted && waiting && (
-				<ResultPlaceholder
-					label="Starts when the other video is done"
-					aspectRatio={16 / 9}
-				/>
+				<ResultPlaceholder label="Waiting to start" aspectRatio={16 / 9} />
 			)}
 			{working && (
 				<ResultPlaceholder label="Creating your video" aspectRatio={16 / 9}>
