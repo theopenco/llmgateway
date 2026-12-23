@@ -479,9 +479,34 @@ describe("scim audit logging", () => {
 		const email = "erin@example.com";
 		const body = JSON.stringify({ userName: email, active: true });
 
+		async function insertSession(createdAt: Date) {
+			await db.insert(tables.session).values({
+				token: "existing-session",
+				userId: "existing-user",
+				createdAt,
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+		}
+
+		async function insertSsoLogin(organizationId: string, createdAt: Date) {
+			const providerId = `sso-${organizationId}`;
+			await db.insert(tables.ssoProvider).values({
+				issuer: "https://idp.example.org",
+				domain: "example.org",
+				providerId,
+				organizationId,
+			});
+			await db.insert(tables.account).values({
+				accountId: email,
+				providerId,
+				userId: "existing-user",
+				createdAt,
+			});
+		}
+
 		async function insertAccount(options: {
 			emailVerified: boolean;
-			login?: "password" | "passkey";
+			login?: "password" | "passkey" | "session";
 		}) {
 			await db.insert(tables.user).values({
 				id: "existing-user",
@@ -495,6 +520,9 @@ describe("scim audit logging", () => {
 					providerId: "credential",
 					userId: "existing-user",
 				});
+			}
+			if (options.login === "session") {
+				await insertSession(new Date());
 			}
 			if (options.login === "passkey") {
 				await db.insert(tables.passkey).values({
@@ -531,7 +559,7 @@ describe("scim audit logging", () => {
 				}),
 		};
 		const methods = ["POST", "PUT", "PATCH"] as const;
-		const logins = ["password", "passkey"] as const;
+		const logins = ["password", "passkey", "session"] as const;
 
 		test.each(
 			methods.flatMap((method) =>
@@ -573,6 +601,49 @@ describe("scim audit logging", () => {
 				expect((await getMembership("existing-user"))?.role).toBe("developer");
 			},
 		);
+
+		describe.each(methods)("%s /Users with an SSO login", (method) => {
+			const loginAt = new Date(Date.now() - 60_000);
+
+			beforeEach(async () => {
+				await insertAccount({ emailVerified: false });
+			});
+
+			test("adds a user of the organization's own connection", async () => {
+				await insertSsoLogin(ORG_ID, loginAt);
+				await insertSession(new Date());
+
+				expect((await send[method]()).ok).toBe(true);
+				expect((await getMembership("existing-user"))?.role).toBe("developer");
+			});
+
+			test("asks for a confirmed email with another organization's connection", async () => {
+				await db
+					.insert(tables.organization)
+					.values({ id: "other-org", name: "Other", billingEmail: "o@e.org" });
+				await insertSsoLogin("other-org", loginAt);
+
+				expect((await send[method]()).status).toBe(409);
+			});
+
+			test("asks for a confirmed email when another login exists too", async () => {
+				await insertSsoLogin(ORG_ID, loginAt);
+				await db.insert(tables.account).values({
+					accountId: "existing-user",
+					providerId: "credential",
+					userId: "existing-user",
+				});
+
+				expect((await send[method]()).status).toBe(409);
+			});
+
+			test("asks for a confirmed email when a session is older than the login", async () => {
+				await insertSsoLogin(ORG_ID, loginAt);
+				await insertSession(new Date(loginAt.getTime() - 60_000));
+
+				expect((await send[method]()).status).toBe(409);
+			});
+		});
 
 		test.each(["PUT", "PATCH"] as const)(
 			"%s /Users keeps an existing member",

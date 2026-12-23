@@ -157,14 +157,19 @@ async function rejectProvisioning(
 	return scimError(
 		409,
 		reason === "email_unverified"
-			? "An account with this email exists and its email address is not confirmed. The user must confirm it first."
+			? "An account with this email address exists, but it is not confirmed. The person must reset the password first and then confirm the address."
 			: "User already provisioned in this organization",
 	);
 }
 
-// Whether someone can sign in to an account whose email was never confirmed.
-// Accounts created over SCIM have no sign-in method until their first SSO login.
-async function hasUnconfirmedSignIn(userId: string): Promise<boolean> {
+// Whether someone can use an account whose email was never confirmed. Accounts
+// created over SCIM have no sign-in method until their first SSO login. A login
+// from this organization's own SSO connection does not count, nor do sessions
+// started since; sessions do not record how they started, so older ones do.
+async function hasUnconfirmedSignIn(
+	userId: string,
+	organizationId: string,
+): Promise<boolean> {
 	const user = await db.query.user.findFirst({
 		where: { id: { eq: userId }, emailVerified: { eq: false } },
 		columns: { id: true },
@@ -172,17 +177,36 @@ async function hasUnconfirmedSignIn(userId: string): Promise<boolean> {
 	if (!user) {
 		return false;
 	}
-	const [login, passkey] = await Promise.all([
-		db.query.account.findFirst({
+	const [logins, passkey, session, ownProviders] = await Promise.all([
+		db.query.account.findMany({
 			where: { userId: { eq: userId } },
-			columns: { id: true },
+			columns: { providerId: true, createdAt: true },
 		}),
 		db.query.passkey.findFirst({
 			where: { userId: { eq: userId } },
 			columns: { id: true },
 		}),
+		db.query.session.findFirst({
+			where: { userId: { eq: userId }, expiresAt: { gt: new Date() } },
+			orderBy: { createdAt: "asc" },
+			columns: { createdAt: true },
+		}),
+		db.query.ssoProvider.findMany({
+			where: { organizationId: { eq: organizationId } },
+			columns: { providerId: true },
+		}),
 	]);
-	return Boolean(login ?? passkey);
+	const ownProviderIds = new Set(ownProviders.map((p) => p.providerId));
+	if (
+		passkey ||
+		logins.some((login) => !ownProviderIds.has(login.providerId))
+	) {
+		return true;
+	}
+	return (
+		session !== undefined &&
+		!logins.some((login) => login.createdAt <= session.createdAt)
+	);
 }
 
 function scimJson(body: unknown, status = 200) {
@@ -576,8 +600,8 @@ scim.post("/Users", async (c) => {
 		return await rejectProvisioning(c, user, "create", null);
 	}
 
-	// Existing accounts are still adopted as before (membership in this org
-	// grants nothing over the account itself); only new accounts depend on it.
+	// Decides whether a new account starts out confirmed; an existing one keeps
+	// its state and is checked by hasUnconfirmedSignIn below.
 	const onDomain = await isEmailOnOrganizationDomains(email, orgId);
 
 	const isNewUser = !user;
@@ -615,7 +639,7 @@ scim.post("/Users", async (c) => {
 	const active =
 		payload.active === undefined ? true : parseScimBoolean(payload.active);
 	if (active) {
-		if (!isNewUser && (await hasUnconfirmedSignIn(user.id))) {
+		if (!isNewUser && (await hasUnconfirmedSignIn(user.id, orgId))) {
 			return await rejectProvisioning(
 				c,
 				user,
@@ -880,7 +904,7 @@ scim.put("/Users/:id", async (c) => {
 	// in other orgs.
 	if (
 		!(await isMember(user.id, orgId)) &&
-		(await hasUnconfirmedSignIn(user.id))
+		(await hasUnconfirmedSignIn(user.id, orgId))
 	) {
 		return await rejectProvisioning(
 			c,
@@ -997,7 +1021,7 @@ scim.patch("/Users/:id", async (c) => {
 	}
 
 	if (active) {
-		if (!wasMember && (await hasUnconfirmedSignIn(user.id))) {
+		if (!wasMember && (await hasUnconfirmedSignIn(user.id, orgId))) {
 			return await rejectProvisioning(
 				c,
 				user,
