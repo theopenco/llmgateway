@@ -24,7 +24,7 @@ import {
 	isReservedDomain,
 	isReservedSignupEmail,
 } from "@/auth/signup-domain-guard.js";
-import { sendTransactionalEmail } from "@/utils/email.js";
+import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
 
 import {
@@ -1166,8 +1166,11 @@ export function signInProtection(
 									// Still answer 403: the session is gone either way.
 									link =
 										"We could not send the verification link. Please try again in a few minutes.";
-									// Or a used-up quota would claim mails nobody got.
-									await refundQuota(redis, quotaKey, windowLeftMs);
+									// Or a used-up quota would claim mails nobody got. One that
+									// timed out may still arrive, so it keeps its slot.
+									if (!(error instanceof EmailTimeoutError)) {
+										await refundQuota(redis, quotaKey, windowLeftMs);
+									}
 									logger.error(
 										"Failed to send sign-in verification email",
 										error instanceof Error ? error : new Error(String(error)),

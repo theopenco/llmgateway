@@ -77,6 +77,24 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function rawDataText(data: RawData): string {
+	return Buffer.isBuffer(data)
+		? data.toString()
+		: Array.isArray(data)
+			? Buffer.concat(data).toString()
+			: Buffer.from(data).toString();
+}
+
+function isSessionClose(text: string): boolean {
+	try {
+		const event = JSON.parse(text) as unknown;
+		return isPlainObject(event) && event.type === "session.close";
+	} catch {
+		// Answered as invalid JSON when its turn comes.
+		return false;
+	}
+}
+
 /**
  * Why a session config would run unmetered work, or null when it is allowed.
  * Only client delegation is metered: Responses and Decisions delegation, and
@@ -176,6 +194,8 @@ export class LiveProxySession {
 	private authorizedAt = Date.now();
 	/** Set at once, while the shutdown still waits for the final billing. */
 	private refused = false;
+	/** Whether the client queue waits for an account check. */
+	private authorizing = false;
 
 	private finalized = false;
 	private clientAlive = true;
@@ -198,6 +218,16 @@ export class LiveProxySession {
 		this.onClosed = options.onClosed;
 
 		this.client.on("message", (data, isBinary) => {
+			// A stalled check must not keep a billed session open: a close overtakes
+			// the content that waits for it, which is then dropped.
+			if (this.authorizing && this.startSent && !isBinary) {
+				const text = rawDataText(data);
+				if (isSessionClose(text)) {
+					this.bytesIn += Buffer.byteLength(text);
+					this.endSession(1000, "client_closed", text);
+					return;
+				}
+			}
 			this.clientQueue = this.clientQueue
 				.then(() => this.handleClientMessage(data, isBinary))
 				.catch((error: unknown) => {
@@ -220,6 +250,10 @@ export class LiveProxySession {
 				});
 		});
 		this.client.on("close", () => {
+			if (this.authorizing) {
+				this.endSession(1000, "client_disconnected");
+				return;
+			}
 			this.clientQueue = this.clientQueue.then(() =>
 				this.endSession(1000, "client_disconnected"),
 			);
@@ -298,11 +332,7 @@ export class LiveProxySession {
 		data: RawData,
 		isBinary: boolean,
 	): Promise<void> {
-		const text = Buffer.isBuffer(data)
-			? data.toString()
-			: Array.isArray(data)
-				? Buffer.concat(data).toString()
-				: Buffer.from(data).toString();
+		const text = rawDataText(data);
 		this.bytesIn += Buffer.byteLength(text);
 		if (this.finalized || this.pendingClose || this.refused) {
 			return;
@@ -329,7 +359,12 @@ export class LiveProxySession {
 			event.type !== "session.close" &&
 			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS
 		) {
-			await this.authorize();
+			this.authorizing = true;
+			try {
+				await this.authorize();
+			} finally {
+				this.authorizing = false;
+			}
 			if (this.finalized || this.pendingClose || this.refused) {
 				return;
 			}

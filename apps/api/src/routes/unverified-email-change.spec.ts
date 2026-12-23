@@ -178,6 +178,32 @@ describe("an unverified account without a password", () => {
 		expect((await user()).email).toBe(wrong);
 	});
 
+	test("cannot move to a domain that began to require SSO", async () => {
+		vi.stubEnv("SSO_ENABLED", "true");
+		await correct();
+		await db.insert(tables.organization).values({
+			id: "sso-org",
+			name: "SSO",
+			billingEmail: "owner@example.com",
+			plan: "enterprise",
+			enterpriseFeatures: ["sso"],
+		});
+		await db.insert(tables.ssoProvider).values({
+			issuer: "https://idp.example.com",
+			domain: "example.com",
+			providerId: "test-sso",
+			organizationId: "sso-org",
+			enforced: true,
+			domainVerified: true,
+		});
+		const response = await confirm(token()!);
+		expect(response.status).toBe(400);
+		expect((await response.json()).message).toContain("SSO");
+		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
+		// Its provider sign-in would no longer work there, so it stays signed in.
+		expect((await send("GET", "/user/me", undefined, cookie)).status).toBe(200);
+	});
+
 	test("a changed sign-in method voids the pending link", async () => {
 		await correct();
 		await db.insert(tables.account).values({

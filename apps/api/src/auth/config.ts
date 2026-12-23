@@ -46,7 +46,7 @@ import { getOrCreateDefaultOrganization } from "@/utils/default-org.js";
 import { notifyUserSignup } from "@/utils/discord.js";
 import { getBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
 import { validateEmail } from "@/utils/email-validation.js";
-import { sendTransactionalEmail } from "@/utils/email.js";
+import { EmailTimeoutError, sendTransactionalEmail } from "@/utils/email.js";
 import { resolveSignupName } from "@/utils/infer-name.js";
 import { getOrCreatePersonalOrg } from "@/utils/personal-org.js";
 import { getCountryFromHeaders } from "@/utils/request-country.js";
@@ -97,6 +97,7 @@ const isHosted = process.env.HOSTED === "true";
 // connection marked `enforced`, meaning non-SSO sign-in must be rejected.
 export async function isSSOEnforcedForEmail(
 	email: string | null | undefined,
+	database: Pick<typeof db, "query"> = db,
 ): Promise<boolean> {
 	// Keep enforcement tied to the same flag that surfaces the SSO sign-in entry
 	// point: with SSO_ENABLED off there's no way to sign in via SSO, so blocking
@@ -111,7 +112,7 @@ export async function isSSOEnforcedForEmail(
 	}
 	// Only a connection that proved it owns the domain may lock its users out of
 	// password, social and passkey sign-in.
-	const providers = await db.query.ssoProvider.findMany({
+	const providers = await database.query.ssoProvider.findMany({
 		where: { enforced: { eq: true }, domainVerified: { eq: true } },
 		columns: { domain: true, organizationId: true },
 	});
@@ -130,7 +131,7 @@ export async function isSSOEnforcedForEmail(
 	// Only an active, enterprise org can enforce SSO. A soft-deleted org can no
 	// longer be managed to turn enforcement off, so a stale enforced row must not
 	// keep blocking a domain's users forever.
-	const orgs = await db.query.organization.findMany({
+	const orgs = await database.query.organization.findMany({
 		where: {
 			id: { in: [...new Set(matching.map((p) => p.organizationId as string))] },
 		},
@@ -348,12 +349,13 @@ const BACKGROUND_MAIL_TIMEOUT_MS = 10_000;
 /**
  * Sends a verification link and says whether the mail provider took it. Every
  * failure logs this one message with the flow it broke, so an outage can be
- * counted; the address stays out of it.
+ * counted; the address stays out of it. A mail that timed out may still arrive.
  */
 async function deliverVerificationEmail(
 	flow: "sign-up" | "sign-in" | "resend",
 	message: { to: string; subject: string; text: string },
-): Promise<boolean> {
+): Promise<"sent" | "failed" | "timed-out"> {
+	let result: "failed" | "timed-out" = "failed";
 	try {
 		const sent = await sendTransactionalEmail({
 			...message,
@@ -362,13 +364,16 @@ async function deliverVerificationEmail(
 		});
 		// Other environments only log mail and always report it as not sent.
 		if (sent || process.env.NODE_ENV !== "production") {
-			return true;
+			return "sent";
 		}
-	} catch {
+	} catch (error) {
 		// `sendTransactionalEmail` logged the reason.
+		if (error instanceof EmailTimeoutError) {
+			result = "timed-out";
+		}
 	}
 	logger.error("Verification email not sent", { flow });
-	return false;
+	return result;
 }
 const DAY_SECONDS = 24 * 60 * 60;
 
@@ -1199,7 +1204,7 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							// Sign-in protection asks existing accounts to verify before
 							// a session; they get a sign-in mail, not the welcome.
 							if (path.endsWith("/sign-in/email")) {
-								const sent = await deliverVerificationEmail("sign-in", {
+								const result = await deliverVerificationEmail("sign-in", {
 									to: user.email,
 									subject: "Verify your email to sign in to LLM Gateway",
 									text: `Hey${user.name ? ` ${user.name}` : ""},
@@ -1212,7 +1217,10 @@ If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/f
 
 — The LLM Gateway Team`,
 								});
-								if (!sent) {
+								if (result === "timed-out") {
+									throw new EmailTimeoutError("Sign-in mail timed out");
+								}
+								if (result === "failed") {
 									throw failed();
 								}
 								return;
@@ -1266,7 +1274,7 @@ The LLM Gateway Team`.trim();
 								runInBackground("verification email", send);
 								return;
 							}
-							if (!(await send())) {
+							if ((await send()) !== "sent") {
 								throw failed();
 							}
 						},

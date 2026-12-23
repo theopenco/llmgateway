@@ -438,6 +438,45 @@ describe("LiveProxySession", () => {
 		session.shutdown(1000, "test");
 	});
 
+	it.each(["session.close", "disconnect"])(
+		"does not let a stalled account check hold back a %s",
+		async (way) => {
+			const { client, clientSends, upstream, upstreamEvents, session } =
+				await startedSession();
+			let answer: () => void = () => undefined;
+			vi.mocked(authorizeAccount).mockReturnValueOnce(
+				new Promise((resolve) => {
+					answer = () =>
+						resolve({ ok: true, organization: {} } as Awaited<
+							ReturnType<typeof authorizeAccount>
+						>);
+				}),
+			);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			try {
+				clientSends({ type: "session.input_audio.append", audio: "AAAA" });
+				await flush();
+				expect(upstream.sent).toHaveLength(1);
+				if (way === "disconnect") {
+					client.readyState = 3;
+					client.emit("close");
+				} else {
+					clientSends({ type: "session.close", event_id: "evt_close" });
+				}
+				await flush();
+				expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+
+				// Nothing follows the close once the check answers.
+				answer();
+				await flush();
+				expect(upstream.sent).toHaveLength(2);
+			} finally {
+				now.mockRestore();
+			}
+			session.shutdown(1000, "test");
+		},
+	);
+
 	it("closes upstream on client disconnect and bills the final usage", async () => {
 		const { client, upstreamSends, upstreamEvents, onClosed } =
 			await startedSession();

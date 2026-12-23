@@ -107,6 +107,18 @@ function signInMethodsProof(
 	return JSON.stringify([passwordHash ?? null, ...ids]);
 }
 
+async function assertNoEnforcedSSO(
+	email: string,
+	database?: Parameters<typeof isSSOEnforcedForEmail>[1],
+): Promise<void> {
+	if (await isSSOEnforcedForEmail(email, database)) {
+		throw new HTTPException(400, {
+			message:
+				"The organization behind this email domain requires signing in with SSO.",
+		});
+	}
+}
+
 /** The checks email sign-up applies to an address, so a change is no way around them. */
 async function assertEmailMaySignUp(email: string): Promise<void> {
 	if (process.env.HOSTED === "true") {
@@ -118,12 +130,7 @@ async function assertEmailMaySignUp(email: string): Promise<void> {
 			throw new HTTPException(400, { message });
 		}
 	}
-	if (await isSSOEnforcedForEmail(email)) {
-		throw new HTTPException(400, {
-			message:
-				"The organization behind this email domain requires signing in with SSO.",
-		});
-	}
+	await assertNoEnforcedSSO(email);
 	// Sign-up lets invited and staff addresses at these domains through. Here
 	// every one is refused: telling them apart would show who they are.
 	const { reservedDomains } = await getSignInProtection();
@@ -370,6 +377,8 @@ export async function confirmEmailChange(
 					message: "This email change link is no longer valid",
 				});
 			}
+			// It may have started since the request, and would end the way back in.
+			await assertNoEnforcedSSO(change.newEmail, tx);
 			const [existing] = await tx
 				.select({ id: tables.user.id })
 				.from(tables.user)

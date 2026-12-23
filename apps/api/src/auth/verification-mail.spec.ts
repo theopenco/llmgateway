@@ -11,6 +11,7 @@ import {
 	TEST_PASSWORD,
 } from "@/testing-unverified.js";
 import { deleteAll } from "@/testing.js";
+import { EmailTimeoutError } from "@/utils/email.js";
 
 import { db } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -196,6 +197,22 @@ describe("verification mail", () => {
 		expect(messages[2]).toContain("We sent");
 		expect(messages[3]).not.toContain("We sent");
 		expect(messages[3]).toContain("latest link in your inbox");
+	});
+
+	test("a mail the provider may still deliver counts against the limit", async () => {
+		await setSignInProtection({ verification: "all" });
+		provider.send.mockRejectedValue(new EmailTimeoutError("no answer in time"));
+		for (let attempt = 0; attempt < 5; attempt++) {
+			const response = await send("POST", "/auth/sign-in/email", {
+				email,
+				password: TEST_PASSWORD,
+			});
+			expect(response.status).toBe(403);
+			expect((await response.json()).message).not.toContain("We sent");
+		}
+		expect(provider.send).toHaveBeenCalledTimes(3);
+		// The signed-in owner asking for a link still gets a clean answer.
+		expect((await resend(email, session.cookie)).status).toBe(503);
 	});
 
 	test("a refused mail gives nothing back to the next hour's quota", async () => {
