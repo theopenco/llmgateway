@@ -1739,6 +1739,27 @@ embeddings.openapi(createEmbeddings, async (c): Promise<any> => {
 					},
 				};
 
+				// A provider's 409 or 429 is our failure: callers would read it as LLM
+				// Gateway's own rate limit. A blocked safety identifier stays a client
+				// error.
+				if (
+					(status === 409 || status === 429) &&
+					!hasBlockedSafetyIdentifierError(upstreamText)
+				) {
+					return c.json(
+						{
+							error: {
+								message:
+									"The provider is rate limited or at capacity. Try again shortly.",
+								type: "upstream_error",
+								param: null,
+								code: "upstream_error",
+							},
+						} satisfies z.infer<typeof openAIErrorSchema>,
+						502,
+					);
+				}
+
 				return c.json(
 					upstreamJson && typeof upstreamJson === "object"
 						? upstreamJson

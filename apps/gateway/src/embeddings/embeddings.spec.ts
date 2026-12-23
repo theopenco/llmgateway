@@ -790,6 +790,22 @@ describe("embeddings", () => {
 			}
 		});
 
+		test("answers 502 when Bedrock throttles", async () => {
+			const spy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async () =>
+					Response.json({ message: "Too many requests" }, { status: 429 }),
+				);
+			try {
+				const res = await embed({ input: "hello" });
+
+				expect(res.status).toBe(502);
+				expect((await res.json()).error.type).toBe("upstream_error");
+			} finally {
+				spy.mockRestore();
+			}
+		});
+
 		test.each([
 			[{ input: ["one", "two"] }, "batch_not_supported"],
 			[{ input: "one", dimensions: 100 }, "unsupported_dimensions"],
