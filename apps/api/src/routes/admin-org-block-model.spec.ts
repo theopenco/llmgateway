@@ -1025,7 +1025,31 @@ async function runSequence(
 	return { log: ctx.log, violation };
 }
 
+/** Steps the sequences must have taken, so that a pass means something. */
+const COVERED: [string, RegExp][] = [
+	["old block", /^old block \w: 200/],
+	["old re-enable", /^old re-enable \w: (audited|no audit entry)/],
+	["block", /^block \w: 200/],
+	["unblock", /^unblock \w picking \[\]: 200/],
+	["unblock refused", /^unblock \w picking .*: 409/],
+	["unblock keeping held members", /^unblock \w keep .*: 200/],
+	["unblock with picks", /^unblock .*picking \[\w.*: 200/],
+	["disable", /^disable \w: 200/],
+	["re-enable", /^re-enable .*: 200/],
+	["reason change", /^reason \w: 200/],
+	["automatic suspension", /^case \w auto: suspended/],
+	["confirmation", /^confirm \w: decided/],
+	["dismissal", /^dismiss \w: decided/],
+	["restore", /^restore \w: decided/],
+	["deactivation by hand", /^deactivate \w by hand/],
+	["owner deletion", /^customer delete \w: 200/],
+	["decision race", /^race \w+ \w \(decided\) with (un|re-en).*: 200/],
+	["admin race", /^concurrently .*: 200 and .*: 200/],
+];
+
 describe("organization blocks, model-based", () => {
+	const steps: string[] = [];
+
 	beforeAll(async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "admin@example.com";
 		cookie = await createTestUser();
@@ -1046,6 +1070,7 @@ describe("organization blocks, model-based", () => {
 			}[] = [];
 			for (let index = 0; index < SEQUENCES; index++) {
 				const { log, violation } = await runSequence(seed, index);
+				steps.push(...log);
 				if (violation) {
 					found.push({ sequence: index, log, violation });
 					if (!REPORT) {
@@ -1068,4 +1093,12 @@ describe("organization blocks, model-based", () => {
 		},
 		1_800_000,
 	);
+
+	it.skipIf(SEEDS.length * SEQUENCES < 300)("took every kind of step", () => {
+		expect(
+			COVERED.filter(([, step]) => !steps.some((s) => step.test(s))).map(
+				([name]) => name,
+			),
+		).toEqual([]);
+	});
 });

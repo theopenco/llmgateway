@@ -147,7 +147,7 @@ describe("admin organization deletion credit guard", () => {
 			await db.query.user.findFirst({
 				where: { id: { eq: "reason-member" } },
 			}),
-		).toMatchObject({ status: "deactivated", blockReason });
+		).toMatchObject({ status: "active", blockReason: null });
 	});
 
 	it("rejects a free-text reason without blocking the account", async () => {
