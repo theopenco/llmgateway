@@ -14,7 +14,8 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { voiceDetails } from "@/lib/voice-samples";
+
+import { voiceDetails } from "@llmgateway/shared/voice-samples";
 
 import type { AudioFormat, AudioModelConfig } from "@/lib/audio-gen";
 

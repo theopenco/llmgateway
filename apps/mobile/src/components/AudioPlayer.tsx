@@ -7,8 +7,15 @@ import {
 	useAudioTagContext,
 } from "react-native-audio-api";
 
-import { Button, ErrorNotice, Loading, styles } from "@/components/ui";
+import {
+	ErrorNotice,
+	IconButton,
+	Loading,
+	Scrubber,
+	styles,
+} from "@/components/ui";
 import { playbackTime } from "@/lib/playback-time";
+import { sum } from "@/lib/sum";
 
 function PlaybackControls({
 	error,
@@ -50,17 +57,16 @@ function PlaybackControls({
 		}
 	};
 	return (
-		<View style={{ gap: 10 }}>
-			<ErrorNotice error={error} />
-			<Text
-				style={styles.muted}
-				accessibilityLabel={`Playback ${playbackTime(currentTime)} of ${playbackTime(duration)}`}
-			>
-				{playbackTime(currentTime)} / {playbackTime(duration)}
-			</Text>
-			<View style={[styles.row, { flexWrap: "wrap" }]}>
-				<Button
-					title={playing ? "Pause playback" : ended ? "Replay" : "Play"}
+		<View style={{ gap: 8 }}>
+			<View style={[styles.row, { gap: 12 }]}>
+				<IconButton
+					name={playing ? "pause" : ended ? "retry" : "play"}
+					variant="gold"
+					size={46}
+					iconSize={20}
+					accessibilityLabel={
+						playing ? "Pause playback" : ended ? "Replay" : "Play"
+					}
 					disabled={!ready || !!error || !focused}
 					onPress={() =>
 						void control(() => {
@@ -74,23 +80,41 @@ function PlaybackControls({
 						})
 					}
 				/>
-				<Button
-					title="Back 10 seconds"
-					secondary
-					disabled={!ready || !!error}
-					onPress={() =>
-						void control(() => seekToTime(Math.max(0, currentTime - 10)))
-					}
-				/>
-				<Button
-					title="Forward 10 seconds"
-					secondary
-					disabled={!ready || !!error}
-					onPress={() =>
-						void control(() => seekToTime(Math.min(duration, currentTime + 10)))
-					}
-				/>
+				<View style={{ flex: 1 }}>
+					<Scrubber
+						label="Playback position"
+						value={duration > 0 ? currentTime / duration : 0}
+						valueText={`${playbackTime(currentTime)} of ${playbackTime(duration)}`}
+						disabled={!ready || !!error}
+						onSeek={(share) => void control(() => seekToTime(share * duration))}
+						onStep={(direction) =>
+							void control(() =>
+								seekToTime(
+									Math.max(
+										0,
+										Math.min(duration, sum(currentTime, direction * 10)),
+									),
+								),
+							)
+						}
+					/>
+					<View style={[styles.row, { justifyContent: "space-between" }]}>
+						<Text
+							style={[styles.caption, { fontVariant: ["tabular-nums"] }]}
+							accessibilityLabel={`Playback ${playbackTime(currentTime)} of ${playbackTime(duration)}`}
+						>
+							{playbackTime(currentTime)}
+						</Text>
+						<Text
+							accessible={false}
+							style={[styles.caption, { fontVariant: ["tabular-nums"] }]}
+						>
+							{playbackTime(duration)}
+						</Text>
+					</View>
+				</View>
 			</View>
+			<ErrorNotice error={error} />
 		</View>
 	);
 }

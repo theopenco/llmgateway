@@ -6668,9 +6668,9 @@ export const airsideInviteCode = snakeCase.table(
 	(table) => [uniqueIndex("airside_invite_code_code_uidx").on(table.code)],
 );
 
-// A crew invite: an owner invites a teammate by email. If no account with
-// that email exists yet, the row waits; the invitee is attached as a member
-// the first time they open the portal with that (verified) email.
+// A crew invite: an owner invites a teammate by email. Without an account whose
+// email is confirmed, the row waits; the invitee is attached as a member the
+// first time they open the portal with that email confirmed.
 export const providerCompanyInvite = snakeCase.table(
 	"provider_company_invite",
 	{

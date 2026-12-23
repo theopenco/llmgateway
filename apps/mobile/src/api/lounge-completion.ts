@@ -1,9 +1,11 @@
 import { z } from "zod";
 
 import { client } from "@/api/client";
-import { ensureGatewayKey } from "@/api/gateway-key";
+import { readableMessage } from "@/api/errors";
+import { withGatewayKey } from "@/api/gateway-fetch";
 import { generateReply } from "@/api/reply";
 import { mergeSources, readSources } from "@/api/sources";
+import { steadyFetch } from "@/api/steady-fetch";
 import { readToolParts } from "@/api/tool-parts";
 import { xhrStreamFetch } from "@/api/xhr-stream";
 
@@ -11,7 +13,7 @@ import { readReplyUsage, addStepUsage } from "@llmgateway/shared/lounge-stream";
 
 import type { ChatMessage } from "@/api/chat-messages";
 import type { Message } from "@/api/completion";
-import type { Reply } from "@/api/reply";
+import type { Reply, TurnOptions } from "@/api/reply";
 import type { ToolPart } from "@/api/tool-parts";
 import type { paths } from "@/lib/api/v1";
 import type { ChatSettings } from "@/lib/preferences";
@@ -46,6 +48,33 @@ export function loungeMessage(
 		parts.push({ type: "text", text: "" });
 	}
 	return { id: message.id, role: message.role, parts };
+}
+
+/**
+ * Not every version of the API takes a system message inside a conversation,
+ * so the instructions open the first question instead.
+ */
+function leadWithInstructions(messages: LoungeMessage[]): LoungeMessage[] {
+	const instructions = messages.flatMap((message) =>
+		message.role === "system" ? message.parts : [],
+	);
+	if (!instructions.length) {
+		return messages;
+	}
+	const conversation = messages.filter((message) => message.role !== "system");
+	const first = conversation.findIndex((message) => message.role === "user");
+	return conversation.map((message, index) =>
+		index === first
+			? {
+					...message,
+					parts: [
+						{ type: "text", text: "Follow these instructions in every reply:" },
+						...instructions,
+						...message.parts,
+					],
+				}
+			: message,
+	);
 }
 
 function stringField(event: Record<string, unknown>, key: string) {
@@ -167,7 +196,7 @@ export class LoungeReplyStream {
 				break;
 			}
 			case "error":
-				throw new Error(stringField(event, "errorText"));
+				throw new Error(readableMessage(stringField(event, "errorText")));
 			case "abort":
 				throw new Error("Response stopped.");
 		}
@@ -214,6 +243,7 @@ export async function generateLoungeReply({
 	onReply,
 	initial,
 	plainMessages,
+	options,
 }: {
 	projectId: string;
 	model: string;
@@ -223,6 +253,7 @@ export async function generateLoungeReply({
 	onReply: (reply: Reply) => void;
 	initial?: Reply;
 	plainMessages?: Message[];
+	options?: TurnOptions;
 }): Promise<Reply> {
 	const stream = new LoungeReplyStream(model, initial);
 	try {
@@ -274,32 +305,39 @@ export async function generateLoungeReply({
 							...plainMessages,
 						],
 				settings,
+				options,
 				signal,
 				onReply,
 			});
 		}
-		const token = await ensureGatewayKey(projectId);
-		await client.POST("/lounge/chat", {
-			body: {
-				model,
-				messages,
-				connectors,
-
-				temperature: settings.temperature,
-				maxTokens: settings.maxTokens,
-				webSearch: settings.webSearch,
-				...(settings.reasoningEffort !== "auto" && {
-					reasoningEffort: settings.reasoningEffort,
+		const before = stream.reply;
+		await withGatewayKey(
+			projectId,
+			(token) =>
+				client.POST("/lounge/chat", {
+					body: {
+						model,
+						messages: leadWithInstructions(messages),
+						connectors,
+						temperature: settings.temperature,
+						maxTokens: settings.maxTokens,
+						webSearch: settings.webSearch,
+						...(settings.reasoningEffort !== "auto" && {
+							reasoningEffort: settings.reasoningEffort,
+						}),
+					},
+					headers: {
+						"x-llmgateway-key": token,
+						...(plainTurn && { "x-lounge-connector-fallback": "true" }),
+					},
+					signal,
+					parseAs: "text",
+					fetch: steadyFetch(
+						xhrStreamFetch((payload) => onReply(stream.consume(payload))),
+					),
 				}),
-			},
-			headers: {
-				"x-llmgateway-key": token,
-				...(plainTurn && { "x-lounge-connector-fallback": "true" }),
-			},
-			signal,
-			parseAs: "text",
-			fetch: xhrStreamFetch((payload) => onReply(stream.consume(payload))),
-		});
+			{ mayRepeat: () => !signal.aborted && stream.reply === before },
+		);
 		if (
 			!stream.reply.content &&
 			!stream.reply.reasoning &&

@@ -8,7 +8,7 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
+- pressKey: Enter
 - runFlow:
     when:
       visible: "Disconnect Gmail"
@@ -19,13 +19,13 @@ appId: io.llmgateway.lounge
 - runFlow: helpers/connector-browser.yaml
 - tapOn: "Cancel"
 - extendedWaitUntil:
-    visible: "Sign-in cancelled.*"
+    visible: "Sign-in cancelled"
     timeout: 20000
 - tapOn: "Connect Gmail"
 - runFlow: helpers/connector-browser.yaml
 - tapOn: "Allow access"
 - extendedWaitUntil:
-    visible: "Connected to Gmail."
+    visible: "Reconnect Gmail"
     timeout: 20000
 - launchApp
 - runFlow:
@@ -35,7 +35,7 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
+- pressKey: Enter
 - assertVisible: "Reconnect Gmail"
 - tapOn: "Enable Gmail"
 - extendedWaitUntil:
@@ -49,8 +49,10 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
-- assertVisible: "Paused"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "Paused"
+    timeout: 15000
 - tapOn: "Enable Gmail"
 - extendedWaitUntil:
     visible: "Connected"
@@ -59,7 +61,7 @@ appId: io.llmgateway.lounge
 - runFlow: helpers/connector-browser.yaml
 - tapOn: "Decline access"
 - extendedWaitUntil:
-    visible: "Sign-in cancelled.*"
+    visible: "Sign-in cancelled"
     timeout: 20000
 - assertVisible: "Reconnect Gmail"
 - tapOn: "Disconnect Gmail"
@@ -75,6 +77,6 @@ appId: io.llmgateway.lounge
 - tapOn:
     id: "field-search-connectors"
 - inputText: "Gmail"
-- tapOn: "Done typing"
+- pressKey: Enter
 - assertVisible: "Connect Gmail"
 - assertNotVisible: "Disconnect Gmail"

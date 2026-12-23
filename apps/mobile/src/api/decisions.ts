@@ -6,7 +6,7 @@ import {
 	normalizeDecisionQuestions,
 } from "@llmgateway/shared/decision-studio";
 
-import type { CatalogModel } from "@/components/ProviderOptions";
+import type { CatalogModel } from "@/lib/models";
 import type {
 	DecisionAnswer,
 	DecisionImageMediaType,

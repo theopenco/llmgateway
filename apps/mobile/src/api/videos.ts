@@ -1,4 +1,5 @@
 import { gatewayClient } from "@/api/gateway";
+import { mustWait } from "@/lib/turns";
 
 import type { operations } from "@/lib/api/gateway";
 import type { paths } from "@/lib/api/v1";
@@ -30,6 +31,9 @@ export async function createVideo(
 			videoUrl: null,
 		};
 	} catch (error) {
+		if (mustWait(error)) {
+			throw error;
+		}
 		return {
 			modelId: request.model,
 			modelName: request.model,

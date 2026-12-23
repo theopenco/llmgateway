@@ -1,35 +1,50 @@
 import { DynamicColorIOS, useColorScheme } from "react-native";
 
+// Paper and ink by day, ink and lamplight by night. Gold marks what is
+// selected or earned; everything else stays neutral.
 export const palettes = {
 	light: {
-		background: "#FFFFFF",
+		background: "#FBFAF7",
 		panel: "#FFFFFF",
-		surface: "#F3F3F3",
-		subtle: "#E7E7E7",
-		border: "#8A8A8A",
-		text: "#171717",
-		muted: "#626262",
-		placeholder: "#707070",
-		accent: "#171717",
-		ink: "#FFFFFF",
-		error: "#B42318",
+		surface: "#F3F0E9",
+		subtle: "#E6E1D6",
+		border: "#8C8678",
+		text: "#17140F",
+		muted: "#6A6457",
+		placeholder: "#726C5F",
+		accent: "#17140F",
+		ink: "#FBFAF7",
+		gold: "#86601B",
+		goldFill: "#D4B06A",
+		goldSoft: "#F5ECD7",
+		onGold: "#221A0A",
+		success: "#2E6B3F",
+		error: "#B3261E",
 	},
 	dark: {
-		background: "#151515",
-		panel: "#1F1F1F",
-		surface: "#2B2B2B",
-		subtle: "#3B3B3B",
-		border: "#858585",
-		text: "#F5F5F5",
-		muted: "#B5B5B5",
-		placeholder: "#A5A5A5",
-		accent: "#F5F5F5",
-		ink: "#171717",
-		error: "#FFB4AB",
+		background: "#0B0A09",
+		panel: "#161513",
+		surface: "#201E1B",
+		subtle: "#2E2B27",
+		border: "#7D776C",
+		text: "#F6F2EA",
+		muted: "#ABA499",
+		placeholder: "#978F83",
+		accent: "#F6F2EA",
+		ink: "#17140F",
+		gold: "#E0BD7A",
+		goldFill: "#D4B06A",
+		goldSoft: "#2A2317",
+		onGold: "#1D1607",
+		success: "#8FD19E",
+		error: "#FF9A8F",
 	},
 };
 
-function adaptive(key: keyof typeof palettes.light) {
+export type Palette = typeof palettes.light;
+export type ColorName = keyof Palette;
+
+function adaptive(key: ColorName) {
 	return DynamicColorIOS({
 		light: palettes.light[key],
 		dark: palettes.dark[key],
@@ -47,6 +62,11 @@ export const colors = {
 	placeholder: adaptive("placeholder"),
 	accent: adaptive("accent"),
 	ink: adaptive("ink"),
+	gold: adaptive("gold"),
+	goldFill: adaptive("goldFill"),
+	goldSoft: adaptive("goldSoft"),
+	onGold: adaptive("onGold"),
+	success: adaptive("success"),
 	error: adaptive("error"),
 };
 
