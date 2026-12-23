@@ -39,6 +39,10 @@ import {
 import { proveAutoJoinDomain } from "@/lib/sso-auto-join-domain.js";
 import { assertSsoDomainsUnclaimed } from "@/lib/sso-domains.js";
 import {
+	assertUserOrganizationCapacity,
+	UserOrganizationLimitError,
+} from "@/lib/user-organization-limit.js";
+import {
 	getUserProjectIds,
 	getAdminOrganizationIds,
 	userHasOrganizationAccess,
@@ -654,34 +658,14 @@ organization.openapi(createOrganization, async (c) => {
 	// cannot start over in a fresh one.
 	await assertNotChildSafetyRestricted(user.id, "create_organization");
 
-	// Get user's existing organizations to check limits
-	const userOrganizations = await db.query.userOrganization.findMany({
-		where: {
-			userId: user.id,
-		},
-		with: {
-			organization: true,
-		},
-	});
-
-	// Filter out deleted organizations
-	const activeOrganizations = userOrganizations
-		.filter((uo) => uo.organization?.status !== "deleted")
-		.map((uo) => uo.organization!);
-
-	const orgsLimit = 3;
-
-	// If user only has free plan, they can have only 1 organization
-	if (activeOrganizations.length >= orgsLimit) {
-		throw new HTTPException(403, {
-			message: `You have reached the limit of ${orgsLimit} organizations. Please reach out to support to increase this limit.`,
-		});
-	}
-
 	// A flagged user cannot escape the block by creating a fresh org.
 	const riskFlagged = await isUserHighRisk(user.id);
 
-	const newOrganization = await db.transaction(async (tx) => {
+	const create = async (
+		tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+	) => {
+		await assertUserOrganizationCapacity(tx, user.id);
+
 		const [org] = await tx
 			.insert(tables.organization)
 			.values({
@@ -704,7 +688,19 @@ organization.openapi(createOrganization, async (c) => {
 		});
 
 		return org;
-	});
+	};
+
+	let newOrganization: Awaited<ReturnType<typeof create>>;
+	try {
+		newOrganization = await db.transaction(create);
+	} catch (error) {
+		if (error instanceof UserOrganizationLimitError) {
+			throw new HTTPException(403, {
+				message: `You have reached the limit of ${error.limit} ${error.limit === 1 ? "organization" : "organizations"}. Please reach out to support to increase this limit.`,
+			});
+		}
+		throw error;
+	}
 
 	await logAuditEvent({
 		organizationId: newOrganization.id,

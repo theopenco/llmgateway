@@ -1,0 +1,88 @@
+import { and, count, eq, inArray, ne, sql, tables } from "@llmgateway/db";
+
+import type { db } from "@llmgateway/db";
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+export const DEFAULT_USER_ORGANIZATION_LIMIT = 3;
+
+export class UserOrganizationLimitError extends Error {
+	constructor(
+		readonly limit: number,
+		readonly organizationCount: number,
+	) {
+		super("The user has reached their organization limit");
+		this.name = "UserOrganizationLimitError";
+	}
+}
+
+/** `user.organizationLimit` (set by admins) takes precedence over the default. */
+export function resolveUserOrganizationLimit(
+	organizationLimit: number | null | undefined,
+): number {
+	return organizationLimit ?? DEFAULT_USER_ORGANIZATION_LIMIT;
+}
+
+/**
+ * Organizations counted toward each user's limit, in any role. DevPass and Chat
+ * organizations are created automatically and have no other members, so they do
+ * not count.
+ */
+export async function countUserOrganizations(
+	client: Pick<DbTransaction, "select">,
+	userIds: string[],
+	excludeOrganizationId?: string,
+): Promise<Map<string, number>> {
+	if (userIds.length === 0) {
+		return new Map();
+	}
+	const rows = await client
+		.select({ userId: tables.userOrganization.userId, count: count() })
+		.from(tables.userOrganization)
+		.innerJoin(
+			tables.organization,
+			eq(tables.userOrganization.organizationId, tables.organization.id),
+		)
+		.where(
+			and(
+				inArray(tables.userOrganization.userId, userIds),
+				eq(tables.organization.kind, "default"),
+				// Nullable column: a plain <> would skip rows without a status.
+				sql`${tables.organization.status} IS DISTINCT FROM 'deleted'`,
+				excludeOrganizationId
+					? ne(tables.organization.id, excludeOrganizationId)
+					: undefined,
+			),
+		)
+		.groupBy(tables.userOrganization.userId);
+	return new Map(rows.map((row) => [row.userId, row.count]));
+}
+
+/**
+ * Throws when the user cannot take one more membership. Holds a per-user lock
+ * until commit, so insert the membership in the same transaction. Existing
+ * memberships over the limit are kept.
+ */
+export async function assertUserOrganizationCapacity(
+	tx: DbTransaction,
+	userId: string,
+	joiningOrganizationId?: string,
+): Promise<void> {
+	await tx.execute(
+		sql`SELECT pg_advisory_xact_lock(hashtext(${`user-organizations:${userId}`}))`,
+	);
+	const user = await tx.query.user.findFirst({
+		where: { id: { eq: userId } },
+		columns: { organizationLimit: true },
+	});
+	const limit = resolveUserOrganizationLimit(user?.organizationLimit);
+	const counts = await countUserOrganizations(
+		tx,
+		[userId],
+		joiningOrganizationId,
+	);
+	const organizationCount = counts.get(userId) ?? 0;
+	if (organizationCount >= limit) {
+		throw new UserOrganizationLimitError(limit, organizationCount);
+	}
+}

@@ -54,6 +54,10 @@ Use **Project admin** for someone who needs to manage a project's settings and a
 
 Pending invitations reserve a seat. The Members card shows the current seat count and plan limit, and **Add Member** is disabled when the limit is reached. The default limit is **5 seats**, raised to **100** with [Enterprise](https://llmgateway.io/enterprise) access (an organization-specific override may apply; [contact us](mailto:contact@llmgateway.io) if you need more).
 
+### Organizations per user
+
+A user can create or belong to up to **3 organizations**, in any role. DevPass and Chat organizations do not count. At the limit, creating another organization fails, and invites, SSO sign-ins, and directory sync (SCIM) do not add the user: an invite stays pending and is retried on their next sign-in until it expires. Owners and admins of the organization they could not join are [notified](/features/notifications). Existing memberships are never removed; [contact us](mailto:contact@llmgateway.io) to raise a user's limit.
+
 ## Organization teams
 
 Open **Teams** to group developers under a shared project, IAM, and budget policy. One developer can belong to one organization team; other roles cannot be assigned. Promoting a Developer to Project admin clears their team assignment.

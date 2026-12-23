@@ -3,9 +3,14 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
-import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
+import {
+	licenseSeatDetail,
+	notifyOrgLimit,
+	userOrganizationDetail,
+} from "@/lib/org-limit-alerts.js";
 import { resolveSeatLimit } from "@/lib/seat-limit.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
+import { UserOrganizationLimitError } from "@/lib/user-organization-limit.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import {
@@ -206,6 +211,28 @@ export async function acceptPendingInvitesForUser(user: {
 					limit: "seats",
 					source: "invite",
 					detail: licenseSeatDetail(error),
+				});
+				continue;
+			}
+			if (error instanceof UserOrganizationLimitError) {
+				// Left pending: retried on the user's next sign-in, once they left an
+				// organization or an admin raised their limit.
+				logger.warn(
+					"Skipping team invite acceptance: user at organization limit",
+					{
+						inviteId: invite.id,
+						organizationId: invite.organizationId,
+						userId: user.id,
+						limit: error.limit,
+						organizationCount: error.organizationCount,
+					},
+				);
+				await notifyOrgLimit(invite.organizationId, {
+					limit: "user_organizations",
+					source: "invite",
+					userId: user.id,
+					email,
+					detail: userOrganizationDetail(error),
 				});
 				continue;
 			}

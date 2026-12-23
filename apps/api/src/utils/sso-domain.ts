@@ -2,11 +2,16 @@ import {
 	EnterpriseSeatLimitError,
 	withEnterpriseSeatForOrganization,
 } from "@/lib/enterprise-seats.js";
-import { licenseSeatDetail, notifyOrgLimit } from "@/lib/org-limit-alerts.js";
+import {
+	licenseSeatDetail,
+	notifyOrgLimit,
+	userOrganizationDetail,
+} from "@/lib/org-limit-alerts.js";
 import { isAutoJoinDomainTrusted } from "@/lib/sso-auto-join-domain.js";
 import { resolveDefaultProjectIds } from "@/lib/sso-default-projects.js";
 import { isPublicSuffix } from "@/lib/sso-domains.js";
 import { recomputeUserTeam } from "@/lib/sso-teams.js";
+import { UserOrganizationLimitError } from "@/lib/user-organization-limit.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
 import { db, tables } from "@llmgateway/db";
@@ -156,6 +161,26 @@ async function joinOrganizationAsDeveloper(
 	return organization.id;
 }
 
+async function reportUserOrganizationLimit(
+	organizationId: string,
+	{ userId, email }: AutoJoinParams,
+	error: UserOrganizationLimitError,
+): Promise<void> {
+	logger.warn("Skipped SSO auto-join: user at organization limit", {
+		userId,
+		organizationId,
+		limit: error.limit,
+		organizationCount: error.organizationCount,
+	});
+	await notifyOrgLimit(organizationId, {
+		limit: "user_organizations",
+		source: "sso",
+		userId,
+		email,
+		detail: userOrganizationDetail(error),
+	});
+}
+
 /**
  * Auto-joins a user to the enterprise organization that has claimed their email
  * domain for Google SSO auto-join. Returns the joined organization id, or null
@@ -213,6 +238,10 @@ export async function autoJoinByEmailDomain(
 				source: "sso",
 				detail: licenseSeatDetail(error),
 			});
+			return null;
+		}
+		if (error instanceof UserOrganizationLimitError) {
+			await reportUserOrganizationLimit(organization.id, params, error);
 			return null;
 		}
 		throw error;
@@ -279,6 +308,10 @@ export async function autoJoinSsoProviderOrganization({
 				source: "sso",
 				detail: licenseSeatDetail(error),
 			});
+			return null;
+		}
+		if (error instanceof UserOrganizationLimitError) {
+			await reportUserOrganizationLimit(organization.id, params, error);
 			return null;
 		}
 		throw error;

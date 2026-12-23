@@ -5,6 +5,7 @@ import { logger } from "@llmgateway/logger";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
 import type { EnterpriseSeatLimitError } from "@/lib/enterprise-seats.js";
+import type { UserOrganizationLimitError } from "@/lib/user-organization-limit.js";
 
 export type OrgLimitEvent =
 	| {
@@ -13,7 +14,23 @@ export type OrgLimitEvent =
 			/** Internal only (Discord): may carry deployment-wide seat counts. */
 			detail: string;
 	  }
+	| {
+			/** The joining user's own organization limit, not one of this org. */
+			limit: "user_organizations";
+			source: "scim" | "sso" | "invite";
+			userId: string;
+			email: string;
+			/** Internal only (Discord). */
+			detail: string;
+	  }
 	| { limit: "api_keys"; projectId: string; maxApiKeys: number };
+
+/** Discord detail for a user at their organization limit. */
+export function userOrganizationDetail(
+	error: UserOrganizationLimitError,
+): string {
+	return `User organizations: ${error.organizationCount}/${error.limit}`;
+}
 
 /** Discord detail for a deployment license seat rejection. */
 export function licenseSeatDetail(error: EnterpriseSeatLimitError): string {
@@ -31,6 +48,19 @@ function describe(
 			title: "API key limit reached",
 			message: `A member could not create an API key: the organization has reached its limit of ${event.maxApiKeys} active API keys. Revoke unused keys or contact us to raise the limit.`,
 			href: `${base}/${event.projectId}/api-keys`,
+		};
+	}
+	if (event.limit === "user_organizations") {
+		const retry =
+			event.source === "scim"
+				? "then retry the failed provisioning in your identity provider"
+				: "they join on their next sign-in";
+		return {
+			// Per user: each blocked person needs their own follow-up.
+			key: `user_organizations:${event.userId}`,
+			title: "A user could not join: organization limit reached",
+			message: `${event.email} could not be added because they already belong to the maximum number of organizations. They need to be removed from another organization, or contact us to raise their limit; ${retry}.`,
+			href: `${base}/org/${event.source === "scim" ? "audit-logs" : "team"}`,
 		};
 	}
 	switch (event.source) {
@@ -64,7 +94,8 @@ function describe(
 /**
  * Tells an organization's owners and admins (bell + email, per their
  * preferences) and the internal Discord channel that a limit blocked an action.
- * At most once per organization, limit, and UTC day. Never throws: the caller
+ * At most once per organization, limit (and blocked user, for the user's own
+ * organization limit), and UTC day. Never throws: the caller
  * is already handling the rejection it reports.
  */
 export async function notifyOrgLimit(

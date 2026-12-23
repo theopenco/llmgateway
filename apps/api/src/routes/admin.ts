@@ -99,6 +99,10 @@ import {
 	getThreeDSecureEnvOverride,
 	setForcedThreeDSecureMode,
 } from "@/lib/three-d-secure.js";
+import {
+	countUserOrganizations,
+	resolveUserOrganizationLimit,
+} from "@/lib/user-organization-limit.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { getStripe } from "@/routes/payments.js";
 import {
@@ -967,6 +971,12 @@ const memberSchema = z.object({
 		emailVerified: z.boolean(),
 		status: z.enum(["active", "deactivated"]),
 		risk: accountRiskSchema,
+		organizations: z.object({
+			count: z.number().int(),
+			limit: z.number().int(),
+			// Admin override. Null = the default limit applies.
+			limitOverride: z.number().int().nullable(),
+		}),
 	}),
 });
 
@@ -4041,6 +4051,7 @@ admin.openapi(getOrganizationMembers, async (c) => {
 						name: true,
 						emailVerified: true,
 						status: true,
+						organizationLimit: true,
 						...accountRiskColumns,
 					},
 				},
@@ -4070,6 +4081,10 @@ admin.openapi(getOrganizationMembers, async (c) => {
 			orderBy: { name: "asc" },
 		}),
 	]);
+	const organizationCounts = await countUserOrganizations(
+		db,
+		members.map((member) => member.userId),
+	);
 
 	return c.json({
 		members: members.map((m) => ({
@@ -4095,6 +4110,11 @@ admin.openapi(getOrganizationMembers, async (c) => {
 				emailVerified: m.user!.emailVerified,
 				status: m.user!.status,
 				risk: toAccountRisk(m.user!),
+				organizations: {
+					count: organizationCounts.get(m.userId) ?? 0,
+					limit: resolveUserOrganizationLimit(m.user!.organizationLimit),
+					limitOverride: m.user!.organizationLimit,
+				},
 			},
 		})),
 		total: members.length,
