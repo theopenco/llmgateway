@@ -351,6 +351,9 @@ const threadSummarySchema = z.object({
 	lastFrom: addressSchema.nullable(),
 	// The last message is an auto-reply or bounce.
 	lastAutomated: z.boolean(),
+	lastPersonal: z
+		.object({ at: z.string(), from: addressSchema.nullable() })
+		.nullable(),
 	participants: z.array(addressSchema),
 	messageCount: z.number(),
 	unread: z.boolean(),

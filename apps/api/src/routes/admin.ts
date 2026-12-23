@@ -15653,7 +15653,8 @@ admin.openapi(sendEmail, async (c) => {
 			message: `${to} is a sales contact (${sales.join(", ")}). Email them from the CRM or Growth, which send through Gmail or the outreach domain, never account email.`,
 		});
 	}
-	// Customers' account email still passes the guard.
+	// Customers' account email still passes the guard. Anyone else is unknown to
+	// sales (a self-serve user, say), so there is no conversation to guard.
 	if (accounts.length > 0) {
 		return await withOutreachLock(
 			[to],

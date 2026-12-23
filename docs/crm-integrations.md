@@ -45,16 +45,18 @@ with a 409 (`Send blocked: …`) when:
   person, the newest message it displayed: a thread view its senders, the
   account mail view each thread's last sender, the Growth panel the replies it
   lists (under whoever wrote each), the contact-form page that inquiry.
-  Auto-replies and bounces never count, on either side; the guard pages back
-  through up to 100 of them per mailbox to find a person's own message, and
-  refuses if it cannot. Account email (`/send-email`) has no compose view, so
+  A rejected or unconfirmed inquiry is not theirs. Auto-replies and bounces
+  never count, on either side, here or below: one that follows our email does
+  not end the waiting period. The guard pages back through up to 100 of them
+  per mailbox to find a person's own message, and refuses if it cannot. Account email (`/send-email`) has no compose view, so
   there the newest message must be older than our last email to that person;
 - for new outreach, anyone at the company wrote after our last email to it. A
   reply to a person's own message or inquiry is not held up by what a
   colleague wrote;
 - the contact (matched by mailbox: case, `+tag` and Gmail dots ignored) was
   emailed in the last `OUTREACH_RECENT_CONTACT_DAYS` (default 3), unless they
-  answered since; for new outreach, anyone at the company counts;
+  answered since; for new outreach, anyone at the company counts, and a
+  dry-run Growth step does not;
 - a connected mailbox could not be checked.
 
 `override: { reason }` sends anyway; it is logged and noted on the account.
@@ -74,7 +76,8 @@ unsubscribe footer and `List-Unsubscribe` headers, and counts against
 `GROWTH_DAILY_SEND_LIMIT`; dry-run mode sends nothing on any route. Growth
 Resend only mails cold prospects. Contact-form replies go out from the shared
 inbox. `/send-email` refuses leads and Growth prospects in either category;
-only customers' account email goes through it. The bulk scripts in
+only customers' account email goes through it, guarded, and email to people
+sales has no record of, which is not. The bulk scripts in
 `packages/scripts` skip anyone sales is talking to, read from the same book
 the CRM shows (`loadCrmBook` in `@llmgateway/actions/crm`).
 
@@ -83,12 +86,14 @@ unless it is a free mail provider's domain.
 
 Outreach replies land in `GROWTH_REPLY_TO`. `POST /admin/growth/replies/sync`
 (run when the outreach page opens and before every Growth send) matches them
-to contacted prospects by sender or by the Gmail thread of a CRM send, marks
+to contacted prospects by sender mailbox or by the Gmail thread of a CRM send,
+reading up to 1,000 matches per search (past that it reports an error), marks
 the prospect replied, clears its follow-up and logs a `gmail-in:` activity on
 its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
 (by header only: `Auto-Submitted`, `X-Autoreply`, `X-Autorespond`,
 `Precedence: auto_reply` or a null `Return-Path`; a subject proves nothing)
-are noted on the prospect, not counted; a bounce marks the prospect bounced.
+are noted on the prospect, not counted; a bounce marks the prospect bounced,
+unless the bounced send went to a contact the prospect has since replaced.
 An out-of-office without those headers counts as a reply on purpose: it only
 stops the sequence (and makes a cold prospect a CRM lead), and nothing is sent.
 

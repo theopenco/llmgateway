@@ -534,6 +534,8 @@ export interface CrmMailThreadSummary {
 	lastFrom: MailAddress | null;
 	// The last message is an auto-reply or bounce.
 	lastAutomated: boolean;
+	// The last message that is neither, ours or theirs.
+	lastPersonal: { at: string; from: MailAddress | null } | null;
 	participants: MailAddress[];
 	messageCount: number;
 	unread: boolean;
@@ -610,6 +612,7 @@ export async function listGmailThreads(
 		if (!last) {
 			return [];
 		}
+		const personal = messages.filter((m) => !m.automated).at(-1);
 		const participants = new Map<string, MailAddress>();
 		for (const m of messages) {
 			for (const a of [m.from, ...m.to, ...m.cc]) {
@@ -628,6 +631,9 @@ export async function listGmailThreads(
 				lastAt: last.date,
 				lastFrom: last.from,
 				lastAutomated: last.automated,
+				lastPersonal: personal
+					? { at: personal.date, from: personal.from }
+					: null,
 				participants: [...participants.values()],
 				messageCount: messages.length,
 				unread: messages.some((m) => m.unread),
@@ -721,13 +727,33 @@ function metadataQuery(): URLSearchParams {
 	return query;
 }
 
-/** Headers of the messages a Gmail search matches. */
+const SEARCH_PAGE_SIZE = 100;
+const SEARCH_PAGES = 10;
+
+/**
+ * Headers of the messages a Gmail search matches, newest first. `complete` is
+ * false when older matches were left unread past the page limit.
+ */
 export async function searchGmailMessages(
 	row: CrmIntegrationRow,
 	q: string,
-	max = 100,
-): Promise<CrmMailHeaders[]> {
-	return (await searchGmailMessagePage(row, q, max)).messages;
+): Promise<{ messages: CrmMailHeaders[]; complete: boolean }> {
+	const messages: CrmMailHeaders[] = [];
+	let pageToken: string | undefined;
+	for (let page = 0; page < SEARCH_PAGES; page++) {
+		const result = await searchGmailMessagePage(
+			row,
+			q,
+			SEARCH_PAGE_SIZE,
+			pageToken,
+		);
+		messages.push(...result.messages);
+		if (!result.nextPageToken) {
+			return { messages, complete: true };
+		}
+		pageToken = result.nextPageToken;
+	}
+	return { messages, complete: false };
 }
 
 /** One page of a Gmail search, newest first, and the next page's token. */

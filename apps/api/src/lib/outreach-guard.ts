@@ -31,6 +31,8 @@ import {
 	inArray,
 	isEmailSuppressed,
 	like,
+	notExists,
+	notInArray,
 	or,
 	sql,
 	tables,
@@ -249,8 +251,9 @@ async function accountFromId(
 /**
  * Every CRM account an address belongs to: the hinted account (a prospect's
  * promoted account), the account the address resolves to, accounts with the
- * same mailbox as a contact (`jane+x@` is `jane@`), and accounts that dropped
- * out of the active book (a lost deal, a lapsed contract).
+ * same mailbox as a contact, member or lead (`jane+x@` is `jane@`), and
+ * accounts that dropped out of the active book (a lost deal, a lapsed
+ * contract).
  */
 export async function resolveOutreachAccounts(
 	email: string,
@@ -281,6 +284,15 @@ export async function resolveOutreachAccounts(
 	for (const contact of contacts) {
 		if (mailboxKey(contact.email) === key) {
 			ids.add(contact.accountId);
+		}
+	}
+	for (const entry of book.values()) {
+		if (
+			[...entry.members, ...entry.leads].some(
+				(person) => mailboxKey(person.email) === key,
+			)
+		) {
+			ids.add(entry.id);
 		}
 	}
 	const domain = corporateDomain(address);
@@ -340,6 +352,24 @@ async function loadMailEvents(
 			.where(
 				and(
 					inArray(tables.growthTouch.kind, ["sent", "reply"]),
+					// A dry run mailed no one. Its ledger row is written in the same
+					// transaction, so both carry the same timestamp.
+					notExists(
+						db
+							.select({ id: tables.growthSend.id })
+							.from(tables.growthSend)
+							.where(
+								and(
+									eq(tables.growthSend.mode, "dry_run"),
+									eq(
+										tables.growthSend.prospectId,
+										tables.growthTouch.prospectId,
+									),
+									eq(tables.growthSend.step, tables.growthTouch.step),
+									eq(tables.growthSend.createdAt, tables.growthTouch.createdAt),
+								),
+							),
+					),
 					or(
 						inArray(emailDomain(tables.growthTouch.contactEmail), domains),
 						inArray(emailDomain(tables.growthProspect.contactEmail), domains),
@@ -436,18 +466,23 @@ async function loadMailEvents(
 						continue;
 					}
 					seen.add(thread.threadId);
+					// An auto-reply or bounce neither answers us nor undoes our email.
+					const last = thread.lastPersonal;
+					if (!last) {
+						continue;
+					}
 					const outbound =
-						!!thread.lastFrom && isOwnAddress(thread.lastFrom.email, mailboxes);
+						!!last.from && isOwnAddress(last.from.email, mailboxes);
 					// A reply counts for its sender only; our email for everyone on
 					// the thread.
 					const contacts =
-						outbound || !thread.lastFrom
+						outbound || !last.from
 							? thread.participants
 									.map((p) => p.email)
 									.filter((email) => !isOwnAddress(email, mailboxes))
-							: [thread.lastFrom.email];
+							: [last.from.email];
 					events.push({
-						at: new Date(thread.lastAt),
+						at: new Date(last.at),
 						direction: outbound ? "out" : "in",
 						contacts: contacts.map(mailboxKey),
 						where: row.accountEmail,
@@ -584,9 +619,16 @@ async function newestInbound(
 				})
 				.from(tables.enterpriseContactSubmission)
 				.where(
-					inArray(
-						emailDomain(tables.enterpriseContactSubmission.email),
-						domains,
+					and(
+						inArray(
+							emailDomain(tables.enterpriseContactSubmission.email),
+							domains,
+						),
+						// As in the CRM book: spam and unproven addresses are not theirs.
+						notInArray(tables.enterpriseContactSubmission.spamFilterStatus, [
+							"rejected",
+							"unconfirmed",
+						]),
 					),
 				),
 			db.query.crmIntegration.findMany({ where: { provider: "gmail" } }),

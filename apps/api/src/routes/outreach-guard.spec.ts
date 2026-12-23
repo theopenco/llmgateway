@@ -575,6 +575,7 @@ describe("outreach send guard", () => {
 	});
 
 	it("blocks a Growth send to an address variant of a recently emailed contact", async () => {
+		goLive();
 		const messages: FakeMessage[] = [];
 		fakeGmail(messages);
 		const first = await prospect("jane.doe@gmail.com", "Jane");
@@ -1458,6 +1459,7 @@ describe("outreach send guard", () => {
 	});
 
 	it("keeps a send's cooldown on the address it went to after the prospect is edited", async () => {
+		goLive();
 		fakeGmail([]);
 		const first = await prospect("cto@initech.dev", "Initech");
 		expect((await growthSend(first.id)).status).toBe(200);
@@ -2403,6 +2405,216 @@ describe("outreach send guard", () => {
 			}
 		});
 	});
+	describe("what the mail history proves", () => {
+		const ooo = { "Auto-Submitted": "auto-replied" };
+		const between = (
+			id: string,
+			from: string,
+			to: string,
+			age: number,
+			headers?: Record<string, string>,
+		): FakeMessage => ({
+			id,
+			threadId: "t-globex",
+			from,
+			to,
+			subject: id,
+			date: Date.now() - age,
+			headers,
+		});
+		const US = "contact@llmgateway.io";
+		const THEM = "vp@globex.dev";
+		const sync = async () =>
+			(await (
+				await call(cookie, "/growth/replies/sync", { method: "POST" })
+			).json()) as Record<string, unknown>;
+		const statusOf = async (id: string) =>
+			(await db.query.growthProspect.findFirst({ where: { id } }))?.status;
+		const contacted = async (email: string, sentTo: string | null) => {
+			const lastContactedAt = new Date(Date.now() - TWO_DAYS);
+			const target = await prospect(email, "Globex");
+			await db
+				.update(tables.growthProspect)
+				.set({ status: "contacted", sequenceStep: 1, lastContactedAt })
+				.where(eq(tables.growthProspect.id, target.id));
+			await db.insert(tables.growthTouch).values({
+				prospectId: target.id,
+				kind: "sent",
+				step: 1,
+				mailbox: US,
+				threadId: "t-globex",
+				contactEmail: sentTo,
+				createdAt: lastContactedAt,
+			});
+			return target;
+		};
+
+		beforeEach(async () => {
+			goLive();
+			await seedSharedInbox();
+		});
+
+		it("keeps the waiting period on a reply after their auto-reply", async () => {
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: THEM,
+			});
+			const mail = fakeGmail([
+				between("question", THEM, US, FIVE_DAYS),
+				between("answer", US, THEM, DAY),
+				between("away", THEM, US, HOUR, ooo),
+			]);
+			const { draftToken } = await threadView("t-globex");
+			const res = await crmMail("globex.dev", {
+				threadId: "t-globex",
+				to: [THEM],
+				subject: "Re: question",
+				draftToken,
+			});
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain(`${THEM} was emailed on`);
+			expect(mail.sent).toHaveLength(0);
+		});
+
+		it("does not ask to answer an auto-reply before new outreach", async () => {
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: THEM,
+			});
+			const mail = fakeGmail([
+				between("first", US, THEM, FIVE_DAYS),
+				between("away", THEM, US, FOUR_DAYS, ooo),
+			]);
+			const target = await prospect(THEM, "Globex");
+			expect((await growthSend(target.id)).status).toBe(200);
+			expect(mail.sent).toHaveLength(1);
+		});
+
+		it.each([
+			{ status: "rejected" as const, allowed: true },
+			{ status: "unconfirmed" as const, allowed: true },
+			{ status: "delivered" as const, allowed: false },
+		])(
+			"lets a $status inquiry hold up outreach only once it is real",
+			async ({ status, allowed }) => {
+				await db.insert(tables.enterpriseContactSubmission).values({
+					name: "Someone",
+					email: THEM,
+					country: "DE",
+					size: "50-200",
+					message: "Hello",
+					spamFilterStatus: status,
+				});
+				fakeGmail([]);
+				const target = await prospect(THEM, "Globex");
+				expect((await growthSend(target.id)).status).toBe(allowed ? 200 : 409);
+			},
+		);
+
+		it("does not count a dry-run step as an email", async () => {
+			vi.stubEnv("GROWTH_RESEND_API_KEY", "");
+			const mail = fakeGmail([]);
+			const first = await prospect(THEM, "Globex");
+			const dry = await growthSend(first.id);
+			expect(await dry.json()).toMatchObject({ mode: "dry_run" });
+			goLive();
+			const loaded = await call(
+				cookie,
+				"/growth/playbooks/ai-newsletters/load",
+				{ method: "POST" },
+			);
+			const other = (await loaded.json()) as { campaignId: string };
+			const again = await prospect(
+				THEM,
+				"Globex again",
+				undefined,
+				other.campaignId,
+			);
+			expect((await growthSend(again.id)).status).toBe(200);
+			expect(mail.resendCalls).toHaveLength(1);
+		});
+
+		it("refuses account email to a lead stored under an address variant", async () => {
+			accountEmailSend.mockClear();
+			await db.insert(tables.enterpriseContactSubmission).values({
+				name: "Jane",
+				email: "jane.doe+form@gmail.com",
+				country: "DE",
+				size: "50-200",
+				message: "Pricing?",
+				spamFilterStatus: "delivered",
+			});
+			fakeGmail([]);
+			const res = await call(cookie, "/send-email", {
+				method: "POST",
+				body: {
+					to: "janedoe@gmail.com",
+					subject: "Hi",
+					body: "Hi",
+					category: "transactional",
+				},
+			});
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("is a sales contact");
+			expect(accountEmailSend).not.toHaveBeenCalled();
+		});
+
+		const bounce = () =>
+			between("bounce", "mailer-daemon@googlemail.com", US, DAY);
+
+		it("leaves a replaced contact's late bounce off the new contact", async () => {
+			const target = await contacted("cfo@globex.dev", THEM);
+			fakeGmail([bounce()]);
+			expect(await sync()).toMatchObject({ bounced: 0, errors: [] });
+			expect(await statusOf(target.id)).toBe("contacted");
+		});
+
+		it.each([
+			{ name: "to the same mailbox", sentTo: "VP+x@globex.dev" },
+			{ name: "from before the address was kept", sentTo: null },
+		])("still records the bounce of a send $name", async ({ sentTo }) => {
+			const target = await contacted(THEM, sentTo);
+			fakeGmail([bounce()]);
+			expect(await sync()).toMatchObject({ bounced: 1 });
+			expect(await statusOf(target.id)).toBe("bounced");
+		});
+
+		it("still stops the sequence when a replaced contact answers", async () => {
+			const target = await contacted("cfo@globex.dev", THEM);
+			fakeGmail([between("late-answer", THEM, US, DAY)]);
+			expect(await sync()).toMatchObject({ matched: 1 });
+			expect(await statusOf(target.id)).toBe("replied");
+		});
+
+		const elsewhere = (m: FakeMessage): FakeMessage => ({
+			...m,
+			threadId: `t-${m.id}`,
+		});
+
+		it("finds a reply behind a page of auto-replies", async () => {
+			const target = await contacted(THEM, THEM);
+			fakeGmail([
+				elsewhere(between("real-answer", THEM, US, DAY)),
+				...Array.from({ length: 100 }, (_, i) =>
+					elsewhere(between(`away-${i}`, THEM, US, HOUR + i, ooo)),
+				),
+			]);
+			expect(await sync()).toMatchObject({ matched: 1, errors: [] });
+			expect(await statusOf(target.id)).toBe("replied");
+		});
+
+		it("matches a reply from the mailbox behind a +tag address", async () => {
+			const target = await contacted("vp+intro@globex.dev", null);
+			fakeGmail([elsewhere(between("real-answer", THEM, US, DAY))]);
+			expect(await sync()).toMatchObject({ matched: 1 });
+			expect(await statusOf(target.id)).toBe("replied");
+		});
+	});
+
 	describe("account email to someone who wrote since our last email", () => {
 		const seedCustomer = async (messages: FakeMessage[]) => {
 			accountEmailSend.mockClear();

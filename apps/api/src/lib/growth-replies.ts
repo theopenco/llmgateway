@@ -22,6 +22,7 @@ import {
 	tables,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { mailboxKey } from "@llmgateway/shared/email-address";
 
 type ProspectRow = typeof tables.growthProspect.$inferSelect;
 
@@ -154,16 +155,22 @@ export async function syncGrowthReplies(
 		return { checked: 0, matched: 0, bounced: 0, autoReplies: 0, errors: [] };
 	}
 	const byId = new Map(prospects.map((p) => [p.id, p]));
-	const byEmail = new Map<string, ProspectRow[]>();
+	// By mailbox: someone mailed at `jane+x@` may answer from `jane@`.
+	const byMailbox = new Map<string, ProspectRow[]>();
+	const addresses = new Set<string>();
 	for (const p of prospects) {
 		const email = p.contactEmail!.toLowerCase();
-		byEmail.set(email, [...(byEmail.get(email) ?? []), p]);
+		const key = mailboxKey(email);
+		byMailbox.set(key, [...(byMailbox.get(key) ?? []), p]);
+		addresses.add(email).add(key);
 	}
-	const threads = await db
+	const touches = await db
 		.selectDistinct({
 			prospectId: tables.growthTouch.prospectId,
 			mailbox: tables.growthTouch.mailbox,
 			threadId: tables.growthTouch.threadId,
+			kind: tables.growthTouch.kind,
+			contactEmail: tables.growthTouch.contactEmail,
 		})
 		.from(tables.growthTouch)
 		.where(
@@ -172,6 +179,36 @@ export async function syncGrowthReplies(
 				isNotNull(tables.growthTouch.threadId),
 			),
 		);
+	const threads = new Map<
+		string,
+		{
+			prospectId: string;
+			mailbox: string;
+			threadId: string;
+			replacedContact: boolean;
+		}
+	>();
+	for (const t of touches) {
+		if (!t.mailbox || !t.threadId) {
+			continue;
+		}
+		const mailbox = t.mailbox.toLowerCase();
+		const id = `${t.prospectId}:${mailbox}:${t.threadId}`;
+		// A send to an address the prospect no longer has. Touches from before
+		// the address was kept, and replies (kept under whoever wrote), say
+		// nothing about that.
+		const replaced =
+			t.kind === "sent" &&
+			!!t.contactEmail &&
+			mailboxKey(t.contactEmail) !==
+				mailboxKey(byId.get(t.prospectId)!.contactEmail!);
+		threads.set(id, {
+			prospectId: t.prospectId,
+			mailbox,
+			threadId: t.threadId,
+			replacedContact: replaced || (threads.get(id)?.replacedContact ?? false),
+		});
+	}
 	const mailboxes = new Set(
 		integrations.map((row) => row.accountEmail.toLowerCase()),
 	);
@@ -207,26 +244,42 @@ export async function syncGrowthReplies(
 	const errors: ReplySyncResult["errors"] = [];
 	for (const row of integrations) {
 		try {
-			for (const batch of chunks([...byEmail.keys()], ADDRESSES_PER_SEARCH)) {
+			for (const batch of chunks([...addresses], ADDRESSES_PER_SEARCH)) {
 				const since = Math.min(
 					...batch.flatMap((email) =>
-						byEmail.get(email)!.map((p) => p.lastContactedAt!.getTime()),
+						byMailbox
+							.get(mailboxKey(email))!
+							.map((p) => p.lastContactedAt!.getTime()),
 					),
 				);
 				const q = `{${batch.map((email) => `from:${email}`).join(" ")}} after:${Math.floor(since / 1000)} -in:spam -in:trash`;
-				for (const message of await searchGmailMessages(row, q)) {
-					for (const prospect of byEmail.get(message.from?.email ?? "") ?? []) {
+				const found = await searchGmailMessages(row, q);
+				for (const message of found.messages) {
+					for (const prospect of byMailbox.get(
+						mailboxKey(message.from?.email ?? ""),
+					) ?? []) {
 						consider(prospect, message, row.accountEmail, "address");
 					}
 				}
+				if (!found.complete) {
+					errors.push({
+						mailbox: row.accountEmail,
+						message: `Too much mail from ${batch.length} contacts to read it all; older replies may be missing.`,
+					});
+				}
 			}
 			const own = row.accountEmail.toLowerCase();
-			for (const t of threads) {
-				if (t.mailbox?.toLowerCase() !== own || !t.threadId) {
+			for (const t of threads.values()) {
+				if (t.mailbox !== own) {
 					continue;
 				}
 				for (const message of await getGmailThreadHeaders(row, t.threadId)) {
-					if (message.from && !isOwnAddress(message.from.email, mailboxes)) {
+					if (
+						message.from &&
+						!isOwnAddress(message.from.email, mailboxes) &&
+						// The old contact's address failed, not the current one.
+						!(message.bounce && t.replacedContact)
+					) {
 						consider(
 							byId.get(t.prospectId)!,
 							message,
