@@ -1223,7 +1223,12 @@ describe("speech", () => {
 				);
 			try {
 				const input = "Hello from DeepInfra";
-				const res = await deepInfraSpeechRequest({ model, input, speed: 2 });
+				const res = await deepInfraSpeechRequest({
+					model,
+					input,
+					speed: 2,
+					voice: voice.toLowerCase(),
+				});
 
 				expect(res.status).toBe(200);
 				expect(res.headers.get("Content-Type")).toBe("audio/mpeg");
@@ -1290,6 +1295,33 @@ describe("speech", () => {
 				const [log] = await waitForLogs(1);
 				expect(log.hasError).toBe(false);
 				expect(Number(log.inputCost)).toBeCloseTo(9 * 1e-6, 12);
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
+
+	test.each([
+		{ detail: "Voice ID 'x' not found", message: "Voice ID 'x' not found" },
+		{
+			detail: [{ msg: "String should have at most 5000 characters" }],
+			message: "String should have at most 5000 characters",
+		},
+	])(
+		"/v1/audio/speech surfaces DeepInfra's error detail: $message",
+		async ({ detail, message }) => {
+			await seedKeys(
+				"real-token-speech-deepinfra",
+				"token-id-speech-deepinfra",
+				"deepinfra",
+			);
+			const spy = mockJsonSpeech({ detail }, 422);
+			try {
+				const res = await deepInfraSpeechRequest({
+					model: "chatterbox-multilingual",
+				});
+
+				expect((await res.json()).error.message).toBe(message);
 			} finally {
 				spy.mockRestore();
 			}

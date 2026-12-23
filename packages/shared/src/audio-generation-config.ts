@@ -191,6 +191,17 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 			supportsInstructions: false,
 		};
 	}
+	if (lower.includes("chatterbox")) {
+		return {
+			voices: ["default"],
+			defaultVoice: "default",
+			availableFormats: ["mp3", "wav", "opus", "flac"],
+			defaultFormat: "mp3",
+			supportsSpeed: false,
+			availableSpeeds: [],
+			supportsInstructions: false,
+		};
+	}
 	if (lower.includes("eleven")) {
 		return {
 			voices: ELEVENLABS_VOICES,

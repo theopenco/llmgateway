@@ -310,6 +310,14 @@ function extractUpstreamErrorMessage(value: unknown, fallback: string): string {
 		if (typeof topLevelMessage === "string" && topLevelMessage) {
 			return topLevelMessage;
 		}
+		// DeepInfra: a string, or a list of validation errors.
+		const { detail } = value as { detail?: unknown };
+		const detailMessage = Array.isArray(detail)
+			? (detail[0] as { msg?: unknown } | undefined)?.msg
+			: detail;
+		if (typeof detailMessage === "string" && detailMessage) {
+			return detailMessage;
+		}
 	}
 	return fallback;
 }
@@ -854,10 +862,16 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		isElevenLabs &&
 		request.voice !== undefined &&
 		ELEVENLABS_VOICE_ID_PATTERN.test(request.voice);
+	// The same voice can be spelled differently per provider (`vivian` on
+	// Together, `Vivian` on DeepInfra): match any case, send the mapping's own.
+	const requestedVoice = request.voice?.toLowerCase();
+	const presetVoice = supportedVoices.find(
+		(name) => name.toLowerCase() === requestedVoice,
+	);
 	if (
 		request.voice !== undefined &&
 		supportedVoices.length > 0 &&
-		!supportedVoices.includes(request.voice) &&
+		presetVoice === undefined &&
 		!isRawElevenLabsVoiceId
 	) {
 		return c.json(
@@ -891,7 +905,10 @@ async function handleSpeech(c: Context<ServerTypes>): Promise<Response> {
 		);
 	}
 	const voice =
-		request.voice ?? supportedVoices[0] ?? (isOpenAI ? "alloy" : "Kore");
+		presetVoice ??
+		request.voice ??
+		supportedVoices[0] ??
+		(isOpenAI ? "alloy" : "Kore");
 
 	const requestStartedAt = Date.now();
 	const source = validateSource(
