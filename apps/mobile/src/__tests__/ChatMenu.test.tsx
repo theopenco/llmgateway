@@ -58,7 +58,7 @@ async function choose(action: string) {
 		.mockImplementation((_title, _message, buttons) =>
 			buttons?.at(-1)?.onPress?.(),
 		);
-	await render(
+	const view = await render(
 		<QueryClientProvider client={new QueryClient()}>
 			<Menu />
 		</QueryClientProvider>,
@@ -68,6 +68,7 @@ async function choose(action: string) {
 		screen.getByRole("button", { name: "Conversation options" }),
 	);
 	await user.press(screen.getByRole("menuitem", { name: action }));
+	return view;
 }
 beforeEach(() => jest.clearAllMocks());
 
@@ -114,4 +115,18 @@ test("another change made before archiving settles does not keep it open", async
 	await user.press(screen.getByRole("menuitem", { name: "Pin" }));
 	await act(async () => settle({}));
 	await waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1));
+});
+
+test("archiving leaves alone what the person has opened since", async () => {
+	let settle = (_value: unknown) => {};
+	mockChange.mockImplementationOnce(
+		() =>
+			new Promise((resolve) => {
+				settle = resolve;
+			}),
+	);
+	const view = await choose("Archive");
+	await view.unmount();
+	await act(async () => settle({}));
+	expect(onClosed).not.toHaveBeenCalled();
 });

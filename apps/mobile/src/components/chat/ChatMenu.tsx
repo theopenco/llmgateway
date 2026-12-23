@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Alert, View } from "react-native";
 
 import { refreshChatHistory } from "@/api/chat-history";
@@ -24,6 +25,19 @@ export function ChatMenu({
 }) {
 	const { id, update } = chat;
 	const details = chat.chat.data?.chat;
+	// The person may have gone on to another conversation by the time it is done.
+	const hereRef = useRef(true);
+	useEffect(() => {
+		hereRef.current = true;
+		return () => {
+			hereRef.current = false;
+		};
+	}, []);
+	const closed = () => {
+		if (hereRef.current) {
+			onClosed?.();
+		}
+	};
 	const failed = (done: string) =>
 		toast(
 			`This conversation could not be ${done}. Try again.`,
@@ -32,7 +46,7 @@ export function ChatMenu({
 		);
 	const remove = api.useMutation("delete", "/chats/{id}", {
 		onSuccess: async () => {
-			onClosed?.();
+			closed();
 			await refreshChatHistory();
 		},
 		onError: () => failed("deleted"),
@@ -54,7 +68,7 @@ export function ChatMenu({
 				params: { path: { id } },
 				body: { status: "archived" },
 			});
-			onClosed?.();
+			closed();
 		} catch {
 			failed("archived");
 		}

@@ -330,6 +330,7 @@ export function ProjectDetail({
 						title="Delete memory"
 						icon="trash"
 						destructive
+						disabled={saveMemory.isPending}
 						onPress={() => {
 							const memoryId = memory.id;
 							Alert.alert("Delete memory?", memory.content, [
