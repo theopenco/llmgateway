@@ -37,6 +37,7 @@ vi.mock(import("@/utils/discord.js"), async (importOriginal) => ({
 
 const userId = "erin";
 const address = "erin@example.com";
+const changedAddress = "erin.new@example.com";
 const orgId = "reset-org";
 const oldPassword = "old-test-password1A";
 const newPassword = "new-test-password1A";
@@ -58,13 +59,11 @@ async function post(
 }
 
 /** Asks for a reset and returns the token in the mail. */
-async function requestLink(): Promise<string> {
-	const response = await post("/auth/request-password-reset", {
-		email: address,
-	});
+async function requestLink(email = address): Promise<string> {
+	const response = await post("/auth/request-password-reset", { email });
 	expect(response.status).toBe(200);
 	const mail = vi.mocked(sendTransactionalEmail).mock.lastCall?.[0];
-	expect(mail?.to).toBe(address);
+	expect(mail?.to).toBe(email);
 	const token = mail?.text?.match(/\/reset-password\/([^?\s]+)/)?.[1];
 	expect(token).toBeTruthy();
 	return token!;
@@ -106,7 +105,7 @@ async function invite(status: "pending" | "accepted" = "pending") {
 	});
 }
 
-isolatePasswordResetQuota(address);
+isolatePasswordResetQuota(address, changedAddress);
 
 beforeEach(async () => {
 	adminCookie = await createTestUser();
@@ -192,17 +191,21 @@ describe("password reset confirms the address", () => {
 		const token = await requestLink();
 		await db
 			.update(tables.user)
-			.set({ email: "erin.new@example.com" })
+			.set({ email: changedAddress })
 			.where(eq(tables.user.id, userId));
 
 		expect((await reset(token)).status).toBe(200);
 		expect(await isConfirmed()).toBe(false);
 		expect(notifyUserSignup).not.toHaveBeenCalled();
+
+		expect((await reset(await requestLink(changedAddress))).status).toBe(200);
+		expect(await isConfirmed()).toBe(true);
 	});
 
 	test("a used or expired link confirms nothing", async () => {
 		const used = await requestLink();
 		expect((await reset(used)).status).toBe(200);
+		expect(await isConfirmed()).toBe(true);
 		await db
 			.update(tables.user)
 			.set({ emailVerified: false })
@@ -227,6 +230,9 @@ describe("password reset confirms the address", () => {
 		});
 		expect((await reset("not-mailed")).status).toBe(200);
 		expect(await isConfirmed()).toBe(false);
+
+		expect((await reset(await requestLink())).status).toBe(200);
+		expect(await isConfirmed()).toBe(true);
 	});
 
 	test("one link opened twice at once confirms once", async () => {
@@ -250,15 +256,18 @@ describe("password reset confirms the address", () => {
 
 	test("the password stays and the link still works when the address cannot be confirmed", async () => {
 		const token = await requestLink();
-		await db.execute(sql`create function refuse_confirmation() returns trigger
-			language plpgsql as $$ begin raise exception 'refused'; end $$`);
-		await db.execute(sql`create trigger refuse_confirmation
-			before update of email_verified on "user"
-			for each row execute function refuse_confirmation()`);
 		try {
+			await db.execute(sql`create or replace function refuse_confirmation()
+				returns trigger
+				language plpgsql as $$ begin raise exception 'refused'; end $$`);
+			await db.execute(sql`create trigger refuse_confirmation
+				before update of email_verified on "user"
+				for each row execute function refuse_confirmation()`);
 			expect((await reset(token)).status).toBe(500);
 		} finally {
-			await db.execute(sql`drop function refuse_confirmation cascade`);
+			await db.execute(
+				sql`drop function if exists refuse_confirmation cascade`,
+			);
 		}
 		expect(await isConfirmed()).toBe(false);
 		expect((await signIn(newPassword)).status).toBe(401);
@@ -281,6 +290,13 @@ describe("password reset confirms the address", () => {
 		expect(await isConfirmed()).toBe(false);
 		expect(await membership()).toBeUndefined();
 		expect((await signIn(newPassword)).status).toBe(403);
+
+		await db
+			.update(tables.user)
+			.set({ status: "active" })
+			.where(eq(tables.user.id, userId));
+		expect((await reset(await requestLink())).status).toBe(200);
+		expect(await isConfirmed()).toBe(true);
 	});
 
 	test("a removed member stays out", async () => {
