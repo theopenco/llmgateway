@@ -494,10 +494,8 @@ export function DecisionStudio({
 									reference={`decision:${selectedId ?? generation.id}`}
 									onHidden={() => {
 										const id = selectedId ?? generation.id ?? "";
-										const savedAs = savedAsRef.current.get(id);
-										if (savedAs) {
-											hideItem(`decision:${savedAs}`);
-										}
+										const savedAs = savedAsRef.current.get(id) ?? id;
+										hideItem(`decision:${savedAs}`);
 										generation.hide(id);
 										generation.hide(savedAs);
 										setSelectedId(undefined);

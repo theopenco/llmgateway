@@ -232,6 +232,7 @@ export function Skills({
 				visible={!!editing}
 				title={editing?.id ? "Edit skill" : "New skill"}
 				closeLabel="Cancel"
+				closeDisabled={create.isPending || update.isPending}
 				onClose={() => setEditing(undefined)}
 				actions={
 					!!editing?.written && (
