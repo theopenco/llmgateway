@@ -109,7 +109,7 @@ const ADMIN_ONLY_ROUTES: RegExp[] = [
 	/^\/content-filter\/flagged-payloads(\/.*)?$/,
 	/^\/content-filter\/child-safety-review(\/.*)?$/,
 	/^\/abuse-reports(\/.*)?$/,
-	/^\/organizations\/[^/]+\/notes$/,
+	/^\/organizations\/[^/]+\/(notes|unblock-preview)$/,
 	/^\/sign-in-flags(\/.*)?$/,
 	/^\/settings\/(blocked-address-flag|sign-in-records)$/,
 ];

@@ -3,6 +3,12 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	describeUnblock,
+	previewUnblock,
+	unblockOrganization,
+	updateOrganizationBlockReason,
+} from "@/lib/organization-blocks.js";
+import {
 	isBlockedAddressFlagEnabled,
 	setBlockedAddressFlagEnabled,
 	setSignInRecordsEnabled,
@@ -26,7 +32,10 @@ import {
 	signInRecordsEnabledSince,
 	tables,
 } from "@llmgateway/db";
-import { customerBlockReason } from "@llmgateway/shared/account-block";
+import {
+	ACCOUNT_BLOCK_REASONS,
+	customerBlockReason,
+} from "@llmgateway/shared/account-block";
 
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
@@ -251,6 +260,170 @@ adminOrgBlocks.openapi(addNote, async (c) => {
 		authorUserId: actor(c).id,
 	});
 	return c.json({ id }, 200);
+});
+
+const previewMemberSchema = z.object({
+	id: z.string(),
+	name: z.string().nullable(),
+	email: z.string(),
+	blockReason: z.string().nullable(),
+	// Blocked organizations that keep the member deactivated.
+	heldBy: z.array(z.object({ id: z.string(), name: z.string() })),
+});
+
+const getUnblockPreview = createRoute({
+	method: "get",
+	path: "/organizations/{orgId}/unblock-preview",
+	request: { params: z.object({ orgId: z.string() }) },
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						active: z.boolean(),
+						// Lifted only through the child-safety review queue.
+						heldByChildSafetyReview: z.boolean(),
+						// Blocked with it, and what an unblock leaves them as.
+						organizations: z.array(
+							z.object({
+								id: z.string(),
+								name: z.string(),
+								outcome: z.enum(["active", "suspended", "blocked"]),
+							}),
+						),
+						// Deactivated by its blocks: restored by an unblock.
+						recordedMembers: z.array(previewMemberSchema),
+						// Deactivated, but no open record says why: restored when picked.
+						unaccountedMembers: z.array(previewMemberSchema),
+					}),
+				},
+			},
+			description: "What unblocking the organization would do now.",
+		},
+		404: {
+			content: { "application/json": { schema: messageSchema } },
+			description: "Organization not found.",
+		},
+	},
+});
+
+adminOrgBlocks.openapi(getUnblockPreview, async (c) => {
+	return c.json(await previewUnblock(c.req.valid("param").orgId), 200);
+});
+
+const unblock = createRoute({
+	method: "post",
+	path: "/organizations/{orgId}/unblock",
+	request: {
+		params: z.object({ orgId: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						internalComment: z
+							.string()
+							.trim()
+							.min(1)
+							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
+						// Members to restore although no open record accounts for them
+						// (`unaccountedMembers` of the preview).
+						restoreUserIds: z.array(z.string()).max(1000).optional(),
+						// Leave members another blocked organization holds deactivated
+						// instead of refusing.
+						keepHeldMembers: z.boolean().optional(),
+					}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						message: z.string(),
+						restoredOrganizationIds: z.array(z.string()),
+						stillSuspendedOrganizationIds: z.array(z.string()),
+						restoredUserIds: z.array(z.string()),
+						heldUserIds: z.array(z.string()),
+						stillDeactivatedUserIds: z.array(z.string()),
+					}),
+				},
+			},
+			description:
+				"Organization, those blocked with it and the members its blocks deactivated are active again. On an active organization, restores the picked members.",
+		},
+		400: {
+			content: { "application/json": { schema: messageSchema } },
+			description: "No comment, or a picked user is not a deactivated member.",
+		},
+		404: {
+			content: { "application/json": { schema: messageSchema } },
+			description: "Organization not found.",
+		},
+		409: {
+			content: { "application/json": { schema: messageSchema } },
+			description:
+				"Not blocked, held by a child-safety review case, or another blocked organization holds members and keepHeldMembers is not set.",
+		},
+	},
+});
+
+adminOrgBlocks.openapi(unblock, async (c) => {
+	const { orgId } = c.req.valid("param");
+	const outcome = await unblockOrganization(
+		orgId,
+		actor(c),
+		c.req.valid("json"),
+	);
+	return c.json({ message: describeUnblock(orgId, outcome), ...outcome }, 200);
+});
+
+const updateBlockReason = createRoute({
+	method: "patch",
+	path: "/organizations/{orgId}/block-reason",
+	request: {
+		params: z.object({ orgId: z.string() }),
+		body: {
+			content: {
+				"application/json": {
+					schema: z.object({ reason: z.enum(ACCOUNT_BLOCK_REASONS) }),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": {
+					schema: z.object({
+						organizationIds: z.array(z.string()),
+						userIds: z.array(z.string()),
+					}),
+				},
+			},
+			description: "Customer-visible reason changed; the block stays.",
+		},
+		404: {
+			content: { "application/json": { schema: messageSchema } },
+			description: "Organization not found.",
+		},
+		409: {
+			content: { "application/json": { schema: messageSchema } },
+			description: "Not blocked, or held by a child-safety review case.",
+		},
+	},
+});
+
+adminOrgBlocks.openapi(updateBlockReason, async (c) => {
+	return c.json(
+		await updateOrganizationBlockReason(
+			c.req.valid("param").orgId,
+			actor(c),
+			c.req.valid("json").reason,
+		),
+		200,
+	);
 });
 
 const blockedAddressFlagSchema = z.object({ enabled: z.boolean() });

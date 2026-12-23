@@ -8,6 +8,7 @@ import {
 	type AuditLogResourceType,
 	type FlaggedPayloadAuditMetadata,
 	type LegalHoldAuditMetadata,
+	type OrganizationBlockAuditMetadata,
 	type PlatformAuditLogAction,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
@@ -52,6 +53,7 @@ export interface LogPlatformAuditEventParams {
 	metadata:
 		| FlaggedPayloadAuditMetadata
 		| LegalHoldAuditMetadata
+		| OrganizationBlockAuditMetadata
 		| AbuseReportAuditMetadata;
 }
 

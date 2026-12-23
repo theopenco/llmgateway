@@ -207,13 +207,15 @@ describe("organization block notes", () => {
 				deactivatedUserIds: [],
 			}),
 		]);
-		// The effect on members is as before: every one carries the new reason.
-		for (const id of ["note-member", "note-before"]) {
-			expect(await user(id)).toMatchObject({
-				status: "deactivated",
-				blockReason: "Activity that violates our Terms of Use",
-			});
-		}
+		expect(await user("note-member")).toMatchObject({
+			status: "deactivated",
+			blockReason: "Activity that violates our Terms of Use",
+		});
+		// Deactivated before, for another reason: the block leaves that alone.
+		expect(await user("note-before")).toMatchObject({
+			status: "deactivated",
+			blockReason: "A payment dispute on this account",
+		});
 
 		const notes = await adminRequest("/organizations/note-org/notes", "GET");
 		expect(notes.status).toBe(200);
@@ -233,7 +235,7 @@ describe("organization block notes", () => {
 		});
 	});
 
-	it("re-enabling only stamps the record: members and the cascade stay blocked", async () => {
+	it("re-enabling is an unblock: members and the cascade come back", async () => {
 		await insertOrg("lift-org");
 		await insertOrg("lift-solo-org");
 		await insertMember("lift-member", "lift-org");
@@ -244,22 +246,22 @@ describe("organization block notes", () => {
 
 		expect((await reenable("lift-org", LIFT_MARKER)).status).toBe(200);
 
-		expect(await org("lift-org")).toMatchObject({
+		expect(await user("lift-member")).toMatchObject({
 			status: "active",
 			blockReason: null,
 		});
-		expect(await user("lift-member")).toMatchObject({
-			status: "deactivated",
-			blockReason: "Content that violates our Terms of Use",
-		});
-		expect((await org("lift-solo-org"))?.status).toBe("deleted");
-		const [row] = await blocksOf("lift-org");
-		expect(row).toMatchObject({
-			unblockedByUserId: "test-user-id",
-			unblockComment: LIFT_MARKER,
-		});
-		expect(row!.unblockedAt).not.toBeNull();
-		expect((await blocksOf("lift-solo-org"))[0]!.unblockedAt).toBeNull();
+		for (const id of ["lift-org", "lift-solo-org"]) {
+			expect(await org(id)).toMatchObject({
+				status: "active",
+				blockReason: null,
+			});
+			const [row] = await blocksOf(id);
+			expect(row).toMatchObject({
+				unblockedByUserId: "test-user-id",
+				unblockComment: LIFT_MARKER,
+			});
+			expect(row!.unblockedAt).not.toBeNull();
+		}
 	});
 
 	it("a re-enable refused by a review case does not record the block as lifted", async () => {
@@ -382,11 +384,7 @@ describe("organization block notes", () => {
 			).status,
 		).toBe(200);
 		expect((await reenable("private-org", LIFT_MARKER)).status).toBe(200);
-		// Staff restore a member by hand; the owner then reads every surface.
-		await db
-			.update(tables.user)
-			.set({ status: "active", blockReason: null })
-			.where(eq(tables.user.id, "private-owner"));
+		// The restored owner then reads every surface.
 		// A block from before the fixed reasons, with free text.
 		await db.insert(tables.auditLog).values({
 			organizationId: "private-org",
@@ -417,6 +415,7 @@ describe("organization block notes", () => {
 				expectNoInternalText(text);
 				if (path.startsWith("/audit-logs")) {
 					expect(text).toContain("organization.block");
+					expect(text).toContain("organization.unblock");
 				}
 			}
 		} finally {
