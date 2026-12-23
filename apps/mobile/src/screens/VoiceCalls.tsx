@@ -21,6 +21,7 @@ import {
 import { MicrophoneNotice } from "@/components/MicrophoneSettings";
 import { ModelPicker } from "@/components/ModelPicker";
 import { CallTranscript } from "@/components/studio/CallTranscript";
+import { RunsIn } from "@/components/studio/RunsIn";
 import { HistorySheet, RecentHistory } from "@/components/studio/StudioHistory";
 import { VoiceSample } from "@/components/studio/VoiceSample";
 import { toast } from "@/components/Toast";
@@ -163,7 +164,14 @@ function TranscriptionChip({
 	);
 }
 
-export function VoiceCalls({ organizationId }: { organizationId: string }) {
+export function VoiceCalls({
+	organizationId,
+	workspace,
+}: {
+	organizationId: string;
+	/** Named when calls run outside the open workspace. */
+	workspace?: string;
+}) {
 	const calls = useVoiceCalls();
 	const { session, state } = calls;
 	const queries = useQueryClient();
@@ -630,6 +638,7 @@ export function VoiceCalls({ organizationId }: { organizationId: string }) {
 								unavailable. Choose another one.
 							</Text>
 						)}
+						<RunsIn workspace={workspace} />
 						<Button
 							title="Start call"
 							accessibilityLabel="Start voice call"

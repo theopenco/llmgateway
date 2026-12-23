@@ -13,6 +13,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { mintTranscriptionSession } from "@/api/realtime";
 import { MicrophoneNotice } from "@/components/MicrophoneSettings";
 import { ModelPicker } from "@/components/ModelPicker";
+import { RunsIn } from "@/components/studio/RunsIn";
 import { toast } from "@/components/Toast";
 import {
 	Button,
@@ -53,7 +54,14 @@ const statusLabels: Record<TranscriptionStatus, string> = {
 	ending: "Finishing transcript…",
 };
 
-export function Transcription({ projectId }: { projectId: string }) {
+export function Transcription({
+	projectId,
+	workspace,
+}: {
+	projectId: string;
+	/** Named when this runs outside the open workspace. */
+	workspace?: string;
+}) {
 	const insets = useSafeAreaInsets();
 	const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 	const [chosen, setChosen] = useState("");
@@ -281,17 +289,20 @@ export function Transcription({ projectId }: { projectId: string }) {
 				}}
 			>
 				{!busy ? (
-					<Button
-						title={empty ? "Start transcription" : "Keep transcribing"}
-						icon="mic"
-						gold
-						disabled={!model || !focused}
-						onPress={() => {
-							haptic("medium");
-							setEarlier(segments.filter((segment) => segment.text));
-							void session.start(model, manual);
-						}}
-					/>
+					<View style={{ gap: 10 }}>
+						<RunsIn workspace={workspace} />
+						<Button
+							title={empty ? "Start transcription" : "Keep transcribing"}
+							icon="mic"
+							gold
+							disabled={!model || !focused}
+							onPress={() => {
+								haptic("medium");
+								setEarlier(segments.filter((segment) => segment.text));
+								void session.start(model, manual);
+							}}
+						/>
+					</View>
 				) : (
 					<Glass
 						radius={32}

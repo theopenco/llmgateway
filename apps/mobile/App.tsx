@@ -120,7 +120,9 @@ function Lounge({
 			border: colors.subtle,
 		},
 	};
-	const { organizationId, projectId } = workspace;
+	const { organizationId, projectId, voice } = workspace;
+	const voiceName =
+		voice.organizationId === organizationId ? undefined : voice.name;
 	const newChat = () => {
 		setMenuOpen(false);
 		setHomeKey((value) => value + 1);
@@ -145,8 +147,8 @@ function Lounge({
 	return (
 		<VoiceCallsProvider
 			key={organizationId}
-			organizationId={organizationId}
-			projectId={projectId}
+			organizationId={voice.organizationId}
+			projectId={voice.projectId}
 		>
 			<Drawer
 				open={menuOpen}
@@ -363,10 +365,20 @@ function Lounge({
 							name="Transcription"
 							options={{ title: "Live transcription" }}
 						>
-							{() => <Transcription projectId={projectId} />}
+							{() => (
+								<Transcription
+									projectId={voice.projectId}
+									workspace={voiceName}
+								/>
+							)}
 						</Stack.Screen>
 						<Stack.Screen name="VoiceCalls" options={{ title: "Voice calls" }}>
-							{() => <VoiceCalls organizationId={organizationId} />}
+							{() => (
+								<VoiceCalls
+									organizationId={voice.organizationId}
+									workspace={voiceName}
+								/>
+							)}
 						</Stack.Screen>
 						<Stack.Screen name="Skills">
 							{({ navigation }) => (

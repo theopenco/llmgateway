@@ -109,11 +109,21 @@ test("a late restoration cannot replace a newly selected workspace", async () =>
 	});
 });
 
-test("new installations resolve the personal workspace and its active project", async () => {
+const testOrganization = {
+	organizationId: "organization",
+	projectId: "project",
+	name: "Test Organization",
+};
+const personalLounge = {
+	organizationId: "personal",
+	projectId: "project",
+	name: "Personal Lounge",
+};
+
+test("new installations resolve the personal workspace, and run calls in a regular one", async () => {
 	expect(await restoreWorkspace()).toEqual({
-		organizationId: "personal",
-		projectId: "project",
-		name: "Personal Lounge",
+		...personalLounge,
+		voice: testOrganization,
 	});
 	expect(get).toHaveBeenCalledWith("/playground/chat-org", {
 		signal: undefined,
@@ -129,9 +139,8 @@ test.each([
 		plan = { chatPlan: "none", regularCredits: "0" };
 		team = membership;
 		expect(await restoreWorkspace()).toEqual({
-			organizationId: "organization",
-			projectId: "project",
-			name: "Test Organization",
+			...testOrganization,
+			voice: testOrganization,
 		});
 		expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
 	},
@@ -156,6 +165,20 @@ test.each([
 	},
 );
 
+test("the personal workspace opens even when the one for calls does not", async () => {
+	const answer = get.getMockImplementation();
+	get.mockImplementation(async (path, options) => {
+		if (options?.params?.path?.id === "organization") {
+			throw new ApiError("Service unavailable", 503);
+		}
+		return await answer?.(path, options);
+	});
+	expect(await restoreWorkspace()).toEqual({
+		...personalLounge,
+		voice: personalLounge,
+	});
+});
+
 test("selection survives a fresh restore without consulting the personal default", async () => {
 	await selectWorkspace("organization");
 	expect(Keychain.setGenericPassword).toHaveBeenCalledWith(
@@ -165,9 +188,8 @@ test("selection survives a fresh restore without consulting the personal default
 	);
 	get.mockClear();
 	expect(await restoreWorkspace()).toEqual({
-		organizationId: "organization",
-		projectId: "project",
-		name: "Test Organization",
+		...testOrganization,
+		voice: testOrganization,
 	});
 	expect(get).not.toHaveBeenCalledWith(
 		"/playground/chat-org",
