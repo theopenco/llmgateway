@@ -5577,6 +5577,49 @@ describe("videos", () => {
 			},
 		);
 
+		test("logs a request once when its keys fail in different ways", async () => {
+			await seedPlatformKeys(alibaba.provider);
+			let calls = 0;
+			const original = globalThis.fetch;
+			vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (!url.startsWith(mockServerUrl)) {
+					return await original(input, init);
+				}
+				return ++calls === 1
+					? Response.json({ code: "Arrearage" }, { status: 400 })
+					: Response.json(
+							{
+								code: "Throttling",
+								message: "Too many calls, not a content_policy_violation",
+							},
+							{ status: 429 },
+						);
+			});
+
+			await expectNeutral(await submit(alibaba.body));
+
+			expect(calls).toBe(2);
+			const log = await expectOnlyLog(429, "Too many calls");
+			expect(
+				log.routingMetadata?.routing?.map((attempt) => attempt.status_code),
+			).toEqual([400, 429]);
+		});
+
+		test.each([404, 503])(
+			"keeps and logs an upstream %s on the customer's own key",
+			async (status) => {
+				await seedOwnKey(alibaba.provider);
+				const text = "Model not deployed on this account";
+				mockUpstream(status, { code: "Refused", message: text });
+
+				const response = await submit(alibaba.body);
+
+				expect(response.status).toBe(status);
+				await expectOnlyLog(status, text);
+			},
+		);
+
 		// Every provider's submission goes through the same terminal handling.
 		test.each([
 			alibaba,

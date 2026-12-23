@@ -6449,8 +6449,8 @@ async function insertVideoClientErrorLog(options: {
 	// The provider's own moderation rejected the submission: a content filter
 	// on a failed attempt, not a client error.
 	providerContentFilter?: boolean;
-	// The customer gets a neutral or rewritten answer: the row keeps what the
-	// upstream sent.
+	// Not about the request, or answered with rewritten text: the row keeps
+	// what the upstream sent.
 	upstreamFailure?: {
 		finishReason: string;
 		statusText: string;
@@ -6541,7 +6541,9 @@ async function insertVideoClientErrorLog(options: {
 						},
 					]
 				: null,
-		hasError: options.outcome?.hasError ?? !options.providerContentFilter,
+		hasError:
+			options.outcome?.hasError ??
+			(!!upstreamFailure || !options.providerContentFilter),
 		errorDetails: redactDetails
 			? redactErrorDetails(errorDetails)
 			: errorDetails,
@@ -7573,6 +7575,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 								),
 							})
 						: null;
+				const isUpstreamFailure =
+					error instanceof UpstreamVideoError &&
+					(accountError !== null || isRetryableErrorType(finishReason));
 				const logFailedSubmission = async (failure: HTTPException) =>
 					await insertVideoClientErrorLog({
 						request,
@@ -7590,7 +7595,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						startedAt,
 						providerContentFilter:
 							failure.cause === PROVIDER_CONTENT_FILTER_CAUSE,
-						...(accountError &&
+						...(isUpstreamFailure &&
 							failure instanceof UpstreamVideoError && {
 								upstreamFailure: {
 									finishReason,
@@ -7600,17 +7605,17 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 								},
 							}),
 					});
-				if (statusCode === 400 && error instanceof HTTPException) {
+				if (
+					statusCode === 400 &&
+					error instanceof HTTPException &&
+					!isUpstreamFailure
+				) {
 					await logFailedSubmission(error);
 				}
 				// Nothing is left to try: answer the customer.
 				const failSubmission = async (): Promise<Response> => {
-					if (!accountError || !(error instanceof HTTPException)) {
-						throw error;
-					}
-					// A 400 was logged above. The other statuses would lose the
-					// upstream answer: the rejection log only sees the response.
-					if (statusCode !== 400) {
+					// The rejection log skips 5xx answers and only sees the response.
+					if (isUpstreamFailure) {
 						await logFailedSubmission(error).catch((logError: unknown) => {
 							logger.error(
 								"Failed to log a failed video submission",
@@ -7618,6 +7623,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 								{ requestId },
 							);
 						});
+					}
+					if (!accountError) {
+						throw error;
 					}
 					return c.json(
 						accountError.body,
