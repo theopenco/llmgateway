@@ -12,7 +12,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/lib/components/select";
-import { formatUsd, workloadCost } from "@/lib/model-comparisons";
+import { formatUsd, workloadCost } from "@/lib/model-cost";
 
 export interface CostCalculatorProvider {
 	key: string;

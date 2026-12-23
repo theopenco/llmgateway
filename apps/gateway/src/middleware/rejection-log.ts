@@ -7,11 +7,11 @@ import { requestLogContext } from "@/lib/request-log-context.js";
 import { formSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 
 import { logger, toError } from "@llmgateway/logger";
-import { resolvePathRateLimit } from "@llmgateway/shared";
+import { jsonExceedsDepth, resolvePathRateLimit } from "@llmgateway/shared";
 
 import type { ServerTypes } from "@/vars.js";
 import type { ApiOrigin } from "@llmgateway/db";
-import type { MiddlewareHandler } from "hono";
+import type { HonoRequest, MiddlewareHandler } from "hono";
 
 const origins: Record<string, ApiOrigin> = {
 	chat_completions: "chat-completions",
@@ -32,16 +32,38 @@ const origins: Record<string, ApiOrigin> = {
 	realtime: "realtime",
 };
 
+/** The log origin of an inference request, whose outcome writes a log row. */
+export function getInferenceApiOrigin(
+	path: string,
+	method: string,
+): ApiOrigin | undefined {
+	const config = resolvePathRateLimit(path, method);
+	return method === "POST" && config ? origins[config.key] : undefined;
+}
+
+/** The JSON body, without its objects and arrays when it nests too deeply. */
+async function readJsonBody(request: HonoRequest): Promise<unknown> {
+	const body: unknown = await request.json();
+	if (
+		typeof body !== "object" ||
+		body === null ||
+		!jsonExceedsDepth(await request.text())
+	) {
+		return body;
+	}
+	return Object.fromEntries(
+		Object.entries(body).filter(([, value]) => typeof value !== "object"),
+	);
+}
+
 export const rejectionLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
 	next,
 ) => {
-	const config = resolvePathRateLimit(c.req.path, c.req.method);
-	const apiOrigin = config && origins[config.key];
+	const apiOrigin = getInferenceApiOrigin(c.req.path, c.req.method);
 	// A detached hop (a background response) outlives the request that started
 	// it, so it is logged as a request of its own.
 	if (
-		c.req.method !== "POST" ||
 		!apiOrigin ||
 		(isInternalApiOrigin(c) &&
 			!isDetachedInternalRequest(c) &&
@@ -84,7 +106,7 @@ export const rejectionLogMiddleware: MiddlewareHandler<ServerTypes> = async (
 						? undefined
 						: c.req.header("content-type")?.includes("multipart/form-data")
 							? formSafetyIdentifierFields(await c.req.parseBody({ all: true }))
-							: await c.req.json();
+							: await readJsonBody(c.req);
 			} catch {
 				logger.debug("Rejected request body could not be parsed");
 				rawBody = undefined;

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, inArray, tables } from "@llmgateway/db";
 
 let token: string;
 const headers = () => ({ Cookie: token, "Content-Type": "application/json" });
@@ -26,6 +26,31 @@ beforeEach(async () => {
 	});
 });
 afterEach(deleteAll);
+
+async function insertRetiringMappings(): Promise<string[]> {
+	await db
+		.insert(tables.model)
+		.values({ id: "retiring-model", family: "test" });
+	const mappings = [
+		{ id: "retiring-1", providerId: "retiring-a", region: null },
+		{ id: "retiring-2", providerId: "retiring-b", region: "eu" },
+	];
+	await db.insert(tables.provider).values(
+		mappings.map(({ providerId }) => ({
+			id: providerId,
+			name: providerId,
+			description: providerId,
+		})),
+	);
+	await db.insert(tables.modelProviderMapping).values(
+		mappings.map((mapping) => ({
+			...mapping,
+			modelId: "retiring-model",
+			externalId: "retiring-model",
+		})),
+	);
+	return mappings.map((mapping) => mapping.id);
+}
 
 describe("notifications API", () => {
 	it("requires authentication", async () => {
@@ -306,6 +331,52 @@ describe("notifications API", () => {
 		await db.delete(tables.userOrganization);
 		const removed = await app.request("/notifications", { headers: headers() });
 		expect((await removed.json()).notifications).toHaveLength(0);
+	});
+	it("merges one model's retirement into a single alert", async () => {
+		const mapping = await insertRetiringMappings();
+		await db.insert(tables.project).values({
+			id: "notification-project-2",
+			name: "Another Project",
+			organizationId: "notification-org",
+		});
+		await db.insert(tables.notification).values(
+			["notification-project", "notification-project-2"].flatMap((projectId) =>
+				mapping.map((id) => ({
+					userId: "test-user-id",
+					projectId,
+					eventKey: `retirement:${projectId}:${id}:deactivated:2027-01-21T00:00:00.000Z`,
+					type: "model_retirement" as const,
+					title: "Model deactivation approaching",
+					message: "Stored per project",
+					href: "/models",
+					inApp: true,
+					email: false,
+				})),
+			),
+		);
+		const inbox = async () =>
+			await (
+				await app.request("/notifications", { headers: headers() })
+			).json();
+		const { notifications, unreadCount } = await inbox();
+		expect(unreadCount).toBe(1);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0].ids).toHaveLength(4);
+		expect(notifications[0].message).toBe(
+			"retiring-model is scheduled to be deactivated on 2027-01-21 on retiring-a and retiring-b (eu).\nUsed in the last 30 days by: Another Project, Test Project",
+		);
+		await app.request("/notifications/read", {
+			method: "POST",
+			headers: headers(),
+			body: JSON.stringify({ ids: notifications[0].ids }),
+		});
+		const read = await inbox();
+		expect(read.unreadCount).toBe(0);
+		expect(read.notifications[0].readAt).not.toBeNull();
+		await db.delete(tables.model).where(eq(tables.model.id, "retiring-model"));
+		await db
+			.delete(tables.provider)
+			.where(inArray(tables.provider.id, ["retiring-a", "retiring-b"]));
 	});
 	it("shows organization limit alerts to admins without compliance settings", async () => {
 		await db.insert(tables.notification).values({

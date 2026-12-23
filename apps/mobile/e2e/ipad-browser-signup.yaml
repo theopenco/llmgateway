@@ -1,22 +1,22 @@
 appId: io.llmgateway.lounge
 env:
-  API_URL: http://localhost:4902
-  FIXTURE_URL: http://localhost:4909
+  API_URL: ${API_URL || "http://localhost:4902"}
+  FIXTURE_URL: ${FIXTURE_URL || "http://localhost:4909"}
 ---
+# Needs the main website, the account API fixture and a fresh iPad simulator.
 - evalScript: ${output.email = "native-account-" + Date.now() + "@example.test"}
 - launchApp:
     clearState: true
     clearKeychain: true
 - runFlow: helpers/browser-sign-in.yaml
-- tapOn: "Sign in"
-- extendedWaitUntil:
-    visible: "Email"
-    timeout: 30000
+# The browser's toolbar covers the link, which ends this line.
 - swipe:
-    start: "50%, 68%"
-    end: "50%, 35%"
+    start: "50%, 60%"
+    end: "50%, 45%"
     duration: 500
-- tapOn: "Don't have an account.*Sign up"
+- tapOn:
+    text: "Don't have an account.*Sign up"
+    point: "90%, 50%"
 - extendedWaitUntil:
     visible: "Create your free account"
     timeout: 30000
@@ -56,6 +56,7 @@ env:
 - assertTrue: ${!!output.verification}
 - assertTrue: ${output.verification.includes(encodeURIComponent(output.userCode))}
 - openLink: ${output.verification}
+- runFlow: helpers/wait-unseen.yaml
 - extendedWaitUntil:
     visible: "The code above matches the code on my device."
     timeout: 30000
@@ -65,24 +66,21 @@ env:
 # Resume after Safari without discarding the pending sign-in.
 - launchApp:
     stopApp: false
-- extendedWaitUntil:
-    visible: "New conversation"
-    timeout: 30000
+- runFlow: helpers/wait-unseen.yaml
+- runFlow: helpers/consent.yaml
 - stopApp
 - launchApp
-- assertVisible: "New conversation"
+- extendedWaitUntil:
+    visible: "New conversation"
+    timeout: 20000
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Your profile"
-- scrollUntilVisible:
-    element: "Delete account"
-    direction: DOWN
-- tapOn: "Delete account"
+      DESTINATION: "Delete account"
 - tapOn:
     id: "field-type-delete-to-confirm"
 - inputText: "DELETE"
-- tapOn: "Done typing"
+- pressKey: Enter
 - tapOn: "Permanently delete account"
 - tapOn:
     text: "Delete account"
@@ -90,4 +88,4 @@ env:
 - extendedWaitUntil:
     visible: "Enter the Lounge"
     timeout: 30000
-- takeScreenshot: ipad-browser-signup-complete
+- takeScreenshot: artifacts/ipad-browser-signup-complete

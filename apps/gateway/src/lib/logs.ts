@@ -2,7 +2,9 @@ import { Decimal } from "decimal.js";
 
 import { publishToQueue, LOG_QUEUE } from "@llmgateway/cache";
 import {
+	shortenRejectedLog,
 	stripRetentionSensitiveLogFields,
+	withoutLogPayload,
 	UnifiedFinishReason,
 	type LogInsertData,
 	type QueuedLogData,
@@ -98,6 +100,12 @@ export function getUnifiedFinishReason(
 	// surfaces across the direct API, Vertex, and Bedrock, so map it uniformly
 	// here as a length limit.
 	if (finishReason === "model_context_window_exceeded") {
+		return UnifiedFinishReason.LENGTH_LIMIT;
+	}
+	// Claude models after 5.5 end a billed 200 this way, possibly with no
+	// content, when structured output never matched its schema. Clients see
+	// "length", so classify it the same and don't retry it as an empty response.
+	if (finishReason === "schema_enforcement_failed") {
 		return UnifiedFinishReason.LENGTH_LIMIT;
 	}
 
@@ -544,6 +552,7 @@ export async function insertLog(
 		logData.hasError = true;
 	}
 	logData.errorCategory ??= getLogErrorCategory(logData);
+	logData = shortenRejectedLog(logData);
 
 	// Record Prometheus metrics for chat completion requests
 	const errorType = getErrorTypeFromUnifiedFinishReason(
@@ -610,7 +619,7 @@ export async function insertLog(
 		enqueuedAt: Date.now(),
 	};
 	try {
-		await publishToQueue(LOG_QUEUE, queued);
+		await publishToQueue(LOG_QUEUE, queued, () => withoutLogPayload(queued));
 	} catch (error) {
 		// The queue may have taken the row before the reply was lost, so a
 		// background response treats its hop's billed usage as unknown.

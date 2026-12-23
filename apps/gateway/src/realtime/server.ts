@@ -9,10 +9,12 @@ import {
 	reportTrackedKeySuccess,
 } from "@/lib/api-key-health.js";
 import { logRealtimeClientError } from "@/lib/client-error-log.js";
+import { parseApiTokenFromHeaders } from "@/lib/extract-api-token.js";
 import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 
 import { shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
+import { NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
 import { getClientIpFromNodeHeaders } from "@llmgateway/shared/client-ip";
 
 import {
@@ -146,18 +148,12 @@ function extractRequestId(req: IncomingMessage): string {
 }
 
 function extractToken(req: IncomingMessage): string | undefined {
-	const auth = req.headers.authorization;
-	if (auth) {
-		const split = auth.split("Bearer ");
-		if (split.length === 2 && split[1]) {
-			return split[1];
-		}
-	}
-	const xApiKey = req.headers["x-api-key"];
-	if (typeof xApiKey === "string" && xApiKey) {
-		return xApiKey;
-	}
-	return undefined;
+	return (
+		parseApiTokenFromHeaders((name) => {
+			const value = req.headers[name.toLowerCase()];
+			return typeof value === "string" ? value : undefined;
+		}) ?? undefined
+	);
 }
 
 /**
@@ -321,6 +317,11 @@ export function attachRealtimeServer(server: Server): RealtimeServer {
 					"realtime_disabled",
 					"Realtime sessions are temporarily unavailable.",
 				);
+				return;
+			}
+
+			if (url.href.includes("%00")) {
+				await reject(400, "invalid_request", NUL_CHARACTER_MESSAGE);
 				return;
 			}
 

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, tables, upsertSignInRecords } from "@llmgateway/db";
+import { db, tables } from "@llmgateway/db";
 
 const ORG_ID = "linked-org";
 
@@ -16,21 +16,19 @@ async function insertUser(id: string, email: string) {
 	});
 }
 
-// The view reads the retained sign-in records, as written at sign-in.
 async function insertSession(
 	userId: string,
 	ipAddress: string,
 	createdAt: Date,
 ) {
-	await upsertSignInRecords(db, [
-		{
-			userId,
-			ipAddress,
-			userAgent: "test-agent",
-			firstSeenAt: createdAt,
-			lastSeenAt: createdAt,
-		},
-	]);
+	await db.insert(tables.session).values({
+		token: `token-${userId}-${ipAddress}-${createdAt.getTime()}`,
+		userId,
+		ipAddress,
+		userAgent: "test-agent",
+		createdAt,
+		updatedAt: createdAt,
+	});
 }
 
 describe("GET /admin/organizations/{orgId}/linked-accounts", () => {
@@ -96,7 +94,7 @@ describe("GET /admin/organizations/{orgId}/linked-accounts", () => {
 		expect(member.email).toBe("member@example.com");
 		expect(
 			member.sessions.map((s: { ipAddress: string | null }) => s.ipAddress),
-		).toEqual(["198.51.100.2", "203.0.113.7"]);
+		).toEqual([null, "198.51.100.2", "203.0.113.7"]);
 		expect(member.otherOrganizations).toEqual([
 			expect.objectContaining({
 				id: "member-other-org",

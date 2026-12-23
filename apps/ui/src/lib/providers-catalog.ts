@@ -13,6 +13,7 @@ import {
 
 import type {
 	DeclaredCompliance,
+	MappingDataPolicy,
 	ProviderDataPolicy,
 } from "@llmgateway/models";
 import type { ApiProvider } from "@llmgateway/shared/components";
@@ -98,6 +99,7 @@ export interface DirectoryProvider {
 	headquarters: string | null;
 	website: string | null;
 	dataPolicy: ProviderDataPolicy | null;
+	ownKeyDataPolicy?: MappingDataPolicy;
 }
 
 function carrierProfile(
@@ -147,6 +149,7 @@ export function buildProviderDirectory(
 							definition.dataPolicy,
 							profile?.airsideProfile?.compliance,
 						) ?? null,
+					ownKeyDataPolicy: definition.ownKeyDataPolicy,
 				}
 			: profile
 				? carrierProfile(profile)

@@ -23,6 +23,16 @@ export async function getBlockedSignupCountries() {
 
 export type ForceThreeDSecureMode = "off" | "any" | "challenge";
 
+export async function getSignInProtection() {
+	const $api = await createServerApiClient();
+	const { data } = await $api.GET("/admin/settings/sign-in-protection");
+	return data ?? null;
+}
+
+export type SignInProtection = NonNullable<
+	Awaited<ReturnType<typeof getSignInProtection>>
+>;
+
 export async function getForceThreeDSecure() {
 	const $api = await createServerApiClient();
 	const { data } = await $api.GET("/admin/settings/force-3ds");
@@ -54,6 +64,8 @@ export interface ContentFilterSettingsInput {
 	enforceEnterprise: boolean;
 	classifier: "openai" | "jev" | "internal";
 	shadowClassifiers: ("openai" | "jev" | "internal")[];
+	decidingFailureFallback?: "off" | "monitor" | "enforce";
+	decidingFailureFallbackGroups?: ("csam" | "sexual" | "cyber")[];
 	internalScope: "full" | "latest_turn";
 	openaiScope: "full" | "latest_turn";
 	moderateImages: boolean;
@@ -69,6 +81,7 @@ export interface ContentFilterSettingsInput {
 	preserveImagesMinorsThreshold: number;
 	hashFlaggedPayloadImages: boolean;
 	storeImageHashes?: boolean;
+	storeVideoHashes?: boolean;
 	imageSafety: {
 		enabled: boolean;
 		enforce: boolean;
@@ -80,6 +93,7 @@ export interface ContentFilterSettingsInput {
 	videoSafety: {
 		enabled: boolean;
 		enforce: boolean;
+		sendVideos: boolean;
 		timeoutMs: number;
 		failMode: "open" | "closed_low_trust" | "closed";
 		allowInEu: boolean;

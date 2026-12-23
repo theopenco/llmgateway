@@ -1,13 +1,13 @@
 ---
 title: DevPass Usage API
-description: Read DevPass monthly, daily and weekly usage limits from an application using its gateway API key
+description: Read a key's usage limits and DevPass monthly, daily and weekly allowances from an application using its gateway API key
 icon: Gauge
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 
-Use `GET /v1/key` to show DevPass allowance meters in a coding tool or other
-trusted application. The endpoint uses the application's existing gateway API
+Use `GET /v1/key` to show a key's usage limits and DevPass allowance meters in a
+coding tool, backend service or other trusted application. The endpoint uses the application's existing gateway API
 key, so it does not require a dashboard session.
 
 <Callout type="warning">
@@ -35,6 +35,11 @@ organization-level plan state.
 		"label": "My coding tool",
 		"usage": "31.42",
 		"limit": null,
+		"periodLimit": "10",
+		"periodDurationValue": 1,
+		"periodDurationUnit": "day",
+		"periodUsage": "2.75",
+		"periodResetsAt": "2026-08-22T08:00:00.000Z",
 		"devPlan": "pro",
 		"devPlanCreditsUsed": "25",
 		"devPlanCreditsLimit": "158",
@@ -54,6 +59,11 @@ organization-level plan state.
 | `label`                      | Description of the key                                         |
 | `usage`                      | All-time usage attributed to the key, in USD                   |
 | `limit`                      | All-time key usage limit in USD, or `null`                     |
+| `periodLimit`                | Recurring key usage limit in USD, or `null`                    |
+| `periodDurationValue`        | Length of the recurring period, or `null`                      |
+| `periodDurationUnit`         | `hour`, `day`, `week`, `month`, or `null`                      |
+| `periodUsage`                | Key usage in the current recurring period, in USD              |
+| `periodResetsAt`             | ISO 8601 reset time, or `null` when no period is active        |
 | `devPlan`                    | `lite`, `pro`, `max`, or `none`                                |
 | `devPlanCreditsUsed`         | Plan credits used in the current billing cycle                 |
 | `devPlanCreditsLimit`        | Plan credit allowance for the current billing cycle            |
@@ -67,6 +77,17 @@ organization-level plan state.
 
 All USD values are decimal strings. Parse them before calculating percentages
 or remaining allowances.
+
+## Key period limit
+
+The `period*` fields describe the key's [recurring usage
+limit](/learn/api-keys#usage-limits); the limit fields are `null` when the key
+has none. A period starts with the first billed request after the previous one
+ended. When it ends, `periodUsage` returns `"0"` and `periodResetsAt` `null`
+until the next request starts a new one. Billable requests are rejected once
+`periodUsage` reaches `periodLimit`, until `periodResetsAt`. Usage is settled
+after each request and the key is cached, so
+the values can trail recent requests briefly.
 
 ## Daily window behavior
 
@@ -87,8 +108,9 @@ A [Reset Pass](/learn/reset-passes) clears the window. In that case, the next
 premium usage charged to the plan starts the new window. Requests paid entirely
 from pay-as-you-go credits do not start a window.
 
-For keys without a DevPass plan, `devPlan` is `"none"`, the credit and limit
-fields are `"0"`, and both reset timestamps are `null`.
+For keys without a DevPass plan, `devPlan` is `"none"`, the DevPass credit and
+allowance fields are `"0"`, and the DevPass reset timestamps are `null`. The
+key's own usage limits and period state are still returned.
 
 The endpoint remains readable when the key has exceeded its own usage limit,
 so an integration can explain why requests stopped. Invalid or inactive keys

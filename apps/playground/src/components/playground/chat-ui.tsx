@@ -29,6 +29,7 @@ import {
 	XIcon,
 	Zap,
 	Download,
+	Flag,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useRouter } from "next/navigation";
@@ -120,13 +121,18 @@ import {
 	type HeroSuggestionGroup,
 	type HeroSuggestions,
 } from "@/lib/hero-suggestions";
-import { getModelImageConfig, GPT_IMAGE_SIZES } from "@/lib/image-gen";
+import {
+	getModelImageConfig,
+	GPT_IMAGE_SIZES,
+	isSvgMediaType,
+} from "@/lib/image-gen";
 import { parseImagePartToDataUrl } from "@/lib/image-utils";
 import {
 	parsePlaygroundMessageMetadata,
 	type PlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
 import { getFallbackReasoningEffortOptions } from "@/lib/model-utils";
+import { parseStoredImages } from "@/lib/stored-parts";
 import { cn } from "@/lib/utils";
 
 import { LOUNGE_STREAM_INTERRUPTED_MESSAGE } from "@llmgateway/shared/lounge-stream";
@@ -201,7 +207,7 @@ interface ChatUIProps {
 	onToolApproval?: ToolApprovalHandler;
 	messages: UIMessage[];
 	models?: ApiModel[];
-	savedMessages?: { id: string; role: string; content: string | null }[];
+	savedMessages?: SavedMessage[];
 	supportsImages: boolean;
 	supportsAudio: boolean;
 	supportsDocuments: boolean;
@@ -648,7 +654,7 @@ const AssistantMessage = memo(
 	}: {
 		message: UIMessage;
 		modelNames?: Map<string, string>;
-		previous?: string[];
+		previous?: SavedMessage[];
 		isLastMessage: boolean;
 		status: string;
 		regenerate: () => void;
@@ -740,27 +746,7 @@ const AssistantMessage = memo(
 				) : null}
 
 				{imageParts.length > 0 ? (
-					<div className={getMessageImageGridClass(imageParts.length)}>
-						{imageParts.map((part: any, idx: number) => {
-							const { base64Only, mediaType } = parseImagePartToDataUrl(part);
-							if (!base64Only) {
-								return null;
-							}
-							return (
-								<ImageZoom key={idx}>
-									<Image
-										base64={base64Only}
-										mediaType={mediaType}
-										alt={part.name ?? "Generated image"}
-										className={getMessageImageClass(
-											imageParts.length,
-											"h-[400px] aspect-auto",
-										)}
-									/>
-								</ImageZoom>
-							);
-						})}
-					</div>
+					<ReplyImages imageParts={imageParts} />
 				) : isLastMessage && status === "streaming" ? (
 					<div className="mt-3">
 						<Loader />
@@ -808,17 +794,15 @@ const AssistantMessage = memo(
 						<summary className="cursor-pointer text-muted-foreground">
 							Previous replies ({previous.length})
 						</summary>
-						{previous.map((reply, i) => (
-							<div
-								key={i}
-								className="my-2 rounded-md border p-3 whitespace-pre-wrap break-words"
-							>
-								{reply}
-							</div>
+						{previous.map((reply) => (
+							<PreviousReply key={reply.id} reply={reply} />
 						))}
 					</details>
 				)}
-				{(metadata || textContent || isLastMessage) && (
+				{(metadata ||
+					textContent ||
+					imageParts.length > 0 ||
+					isLastMessage) && (
 					<Actions className="mt-2 flex-wrap">
 						{metadata ? (
 							<MessageMetadataPopover
@@ -878,6 +862,7 @@ const AssistantMessage = memo(
 								)}
 							</>
 						) : null}
+						{status !== "streaming" && <ReportReply messageId={message.id} />}
 					</Actions>
 				)}
 			</div>
@@ -1209,6 +1194,126 @@ async function copyText(text: string) {
 	}
 }
 
+function ReportReply({ messageId }: { messageId: string }) {
+	const [note, setNote] = useState("");
+	const body = ["Lounge reply: " + messageId, note.trim()].join("\n\n");
+	return (
+		<Popover>
+			<PopoverTrigger asChild>
+				<Button
+					type="button"
+					variant="ghost"
+					size="sm"
+					className="size-9 p-1.5 text-muted-foreground"
+					aria-label="Report reply"
+					title="Report reply"
+				>
+					<Flag className="size-3" />
+				</Button>
+			</PopoverTrigger>
+			<PopoverContent
+				aria-label="Report reply"
+				className="w-80 max-w-[calc(100vw-2rem)] space-y-3 text-sm"
+			>
+				<label className="block font-medium">
+					What went wrong?
+					<textarea
+						className="mt-2 block w-full resize-y rounded-md border bg-background p-2 text-sm font-normal"
+						rows={3}
+						maxLength={500}
+						placeholder="Describe the issue without personal details"
+						value={note}
+						onChange={(event) => setNote(event.target.value)}
+					/>
+				</label>
+				<p className="text-xs text-muted-foreground">
+					Only your note and the reply ID go into the draft. Review it in your
+					email app before sending to contact@llmgateway.io.
+				</p>
+				<Button asChild size="sm">
+					<a
+						href={
+							"mailto:contact@llmgateway.io?subject=Lounge%20reply%20feedback&body=" +
+							encodeURIComponent(body)
+						}
+					>
+						Open email draft
+					</a>
+				</Button>
+			</PopoverContent>
+		</Popover>
+	);
+}
+
+interface SavedMessage {
+	id: string;
+	role: string;
+	content: string | null;
+	images?: string | null;
+	reasoning?: string | null;
+	metadata?: unknown;
+}
+function ReplyImages({
+	imageParts,
+}: {
+	imageParts: { name?: string; type: string }[];
+}) {
+	return (
+		<div className={getMessageImageGridClass(imageParts.length)}>
+			{imageParts.map((part, idx) => {
+				const { base64Only, mediaType } = parseImagePartToDataUrl(part);
+				if (!base64Only) {
+					return null;
+				}
+				return (
+					<ImageZoom key={idx}>
+						<Image
+							base64={base64Only}
+							mediaType={mediaType}
+							alt={part.name ?? "Generated image"}
+							className={getMessageImageClass(
+								imageParts.length,
+								// An icon's own size can be as small as 24px.
+								isSvgMediaType(mediaType)
+									? "h-[300px] p-4 object-contain"
+									: "max-h-[400px] object-contain",
+							)}
+						/>
+					</ImageZoom>
+				);
+			})}
+		</div>
+	);
+}
+function PreviousReply({ reply }: { reply: SavedMessage }) {
+	const images = useMemo(() => {
+		try {
+			return reply.images ? parseStoredImages(reply.images) : [];
+		} catch {
+			return [];
+		}
+	}, [reply.images]);
+	const cost = parsePlaygroundMessageMetadata(reply.metadata)?.usage?.totalCost;
+	return (
+		<div className="my-2 space-y-2 rounded-md border p-3 whitespace-pre-wrap break-words">
+			{reply.reasoning && (
+				<details>
+					<summary>Reasoning</summary>
+					{reply.reasoning}
+				</details>
+			)}
+			{reply.content}
+			{images.length > 0 && <ReplyImages imageParts={images} />}
+			{!images.length && !reply.reasoning && !reply.content && (
+				<span>Reply content unavailable</span>
+			)}
+			{cost !== undefined && (
+				<div className="text-xs text-muted-foreground">{formatCost(cost)}</div>
+			)}
+		</div>
+	);
+}
+
 // In document flow, not virtualized: no caller windows this list, and a
 // virtualizer's estimated offsets overlap every row in the server HTML until
 // hydration measures them. A boundary keeps a failed hydration to its message.
@@ -1314,6 +1419,7 @@ export const ChatUI = ({
 		usesPixelDimensions,
 		availableSizes,
 		supportsQuality,
+		svgOnly,
 		availableQualities: qualityOptions,
 		supportsModeration,
 		availableModerations: moderationOptions,
@@ -1351,8 +1457,8 @@ export const ChatUI = ({
 			: "Create";
 	const { docsUrl } = useAppConfig();
 	const priorReplies = useMemo(() => {
-		const previous = new Map<string, string[]>();
-		let alternatives: string[] = [];
+		const previous = new Map<string, SavedMessage[]>();
+		let alternatives: SavedMessage[] = [];
 		const history = savedMessages ?? [];
 		for (let index = 0; index < history.length; index++) {
 			const msg = history[index];
@@ -1361,9 +1467,7 @@ export const ChatUI = ({
 				continue;
 			}
 			if (history[index + 1]?.role === "assistant") {
-				if (msg.content) {
-					alternatives.push(msg.content);
-				}
+				alternatives.push(msg);
 			} else if (alternatives.length) {
 				previous.set(msg.id, alternatives);
 			}
@@ -1438,13 +1542,16 @@ export const ChatUI = ({
 	}, []);
 
 	useEffect(() => {
+		if (!floatingInput) {
+			return;
+		}
 		updateInputHeight();
 		const observer = new ResizeObserver(updateInputHeight);
 		if (inputRef.current) {
 			observer.observe(inputRef.current);
 		}
 		return () => observer.disconnect();
-	}, [updateInputHeight]);
+	}, [floatingInput, updateInputHeight]);
 
 	useEffect(() => {
 		if (!floatingInput) {
@@ -1493,34 +1600,56 @@ export const ChatUI = ({
 		if (isActive) {
 			return null;
 		}
-		let total = 0;
-		let priced = 0;
-		let replies = 0;
-		for (const message of messages) {
+		const replies = new Map<string, PlaygroundMessageMetadata["usage"]>();
+		for (const message of [...(savedMessages ?? []), ...messages]) {
 			if (message.role !== "assistant") {
 				continue;
 			}
-			replies++;
-			const cost = parsePlaygroundMessageMetadata(message.metadata)?.usage
-				?.totalCost;
-			if (cost !== undefined) {
-				priced++;
-				total += cost;
+			const usage = parsePlaygroundMessageMetadata(message.metadata)?.usage;
+			const saved = replies.get(message.id);
+			if (!saved) {
+				replies.set(message.id, usage);
+				continue;
 			}
+			if (!usage) {
+				continue;
+			}
+			const steps = Math.max(saved.steps ?? 1, usage.steps ?? 1);
+			const price =
+				usage.totalCost !== undefined &&
+				(saved.totalCost === undefined ||
+					(usage.steps ?? 1) >= (saved.steps ?? 1))
+					? usage
+					: saved;
+			replies.set(message.id, {
+				steps,
+				totalCost: price.totalCost,
+				pricedSteps: price.pricedSteps,
+			});
 		}
-		if (!priced || replies < 2) {
+		let total = 0;
+		let priced = 0;
+		let steps = 0;
+		replies.forEach((usage) => {
+			steps += usage?.steps ?? 1;
+			if (usage?.totalCost !== undefined) {
+				priced += usage.pricedSteps ?? 1;
+				total += usage.totalCost;
+			}
+		});
+		if (!priced) {
 			return null;
 		}
 		const label =
-			priced === replies
-				? "Visible replies"
-				: `Cost for ${priced} of ${replies} replies`;
+			priced === steps
+				? "Chat total"
+				: "Cost for " + priced + " of " + steps + " requests";
 		return (
 			<span className="mr-2 inline-block font-medium tabular-nums text-foreground">
 				{label}: {formatCost(total)}
 			</span>
 		);
-	}, [isActive, messages]);
+	}, [isActive, messages, savedMessages]);
 
 	const toastSendError = (e: unknown) => {
 		toast.error(
@@ -2405,23 +2534,42 @@ export const ChatUI = ({
 								</>
 							)}
 							{supportsImageGen && usesPixelDimensions && !isGptImage && (
-								<Select
-									value={alibabaImageSize}
-									onValueChange={setAlibabaImageSize}
-								>
-									<SelectTrigger size="sm" className="min-w-[130px]">
-										<SelectValue placeholder="Image Size" />
-									</SelectTrigger>
-									<SelectContent>
-										{availableSizes.map((size) => (
-											<SelectItem key={size} value={size}>
-												{size}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
+								<>
+									<Select
+										value={alibabaImageSize}
+										onValueChange={setAlibabaImageSize}
+									>
+										<SelectTrigger size="sm" className="min-w-[130px]">
+											<SelectValue placeholder="Image Size" />
+										</SelectTrigger>
+										<SelectContent>
+											{availableSizes.map((size) => (
+												<SelectItem key={size} value={size}>
+													{size}
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
+									{supportsQuality && (
+										<Select
+											value={imageQuality}
+											onValueChange={setImageQuality}
+										>
+											<SelectTrigger size="sm" className="min-w-[100px]">
+												<SelectValue placeholder="Quality" />
+											</SelectTrigger>
+											<SelectContent>
+												{qualityOptions.map((q) => (
+													<SelectItem key={q} value={q}>
+														{q.charAt(0).toUpperCase() + q.slice(1)}
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
+									)}
+								</>
 							)}
-							{supportsImageGen && (
+							{supportsImageGen && !svgOnly && (
 								<Select
 									value={String(imageCount)}
 									onValueChange={(val) =>
@@ -2502,6 +2650,7 @@ export const ChatUI = ({
 
 	const jumpToStart = isAtEnd &&
 		messages.at(-1)?.role === "assistant" &&
+		(virtualizer.scrollOffset ?? 0) > (virtualItems.at(-1)?.start ?? 0) + 48 &&
 		(virtualItems.at(-1)?.size ?? 0) > 500 && (
 			<Button
 				type="button"

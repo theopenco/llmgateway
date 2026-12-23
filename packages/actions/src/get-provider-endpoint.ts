@@ -612,7 +612,6 @@ function resolveProviderEndpoint(
 			case "openai":
 			case "google-ai-studio":
 			case "xiaomi":
-			case "runpod":
 			case "fal-ai":
 			case "atlascloud":
 				url =
@@ -1082,18 +1081,6 @@ function resolveProviderEndpoint(
 				: `${url}/chat/completions`;
 		case "novita":
 			return `${url}/chat/completions`;
-		case "runpod":
-			if (
-				externalId === "kimi-k3" ||
-				externalId === "kimi-k3.1-pro" ||
-				externalId === "kimi-k3.1-pro-highspeed"
-			) {
-				return appendPath(url, "/v2/moonshot-kimi/openai/v1/chat/completions");
-			}
-			if (externalId === "glm-5.3") {
-				return appendPath(url, "/v2/b1dd8hy2hqo1nb/openai/v1/chat/completions");
-			}
-			throw new Error(`Unsupported Runpod model: ${model}`);
 		case "zai":
 			if (imageGenerations) {
 				return `${url}/api/paas/v4/images/generations`;
@@ -1262,6 +1249,8 @@ function resolveProviderEndpoint(
 			}
 			return `${url}/v1/chat/completions`;
 		}
+		case "quiver":
+			return `${url}/v1/responses`;
 		case "minimax":
 			if (imageGenerations) {
 				return `${url}/v1/images/generations`;

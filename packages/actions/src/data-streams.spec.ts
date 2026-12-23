@@ -36,6 +36,7 @@ const USER_ID = "data-stream-spec-user";
 const PROJECT_ID = "data-stream-spec-project";
 const API_KEY_ID = "data-stream-spec-key";
 const STREAM_ID = "data-stream-spec-stream";
+const ONE_MINUTE_MS = 60_000;
 const TEN_MINUTES_MS = 600_000;
 const ONE_HOUR_MS = 3_600_000;
 const SIGNING_SECRET = ["whsec", "spec", "0123456789abcdef"].join("_");
@@ -73,7 +74,7 @@ describe("data streams", () => {
 					authorization: req.headers.authorization,
 				});
 				res.statusCode = status;
-				res.end(status === 200 ? "ok" : "boom");
+				res.end(status === 200 ? "ok" : "bo\0om");
 			});
 		});
 		await new Promise<void>((resolve) =>
@@ -212,6 +213,28 @@ describe("data streams", () => {
 		expect(received).toHaveLength(1);
 	});
 
+	test("sends the general reason for old free text on a block", async () => {
+		await db.insert(tables.auditLog).values({
+			id: "old-block",
+			createdAt: new Date(Date.now() - 60_000),
+			organizationId: ORG_ID,
+			userId: USER_ID,
+			action: "organization.block",
+			resourceType: "organization",
+			resourceId: ORG_ID,
+			metadata: { blockReason: "internal free text", source: "admin" },
+		});
+		const stream = await seedStream(new Date(Date.now() - TEN_MINUTES_MS));
+		expect(await runDataStream(stream)).toEqual({ delivered: 1 });
+		expect(received[0]?.raw).not.toContain("internal free text");
+		expect(received[0]?.body.events[0]).toMatchObject({
+			metadata: {
+				blockReason: "Activity that violates our Terms of Use",
+				source: "admin",
+			},
+		});
+	});
+
 	test("does not redeliver rows whose created_at has microseconds", async () => {
 		// One statement, so both rows share the database's now() to the microsecond.
 		await db.insert(tables.auditLog).values(
@@ -272,6 +295,33 @@ describe("data streams", () => {
 		expect(event).not.toHaveProperty("content");
 	});
 
+	test("exports the beginning of a long model name", async () => {
+		const old = new Date(Date.now() - ONE_MINUTE_MS);
+		const long = "m".repeat(2_000_000);
+		await db.insert(tables.log).values({
+			id: "log-spec-long",
+			requestId: "req-spec-long",
+			createdAt: old,
+			organizationId: ORG_ID,
+			projectId: PROJECT_ID,
+			apiKeyId: API_KEY_ID,
+			duration: 120,
+			requestedModel: long,
+			usedModel: "custom/m",
+			usedProvider: "custom",
+			responseSize: 10,
+			mode: "api-keys",
+			usedMode: "api-keys",
+		});
+		const stream = await seedStream(new Date(old.getTime() - 1), {
+			source: "request_logs",
+		});
+
+		expect(await runDataStream(stream)).toEqual({ delivered: 1 });
+		const [event] = received[0].body.events;
+		expect(event.requestedModel).toBe(long.slice(0, 512));
+	});
+
 	test("keeps the cursor and backs off when delivery fails", async () => {
 		const old = new Date(Date.now() - TEN_MINUTES_MS);
 		await seedAudit(["b1"], old);
@@ -283,7 +333,7 @@ describe("data streams", () => {
 		expect(result.paused).toBe(false);
 		const failed = await reload();
 		expect(failed.cursorId).toBe("");
-		expect(failed.lastError).toContain("500");
+		expect(failed.lastError).toContain("500: boom");
 		expect(failed.failureCount).toBe(1);
 		expect(failed.enabled).toBe(true);
 		expect((await listActiveDataStreams()).map((s) => s.id)).not.toContain(

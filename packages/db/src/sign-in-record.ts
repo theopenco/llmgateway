@@ -1,17 +1,36 @@
-import { inArray, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 
-import { session, signInRecord } from "./schema.js";
+import { session, signInRecord, systemSetting } from "./schema.js";
 
 import type { db } from "./db.js";
 
 type Executor = Pick<typeof db, "insert" | "select">;
 
+/**
+ * Admin switch, off by default: keep a record of sign-in addresses. `value` is
+ * when it was last turned on. A sign-in from before then is recorded only when
+ * a block is about to delete its session (retainSessionAddresses).
+ */
+export const SIGN_IN_RECORDS_SETTING_ID = "sign_in_records";
+
+/** When the switch was turned on, or null while it is off. */
+export async function signInRecordsEnabledSince(
+	executor: Pick<typeof db, "select">,
+): Promise<Date | null> {
+	const [setting] = await executor
+		.select({ enabled: systemSetting.enabled, value: systemSetting.value })
+		.from(systemSetting)
+		.where(eq(systemSetting.id, SIGN_IN_RECORDS_SETTING_ID))
+		.limit(1);
+	return setting?.enabled && setting.value ? new Date(setting.value) : null;
+}
+
 /** Longer user agents are cut so the unique index stays within limits. */
 export const SIGN_IN_RECORD_USER_AGENT_MAX_LENGTH = 512;
 
 /**
- * Months a sign-in record is kept after it was last seen. Records of a
- * deactivated (blocked) account are kept while it stays deactivated.
+ * Months a sign-in record is kept after it was last seen or, for a deactivated
+ * (blocked) account, after the deactivation, whichever is later.
  */
 export const SIGN_IN_RECORD_RETENTION_MONTHS = 24;
 
@@ -76,7 +95,12 @@ export async function upsertSignInRecords(
 	}
 	return await executor
 		.insert(signInRecord)
-		.values([...rows.values()])
+		// One order for every writer, so concurrent upserts cannot deadlock.
+		.values(
+			[...rows.entries()]
+				.sort(([a], [b]) => (a < b ? -1 : 1))
+				.map(([, row]) => row),
+		)
 		.onConflictDoUpdate({
 			target: [
 				signInRecord.userId,
@@ -96,14 +120,14 @@ export async function upsertSignInRecords(
 }
 
 /**
- * Copies the users' current sessions into their sign-in records, so deleting
- * the sessions (block, sign-out) never loses an address.
+ * Copies the users' current sessions into their sign-in records before a block
+ * deletes them. Does nothing while the switch is off.
  */
 export async function retainSessionAddresses(
 	executor: Executor,
 	userIds: string[],
 ): Promise<void> {
-	if (userIds.length === 0) {
+	if (userIds.length === 0 || !(await signInRecordsEnabledSince(executor))) {
 		return;
 	}
 	const sessions = await executor

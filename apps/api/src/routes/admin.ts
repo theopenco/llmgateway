@@ -4,6 +4,15 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
+	ACCOUNT_LIMIT_MODES,
+	BRAKE_MODES,
+	getSignInProtectionEnvOverrides,
+	getStoredSignInProtection,
+	setSignInProtection,
+	VERIFICATION_MODES,
+} from "@/auth/sign-in-protection-settings.js";
+import { getReservedSignupDomains } from "@/auth/signup-domain-guard.js";
+import {
 	cancelOrganizationSubscriptions,
 	getCancelledOrganizationPlanState,
 	isTerminalSubscriptionError,
@@ -29,6 +38,7 @@ import {
 	setContentFilterSettings,
 	setEuContentFilterSettings,
 } from "@/lib/content-filter-settings.js";
+import { resetLowBalanceBaseline } from "@/lib/credit-alerts.js";
 import {
 	CREDIT_PURCHASE_BLOCK_SETTING_ID,
 	isCreditPurchaseBlockEnabled,
@@ -36,6 +46,7 @@ import {
 } from "@/lib/credit-purchase-guard.js";
 import {
 	EnterpriseSeatLimitError,
+	withEnterpriseSeatsForActivation,
 	withEnterpriseSeatsForPromotion,
 } from "@/lib/enterprise-seats.js";
 import {
@@ -64,12 +75,7 @@ import {
 	getModelErrorRateAlertsSettings,
 	setModelErrorRateAlertsSettings,
 } from "@/lib/model-error-rate-alerts.js";
-import {
-	MembersHeldError,
-	membersHeldByBlocks,
-	requireBlockDetails,
-	unblockOrganization,
-} from "@/lib/organization-blocks.js";
+import { requireBlockDetails } from "@/lib/organization-blocks.js";
 import { buildOrganizationSearchFilter } from "@/lib/organization-search.js";
 import {
 	getOrganizationTimeseries,
@@ -180,14 +186,13 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	closeOrganizationBlocks,
 	ORGANIZATION_BLOCK_CATEGORIES,
 	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
 	type OrganizationBlockDetails,
-	lockOrganizationBlocks,
-	membersOfLegacyBlock,
 	recordOrganizationBlock,
 	retainSessionAddresses,
-	writeBlockedState,
+	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -204,6 +209,7 @@ import {
 	MAX_BULK_BLOCK_ORGANIZATIONS,
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_FALLBACK_MODES,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
@@ -227,7 +233,6 @@ import {
 import {
 	ACCOUNT_BLOCK_REASONS,
 	type AccountBlockReason,
-	DEFAULT_ACCOUNT_BLOCK_REASON,
 } from "@llmgateway/shared/account-block";
 import { AIRSIDE_BILLING_MODES } from "@llmgateway/shared/airside-billing";
 import {
@@ -3382,23 +3387,23 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 					),
 				...modeSplitFields(projectHourlyStats),
 				inputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 						"inputTokens",
 					),
 				outputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 						"outputTokens",
 					),
 				cachedTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 						"cachedTokens",
 					),
 				cacheWriteTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 						"cacheWriteTokens",
 					),
 				totalTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 						"totalTokens",
 					),
 				totalCost:
@@ -4262,23 +4267,23 @@ admin.openapi(getProjectMetrics, async (c) => {
 				),
 			...modeSplitFields(projectHourlyStats),
 			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 					"inputTokens",
 				),
 			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 					"outputTokens",
 				),
 			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 					"cachedTokens",
 				),
 			cacheWriteTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 					"cacheWriteTokens",
 				),
 			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"totalTokens",
 				),
 			totalCost:
@@ -6713,6 +6718,8 @@ const contentFilterSettingsResponseSchema = z
 		enforceEnterprise: z.boolean(),
 		classifier: z.enum(CONTENT_FILTER_CLASSIFIERS),
 		shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)),
+		decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES),
+		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		moderateImages: z.boolean(),
@@ -6729,6 +6736,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
 		storeImageHashes: z.boolean(),
+		storeVideoHashes: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
 		videoSafety: videoSafetySettingsSchema,
@@ -6772,6 +6780,12 @@ const updateContentFilterSettingsRoute = createRoute({
 					schema: contentFilterSettingsSchema.extend({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						decidingFailureFallback: z
+							.enum(CONTENT_FILTER_FALLBACK_MODES)
+							.optional(),
+						decidingFailureFallbackGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -6779,6 +6793,7 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedImages: z.boolean().optional(),
 						hashFlaggedPayloadImages: z.boolean().optional(),
 						storeImageHashes: z.boolean().optional(),
+						storeVideoHashes: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6823,6 +6838,8 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
 		shadowClassifiers: settings.shadowClassifiers,
+		decidingFailureFallback: settings.decidingFailureFallback,
+		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
 		moderateImages: settings.moderateImages,
@@ -6839,6 +6856,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		storeImageHashes: settings.storeImageHashes,
+		storeVideoHashes: settings.storeVideoHashes,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
 		videoSafety: settings.videoSafety,
@@ -6861,6 +6879,11 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		decidingFailureFallback:
+			input.decidingFailureFallback ?? stored.decidingFailureFallback,
+		decidingFailureFallbackGroups:
+			input.decidingFailureFallbackGroups ??
+			stored.decidingFailureFallbackGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,
@@ -6874,6 +6897,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
+		storeVideoHashes: input.storeVideoHashes ?? stored.storeVideoHashes,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
 		videoSafety: input.videoSafety ?? stored.videoSafety,
@@ -7143,6 +7167,87 @@ admin.openapi(updateForceThreeDSecure, async (c) => {
 	await setForcedThreeDSecureMode(mode);
 
 	return c.json(await forceThreeDSecureState());
+});
+
+// --- Sign-in protection ---
+
+const signInProtectionModesSchema = z.object({
+	accountLimit: z.enum(ACCOUNT_LIMIT_MODES),
+	brake: z.enum(BRAKE_MODES),
+	verification: z.enum(VERIFICATION_MODES),
+	newDeviceAlerts: z.boolean(),
+	reservedDomains: z.boolean(),
+});
+
+const signInProtectionSchema = z
+	.object({
+		// The stored admin setting.
+		stored: signInProtectionModesSchema.extend({
+			verificationSince: z.string().nullable(),
+		}),
+		// Env variables that override the stored setting, per measure.
+		envOverrides: signInProtectionModesSchema.partial(),
+		// Email verification needs the hosted mail setup; self-hosted ignores it.
+		hosted: z.boolean(),
+		// What `reservedDomains` reserves when on.
+		reservedSignupDomains: z.array(z.string()),
+	})
+	.openapi({});
+
+async function signInProtectionState() {
+	const { verificationSince: _since, ...envOverrides } =
+		getSignInProtectionEnvOverrides();
+	return {
+		stored: await getStoredSignInProtection(),
+		envOverrides,
+		hosted: process.env.HOSTED === "true",
+		reservedSignupDomains: getReservedSignupDomains(true),
+	};
+}
+
+const getSignInProtectionRoute = createRoute({
+	method: "get",
+	path: "/settings/sign-in-protection",
+	request: {},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Sign-in protection measures and their modes.",
+		},
+	},
+});
+
+const updateSignInProtectionRoute = createRoute({
+	method: "put",
+	path: "/settings/sign-in-protection",
+	request: {
+		body: {
+			content: {
+				"application/json": {
+					schema: signInProtectionModesSchema.partial().openapi({}),
+				},
+			},
+		},
+	},
+	responses: {
+		200: {
+			content: {
+				"application/json": { schema: signInProtectionSchema },
+			},
+			description: "Updated sign-in protection.",
+		},
+	},
+});
+
+admin.openapi(getSignInProtectionRoute, async (c) => {
+	return c.json(await signInProtectionState());
+});
+
+admin.openapi(updateSignInProtectionRoute, async (c) => {
+	await setSignInProtection(c.req.valid("json"));
+	return c.json(await signInProtectionState());
 });
 
 // --- Model error-rate Discord alerts ---
@@ -9516,6 +9621,8 @@ admin.openapi(manualCreditsRoute, async (c) => {
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
+		await resetLowBalanceBaseline(tx, orgId, creditAmount.toString());
+
 		return {
 			txn,
 			updatedCredits: String(updatedOrg.credits),
@@ -10388,17 +10495,14 @@ const setOrganizationStatusRoute = createRoute({
 				"application/json": {
 					schema: z.object({
 						status: orgStatusSchema,
-						// Required to disable, recorded as the block's internal note.
+						// Staff only, never shown to the customer. Both are required to
+						// disable; the comment is optional to re-enable.
 						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES).optional(),
-						// Required both ways; staff only, never shown to the customer.
 						internalComment: z
 							.string()
 							.trim()
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH)
 							.optional(),
-						// Re-enable although another blocked organization keeps some
-						// members deactivated (as on the unblock route).
-						keepHeldMembers: z.boolean().optional(),
 					}),
 				},
 			},
@@ -10442,8 +10546,11 @@ const setOrganizationStatusRoute = createRoute({
 admin.openapi(setOrganizationStatusRoute, async (c) => {
 	const user = c.get("user");
 	const { orgId } = c.req.valid("param");
-	const { status, category, internalComment, keepHeldMembers } =
-		c.req.valid("json");
+	const { status, category, internalComment } = c.req.valid("json");
+	const details =
+		status === "deleted"
+			? requireBlockDetails({ category, internalComment })
+			: null;
 
 	const org = await db.query.organization.findFirst({
 		where: { id: { eq: orgId } },
@@ -10453,82 +10560,73 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		throw new HTTPException(404, { message: "Organization not found" });
 	}
 
-	// Re-enabling is an unblock: it restores the members the block
-	// deactivated, not only the organization.
-	if (status === "active") {
-		if ((org.status ?? "active") !== "active") {
-			try {
-				await unblockOrganization(
-					orgId,
-					{ id: user!.id, email: user!.email },
-					internalComment,
-					{ keepHeldMembers },
-				);
-			} catch (error) {
-				// Names the holders; resend with keepHeldMembers to proceed.
-				if (error instanceof MembersHeldError) {
-					throw new HTTPException(409, { message: error.message });
-				}
-				throw error;
-			}
-		}
-		return c.json({
-			message: "Organization re-enabled successfully",
-			status,
-		});
+	if (status === "deleted") {
+		assertOrganizationDeletable(org);
 	}
 
-	const details = requireBlockDetails({ category, internalComment });
-	assertOrganizationDeletable(org);
+	const cancelledSubscriptionIds =
+		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
-	const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
-
-	await db.transaction(async (tx) => {
-		await lockOrganizationBlocks(tx);
-		const [current] = await tx
-			.select({ blockReason: tables.organization.blockReason })
-			.from(tables.organization)
-			.where(eq(tables.organization.id, orgId))
-			.for("update");
-		const memberLinks = await tx
-			.select({ userId: tables.userOrganization.userId })
-			.from(tables.userOrganization)
-			.where(eq(tables.userOrganization.organizationId, orgId));
-		// Disabling deactivates nobody, but keeps holding members an earlier
-		// block of this organization deactivated.
-		const held = [
-			...new Set([
-				...(await membersHeldByBlocks(
-					tx,
-					memberLinks.map((link) => link.userId),
-				)),
-				...(await membersOfLegacyBlock(tx, orgId)),
-			]),
-		];
-		// A child-safety suspension keeps its own status and reason.
-		await writeBlockedState(tx, [orgId], {
-			status,
-			blockReason: current?.blockReason ?? null,
-		});
-		await tx
+	const updateOrganization = async (
+		executor: Pick<typeof db, "insert" | "select" | "update">,
+	): Promise<void> => {
+		// Lifted only through the review queue, which audits the decision. The
+		// case decides, not the stored reason: a block overwrites that, and it
+		// outlives the case when the organization was disabled.
+		if (
+			status === "active" &&
+			(await isHeldByChildSafetyReview(executor, orgId))
+		) {
+			throw new HTTPException(409, {
+				message:
+					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+			});
+		}
+		await executor
 			.update(tables.organization)
-			.set(getCancelledOrganizationPlanState())
+			.set({
+				status,
+				...(status === "active" ? { blockReason: null } : {}),
+				...(status === "deleted" ? getCancelledOrganizationPlanState() : {}),
+			})
 			.where(eq(tables.organization.id, orgId));
-		await recordOrganizationBlock(tx, {
-			organizationId: orgId,
-			...details,
-			source: "admin_disable",
-			blockedByUserId: user!.id,
-			deactivatedUserIds: held,
-		});
-	});
+		if (details) {
+			await recordOrganizationBlock(executor, {
+				organizationId: orgId,
+				...details,
+				source: "admin_disable",
+				blockedByUserId: user!.id,
+			});
+		} else {
+			// Only stamps the records; members stay as they are.
+			await closeOrganizationBlocks(executor, {
+				organizationId: orgId,
+				unblockedByUserId: user!.id,
+				unblockComment: internalComment,
+			});
+		}
+	};
+
+	try {
+		if (status === "active" && org.status !== "active") {
+			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
+		} else {
+			await db.transaction(updateOrganization);
+		}
+	} catch (error) {
+		if (error instanceof EnterpriseSeatLimitError) {
+			throw new HTTPException(409, { message: error.message });
+		}
+		throw error;
+	}
 
 	await invalidateOrganizationsCache([orgId]);
 
 	await logAuditEvent({
 		organizationId: orgId,
 		userId: user!.id,
-		action: "organization.delete",
+		action:
+			status === "deleted" ? "organization.delete" : "organization.update",
 		resourceType: "organization",
 		resourceId: orgId,
 		metadata: {
@@ -10540,7 +10638,13 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		},
 	});
 
-	return c.json({ message: "Organization disabled successfully", status });
+	return c.json({
+		message:
+			status === "deleted"
+				? "Organization disabled successfully"
+				: "Organization re-enabled successfully",
+		status,
+	});
 });
 
 // --- Block Organization (cancel subscriptions immediately + disable access) ---
@@ -10553,17 +10657,16 @@ const blockOrganizationRoute = createRoute({
 			content: {
 				"application/json": {
 					schema: z.object({
-						// Internal: staff only, never shown to the customer.
+						// Staff only, never shown to the customer.
 						category: z.enum(ORGANIZATION_BLOCK_CATEGORIES),
 						internalComment: z
 							.string()
 							.trim()
 							.min(1)
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
-						// Shown to the members at sign-in and in API errors.
-						reason: z
-							.enum(ACCOUNT_BLOCK_REASONS)
-							.default(DEFAULT_ACCOUNT_BLOCK_REASON),
+						// Shown to the members at sign-in and in API errors. No
+						// default: it has to be true for this block.
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
 						// Second admin confirmation: the balance the admin agreed to
 						// forfeit. Blocks an organization with credits only when it
 						// still matches the current balance.
@@ -10600,16 +10703,6 @@ const blockOrganizationRoute = createRoute({
 				},
 			},
 			description: "Organization not found.",
-		},
-		400: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						message: z.string(),
-					}),
-				},
-			},
-			description: "Category or internal comment missing.",
 		},
 		409: {
 			content: {
@@ -10697,62 +10790,27 @@ async function blockSoleMemberOrganizations(
 			continue;
 		}
 
-		// The parent's open block, or undefined once it was lifted.
-		const openParent = async (executor: Pick<typeof db, "select">) =>
-			(
-				await executor
-					.select({ customerReason: tables.organizationBlock.customerReason })
-					.from(tables.organizationBlock)
-					.where(
-						and(
-							eq(tables.organizationBlock.id, parent.blockId),
-							isNull(tables.organizationBlock.unblockedAt),
-						),
-					)
-					.limit(1)
-			)[0];
-		// An unblock of the parent in the meantime ends the cascade.
-		if (!(await openParent(db))) {
-			break;
-		}
-
 		const cancelledSubscriptionIds = await cancelOrganizationSubscriptions(org);
 
-		// The parent's current reason: it may have been changed meanwhile.
-		const cascadeReason = await db.transaction(async (tx) => {
-			await lockOrganizationBlocks(tx);
-			const current = await openParent(tx);
-			if (!current) {
-				return undefined;
-			}
-			const reason = current.customerReason ?? blockReason;
-			// A child-safety suspension keeps its own status and reason.
-			await writeBlockedState(tx, [org.id], {
-				status: "deleted",
-				blockReason: reason,
-			});
+		await db.transaction(async (tx) => {
 			await tx
 				.update(tables.organization)
-				.set(getCancelledOrganizationPlanState())
+				.set({
+					status: "deleted",
+					blockReason,
+					...getCancelledOrganizationPlanState(),
+				})
 				.where(eq(tables.organization.id, org.id));
 			await recordOrganizationBlock(tx, {
 				organizationId: org.id,
 				category: parent.category,
 				internalComment: parent.internalComment,
 				source: "member_cascade",
-				customerReason: reason,
+				customerReason: blockReason,
 				blockedByUserId: adminUserId,
 				parentBlockId: parent.blockId,
 			});
-			return reason;
 		});
-		if (cascadeReason === undefined) {
-			// Subscriptions were already cancelled; leave a trace for staff.
-			logger.warn(
-				`Block of organization ${blockedOrgId} was lifted during its cascade; ${org.id} stays active with cancelled subscriptions: ${cancelledSubscriptionIds.join(", ") || "none"}`,
-			);
-			break;
-		}
 
 		await invalidateOrganizationsCache([org.id]);
 
@@ -10765,7 +10823,7 @@ async function blockSoleMemberOrganizations(
 			metadata: {
 				resourceName: org.name,
 				previousStatus: org.status ?? "active",
-				blockReason: cascadeReason,
+				blockReason,
 				cancelledSubscriptionIds,
 				blockedWithOrganizationId: blockedOrgId,
 				source: "admin",
@@ -10786,10 +10844,9 @@ async function blockSoleMemberOrganizations(
 
 /**
  * Blocks a single organization: cancels its Stripe subscriptions, marks it
- * deleted, deactivates its active members, records the block with its
- * internal category and comment, and writes the audit entry. Shared by the
- * single-org and bulk block endpoints so both paths always apply the exact same
- * effects. Members' sign-in addresses are retained before their sessions go.
+ * deleted, deactivates every member, records the block with its internal
+ * category and comment, and writes the audit entry. Shared by the single-org
+ * and bulk block endpoints so both paths always apply the exact same effects.
  */
 async function blockOrganizationById(
 	orgId: string,
@@ -10840,48 +10897,37 @@ async function blockOrganizationById(
 	});
 	const memberUserIds = memberLinks.map((m) => m.userId);
 
-	const {
-		credits: creditsAtBlock,
-		blockId,
-		deactivatedUserIds,
-	} = await db.transaction(async (tx) => {
-		// Serializes with every other block and unblock.
-		await lockOrganizationBlocks(tx);
-		await tx
-			.select({ id: tables.organization.id })
-			.from(tables.organization)
-			.where(eq(tables.organization.id, orgId))
-			.for("update");
-		// Members already deactivated by a block stay held by this one too:
-		// held by another block, or left by this organization's block from
-		// before block records.
-		const held = [
-			...(await membersHeldByBlocks(tx, memberUserIds)),
-			...(await membersOfLegacyBlock(tx, orgId)),
-		];
-
-		// A child-safety suspension keeps its own status and reason.
-		await writeBlockedState(tx, [orgId], { status: "deleted", blockReason });
+	const { creditsAtBlock, blockId } = await db.transaction(async (tx) => {
 		const [blocked] = await tx
 			.update(tables.organization)
-			.set(getCancelledOrganizationPlanState())
+			.set({
+				status: "deleted",
+				blockReason,
+				...getCancelledOrganizationPlanState(),
+			})
 			.where(eq(tables.organization.id, orgId))
 			.returning({ credits: tables.organization.credits });
 
-		// Only active members: one deactivated for another reason keeps it,
-		// and an unblock never reactivates them.
-		let deactivated: { id: string }[] = [];
+		let activeMembers: { id: string }[] = [];
 		if (memberUserIds.length > 0) {
-			deactivated = await tx
-				.update(tables.user)
-				.set({ status: "deactivated", blockReason })
+			// Recorded: the members this block switches off, not those already
+			// deactivated.
+			activeMembers = await tx
+				.select({ id: tables.user.id })
+				.from(tables.user)
 				.where(
 					and(
 						inArray(tables.user.id, memberUserIds),
 						eq(tables.user.status, "active"),
 					),
 				)
-				.returning({ id: tables.user.id });
+				.orderBy(tables.user.id)
+				// Not "update": that would also hold up inserts that reference them.
+				.for("no key update");
+			await tx
+				.update(tables.user)
+				.set({ status: "deactivated", blockReason })
+				.where(inArray(tables.user.id, memberUserIds));
 
 			// Sessions are the only other copy of the sign-in addresses.
 			await retainSessionAddresses(tx, memberUserIds);
@@ -10890,22 +10936,17 @@ async function blockOrganizationById(
 				.where(inArray(tables.session.userId, memberUserIds));
 		}
 
-		const recordedBlockId = await recordOrganizationBlock(tx, {
-			organizationId: orgId,
-			...details,
-			source: block.source,
-			customerReason: blockReason,
-			blockedByUserId: adminUserId,
-			deactivatedUserIds: [
-				...new Set([...deactivated.map((row) => row.id), ...held]),
-			],
-		});
-
 		return {
 			// The balance at the moment of deletion, recorded as forfeited.
-			credits: blocked?.credits ?? org.credits,
-			blockId: recordedBlockId,
-			deactivatedUserIds: deactivated.map((row) => row.id),
+			creditsAtBlock: blocked?.credits ?? org.credits,
+			blockId: await recordOrganizationBlock(tx, {
+				organizationId: orgId,
+				...details,
+				source: block.source,
+				customerReason: blockReason,
+				blockedByUserId: adminUserId,
+				deactivatedUserIds: activeMembers.map((member) => member.id),
+			}),
 		};
 	});
 
@@ -10923,7 +10964,7 @@ async function blockOrganizationById(
 			blockReason,
 			cancelledSubscriptionIds,
 			memberCount: memberUserIds.length,
-			deactivatedUserCount: deactivatedUserIds.length,
+			deactivatedUserCount: memberUserIds.length,
 			...(Number(creditsAtBlock ?? "0") > 0
 				? { forfeitedCredits: creditsAtBlock }
 				: {}),
@@ -10955,7 +10996,7 @@ async function blockOrganizationById(
 	return {
 		cancelledSubscriptionIds,
 		memberCount: memberUserIds.length,
-		deactivatedUserCount: deactivatedUserIds.length,
+		deactivatedUserCount: memberUserIds.length,
 		alsoBlockedOrganizationIds,
 		skippedOrganizationIds,
 	};
@@ -11190,9 +11231,7 @@ const bulkBlockOrganizationsRoute = createRoute({
 							.trim()
 							.min(1)
 							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
-						reason: z
-							.enum(ACCOUNT_BLOCK_REASONS)
-							.default(DEFAULT_ACCOUNT_BLOCK_REASON),
+						reason: z.enum(ACCOUNT_BLOCK_REASONS),
 						// The number of organizations the admin confirmed in the UI. The
 						// server re-resolves the set and refuses to act unless it matches
 						// exactly, so a filter that widened between preview and confirm

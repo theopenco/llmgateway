@@ -6,7 +6,9 @@ import { logger } from "@llmgateway/logger";
 
 import {
 	hasContentFilterCredential,
+	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
+	type ContentFilterCredential,
 } from "./content-filter-credential.js";
 import {
 	classifyContentFilterError,
@@ -216,9 +218,14 @@ export async function checkJevContentFilter(
 			])
 		: AbortSignal.timeout(JEV_MODERATION_TIMEOUT_MS);
 
+	const failed = (error: ContentFilterModerationError) => ({
+		...createFailedJevResult([error]),
+		textCheck: { expected: 1, scored: 0, results: [] },
+	});
 	let upstreamRequestId: string | null = null;
+	let credential: ContentFilterCredential | undefined;
 	try {
-		const credential = await resolveContentFilterCredential(
+		credential = await resolveContentFilterCredential(
 			"typesafe",
 			JEV_SYSTEMONE_PATH,
 			JEV_MODERATION_MODEL,
@@ -242,6 +249,11 @@ export async function checkJevContentFilter(
 			signal,
 		});
 		const upstreamText = await upstreamResponse.text();
+		reportContentFilterCredentialResult(
+			credential,
+			upstreamResponse.status,
+			upstreamText,
+		);
 		upstreamRequestId = upstreamResponse.headers.get("x-request-id");
 
 		let responseJson: unknown = null;
@@ -272,7 +284,7 @@ export async function checkJevContentFilter(
 				upstreamRequestId,
 				response: responseJson,
 			});
-			return createFailedJevResult([moderationError]);
+			return failed(moderationError);
 		}
 
 		const threshold = getJevModerationScoreThreshold();
@@ -316,10 +328,19 @@ export async function checkJevContentFilter(
 				},
 			],
 			errors: [],
+			// An answer without a single usable score judged nothing.
+			textCheck: {
+				expected: 1,
+				scored: Object.keys(categoryScores).length > 0 ? 1 : 0,
+				results: [{ categories, category_scores: categoryScores }],
+			},
 		};
 	} catch (error) {
 		if (requestSignal?.aborted || isCancellationError(error)) {
 			throw error;
+		}
+		if (credential) {
+			reportContentFilterCredentialResult(credential, 0);
 		}
 
 		// Fail open, like the OpenAI filter: a moderation outage must not fail
@@ -339,6 +360,6 @@ export async function checkJevContentFilter(
 			},
 			error,
 		);
-		return createFailedJevResult([moderationError]);
+		return failed(moderationError);
 	}
 }

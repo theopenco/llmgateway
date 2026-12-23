@@ -48,6 +48,8 @@ You can find the current list of video-capable models on our [models page with t
 
 When job creation fails on a provider key with an auth error (`401`/`403`) or a retryable error, the gateway retries on the next eligible key for the same provider before [falling back](/features/routing#automatic-retry--fallback) to another provider. For fal.ai and Kling 4.5 Preview, the gateway only retries a submitted render on another key after an authentication rejection. A lost response can mean the provider already accepted and charged for the render.
 
+If every attempt fails for a reason that is not about your request, no job is created and nothing is charged. For the status and text you get, see [Upstream Provider Errors](/resources/error-handling#upstream-provider-errors).
+
 ## Request Format
 
 LLMGateway currently supports a focused subset of the OpenAI video API.
@@ -395,7 +397,7 @@ curl -X POST "https://api.llmgateway.io/v1/videos" \
 
 Credits-billed video jobs are gated on their estimated cost before anything is submitted upstream. The estimate is the model's per-second rate for the requested resolution (the audio-inclusive rate when the model prices audio separately) times the duration, plus any input-image price. Your organization must hold at least that amount, and never less than `$1.00`, beyond what its still-running video jobs already reserve; otherwise the request fails with `402`. The estimate is reserved when the job is created and settled to the actual cost when the job finishes, so a burst of submissions cannot spend more than the balance covers. Seedance requests with reference videos reserve the output duration plus the maximum total input-video duration: 30 seconds for Seedance 2.6 and the 2.5 series or 15 seconds for the 2.0 series. This conservative estimate uses the undiscounted per-second equivalent; final billing uses actual provider tokens and the video-input tier.
 
-Video pricing is per generated second or per reported video token, depending on the model. Audio changes the price only on models with separate audio and silent rates.
+Video pricing is per generated second or per reported video token, depending on the model. Audio changes the price only on models with separate audio and silent rates. Open a model from the [models page](https://llmgateway.io/models?filters=1&videoGeneration=true): its Pricing tab has the rate at every resolution, with or without audio and a reference video, and a cost estimator.
 
 Veo 3.1:
 

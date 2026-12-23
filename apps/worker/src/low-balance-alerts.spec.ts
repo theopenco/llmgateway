@@ -50,7 +50,7 @@ describe("checkLowBalanceAlerts", () => {
 		const [owner] = await db
 			.insert(user)
 			.values({
-				email: `owner-${uniqueId()}@example.com`,
+				email: `delivered+owner-${uniqueId()}@resend.dev`,
 				name: "Owner",
 				emailVerified: true,
 			})
@@ -75,6 +75,14 @@ describe("checkLowBalanceAlerts", () => {
 
 		return org;
 	}
+
+	it("skips reserved recipients without recording an alert", async () => {
+		const org = await seedOrg({ billingEmail: "billing@example.com" });
+		await checkLowBalanceAlerts([org.id]);
+		await checkLowBalanceAlerts([org.id]);
+		expect(sendLowBalanceEmail).not.toHaveBeenCalled();
+		expect(await db.select().from(followUpEmail)).toHaveLength(0);
+	});
 
 	it("alerts an organization without auto top-up", async () => {
 		const org = await seedOrg();

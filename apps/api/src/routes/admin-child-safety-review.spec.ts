@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db, eq, openChildSafetyReviewCase, tables } from "@llmgateway/db";
+import { db, eq, openChildSafetyReviewCase, sql, tables } from "@llmgateway/db";
 import { CHILD_SAFETY_REVIEW_BLOCK_REASON } from "@llmgateway/shared/child-safety-review";
 
 const ORG_ID = "child-safety-org";
@@ -329,6 +329,173 @@ describe("admin child-safety review", () => {
 		);
 		expect(res.status).toBe(409);
 		expect((await organization())?.status).toBe("inactive");
+	});
+
+	describe("re-enable while a case holds the organization", () => {
+		const setStatus = async (status: "active" | "deleted") =>
+			await request(`/admin/organizations/${ORG_ID}/status`, "PATCH", {
+				status,
+				category: "other",
+				internalComment: "Test",
+			});
+		const block = async () => {
+			const res = await request(
+				`/admin/organizations/${ORG_ID}/block`,
+				"POST",
+				{
+					category: "other",
+					internalComment: "Test",
+					reason: "Activity that violates our Terms of Use",
+				},
+			);
+			expect(res.status).toBe(200);
+		};
+		const disable = async () => {
+			expect((await setStatus("deleted")).status).toBe(200);
+		};
+		const decide = async (caseId: string, decision: string) => {
+			const res = await request(`${BASE}/${caseId}/${decision}`, "POST", {
+				note: "Test",
+			});
+			expect(res.status).toBe(200);
+		};
+		const openCase = async (autoSuspend = false) =>
+			(
+				await openChildSafetyReviewCase(
+					evidence("req-1", 0.95),
+					autoSuspend ? { autoSuspend: true } : {},
+				)
+			).caseId;
+
+		test.each([
+			{
+				name: "admin block, then the case is confirmed",
+				lift: "restore",
+				hold: async () => {
+					const caseId = await openCase();
+					await block();
+					await decide(caseId, "suspend");
+					return caseId;
+				},
+			},
+			{
+				name: "admin disable, then the case is confirmed",
+				lift: "restore",
+				hold: async () => {
+					const caseId = await openCase();
+					await disable();
+					await decide(caseId, "suspend");
+					return caseId;
+				},
+			},
+			{
+				name: "confirmed case, then an admin block",
+				lift: "restore",
+				hold: async () => {
+					const caseId = await openCase();
+					await decide(caseId, "suspend");
+					await block();
+					return caseId;
+				},
+			},
+			{
+				name: "automatic suspension, then an admin block",
+				lift: "dismiss",
+				hold: async () => {
+					const caseId = await openCase(true);
+					await block();
+					return caseId;
+				},
+			},
+		])("is refused: $name", async ({ hold, lift }) => {
+			const caseId = await hold();
+
+			const refused = await setStatus("active");
+			expect(refused.status).toBe(409);
+			expect(((await refused.json()) as { message: string }).message).toContain(
+				"child-safety review queue",
+			);
+			expect((await organization())?.status).toBe("deleted");
+
+			// The review queue is the way out.
+			await decide(caseId, lift);
+			expect((await organization())?.status).toBe("deleted");
+			expect((await setStatus("active")).status).toBe(200);
+			expect(await organization()).toMatchObject({
+				status: "active",
+				blockReason: null,
+			});
+		});
+
+		test.each([
+			{ name: "confirmed", autoSuspend: false, lift: "restore" },
+			{ name: "automatic", autoSuspend: true, lift: "dismiss" },
+		])(
+			"works after a suspended ($name), then disabled organization's case is closed",
+			async ({ autoSuspend, lift }) => {
+				const caseId = await openCase(autoSuspend);
+				if (!autoSuspend) {
+					await decide(caseId, "suspend");
+				}
+				await disable();
+				await decide(caseId, lift);
+				expect((await organization())?.status).toBe("deleted");
+
+				expect((await setStatus("active")).status).toBe(200);
+				expect(await organization()).toMatchObject({
+					status: "active",
+					blockReason: null,
+				});
+			},
+		);
+
+		test("is refused for a suspended organization, disabled or not, while the case holds", async () => {
+			await decide(await openCase(), "suspend");
+			expect((await setStatus("active")).status).toBe(409);
+			expect((await organization())?.status).toBe("inactive");
+
+			await disable();
+			expect((await setStatus("active")).status).toBe(409);
+			expect((await organization())?.status).toBe("deleted");
+		});
+
+		test("is refused by a confirmation still being committed", async () => {
+			const caseId = await openCase();
+			await block();
+			let reenabled: Promise<Response> | undefined;
+			await db.transaction(async (tx) => {
+				// As decideChildSafetyReviewCase does: organization, then case.
+				await tx
+					.select({ id: tables.organization.id })
+					.from(tables.organization)
+					.where(eq(tables.organization.id, ORG_ID))
+					.for("update");
+				await tx
+					.update(tables.childSafetyReviewCase)
+					.set({ status: "suspended" })
+					.where(eq(tables.childSafetyReviewCase.id, caseId));
+				reenabled = setStatus("active");
+				// Commit only once the request waits for the organization's lock.
+				await vi.waitFor(
+					async () => {
+						const waiting = await db.execute<{ count: number }>(
+							sql`select count(*)::int as count from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query ilike 'select%from "organization"%for update%'`,
+						);
+						expect(waiting.rows[0]?.count).toBe(1);
+					},
+					{ timeout: 10_000, interval: 20 },
+				);
+			});
+			expect((await reenabled)?.status).toBe(409);
+			expect((await organization())?.status).toBe("deleted");
+		});
+
+		test("an open case without a suspension does not refuse it", async () => {
+			await openCase();
+			await block();
+			expect((await setStatus("active")).status).toBe(200);
+			expect((await organization())?.status).toBe("active");
+		});
 	});
 
 	test("never lifts a block it did not set", async () => {

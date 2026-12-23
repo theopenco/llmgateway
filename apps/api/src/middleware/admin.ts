@@ -111,7 +111,7 @@ const ADMIN_ONLY_ROUTES: RegExp[] = [
 	/^\/abuse-reports(\/.*)?$/,
 	/^\/organizations\/[^/]+\/notes$/,
 	/^\/sign-in-flags(\/.*)?$/,
-	/^\/settings\/blocked-address-flag$/,
+	/^\/settings\/(blocked-address-flag|sign-in-records)$/,
 ];
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);

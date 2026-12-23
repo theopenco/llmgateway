@@ -2,6 +2,8 @@ import Decimal from "decimal.js";
 
 import { isMappingDeactivated } from "@llmgateway/shared/deactivation";
 
+import { getModelAudioConfig } from "./audio-gen";
+
 import type { ApiModel, ApiModelProviderMapping } from "@/lib/fetch-models";
 
 export function estimateImageCost(
@@ -125,4 +127,85 @@ export function studioRate(
 		}
 	}
 	return total.gt(0) ? formatImageCost(total.toNumber()) : null;
+}
+
+const audioPrice = new Intl.NumberFormat("en-US", {
+	style: "currency",
+	currency: "USD",
+	minimumFractionDigits: 2,
+	maximumFractionDigits: 8,
+});
+export function formatAudioCost(cost: number) {
+	return cost > 0 && cost < 0.00000001
+		? "<$0.00000001"
+		: audioPrice.format(cost);
+}
+export function estimateAudioCost(
+	models: ApiModel[],
+	selected: string[],
+	prompt: string,
+	speed: number,
+	instructions = "",
+) {
+	const input = prompt.trim();
+	if (!input || !selected.length) {
+		return null;
+	}
+	const words = input.split(/\s+/).length;
+	const seconds = Math.max(words / 2.5, input.length / 15, 1);
+	let total = new Decimal(0);
+	for (const selection of selected) {
+		const [provider, id] = selection.includes("/")
+			? selection.split("/")
+			: [undefined, selection];
+		const mappings =
+			models
+				.find((model) => model.id === id)
+				?.mappings.filter(
+					(m) =>
+						(!provider || m.providerId === provider) &&
+						m.status === "active" &&
+						!isMappingDeactivated(m),
+				) ?? [];
+		if (!mappings.length) {
+			return null;
+		}
+		const config = getModelAudioConfig(selection);
+		const effectiveSpeed =
+			config.supportsSpeed && config.availableSpeeds.includes(speed)
+				? speed
+				: 1;
+		const inputTokens = Math.ceil(
+			(input.length +
+				(config.supportsInstructions ? instructions.trim().length : 0)) /
+				4,
+		);
+		const prices = mappings.map((mapping) => {
+			const fixed = new Decimal(mapping.requestPrice ?? 0);
+			if (
+				mapping.inputCharacterPrice !== undefined &&
+				mapping.inputCharacterPrice !== null
+			) {
+				return fixed.plus(
+					new Decimal(mapping.inputCharacterPrice).times(input.length),
+				);
+			}
+			const tokensPerSecond = mapping.providerId === "openai" ? 20 : 25;
+			const outputTokens = Math.ceil(
+				(seconds * tokensPerSecond) / effectiveSpeed,
+			);
+			return fixed
+				.plus(new Decimal(mapping.inputPrice ?? 0).times(inputTokens))
+				.plus(
+					new Decimal(
+						mapping.outputAudioPrice ?? mapping.outputPrice ?? 0,
+					).times(outputTokens),
+				);
+		});
+		if (prices.some((n) => !n.isFinite() || n.lte(0))) {
+			return null;
+		}
+		total = total.plus(Decimal.min(...prices));
+	}
+	return formatAudioCost(total.toNumber());
 }

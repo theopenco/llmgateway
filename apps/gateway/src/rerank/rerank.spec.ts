@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
 import { countRerankSearchUnits } from "@/rerank/rerank.js";
@@ -66,6 +66,41 @@ describe("rerank", () => {
 		expect(log?.hasError).toBe(false);
 		// The org retains payloads, so the response content survives insertLog.
 		expect(log?.content).toBeTruthy();
+	});
+
+	test("/v1/rerank maps logit scores to 0-1 and bills reported tokens", async () => {
+		await seedKeys("real-token-rerank-logit", "token-id-rerank-logit");
+		const spy = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				Response.json({ scores: [-3, -1, 2], input_tokens: 57 }),
+			);
+		try {
+			const res = await app.request("/v1/rerank", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${"real-token-rerank-logit"}`,
+				},
+				body: JSON.stringify({
+					model: "nemotron-3.5-rerank-8b",
+					query: "query",
+					documents: ["a", "b", "c"],
+					top_n: 2,
+				}),
+			});
+
+			expect(res.status).toBe(200);
+			const { results } = await res.json();
+			expect(results.map((r: { index: number }) => r.index)).toEqual([2, 1]);
+			expect(results[0].relevance_score).toBeCloseTo(0.880797, 6);
+			expect(results[1].relevance_score).toBeCloseTo(0.268941, 6);
+
+			const [log] = await waitForLogs(1);
+			expect(Number(log.cost)).toBeCloseTo(57 * 0.05e-6, 14);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	test("/v1/rerank does not persist payload when retention is disabled", async () => {
@@ -138,6 +173,59 @@ describe("rerank", () => {
 		expect(log?.hasError).toBe(false);
 		expect(Number(log?.promptTokens)).toBe(billedTokens);
 		expect(Number(log?.cost)).toBeCloseTo(billedTokens * 0.02e-6, 12);
+	});
+
+	test("/v1/rerank bills Prime Intellect usage total tokens", async () => {
+		await db.insert(tables.apiKey).values({
+			id: "token-id-rerank-prime",
+			...hashApiKeyForStorage("real-token-rerank-prime"),
+			projectId: "project-id",
+			description: "Test API Key",
+			createdBy: "user-id",
+		});
+		await db.insert(tables.providerKey).values({
+			id: "provider-key-prime-rerank",
+			...encryptProviderKeyForStorage(
+				"prime-test-key",
+				"provider-key-prime-rerank",
+				"org-id",
+			),
+			provider: "prime-intellect",
+			organizationId: "org-id",
+			baseUrl: harness.mockServerUrl,
+		});
+
+		const query = "secret rerank query";
+		const documents = ["first document", "second document"];
+		const res = await app.request("/v1/rerank", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: "Bearer real-token-rerank-prime",
+			},
+			body: JSON.stringify({
+				model: "prime-intellect/qwen3-reranker-8b",
+				query,
+				documents,
+			}),
+		});
+
+		expect(res.status).toBe(200);
+		const json = await res.json();
+		expect(json.results).toHaveLength(2);
+		expect(json.model).toBe("prime-intellect/qwen3-reranker-8b");
+		// The Prime-shaped mock reply carries no meta.billed_units.
+		expect(json.id).toBe("mock-prime-rerank");
+
+		const billedTokens = [query, ...documents].join(" ").length;
+		const logs = await waitForLogs(1);
+		const log = logs.find(
+			(l) => l.usedModel === "prime-intellect/qwen3-reranker-8b",
+		);
+		expect(log?.hasError).toBe(false);
+		expect(log?.estimatedCost).toBe(false);
+		expect(Number(log?.promptTokens)).toBe(billedTokens);
+		expect(Number(log?.cost)).toBeCloseTo(billedTokens * 0.2e-6, 12);
 	});
 
 	test("/v1/rerank returns 402 when the dev-plan allowance is exhausted and PAYG overflow is off", async () => {

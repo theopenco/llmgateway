@@ -1,12 +1,20 @@
 import {
+	isTrackedKeyHealthy,
+	reportTrackedKeyError,
+	reportTrackedKeySuccess,
+} from "@/lib/api-key-health.js";
+import {
 	findManagedProviderKey,
 	hasManagedProviderCredential,
+	isInternalOnlyManagedKey,
+	listManagedProviderKeys,
 } from "@/lib/cached-queries.js";
 
 import {
 	getProviderDefaultBaseUrl,
 	readProviderKey,
 } from "@llmgateway/actions";
+import { logger } from "@llmgateway/logger";
 import {
 	getProviderEnvValue,
 	getProviderEnvVar,
@@ -14,6 +22,10 @@ import {
 } from "@llmgateway/models";
 
 import { getEnvKeyCount, getProviderEnv } from "./get-provider-env.js";
+
+import type { InferSelectModel, tables } from "@llmgateway/db";
+
+type ManagedKeyRow = InferSelectModel<typeof tables.providerKey>;
 
 export interface ContentFilterCredential {
 	/**
@@ -24,6 +36,8 @@ export interface ContentFilterCredential {
 	providerToken: string;
 	/** Fully resolved endpoint the moderation call posts to. */
 	url: string;
+	/** Set for a managed credential that never serves customers. */
+	internalOnly?: boolean;
 }
 
 /** Credentials that answered 429, by id, until the cooldown ends (epoch ms). */
@@ -70,16 +84,35 @@ function coolingDownIds(now = Date.now()): Set<string> {
 	return ids;
 }
 
+async function hasInternalOnlyCredential(
+	provider: ProviderId,
+): Promise<boolean> {
+	const keys = await listManagedProviderKeys(
+		provider,
+		undefined,
+		false,
+		"internal",
+	);
+	return keys.some(isInternalOnlyManagedKey);
+}
+
 /**
- * The credential a gateway-internal moderation call runs on, rotated over
- * every eligible credential per call. A managed credential supersedes the env
- * vars for its provider entirely, so once one exists the environment is never
- * read — and a provider whose managed credentials cannot serve the call has no
- * env key left to fall back to. The base URL follows the same credential, so a
+ * The credential a call the gateway makes itself runs on (content filter,
+ * request classifier, gateway web search), rotated over every eligible
+ * credential per call. A managed credential supersedes the env vars for its
+ * provider entirely, so once a shared one exists the environment is never read
+ * — and a provider whose managed credentials cannot serve the call has no env
+ * key left to fall back to. The base URL follows the same credential, so a
  * proxied deployment moderates through its proxy.
  *
  * `avoidIds` (credentials that already failed this call) and credentials on a
  * 429 cooldown are skipped while any other credential remains.
+ *
+ * Internal-only credentials go first. While none of them is healthy, off
+ * cooldown and untried, the call falls back to the shared credentials (the env
+ * vars when the provider has no managed one for customers): an unchecked
+ * request is worse than sharing. An unhealthy credential is the last resort.
+ * Customer-only credentials are never used.
  *
  * Always the base credential, never the enterprise-plan env override: this is
  * our own safety filter, not the organization's inference.
@@ -98,53 +131,132 @@ export async function resolveContentFilterCredential(
 		...(cooling.size > 0 ? [new Set(avoidIds)] : []),
 		...(avoidIds.size > 0 ? [new Set<string>()] : []),
 	];
-
-	if (await hasManagedProviderCredential(provider, undefined)) {
-		for (const excludedKeyIds of preferences) {
-			const managedKey = await findManagedProviderKey(provider, {
-				selectionScope,
-				excludedKeyIds,
-				rotateEveryCall: true,
-			});
-			if (managedKey) {
-				return {
-					id: managedKey.id,
-					providerToken: readProviderKey(managedKey),
-					url: buildUrl(managedKey.config?.baseUrl ?? defaultBaseUrl),
-				};
+	const findManaged = async (
+		excludedKeyIds: ReadonlySet<string>,
+		filter?: (key: ManagedKeyRow) => boolean,
+	): Promise<ContentFilterCredential | undefined> => {
+		const managedKey = await findManagedProviderKey(provider, {
+			selectionScope,
+			excludedKeyIds,
+			rotateEveryCall: true,
+			traffic: "internal",
+			filter,
+		});
+		return (
+			managedKey && {
+				id: managedKey.id,
+				providerToken: readProviderKey(managedKey),
+				url: buildUrl(managedKey.config?.baseUrl ?? defaultBaseUrl),
+				...(isInternalOnlyManagedKey(managedKey) && { internalOnly: true }),
 			}
-		}
-		throw new Error(
-			`No managed credential available for provider: ${provider} (content filter)`,
 		);
-	}
-
-	const count = getEnvKeyCount(getProviderEnvVar(provider));
-	const start = envRotation++;
-	let configIndex: number | undefined;
-	for (const excluded of preferences) {
-		for (let offset = 0; offset < count; offset++) {
-			const index = (start + offset) % count;
-			if (!excluded.has(`env:${index}`)) {
-				configIndex = index;
-				break;
-			}
-		}
-		if (configIndex !== undefined) {
-			break;
-		}
-	}
-	const env =
-		configIndex === undefined
-			? getProviderEnv(provider, { advanceRoundRobin: false })
-			: getProviderEnv(provider, { configIndex });
-	const baseUrl =
-		getProviderEnvValue(provider, "baseUrl", env.configIndex) ?? defaultBaseUrl;
-	return {
+	};
+	const envCredential = (
+		env: ReturnType<typeof getProviderEnv>,
+	): ContentFilterCredential => ({
 		id: `env:${env.configIndex}`,
 		providerToken: env.token,
-		url: buildUrl(baseUrl),
+		url: buildUrl(
+			getProviderEnvValue(provider, "baseUrl", env.configIndex) ??
+				defaultBaseUrl,
+		),
+	});
+
+	const [hasSharedManaged, hasInternalOnly] = await Promise.all([
+		hasManagedProviderCredential(provider, undefined),
+		hasInternalOnlyCredential(provider),
+	]);
+	const readsEnvironment = !hasSharedManaged;
+
+	const envCount = readsEnvironment
+		? getEnvKeyCount(getProviderEnvVar(provider))
+		: 0;
+	const envStart = readsEnvironment ? envRotation++ : 0;
+	const findEnv = (
+		excluded: ReadonlySet<string>,
+	): ContentFilterCredential | undefined => {
+		for (let offset = 0; offset < envCount; offset++) {
+			const configIndex = (envStart + offset) % envCount;
+			if (!excluded.has(`env:${configIndex}`)) {
+				return envCredential(getProviderEnv(provider, { configIndex }));
+			}
+		}
+		return undefined;
 	};
+
+	if (hasInternalOnly) {
+		for (const healthyOnly of [true, false]) {
+			for (const excluded of preferences) {
+				const credential =
+					(await findManaged(
+						excluded,
+						(key) =>
+							isInternalOnlyManagedKey(key) &&
+							(!healthyOnly || isTrackedKeyHealthy(key.id)),
+					)) ??
+					(await findManaged(
+						excluded,
+						(key) =>
+							!isInternalOnlyManagedKey(key) &&
+							(!healthyOnly || isTrackedKeyHealthy(key.id, selectionScope)),
+					)) ??
+					findEnv(excluded);
+				if (credential) {
+					return credential;
+				}
+			}
+		}
+	} else {
+		for (const excluded of preferences) {
+			const credential = readsEnvironment
+				? findEnv(excluded)
+				: await findManaged(excluded);
+			if (credential) {
+				return credential;
+			}
+		}
+		if (readsEnvironment) {
+			return envCredential(
+				getProviderEnv(provider, { advanceRoundRobin: false }),
+			);
+		}
+	}
+	throw new Error(
+		`No managed credential available for provider: ${provider} (content filter)`,
+	);
+}
+
+/**
+ * Track the health of an internal-only credential from the calls it serves.
+ * Customer traffic does this for a shared one; without it a revoked
+ * internal-only credential would keep being picked and every check would fail.
+ * A 429 only starts a cooldown. `status` 0 is a network error or timeout.
+ */
+export function reportContentFilterCredentialResult(
+	credential: Pick<ContentFilterCredential, "id" | "internalOnly">,
+	status: number,
+	errorText?: string,
+): void {
+	const { id, internalOnly } = credential;
+	if (!internalOnly) {
+		return;
+	}
+	if (status >= 200 && status < 300) {
+		reportTrackedKeySuccess(id);
+		return;
+	}
+	if (status === 429) {
+		markContentFilterCredentialRateLimited(id);
+		return;
+	}
+	const wasHealthy = isTrackedKeyHealthy(id);
+	reportTrackedKeyError(id, status, errorText);
+	if (wasHealthy && !isTrackedKeyHealthy(id)) {
+		logger.error("Internal-only credential unhealthy, using the shared ones", {
+			providerKeyId: id,
+			status,
+		});
+	}
 }
 
 /**
@@ -155,7 +267,10 @@ export async function resolveContentFilterCredential(
 export async function hasContentFilterCredential(
 	provider: ProviderId,
 ): Promise<boolean> {
-	if (await hasManagedProviderCredential(provider, undefined)) {
+	if (
+		(await hasManagedProviderCredential(provider, undefined)) ||
+		(await hasInternalOnlyCredential(provider))
+	) {
 		return true;
 	}
 	return getEnvKeyCount(getProviderEnvVar(provider)) > 0;

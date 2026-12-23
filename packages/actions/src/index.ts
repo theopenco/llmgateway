@@ -17,6 +17,9 @@ export * from "./apply-service-tier.js";
 export * from "./costs.js";
 export * from "./routing-baseline.js";
 export * from "./prepare-request-body.js";
+export * from "./applied-reasoning-effort.js";
+export { dropEmptyAssistantTurns } from "./drop-empty-assistant-turns.js";
+export { dropUnnamedToolCalls } from "./drop-unnamed-tool-calls.js";
 export * from "./get-provider-endpoint.js";
 export * from "./eu-residency.js";
 export * from "./vertex-api-key-project.js";
@@ -36,12 +39,14 @@ export * from "./org-activity.js";
 export * from "./decision-questions.js";
 export * from "./decision-verification.js";
 export * from "./model-verification.js";
+export { MAX_VERIFIED_CHAT_IMAGES } from "./verification-image.js";
 export * from "./provider-api-format.js";
 export * from "./web-search-format.js";
 
 export { fetchNoRedirect, RedirectError } from "./fetch-no-redirect.js";
 
 export * from "./notification-access.js";
+export * from "./retirement-notices.js";
 export * from "./compliance-alerts.js";
 export * from "./data-streams.js";
 export * from "./data-stream-runner.js";

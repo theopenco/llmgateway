@@ -12,33 +12,33 @@ import { describe, expect, it } from "vitest";
  * destructured or aliased import, a query or raw SQL. No customer-facing
  * route, customer audit log, invoice, email, gateway or dashboard may read
  * them. Add a file only if everything it does with them is staff only. The
- * behavioural guard is admin-org-block-flow.spec.ts.
+ * behavioural guard is admin-org-block-notes.spec.ts.
  */
 const ALLOWED: { path: RegExp; why: string }[] = [
 	{
-		path: /^packages\/db\/src\/(schema|organization-block|sign-in-record|child-safety-review)\.ts$/,
+		path: /^packages\/db\/src\/(schema|organization-block|sign-in-record)\.ts$/,
 		why: "table definitions and their writers",
 	},
 	{ path: /^packages\/db\/migrations\//, why: "migrations" },
 	{
-		path: /^packages\/scripts\/src\/backfill-block-notes(-lib)?\.ts$/,
-		why: "one-off staff backfill",
-	},
-	{
 		path: /^apps\/api\/src\/lib\/organization-blocks\.ts$/,
-		why: "admin block, unblock and reason change",
+		why: "admin block details",
 	},
 	{
 		path: /^apps\/api\/src\/lib\/sign-in-record\.ts$/,
 		why: "writes the record at sign-in; the flag only marks a review item",
 	},
 	{
-		path: /^apps\/api\/src\/routes\/admin(-org-blocks|-org-details|-crm)?\.ts$/,
+		path: /^apps\/api\/src\/lib\/sign-in-addresses\.ts$/,
+		why: "reads the records for admin routes",
+	},
+	{
+		path: /^apps\/api\/src\/routes\/admin(-org-blocks)?\.ts$/,
 		why: "admin routes",
 	},
 	{
 		path: /^apps\/worker\/src\/services\/sign-in-record-retention\.ts$/,
-		why: "backfill and retention purge",
+		why: "copy of new sessions and retention purge",
 	},
 	{ path: /^ee\/admin\//, why: "admin dashboard" },
 	{

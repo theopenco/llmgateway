@@ -10,6 +10,7 @@ import { randomFloatBetween } from "@llmgateway/shared/random";
 import {
 	hasContentFilterCredential,
 	markContentFilterCredentialRateLimited,
+	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
 	type ContentFilterCredential,
 } from "./content-filter-credential.js";
@@ -75,7 +76,22 @@ export interface OpenAIModerationResult {
 	rules?: string[];
 }
 
+/**
+ * A classifier's text scoring on its own, without any image result: how many of
+ * its text chunks it scored, and the scores.
+ */
+export interface ContentFilterTextCheck {
+	expected: number;
+	scored: number;
+	results: OpenAIModerationResult[];
+}
+
 export interface OpenAIContentFilterCheckResult {
+	/**
+	 * Absent when the request had no text to read. Kept when the check as a
+	 * whole ran out of time and `results` is empty.
+	 */
+	textCheck?: ContentFilterTextCheck;
 	flagged: boolean;
 	model: string;
 	upstreamRequestId: string | null;
@@ -485,6 +501,21 @@ function isTransientModerationError(
 	return error.kind === "network" || error.kind === "upstream_5xx";
 }
 
+/**
+ * An internal-only credential the provider refuses to serve. The call moves to
+ * another credential; a shared one is left as is, customer traffic reports it.
+ */
+function isRejectedInternalCredential(
+	credential: ContentFilterCredential,
+	error: ContentFilterModerationError,
+): boolean {
+	return (
+		credential.internalOnly === true &&
+		error.kind === "upstream_4xx" &&
+		(error.status === 401 || error.status === 402 || error.status === 403)
+	);
+}
+
 /** Milliseconds a 429 asks to wait, from `retry-after-ms` or `retry-after`. */
 export function parseRetryAfterMs(
 	headers: Headers,
@@ -575,7 +606,8 @@ export async function hasOpenAIContentFilterCredential(): Promise<boolean> {
 /**
  * One moderation call, each attempt on a credential picked for it. A network
  * error or 5xx retries once on the same credential; a 429 retries up to twice,
- * on another credential when one exists; at most three attempts in all.
+ * on another credential when one exists; at most three attempts in all. A
+ * rejected internal-only credential is replaced by another one.
  * Retried attempts only warn; a failure that survives the retries logs at its
  * kind's level.
  */
@@ -587,6 +619,8 @@ async function runOpenAIContentFilterRequest(
 ): Promise<OpenAIContentFilterRequestResult> {
 	/** Credentials that answered 429 in this call, by when they may retry. */
 	const retryAt = new Map<string, number>();
+	/** Internal-only credentials the provider refused in this call. */
+	const rejectedIds = new Set<string>();
 	const retriesLeft = { rateLimit: 2, transient: 1 };
 	let credential = await resolveOpenAIModerationCredential(new Set());
 	for (let attempt = 1; ; attempt++) {
@@ -601,9 +635,13 @@ async function runOpenAIContentFilterRequest(
 		}
 
 		const rateLimited = isRateLimitedModerationError(result.error);
+		const rejected = isRejectedInternalCredential(credential, result.error);
+		if (rejected) {
+			rejectedIds.add(credential.id);
+		}
 		const retryKind = rateLimited
 			? "rateLimit"
-			: isTransientModerationError(result.error)
+			: rejected || isTransientModerationError(result.error)
 				? "transient"
 				: null;
 		if (rateLimited) {
@@ -620,9 +658,17 @@ async function runOpenAIContentFilterRequest(
 			retriesLeft[retryKind] > 0 &&
 			attempt < OPENAI_MODERATION_MAX_ATTEMPTS
 		) {
-			next = rateLimited
-				? await resolveRetryCredential(new Set(retryAt.keys()), context, signal)
-				: credential;
+			next =
+				rateLimited || rejected
+					? await resolveRetryCredential(
+							new Set([...retryAt.keys(), ...rejectedIds]),
+							context,
+							signal,
+						)
+					: credential;
+			if (next && rejectedIds.has(next.id)) {
+				next = undefined;
+			}
 			if (next) {
 				// A credential that already answered 429 keeps its own retry-after.
 				const nextRetryAt = retryAt.get(next.id);
@@ -856,6 +902,9 @@ async function attemptOpenAIContentFilterRequest(
 		});
 		upstreamText = await upstreamResponse.text();
 	} catch (error) {
+		if (!isCancellationError(error)) {
+			reportContentFilterCredentialResult(credential, 0);
+		}
 		if (signal.aborted || isCancellationError(error)) {
 			throw error;
 		}
@@ -876,6 +925,12 @@ async function attemptOpenAIContentFilterRequest(
 			upstreamRequestId: null,
 		};
 	}
+
+	reportContentFilterCredentialResult(
+		credential,
+		upstreamResponse.status,
+		upstreamText,
+	);
 
 	let responseJson: unknown = null;
 	if (upstreamText.length > 0) {
@@ -928,6 +983,13 @@ async function attemptOpenAIContentFilterRequest(
 	};
 }
 
+/** Results that carry a score; an entry without one judged nothing. */
+function countScoredResults(results: OpenAIModerationResult[]): number {
+	return results.filter((result) =>
+		Object.values(result.category_scores ?? {}).some(Number.isFinite),
+	).length;
+}
+
 export async function checkOpenAIContentFilter(
 	messages: BaseMessage[],
 	context: GatewayContentFilterContext,
@@ -940,6 +1002,11 @@ export async function checkOpenAIContentFilter(
 		kinds?: ("text" | "image")[];
 		/** What the text check reads. Images are always read whole. */
 		scope?: ContentFilterInternalScope;
+		/**
+		 * Called with the text scoring as soon as it is in, images or not; null
+		 * when there is no text to read.
+		 */
+		onTextCheck?: (check: ContentFilterTextCheck | null) => void;
 	},
 ): Promise<OpenAIContentFilterCheckResult> {
 	// Last line of defence: request content never leaves the EU.
@@ -976,6 +1043,9 @@ export async function checkOpenAIContentFilter(
 		return createFailedOpenAIContentFilterResult();
 	}
 
+	const expectedText =
+		moderationRequests.find((request) => request.kind === "text")?.input
+			.length ?? 0;
 	const signal = requestSignal
 		? AbortSignal.any([
 				AbortSignal.timeout(OPENAI_MODERATION_TIMEOUT_MS),
@@ -986,6 +1056,10 @@ export async function checkOpenAIContentFilter(
 	const deadline = startTime + OPENAI_MODERATION_TIMEOUT_MS;
 	let cacheHits = 0;
 	let cacheMisses = 0;
+	let textCheck: ContentFilterTextCheck | undefined;
+	if (expectedText === 0) {
+		options?.onTextCheck?.(null);
+	}
 
 	try {
 		const moderationResults = await Promise.all(
@@ -1007,6 +1081,12 @@ export async function checkOpenAIContentFilter(
 				);
 				cacheHits = result.cacheHits;
 				cacheMisses = result.cacheMisses;
+				textCheck = {
+					expected: expectedText,
+					scored: countScoredResults(result.response.results),
+					results: result.response.results,
+				};
+				options?.onTextCheck?.(textCheck);
 				return result;
 			}),
 		);
@@ -1049,9 +1129,7 @@ export async function checkOpenAIContentFilter(
 			requestCount: moderationRequests.length,
 			imageRequestCount: imageInputs.length,
 			scope,
-			textChunkCount: moderationRequests.find(
-				(request) => request.kind === "text",
-			)?.input.length,
+			textChunkCount: expectedText || undefined,
 			cacheHits,
 			cacheMisses,
 			flaggedCategories: getFlaggedCategories(results),
@@ -1065,6 +1143,7 @@ export async function checkOpenAIContentFilter(
 			results,
 			responses,
 			errors,
+			...(textCheck ? { textCheck } : {}),
 		};
 	} catch (error) {
 		if (requestSignal?.aborted || isCancellationError(error)) {
@@ -1087,6 +1166,19 @@ export async function checkOpenAIContentFilter(
 			error,
 		);
 
-		return createFailedOpenAIContentFilterResult(null, [moderationError]);
+		// Out of budget: the check's results are dropped, the text's included.
+		// `textCheck` still tells a text that was scored from one that was not.
+		return {
+			...createFailedOpenAIContentFilterResult(null, [moderationError]),
+			...(expectedText > 0
+				? {
+						textCheck: textCheck ?? {
+							expected: expectedText,
+							scored: 0,
+							results: [],
+						},
+					}
+				: {}),
+		};
 	}
 }

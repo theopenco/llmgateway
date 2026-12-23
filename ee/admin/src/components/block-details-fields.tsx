@@ -12,7 +12,6 @@ import { Textarea } from "@/components/ui/textarea";
 
 import {
 	ACCOUNT_BLOCK_REASONS,
-	DEFAULT_ACCOUNT_BLOCK_REASON,
 	ORGANIZATION_BLOCK_CATEGORIES,
 	ORGANIZATION_BLOCK_CATEGORY_LABELS,
 } from "@llmgateway/shared/account-block";
@@ -25,13 +24,14 @@ import type {
 export interface BlockDetails {
 	category: OrganizationBlockCategory | "";
 	internalComment: string;
-	reason: AccountBlockReason;
+	/** No default: the admin picks what the customer is told. */
+	reason: AccountBlockReason | "";
 }
 
 export const EMPTY_BLOCK_DETAILS: BlockDetails = {
 	category: "",
 	internalComment: "",
-	reason: DEFAULT_ACCOUNT_BLOCK_REASON,
+	reason: "",
 };
 
 /** Category and comment are required on the server for every block. */
@@ -112,7 +112,7 @@ export function BlockDetailsFields({
 						disabled={disabled}
 					>
 						<SelectTrigger id={`${idPrefix}-reason`} className="w-full">
-							<SelectValue />
+							<SelectValue placeholder="Choose a reason" />
 						</SelectTrigger>
 						<SelectContent>
 							{ACCOUNT_BLOCK_REASONS.map((reason) => (
@@ -123,8 +123,8 @@ export function BlockDetailsFields({
 						</SelectContent>
 					</Select>
 					<p className="text-sm text-muted-foreground">
-						Shown to members at sign-in and in API and gateway errors. Can be
-						changed later without unblocking.
+						Shown to members at sign-in and in API and gateway errors. Pick the
+						one that is true for this block.
 					</p>
 				</div>
 			) : null}

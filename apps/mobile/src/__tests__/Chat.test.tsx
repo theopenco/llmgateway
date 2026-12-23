@@ -10,12 +10,14 @@ import {
 } from "@testing-library/react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
+import { readChat } from "@/api/chat-messages";
 import { api, client, queryClient } from "@/api/client";
 import { streamCompletion } from "@/api/completion";
 import * as loungeCompletion from "@/api/lounge-completion";
 import { rememberProjectExchange } from "@/api/project-memory";
 import { uncertainToolOutcome } from "@/api/tool-parts";
 import { DictationSheet } from "@/components/DictationSheet";
+import { pickAttachments } from "@/lib/chat-files";
 import { Chat } from "@/screens/Chat";
 
 import type { ToolPart } from "@/api/tool-parts";
@@ -24,7 +26,10 @@ jest.mock("@react-native-clipboard/clipboard", () => ({
 	setString: jest.fn(),
 }));
 jest.mock("@/api/client", () => ({
-	api: { useQuery: jest.fn(), useMutation: () => ({ mutate: jest.fn() }) },
+	api: {
+		useQuery: jest.fn(),
+		useMutation: jest.fn(() => ({ mutate: jest.fn() })),
+	},
 	client: { GET: jest.fn(), POST: jest.fn(), PATCH: jest.fn() },
 	queryClient: { invalidateQueries: jest.fn() },
 }));
@@ -33,12 +38,12 @@ jest.mock("@/api/project-memory", () => ({
 }));
 jest.mock("@/api/completion", () => ({ streamCompletion: jest.fn() }));
 jest.mock("@/api/chat-context", () => ({ chatContext: async () => "" }));
+jest.mock("@/lib/chat-files", () => ({
+	...jest.requireActual("@/lib/chat-files"),
+	pickAttachments: jest.fn(),
+}));
 jest.mock("@/lib/preferences", () => ({
-	defaultChatSettings: {
-		systemPrompt: "",
-		reasoningEffort: "auto",
-		webSearch: false,
-	},
+	...jest.requireActual("@/lib/preferences"),
 	usePreferences: () => ({
 		data: {
 			chat: {
@@ -49,13 +54,12 @@ jest.mock("@/lib/preferences", () => ({
 		},
 	}),
 }));
-jest.mock("@react-navigation/native", () => ({
-	NavigationContext: jest
-		.requireActual<{ createContext: (value: undefined) => unknown }>("react")
-		.createContext(undefined),
-}));
+jest.mock("@/auth/session", () => ({ auth: {} }));
 jest.mock("@/components/ChatSettings", () => ({ ChatSettings: () => null }));
-jest.mock("@/components/ModelPicker", () => ({ ModelPicker: () => null }));
+jest.mock("@/components/ModelPicker", () => ({
+	ModelPicker: () => null,
+	ModelSheet: () => null,
+}));
 jest.mock("@/components/DictationSheet", () => ({
 	DictationSheet: jest.fn(() => null),
 }));
@@ -68,6 +72,12 @@ const post = client.POST as jest.Mock<
 	Promise<unknown>,
 	[string, { body?: { tools?: string } }?]
 >;
+/** Answers the conversation query; every other query stays empty. */
+function saved(data: unknown) {
+	query.mockImplementation((_method, path) => ({
+		data: path === "/chats/{id}" ? data : undefined,
+	}));
+}
 const image = "data:image/png;base64,aW1hZ2U=";
 const savedImages = JSON.stringify([
 	{ type: "image_url", image_url: { url: image } },
@@ -95,9 +105,7 @@ beforeEach(() => {
 	jest
 		.mocked(client.GET)
 		.mockResolvedValue({ data: { connectors: [] }, response: new Response() });
-	query.mockReturnValue({
-		data: { chat: { title: "Fixture", model: "auto" }, messages },
-	});
+	saved({ chat: { title: "Fixture", model: "auto" }, messages });
 	jest.mocked(streamCompletion).mockImplementation(async ({ onDelta }) => {
 		onDelta({
 			content: "New response",
@@ -129,18 +137,16 @@ const proposal: ToolPart = {
 	approval: { id: "approval", signature: "fixture-signature" },
 };
 function withProposal() {
-	query.mockReturnValue({
-		data: {
-			chat: { title: "Fixture", model: "auto" },
-			messages: [
-				messages[0],
-				{
-					...messages[1],
-					tools: JSON.stringify([proposal]),
-					toolParts: [proposal],
-				},
-			],
-		},
+	saved({
+		chat: { title: "Fixture", model: "auto" },
+		messages: [
+			messages[0],
+			{
+				...messages[1],
+				tools: JSON.stringify([proposal]),
+				toolParts: [proposal],
+			},
+		],
 	});
 	return jest
 		.spyOn(loungeCompletion, "generateLoungeReply")
@@ -250,7 +256,10 @@ test("declining saves the decision and continues without calling the connected a
 	expect(client.POST).toHaveBeenCalledWith(
 		"/connectors/{connectorId}/tools/{toolName}",
 		expect.objectContaining({
-			headers: expect.objectContaining({ "x-tool-approved": "false" }),
+			headers: expect.objectContaining({
+				"x-tool-approved": "false",
+				"x-tool-chat-id": "chat",
+			}),
 		}),
 	);
 	expect(generate).toHaveBeenCalledWith(
@@ -443,7 +452,7 @@ test("shows a sent message at once and keeps the reply until the saved chat relo
 	await act(async () => reload?.());
 });
 
-test("retries the last answer with its original attachments and replaces the saved assistant", async () => {
+test("retries with the original attachments and saves a new answer to the same prompt", async () => {
 	await showChat("chat");
 	const user = userEvent.setup();
 	await user.type(screen.getByLabelText("Message"), "My next question");
@@ -453,7 +462,8 @@ test("retries the last answer with its original attachments and replaces the sav
 			"/chats/{id}/messages",
 			expect.objectContaining({
 				body: expect.objectContaining({
-					id: "assistant",
+					id: undefined,
+					replyToId: "user",
 					content: "New response",
 					sources: JSON.stringify([
 						{
@@ -487,6 +497,13 @@ test("retries the last answer with its original attachments and replaces the sav
 });
 
 test("preserves attachments when editing and excludes later replies from regeneration", async () => {
+	const patch = client.PATCH as jest.Mock<Promise<unknown>, [string]>;
+	patch.mockImplementation(async (path) => ({
+		data: path.endsWith("/{messageId}")
+			? { message: { id: "revised" }, previousChatId: "copy" }
+			: undefined,
+		response: new Response(),
+	}));
 	await showChat("chat");
 	const user = userEvent.setup();
 	await user.press(screen.getByRole("button", { name: "Edit message" }));
@@ -494,14 +511,25 @@ test("preserves attachments when editing and excludes later replies from regener
 	await user.type(screen.getByLabelText("Edited message"), "Revised question");
 	await user.press(screen.getByRole("button", { name: "Save and regenerate" }));
 	await waitFor(() => expect(client.POST).toHaveBeenCalledTimes(1));
+	expect(client.POST).toHaveBeenCalledWith(
+		"/chats/{id}/messages",
+		expect.objectContaining({
+			body: expect.objectContaining({
+				role: "assistant",
+				replyToId: "revised",
+			}),
+		}),
+	);
 	expect(client.PATCH).toHaveBeenCalledWith(
 		"/chats/{id}/messages/{messageId}",
 		{
 			params: { path: { id: "chat", messageId: "user" } },
 			body: {
-				content: "Revised question",
-				images: savedImages,
-				audios: undefined,
+				revision: {
+					content: "Revised question",
+					images: savedImages,
+					audios: undefined,
+				},
 			},
 		},
 	);
@@ -521,20 +549,48 @@ test("preserves attachments when editing and excludes later replies from regener
 	);
 });
 
+test("an edit that could not be saved leaves its words in the message box", async () => {
+	jest.mocked(client.PATCH).mockImplementation(async (path) => {
+		if (path === "/chats/{id}/messages/{messageId}") {
+			throw new Error("Offline");
+		}
+		return { data: undefined, response: new Response() };
+	});
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Edit message" }));
+	await user.clear(screen.getByLabelText("Edited message"));
+	await user.type(screen.getByLabelText("Edited message"), "Revised question");
+	await user.press(screen.getByRole("button", { name: "Save and regenerate" }));
+	expect(await screen.findByRole("alert")).toHaveTextContent("Offline");
+	expect(screen.getByLabelText("Message")).toHaveDisplayValue(
+		"Revised question",
+	);
+	expect(streamCompletion).not.toHaveBeenCalled();
+});
+
+test("says why a photo could not be added", async () => {
+	jest
+		.mocked(pickAttachments)
+		.mockRejectedValueOnce(new Error("Allow camera access"));
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Add to message" }));
+	await user.press(screen.getByRole("menuitem", { name: "Take photo" }));
+	expect(await screen.findByRole("alert")).toHaveTextContent(
+		"Allow camera access",
+	);
+});
+
 test("keeps temporary messages out of persisted history and supports copying and reasoning", async () => {
-	query.mockReturnValue({ data: undefined });
+	saved(undefined);
 	await showChat();
 	const user = userEvent.setup();
 	await user.press(
 		screen.getByRole("button", { name: "Conversation options" }),
 	);
-	await fireEvent(
-		screen.getByRole("switch", { name: "Temporary conversation" }),
-		"valueChange",
-		true,
-	);
 	await user.press(
-		screen.getByRole("button", { name: "Close conversation options" }),
+		screen.getByRole("menuitem", { name: "Temporary conversation" }),
 	);
 	await user.type(screen.getByLabelText("Message"), "Temporary question");
 	await user.press(screen.getByRole("button", { name: "Send message" }));
@@ -549,11 +605,9 @@ test("keeps temporary messages out of persisted history and supports copying and
 });
 
 test("learns project memory only after saving the completed assistant reply", async () => {
-	query.mockReturnValue({
-		data: {
-			chat: { title: "Fixture", model: "auto", projectId: "knowledge" },
-			messages,
-		},
+	saved({
+		chat: { title: "Fixture", model: "auto", projectId: "knowledge" },
+		messages,
 	});
 	await showChat("chat");
 	await userEvent
@@ -606,4 +660,111 @@ test("opens voice from an empty composer and switches to send for a draft", asyn
 	expect(
 		screen.queryByRole("button", { name: "Start voice conversation" }),
 	).not.toBeOnTheScreen();
+});
+
+test.each(["Offline", "The response ended before any content arrived."])(
+	"a failed retry keeps the original response: %s",
+	async (error) => {
+		if (error === "Offline") {
+			jest.mocked(streamCompletion).mockRejectedValueOnce(new Error(error));
+		} else {
+			jest.mocked(streamCompletion).mockResolvedValueOnce(undefined);
+		}
+		await showChat("chat");
+		await userEvent
+			.setup()
+			.press(screen.getByRole("button", { name: "Retry last response" }));
+		await screen.findByText(error);
+		expect(screen.getByText("Original response")).toBeOnTheScreen();
+		expect(client.POST).not.toHaveBeenCalled();
+	},
+);
+
+test("earlier replies are readable but only the latest answer goes into the next prompt", async () => {
+	const history = readChat({
+		chat: { title: "Fixture", model: "auto" },
+		messages: [
+			...messages,
+			{ ...messages[1], id: "new", content: "Second answer" },
+		],
+	} as unknown as Parameters<typeof readChat>[0]);
+	saved(history);
+	await showChat("chat");
+	const user = userEvent.setup();
+	expect(screen.queryByText("Original response")).not.toBeOnTheScreen();
+	await user.press(screen.getByText("Previous replies (1)"));
+	expect(screen.getByText("Original response")).toBeOnTheScreen();
+	await user.type(screen.getByLabelText("Message"), "Follow up");
+	await user.press(screen.getByRole("button", { name: "Send message" }));
+	await waitFor(() => expect(streamCompletion).toHaveBeenCalled());
+	const answers = jest
+		.mocked(streamCompletion)
+		.mock.calls[0][0].messages.filter(
+			(message) => message.role === "assistant",
+		);
+	expect(answers).toEqual([{ role: "assistant", content: "Second answer" }]);
+});
+
+test("keeps a generated retry available to copy when a newer prompt prevents saving", async () => {
+	jest.mocked(client.POST).mockRejectedValueOnce(new Error("Prompt changed"));
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.press(screen.getByRole("button", { name: "Retry last response" }));
+	await screen.findByText("Prompt changed");
+	expect(screen.getByText("New response")).toBeOnTheScreen();
+	expect(screen.getByText("Original response")).toBeOnTheScreen();
+	await user.press(
+		screen.getAllByRole("button", { name: "Copy message" }).at(-1)!,
+	);
+	expect(Clipboard.setString).toHaveBeenCalledWith("New response");
+	await user.press(
+		screen.getByRole("button", { name: "Dismiss unsaved reply" }),
+	);
+	expect(screen.queryByText("New response")).toBeNull();
+});
+
+test("a failed connector lookup sends plain text once and never stores the lookup error", async () => {
+	jest
+		.mocked(client.GET)
+		.mockRejectedValueOnce(new Error("Discovery unavailable"));
+	await showChat("chat");
+	const user = userEvent.setup();
+	await user.type(screen.getByLabelText("Message"), "A plain question");
+	await user.press(screen.getByRole("button", { name: "Send message" }));
+	await waitFor(() =>
+		expect(client.POST).toHaveBeenLastCalledWith(
+			"/chats/{id}/messages",
+			expect.objectContaining({
+				body: expect.objectContaining({
+					role: "assistant",
+					content: "New response",
+				}),
+			}),
+		),
+	);
+	expect(streamCompletion).toHaveBeenCalledTimes(1);
+	expect(JSON.stringify(post.mock.calls)).not.toContain(
+		"Discovery unavailable",
+	);
+});
+
+test("saved panes require an explicit resume without sending a prompt", async () => {
+	const mutate = jest.fn();
+	(api.useMutation as jest.Mock).mockReturnValue({ mutate });
+	saved({
+		chat: { id: "chat", model: "auto", comparisonEnabled: false },
+		messages,
+		savedComparisonChatIds: ["other"],
+	});
+	await showChat("chat");
+	expect(mutate).not.toHaveBeenCalled();
+	await userEvent
+		.setup()
+		.press(screen.getByRole("button", { name: "Resume comparison" }));
+	expect(mutate).toHaveBeenCalledWith({
+		params: { path: { id: "chat" } },
+		body: { comparisonEnabled: true },
+	});
+	expect(client.POST).not.toHaveBeenCalled();
+	expect(streamCompletion).not.toHaveBeenCalled();
 });

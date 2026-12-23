@@ -11,7 +11,8 @@ import {
 	loadSummaries,
 	parseUserAgent,
 } from "@/lib/crm.js";
-import { adminMiddleware } from "@/middleware/admin.js";
+import { signInAddresses } from "@/lib/sign-in-addresses.js";
+import { adminMiddleware, getAdminRole } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
 
 import {
@@ -472,6 +473,7 @@ adminCrm.openapi(getAccount, async (c) => {
 				.where(inArray(sql`lower(${tables.user.email})`, emails))
 		: [];
 	const userIds = users.map((u) => u.id);
+	const signIns = signInAddresses(getAdminRole(c.get("user")!), { userIds });
 	const thirtyAgo = new Date(now.getTime() - THIRTY_DAYS_MS);
 	const sixtyAgo = new Date(now.getTime() - SIXTY_DAYS_MS);
 	const ninetyAgo = now.getTime() - NINETY_DAYS_MS;
@@ -491,18 +493,14 @@ adminCrm.openapi(getAccount, async (c) => {
 	] = await Promise.all([
 		userIds.length
 			? db
-					.selectDistinctOn([tables.signInRecord.userId], {
-						userId: tables.signInRecord.userId,
-						updatedAt: tables.signInRecord.lastSeenAt,
-						ipAddress: tables.signInRecord.ipAddress,
-						userAgent: tables.signInRecord.userAgent,
+					.selectDistinctOn([signIns.userId], {
+						userId: signIns.userId,
+						updatedAt: signIns.lastSeenAt,
+						ipAddress: signIns.ipAddress,
+						userAgent: signIns.userAgent,
 					})
-					.from(tables.signInRecord)
-					.where(inArray(tables.signInRecord.userId, userIds))
-					.orderBy(
-						tables.signInRecord.userId,
-						desc(tables.signInRecord.lastSeenAt),
-					)
+					.from(signIns)
+					.orderBy(signIns.userId, desc(signIns.lastSeenAt))
 			: [],
 		userIds.length
 			? db
@@ -716,7 +714,7 @@ adminCrm.openapi(getAccount, async (c) => {
 						githubUsername: user.githubUsername,
 						xUsername: user.xUsername,
 						lastSeenAt: iso(session?.updatedAt),
-						lastIp: session?.ipAddress ?? null,
+						lastIp: session?.ipAddress || null,
 						device: parseUserAgent(session?.userAgent),
 						sessionCount: Number(
 							sessionCounts.find((s) => s.userId === user.id)?.n ?? 0,

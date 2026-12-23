@@ -7,9 +7,12 @@ import { clearGatewayKey } from "@/api/completion";
 import { config } from "@/config";
 import { clearCallTranscriptionModel } from "@/lib/call-transcription-model";
 import { clearCanvasModel } from "@/lib/canvas-model";
+import { clearChatModel } from "@/lib/chat-model";
 import { clearEscapeModel } from "@/lib/escape-model";
 import { clearPreferences } from "@/lib/preferences";
 import { clearWorkspace } from "@/lib/workspace";
+
+import { withSignInChallenge } from "@llmgateway/shared/sign-in-challenge";
 
 const service = "io.llmgateway.lounge.session";
 export const auth = createAuthClient({
@@ -28,7 +31,10 @@ export async function restoreSession() {
 }
 
 export async function signIn(email: string, password: string) {
-	const result = await auth.signIn.email({ email: email.trim(), password });
+	const body = { email: email.trim(), password };
+	const result = await withSignInChallenge((headers) =>
+		headers ? auth.signIn.email(body, { headers }) : auth.signIn.email(body),
+	);
 	if (result.error) {
 		throw new Error(result.error.message ?? "Sign-in failed.");
 	}
@@ -41,6 +47,24 @@ export async function signIn(email: string, password: string) {
 		await discardSession(result.data.token);
 		throw error;
 	}
+}
+
+/** Creates an account and, when the server allows it, signs in to it. */
+export async function signUp(input: {
+	name: string;
+	email: string;
+	password: string;
+}) {
+	const result = await auth.signUp.email({
+		name: input.name.trim(),
+		email: input.email.trim(),
+		password: input.password,
+		callbackURL: config.webUrl,
+	});
+	if (result.error) {
+		throw new Error(result.error.message ?? "Could not create your account.");
+	}
+	return result.data.token ? await acceptSession(result.data.token) : null;
 }
 
 export async function acceptSession(token: string, signal?: AbortSignal) {
@@ -85,6 +109,7 @@ export async function clearSession() {
 	await clearWorkspace();
 	await clearCallTranscriptionModel();
 	await clearCanvasModel();
+	await clearChatModel();
 	await clearEscapeModel();
 	await clearPreferences();
 	await Keychain.resetGenericPassword({ service });

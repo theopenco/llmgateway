@@ -5,19 +5,16 @@ import { computeImagePdq, PdqBusyError } from "@/lib/image-pdq.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { processImageUrl } from "@llmgateway/actions";
-import { db, shortid, tables } from "@llmgateway/db";
+import { db, shortid, tables, toIndexedText } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
-import {
-	CONTENT_FILTER_CSAM_CATEGORY,
-	getContentFilterRuleGroup,
-	INTERNAL_CLASSIFIER_MODEL,
-} from "@llmgateway/shared";
+import { CONTENT_FILTER_CSAM_CATEGORY } from "@llmgateway/shared";
 import {
 	FLAGGED_PAYLOAD_ZDR_GROUPS,
 	getFlaggedPayloadExpiry,
 	MAX_FLAGGED_PAYLOAD_BYTES,
 	MAX_FLAGGED_PAYLOAD_IMAGE_BYTES,
 	MAX_FLAGGED_PAYLOAD_IMAGES,
+	toFallbackPayloadClassifier,
 	type FlaggedPayload,
 	type FlaggedPayloadImage,
 	type FlaggedPayloadImageHash,
@@ -627,62 +624,24 @@ async function hashImages(
 }
 
 /**
- * An internal classifier verdict naming a minor in a sexual context: a
- * child-safety rule, or its `minor` flag with a sexual rule. Its tags are
- * topical and its `minor` flag alone also fires on benign content about
- * children, so neither counts on its own.
- */
-function isInternalMinorVerdict(verdict: Record<string, unknown>): boolean {
-	const groups = (Array.isArray(verdict.reasons) ? verdict.reasons : []).map(
-		(rule) =>
-			typeof rule === "string" ? getContentFilterRuleGroup(rule) : null,
-	);
-	return (
-		groups.includes("csam") ||
-		(verdict.minor === true && groups.includes("sexual"))
-	);
-}
-
-/**
- * Whether any classifier, deciding or shadow, raised a minor signal: an
- * OpenAI `sexual/minors` score at or above `threshold` on any input, or an
- * internal classifier minor verdict ({@link isInternalMinorVerdict}).
+ * Whether OpenAI moderation scored `sexual/minors` at or above `threshold`
+ * on any input, from the deciding check or a shadow. Only OpenAI's scores
+ * count: other classifiers either have no calibrated score or fire far too
+ * often to bound how many images are kept.
  */
 export function detectMinorSignal(
 	checks: readonly ContentFilterCheckResult[],
 	threshold: number,
 ): boolean {
-	for (const check of checks) {
-		for (const result of check.results) {
-			// Only OpenAI's scores are calibrated for the threshold; text-only
-			// classifiers delegate images to OpenAI.
+	return checks.some((check) =>
+		check.results.some((result) => {
+			// Text-only classifiers delegate images to OpenAI.
 			const fromOpenAI =
 				check.classifier === "openai" || result.input_type === "image";
 			const score = result.category_scores?.[CONTENT_FILTER_CSAM_CATEGORY];
-			if (fromOpenAI && typeof score === "number" && score >= threshold) {
-				return true;
-			}
-		}
-		if (check.classifier !== "internal") {
-			continue;
-		}
-		for (const response of check.responses) {
-			if (response.model !== INTERNAL_CLASSIFIER_MODEL) {
-				continue;
-			}
-			if (
-				(response.results ?? []).some(
-					(verdict) =>
-						verdict !== null &&
-						typeof verdict === "object" &&
-						isInternalMinorVerdict(verdict),
-				)
-			) {
-				return true;
-			}
-		}
-	}
-	return false;
+			return fromOpenAI && typeof score === "number" && score >= threshold;
+		}),
+	);
 }
 
 /**
@@ -742,6 +701,16 @@ export function buildFlaggedPayload(
 	};
 }
 
+export interface FlaggedVideo extends Pick<
+	FlaggedPayloadImageHash,
+	"sha256" | "md5" | "urlSha256" | "mimeType" | "bytes" | "error"
+> {
+	/** Position among the request's videos, as in the finding's categories. */
+	index: number;
+	/** The file, when it is kept; the caller applies the size cap. */
+	data?: Buffer;
+}
+
 export interface StoreFlaggedPayloadOptions {
 	/** What flagged it: a tiered plan, or another detector in its shape. */
 	plan: Pick<
@@ -768,6 +737,8 @@ export interface StoreFlaggedPayloadOptions {
 	preloadedImages?: Map<string, { bytes: Buffer; mimeType?: string }>;
 	/** Image indices that caused the finding; kept before the newest others. */
 	priorityImageIndices?: readonly number[];
+	/** Videos that caused the finding, listed after the images. */
+	videos?: readonly FlaggedVideo[];
 	now?: Date;
 }
 
@@ -792,10 +763,21 @@ export async function storeFlaggedPayload(
 					options.priorityImageIndices,
 				)
 			: { hashes: [], images: [] };
+	for (const { index: videoIndex, data, ...video } of options.videos ?? []) {
+		const index = payload.imageCount + videoIndex;
+		hashes.push({ index, media: "video", ...video, stored: Boolean(data) });
+		if (data) {
+			images.push({
+				index,
+				mimeType: video.mimeType ?? "application/octet-stream",
+				data: data.toString("base64"),
+			});
+		}
+	}
 	await db.insert(tables.contentFilterFlaggedPayload).values({
 		id,
 		createdAt: now,
-		requestId: context.requestId,
+		requestId: toIndexedText(context.requestId),
 		organizationId: context.organizationId,
 		projectId: context.projectId,
 		apiKeyId: context.apiKeyId,
@@ -838,8 +820,9 @@ export async function storeFlaggedPayload(
 
 /**
  * Preserve the request when the deciding verdict matched a preserved group,
- * or, with its images, when it carries images and any classifier raised a
- * minor signal. Runs detached from the request (tracked for graceful
+ * or, with its images, when it carries images and OpenAI scored it at the
+ * minor-signal threshold. A fallback verdict is preserved under the same rules,
+ * marked in `classifier`. Runs detached from the request (tracked for graceful
  * shutdown); a failure is logged and never affects the response.
  */
 export function preserveFlaggedContentFilterPayload(
@@ -863,9 +846,9 @@ export function preserveFlaggedContentFilterPayload(
 		options.evaluation,
 		options.origin.zeroDataRetention,
 	);
-	// A request with images that fires a minor signal keeps its images: a
-	// benign image with a sexualizing prompt about a minor is reportable, and
-	// only the bytes show what was asked of it. It counts as `csam`, so it is
+	// A request with images that OpenAI scores at the minor-signal threshold
+	// keeps its images: a benign image with a sexualizing prompt about a minor
+	// is reportable, and only the bytes show what was asked of it. It counts as `csam`, so it is
 	// kept under zero data retention too; Enterprise stays excluded.
 	const keepImages =
 		plan.preserveFlaggedPayloads &&
@@ -875,20 +858,70 @@ export function preserveFlaggedContentFilterPayload(
 	if (keepImages && !groups.includes("csam")) {
 		groups.push("csam");
 	}
-	if (groups.length === 0) {
+	const store = (payload: PreservedPayload) =>
+		storeInBackground({ ...storeOptions, ...payload });
+	const { fallback } = options.evaluation;
+	const fallbackGroups =
+		fallback?.classifier === undefined
+			? []
+			: getPreservedFlaggedGroups(
+					plan,
+					fallback,
+					options.origin.zeroDataRetention,
+				);
+	if (fallback?.classifier === undefined || fallbackGroups.length === 0) {
+		if (groups.length > 0) {
+			store({ plan, evaluation: options.evaluation, groups, keepImages });
+		}
 		return;
 	}
+	const fallbackPayload = {
+		plan: {
+			...plan,
+			classifier: toFallbackPayloadClassifier(fallback.classifier),
+		},
+		evaluation: {
+			action: fallback.action,
+			matchedCategories: fallback.matchedCategories,
+			categoryScores: fallback.categoryScores,
+			// The fallback only ever reads the text verdict.
+			matchedInputTypes: ["text" as const],
+			categoryInputTypes: Object.fromEntries(
+				fallback.matchedCategories.map((category) => [
+					category,
+					["text" as const],
+				]),
+			),
+		},
+	};
+	if (!options.evaluation.violation) {
+		// One row: the deciding verdict flagged nothing of its own.
+		store({
+			...fallbackPayload,
+			groups: [...new Set([...fallbackGroups, ...groups])],
+			keepImages,
+		});
+		return;
+	}
+	// The deciding classifier flagged an image: its row stays as it is.
+	if (groups.length > 0) {
+		store({ plan, evaluation: options.evaluation, groups, keepImages });
+	}
+	store({ ...fallbackPayload, groups: fallbackGroups, keepImages: false });
+}
+
+type PreservedPayload = Pick<
+	StoreFlaggedPayloadOptions,
+	"plan" | "evaluation" | "groups"
+> & { keepImages: boolean };
+
+function storeInBackground(
+	options: Omit<StoreFlaggedPayloadOptions, "keepImages"> & PreservedPayload,
+): void {
+	const { groups, keepImages } = options;
 	void trackPendingWork(
 		Promise.resolve()
-			.then(
-				async () =>
-					await storeFlaggedPayload({
-						...storeOptions,
-						plan,
-						groups,
-						keepImages,
-					}),
-			)
+			.then(async () => await storeFlaggedPayload(options))
 			.then((id) => {
 				logger.info("gateway_content_filter_payload_preserved", {
 					requestId: options.context.requestId,

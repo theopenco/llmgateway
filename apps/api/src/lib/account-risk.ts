@@ -8,15 +8,7 @@ import {
 import { notifyHighRiskAccount } from "@/utils/discord.js";
 
 import { logAuditEvent } from "@llmgateway/audit";
-import {
-	addOrganizationNote,
-	and,
-	cdb,
-	db,
-	eq,
-	inArray,
-	tables,
-} from "@llmgateway/db";
+import { and, cdb, db, eq, inArray, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getClientIpFromHeaders } from "@llmgateway/shared/client-ip";
 
@@ -71,23 +63,6 @@ export async function flagUserIfAbusiveIp(options: {
 			.where(eq(tables.user.id, userId));
 
 		const organizationIds = await syncUserRiskFlagToOrganizations(userId);
-		// The staff-only reason behind the automatic restriction. A failed note
-		// never skips the alert below.
-		for (const organizationId of organizationIds) {
-			try {
-				await addOrganizationNote(db, {
-					organizationId,
-					category: "fraud",
-					body: `Automatic high-risk flag at ${source}: ${describeAbuseReport(report)} (address ${ip}).`,
-				});
-			} catch (error) {
-				logger.error(
-					"Failed to note the high-risk flag",
-					error instanceof Error ? error : new Error(String(error)),
-					{ userId, organizationId },
-				);
-			}
-		}
 
 		logger.warn("Account flagged as high risk", {
 			userId,
@@ -158,9 +133,16 @@ export async function syncUserRiskFlagToOrganizations(
 	return soleMemberOrganizationIds;
 }
 
-/** Whether a newly created organization must start out flagged. */
-export async function isUserHighRisk(userId: string): Promise<boolean> {
-	const user = await db.query.user.findFirst({
+/**
+ * Whether a newly created organization must start out flagged. Pass the
+ * creating transaction so the read does not wait for a second pooled
+ * connection while that transaction holds one.
+ */
+export async function isUserHighRisk(
+	userId: string,
+	executor: Pick<typeof db, "query"> = db,
+): Promise<boolean> {
+	const user = await executor.query.user.findFirst({
 		where: { id: { eq: userId } },
 		columns: { riskStatus: true },
 	});

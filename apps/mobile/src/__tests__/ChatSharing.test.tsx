@@ -27,9 +27,17 @@ jest.useFakeTimers();
 
 beforeEach(() => {
 	jest.clearAllMocks();
-	(api.useQuery as jest.Mock).mockReturnValue({
-		data: { share: { allowForking: true, allowDiscovery: false } },
-	});
+	(api.useQuery as jest.Mock).mockImplementation((_, path: string) => ({
+		data:
+			path === "/orgs"
+				? {
+						organizations: [
+							{ id: "other", name: "Other team" },
+							{ id: "organization", name: "Current team" },
+						],
+					}
+				: { share: { allowForking: true, allowDiscovery: false } },
+	}));
 	jest
 		.mocked(client.POST)
 		.mockResolvedValue({ data: undefined, response: new Response() });
@@ -44,6 +52,8 @@ async function show(
 	await render(
 		<QueryClientProvider client={new QueryClient()}>
 			<ChatSharing
+				visible
+				onClose={jest.fn()}
 				chatId="chat"
 				organizationId="organization"
 				publicShareId={publicShareId}
@@ -51,9 +61,7 @@ async function show(
 			/>
 		</QueryClientProvider>,
 	);
-	const user = userEvent.setup();
-	await user.press(screen.getByRole("button", { name: "Share" }));
-	return user;
+	return userEvent.setup();
 }
 
 test("creates an unlisted public snapshot with explicit fork permission", async () => {
@@ -101,8 +109,12 @@ test("keeps organization snapshots out of public discovery", async () => {
 		"valueChange",
 		true,
 	);
-	await user.press(screen.getByRole("button", { name: "Audience: public" }));
-	await user.press(screen.getByRole("button", { name: "organization" }));
+	await user.press(screen.getByRole("radio", { name: "A workspace" }));
+	expect(
+		screen.getByText(
+			"Members of Current team will be able to read these messages and attachments.",
+		),
+	).toBeOnTheScreen();
 	expect(
 		screen.queryByRole("switch", { name: "List in public discovery" }),
 	).not.toBeOnTheScreen();
@@ -116,6 +128,27 @@ test("keeps organization snapshots out of public discovery", async () => {
 				allowForking: false,
 				allowDiscovery: false,
 			},
+		}),
+	);
+});
+
+test("shares with another workspace and shows the link of each", async () => {
+	const user = await show(undefined, [
+		{ id: "current-share", organizationId: "organization" },
+	]);
+	await user.press(screen.getByRole("radio", { name: "A workspace" }));
+	expect(screen.getByTestId("share-link")).toHaveTextContent(
+		"https://lounge.llmgateway.io/org/organization/chat/current-share",
+	);
+	await user.press(
+		screen.getByRole("button", { name: "Workspace: Current team" }),
+	);
+	await user.press(screen.getByRole("menuitem", { name: "Other team" }));
+	await user.press(screen.getByRole("button", { name: "Create share link" }));
+	await waitFor(() =>
+		expect(client.POST).toHaveBeenCalledWith("/chats/{id}/share", {
+			params: { path: { id: "chat" } },
+			body: expect.objectContaining({ organizationId: "other" }),
 		}),
 	);
 });

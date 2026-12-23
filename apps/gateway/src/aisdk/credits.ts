@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 
+import { parseBearerToken } from "@/lib/extract-api-token.js";
 import { getAuthenticatedReadAccess } from "@/lib/gateway-read-access.js";
 
 import { swrWrap } from "@llmgateway/cache";
@@ -24,10 +25,9 @@ import type { ServerTypes } from "@/vars.js";
 export const creditsRoute = new Hono<ServerTypes>();
 
 creditsRoute.get("/", async (c) => {
-	const [scheme, token] = (c.req.header("Authorization") ?? "").split(" ");
 	const { organization } = await getAuthenticatedReadAccess(
 		c,
-		scheme?.toLowerCase() === "bearer" ? token : undefined,
+		parseBearerToken(c.req.header("Authorization")) ?? undefined,
 	);
 
 	// Aggregation table, not `log`: the per-request table is pruned by data

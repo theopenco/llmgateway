@@ -60,6 +60,7 @@ async function bulkBlock(
 		body: JSON.stringify({
 			category: "other",
 			internalComment: "Test bulk block",
+			reason: "Activity that violates our Terms of Use",
 			...body,
 		}),
 	});

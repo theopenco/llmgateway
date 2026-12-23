@@ -3,14 +3,9 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
 import {
-	MembersHeldError,
-	restoreMembersOfReenabledOrganization,
-	unblockOrganization,
-	updateOrganizationBlockReason,
-} from "@/lib/organization-blocks.js";
-import {
 	isBlockedAddressFlagEnabled,
 	setBlockedAddressFlagEnabled,
+	setSignInRecordsEnabled,
 } from "@/lib/sign-in-record.js";
 import { adminMiddleware } from "@/middleware/admin.js";
 import { createRoute } from "@/utils/create-route.js";
@@ -28,16 +23,18 @@ import {
 	ORGANIZATION_BLOCK_CATEGORIES,
 	ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH,
 	ORGANIZATION_BLOCK_SOURCES,
+	signInRecordsEnabledSince,
 	tables,
 } from "@llmgateway/db";
-import { ACCOUNT_BLOCK_REASONS } from "@llmgateway/shared/account-block";
+import { customerBlockReason } from "@llmgateway/shared/account-block";
 
 import type { ServerTypes } from "@/vars.js";
 import type { Context } from "hono";
 
 /**
- * Staff-only block records, internal notes, unblock and the blocked-address
- * review flag. Full-access admins only, reads included (ADMIN_ONLY_ROUTES).
+ * Staff-only block records, internal notes, sign-in records and the
+ * blocked-address review flag. Full-access admins only, reads included
+ * (ADMIN_ONLY_ROUTES).
  */
 export const adminOrgBlocks = new OpenAPIHono<ServerTypes>();
 
@@ -52,42 +49,6 @@ function actor(c: Context<ServerTypes>): { id: string; email: string } {
 }
 
 const messageSchema = z.object({ message: z.string() });
-
-/** 409 when members another blocked organization holds would stay deactivated. */
-const heldSchema = z.object({
-	message: z.string(),
-	held: z.array(
-		z.object({
-			userId: z.string(),
-			heldBy: z.array(
-				z.object({
-					organizationId: z.string(),
-					organizationName: z.string(),
-				}),
-			),
-		}),
-	),
-});
-
-function heldBody(error: MembersHeldError): z.infer<typeof heldSchema> {
-	return {
-		message: error.message,
-		held: error.held.map((member) => ({
-			userId: member.userId,
-			heldBy: member.heldBy.map((holder) => ({
-				organizationId: holder.organizationId,
-				organizationName: holder.organizationName,
-			})),
-		})),
-	};
-}
-
-const keepHeldMembersSchema = z
-	.boolean()
-	.optional()
-	.describe(
-		"Proceed although another blocked organization keeps some members deactivated.",
-	);
 
 const userRefSchema = z
 	.object({ id: z.string(), email: z.string(), name: z.string().nullable() })
@@ -129,12 +90,12 @@ const getNotes = createRoute({
 							id: z.string(),
 							status: z.string().nullable(),
 							blockReason: z.string().nullable(),
+							// What the customer reads for it.
+							shownReason: z.string().nullable(),
 							deactivatedMemberCount: z.number(),
 						}),
 						blocks: z.array(blockSchema),
 						notes: z.array(noteSchema),
-						categories: z.array(z.enum(ORGANIZATION_BLOCK_CATEGORIES)),
-						reasons: z.array(z.enum(ACCOUNT_BLOCK_REASONS)),
 					}),
 				},
 			},
@@ -212,6 +173,7 @@ adminOrgBlocks.openapi(getNotes, async (c) => {
 				id: org.id,
 				status: org.status ?? null,
 				blockReason: org.blockReason,
+				shownReason: customerBlockReason(org.blockReason),
 				deactivatedMemberCount: deactivated?.count ?? 0,
 			},
 			blocks: blocks.map((b) => ({
@@ -235,8 +197,6 @@ adminOrgBlocks.openapi(getNotes, async (c) => {
 				body: n.body,
 				author: ref(n.authorUserId),
 			})),
-			categories: [...ORGANIZATION_BLOCK_CATEGORIES],
-			reasons: [...ACCOUNT_BLOCK_REASONS],
 		},
 		200,
 	);
@@ -293,216 +253,6 @@ adminOrgBlocks.openapi(addNote, async (c) => {
 	return c.json({ id }, 200);
 });
 
-const unblock = createRoute({
-	method: "post",
-	path: "/organizations/{orgId}/unblock",
-	request: {
-		params: z.object({ orgId: z.string() }),
-		body: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						// Staff only: why the block is lifted.
-						internalComment: z
-							.string()
-							.trim()
-							.min(1)
-							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
-						keepHeldMembers: keepHeldMembersSchema,
-					}),
-				},
-			},
-		},
-	},
-	responses: {
-		200: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						message: z.string(),
-						restoredOrganizationIds: z.array(z.string()),
-						stillSuspendedOrganizationIds: z.array(z.string()),
-						restoredUserIds: z.array(z.string()),
-						heldUserIds: z.array(z.string()),
-						stillDeactivatedUserIds: z.array(z.string()),
-					}),
-				},
-			},
-			description:
-				"Organization, the organizations blocked with it and the members its blocks deactivated are active again.",
-		},
-		404: {
-			content: { "application/json": { schema: messageSchema } },
-			description: "Organization not found.",
-		},
-		409: {
-			content: {
-				"application/json": { schema: messageSchema.or(heldSchema) },
-			},
-			description:
-				"Not blocked, under child-safety review, no enterprise seat left, or members another blocked organization holds would stay deactivated (`held`).",
-		},
-	},
-});
-
-adminOrgBlocks.openapi(unblock, async (c) => {
-	const { orgId } = c.req.valid("param");
-	const { internalComment, keepHeldMembers } = c.req.valid("json");
-	try {
-		const outcome = await unblockOrganization(
-			orgId,
-			actor(c),
-			internalComment,
-			{
-				keepHeldMembers,
-			},
-		);
-		const held = outcome.heldUserIds.length;
-		return c.json(
-			{
-				message: `Organization unblocked; ${outcome.restoredUserIds.length} member(s) reactivated.${
-					held > 0
-						? ` ${held} member(s) stay deactivated: another blocked organization holds them.`
-						: ""
-				}${
-					outcome.stillSuspendedOrganizationIds.length > 0
-						? ` ${outcome.stillSuspendedOrganizationIds.length} organization(s) blocked with it stay suspended pending child-safety review.`
-						: ""
-				}`,
-				...outcome,
-			},
-			200,
-		);
-	} catch (error) {
-		if (error instanceof MembersHeldError) {
-			return c.json(heldBody(error), 409);
-		}
-		throw error;
-	}
-});
-
-const restoreMembers = createRoute({
-	method: "post",
-	path: "/organizations/{orgId}/restore-members",
-	request: {
-		params: z.object({ orgId: z.string() }),
-		body: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						// Staff only: why the members are restored.
-						internalComment: z
-							.string()
-							.trim()
-							.min(1)
-							.max(ORGANIZATION_BLOCK_COMMENT_MAX_LENGTH),
-						keepHeldMembers: keepHeldMembersSchema,
-					}),
-				},
-			},
-		},
-	},
-	responses: {
-		200: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						message: z.string(),
-						restoredUserIds: z.array(z.string()),
-						heldUserIds: z.array(z.string()),
-					}),
-				},
-			},
-			description:
-				"Members of a re-enabled organization that its last block deactivated, and nothing else holds, are active again.",
-		},
-		404: {
-			content: { "application/json": { schema: messageSchema } },
-			description: "Organization not found.",
-		},
-		409: {
-			content: {
-				"application/json": { schema: messageSchema.or(heldSchema) },
-			},
-			description:
-				"Still blocked, never blocked, no enterprise seat left, or members another blocked organization holds would stay deactivated (`held`).",
-		},
-	},
-});
-
-adminOrgBlocks.openapi(restoreMembers, async (c) => {
-	const { orgId } = c.req.valid("param");
-	const { internalComment, keepHeldMembers } = c.req.valid("json");
-	try {
-		const outcome = await restoreMembersOfReenabledOrganization(
-			orgId,
-			actor(c),
-			internalComment,
-			{ keepHeldMembers },
-		);
-		return c.json(
-			{
-				message: `${outcome.restoredUserIds.length} member(s) reactivated.${
-					outcome.heldUserIds.length > 0
-						? ` ${outcome.heldUserIds.length} member(s) stay deactivated: another blocked organization holds them.`
-						: ""
-				}`,
-				...outcome,
-			},
-			200,
-		);
-	} catch (error) {
-		if (error instanceof MembersHeldError) {
-			return c.json(heldBody(error), 409);
-		}
-		throw error;
-	}
-});
-
-const setBlockReason = createRoute({
-	method: "patch",
-	path: "/organizations/{orgId}/block-reason",
-	request: {
-		params: z.object({ orgId: z.string() }),
-		body: {
-			content: {
-				"application/json": {
-					schema: z.object({ reason: z.enum(ACCOUNT_BLOCK_REASONS) }),
-				},
-			},
-		},
-	},
-	responses: {
-		200: {
-			content: {
-				"application/json": {
-					schema: z.object({
-						message: z.string(),
-						organizationIds: z.array(z.string()),
-						userIds: z.array(z.string()),
-					}),
-				},
-			},
-			description: "Customer-visible reason changed on the block.",
-		},
-		404: {
-			content: { "application/json": { schema: messageSchema } },
-			description: "Organization not found.",
-		},
-		409: {
-			content: { "application/json": { schema: messageSchema } },
-			description: "Not blocked, or under child-safety review.",
-		},
-	},
-});
-
-adminOrgBlocks.openapi(setBlockReason, async (c) => {
-	const { orgId } = c.req.valid("param");
-	const { reason } = c.req.valid("json");
-	const result = await updateOrganizationBlockReason(orgId, actor(c), reason);
-	return c.json({ message: "Block reason updated", ...result }, 200);
-});
-
 const blockedAddressFlagSchema = z.object({ enabled: z.boolean() });
 
 const getBlockedAddressFlag = createRoute({
@@ -542,6 +292,45 @@ adminOrgBlocks.openapi(putBlockedAddressFlag, async (c) => {
 	const { enabled } = c.req.valid("json");
 	await setBlockedAddressFlagEnabled(enabled);
 	return c.json({ enabled: await isBlockedAddressFlagEnabled() }, 200);
+});
+
+const signInRecordsSchema = z.object({ enabled: z.boolean() });
+
+const getSignInRecords = createRoute({
+	method: "get",
+	path: "/settings/sign-in-records",
+	request: {},
+	responses: {
+		200: {
+			content: { "application/json": { schema: signInRecordsSchema } },
+			description: "Whether sign-in addresses are recorded and retained.",
+		},
+	},
+});
+
+const putSignInRecords = createRoute({
+	method: "put",
+	path: "/settings/sign-in-records",
+	request: {
+		body: {
+			content: { "application/json": { schema: signInRecordsSchema } },
+		},
+	},
+	responses: {
+		200: {
+			content: { "application/json": { schema: signInRecordsSchema } },
+			description: "Updated sign-in records setting.",
+		},
+	},
+});
+
+adminOrgBlocks.openapi(getSignInRecords, async (c) => {
+	return c.json({ enabled: !!(await signInRecordsEnabledSince(db)) }, 200);
+});
+
+adminOrgBlocks.openapi(putSignInRecords, async (c) => {
+	await setSignInRecordsEnabled(c.req.valid("json").enabled);
+	return c.json({ enabled: !!(await signInRecordsEnabledSince(db)) }, 200);
 });
 
 const signInFlagSchema = z.object({

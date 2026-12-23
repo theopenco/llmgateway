@@ -17,6 +17,7 @@ import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
 import {
 	describeImageGenerationError,
+	generatedImageMediaType,
 	getModelImageConfig,
 } from "@/lib/image-gen";
 import {
@@ -24,6 +25,7 @@ import {
 	readNumber,
 	readString,
 	type PlaygroundMessageMetadata,
+	parsePlaygroundMessageMetadata,
 } from "@/lib/message-metadata";
 import { resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
@@ -45,6 +47,8 @@ import {
 	LOUNGE_STREAM_INTERRUPTED_MESSAGE,
 	withSseKeepalive,
 	type GatewaySourceCitation,
+	addStepUsage,
+	stepUsage,
 } from "@llmgateway/shared/lounge-stream";
 import { getLoungeToolApprovalSecret } from "@llmgateway/shared/lounge-tool-approval";
 
@@ -171,10 +175,7 @@ function extractPlaygroundMessageMetadata(
 	}
 
 	const llmgateway = readLLMGatewayProvider(part.providerMetadata);
-	const llmgatewayUsage =
-		llmgateway && isRecord(llmgateway.usage)
-			? (llmgateway.usage as Record<string, unknown>)
-			: undefined;
+
 	const llmgatewayMetadata =
 		llmgateway && isRecord(llmgateway.metadata)
 			? (llmgateway.metadata as Record<string, unknown>)
@@ -182,26 +183,13 @@ function extractPlaygroundMessageMetadata(
 				? (llmgateway.responseMetadata as Record<string, unknown>)
 				: llmgateway;
 
-	const promptTokensDetails = llmgatewayUsage?.promptTokensDetails;
 	const requestId = readString(part.response.headers?.["x-request-id"]);
 
 	const metadata: PlaygroundMessageMetadata = {
 		usedModel: part.response.modelId,
 		...(requestId ? { requestId } : {}),
 		...extractGatewayResponseMetadata(llmgatewayMetadata),
-		usage: {
-			inputTokens:
-				readNumber(llmgatewayUsage?.promptTokens) ?? part.usage.inputTokens,
-			// Prefer the gateway's cachedTokens (enriched metadata) over the AI SDK's
-			// cacheReadTokens — the gateway has access to the actual billed token counts.
-			cachedInputTokens: isRecord(promptTokensDetails)
-				? readNumber(promptTokensDetails.cachedTokens)
-				: part.usage.inputTokenDetails?.cacheReadTokens,
-			outputTokens:
-				readNumber(llmgatewayUsage?.completionTokens) ??
-				part.usage.outputTokens,
-			totalCost: readNumber(llmgatewayUsage?.cost),
-		},
+		usage: stepUsage(part),
 	};
 
 	return metadata;
@@ -574,7 +562,7 @@ export async function POST(req: Request) {
 					writer.write({ type: "start-step" });
 					const result = await generation;
 					for (const image of result.images) {
-						const mediaType = image.mediaType || "image/png";
+						const mediaType = generatedImageMediaType(image);
 						writer.write({
 							type: "file",
 							url: `data:${mediaType};base64,${image.base64}`,
@@ -838,6 +826,11 @@ export async function POST(req: Request) {
 
 		// Build the UI message stream and pipe through SSE formatting
 		let latestMessageMetadata: PlaygroundMessageMetadata | undefined;
+		const last = messages.at(-1);
+		let usage =
+			last?.role === "assistant"
+				? parsePlaygroundMessageMetadata(last.metadata)?.usage
+				: undefined;
 		const uiStream = result.toUIMessageStream({
 			originalMessages: messages,
 			sendReasoning: true,
@@ -866,8 +859,9 @@ export async function POST(req: Request) {
 					extractPlaygroundMessageMetadata(part),
 					latestGatewayResponseMetadata,
 				);
-				if (metadata) {
-					latestMessageMetadata = metadata;
+				if (metadata?.usage) {
+					usage = addStepUsage(usage, metadata.usage);
+					latestMessageMetadata = { ...metadata, usage };
 				}
 				return undefined;
 			},

@@ -63,6 +63,31 @@ const BLOCK_GROUP_LABELS: Record<BlockGroup, string> = {
 	cyber: "Cyber abuse",
 };
 
+type FallbackMode = NonNullable<
+	ContentFilterSettingsInput["decidingFailureFallback"]
+>;
+
+const FALLBACK_MODES: Record<
+	FallbackMode,
+	{ label: string; description: string }
+> = {
+	off: {
+		label: "Off",
+		description:
+			"Nothing else decides. The failed check is recorded as having no verdict.",
+	},
+	monitor: {
+		label: "Monitor",
+		description:
+			"The shadow verdict is recorded and counted as the fallback verdict. It never blocks or delays a request.",
+	},
+	enforce: {
+		label: "Enforce",
+		description:
+			"The shadow verdict also blocks, wherever the deciding classifier would have. Requests that are only logged stay on Monitor.",
+	},
+};
+
 type Scope = ContentFilterSettingsInput["internalScope"];
 
 interface ChildSafetyReviewSettings {
@@ -209,6 +234,8 @@ interface ContentFilterSettingsFormProps {
 		enforceEnterprise: boolean;
 		classifier: Classifier;
 		shadowClassifiers: Classifier[];
+		decidingFailureFallback?: FallbackMode;
+		decidingFailureFallbackGroups?: BlockGroup[];
 		internalScope: Scope;
 		openaiScope: Scope;
 		moderateImages: boolean;
@@ -224,6 +251,7 @@ interface ContentFilterSettingsFormProps {
 		preserveImagesMinorsThreshold: number;
 		hashFlaggedPayloadImages: boolean;
 		storeImageHashes?: boolean;
+		storeVideoHashes?: boolean;
 		childSafetyReview: ChildSafetyReviewSettings;
 		imageSafety: ImageSafetySettings;
 		videoSafety?: VideoSafetySettings;
@@ -265,6 +293,17 @@ export function ContentFilterSettingsForm({
 	const activeShadows = shadowClassifiers.filter(
 		(option) => option !== classifier,
 	);
+	// Null until edited, like the image hash settings below.
+	const [fallbackModeEdit, setFallbackModeEdit] = useState<FallbackMode | null>(
+		null,
+	);
+	const fallbackMode =
+		fallbackModeEdit ?? settings.decidingFailureFallback ?? "off";
+	const [fallbackGroupsEdit, setFallbackGroupsEdit] = useState<
+		BlockGroup[] | null
+	>(null);
+	const fallbackGroups =
+		fallbackGroupsEdit ?? settings.decidingFailureFallbackGroups ?? [];
 	const runsInternal =
 		eu || classifier === "internal" || activeShadows.includes("internal");
 	const runsOpenAI =
@@ -309,8 +348,14 @@ export function ContentFilterSettingsForm({
 	const [hashImages, setHashImages] = useState(
 		settings.hashFlaggedPayloadImages,
 	);
-	const storedImageHashes = settings.storeImageHashes ?? false;
-	const [storeImageHashes, setStoreImageHashes] = useState(storedImageHashes);
+	// Null until edited, so another admin's newer value shows after a refresh and
+	// is never saved over.
+	const [imageHashesEdit, setImageHashesEdit] = useState<boolean | null>(null);
+	const storeImageHashes =
+		imageHashesEdit ?? settings.storeImageHashes ?? false;
+	const [videoHashesEdit, setVideoHashesEdit] = useState<boolean | null>(null);
+	const storeVideoHashes =
+		videoHashesEdit ?? settings.storeVideoHashes ?? false;
 	const [imagesMinorsThreshold, setImagesMinorsThreshold] = useState(
 		String(settings.preserveImagesMinorsThreshold),
 	);
@@ -567,6 +612,10 @@ export function ContentFilterSettingsForm({
 		const options = {
 			onSuccess: () => {
 				setEnforceEnterprise(savedEnforceEnterprise);
+				setFallbackModeEdit(null);
+				setFallbackGroupsEdit(null);
+				setImageHashesEdit(null);
+				setVideoHashesEdit(null);
 				setSavedLowTrust({ enabled: lowTrustEnabled, ...lowTrustNumbers });
 				setSaved(true);
 				router.refresh();
@@ -606,9 +655,14 @@ export function ContentFilterSettingsForm({
 					...(hashImages !== settings.hashFlaggedPayloadImages
 						? { hashFlaggedPayloadImages: hashImages }
 						: {}),
-					...(storeImageHashes !== storedImageHashes
-						? { storeImageHashes }
+					...(fallbackModeEdit !== null
+						? { decidingFailureFallback: fallbackMode }
 						: {}),
+					...(fallbackGroupsEdit !== null
+						? { decidingFailureFallbackGroups: fallbackGroups }
+						: {}),
+					...(imageHashesEdit !== null ? { storeImageHashes } : {}),
+					...(videoHashesEdit !== null ? { storeVideoHashes } : {}),
 					...(imagesThresholdEditable &&
 					preserveImagesMinorsThreshold !==
 						settings.preserveImagesMinorsThreshold
@@ -848,9 +902,9 @@ export function ContentFilterSettingsForm({
 								Preserve flagged payloads
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Keeps an encrypted copy of requests the deciding classifier
-								flags for the groups checked below, whether or not they are
-								blocked, for 90 days (one year after an NCMEC report). Only
+								Keeps an encrypted copy of requests the deciding or fallback
+								verdict flags for the groups checked below, whether or not they
+								are blocked, for 90 days (one year after an NCMEC report). Only
 								child safety is kept under zero data retention.{" "}
 								<Link
 									href="/content-filter/flagged-payloads"
@@ -895,12 +949,15 @@ export function ContentFilterSettingsForm({
 						/>
 						<div className="space-y-0.5">
 							<Label htmlFor="content-filter-preserve-images">
-								Keep images on a minor signal
+								Keep images on a high OpenAI minors score
 							</Label>
 							<p className="text-xs text-muted-foreground">
-								Off by default. A request with images where any classifier,
-								shadows included, raises a minor signal is preserved with its
-								images, encrypted (up to 10 MiB).
+								Off by default. Keeps a request with its images, encrypted (up
+								to 8 images and 10 MiB), only when OpenAI scores
+								&quot;sexual/minors&quot; at the score below (0.9 by default) or
+								higher. Other classifiers never keep images, so without OpenAI
+								moderation nothing is kept here. Image and video safety findings
+								below keep their images, or videos up to 10 MiB, too.
 							</p>
 						</div>
 					</div>
@@ -934,7 +991,7 @@ export function ContentFilterSettingsForm({
 							disabled={pending || readOnly}
 							onCheckedChange={(checked) => {
 								setSaved(false);
-								setStoreImageHashes(checked);
+								setImageHashesEdit(checked);
 							}}
 						/>
 						<div className="space-y-0.5">
@@ -947,6 +1004,30 @@ export function ContentFilterSettingsForm({
 								later. Nothing is checked or sent anywhere. Skips the EU
 								gateway, zero data retention and Enterprise organizations; a
 								remote image is never fetched for it.
+							</p>
+						</div>
+					</div>
+
+					<div className="flex items-center gap-3">
+						<Switch
+							id="content-filter-store-video-hashes"
+							checked={storeVideoHashes}
+							disabled={pending || readOnly}
+							onCheckedChange={(checked) => {
+								setSaved(false);
+								setVideoHashesEdit(checked);
+							}}
+						/>
+						<div className="space-y-0.5">
+							<Label htmlFor="content-filter-store-video-hashes">
+								Store video hashes
+							</Label>
+							<p className="text-xs text-muted-foreground">
+								Off by default. Records SHA-256, SHA-1 and MD5 of every video a
+								request sends or generates (up to 256 MiB) for 30 days, to match
+								hash lists later. Nothing is checked. A linked or generated
+								video is downloaded once in the background and never kept. Same
+								exemptions as image hashes.
 							</p>
 						</div>
 					</div>
@@ -975,9 +1056,8 @@ export function ContentFilterSettingsForm({
 							}}
 						/>
 						<p className="text-xs text-muted-foreground">
-							OpenAI &quot;sexual/minors&quot; score, on any input, that counts
-							as a minor signal. An internal classifier child-safety rule, or
-							its minor flag with a sexual rule, always does.
+							OpenAI &quot;sexual/minors&quot; score, on any input, at or above
+							which a request keeps its images.
 						</p>
 					</div>
 
@@ -1200,13 +1280,99 @@ export function ContentFilterSettingsForm({
 						<p className="text-xs text-muted-foreground">
 							Also score every sampled request with these classifiers, in the
 							background and in parallel with the deciding one. Their verdicts
-							are recorded and never block or delay a request. Each runs with
-							the same tier, input scope and image setting it would use if it
-							decided, so its flag rate compares with any other run of it on the{" "}
+							are recorded and, unless the fallback below is set to Enforce,
+							never block or delay a request. Each runs with the same tier,
+							input scope and image setting it would use if it decided, so its
+							flag rate compares with any other run of it on the{" "}
 							<Link href="/content-filter/classifiers" className="underline">
 								classifier comparison
 							</Link>
 							.
+						</p>
+					</div>
+
+					<div className="space-y-2">
+						<Label htmlFor="content-filter-fallback">
+							When the deciding classifier returns no verdict
+						</Label>
+						<Select
+							value={fallbackMode}
+							disabled={pending || readOnly}
+							onValueChange={(value) => {
+								setSaved(false);
+								setFallbackModeEdit(value as FallbackMode);
+							}}
+						>
+							<SelectTrigger id="content-filter-fallback" className="w-64">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{(Object.keys(FALLBACK_MODES) as FallbackMode[]).map((mode) => (
+									<SelectItem key={mode} value={mode}>
+										{FALLBACK_MODES[mode].label}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+						<ul className="space-y-1 text-xs text-muted-foreground">
+							{(Object.keys(FALLBACK_MODES) as FallbackMode[]).map((mode) => (
+								<li key={mode}>
+									<span className="font-medium text-foreground">
+										{FALLBACK_MODES[mode].label}:
+									</span>{" "}
+									{FALLBACK_MODES[mode].description}
+								</li>
+							))}
+						</ul>
+						<fieldset
+							className="space-y-2 pt-2"
+							disabled={pending || readOnly || fallbackMode === "off"}
+						>
+							<legend className="text-sm font-medium">
+								Groups the fallback may block
+							</legend>
+							<div className="flex flex-wrap gap-4">
+								{(Object.keys(BLOCK_GROUP_LABELS) as BlockGroup[]).map(
+									(group) => (
+										<div key={group} className="flex items-center gap-2">
+											<Checkbox
+												id={`content-filter-fallback-${group}`}
+												checked={fallbackGroups.includes(group)}
+												disabled={pending || readOnly || fallbackMode === "off"}
+												onCheckedChange={(checked) => {
+													setSaved(false);
+													setFallbackGroupsEdit(
+														checked === true
+															? [
+																	...fallbackGroups.filter((g) => g !== group),
+																	group,
+																]
+															: fallbackGroups.filter((g) => g !== group),
+													);
+												}}
+											/>
+											<Label htmlFor={`content-filter-fallback-${group}`}>
+												{BLOCK_GROUP_LABELS[group]}
+											</Label>
+										</div>
+									),
+								)}
+							</div>
+						</fieldset>
+						<p className="text-xs text-muted-foreground">
+							{activeShadows.length === 0
+								? "Needs a shadow classifier: without one this setting does nothing. "
+								: `The first shadow classifier with a verdict counts, in this order: ${activeShadows.map((option) => CLASSIFIER_LABELS[option]).join(", ")}. `}
+							If &quot;Block only selected groups&quot; is on, a group must be
+							selected there too; other matches are recorded only. The fallback
+							reads text, never images, and does not feed the child-safety
+							review queue, automatic suspension or the low-trust image policy.
+						</p>
+						<p className="text-xs text-muted-foreground">
+							With Enforce, the deciding check can take up to its full timeout
+							before the fallback decides: 60 seconds for OpenAI moderation and
+							Jev, 5 seconds for the internal classifier. A shadow verdict that
+							is not in by then is awaited for up to 2 more seconds.
 						</p>
 					</div>
 				</>

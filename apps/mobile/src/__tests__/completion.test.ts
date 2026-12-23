@@ -17,6 +17,7 @@ class Request {
 	public ontimeout?: () => void;
 	public open = jest.fn();
 	public setRequestHeader = jest.fn();
+	public getResponseHeader = jest.fn(() => "application/json");
 	public abort = jest.fn();
 	public send = jest.fn();
 	public constructor() {
@@ -42,6 +43,7 @@ beforeEach(() => {
 
 async function start(signal = new AbortController().signal, model = "auto") {
 	const onDelta = jest.fn();
+	const previous = Request.latest;
 	const result = streamCompletion({
 		projectId: "project",
 		model,
@@ -56,7 +58,10 @@ async function start(signal = new AbortController().signal, model = "auto") {
 			webSearch: true,
 		},
 	});
-	await Promise.resolve();
+	for (let i = 0; i < 30 && Request.latest === previous; i++) {
+		await Promise.resolve();
+	}
+	expect(Request.latest).not.toBe(previous);
 	return { result, request: Request.latest, onDelta };
 }
 

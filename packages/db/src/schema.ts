@@ -270,16 +270,14 @@ export const ORGANIZATION_BLOCK_SOURCES = [
 	"admin_disable",
 	// Another organization whose only members were blocked with the parent.
 	"member_cascade",
-	"child_safety_review",
-	"backfill",
 ] as const;
 
 export type OrganizationBlockSource =
 	(typeof ORGANIZATION_BLOCK_SOURCES)[number];
 
 /**
- * One row per block of an organization, with the internal category and
- * comment every block path must give. Staff only: no customer-facing route,
+ * One row per admin block of an organization, with the internal category and
+ * comment the admin must give. Staff only: no customer-facing route,
  * audit log entry, invoice or email may read it (organization-block-privacy.spec.ts).
  */
 export const organizationBlock = snakeCase.table(
@@ -297,8 +295,7 @@ export const organizationBlock = snakeCase.table(
 		source: text({ enum: ORGANIZATION_BLOCK_SOURCES }).notNull(),
 		blockedByUserId: text(),
 		parentBlockId: text(),
-		// Members this block holds deactivated: deactivated by it, or already by
-		// another block. Unblocking reactivates them once no open block holds them.
+		// Members this block switched from active to deactivated.
 		deactivatedUserIds: text()
 			.array()
 			.notNull()
@@ -645,6 +642,9 @@ export const organization = snakeCase.table(
 		chatPlanCardFingerprint: text(),
 		// Last top-up amount (used for low balance alert thresholds)
 		lastTopUpAmount: decimal(),
+		// Addresses for credit balance alerts (members' verified emails or the
+		// billing email). Null or empty = the default org recipient.
+		creditAlertRecipients: text().array(),
 		// Accrued developer margin from end-user credit top-ups (embeddable SDK).
 		// Internal liability tracked here; paid out to the developer's connected
 		// Stripe account via Stripe Connect transfers.
@@ -1234,6 +1234,45 @@ export const followUpEmail = snakeCase.table(
 		sentTo: text().notNull(),
 	},
 	(table) => [unique().on(table.organizationId, table.emailType)],
+);
+
+/**
+ * Dollar credit balance thresholds an organization is alerted at. A threshold
+ * is due while the balance is below it and `firedAt` is null; it is marked
+ * fired once an alert email went out, and re-armed (`firedAt` cleared,
+ * `epoch` bumped) by a debit that starts at or above it. No rows = no
+ * threshold alerts.
+ */
+export const creditBalanceAlert = snakeCase.table(
+	"credit_balance_alert",
+	{
+		id: text().primaryKey().notNull().$defaultFn(shortid),
+		createdAt: timestamp().notNull().defaultNow(),
+		updatedAt: timestamp()
+			.notNull()
+			.defaultNow()
+			.$onUpdate(() => new Date()),
+		organizationId: text()
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		threshold: decimal().notNull(),
+		// Set when an alert went out, or on save when the balance is already
+		// below; null = armed.
+		firedAt: timestamp(),
+		// Bumped on every re-arm; keys the email so a retried send dedupes.
+		epoch: integer().notNull().default(0),
+		// Lease held while one worker sends, so two never send the same alert;
+		// the token fences the sender's final update against a successor.
+		claimedAt: timestamp(),
+		claimToken: text(),
+		// Balance named in the pending alert, fixed per epoch so a retried send
+		// repeats the same email under the same idempotency key.
+		pendingBalance: decimal(),
+		// Last alert that was actually sent.
+		lastAlertedAt: timestamp(),
+		lastAlertedBalance: decimal(),
+	},
+	(table) => [unique().on(table.organizationId, table.threshold)],
 );
 
 export const paymentFailure = snakeCase.table(
@@ -2624,6 +2663,13 @@ export interface ProviderKeyOptions {
 export type ProviderKeyVariant = "default" | "enterprise" | "plans";
 
 /**
+ * What a managed credential may serve: "customer" is every request a customer
+ * sends, "internal" the calls the gateway makes itself (content filter,
+ * request classifier, gateway web search), "all" is both.
+ */
+export type ProviderKeyTrafficScope = "all" | "customer" | "internal";
+
+/**
  * Org-supplied compliance posture for a custom provider key. LLMGateway does
  * not verify these claims — they are the organization's own attestation about
  * infrastructure it operates, evaluated against its provider compliance
@@ -2716,6 +2762,11 @@ export const providerKey = snakeCase.table(
 		// False locks the organizations to their dedicated credentials, and any
 		// one locked dedicated credential locks the provider for them.
 		dedicatedFallback: boolean().notNull().default(false),
+		// Managed only: see ProviderKeyTrafficScope. An "internal" credential
+		// never serves customers, nor counts as a managed credential for them.
+		trafficScope: text({ enum: ["all", "customer", "internal"] })
+			.notNull()
+			.default("all"),
 		// Region a managed credential is scoped to, mirroring the
 		// `{ENV_VAR}__{REGION}` overrides. NULL means it serves every region the
 		// provider's credential covers.
@@ -4329,6 +4380,8 @@ export const modelProviderMapping = snakeCase.table(
 		maxTemperature: real(),
 		supportsDeveloperRole: boolean(),
 		supportsAssistantPrefill: boolean(),
+		// Most images a chat request may carry; null means no known limit.
+		maxChatInputImages: integer(),
 		streaming: boolean().notNull().default(false),
 		vision: boolean(),
 		audio: boolean(),
@@ -5006,7 +5059,14 @@ export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 // Whose verdict a content filter stats row counts: the classifier that decided
 // the request, or a shadow classifier that scored it in the background and
 // never blocked. Compare classifiers by grouping on classifier, not role.
-export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
+// "fallback" counts requests a shadow verdict decided because the deciding
+// classifier had none; the same verdict is in the "shadow" rows, so leave the
+// fallback rows out when summing across roles.
+export const contentFilterStatsRoles = [
+	"deciding",
+	"shadow",
+	"fallback",
+] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
 // read per organization without scanning `log`. The "all" category row carries
@@ -5326,6 +5386,8 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		endpoint: text().notNull(),
 		provider: text().notNull(),
 		model: text(),
+		// Prefixed "fallback:" when a fallback verdict flagged it; read it with
+		// parsePayloadClassifier.
 		classifier: text().notNull(),
 		tier: integer().notNull(),
 		level: text().notNull(),
@@ -5378,16 +5440,20 @@ export const imageHashRecord = snakeCase.table(
 		organizationId: text().notNull(),
 		projectId: text().notNull(),
 		apiKeyId: text().notNull(),
-		// Gateway endpoint family: chat or videos.
+		// Gateway endpoint family: chat, videos or decisions.
 		endpoint: text().notNull(),
 		// "input" or "output" (generated).
 		direction: text().notNull(),
-		// Position among the request's images, in message order.
+		// "image" or "video". A video has no PDQ; its hashes are of the file.
+		media: text().notNull().default("image"),
+		// Position among the request's images (or videos), in message order.
 		imageIndex: integer().notNull(),
-		// SHA-256 and MD5 of the image bytes; null without bytes (a remote
-		// image, which is never fetched for this).
+		// SHA-256 and MD5 of the bytes; null without bytes (a remote image,
+		// which is never fetched for this, unlike a remote video).
 		sha256: text(),
 		md5: text(),
+		// Videos only.
+		sha1: text(),
 		// PDQ (64 hex digits) and its quality (0-100); null when not computed.
 		pdq: text(),
 		pdqQuality: integer(),
@@ -5396,7 +5462,7 @@ export const imageHashRecord = snakeCase.table(
 		mimeType: text(),
 		bytes: integer(),
 		// Why a hash is missing: "remote", "too_large", "skipped_busy",
-		// "pdq_busy" or "decode_failed".
+		// "pdq_busy", "decode_failed" or "fetch_failed".
 		skipped: text(),
 	},
 	(table) => [index("image_hash_record_created_at_idx").on(table.createdAt)],
@@ -5587,7 +5653,6 @@ export const auditLogActions = [
 	"organization.update",
 	"organization.delete",
 	"organization.block",
-	"organization.unblock",
 	"organization.manage",
 	"organization.sso_auto_join.update",
 	"organization.provider_access_update",
@@ -5661,6 +5726,7 @@ export const auditLogActions = [
 	"compliance_alert.watch_create",
 	"compliance_alert.watch_delete",
 	"compliance_alert.settings_update",
+	"credit_alert.settings_update",
 	// Data streams (SIEM forwarding and log export)
 	"data_stream.create",
 	"data_stream.update",
@@ -5911,11 +5977,6 @@ export const platformAuditLogActions = [
 	"abuse_report.update",
 	// Legal hold placed or extended on an organization by a platform admin.
 	"organization.legal_hold.extend",
-	// Block lifecycle; the internal comment stays out of the customer audit log.
-	"organization.unblock",
-	"organization.block_reason.update",
-	// Members of an organization re-enabled before unblock restored them.
-	"organization.members.restore",
 ] as const;
 
 export type PlatformAuditLogAction = (typeof platformAuditLogActions)[number];
@@ -5951,20 +6012,6 @@ export interface LegalHoldAuditMetadata {
 	previousLegalHoldUntil: string | null;
 	legalHoldUntil: string;
 	reason: string;
-}
-
-/** Metadata of an `organization.unblock`, `organization.block_reason.update` or `organization.members.restore` entry. */
-export interface OrganizationBlockAuditMetadata {
-	actorEmail: string;
-	organizationId: string;
-	blockIds: string[];
-	organizationIds: string[];
-	restoredUserIds?: string[];
-	/** Kept deactivated: another blocked organization holds them. */
-	heldUserIds?: string[];
-	previousReason?: string | null;
-	reason?: string;
-	comment?: string;
 }
 
 /** Metadata of a `child_safety_review.*` entry. */
@@ -6009,7 +6056,6 @@ export const platformAuditLog = snakeCase.table(
 			| LegalHoldAuditMetadata
 			| ChildSafetyReviewAuditMetadata
 			| AbuseReportAuditMetadata
-			| OrganizationBlockAuditMetadata
 		>(),
 	},
 	(table) => [
@@ -6738,9 +6784,9 @@ export const airsideInviteCode = snakeCase.table(
 	(table) => [uniqueIndex("airside_invite_code_code_uidx").on(table.code)],
 );
 
-// A crew invite: an owner invites a teammate by email. If no account with
-// that email exists yet, the row waits; the invitee is attached as a member
-// the first time they open the portal with that (verified) email.
+// A crew invite: an owner invites a teammate by email. Without an account whose
+// email is confirmed, the row waits; the invitee is attached as a member the
+// first time they open the portal with that email confirmed.
 export const providerCompanyInvite = snakeCase.table(
 	"provider_company_invite",
 	{
@@ -7061,6 +7107,16 @@ export const providerDraftModel = snakeCase.table(
 		// that the listing form does not manage. Materialized with the listing
 		// so it keeps serving the same way once the static entry is removed.
 		catalogueMetadata: jsonb().$type<AirsideCatalogueMetadata>(),
+		// The carrier's own cap on images per chat request, written only once a
+		// test request with that many images passed. A cap in
+		// `catalogueMetadata` (model catalogue or admin) takes precedence.
+		carrierMaxChatInputImages: integer(),
+		// The run testing, or that last tested, the carrier's image cap. No FK:
+		// the run already references this row.
+		imageLimitVerificationId: text(),
+		// Fingerprint of the key and endpoint `carrierMaxChatInputImages` was
+		// last tested on. The worker tests again when the current one differs.
+		imageLimitFingerprint: text(),
 		// Set while the carrier has taken an active listing out of service; its
 		// catalogue mappings are inactive until resumed. No review involved.
 		pausedAt: timestamp(),
@@ -7151,6 +7207,13 @@ export interface ProviderModelVerificationTarget {
 	maxOutput?: number | null;
 	/** The listing declares a cached input price, so repeats must report cache hits. */
 	promptCaching?: boolean;
+	/** Images one chat request may carry; tested with exactly that many. */
+	maxChatInputImages?: number | null;
+	/**
+	 * Set on a run that sends only these checks. It proves nothing else about
+	 * the listing, so it never counts as a preflight.
+	 */
+	onlyChecks?: string[];
 	/** Proposed prices before a new listing has a filing. */
 	pricing?: {
 		inputPrice: string;
@@ -7285,6 +7348,7 @@ export const providerInferenceProof = snakeCase.table(
 export interface AirsideCatalogueMetadata {
 	supportsDeveloperRole?: boolean;
 	supportsAssistantPrefill?: boolean;
+	maxChatInputImages?: number;
 	maxTemperature?: number;
 	minCacheableTokens?: number;
 	supportedParameters?: string[];
@@ -8736,6 +8800,8 @@ export const playgroundAudioHistory = snakeCase.table(
 				modelId: string;
 				modelName: string;
 				audio: { base64: string; mediaType: string } | null;
+				cost?: number;
+				voice?: string;
 				error?: string;
 			}[]
 		>(),

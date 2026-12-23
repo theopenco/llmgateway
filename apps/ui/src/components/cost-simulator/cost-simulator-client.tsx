@@ -82,7 +82,9 @@ function getModelAndMapping(selectorValue: string): {
 	const [providerId, modelId] = selectorValue.includes("/")
 		? selectorValue.split("/")
 		: ["", selectorValue];
-	const model = models.find((m) => m.id === modelId);
+	const model = (models as readonly ModelDefinition[]).find(
+		(m) => m.id === modelId,
+	);
 	if (!model) {
 		return null;
 	}

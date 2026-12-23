@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 
 import { isProviderUrlGuardEnabled } from "@llmgateway/shared";
+import { customerAuditMetadata } from "@llmgateway/shared/account-block";
 import {
 	decryptProviderKey,
 	encryptProviderKey,
@@ -80,7 +81,7 @@ export function formatAuditEvent(row: AuditLogRow): DataStreamEvent {
 		action: row.action,
 		resourceType: row.resourceType,
 		resourceId: row.resourceId,
-		metadata: row.metadata ?? null,
+		metadata: customerAuditMetadata(row.metadata) ?? null,
 	};
 }
 

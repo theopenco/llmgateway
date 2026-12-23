@@ -6,7 +6,8 @@
 select
 	u.email,
 	u.status as user_status,
-	u.block_reason as reason_shown_to_customer,
+	-- Free text here is shown to the customer as the standard reason.
+	u.block_reason as stored_block_reason,
 	o.id as organization_id,
 	o.name as organization_name,
 	o.status as organization_status,

@@ -31,7 +31,7 @@ import {
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
 import { getPositiveCreditBalance } from "@/lib/org-deletion";
-import { notesQueryKey } from "@/lib/org-notes";
+import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 interface BlockOrgButtonProps {
 	orgId: string;
@@ -66,9 +66,7 @@ export function BlockOrgButton({
 		{
 			meta: { inlineError: true },
 			onSuccess: () => {
-				void queryClient.invalidateQueries({
-					queryKey: notesQueryKey($api, orgId),
-				});
+				void queryClient.invalidateQueries({ queryKey: ORG_NOTES_QUERY_KEY });
 				setOpen(false);
 				setDetails(EMPTY_BLOCK_DETAILS);
 				setCreditsConfirmed(false);
@@ -82,7 +80,7 @@ export function BlockOrgButton({
 		: null;
 
 	const handleConfirm = () => {
-		if (!details.category) {
+		if (!details.category || !details.reason) {
 			return;
 		}
 		blockMutation.mutate({
@@ -169,9 +167,8 @@ export function BlockOrgButton({
 							</ul>
 							<p>
 								This action is intended for confirmed abuse (duplicate cards,
-								key sharing, fraud). Sign-in addresses are kept. Unblocking
-								later reactivates the members this block deactivated; cancelled
-								subscriptions stay cancelled.
+								key sharing, fraud). Re-enabling the organization later does not
+								reactivate its members or restore cancelled subscriptions.
 							</p>
 						</div>
 					</DialogDescription>
@@ -224,6 +221,7 @@ export function BlockOrgButton({
 						disabled={
 							loading ||
 							!blockDetailsComplete(details) ||
+							!details.reason ||
 							(creditBalance !== null && !creditsConfirmed)
 						}
 					>

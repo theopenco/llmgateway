@@ -1,7 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { Ban, Loader2 } from "lucide-react";
+import { Ban, CircleCheck, Loader2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
@@ -26,10 +26,9 @@ import {
 	TooltipContent,
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { UnblockOrgButton } from "@/components/unblock-org-button";
 import { apiErrorMessage } from "@/lib/api-error";
 import { useApi } from "@/lib/fetch-client";
-import { notesQueryKey } from "@/lib/org-notes";
+import { ORG_NOTES_QUERY_KEY } from "@/lib/org-notes";
 
 interface OrgStatusToggleButtonProps {
 	orgId: string;
@@ -37,18 +36,92 @@ interface OrgStatusToggleButtonProps {
 	currentStatus: "active" | "deleted" | string | null | undefined;
 	/**
 	 * Why disabling is refused, surfaced as the tooltip. Set when the
-	 * organization still has credits. Only gates the disable direction.
+	 * organization still has credits. Only gates the disable direction —
+	 * re-enabling an already-disabled organization is always allowed.
 	 */
 	disableBlockedReason?: string | null;
 }
 
-/** Disable needs an internal category and comment; re-enable is an unblock. */
 export function OrgStatusToggleButton({
+	currentStatus,
+	...props
+}: OrgStatusToggleButtonProps) {
+	return currentStatus === "deleted" ? (
+		<ReenableOrgButton orgId={props.orgId} orgName={props.orgName} />
+	) : (
+		<DisableOrgButton {...props} />
+	);
+}
+
+function ReenableOrgButton({
 	orgId,
 	orgName,
-	currentStatus,
+}: {
+	orgId: string;
+	orgName: string;
+}) {
+	const $api = useApi();
+	const router = useRouter();
+	const queryClient = useQueryClient();
+	const mutation = $api.useMutation(
+		"patch",
+		"/admin/organizations/{orgId}/status",
+		{
+			onSuccess: () => {
+				void queryClient.invalidateQueries({
+					queryKey: ORG_NOTES_QUERY_KEY,
+				});
+				router.refresh();
+			},
+			meta: { errorMessage: "Failed to update organization status" },
+		},
+	);
+
+	return (
+		<Tooltip>
+			<TooltipTrigger asChild>
+				<span className="inline-flex">
+					<Button
+						variant="ghost"
+						size="icon-sm"
+						aria-label="Re-enable organization"
+						className="text-emerald-600 hover:text-emerald-600"
+						disabled={mutation.isPending}
+						onClick={() => {
+							if (
+								confirm(
+									`Are you sure you want to re-enable organization "${orgName}"? Organization access will resume. Cancelled subscriptions and deactivated member accounts will not be restored.`,
+								)
+							) {
+								mutation.mutate({
+									params: { path: { orgId } },
+									body: { status: "active" },
+								});
+							}
+						}}
+					>
+						{mutation.isPending ? (
+							<Loader2 className="h-4 w-4 animate-spin" />
+						) : (
+							<CircleCheck className="h-4 w-4" />
+						)}
+					</Button>
+				</span>
+			</TooltipTrigger>
+			<TooltipContent className="max-w-xs">
+				Re-enable organization access only; member accounts and subscriptions
+				are not restored
+			</TooltipContent>
+		</Tooltip>
+	);
+}
+
+/** Disabling needs an internal category and comment. */
+function DisableOrgButton({
+	orgId,
+	orgName,
 	disableBlockedReason,
-}: OrgStatusToggleButtonProps) {
+}: Omit<OrgStatusToggleButtonProps, "currentStatus">) {
 	const $api = useApi();
 	const router = useRouter();
 	const queryClient = useQueryClient();
@@ -61,7 +134,7 @@ export function OrgStatusToggleButton({
 			meta: { inlineError: true },
 			onSuccess: () => {
 				void queryClient.invalidateQueries({
-					queryKey: notesQueryKey($api, orgId),
+					queryKey: ORG_NOTES_QUERY_KEY,
 				});
 				setOpen(false);
 				setDetails(EMPTY_BLOCK_DETAILS);
@@ -73,10 +146,6 @@ export function OrgStatusToggleButton({
 	const error = mutation.isError
 		? apiErrorMessage(mutation.error, "Failed to disable organization")
 		: null;
-
-	if (currentStatus === "deleted") {
-		return <UnblockOrgButton orgId={orgId} orgName={orgName} variant="icon" />;
-	}
 
 	const blockedReason = disableBlockedReason ?? null;
 	const handleOpenChange = (next: boolean) => {

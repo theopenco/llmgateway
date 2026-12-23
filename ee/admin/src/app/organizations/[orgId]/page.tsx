@@ -48,7 +48,6 @@ import {
 	TableRow,
 } from "@/components/ui/table";
 import { TabsContent, TabsList } from "@/components/ui/tabs";
-import { UnblockOrgButton } from "@/components/unblock-org-button";
 import { canRefund, canWrite } from "@/lib/admin-role";
 import { transactionPaymentMethodLabel } from "@/lib/enterprise-deals";
 import { getSessionAdminRole } from "@/lib/get-admin-role";
@@ -683,16 +682,12 @@ export default async function OrganizationPage({
 										Account safety
 									</p>
 									<div className="flex flex-wrap gap-2">
-										{(org.status ?? "active") === "active" ? (
-											<BlockOrgButton
-												orgId={orgId}
-												orgName={org.name}
-												variant="full"
-												credits={org.credits}
-											/>
-										) : (
-											<UnblockOrgButton orgId={orgId} orgName={org.name} />
-										)}
+										<BlockOrgButton
+											orgId={orgId}
+											orgName={org.name}
+											variant="full"
+											credits={org.credits}
+										/>
 										<LegalHoldDialog
 											orgId={orgId}
 											orgName={org.name}
@@ -1092,7 +1087,7 @@ export default async function OrganizationPage({
 
 				{isAdmin ? (
 					<TabsContent value="notes">
-						<NotesTab orgId={orgId} orgName={org.name} />
+						<NotesTab orgId={orgId} />
 					</TabsContent>
 				) : null}
 

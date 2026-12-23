@@ -379,14 +379,14 @@ describe("RealtimeProxySession authorization", () => {
 		vi.mocked(findOrganizationById).mockResolvedValueOnce({
 			...buildPreflight().organization,
 			status: "deleted",
-			blockReason: "Key sharing violates our terms.",
+			blockReason: "Sharing or reselling of account access",
 		});
 		clientSends({ type: "response.create" });
 		await flush();
 		expect(upstream.sent).toHaveLength(0);
 		expect(
 			client.sent.some((message) =>
-				message.includes("Key sharing violates our terms."),
+				message.includes("Sharing or reselling of account access"),
 			),
 		).toBe(true);
 		expect(closeRealtimeSessionRecord).toHaveBeenCalledWith(

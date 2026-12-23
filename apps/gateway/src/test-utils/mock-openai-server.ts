@@ -64,6 +64,17 @@ function extractTimeoutDelay(content: string): number | null {
 function extractStatusCodeTrigger(
 	content: string,
 ): { statusCode: number; errorResponse: object } | null {
+	// Azure's 400 for a deployment that has no quota left.
+	if (content.includes("TRIGGER_NO_QUOTA_400")) {
+		return {
+			statusCode: 400,
+			errorResponse: {
+				error: {
+					message: "Insufficient quota available for instant inference.",
+				},
+			},
+		};
+	}
 	const match = content.match(/TRIGGER_STATUS_(\d{3})/);
 	if (!match) {
 		return null;
@@ -668,6 +679,16 @@ mockOpenAIServer.on("POST", responsePaths, async (c) => {
 	if (userMessage.includes("TRIGGER_FAIL_ONCE")) {
 		failOnceCounter++;
 		if (failOnceCounter === 1) {
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_NO_QUOTA")) {
+				return c.json(
+					{
+						error: {
+							message: "Insufficient quota available for instant inference.",
+						},
+					},
+					400,
+				);
+			}
 			c.status(500);
 			return c.json({
 				error: {
@@ -1023,6 +1044,7 @@ const chatCompletionPaths = [
 	"/openai/v1/chat/completions",
 	"/openai/deployments/:deployment/chat/completions",
 	"/chat/completions",
+	"/api/paas/v4/chat/completions",
 ];
 mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 	const body = await c.req.json();
@@ -1063,6 +1085,29 @@ mockOpenAIServer.on("POST", chatCompletionPaths, async (c) => {
 					code: "model_not_found",
 				},
 			});
+		}
+		// Subsequent requests succeed - fall through to normal response
+	} else if (/TRIGGER_FAIL_ONCE_(408|424|NO_QUOTA)/.test(userMessage)) {
+		failOnceCounter++;
+		if (failOnceCounter === 1) {
+			// Upstream conditions a provider reports with a 4xx status.
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_408")) {
+				return c.json(
+					{ error: { message: "Reading the request body timed out" } },
+					408,
+				);
+			}
+			if (userMessage.includes("TRIGGER_FAIL_ONCE_424")) {
+				return c.json({ error: { message: "Failed Dependency" } }, 424);
+			}
+			return c.json(
+				{
+					error: {
+						message: "Insufficient quota available for instant inference.",
+					},
+				},
+				400,
+			);
 		}
 		// Subsequent requests succeed - fall through to normal response
 	} else if (userMessage.includes("TRIGGER_FAIL_ONCE_ANTHROPIC_ACCESS")) {
@@ -2490,6 +2535,18 @@ mockOpenAIServer.post("/v1/rerank", async (c) => {
 		? body.documents
 		: [];
 	const combinedInput = [body.query, ...documents].join(" ");
+	// Prime Intellect ids carry an org prefix; it reports usage.total_tokens.
+	if (typeof body.model === "string" && body.model.startsWith("qwen/")) {
+		return c.json({
+			id: "mock-prime-rerank",
+			model: body.model,
+			results: documents.map((text, index) => {
+				const penalty = index * 0.1;
+				return { index, relevance_score: 1 - penalty, document: { text } };
+			}),
+			usage: { total_tokens: combinedInput.length },
+		});
+	}
 	return c.json({
 		id: "mock-cohere-rerank",
 		results: documents.map((text, index) => {
@@ -4147,7 +4204,8 @@ export function startMockServer(
 			{
 				fetch: handleRequest,
 				port,
-				hostname,
+				// Loopback only: the mock must not answer the local network.
+				hostname: hostname ?? "127.0.0.1",
 			},
 			(info) => {
 				const serverUrl = new URL("http://localhost");

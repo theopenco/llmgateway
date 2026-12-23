@@ -7,8 +7,9 @@ import { saveReply } from "@/api/reply";
 import { messageReply, withReply } from "@/api/reply-messages";
 import { answerToolCall, pendingTool } from "@/api/tool-parts";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { ChatMessage } from "@/api/chat-messages";
-import type { Reply } from "@/api/reply";
+import type { Reply, TurnOptions } from "@/api/reply";
 import type { ChatSettings } from "@/lib/preferences";
 
 export interface ComparisonToolAnswer {
@@ -21,6 +22,8 @@ export async function continueComparison({
 	chatId,
 	projectId,
 	settings,
+	options,
+	skills,
 	answer,
 	signal,
 	onStored,
@@ -29,6 +32,8 @@ export async function continueComparison({
 	chatId: string;
 	projectId: string;
 	settings: ChatSettings;
+	options?: TurnOptions;
+	skills?: readonly ActiveSkill[];
 	answer?: ComparisonToolAnswer;
 	signal: AbortSignal;
 	onStored: (message: ChatMessage) => void;
@@ -56,9 +61,10 @@ export async function continueComparison({
 		message: ChatMessage,
 		reply: Reply,
 		serverSaved = false,
+		replyToId?: string,
 	) => {
 		if (!serverSaved) {
-			await saveReply(chatId, reply, message.id);
+			await saveReply(chatId, reply, message.id, replyToId);
 		}
 		const stored = withReply(message, reply);
 		messages = messages.map((item) => (item.id === stored.id ? stored : item));
@@ -70,6 +76,7 @@ export async function continueComparison({
 			throw new Error("Reload this comparison before answering the request.");
 		}
 		await answerToolCall({
+			chatId,
 			messageId: message.id,
 			parts: message.toolParts ?? [],
 			toolCallId: answer.toolCallId,
@@ -107,12 +114,14 @@ export async function continueComparison({
 		user.content ?? "",
 		projectId,
 		history.chat.projectId ?? undefined,
+		skills,
 	);
 	const system = [settings.systemPrompt, context].filter(Boolean).join("\n\n");
 	const reply = await generateLoungeReply({
 		projectId,
 		model,
 		settings,
+		options,
 		signal,
 		initial: messageReply(last, model),
 		messages: [
@@ -129,8 +138,8 @@ export async function continueComparison({
 		],
 		onReply: (value) => onReply(value, last.id),
 	});
-	onReply(reply, last.id);
-	await persist(last, reply);
+	onReply({ ...reply, replyToId: user.id }, last.id);
+	await persist(last, reply, false, user.id);
 	void rememberProjectExchange({
 		knowledgeProjectId: history.chat.projectId,
 		billingProjectId: projectId,

@@ -157,7 +157,17 @@ export const imageHashImagesTotal = new Counter({
 	registers: [metricsRegistry],
 });
 
-// Image hash rows by result: written, dropped (buffer full) or write_failed.
+// Videos seen by the video hash store, by outcome: hashed (SHA-256, SHA-1 and
+// MD5) or why the hashes are missing (too_large, skipped_busy, fetch_failed,
+// decode_failed).
+export const videoHashVideosTotal = new Counter({
+	name: "video_hash_videos_total",
+	help: "Videos recorded for the video hash store, by outcome",
+	labelNames: ["outcome"] as const,
+	registers: [metricsRegistry],
+});
+
+// Image and video hash rows by result: written, dropped (buffer full) or write_failed.
 export const imageHashRowsTotal = new Counter({
 	name: "image_hash_rows_total",
 	help: "Image hash store rows by write result",

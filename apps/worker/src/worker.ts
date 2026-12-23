@@ -14,6 +14,7 @@ import {
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
+	chunkByBytes,
 	claimFromQueue,
 	closeRedisClient,
 	closeStorageRedisClient,
@@ -22,8 +23,11 @@ import {
 	queueConsumerId,
 	recoverAbandonedClaims,
 	refreshConsumerHeartbeat,
+	redisClient,
+	QUEUE_ITEM_MAX_BYTES,
 	replaceClaimed,
 	requeueClaimed,
+	requeueClaimedLast,
 	publishCreditChanges,
 } from "@llmgateway/cache";
 import {
@@ -40,15 +44,20 @@ import {
 	isNotNull,
 	isApiKeyPeriodLimitConfigured,
 	isPremiumModelAfterDiscounts,
+	fitLogColumns,
 	log,
+	stripRetentionSensitiveLogFields,
+	withoutLogPayload,
 	type LogInsertData,
 	type QueuedLogData,
 	lt,
+	lte,
 	ne,
 	or,
 	organization,
 	organizationNotOnLegalHold,
 	resolveVerifiedOrgRecipient,
+	shortLogColumns,
 	sql,
 	tables,
 	shortid,
@@ -88,7 +97,12 @@ import {
 import { processNextBenchmarkRun } from "./services/benchmark-runs.js";
 import { processChildSafetyReviewEmails } from "./services/child-safety-review-emails.js";
 import {
+	paysOutsideStripe,
+	processCreditThresholdAlerts,
+} from "./services/credit-balance-alerts.js";
+import {
 	scheduleDailyModelVerifications,
+	scheduleImageLimitReverifications,
 	modelVerificationConcurrency,
 } from "./services/daily-model-verifications.js";
 import { checkFailingCredentialAlerts } from "./services/failing-credential-alerts.js";
@@ -118,6 +132,15 @@ import {
 	isNonBillableLog,
 	logProcessEvent,
 } from "./services/log-process-event.js";
+import {
+	getRowDataErrorCode,
+	isRowSizeErrorCode,
+	getRowsToRetry,
+	isSerializationError,
+	parseQueuedLog,
+	SERIALIZATION_ERROR_CODE,
+	type RefusedLogRow,
+} from "./services/log-rows.js";
 import { checkModelErrorRateAlerts } from "./services/model-error-rate-alerts.js";
 import { deliverModelVerificationRegressions } from "./services/model-verification-regressions.js";
 import { processNextModelVerification } from "./services/model-verifications.js";
@@ -132,8 +155,8 @@ import { syncProviderKeyModels } from "./services/provider-key-model-sync.js";
 import { tearDownPendingProviderKeys } from "./services/provider-key-teardown.js";
 import { runRoutingBaselineBackfillStep } from "./services/routing-baseline-backfill.js";
 import {
-	backfillSignInRecordsFromSessions,
 	cleanupExpiredSignInRecords,
+	copyNewSessionsToSignInRecords,
 } from "./services/sign-in-record-retention.js";
 import {
 	backfillHistoryIfNeeded,
@@ -187,6 +210,7 @@ const AUTO_TOPUP_LOCK_KEY = "auto_topup_check";
 // A pending auto top-up younger than this blocks another one for the org.
 const PENDING_TOP_UP_WINDOW_MS = 60 * 60 * 1000;
 const CREDIT_PROCESSING_LOCK_KEY = "credit_processing";
+const alertTable = tables.creditBalanceAlert;
 // Provider-key statuses that can still spend, so the spend fuse covers them.
 const SPEND_FUSE_STATUSES = ["active", "pending_deletion"] as const;
 const DATA_RETENTION_LOCK_KEY = "data_retention_cleanup";
@@ -225,7 +249,8 @@ const AUTO_TOPUP_DISABLE_AFTER_MS =
 	AUTO_TOPUP_DISABLE_AFTER_DAYS * 24 * 60 * 60 * 1000;
 
 // Configuration for batch processing
-const LOG_QUEUE_BATCH_SIZE = Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
+export const LOG_QUEUE_BATCH_SIZE =
+	Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
 // Number of log-drain loops to run concurrently in-process. Each loop pulls an
 // independent batch into its own processing list (claims are atomic) and
 // inserts on its own pool connection, multiplying drain throughput without
@@ -1354,10 +1379,10 @@ export async function batchProcessLogs(): Promise<number> {
 					project_mode: tables.project.mode,
 					used_mode: log.usedMode,
 					duration: log.duration,
-					requested_model: log.requestedModel,
+					requested_model: shortLogColumns.requestedModel,
 					requested_provider: log.requestedProvider,
 					used_model: log.usedModel,
-					used_model_mapping: log.usedModelMapping,
+					used_model_mapping: shortLogColumns.usedModelMapping,
 					used_provider: log.usedProvider,
 					response_size: log.responseSize,
 					hasError: log.hasError,
@@ -1375,7 +1400,7 @@ export async function batchProcessLogs(): Promise<number> {
 					cached_input_cost: log.cachedInputCost,
 					cache_write_input_cost: log.cacheWriteInputCost,
 					estimated_cost: log.estimatedCost,
-					error_details: log.errorDetails,
+					error_details: shortLogColumns.errorDetails,
 					trace_id: log.traceId,
 					unified_finish_reason: log.unifiedFinishReason,
 					source: log.source,
@@ -1936,7 +1961,42 @@ export async function batchProcessLogs(): Promise<number> {
 							credits: sql`${organization.credits} - ${costStr}`,
 						})
 						.where(eq(organization.id, orgId))
-						.returning({ credits: organization.credits });
+						.returning({
+							credits: organization.credits,
+							// A credit alert to re-arm: fired or pending (claimed), at or below
+							// the balance this debit started from. Same statement, so
+							// orgs without thresholds pay no extra round trip.
+							rearmCreditAlerts: sql<boolean>`exists (select 1 from ${alertTable} where ${alertTable.organizationId} = ${organization.id} and ${alertTable.threshold} <= ${organization.credits} + ${costStr}::numeric and (${alertTable.firedAt} is not null or ${alertTable.pendingBalance} is not null))`,
+						});
+
+					// Re-armed inside the debit's transaction, so it is ordered with
+					// every other debit of this organization by the row lock.
+					if (debited?.rearmCreditAlerts) {
+						await tx
+							.update(alertTable)
+							.set({
+								firedAt: null,
+								pendingBalance: null,
+								epoch: sql`${alertTable.epoch} + 1`,
+							})
+							.where(
+								and(
+									eq(alertTable.organizationId, orgId),
+									lte(
+										alertTable.threshold,
+										new Decimal(debited.credits || "0")
+											.plus(remainingCost)
+											.toString(),
+									),
+									or(
+										isNotNull(alertTable.firedAt),
+										// A claim always sets pendingBalance; a dead worker's
+										// leftover claimedAt must not re-arm on every debit.
+										isNotNull(alertTable.pendingBalance),
+									),
+								),
+							);
+					}
 
 					// The part of this debit a positive balance actually covered,
 					// derived from the row the debit left rather than the earlier
@@ -2284,7 +2344,7 @@ export async function batchProcessLogs(): Promise<number> {
 
 		// Async low-balance alert check (outside transaction, non-blocking)
 		if (deductedOrgIds.length > 0) {
-			void checkLowBalanceAlerts(deductedOrgIds);
+			trackBalanceAlertCheck(checkLowBalanceAlerts(deductedOrgIds));
 		}
 
 		// LLM SDK: enqueue end-user wallet low-balance webhooks (best-effort).
@@ -2319,15 +2379,38 @@ export async function batchProcessLogs(): Promise<number> {
 	return processedCount;
 }
 
+const pendingBalanceAlertChecks = new Set<Promise<void>>();
+
+function trackBalanceAlertCheck(check: Promise<void>): void {
+	pendingBalanceAlertChecks.add(check);
+	void check.finally(() => pendingBalanceAlertChecks.delete(check));
+}
+
+/** Resolves once every balance alert check started so far has settled. */
+export async function flushBalanceAlertChecks(): Promise<void> {
+	await Promise.all(pendingBalanceAlertChecks);
+}
+
+/**
+ * Runs after credits are deducted. Dollar thresholds load with the
+ * organization row (one query); a due one is sent from its stored state, so a
+ * check that fails or never runs is caught up by the next debit's. An
+ * organization with thresholds gets those instead of the percentage alerts.
+ */
 export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 	try {
-		const orgs = await db
-			.select()
-			.from(organization)
-			.where(inArray(organization.id, orgIds));
+		const orgs = await db.query.organization.findMany({
+			where: { id: { in: orgIds } },
+			with: { creditBalanceAlerts: true },
+		});
 
 		for (const org of orgs) {
 			try {
+				if (org.creditBalanceAlerts.length > 0) {
+					await processCreditThresholdAlerts(org, org.creditBalanceAlerts);
+					continue;
+				}
+
 				// The whole point of these emails is "top up / enable auto-reload";
 				// an org whose auto top-up will refill it does not need either.
 				if (isAutoTopUpEffective(org)) {
@@ -2343,15 +2426,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 				const ratio = currentBalance / lastTopUp;
 
 				if (ratio < 0.2) {
-					await enqueueLowBalanceEmail(
-						org.id,
-						"low_balance_20",
-						currentBalance,
-					);
+					await enqueueLowBalanceEmail(org, "low_balance_20", currentBalance);
 				}
 
 				if (ratio < 0.05) {
-					await enqueueLowBalanceEmail(org.id, "low_balance_5", currentBalance);
+					await enqueueLowBalanceEmail(org, "low_balance_5", currentBalance);
 				}
 			} catch (error) {
 				logger.error(
@@ -2369,10 +2448,11 @@ export async function checkLowBalanceAlerts(orgIds: string[]): Promise<void> {
 }
 
 async function enqueueLowBalanceEmail(
-	organizationId: string,
+	org: { id: string; plan: string },
 	emailType: "low_balance_20" | "low_balance_5",
 	currentBalance: number,
 ): Promise<void> {
+	const organizationId = org.id;
 	const email = await resolveVerifiedOrgRecipient(organizationId);
 	if (!email) {
 		return;
@@ -2393,7 +2473,7 @@ async function enqueueLowBalanceEmail(
 	// Checked before the dry-run log and the dedup insert so a suppressed
 	// recipient never burns this cycle's slot or emits a "sent" event.
 	if (!(await canSendFollowUp(email, "credit_alerts"))) {
-		logger.info("Low balance alert suppressed by email preferences", {
+		logger.info("Low balance alert skipped for ineligible recipient", {
 			emailType,
 			organizationId,
 		});
@@ -2420,6 +2500,7 @@ async function enqueueLowBalanceEmail(
 		currentBalance,
 		threshold,
 		organizationId,
+		invoiced: await paysOutsideStripe(org),
 	});
 
 	posthog.capture({
@@ -2452,6 +2533,15 @@ export const logInsertCircuit = {
 	consecutiveFailures: 0,
 	nextAttemptAt: 0,
 };
+
+// The latest log rows set aside on a day, without their payloads.
+export const LOG_REFUSED_MAX_ROWS = 2_000;
+// Set again on every push of that day, so no row outlives the log retention.
+const LOG_REFUSED_TTL_SECONDS = (LOG_RETENTION_DAYS - 1) * 24 * 60 * 60;
+
+export function logRefusedQueue(now = new Date()): string {
+	return `${LOG_QUEUE}:refused:${now.toISOString().slice(0, 10)}`;
+}
 
 const LOG_INSERT_BACKOFF_BASE_MS = 1000;
 const LOG_INSERT_BACKOFF_MAX_MS = 5 * 60 * 1000;
@@ -2509,6 +2599,35 @@ async function ackLogBatch(consumerId: string): Promise<void> {
 	}
 }
 
+async function setRefusedLogsAside(refused: RefusedLogRow[]): Promise<void> {
+	if (refused.length === 0) {
+		return;
+	}
+	for (const { row, code } of refused) {
+		logger.error("Postgres refused a log row; setting it aside", {
+			code,
+			logId: row.id,
+			organizationId: row.organizationId,
+			cost: row.cost,
+		});
+	}
+	const queue = logRefusedQueue();
+	await redisClient
+		.multi()
+		.lpush(
+			queue,
+			...refused.map(({ row }) =>
+				// JSON columns are not needed to bill the row, and may be its fault.
+				JSON.stringify(stripRetentionSensitiveLogFields(row), (key, value) =>
+					key !== "" && typeof value === "object" ? undefined : value,
+				),
+			),
+		)
+		.ltrim(queue, 0, LOG_REFUSED_MAX_ROWS - 1)
+		.expire(queue, LOG_REFUSED_TTL_SECONDS)
+		.exec();
+}
+
 const LOG_QUEUE_RECOVERY_INTERVAL_MS = 30_000;
 let nextLogQueueRecoveryAt = 0;
 
@@ -2564,10 +2683,6 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 	heartbeat.unref();
 
 	const MAX_RETRIES = 5;
-	// What goes back on the queue if the batch cannot be inserted: the raw
-	// messages until every row carries its final id.
-	let requeueItems = message;
-
 	try {
 		// Every row needs a stable id before the first insert attempt: an insert
 		// that commits but reports an error is retried or redelivered, and
@@ -2576,10 +2691,13 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// An unparseable message would otherwise be redelivered forever and stall
 		// this loop, so it is dropped.
 		const queued: QueuedLogData[] = [];
+		// Size of each message, which is no less than the row's size in SQL.
+		const messageBytes: number[] = [];
 		let rewriteClaim = false;
 		for (const item of message) {
 			try {
-				queued.push(JSON.parse(item) as QueuedLogData);
+				queued.push(parseQueuedLog(item));
+				messageBytes.push(Buffer.byteLength(item));
 			} catch (parseError) {
 				rewriteClaim = true;
 				logger.error(
@@ -2597,14 +2715,14 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			}
 		}
 		if (rewriteClaim) {
-			requeueItems = queued.map((row) => JSON.stringify(row));
-			if (queued.length === 0) {
+			const [first, ...rest] = queued.map((row) => JSON.stringify(row));
+			if (first === undefined) {
 				await ackLogBatch(consumerId);
 				return 0;
 			}
 			// The sweeper already requeued the raw batch, which another consumer
 			// will insert under its own ids; inserting ours too would duplicate it.
-			if (!(await replaceClaimed(LOG_QUEUE, consumerId, requeueItems))) {
+			if (!(await replaceClaimed(LOG_QUEUE, consumerId, [first, ...rest]))) {
 				logger.warn(
 					"Log batch was recovered by another consumer before ids were assigned; skipping it",
 				);
@@ -2617,18 +2735,17 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// inserts the queued rows with no per-batch org retention lookup.
 		const enqueuedAts: number[] = [];
 		const preProcessedIds = new Set<string>();
-		const logData = queued.map((row): LogInsertData => {
-			const { enqueuedAt, ...data } = row;
+		const bytesByRow = new Map<LogInsertData, number>();
+		const logData = queued.map((row, index): LogInsertData => {
+			const { enqueuedAt, ...queuedData } = row;
 			if (typeof enqueuedAt === "number") {
 				enqueuedAts.push(enqueuedAt);
 			}
-			// Failed requests can still carry fractional limits into integer columns.
-			if (typeof data.maxTokens === "number") {
-				data.maxTokens = Math.ceil(data.maxTokens);
-			}
-			if (typeof data.reasoningMaxTokens === "number") {
-				data.reasoningMaxTokens = Math.ceil(data.reasoningMaxTokens);
-			}
+			const isTooLarge = messageBytes[index] > QUEUE_ITEM_MAX_BYTES;
+			const data = fitLogColumns(
+				isTooLarge ? withoutLogPayload(queuedData) : queuedData,
+			);
+			bytesByRow.set(data, messageBytes[index]);
 			// Nothing to bill: skip the billing pass, whose processed_at update
 			// is the most expensive write on `log`.
 			if (data.id && isNonBillableLog(data)) {
@@ -2638,71 +2755,137 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			return data;
 		});
 
+		const chunks = chunkByBytes(logData, (row) => bytesByRow.get(row) ?? 0);
+		const dataById = new Map(
+			logData.flatMap((data) => (data.id ? [[data.id, data] as const] : [])),
+		);
+		const indexesOf = (rows: Set<LogInsertData>) =>
+			logData.flatMap((row, index) => (rows.has(row) ? [index] : []));
+		const withoutPayload = new Set<LogInsertData>();
+		// Rows that fail on their own.
+		let refused: RefusedLogRow[] = [];
+		// Returns the number of new rows. One refused row fails the whole
+		// statement, so the batch is halved until that row stands alone. An id
+		// that is already stored is skipped, so no row is billed twice.
+		const insertRows = async (
+			rows: LogInsertData[],
+			isLastAttempt: boolean,
+		): Promise<number> => {
+			let inserted: Array<{ id: string; createdAt: Date }>;
+			try {
+				inserted = await db
+					.insert(log)
+					.values(rows)
+					.onConflictDoNothing({ target: log.id })
+					.returning({ id: log.id, createdAt: log.createdAt });
+			} catch (insertError) {
+				let code = getRowDataErrorCode(insertError);
+				// Building the statement can succeed on a later attempt.
+				if (!code && isLastAttempt && isSerializationError(insertError)) {
+					code = SERIALIZATION_ERROR_CODE;
+				}
+				if (!code) {
+					throw insertError;
+				}
+				if (rows.length > 1) {
+					const half = Math.ceil(rows.length / 2);
+					const first = await insertRows(rows.slice(0, half), isLastAttempt);
+					return first + (await insertRows(rows.slice(half), isLastAttempt));
+				}
+				const [row] = rows;
+				if (isRowSizeErrorCode(code) && !withoutPayload.has(row)) {
+					logger.warn("Storing a log row that is too large without payload", {
+						id: row.id,
+						code,
+					});
+					withoutPayload.add(row);
+					Object.assign(row, withoutLogPayload(row));
+					return await insertRows(rows, isLastAttempt);
+				}
+				refused.push({ row, code });
+				return 0;
+			}
+			// The billing pass never sees pre-processed rows, so they emit
+			// their log-process line here.
+			// Duplicate ids in one batch persist once, so emit per inserted row.
+			for (const row of inserted) {
+				const data = dataById.get(row.id);
+				if (data && preProcessedIds.has(row.id)) {
+					logProcessEvent({
+						logId: row.id,
+						createdAt: row.createdAt,
+						requestId: data.requestId,
+						organizationId: data.organizationId,
+						projectId: data.projectId,
+						cost: data.cost,
+						inputCost: data.inputCost,
+						outputCost: data.outputCost,
+						cachedInputCost: data.cachedInputCost,
+						cacheWriteInputCost: data.cacheWriteInputCost,
+						estimatedCost: data.estimatedCost,
+						hasError: data.hasError,
+						cached: data.cached,
+						apiKeyId: data.apiKeyId,
+						endUserSessionId: data.endUserSessionId,
+						usedMode: data.usedMode,
+						duration: data.duration,
+						requestedModel: data.requestedModel,
+						requestedProvider: data.requestedProvider,
+						usedModel: data.usedModel,
+						usedModelMapping: data.usedModelMapping,
+						usedProvider: data.usedProvider,
+						responseSize: data.responseSize,
+						promptTokens: data.promptTokens,
+						completionTokens: data.completionTokens,
+						totalTokens: data.totalTokens,
+						reasoningTokens: data.reasoningTokens,
+						cachedTokens: data.cachedTokens,
+						cacheWriteTokens: data.cacheWriteTokens,
+						errorDetails: data.errorDetails,
+						traceId: data.traceId,
+						unifiedFinishReason: data.unifiedFinishReason,
+					});
+				}
+			}
+			return inserted.length;
+		};
+
 		// Insert logs with retry logic
 		let lastError: Error | undefined;
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+			refused = [];
 			try {
 				const insertStart = Date.now();
-				const inserted = await db
-					.insert(log)
-					.values(logData)
-					.onConflictDoNothing({ target: log.id })
-					.returning({ id: log.id, createdAt: log.createdAt });
+				// A retry or redelivery after a failed chunk skips the rows of the
+				// chunks before it, whose ids are stored.
+				let insertedCount = 0;
+				for (const chunk of chunks) {
+					insertedCount += await insertRows(chunk, attempt === MAX_RETRIES);
+				}
+				const retryRows = getRowsToRetry(refused, logData.length);
+				if (retryRows.size === logData.length) {
+					throw new Error(
+						`Postgres refused every row of a log batch (${refused[0].code})`,
+					);
+				}
+				const setAside = refused.filter(({ row }) => !retryRows.has(row));
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
-				const skipped = logData.length - inserted.length;
+				const skipped = logData.length - refused.length - insertedCount;
 				logger.info(
-					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
+					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${setAside.length > 0 ? `, ${setAside.length} set aside` : ""}${retryRows.size > 0 ? `, ${retryRows.size} to retry` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
-				// The billing pass never sees pre-processed rows, so they emit
-				// their log-process line here.
-				// Duplicate ids in one batch persist once, so emit per inserted row.
-				const dataById = new Map(
-					logData.flatMap((data) =>
-						data.id ? [[data.id, data] as const] : [],
-					),
-				);
-				for (const row of inserted) {
-					const data = dataById.get(row.id);
-					if (data && preProcessedIds.has(row.id)) {
-						logProcessEvent({
-							logId: row.id,
-							createdAt: row.createdAt,
-							requestId: data.requestId,
-							organizationId: data.organizationId,
-							projectId: data.projectId,
-							cost: data.cost,
-							inputCost: data.inputCost,
-							outputCost: data.outputCost,
-							cachedInputCost: data.cachedInputCost,
-							cacheWriteInputCost: data.cacheWriteInputCost,
-							estimatedCost: data.estimatedCost,
-							hasError: data.hasError,
-							cached: data.cached,
-							apiKeyId: data.apiKeyId,
-							endUserSessionId: data.endUserSessionId,
-							usedMode: data.usedMode,
-							duration: data.duration,
-							requestedModel: data.requestedModel,
-							requestedProvider: data.requestedProvider,
-							usedModel: data.usedModel,
-							usedModelMapping: data.usedModelMapping,
-							usedProvider: data.usedProvider,
-							responseSize: data.responseSize,
-							promptTokens: data.promptTokens,
-							completionTokens: data.completionTokens,
-							totalTokens: data.totalTokens,
-							reasoningTokens: data.reasoningTokens,
-							cachedTokens: data.cachedTokens,
-							cacheWriteTokens: data.cacheWriteTokens,
-							errorDetails: data.errorDetails,
-							traceId: data.traceId,
-							unifiedFinishReason: data.unifiedFinishReason,
-						});
-					}
+				await setRefusedLogsAside(setAside);
+				if (retryRows.size > 0) {
+					logger.error("Postgres refused unrelated log rows; retrying them", {
+						codes: [...new Set(refused.map(({ code }) => code))],
+						count: retryRows.size,
+					});
+					await requeueClaimedLast(LOG_QUEUE, consumerId, indexesOf(retryRows));
+				} else {
+					await ackLogBatch(consumerId);
 				}
-				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
 			} catch (insertError) {
 				lastError =
@@ -2733,7 +2916,17 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			lastError,
 		);
 
-		await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
+		// A batch refused as a whole goes behind the others, so that it cannot be
+		// claimed over and over in their place.
+		if (refused.length === logData.length) {
+			await requeueClaimedLast(
+				LOG_QUEUE,
+				consumerId,
+				indexesOf(new Set(logData)),
+			);
+		} else {
+			await requeueClaimed(LOG_QUEUE, consumerId);
+		}
 
 		return 0;
 	} catch (error) {
@@ -2748,7 +2941,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		// Re-add messages to queue on unexpected errors. If this fails too, the
 		// batch stays in the processing list and is redelivered on the next claim.
 		try {
-			await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
+			await requeueClaimed(LOG_QUEUE, consumerId);
 		} catch (requeueError) {
 			logger.error(
 				"Failed to re-queue log messages",
@@ -3392,11 +3585,18 @@ async function runDataRetentionLoop() {
 					);
 				}
 				try {
-					await backfillSignInRecordsFromSessions(isStopRequested);
+					await copyNewSessionsToSignInRecords(isStopRequested);
+				} catch (error) {
+					logger.error(
+						"Error copying sessions to sign-in records",
+						error instanceof Error ? error : new Error(String(error)),
+					);
+				}
+				try {
 					await cleanupExpiredSignInRecords(new Date(), isStopRequested);
 				} catch (error) {
 					logger.error(
-						"Error maintaining sign-in records",
+						"Error deleting expired sign-in records",
 						error instanceof Error ? error : new Error(String(error)),
 					);
 				}
@@ -4669,6 +4869,20 @@ export async function stopWorker(): Promise<boolean> {
 
 	logger.info("All worker loops have exited successfully");
 
+	// Balance alert checks run after a batch commits, outside the loops.
+	const drained = await Promise.race([
+		flushBalanceAlertChecks().then(() => true),
+		new Promise<boolean>((resolve) => {
+			setTimeout(
+				() => resolve(false),
+				Math.max(0, maxWaitTime - (Date.now() - startTime)),
+			).unref();
+		}),
+	]);
+	if (!drained) {
+		logger.warn("Balance alert checks still running at shutdown");
+	}
+
 	// Only set isWorkerRunning = false if all loops exited successfully
 	isWorkerRunning = false;
 	stopFailed = false;
@@ -4764,6 +4978,7 @@ async function runDailyModelVerificationLoop() {
 	try {
 		while (!isStopRequested()) {
 			for (const service of [
+				scheduleImageLimitReverifications,
 				scheduleDailyModelVerifications,
 				deliverModelVerificationRegressions,
 				deliverAirsideVerificationEmails,

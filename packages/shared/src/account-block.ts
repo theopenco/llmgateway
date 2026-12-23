@@ -17,8 +17,9 @@ export const ACCOUNT_BLOCK_REASONS = [
 
 export type AccountBlockReason = (typeof ACCOUNT_BLOCK_REASONS)[number];
 
-export const DEFAULT_ACCOUNT_BLOCK_REASON: AccountBlockReason =
-	ACCOUNT_BLOCK_REASONS[0];
+/** True for every kind of block, so it stands in for old free text. */
+export const GENERAL_ACCOUNT_BLOCK_REASON: AccountBlockReason =
+	"Activity that violates our Terms of Use";
 
 /**
  * Internal block categories. Staff only: never shown to a customer, in an
@@ -48,6 +49,43 @@ export const ORGANIZATION_BLOCK_CATEGORY_LABELS: Record<
 	other: "Other",
 };
 
+/**
+ * The block reason a customer may see. Reasons stored as free text before the
+ * fixed list may carry internal wording and can be about anything, so they
+ * read as the general reason; the child-safety reason code reads as its own
+ * notice.
+ */
+export function customerBlockReason(
+	reason: string | null | undefined,
+): string | null {
+	const text = reason?.trim();
+	if (!text) {
+		return null;
+	}
+	if (text === CHILD_SAFETY_REVIEW_BLOCK_REASON) {
+		return CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE;
+	}
+	return (ACCOUNT_BLOCK_REASONS as readonly string[]).includes(text)
+		? text
+		: GENERAL_ACCOUNT_BLOCK_REASON;
+}
+
+/** Audit log metadata a customer may read: its block reason is a fixed text. */
+export function customerAuditMetadata(metadata: unknown): unknown {
+	if (
+		typeof metadata !== "object" ||
+		metadata === null ||
+		!("blockReason" in metadata) ||
+		typeof metadata.blockReason !== "string"
+	) {
+		return metadata;
+	}
+	return {
+		...metadata,
+		blockReason: customerBlockReason(metadata.blockReason),
+	};
+}
+
 export function accountBlockMessage(
 	reason: string | null | undefined,
 	fallback = "Your account has been deactivated. Please contact support.",
@@ -56,7 +94,6 @@ export function accountBlockMessage(
 	if (reason === CHILD_SAFETY_REVIEW_BLOCK_REASON) {
 		return CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE;
 	}
-	return reason?.trim()
-		? `Your account has been blocked. Reason: ${reason.trim()}`
-		: fallback;
+	const shown = customerBlockReason(reason);
+	return shown ? `Your account has been blocked. Reason: ${shown}` : fallback;
 }

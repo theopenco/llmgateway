@@ -17,6 +17,8 @@ export const REFERRAL_MIN_NET_TOP_UPS_USD = 100;
 export const REFERRAL_MAX_PER_DAY = 10;
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+/** `db` or a transaction; both expose the same read API. */
+type Executor = Pick<typeof db, "query" | "select">;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -45,8 +47,11 @@ export type ReferralRejectionReason =
  * Credits bought with real money, net of refunds. `credit_refund` rows carry a
  * negative `creditAmount`, so a refunded purchase cancels itself out.
  */
-export async function getNetPaidTopUps(organizationId: string) {
-	const [row] = await db
+export async function getNetPaidTopUps(
+	organizationId: string,
+	executor: Executor = db,
+) {
+	const [row] = await executor
 		.select({
 			total: sql<string>`coalesce(sum(${tables.transaction.creditAmount}), 0)`,
 		})
@@ -67,10 +72,11 @@ export async function getNetPaidTopUps(organizationId: string) {
  */
 export async function checkReferrerEligibility(
 	referrerOrganizationId: string,
+	executor: Executor = db,
 ): Promise<
 	{ eligible: true } | { eligible: false; reason: ReferralRejectionReason }
 > {
-	const referrer = await db.query.organization.findFirst({
+	const referrer = await executor.query.organization.findFirst({
 		where: { id: { eq: referrerOrganizationId } },
 		columns: {
 			id: true,
@@ -92,7 +98,7 @@ export async function checkReferrerEligibility(
 	if (referrer.referralUnlocked) {
 		return { eligible: true };
 	}
-	const netPaid = await getNetPaidTopUps(referrerOrganizationId);
+	const netPaid = await getNetPaidTopUps(referrerOrganizationId, executor);
 	if (netPaid.lessThan(REFERRAL_MIN_NET_TOP_UPS_USD)) {
 		return { eligible: false, reason: "referrer_not_eligible" };
 	}
@@ -140,13 +146,19 @@ export async function checkReferralAllowed(params: {
 	{ allowed: true } | { allowed: false; reason: ReferralRejectionReason }
 > {
 	const { referrerOrganizationId, referredUser, ipAddress } = params;
+	// Every read uses the caller's transaction: a global-pool query inside it
+	// would wait for a second pooled connection while holding the first.
+	const executor: Executor = params.tx ?? db;
 
-	const referrer = await checkReferrerEligibility(referrerOrganizationId);
+	const referrer = await checkReferrerEligibility(
+		referrerOrganizationId,
+		executor,
+	);
 	if (!referrer.eligible) {
 		return { allowed: false, reason: referrer.reason };
 	}
 
-	const members = await db.query.userOrganization.findMany({
+	const members = await executor.query.userOrganization.findMany({
 		where: { organizationId: { eq: referrerOrganizationId } },
 		with: { user: { columns: { id: true, email: true } } },
 	});
@@ -178,7 +190,7 @@ export async function checkReferralAllowed(params: {
 
 	if (ipAddress && memberUsers.length > 0) {
 		const since = new Date(Date.now() - SELF_REFERRAL_IP_LOOKBACK_MS);
-		const sharedSession = await db.query.session.findFirst({
+		const sharedSession = await executor.query.session.findFirst({
 			where: {
 				userId: { in: memberUsers.map((user) => user.id) },
 				ipAddress: { eq: ipAddress },
@@ -194,7 +206,6 @@ export async function checkReferralAllowed(params: {
 	// Concurrent signups for one referrer must see each other's inserts before
 	// the cap is checked, so the count runs in the caller's transaction behind
 	// a per-referrer lock that is held until that transaction commits.
-	const executor = params.tx ?? db;
 	if (params.tx) {
 		await params.tx.execute(
 			sql`select pg_advisory_xact_lock(hashtext(${`referral:${referrerOrganizationId}`}))`,

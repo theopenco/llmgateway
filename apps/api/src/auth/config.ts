@@ -16,15 +16,21 @@ import {
 import { serializedPasswordReset } from "@/auth/password-reset.js";
 import { getAuthSecret } from "@/auth/secret.js";
 import {
+	signInProtection,
+	signUpHidesExistingAccounts,
+} from "@/auth/sign-in-protection.js";
+import { signInRecorder } from "@/auth/sign-in-recorder.js";
+import {
 	resolveSignupMethod,
 	isSelfServeSignupMethod,
 } from "@/auth/signup-method.js";
 import { verificationCallback } from "@/auth/verification-callback.js";
 import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
+import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
+import { isEmailConfirmed } from "@/lib/email-confirmed.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
-import { recordSignIn } from "@/lib/sign-in-record.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
 import { acceptPendingInvitesForUser } from "@/lib/team-invites.js";
@@ -334,6 +340,8 @@ export async function checkAndRecordSignupAttempt(
 // small proxy pool sends thousands per IP while slipping under the short
 // per-IP window.
 export const SIGN_IN_DAILY_LIMIT = 100;
+// A sign-up verification mail sent after the answer gives up after this long.
+const BACKGROUND_MAIL_TIMEOUT_MS = 10_000;
 const DAY_SECONDS = 24 * 60 * 60;
 
 /**
@@ -447,6 +455,21 @@ function readEnvNumber(name: string): number | undefined {
 
 /** `?error=` code and JSON `code` of a sign-up rejected by the per-IP cap. */
 export const SIGNUP_IP_LIMIT_ERROR_CODE = "signup_ip_limit";
+
+// The OAuth callback is a browser navigation: Better Auth redirects to the page
+// that started the flow with `?error=<code>` only when the error carries a
+// code, and answers with bare JSON on the API host otherwise.
+function accountCreationLimitError(retryAfterSeconds: number): APIError {
+	return new APIError(
+		"TOO_MANY_REQUESTS",
+		{
+			code: SIGNUP_IP_LIMIT_ERROR_CODE,
+			message:
+				"Too many accounts have been created from your network recently. Please try again later or contact support.",
+		},
+		{ "Retry-After": String(retryAfterSeconds) },
+	);
+}
 
 /**
  * Count one self-serve account creation for `ipAddress` in a fixed window and
@@ -876,19 +899,7 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 									path: ctx?.path,
 									retryAfterSeconds: result.retryAfterSeconds,
 								});
-								// The OAuth callback is a browser navigation: Better Auth
-								// redirects to the page that started the flow with
-								// `?error=<code>` only when the error carries a code, and
-								// answers with bare JSON on the API host otherwise.
-								throw new APIError(
-									"TOO_MANY_REQUESTS",
-									{
-										code: SIGNUP_IP_LIMIT_ERROR_CODE,
-										message:
-											"Too many accounts have been created from your network recently. Please try again later or contact support.",
-									},
-									{ "Retry-After": String(result.retryAfterSeconds) },
-								);
+								throw accountCreationLimitError(result.retryAfterSeconds);
 							}
 						},
 						// Counted here, not in the browser: the client event is lost
@@ -1001,9 +1012,24 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					// instead of using the plugin's DNS-TXT verification flow.
 					domainVerification: { enabled: true },
 				}),
+				// Registered after the app's plugins so its hooks run after the app's
+				// own.
+				signInProtection({
+					redis: redisClient,
+					isHosted,
+					uiUrl,
+					cookieDomain,
+					secureCookies: (apiUrl || "").startsWith("https://"),
+					consumeAccountCreationSlot: recordAccountCreationForIp,
+					accountCreationLimitError,
+				}),
+				// Last: it records only what every hook above accepted.
+				signInRecorder(),
 			],
 			emailAndPassword: {
 				enabled: true,
+				// Sign-in protection hooks /reset-password itself: it lifts the
+				// backoff, invalidates device cookies and trusts the resetting browser.
 				revokeSessionsOnPasswordReset: true,
 				// Enforced on sign-up/reset/change/set-password only, never on
 				// sign-in, so existing accounts with shorter passwords keep working.
@@ -1138,6 +1164,29 @@ If you didn't request this, you can safely ignore this email. Your password won'
 							);
 							const url = `${apiUrl}/auth/verify-email?token=${token}&callbackURL=${encodeURIComponent(callback)}`;
 
+							// Sign-in protection asks existing accounts to verify before
+							// a session; they get a sign-in mail, not the welcome.
+							if (
+								request &&
+								new URL(request.url).pathname.endsWith("/sign-in/email")
+							) {
+								await sendTransactionalEmail({
+									to: user.email,
+									subject: "Verify your email to sign in to LLM Gateway",
+									text: `Hey${user.name ? ` ${user.name}` : ""},
+
+Your LLM Gateway account was just signed in to with your password. To finish signing in, verify your email address:
+
+${url}
+
+If this wasn't you, someone else knows your password. Reset it now at ${uiUrl}/forgot-password; resetting signs out every session.
+
+— The LLM Gateway Team`,
+									strict: true,
+								});
+								return;
+							}
+
 							const text = `Hey${user.name ? ` ${user.name}` : ""}!
 
 Welcome to LLM Gateway — glad to have you here.
@@ -1155,12 +1204,34 @@ If you didn't create this account, feel free to ignore this.
 Cheers,
 The LLM Gateway Team`.trim();
 
-							try {
-								await sendTransactionalEmail({
+							const send = (timeoutMs?: number) =>
+								sendTransactionalEmail({
 									to: user.email,
 									subject: "Welcome to LLM Gateway — verify your email",
 									text,
+									timeoutMs,
 								});
+							// While sign-up hides existing accounts, a new email must take
+							// as long as a taken one whatever the mail provider does:
+							// send in the background (shutdown waits for it), with a
+							// timeout, and log a failure.
+							if (
+								request &&
+								new URL(request.url).pathname.endsWith("/sign-up/email") &&
+								(await signUpHidesExistingAccounts(user.email))
+							) {
+								runInBackground("sign-up verification email", () =>
+									send(BACKGROUND_MAIL_TIMEOUT_MS).catch((error: unknown) =>
+										logger.error(
+											"Failed to send verification email",
+											error instanceof Error ? error : new Error(String(error)),
+										),
+									),
+								);
+								return;
+							}
+							try {
+								await send();
 							} catch (error) {
 								logger.error(
 									"Failed to send verification email",
@@ -1252,7 +1323,13 @@ The LLM Gateway Team`.trim();
 						}
 					}
 
-					if (ctx.path.startsWith("/sign-in")) {
+					// Email sign-in checks the status only once the password is
+					// right (the `after` hook below), so a wrong password cannot
+					// tell a deactivated account from a missing one.
+					if (
+						ctx.path.startsWith("/sign-in") &&
+						ctx.path !== "/sign-in/email"
+					) {
 						const body = ctx.body as { email?: string } | undefined;
 						const email = body?.email?.trim().toLowerCase();
 						if (email) {
@@ -1478,14 +1555,6 @@ The LLM Gateway Team`.trim();
 
 					const userId = newSession.user.id;
 
-					await recordSignIn({
-						userId,
-						ipAddress:
-							newSession.session.ipAddress ||
-							getClientIpFromHeaders(ctx.headers),
-						userAgent: newSession.session.userAgent,
-					});
-
 					const dbUser = await db.query.user.findFirst({
 						where: { id: { eq: userId } },
 						columns: {
@@ -1685,9 +1754,8 @@ The LLM Gateway Team`.trim();
 					// Runs before the default-org logic so invited users join their
 					// team's org instead of getting a personal default org.
 					if (
-						newSession.user.emailVerified ||
-						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
-						(!isHosted && !isAdminAllowlistedEmail(newSession.user.email))
+						isEmailConfirmed(newSession.user) ||
+						(ctx.path.startsWith("/sso/") && ssoEmailTrusted)
 					) {
 						await acceptPendingInvitesForUser({
 							id: userId,
@@ -1846,11 +1914,24 @@ The LLM Gateway Team`.trim();
 					// authenticated by an IdP their organization controls, and a shared
 					// corporate egress IP with a poor reputation must not gate them.
 					if (!ctx.path.startsWith("/sso/")) {
-						await flagUserIfAbusiveIp({
-							userId,
-							source: "signup",
-							headers: ctx.headers,
-						});
+						const flagIfAbusive = () =>
+							flagUserIfAbusiveIp({
+								userId,
+								source: "signup",
+								headers: ctx.headers,
+							});
+						// The lookup only records a flag and a taken email never gets
+						// here: while sign-up hides existing accounts, keep its time out
+						// of the answer.
+						if (
+							isHosted &&
+							ctx.path === "/sign-up/email" &&
+							(await signUpHidesExistingAccounts(newSession.user.email))
+						) {
+							runInBackground("sign-up abuse IP check", flagIfAbusive);
+						} else {
+							await flagIfAbusive();
+						}
 					}
 
 					// Check if this is a social login by querying the account table

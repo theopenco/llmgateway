@@ -1,11 +1,10 @@
 {
 	"extends": "@react-native/typescript-config",
 	"include": ["**/*.ts", "**/*.tsx"],
-	"exclude": ["**/node_modules", "**/Pods", "e2e"],
+	"exclude": ["**/node_modules", "**/Pods", "e2e", "scripts"],
 	"compilerOptions": {
-		"baseUrl": ".",
 		"paths": {
-			"@/*": ["src/*"]
+			"@/*": ["./src/*"]
 		}
 	}
 }

@@ -1,3 +1,4 @@
+import { sql } from "@llmgateway/db";
 import {
 	expandAllProviderRegions,
 	models as catalogueModels,
@@ -7,7 +8,14 @@ import {
 	getRegionSpecificEnvValue,
 } from "@llmgateway/models";
 
-import type { ProviderModelVerificationTarget, tables } from "@llmgateway/db";
+import { MAX_VERIFIED_CHAT_IMAGES } from "./verification-image.js";
+
+import type {
+	ProviderModelVerificationTarget,
+	SQL,
+	SQLWrapper,
+	tables,
+} from "@llmgateway/db";
 import type {
 	RequestApiFormat,
 	ProviderModelMapping,
@@ -26,6 +34,19 @@ export const DAILY_KEY_CHECK_PREFIX = DAILY_MODEL_VERIFICATION_PREFIX + "key:";
 /** The worker's daily re-check of a live listing, not a carrier preflight. */
 export function isDailyModelVerification(job: { id: string }): boolean {
 	return job.id.startsWith(DAILY_MODEL_VERIFICATION_PREFIX);
+}
+
+/** Leaves out runs that sent only some checks, which are no preflight. */
+export function isFullVerification(target: SQLWrapper): SQL {
+	return sql`NOT (${target} ? 'onlyChecks')`;
+}
+
+/** A run that tests only how many images one request may carry. */
+export function imageLimitVerificationTarget(
+	target: ProviderModelVerificationTarget,
+	maxChatInputImages: number,
+): ProviderModelVerificationTarget {
+	return { ...target, maxChatInputImages, onlyChecks: ["image_limit"] };
 }
 
 export interface VerificationTargetInput {
@@ -51,6 +72,7 @@ export interface VerificationTargetInput {
 	contextSize?: number | null;
 	maxOutput?: number | null;
 	promptCaching?: boolean | null;
+	maxChatInputImages?: number | null;
 }
 
 export function buildVerificationTarget(
@@ -78,6 +100,9 @@ export function buildVerificationTarget(
 		contextSize: input.contextSize ?? null,
 		maxOutput: input.maxOutput ?? null,
 		promptCaching: input.promptCaching ?? false,
+		...(input.vision && input.maxChatInputImages && !input.decisions
+			? { maxChatInputImages: input.maxChatInputImages }
+			: {}),
 	};
 	if (!input.decisions) {
 		return target;
@@ -163,6 +188,13 @@ export function mappingTarget(
 		contextSize: mapping.contextSize,
 		maxOutput: mapping.maxOutput,
 		promptCaching: mapping.cachedInputPrice !== null,
+		// Catalogue limits rest on the upstream's own error; only listings are
+		// tested, up to the size a test request may have.
+		maxChatInputImages:
+			mapping.source === "airside" &&
+			(mapping.maxChatInputImages ?? 0) <= MAX_VERIFIED_CHAT_IMAGES
+				? mapping.maxChatInputImages
+				: null,
 	});
 }
 export function modelVerificationEnvironmentToken(

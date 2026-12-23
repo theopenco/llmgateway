@@ -35,6 +35,7 @@ import type {
 	ChildSafetyReviewSettings,
 	ContentFilterBlockGroup,
 	ContentFilterClassifier,
+	ContentFilterFallbackMode,
 	ContentFilterInternalScope,
 	ContentFilterLevel,
 	ContentFilterSettings,
@@ -63,8 +64,17 @@ export interface TieredContentFilterPlan {
 	exemptReason?: GatewayContentFilterEvaluation["exemptReason"];
 	/** Classifier whose scores decide the outcome. */
 	classifier: ContentFilterClassifier;
-	/** Classifiers that also score the request in the background, never blocking. */
+	/** Classifiers that also score the request in the background; see `fallback`. */
 	shadowClassifiers: ContentFilterClassifier[];
+	/**
+	 * Set when a shadow verdict stands in for a missing deciding one. `enforce`
+	 * only on a plan that enforces; elsewhere the setting acts like `monitor`.
+	 */
+	fallback?: {
+		mode: Exclude<ContentFilterFallbackMode, "off">;
+		/** Groups a fallback verdict may block, on top of `blockGroups`. */
+		groups: ContentFilterBlockGroup[];
+	};
 	/** What the internal classifier reads; ignored by the others. */
 	internalScope: ContentFilterInternalScope;
 	/** What OpenAI moderation reads of the text; ignored by the others. */
@@ -83,11 +93,11 @@ export interface TieredContentFilterPlan {
 	/** Whether a flag in `preserveFlaggedGroups` keeps an encrypted copy of the payload. */
 	preserveFlaggedPayloads: boolean;
 	preserveFlaggedGroups: ContentFilterBlockGroup[];
-	/** Whether a request with images that fires a minor signal keeps its images. */
+	/** Whether a request with images keeps them when OpenAI scores it a minor signal. */
 	preserveFlaggedImages: boolean;
 	/** Whether preserved payloads record SHA-256 and PDQ hashes of their images. */
 	hashFlaggedPayloadImages?: boolean;
-	/** `sexual/minors` score, on any input, that counts as a minor signal. */
+	/** OpenAI `sexual/minors` score, on any input, that counts as a minor signal. */
 	preserveImagesMinorsThreshold: number;
 	/** When a hit opens a child-safety review case; absent means the defaults. */
 	childSafetyReview?: ChildSafetyReviewSettings;
@@ -250,6 +260,18 @@ export async function resolveTieredContentFilterPlan(
 	}
 
 	// Optional: settings cached by the previous release lack this field.
+	// A plan that exists only for the low-trust gate runs no shadows: they
+	// would skew the per-classifier rates of sampled traffic.
+	const shadowClassifiers = sampled
+		? [...new Set(settings.shadowClassifiers ?? [])].filter(
+				(classifier) => classifier !== settings.classifier,
+			)
+		: [];
+	const enforce = exemptReason === undefined;
+	// Optional: settings cached by the previous release lack these fields.
+	const fallbackMode = settings.decidingFailureFallback ?? "off";
+
+	// Optional: settings cached by the previous release lack this field.
 	const csamScoreThreshold =
 		settings.csamScoreThreshold ??
 		DEFAULT_CONTENT_FILTER_SETTINGS.csamScoreThreshold;
@@ -258,17 +280,23 @@ export async function resolveTieredContentFilterPlan(
 		tier,
 		overridden,
 		level,
-		enforce: exemptReason === undefined,
+		enforce,
 		...(exemptReason ? { exemptReason } : {}),
 		classifier: settings.classifier,
-		// Optional: settings cached by the previous release lack this field.
-		// A plan that exists only for the low-trust gate runs no shadows: they
-		// would skew the per-classifier rates of sampled traffic.
-		shadowClassifiers: sampled
-			? [...new Set(settings.shadowClassifiers ?? [])].filter(
-					(classifier) => classifier !== settings.classifier,
-				)
-			: [],
+		shadowClassifiers,
+		...(fallbackMode !== "off" && shadowClassifiers.length > 0
+			? {
+					fallback: {
+						mode:
+							fallbackMode === "enforce" && enforce
+								? ("enforce" as const)
+								: ("monitor" as const),
+						groups: settings.decidingFailureFallbackGroups ?? [
+							...DEFAULT_CONTENT_FILTER_SETTINGS.decidingFailureFallbackGroups,
+						],
+					},
+				}
+			: {}),
 		internalScope: settings.internalScope,
 		// Optional: settings cached by the previous release lack this field.
 		openaiScope:
@@ -522,6 +550,46 @@ export function buildGatewayContentFilterEvaluation(
 			? { internalScope: plan.internalScope }
 			: {}),
 	};
+}
+
+/** Whether the deciding verdict, or the fallback verdict standing in, blocks. */
+export function isContentFilterBlocked(
+	evaluation:
+		| Pick<GatewayContentFilterEvaluation, "action" | "fallback">
+		| null
+		| undefined,
+): boolean {
+	return (
+		evaluation?.action === "blocked" ||
+		evaluation?.fallback?.action === "blocked"
+	);
+}
+
+/** Groups a fallback verdict may block under this plan. */
+export function getFallbackBlockGroups(
+	plan: Pick<TieredContentFilterPlan, "blockGroups" | "fallback">,
+): ContentFilterBlockGroup[] {
+	return (plan.fallback?.groups ?? []).filter(
+		(group) => plan.blockGroups === null || plan.blockGroups.includes(group),
+	);
+}
+
+/** Message for a blocked evaluation, whichever verdict blocked it. */
+export function getContentFilterEvaluationMessage(
+	plan: TieredContentFilterPlan | null,
+	evaluation: GatewayContentFilterEvaluation,
+): string {
+	if (evaluation.action !== "blocked" && plan && evaluation.fallback) {
+		return getContentFilterBlockMessage(
+			{ blockGroups: getFallbackBlockGroups(plan) },
+			evaluation.fallback.matchedGroups,
+		);
+	}
+	return getContentFilterBlockMessage(
+		plan,
+		evaluation.matchedGroups,
+		evaluation.lowTrustImageBlock,
+	);
 }
 
 /**

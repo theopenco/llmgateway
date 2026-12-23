@@ -13,12 +13,14 @@ export * from "./sign-in-record.js";
 export * from "./schema-cache-version.js";
 export * from "./discount-helpers.js";
 export * from "./email-recipients.js";
+export * from "./credit-alerts.js";
 export * from "./airside-routing.js";
 export * from "./airside-payouts.js";
 export * from "./airside-catalogue-metadata.js";
 export * from "./routing-score-multiplier.js";
 export * from "./rate-limit-helpers.js";
 export * from "./schema.js";
+export * from "./log-columns.js";
 export * from "./log-payloads.js";
 export * from "./log-filters.js";
 export * from "./mapping-history-layout.js";
@@ -40,6 +42,8 @@ export * from "./ttft.js";
 export * from "./webhook-helpers.js";
 
 export * from "drizzle-orm";
+// Lets other packages export a function that returns a subquery.
+export type { SubqueryWithSelection } from "drizzle-orm/pg-core";
 
 export const tables: typeof schema = {
 	...schema,

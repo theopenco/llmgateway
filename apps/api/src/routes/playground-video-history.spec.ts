@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { app } from "@/index.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 
-import { db } from "@llmgateway/db";
+import { db, tables } from "@llmgateway/db";
 
 describe("playground video history", () => {
 	let authCookie: string;
@@ -111,6 +111,21 @@ describe("playground video history", () => {
 		]);
 	});
 
+	test("keeps both same-model jobs when an older poller only sends one result", async () => {
+		const other = { ...pendingModel, jobId: "video_456" };
+		const second = { ...other, videoUrl: "/api/video/video_456/content" };
+		const saved = await request("POST", "", {
+			prompt: "Two views",
+			models: [finishedModel, other],
+		});
+		const id = (await saved.json()).item.id as string;
+		expect(
+			(await request("PATCH", "/" + id, { models: [second] })).status,
+		).toBe(200);
+		expect((await listItems())[0].models).toEqual([finishedModel, second]);
+		await request("PATCH", "/" + id, { models: [other, pendingModel] });
+		expect((await listItems())[0].models).toEqual([finishedModel, second]);
+	});
 	test("renames without touching model results", async () => {
 		const id = await savePending();
 		const res = await request("PATCH", `/${id}`, { prompt: "Harbour pan" });
@@ -132,5 +147,38 @@ describe("playground video history", () => {
 			models: [finishedModel],
 		});
 		expect(res.status).toBe(404);
+	});
+	test("rejects frame inputs that are not data URLs", async () => {
+		const res = await request("POST", "", {
+			prompt: "x",
+			frameInputs: {
+				start: { dataUrl: "http://127.0.0.1:9999/x", mediaType: "image/png" },
+				end: null,
+			},
+			models: [pendingModel],
+		});
+		expect(res.status).toBe(400);
+	});
+
+	test("serves data URL inputs and never redirects to stored URLs", async () => {
+		const id = await savePending();
+		await db.update(tables.playgroundVideoHistory).set({
+			frameInputs: {
+				start: {
+					dataUrl: "data:image/png;base64,AAEC",
+					mediaType: "image/png",
+				},
+				end: null,
+			},
+			referenceImages: [
+				{ dataUrl: "http://127.0.0.1:9999/x", mediaType: "image/png" },
+			],
+		});
+		const ok = await request("GET", `/${id}/input-image/0`);
+		expect(ok.status).toBe(200);
+		expect(ok.headers.get("content-type")).toBe("image/png");
+		const legacy = await request("GET", `/${id}/input-image/1`);
+		expect(legacy.status).toBe(404);
+		expect(legacy.headers.get("location")).toBeNull();
 	});
 });

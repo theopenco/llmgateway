@@ -28,6 +28,8 @@ Run all `pnpm` commands from the repository root, not from app directories.
 
 `apps/api` and `apps/gateway` build with plain `tsc` (`tsc && resolve-tspaths`) and run `node dist/serve.js` — there is no bundler. Only the Next.js frontends have one.
 
+TypeScript is v7 (native), which has no JS compiler API. Tools that still need that API (typescript-eslint and other ESLint plugins, `openapi-typescript`, `resolve-tspaths`) are pinned to 5.9 in the root `package.json`: a `pnpm.overrides` entry removes their `typescript` peer and `pnpm.packageExtensions` adds the 5.9 dependency (`npm:` spec required). Import `typescript-legacy` in code that parses TypeScript.
+
 ### Code Quality
 
 ALWAYS run `pnpm format` before committing. It auto-fixes, so prefer it over `pnpm lint`. `format` runs prettier after `eslint --fix` without re-running eslint, so run `pnpm lint` once before pushing; fix rules the two disagree on (e.g. `no-mixed-operators`) by restructuring, such as hoisting `SECONDS * 1000` into a named const.
@@ -82,12 +84,13 @@ When creating a package in `packages/`, copy `package.json`, `tsconfig.json`, `.
 - Always use the internal api (`apps/api/`) for backend operations, never Next.js API routes or server actions that wrap it. Mutate from the browser with the typed client (`$api.useMutation`); use a server API client only for SSR reads. After changing an `apps/api` route, regenerate the gitignored `apps/ui/src/lib/api/v1.d.ts` (`turbo run build --filter=api`, then `pnpm --filter ui generate`); never commit it.
 - Never suppress errors with a silent `.catch(() => [])`, `.catch(() => ({}))`, or another empty/default fallback. Handle a deliberate recovery in the owning helper with explicit logging and last-known-good data when available; otherwise let the error propagate.
 - Do not use broad try/catch in API handlers unless to check for specific errors; let errors propagate to the global error handler.
+- Never pass a provider's 409 or 429 to the customer as a 409/429: the customer would read it as LLM Gateway's own rate limit. Only our own limits answer 429. The gateway retries and falls back; when nothing is left it is our failure and answers as an upstream error (5xx), see the `gateway` skill's Errors section. Do not "fix" this to pass the status through.
 - Always use top-level `import`, never `require`. Dynamic imports are allowed only in frontend code (`next/dynamic` code splitting, lazy-loaded heavy client libraries, `content-collections`) and in tests; backend code uses static imports.
 - Apply DRY principles; when a helper exists in one app, extract it into a shared package instead of copying it.
 - Do not add caching or memoization around `process.env` reads unless there is a measured hot-path need.
 - Always use pnpm for package management. When bumping pnpm, update both `.tool-versions` and `packageManager` in the root `package.json`; Dependabot reads only `packageManager` and otherwise regenerates the lockfile with a newer pnpm that CI rejects.
 - Security gating is enforced server-side; UI gates are UX only.
-- Every path that blocks an organization records it with `recordOrganizationBlock` (`@llmgateway/db`), which requires an internal category and comment. Those, `organization_note` and `sign_in_record` are staff only; `organization-block-privacy.spec.ts` fails when a file outside its allowlist mentions them, and `admin-org-block-flow.spec.ts` checks the customer responses. A change to blocks, unblocks or the child-safety review queue adds its operation to `admin-org-block-model.spec.ts`, whose header lists the invariants every sequence must keep.
+- Every admin path that blocks an organization records it with `recordOrganizationBlock` (`@llmgateway/db`), which requires an internal category and comment. Those, `organization_note` and `sign_in_record` are staff only; `organization-block-privacy.spec.ts` fails when a file outside its allowlist mentions them, and `admin-org-block-notes.spec.ts` checks the customer responses. Show a customer a block reason only through `customerBlockReason` or `accountBlockMessage`.
 - Hash or HMAC with an existing deployment secret — `getApiKeyHashSecret()` from `@llmgateway/shared/api-key-hash`, with a domain-separation prefix. New secrets come from required env vars with no default value.
 - Do all money math with `Decimal` from `decimal.js`.
 - Chart tooltips list series by value, descending: use `ChartTooltipContent`, or `sortTooltipPayload`/`sortByValueDesc` from `@llmgateway/shared/chart-tooltip` in a custom tooltip.

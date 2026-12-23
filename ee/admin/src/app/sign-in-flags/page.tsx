@@ -4,6 +4,7 @@ import Link from "next/link";
 import {
 	BlockedAddressFlagToggle,
 	ReviewSignInFlagButton,
+	SignInRecordsToggle,
 } from "@/components/sign-in-flag-controls";
 import { SignInPrompt } from "@/components/sign-in-prompt";
 import { Badge } from "@/components/ui/badge";
@@ -45,11 +46,12 @@ export default async function SignInFlagsPage({
 		);
 	}
 	const $api = await createServerApiClient();
-	const [setting, flags] = await Promise.all([
+	const [records, setting, flags] = await Promise.all([
+		$api.GET("/admin/settings/sign-in-records"),
 		$api.GET("/admin/settings/blocked-address-flag"),
 		$api.GET("/admin/sign-in-flags", { params: { query: { status } } }),
 	]);
-	if (!setting.data || !flags.data) {
+	if (!records.data || !setting.data || !flags.data) {
 		return <SignInPrompt />;
 	}
 
@@ -71,11 +73,29 @@ export default async function SignInFlagsPage({
 
 			<Card>
 				<CardHeader>
+					<CardTitle>Keep sign-in addresses</CardTitle>
+					<CardDescription>
+						When on, the address and browser of each sign-in are kept for 24
+						months after they were last seen or, for a deactivated account,
+						after the deactivation, whichever is later. A legal or child-safety
+						hold keeps them longer. Linked Accounts then still shows them to
+						full admins after a block. Off by default; sessions from before it
+						was turned on are copied only when their account is blocked.
+					</CardDescription>
+				</CardHeader>
+				<CardContent>
+					<SignInRecordsToggle enabled={records.data.enabled} />
+				</CardContent>
+			</Card>
+
+			<Card>
+				<CardHeader>
 					<CardTitle>Flag blocked addresses</CardTitle>
 					<CardDescription>
 						When on, a sign-up or sign-in from an address of a deactivated
-						account is listed here for review. It never blocks the account. Off
-						by default.
+						account is listed here for review, once per address and browser. It
+						never blocks the account. Checked as people sign in; needs sign-in
+						addresses to be kept. Off by default.
 					</CardDescription>
 				</CardHeader>
 				<CardContent>

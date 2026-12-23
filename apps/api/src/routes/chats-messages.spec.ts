@@ -33,6 +33,30 @@ describe("chat assistant message ids", () => {
 		});
 	}
 
+	test("an off comparison keeps child replies without advertising or accepting automatic sends", async () => {
+		const child = await createChat("Other model");
+		await db
+			.update(tables.chat)
+			.set({ parentChatId: chatId })
+			.where(eq(tables.chat.id, child));
+		const detail = await app.request("/chats/" + chatId, {
+			headers: { Cookie: token },
+		});
+		expect(await detail.json()).toMatchObject({
+			comparisonChatIds: [],
+			savedComparisonChatIds: [child],
+		});
+		expect(
+			(await post(child, { role: "user", content: "Stale mirror" })).status,
+		).toBe(409);
+		expect(
+			await db.query.message.findMany({ where: { chatId: child } }),
+		).toHaveLength(0);
+		expect(
+			(await post(child, { role: "assistant", content: "Already generated" }))
+				.status,
+		).toBe(201);
+	});
 	test("rejects an assistant id that belongs to another chat", async () => {
 		expect(
 			(await post(chatId, { id: "shared-id", content: "first" })).status,
@@ -77,6 +101,55 @@ describe("chat assistant message ids", () => {
 		);
 	});
 
+	test("an older client continuing an answer cannot erase the recorded usage", async () => {
+		const usage = {
+			inputTokens: 25,
+			cachedInputTokens: 5,
+			outputTokens: 4,
+			totalCost: 0.12,
+		};
+		const id = "web-answer";
+		expect(
+			(
+				await post(chatId, {
+					id,
+					content: "Checking",
+					metadata: { usage, toolContinuation: true },
+				})
+			).status,
+		).toBe(201);
+		const unchanged = await post(chatId, { id, content: "Checking" });
+		expect((await unchanged.json()).message.metadata).toMatchObject({
+			usage,
+			toolContinuation: true,
+		});
+		const partial = await post(chatId, {
+			id,
+			content: "Checking",
+			metadata: { model: "auto" },
+		});
+		expect((await partial.json()).message.metadata).toMatchObject({
+			usage,
+			model: "auto",
+			toolContinuation: true,
+		});
+		const save = await post(chatId, {
+			id,
+			content: "Finished",
+			metadata: { model: "auto", toolContinuation: false },
+		});
+		expect(save.status).toBe(201);
+		expect((await save.json()).message.metadata).toMatchObject({
+			usage,
+			toolContinuation: false,
+		});
+		const update = await post(chatId, {
+			id,
+			content: "More",
+			metadata: { usage: { ...usage, totalCost: 0.15, steps: 2 } },
+		});
+		expect((await update.json()).message.metadata.usage.totalCost).toBe(0.15);
+	});
 	test("rejects a client id that collides with a user message", async () => {
 		await db.insert(tables.message).values({
 			id: "user-id",

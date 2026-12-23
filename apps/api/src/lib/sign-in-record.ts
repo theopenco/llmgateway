@@ -4,6 +4,8 @@ import {
 	eq,
 	isNull,
 	ne,
+	SIGN_IN_RECORDS_SETTING_ID,
+	signInRecordsEnabledSince,
 	tables,
 	upsertSignInRecords,
 } from "@llmgateway/db";
@@ -11,15 +13,13 @@ import { logger } from "@llmgateway/logger";
 
 /**
  * Admin switch, off by default: flag a sign-up or sign-in from an address a
- * deactivated (blocked) account also used. Flags only, never blocks.
+ * deactivated (blocked) account also used. Flags only, never blocks. Needs the
+ * sign-in records switch too.
  */
 export const BLOCKED_ADDRESS_FLAG_SETTING_ID = "blocked_address_flag";
 
 // A first sign-in this soon after the account was created is its sign-up.
 const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
-
-/** Longest a sign-in waits for its record; the write finishes in the background. */
-export const SIGN_IN_RECORD_TIMEOUT_MS = 1500;
 
 /** Record writes at once, so a slow database never takes the API's pool. */
 export const SIGN_IN_RECORD_CONCURRENCY = 2;
@@ -27,24 +27,41 @@ export const SIGN_IN_RECORD_CONCURRENCY = 2;
 /**
  * Most sign-ins waiting for their record. Beyond it a sign-in is not queued
  * and an error is logged; the worker still copies its address from the
- * session row (copySessionsToSignInRecords).
+ * session row (copyNewSessionsToSignInRecords).
  */
 export const SIGN_IN_RECORD_QUEUE_MAX = 10_000;
 
-interface QueuedRecord {
-	input: SignInRecordInput;
-	written: () => void;
-}
+/** One account's share of the queue, so it cannot use it up for everyone. */
+export const SIGN_IN_RECORD_QUEUE_MAX_PER_USER = 100;
 
 interface SignInRecordInput {
 	userId: string;
 	ipAddress: string | null | undefined;
 	userAgent: string | null | undefined;
+	/** The session's creation; a refresh keeps it. */
+	sessionCreatedAt: Date;
 }
 
-const queue: QueuedRecord[] = [];
+const queue: (SignInRecordInput & { seenAt: Date })[] = [];
+/** Queued records per account; an entry goes once none waits. */
+const waitingByUser = new Map<string, number>();
 let running = 0;
 const idleWaiters: (() => void)[] = [];
+
+/** Turns the record of sign-in addresses on or off; off is the default. */
+export async function setSignInRecordsEnabled(enabled: boolean): Promise<void> {
+	const now = new Date();
+	const value = enabled
+		? ((await signInRecordsEnabledSince(db)) ?? now).toISOString()
+		: null;
+	await db
+		.insert(tables.systemSetting)
+		.values({ id: SIGN_IN_RECORDS_SETTING_ID, enabled, value })
+		.onConflictDoUpdate({
+			target: tables.systemSetting.id,
+			set: { enabled, value, updatedAt: now },
+		});
+}
 
 export async function isBlockedAddressFlagEnabled(): Promise<boolean> {
 	const setting = await db.query.systemSetting.findFirst({
@@ -113,9 +130,20 @@ async function flagIfBlockedAddress(record: {
 	}
 }
 
-async function writeSignInRecord(input: SignInRecordInput): Promise<void> {
+async function writeSignInRecord({
+	sessionCreatedAt,
+	seenAt,
+	...input
+}: SignInRecordInput & { seenAt: Date }): Promise<void> {
 	try {
-		const [record] = await upsertSignInRecords(db, [input]);
+		// Not a session from before the switch, refreshed or still queued.
+		const enabledSince = await signInRecordsEnabledSince(db);
+		if (!enabledSince || sessionCreatedAt < enabledSince) {
+			return;
+		}
+		const [record] = await upsertSignInRecords(db, [
+			{ ...input, firstSeenAt: sessionCreatedAt, lastSeenAt: seenAt },
+		]);
 		if (record && (await isBlockedAddressFlagEnabled())) {
 			await flagIfBlockedAddress(record);
 		}
@@ -131,10 +159,15 @@ async function writeSignInRecord(input: SignInRecordInput): Promise<void> {
 function startWrites(): void {
 	while (running < SIGN_IN_RECORD_CONCURRENCY && queue.length > 0) {
 		const next = queue.shift()!;
+		const waiting = (waitingByUser.get(next.userId) ?? 1) - 1;
+		if (waiting > 0) {
+			waitingByUser.set(next.userId, waiting);
+		} else {
+			waitingByUser.delete(next.userId);
+		}
 		running++;
-		void writeSignInRecord(next.input).finally(() => {
+		void writeSignInRecord(next).finally(() => {
 			running--;
-			next.written();
 			startWrites();
 			if (running === 0 && queue.length === 0) {
 				for (const resolve of idleWaiters.splice(0)) {
@@ -146,45 +179,55 @@ function startWrites(): void {
 }
 
 /**
- * Queues the retained sign-in record and, when the admin switch is on, the
- * flag of an address shared with a blocked account. Never fails or holds up
- * the sign-in longer than SIGN_IN_RECORD_TIMEOUT_MS: an error is logged, and
- * a write still waiting or running then finishes after the sign-in. At most
- * SIGN_IN_RECORD_CONCURRENCY writes run at once; shutdown drains the queue.
+ * Queues the record of a sign-in and, when that switch is on, the flag of an
+ * address shared with a blocked account. The sign-in never waits for it, and
+ * an error is only logged. At most SIGN_IN_RECORD_CONCURRENCY writes run at
+ * once.
  */
-export async function recordSignIn(input: SignInRecordInput): Promise<void> {
+export function recordSignIn(input: SignInRecordInput): void {
+	const { userId } = input;
+	const waiting = waitingByUser.get(userId) ?? 0;
+	if (waiting >= SIGN_IN_RECORD_QUEUE_MAX_PER_USER) {
+		logger.warn(
+			"One account's sign-in records fill their share of the queue; the worker copies this sign-in from its session",
+			{ userId, waiting },
+		);
+		return;
+	}
 	if (queue.length >= SIGN_IN_RECORD_QUEUE_MAX) {
 		logger.error(
 			"Sign-in record queue is full; the worker copies this sign-in from its session",
 			new Error("Sign-in record queue full"),
-			{ userId: input.userId, queued: queue.length },
+			{ userId, queued: queue.length },
 		);
 		return;
 	}
-	const written = new Promise<void>((resolve) => {
-		queue.push({ input, written: resolve });
-	});
+	waitingByUser.set(userId, waiting + 1);
+	queue.push({ ...input, seenAt: new Date() });
 	startWrites();
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timedOut = new Promise<"timeout">((resolve) => {
-		timer = setTimeout(() => resolve("timeout"), SIGN_IN_RECORD_TIMEOUT_MS);
-	});
-	const result = await Promise.race([written, timedOut]);
-	clearTimeout(timer);
-	if (result === "timeout") {
-		logger.warn("Sign-in record write is slow; it finishes after the sign-in", {
-			userId: input.userId,
-			queued: queue.length,
-		});
-	}
 }
 
-/** Waits until every queued sign-in record is written; called at shutdown. */
-export async function drainSignInRecords(): Promise<void> {
+/**
+ * Waits up to capMs for the queued records. The worker copies what shutdown
+ * cuts from the sessions.
+ */
+export async function drainSignInRecords(capMs: number): Promise<void> {
 	if (running === 0 && queue.length === 0) {
 		return;
 	}
-	await new Promise<void>((resolve) => {
-		idleWaiters.push(resolve);
-	});
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const cut = await Promise.race([
+		new Promise<false>((resolve) => {
+			idleWaiters.push(() => resolve(false));
+		}),
+		new Promise<true>((resolve) => {
+			timer = setTimeout(() => resolve(true), capMs);
+		}),
+	]);
+	clearTimeout(timer);
+	if (cut) {
+		logger.warn("Sign-in records still queued at shutdown", {
+			queued: queue.length + running,
+		});
+	}
 }

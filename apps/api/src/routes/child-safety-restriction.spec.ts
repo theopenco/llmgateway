@@ -10,11 +10,14 @@ import {
 	getOrCreatePersonalOrg,
 } from "@/utils/personal-org.js";
 
-import { db, eq, tables } from "@llmgateway/db";
 import {
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
-	CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
-} from "@llmgateway/shared/child-safety-review";
+	db,
+	decideChildSafetyReviewCase,
+	eq,
+	openChildSafetyReviewCase,
+	tables,
+} from "@llmgateway/db";
+import { CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE } from "@llmgateway/shared/child-safety-review";
 
 const SUSPENDED_ORG = "cs-suspended-org";
 const TEAM_ORG = "cs-team-org";
@@ -23,18 +26,30 @@ const RESTRICTED = {
 	email: "restricted@example.com",
 };
 
-async function suspend(organizationId: string) {
-	await db
-		.update(tables.organization)
-		.set({ status: "inactive", blockReason: CHILD_SAFETY_REVIEW_BLOCK_REASON })
-		.where(eq(tables.organization.id, organizationId));
+const REVIEWER = { userId: "test-user-id", email: "admin@example.com" };
+
+async function openCase(organizationId: string, autoSuspend = false) {
+	const { caseId } = await openChildSafetyReviewCase(
+		{
+			organizationId,
+			source: "content_filter",
+			trigger: "image_sexual_and_minors",
+			requestId: "req-1",
+			score: 0.95,
+		},
+		{ autoSuspend },
+	);
+	return caseId;
 }
 
-async function restore(organizationId: string) {
-	await db
-		.update(tables.organization)
-		.set({ status: "active", blockReason: null })
-		.where(eq(tables.organization.id, organizationId));
+async function suspend(organizationId: string) {
+	const caseId = await openCase(organizationId);
+	await decideChildSafetyReviewCase(caseId, "suspend", REVIEWER, null);
+	return caseId;
+}
+
+async function restore(caseId: string) {
+	await decideChildSafetyReviewCase(caseId, "restore", REVIEWER, null);
 }
 
 async function evasionAudit() {
@@ -95,7 +110,7 @@ describe("child-safety suspension restricts owners and admins", () => {
 			organizationId: SUSPENDED_ORG,
 			role: "owner",
 		});
-		await suspend(SUSPENDED_ORG);
+		const caseId = await suspend(SUSPENDED_ORG);
 
 		const refused = await request("/orgs", "POST", { name: "Fresh" });
 		expect(refused.status).toBe(403);
@@ -118,7 +133,7 @@ describe("child-safety suspension restricts owners and admins", () => {
 			CHILD_SAFETY_REVIEW_SUSPENDED_MESSAGE,
 		);
 
-		await restore(SUSPENDED_ORG);
+		await restore(caseId);
 		expect((await request("/orgs", "POST", { name: "Fresh" })).status).toBe(
 			200,
 		);
@@ -281,7 +296,7 @@ describe("child-safety suspension restricts owners and admins", () => {
 			invitedBy: "test-user-id",
 			expiresAt: new Date(Date.now() + 86_400_000),
 		});
-		await suspend(SUSPENDED_ORG);
+		const caseId = await suspend(SUSPENDED_ORG);
 
 		await acceptPendingInvitesForUser(RESTRICTED);
 		const membership = () =>
@@ -296,8 +311,129 @@ describe("child-safety suspension restricts owners and admins", () => {
 			{ metadata: { attempt: "accept_owner_or_admin_invite" } },
 		]);
 
-		await restore(SUSPENDED_ORG);
+		await restore(caseId);
 		await acceptPendingInvitesForUser(RESTRICTED);
 		expect((await membership())?.role).toBe("admin");
+	});
+
+	describe("while a case holds an organization an admin disabled", () => {
+		const disable = async () => {
+			const res = await request(
+				`/admin/organizations/${SUSPENDED_ORG}/status`,
+				"PATCH",
+				{ status: "deleted", category: "other", internalComment: "Test" },
+			);
+			expect(res.status).toBe(200);
+		};
+
+		beforeEach(async () => {
+			vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", "admin@example.com");
+			await db.insert(tables.userOrganization).values({
+				userId: "test-user-id",
+				organizationId: SUSPENDED_ORG,
+				role: "owner",
+			});
+		});
+
+		afterEach(() => {
+			vi.unstubAllEnvs();
+		});
+
+		const createOrganization = async () =>
+			(await request("/orgs", "POST", { name: "Fresh" })).status;
+
+		test.each([
+			{
+				name: "suspended, then disabled",
+				lift: "restore" as const,
+				hold: async () => {
+					const caseId = await suspend(SUSPENDED_ORG);
+					await disable();
+					return caseId;
+				},
+			},
+			{
+				name: "disabled, then confirmed",
+				lift: "restore" as const,
+				hold: async () => {
+					const caseId = await openCase(SUSPENDED_ORG);
+					await disable();
+					await decideChildSafetyReviewCase(caseId, "suspend", REVIEWER, null);
+					return caseId;
+				},
+			},
+			{
+				name: "automatically suspended, then disabled",
+				lift: "dismiss" as const,
+				hold: async () => {
+					const caseId = await openCase(SUSPENDED_ORG, true);
+					await disable();
+					return caseId;
+				},
+			},
+		])(
+			"its owner cannot create one until the case is closed: $name",
+			async ({ hold, lift }) => {
+				const caseId = await hold();
+				expect(await createOrganization()).toBe(403);
+				expect(await evasionAudit()).toMatchObject([
+					{
+						resourceId: SUSPENDED_ORG,
+						metadata: { attempt: "create_organization" },
+					},
+				]);
+
+				await decideChildSafetyReviewCase(caseId, lift, REVIEWER, null);
+				expect(
+					(
+						await db.query.organization.findFirst({
+							where: { id: { eq: SUSPENDED_ORG } },
+						})
+					)?.status,
+				).toBe("deleted");
+				expect(await createOrganization()).toBe(200);
+			},
+		);
+
+		test("its memberships stay frozen", async () => {
+			const [coOwner] = await db
+				.insert(tables.userOrganization)
+				.values({
+					userId: RESTRICTED.id,
+					organizationId: SUSPENDED_ORG,
+					role: "owner",
+				})
+				.returning();
+			const caseId = await suspend(SUSPENDED_ORG);
+			await disable();
+			const path = `/team/${SUSPENDED_ORG}/members/${coOwner.id}`;
+			const demote = async () =>
+				(await request(path, "PATCH", { role: "admin" })).status;
+			expect(await demote()).toBe(403);
+			const remove = await app.request(path, {
+				method: "DELETE",
+				headers: { Cookie: cookie },
+			});
+			expect(remove.status).toBe(403);
+
+			await restore(caseId);
+			expect(await demote()).toBe(200);
+		});
+
+		test("an open case without a suspension restricts nobody", async () => {
+			await openCase(SUSPENDED_ORG);
+			await disable();
+			expect(await createOrganization()).toBe(200);
+		});
+
+		test("an active organization with a confirmed case restricts nobody", async () => {
+			await suspend(SUSPENDED_ORG);
+			// As left by a re-enable from before that was refused.
+			await db
+				.update(tables.organization)
+				.set({ status: "active", blockReason: null })
+				.where(eq(tables.organization.id, SUSPENDED_ORG));
+			expect(await createOrganization()).toBe(200);
+		});
 	});
 });

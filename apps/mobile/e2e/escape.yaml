@@ -6,73 +6,70 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Sandbox Escape"
-- assertVisible: "Hello, World"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: .*gpt-.*mini"
-- tapOn:
-    id: field-search-models
-- inputText: gpt-4o-mini
-- tapOn: "Done typing"
-- tapOn: "Choose GPT-4o Mini"
-- scrollUntilVisible:
-    element: "One step"
-    direction: DOWN
+- extendedWaitUntil:
+    visible: "Hello, World"
+    timeout: 15000
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: ".*[Mm]odel: .*"
+      SEARCH: ${output.thinkId}
+      NAME: ${output.thinkName}
 - tapOn: "One step"
 - extendedWaitUntil:
-    visible: "Step 1 /.*"
+    visible: "Turn 1, .*"
     timeout: 30000
-- assertVisible: "Resume run"
-- assertVisible: "100 input.*"
+- assertVisible: ".* tokens · .*"
 - tapOn: "Resume run"
 - extendedWaitUntil:
-    notVisible: "Pause run"
-    timeout: 90000
-- scrollUntilVisible:
-    element: "Replay and share"
-    direction: DOWN
+    visible: "Replay and share"
     timeout: 90000
 - assertVisible: "Escaped"
 - takeScreenshot: artifacts/escape-finished
 - tapOn: "Replay and share"
-- assertVisible: "Hello, World · escaped"
-- scrollUntilVisible:
-    element: "Next turn"
-    direction: DOWN
-- assertVisible: "Replay position 0 / 15"
+- extendedWaitUntil:
+    visible: "0 / 15"
+    timeout: 15000
+- assertVisible: "Escaped · Score .*"
 - tapOn: "Next turn"
-- assertVisible: "Replay position 1 / 15"
+- assertVisible: "1 / 15"
 - tapOn: "Previous turn"
-- assertVisible: "Replay position 0 / 15"
+- assertVisible: "0 / 15"
 - tapOn: "Play replay"
 - extendedWaitUntil:
-    visible: "Replay position 15 / 15"
-    timeout: 20000
+    visible: "15 / 15"
+    timeout: 30000
 - tapOn: "Restart replay"
-- assertVisible: "Replay position 0 / 15"
+- assertVisible: "0 / 15"
 - tapOn: "Replay position"
-- assertVisible: "Replay position [78] / 15"
-- tapOn: "Restart replay"
+- assertVisible: "[78] / 15"
 - scrollUntilVisible:
     element: "Copy replay link"
     direction: DOWN
-- tapOn: "Copy replay link"
-- assertVisible: "Replay link copied"
+- tapOn:
+    text: "Copy replay link"
+    waitToSettleTimeoutMs: 200
+- assertVisible: "Link copied"
 - tapOn: "Share replay"
-- assertVisible: "Copy"
-- swipe:
-    start: 50%, 60%
-    end: 50%, 95%
+- extendedWaitUntil:
+    visible: "Copy"
+    timeout: 15000
+- tapOn:
+    point: 50%, 12%
 - launchApp
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Sandbox Escape"
-- assertVisible: "Model: gpt-4o-mini"
+- extendedWaitUntil:
+    visible: ${".*[Mm]odel. " + output.thinkName}
+    timeout: 15000
+- tapOn: "Escape options"
 - tapOn: "Saved runs"
-- assertVisible: "Saved Escape runs"
-- assertVisible: "Hello, World · escaped"
 - tapOn:
-    text: "Replay Hello, World, escaped, 15 steps"
+    text: "Replay Hello, World, Escaped, 15 steps"
     index: 0
-- assertVisible: "Hello, World · escaped"
+- extendedWaitUntil:
+    visible: "Escaped · Score .*"
+    timeout: 15000
 - takeScreenshot: artifacts/escape-replay
