@@ -48,15 +48,17 @@ describe("content filter coverage labels", () => {
 		expect(scoredLabel(40, { ...coverage, checkedCountExact: false })).toBe(
 			"scored 40 of at least 200",
 		);
+		// Per API key nothing says how many checks failed.
+		expect(scoredLabel(40)).toBe("scored 40, failures unknown");
 	});
 
-	it("names the status, or the kind when there was no response", () => {
+	it("names the most frequent error and counts it as errors", () => {
 		const failure = { source: "openai", kind: "upstream_4xx", errorCount: 3 };
 		expect(mainFailureLabel({ ...failure, status: 429 })).toBe(
-			"429 from OpenAI moderation",
+			"most errors: 429 from OpenAI moderation (3)",
 		);
 		expect(mainFailureLabel({ ...failure, kind: "timeout", status: 0 })).toBe(
-			"timeout from OpenAI moderation",
+			"most errors: timeout from OpenAI moderation (3)",
 		);
 	});
 });

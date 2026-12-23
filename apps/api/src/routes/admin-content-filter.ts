@@ -417,10 +417,10 @@ const getViolations = createRoute({
 			window: violationsWindowSchema.default("24h").optional(),
 			// "rate" ranks by violations / sampled; pair it with minSampled so a
 			// single flagged request cannot put a one-request org at 100%.
-			// "failed" lists organizations with failed checks, the ones without a
-			// usable rate first; "shadow" the ones a shadow classifier flagged,
-			// those the deciding classifier never flagged first. Both leave models
-			// and providers ranked by violations.
+			// "failed" lists organizations with failed checks: the never scored
+			// first, then the ones without a usable rate. "shadow" lists the ones a
+			// shadow classifier flagged, those the deciding classifier never flagged
+			// first. Both leave models and providers ranked by violations.
 			sort: violationsSortSchema.default("violations").optional(),
 			minSampled: z.coerce.number().int().min(0).default(0).optional(),
 		}),

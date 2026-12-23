@@ -33,7 +33,8 @@ export const coverageSchema = z.object({
 	// recorded do not say how many checks failed.
 	checkedCount: z.number(),
 	checkedCountExact: z.boolean(),
-	// Checks that ended without a verdict: checkedCount - sampledCount.
+	// Checks that ended without a full verdict, including those that could only
+	// read part of the request: checkedCount - sampledCount.
 	failedCount: z.number(),
 	// How far to trust the violation rate next to it.
 	rateStatus: z.enum(["ok", "not_enough_scored", "mostly_failed"]),
@@ -42,7 +43,8 @@ export const coverageSchema = z.object({
 export type Coverage = z.infer<typeof coverageSchema>;
 
 // Most frequent moderation error behind the failed deciding checks. Counts
-// errors, not checks: one check can fail several calls.
+// errors, not checks: one check can fail several calls, and one that had
+// nothing it could score fails without an error.
 export const mainFailureSchema = z.object({
 	source: z.string(),
 	kind: z.string(),
@@ -159,10 +161,12 @@ export function gapRanking(stats: StatsTable, sort: string, slice?: SQL) {
 		onShadowRank: sql`shadow_rank.organization_id = ${stats.organizationId}`,
 		shadowViolations,
 		// An organization the deciding classifier never scored must not fall
-		// under the row limit, so the ones without a usable rate come first.
+		// under the row limit, so those come first, then the ones without a
+		// usable rate.
 		failed: {
 			having: sql`${failed} > 0`,
 			orderBy: [
+				desc(sql`(${deciding.sampledCount} = 0)`),
 				desc(
 					sql`(${deciding.sampledCount} < ${RATE_MIN_SAMPLED} or ${failed} > ${deciding.sampledCount})`,
 				),

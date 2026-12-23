@@ -26,14 +26,11 @@ const percentFormatter = new Intl.NumberFormat("en-US", {
 });
 
 /** "scored n of m": checks with a verdict out of the requests checked. */
-export function scoredLabel(
-	sampledCount: number,
-	{
-		checkedCount,
-		checkedCountExact,
-	}: Pick<Coverage, "checkedCount" | "checkedCountExact">,
-): string {
-	return `scored ${formatNumber(sampledCount)} of ${checkedCountExact ? "" : "at least "}${formatNumber(checkedCount)}`;
+export function scoredLabel(sampledCount: number, coverage?: Coverage): string {
+	const scored = `scored ${formatNumber(sampledCount)}`;
+	return coverage
+		? `${scored} of ${coverage.checkedCountExact ? "" : "at least "}${formatNumber(coverage.checkedCount)}`
+		: `${scored}, failures unknown`;
 }
 
 /** A violation rate, replaced or flagged when too little was scored. */
@@ -54,7 +51,7 @@ export function rateLabel({
 	};
 }
 
-/** Why most failed checks failed, such as "429 from OpenAI moderation". */
+/** The most frequent error; its count is of errors, not of failed checks. */
 export function mainFailureLabel(failure: NonNullable<MainFailure>): string {
 	const reason =
 		failure.status > 0
@@ -63,5 +60,5 @@ export function mainFailureLabel(failure: NonNullable<MainFailure>): string {
 					ERROR_KIND_LABELS[failure.kind as ContentFilterErrorKind] ??
 					failure.kind
 				).toLowerCase();
-	return `${reason} from ${classifierLabel({ classifier: failure.source, internalScope: "" })}`;
+	return `most errors: ${reason} from ${classifierLabel({ classifier: failure.source, internalScope: "" })} (${formatNumber(failure.errorCount)})`;
 }

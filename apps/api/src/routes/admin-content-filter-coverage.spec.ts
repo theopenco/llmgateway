@@ -506,6 +506,17 @@ describe("admin content filter coverage", () => {
 			},
 		);
 
+		test("an organization nobody scored leads the ones scored a little", async () => {
+			for (let i = 0; i < 51; i++) {
+				const organizationId = `partly-${String(i).padStart(2, "0")}`;
+				await createOrg(organizationId);
+				await seedVerdicts(organizationId, { checked: 30, scored: 10 });
+			}
+			for (const load of [ranked, focused]) {
+				expect(ids(await load("failed"))[0]).toBe("unscored");
+			}
+		});
+
 		test("only organizations with the gap are listed", async () => {
 			await db.delete(tables.contentFilterHourlyStats);
 			await seedVerdicts("clean", {

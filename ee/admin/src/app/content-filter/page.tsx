@@ -68,7 +68,7 @@ const SORT_DESCRIPTIONS: Record<ContentFilterViolationsSort, string> = {
 	violations: `Ranked by violation count. ${GAPS_HINT}`,
 	rate: `Ranked by violation rate among organizations with at least ${MIN_SAMPLED_FOR_RATE} scored requests in the window. ${GAPS_HINT}`,
 	failed:
-		"Only organizations with failed checks: those without a usable rate first, then by failed checks.",
+		"Only organizations with failed checks: those never scored first, then those without a usable rate, then by failed checks.",
 	shadow:
 		"Only organizations a shadow classifier flagged: those without a deciding violation first, then by the shadow classifier that flagged most.",
 };
@@ -650,7 +650,8 @@ export default async function ContentFilterPage({
 								{sort === "rate"
 									? ` Ranked by violation rate among ${groupBy}s with at least ${MIN_SAMPLED_FOR_RATE} scored requests.`
 									: " Ranked by violation count."}{" "}
-								Select a {groupBy} to see which organizations drive it.
+								A request retried on another model counts once per model. Select
+								a {groupBy} to see which organizations drive it.
 							</CardDescription>
 						</div>
 						<div className="flex flex-wrap items-center gap-1">

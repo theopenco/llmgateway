@@ -88,8 +88,8 @@ export function OrgContentFilterActivity({ orgId }: { orgId: string }) {
 							over the selected window, and how many crossed their tier&apos;s
 							thresholds, broken down by category, by the model the request was
 							routed to and by the API key that sent it. Sampled counts checks
-							with a result; failed checks have none and fail open; blocked is
-							the subset rejected before reaching the model.
+							with a result; failed checks have no full result and fail open;
+							blocked is the subset rejected before reaching the model.
 						</CardDescription>
 					</div>
 					<div className="flex flex-col items-end gap-1">

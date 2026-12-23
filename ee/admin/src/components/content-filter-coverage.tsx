@@ -38,16 +38,14 @@ export function ContentFilterRate({
 			{warning ? (
 				<p className={cn("text-xs font-medium", WARNING)}>{warning}</p>
 			) : null}
-			{coverage ? (
-				<p className="text-xs font-normal text-muted-foreground tabular-nums">
-					{scoredLabel(figures.sampledCount, coverage)}
-				</p>
-			) : null}
+			<p className="text-xs font-normal text-muted-foreground tabular-nums">
+				{scoredLabel(figures.sampledCount, coverage)}
+			</p>
 		</div>
 	);
 }
 
-/** Checks without a verdict, with the most frequent error behind them. */
+/** Checks without a full verdict, with the most frequent error behind them. */
 export function ContentFilterFailedChecks({
 	coverage,
 	mainFailure,
@@ -66,7 +64,7 @@ export function ContentFilterFailedChecks({
 			</p>
 			{mainFailure ? (
 				<p className="text-xs font-normal text-muted-foreground">
-					mainly {mainFailureLabel(mainFailure)}
+					{mainFailureLabel(mainFailure)}
 				</p>
 			) : null}
 		</div>
