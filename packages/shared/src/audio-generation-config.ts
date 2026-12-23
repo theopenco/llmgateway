@@ -199,10 +199,11 @@ export function getModelAudioConfig(model: string): AudioModelConfig {
 			supportsInstructions: false,
 		};
 	}
-	if (lower.includes("voxtral")) {
+	if (lower.includes("chatterbox") || lower.includes("voxtral")) {
+		const voices = lower.includes("chatterbox") ? ["default"] : VOXTRAL_VOICES;
 		return {
-			voices: VOXTRAL_VOICES,
-			defaultVoice: "en_paul_neutral",
+			voices,
+			defaultVoice: voices[0],
 			availableFormats: ["mp3", "wav", "opus", "flac"],
 			defaultFormat: "mp3",
 			supportsSpeed: false,

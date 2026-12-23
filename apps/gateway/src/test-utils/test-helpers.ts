@@ -2,7 +2,11 @@ import { processLogQueue } from "worker";
 
 import { RESPONSES_STORAGE_KEY_PREFIX } from "@/responses/tools/response-state.js";
 
-import { redisClient, resetSwrLocalMirrorClaims } from "@llmgateway/cache";
+import {
+	LOG_QUEUE,
+	redisClient,
+	resetSwrLocalMirrorClaims,
+} from "@llmgateway/cache";
 import { and, db, inArray, tables, eq, sql } from "@llmgateway/db";
 
 /** The organization's provider-facing safety identifier, as stored. */
@@ -30,14 +34,19 @@ export async function getOrganizationSafetyIdentifier(
  * losing its history or `GET /v1/responses/:id` returning 404. Those keys
  * carry their own TTL and are namespaced per response id, so leaving them
  * behind cannot leak into another test.
+ *
+ * E2E hooks also keep the log queue: a concurrent suite's `beforeEach` would
+ * otherwise drop the log row a sibling test is waiting for.
  */
-export async function clearCache() {
+export async function clearCache({ keepLogQueue = false } = {}) {
 	let cursor = "0";
 	do {
 		const [nextCursor, keys] = await redisClient.scan(cursor, "COUNT", 1000);
 		cursor = nextCursor;
 		const deletable = keys.filter(
-			(key) => !key.startsWith(RESPONSES_STORAGE_KEY_PREFIX),
+			(key) =>
+				!key.startsWith(RESPONSES_STORAGE_KEY_PREFIX) &&
+				!(keepLogQueue && key.startsWith(LOG_QUEUE)),
 		);
 		if (deletable.length > 0) {
 			await redisClient.unlink(...deletable);
