@@ -581,13 +581,19 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(log.timeToFirstToken).toBeLessThan(log.duration + 1);
 	});
 
-	// Leaves while the last reply's stream is held, and returns the logs.
+	// Leaves after the last reply's events, while its stream is still open, and
+	// returns the logs. A number in the events is a pause in ms.
 	async function cancelHeld(
 		events: unknown[],
 		{
 			body = {},
 			failFirst,
-		}: { body?: Record<string, unknown>; failFirst?: unknown[] } = {},
+			readLate = false,
+		}: {
+			body?: Record<string, unknown>;
+			failFirst?: unknown[];
+			readLate?: boolean;
+		} = {},
 	) {
 		let held = () => {};
 		const holding = new Promise<void>((resolve) => {
@@ -602,7 +608,11 @@ describe("provider errors late in the stream but before any output", () => {
 			async (res) => {
 				res.on("close", closed);
 				for (const event of events) {
-					res.write(typeof event === "string" ? event : frame(event));
+					if (typeof event === "number") {
+						await wait(event);
+					} else {
+						res.write(typeof event === "string" ? event : frame(event));
+					}
 				}
 				await wait(150);
 				held();
@@ -610,11 +620,12 @@ describe("provider errors late in the stream but before any output", () => {
 		];
 		const abort = new AbortController();
 		const res = await request(body, { signal: abort.signal });
-		const text = res.text().catch(() => "");
+		const read = () => res.text().catch(() => "");
+		const text = readLate ? null : read();
 		await holding;
 		abort.abort();
 		await upstreamClosed;
-		await text;
+		await (text ?? read());
 		const count = failFirst ? 2 : 1;
 		expect(usedKeys).toHaveLength(count);
 		const logs = await waitForLogs(count);
@@ -785,18 +796,102 @@ describe("provider errors late in the stream but before any output", () => {
 			expectReportedCost(canceled);
 		});
 
-		test("bills the estimate before a block opens", async () => {
+		test("bills the reported usage before a block opens", async () => {
 			const { canceled } = await cancelHeld([cachedStart], claude);
+			expectReportedCost(canceled);
+		});
+
+		test("bills the estimate while nothing was reported", async () => {
+			const { canceled } = await cancelHeld([{ type: "ping" }], claude);
 			expect(canceled).toMatchObject({
 				...estimatedBill,
 				completionTokens: "0",
 			});
-			expect(Number(canceled.promptTokens)).toBeLessThan(50);
 			expect(canceled.cost).toBeCloseTo(
 				Number(canceled.promptTokens) * 5e-6,
 				10,
 			);
 		});
+
+		const delta = (value: Record<string, unknown>) => ({
+			type: "content_block_delta",
+			index: 0,
+			delta: value,
+		});
+		const longText = "word".repeat(1000);
+		const text = delta({ type: "text_delta", text: longText });
+		const finalUsage = {
+			type: "message_delta",
+			delta: { stop_reason: "end_turn" },
+			usage: { output_tokens: 40 },
+		};
+		const outputPrice = 2.5e-5;
+		// Prompt of cachedStart at its cache prices, plus the output.
+		const expectBill = (
+			log: Awaited<ReturnType<typeof waitForLogs>>[0],
+			output: number,
+		) => {
+			expect(log).toMatchObject({
+				...reportedBill,
+				completionTokens: String(output),
+				totalTokens: String(102_005 + output),
+			});
+			expect(log.cachedInputCost).toBeCloseTo(0.05, 10);
+			const outputCost = output * outputPrice;
+			expect(log.outputCost).toBeCloseTo(outputCost, 10);
+			expect(log.cost).toBeCloseTo(0.06815 + outputCost, 10);
+		};
+
+		test("bills the final usage once the provider reported it", async () => {
+			const { canceled } = await cancelHeld(
+				[cachedStart, block("text"), text, finalUsage],
+				claude,
+			);
+			expectBill(canceled, 40);
+		});
+
+		test("bills received final usage while the client reads slowly", async () => {
+			const { canceled } = await cancelHeld(
+				[cachedStart, block("text"), text, 100, text, 100, finalUsage],
+				{ ...claude, readLate: true },
+			);
+			expectBill(canceled, 40);
+		});
+
+		test.each<[string, unknown[], number]>([
+			["text", [block("text"), text], 1000],
+			[
+				"thinking",
+				[
+					block("thinking"),
+					delta({ type: "thinking_delta", thinking: longText }),
+				],
+				1000,
+			],
+			[
+				"a tool call",
+				[
+					{
+						type: "content_block_start",
+						index: 0,
+						content_block: {
+							type: "tool_use",
+							id: "toolu_1",
+							name: "save",
+							input: {},
+						},
+					},
+					delta({ type: "input_json_delta", partial_json: longText }),
+				],
+				1001,
+			],
+		])(
+			"bills delivered %s above the opening output count",
+			async (_name, events, output) => {
+				const { canceled } = await cancelHeld([cachedStart, ...events], claude);
+				expectBill(canceled, output);
+			},
+		);
 
 		test("bills only the second attempt's usage after a failed first", async () => {
 			const { canceled, failed } = await cancelHeld(
@@ -859,6 +954,52 @@ describe("provider errors late in the stream but before any output", () => {
 			cachedTokens: "4000",
 		});
 		expect(canceled.cost).toBeCloseTo(0.002175, 10);
+	});
+
+	test("Gemini: bills delivered text above an interim output count", async () => {
+		await addKey("google-ai-studio", "google", upstreamUrl);
+		const { canceled } = await cancelHeld(
+			[
+				{
+					candidates: [
+						{
+							content: {
+								role: "model",
+								parts: [{ text: "word".repeat(1000) }],
+							},
+						},
+					],
+					usageMetadata: {
+						promptTokenCount: 5000,
+						cachedContentTokenCount: 4000,
+						candidatesTokenCount: 10,
+						totalTokenCount: 5010,
+					},
+				},
+			],
+			{ body: { model: "google-ai-studio/gemini-3.6-flash" } },
+		);
+		expect(canceled).toMatchObject({
+			promptTokens: "5000",
+			completionTokens: "1000",
+			cachedTokens: "4000",
+		});
+		expect(canceled.cost).toBeCloseTo(0.0096, 10);
+	});
+
+	test("bills delivered reasoning and text when no usage was reported", async () => {
+		const { canceled } = await cancelHeld([
+			lifecycle("response.created", "short"),
+			reasoningItem,
+			{
+				type: "response.reasoning_summary_text.delta",
+				delta: "word".repeat(1000),
+			},
+			{ type: "response.output_text.delta", delta: "word".repeat(500) },
+		]);
+		expect(canceled).toMatchObject({ completionTokens: "1500" });
+		const promptCost = Number(canceled.promptTokens) * 5e-6;
+		expect(canceled.cost).toBeCloseTo(promptCost + 0.045, 10);
 	});
 
 	test("a model chain answers while reasoning and still tries the next provider", async () => {

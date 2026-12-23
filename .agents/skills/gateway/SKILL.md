@@ -99,9 +99,14 @@ type that `transformStreamingToOpenai` turns into nothing readable belongs in
 `isHiddenStreamEvent`; text, visible reasoning, refusals, tool calls and encrypted
 reasoning release the stream and make later errors final. So do an opened message
 item and a role-only chat-completions chunk, although they carry no text yet.
-When the client leaves a held stream past its opening events, the held events
-replay into the normal parser, so the cancel bills the usage they reported;
-`respondCanceledStreaming` only estimates.
+When the client leaves a held stream that reported usage or started a response,
+the held events replay into the normal parser and bill there;
+`respondCanceledStreaming` only estimates the prompt.
+
+A canceled stream bills the final usage when the provider reported it. Otherwise
+`canceledStreamOutputTokens` bills at least the estimate of the delivered output:
+an earlier count, such as Anthropic's in `message_start`, is not final. The
+reported prompt and cache tokens apply in both cases.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests
