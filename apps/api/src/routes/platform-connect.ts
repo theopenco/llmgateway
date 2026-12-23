@@ -217,6 +217,10 @@ platformConnect.openapi(createPayout, async (c) => {
 
 	const org = await getOrg(platformKey.organizationId);
 
+	if (org.riskFlagged) {
+		throw new HTTPException(403, { message: "Organization is under review" });
+	}
+
 	if (!org.stripeConnectAccountId || !org.stripeConnectOnboarded) {
 		throw new HTTPException(400, {
 			message:

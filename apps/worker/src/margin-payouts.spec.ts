@@ -81,6 +81,55 @@ describe("processMarginPayouts", () => {
 		expect(transactions[0].description).toContain("tr_margin_test");
 	});
 
+	test.each([
+		["inactive", { status: "inactive" as const }],
+		["deleted", { status: "deleted" as const }],
+		["under risk review", { riskFlagged: true }],
+	])(
+		"keeps the margin balance of an organization that is %s",
+		async (_state, change) => {
+			await db
+				.update(tables.organization)
+				.set(change)
+				.where(eq(tables.organization.id, ORG_ID));
+
+			await processMarginPayouts();
+
+			expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+			const org = await db.query.organization.findFirst({
+				where: { id: { eq: ORG_ID } },
+			});
+			expect(new Decimal(org?.endUserMarginBalance ?? "0").toFixed(2)).toBe(
+				"30.00",
+			);
+		},
+	);
+
+	test("holds a pending payout while the organization is under risk review", async () => {
+		stripeMock.transfers.create.mockResolvedValue({ id: "tr_margin_test" });
+		await db
+			.update(tables.organization)
+			.set({ riskFlagged: true })
+			.where(eq(tables.organization.id, ORG_ID));
+		await db.insert(tables.transaction).values({
+			organizationId: ORG_ID,
+			type: "end_user_margin_payout",
+			amount: "10",
+			creditAmount: "10",
+			status: "pending",
+		});
+
+		await processMarginPayouts();
+		expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+
+		await db
+			.update(tables.organization)
+			.set({ riskFlagged: false })
+			.where(eq(tables.organization.id, ORG_ID));
+		await processMarginPayouts();
+		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
+	});
+
 	test("restores the balance when Stripe rejects the transfer", async () => {
 		stripeMock.transfers.create.mockRejectedValue(
 			Object.assign(new Error("insufficient platform balance"), {

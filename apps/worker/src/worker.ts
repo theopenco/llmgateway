@@ -4058,6 +4058,8 @@ export async function processMarginPayouts(): Promise<void> {
 		const orgs = await db.query.organization.findMany({
 			where: {
 				stripeConnectOnboarded: { eq: true },
+				status: { eq: "active" },
+				riskFlagged: { eq: false },
 			},
 		});
 

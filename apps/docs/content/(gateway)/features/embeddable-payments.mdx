@@ -362,6 +362,8 @@ const status = await lg.connect.status(); // { onboarded, payoutsEnabled, margin
 const payout = await lg.connect.payout(); // transfer the accrued margin out
 ```
 
+Payouts, automatic ones included, are made only while the organization is active and not under review. Until then the margin stays on its balance.
+
 ## Security model
 
 - **Ephemeral tokens** (`es_…`) are short-lived and revocable; mint them per-user from your backend. While end-user sessions are turned off for a project, its outstanding tokens are rejected. Platform secrets and ephemeral tokens are stored only as keyed fingerprints, never as retrievable plaintext.
