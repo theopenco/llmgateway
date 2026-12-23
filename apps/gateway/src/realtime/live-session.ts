@@ -6,7 +6,11 @@ import { checkProviderRateLimit } from "@/lib/provider-rate-limit.js";
 import { getEffectiveDiscount, shortid } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 
-import { authorizeAccount, availableCredits } from "./account-gate.js";
+import {
+	authorizeAccount,
+	availableCredits,
+	type AuthorizeAccountResult,
+} from "./account-gate.js";
 import {
 	closeRealtimeSessionRecord,
 	markRealtimeSessionUpstream,
@@ -45,6 +49,12 @@ const backpressureTimeoutMs = () =>
 	Number(process.env.REALTIME_BACKPRESSURE_TIMEOUT_MS) || 30_000;
 const pingIntervalMs = () =>
 	Number(process.env.REALTIME_PING_INTERVAL_MS) || 15_000;
+
+/**
+ * Content reaches the provider at most this long after the account was last
+ * checked: usage reports, which also check it, come at the provider's pace.
+ */
+const REAUTHORIZE_INTERVAL_MS = 5000;
 
 /**
  * Client events the gateway forwards once the session has started. Anything
@@ -130,7 +140,8 @@ export interface LiveProxySessionOptions {
  * unchanged, except that session.start is pinned to the connection's model
  * and to client delegation. Live bills session time, reported as cumulative
  * seconds; each increase is charged before the event carrying it reaches the
- * caller, and the account gates re-run after every charge.
+ * caller. The account gates re-run after every charge, and the account itself
+ * is also rechecked before content is forwarded.
  */
 export class LiveProxySession {
 	private readonly client: WebSocket;
@@ -161,6 +172,10 @@ export class LiveProxySession {
 	private pendingClose: { code: number; reason: string } | null = null;
 	private closeTimer: NodeJS.Timeout | null = null;
 	private gateRunning = false;
+	/** When the account was last checked; preflight did it for a new session. */
+	private authorizedAt = Date.now();
+	/** Set at once, while the shutdown still waits for the final billing. */
+	private refused = false;
 
 	private finalized = false;
 	private clientAlive = true;
@@ -289,7 +304,7 @@ export class LiveProxySession {
 				? Buffer.concat(data).toString()
 				: Buffer.from(data).toString();
 		this.bytesIn += Buffer.byteLength(text);
-		if (this.finalized || this.pendingClose) {
+		if (this.finalized || this.pendingClose || this.refused) {
 			return;
 		}
 		if (isBinary) {
@@ -309,6 +324,15 @@ export class LiveProxySession {
 		} catch {
 			this.sendError("invalid_json", "Client event is not a JSON object.");
 			return;
+		}
+		if (
+			event.type !== "session.close" &&
+			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS
+		) {
+			await this.authorize();
+			if (this.finalized || this.pendingClose || this.refused) {
+				return;
+			}
 		}
 		const clientEventId =
 			typeof event.event_id === "string" ? event.event_id : undefined;
@@ -580,6 +604,29 @@ export class LiveProxySession {
 	}
 
 	/**
+	 * Check the account again and end the session when it may not go on. State
+	 * that cannot be read ends nothing.
+	 */
+	private async authorize(): Promise<AuthorizeAccountResult> {
+		const authorization = await authorizeAccount({
+			preflight: this.preflight,
+			gatewayToken: this.gatewayToken,
+			requestedModel: this.requestedModel,
+			match: this.preflight.match,
+		});
+		this.authorizedAt = Date.now();
+		if (
+			!authorization.ok &&
+			authorization.severity !== "transient" &&
+			!this.finalized &&
+			!this.pendingClose
+		) {
+			this.refuse(authorization.code, authorization.message);
+		}
+		return authorization;
+	}
+
+	/**
 	 * Re-run the account gates after each charge. Live bills for as long as
 	 * the session is open, so every failure ends it.
 	 */
@@ -594,16 +641,8 @@ export class LiveProxySession {
 			);
 			return;
 		}
-		const authorization = await authorizeAccount({
-			preflight: this.preflight,
-			gatewayToken: this.gatewayToken,
-			requestedModel: this.requestedModel,
-			match: this.preflight.match,
-		});
+		const authorization = await this.authorize();
 		if (!authorization.ok) {
-			if (authorization.severity !== "transient") {
-				this.refuse(authorization.code, authorization.message);
-			}
 			return;
 		}
 		if (this.preflight.usedMode === "credits") {
@@ -633,6 +672,7 @@ export class LiveProxySession {
 	}
 
 	private refuse(code: string, message: string): void {
+		this.refused = true;
 		this.sendError(code, message);
 		void logRealtimeTurnDenial({
 			gatewayToken: this.gatewayToken,

@@ -491,10 +491,11 @@ session time at the model's listed rates: active time at the active rate,
 standby time at the standby rate. Each cumulative
 `session.usage.updated` and the final `session.closed` are billed before they
 reach you, and the gateway re-checks credits, API key status and limits after
-each one, closing the session with an `error` event when a check fails. Send
-`session.close` and wait for `session.closed` to end a session; if the
-connection drops first, time since the last usage report is billed from the
-gateway's clock.
+each one, closing the session with an `error` event when a check fails. The key
+is also re-checked, at most every five seconds, before your events are
+forwarded. Send `session.close` and wait for `session.closed` to end a session;
+if the connection drops first, time since the last usage report is billed from
+the gateway's clock.
 
 Live sessions through the gateway support client delegation only: handle
 delegated tasks in your application and report back with

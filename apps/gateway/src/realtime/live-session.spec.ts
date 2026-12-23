@@ -356,6 +356,88 @@ describe("LiveProxySession", () => {
 		expect(upstreamEvents().at(-1)?.type).toBe("session.close");
 	});
 
+	it("rechecks the account before content reaches the provider", async () => {
+		const { clientSends, upstreamSends, upstreamEvents, errorCodes, client } =
+			await startedSession();
+		const append = { type: "session.input_audio.append", audio: "AAAA" };
+		const start = Date.now();
+		const now = vi.spyOn(Date, "now").mockReturnValue(start);
+		try {
+			clientSends(append);
+			clientSends(append);
+			await flush();
+			expect(authorizeAccount).not.toHaveBeenCalled();
+
+			now.mockReturnValue(start + 10_000);
+			clientSends(append);
+			clientSends(append);
+			await flush();
+			expect(authorizeAccount).toHaveBeenCalledOnce();
+			expect(upstreamEvents()).toHaveLength(5);
+
+			vi.mocked(authorizeAccount).mockResolvedValueOnce({
+				ok: false,
+				code: "email_not_verified",
+				message: "refused",
+				severity: "close",
+			});
+			now.mockReturnValue(start + 20_000);
+			clientSends(append);
+			clientSends(append);
+			await flush();
+		} finally {
+			now.mockRestore();
+		}
+		expect(errorCodes()).toEqual(["email_not_verified"]);
+		expect(upstreamEvents().slice(5)).toEqual([
+			expect.objectContaining({ type: "session.close" }),
+		]);
+		// What ran until then is still billed.
+		upstreamSends({ type: "session.closed", usage: { seconds: 15 } });
+		await flush();
+		expect(billedCalls().map((call) => call.seconds)).toEqual([15]);
+		expect(client.closed).toEqual([
+			{ code: 1008, reason: "email_not_verified" },
+		]);
+	});
+
+	it("does not start a session refused before its first event", async () => {
+		const { clientSends, upstream, errorCodes, client } = createSession();
+		vi.mocked(authorizeAccount).mockResolvedValueOnce({
+			ok: false,
+			code: "email_not_verified",
+			message: "refused",
+			severity: "close",
+		});
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			clientSends({ type: "session.start" });
+			clientSends({ type: "session.start" });
+			await flush();
+		} finally {
+			now.mockRestore();
+		}
+		expect(upstream.sent).toEqual([]);
+		expect(errorCodes()).toEqual(["email_not_verified"]);
+		expect(client.closed).toEqual([
+			{ code: 1008, reason: "email_not_verified" },
+		]);
+	});
+
+	it("never holds back the client's own close", async () => {
+		const { clientSends, upstreamEvents, session } = await startedSession();
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			clientSends({ type: "session.close" });
+			await flush();
+		} finally {
+			now.mockRestore();
+		}
+		expect(authorizeAccount).not.toHaveBeenCalled();
+		expect(upstreamEvents().at(-1)?.type).toBe("session.close");
+		session.shutdown(1000, "test");
+	});
+
 	it("closes upstream on client disconnect and bills the final usage", async () => {
 		const { client, upstreamSends, upstreamEvents, onClosed } =
 			await startedSession();
