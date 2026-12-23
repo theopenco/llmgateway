@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+	act,
 	render,
 	screen,
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
+import { Alert } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { client } from "@/api/client";
@@ -184,7 +186,11 @@ test("keeps answers when saving fails and allows a new run once they are let go"
 	expect(
 		screen.getByRole("button", { name: "Retry saving to history" }),
 	).toBeOnTheScreen();
+	const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
 	await user.press(screen.getByRole("button", { name: "Edit and run again" }));
+	expect(screen.getByLabelText("Yes: 40%")).toBeOnTheScreen();
+	await act(async () => ask.mock.lastCall?.[2]?.at(-1)?.onPress?.());
+	expect(screen.queryByLabelText("Yes: 40%")).toBeNull();
 	expect(screen.getByRole("button", { name: "Run decision" })).toBeEnabled();
 });
 

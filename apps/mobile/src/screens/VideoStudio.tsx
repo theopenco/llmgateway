@@ -309,15 +309,16 @@ export function VideoStudio({
 				<IconButton
 					name="plus"
 					accessibilityLabel="New video"
-					onPress={() => {
-						setSelectedId(undefined);
-						generation.clear();
-						inputRef.current?.focus();
-					}}
+					onPress={() =>
+						generation.startOver(() => {
+							setSelectedId(undefined);
+							inputRef.current?.focus();
+						})
+					}
 				/>
 			)}
 		</View>,
-		[!!shown, busy],
+		[!!shown, busy, generation.atRisk],
 	);
 	const historyProps = {
 		noun: "video",
@@ -492,8 +493,10 @@ export function VideoStudio({
 									prompt={shown.prompt}
 									waiting={!selected}
 									onHidden={() => {
+										if (!selectedId) {
+											generation.hide();
+										}
 										setSelectedId(undefined);
-										generation.clear();
 									}}
 									projectId={projectId}
 									onFinishDraft={

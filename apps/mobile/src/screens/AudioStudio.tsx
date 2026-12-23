@@ -153,15 +153,16 @@ export function AudioStudio({
 				<IconButton
 					name="plus"
 					accessibilityLabel="New audio"
-					onPress={() => {
-						setSelectedId(undefined);
-						generation.clear();
-						inputRef.current?.focus();
-					}}
+					onPress={() =>
+						generation.startOver(() => {
+							setSelectedId(undefined);
+							inputRef.current?.focus();
+						})
+					}
 				/>
 			)}
 		</View>,
-		[!!shown, busy],
+		[!!shown, busy, generation.atRisk],
 	);
 	const historyProps = {
 		noun: "recording",
@@ -347,8 +348,10 @@ export function AudioStudio({
 									prompt={shown.prompt}
 									reference={`audio:${selectedId ?? generation.id}`}
 									onHidden={() => {
+										if (!selectedId) {
+											generation.hide();
+										}
 										setSelectedId(undefined);
-										generation.clear();
 									}}
 								/>
 							))}

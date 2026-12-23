@@ -55,7 +55,7 @@ test("a result that was hidden stays away, and still gets into history", async (
 	expect(store).toHaveBeenCalledWith("both", id);
 });
 
-test("a result is not lost when its save fails after the studio was cleared", async () => {
+function failingOnce() {
 	let fail = (_cause: Error) => {};
 	const store = jest
 		.fn<Promise<unknown>, [string, string]>()
@@ -66,6 +66,28 @@ test("a result is not lost when its save fails after the studio was cleared", as
 				}),
 		)
 		.mockResolvedValue(undefined);
+	return { store, fail: () => fail(new Error("Offline")) };
+}
+
+test("a result the person hid does not come back when its save fails", async () => {
+	const { store, fail } = failingOnce();
+	const result = await studio(store);
+	let id = "";
+	await act(async () => {
+		id = result.current.show("picture");
+	});
+	await act(async () => result.current.hide());
+	await act(async () => result.current.finish(id, "picture"));
+	await act(async () => fail());
+	expect(result.current).toMatchObject({
+		current: undefined,
+		unsaved: false,
+		error: null,
+	});
+});
+
+test("a result comes back when its save fails after the studio was cleared", async () => {
+	const { store, fail } = failingOnce();
 	const result = await studio(store);
 	let id = "";
 	await act(async () => {
@@ -74,11 +96,17 @@ test("a result is not lost when its save fails after the studio was cleared", as
 	await act(async () => result.current.finish(id, "recording"));
 	expect(result.current.saving).toBe(true);
 	await act(async () => result.current.clear());
-	await act(async () => fail(new Error("Offline")));
+	expect(result.current.current).toBeUndefined();
+	await act(async () => fail());
 	await waitFor(() =>
 		expect(result.current.error).toEqual(new Error("Offline")),
 	);
-	expect(result.current.unsaved).toBe(true);
+	expect(result.current).toMatchObject({
+		current: "recording",
+		id,
+		unsaved: true,
+		atRisk: true,
+	});
 	await act(async () => result.current.retry());
 	await waitFor(() => expect(result.current.unsaved).toBe(false));
 	expect(store).toHaveBeenLastCalledWith("recording", id);

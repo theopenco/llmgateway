@@ -302,14 +302,14 @@ export function DecisionStudio({
 		prompt: string;
 		questions: readonly DecisionQuestion[];
 		inputImages?: DecisionInputImage[];
-	}) => {
-		setSelectedId(undefined);
-		generation.clear();
-		setInput(value.prompt);
-		setQuestions([...value.questions]);
-		setImages((value.inputImages ?? []).map(toAttachment));
-		scrollRef.current?.scrollTo({ y: 0, animated: true });
-	};
+	}) =>
+		generation.startOver(() => {
+			setSelectedId(undefined);
+			setInput(value.prompt);
+			setQuestions([...value.questions]);
+			setImages((value.inputImages ?? []).map(toAttachment));
+			scrollRef.current?.scrollTo({ y: 0, animated: true });
+		});
 	const addQuestion = () => {
 		setEditing(questions.length);
 		setQuestions([...questions, createDecisionQuestion("predicate")]);
@@ -339,7 +339,7 @@ export function DecisionStudio({
 				/>
 			)}
 		</View>,
-		[!!shown, pristine, busy],
+		[!!shown, pristine, busy, generation.atRisk],
 	);
 	const historyProps = {
 		noun: "decision",

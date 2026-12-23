@@ -6,7 +6,7 @@ import {
 	userEvent,
 	waitFor,
 } from "@testing-library/react-native";
-import { AppState } from "react-native";
+import { Alert, AppState } from "react-native";
 import * as Keychain from "react-native-keychain";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
@@ -220,6 +220,30 @@ test("keeps failed saves across navigation and retries without making another ca
 	expect(microphone.start).toHaveBeenCalledTimes(1);
 	expect(microphone.stop).toHaveBeenCalledTimes(1);
 	expect(client.POST).toHaveBeenCalledTimes(2);
+	await view.unmount();
+	queries.clear();
+});
+
+test("a call that can never be saved can be let go", async () => {
+	const queries = new QueryClient({
+		defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
+	});
+	jest.mocked(client.POST).mockRejectedValue(new Error("Call not found"));
+	const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
+	const view = await render(tree(queries));
+	const user = await start();
+	await user.press(screen.getByRole("button", { name: "End call" }));
+	await user.press(await screen.findByRole("button", { name: "Discard call" }));
+	expect(screen.getByRole("button", { name: "New call" })).toBeDisabled();
+	await act(async () => ask.mock.lastCall?.[2]?.at(-1)?.onPress?.());
+	expect(
+		queries.getQueryData(["pending-voice-call", "organization"]),
+	).toBeNull();
+	expect(screen.queryByText("Save this conversation")).toBeNull();
+	expect(
+		screen.getByRole("button", { name: "Start voice call" }),
+	).toBeEnabled();
+	jest.mocked(client.POST).mockReset();
 	await view.unmount();
 	queries.clear();
 });

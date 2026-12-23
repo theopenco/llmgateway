@@ -21,6 +21,7 @@ import {
 	styles,
 } from "@/components/ui";
 import { useHeaderActions } from "@/hooks/use-header-actions";
+import { useLeaveGuard } from "@/hooks/use-leave-guard";
 import { useEscapeModel } from "@/lib/escape-model";
 import { outcomeLabel } from "@/lib/escape-outcome";
 import { EscapeSession } from "@/lib/escape-session";
@@ -108,6 +109,13 @@ export function Escape({
 	const level = getLevel(run.game.levelId);
 	const selected = model.data ?? "openai/gpt-6.1-terra";
 	const finished = outcome !== "running";
+	useLeaveGuard(run.game.step > 0 && !run.saved && !run.saving, {
+		title: "Leave this run?",
+		message: finished
+			? "It has not been saved yet. Retry saving it to keep it."
+			: "A run that is not finished is not kept.",
+		agree: "Leave",
+	});
 	const unavailable = model.isPending || model.isError || model.save.isPending;
 	const reset = (levelId = run.game.levelId) => {
 		if (!run.game.step && !run.thinking) {

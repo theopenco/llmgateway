@@ -227,11 +227,11 @@ export function ImageStudio({
 			}
 		: generation.current;
 	const empty = !selectedId && !generation.current;
-	const startOver = () => {
-		setSelectedId(undefined);
-		generation.clear();
-		inputRef.current?.focus();
-	};
+	const startOver = () =>
+		generation.startOver(() => {
+			setSelectedId(undefined);
+			inputRef.current?.focus();
+		});
 	const headerActions = useHeaderActions(
 		<View style={[styles.row, { gap: 0 }]}>
 			<IconButton
@@ -247,7 +247,7 @@ export function ImageStudio({
 				/>
 			)}
 		</View>,
-		[empty, busy],
+		[empty, busy, generation.atRisk],
 	);
 	const items = history.data?.items.filter(
 		(item) => !safety.items.includes(`image:${item.id}`),
@@ -352,8 +352,10 @@ export function ImageStudio({
 						reference={`image:${selectedId ?? generation.id}`}
 						busy={busy}
 						onHidden={() => {
+							if (!selectedId) {
+								generation.hide();
+							}
 							setSelectedId(undefined);
-							generation.clear();
 						}}
 						onEdit={(image) => {
 							setShared((current) => ({ ...current, format: "image" }));
