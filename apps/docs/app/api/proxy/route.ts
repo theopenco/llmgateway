@@ -48,8 +48,9 @@ async function proxy(request: Request) {
 			allowedOrigins: [
 				"https://docs.llmgateway.io",
 				gatewayOrigin,
-				"http://localhost:3005",
-				"http://localhost:3006",
+				...(process.env.NODE_ENV === "production"
+					? []
+					: ["http://localhost:3005", "http://localhost:3006"]),
 				...(process.env.API_URL ? [new URL(process.env.API_URL).origin] : []),
 			],
 			overrides: {
@@ -61,8 +62,9 @@ async function proxy(request: Request) {
 					headers.delete("transfer-encoding");
 					const forwarded = new Request(withBody, { headers });
 					const target = new URL(forwarded.url);
+					// A followed redirect would reach origins outside the allow-list.
 					if (target.origin !== gatewayOrigin) {
-						return forwarded;
+						return new Request(forwarded, { redirect: "error" });
 					}
 					const backend = new URL(getGatewayBackendBaseUrl());
 					const publicPath = gatewayBase.pathname.replace(/\/+$/, "");

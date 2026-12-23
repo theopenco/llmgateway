@@ -23,6 +23,7 @@ import {
 	shouldRetryAlternateKey,
 } from "@/chat/tools/retry-with-fallback.js";
 import { validateSource } from "@/chat/tools/validate-source.js";
+import { recordVideoHashes } from "@/chat/tools/video-hash-store.js";
 import { getApiKeyFingerprint } from "@/lib/api-key-fingerprint.js";
 import {
 	reportKeyError,
@@ -43,11 +44,13 @@ import {
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
+	getContentFilterSettings,
 } from "@/lib/cached-queries.js";
 import { raceClientAbort } from "@/lib/client-abort.js";
 import {
 	assertProviderCompliant,
 	getEffectiveRetentionLevel,
+	isZeroDataRetentionEnabled,
 } from "@/lib/compliance.js";
 import {
 	applyEndUserSession,
@@ -104,6 +107,7 @@ import {
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
 
 import type { RoutingAttempt } from "@/chat/tools/retry-with-fallback.js";
+import type { RequestVideo } from "@/lib/video-hash.js";
 import type { ServerTypes } from "@/vars.js";
 import type { DecisionWireFormat, RoutingMetadata } from "@llmgateway/actions";
 import type { ApiOrigin, InferSelectModel, tables } from "@llmgateway/db";
@@ -401,6 +405,8 @@ export interface DecisionEndpoint {
 	unsupportedModelHint?: string;
 	/** The request carries image input. */
 	hasImageInput?: boolean;
+	/** Base64 videos in the input, for the video hash store. */
+	inputVideos?: RequestVideo[];
 	/** The request asks a `box` question. */
 	hasBoxQuestion?: boolean;
 	/**
@@ -622,6 +628,23 @@ export async function handleDecisionRequest(
 			.join(" and ");
 		throw new HTTPException(429, {
 			message: `Rate limit exceeded: maximum ${blockedLimits} for this provider/model. Please try again later.`,
+		});
+	}
+
+	if (endpoint.inputVideos?.length) {
+		recordVideoHashes({
+			videos: endpoint.inputVideos,
+			direction: "input",
+			endpoint: "decisions",
+			settings: await getContentFilterSettings(),
+			organization,
+			context: {
+				requestId,
+				organizationId: organization.id,
+				projectId: project.id,
+				apiKeyId: apiKey.id,
+			},
+			zeroDataRetention: isZeroDataRetentionEnabled(organization, apiKey),
 		});
 	}
 

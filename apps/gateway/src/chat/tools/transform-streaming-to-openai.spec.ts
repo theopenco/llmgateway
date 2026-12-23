@@ -1024,6 +1024,63 @@ describe("transformStreamingToOpenai", () => {
 		]);
 	});
 
+	it("separates Arrow commentary from the SVG answer that follows it", () => {
+		const commentaryDone = {
+			type: "response.output_item.done",
+			output_index: 0,
+			item: {
+				type: "message",
+				role: "assistant",
+				phase: "commentary",
+				content: [{ type: "output_text", text: "Drawing the icon." }],
+			},
+		};
+		const contentFor = (provider: Provider, data: object) =>
+			transformStreamingToOpenai(provider, "arrow-2.5", data, []).choices[0]
+				.delta.content;
+
+		expect(contentFor("quiver", commentaryDone)).toBe("\n\n");
+		expect(
+			contentFor("quiver", {
+				...commentaryDone,
+				item: { ...commentaryDone.item, phase: "final_answer" },
+			}),
+		).toBeUndefined();
+		expect(contentFor("openai", commentaryDone)).toBeUndefined();
+	});
+
+	it("streams the finished Arrow drawing as an image as well", () => {
+		const svg = "<svg></svg>";
+		const imagesFor = (provider: Provider) =>
+			transformStreamingToOpenai(
+				provider,
+				"arrow-2.5",
+				{
+					type: "response.output_item.done",
+					output_index: 1,
+					item: {
+						type: "message",
+						role: "assistant",
+						phase: "final_answer",
+						content: [
+							{ type: "output_text", text: `\`\`\`svg\n${svg}\n\`\`\`` },
+						],
+					},
+				},
+				[],
+			).choices[0].delta.images;
+
+		expect(imagesFor("quiver")).toEqual([
+			{
+				type: "image_url",
+				image_url: {
+					url: `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`,
+				},
+			},
+		]);
+		expect(imagesFor("openai")).toBeUndefined();
+	});
+
 	it("emits a plain delta for output_item.done without encrypted reasoning", () => {
 		const result = transformStreamingToOpenai(
 			"openai",

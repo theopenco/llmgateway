@@ -31,6 +31,7 @@ import {
 	GlobalDiscountBanner,
 	type DiscountData,
 } from "@/components/models/global-discount-banner";
+import { MediaPricingSection } from "@/components/models/media-pricing-section";
 import {
 	ModelCtaButton,
 	TryInLoungeLink,
@@ -49,6 +50,13 @@ import {
 	findEffectiveProviderDiscount,
 } from "@/lib/discount";
 import { fetchProviders } from "@/lib/fetch-models";
+import {
+	buildMediaPricing,
+	buildMediaPricingNotes,
+	describeMediaPricing,
+	getMediaOffer,
+	listMediaOffers,
+} from "@/lib/media-pricing";
 import { isLoungeChatModel } from "@/lib/model-utils";
 import { buildRatingSchema, type ModelRatingsData } from "@/lib/rating-schema";
 import { decodeRouteParam } from "@/lib/route-params";
@@ -58,6 +66,7 @@ import {
 	models as modelDefinitions,
 	providers as providerDefinitions,
 	expandAllProviderRegions,
+	getOwnKeyTrainingNote,
 	type StabilityLevel,
 	getVirtualModelTarget,
 } from "@llmgateway/models";
@@ -65,6 +74,7 @@ import {
 	getDefaultProviderMapping,
 	isMappingDeactivated,
 } from "@llmgateway/shared/components";
+import { takesDiscounts } from "@llmgateway/shared/media-pricing";
 
 import type { Metadata } from "next";
 
@@ -125,8 +135,11 @@ export default async function ModelProviderPage({ params }: PageProps) {
 	const staticProviderMapping = getDefaultProviderMapping(providerMappings);
 
 	const providerInfo = await providerInfoPromise;
+	const trainingNote = getOwnKeyTrainingNote(providerInfo);
 	const [discountData, ratingsData] = await modelDataPromise;
-	const discounts = discountData?.discounts ?? [];
+	const discounts = takesDiscounts(modelDef.output)
+		? (discountData?.discounts ?? [])
+		: [];
 	// A provider whose mappings are all deactivated still renders this page, but
 	// nothing can be routed to it — so it must not advertise a discounted price.
 	const hasRoutableMapping = providerMappings.some(
@@ -207,20 +220,50 @@ export default async function ModelProviderPage({ params }: PageProps) {
 		],
 	};
 
-	// OCR bills per page; its zero token prices must not advertise a free offer.
+	const pricedMappings = providerMappings.map((p) => ({
+		...p,
+		providerInfo,
+		// Regions deactivate independently, and the cards can reveal a
+		// deactivated one — it must not show a discounted price.
+		discount: isMappingDeactivated(p)
+			? undefined
+			: bannerDiscount?.discountPercent,
+	}));
+	const adaptedModel = adaptModel(modelDef, pricedMappings);
+	const mediaPricing = buildMediaPricing(
+		modelDef,
+		adaptedModel.providerDetails,
+	);
+	const mediaOffers = listMediaOffers(
+		canonicalName,
+		modelDef.output,
+		pricedMappings,
+	);
+
+	// OCR bills per page and media per image or second; their zero token prices
+	// must not advertise a free offer.
 	const ocrPagePrice = new Decimal(providerMapping.ocrPagePrice ?? 0);
 	const isPerPage = ocrPagePrice.greaterThan(0);
 	const listPrice = isPerPage
 		? ocrPagePrice
 		: new Decimal(providerMapping.inputPrice || 0).times(1_000_000);
-	const offerPrice = Number(
-		listPrice
-			.times(
-				new Decimal(1).minus(discountFraction(bannerDiscount?.discountPercent)),
-			)
-			.toFixed(6),
-	);
-	const offerUnit = isPerPage ? "per page" : "per 1M input tokens";
+	const offer = mediaPricing
+		? getMediaOffer(mediaPricing)
+		: {
+				prices: [
+					Number(
+						listPrice
+							.times(
+								new Decimal(1).minus(
+									discountFraction(bannerDiscount?.discountPercent),
+								),
+							)
+							.toFixed(6),
+					),
+				],
+				unit: isPerPage ? "per page" : "per 1M input tokens",
+			};
+	const lowestPrice = Math.min(...offer.prices);
 
 	const productSchema = {
 		"@context": "https://schema.org",
@@ -241,14 +284,14 @@ export default async function ModelProviderPage({ params }: PageProps) {
 		offers: {
 			"@type": "AggregateOffer",
 			priceCurrency: "USD",
-			lowPrice: offerPrice,
-			highPrice: offerPrice,
+			lowPrice: lowestPrice,
+			highPrice: Math.max(...offer.prices),
 			offerCount: 1,
 			priceSpecification: {
 				"@type": "UnitPriceSpecification",
-				price: offerPrice,
+				price: lowestPrice,
 				priceCurrency: "USD",
-				unitText: offerUnit,
+				unitText: offer.unit,
 			},
 			availability: "https://schema.org/InStock",
 			url: `https://llmgateway.io/models/${encodeURIComponent(decodedName)}/${encodeURIComponent(decodedProvider)}`,
@@ -558,33 +601,45 @@ export default async function ModelProviderPage({ params }: PageProps) {
 					</div>
 
 					<div className="mb-8">
-						<div className="flex flex-col md:flex-row md:items-center md:justify-between mb-6 gap-2">
-							<div>
-								<h2 className="text-xl md:text-2xl font-semibold mb-2">
-									{providerInfo?.name ?? decodedProvider} Pricing for{" "}
-									{modelDef.name}
-								</h2>
-								<p className="text-muted-foreground">
-									View detailed pricing and capabilities for this provider.
-								</p>
+						{mediaPricing ? (
+							<div className="mb-8">
+								<MediaPricingSection
+									modelName={modelDef.name ?? modelDef.id}
+									title={`${providerInfo?.name ?? decodedProvider} pricing for ${modelDef.name ?? modelDef.id}`}
+									summary={describeMediaPricing(
+										modelDef.name ?? modelDef.id,
+										mediaOffers,
+									)}
+									data={mediaPricing}
+									notes={buildMediaPricingNotes(
+										mediaOffers,
+										modelDef.maxVideoDurationSeconds,
+									)}
+								/>
 							</div>
-						</div>
+						) : (
+							<div className="flex flex-col md:flex-row md:items-center md:justify-between mb-6 gap-2">
+								<div>
+									<h2 className="text-xl md:text-2xl font-semibold mb-2">
+										{providerInfo?.name ?? decodedProvider} Pricing for{" "}
+										{modelDef.name}
+									</h2>
+									<p className="text-muted-foreground">
+										View detailed pricing and capabilities for this provider.
+									</p>
+								</div>
+							</div>
+						)}
 
 						<DetailProviderCards
 							performanceModelId={canonicalName}
-							model={adaptModel(
-								modelDef,
-								providerMappings.map((p) => ({
-									...p,
-									providerInfo,
-									// Regions deactivate independently, and the cards can reveal a
-									// deactivated one — it must not show a discounted price.
-									discount: isMappingDeactivated(p)
-										? undefined
-										: bannerDiscount?.discountPercent,
-								})),
-							)}
+							model={adaptedModel}
 						/>
+						{trainingNote ? (
+							<p className="mt-4 text-sm text-muted-foreground">
+								{trainingNote}
+							</p>
+						) : null}
 						<WhereItRuns
 							modelId={canonicalName}
 							showProviderLinks={false}

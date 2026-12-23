@@ -401,7 +401,8 @@ export default function FleetPage() {
 				query.state.data?.models.some(
 					(model) =>
 						model.latestVerification?.status === "queued" ||
-						model.latestVerification?.status === "running",
+						model.latestVerification?.status === "running" ||
+						model.imageLimit.test?.status === "pending",
 				)
 					? 1_000
 					: query.state.data?.models.some(

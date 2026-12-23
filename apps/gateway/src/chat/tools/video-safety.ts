@@ -1,56 +1,74 @@
 import { createHash } from "node:crypto";
 
 import { isEuGatewayMode } from "@/lib/eu-mode.js";
-import { fetchProviderIssuedUrl } from "@/lib/fetch-provider.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
+import {
+	base64Bytes,
+	consumeVideoBody,
+	hashVideo,
+	isInlineVideo,
+	openVideo,
+	parseVideoDataUrl,
+	VideoTooLargeError,
+	withDownloadSlot,
+	type RequestVideo,
+} from "@/lib/video-hash.js";
 
 import { logger, toError } from "@llmgateway/logger";
+import { MAX_FLAGGED_PAYLOAD_VIDEO_BYTES } from "@llmgateway/shared/flagged-payload";
 
 import { recordMediaChildSafetyStats } from "./child-safety-stats.js";
+import {
+	md5,
+	sha256,
+	type FlaggedPayloadOrigin,
+	type FlaggedVideo,
+} from "./flagged-payload.js";
 import {
 	CASE_RETRY_DELAY_MS,
 	findingScore,
 	findingTrigger,
 	getServiceConfig,
+	isFinding,
+	keepsFindingEvidence,
 	openImageSafetyCase,
+	preserveSafetyFinding,
 	scan,
 	sleep,
 	type ImageSafetyOutcome,
 	type MediaScan,
 	type SafetyCaseOptions,
+	type ScanResult,
 } from "./image-safety.js";
 
-import type { FlaggedPayloadOrigin } from "./flagged-payload.js";
 import type { GatewayContentFilterContext } from "./openai-content-filter.js";
 import type { TieredContentFilterOrg } from "./tiered-content-filter.js";
 import type { BaseMessage } from "@llmgateway/models";
-import type { ContentFilterSettings } from "@llmgateway/shared";
+import type {
+	ContentFilterSettings,
+	VideoSafetySettings,
+} from "@llmgateway/shared";
 
 /**
- * Video safety: with `videoSafety.enabled` on, request and generated videos
- * go (as bytes) to the internal moderation service, which decides how to
- * check them. Off, videos are not screened. Independent of image safety's
- * settings; shares its scan client and review cases.
+ * Video safety: with `videoSafety.enabled` on, the hashes of request and
+ * generated videos (with `sendVideos` the files themselves) go to the internal
+ * moderation service, which decides how to check them. Off, videos are not
+ * screened. Independent of image safety's settings; shares its scan client,
+ * review cases and evidence handling.
  */
 
 /** Videos screened per scan; more fail the scan (the fail mode decides). */
 const MAX_SCANNED_VIDEOS = 8;
-/** Video bytes per scan, the service's default cap; larger fails the scan. */
+/**
+ * Video bytes sent per scan, the service's default cap; larger fails the scan.
+ * With hashes only, each video may be up to `MAX_HASHED_VIDEO_BYTES`.
+ */
 export const MAX_SENT_VIDEO_BYTES = 64 * 1024 * 1024;
 
 export interface LoadedVideo {
 	bytes: Buffer;
 	mimeType: string | null;
 }
-
-export type RequestVideo =
-	| { index: number; url: string }
-	| { index: number; bytes: Buffer; mimeType: string | null }
-	/** Loaded when the scan runs, within its deadline (e.g. a generated video). */
-	| {
-			index: number;
-			load: (maxBytes: number, signal: AbortSignal) => Promise<LoadedVideo>;
-	  };
 
 export interface StartedVideoSafetyScan {
 	/** Blocking is on: await `outcome` before the provider call. */
@@ -76,8 +94,6 @@ export function isVideoSafetyActive(
 	);
 }
 
-const VIDEO_DATA_URL = /^data:(video\/[\w.+-]+)(?:;[^,]*)?;base64,/i;
-
 /**
  * Video `file` parts of a chat request (base64 `data:video/*` URLs), in
  * message order.
@@ -92,7 +108,7 @@ export function listRequestVideos(messages: BaseMessage[]): RequestVideo[] {
 			if (
 				part.type === "file" &&
 				typeof part.file.file_data === "string" &&
-				VIDEO_DATA_URL.test(part.file.file_data)
+				parseVideoDataUrl(part.file.file_data)
 			) {
 				videos.push({ index: videos.length, url: part.file.file_data });
 			}
@@ -101,105 +117,73 @@ export function listRequestVideos(messages: BaseMessage[]): RequestVideo[] {
 	return videos;
 }
 
-/** A response body, at most `maxBytes`; cancelled on abort. */
-export async function readVideoBody(
-	response: Response,
-	maxBytes: number,
-	signal: AbortSignal,
-): Promise<Buffer> {
-	const length = Number(response.headers.get("content-length"));
-	if (Number.isFinite(length) && length > maxBytes) {
-		await response.body?.cancel();
-		throw new Error("Video too large to screen");
-	}
-	if (!response.body) {
-		return Buffer.alloc(0);
-	}
-	const reader = response.body.getReader();
-	// Some runtimes lose the body's abort; cancel the reader ourselves.
-	const onAbort = () => {
-		void reader.cancel().catch((error: unknown) => {
-			logger.debug("Video download cancel failed", { error: toError(error) });
-		});
-	};
-	signal.addEventListener("abort", onAbort, { once: true });
-	if (signal.aborted) {
-		onAbort();
-		signal.removeEventListener("abort", onAbort);
-		signal.throwIfAborted();
-	}
-	const chunks: Uint8Array[] = [];
-	let total = 0;
-	try {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) {
-				break;
-			}
-			total += value.byteLength;
-			if (total > maxBytes) {
-				await reader.cancel();
-				throw new Error("Video too large to screen");
-			}
-			chunks.push(value);
-		}
-	} finally {
-		signal.removeEventListener("abort", onAbort);
-	}
-	signal.throwIfAborted();
-	return Buffer.concat(chunks);
-}
-
-/**
- * Bytes of a request video: decoded in place for a data URL, otherwise
- * downloaded through the user-URL guard (https, no internal hosts, no
- * redirects), at most `maxBytes`.
- */
+/** Bytes of a video, at most `maxBytes`. */
 export async function loadVideoBytes(
 	video: RequestVideo,
 	maxBytes: number,
 	signal: AbortSignal,
 ): Promise<LoadedVideo> {
-	if ("load" in video) {
-		const loaded = await video.load(maxBytes, signal);
-		if (loaded.bytes.length > maxBytes) {
-			throw new Error("Video too large to screen");
+	const inline = "url" in video ? parseVideoDataUrl(video.url) : null;
+	if (inline && "url" in video) {
+		if (base64Bytes(video.url, inline.start) > maxBytes) {
+			throw new VideoTooLargeError();
 		}
-		return loaded;
+		const bytes = Buffer.from(video.url.slice(inline.start), "base64");
+		return { bytes, mimeType: inline.mimeType };
 	}
-	if ("bytes" in video) {
-		if (video.bytes.length > maxBytes) {
-			throw new Error("Video too large to screen");
+	const { response, mimeType } = await openVideo(video, signal);
+	const chunks: Uint8Array[] = [];
+	await consumeVideoBody(response, maxBytes, signal, (chunk) => {
+		chunks.push(chunk);
+	});
+	return { bytes: Buffer.concat(chunks), mimeType };
+}
+
+/**
+ * The videos' hashes only; each file is hashed as it streams in. In the
+ * background the hashing is paced and downloads take a shared slot; a blocking
+ * scan, which a request waits for, does neither.
+ */
+function videoHashScan(
+	videos: RequestVideo[],
+	overflow: boolean,
+	{ timeoutMs, enforce }: VideoSafetySettings,
+): MediaScan {
+	const hash = async (video: RequestVideo, signal: AbortSignal) => {
+		if (enforce) {
+			return await hashVideo(video, signal);
 		}
-		return { bytes: video.bytes, mimeType: video.mimeType };
-	}
-	const dataUrl = VIDEO_DATA_URL.exec(video.url);
-	if (dataUrl) {
-		const base64 = video.url.slice(dataUrl[0].length);
-		const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
-		if (Math.floor((base64.length * 3) / 4) - padding > maxBytes) {
-			throw new Error("Video too large to screen");
-		}
-		const bytes = Buffer.from(base64, "base64");
-		if (bytes.length > maxBytes) {
-			throw new Error("Video too large to screen");
-		}
-		return { bytes, mimeType: dataUrl[1]!.toLowerCase() };
-	}
-	const response = await fetchProviderIssuedUrl(video.url, { signal });
-	if (!response.ok) {
-		await response.body?.cancel();
-		throw new Error(`Video download returned ${response.status}`);
-	}
-	const mimeType =
-		response.headers.get("content-type")?.split(";")[0]?.trim() || null;
-	return { bytes: await readVideoBody(response, maxBytes, signal), mimeType };
+		const work = async () =>
+			await hashVideo(video, signal, { background: true });
+		return isInlineVideo(video)
+			? await work()
+			: await withDownloadSlot(signal, work);
+	};
+	return {
+		path: "/v1/videos/match",
+		field: "videos",
+		timeoutMs,
+		prepare: async (signal) => {
+			if (overflow) {
+				throw new Error("More videos than one scan screens");
+			}
+			const items = [];
+			const hashes = new Map<number, string>();
+			for (const video of videos) {
+				signal.throwIfAborted();
+				const { sha256, md5, bytes, mimeType } = await hash(video, signal);
+				items.push({ index: video.index, mimeType, bytes, sha256, md5 });
+				hashes.set(video.index, sha256);
+			}
+			return { items, hashes };
+		},
+	};
 }
 
 function videoMediaScan(
 	videos: RequestVideo[],
 	overflow: boolean,
-	timeoutMs: number,
+	{ timeoutMs }: VideoSafetySettings,
 ): MediaScan {
 	return {
 		path: "/v1/videos/scan",
@@ -243,6 +227,8 @@ export interface VideoSafetyScanOptions {
 	origin: FlaggedPayloadOrigin;
 	/** The provider the request was routed to, when known. */
 	provider: string | undefined;
+	/** Kept with a finding, as for images: the request around the videos. */
+	preserveMessages: BaseMessage[];
 	signal: AbortSignal;
 }
 
@@ -266,10 +252,10 @@ export function startVideoSafetyScan(
 	const selected = videos.slice(0, MAX_SCANNED_VIDEOS);
 	const outcome = trackPendingWork(
 		scan({
-			media: videoMediaScan(
+			media: (videoSafety.sendVideos ? videoMediaScan : videoHashScan)(
 				selected,
 				videos.length > selected.length,
-				videoSafety.timeoutMs,
+				videoSafety,
 			),
 			direction: options.direction ?? "input",
 			settings: videoSafety,
@@ -300,12 +286,73 @@ export function startVideoSafetyScan(
 	return { blocking: videoSafety.enforce, outcome };
 }
 
+const EVIDENCE_FETCH_TIMEOUT_MS = 15_000;
+
 /**
- * Log a finding and, for a hash match or a classifier score at the image
- * threshold, open a child-safety review case (no auto-suspension).
+ * The videos behind a finding, one at a time: the file up to the cap, or its
+ * hashes and why it is not kept. A file that changed since the scan is not
+ * the one that matched.
+ */
+async function loadFlaggedVideos(
+	result: ScanResult,
+	videos: RequestVideo[],
+): Promise<FlaggedVideo[]> {
+	const evidence: FlaggedVideo[] = [];
+	let remaining = MAX_FLAGGED_PAYLOAD_VIDEO_BYTES;
+	for (const item of result.images.filter(isFinding)) {
+		const video = videos.find((candidate) => candidate.index === item.index);
+		if (!video) {
+			continue;
+		}
+		const screenedHash = result.hashes?.get(item.index);
+		const known = {
+			index: item.index,
+			...(screenedHash ? { sha256: screenedHash } : {}),
+			...("url" in video && !parseVideoDataUrl(video.url)
+				? { urlSha256: sha256(Buffer.from(video.url, "utf8")) }
+				: {}),
+		};
+		try {
+			const { bytes, mimeType } = await loadVideoBytes(
+				video,
+				remaining,
+				AbortSignal.timeout(EVIDENCE_FETCH_TIMEOUT_MS),
+			);
+			const hash = sha256(bytes);
+			if (screenedHash && screenedHash !== hash) {
+				throw new Error("The video changed since it was screened");
+			}
+			remaining -= bytes.length;
+			evidence.push({
+				...known,
+				sha256: hash,
+				md5: md5(bytes),
+				bytes: bytes.length,
+				...(mimeType ? { mimeType } : {}),
+				data: bytes,
+			});
+		} catch (error) {
+			evidence.push({
+				...known,
+				error:
+					error instanceof VideoTooLargeError
+						? "over_size_cap"
+						: "fetch_failed",
+			});
+			logger.warn("Flagged video not kept", { error: toError(error) });
+		}
+	}
+	return evidence;
+}
+
+/**
+ * Log a finding and handle it like an image finding: a hash match, or a
+ * classifier score at the image threshold, opens a child-safety review case,
+ * and the request is preserved with the videos where images would be. Unlike
+ * an image match, it never counts toward automatic suspension.
  */
 function recordVideoSafetyFinding(
-	result: ImageSafetyOutcome,
+	result: ScanResult,
 	options: VideoSafetyScanOptions,
 ): void {
 	const { context, settings } = options;
@@ -327,6 +374,27 @@ function recordVideoSafetyFinding(
 	// The EU gateway writes no case data.
 	if (isEuGatewayMode()) {
 		return;
+	}
+	const logFailure = (what: string) => (error: unknown) => {
+		logger.error(
+			`Failed to ${what} for a video safety finding`,
+			toError(error),
+			{
+				requestId: context.requestId,
+				organizationId: context.organizationId,
+			},
+		);
+	};
+	// Independent of the case: neither failure loses the other.
+	if (keepsFindingEvidence(settings, options.organization)) {
+		void trackPendingWork(
+			(async () => {
+				await preserveSafetyFinding(result, options, "video", {
+					messages: options.preserveMessages,
+					videos: await loadFlaggedVideos(result, options.videos),
+				});
+			})().catch(logFailure("preserve the payload")),
+		);
 	}
 	const review = settings.childSafetyReview;
 	const strong =
@@ -351,15 +419,6 @@ function recordVideoSafetyFinding(
 				await sleep(CASE_RETRY_DELAY_MS, null);
 				await openImageSafetyCase(result, caseOptions, review, "video");
 			})
-			.catch((error: unknown) => {
-				logger.error(
-					"Failed to open a review case for a video safety finding",
-					toError(error),
-					{
-						requestId: context.requestId,
-						organizationId: context.organizationId,
-					},
-				);
-			}),
+			.catch(logFailure("open a review case")),
 	);
 }

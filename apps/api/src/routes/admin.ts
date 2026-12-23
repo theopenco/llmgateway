@@ -185,6 +185,7 @@ import {
 	REFUND_TRANSACTION_TYPES,
 	DISCOUNT_EXCLUDABLE_COST_TYPES,
 	type DiscountExcludableCostType,
+	isHeldByChildSafetyReview,
 } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import {
@@ -204,7 +205,6 @@ import {
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
-	CHILD_SAFETY_REVIEW_BLOCK_REASON,
 	childSafetyReviewSettingsSchema,
 	contentFilterSettingsSchema,
 	lowTrustSexualImagesSettingsSchema,
@@ -6722,6 +6722,7 @@ const contentFilterSettingsResponseSchema = z
 		preserveImagesMinorsThreshold: z.number(),
 		hashFlaggedPayloadImages: z.boolean(),
 		storeImageHashes: z.boolean(),
+		storeVideoHashes: z.boolean(),
 		childSafetyReview: childSafetyReviewSettingsSchema,
 		imageSafety: imageSafetySettingsSchema,
 		videoSafety: videoSafetySettingsSchema,
@@ -6772,6 +6773,7 @@ const updateContentFilterSettingsRoute = createRoute({
 						preserveFlaggedImages: z.boolean().optional(),
 						hashFlaggedPayloadImages: z.boolean().optional(),
 						storeImageHashes: z.boolean().optional(),
+						storeVideoHashes: z.boolean().optional(),
 						preserveImagesMinorsThreshold: z
 							.number()
 							.min(CHILD_SAFETY_MIN_THRESHOLD)
@@ -6832,6 +6834,7 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		preserveImagesMinorsThreshold: settings.preserveImagesMinorsThreshold,
 		hashFlaggedPayloadImages: settings.hashFlaggedPayloadImages,
 		storeImageHashes: settings.storeImageHashes,
+		storeVideoHashes: settings.storeVideoHashes,
 		childSafetyReview: settings.childSafetyReview,
 		imageSafety: settings.imageSafety,
 		videoSafety: settings.videoSafety,
@@ -6867,6 +6870,7 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		hashFlaggedPayloadImages:
 			input.hashFlaggedPayloadImages ?? stored.hashFlaggedPayloadImages,
 		storeImageHashes: input.storeImageHashes ?? stored.storeImageHashes,
+		storeVideoHashes: input.storeVideoHashes ?? stored.storeVideoHashes,
 		childSafetyReview: input.childSafetyReview ?? stored.childSafetyReview,
 		imageSafety: input.imageSafety ?? stored.imageSafety,
 		videoSafety: input.videoSafety ?? stored.videoSafety,
@@ -10520,23 +10524,25 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 	if (status === "deleted") {
 		assertOrganizationDeletable(org);
 	}
-	// Lifted only through the review queue, which audits the decision.
-	if (
-		status === "active" &&
-		org.blockReason === CHILD_SAFETY_REVIEW_BLOCK_REASON
-	) {
-		throw new HTTPException(409, {
-			message:
-				"Organization is suspended pending child-safety review; restore it from the review queue",
-		});
-	}
 
 	const cancelledSubscriptionIds =
 		status === "deleted" ? await cancelOrganizationSubscriptions(org) : [];
 
 	const updateOrganization = async (
-		executor: Pick<typeof db, "update">,
+		executor: Pick<typeof db, "insert" | "select" | "update">,
 	): Promise<void> => {
+		// Lifted only through the review queue, which audits the decision. The
+		// case decides, not the stored reason: a block overwrites that, and it
+		// outlives the case when the organization was disabled.
+		if (
+			status === "active" &&
+			(await isHeldByChildSafetyReview(executor, orgId))
+		) {
+			throw new HTTPException(409, {
+				message:
+					"A child-safety review case holds this organization suspended, so it cannot be re-enabled here. Restore or dismiss the case in the child-safety review queue first.",
+			});
+		}
 		await executor
 			.update(tables.organization)
 			.set({
@@ -10551,7 +10557,7 @@ admin.openapi(setOrganizationStatusRoute, async (c) => {
 		if (status === "active" && org.status !== "active") {
 			await withEnterpriseSeatsForActivation(orgId, updateOrganization);
 		} else {
-			await updateOrganization(db);
+			await db.transaction(updateOrganization);
 		}
 	} catch (error) {
 		if (error instanceof EnterpriseSeatLimitError) {

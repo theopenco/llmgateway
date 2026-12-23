@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 
 import { redisClient } from "@llmgateway/cache";
+import { db, eq, tables } from "@llmgateway/db";
 import { DEFAULT_CONTENT_FILTER_SETTINGS } from "@llmgateway/shared";
 
 import {
@@ -41,6 +43,7 @@ function settings(
 			...DEFAULT_CONTENT_FILTER_SETTINGS.videoSafety,
 			enabled: true,
 			enforce: true,
+			sendVideos: true,
 			failMode: "open",
 			...videoSafety,
 		},
@@ -59,6 +62,7 @@ function job(): ScreenedVideoJob {
 		requestId: `output-safety-req-${jobCounter}`,
 		model: "test-video-model",
 		usedProvider: "test-provider",
+		prompt: "a boat",
 	};
 }
 
@@ -110,6 +114,40 @@ describe("generated video screening", () => {
 		const load = content();
 		await screenGeneratedVideo(job(), load);
 		expect(load).not.toHaveBeenCalled();
+	});
+
+	test("records a generated video's hashes once, with its own switch", async () => {
+		currentSettings = {
+			...DEFAULT_CONTENT_FILTER_SETTINGS,
+			storeVideoHashes: true,
+		};
+		const generated = job();
+		const load = content();
+		try {
+			// A player asks for the content several times.
+			for (let i = 0; i < 3; i++) {
+				await screenGeneratedVideo(generated, load);
+				await waitForPendingWork(10_000);
+			}
+			await settleVideoHashStore();
+			expect(load).toHaveBeenCalledTimes(1);
+			const rows = await db.query.imageHashRecord.findMany({
+				where: { requestId: { eq: generated.requestId } },
+			});
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({
+				media: "video",
+				direction: "output",
+				endpoint: "videos",
+				md5: "08d6c05a21512a79a1dfeb9d2a8f262f",
+				bytes: 4,
+			});
+		} finally {
+			await redisClient.del(`video-hash:output:${generated.id}`);
+			await db
+				.delete(tables.imageHashRecord)
+				.where(eq(tables.imageHashRecord.requestId, generated.requestId));
+		}
 	});
 
 	test("blocks a matched video and remembers the answer", async () => {

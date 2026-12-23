@@ -339,6 +339,11 @@ export interface ProviderDefinition {
 	headquarters?: string | null;
 	/** Data usage and privacy policy details */
 	dataPolicy?: ProviderDataPolicy | null;
+	/**
+	 * Overrides for requests on a customer's own key, where `dataPolicy` holds
+	 * only because of a setting in LLM Gateway's account.
+	 */
+	ownKeyDataPolicy?: MappingDataPolicy;
 	/** Additional provider policy links shown in the Data & Privacy card */
 	additionalLinks?: ProviderAdditionalLink[];
 }
@@ -2176,6 +2181,49 @@ export const providers: ProviderDefinition[] = [
 			gdpr: true,
 		},
 	},
+	{
+		id: "quiver",
+		name: "QuiverAI",
+		forwardsSafetyIdentifier: false,
+		description:
+			"QuiverAI builds the Arrow vector models, which write logos, icons and illustrations as editable SVG code.",
+		env: {
+			required: {
+				apiKey: "LLM_QUIVER_API_KEY",
+			},
+		},
+		cancellation: false,
+		color: "#000000",
+		website: "https://quiver.ai",
+		statusPageUrl: null,
+		announcement: null,
+		apiKeyInstructions:
+			"Create a production project key with the Responses capability and the Arrow models under API Keys in the QuiverAI API Platform.",
+		learnMore: "https://docs.quiver.ai/developers/platform/api-keys",
+		termsUrl: "https://quiver.ai/legal/terms",
+		privacyPolicyUrl: "https://quiver.ai/legal/privacy",
+		usagePolicyUrl: "https://quiver.ai/legal/acceptable-use",
+		legalEntity: "QuiverAI, Inc.",
+		headquarters: "CA",
+		// Quiver trains on an organization's traffic until it turns that off, which
+		// LLM Gateway has: https://docs.quiver.ai/developers/platform/data-controls.
+		// Content may still be stored, and Quiver states no period.
+		dataPolicy: {
+			apiTraining: false,
+			promptLogging: true,
+			retentionPeriod: null,
+			soc2: null,
+			iso27001: false,
+			gdpr: null,
+		},
+		ownKeyDataPolicy: { apiTraining: true },
+		additionalLinks: [
+			{
+				desc: "Security and data handling",
+				link: "https://quiver.ai/security",
+			},
+		],
+	},
 ] as const satisfies ProviderDefinition[];
 
 export type ProviderId = (typeof providers)[number]["id"];
@@ -2573,6 +2621,19 @@ export function withMappingDataPolicy(
 		return provider;
 	}
 	return { ...provider, dataPolicy: { ...provider.dataPolicy, ...override } };
+}
+
+/**
+ * Public one-liner for a provider that lets each account decide about training
+ * and does not train on LLM Gateway's. Undefined for all others.
+ */
+export function getOwnKeyTrainingNote(
+	provider: ProviderDefinition | undefined,
+): string | undefined {
+	return provider?.dataPolicy?.apiTraining === false &&
+		provider.ownKeyDataPolicy?.apiTraining
+		? `No training on LLM Gateway's key. With your own ${provider.name} key, your ${provider.name} account's setting applies.`
+		: undefined;
 }
 
 export interface ModelMappingAvailability {

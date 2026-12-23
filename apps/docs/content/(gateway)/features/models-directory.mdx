@@ -44,7 +44,8 @@ With an enabled compliance policy (Enterprise), the directory evaluates every pr
 	The directory mirrors gateway enforcement — the same predicates decide both
 	the markers on this page and the 403 responses at request time. If a model is
 	marked blocked here, requests for it will be rejected while the policy is
-	active.
+	active. A provider that is allowed only on LLM Gateway's key shows as allowed;
+	see [requirements](/features/compliance#requirements).
 </Callout>
 
 ## Discover models with an API key
@@ -73,7 +74,9 @@ The default is `false`, which keeps authenticated results filtered.
 Use `?mapped=true` for provider-prefixed entries. Existing query filters, including
 `no_training`, apply alongside access restrictions. Discovery reflects model
 permissions and project configuration; it does not check remaining credits,
-usage budgets, or current provider health.
+usage budgets, or current provider health. With an API key, `no_training` also
+leaves out a provider that would run on your own provider key when your account
+there decides about training.
 
 Deactivated mappings are omitted unless you set `?include_deactivated=true`.
 

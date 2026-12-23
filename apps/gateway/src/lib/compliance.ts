@@ -1,7 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 
 import { isEuGatewayMode } from "@llmgateway/actions";
-import { getEffectiveProviders } from "@llmgateway/db";
+import { getEffectiveProviders, providerKeyAllowsModel } from "@llmgateway/db";
 import { logViolation } from "@llmgateway/guardrails";
 import { logger, toError } from "@llmgateway/logger";
 import {
@@ -99,6 +99,42 @@ export interface ComplianceCheckContext {
 	customProviderName?: string;
 	/** Data-policy overrides of the model mapping being checked. */
 	mappingDataPolicy?: MappingDataPolicy;
+	/**
+	 * Providers the organization's own key may serve, from
+	 * {@link getOwnKeyProviders}. Unset counts every provider as such.
+	 */
+	ownKeyProviders?: ReadonlySet<string>;
+}
+
+/** Providers for which the organization has an own key that may serve the model. */
+export function getOwnKeyProviders(
+	projectMode: string,
+	keys: readonly { provider: string; allowedModels: string[] | null }[],
+	modelId: string,
+): ReadonlySet<string> {
+	return new Set(
+		projectMode === "credits"
+			? []
+			: keys
+					.filter((key) => providerKeyAllowsModel(key.allowedModels, modelId))
+					.map((key) => key.provider),
+	);
+}
+
+/** Whether any active policy, organization or API key, blocks training. */
+export function blocksApiTraining(
+	policy: ActiveCompliancePolicy | undefined,
+): boolean {
+	return [policy, ...(policy?.allOf ?? [])].some(
+		(constraint) => constraint?.blockApiTraining === true,
+	);
+}
+
+/** Whether a customer's own key at the provider may be on a training account. */
+export function ownKeyMayTrain(providerId: string): boolean {
+	return (
+		getProviderDefinition(providerId)?.ownKeyDataPolicy?.apiTraining === true
+	);
 }
 
 function resolveProviderDefinition(
@@ -109,9 +145,16 @@ function resolveProviderDefinition(
 		context?.effectiveProviders?.find(
 			(provider) => provider.id === providerId,
 		) ?? getProviderDefinition(providerId);
-	return (
-		definition && withMappingDataPolicy(definition, context?.mappingDataPolicy)
+	if (!definition) {
+		return undefined;
+	}
+	const effective = withMappingDataPolicy(
+		definition,
+		context?.mappingDataPolicy,
 	);
+	return context?.ownKeyProviders?.has(providerId) === false
+		? effective
+		: withMappingDataPolicy(effective, definition.ownKeyDataPolicy);
 }
 
 /** Whether a provider id satisfies the policy (unknown providers fail closed). */
@@ -259,8 +302,38 @@ export function filterCompliantProviders<T extends { providerId: string }>(
 	);
 }
 
-export function complianceBlockMessage(modelId: string): string {
-	return `This request was blocked by your organization or API key provider compliance policy. No available provider for ${modelId} meets the required certifications or provider/model restrictions. Contact your LLMGateway admin to adjust the policy.`;
+export function complianceBlockMessage(
+	modelId: string,
+	reason = `No available provider for ${modelId} meets the required certifications or provider/model restrictions.`,
+): string {
+	return `This request was blocked by your organization or API key provider compliance policy. ${reason} Contact your LLMGateway admin to adjust the policy.`;
+}
+
+/** Why the policy refuses providers it would admit on LLM Gateway's own key. */
+export function ownKeyBlockReason(
+	mappings: readonly {
+		providerId: string;
+		dataPolicy?: MappingDataPolicy;
+	}[],
+	policy: ActiveCompliancePolicy,
+	context: ComplianceCheckContext,
+): string | undefined {
+	const blocked = mappings.find(({ providerId, dataPolicy }) => {
+		const ownKey = { ...context, mappingDataPolicy: dataPolicy };
+		return (
+			!isProviderIdCompliant(providerId, policy, ownKey) &&
+			isProviderIdCompliant(providerId, policy, {
+				...ownKey,
+				ownKeyProviders: new Set(),
+			})
+		);
+	});
+	if (!blocked) {
+		return undefined;
+	}
+	const name =
+		getProviderDefinition(blocked.providerId)?.name ?? blocked.providerId;
+	return `It would use your own ${name} key, and whether ${name} trains on it depends on your ${name} account's setting, which LLMGateway cannot see. The policy blocks providers that may train on prompts.`;
 }
 
 /**

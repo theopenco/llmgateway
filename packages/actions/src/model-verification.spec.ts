@@ -2035,6 +2035,62 @@ describe("model verification", () => {
 		expect(result.checks[0]).toMatchObject({ status: "failed" });
 	});
 
+	describe("image limit", () => {
+		const imageTarget: ProviderModelVerificationTarget = {
+			...target,
+			vision: true,
+			maxChatInputImages: 8,
+			onlyChecks: ["image_limit"],
+		};
+		const imageCount = (request?: RequestInit) =>
+			String(request?.body).split('"image_url":{').length - 1;
+
+		it("sends one request with exactly the declared number of images", async () => {
+			const fetchImplementation = vi
+				.fn<typeof fetch>()
+				.mockImplementation(async () =>
+					Response.json(chatBody({ content: "OK" })),
+				);
+			const result = await runProviderModelVerification({
+				target: imageTarget,
+				token: "provider-key",
+				fetchImplementation,
+			});
+
+			expect(result.passed).toBe(true);
+			expect(result.checks).toMatchObject([
+				{ id: "image_limit", status: "passed" },
+			]);
+			expect(fetchImplementation).toHaveBeenCalledTimes(1);
+			expect(imageCount(fetchImplementation.mock.calls[0][1])).toBe(8);
+		});
+
+		it("fails with the endpoint's own refusal", async () => {
+			const result = await runProviderModelVerification({
+				target: imageTarget,
+				token: "provider-key",
+				fetchImplementation: vi
+					.fn<typeof fetch>()
+					.mockImplementation(async () =>
+						Response.json(
+							{ error: { message: "Too many images in request: 8 > 5" } },
+							{ status: 400 },
+						),
+					),
+			});
+
+			expect(result.passed).toBe(false);
+			expect(result.checks).toMatchObject([
+				{
+					id: "image_limit",
+					status: "failed",
+					feedback:
+						'Your endpoint refused a test request with 8 images. It answered: "Too many images in request: 8 > 5"',
+				},
+			]);
+		});
+	});
+
 	describe("timeouts", () => {
 		const basicOnly: ProviderModelVerificationTarget = {
 			...target,

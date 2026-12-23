@@ -107,7 +107,7 @@ const MODELS: DemoModel[] = [
 		cachedInputPrice: 0.2e-6,
 	},
 	{
-		id: "deepseek/deepseek-v4.1-flash",
+		id: "deepseek/deepseek-v4.1-flash-1214",
 		provider: "deepseek",
 		share: 0.12,
 		input: 2100,
@@ -186,9 +186,9 @@ export const DEMO_MODELS = [
 		],
 	},
 	{
-		id: "deepseek-v4.1-flash",
-		name: "DeepSeek V4.1 Flash",
-		providers: ["deepseek", "deepinfra", "fireworks", "together-ai", "novita"],
+		id: "deepseek-v4.1-flash-1214",
+		name: "DeepSeek V4.1 Flash 1214",
+		providers: ["deepseek", "deepinfra", "together-ai"],
 	},
 	{
 		id: "gemini-3.8-flash",
@@ -889,8 +889,8 @@ export const DEMO_LOGS: DemoLog[] = [
 		unifiedFinishReason: "completed",
 		finishReason: "stop",
 		hasError: false,
-		requestedModel: "deepseek-v4.1-flash",
-		usedModel: "deepseek/deepseek-v4.1-flash",
+		requestedModel: "deepseek-v4.1-flash-1214",
+		usedModel: "deepseek/deepseek-v4.1-flash-1214",
 		usedProvider: "deepseek",
 		usedMode: "credits",
 		cached: false,
@@ -908,13 +908,7 @@ export const DEMO_LOGS: DemoLog[] = [
 		apiKeyId: "key_pipeline",
 		apiKeyName: "data-pipeline",
 		selectionReason: "weighted-score",
-		availableProviders: [
-			"deepseek",
-			"deepinfra",
-			"fireworks",
-			"together-ai",
-			"novita",
-		],
+		availableProviders: ["deepseek", "deepinfra", "together-ai"],
 		providerScores: [
 			{
 				providerId: "deepseek",
@@ -931,17 +925,17 @@ export const DEMO_LOGS: DemoLog[] = [
 				price: 0.2,
 			},
 			{
-				providerId: "fireworks",
+				providerId: "together-ai",
 				score: 0.22,
 				uptime: 100,
 				latency: 470,
-				price: 0.22,
+				price: 0.24,
 			},
 		],
 		routing: [
 			{
 				provider: "deepseek",
-				model: "deepseek-v4.1-flash",
+				model: "deepseek-v4.1-flash-1214",
 				succeeded: true,
 				statusCode: 200,
 			},
@@ -1665,7 +1659,7 @@ export const DEMO_AGENTS: DemoAgent[] = [
 		models: {
 			"fireworks/kimi-k3": 0.46,
 			"zai/glm-5.3": 0.31,
-			"deepseek/deepseek-v4.1-flash": 0.23,
+			"deepseek/deepseek-v4.1-flash-1214": 0.23,
 		},
 	},
 	{
@@ -1691,7 +1685,7 @@ export const DEMO_AGENTS: DemoAgent[] = [
 		share: 0.06,
 		lastActiveMinutes: 130,
 		models: {
-			"deepseek/deepseek-v4.1-flash": 0.55,
+			"deepseek/deepseek-v4.1-flash-1214": 0.55,
 			"google-vertex/gemini-3.8-flash": 0.45,
 		},
 	},
@@ -1846,7 +1840,7 @@ export const SMART_ROUTING_MODELS = [
 	"claude-sonnet-5",
 	"gpt-6-sol",
 	"gemini-3.8-flash",
-	"deepseek-v4.1-flash",
+	"deepseek-v4.1-flash-1214",
 ];
 
 export const SDK_SETTINGS = {

@@ -85,16 +85,15 @@ describe("Tencent TokenHub DeepSeek V4.1 Flash retirement", () => {
 		).toBe(false);
 	});
 
-	it("keeps every other deepseek-v4.1-flash mapping on its own dates", () => {
-		const others =
-			catalogue
-				.find((model) => model.id === "deepseek-v4.1-flash")
-				?.providers.filter((entry) => entry.providerId !== "tencent") ?? [];
-
-		expect(others.length).toBeGreaterThan(0);
-		for (const other of others) {
-			expect(other.deactivatedAt, other.providerId).not.toEqual(deactivatedAt);
-			expect(other.deprecatedAt, other.providerId).not.toEqual(deprecatedAt);
+	it("keeps the dated versions on their own dates", () => {
+		for (const id of ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214"]) {
+			const model = catalogue.find((entry) => entry.id === id);
+			expect(model?.providers.length, id).toBeGreaterThan(0);
+			for (const entry of model?.providers ?? []) {
+				expect(entry.deactivatedAt, `${id} on ${entry.providerId}`).not.toEqual(
+					deactivatedAt,
+				);
+			}
 		}
 	});
 });

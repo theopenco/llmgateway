@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { models } from "@llmgateway/models";
 
+import { messagesEndWithAssistant } from "./messages-end-with-assistant.js";
 import { validateModelCapabilities } from "./validate-model-capabilities.js";
 
 import type { ModelDefinition, ProviderModelMapping } from "@llmgateway/models";
@@ -129,6 +130,44 @@ describe("validateModelCapabilities - assistant prefill", () => {
 				{ hasAssistantPrefill: true },
 			),
 		).toThrow(HTTPException);
+	});
+
+	// Vertex: "Requests ending with a model turn are not supported."
+	it.each(["google-vertex", undefined] as const)(
+		"rejects a trailing assistant message for gemini-3.7-flash (provider: %s)",
+		(provider) => {
+			const model = getModel("gemini-3.7-flash");
+			expect(() =>
+				validateModelCapabilities(
+					{
+						...model,
+						// The gateway drops deactivated mappings before validating.
+						providers: model.providers.filter(
+							(p) => p.providerId === "google-vertex",
+						),
+					},
+					"gemini-3.7-flash",
+					provider,
+					{ hasAssistantPrefill: true },
+				),
+			).toThrow(/conversation ending on an assistant message/);
+		},
+	);
+
+	it("accepts a conversation ending on an empty assistant message for gemini-3.7-flash", () => {
+		expect(() =>
+			validateModelCapabilities(
+				getModel("gemini-3.7-flash"),
+				"gemini-3.7-flash",
+				"google-vertex",
+				{
+					hasAssistantPrefill: messagesEndWithAssistant([
+						{ role: "user", content: "Hello" },
+						{ role: "assistant", content: "" },
+					]),
+				},
+			),
+		).not.toThrow();
 	});
 
 	it("allows when a sibling provider accepts a trailing assistant message", () => {

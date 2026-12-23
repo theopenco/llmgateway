@@ -157,11 +157,12 @@ export function ImageStudio({
 		...settings.map((item) => getModelImageConfig(item.model).maxInputImages),
 	);
 	const busy = generate.isPending || save.isPending;
-	const svg = settings.every(
-		(item) =>
-			item.format === "svg" &&
-			getModelImageConfig(item.model).supportsSvgOutput,
-	);
+	const svg = settings.every((item) => {
+		const config = getModelImageConfig(item.model);
+		return (
+			config.svgOnly || (item.format === "svg" && config.supportsSvgOutput)
+		);
+	});
 	return (
 		<Screen>
 			<Text style={styles.eyebrow}>IMAGE STUDIO</Text>

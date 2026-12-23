@@ -53,6 +53,7 @@ export const HASH_MATCH_TRIGGERS = [
 export const REVIEW_ONLY_TRIGGERS = [
 	"image_unconfirmed_match",
 	"video_unconfirmed_match",
+	"video_csam_match",
 ] as const;
 
 /**
@@ -217,11 +218,11 @@ async function suspendOrganization(
 	return rows.length > 0;
 }
 
-/** Whether another case of the organization holds a suspension. */
-async function isHeldByAnotherCase(
+/** Whether a case of the organization, one aside, holds a suspension. */
+async function isHeldByCase(
 	executor: Executor,
 	organizationId: string,
-	caseId: string,
+	exceptCaseId?: string,
 ): Promise<boolean> {
 	const c = childSafetyReviewCase;
 	const rows = await executor
@@ -230,7 +231,7 @@ async function isHeldByAnotherCase(
 		.where(
 			and(
 				eq(c.organizationId, organizationId),
-				ne(c.id, caseId),
+				exceptCaseId ? ne(c.id, exceptCaseId) : undefined,
 				or(
 					eq(c.status, "suspended"),
 					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
@@ -241,7 +242,6 @@ async function isHeldByAnotherCase(
 	return rows.length > 0;
 }
 
-/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
 /**
  * Lock the organization row: serializes an automatic suspension against a
  * reviewer's decision, so each sees the other's committed result.
@@ -256,6 +256,23 @@ async function lockOrganization(
 		.where(eq(organization.id, organizationId))
 		.for("update");
 }
+
+/**
+ * Whether a review case holds the organization suspended: a confirmed one, or
+ * an open one with an automatic suspension. Decided by the case, because an
+ * admin block or disable overwrites or outlives the organization's own state.
+ * Locks the organization row, so a decision in flight counts: call it in the
+ * transaction that would make the organization active.
+ */
+export async function isHeldByChildSafetyReview(
+	tx: Executor,
+	organizationId: string,
+): Promise<boolean> {
+	await lockOrganization(tx, organizationId);
+	return await isHeldByCase(tx, organizationId);
+}
+
+/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
 async function wasRecentlyCleared(
 	executor: Executor,
 	organizationId: string,
@@ -671,7 +688,7 @@ export async function decideChildSafetyReviewCase(
 			);
 		} else if (
 			existing.suspendedAt &&
-			!(await isHeldByAnotherCase(tx, existing.organizationId, caseId))
+			!(await isHeldByCase(tx, existing.organizationId, caseId))
 		) {
 			organizationChanged = await restoreOrganization(
 				tx,

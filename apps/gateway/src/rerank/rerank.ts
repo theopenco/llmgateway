@@ -61,6 +61,7 @@ import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
+import { resolveModelDeployment } from "@/lib/resolve-model-deployment.js";
 import { clientSafetyIdentifierFields } from "@/lib/safety-identifier.js";
 import { assertSpendLimit } from "@/lib/spend-limit.js";
 import {
@@ -81,7 +82,6 @@ import {
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import {
-	expandProviderRegions,
 	getProviderDefinition,
 	models as modelDefinitions,
 	type Provider,
@@ -196,20 +196,7 @@ function findRerankMapping(modelId: string): {
 			if (requestedProvider && candidate.providerId !== requestedProvider) {
 				continue;
 			}
-			let deployment: ProviderModelMapping | undefined;
-			if (model.id === modelKey) {
-				// A regional mapping's root is an aggregate, not a deployment: serve
-				// its first region (e.g. a Bedrock model offered in one region only).
-				deployment =
-					candidate.regions?.length && !candidate.routableRoot
-						? expandProviderRegions(candidate)[1]
-						: candidate;
-			} else if (modelKey.startsWith(`${model.id}:`) && candidate.regions) {
-				const region = modelKey.slice(model.id.length + 1);
-				deployment = expandProviderRegions(candidate).find(
-					(regional) => regional.region === region,
-				);
-			}
+			const deployment = resolveModelDeployment(model, candidate, modelKey);
 			if (deployment) {
 				return {
 					mapping: deployment,
@@ -1198,7 +1185,10 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 
 				let results = scores.map((score, index) => ({
 					index,
-					relevance_score: score,
+					relevance_score:
+						rerankMapping.rerankScoreType === "logit"
+							? 1 / (1 + Math.exp(-score))
+							: score,
 					...(return_documents ? { document: documents[index] } : {}),
 				}));
 
