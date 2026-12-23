@@ -1,0 +1,56 @@
+appId: io.llmgateway.lounge
+---
+- runFlow: helpers/sign-in.yaml
+# A touch on the left edge may begin a swipe. When it does not, the chat stays usable.
+- tapOn:
+    point: "2%,62%"
+- tapOn: "Model: .*"
+- extendedWaitUntil:
+    visible: "Choose your model"
+    timeout: 10000
+- tapOn: "Done"
+- extendedWaitUntil:
+    notVisible: "Choose your model"
+    timeout: 10000
+# The same after a swipe that is let go of too early.
+- swipe:
+    start: "2%,55%"
+    end: "22%,55%"
+    duration: 1200
+- waitForAnimationToEnd:
+    timeout: 3000
+- tapOn: "Model: .*"
+- extendedWaitUntil:
+    visible: "Choose your model"
+    timeout: 10000
+- tapOn: "Done"
+- extendedWaitUntil:
+    notVisible: "Choose your model"
+    timeout: 10000
+- swipe:
+    start: "2%,55%"
+    end: "85%,55%"
+    duration: 400
+- extendedWaitUntil:
+    visible: "Close sidebar"
+    timeout: 10000
+# Pushing it back closes it.
+- swipe:
+    start: "80%,55%"
+    end: "5%,55%"
+    duration: 300
+- extendedWaitUntil:
+    notVisible: "Close sidebar"
+    timeout: 10000
+- tapOn: "Open sidebar"
+- extendedWaitUntil:
+    visible: "Close sidebar"
+    timeout: 10000
+- tapOn: "Close sidebar"
+- extendedWaitUntil:
+    notVisible: "Close sidebar"
+    timeout: 10000
+- tapOn:
+    id: "field-message"
+- inputText: "Still here"
+- assertVisible: "Still here"
