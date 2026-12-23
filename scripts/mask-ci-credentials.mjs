@@ -16,7 +16,7 @@
  * before anything is built.
  *
  * `LLM_*` is the provider-credential namespace and is treated as secret by
- * default: `LLM_RUNPOD_KEY` carries a real key and matches none of the naming
+ * default: `LLM_ATRIA_KEY` carries a real key and matches none of the naming
  * patterns below.
  */
 const LLM_CONFIG_SUFFIX_PATTERN =
