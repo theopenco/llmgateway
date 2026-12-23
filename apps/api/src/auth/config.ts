@@ -28,7 +28,10 @@ import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
-import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
@@ -1035,17 +1038,27 @@ export const apiAuth: ReturnType<typeof instrumentBetterAuth> =
 					user,
 					url,
 				}: {
-					user: { email: string; name?: string | null };
+					user: { id: string; email: string; name?: string | null };
 					url: string;
 					token: string;
 				}) => {
+					const account = await db.query.user.findFirst({
+						where: { id: user.id },
+						columns: { email: true, emailVerified: true, status: true },
+					});
+					const removalNotice =
+						account && isConfirmedByPasswordReset(account)
+							? `
+
+Setting a new password also confirms this email address. It signs out every device and removes the other sign-in methods of the account: passkeys and linked logins such as Google, GitHub or SSO. You have to add them again afterwards.`
+							: "";
 					const text = `Hey${user.name ? ` ${user.name}` : ""},
 
 We received a request to reset the password for your LLM Gateway account.
 
 Click the link below to set a new password — it expires in 1 hour:
 
-${url}
+${url}${removalNotice}
 
 If you didn't request this, you can safely ignore this email. Your password won't change.
 

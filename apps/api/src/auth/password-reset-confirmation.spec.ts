@@ -1,3 +1,5 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+
 import { hashPassword } from "better-auth/crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -42,6 +44,9 @@ const orgId = "reset-org";
 const oldPassword = "old-test-password1A";
 const newPassword = "new-test-password1A";
 const providerId = "reset-sso";
+const otherOrgId = "other-org";
+const otherProviderId = "other-sso";
+const deviceClientId = "llmgateway-cli";
 const apiUrl = getApiBaseUrl();
 const scimToken = ["scim", "reset", "test"].join("_");
 let adminCookie: string;
@@ -173,11 +178,11 @@ describe("password reset confirms the address", () => {
 			.set({ ssoAutoJoinDomain: "example.com" })
 			.where(eq(tables.organization.id, orgId));
 		await insertProvider({ enforced: false });
+
+		expect((await reset(await requestLink())).status).toBe(200);
 		await db
 			.insert(tables.account)
 			.values({ accountId: "google-erin", providerId: "google", userId });
-
-		expect((await reset(await requestLink())).status).toBe(200);
 		expect((await signIn(newPassword)).status).toBe(200);
 		expect((await signIn(newPassword)).status).toBe(200);
 
@@ -351,18 +356,28 @@ describe("password reset confirms the address", () => {
 	});
 });
 
-async function insertProvider({ enforced }: { enforced: boolean }) {
+async function insertProvider({
+	enforced,
+	providerId: id = providerId,
+	domain = "example.com",
+	organizationId = orgId,
+}: {
+	enforced: boolean;
+	providerId?: string;
+	domain?: string;
+	organizationId?: string;
+}) {
 	await db.insert(tables.ssoProvider).values({
-		issuer: `${apiUrl}/auth/sso/saml2/sp/metadata?providerId=${providerId}`,
-		domain: "example.com",
-		providerId,
-		organizationId: orgId,
+		issuer: `${apiUrl}/auth/sso/saml2/sp/metadata?providerId=${id}`,
+		domain,
+		providerId: id,
+		organizationId,
 		enforced,
 		domainVerified: true,
 		samlConfig: JSON.stringify({
 			entryPoint: testIdp.entryPoint,
 			cert: testIdp.certificate,
-			callbackUrl: `${apiUrl}/auth/sso/saml2/sp/acs/${providerId}`,
+			callbackUrl: `${apiUrl}/auth/sso/saml2/sp/acs/${id}`,
 			spMetadata: {},
 			idpMetadata: { entityID: testIdp.entityId },
 			wantAssertionsSigned: true,
@@ -379,16 +394,16 @@ function cookies(response: Response) {
 		.join("; ");
 }
 
-async function signInWithSso() {
+async function signInWithSso(id = providerId) {
 	const started = await post("/auth/sign-in/sso", {
-		email: address,
+		providerId: id,
 		callbackURL: "http://localhost:3002/dashboard",
 	});
 	expect(started.status).toBe(200);
 	const { url } = (await started.json()) as { url: string };
 	const request = readSamlRequest(url);
 	const relayState = new URL(url).searchParams.get("RelayState");
-	const acsUrl = `${apiUrl}/auth/sso/saml2/sp/acs/${providerId}`;
+	const acsUrl = `${apiUrl}/auth/sso/saml2/sp/acs/${id}`;
 	return await app.request(new URL(acsUrl).pathname, {
 		method: "POST",
 		headers: {
@@ -406,6 +421,272 @@ async function signInWithSso() {
 		}).toString(),
 	});
 }
+
+const passkeyId = Buffer.from("erin-passkey").toString("base64url");
+const passkeyPair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+
+async function insertPasskey() {
+	const { x, y } = passkeyPair.publicKey.export({ format: "jwk" });
+	// COSE: { kty: EC2, alg: ES256, crv: P-256, x, y }
+	const publicKey = Buffer.concat([
+		Buffer.from("a5010203262001215820", "hex"),
+		Buffer.from(x!, "base64url"),
+		Buffer.from("225820", "hex"),
+		Buffer.from(y!, "base64url"),
+	]).toString("base64");
+	await db.insert(tables.passkey).values({
+		userId,
+		publicKey,
+		credentialID: passkeyId,
+		counter: 0,
+		deviceType: "singleDevice",
+		backedUp: false,
+	});
+}
+
+async function signInWithPasskey() {
+	const started = await app.request(
+		"/auth/passkey/generate-authenticate-options",
+	);
+	const { challenge, rpId } = (await started.json()) as {
+		challenge: string;
+		rpId: string;
+	};
+	const origin = "http://localhost:3002";
+	const clientData = Buffer.from(
+		JSON.stringify({ type: "webauthn.get", challenge, origin }),
+	);
+	const authenticatorData = Buffer.concat([
+		createHash("sha256").update(rpId).digest(),
+		Buffer.from("0500000001", "hex"), // user present and verified, counter 1
+	]);
+	const signature = sign(
+		"sha256",
+		Buffer.concat([
+			authenticatorData,
+			createHash("sha256").update(clientData).digest(),
+		]),
+		passkeyPair.privateKey,
+	);
+	return await post(
+		"/auth/passkey/verify-authentication",
+		{
+			response: {
+				id: passkeyId,
+				rawId: passkeyId,
+				type: "public-key",
+				clientExtensionResults: {},
+				response: {
+					clientDataJSON: clientData.toString("base64url"),
+					authenticatorData: authenticatorData.toString("base64url"),
+					signature: signature.toString("base64url"),
+				},
+			},
+		},
+		{ Cookie: cookies(started), Origin: origin },
+	);
+}
+
+/** Approves a device in the browser and returns the code it signs in with. */
+async function approveDevice(cookie: string): Promise<string> {
+	const started = await post("/auth/device/code", {
+		client_id: deviceClientId,
+	});
+	const code = (await started.json()) as {
+		device_code: string;
+		user_code: string;
+	};
+	const claimed = await app.request(
+		`/auth/device?user_code=${code.user_code}`,
+		{ headers: { Cookie: cookie } },
+	);
+	expect(claimed.status).toBe(200);
+	const approved = await post(
+		"/auth/device/approve",
+		{ userCode: code.user_code },
+		{ Cookie: cookie, Origin: "http://localhost:3002" },
+	);
+	expect(approved.status).toBe(200);
+	return code.device_code;
+}
+
+async function signInDevice(deviceCode: string) {
+	return await post("/auth/device/token", {
+		client_id: deviceClientId,
+		device_code: deviceCode,
+		grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+	});
+}
+
+describe("sign-in methods after a password reset", () => {
+	let sessionCookie: string;
+	let deviceCode: string;
+
+	beforeEach(async () => {
+		vi.stubEnv("SSO_ENABLED", "true");
+		await db.insert(tables.organization).values({
+			id: otherOrgId,
+			name: "Other Org",
+			billingEmail: "billing@example.org",
+			plan: "enterprise",
+			enterpriseFeatures: ["sso"],
+		});
+		await insertProvider({
+			enforced: false,
+			providerId: otherProviderId,
+			domain: "example.org",
+			organizationId: otherOrgId,
+		});
+		await db.insert(tables.account).values([
+			{ accountId: address, providerId: otherProviderId, userId },
+			{ accountId: "github-erin", providerId: "github", userId },
+			{ accountId: "google-erin", providerId: "google", userId },
+		]);
+		await insertPasskey();
+		const signedIn = await signIn(oldPassword);
+		expect(signedIn.status).toBe(200);
+		sessionCookie = cookies(signedIn);
+		deviceCode = await approveDevice(sessionCookie);
+	});
+
+	async function signInMethods() {
+		const [accounts, passkeys, devices] = await Promise.all([
+			db.query.account.findMany({ where: { userId } }),
+			db.query.passkey.findMany({ where: { userId } }),
+			db.query.deviceCode.findMany({ where: { userId } }),
+		]);
+		return [
+			...accounts.map((account) => account.providerId).sort(),
+			...passkeys.map(() => "passkey"),
+			...devices.map(() => "device"),
+		];
+	}
+
+	const allMethods = [
+		"credential",
+		"github",
+		"google",
+		otherProviderId,
+		"passkey",
+		"device",
+	];
+
+	async function sessionUser() {
+		const response = await app.request("/auth/get-session", {
+			headers: { Cookie: sessionCookie },
+		});
+		return await response.json();
+	}
+
+	test.each([true, false])(
+		"only the new password remains when the reset confirms the address (Require SSO: %s)",
+		async (enforced) => {
+			await insertProvider({ enforced });
+			expect(await signInMethods()).toEqual(allMethods);
+
+			expect((await reset(await requestLink())).status).toBe(200);
+
+			expect(await isConfirmed()).toBe(true);
+			expect(await signInMethods()).toEqual(["credential"]);
+			expect(await sessionUser()).toBeNull();
+			expect((await signIn(oldPassword)).status).toBe(enforced ? 403 : 401);
+			expect((await signInWithPasskey()).status).toBe(401);
+			const device = await signInDevice(deviceCode);
+			expect(device.status).toBe(400);
+			expect(await device.json()).toMatchObject({ error: "invalid_grant" });
+			const sso = await signInWithSso(otherProviderId);
+			expect(sso.headers.get("location")).toContain("error=");
+			expect(await db.query.session.findMany({ where: { userId } })).toEqual(
+				[],
+			);
+
+			expect((await signIn(newPassword)).status).toBe(enforced ? 403 : 200);
+		},
+	);
+
+	test("an account whose address was confirmed before keeps them", async () => {
+		await db
+			.update(tables.user)
+			.set({ emailVerified: true })
+			.where(eq(tables.user.id, userId));
+
+		expect((await reset(await requestLink())).status).toBe(200);
+
+		expect(await signInMethods()).toEqual(allMethods);
+		expect(await sessionUser()).toBeNull();
+		expect((await signInWithPasskey()).status).toBe(200);
+		expect((await signInDevice(deviceCode)).status).toBe(200);
+		const sso = await signInWithSso(otherProviderId);
+		expect(sso.headers.get("location")).toBe("http://localhost:3002/dashboard");
+	});
+
+	test("a reset that does not confirm the address keeps them", async () => {
+		const token = await requestLink();
+		await db
+			.update(tables.user)
+			.set({ email: changedAddress })
+			.where(eq(tables.user.id, userId));
+
+		expect((await reset(token)).status).toBe(200);
+
+		expect(await isConfirmed()).toBe(false);
+		expect(await signInMethods()).toEqual(allMethods);
+	});
+
+	test("methods added after the reset stay after another reset", async () => {
+		expect((await reset(await requestLink())).status).toBe(200);
+		await insertPasskey();
+		await db
+			.insert(tables.account)
+			.values({ accountId: "github-erin", providerId: "github", userId });
+
+		expect((await reset(await requestLink(), oldPassword)).status).toBe(200);
+
+		expect(await signInMethods()).toEqual(["credential", "github", "passkey"]);
+	});
+
+	test("nothing changes when a sign-in method cannot be removed", async () => {
+		const token = await requestLink();
+		try {
+			await db.execute(sql`create or replace function refuse_removal()
+				returns trigger
+				language plpgsql as $$ begin raise exception 'refused'; end $$`);
+			await db.execute(sql`create trigger refuse_removal
+				before delete on passkey
+				for each row execute function refuse_removal()`);
+			expect((await reset(token)).status).toBe(500);
+		} finally {
+			await db.execute(sql`drop function if exists refuse_removal cascade`);
+		}
+
+		expect(await isConfirmed()).toBe(false);
+		expect(await signInMethods()).toEqual(allMethods);
+		expect((await signIn(oldPassword)).status).toBe(200);
+	});
+
+	const removalNotice = "add them again";
+
+	test("the mail says so when the reset confirms the address", async () => {
+		await requestLink();
+		expect(vi.mocked(sendTransactionalEmail).mock.lastCall?.[0].text).toContain(
+			removalNotice,
+		);
+	});
+
+	test.each([{ emailVerified: true }, { status: "deactivated" as const }])(
+		"the mail does not say so for an account with %o",
+		async (values) => {
+			await db
+				.update(tables.user)
+				.set(values)
+				.where(eq(tables.user.id, userId));
+			await requestLink();
+			expect(
+				vi.mocked(sendTransactionalEmail).mock.lastCall?.[0].text,
+			).not.toContain(removalNotice);
+		},
+	);
+});
 
 describe("directory sync after a password reset", () => {
 	beforeEach(async () => {
@@ -457,6 +738,20 @@ describe("directory sync after a password reset", () => {
 			expect(await currentUser(signedIn)).toBe(userId);
 		},
 	);
+
+	test("a blocked account is not told to reset the password", async () => {
+		await db
+			.update(tables.user)
+			.set({ status: "deactivated" })
+			.where(eq(tables.user.id, userId));
+
+		const refused = await push();
+
+		expect(refused.status).toBe(409);
+		expect(((await refused.json()) as { detail: string }).detail).toBe(
+			"The email address of the existing account is not confirmed, and a password reset does not confirm it. Contact support, then retry.",
+		);
+	});
 
 	test("the directory links a person whose invitation the reset accepted", async () => {
 		const headers = { Authorization: `Bearer ${scimToken}` };

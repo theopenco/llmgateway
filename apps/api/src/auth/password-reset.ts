@@ -15,9 +15,9 @@ import {
 } from "better-auth/api";
 
 import { createAuthDatabase, type AuthDatabase } from "@/auth/database.js";
-import { isAdminAllowlistedEmail } from "@/middleware/admin.js";
+import { isConfirmedByPasswordReset } from "@/lib/email-confirmed.js";
 
-import { and, db, eq, tables } from "@llmgateway/db";
+import { and, db, eq, ne, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyHashSecrets } from "@llmgateway/shared/api-key-hash";
 
@@ -74,12 +74,31 @@ function resetLinkIds(token: string, email: string): string[] {
 	);
 }
 
+/** Leaves the password as the only way to sign in to the account. */
+async function removeOtherSignInMethods(
+	database: AuthDatabase,
+	userId: string,
+): Promise<void> {
+	await database
+		.delete(tables.passkey)
+		.where(eq(tables.passkey.userId, userId));
+	await database
+		.delete(tables.deviceCode)
+		.where(eq(tables.deviceCode.userId, userId));
+	await database
+		.delete(tables.account)
+		.where(
+			and(
+				eq(tables.account.userId, userId),
+				ne(tables.account.providerId, "credential"),
+			),
+		);
+}
+
 /**
- * Confirms the account's address if the reset link was mailed to it, in the
- * transaction that holds the user lock. Returns the user when this call
- * confirmed it. Blocked accounts are left alone. So are admin-allowlisted
- * addresses of self-hosted installs, where a confirmed one grants admin and an
- * operator confirms it.
+ * Confirms the account's address if the reset link was mailed to it, and
+ * removes the sign-in methods added before that, in the transaction that holds
+ * the user lock. Returns the user when this call confirmed the address.
  */
 async function confirmMailedAddress(
 	database: AuthDatabase,
@@ -96,13 +115,12 @@ async function confirmMailedAddress(
 		.where(eq(tables.user.id, link.userId));
 	if (
 		!user ||
-		user.emailVerified ||
-		user.status !== "active" ||
-		!resetLinkIds(link.token, user.email).includes(link.id) ||
-		(process.env.HOSTED !== "true" && isAdminAllowlistedEmail(user.email))
+		!isConfirmedByPasswordReset(user) ||
+		!resetLinkIds(link.token, user.email).includes(link.id)
 	) {
 		return undefined;
 	}
+	await removeOtherSignInMethods(database, link.userId);
 	return await context.internalAdapter.updateUser(link.userId, {
 		emailVerified: true,
 	});

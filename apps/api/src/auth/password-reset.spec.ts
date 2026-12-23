@@ -154,16 +154,22 @@ describe("password reset on a self-hosted install", () => {
 		{ allowlist: "", confirmed: true },
 		{ allowlist: "admin@example.com", confirmed: false },
 	])(
-		"confirms the address: $confirmed (admin list: $allowlist)",
+		"confirms the address and removes other sign-in methods: $confirmed (admin list: $allowlist)",
 		async ({ allowlist, confirmed }) => {
 			vi.stubEnv("ADMIN_FULL_ACCESS_EMAILS", allowlist);
+			await db.insert(tables.passkey).values({
+				userId: "test-user-id",
+				publicKey: "key",
+				credentialID: "credential",
+				counter: 0,
+			});
 			const send = vi
 				.spyOn(email, "sendTransactionalEmail")
 				.mockResolvedValue(true);
 			await requestReset("admin@example.com");
-			const token = send.mock.lastCall?.[0].text?.match(
-				/\/reset-password\/([^?\s]+)/,
-			)?.[1];
+			const text = send.mock.lastCall?.[0].text;
+			expect(text?.includes("add them again")).toBe(confirmed);
+			const token = text?.match(/\/reset-password\/([^?\s]+)/)?.[1];
 
 			const reset = await app.request("/auth/reset-password", {
 				method: "POST",
@@ -176,6 +182,10 @@ describe("password reset on a self-hosted install", () => {
 				where: { id: "test-user-id" },
 			});
 			expect(user?.emailVerified).toBe(confirmed);
+			const passkeys = await db.query.passkey.findMany({
+				where: { userId: "test-user-id" },
+			});
+			expect(passkeys).toHaveLength(confirmed ? 0 : 1);
 		},
 	);
 });
