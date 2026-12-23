@@ -150,7 +150,7 @@ export function ImageStudio({
 			setPrompt("");
 			setInputs([]);
 			let live = base;
-			generation.show(live);
+			const id = generation.show(live);
 			scrollRef.current?.scrollTo({ y: 0, animated: true });
 			const takeTurn = takeTurns();
 			await Promise.all(
@@ -185,11 +185,11 @@ export function ImageStudio({
 							at === index ? result : model,
 						),
 					};
-					generation.show(live);
+					generation.update(id, live);
 				}),
 			);
 			if (live.models.some((model) => model.images.length)) {
-				generation.finish(live);
+				generation.finish(id, live);
 			} else {
 				setPrompt((current) => current || words);
 				setInputs((current) => (current.length ? current : inputs));
@@ -229,7 +229,7 @@ export function ImageStudio({
 	const empty = !selectedId && !generation.current;
 	const startOver = () => {
 		setSelectedId(undefined);
-		generation.show(undefined);
+		generation.clear();
 		inputRef.current?.focus();
 	};
 	const headerActions = useHeaderActions(
@@ -353,7 +353,7 @@ export function ImageStudio({
 						busy={busy}
 						onHidden={() => {
 							setSelectedId(undefined);
-							generation.show(undefined);
+							generation.clear();
 						}}
 						onEdit={(image) => {
 							setShared((current) => ({ ...current, format: "image" }));

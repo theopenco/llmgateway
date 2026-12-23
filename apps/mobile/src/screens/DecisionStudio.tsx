@@ -236,7 +236,7 @@ export function DecisionStudio({
 				models: [],
 			};
 			setSelectedId(undefined);
-			generation.show(value);
+			const id = generation.show(value);
 			scrollRef.current?.scrollTo({ y: 0, animated: true });
 			const results = await Promise.all(
 				models.map(async (model) => ({
@@ -253,9 +253,9 @@ export function DecisionStudio({
 			if (results.some((result) => result.answers)) {
 				setInput("");
 				setImages([]);
-				generation.finish({ ...value, models: results });
+				generation.finish(id, { ...value, models: results });
 			} else {
-				generation.show({ ...value, models: results });
+				generation.update(id, { ...value, models: results });
 			}
 		},
 	});
@@ -304,7 +304,7 @@ export function DecisionStudio({
 		inputImages?: DecisionInputImage[];
 	}) => {
 		setSelectedId(undefined);
-		generation.show(undefined);
+		generation.clear();
 		setInput(value.prompt);
 		setQuestions([...value.questions]);
 		setImages((value.inputImages ?? []).map(toAttachment));
