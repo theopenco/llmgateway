@@ -157,7 +157,7 @@ async function rejectProvisioning(
 	return scimError(
 		409,
 		reason === "email_unverified"
-			? "An account with this email address exists, but it is not confirmed. The person must reset the password first and then confirm the address."
+			? "The email address of the existing account is not confirmed. See https://docs.llmgateway.io/features/sso/okta#troubleshooting"
 			: "User already provisioned in this organization",
 	);
 }

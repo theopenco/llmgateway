@@ -573,6 +573,9 @@ describe("scim audit logging", () => {
 				const response = await send[method]();
 
 				expect(response.status).toBe(409);
+				expect(
+					((await response.json()) as { detail: string }).detail,
+				).toContain("docs.llmgateway.io/features/sso/okta#troubleshooting");
 				expect(await getMembership("existing-user")).toBeUndefined();
 				const logs = await getProvisionFailures();
 				expect(logs).toHaveLength(1);
