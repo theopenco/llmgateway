@@ -51,6 +51,7 @@ import {
 	findOrganizationById,
 	findProjectById,
 	findProviderKey,
+	findWalletByIdFresh,
 	getContentFilterSettings,
 	hasManagedProviderCredential,
 	type GatewayApiKey,
@@ -1318,13 +1319,14 @@ function estimateVideoSpendUsd(
 }
 
 // Reservations of jobs the worker has not finalized yet still count against
-// the org's credits (the job row is the reservation: finalization stamps
-// logId). Bounded to the worker's job lifetime so a stuck row cannot block an
-// org forever.
+// the credits of their payer, the org or an end-user wallet (the job row is the
+// reservation: finalization stamps logId). Bounded to the worker's job lifetime
+// so a stuck row cannot block a payer forever.
 const PENDING_VIDEO_RESERVATION_WINDOW_MS = 2 * 60 * 60 * 1000;
 
 async function getPendingVideoReservationUsd(
 	organizationId: string,
+	walletId: string | undefined,
 ): Promise<number> {
 	const [row] = await db
 		.select({
@@ -1336,7 +1338,9 @@ async function getPendingVideoReservationUsd(
 				eq(tables.videoJob.organizationId, organizationId),
 				eq(tables.videoJob.usedMode, "credits"),
 				isNull(tables.videoJob.logId),
-				isNull(tables.videoJob.endCustomerWalletId),
+				walletId
+					? eq(tables.videoJob.endCustomerWalletId, walletId)
+					: isNull(tables.videoJob.endCustomerWalletId),
 				or(
 					gt(
 						tables.videoJob.createdAt,
@@ -1363,10 +1367,8 @@ interface VideoCreditShortfall {
 }
 
 /**
- * The org must hold the job's estimated cost (never less than the flat
+ * The payer must hold the job's estimated cost (never less than the flat
  * minimum) beyond what its still-running video jobs already reserve.
- * Wallet-funded sessions bill the wallet, so they keep only the flat
- * minimum check on the org.
  */
 function getVideoCreditShortfall(
 	organization: InferSelectModel<typeof tables.organization>,
@@ -1387,13 +1389,14 @@ function formatUsd(value: number): string {
 
 function getInsufficientVideoGenerationBalanceError(
 	shortfall: VideoCreditShortfall,
+	payer: "organization" | "wallet",
 ): HTTPException {
 	const reserved =
 		shortfall.pendingUsd > 0
 			? ` after ${formatUsd(shortfall.pendingUsd)} reserved for videos still in progress`
 			: "";
 	return new HTTPException(402, {
-		message: `Video generation requires an estimated ${formatUsd(shortfall.requiredUsd)} in available credits for this request (minimum ${formatUsd(MIN_VIDEO_GENERATION_BALANCE)}), but your organization has ${formatUsd(shortfall.availableUsd)} available${reserved}. Please add credits and try again.`,
+		message: `Video generation requires an estimated ${formatUsd(shortfall.requiredUsd)} in available credits for this request (minimum ${formatUsd(MIN_VIDEO_GENERATION_BALANCE)}), but your ${payer} has ${formatUsd(shortfall.availableUsd)} available${reserved}. Please add credits and try again.`,
 	});
 }
 
@@ -7320,8 +7323,9 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 	let upstreamResponse: Record<string, unknown> | undefined;
 	// The frame a provider delivers when it overrides the requested shape.
 	let outputVideoSize: VideoSizeConfig = videoSize;
+	const payerId = wallet?.id ?? organization.id;
 	// The credit gate and the job insert are not one statement, so a
-	// submission counts itself in the org's in-flight total before reading the
+	// submission counts itself in the payer's in-flight total before reading the
 	// pending sum of job rows, and only drops out of it after its own row
 	// exists (or it fails). A concurrent submission therefore sees this one in
 	// one of the two and cannot pass on the same balance.
@@ -7330,15 +7334,12 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		if (inFlightVideoReservationUsd > 0) {
 			const releasedUsd = inFlightVideoReservationUsd;
 			inFlightVideoReservationUsd = 0;
-			await releaseVideoSubmission(organization.id, releasedUsd);
+			await releaseVideoSubmission(payerId, releasedUsd);
 		}
 	};
 	const getVideoCreditShortfallForMapping = async (
 		mapping: ProviderModelMapping,
 	): Promise<VideoCreditShortfall | null> => {
-		if (wallet) {
-			return getVideoCreditShortfall(organization, 0, 0);
-		}
 		const estimatedUsd = estimateVideoSpendUsd(
 			mapping,
 			videoSize.resolution,
@@ -7352,15 +7353,23 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		);
 		await releaseInFlightVideoReservation();
 		const inFlightTotalUsd = await reserveVideoSubmission(
-			organization.id,
+			payerId,
 			estimatedUsd,
 		);
 		inFlightVideoReservationUsd = estimatedUsd;
 		const pendingUsd =
-			(await getPendingVideoReservationUsd(organization.id)) +
+			(await getPendingVideoReservationUsd(organization.id, wallet?.id)) +
 			Math.max(0, inFlightTotalUsd - estimatedUsd);
+		// Only its own balance pays for a wallet's video, no plan of the org.
+		const currentWallet = wallet && (await findWalletByIdFresh(wallet.id));
 		const shortfall = getVideoCreditShortfall(
-			organization,
+			wallet
+				? {
+						...organization,
+						credits: currentWallet?.balance ?? "0",
+						chatPlan: "none",
+					}
+				: organization,
 			estimatedUsd,
 			pendingUsd,
 		);
@@ -7406,7 +7415,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 							)
 						: null;
 				if (!nextProvider) {
-					throw getInsufficientVideoGenerationBalanceError(creditShortfall);
+					throw getInsufficientVideoGenerationBalanceError(
+						creditShortfall,
+						wallet ? "wallet" : "organization",
+					);
 				}
 
 				const nextMapping = orderedMappings.find(
@@ -7415,7 +7427,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						(mapping.region ?? undefined) === nextProvider.region,
 				);
 				if (!nextMapping) {
-					throw getInsufficientVideoGenerationBalanceError(creditShortfall);
+					throw getInsufficientVideoGenerationBalanceError(
+						creditShortfall,
+						wallet ? "wallet" : "organization",
+					);
 				}
 
 				selectedProviderMapping = nextMapping;
@@ -7801,12 +7816,10 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		const parsedStorageUri = parseGcsUri(storageUri);
 
 		const initialStatus = normalizeVideoStatus(upstreamResponse.status);
-		// See estimateVideoSpendUsd: reserve the expected cost against the org's
-		// spend-cap counters now so concurrent submissions see each other; the
-		// worker reconciles the stamped figure to the actual billed cost (refunding
-		// it entirely for failed jobs) at finalization.
-		const reservedSpendUsd =
-			selectedProviderContext.usedMode === "credits" && !wallet
+		// See estimateVideoSpendUsd: stamped on the job, this counts against the
+		// payer's credits until the worker finalizes the job.
+		const reservedUsd =
+			selectedProviderContext.usedMode === "credits"
 				? estimateVideoSpendUsd(
 						selectedProviderMapping,
 						videoSize.resolution,
@@ -7819,6 +7832,11 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						),
 					)
 				: 0;
+		// Reserve it against the org's spend-cap counters too, so concurrent
+		// submissions see each other; the worker reconciles it to the actual billed
+		// cost (refunding it entirely for failed jobs) at finalization. Wallet
+		// spend is not org spend.
+		const reservedSpendUsd = wallet ? 0 : reservedUsd;
 		const airsideRoutingSnapshot = await getAirsideRoutingSnapshot(
 			selectedProviderContext.providerId,
 			normalizedModel,
@@ -7903,7 +7921,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 						}
 					: {}),
 				...(videoDraft ? { llmgateway_draft_id: videoDraft.job.id } : {}),
-				llmgateway_reserved_spend_usd: reservedSpendUsd,
+				llmgateway_reserved_spend_usd: reservedUsd,
 				llmgateway_video_spend_tracking: klingPreview && reservedSpendUsd > 0,
 				// Carried onto the job's log row (params) by the worker.
 				...(clientSafetyParams.safety_identifier !== undefined

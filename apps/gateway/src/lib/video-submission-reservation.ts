@@ -10,12 +10,13 @@ import { logger } from "@llmgateway/logger";
  * here before reading the pending sum and removes itself after inserting
  * its row (or on any failure), so a concurrent submission sees it in one of
  * the two. Fail-open on Redis errors, like every other limiter counter, and
- * short-lived so a crashed request cannot hold the org's balance.
+ * short-lived so a crashed request cannot hold the payer's balance. The payer
+ * is the organization, or the wallet of an end-user session.
  */
 const IN_FLIGHT_TTL_SECONDS = 5 * 60;
 
-function inFlightKey(organizationId: string): string {
-	return `video:submitting:${organizationId}`;
+function inFlightKey(payerId: string): string {
+	return `video:submitting:${payerId}`;
 }
 
 // Only decrement live keys, clamped at zero, so a release after expiry does
@@ -31,7 +32,7 @@ return 1
 `;
 
 /**
- * Add a submission's estimate to the org's in-flight total and return that
+ * Add a submission's estimate to the payer's in-flight total and return that
  * total, including the amount just added. When Redis cannot answer, the
  * submission is treated as the only one in flight: the job-row sum still
  * gates it, and only the race window between two simultaneous submissions
@@ -39,14 +40,14 @@ return 1
  * credits-billed video.
  */
 export async function reserveVideoSubmission(
-	organizationId: string,
+	payerId: string,
 	estimatedUsd: number,
 ): Promise<number> {
 	if (!(estimatedUsd > 0)) {
 		return 0;
 	}
 	try {
-		const key = inFlightKey(organizationId);
+		const key = inFlightKey(payerId);
 		const results = await redisClient
 			.multi()
 			.incrbyfloat(key, estimatedUsd)
@@ -55,7 +56,7 @@ export async function reserveVideoSubmission(
 		const total = Number(results?.[0]?.[1]);
 		if (!Number.isFinite(total)) {
 			logger.warn("In-flight video reservation returned no total", {
-				organizationId,
+				payerId,
 				result: results?.[0],
 			});
 			return estimatedUsd;
@@ -68,7 +69,7 @@ export async function reserveVideoSubmission(
 }
 
 export async function releaseVideoSubmission(
-	organizationId: string,
+	payerId: string,
 	estimatedUsd: number,
 ): Promise<void> {
 	if (!(estimatedUsd > 0)) {
@@ -78,7 +79,7 @@ export async function releaseVideoSubmission(
 		await redisClient.eval(
 			CLAMPED_DECREMENT_SCRIPT,
 			1,
-			inFlightKey(organizationId),
+			inFlightKey(payerId),
 			String(-estimatedUsd),
 		);
 	} catch (error) {

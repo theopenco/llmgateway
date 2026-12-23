@@ -73,12 +73,16 @@ describe("video credit estimate gate", () => {
 	});
 
 	// Veo 3.1 at 1080p with audio: 8s × $0.40 = $3.20.
-	const submit = (body: Record<string, unknown> = {}) =>
+	const submit = (
+		body: Record<string, unknown> = {},
+		headers: Record<string, string> = {},
+	) =>
 		app.request("/v1/videos", {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				Authorization: "Bearer real-token",
+				...headers,
 			},
 			body: JSON.stringify({
 				model: "google-vertex/veo-3.1-generate-preview",
@@ -196,6 +200,100 @@ describe("video credit estimate gate", () => {
 		});
 		expect(res.status).toBe(402);
 		expect((await res.json()).error.message).toContain("estimated $26.40");
+	});
+
+	describe("end-user wallets", () => {
+		beforeEach(async () => {
+			await harness.setOrganizationCredits("100.00");
+			await db.insert(tables.endCustomer).values({
+				id: "end-customer",
+				organizationId: "org-id",
+				projectId: "project-id",
+				externalId: "external-user",
+			});
+			await db.insert(tables.apiKey).values({
+				id: "wallet-key",
+				...hashApiKeyForStorage("euck_wallet-key"),
+				projectId: "project-id",
+				description: "Embedded end user",
+				keyType: "end_user_customer",
+				createdBy: "user-id",
+			});
+		});
+
+		const addWallet = async (balance: string) => {
+			await db.insert(tables.wallet).values({
+				id: "wallet-id",
+				endCustomerId: "end-customer",
+				organizationId: "org-id",
+				projectId: "project-id",
+				balance,
+			});
+			await db
+				.update(tables.apiKey)
+				.set({ endCustomerWalletId: "wallet-id" })
+				.where(eq(tables.apiKey.id, "wallet-key"));
+			await db.insert(tables.endUserSession).values({
+				tokenHash: hashApiKeyForStorage("es_wallet-session").tokenHash,
+				organizationId: "org-id",
+				projectId: "project-id",
+				endCustomerId: "end-customer",
+				walletId: "wallet-id",
+				createdBy: "user-id",
+				expiresAt: new Date(Date.now() + 60_000),
+			});
+		};
+		const session = { Authorization: "Bearer es_wallet-session" };
+
+		test("rejects a job whose estimated cost exceeds the wallet balance", async () => {
+			await addWallet("2.00");
+
+			const res = await submit({}, session);
+			expect(res.status).toBe(402);
+			const message = (await res.json()).error.message as string;
+			expect(message).toContain("estimated $3.20");
+			expect(message).toContain("your wallet has $2.00 available");
+			expect(await db.query.videoJob.findMany()).toHaveLength(0);
+		});
+
+		test("counts only the wallet's own in-flight jobs", async () => {
+			await addWallet("5.00");
+			expect((await submit()).status).toBe(200);
+
+			const first = await submit({}, session);
+			expect(first.status).toBe(200);
+			const job = await db.query.videoJob.findFirst({
+				where: { id: { eq: (await first.json()).id } },
+			});
+			expect(job?.endCustomerWalletId).toBe("wallet-id");
+
+			const second = await submit(
+				{ prompt: "The lighthouse at dawn" },
+				session,
+			);
+			expect(second.status).toBe(402);
+			const message = (await second.json()).error.message as string;
+			expect(message).toContain("$1.80 available");
+			expect(message).toContain("$3.20 reserved for videos still in progress");
+
+			setMockVideoStatus(job!.upstreamId, "completed");
+			await processPendingVideoJobs();
+			expect(
+				(await submit({ prompt: "The lighthouse at noon" }, session)).status,
+			).toBe(200);
+		});
+
+		test("accepts one of two jobs submitted together", async () => {
+			await addWallet("5.00");
+
+			const responses = await Promise.all([
+				submit({ prompt: "The lighthouse at dawn" }, session),
+				submit({ prompt: "The lighthouse at noon" }, session),
+			]);
+			const accepted = responses.filter((res) => res.status === 200);
+			expect(accepted.length).toBeLessThanOrEqual(1);
+			expect(await db.query.videoJob.findMany()).toHaveLength(accepted.length);
+		});
 	});
 
 	test("counts submissions still between the gate and their job row", async () => {

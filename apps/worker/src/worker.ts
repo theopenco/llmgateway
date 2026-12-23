@@ -1421,6 +1421,26 @@ export async function batchProcessLogs(): Promise<number> {
 			// usage_debit ledger row back to a gateway log.
 			const walletCosts = new Map<string, Decimal>();
 			const walletLogIds = new Map<string, string>();
+			const addOrgCost = (
+				orgId: string,
+				bucket: "chat" | "other",
+				amount: Decimal,
+				premium: boolean,
+			) => {
+				const existing = orgCosts.get(orgId) ?? {
+					chat: new Decimal(0),
+					other: new Decimal(0),
+					chatPremium: new Decimal(0),
+					otherPremium: new Decimal(0),
+				};
+				existing[bucket] = existing[bucket].plus(amount);
+				if (premium) {
+					const premiumBucket =
+						bucket === "chat" ? "chatPremium" : "otherPremium";
+					existing[premiumBucket] = existing[premiumBucket].plus(amount);
+				}
+				orgCosts.set(orgId, existing);
+			};
 			// Upstream provider spend attributed per provider_key row (BYOK and
 			// managed alike). Uses the raw `cost` column — what the credential
 			// spends at the provider — not billingCost, which carries plan/margin
@@ -1515,21 +1535,8 @@ export async function batchProcessLogs(): Promise<number> {
 
 				const sourceBucket = isChatSource(row.source) ? "chat" : "other";
 
-				const addToBucket = (amount: Decimal, premium: boolean) => {
-					const existing = orgCosts.get(row.organization_id) ?? {
-						chat: new Decimal(0),
-						other: new Decimal(0),
-						chatPremium: new Decimal(0),
-						otherPremium: new Decimal(0),
-					};
-					existing[sourceBucket] = existing[sourceBucket].plus(amount);
-					if (premium) {
-						const premiumBucket =
-							sourceBucket === "chat" ? "chatPremium" : "otherPremium";
-						existing[premiumBucket] = existing[premiumBucket].plus(amount);
-					}
-					orgCosts.set(row.organization_id, existing);
-				};
+				const addToBucket = (amount: Decimal, premium: boolean) =>
+					addOrgCost(row.organization_id, sourceBucket, amount, premium);
 
 				// Data retention storage is billed separately from inference (log.cost
 				// never includes it), so it is deducted from org credits for every
@@ -1615,6 +1622,95 @@ export async function batchProcessLogs(): Promise<number> {
 				}
 
 				logIds.push(row.id);
+			}
+
+			// LLM SDK: debit end-user wallets and append usage_debit ledger rows.
+			// A wallet never goes below zero: what it cannot cover joins its
+			// organization's costs, so this runs before those are deducted.
+			// Top-ups and refunds lock the organization before the wallet, so the
+			// same order is kept here.
+			const debitedWalletIds = Array.from(walletCosts.keys());
+			if (debitedWalletIds.length > 0) {
+				await tx
+					.select({ id: organization.id })
+					.from(organization)
+					.where(
+						inArray(
+							organization.id,
+							tx
+								.select({ id: tables.wallet.organizationId })
+								.from(tables.wallet)
+								.where(inArray(tables.wallet.id, debitedWalletIds)),
+						),
+					)
+					.orderBy(organization.id)
+					.for("update");
+			}
+			for (const [walletId, totalCost] of walletCosts.entries()) {
+				if (!totalCost.greaterThan(0)) {
+					continue;
+				}
+				const [lockedWallet] = await tx
+					.select()
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, walletId))
+					.for("update");
+
+				if (!lockedWallet) {
+					logger.warn(
+						`Wallet ${walletId} not found while debiting end-user usage`,
+					);
+					continue;
+				}
+
+				const prevBalance = new Decimal(lockedWallet.balance);
+				const walletCost = Decimal.min(totalCost, Decimal.max(0, prevBalance));
+				const shortfall = totalCost.minus(walletCost);
+				if (shortfall.greaterThan(0)) {
+					addOrgCost(lockedWallet.organizationId, "other", shortfall, false);
+					logger.info("Charged a wallet shortfall to the organization", {
+						walletId,
+						organizationId: lockedWallet.organizationId,
+						shortfall: shortfall.toString(),
+					});
+				}
+				if (!walletCost.greaterThan(0)) {
+					continue;
+				}
+
+				const newBalance = prevBalance.minus(walletCost);
+				await tx
+					.update(tables.wallet)
+					.set({ balance: newBalance.toString() })
+					.where(eq(tables.wallet.id, walletId));
+
+				// Emit a single low-balance event on the downward crossing.
+				if (
+					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
+					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
+				) {
+					walletLowBalanceEvents.push({
+						projectId: lockedWallet.projectId,
+						walletId,
+						endCustomerId: lockedWallet.endCustomerId,
+						balance: newBalance.toString(),
+					});
+				}
+
+				await tx.insert(tables.walletLedger).values({
+					walletId,
+					endCustomerId: lockedWallet.endCustomerId,
+					organizationId: lockedWallet.organizationId,
+					type: "usage_debit",
+					amount: walletCost.negated().toString(),
+					balanceAfter: newBalance.toString(),
+					gatewayLogId: walletLogIds.get(walletId) ?? null,
+					description: "AI usage",
+				});
+
+				logger.debug(
+					`Debited ${walletCost.toString()} from end-user wallet ${walletId}`,
+				);
 			}
 
 			// Batch update organization credits within the same transaction.
@@ -2031,62 +2127,6 @@ export async function batchProcessLogs(): Promise<number> {
 
 			// deductedOrgIds is populated inside the loop above — only orgs
 			// with actual regular-credit deductions are included.
-
-			// LLM SDK: debit end-user wallets and append usage_debit ledger
-			// rows. Kept fully separate from the org-credit path above so normal
-			// developer traffic is untouched.
-			for (const [walletId, totalCost] of walletCosts.entries()) {
-				if (!totalCost.greaterThan(0)) {
-					continue;
-				}
-				const costStr = totalCost.toString();
-				// Debit atomically and derive the resulting balance from the row we
-				// actually updated, so a concurrent top-up/reversal can't make
-				// balanceAfter or the low-balance crossing check stale.
-				const [updatedWallet] = await tx
-					.update(tables.wallet)
-					.set({
-						balance: sql`${tables.wallet.balance} - ${costStr}`,
-					})
-					.where(eq(tables.wallet.id, walletId))
-					.returning();
-
-				if (!updatedWallet) {
-					logger.warn(
-						`Wallet ${walletId} not found while debiting end-user usage`,
-					);
-					continue;
-				}
-
-				const newBalance = new Decimal(updatedWallet.balance);
-				const prevBalance = newBalance.plus(totalCost);
-
-				// Emit a single low-balance event on the downward crossing.
-				if (
-					prevBalance.greaterThanOrEqualTo(WALLET_LOW_BALANCE_THRESHOLD) &&
-					newBalance.lessThan(WALLET_LOW_BALANCE_THRESHOLD)
-				) {
-					walletLowBalanceEvents.push({
-						projectId: updatedWallet.projectId,
-						walletId,
-						endCustomerId: updatedWallet.endCustomerId,
-						balance: newBalance.toString(),
-					});
-				}
-
-				await tx.insert(tables.walletLedger).values({
-					walletId,
-					endCustomerId: updatedWallet.endCustomerId,
-					organizationId: updatedWallet.organizationId,
-					type: "usage_debit",
-					amount: totalCost.negated().toString(),
-					balanceAfter: newBalance.toString(),
-					gatewayLogId: walletLogIds.get(walletId) ?? null,
-					description: "AI usage",
-				});
-
-				logger.debug(`Debited ${costStr} from end-user wallet ${walletId}`);
-			}
 
 			// Apply referral earnings to referrer organizations
 			for (const [referrerOrgId, earnings] of referralEarnings.entries()) {

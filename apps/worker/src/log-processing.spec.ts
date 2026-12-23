@@ -175,6 +175,88 @@ describe("Log Processing", () => {
 			expect(processedLog!.processedAt).toBeInstanceOf(Date);
 		});
 
+		describe("end-user wallets", () => {
+			const billWallet = async (balance: string, costs: number[]) => {
+				const owner = { organizationId: testOrg.id, projectId: testProject.id };
+				const [customer] = await db
+					.insert(tables.endCustomer)
+					.values({ ...owner, externalId: randomUUID() })
+					.returning();
+				const [wallet] = await db
+					.insert(tables.wallet)
+					.values({ ...owner, endCustomerId: customer.id, balance })
+					.returning();
+				await db.insert(log).values(
+					costs.map((cost) => ({
+						...owner,
+						requestId: randomUUID(),
+						apiKeyId: testApiKey.id,
+						endCustomerWalletId: wallet.id,
+						cost,
+						usedMode: "credits" as const,
+						duration: 1,
+						requestedModel: "veo-3.1-generate-preview",
+						requestedProvider: "google-vertex",
+						usedModel: "google-vertex/veo-3.1-generate-preview",
+						usedProvider: "google-vertex",
+						responseSize: 0,
+						mode: "credits" as const,
+					})),
+				);
+
+				await batchProcessLogs();
+
+				const [updated] = await db
+					.select()
+					.from(tables.wallet)
+					.where(eq(tables.wallet.id, wallet.id));
+				const [org] = await db
+					.select()
+					.from(organization)
+					.where(eq(organization.id, testOrg.id));
+				const ledger = await db
+					.select()
+					.from(tables.walletLedger)
+					.where(eq(tables.walletLedger.walletId, wallet.id));
+				return {
+					balance: Number(updated.balance),
+					credits: Number(org.credits),
+					ledger: ledger.map((row) => [
+						row.type,
+						Number(row.amount),
+						Number(row.balanceAfter),
+					]),
+				};
+			};
+
+			test("a wallet pays for what its balance covers", async () => {
+				expect(await billWallet("5", [1, 1.5])).toEqual({
+					balance: 2.5,
+					credits: 100,
+					ledger: [["usage_debit", -2.5, 2.5]],
+				});
+			});
+
+			test("the organization pays the part a wallet cannot cover", async () => {
+				expect(await billWallet("1", [3.2, 0.8])).toEqual({
+					balance: 0,
+					credits: 97,
+					ledger: [["usage_debit", -1, 0]],
+				});
+			});
+
+			test.each(["0", "-2"])(
+				"the organization pays while the balance is %s",
+				async (balance) => {
+					expect(await billWallet(balance, [3])).toEqual({
+						balance: Number(balance),
+						credits: 97,
+						ledger: [],
+					});
+				},
+			);
+		});
+
 		test("should deduct credits from organization for credit mode logs", async () => {
 			const initialCredits = Number(testOrg.credits);
 
