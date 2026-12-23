@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { View } from "react-native";
 import { Dirs, FileSystem } from "react-native-file-access";
 
+import { savedError } from "@/api/errors";
 import { AudioPlayer } from "@/components/AudioPlayer";
 import { ReportSheet } from "@/components/ReportSheet";
 import { ResultHeading } from "@/components/studio/Studio";
@@ -149,7 +150,7 @@ export function AudioResult({
 					)
 				}
 			/>
-			<ErrorNotice error={result.error ? new Error(result.error) : undefined} />
+			<ErrorNotice error={savedError(result.error)} />
 			{file && <LocalAudio audio={file} />}
 			{file && (
 				<View style={styles.wrap}>

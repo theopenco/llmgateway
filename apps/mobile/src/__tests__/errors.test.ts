@@ -49,6 +49,14 @@ test.each([
 		"This model could not answer right now. Try again, or choose another model.",
 	],
 	[
+		"The upstream provider could not complete this request. Please retry later.",
+		"This model could not answer right now. Try again, or choose another model.",
+	],
+	[
+		"All provider attempts failed",
+		"This model could not answer right now. Try again, or choose another model.",
+	],
+	[
 		'Error from provider openai: 400 Bad Request {"error":{"message":"Your request was rejected by the safety system."}}',
 		"Your request was rejected by the safety system.",
 	],
@@ -78,6 +86,10 @@ test.each([
 	],
 	[
 		"Rate limit exceeded for /v1/chat/completions. Please retry after 12 seconds.",
+		"That was a lot at once. Wait a moment, then try again.",
+	],
+	[
+		"Rate limit exceeded: maximum 10 requests per minute for this provider/model. Please try again later.",
 		"That was a lot at once. Wait a moment, then try again.",
 	],
 	[

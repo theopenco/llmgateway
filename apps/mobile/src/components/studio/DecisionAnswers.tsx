@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Text, View } from "react-native";
 
 import { decisionCurl } from "@/api/decisions";
+import { savedError } from "@/api/errors";
 import { ResultHeading } from "@/components/studio/Studio";
 import { toast } from "@/components/Toast";
 import {
@@ -244,7 +245,7 @@ export function DecisionAnswers({
 					)
 				}
 			/>
-			<ErrorNotice error={result.error ? new Error(result.error) : undefined} />
+			<ErrorNotice error={savedError(result.error)} />
 			{raw ? (
 				<Card>
 					<Text

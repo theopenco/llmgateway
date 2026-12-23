@@ -207,6 +207,14 @@ test.each<[string, VideoJob]>([
 			error: { message: "Video unavailable" },
 		},
 	],
+	[
+		"This workspace has no allowance left for this model.",
+		{
+			status: "failed",
+			progress: 100,
+			error: { message: "Organization org has insufficient credits" },
+		},
+	],
 ])("does not keep polling a job that ended: %s", async (text, job) => {
 	const fetchJob = jest.fn<Promise<VideoJob>, []>().mockResolvedValue(job);
 	poll(fetchJob);

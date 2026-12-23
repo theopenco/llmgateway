@@ -48,7 +48,7 @@ const refusals: [RegExp, string][] = [
 		"Free models have had a lot to do. Try again later, or choose another model.",
 	],
 	[
-		/^(Too many concurrent requests|Rate limit exceeded for \/)/i,
+		/^(Too many concurrent requests|Rate limit exceeded(:| for \/))/i,
 		"That was a lot at once. Wait a moment, then try again.",
 	],
 	[
@@ -94,8 +94,10 @@ export function errorMessage(payload: unknown, fallback: string): string {
  * its reason when the request itself was at fault, and stays plain otherwise.
  */
 export function readableMessage(message: string) {
-	// Keys are ours to fix; nobody using the app has one to change.
-	if (/\bAPI (key|token)\b/i.test(message)) {
+	// Keys and providers are ours to fix; nobody using the app can.
+	if (
+		/\bAPI (key|token)\b|\bupstream\b|^All provider attempts/i.test(message)
+	) {
 		return unavailableMessage;
 	}
 	const refusal = refusals.find(([pattern]) => pattern.test(message));
@@ -116,6 +118,11 @@ export function readableMessage(message: string) {
 		}
 	}
 	return unavailableMessage;
+}
+
+/** The error kept with a result. The web app keeps the server's own text. */
+export function savedError(message: string | null | undefined) {
+	return message ? new Error(readableMessage(message)) : undefined;
 }
 
 export function responseError(status: number, body: string) {

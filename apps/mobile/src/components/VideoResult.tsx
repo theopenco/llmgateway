@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Alert, View } from "react-native";
 
 import { api } from "@/api/client";
+import { savedError } from "@/api/errors";
 import { MediaPlayer } from "@/components/MediaPlayer";
 import { ReportSheet } from "@/components/ReportSheet";
 import { ResultHeading, ResultPlaceholder } from "@/components/studio/Studio";
@@ -121,11 +122,11 @@ export function VideoResult({
 	const progress = job.data?.progress;
 	const unstarted = !result.jobId && !result.error;
 	const problem = result.error
-		? new Error(result.error)
+		? savedError(result.error)
 		: unstarted && !waiting
 			? new Error("This video was still waiting for another one to finish.")
 			: job.data?.error
-				? new Error(job.data.error.message)
+				? savedError(job.data.error.message)
 				: playbackUnavailable
 					? new Error(
 							"The playback link is not available. Refresh the video to try again.",

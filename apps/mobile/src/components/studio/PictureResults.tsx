@@ -2,6 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
+import { savedError } from "@/api/errors";
 import { GeneratedImageView } from "@/components/GeneratedImageView";
 import { ImageViewer } from "@/components/ImageViewer";
 import { ResultHeading, ResultPlaceholder } from "@/components/studio/Studio";
@@ -65,9 +66,7 @@ export function PictureResults({
 				return (
 					<View key={modelIndex} style={{ gap: 10 }}>
 						<ResultHeading model={result.modelId} />
-						<ErrorNotice
-							error={result.error ? new Error(result.error) : undefined}
-						/>
+						<ErrorNotice error={savedError(result.error)} />
 						<View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
 							{result.pending
 								? Array.from({ length: result.pending }, (_, index) => (
