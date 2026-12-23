@@ -4,6 +4,7 @@ import { Text, View } from "react-native";
 
 import { decisionCurl } from "@/api/decisions";
 import { savedError } from "@/api/errors";
+import { ReportSheet } from "@/components/ReportSheet";
 import { ResultHeading } from "@/components/studio/Studio";
 import { toast } from "@/components/Toast";
 import {
@@ -177,11 +178,17 @@ function Answer({
 export function DecisionAnswers({
 	result,
 	run,
+	reference,
+	onHidden,
 }: {
 	result: DecisionResult;
 	run: DecisionRun;
+	/** Identifies the decision when it is reported. */
+	reference: string;
+	onHidden: () => void;
 }) {
 	const [raw, setRaw] = useState(false);
+	const [reporting, setReporting] = useState(false);
 	const json = JSON.stringify(
 		{ model: result.modelId, answers: result.answers, usage: result.usage },
 		null,
@@ -229,6 +236,13 @@ export function DecisionAnswers({
 											"API request copied",
 										),
 								},
+								{
+									title: "Report",
+									icon: "flag",
+									section: "report",
+									destructive: true,
+									onPress: () => setReporting(true),
+								},
 							]}
 						>
 							<View
@@ -270,6 +284,20 @@ export function DecisionAnswers({
 					/>
 				))
 			)}
+			<ReportSheet
+				subject={
+					reporting
+						? {
+								kind: "decision",
+								name: result.modelId,
+								reference,
+								excerpt: `${run.prompt}\n\n${json}`,
+							}
+						: undefined
+				}
+				onClose={() => setReporting(false)}
+				onHidden={onHidden}
+			/>
 		</View>
 	);
 }

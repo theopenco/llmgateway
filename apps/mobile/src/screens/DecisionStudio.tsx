@@ -38,6 +38,7 @@ import { useHeaderActions } from "@/hooks/use-header-actions";
 import { useStudioModels } from "@/hooks/use-studio-models";
 import { inlineImage } from "@/lib/export-image";
 import { modelName } from "@/lib/models";
+import { hideItem, isHidden, useSafety } from "@/lib/safety";
 import { radius } from "@/lib/theme";
 
 import {
@@ -200,20 +201,33 @@ export function DecisionStudio({
 			queryKey: ["get", "/lounge/points/me"],
 		});
 	};
-	const generation = useGeneration<DecisionRun>(historyPath, async (value) => {
-		await client.POST(historyPath, {
-			body: {
-				organizationId,
-				prompt: value.prompt,
-				inputImages: value.inputImages,
-				questions: value.questions,
-				models: value.models,
-			},
-		});
-		await queryClient.invalidateQueries({
-			queryKey: ["get", "/lounge/points/me"],
-		});
-	});
+	const safety = useSafety();
+	/** History names a decision itself: what it was called here, and there. */
+	const savedAsRef = useRef(new Map<string, string>());
+	const generation = useGeneration<DecisionRun>(
+		historyPath,
+		async (value, id) => {
+			const { data } = await client.POST(historyPath, {
+				body: {
+					organizationId,
+					prompt: value.prompt,
+					inputImages: value.inputImages,
+					questions: value.questions,
+					models: value.models,
+				},
+			});
+			await queryClient.invalidateQueries({
+				queryKey: ["get", "/lounge/points/me"],
+			});
+			if (data) {
+				savedAsRef.current.set(id, data.item.id);
+				if (isHidden(`decision:${id}`)) {
+					hideItem(`decision:${data.item.id}`);
+				}
+			}
+			return data?.item.id;
+		},
+	);
 	const readsImages =
 		models.length > 0 &&
 		models.every((model) => acceptsImages(model, [...catalogue]));
@@ -236,7 +250,7 @@ export function DecisionStudio({
 				models: [],
 			};
 			setSelectedId(undefined);
-			generation.show(value);
+			const id = generation.show(value);
 			scrollRef.current?.scrollTo({ y: 0, animated: true });
 			const results = await Promise.all(
 				models.map(async (model) => ({
@@ -253,9 +267,9 @@ export function DecisionStudio({
 			if (results.some((result) => result.answers)) {
 				setInput("");
 				setImages([]);
-				generation.finish({ ...value, models: results });
+				generation.finish(id, { ...value, models: results });
 			} else {
-				generation.show({ ...value, models: results });
+				generation.update(id, { ...value, models: results });
 			}
 		},
 	});
@@ -302,14 +316,14 @@ export function DecisionStudio({
 		prompt: string;
 		questions: readonly DecisionQuestion[];
 		inputImages?: DecisionInputImage[];
-	}) => {
-		setSelectedId(undefined);
-		generation.show(undefined);
-		setInput(value.prompt);
-		setQuestions([...value.questions]);
-		setImages((value.inputImages ?? []).map(toAttachment));
-		scrollRef.current?.scrollTo({ y: 0, animated: true });
-	};
+	}) =>
+		generation.startOver(() => {
+			setSelectedId(undefined);
+			setInput(value.prompt);
+			setQuestions([...value.questions]);
+			setImages((value.inputImages ?? []).map(toAttachment));
+			scrollRef.current?.scrollTo({ y: 0, animated: true });
+		});
 	const addQuestion = () => {
 		setEditing(questions.length);
 		setQuestions([...questions, createDecisionQuestion("predicate")]);
@@ -339,11 +353,14 @@ export function DecisionStudio({
 				/>
 			)}
 		</View>,
-		[!!shown, pristine, busy],
+		[!!shown, pristine, busy, generation.atRisk],
+	);
+	const items = history.data?.items.filter(
+		(item) => !safety.items.includes(`decision:${item.id}`),
 	);
 	const historyProps = {
 		noun: "decision",
-		entries: history.data?.items.map((item) => ({
+		entries: items?.map((item) => ({
 			id: item.id,
 			title: item.title?.trim() || item.prompt.slice(0, 120) || "Untitled",
 			createdAt: item.createdAt,
@@ -474,6 +491,15 @@ export function DecisionStudio({
 									key={`${result.modelId}-${index}`}
 									result={result}
 									run={shown}
+									reference={`decision:${selectedId ?? generation.id}`}
+									onHidden={() => {
+										const id = selectedId ?? generation.id ?? "";
+										const savedAs = savedAsRef.current.get(id) ?? id;
+										hideItem(`decision:${savedAs}`);
+										generation.hide(id);
+										generation.hide(savedAs);
+										setSelectedId(undefined);
+									}}
 								/>
 							))}
 					{!busy && (

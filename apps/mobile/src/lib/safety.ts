@@ -17,6 +17,7 @@ const setting = createLocalSetting<Safety>("loungeSafety", (value) => {
 });
 
 export const useSafety = setting.use;
+export const isHidden = (id: string) => setting.get().items.includes(id);
 
 export function blockPerson(username: string) {
 	const current = setting.get();
