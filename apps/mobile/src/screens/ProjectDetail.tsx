@@ -113,6 +113,10 @@ export function ProjectDetail({
 			await refreshMemories();
 		},
 	});
+	const openMemory = (entry: { id?: string; content: string }) => {
+		saveMemory.reset();
+		setMemory(entry);
+	};
 	const deleteMemory = api.useMutation(
 		"delete",
 		"/chat-projects/{id}/memories/{memoryId}",
@@ -258,7 +262,7 @@ export function ProjectDetail({
 							icon="plus"
 							secondary
 							compact
-							onPress={() => setMemory({ content: "" })}
+							onPress={() => openMemory({ content: "" })}
 						/>
 					}
 				/>
@@ -278,7 +282,7 @@ export function ProjectDetail({
 								}
 								chevron={false}
 								onPress={() =>
-									setMemory({ id: item.id, content: item.content })
+									openMemory({ id: item.id, content: item.content })
 								}
 							/>
 						))}

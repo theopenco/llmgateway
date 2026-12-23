@@ -2,6 +2,7 @@ import { Alert, View } from "react-native";
 
 import { refreshChatHistory } from "@/api/chat-history";
 import { api } from "@/api/client";
+import { toast } from "@/components/Toast";
 import { Icon, Menu } from "@/components/ui";
 
 import type { ChatSession } from "@/hooks/use-chat-session";
@@ -23,17 +24,25 @@ export function ChatMenu({
 }) {
 	const { id, update } = chat;
 	const details = chat.chat.data?.chat;
+	const failed = (done: string) =>
+		toast(
+			`This conversation could not be ${done}. Try again.`,
+			"warning",
+			"error",
+		);
 	const remove = api.useMutation("delete", "/chats/{id}", {
 		onSuccess: async () => {
 			onClosed?.();
 			await refreshChatHistory();
 		},
+		onError: () => failed("deleted"),
 	});
 	const change = (
 		body: NonNullable<Parameters<typeof update.mutate>[0]["body"]>,
+		options?: Parameters<typeof update.mutate>[1],
 	) => {
 		if (id) {
-			update.mutate({ params: { path: { id } }, body });
+			update.mutate({ params: { path: { id } }, body }, options);
 		}
 	};
 	const rename = () =>
@@ -107,10 +116,14 @@ export function ChatMenu({
 					icon: "archive",
 					section: "end",
 					disabled: chat.answering,
-					onPress: () => {
-						change({ status: "archived" });
-						onClosed?.();
-					},
+					onPress: () =>
+						change(
+							{ status: "archived" },
+							{
+								onSuccess: () => onClosed?.(),
+								onError: () => failed("archived"),
+							},
+						),
 				},
 				!!id && {
 					title: "Delete",
