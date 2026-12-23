@@ -365,18 +365,18 @@ notifications.openapi(
 	}),
 	async (c) => {
 		const filter = await visibility(c.get("user")!.id);
-		const [rows, [count]] = await Promise.all([
-			db
-				.select()
-				.from(notification)
-				.where(filter)
-				.orderBy(sql`${notification.createdAt} DESC`)
-				.limit(INBOX_ROWS),
-			db
-				.select({ value: sql<number>`count(*)::int` })
-				.from(notification)
-				.where(and(filter, isNull(notification.readAt))),
-		]);
+		// Count in the same query, so a concurrent read cannot skew the total.
+		const results = await db
+			.select({
+				row: notification,
+				unread: sql<number>`(count(*) filter (where ${notification.readAt} is null) over ())::int`,
+			})
+			.from(notification)
+			.where(filter)
+			.orderBy(sql`${notification.createdAt} DESC`)
+			.limit(INBOX_ROWS);
+		const rows = results.map((result) => result.row);
+		const unreadRows = results[0]?.unread ?? 0;
 		const groups = await groupRetirementNotices(rows);
 		// A merged entry counts as one unread alert.
 		const mergedUnread = groups.reduce((total, group) => {
@@ -398,7 +398,7 @@ notifications.openapi(
 					readAt: unread ? null : (item.readAt?.toISOString() ?? null),
 				};
 			}),
-			unreadCount: count.value - mergedUnread,
+			unreadCount: unreadRows - mergedUnread,
 		});
 	},
 );

@@ -329,7 +329,7 @@ export async function processNotifications(now = new Date()): Promise<void> {
 							type: "model_retirement",
 							eventKey: retirementEventKey(audience, mapping.id, kind, date),
 							title: `Model ${kind === "deprecated" ? "deprecation" : "deactivation"} approaching`,
-							message: `${used.provider}/${used.model}${mapping.region ? ` (${mapping.region})` : ""} is scheduled to be ${kind} on ${date.toISOString().slice(0, 10)}. ${projectLabel} used it in the last 30 days. ${RETIREMENT_ADVICE}`,
+							message: `${used.provider}/${used.model}${mapping.region ? ` (${mapping.region})` : ""} is scheduled to be ${kind} on ${date.toISOString().slice(0, 10)}. ${projectLabel} used it in the last 30 days.`,
 							href: "/models",
 						});
 					}
