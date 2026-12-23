@@ -288,7 +288,7 @@ function Login() {
 							isLoading={isLoading}
 							setIsLoading={setIsLoading}
 							callbackPath={returnUrl}
-							errorCallbackPath="/login"
+							errorCallbackPath={`/login?returnUrl=${encodeURIComponent(returnUrl)}`}
 							newUserCallbackPath={returnUrl}
 						/>
 
