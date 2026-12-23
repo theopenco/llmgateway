@@ -13,6 +13,7 @@ import {
 	signInWithGoogle,
 } from "@/testing-unverified.js";
 import { deleteAll } from "@/testing.js";
+import { setBlockedSignupEmailDomains } from "@/utils/email-domain-blocking.js";
 import { sendTransactionalEmail } from "@/utils/email.js";
 
 import { db, eq, tables } from "@llmgateway/db";
@@ -30,6 +31,7 @@ vi.mock(import("@/utils/email.js"), async (importOriginal) => ({
 
 const wrong = "typo@example.com";
 const right = "right@example.com";
+const free = "free@example.com";
 const HOUR_MS = 60 * 60 * 1000;
 
 describe("an unverified account without a password", () => {
@@ -52,6 +54,7 @@ describe("an unverified account without a password", () => {
 	const removePending = async () =>
 		await redisClient.del(
 			...getEmailChangeRateLimitKeys(userId, right),
+			...getEmailChangeRateLimitKeys(userId, free),
 			...getEmailChangeProofRateLimitKeys(userId, new Headers()),
 		);
 
@@ -127,10 +130,10 @@ describe("an unverified account without a password", () => {
 		await createUnverifiedUser("other", right, { verified: true });
 		const taken = await correct();
 		const takenBody = await taken.text();
-		const free = await correct("free@example.com");
+		const untaken = await correct(free);
 		expect([taken.status, takenBody]).toEqual([
-			free.status,
-			(await free.text()).replaceAll("free@example.com", right),
+			untaken.status,
+			(await untaken.text()).replaceAll(free, right),
 		]);
 		expect(taken.status).toBe(200);
 		expect(token()).toBeUndefined();
@@ -166,6 +169,19 @@ describe("an unverified account without a password", () => {
 			expect((await correct(address)).status, address).toBe(400);
 		}
 		expect(mails()).toEqual([]);
+	});
+
+	test("cannot move to a domain that was reserved or blocked meanwhile", async () => {
+		await correct();
+		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "example.com");
+		expect((await confirm(token()!)).status).toBe(400);
+		vi.stubEnv("SIGNUP_RESERVED_EMAIL_DOMAINS", "none");
+		await setBlockedSignupEmailDomains(["example.com"]);
+		expect((await confirm(token()!)).status).toBe(400);
+		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
+		// A refused link is not used up.
+		await setBlockedSignupEmailDomains([]);
+		expect((await confirm(token()!)).status).toBe(200);
 	});
 
 	test("cannot free its address or come back through the link once blocked", async () => {

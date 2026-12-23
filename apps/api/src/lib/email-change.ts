@@ -119,22 +119,33 @@ async function assertNoEnforcedSSO(
 	}
 }
 
+async function getRefusedDomains(): Promise<{
+	blocked: string[];
+	reserved: string[];
+}> {
+	const [blocked, { reservedDomains }] = await Promise.all([
+		getBlockedSignupEmailDomains(),
+		getSignInProtection(),
+	]);
+	return { blocked, reserved: getReservedSignupDomains(reservedDomains) };
+}
+
 /** The checks email sign-up applies to an address, so a change is no way around them. */
-async function assertEmailMaySignUp(email: string): Promise<void> {
+async function assertEmailMaySignUp(
+	email: string,
+	refused: Awaited<ReturnType<typeof getRefusedDomains>>,
+	database?: Parameters<typeof assertNoEnforcedSSO>[1],
+): Promise<void> {
 	if (process.env.HOSTED === "true") {
-		const { valid, message } = validateEmail(
-			email,
-			await getBlockedSignupEmailDomains(),
-		);
+		const { valid, message } = validateEmail(email, refused.blocked);
 		if (!valid) {
 			throw new HTTPException(400, { message });
 		}
 	}
-	await assertNoEnforcedSSO(email);
+	await assertNoEnforcedSSO(email, database);
 	// Sign-up lets invited and staff addresses at these domains through. Here
 	// every one is refused: telling them apart would show who they are.
-	const { reservedDomains } = await getSignInProtection();
-	if (isReservedDomain(email, getReservedSignupDomains(reservedDomains))) {
+	if (isReservedDomain(email, refused.reserved)) {
 		throw new HTTPException(400, {
 			message: "This email domain is not available for email changes.",
 		});
@@ -208,7 +219,7 @@ export async function requestEmailChange(
 			message: `To change your email address, sign out, sign in again with Google or GitHub, and make the change within ${PROVIDER_SIGN_IN_PROOF_MINUTES} minutes.`,
 		});
 	}
-	await assertEmailMaySignUp(newEmail);
+	await assertEmailMaySignUp(newEmail, await getRefusedDomains());
 
 	if (process.env.NODE_ENV === "production" && !process.env.RESEND_API_KEY) {
 		throw new HTTPException(503, {
@@ -324,6 +335,8 @@ export async function confirmEmailChange(
 	token: string,
 	headers: Headers,
 ): Promise<void> {
+	// Read first: inside the transaction it would take a second connection.
+	const refused = await getRefusedDomains();
 	const updated = await db
 		.transaction(async (tx) => {
 			const [pending] = await tx
@@ -377,8 +390,9 @@ export async function confirmEmailChange(
 					message: "This email change link is no longer valid",
 				});
 			}
-			// It may have started since the request, and would end the way back in.
-			await assertNoEnforcedSSO(change.newEmail, tx);
+			// The rules may have changed since the request; enforced SSO would even
+			// end the way back in.
+			await assertEmailMaySignUp(change.newEmail, refused, tx);
 			const [existing] = await tx
 				.select({ id: tables.user.id })
 				.from(tables.user)
