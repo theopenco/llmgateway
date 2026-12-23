@@ -382,6 +382,7 @@ import {
 	mappingSupportsAnthropicSafeguards,
 } from "./tools/anthropic-safeguards.js";
 import { buildRoutingAttempt } from "./tools/build-routing-attempt.js";
+import { canceledStreamOutputTokens } from "./tools/canceled-stream-output-tokens.js";
 import {
 	checkContentFilter,
 	getContentFilterMethod,
@@ -1876,6 +1877,7 @@ function replayProviderResponse(
 	replayChunks: Uint8Array[],
 	timing?: ProviderStreamTiming,
 ) {
+	let failure: { error: unknown } | null = null;
 	const replayStream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			try {
@@ -1897,7 +1899,14 @@ function replayProviderResponse(
 
 				controller.close();
 			} catch (error) {
-				controller.error(error);
+				failure = { error };
+			}
+		},
+		// Runs once the queue is empty: erroring earlier would drop events already
+		// received, such as the final usage.
+		pull(controller) {
+			if (failure) {
+				controller.error(failure.error);
 			}
 		},
 		async cancel(reason) {
@@ -13057,6 +13066,7 @@ chat.openapi(completions, async (c) => {
 				let finishReason: string | null = null;
 				let promptTokens = null;
 				let completionTokens: number | null = null;
+				let finalUsageReported = false;
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
 				let cachedTokens: number | null = null;
@@ -14534,6 +14544,7 @@ chat.openapi(completions, async (c) => {
 								}
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
+									finalUsageReported = finishReason !== null;
 								}
 								if (usage.totalTokens !== null) {
 									totalTokens = usage.totalTokens;
@@ -14876,6 +14887,25 @@ chat.openapi(completions, async (c) => {
 
 						calculatedTotalTokens =
 							(calculatedPromptTokens ?? 0) + (calculatedCompletionTokens ?? 0);
+					}
+
+					if (canceled) {
+						const outputTokens = canceledStreamOutputTokens({
+							reported: completionTokens,
+							reportedFinal: finalUsageReported,
+							text: withRefusal(fullContent, fullRefusal),
+							reasoning: fullReasoningContent,
+							toolCalls: streamingToolCalls,
+							imageTokens:
+								imageByteSize > 0 ? 258 + Math.ceil(imageByteSize / 750) : 0,
+							maxOutput:
+								(getUsedProviderMapping()?.maxOutput ?? Infinity) * (n ?? 1),
+						});
+						if (outputTokens !== completionTokens) {
+							calculatedCompletionTokens = outputTokens;
+							calculatedTotalTokens =
+								(calculatedPromptTokens ?? 0) + (outputTokens ?? 0);
+						}
 					}
 
 					// Approximate reasoning tokens when the provider streamed reasoning
