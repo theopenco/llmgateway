@@ -107,6 +107,10 @@ export function EmailVerificationDialog({
 	useEffect(
 		() =>
 			onEmailNotVerified(() => {
+				// A further refusal must not clear what is being typed.
+				if (open) {
+					return;
+				}
 				generation.current++;
 				setView("resend");
 				setNewEmail("");
@@ -116,7 +120,7 @@ export function EmailVerificationDialog({
 				// Both actions load it again when this fails.
 				loadAccount(apiUrl).then(setAccount, () => setAccount(null));
 			}),
-		[apiUrl],
+		[apiUrl, open],
 	);
 
 	/** An edit makes the last answer obsolete, but not one still to come. */

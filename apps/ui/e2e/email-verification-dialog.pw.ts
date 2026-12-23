@@ -57,6 +57,30 @@ test("a pending resend does not count as an address change", async ({
 	).toBeVisible();
 });
 
+test("another refusal keeps what was typed", async ({ page }) => {
+	const dialog = await openDialog(page);
+	await dialog.getByRole("button", { name: "Change email address" }).click();
+	const input = dialog.getByLabel("New email address");
+	await input.fill("right@example.com");
+	await page.evaluate(() =>
+		window.dispatchEvent(new Event("llmgateway:email-not-verified")),
+	);
+	await dialog.getByRole("button", { name: "Send confirmation link" }).click();
+	await expect(
+		dialog.getByText("Check right@example.com for a confirmation link"),
+	).toBeVisible();
+
+	// Once closed, the next refusal starts over.
+	await page.keyboard.press("Escape");
+	await expect(dialog).toHaveCount(0);
+	await page.evaluate(() =>
+		window.dispatchEvent(new Event("llmgateway:email-not-verified")),
+	);
+	await expect(
+		dialog.getByRole("button", { name: "Resend verification email" }),
+	).toBeEnabled();
+});
+
 test("a sent change can be corrected right away", async ({ page }) => {
 	const dialog = await openDialog(page);
 	await dialog.getByRole("button", { name: "Change email address" }).click();
