@@ -216,7 +216,7 @@ a mapping that has `imageOutputTokensByResolution`.
 | ------------------- | ------------------------------------------------------------ | ----------------------- |
 | `imageGenerations`  | above                                                        | `images.e2e.ts`         |
 | `embeddings`        | input tokens only                                            | `embeddings.e2e.ts`     |
-| `speechGenerations` | `outputAudioPrice`, `inputCharacterPrice`, `supportedVoices` | `speech.e2e.ts`         |
+| `speechGenerations` | `outputAudioPrice`, `inputCharacterPrice`, `supportedVoices`, `supportedSpeechLanguages` | `speech.e2e.ts`         |
 | `transcriptions`    | `inputAudioHourPrice`                                        | `transcriptions.e2e.ts` |
 | `ocr`               | `ocrPagePrice`                                               | `ocr.e2e.ts`            |
 | `rerank`            | token prices                                                 | `rerank.e2e.ts`         |
