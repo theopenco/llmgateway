@@ -45,6 +45,7 @@ export * from "./web-search-format.js";
 export { fetchNoRedirect, RedirectError } from "./fetch-no-redirect.js";
 
 export * from "./notification-access.js";
+export * from "./retirement-notices.js";
 export * from "./compliance-alerts.js";
 export * from "./data-streams.js";
 export * from "./data-stream-runner.js";

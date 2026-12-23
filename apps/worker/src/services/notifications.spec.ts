@@ -401,13 +401,73 @@ describe("usage notifications", () => {
 			.map((call) => call[0])
 			.find((payload) => payload.subject.startsWith("Model deactivation"));
 		expect(retirement.subject).toBe("Model deactivation approaching (2)");
-		expect(retirement.text).toContain("test-provider/test-model");
-		expect(retirement.text).toContain("test-provider/other-model");
+		expect(retirement.text).toContain("- test-model is scheduled");
+		expect(retirement.text).toContain("- other-model is scheduled");
+		expect(retirement.text.match(/Move to a newer/g)).toHaveLength(1);
 		expect(
 			(await db.query.notification.findMany()).every((n) => n.emailSentAt),
 		).toBe(true);
 		await deliverNotificationEmails(now);
 		expect(send).toHaveBeenCalledTimes(2);
+	});
+	it("merges one model's retirement across providers and projects", async () => {
+		await enable("model_retirement", "alert-owner", true);
+		await insertUsage();
+		await db.insert(tables.organization).values({
+			id: "alert-org-2",
+			name: "Second Organization",
+			billingEmail: "owner@example.com",
+		});
+		await db.insert(tables.userOrganization).values({
+			userId: "alert-owner",
+			organizationId: "alert-org-2",
+			role: "owner",
+		});
+		await db.insert(tables.project).values([
+			{ id: "project-b", organizationId: "alert-org", name: "Another" },
+			{ id: "project-c", organizationId: "alert-org-2", name: "Test Project" },
+		]);
+		await db.insert(tables.modelProviderMapping).values(
+			["east", "west"].map((region) => ({
+				id: `mapping-${region}`,
+				modelId: "test-model",
+				providerId: "test-provider",
+				externalId: "test-model",
+				region,
+				deactivatedAt: daysFromNow(7),
+			})),
+		);
+		await db.insert(tables.apiKey).values(
+			["project-b", "project-c"].map((projectId) => ({
+				id: `key-${projectId}`,
+				...hashApiKeyForStorage(`test-token-${projectId}`),
+				description: "Test key",
+				projectId,
+				createdBy: "alert-owner",
+			})),
+		);
+		await db.insert(tables.apiKeyHourlyModelStats).values(
+			["project-b", "project-c"].flatMap((projectId) =>
+				["east", "west"].map((region) => ({
+					projectId,
+					apiKeyId: `key-${projectId}`,
+					usedModel: `test-provider/test-model:${region}`,
+					usedProvider: "test-provider",
+					hourTimestamp: minutesAgo(60),
+					requestCount: 10,
+				})),
+			),
+		);
+		await processNotifications(now);
+		expect(await db.query.notification.findMany()).toHaveLength(5);
+		expect(send).toHaveBeenCalledTimes(1);
+		const { subject, text } = send.mock.calls[0][0];
+		const date = daysFromNow(7).toISOString().slice(0, 10);
+		expect(subject).toBe("Model deactivation approaching");
+		expect(text.split("\n\n").slice(0, 2)).toEqual([
+			`test-model is scheduled to be deactivated on ${date} on test-provider (default, east, west).\nUsed in the last 30 days by: Another, Test Project (Second Organization), Test Project (Test Organization)`,
+			"Move to a newer active model before this date; compare capabilities and pricing in the model catalogue.",
+		]);
 	});
 	it("stops emailing an address that used the one-click link, permanently", async () => {
 		await enable("budget", "alert-owner", true);
