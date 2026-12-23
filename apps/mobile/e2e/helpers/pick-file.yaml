@@ -1,0 +1,10 @@
+appId: io.llmgateway.lounge
+---
+# iOS 26's Files picker leaves its entries out of the accessibility tree. The
+# newest picture is first; images.yaml saves one.
+- waitForAnimationToEnd:
+    timeout: 5000
+- tapOn:
+    point: 18%, 30%
+- waitForAnimationToEnd:
+    timeout: 3000

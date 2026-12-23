@@ -1,0 +1,10 @@
+appId: io.llmgateway.lounge
+---
+# Starts a conversation with the model called NAME, found by SEARCH.
+- tapOn: "New conversation"
+- runFlow:
+    file: choose-model.yaml
+    env:
+      PICKER: "Model: .*"
+      SEARCH: ${SEARCH}
+      NAME: ${NAME}

@@ -56,7 +56,6 @@ const TOP_CATEGORIES = 5;
 const TOP_MODELS = 5;
 const TOP_PROVIDERS = 5;
 const TOP_ORGANIZATION_CATEGORIES = 10;
-const TOP_ORGANIZATION_MODELS = 10;
 const TOP_API_KEYS = 5;
 const TOP_ORGANIZATION_API_KEYS = 10;
 const TOP_GLOBAL_MODELS = 25;
@@ -984,6 +983,7 @@ const activityResponseSchema = z
 			violationRate: z.number(),
 		}),
 		topCategories: z.array(categoryCountSchema),
+		// Every model with checks in the window, most violations first.
 		topModels: z.array(modelBreakdownSchema),
 		topApiKeys: z.array(organizationApiKeySchema),
 		data: z.array(
@@ -1012,7 +1012,7 @@ const getOrganizationActivity = createRoute({
 				"application/json": { schema: activityResponseSchema },
 			},
 			description:
-				"One organization's gateway content filter activity over time: sampled, violating and blocked requests per bucket, plus window totals, top categories, top models and top API keys.",
+				"One organization's gateway content filter activity over time: sampled, violating and blocked requests per bucket, plus window totals, top categories, every model and top API keys.",
 		},
 		404: {
 			description: "Organization not found.",
@@ -1114,8 +1114,12 @@ adminContentFilter.openapi(getOrganizationActivity, async (c) => {
 				contentFilterHourlyModelStats.usedModel,
 				contentFilterHourlyModelStats.usedProvider,
 			)
-			.orderBy(desc(modelViolations), desc(modelSampled))
-			.limit(TOP_ORGANIZATION_MODELS),
+			.orderBy(
+				desc(modelViolations),
+				desc(modelSampled),
+				asc(contentFilterHourlyModelStats.usedModel),
+				asc(contentFilterHourlyModelStats.usedProvider),
+			),
 		db
 			.select({ ...apiKeyColumns, projectName: tables.project.name })
 			.from(contentFilterHourlyApiKeyStats)

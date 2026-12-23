@@ -17,9 +17,9 @@ jest.mock("react-native-keychain", () => ({
 }));
 beforeEach(() => jest.resetAllMocks());
 
-test("restores the selected model and defaults to Auto only when none is saved", async () => {
+test("restores the selected model and begins with the web app's when none is saved", async () => {
 	jest.mocked(Keychain.getGenericPassword).mockResolvedValue(false);
-	expect(await loadCanvasModel()).toBe("auto");
+	expect(await loadCanvasModel()).toBe("claude-sonnet-5-5");
 	jest.mocked(Keychain.getGenericPassword).mockResolvedValue({
 		username: "model",
 		password: "selected-model",

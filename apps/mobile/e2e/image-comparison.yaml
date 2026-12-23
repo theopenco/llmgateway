@@ -1,143 +1,56 @@
 appId: io.llmgateway.lounge
 ---
-- evalScript: ${output.imagePrompt = "Native comparison " + Date.now()}
+- evalScript: ${output.imagePrompt = "Native image comparison " + Date.now()}
 - runFlow: helpers/sign-in.yaml
 - runFlow: helpers/organization.yaml
+- runFlow: helpers/images.yaml
 - runFlow:
-    file: helpers/navigate.yaml
+    file: helpers/choose-model.yaml
     env:
-      DESTINATION: "Images"
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-image-2"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT Image 2"
-- scrollUntilVisible:
-    element: "Compare another model"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- tapOn: "Compare another model"
-- scrollUntilVisible:
-    element: "Model: Auto"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- runFlow: helpers/close-chat-options.yaml
-- tapOn: "Model: Auto"
-- tapOn:
-    id: "field-search-models"
-- inputText: "gpt-image-2.5-flare"
-- tapOn: "Done typing"
-- tapOn: "Choose GPT Image 2.5 Flare"
-- scrollUntilVisible:
-    element:
-      id: "field-image-prompt"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- tapOn:
-    id: "field-image-prompt"
-- inputText: ${output.imagePrompt}
-- tapOn: "Done typing"
-- scrollUntilVisible:
-    element: "Images per model: 1"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- tapOn: "Images per model: 1"
-- tapOn: "2"
-- scrollUntilVisible:
-    element: "Generate image"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- tapOn: "Generate image"
-- scrollUntilVisible:
-    element: "Generated image 1.2"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- assertVisible: "Generated image 1.2"
-- scrollUntilVisible:
-    element: "Generated image 2.2"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- assertVisible: "Generated image 2.2"
-- scrollUntilVisible:
-    element: "Save image 2.2"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- tapOn: "Save image 2.2"
+      PICKER: "Compare another model"
+      SEARCH: ${output.picture2Id}
+      NAME: ${output.picture2Name}
 - runFlow:
-    file: helpers/save-file.yaml
+    file: helpers/show-option.yaml
     env:
-      RETURN_TO: "Share image 2.2"
-- scrollUntilVisible:
-    element: "Add reference image"
-    direction: UP
-    centerElement: true
-    timeout: 45000
-- tapOn: "Add reference image"
-- waitForAnimationToEnd:
-    timeout: 5000
+      OPTION: "Pictures: .*"
+- tapOn: "Pictures: .*"
+- tapOn: "2 pictures.*"
 - tapOn:
-    point: 18%, 30%
-- assertVisible: "Reference image 1"
-- scrollUntilVisible:
-    element: "Edit images"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- tapOn: "Edit images"
-- scrollUntilVisible:
-    element: "Generated image 2.2"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- assertVisible: "Generated image 2.2"
-- scrollUntilVisible:
-    element:
-      id: "field-search-images"
-    direction: DOWN
-    centerElement: true
-    timeout: 45000
-- tapOn:
-    id: "field-search-images"
+    id: "field-describe-your-picture"
 - inputText: ${output.imagePrompt}
-- tapOn: "Done typing"
+- tapOn: "Create picture"
+- extendedWaitUntil:
+    visible: "Open picture 1.2"
+    timeout: 45000
 - scrollUntilVisible:
-    element: "Rename image"
+    element: "Open picture 2.2"
     direction: DOWN
     centerElement: true
     timeout: 45000
+- scrollUntilVisible:
+    element: "Save all"
+    direction: DOWN
+    centerElement: true
+- takeScreenshot: artifacts/image-comparison
+- tapOn: "Save all"
+- runFlow: helpers/saved-to-photos.yaml
+- tapOn: "Your pictures"
 - tapOn:
-    text: "Rename image"
-    index: 0
-- eraseText
+    id: "field-search-your-pictures"
+- inputText: ${output.imagePrompt}
+- pressKey: Enter
+- tapOn: ${"Options for " + output.imagePrompt}
+- tapOn: "Rename"
+- eraseText: 80
 - inputText: ${output.imagePrompt + " renamed"}
 - tapOn: "OK"
-- tapOn:
-    text: "Done typing"
-    optional: true
-- assertVisible: ${"View " + output.imagePrompt + " renamed"}
-- repeat:
-    times: 2
-    commands:
-      - scrollUntilVisible:
-          element: "Delete image"
-          direction: DOWN
-          centerElement: true
-          timeout: 45000
-      - tapOn:
-          text: "Delete image"
-          index: 0
-      - tapOn: "Delete generation"
-      - tapOn:
-          text: "Done typing"
-          optional: true
-- assertNotVisible: ${"View " + output.imagePrompt + ".*"}
+- extendedWaitUntil:
+    visible: ${"Open " + output.imagePrompt + " renamed"}
+    timeout: 10000
+- tapOn: ${"Options for " + output.imagePrompt + " renamed"}
+- tapOn: "Delete"
+- tapOn: "Delete picture"
+- extendedWaitUntil:
+    visible: "Nothing matches"
+    timeout: 10000

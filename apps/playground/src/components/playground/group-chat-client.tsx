@@ -14,13 +14,14 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useRefreshCredits } from "@/hooks/useRefreshCredits";
 import { useUser } from "@/hooks/useUser";
 import { playgroundProjectHeaders } from "@/lib/constants";
-import { councilInstruction, readCouncil } from "@/lib/council-session";
+import { readCouncil } from "@/lib/council-session";
 import { requestEnsuredKey } from "@/lib/ensure-key-request";
 import { mapModels } from "@/lib/mapmodels";
 import { isGroupChatModel } from "@/lib/model-studio";
 import { shouldDisableFallback } from "@/lib/no-fallback";
 
 import { getProviderIcon } from "@llmgateway/shared/components";
+import { councilInstruction } from "@llmgateway/shared/council";
 import { usePostHog } from "@llmgateway/shared/posthog-lazy";
 
 import type { GroupMessage } from "@/lib/council-session";

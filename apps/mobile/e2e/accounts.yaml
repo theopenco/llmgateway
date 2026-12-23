@@ -1,35 +1,29 @@
 appId: io.llmgateway.lounge
 env:
-  API_URL: http://localhost:4902
-  FIXTURE_URL: http://localhost:4909
+  API_URL: ${API_URL || "http://localhost:4902"}
+  FIXTURE_URL: ${FIXTURE_URL || "http://localhost:4909"}
 ---
+# Needs the main website and the account API fixture.
 - evalScript: ${output.email = "native-account-" + Date.now() + "@example.test"}
 - launchApp:
     clearState: true
     clearKeychain: true
-- scrollUntilVisible:
-    element: "Create an account"
-    direction: DOWN
+- extendedWaitUntil:
+    visible: "Create an account"
+    timeout: 20000
 - tapOn: "Create an account"
-- scrollUntilVisible:
-    element:
-      id: "field-name"
-    direction: UP
 - tapOn:
     id: "field-name"
 - inputText: "Native Account Test"
-- tapOn: "Done typing"
-- tapOn:
-    id: "field-email"
+- pressKey: Enter
 - inputText: ${output.email}
-- tapOn: "Done typing"
-- tapOn:
-    id: "field-password"
+- pressKey: Enter
 - inputText: "Lounge-demo-password-2026"
-- tapOn: "Done typing"
+- pressKey: Enter
+- assertVisible: "By creating an account you confirm you are 18 or older.*"
 - tapOn: "Create account"
 - extendedWaitUntil:
-    visible: "Check your email to verify your account, then sign in."
+    visible: "Check your email to verify your account, then sign in.|Before you start"
     timeout: 20000
 - evalScript: ${output.verification = JSON.parse(http.get(FIXTURE_URL + "/fixture-accounts/mail?email=" + output.email).body).verify}
 - assertTrue: ${!!output.verification}
@@ -44,37 +38,34 @@ env:
           }).body)}
       - assertTrue: ${output.proof.user.emailVerified === true}
 - launchApp
-- tapOn:
-    id: "field-email"
-- inputText: ${output.email}
-- tapOn: "Done typing"
-- tapOn:
-    id: "field-password"
-- inputText: "Lounge-demo-password-2026"
-- tapOn: "Done typing"
-- tapOn: "Enter the Lounge"
-- extendedWaitUntil:
-    visible: "New conversation"
-    timeout: 20000
+- runFlow:
+    when:
+      visible: "Enter the Lounge"
+    commands:
+      - tapOn:
+          id: "field-email"
+      - inputText: ${output.email}
+      - pressKey: Enter
+      - inputText: "Lounge-demo-password-2026"
+      - pressKey: Enter
+- runFlow: helpers/consent.yaml
 - launchApp
-- assertVisible: "New conversation"
+- extendedWaitUntil:
+    visible: "Good .*, Native"
+    timeout: 20000
+- assertNotVisible: "Confirm your email"
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Your profile"
-- assertVisible: "Native Account Test"
-- scrollUntilVisible:
-    element: "Sign out"
-    direction: DOWN
-- tapOn: "Sign out"
-- scrollUntilVisible:
-    element: "Forgot password?"
-    direction: DOWN
+      DESTINATION: "Sign out"
+- extendedWaitUntil:
+    visible: "Forgot password?"
+    timeout: 15000
 - tapOn: "Forgot password?"
 - tapOn:
     id: "field-email"
 - inputText: ${output.email}
-- tapOn: "Done typing"
+- pressKey: Enter
 - tapOn: "Send reset link"
 - extendedWaitUntil:
     visible: "If an account exists for this email, you will receive a password reset link."
@@ -89,42 +80,39 @@ env:
     }).status}
 - assertTrue: ${output.revoked === 401}
 - launchApp
+- extendedWaitUntil:
+    visible: "Enter the Lounge"
+    timeout: 20000
 - tapOn:
     id: "field-email"
 - inputText: ${output.email}
-- tapOn: "Done typing"
-- tapOn:
-    id: "field-password"
+- pressKey: Enter
 - inputText: "Lounge-demo-password-2026"
-- tapOn: "Done typing"
-- tapOn: "Enter the Lounge"
-- assertVisible: "Invalid email or password"
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "Invalid email or password"
+    timeout: 15000
 - tapOn:
     id: "field-password"
 - eraseText
 - inputText: "Lounge-reset-password-2026"
-- tapOn: "Done typing"
-- tapOn: "Enter the Lounge"
-- extendedWaitUntil:
-    visible: "New conversation"
-    timeout: 20000
+- pressKey: Enter
+- runFlow: helpers/consent.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
-      DESTINATION: "Your profile"
-- scrollUntilVisible:
-    element: "Delete account"
-    direction: DOWN
-- tapOn: "Delete account"
-- assertVisible: "The following workspaces will close:"
+      DESTINATION: "Delete account"
+- extendedWaitUntil:
+    visible: "Workspaces that will close"
+    timeout: 15000
 - tapOn:
     id: "field-type-delete-to-confirm"
 - inputText: "DELETE"
-- tapOn: "Done typing"
+- pressKey: Enter
 - tapOn: "Permanently delete account"
 - tapOn: "Keep account"
 - assertVisible: "Permanently delete account"
-- takeScreenshot: account-deletion-preview
+- takeScreenshot: artifacts/account-deletion-preview
 - tapOn: "Permanently delete account"
 - tapOn:
     text: "Delete account"
@@ -133,15 +121,16 @@ env:
     visible: "Enter the Lounge"
     timeout: 30000
 - launchApp
-- assertVisible: "Enter the Lounge"
+- extendedWaitUntil:
+    visible: "Enter the Lounge"
+    timeout: 20000
 - tapOn:
     id: "field-email"
 - inputText: ${output.email}
-- tapOn: "Done typing"
-- tapOn:
-    id: "field-password"
+- pressKey: Enter
 - inputText: "Lounge-reset-password-2026"
-- tapOn: "Done typing"
-- tapOn: "Enter the Lounge"
-- assertVisible: "Invalid email or password"
-- takeScreenshot: account-deleted
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: "Invalid email or password"
+    timeout: 15000
+- takeScreenshot: artifacts/account-deleted

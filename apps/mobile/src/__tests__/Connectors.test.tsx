@@ -10,6 +10,7 @@ import { Alert } from "react-native";
 
 import { api, queryClient } from "@/api/client";
 import { authorizeConnector } from "@/api/connectors";
+import { toast } from "@/components/Toast";
 import { Connectors } from "@/screens/Connectors";
 
 jest.mock("@/api/client", () => ({
@@ -17,6 +18,7 @@ jest.mock("@/api/client", () => ({
 	queryClient: { invalidateQueries: jest.fn() },
 }));
 jest.mock("@/api/connectors", () => ({ authorizeConnector: jest.fn() }));
+jest.mock("@/components/Toast", () => ({ toast: jest.fn() }));
 jest.useFakeTimers();
 const update = jest.fn();
 const remove = jest.fn();
@@ -74,12 +76,9 @@ async function show() {
 	return userEvent.setup();
 }
 
-test("searches the catalogue and leaves unavailable connectors disabled", async () => {
+test("searches the catalogue and leaves out apps that cannot connect", async () => {
 	const user = await show();
-	expect(screen.getByText("Not configured")).toBeOnTheScreen();
-	expect(
-		screen.queryByRole("button", { name: "Connect Linear" }),
-	).not.toBeOnTheScreen();
+	expect(screen.queryByText("Linear")).not.toBeOnTheScreen();
 	await user.type(screen.getByLabelText("Search connectors"), "mail");
 	expect(
 		screen.getByRole("button", { name: "Connect Gmail" }),
@@ -87,15 +86,13 @@ test("searches the catalogue and leaves unavailable connectors disabled", async 
 	expect(screen.queryByText("Shopify")).not.toBeOnTheScreen();
 	await user.clear(screen.getByLabelText("Search connectors"));
 	await user.type(screen.getByLabelText("Search connectors"), "no match");
-	expect(
-		screen.getByText("No connectors match your search."),
-	).toBeOnTheScreen();
+	expect(screen.getByText("No apps match")).toBeOnTheScreen();
 });
 
 test("reports successful sign-in and refreshes account connections", async () => {
 	const user = await show();
 	await user.press(screen.getByRole("button", { name: "Connect Gmail" }));
-	expect(await screen.findByText("Connected to Gmail.")).toBeOnTheScreen();
+	await waitFor(() => expect(toast).toHaveBeenCalledWith("Connected to Gmail"));
 	expect(authorizeConnector).toHaveBeenCalledWith(
 		"gmail",
 		undefined,
@@ -117,11 +114,13 @@ test("keeps a failed sign-in retryable and describes browser cancellation", asyn
 		"Try signing in again.",
 	);
 	await user.press(screen.getByRole("button", { name: "Connect Gmail" }));
-	expect(
-		await screen.findByText(
-			"Sign-in cancelled. Your connections are unchanged.",
+	await waitFor(() =>
+		expect(toast).toHaveBeenCalledWith(
+			"Sign-in cancelled",
+			"info",
+			"selection",
 		),
-	).toBeOnTheScreen();
+	);
 	expect(screen.queryByRole("alert")).not.toBeOnTheScreen();
 });
 

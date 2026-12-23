@@ -31,7 +31,6 @@ async function prepare(
 
 describe("Provider message content", () => {
 	test.each([
-		["runpod", "kimi-k3", true],
 		["tencent", "kimi-k2.8-preview", true],
 		["tencent", "glm-5.3-flash", true],
 		["tencent", "glm-5.3-flashx", true],

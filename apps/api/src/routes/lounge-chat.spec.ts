@@ -553,6 +553,43 @@ describe("native Lounge chat proposals", () => {
 		expect(String(upstream.mock.calls[0][1]?.body)).toContain(url);
 		expect(fetchSafeUserUrl).not.toHaveBeenCalled();
 	});
+	it.each([true, false])(
+		"sends the person's instructions ahead of the question (apps: %s)",
+		async (enabled) => {
+			await db.update(tables.loungeConnection).set({ enabled });
+			upstream.mockImplementation(async () =>
+				upstreamResponse([{ content: "Aye." }]),
+			);
+			const response = await request(
+				{
+					messages: [
+						{
+							id: "system",
+							role: "system",
+							parts: [{ type: "text", text: "Answer like a pirate." }],
+						},
+						userMessage,
+					],
+				},
+				fallbackHeaders(),
+			);
+			expect(await response.text()).toContain("Aye.");
+			expect(
+				JSON.parse(String(upstream.mock.calls[0][1]?.body)).messages,
+			).toMatchObject([
+				...(enabled
+					? []
+					: [
+							{
+								role: "system",
+								content: expect.stringMatching(/unavailable/i),
+							},
+						]),
+				{ role: "system", content: "Answer like a pirate." },
+				{ role: "user" },
+			]);
+		},
+	);
 	it("aborts the upstream request when the client stops generation", async () => {
 		upstream.mockImplementation(
 			async (_input, init) =>

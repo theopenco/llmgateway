@@ -1,0 +1,15 @@
+appId: io.llmgateway.lounge
+---
+# PICKER is the button that opens the list, SEARCH finds the model, NAME is its full name.
+- tapOn: ${PICKER}
+- extendedWaitUntil:
+    visible: "Choose your model"
+    timeout: 15000
+- tapOn:
+    id: "field-search-models"
+- inputText: ${SEARCH}
+- pressKey: Enter
+- tapOn: ${"Choose " + NAME}
+- extendedWaitUntil:
+    notVisible: "Choose your model"
+    timeout: 10000

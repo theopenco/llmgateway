@@ -25,6 +25,7 @@ import { deflateSync } from "node:zlib";
 import pg from "pg";
 
 import { buildCliEnv, isLocalGateway, unneededVariables } from "./cli-env.js";
+import { estimateRunCost } from "./run-cost.js";
 
 type CliId = "codex" | "opencode-chat" | "opencode-responses" | "claude";
 type ScenarioId =
@@ -1301,6 +1302,13 @@ async function main() {
 	const clis = values.clis.split(",") as CliId[];
 	const models = values.models.split(",");
 	const wanted = values.scenarios.split(",") as ScenarioId[];
+	const cost = estimateRunCost({ clis, models, scenarios: wanted });
+	const runs = clis.length * models.length * wanted.length;
+	print(
+		cost
+			? `${runs} runs against ${baseUrl}, estimated cost up to about $${cost.toFixed(2)} (list price, no caching)`
+			: `${runs} runs against ${baseUrl}, estimated cost unknown`,
+	);
 	for (const model of models) {
 		for (const cli of clis) {
 			for (const scenario of wanted) {
@@ -1371,7 +1379,9 @@ async function main() {
 	].join("\n");
 	writeFileSync(join(outDir, "results.json"), JSON.stringify(rows, null, 2));
 	writeFileSync(join(outDir, "results.md"), `${table}\n`);
-	print(`\n${table}\n\nlogs: ${outDir}`);
+	print(
+		`\n${table}\n\nlogs: ${outDir} (can contain the gateway key; delete them when done)`,
+	);
 	await pool.end();
 	process.exit(rows.some((r) => r.status !== "pass") ? 1 : 0);
 }

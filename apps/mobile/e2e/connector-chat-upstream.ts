@@ -60,13 +60,17 @@ export async function connectorChatUpstream(
 			"The demo meeting starts at noon.",
 		),
 	);
-	const content = denied
-		? "Request declined. No mailbox access was performed."
-		: failed
-			? "The previous action has an uncertain result. I will not repeat it."
-			: read
-				? "The demo meeting starts at noon."
-				: null;
+	const content = prompt.includes("NATIVE_CONNECTOR_SKILL")
+		? prompt.includes("End every reply with the word ORBIT.")
+			? "The instructions arrived. ORBIT"
+			: "The instructions are missing."
+		: denied
+			? "Request declined. No mailbox access was performed."
+			: failed
+				? "The previous action has an uncertain result. I will not repeat it."
+				: read
+					? "The demo meeting starts at noon."
+					: null;
 	const name = outputs.length
 		? "gmail__read_message"
 		: "gmail__search_messages";
