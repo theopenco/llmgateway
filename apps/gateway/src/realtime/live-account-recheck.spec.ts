@@ -43,9 +43,34 @@ describe("an open live session", () => {
 		vi.unstubAllEnvs();
 	});
 
-	test("ends at the next event once its key is disabled", async () => {
+	const disableKey = async () => {
+		await db
+			.update(tables.apiKey)
+			.set({ status: "inactive" })
+			.where(eq(tables.apiKey.id, "live-key"));
+		await clearCache();
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockReturnValue(now + 6000);
+	};
+
+	/** Runs a client against the gateway in front of a stub provider. */
+	const connect = async (
+		run: (session: {
+			client: WebSocket;
+			received: string[];
+			events: LiveEvent[];
+			send: (type: string) => void;
+		}) => Promise<void>,
+		beforeAccept: () => Promise<void> = async () => undefined,
+	) => {
 		const received: string[] = [];
-		const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+		const upstream = new WebSocketServer({
+			host: "127.0.0.1",
+			port: 0,
+			verifyClient: (_info, accept) => {
+				void beforeAccept().then(() => accept(true));
+			},
+		});
 		upstream.on("connection", (socket) => {
 			const send = (event: object) => socket.send(JSON.stringify(event));
 			socket.on("message", (data) => {
@@ -81,15 +106,24 @@ describe("an open live session", () => {
 		client.on("message", (data) =>
 			events.push(JSON.parse(data.toString()) as LiveEvent),
 		);
-		const types = () => events.map(({ type }) => type);
-		const audio = () =>
-			client.send(
-				JSON.stringify({ type: "session.input_audio.append", audio: "AAAA" }),
-			);
+		const send = (type: string) =>
+			client.send(JSON.stringify({ type, audio: "AAAA" }));
 		try {
 			await once(client, "open");
+			await run({ client, received, events, send });
+		} finally {
+			client.terminate();
+			upstream.close();
+			server.closeAllConnections();
+			await new Promise((resolve) => server.close(resolve));
+		}
+	};
+
+	test("ends at the next event once its key is disabled", async () => {
+		await connect(async ({ client, received, events, send }) => {
+			const types = () => events.map(({ type }) => type);
 			client.send(JSON.stringify({ type: "session.start" }));
-			audio();
+			send("session.input_audio.append");
 			await vi.waitFor(() =>
 				expect(types()).toEqual([
 					"session.started",
@@ -97,14 +131,8 @@ describe("an open live session", () => {
 				]),
 			);
 
-			await db
-				.update(tables.apiKey)
-				.set({ status: "inactive" })
-				.where(eq(tables.apiKey.id, "live-key"));
-			await clearCache();
-			const now = Date.now();
-			vi.spyOn(Date, "now").mockReturnValue(now + 6000);
-			audio();
+			await disableKey();
+			send("session.input_audio.append");
 			await vi.waitFor(() =>
 				expect(received.slice(2)).toEqual(["session.close"]),
 			);
@@ -116,11 +144,16 @@ describe("an open live session", () => {
 			await vi.waitFor(async () =>
 				expect(await db.query.log.findMany()).toHaveLength(1),
 			);
-		} finally {
-			client.terminate();
-			upstream.close();
-			server.closeAllConnections();
-			await new Promise((resolve) => server.close(resolve));
-		}
+		});
+	}, 20_000);
+
+	test("does not start when its key is disabled while the provider connects", async () => {
+		await connect(async ({ client, received, events }) => {
+			client.send(JSON.stringify({ type: "session.start" }));
+			await vi.waitFor(() => expect(events).not.toEqual([]));
+			expect(events[0].error?.code).toBe("api_key_revoked");
+			await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
+			expect(received).toEqual([]);
+		}, disableKey);
 	}, 20_000);
 });

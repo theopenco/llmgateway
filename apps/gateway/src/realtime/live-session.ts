@@ -16,6 +16,7 @@ import {
 	markRealtimeSessionUpstream,
 	recordLiveUsage,
 } from "./billing.js";
+import { maxMessageBytes } from "./connect-upstream.js";
 import {
 	LEASE_HEARTBEAT_INTERVAL_MS,
 	releaseRealtimeLease,
@@ -51,13 +52,15 @@ const pingIntervalMs = () =>
 	Number(process.env.REALTIME_PING_INTERVAL_MS) || 15_000;
 
 /**
- * Content reaches the provider at most this long after the account was last
- * checked: usage reports, which also check it, come at the provider's pace.
+ * Content waits for a new account check once the last one is this old: usage
+ * reports, which also check it, come at the provider's pace.
  */
 const REAUTHORIZE_INTERVAL_MS = 5000;
 
 /** Client content that may wait for an account check: two of the largest messages. */
-const MAX_WAITING_BYTES = 16 * 1024 * 1024;
+const maxWaitingBytes = () => 2 * maxMessageBytes();
+/** What a waiting message counts at least, so empty ones are bounded too. */
+const MIN_WAITING_MESSAGE_BYTES = 1024;
 
 /**
  * Client events the gateway forwards once the session has started. Anything
@@ -89,7 +92,8 @@ function rawDataText(data: RawData): string {
 }
 
 function isSessionClose(text: string): boolean {
-	if (!text.includes("session.close")) {
+	// Spares parsing audio twice; an escaped type has a backslash.
+	if (!text.includes("session.close") && !text.includes("\\u")) {
 		return false;
 	}
 	try {
@@ -149,6 +153,8 @@ export interface LiveProxySessionOptions {
 	clientSocket: WebSocket;
 	upstreamSocket: WebSocket;
 	preflight: RealtimePreflightResult;
+	/** When preflight began to read the account. */
+	authorizedAt: number;
 	gatewayToken: string;
 	requestedModel: string;
 	sessionRecordId: string;
@@ -192,20 +198,20 @@ export class LiveProxySession {
 		pausedSeconds: 0,
 	};
 	private closedEventSeen = false;
-	/** Close code and reason to apply once session.closed has been billed. */
+	/**
+	 * Close code and reason to apply once session.closed has been billed. Nothing
+	 * more from the client is forwarded from then on.
+	 */
 	private pendingClose: { code: number; reason: string } | null = null;
 	private closeTimer: NodeJS.Timeout | null = null;
 	private gateRunning = false;
-	/** When the account was last checked; preflight did it for a new session. */
-	private authorizedAt = Date.now();
-	/** Set at once, while the shutdown still waits for the final billing. */
-	private refused = false;
+	/** When the last check that could read the account began. */
+	private authorizedAt: number;
 	/** The account itself may not go on: it gets no more model output. */
 	private cutOff = false;
 	/** Whether the client queue waits for an account check. */
 	private authorizing = false;
 	private clientGone = false;
-	/** session.close events in the queue; before session.start they are refused. */
 	private queuedCloses = 0;
 	/** Size of the client messages in the queue. */
 	private waitingBytes = 0;
@@ -222,6 +228,7 @@ export class LiveProxySession {
 		this.client = options.clientSocket;
 		this.upstream = options.upstreamSocket;
 		this.preflight = options.preflight;
+		this.authorizedAt = options.authorizedAt;
 		this.gatewayToken = options.gatewayToken;
 		this.requestedModel = options.requestedModel;
 		this.sessionRecordId = options.sessionRecordId;
@@ -234,18 +241,19 @@ export class LiveProxySession {
 			const text = rawDataText(data);
 			const bytes = Buffer.byteLength(text);
 			this.bytesIn += bytes;
-			if (this.finalized || this.pendingClose || this.refused) {
+			if (this.finalized || this.pendingClose) {
 				return;
 			}
 			// A stalled check must not keep a billed session open: a close overtakes
 			// the content that waits for it, which is then dropped.
 			const isClose = !isBinary && isSessionClose(text);
-			if (isClose && this.startSent && this.authorizing) {
+			if (isClose && this.authorizing) {
 				this.endSession(1000, "client_closed", text);
 				return;
 			}
-			this.waitingBytes += bytes;
-			if (this.authorizing && this.waitingBytes > MAX_WAITING_BYTES) {
+			const waiting = Math.max(bytes, MIN_WAITING_MESSAGE_BYTES);
+			this.waitingBytes += waiting;
+			if (this.authorizing && this.waitingBytes > maxWaitingBytes()) {
 				this.endSession(1011, "backpressure_limit");
 				return;
 			}
@@ -262,7 +270,7 @@ export class LiveProxySession {
 					this.endSession(1011, "internal_error");
 				})
 				.finally(() => {
-					this.waitingBytes -= bytes;
+					this.waitingBytes -= waiting;
 					if (isClose) {
 						this.queuedCloses--;
 					}
@@ -363,7 +371,7 @@ export class LiveProxySession {
 		text: string,
 		isBinary: boolean,
 	): Promise<void> {
-		if (this.finalized || this.pendingClose || this.refused) {
+		if (this.finalized || this.pendingClose) {
 			return;
 		}
 		if (isBinary) {
@@ -384,28 +392,21 @@ export class LiveProxySession {
 			this.sendError("invalid_json", "Client event is not a JSON object.");
 			return;
 		}
-		if (
-			event.type !== "session.close" &&
-			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS
-		) {
-			if (this.clientGone || (this.startSent && this.queuedCloses > 0)) {
-				// The close behind it in the queue ends the session.
-				return;
-			}
-			this.authorizing = true;
-			try {
-				await this.authorize();
-			} finally {
-				this.authorizing = false;
-			}
-			if (this.finalized || this.pendingClose || this.refused) {
-				return;
-			}
-		}
 		const clientEventId =
 			typeof event.event_id === "string" ? event.event_id : undefined;
 		const type = event.type;
+		if (
+			(this.startSent ? type !== "session.close" : type === "session.start") &&
+			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS &&
+			!(await this.mayForward(clientEventId))
+		) {
+			return;
+		}
 
+		if (type === "session.close") {
+			this.endSession(1000, "client_closed", text);
+			return;
+		}
 		if (type === "session.start") {
 			this.handleSessionStart(event, clientEventId);
 			return;
@@ -438,11 +439,37 @@ export class LiveProxySession {
 				return;
 			}
 		}
-		if (type === "session.close") {
-			this.endSession(1000, "client_closed", text);
-			return;
-		}
 		this.forwardToUpstream(text);
+	}
+
+	/** Recheck the account for an event that is about to be forwarded. */
+	private async mayForward(
+		clientEventId: string | undefined,
+	): Promise<boolean> {
+		if (this.clientGone || this.queuedCloses > 0) {
+			// Dropped: the close behind it in the queue ends the session.
+			return false;
+		}
+		if (this.waitingBytes > maxWaitingBytes()) {
+			this.endSession(1011, "backpressure_limit");
+			return false;
+		}
+		this.authorizing = true;
+		let authorization: AuthorizeAccountResult;
+		try {
+			authorization = await this.authorize();
+		} finally {
+			this.authorizing = false;
+		}
+		if (this.finalized || this.pendingClose) {
+			return false;
+		}
+		if (!authorization.ok) {
+			// The account could not be read. The next event checks again.
+			this.sendError(authorization.code, authorization.message, clientEventId);
+			return false;
+		}
+		return true;
 	}
 
 	private handleSessionStart(
@@ -679,7 +706,7 @@ export class LiveProxySession {
 
 	/**
 	 * Check the account again and end the session when it may not go on. A key,
-	 * organization or project that cannot be read ends nothing.
+	 * organization or project that cannot be read ends nothing and is not a check.
 	 */
 	private async authorize(): Promise<AuthorizeAccountResult> {
 		const checkedAt = Date.now();
@@ -689,16 +716,13 @@ export class LiveProxySession {
 			requestedModel: this.requestedModel,
 			match: this.preflight.match,
 		});
-		this.authorizedAt = Math.max(this.authorizedAt, checkedAt);
+		if (authorization.ok || authorization.severity !== "transient") {
+			this.authorizedAt = Math.max(this.authorizedAt, checkedAt);
+		}
 		if (!authorization.ok && authorization.severity === "close") {
 			this.cutOff = true;
 		}
-		if (
-			!authorization.ok &&
-			authorization.severity !== "transient" &&
-			!this.finalized &&
-			!this.pendingClose
-		) {
+		if (!authorization.ok && authorization.severity !== "transient") {
 			this.refuse(authorization.code, authorization.message);
 		}
 		return authorization;
@@ -750,7 +774,9 @@ export class LiveProxySession {
 	}
 
 	private refuse(code: string, message: string): void {
-		this.refused = true;
+		if (this.finalized || this.pendingClose) {
+			return;
+		}
 		this.sendError(code, message);
 		void logRealtimeTurnDenial({
 			gatewayToken: this.gatewayToken,
@@ -776,6 +802,7 @@ export class LiveProxySession {
 		if (this.finalized || this.pendingClose) {
 			return;
 		}
+		this.pendingClose = { code, reason };
 		if (
 			!this.startSent ||
 			this.closedEventSeen ||
@@ -784,7 +811,6 @@ export class LiveProxySession {
 			this.settleAndShutdown(code, reason);
 			return;
 		}
-		this.pendingClose = { code, reason };
 		this.upstream.send(
 			closeEvent ??
 				JSON.stringify({

@@ -493,7 +493,8 @@ standby time at the standby rate. Each cumulative
 reach you, and the gateway re-checks credits, API key status and limits after
 each one, closing the session with an `error` event when a check fails. The
 account is also re-checked, at most every five seconds, before your events are
-forwarded. Send `session.close` and wait for `session.closed` to end a session;
+forwarded. If the account cannot be read, the event is not forwarded and you get an `error` event with code `gate_unavailable`; send
+it again. Send `session.close` and wait for `session.closed` to end a session;
 if the connection drops first, time since the last usage report is billed from
 the gateway's clock.
 
