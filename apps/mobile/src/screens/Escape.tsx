@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { saveEscapeRun, takeEscapeTurn } from "@/api/escape";
 import { EscapeBoard, EscapeHud } from "@/components/EscapeBoard";
 import { ModelPicker } from "@/components/ModelPicker";
+import { ReportSheet } from "@/components/ReportSheet";
 import { Thinking } from "@/components/Thinking";
 import {
 	Button,
@@ -60,6 +61,7 @@ export function Escape({
 	const model = useEscapeModel();
 	const focused = useIsFocused();
 	const [dock, setDock] = useState(120);
+	const [reporting, setReporting] = useState(false);
 	const turn = useMutation({
 		mutationFn: ({
 			body,
@@ -139,6 +141,11 @@ export function Escape({
 				actions={[
 					{ title: "Saved runs", icon: "history", onPress: onHistory },
 					{ title: "New run", icon: "retry", onPress: () => reset() },
+					run.trace.length > 0 && {
+						title: "Report",
+						icon: "flag",
+						onPress: () => setReporting(true),
+					},
 				]}
 			>
 				<View
@@ -153,7 +160,13 @@ export function Escape({
 				</View>
 			</Menu>
 		</View>,
-		[run.game.step > 0, run.thinking, !!run.saveError, run.game.levelId],
+		[
+			run.game.step > 0,
+			run.trace.length > 0,
+			run.thinking,
+			!!run.saveError,
+			run.game.levelId,
+		],
 	);
 	return (
 		<View style={styles.screen}>
@@ -380,6 +393,22 @@ export function Escape({
 					)}
 				</Glass>
 			</View>
+			<ReportSheet
+				subject={
+					reporting
+						? {
+								kind: "escape",
+								name: run.model ?? selected,
+								reference: `escape:${run.id}`,
+								excerpt: run.trace
+									.map((entry) => `${entry.id}. ${entry.thought}`)
+									.join("\n"),
+							}
+						: undefined
+				}
+				onClose={() => setReporting(false)}
+				onHidden={() => session.reset()}
+			/>
 		</View>
 	);
 }

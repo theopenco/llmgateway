@@ -186,13 +186,16 @@ function Panel({
 								<MessageBubble
 									message={{
 										...withReply(
-											{ ...localMessage("assistant", ""), id: "writing" },
+											{
+												...localMessage("assistant", ""),
+												id: state.draft.requestId ?? "writing",
+											},
 											state.draft,
 										),
 										metadata: { model: state.draft.model },
 									}}
 									busy
-									reportable={false}
+									reportable={state.unsaved}
 								/>
 							</Card>
 						) : comparing.loading ? (

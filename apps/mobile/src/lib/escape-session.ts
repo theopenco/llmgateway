@@ -1,3 +1,5 @@
+import { createUuid } from "@/lib/uuid";
+
 import {
 	createGame,
 	ESCAPE_FIRST_LEVEL_ID,
@@ -10,6 +12,8 @@ interface TraceEntry extends EscapeTurn {
 	id: number;
 }
 interface Snapshot {
+	/** Names this run in a report. */
+	id: string;
 	game: GameState;
 	trace: TraceEntry[];
 	running: boolean;
@@ -30,6 +34,7 @@ interface Dependencies {
 }
 function initial(levelId: number): Snapshot {
 	return {
+		id: createUuid(),
 		game: createGame(levelId),
 		trace: [],
 		running: false,

@@ -35,6 +35,7 @@ export interface ReportSubject {
 		| "video"
 		| "audio"
 		| "canvas"
+		| "escape"
 		| "conversation"
 		| "person";
 	/** What the person sees, for example a model name or a title. */
@@ -55,6 +56,7 @@ const kindLabels: Record<ReportSubject["kind"], string> = {
 	video: "AI video",
 	audio: "AI audio",
 	canvas: "AI canvas",
+	escape: "AI game run",
 	conversation: "Shared conversation",
 	person: "Public profile",
 };
