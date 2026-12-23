@@ -26,10 +26,15 @@ const percentFormatter = new Intl.NumberFormat("en-US", {
 });
 
 /** "scored n of m": checks with a verdict out of the requests checked. */
-export function scoredLabel(sampledCount: number, coverage?: Coverage): string {
+export function scoredLabel(
+	sampledCount: number,
+	coverage?: Coverage,
+	/** A provider sums its models, so a retry on another one counts again. */
+	perModelTried = false,
+): string {
 	const scored = `scored ${formatNumber(sampledCount)}`;
 	return coverage
-		? `${scored} of ${coverage.checkedCountExact ? "" : "at least "}${formatNumber(coverage.checkedCount)}`
+		? `${scored} of ${coverage.checkedCountExact ? "" : "at least "}${formatNumber(coverage.checkedCount)}${perModelTried ? ", per model tried" : ""}`
 		: `${scored}, failures unknown`;
 }
 

@@ -20,9 +20,11 @@ const WARNING = "text-amber-700 dark:text-amber-400";
 /** A violation rate with "scored n of m", never a bare 0% nobody scored. */
 export function ContentFilterRate({
 	figures,
+	perModelTried,
 	className,
 }: {
 	figures: RateFigures;
+	perModelTried?: boolean;
 	className?: string;
 }) {
 	const { text, warning } = rateLabel(figures);
@@ -39,7 +41,7 @@ export function ContentFilterRate({
 				<p className={cn("text-xs font-medium", WARNING)}>{warning}</p>
 			) : null}
 			<p className="text-xs font-normal text-muted-foreground tabular-nums">
-				{scoredLabel(figures.sampledCount, coverage)}
+				{scoredLabel(figures.sampledCount, coverage, perModelTried)}
 			</p>
 		</div>
 	);
@@ -82,8 +84,10 @@ interface ShadowFigures extends RateFigures {
 /** One block per shadow classifier; their figures are never added up. */
 export function ContentFilterShadows({
 	shadows,
+	perModelTried,
 }: {
 	shadows: ShadowFigures[];
+	perModelTried?: boolean;
 }) {
 	if (shadows.length === 0) {
 		return <span className="text-xs text-muted-foreground">—</span>;
@@ -100,7 +104,7 @@ export function ContentFilterShadows({
 							</p>
 							<p className="text-xs text-muted-foreground">violations</p>
 						</div>
-						<ContentFilterRate figures={shadow} />
+						<ContentFilterRate figures={shadow} perModelTried={perModelTried} />
 					</div>
 					{shadow.topCategories.length > 0 ? (
 						<div className="flex flex-wrap gap-1">

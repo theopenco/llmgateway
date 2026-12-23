@@ -394,20 +394,27 @@ describe("admin content filter coverage", () => {
 		expect((await ranked()).organizations[0].mainFailure).toEqual(mainFailure);
 	});
 
-	test("gives no main reason when the failing classifier also failed as a shadow", async () => {
-		await createOrg("ambiguous");
-		await seedVerdicts("ambiguous", { checked: 10, scored: 5 });
-		await seedVerdicts("ambiguous", {
-			role: "shadow",
-			checked: 10,
-			scored: 5,
-		});
-		await seedErrors("ambiguous", { errorCount: 10 });
+	// A shadow check can flag, and so count as scored, and still record an error.
+	test.each([
+		["failed", 5],
+		["scored everything", 10],
+	])(
+		"gives no main reason when the failing classifier also ran as a shadow that %s",
+		async (_name, scored) => {
+			await createOrg("ambiguous");
+			await seedVerdicts("ambiguous", { checked: 10, scored: 5 });
+			await seedVerdicts("ambiguous", {
+				role: "shadow",
+				checked: 10,
+				scored,
+			});
+			await seedErrors("ambiguous", { errorCount: 10 });
 
-		const { totals } = await card("ambiguous");
-		expect(totals.coverage.failedCount).toBe(5);
-		expect(totals.mainFailure).toBeNull();
-	});
+			const { totals } = await card("ambiguous");
+			expect(totals.coverage.failedCount).toBe(5);
+			expect(totals.mainFailure).toBeNull();
+		},
+	);
 
 	test("hours without recorded durations give a lower bound, never less than scored", async () => {
 		await createOrg("legacy");

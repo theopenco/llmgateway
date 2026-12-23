@@ -48,6 +48,10 @@ describe("content filter coverage labels", () => {
 		expect(scoredLabel(40, { ...coverage, checkedCountExact: false })).toBe(
 			"scored 40 of at least 200",
 		);
+		// A provider sums its models, so a retried request counts more than once.
+		expect(scoredLabel(40, coverage, true)).toBe(
+			"scored 40 of 200, per model tried",
+		);
 		// Per API key nothing says how many checks failed.
 		expect(scoredLabel(40)).toBe("scored 40, failures unknown");
 	});

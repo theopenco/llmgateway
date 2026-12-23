@@ -307,7 +307,7 @@ export async function loadVerdictBreakdown(
 /**
  * Main reason the deciding checks of each organization failed. The error rollup
  * has no role, so an error counts only when its classifier failed a deciding
- * check in the same project and hour and, there, no shadow check.
+ * check in the same project and hour and ran no shadow check there.
  */
 export async function loadMainFailures(
 	organizationIds: string[],
@@ -319,8 +319,6 @@ export async function loadMainFailures(
 	}
 	const stats = contentFilterHourlyStats;
 	const errors = contentFilterHourlyErrorStats;
-	const failedOf = (role: StatsRole) =>
-		sql`case when ${stats.role} = ${role} then greatest(${stats.durationCount} - ${stats.sampledCount}, 0) else 0 end`;
 	// Both rollups stacked and matched by a window, not joined: a join probes
 	// the error rollup once per organization and hour.
 	const result = await db.execute<{
@@ -334,12 +332,12 @@ export async function loadMainFailures(
 		from (
 			select *,
 				sum(deciding_failed) over same_checks as deciding_failed_sum,
-				sum(shadow_failed) over same_checks as shadow_failed_sum
+				bool_or(is_shadow) over same_checks as has_shadow
 			from (
 				select
 					${stats.organizationId}, ${stats.projectId}, ${stats.hourTimestamp}, ${stats.classifier},
-					${failedOf("deciding")} as deciding_failed,
-					${failedOf("shadow")} as shadow_failed,
+					case when ${stats.role} = 'deciding' then greatest(${stats.durationCount} - ${stats.sampledCount}, 0) else 0 end as deciding_failed,
+					${stats.role} = 'shadow' as is_shadow,
 					null::text as source, null::text as kind, null::int as status, 0 as error_count
 				from ${stats}
 				where ${and(
@@ -350,7 +348,7 @@ export async function loadMainFailures(
 				union all
 				select
 					${errors.organizationId}, ${errors.projectId}, ${errors.hourTimestamp}, ${errors.classifier},
-					0, 0, ${errors.source}, ${errors.kind}, ${errors.status}, ${errors.errorCount}
+					0, false, ${errors.source}, ${errors.kind}, ${errors.status}, ${errors.errorCount}
 				from ${errors}
 				where ${and(
 					inArray(errors.organizationId, organizationIds),
@@ -359,7 +357,7 @@ export async function loadMainFailures(
 			) as stacked
 			window same_checks as (partition by organization_id, project_id, hour_timestamp, classifier)
 		) as matched
-		where source is not null and deciding_failed_sum > 0 and shadow_failed_sum = 0
+		where source is not null and deciding_failed_sum > 0 and not has_shadow
 		group by organization_id, source, kind, status
 		order by error_count desc, source, kind, status
 	`);

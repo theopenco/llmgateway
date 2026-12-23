@@ -76,7 +76,7 @@ const SORT_DESCRIPTIONS: Record<ContentFilterViolationsSort, string> = {
 const EMPTY_MESSAGES: Record<ContentFilterViolationsSort, string> = {
 	violations: "No moderated requests in this window.",
 	rate: `No organization has ${MIN_SAMPLED_FOR_RATE} or more scored requests in this window.`,
-	failed: "No failed checks in this window.",
+	failed: "No failed checks recorded in this window.",
 	shadow: "No shadow classifier flagged a request in this window.",
 };
 
@@ -734,7 +734,10 @@ export default async function ContentFilterPage({
 													{formatNumber(row.violationCount)}
 												</TableCell>
 												<TableCell className="text-right">
-													<ContentFilterRate figures={row} />
+													<ContentFilterRate
+														figures={row}
+														perModelTried={groupBy === "provider"}
+													/>
 												</TableCell>
 												<TableCell className="text-right tabular-nums">
 													{formatNumber(row.blockedCount)}
@@ -829,7 +832,7 @@ export default async function ContentFilterPage({
 														) : null}
 														{org.belowSampleFloor ? (
 															<span className="ml-2 text-xs text-muted-foreground">
-																too few samples to rank
+																too few scored to rank by rate
 															</span>
 														) : null}
 													</TableCell>
@@ -840,7 +843,10 @@ export default async function ContentFilterPage({
 														{formatNumber(org.violationCount)}
 													</TableCell>
 													<TableCell className="text-right">
-														<ContentFilterRate figures={org} />
+														<ContentFilterRate
+															figures={org}
+															perModelTried={!focus?.usedModel}
+														/>
 													</TableCell>
 													<TableCell className="text-right tabular-nums">
 														{formatNumber(org.blockedCount)}
@@ -851,7 +857,10 @@ export default async function ContentFilterPage({
 														/>
 													</TableCell>
 													<TableCell>
-														<ContentFilterShadows shadows={org.shadows} />
+														<ContentFilterShadows
+															shadows={org.shadows}
+															perModelTried={!focus?.usedModel}
+														/>
 													</TableCell>
 												</TableRow>
 											))}
