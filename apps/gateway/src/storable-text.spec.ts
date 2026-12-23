@@ -7,7 +7,11 @@ import { batchProcessLogs, processLogQueue } from "worker";
 
 import { LOG_QUEUE, publishToQueue, redisClient } from "@llmgateway/cache";
 import { db, eq, tables, toIndexedText } from "@llmgateway/db";
-import { jsonContainsNul, NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
+import {
+	JSON_DEPTH_MESSAGE,
+	jsonContainsNul,
+	NUL_CHARACTER_MESSAGE,
+} from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
@@ -175,6 +179,53 @@ describe("NUL characters in requests", () => {
 			method: "POST",
 			headers,
 			...init,
+		});
+		expect(response.status).toBe(400);
+		expect(await readError(response)).toContain("NUL character");
+	});
+
+	test("answers 415 without reading the body", async () => {
+		const request = new Request("http://localhost/v1/embeddings", {
+			method: "POST",
+			headers: { ...headers, "Content-Type": "application/octet-stream" },
+			body: "a\\u0000",
+		});
+		const response = await app.request(request);
+		expect(response.status).toBe(415);
+		expect(request.bodyUsed).toBe(false);
+	});
+
+	test.each([10, 10_000])(
+		"logs a rejected body with %i more levels than its limit",
+		async (levels) => {
+			const depth = 256 + levels;
+			const response = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers,
+				body: `{"model":"m","messages":${"[".repeat(depth)}${"]".repeat(depth)}}`,
+			});
+			expect(response.status).toBe(400);
+			expect(await processLogQueue()).toBe(1);
+			expect(await db.query.log.findMany()).toMatchObject([
+				{
+					requestedModel: "m",
+					errorDetails: { statusCode: 400, responseText: JSON_DEPTH_MESSAGE },
+				},
+			]);
+		},
+	);
+
+	test("rejects one in the prompt of an image edit form", async () => {
+		const body = new FormData();
+		body.append("prompt", "a\0b");
+		body.append(
+			"image",
+			new File(["a\0b"], "image.png", { type: "image/png" }),
+		);
+		const response = await app.request("/v1/images/edits", {
+			method: "POST",
+			headers: { Authorization: headers.Authorization },
+			body,
 		});
 		expect(response.status).toBe(400);
 		expect(await readError(response)).toContain("NUL character");

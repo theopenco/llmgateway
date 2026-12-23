@@ -170,8 +170,6 @@ app.use("*", orgRateLimitMiddleware);
 // Decode gzip/deflate/br/zstd request bodies before any route reads them.
 app.use("*", requestDecompressionMiddleware);
 
-app.use("*", storableTextMiddleware);
-
 // Middleware to check for application/json content type on POST requests
 // Excludes /mcp endpoint which handles its own content type validation
 // Excludes /oauth endpoints which accept form-urlencoded or JSON
@@ -200,6 +198,9 @@ app.use("*", async (c, next) => {
 	}
 	return await next();
 });
+
+// After the content-type check, which rejects without reading the body.
+app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {
 	if (error instanceof UnsupportedAudioFormatError) {

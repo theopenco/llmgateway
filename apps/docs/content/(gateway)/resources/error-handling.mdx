@@ -76,7 +76,7 @@ Request bodies may be compressed with `Content-Encoding: gzip` (or `x-gzip`), `d
 
 A JSON body that nests objects and arrays more than 256 levels deep returns `400`.
 
-A request whose URL, JSON body, or form fields contain a NUL character (`\u0000` in JSON, `%00` in a URL) returns `400`, on every endpoint. File contents are not affected. Tool output that includes binary data is a common source; remove the character before sending it.
+A request whose URL or JSON body contains a NUL character (`\u0000` in JSON, `%00` in a URL) returns `400`, on every endpoint. So does one in a form field that the endpoint uses. File contents are not affected. Tool output that includes binary data is a common source; remove the character before sending it.
 
 ## Upstream Provider Errors
 

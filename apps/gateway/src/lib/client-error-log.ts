@@ -186,7 +186,9 @@ async function writeClientErrorLog(
 				usedModel: options.modelChain ? "" : request.requestedModel,
 				usedProvider: "llmgateway",
 				requestedModel: options.modelChain?.model ?? request.requestedModel,
-				messages: request.messages,
+				// insertLog drops them otherwise; do not serialize them before.
+				messages:
+					logContext.retentionLevel === "retain" ? request.messages : [],
 				source: request.source,
 				apiOrigin: options.apiOrigin,
 				customHeaders: request.customHeaders,
