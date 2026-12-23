@@ -16,7 +16,10 @@ import {
 	type SmartRoutingWorkChange,
 } from "@llmgateway/shared/smart-routing";
 
-import { resolveContentFilterCredential } from "./content-filter-credential.js";
+import {
+	reportContentFilterCredentialResult,
+	resolveContentFilterCredential,
+} from "./content-filter-credential.js";
 import { extractErrorCause } from "./extract-error-cause.js";
 import { logClassifierUsage } from "./log-classifier-usage.js";
 
@@ -442,6 +445,11 @@ export async function classifyRequest(
 		});
 
 		const upstreamText = await upstreamResponse.text();
+		reportContentFilterCredentialResult(
+			credential,
+			upstreamResponse.status,
+			upstreamText,
+		);
 		let responseJson: unknown = null;
 		if (upstreamText.length > 0) {
 			try {

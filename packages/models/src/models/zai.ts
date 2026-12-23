@@ -458,6 +458,28 @@ export const zaiModels = [
 				jsonOutput: true,
 				jsonOutputSchema: true,
 			},
+			{
+				providerId: "perplexity",
+				externalId: "perplexity/glm-5.3-flash",
+				usesPerplexityAgentApi: true,
+				inputPrice: "0.15e-6",
+				cachedInputPrice: "0.03e-6",
+				outputPrice: "0.5e-6",
+				requestPrice: "0",
+				contextSize: 1048576,
+				maxOutput: 131072,
+				streaming: true,
+				reasoning: true,
+				// The Agent API reports reasoning tokens but returns no reasoning
+				// text.
+				reasoningOutput: "omit",
+				reasoningEfforts: ["low", "high", "max"],
+				vision: true,
+				tools: false,
+				// `json_object` comes back as an empty object.
+				jsonOutput: false,
+				jsonOutputSchema: true,
+			},
 		],
 	},
 	{
@@ -469,26 +491,6 @@ export const zaiModels = [
 		openWeights: true,
 		releasedAt: new Date("2026-08-14"),
 		providers: [
-			{
-				providerId: "runpod",
-				externalId: "glm-5.3",
-				// Adaptive thinking can omit reasoning on simple tool calls.
-				reasoningOutput: "omit",
-				inputPrice: "0.77e-6",
-				cachedInputPrice: "0.143e-6",
-				outputPrice: "2.42e-6",
-				requestPrice: "0",
-				contextSize: 262144,
-				maxOutput: 131072,
-				streaming: true,
-				reasoning: true,
-				reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-				vision: false,
-				tools: true,
-				supportedToolChoices: ["auto", "none", "required", "function"],
-				jsonOutput: true,
-				jsonOutputSchema: true,
-			},
 			{
 				providerId: "tencent",
 				externalId: "glm-5.3",

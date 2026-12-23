@@ -737,10 +737,12 @@ for (const studio of ["image", "audio"] as const) {
 	);
 }
 
-for (const [model, voice] of [
+for (const [model, ...voices] of [
 	["orpheus-v1-english", "troy"],
 	["orpheus-arabic-saudi", "fahad"],
-	["qwen3-tts-1.7b", "vivian"],
+	// Its providers spell the voice differently, and seeded mappings share one
+	// createdAt, so either provider can come first. The gateway accepts both.
+	["qwen3-tts-1.7b", "vivian", "Vivian"],
 ]) {
 	test(
 		"speech uses the offered voice and format for " + model,
@@ -752,7 +754,7 @@ for (const [model, voice] of [
 			});
 			await page.goto("/audio?orgId=" + org + "&model=" + model);
 			const picker = page.getByRole("combobox", { name: "Voice", exact: true });
-			await expect(picker).toContainText(new RegExp(voice, "i"));
+			await expect(picker).toContainText(new RegExp(voices[0], "i"));
 			await expect(
 				page.getByRole("button", { name: /Play Alloy sample/ }),
 			).toHaveCount(0);
@@ -761,7 +763,11 @@ for (const [model, voice] of [
 			await box.press("Enter");
 			await expect
 				.poll(() => request)
-				.toMatchObject({ model, voice, response_format: "wav" });
+				.toMatchObject({
+					model,
+					voice: expect.stringMatching("^(" + voices.join("|") + ")$"),
+					response_format: "wav",
+				});
 		},
 	);
 }
@@ -783,6 +789,7 @@ test("a panel retry honors a comparison disabled elsewhere", async ({
 	await expect(log.getByText("A sample answer")).toHaveCount(2);
 	const retry = log.last().getByRole("button", { name: "Retry", exact: true });
 	await expect(retry).toBeEnabled();
+	await page.waitForURL(/[?&]id=/);
 	const id = new URL(page.url()).searchParams.get("id");
 	expect(id).toBeTruthy();
 	try {

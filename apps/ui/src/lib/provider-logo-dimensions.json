@@ -108,9 +108,6 @@
 	"fireworks": {
 		"viewBox": "0 0 88 44"
 	},
-	"runpod": {
-		"viewBox": "0 0 195 206"
-	},
 	"baidu": {
 		"viewBox": "0 0 24 24"
 	},
@@ -131,6 +128,9 @@
 	},
 	"prime-intellect": {
 		"viewBox": "0 0 178 178"
+	},
+	"quiver": {
+		"viewBox": "0 0 325 325"
 	},
 	"cohere": {
 		"viewBox": "0 0 24 24"

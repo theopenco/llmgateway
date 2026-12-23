@@ -429,7 +429,7 @@ const listModels = createRoute({
 				.optional()
 				.transform((val) => val === "true")
 				.describe(
-					"Only return models and provider mappings whose provider does not train on API data",
+					"Only return models and provider mappings whose provider does not train on API data. Without an API key this describes LLM Gateway's own provider keys; with one, a provider that would run on your own key is left out when your account there decides about training.",
 				)
 				.openapi({ example: "false" }),
 			mapped: z

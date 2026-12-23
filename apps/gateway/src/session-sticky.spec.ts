@@ -14,6 +14,7 @@ import { db, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { app } from "./app.js";
+import { getApiKeyFingerprint } from "./lib/api-key-fingerprint.js";
 import { deriveConversationAffinityKey } from "./lib/preferred-provider.js";
 import * as rateLimitWindows from "./lib/rate-limit-windows.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
@@ -234,6 +235,124 @@ describe("session stickiness across candidate changes", () => {
 		const pin = await redisClient.get(conversationPinKey(messages));
 		expect(pin ? JSON.parse(pin) : null).toMatchObject({
 			providerId: "openai",
+		});
+	});
+
+	describe("a session pinned to azure when its key runs out of quota", () => {
+		async function pinToAzure(sessionId: string) {
+			await redisClient.set(
+				sessionPinKey(sessionId),
+				JSON.stringify({ providerId: "azure" }),
+				"EX",
+				3600,
+			);
+		}
+
+		async function turn(
+			token: string,
+			sessionId: string,
+			content: string,
+			stream = false,
+		) {
+			const res = await chatCompletion(
+				token,
+				{ model: MODEL, stream, messages: [{ role: "user", content }] },
+				{ "x-session-id": sessionId },
+			);
+			return { status: res.status, body: await res.text() };
+		}
+
+		// Both tests check the later turns first. The failing key recovers after
+		// one request, so a gateway that keeps the session on it fails there, not
+		// on the first answer.
+		test.each([false, true])(
+			"moves to another provider and stays there (stream: %s)",
+			async (stream) => {
+				resetFailOnceCounter();
+				const token = await seedApiAndProviderKeys("quota-move");
+				const sessionId = "session-quota-move";
+				await pinToAzure(sessionId);
+
+				const first = await turn(
+					token,
+					sessionId,
+					"TRIGGER_FAIL_ONCE_NO_QUOTA first turn",
+					stream,
+				);
+				// Azure is still the natural winner, so only the moved pin keeps the
+				// later turns off it.
+				const second = await turn(token, sessionId, "second turn", stream);
+				const third = await turn(token, sessionId, "third turn", stream);
+
+				for (const later of [second, third]) {
+					expect(later.status).toBe(200);
+					expect(later.body).toContain('"used_provider":"openai"');
+				}
+				expect(await readSessionPin(sessionId)).toMatchObject({
+					providerId: "openai",
+				});
+
+				expect(first.status).toBe(200);
+				expect(first.body).not.toContain("Insufficient quota");
+				const logs = await waitForLogs(4);
+				expect(logs.filter((log) => log.hasError)).toMatchObject([
+					{
+						usedProvider: "azure",
+						finishReason: "gateway_error",
+						retried: true,
+					},
+				]);
+				expect(
+					logs.filter((log) => !log.hasError).map((log) => log.usedProvider),
+				).toEqual(["openai", "openai", "openai"]);
+			},
+		);
+
+		test("uses azure's other key and avoids the failing one on later turns", async () => {
+			resetFailOnceCounter();
+			const token = await seedApiAndProviderKeys("quota-key");
+			const otherKey = "sk-azure-other-test-key";
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-session-sticky-azure-second",
+				...encryptProviderKeyForStorage(
+					otherKey,
+					"provider-key-session-sticky-azure-second",
+					"org-id",
+				),
+				provider: "azure",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { azure_deployment_type: "ai-foundry" },
+			});
+			const sessionId = "session-quota-key";
+			await pinToAzure(sessionId);
+
+			const first = await turn(
+				token,
+				sessionId,
+				"TRIGGER_FAIL_ONCE_NO_QUOTA first turn",
+			);
+			const second = await turn(token, sessionId, "second turn");
+			const third = await turn(token, sessionId, "third turn");
+
+			const served = {
+				provider: "azure",
+				apiKeyHash: getApiKeyFingerprint(otherKey),
+				succeeded: true,
+			};
+			for (const later of [second, third]) {
+				expect(later.status).toBe(200);
+				expect(JSON.parse(later.body).metadata.routing).toMatchObject([served]);
+			}
+			expect(await readSessionPin(sessionId)).toMatchObject({
+				providerId: "azure",
+			});
+
+			expect(first.status).toBe(200);
+			expect(JSON.parse(first.body).metadata.routing).toMatchObject([
+				{ provider: "azure", status_code: 400, succeeded: false },
+				served,
+			]);
 		});
 	});
 
@@ -531,7 +650,8 @@ describe("session stickiness across candidate changes", () => {
 							);
 							const allowed =
 								sessionId === "zero-existing" || (mode === "lax" && explicit);
-							expect(res.status).toBe(allowed ? 200 : 429);
+							const blocked = explicit ? 503 : 429;
+							expect(res.status).toBe(allowed ? 200 : blocked);
 							await res.text();
 						}
 					}

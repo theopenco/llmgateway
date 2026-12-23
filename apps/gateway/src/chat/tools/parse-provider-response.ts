@@ -18,6 +18,7 @@ import { logger } from "@llmgateway/logger";
 import { extractBedrockSafeguardResults } from "./anthropic-safeguards.js";
 import { estimateTokens } from "./estimate-tokens.js";
 import { isGoogleOutputImagePart } from "./extract-images.js";
+import { extractSvgImages } from "./extract-svg-images.js";
 import {
 	adjustGoogleCandidateTokens,
 	extractBedrockCacheCreationDetails,
@@ -1732,6 +1733,11 @@ export function parseProviderResponse(
 	if (!supportsReasoning && !content && reasoningContent) {
 		content = reasoningContent;
 		reasoningContent = null;
+	}
+
+	// Arrow draws in text; its answer also carries the drawing as an image.
+	if (usedProvider === "quiver") {
+		images = extractSvgImages(content);
 	}
 
 	// Tool-use prompt tokens sit outside prompt + completion + reasoning, so keep

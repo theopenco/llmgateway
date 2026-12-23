@@ -4,7 +4,9 @@ import { logger, toError } from "@llmgateway/logger";
 
 import {
 	hasContentFilterCredential,
+	reportContentFilterCredentialResult,
 	resolveContentFilterCredential,
+	type ContentFilterCredential,
 } from "./content-filter-credential.js";
 
 import type { Annotation } from "./types.js";
@@ -287,6 +289,13 @@ const ENGINE_ADAPTERS: Record<GatewayWebSearchEngine, EngineAdapter> = {
 	},
 };
 
+interface EngineCredential {
+	apiKey: string;
+	url?: string;
+	/** The platform credential behind the key; unset for the engine's own var. */
+	platform?: ContentFilterCredential;
+}
+
 /**
  * The engine's own env var wins; otherwise the platform credential of the
  * provider sharing its key (managed credential, else its `LLM_*` env var).
@@ -294,7 +303,7 @@ const ENGINE_ADAPTERS: Record<GatewayWebSearchEngine, EngineAdapter> = {
 async function resolveEngineCredential(
 	adapter: EngineAdapter,
 	requestId: string,
-): Promise<{ apiKey: string; url?: string } | undefined> {
+): Promise<EngineCredential | undefined> {
 	const fromEnv = process.env[adapter.apiKeyEnv];
 	if (fromEnv) {
 		return { apiKey: fromEnv };
@@ -310,7 +319,11 @@ async function resolveEngineCredential(
 		`web-search:${requestId}`,
 	);
 	return credential.providerToken
-		? { apiKey: credential.providerToken, url: credential.url }
+		? {
+				apiKey: credential.providerToken,
+				url: credential.url,
+				platform: credential,
+			}
 		: undefined;
 }
 
@@ -321,7 +334,7 @@ export async function runInternalWebSearch(
 	requestId: string,
 ): Promise<InternalWebSearch | null> {
 	const adapter = ENGINE_ADAPTERS[engine];
-	let credential: { apiKey: string; url?: string } | undefined;
+	let credential: EngineCredential | undefined;
 	try {
 		credential = await resolveEngineCredential(adapter, requestId);
 	} catch (error) {
@@ -346,6 +359,7 @@ export async function runInternalWebSearch(
 	const limits = CONTEXT_SIZE_LIMITS[tool.search_context_size ?? "medium"];
 	const sent = queries.slice(0, adapter.maxQueries);
 	const built = adapter.buildRequest(credential.apiKey, sent, tool, limits);
+	const platform = credential.platform;
 	const request = credential.url ? { ...built, url: credential.url } : built;
 
 	// One deadline covers the retry, so a slow engine delays the request by
@@ -381,12 +395,16 @@ export async function runInternalWebSearch(
 			});
 			res = await send();
 		}
-		if (!res.ok) {
+		const errorBody = res.ok ? undefined : await res.text();
+		if (platform) {
+			reportContentFilterCredentialResult(platform, res.status, errorBody);
+		}
+		if (errorBody !== undefined) {
 			logger.error("Internal web search failed", {
 				requestId,
 				engine,
 				status: res.status,
-				body: (await res.text()).slice(0, 500),
+				body: errorBody.slice(0, 500),
 			});
 			return null;
 		}

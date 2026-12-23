@@ -9,6 +9,7 @@ import {
 	providers,
 	resolveVertexTokenType,
 	expandProviderRegions,
+	getProviderDefinition,
 } from "@llmgateway/models";
 import { getModelImageConfig, getProviderModelKind } from "@llmgateway/shared";
 
@@ -521,7 +522,23 @@ export async function validateProviderKey(
 		let payload: unknown;
 		let vertexTokenType: ReturnType<typeof resolveVertexTokenType> | undefined;
 
-		if (validationModel.kind === "embedding") {
+		if (validationModel.kind === "embedding" && provider === "aws-bedrock") {
+			// Use the model's own region, not the key's: Bedrock serves embedding
+			// models from specific regions only.
+			const region =
+				providerMapping?.regions?.[0]?.id ?? providerMapping?.region;
+			const bedrockBaseUrl =
+				baseUrl ??
+				providerKeyOptions?.env_config?.baseUrl ??
+				(region
+					? getProviderDefinition(provider)?.regionConfig?.endpointMap[region]
+					: undefined);
+			endpoint = appendPath(
+				getValidationBaseUrl(provider, bedrockBaseUrl, providerKeyOptions),
+				`model/${validationModel.externalId}/invoke`,
+			);
+			payload = { inputText: "Hello" };
+		} else if (validationModel.kind === "embedding") {
 			const resolvedBaseUrl = getValidationBaseUrl(
 				provider,
 				baseUrl,

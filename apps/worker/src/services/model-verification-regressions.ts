@@ -49,6 +49,7 @@ const CHECK_FIELDS: Record<string, (keyof ProviderModelVerificationTarget)[]> =
 	{
 		tools: ["supportedToolChoices"],
 		vision: ["requiresBase64Images"],
+		image_limit: ["maxChatInputImages"],
 		reasoning: ["reasoningEfforts"],
 		reasoning_budget: ["reasoningEfforts"],
 		context_size: ["contextSize"],

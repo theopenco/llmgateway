@@ -103,7 +103,11 @@ const UPTIME_RELEVANT_4XX_CODES = new Set([
 	...SCOPED_PERMANENT_ERROR_CODES,
 	402,
 	404,
+	409,
 	429,
+	// The provider timed out reading the request, or a dependency of it failed.
+	408,
+	424,
 ]);
 
 /**

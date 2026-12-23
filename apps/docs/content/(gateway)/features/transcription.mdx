@@ -35,15 +35,20 @@ instead (input audio and text, plus output text); their `usage` reports
 metered audio tokens. Alibaba Qwen-Audio-ASR is also billed per input and
 output token, and reports the processed `duration` in whole seconds. It
 accepts recordings up to 5 minutes. Groq bills every request as at least 10
-seconds of audio. See the [models page](https://llmgateway.io/models) for
-available models and their rates.
+seconds of audio. Mistral Voxtral models are billed on the whole seconds of
+audio Mistral meters, which is also the reported `duration`. See the
+[models page](https://llmgateway.io/models) for available models and their
+rates.
 
 ## Parameters
 
 The request body is `multipart/form-data`. Either `file` or `url` must be
 provided. Whisper models reject `diarize`, `filler_words` and `keyterm` with
 `unsupported_parameter`, and accept `url` only on Groq. Qwen-Audio-ASR rejects
-`filler_words`; its `keyterm` values are sent as hotwords.
+`filler_words`; its `keyterm` values are sent as hotwords. Voxtral rejects
+`filler_words` and sends `keyterm` values as context bias. It returns no
+word-level timestamps, so `words` is empty; with `diarize` the response carries
+`segments` (`text`, `start`, `end`, `speaker`) instead.
 
 | Parameter      | Type   | Default  | Description                                                                                                                                 |
 | -------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -91,7 +96,7 @@ timestamps:
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/audio/transcriptions" \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
-  -F model=grok-stt-1-0 \
+  -F model=grok-stt-2-0 \
   -F language=en \
   -F file=@audio.mp3
 ```
@@ -101,6 +106,6 @@ curl -X POST "https://api.llmgateway.io/v1/audio/transcriptions" \
 ```bash
 curl -X POST "https://api.llmgateway.io/v1/audio/transcriptions" \
   -H "Authorization: Bearer $LLM_GATEWAY_API_KEY" \
-  -F model=grok-stt-1-0 \
+  -F model=grok-stt-2-0 \
   -F url="https://example.com/audio.mp3"
 ```

@@ -578,11 +578,77 @@ export async function processNoRepurchaseEmails(): Promise<void> {
 
 // ─── Low Balance Alert Emails ─────────────────────────────────────────────────
 
+const DASHBOARD_URL = "https://llmgateway.io/dashboard";
+
+function billingUrl(organizationId: string): string {
+	return `${DASHBOARD_URL}/${organizationId}/org/billing`;
+}
+
+function formatUsd(amount: string): string {
+	const value = Number(amount);
+	const digits = Math.abs(value).toLocaleString("en-US", {
+		minimumFractionDigits: 2,
+		maximumFractionDigits: 2,
+	});
+	return value < 0 ? `-$${digits}` : `$${digits}`;
+}
+
+/** Subject and body of a dollar threshold alert, before the footer. */
+export function renderCreditThresholdEmail(opts: {
+	organizationId: string;
+	organizationName: string;
+	threshold: string;
+	currentBalance: string;
+	invoiced: boolean;
+}): { subject: string; text: string } {
+	const name = opts.organizationName.replace(/\s+/g, " ").trim();
+	const threshold = formatUsd(opts.threshold);
+	const billing = billingUrl(opts.organizationId);
+	const action = opts.invoiced
+		? `To add credits, contact your LLM Gateway account contact or reply to this email. Balance and transactions: ${billing}`
+		: `Add credits on the billing page: ${billing}`;
+	return {
+		subject: `${name}: LLM Gateway credit balance below ${threshold}`,
+		text: `Hi there,
+
+The credit balance of your LLM Gateway organization "${name}" has dropped below ${threshold}.
+
+Alert threshold: ${threshold}
+Current balance: ${formatUsd(opts.currentBalance)}
+
+${action}
+
+An owner or admin of the organization set up this alert. Change its thresholds and recipients on the billing page.
+
+Best,
+The LLM Gateway Team`,
+	};
+}
+
+export async function sendCreditThresholdEmail(opts: {
+	to: string;
+	organizationId: string;
+	organizationName: string;
+	threshold: string;
+	currentBalance: string;
+	invoiced: boolean;
+	idempotencyKey: string;
+}): Promise<void> {
+	await sendFollowUpEmail({
+		to: opts.to,
+		...renderCreditThresholdEmail(opts),
+		category: "credit_alerts",
+		idempotencyKey: opts.idempotencyKey,
+	});
+}
+
 export async function sendLowBalanceEmail(opts: {
 	to: string;
 	currentBalance: number;
 	threshold: string;
 	organizationId: string;
+	/** Tops up outside Stripe: no card or auto top-up advice. */
+	invoiced?: boolean;
 }): Promise<void> {
 	const thresholdLabel = opts.threshold === "20" ? "20%" : "5%";
 	const subject =
@@ -596,12 +662,16 @@ Your LLM Gateway credit balance has dropped below ${thresholdLabel} of your last
 
 Current balance: $${opts.currentBalance.toFixed(2)}
 
-To keep your API access uninterrupted:
+${
+	opts.invoiced
+		? `To keep your API access uninterrupted, contact your LLM Gateway account contact or reply to this email to add credits. Balance and transactions: ${billingUrl(opts.organizationId)}`
+		: `To keep your API access uninterrupted:
 
-1. Top up now: https://llmgateway.io/dashboard
-2. Enable auto-reload: https://llmgateway.io/dashboard/${opts.organizationId}/org/billing (scroll to Auto Top-Up)
+1. Top up now: ${DASHBOARD_URL}
+2. Enable auto-reload: ${billingUrl(opts.organizationId)} (scroll to Auto Top-Up)
 
-Auto-reload ensures you never run out — your card is charged automatically when credits get low.
+Auto-reload ensures you never run out — your card is charged automatically when credits get low.`
+}
 
 Best,
 The LLM Gateway Team`;
