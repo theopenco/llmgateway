@@ -5388,6 +5388,64 @@ describe("videos", () => {
 			}
 		});
 
+		test("blocks on the fallback verdict when the deciding check fails", async () => {
+			await seedXai();
+			await harness.setContentFilterSettings({
+				providerIds: ["xai"],
+				enforce: true,
+				shadowClassifiers: ["internal"],
+				decidingFailureFallback: "enforce",
+			});
+			vi.stubEnv("LLM_OPENAI_API_KEY", "sk-openai-test");
+			vi.stubEnv("LLM_CONTENT_FILTER_INTERNAL_URL", "https://classifier.test");
+			const originalFetch = globalThis.fetch;
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockImplementation(async (input, init) => {
+					const url = new URL(
+						typeof input === "string" || input instanceof URL
+							? input
+							: input.url,
+					);
+					if (url.href === MODERATION_URL) {
+						return Response.json({ error: "down" }, { status: 503 });
+					}
+					if (url.origin === "https://classifier.test") {
+						return Response.json({
+							tags: ["child_exploitation"],
+							reasons: ["minor_sexual_content"],
+							block: true,
+							score: 0.97,
+						});
+					}
+					return await originalFetch(input, init);
+				});
+
+			try {
+				const res = await createVideo("video-tier-fallback");
+				expect(res.status).toBe(403);
+				expect((await res.json()).error.message).toBe(
+					GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
+				);
+				expect(await db.query.videoJob.findFirst()).toBeUndefined();
+				expect(await waitForPendingWork(5000)).toBe(0);
+				const logs = await db.query.log.findMany({
+					where: { requestId: { eq: "video-tier-fallback" } },
+				});
+				// The block's row alone: the 403 is not logged a second time.
+				expect(logs).toHaveLength(1);
+				const [log] = logs;
+				expect(log?.finishReason).toBe("llmgateway_content_filter");
+				expect(log?.gatewayContentFilterEvaluation).toMatchObject({
+					action: "passed",
+					fallback: { classifier: "internal", action: "blocked" },
+				});
+			} finally {
+				fetchSpy.mockRestore();
+				vi.unstubAllEnvs();
+			}
+		});
+
 		test("points a child-safety block to help resources", async () => {
 			await seedXai();
 			await harness.setContentFilterSettings({

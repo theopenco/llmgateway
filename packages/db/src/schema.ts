@@ -4943,7 +4943,14 @@ export const CONTENT_FILTER_STATS_ALL_CATEGORY = "all";
 // Whose verdict a content filter stats row counts: the classifier that decided
 // the request, or a shadow classifier that scored it in the background and
 // never blocked. Compare classifiers by grouping on classifier, not role.
-export const contentFilterStatsRoles = ["deciding", "shadow"] as const;
+// "fallback" counts requests a shadow verdict decided because the deciding
+// classifier had none; the same verdict is in the "shadow" rows, so leave the
+// fallback rows out when summing across roles.
+export const contentFilterStatsRoles = [
+	"deciding",
+	"shadow",
+	"fallback",
+] as const;
 
 // Hourly rollup of log.gatewayContentFilterEvaluation, so abuse rates can be
 // read per organization without scanning `log`. The "all" category row carries
@@ -5263,6 +5270,8 @@ export const contentFilterFlaggedPayload = snakeCase.table(
 		endpoint: text().notNull(),
 		provider: text().notNull(),
 		model: text(),
+		// Prefixed "fallback:" when a fallback verdict flagged it; read it with
+		// parsePayloadClassifier.
 		classifier: text().notNull(),
 		tier: integer().notNull(),
 		level: text().notNull(),

@@ -26,7 +26,8 @@ import {
 } from "@/chat/tools/retry-with-fallback.js";
 import { startTieredContentFilter } from "@/chat/tools/run-tiered-content-filter.js";
 import {
-	getContentFilterBlockMessage,
+	getContentFilterEvaluationMessage,
+	isContentFilterBlocked,
 	resolveTieredContentFilterPlan,
 	getContentFilterScoreThresholds,
 	type TieredContentFilterPlan,
@@ -7069,11 +7070,13 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 				return contentFilterEvaluation;
 			}) ?? null;
 	}
-	if (contentFilterEvaluation?.action === "blocked") {
-		const blockMessage = getContentFilterBlockMessage(
+	if (
+		contentFilterEvaluation &&
+		isContentFilterBlocked(contentFilterEvaluation)
+	) {
+		const blockMessage = getContentFilterEvaluationMessage(
 			contentFilterPlan,
-			contentFilterEvaluation.matchedGroups,
-			contentFilterEvaluation.lowTrustImageBlock,
+			contentFilterEvaluation,
 		);
 		const endedAt = Date.now();
 		const logBlocked = async (
@@ -7105,6 +7108,7 @@ videos.openapi(createVideo, async (c): Promise<any> => {
 		if (pendingContentFilterEvaluation) {
 			// Shadow verdicts are still running: log once they settle, without
 			// holding the 403 for them.
+			markRequestLogged();
 			void trackPendingWork(
 				pendingContentFilterEvaluation
 					.then(logBlocked)
