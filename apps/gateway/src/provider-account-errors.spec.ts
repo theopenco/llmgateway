@@ -136,6 +136,9 @@ const REPLIES = {
 	invalidKey: { status: 401, message: KEY_TEXT },
 	conflict: { status: 409, message: "Conflict on the upstream account" },
 	badRequest: { status: 400, message: BAD_REQUEST_TEXT },
+	forbidden: { status: 403, message: "Key lacks access to this project" },
+	tooLarge: { status: 413, message: "Payload is too large" },
+	unprocessable: { status: 422, message: "Input could not be processed" },
 	outOfFunds: { status: 402, message: "Insufficient Balance" },
 	expiredKey: {
 		status: 400,
@@ -337,6 +340,30 @@ describe("provider account errors on non-chat endpoints", () => {
 		);
 	});
 
+	it.each(["rateLimit", "conflict"] as const)(
+		"answers a chat %s on every platform key with a 500",
+		async (name) => {
+			const tokens = await seedPlatformKeys("openai");
+			const attempts = mockUpstream(tokens, [REPLIES[name], REPLIES[name]]);
+
+			const res = await send({
+				name: "chat",
+				path: "/v1/chat/completions",
+				provider: "openai",
+				json: true,
+				body: () =>
+					JSON.stringify({
+						model: "openai/gpt-4o-mini",
+						messages: [{ role: "user", content: "hi" }],
+					}),
+			});
+
+			expect(attempts).toEqual(tokens);
+			expect(res.status, res.text).toBe(500);
+			expect(JSON.parse(res.text).error.type).toBe("upstream_error");
+		},
+	);
+
 	describe.each(ENDPOINTS)("$name", (endpoint) => {
 		it("answers a platform-key 429 with a neutral 502 after trying the next key", async () => {
 			const tokens = await seedPlatformKeys(endpoint.provider);
@@ -383,6 +410,8 @@ describe("provider account errors on non-chat endpoints", () => {
 		});
 
 		it.each([
+			["conflict", 502, null, null],
+			["forbidden", 502, null, "false"],
 			["outOfFunds", 502, "30", "false"],
 			["expiredKey", 502, null, "false"],
 			["hardLimit", 502, "30", "false"],
@@ -448,16 +477,20 @@ describe("provider account errors on non-chat endpoints", () => {
 			expect(res.status, res.text).toBe(200);
 		});
 
-		it("passes a real 400 through without trying another key", async () => {
-			const tokens = await seedPlatformKeys(endpoint.provider);
-			const attempts = mockUpstream(tokens, [REPLIES.badRequest, null]);
+		it.each(["badRequest", "tooLarge", "unprocessable"] as const)(
+			"passes a real %s through without trying another key",
+			async (name) => {
+				const reply = REPLIES[name];
+				const tokens = await seedPlatformKeys(endpoint.provider);
+				const attempts = mockUpstream(tokens, [reply, null]);
 
-			const res = await send(endpoint);
+				const res = await send(endpoint);
 
-			expect(attempts).toEqual([tokens[0]]);
-			expect(res.status, res.text).toBe(400);
-			expect(res.text).toContain(BAD_REQUEST_TEXT);
-		});
+				expect(attempts).toEqual([tokens[0]]);
+				expect(res.status, res.text).toBe(reply.status);
+				expect(res.text).toContain(reply.message);
+			},
+		);
 
 		it("retries a platform-key 409 on the next key and passes a real 400 through", async () => {
 			const tokens = await seedPlatformKeys(endpoint.provider);
@@ -477,7 +510,9 @@ describe("provider account errors on non-chat endpoints", () => {
 
 		it.each([
 			["rateLimit", "upstream_error", "17", null],
+			["conflict", "upstream_error", null, null],
 			["invalidKey", "gateway_error", null, "false"],
+			["forbidden", "gateway_error", null, "false"],
 			["outOfFunds", "gateway_error", "30", "false"],
 			["hardLimit", "gateway_error", "30", "false"],
 			["bodyTimeout", "upstream_error", null, null],
