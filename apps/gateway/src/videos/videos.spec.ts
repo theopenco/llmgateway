@@ -610,6 +610,11 @@ describe("videos", () => {
 					await submit({ draft_id: approved });
 					await harness.setContentFilterSettings({
 						...settings,
+						additionalBlockGroups: ["violence"],
+					});
+					expect((await request({ draft_id: approved })).status).toBe(403);
+					await harness.setContentFilterSettings({
+						...settings,
 						csamScoreThreshold: 0.005,
 					});
 					expect((await request({ draft_id: approved })).status).toBe(403);

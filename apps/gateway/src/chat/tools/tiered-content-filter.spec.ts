@@ -459,6 +459,7 @@ describe("evaluateTieredContentFilter", () => {
 			flagged: false,
 			matchedCategories: ["violence", "harassment"],
 			matchedGroups: [],
+			matchedAdditionalGroups: ["violence", "hate_harassment"],
 			categoryScores: { violence: 0.6, hate: 0.1, harassment: 0.55 },
 			matchedInputTypes: ["text"],
 			categoryInputTypes: { violence: ["text"], harassment: ["text"] },

@@ -1,7 +1,10 @@
 import { apiErrorMessage, isSessionRejected } from "./api-error";
 import { createServerApiClient } from "./server-api";
 
-import type { SystemBannerSeverity } from "@llmgateway/shared";
+import type {
+	ContentFilterAdditionalBlockGroup,
+	SystemBannerSeverity,
+} from "@llmgateway/shared";
 
 export async function getCreditPurchaseBlock() {
 	const $api = await createServerApiClient();
@@ -71,6 +74,7 @@ export interface ContentFilterSettingsInput {
 	moderateImages: boolean;
 	moderateEmbeddings: boolean;
 	blockGroups: ("csam" | "sexual" | "cyber")[] | null;
+	additionalBlockGroups?: ContentFilterAdditionalBlockGroup[];
 	csamScoreThreshold: number;
 	csamBlockScoreThreshold?: number | null;
 	lowTrustImageMinorsThreshold?: number | null;

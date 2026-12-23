@@ -119,6 +119,7 @@ describe("admin content filter settings", () => {
 			moderateImages: true,
 			moderateEmbeddings: false,
 			blockGroups: null,
+			additionalBlockGroups: [],
 			csamScoreThreshold: 0.01,
 			preserveFlaggedPayloads: true,
 			preserveFlaggedPayloadsEnterprise: false,
@@ -432,6 +433,56 @@ describe("admin content filter settings", () => {
 		expect(rate.status).toBe(400);
 
 		expect((await getContentFilterSettings()).providerIds).toEqual([]);
+	});
+
+	test("stores additional block groups apart from the original ones", async () => {
+		const base = {
+			enabled: true,
+			providerIds: [],
+			sampleRatePercent: 100,
+			enforce: true,
+			enforceEnterprise: false,
+			blockGroups: ["csam"],
+		};
+		const save = (extra: Record<string, unknown>, path = "") =>
+			app.request(`/admin/settings/content-filter${path}`, {
+				method: "PUT",
+				headers: { Cookie: cookie, "Content-Type": "application/json" },
+				body: JSON.stringify({ ...base, ...extra }),
+			});
+		const additionalBlockGroups = ["violence", "general_harm"];
+
+		for (const path of ["", "/eu"]) {
+			const saved = await save(
+				{ additionalBlockGroups: [...additionalBlockGroups, "violence"] },
+				path,
+			);
+			expect(saved.status).toBe(200);
+			expect(await saved.json()).toMatchObject({
+				blockGroups: ["csam"],
+				additionalBlockGroups,
+			});
+			// An older admin build omits the field.
+			expect(await (await save({}, path)).json()).toMatchObject({
+				additionalBlockGroups,
+			});
+			expect(
+				await (await save({ blockGroups: null }, path)).json(),
+			).toMatchObject({ blockGroups: null, additionalBlockGroups: [] });
+			expect(
+				(await save({ additionalBlockGroups: ["unknown"] }, path)).status,
+			).toBe(400);
+			expect((await save({ blockGroups: ["violence"] }, path)).status).toBe(
+				400,
+			);
+		}
+		// Preservation and the fallback keep their own choices.
+		for (const field of [
+			"preserveFlaggedGroups",
+			"decidingFailureFallbackGroups",
+		]) {
+			expect((await save({ [field]: ["violence"] })).status).toBe(400);
+		}
 	});
 
 	describe("EU settings", () => {
