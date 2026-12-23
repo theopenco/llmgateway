@@ -108,7 +108,13 @@ function ImageLimitCell({
 			toast.error(apiErrorMessage(error, "Saving the image limit failed"));
 		},
 	});
-	const label = limit === null ? "None" : formatNumber(limit);
+	const carrierLimit = listing.carrierMaxChatInputImages;
+	const label =
+		limit !== null
+			? formatNumber(limit)
+			: carrierLimit !== null
+				? `${formatNumber(carrierLimit)} (carrier)`
+				: "None";
 	if (!editable) {
 		return <span className="font-mono text-xs">{label}</span>;
 	}
@@ -152,7 +158,10 @@ function ImageLimitCell({
 								Images one chat request may carry, counted across every message.
 								Requests above it go to another provider. It applies to all
 								regions at once; a limit in the model catalogue takes
-								precedence.
+								precedence.{" "}
+								{carrierLimit === null
+									? "A limit set here also overrides one the carrier sets."
+									: `The carrier's tested limit is ${formatNumber(carrierLimit)}; a limit set here overrides it, and an empty field leaves it in force.`}
 							</DialogDescription>
 						</DialogHeader>
 						<div className="grid gap-2">
@@ -160,7 +169,9 @@ function ImageLimitCell({
 							<Input
 								id={inputId}
 								inputMode="numeric"
-								placeholder="No limit"
+								placeholder={
+									carrierLimit === null ? "No limit" : String(carrierLimit)
+								}
 								value={value}
 								aria-invalid={!valid}
 								aria-describedby={valid ? undefined : `${inputId}-error`}

@@ -71,6 +71,7 @@ export type ModelVerificationCheckId =
 	| "message_content"
 	| "streaming"
 	| "vision"
+	| "image_limit"
 	| "audio"
 	| "tools"
 	| "json_output"
@@ -191,6 +192,29 @@ export function createVisionVerificationRequest(
 				],
 			},
 		],
+	};
+}
+
+/** One request with exactly the declared number of images. */
+export function createImageLimitVerificationRequest(
+	model: string,
+	imageCount: number,
+): ModelVerificationRequest {
+	return {
+		model,
+		messages: [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Reply with exactly OK." },
+					...Array.from({ length: imageCount }, () => ({
+						type: "image_url" as const,
+						image_url: { url: RED_IMAGE_DATA_URL },
+					})),
+				],
+			},
+		],
+		max_tokens: 64,
 	};
 }
 
@@ -556,6 +580,16 @@ function verificationDefinitions(
 			request: createVisionVerificationRequest(target.modelName),
 		});
 	}
+	if (target.vision && target.maxChatInputImages) {
+		definitions.push({
+			id: "image_limit",
+			label: "Images per request",
+			request: createImageLimitVerificationRequest(
+				target.modelName,
+				target.maxChatInputImages,
+			),
+		});
+	}
 	if (target.audio) {
 		definitions.push({
 			id: "audio",
@@ -660,7 +694,10 @@ function verificationDefinitions(
 			request: createBasicVerificationRequest(target.modelName),
 		});
 	}
-	return definitions;
+	const { onlyChecks } = target;
+	return onlyChecks
+		? definitions.filter((definition) => onlyChecks.includes(definition.id))
+		: definitions;
 }
 
 /**
@@ -1143,16 +1180,24 @@ function reportedInputTokens(body: unknown): number | undefined {
 	return reportedUsage(body).input;
 }
 
+/** A 200 can still carry a failed operation, e.g. a Responses envelope. */
+function failedOperation(body: unknown): string | null {
+	if (!isRecord(body) || !(body.error || body.status === "failed")) {
+		return null;
+	}
+	const message = isRecord(body.error) ? body.error.message : body.error;
+	return typeof message === "string" && message
+		? message.slice(0, 500)
+		: "The provider reported a failed response.";
+}
+
 function validateContextSize(
 	body: unknown,
 	contextSize: number,
 ): string | null {
-	// A 200 can still carry a failed operation, e.g. a Responses envelope.
-	if (isRecord(body) && (body.error || body.status === "failed")) {
-		const message = isRecord(body.error) ? body.error.message : body.error;
-		return typeof message === "string" && message
-			? message.slice(0, 500)
-			: "The provider reported a failed response.";
+	const failed = failedOperation(body);
+	if (failed) {
+		return failed;
 	}
 	const reported = reportedInputTokens(body);
 	const expected = Math.floor(
@@ -1176,6 +1221,8 @@ function validateResponse(
 		// reasoning model with no visible text.
 		case "context_size":
 			return validateContextSize(body, target.contextSize ?? 0);
+		case "image_limit":
+			return failedOperation(body);
 		case "prompt_caching":
 			return null;
 		case "vision":
@@ -1673,6 +1720,8 @@ function explainLimitRefusal(
 				: `a test prompt filling about ${CONTEXT_FILL_RATIO * 100}% of the declared ${tokens(target.contextSize)}-token context size`;
 	} else if (id === "max_output" && target.maxOutput) {
 		probe = `a request for the declared max output of ${tokens(target.maxOutput)} tokens`;
+	} else if (id === "image_limit" && target.maxChatInputImages) {
+		probe = `a test request with ${tokens(target.maxChatInputImages)} ${target.maxChatInputImages === 1 ? "image" : "images"}`;
 	} else {
 		return failure;
 	}

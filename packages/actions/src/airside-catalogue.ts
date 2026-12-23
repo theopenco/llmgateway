@@ -40,6 +40,19 @@ interface FilingPrices {
  * worker's static catalogue sync does not overwrite carrier-managed rows.
  */
 
+/**
+ * The cap on images per chat request a listing serves with: the model
+ * catalogue's or an admin's first, then the carrier's own tested one.
+ */
+export function listingImageLimit(
+	model: Pick<DraftModelRow, "catalogueMetadata" | "carrierMaxChatInputImages">,
+): number | null {
+	return (
+		model.catalogueMetadata?.maxChatInputImages ??
+		model.carrierMaxChatInputImages
+	);
+}
+
 /** Active static mappings must be imported before a carrier can manage them. */
 export function staticCatalogueHasActiveMapping(
 	providerId: string,
@@ -130,6 +143,7 @@ export async function materializeAirsideModel(
 			webSearch: model.webSearch,
 			webSearchFormat: model.webSearchFormat,
 			...catalogueMetadataColumns(model.catalogueMetadata),
+			maxChatInputImages: listingImageLimit(model),
 			status: model.pausedAt ? ("inactive" as const) : ("active" as const),
 			// The row may hold the catalogue's dates from before the takeover.
 			deprecatedAt: null,
@@ -232,7 +246,7 @@ export async function syncAirsideModelMetadata(
 				tools: model.tools,
 				supportedToolChoices: model.supportedToolChoices,
 				requiresBase64Images: model.requiresBase64Images,
-				maxChatInputImages: model.catalogueMetadata?.maxChatInputImages ?? null,
+				maxChatInputImages: listingImageLimit(model),
 				jsonOutput: model.jsonOutput,
 				jsonOutputSchema: model.jsonOutputSchema,
 				reasoning: model.reasoning,

@@ -10,7 +10,10 @@ import {
 	onTestFinished,
 } from "vitest";
 
-import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import {
+	encryptProviderKeyForStorage,
+	syncAirsideModelMetadata,
+} from "@llmgateway/actions";
 import {
 	and,
 	cdb,
@@ -689,17 +692,14 @@ describe("airside-listed models", () => {
 		expect(captured[0].body.temperature).toBe(0.7);
 	});
 
-	test("holds a listing to the image limit in its DB row", async () => {
+	test("holds a listing to the carrier's own image limit", async () => {
 		await setup("airside-image-limit-token", { modelName: "carrier-images" });
-		await db
-			.update(tables.modelProviderMapping)
-			.set({ vision: true, maxChatInputImages: 8 })
-			.where(
-				and(
-					eq(tables.modelProviderMapping.modelId, "carrier-images"),
-					eq(tables.modelProviderMapping.providerId, "mistral"),
-				),
-			);
+		const [listing] = await db
+			.update(tables.providerDraftModel)
+			.set({ carrierMaxChatInputImages: 8 })
+			.where(eq(tables.providerDraftModel.modelName, "carrier-images"))
+			.returning();
+		await syncAirsideModelMetadata(listing);
 		await clearCache();
 
 		const send = async (count: number) =>
