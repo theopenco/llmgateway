@@ -75,6 +75,7 @@ import {
 	getGoogleAiStudioVideoFileName,
 	parseGoogleAiStudioFileName,
 	estimateVideoInputDurationSeconds,
+	videoPerSecondPriceKeys,
 } from "@llmgateway/shared/video-generation-config";
 import { getVideoOutputTokenPrice } from "@llmgateway/shared/video-token-pricing";
 
@@ -1633,23 +1634,11 @@ function getVideoPerSecondOutputCost(
 		trustedIncludesAudio ??
 		videoIncludesAudio(job) ??
 		inferVideoIncludesAudioFromPricing(pricing);
-	// Reference-video (edit) requests have their own rate where one is listed.
-	const videoInputCandidates = videoHasReferenceVideoInput(job)
-		? resolutionCandidates.map((resolution) => `${resolution}_video_input`)
-		: [];
-	const priceCandidates = [
-		...videoInputCandidates,
-		...(includesAudio === null
-			? resolutionCandidates
-			: [
-					...resolutionCandidates.map(
-						(resolution) =>
-							`${resolution}_${includesAudio ? "audio" : "video"}`,
-					),
-					...resolutionCandidates,
-				]),
-	];
-	const pricePerSecondStr = priceCandidates
+	const pricePerSecondStr = videoPerSecondPriceKeys(
+		resolutionCandidates,
+		includesAudio,
+		videoHasReferenceVideoInput(job),
+	)
 		.map((key) => pricing[key])
 		.find((value): value is string => value !== undefined);
 	const pricePerSecond =

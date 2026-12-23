@@ -4,6 +4,7 @@ import {
 	gt,
 	gte,
 	inArray,
+	isNotNull,
 	lt,
 	ne,
 	notInArray,
@@ -53,6 +54,7 @@ export const HASH_MATCH_TRIGGERS = [
 export const REVIEW_ONLY_TRIGGERS = [
 	"image_unconfirmed_match",
 	"video_unconfirmed_match",
+	"video_csam_match",
 ] as const;
 
 /**
@@ -217,11 +219,20 @@ async function suspendOrganization(
 	return rows.length > 0;
 }
 
-/** Whether another case of the organization holds a suspension. */
-async function isHeldByAnotherCase(
+/** A confirmed case, or an open one with an automatic suspension. */
+const caseHoldsSuspension = or(
+	eq(childSafetyReviewCase.status, "suspended"),
+	and(
+		eq(childSafetyReviewCase.status, "open"),
+		isNotNull(childSafetyReviewCase.suspendedAt),
+	),
+);
+
+/** Whether a case of the organization, one aside, holds a suspension. */
+export async function isHeldByCase(
 	executor: Executor,
 	organizationId: string,
-	caseId: string,
+	exceptCaseId?: string,
 ): Promise<boolean> {
 	const c = childSafetyReviewCase;
 	const rows = await executor
@@ -230,18 +241,14 @@ async function isHeldByAnotherCase(
 		.where(
 			and(
 				eq(c.organizationId, organizationId),
-				ne(c.id, caseId),
-				or(
-					eq(c.status, "suspended"),
-					and(eq(c.status, "open"), sql`${c.suspendedAt} is not null`),
-				),
+				exceptCaseId ? ne(c.id, exceptCaseId) : undefined,
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);
 	return rows.length > 0;
 }
 
-/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
 /**
  * Lock the organization row: serializes an automatic suspension against a
  * reviewer's decision, so each sees the other's committed result.
@@ -256,6 +263,23 @@ async function lockOrganization(
 		.where(eq(organization.id, organizationId))
 		.for("update");
 }
+
+/**
+ * Whether a review case holds the organization suspended: a confirmed one, or
+ * an open one with an automatic suspension. Decided by the case, because an
+ * admin block or disable overwrites or outlives the organization's own state.
+ * Locks the organization row, so a decision in flight counts: call it in the
+ * transaction that would make the organization active.
+ */
+export async function isHeldByChildSafetyReview(
+	tx: Executor,
+	organizationId: string,
+): Promise<boolean> {
+	await lockOrganization(tx, organizationId);
+	return await isHeldByCase(tx, organizationId);
+}
+
+/** Whether a reviewer cleared the organization (dismiss or restore) lately. */
 async function wasRecentlyCleared(
 	executor: Executor,
 	organizationId: string,
@@ -671,7 +695,7 @@ export async function decideChildSafetyReviewCase(
 			);
 		} else if (
 			existing.suspendedAt &&
-			!(await isHeldByAnotherCase(tx, existing.organizationId, caseId))
+			!(await isHeldByCase(tx, existing.organizationId, caseId))
 		) {
 			organizationChanged = await restoreOrganization(
 				tx,
@@ -718,10 +742,11 @@ export type ChildSafetyEvasionAttempt =
 	| "accept_owner_or_admin_invite";
 
 /**
- * The organization suspended for child-safety review in which the user is an
- * owner or admin, or null. While one exists the user may not create an
- * organization or become an owner or admin of another; restoring or
- * dismissing the case lifts it.
+ * The organization held suspended by a child-safety review case in which the
+ * user is an owner or admin, or null. While one exists the user may not create
+ * an organization or become an owner or admin of another; restoring or
+ * dismissing the case lifts it. The case decides, so an admin block or disable
+ * of the organization does not lift it.
  */
 export async function findChildSafetyRestriction(
 	userId: string,
@@ -733,12 +758,16 @@ export async function findChildSafetyRestriction(
 			organization,
 			eq(organization.id, userOrganization.organizationId),
 		)
+		.innerJoin(
+			childSafetyReviewCase,
+			eq(childSafetyReviewCase.organizationId, organization.id),
+		)
 		.where(
 			and(
 				eq(userOrganization.userId, userId),
 				inArray(userOrganization.role, ["owner", "admin"]),
-				eq(organization.status, "inactive"),
-				eq(organization.blockReason, CHILD_SAFETY_REVIEW_BLOCK_REASON),
+				ne(organization.status, "active"),
+				caseHoldsSuspension,
 			),
 		)
 		.limit(1);

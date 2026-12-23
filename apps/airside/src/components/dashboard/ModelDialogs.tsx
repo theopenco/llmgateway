@@ -21,6 +21,7 @@ import {
 	useCatalogue,
 } from "@/components/dashboard/CatalogueFields";
 import { useCompany } from "@/components/dashboard/company-context";
+import { ImageLimitField } from "@/components/dashboard/ImageLimitField";
 import { useInvalidateCompanies } from "@/components/dashboard/useInvalidateCompanies";
 import { Button } from "@/components/ui/button";
 import {
@@ -2398,6 +2399,11 @@ export function EditModelDialog({
 							</>
 						) : null}
 					</div>
+					{model.status === "active" &&
+					((model.vision && !model.decisions) ||
+						model.imageLimit.carrier !== null) ? (
+						<ImageLimitField model={model} />
+					) : null}
 					<div className="border-border space-y-2 rounded-lg border p-3">
 						<p className="text-sm font-semibold">
 							Preflight these capabilities

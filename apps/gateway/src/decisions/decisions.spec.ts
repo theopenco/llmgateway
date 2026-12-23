@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 
 import { app } from "@/app.js";
+import { settleVideoHashStore } from "@/chat/tools/video-hash-store.js";
 import { waitForPendingWork } from "@/lib/pending-work.js";
 import { resetBlockedSafetyIdentifierReports } from "@/lib/report-blocked-safety-identifier.js";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
@@ -10,7 +11,7 @@ import {
 } from "@/test-utils/test-helpers.js";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
-import { cdb, db, tables } from "@llmgateway/db";
+import { cdb, db, eq, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 const QUESTIONS = [
@@ -296,6 +297,7 @@ describe("decisions", () => {
 	});
 
 	test("/v1/decisions translates Gemini questions and mixed media and bills total input once", async () => {
+		await harness.setContentFilterSettings({ storeVideoHashes: true });
 		await seedApiKey("gemini");
 		await seedProviderKey("gemini", "google-ai-studio");
 		const levels = Array.from({ length: 11 }, (_, i) => ({ label: String(i) }));
@@ -396,6 +398,24 @@ describe("decisions", () => {
 				q2: { type: "score", criteria: levels.map((level) => level.label) },
 			},
 		});
+		// Only the video part, hashed as the four zero bytes it decodes to.
+		await waitForPendingWork(10_000);
+		await settleVideoHashStore();
+		const records = await db.query.imageHashRecord.findMany({
+			where: { endpoint: { eq: "decisions" } },
+		});
+		expect(records).toMatchObject([
+			{
+				media: "video",
+				direction: "input",
+				imageIndex: 0,
+				md5: "f1d3ff8443297732862df21dc4e57262",
+				bytes: 4,
+			},
+		]);
+		await db
+			.delete(tables.imageHashRecord)
+			.where(eq(tables.imageHashRecord.endpoint, "decisions"));
 	});
 
 	test.each([

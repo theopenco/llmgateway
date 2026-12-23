@@ -1,7 +1,10 @@
 import { generateImage } from "ai";
 
 import { getUser } from "@/lib/getUser";
-import { describeImageGenerationError } from "@/lib/image-gen";
+import {
+	describeImageGenerationError,
+	generatedImageMediaType,
+} from "@/lib/image-gen";
 import { missingKeyMessage, resolvePlaygroundKey } from "@/lib/playground-key";
 import { readJsonBody } from "@/lib/read-json-body";
 
@@ -125,8 +128,6 @@ export async function POST(req: Request) {
 		...(image_config?.output_format === "svg" && { output_format: "svg" }),
 		...(service_tier === "flex" && { service_tier }),
 	};
-	// The AI SDK sniffs raster signatures only, so label SVG documents here.
-	const svgOutput = image_config?.output_format === "svg";
 
 	let generation: ReturnType<typeof generateImage>;
 	try {
@@ -183,9 +184,7 @@ export async function POST(req: Request) {
 					const result = await generation;
 					const images = result.images.map((image) => ({
 						base64: image.base64,
-						mediaType: svgOutput
-							? "image/svg+xml"
-							: image.mediaType || "image/png",
+						mediaType: generatedImageMediaType(image),
 					}));
 					controller.enqueue(encoder.encode(JSON.stringify({ images }) + "\n"));
 				} catch (error: unknown) {

@@ -1084,7 +1084,7 @@ export default function ChatPageClient({
 			const useImageGen =
 				supportsImageGen && !(supportsImages && hasImageAttachments);
 
-			const { isGptImage, usesPixelDimensions } =
+			const { isGptImage, usesPixelDimensions, svgOnly } =
 				getModelImageConfig(selectedModel);
 
 			// Always forward the user's quality choice (including "auto") so it
@@ -1108,12 +1108,12 @@ export default function ChatPageClient({
 								? alibabaImageSize !== "auto" && {
 										image_size: alibabaImageSize,
 									}
-								: alibabaImageSize !== "1024x1024" && {
+								: (svgOnly || alibabaImageSize !== "1024x1024") && {
 										image_size: alibabaImageSize,
 									}),
 							...(includeQuality && { image_quality: imageQuality }),
 							...(includeModeration && { moderation: imageModeration }),
-							n: imageCount,
+							n: svgOnly ? 1 : imageCount,
 						}
 					: {
 							...(imageAspectRatio !== "auto" && {
@@ -3499,7 +3499,7 @@ function ExtraChatPanel({
 			const useImageGen =
 				supportsImageGen && !(supportsImages && hasImageAttachments);
 
-			const { isGptImage, usesPixelDimensions } =
+			const { isGptImage, usesPixelDimensions, svgOnly } =
 				getModelImageConfig(selectedModel);
 
 			// Always forward the user's quality choice (including "auto") so it
@@ -3523,12 +3523,12 @@ function ExtraChatPanel({
 								? alibabaImageSize !== "auto" && {
 										image_size: alibabaImageSize,
 									}
-								: alibabaImageSize !== "1024x1024" && {
+								: (svgOnly || alibabaImageSize !== "1024x1024") && {
 										image_size: alibabaImageSize,
 									}),
 							...(includeQuality && { image_quality: imageQuality }),
 							...(includeModeration && { moderation: imageModeration }),
-							n: imageCount,
+							n: svgOnly ? 1 : imageCount,
 						}
 					: {
 							...(imageAspectRatio !== "auto" && {

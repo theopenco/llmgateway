@@ -594,7 +594,7 @@ export default function ImagePageClient({
 					modelName: getModelName(modelId),
 					imageSize: requestedSize,
 					images: [],
-					imageCount,
+					imageCount: getModelImageConfig(modelId).svgOnly ? 1 : imageCount,
 					isLoading: true,
 				})),
 			};
@@ -631,11 +631,18 @@ export default function ImagePageClient({
 					const noFallback = shouldDisableFallback(modelId);
 					const useFlex =
 						imageServiceTier === "flex" && modelSupportsFlex(modelId);
+					const slotConfig = getModelImageConfig(modelId);
 					// An edit request (reference images attached) always returns a raster.
 					const useSvg =
 						imageFormat === "svg" &&
 						inputImages.length === 0 &&
-						getModelImageConfig(modelId).supportsSvgOutput;
+						slotConfig.supportsSvgOutput;
+					// Compared models share the primary's size, and Arrow rejects tiers.
+					const rejectsSharedSize =
+						slotConfig.svgOnly &&
+						!(slotConfig.availableSizes as readonly string[]).includes(
+							requestedSize,
+						);
 					try {
 						const response = await fetch("/api/image", {
 							method: "POST",
@@ -649,7 +656,11 @@ export default function ImagePageClient({
 								model: modelId,
 								image_config: useSvg
 									? { ...imageConfigBody, output_format: "svg", n: 1 }
-									: imageConfigBody,
+									: {
+											...imageConfigBody,
+											...(rejectsSharedSize && { image_size: undefined }),
+											n: result.imageCount,
+										},
 								...(useFlex ? { service_tier: "flex" } : {}),
 								...(inputImages.length > 0
 									? {

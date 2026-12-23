@@ -55,7 +55,7 @@ export async function generateImages(
 	const body = {
 		model: settings.model,
 		prompt: prompt.trim(),
-		n: svg ? 1 : count,
+		n: svg || config.svgOnly ? 1 : count,
 		...(settings.model !== "auto" && { size: settings.size }),
 		...(!config.usesPixelDimensions &&
 			settings.aspectRatio !== "auto" && {

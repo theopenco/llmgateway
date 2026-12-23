@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { providers } from "@llmgateway/models";
+
 import {
 	filterCompliantProviders,
 	getActiveCompliancePolicy,
@@ -17,6 +19,32 @@ const POLICY: ProviderCompliancePolicy = {
 	enabled: true,
 	requireSoc2: true,
 };
+
+describe("training on an organization's own key", () => {
+	it("changes the answer for QuiverAI only", () => {
+		const policy = { enabled: true, blockApiTraining: true };
+		const changed = providers
+			.map((provider) => provider.id)
+			.filter(
+				(id) =>
+					isProviderIdCompliant(id, policy, { ownKeyProviders: new Set() }) !==
+					isProviderIdCompliant(id, policy, {
+						ownKeyProviders: new Set([id]),
+					}),
+			);
+
+		expect(changed).toEqual(["quiver"]);
+	});
+
+	it("fails closed while the key is unknown", () => {
+		expect(
+			isProviderIdCompliant("quiver", {
+				enabled: true,
+				blockApiTraining: true,
+			}),
+		).toBe(false);
+	});
+});
 
 describe("zero data retention", () => {
 	it("overrides stored payload retention", () => {

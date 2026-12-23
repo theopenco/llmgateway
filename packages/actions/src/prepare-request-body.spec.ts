@@ -4120,13 +4120,13 @@ describe("prepareRequestBody - Z.ai thinking", () => {
 		expect(requestBody.reasoning_effort).toBeUndefined();
 	});
 
-	test("glm-5.3 collapses none onto the provider default instead of disabling", async () => {
+	test("glm-5.3 sends low for none, since Z.ai defaults to max", async () => {
 		const requestBody = await prepare({
 			model: "glm-5.3",
 			reasoningEffort: "none",
 		});
 		expect(requestBody.thinking).toEqual({ type: "enabled" });
-		expect(requestBody.reasoning_effort).toBeUndefined();
+		expect(requestBody.reasoning_effort).toBe("low");
 	});
 });
 
@@ -4183,19 +4183,117 @@ describe("prepareRequestBody - reasoning_effort max", () => {
 		expect(requestBody.reasoning.effort).toBe("max");
 	});
 
-	test("forwards max unchanged for models without a max tier (provider rejects it)", async () => {
+	test("lowers max to the top declared tier, since OpenAI rejects it", async () => {
 		const requestBody = await prepare({ provider: "openai", model: "gpt-5.5" });
-		expect(requestBody.reasoning_effort).toBe("max");
+		expect(requestBody.reasoning_effort).toBe("xhigh");
 	});
 
-	test("forwards max unchanged on the Responses API for models without a max tier", async () => {
+	test("lowers max to the top declared tier on the Responses API", async () => {
 		const requestBody = await prepare({
 			provider: "openai",
 			model: "gpt-5.5",
 			useResponsesApi: true,
 		});
-		expect(requestBody.reasoning.effort).toBe("max");
+		expect(requestBody.reasoning.effort).toBe("xhigh");
 	});
+});
+
+describe("prepareRequestBody - undeclared reasoning efforts", () => {
+	async function prepare(
+		provider: Parameters<typeof prepareRequestBody>[0],
+		model: string,
+		effort: Parameters<typeof prepareRequestBody>[14],
+	) {
+		const body = (await prepareRequestBody(
+			provider,
+			model,
+			null,
+			model,
+			[{ role: "user", content: "Hello!" }],
+			false, // stream
+			undefined, // temperature
+			undefined, // max_tokens
+			undefined, // top_p
+			undefined, // frequency_penalty
+			undefined, // presence_penalty
+			undefined, // response_format
+			undefined, // tools
+			undefined, // tool_choice
+			effort,
+			true, // supportsReasoning
+		)) as any;
+		return {
+			thinking: body.thinking,
+			// OpenAI and Azure models go through the Responses API here.
+			effort: body.reasoning_effort ?? body.reasoning?.effort,
+		};
+	}
+
+	test.each([
+		["zai", "glm-5.3-flash", "medium", "high"],
+		["zai", "glm-5.3-flash", "xhigh", "max"],
+		["zai", "glm-5.4", "medium", "high"],
+		["mistral", "mistral-5-nano", "medium", "high"],
+		["inference.net", "deepseek-v4.1-flash", "medium", "high"],
+		["openai", "gpt-6.3-astra", "none", "low"],
+		["openai", "gpt-6.3-astra", "minimal", "low"],
+		["openai", "gpt-6-luna", "minimal", "low"],
+		["azure", "gpt-5-nano", "none", "minimal"],
+		// Always-on models whose provider default is their highest effort.
+		["zai", "glm-5.3-flash", "none", "low"],
+		["zai", "glm-5.4", "minimal", "low"],
+		["mistral", "mistral-large-latest", "none", "low"],
+		["mistral", "mistral-5-nano", "none", "low"],
+	] as const)(
+		"%s/%s sends %s as %s",
+		async (provider, model, requested, sent) => {
+			const body = await prepare(provider, model, requested);
+			expect(body.effort).toBe(sent);
+		},
+	);
+
+	test.each([
+		["openai", "gpt-5.2-pro", "none", "medium, high, xhigh"],
+		["openai", "gpt-5.2-pro", "minimal", "medium, high, xhigh"],
+		["openai", "gpt-5.2-pro", "low", "medium, high, xhigh"],
+		["azure", "gpt-5-pro", "none", "high"],
+	] as const)(
+		"%s/%s refuses %s instead of raising it above low",
+		async (provider, model, requested, supported) => {
+			await expect(prepare(provider, model, requested)).rejects.toThrow(
+				`does not support reasoning_effort "${requested}". Supported values are: ${supported}.`,
+			);
+		},
+	);
+
+	test("zai glm-5.2 takes low, which Z.ai maps itself", async () => {
+		const body = await prepare("zai", "glm-5.2", "low");
+		expect(body.thinking).toEqual({ type: "enabled" });
+	});
+
+	test.each([
+		// Declared tiers are never moved.
+		["zai", "glm-5.3-flash", "low"],
+		["openai", "gpt-6.3-astra", "medium"],
+		// Accepted by the upstream although the mapping does not declare it.
+		["inference.net", "deepseek-v4.1-flash", "xhigh"],
+		// No refusal known for this upstream, so the tier passes through.
+		["tencent", "glm-5.3-flash", "medium"],
+	] as const)(
+		"%s/%s forwards %s unchanged",
+		async (provider, model, effort) => {
+			const body = await prepare(provider, model, effort);
+			expect(body.effort).toBe(effort);
+		},
+	);
+
+	test.each(["none", "minimal"] as const)(
+		"zai glm-5.2 still disables thinking for %s",
+		async (effort) => {
+			const body = await prepare("zai", "glm-5.2", effort);
+			expect(body.thinking).toEqual({ type: "disabled" });
+		},
+	);
 });
 
 describe("prepareRequestBody - xAI reasoning_effort", () => {
@@ -9885,7 +9983,11 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 	describe("quiver", () => {
 		async function prepareArrow(
 			messages: BaseMessage[],
-			options: { maxTokens?: number; effort?: "low" } = {},
+			options: {
+				maxTokens?: number;
+				effort?: "low";
+				imageConfig?: { image_size?: string; image_quality?: string };
+			} = {},
 		) {
 			return (await prepareRequestBody(
 				"quiver",
@@ -9905,8 +10007,36 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 				options.effort,
 				true, // supportsReasoning
 				false, // isProd
+				undefined, // maxImageSizeMB
+				undefined, // userPlan
+				undefined, // sensitive_word_check
+				options.imageConfig,
 			)) as OpenAIResponsesRequestBody;
 		}
+
+		test("maps image quality to effort unless the caller set one", async () => {
+			const messages: BaseMessage[] = [{ role: "user", content: "A cat" }];
+			const effortFor = async (image_quality: string, effort?: "low") =>
+				(
+					await prepareArrow(messages, {
+						effort,
+						imageConfig: { image_quality },
+					})
+				).reasoning?.effort;
+
+			expect(await effortFor("high")).toBe("high");
+			expect(await effortFor("high", "low")).toBe("low");
+			expect(await effortFor("auto")).toBeUndefined();
+		});
+
+		test("sends the image size as a canvas", async () => {
+			const requestBody = await prepareArrow(
+				[{ role: "user", content: "A cat" }],
+				{ imageConfig: { image_size: "1536x1024" } },
+			);
+
+			expect(JSON.stringify(requestBody.input)).toContain("0 0 1536 1024");
+		});
 
 		test("sends a stateless Responses body without fields Arrow rejects", async () => {
 			const requestBody = await prepareArrow(
@@ -10000,7 +10130,7 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			.find((m) => m.id === "muse-wonder-1.0")!
 			.providers.find((p) => p.providerId === "vertex-openai")!;
 
-		async function prepareVertexMuse(reasoningEffort?: "low") {
+		async function prepareVertexMuse(reasoningEffort?: "low" | "max") {
 			return (await prepareRequestBody(
 				"openai", // transport of the openai-responses apiFormat
 				"muse-wonder-1.0",
@@ -10057,6 +10187,13 @@ describe("prepareRequestBody - max_tokens forwarding", () => {
 			const requestBody = await prepareVertexMuse("low");
 
 			expect(requestBody.reasoning?.effort).toBe("low");
+		});
+
+		test("does not apply OpenAI's effort rule to an undeclared effort", async () => {
+			expect(vertexMapping.reasoningEfforts).not.toContain("max");
+			const requestBody = await prepareVertexMuse("max");
+
+			expect(requestBody.reasoning?.effort).toBe("max");
 		});
 	});
 });
@@ -10913,6 +11050,20 @@ describe("prepareRequestBody - developer role normalization", () => {
 		expect(requestBody.messages[0].role).toBe("system");
 		expect(requestBody.messages[1].role).toBe("user");
 	});
+
+	// These deployments answer 400 to `developer`, so it must arrive as `system`.
+	test.each([
+		["alibaba", "qwen3.5-122b-a10b"],
+		["alibaba", "qwen4-max"],
+		["tencent", "kimi-k2.6"],
+	] as const)(
+		"rewrites developer to system for %s/%s",
+		async (provider, model) => {
+			const requestBody = await prepare(provider, model);
+			expect(requestBody.messages[0].role).toBe("system");
+			expect(requestBody.messages[1].role).toBe("user");
+		},
+	);
 
 	test("preserves developer role for another deepseek-v4-pro provider (deepinfra)", async () => {
 		const requestBody = await prepare("deepinfra", "deepseek-v4-pro");

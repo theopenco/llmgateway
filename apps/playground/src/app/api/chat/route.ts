@@ -17,6 +17,7 @@ import { describeGatewayError } from "@/lib/gateway-error";
 import { getUser } from "@/lib/getUser";
 import {
 	describeImageGenerationError,
+	generatedImageMediaType,
 	getModelImageConfig,
 } from "@/lib/image-gen";
 import {
@@ -561,7 +562,7 @@ export async function POST(req: Request) {
 					writer.write({ type: "start-step" });
 					const result = await generation;
 					for (const image of result.images) {
-						const mediaType = image.mediaType || "image/png";
+						const mediaType = generatedImageMediaType(image);
 						writer.write({
 							type: "file",
 							url: `data:${mediaType};base64,${image.base64}`,

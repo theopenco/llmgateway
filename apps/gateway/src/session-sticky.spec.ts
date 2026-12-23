@@ -237,6 +237,109 @@ describe("session stickiness across candidate changes", () => {
 		});
 	});
 
+	describe("a session pinned to azure when its key runs out of quota", () => {
+		async function pinToAzure(sessionId: string) {
+			await redisClient.set(
+				sessionPinKey(sessionId),
+				JSON.stringify({ providerId: "azure" }),
+				"EX",
+				3600,
+			);
+		}
+
+		async function turn(
+			token: string,
+			sessionId: string,
+			content: string,
+			stream = false,
+		) {
+			const res = await chatCompletion(
+				token,
+				{ model: MODEL, stream, messages: [{ role: "user", content }] },
+				{ "x-session-id": sessionId },
+			);
+			expect(res.status).toBe(200);
+			return await res.text();
+		}
+
+		test.each([false, true])(
+			"moves to another provider and stays there (stream: %s)",
+			async (stream) => {
+				resetFailOnceCounter();
+				const token = await seedApiAndProviderKeys("quota-move");
+				const sessionId = "session-quota-move";
+				await pinToAzure(sessionId);
+
+				const first = await turn(
+					token,
+					sessionId,
+					"TRIGGER_FAIL_ONCE_NO_QUOTA first turn",
+					stream,
+				);
+				expect(first).not.toContain("Insufficient quota");
+				const firstLogs = await waitForLogs(2);
+				expect(firstLogs.find((log) => log.hasError)).toMatchObject({
+					usedProvider: "azure",
+					finishReason: "gateway_error",
+					retried: true,
+				});
+				expect(firstLogs.find((log) => !log.hasError)?.usedProvider).toBe(
+					"openai",
+				);
+				expect(await readSessionPin(sessionId)).toMatchObject({
+					providerId: "openai",
+				});
+
+				// Azure is still the natural winner, so only the moved pin keeps the
+				// next turn off it.
+				await turn(token, sessionId, "second turn", stream);
+				const logs = await waitForLogs(3);
+				const firstIds = new Set(firstLogs.map((log) => log.id));
+				expect(logs.find((log) => !firstIds.has(log.id))).toMatchObject({
+					usedProvider: "openai",
+					hasError: false,
+				});
+			},
+		);
+
+		test("uses azure's other key and avoids the failing one on the next turn", async () => {
+			resetFailOnceCounter();
+			const token = await seedApiAndProviderKeys("quota-key");
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-session-sticky-azure-second",
+				...encryptProviderKeyForStorage(
+					"sk-azure-second-key",
+					"provider-key-session-sticky-azure-second",
+					"org-id",
+				),
+				provider: "azure",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { azure_deployment_type: "ai-foundry" },
+			});
+			const sessionId = "session-quota-key";
+			await pinToAzure(sessionId);
+
+			const first = JSON.parse(
+				await turn(token, sessionId, "TRIGGER_FAIL_ONCE_NO_QUOTA first turn"),
+			);
+			expect(first.metadata.routing).toMatchObject([
+				{ provider: "azure", status_code: 400, succeeded: false },
+				{ provider: "azure", succeeded: true },
+			]);
+			const [failed, served] = first.metadata.routing;
+			expect(served.apiKeyHash).not.toBe(failed.apiKeyHash);
+			expect(await readSessionPin(sessionId)).toMatchObject({
+				providerId: "azure",
+			});
+
+			const second = JSON.parse(await turn(token, sessionId, "second turn"));
+			expect(second.metadata.routing).toMatchObject([
+				{ provider: "azure", apiKeyHash: served.apiKeyHash, succeeded: true },
+			]);
+		});
+	});
+
 	test("short prompts write no conversation pin", async () => {
 		const token = await seedApiAndProviderKeys("conversation-short");
 
@@ -531,7 +634,8 @@ describe("session stickiness across candidate changes", () => {
 							);
 							const allowed =
 								sessionId === "zero-existing" || (mode === "lax" && explicit);
-							expect(res.status).toBe(allowed ? 200 : 429);
+							const blocked = explicit ? 503 : 429;
+							expect(res.status).toBe(allowed ? 200 : blocked);
 							await res.text();
 						}
 					}

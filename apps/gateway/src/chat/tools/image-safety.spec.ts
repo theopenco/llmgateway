@@ -795,8 +795,12 @@ describe("image safety case severity", () => {
 	}
 
 	async function hit(...confirmed: boolean[]) {
+		return await hitWith("image", ...confirmed);
+	}
+
+	async function hitWith(kind: "image" | "video", ...confirmed: boolean[]) {
 		for (const [i, confirmedCsam] of confirmed.entries()) {
-			const requestId = `severity-${i}`;
+			const requestId = `severity-${kind}-${i}`;
 			await openImageSafetyCase(
 				match(confirmedCsam),
 				{
@@ -809,6 +813,7 @@ describe("image safety case severity", () => {
 					provider: "test-provider",
 				},
 				review,
+				kind,
 			);
 		}
 		const [reviewCase] = await db.query.childSafetyReviewCase.findMany({
@@ -824,6 +829,23 @@ describe("image safety case severity", () => {
 		const { reviewCase, triggers } = await hit(true, true);
 		expect(triggers).toEqual(["image_csam_match", "image_csam_match"]);
 		expect(reviewCase).toMatchObject({ autoSuspended: true, hitCount: 2 });
+	});
+
+	test("a video match opens a case but never auto-suspends", async () => {
+		const { reviewCase, triggers } = await hitWith("video", true, true, false);
+		expect(triggers).toEqual([
+			"video_csam_match",
+			"video_csam_match",
+			"video_unconfirmed_match",
+		]);
+		expect(reviewCase).toMatchObject({ autoSuspended: false, hitCount: 3 });
+	});
+
+	test("video matches do not count toward an image match's suspension", async () => {
+		await hitWith("video", true);
+		const { reviewCase, triggers } = await hitWith("image", true);
+		expect(triggers).toEqual(["image_csam_match", "video_csam_match"]);
+		expect(reviewCase).toMatchObject({ autoSuspended: false });
 	});
 
 	test("an unconfirmed match opens a case but never auto-suspends", async () => {

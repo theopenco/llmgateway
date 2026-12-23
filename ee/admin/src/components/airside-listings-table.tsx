@@ -20,6 +20,7 @@ import {
 	DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
 	Table,
 	TableBody,
@@ -79,9 +80,135 @@ function ContextCell({ listing }: { listing: Listing }) {
 	);
 }
 
+const MAX_IMAGE_LIMIT = 10_000;
+
+/** The listing's cap on images per chat request, editable by admins. */
+function ImageLimitCell({
+	listing,
+	editable,
+	onSaved,
+}: {
+	listing: Listing;
+	editable: boolean;
+	onSaved: () => Promise<void>;
+}) {
+	const $api = useApi();
+	const [open, setOpen] = useState(false);
+	const [value, setValue] = useState("");
+	const name = `${listing.providerId}/${listing.modelName}`;
+	const limit = listing.maxChatInputImages;
+	const inputId = `image-limit-${listing.id}`;
+	const save = $api.useMutation("patch", "/admin/airside/listings/{id}", {
+		onSuccess: async () => {
+			toast.success("Image limit saved.");
+			setOpen(false);
+			await onSaved();
+		},
+		onError: (error: unknown) => {
+			toast.error(apiErrorMessage(error, "Saving the image limit failed"));
+		},
+	});
+	const carrierLimit = listing.carrierMaxChatInputImages;
+	const label =
+		limit !== null
+			? formatNumber(limit)
+			: carrierLimit !== null
+				? `${formatNumber(carrierLimit)} (carrier)`
+				: "None";
+	if (!editable) {
+		return <span className="font-mono text-xs">{label}</span>;
+	}
+	const trimmed = value.trim();
+	const parsed = trimmed === "" ? null : Number(trimmed);
+	const valid =
+		parsed === null ||
+		(Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_IMAGE_LIMIT);
+	return (
+		<>
+			<Button
+				variant="outline"
+				size="sm"
+				className="font-mono text-xs"
+				aria-label={`Image limit of ${name}: ${label}. Edit`}
+				data-testid={`image-limit-${listing.id}`}
+				onClick={() => {
+					setValue(limit === null ? "" : String(limit));
+					setOpen(true);
+				}}
+			>
+				{label}
+			</Button>
+			<Dialog open={open} onOpenChange={setOpen}>
+				<DialogContent>
+					<form
+						className="grid gap-4"
+						onSubmit={(event) => {
+							event.preventDefault();
+							if (valid) {
+								save.mutate({
+									params: { path: { id: listing.id } },
+									body: { maxChatInputImages: parsed },
+								});
+							}
+						}}
+					>
+						<DialogHeader>
+							<DialogTitle>Image limit of {name}</DialogTitle>
+							<DialogDescription>
+								Images one chat request may carry, counted across every message.
+								Requests above it go to another provider. It applies to all
+								regions at once; a limit in the model catalogue takes
+								precedence.{" "}
+								{carrierLimit === null
+									? "A limit set here also overrides one the carrier sets."
+									: `The carrier's tested limit is ${formatNumber(carrierLimit)}; a limit set here overrides it, and an empty field leaves it in force.`}
+							</DialogDescription>
+						</DialogHeader>
+						<div className="grid gap-2">
+							<Label htmlFor={inputId}>Images per request</Label>
+							<Input
+								id={inputId}
+								inputMode="numeric"
+								placeholder={
+									carrierLimit === null ? "No limit" : String(carrierLimit)
+								}
+								value={value}
+								aria-invalid={!valid}
+								aria-describedby={valid ? undefined : `${inputId}-error`}
+								onChange={(event) => setValue(event.target.value)}
+							/>
+							{valid ? null : (
+								<p id={`${inputId}-error`} className="text-sm text-destructive">
+									Enter a whole number from 1 to {formatNumber(MAX_IMAGE_LIMIT)}
+									, or leave it empty.
+								</p>
+							)}
+						</div>
+						<DialogFooter>
+							<Button
+								type="button"
+								variant="outline"
+								onClick={() => setOpen(false)}
+							>
+								Cancel
+							</Button>
+							<Button type="submit" disabled={!valid || save.isPending}>
+								{save.isPending ? (
+									<Loader2 className="size-4 animate-spin" />
+								) : null}
+								Save
+							</Button>
+						</DialogFooter>
+					</form>
+				</DialogContent>
+			</Dialog>
+		</>
+	);
+}
+
 /**
- * Airside listings with their context-window standing, an admin delist
- * action, and review of carrier relist requests.
+ * Airside listings with their context-window standing and image limit, an
+ * admin delist action, and review of carrier relist requests.
  */
 export function AirsideListingsTable({
 	providerId,
@@ -203,6 +330,7 @@ export function AirsideListingsTable({
 						<TableHead>Model</TableHead>
 						<TableHead>Status</TableHead>
 						<TableHead>Context</TableHead>
+						<TableHead>Image limit</TableHead>
 						<TableHead>Verification</TableHead>
 						<TableHead>Listing / mappings</TableHead>
 						<TableHead className="text-right">Action</TableHead>
@@ -249,6 +377,13 @@ export function AirsideListingsTable({
 							</TableCell>
 							<TableCell>
 								<ContextCell listing={listing} />
+							</TableCell>
+							<TableCell>
+								<ImageLimitCell
+									listing={listing}
+									editable={editable}
+									onSaved={refreshListings}
+								/>
 							</TableCell>
 							<TableCell>
 								<VerificationCell
