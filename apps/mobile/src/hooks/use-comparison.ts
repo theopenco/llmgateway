@@ -77,12 +77,20 @@ export function useComparison({
 	);
 	const describe = (panelId: string) => {
 		const history = snapshot.data?.find((item) => item.chat.id === panelId);
-		const draft = drafts[panelId];
 		const error = errors[panelId];
 		const primary = panelId === panels[0]?.id;
 		const messages =
 			history?.messages.map((message) => toolMessages[message.id] ?? message) ??
 			[];
+		const last = messages.at(-1);
+		const writing = drafts[panelId];
+		// The saved reply loads a moment before its draft is cleared.
+		const saved =
+			!continuingId &&
+			!!writing?.content &&
+			last?.role === "assistant" &&
+			last.content === writing.content;
+		const draft = saved ? undefined : writing;
 		return {
 			primary,
 			draft,

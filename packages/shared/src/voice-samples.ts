@@ -169,9 +169,32 @@ const voices: Record<string, [description: string, sample?: string]> = {
 	"Brian_v3.1": ["American English"],
 	"David_v3.1": ["American English"],
 };
+const accents: Record<string, string> = {
+	en: "American English",
+	gb: "British English",
+	fr: "French",
+};
+const capitalize = (word: string) =>
+	word.charAt(0).toUpperCase() + word.slice(1);
+
+/** Reads a provider id such as `gb_jane_sarcasm` the way a person would say it. */
+function readVoiceId(voice: string): [label: string, description?: string] {
+	const [accent, name, mood] = voice.split("_");
+	if (mood && Object.hasOwn(accents, accent)) {
+		return [`${capitalize(name)}, ${mood}`, accents[accent]];
+	}
+	return [
+		voice
+			.replace(/_v\d+(\.\d+)*$/, "")
+			.split("_")
+			.map(capitalize)
+			.join(" "),
+	];
+}
+
 export function voiceDetails(voice: string) {
-	const label = voice.charAt(0).toUpperCase() + voice.slice(1);
-	const [description, source] = Object.hasOwn(voices, voice)
+	const [label, accent] = readVoiceId(voice);
+	const [description = accent, source] = Object.hasOwn(voices, voice)
 		? voices[voice]
 		: [];
 	const sample =
