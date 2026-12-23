@@ -81,6 +81,22 @@ test.each([
 		"That was a lot at once. Wait a moment, then try again.",
 	],
 	[
+		"Model claude-opus-5-5 is not available on the Starter chat plan. Upgrade to Plus or Pro at lounge.llmgateway.io/pricing to access frontier models.",
+		"This model is not part of this workspace. Choose another model.",
+	],
+	[
+		"Realtime sessions are not available for coding or chat plan organizations. Use a regular pay-as-you-go organization.",
+		"Calls and live transcription are not part of this workspace. Switch to another one to use them.",
+	],
+	[
+		"Organization has insufficient credits to continue this session.",
+		"This workspace has no allowance left for this model.",
+	],
+	[
+		"Something new. Please upgrade your plan to go on.",
+		"This workspace has no allowance left for this model.",
+	],
+	[
 		"Choose a model that reads pictures.",
 		"Choose a model that reads pictures.",
 	],

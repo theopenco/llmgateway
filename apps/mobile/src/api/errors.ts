@@ -51,6 +51,16 @@ const refusals: [RegExp, string][] = [
 		/^(Too many concurrent requests|Rate limit exceeded for \/)/i,
 		"That was a lot at once. Wait a moment, then try again.",
 	],
+	[
+		/ on the \w+ chat plan/i,
+		"This model is not part of this workspace. Choose another model.",
+	],
+	[
+		/^Realtime sessions are not available/i,
+		"Calls and live transcription are not part of this workspace. Switch to another one to use them.",
+	],
+	// Must stay last: any other text that asks people to pay.
+	[/\b(upgrade|top up|insufficient credits|add credits)\b/i, allowanceMessage],
 ];
 
 export function errorMessage(payload: unknown, fallback: string): string {
