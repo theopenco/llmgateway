@@ -1044,6 +1044,12 @@ export interface ProviderModelMapping {
 	 */
 	rerank?: boolean;
 	/**
+	 * Scale of the scores the upstream returns. `logit` scores are passed
+	 * through a sigmoid so `relevance_score` stays between 0 and 1; unset means
+	 * the upstream already returns probabilities.
+	 */
+	rerankScoreType?: "logit";
+	/**
 	 * Whether this model uses a dedicated typed-decision API (OpenAI Decisions,
 	 * TypeSafe System One). When true, requests are routed to the gateway's
 	 * /v1/decisions endpoint (TypeSafe models also on the legacy /v1/systemone),

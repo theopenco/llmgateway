@@ -318,4 +318,30 @@ export const nvidiaModels = [
 			},
 		],
 	},
+	{
+		id: "nemotron-3.5-rerank-8b",
+		name: "Nemotron 3.5 Rerank 8B",
+		description:
+			"NVIDIA's open-weight multilingual reranker for retrieval and RAG. Scores documents of up to 32k tokens against a query.",
+		family: "nvidia",
+		output: ["rerank"],
+		openWeights: true,
+		releasedAt: new Date("2026-10-20"),
+		providers: [
+			{
+				providerId: "deepinfra",
+				externalId: "nvidia/Nemotron-3.5-Rerank-8B-BF16",
+				inputPrice: "0.05e-6",
+				outputPrice: "0",
+				requestPrice: "0",
+				contextSize: 32768,
+				quantization: "fp16",
+				streaming: false,
+				tools: false,
+				jsonOutput: false,
+				rerank: true,
+				rerankScoreType: "logit",
+			},
+		],
+	},
 ] as const satisfies ModelDefinition[];

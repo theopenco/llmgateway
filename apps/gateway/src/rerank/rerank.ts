@@ -1180,7 +1180,10 @@ rerank.openapi(createRerank, async (c): Promise<any> => {
 
 				let results = scores.map((score, index) => ({
 					index,
-					relevance_score: score,
+					relevance_score:
+						rerankMapping.rerankScoreType === "logit"
+							? 1 / (1 + Math.exp(-score))
+							: score,
 					...(return_documents ? { document: documents[index] } : {}),
 				}));
 
