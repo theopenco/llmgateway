@@ -1,0 +1,77 @@
+appId: io.llmgateway.lounge
+---
+# The personal workspace has no live sessions, so calls and live transcription
+# run in a regular one and name it. Dictation stays in the open workspace, which
+# has no allowance here.
+- runFlow: helpers/sign-in.yaml
+- runFlow: helpers/open-sidebar.yaml
+- tapOn: "Switch workspace: .*"
+- tapOn: "Personal Lounge.*"
+- runFlow: helpers/open-sidebar.yaml
+- assertVisible: "Switch workspace: Personal Lounge"
+- runFlow: helpers/close-sidebar.yaml
+- tapOn: "Dictate message"
+- runFlow:
+    when:
+      visible: "Allow"
+    commands:
+      - tapOn: "Allow"
+- runFlow: helpers/dictation-ready.yaml
+- tapOn: "Done"
+- extendedWaitUntil:
+    visible: "This workspace has no allowance left for this model."
+    timeout: 20000
+- assertVisible: "Start recording"
+- tapOn: "Cancel dictation"
+- extendedWaitUntil:
+    notVisible: "Dictate a message"
+    timeout: 10000
+- runFlow: helpers/transcription-model.yaml
+- assertVisible: "Runs in Test Organization"
+- takeScreenshot: artifacts/personal-transcription
+- tapOn:
+    text: "Start transcription"
+    waitToSettleTimeoutMs: 200
+- extendedWaitUntil:
+    visible: "Welcome to the Lounge."
+    timeout: 45000
+- tapOn:
+    text: "Stop transcription"
+    waitToSettleTimeoutMs: 200
+- extendedWaitUntil:
+    visible: "Keep transcribing"
+    timeout: 20000
+- runFlow:
+    file: helpers/navigate.yaml
+    env:
+      DESTINATION: "Voice calls"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Voice model: .*"
+      SEARCH: ${output.callId}
+      NAME: ${output.callName}
+- assertVisible: "Runs in Test Organization"
+- takeScreenshot: artifacts/personal-voice
+- tapOn:
+    text: "Start voice call"
+    waitToSettleTimeoutMs: 200
+- extendedWaitUntil:
+    visible: "Assistant: Hello! Let's talk."
+    timeout: 40000
+- tapOn:
+    text: "End call"
+    waitToSettleTimeoutMs: 200
+- extendedWaitUntil:
+    visible: "Continue this call"
+    timeout: 20000
+# The call is kept where it ran, and its history shows here.
+- tapOn: "Your calls"
+- tapOn:
+    text: "Options for .*"
+    index: 0
+- tapOn: "Delete"
+- tapOn: "Delete call"
+- extendedWaitUntil:
+    visible: "Your calls"
+    timeout: 10000

@@ -29,6 +29,8 @@ const storedResult = {
 	storage: Keychain.STORAGE_TYPE.AES_GCM_NO_AUTH,
 };
 let saved: string | undefined;
+let plan: { chatPlan: string; regularCredits: string };
+let team: { role: string; credits?: string };
 let projects: { id: string; status: string }[];
 beforeEach(() => {
 	jest.restoreAllMocks();
@@ -36,6 +38,8 @@ beforeEach(() => {
 	queryClient.clear();
 	jest.spyOn(queryClient, "setQueryData");
 	saved = undefined;
+	plan = { chatPlan: "plus", regularCredits: "0" };
+	team = { role: "owner", credits: "0" };
 	projects = [
 		{ id: "project", status: "active" },
 		{ id: "second", status: "active" },
@@ -62,18 +66,21 @@ beforeEach(() => {
 		data:
 			path === "/playground/chat-org"
 				? { organizationId: "personal", projectId: "project" }
-				: path === "/orgs"
-					? {
-							organizations: [
-								{ id: "personal", kind: "chat", name: "Default" },
-								{
-									id: "organization",
-									kind: "default",
-									name: "Test Organization",
-								},
-							],
-						}
-					: { projects },
+				: path === "/chat-plans/status"
+					? plan
+					: path === "/orgs"
+						? {
+								organizations: [
+									{ id: "personal", kind: "chat", name: "Default" },
+									{
+										id: "organization",
+										kind: "default",
+										name: "Test Organization",
+										...team,
+									},
+								],
+							}
+						: { projects },
 	}));
 });
 afterEach(() => queryClient.clear());
@@ -102,14 +109,73 @@ test("a late restoration cannot replace a newly selected workspace", async () =>
 	});
 });
 
-test("new installations resolve the personal workspace and its active project", async () => {
+const testOrganization = {
+	organizationId: "organization",
+	projectId: "project",
+	name: "Test Organization",
+};
+const personalLounge = {
+	organizationId: "personal",
+	projectId: "project",
+	name: "Personal Lounge",
+};
+
+test("new installations resolve the personal workspace, and run calls in a regular one", async () => {
 	expect(await restoreWorkspace()).toEqual({
-		organizationId: "personal",
-		projectId: "project",
-		name: "Personal Lounge",
+		...personalLounge,
+		voice: testOrganization,
 	});
 	expect(get).toHaveBeenCalledWith("/playground/chat-org", {
 		signal: undefined,
+	});
+});
+
+test.each([
+	["a funded organization they run", { role: "owner", credits: "5" }],
+	["a team whose balance is hidden", { role: "developer" }],
+])(
+	"without a personal allowance, new installations start in %s",
+	async (_name, membership) => {
+		plan = { chatPlan: "none", regularCredits: "0" };
+		team = membership;
+		expect(await restoreWorkspace()).toEqual({
+			...testOrganization,
+			voice: testOrganization,
+		});
+		expect(Keychain.setGenericPassword).not.toHaveBeenCalled();
+	},
+);
+
+test.each([
+	["there is a plan", { chatPlan: "starter", regularCredits: "0" }, "5"],
+	[
+		"there are personal credits",
+		{ chatPlan: "none", regularCredits: "1" },
+		"5",
+	],
+	["no organization can pay", { chatPlan: "none", regularCredits: "0" }, "0"],
+])(
+	"starts in the personal workspace when %s",
+	async (_name, status, credits) => {
+		plan = status;
+		team = { role: "owner", credits };
+		expect(await restoreWorkspace()).toMatchObject({
+			organizationId: "personal",
+		});
+	},
+);
+
+test("the personal workspace opens even when the one for calls does not", async () => {
+	const answer = get.getMockImplementation();
+	get.mockImplementation(async (path, options) => {
+		if (options?.params?.path?.id === "organization") {
+			throw new ApiError("Service unavailable", 503);
+		}
+		return await answer?.(path, options);
+	});
+	expect(await restoreWorkspace()).toEqual({
+		...personalLounge,
+		voice: personalLounge,
 	});
 });
 
@@ -122,9 +188,8 @@ test("selection survives a fresh restore without consulting the personal default
 	);
 	get.mockClear();
 	expect(await restoreWorkspace()).toEqual({
-		organizationId: "organization",
-		projectId: "project",
-		name: "Test Organization",
+		...testOrganization,
+		voice: testOrganization,
 	});
 	expect(get).not.toHaveBeenCalledWith(
 		"/playground/chat-org",

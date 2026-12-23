@@ -1321,8 +1321,9 @@ describe("speech", () => {
 
 				expect(res.status).toBe(502);
 				expect((await res.json()).error).toMatchObject({
-					message: "Model busy",
+					message: expect.stringContaining("Model busy"),
 					type: "upstream_error",
+					code: "provider_key_error",
 				});
 			} finally {
 				spy.mockRestore();

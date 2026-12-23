@@ -29,6 +29,7 @@ import { flagUserIfAbusiveIp } from "@/lib/account-risk.js";
 import { getApiBaseUrl } from "@/lib/api-url.js";
 import { runInBackground } from "@/lib/background-tasks.js";
 import { skipIfChildSafetyRestricted } from "@/lib/child-safety-restriction.js";
+import { isEmailConfirmed } from "@/lib/email-confirmed.js";
 import { parseReferralCookie } from "@/lib/referral-cookie.js";
 import { findVerifiedSsoProviderIdForDomain } from "@/lib/sso-domain-verification.js";
 import { isSsoAssertedEmailTrusted } from "@/lib/sso-domains.js";
@@ -1753,9 +1754,8 @@ The LLM Gateway Team`.trim();
 					// Runs before the default-org logic so invited users join their
 					// team's org instead of getting a personal default org.
 					if (
-						newSession.user.emailVerified ||
-						(ctx.path.startsWith("/sso/") && ssoEmailTrusted) ||
-						(!isHosted && !isAdminAllowlistedEmail(newSession.user.email))
+						isEmailConfirmed(newSession.user) ||
+						(ctx.path.startsWith("/sso/") && ssoEmailTrusted)
 					) {
 						await acceptPendingInvitesForUser({
 							id: userId,

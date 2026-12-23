@@ -209,6 +209,7 @@ import {
 	MAX_BULK_BLOCK_ORGANIZATIONS,
 	MIN_BULK_BLOCK_SEARCH_LENGTH,
 	CONTENT_FILTER_CLASSIFIERS,
+	CONTENT_FILTER_FALLBACK_MODES,
 	CONTENT_FILTER_BLOCK_GROUPS,
 	CONTENT_FILTER_INTERNAL_SCOPES,
 	CHILD_SAFETY_MIN_THRESHOLD,
@@ -3386,23 +3387,23 @@ admin.openapi(getOrganizationMetrics, async (c) => {
 					),
 				...modeSplitFields(projectHourlyStats),
 				inputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 						"inputTokens",
 					),
 				outputTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 						"outputTokens",
 					),
 				cachedTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 						"cachedTokens",
 					),
 				cacheWriteTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 						"cacheWriteTokens",
 					),
 				totalTokens:
-					sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+					sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 						"totalTokens",
 					),
 				totalCost:
@@ -4266,23 +4267,23 @@ admin.openapi(getProjectMetrics, async (c) => {
 				),
 			...modeSplitFields(projectHourlyStats),
 			inputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.inputTokens} AS NUMERIC)), 0)`.as(
 					"inputTokens",
 				),
 			outputTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.outputTokens} AS NUMERIC)), 0)`.as(
 					"outputTokens",
 				),
 			cachedTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cachedTokens} AS NUMERIC)), 0)`.as(
 					"cachedTokens",
 				),
 			cacheWriteTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.cacheWriteTokens} AS NUMERIC)), 0)`.as(
 					"cacheWriteTokens",
 				),
 			totalTokens:
-				sql<number>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS INTEGER)), 0)`.as(
+				sql<string>`COALESCE(SUM(CAST(${projectHourlyStats.totalTokens} AS NUMERIC)), 0)`.as(
 					"totalTokens",
 				),
 			totalCost:
@@ -6717,6 +6718,8 @@ const contentFilterSettingsResponseSchema = z
 		enforceEnterprise: z.boolean(),
 		classifier: z.enum(CONTENT_FILTER_CLASSIFIERS),
 		shadowClassifiers: z.array(z.enum(CONTENT_FILTER_CLASSIFIERS)),
+		decidingFailureFallback: z.enum(CONTENT_FILTER_FALLBACK_MODES),
+		decidingFailureFallbackGroups: z.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS)),
 		internalScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		openaiScope: z.enum(CONTENT_FILTER_INTERNAL_SCOPES),
 		moderateImages: z.boolean(),
@@ -6777,6 +6780,12 @@ const updateContentFilterSettingsRoute = createRoute({
 					schema: contentFilterSettingsSchema.extend({
 						devPassEnforceProviderIds: z.array(z.string()).optional(),
 						moderateEmbeddings: z.boolean().optional(),
+						decidingFailureFallback: z
+							.enum(CONTENT_FILTER_FALLBACK_MODES)
+							.optional(),
+						decidingFailureFallbackGroups: z
+							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
+							.optional(),
 						preserveFlaggedPayloadsEnterprise: z.boolean().optional(),
 						preserveFlaggedGroups: z
 							.array(z.enum(CONTENT_FILTER_BLOCK_GROUPS))
@@ -6829,6 +6838,8 @@ function contentFilterSettingsResponse(settings: ContentFilterSettings) {
 		enforceEnterprise: settings.enforceEnterprise,
 		classifier: settings.classifier,
 		shadowClassifiers: settings.shadowClassifiers,
+		decidingFailureFallback: settings.decidingFailureFallback,
+		decidingFailureFallbackGroups: settings.decidingFailureFallbackGroups,
 		internalScope: settings.internalScope,
 		openaiScope: settings.openaiScope,
 		moderateImages: settings.moderateImages,
@@ -6868,6 +6879,11 @@ admin.openapi(updateContentFilterSettingsRoute, async (c) => {
 		devPassEnforceProviderIds:
 			input.devPassEnforceProviderIds ?? stored.devPassEnforceProviderIds,
 		moderateEmbeddings: input.moderateEmbeddings ?? stored.moderateEmbeddings,
+		decidingFailureFallback:
+			input.decidingFailureFallback ?? stored.decidingFailureFallback,
+		decidingFailureFallbackGroups:
+			input.decidingFailureFallbackGroups ??
+			stored.decidingFailureFallbackGroups,
 		preserveFlaggedPayloadsEnterprise:
 			input.preserveFlaggedPayloadsEnterprise ??
 			stored.preserveFlaggedPayloadsEnterprise,

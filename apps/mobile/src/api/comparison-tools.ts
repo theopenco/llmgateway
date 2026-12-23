@@ -7,8 +7,9 @@ import { saveReply } from "@/api/reply";
 import { messageReply, withReply } from "@/api/reply-messages";
 import { answerToolCall, pendingTool } from "@/api/tool-parts";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { ChatMessage } from "@/api/chat-messages";
-import type { Reply } from "@/api/reply";
+import type { Reply, TurnOptions } from "@/api/reply";
 import type { ChatSettings } from "@/lib/preferences";
 
 export interface ComparisonToolAnswer {
@@ -21,6 +22,8 @@ export async function continueComparison({
 	chatId,
 	projectId,
 	settings,
+	options,
+	skills,
 	answer,
 	signal,
 	onStored,
@@ -29,6 +32,8 @@ export async function continueComparison({
 	chatId: string;
 	projectId: string;
 	settings: ChatSettings;
+	options?: TurnOptions;
+	skills?: readonly ActiveSkill[];
 	answer?: ComparisonToolAnswer;
 	signal: AbortSignal;
 	onStored: (message: ChatMessage) => void;
@@ -109,12 +114,14 @@ export async function continueComparison({
 		user.content ?? "",
 		projectId,
 		history.chat.projectId ?? undefined,
+		skills,
 	);
 	const system = [settings.systemPrompt, context].filter(Boolean).join("\n\n");
 	const reply = await generateLoungeReply({
 		projectId,
 		model,
 		settings,
+		options,
 		signal,
 		initial: messageReply(last, model),
 		messages: [

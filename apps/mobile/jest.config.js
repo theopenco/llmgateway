@@ -1,4 +1,5 @@
 module.exports = {
+	resolver: "<rootDir>/jest/resolver.js",
 	setupFilesAfterEnv: ["<rootDir>/jest.setup.ts"],
 	moduleNameMapper: {
 		"^react$": "<rootDir>/node_modules/react",
@@ -10,7 +11,7 @@ module.exports = {
 		"^react-native-enriched-markdown$": "react-native-enriched-markdown/jest",
 	},
 	transformIgnorePatterns: [
-		"node_modules/(?!\\.pnpm/|react-native/|@react-native/|react-native-safe-area-context/|react-native-enriched-markdown/|@testing-library/|test-renderer/)",
+		"node_modules/(?!\\.pnpm/|react-native-|react-native/|@react-native/|@testing-library/|test-renderer/)",
 	],
 	preset: "@react-native/jest-preset",
 	testMatch: ["**/__tests__/**/*.test.[jt]s?(x)"],

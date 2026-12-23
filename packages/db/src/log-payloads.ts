@@ -74,6 +74,30 @@ export const contentFilterShadowVerdictSchema = z.object({
 	moderationErrors: z.array(contentFilterModerationErrorSchema).optional(),
 });
 
+/**
+ * Verdict that stood in when the deciding classifier returned none on the
+ * request's text: the first configured shadow classifier's, from its text
+ * scores only. Kept apart from the evaluation's own `violation` and `action`,
+ * which stay the deciding classifier's.
+ */
+export const contentFilterFallbackVerdictSchema = z.object({
+	// `monitor` never blocks; also set where `enforce` cannot block, such as a
+	// log-only request.
+	mode: z.enum(["monitor", "enforce"]),
+	// No shadow classifier had a verdict in time either.
+	moderationFailed: z.boolean(),
+	// Absent when `moderationFailed`.
+	classifier: contentFilterClassifierSchema.optional(),
+	violation: z.boolean(),
+	action: z.enum(["blocked", "logged", "passed"]),
+	matchedCategories: z.array(z.string()),
+	matchedGroups: contentFilterBlockGroupsSchema,
+	categoryScores: z.record(z.string(), z.number()),
+	internalScope: z.enum(["full", "latest_turn"]).optional(),
+	// Milliseconds waited for the verdict after the deciding check ended.
+	waitMs: z.number().nonnegative(),
+});
+
 /** Which input a moderation result scored. */
 export const contentFilterInputTypeSchema = z.enum(["text", "image"]);
 
@@ -141,6 +165,9 @@ export const gatewayContentFilterEvaluationSchema = z.object({
 	// Verdicts of the shadow classifiers that scored the same request in the
 	// background, one per classifier. They never change `action`.
 	shadows: z.array(contentFilterShadowVerdictSchema).optional(),
+	// Set when the deciding classifier had no verdict on the text and the
+	// fallback setting is on.
+	fallback: contentFilterFallbackVerdictSchema.optional(),
 	// Legacy: verdict of the single shadow classifier of older evaluations.
 	shadow: z
 		.object({
@@ -172,6 +199,9 @@ export type GatewayContentFilterResponse = z.infer<
 >;
 export type ContentFilterShadowVerdict = z.infer<
 	typeof contentFilterShadowVerdictSchema
+>;
+export type ContentFilterFallbackVerdict = z.infer<
+	typeof contentFilterFallbackVerdictSchema
 >;
 export type GatewayContentFilterEvaluation = z.infer<
 	typeof gatewayContentFilterEvaluationSchema

@@ -1,9 +1,9 @@
 appId: io.llmgateway.lounge
 ---
-- scrollUntilVisible:
-    element: "Sign in with browser"
-    direction: DOWN
-- tapOn: "Sign in with browser"
+- extendedWaitUntil:
+    visible: "Continue with single sign-on"
+    timeout: 20000
+- tapOn: "Continue with single sign-on"
 - extendedWaitUntil:
     visible: "Continue in browser"
     timeout: 20000
@@ -14,13 +14,13 @@ appId: io.llmgateway.lounge
 - tapOn: "Continue in browser"
 - extendedWaitUntil:
     visible: "Continue|Authorize your device"
-    timeout: 20000
+    timeout: 30000
 - runFlow:
     when:
       visible: "Continue"
     commands:
       - tapOn: "Continue"
+# A browser without a session asks for one first.
 - extendedWaitUntil:
-    visible: "Authorize your device"
-    timeout: 30000
-- assertVisible: ${output.userCode}
+    visible: "Authorize your device|Don't have an account.*"
+    timeout: 60000

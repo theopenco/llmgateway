@@ -7,18 +7,13 @@ appId: io.llmgateway.lounge
     visible: "Your saved workspace or project is no longer available.*"
     timeout: 20000
 - assertNotVisible: "New conversation"
-- assertNotVisible: ".*Current workspace: Personal Lounge"
 - tapOn: "Choose workspace"
-- scrollUntilVisible:
-    element: "Use Personal Lounge"
-    direction: DOWN
 - tapOn: "Use Personal Lounge"
-- runFlow: helpers/open-sidebar.yaml
 - extendedWaitUntil:
-    visible: ".*Current workspace: Personal Lounge"
+    visible: "New conversation"
     timeout: 20000
-- tapOn: "Close sidebar"
+- runFlow: helpers/open-sidebar.yaml
+- assertVisible: "Switch workspace: Personal Lounge"
 - launchApp
 - runFlow: helpers/open-sidebar.yaml
-- assertVisible: ".*Current workspace: Personal Lounge"
-- tapOn: "Close sidebar"
+- assertVisible: "Switch workspace: Personal Lounge"

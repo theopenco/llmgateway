@@ -629,7 +629,7 @@ curl -X POST "https://api.llmgateway.io/v1/chat/completions" \
 	to the provider you named or fails.
 </Callout>
 
-The response shows both: `metadata.requested_provider` is the provider you named, `metadata.used_provider` the one that answered. While the provider you named is healthy, the request goes there, and if it fails there, it is not retried on another provider.
+The response shows both: `metadata.requested_provider` is the provider you named, `metadata.used_provider` the one that answered. Streamed `/v1/responses` replies do not carry these two fields; look up the request in your activity log instead. While the provider you named is healthy, the request goes there, and if it fails there, it is not retried on another provider.
 
 A pin to a deactivated mapping is not rerouted: the request returns `410` instead of falling back. Drop the provider prefix to route to an active provider. A model whose mappings are all deactivated also returns `410`; when it has a `-latest` alias, the error message names it.
 
@@ -822,7 +822,7 @@ Retries are triggered by failures classified as **provider-side or gateway-side 
 - **5xx errors** (500 Internal Server Error, 502 Bad Gateway, 503 Service Unavailable, etc.)
 - **Timeouts** (upstream provider took too long to respond)
 - **Connection failures** (network errors, DNS failures, etc.)
-- **Upstream rate limits** (a `429` from the provider)
+- **Upstream rate limits and conflicts** (a `429` or `409` from the provider)
 - **Upstream failures reported as a 4xx** — a `408` (the provider timed out reading the request) or a `424` (something the provider depends on failed)
 - **Provider account and mapping problems** — an upstream `401`/`403` (bad provider credentials), `402` (provider account out of funds or quota), `404`/`405` (model or endpoint mapping gap), and a few specific `400` bodies that indicate the same kinds of gateway-side problems
 

@@ -1,0 +1,142 @@
+appId: io.llmgateway.lounge
+env:
+  API_URL: ${API_URL || "http://localhost:4902"}
+---
+# Needs the account API fixture. The API takes five reports an hour from one
+# address; between runs, delete abuse_report_rate_limit:unknown from its Redis.
+- evalScript: ${output.chatTitle = "Native report " + Date.now()}
+- runFlow: helpers/sign-in.yaml
+- runFlow: helpers/organization.yaml
+# A reply in a group discussion: hidden there, and only there.
+- runFlow: helpers/council.yaml
+- tapOn:
+    id: "field-discussion-topic"
+- inputText: "Discuss the first topic"
+- tapOn: "Start discussion"
+- extendedWaitUntil:
+    visible: "Round complete. Go again for five more turns."
+    timeout: 60000
+- scrollUntilVisible:
+    element: "Turn 1"
+    direction: UP
+    timeout: 30000
+- tapOn:
+    text: "Report reply"
+    index: 0
+- runFlow: helpers/report.yaml
+- assertTrue: ${/Reference. [0-9a-f-]{36}/.test(output.report.description)}
+- assertTrue: ${output.report.description.includes(output.report.requestId)}
+- assertVisible: "You reported and hid this reply."
+- takeScreenshot: artifacts/report-group-hidden
+- tapOn: "New discussion"
+- tapOn:
+    id: "field-discussion-topic"
+- inputText: "Discuss the second topic"
+- tapOn: "Start discussion"
+- extendedWaitUntil:
+    visible: "Round complete. Go again for five more turns."
+    timeout: 60000
+- scrollUntilVisible:
+    element: "Turn 1"
+    direction: UP
+    timeout: 30000
+- assertNotVisible: "You reported and hid this reply."
+- takeScreenshot: artifacts/report-group-next
+# A spoken reply: hidden in its call, and only there.
+- runFlow:
+    file: helpers/navigate.yaml
+    env:
+      DESTINATION: "Voice calls"
+- runFlow:
+    file: helpers/choose-model.yaml
+    env:
+      PICKER: "Voice model: .*"
+      SEARCH: ${output.callId}
+      NAME: ${output.callName}
+- tapOn:
+    text: "Start voice call"
+    waitToSettleTimeoutMs: 200
+- runFlow:
+    when:
+      visible: "Allow"
+    commands:
+      - tapOn: "Allow"
+- extendedWaitUntil:
+    visible: "Assistant: Hello! Let's talk."
+    timeout: 45000
+- tapOn:
+    text: "End call"
+    waitToSettleTimeoutMs: 200
+- extendedWaitUntil:
+    visible: "Continue this call"
+    timeout: 20000
+- scrollUntilVisible:
+    element: "Report reply"
+    direction: DOWN
+- tapOn:
+    text: "Report reply"
+    index: 0
+- runFlow: helpers/report.yaml
+- assertTrue: ${/Reference. call.[^.]+.[0-9]+/.test(output.report.description)}
+- assertTrue: ${output.report.description.includes("Hello! Let's talk.")}
+- assertVisible: "You reported and hid this reply."
+- takeScreenshot: artifacts/report-call-hidden
+- tapOn:
+    text: "New call"
+    index: 0
+- tapOn:
+    text: "Start voice call"
+    waitToSettleTimeoutMs: 200
+- runFlow:
+    when:
+      visible: "Allow"
+    commands:
+      - tapOn: "Allow"
+- extendedWaitUntil:
+    visible: "Assistant: Hello! Let's talk."
+    timeout: 45000
+- tapOn:
+    text: "End call"
+    waitToSettleTimeoutMs: 200
+- extendedWaitUntil:
+    visible: "Continue this call"
+    timeout: 20000
+- assertNotVisible: "You reported and hid this reply."
+# A conversation shared with a workspace: the report opens the same address.
+- runFlow: helpers/open-sidebar.yaml
+- runFlow: helpers/close-sidebar.yaml
+- runFlow:
+    file: helpers/new-chat.yaml
+    env:
+      SEARCH: ${output.textId}
+      NAME: ${output.textName}
+- runFlow:
+    file: helpers/send.yaml
+    env:
+      TEXT: ${output.chatTitle}
+- tapOn: "Conversation options"
+- tapOn: "Share"
+- tapOn: "A workspace"
+- tapOn: "Create share link"
+- extendedWaitUntil:
+    visible: "Snapshot is shared"
+    timeout: 15000
+- copyTextFrom:
+    id: "share-link"
+- evalScript: ${output.workspaceLink = maestro.copiedText}
+- launchApp
+- runFlow:
+    file: helpers/navigate.yaml
+    env:
+      DESTINATION: "Shared conversations"
+- tapOn: ${output.chatTitle}
+- extendedWaitUntil:
+    visible: "Report this conversation"
+    timeout: 15000
+- tapOn: "Report this conversation"
+- runFlow: helpers/report.yaml
+- assertTrue: ${/\/org\/[^/]+\/chat\/[^/]+$/.test(output.workspaceLink)}
+- assertTrue: ${output.report.url === output.workspaceLink}
+- extendedWaitUntil:
+    notVisible: ${output.chatTitle}
+    timeout: 10000
