@@ -56,6 +56,7 @@ import {
 	markModerationKeyRateLimited,
 	moderationEnvKeyId,
 	resolveModerationCredential,
+	resolvePassedOverModerationKey,
 } from "@/lib/moderation-key-spread.js";
 import { assertOrganizationUsable } from "@/lib/organization-access.js";
 import { providerAccountErrorResponse } from "@/lib/provider-account-errors.js";
@@ -650,18 +651,25 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		// with the failed ones excluded before falling back to env rotation —
 		// mirroring the alternate-key retry in chat, embeddings, speech,
 		// transcriptions and OCR.
+		const managedOptions = {
+			selectionScope: upstreamModel,
+			variant: envVariant,
+			organizationId: project.organizationId,
+			region: undefined,
+			requiresServiceTier: false,
+			excludedProviderKeyIds: triedManagedKeyIds,
+		};
 		if (managedKey) {
 			triedManagedKeyIds.add(managedKey.id);
-			const next = await resolveModerationCredential({
-				selectionScope: upstreamModel,
-				variant: envVariant,
-				organizationId: project.organizationId,
-				region: undefined,
-				requiresServiceTier: false,
-				excludedProviderKeyIds: triedManagedKeyIds,
-			}).catch(() => undefined);
+			const next = await resolveModerationCredential(managedOptions).catch(
+				() => undefined,
+			);
 
-			if (!next?.token) {
+			// A passed-over managed key can come after the env keys: stop there.
+			if (
+				!next?.token ||
+				(!next.managedKey && triedEnvIndices.has(next.configIndex))
+			) {
 				return false;
 			}
 			managedKey = next.managedKey;
@@ -690,7 +698,17 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			envVarName = envResult.envVarName;
 			return true;
 		} catch {
-			return false;
+			const next = await resolvePassedOverModerationKey(managedOptions).catch(
+				() => undefined,
+			);
+			if (!next) {
+				return false;
+			}
+			managedKey = next.managedKey;
+			usedToken = next.token;
+			configIndex = next.configIndex;
+			envVarName = next.envVarName;
+			return true;
 		}
 	};
 

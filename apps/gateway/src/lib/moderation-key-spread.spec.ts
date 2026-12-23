@@ -22,6 +22,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 afterEach(() => {
 	resetModerationKeySpread();
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 });
 
@@ -43,7 +44,18 @@ describe("isModerationKeySpreadEnabled", () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		vi.mocked(getContentFilterSettings).mockRejectedValue(new Error("down"));
 		expect(await isModerationKeySpreadEnabled()).toBe(false);
+		expect(await isModerationKeySpreadEnabled()).toBe(false);
 		expect(warn).toHaveBeenCalledOnce();
+	});
+
+	it("is off when the setting does not answer in time", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		vi.mocked(getContentFilterSettings).mockReturnValue(new Promise(() => {}));
+		const settled = vi.fn();
+		void isModerationKeySpreadEnabled().then(settled);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(settled).toHaveBeenCalledExactlyOnceWith(false);
 	});
 });
 
@@ -54,6 +66,13 @@ describe("rate-limited moderation keys", () => {
 		markModerationKeyRateLimited("zero", 0, 1_000);
 		expect([...getRateLimitedModerationKeyIds(5_999)]).toEqual(["a"]);
 		expect([...getRateLimitedModerationKeyIds(6_000)]).toEqual([]);
+	});
+
+	it("keep the longest of several retry-afters", () => {
+		markModerationKeyRateLimited("a", 60_000, 0);
+		markModerationKeyRateLimited("a", 1_000, 500);
+		expect(getRateLimitedModerationKeyIds(59_999).size).toBe(1);
+		expect(getRateLimitedModerationKeyIds(60_000).size).toBe(0);
 	});
 
 	it("are never held for more than a day", () => {

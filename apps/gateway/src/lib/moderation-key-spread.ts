@@ -19,33 +19,59 @@ import { getContentFilterSettings } from "./cached-queries.js";
 /** Longest a `retry-after` keeps a key out of its turn, against a bogus header. */
 const MAX_SKIP_MS = 24 * 60 * 60 * 1000;
 
+/** A moderation call never waits longer than this for the setting. */
+const SETTING_TIMEOUT_MS = 1_000;
+const SETTING_WARNING_INTERVAL_MS = 60_000;
+
 /**
  * OpenAI keys whose moderation 429 named a `retry-after`, by when it ends
  * (epoch ms). At most one entry per key; ended ones are dropped on every write
  * and read.
  */
 const rateLimitedUntil = new Map<string, number>();
-let envTurn = 0;
+/** Next turn per env var, as each variant's keys are a pool of their own. */
+const envTurns = new Map<string, number>();
+let lastSettingWarningAt: number | undefined;
 
 /** Test hook: forget every rate limit and turn. */
 export function resetModerationKeySpread(): void {
 	rateLimitedUntil.clear();
-	envTurn = 0;
+	envTurns.clear();
+	lastSettingWarningAt = undefined;
 }
 
 /**
  * The `spreadModerationKeys` admin setting. A cached value from before it
- * existed is off, and so is a setting that cannot be read: moderation then
- * keeps the usual key order instead of failing.
+ * existed is off, and so is a setting that cannot be read in time: moderation
+ * then keeps the usual key order instead of failing or waiting.
  */
 export async function isModerationKeySpreadEnabled(): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		return (await getContentFilterSettings()).spreadModerationKeys === true;
+		const settings = await Promise.race([
+			getContentFilterSettings(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() => reject(new Error("Content filter settings timed out")),
+					SETTING_TIMEOUT_MS,
+				);
+			}),
+		]);
+		return settings.spreadModerationKeys === true;
 	} catch (error) {
-		logger.warn("Moderation key spread setting unavailable; treated as off", {
-			error,
-		});
+		const now = Date.now();
+		if (
+			lastSettingWarningAt === undefined ||
+			now - lastSettingWarningAt >= SETTING_WARNING_INTERVAL_MS
+		) {
+			lastSettingWarningAt = now;
+			logger.warn("Moderation key spread setting unavailable; treated as off", {
+				error,
+			});
+		}
 		return false;
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
@@ -72,7 +98,14 @@ export function markModerationKeyRateLimited(
 ): void {
 	dropEnded(now);
 	if (retryAfterMs) {
-		rateLimitedUntil.set(id, now + Math.min(retryAfterMs, MAX_SKIP_MS));
+		// Concurrent calls can report a shorter wait after a longer one.
+		rateLimitedUntil.set(
+			id,
+			Math.max(
+				rateLimitedUntil.get(id) ?? 0,
+				now + Math.min(retryAfterMs, MAX_SKIP_MS),
+			),
+		);
 	}
 }
 
@@ -146,8 +179,13 @@ export async function resolveModerationCredential(
 	) {
 		return credential;
 	}
+	let turn = 0;
+	if (firstAttempt && credential.envVarName !== undefined) {
+		turn = envTurns.get(credential.envVarName) ?? 0;
+		envTurns.set(credential.envVarName, turn + 1);
+	}
 	const env = getProviderEnv("openai", {
-		configIndex: freeEnv[firstAttempt ? envTurn++ % freeEnv.length : 0],
+		configIndex: freeEnv[turn % freeEnv.length],
 		variant: options.variant,
 	});
 	return {
@@ -156,6 +194,21 @@ export async function resolveModerationCredential(
 		configIndex: env.configIndex,
 		envVarName: env.envVarName,
 	};
+}
+
+/**
+ * With the setting on, a managed key the call has not tried, for when every env
+ * key has failed: a rate-limited dedicated key is passed over for its env
+ * fallback, and would otherwise never be tried.
+ */
+export async function resolvePassedOverModerationKey(
+	options: ResolvePlatformCredentialOptions,
+): Promise<PlatformCredential | undefined> {
+	if (!(await isModerationKeySpreadEnabled())) {
+		return undefined;
+	}
+	const credential = await resolvePlatformCredential("openai", options);
+	return credential.managedKey ? credential : undefined;
 }
 
 /**

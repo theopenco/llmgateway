@@ -53,7 +53,11 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
-		for (const name of ["LLM_OPENAI_API_KEY", "LLM_OPENAI_BASE_URL"]) {
+		for (const name of [
+			"LLM_OPENAI_API_KEY",
+			"LLM_OPENAI_API_KEY__ENTERPRISE",
+			"LLM_OPENAI_BASE_URL",
+		]) {
 			Reflect.deleteProperty(process.env, name);
 		}
 		for (const [name, value] of previousProviderEnv) {
@@ -387,6 +391,50 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 			attempts.length = 0;
 			expect(await moderate()).toEqual([200]);
 			expect(attempts).toEqual(["own"]);
+		});
+
+		it("tries a passed-over dedicated key once every env key failed", async () => {
+			await spreadOn();
+			process.env.LLM_OPENAI_API_KEY = "token-env0,token-env1";
+			process.env.LLM_OPENAI_BASE_URL = harness.mockServerUrl;
+			await seedKey("own", 0, {
+				dedicatedOrganizationIds: ["org-id"],
+				dedicatedFallback: true,
+			});
+			const failing: Record<string, Answer> = {
+				own: { status: 429, retryAfter: 60 },
+			};
+			const attempts = observeUpstream(failing);
+			expect(await moderate()).toEqual([200]);
+
+			delete failing.own;
+			failing.env0 = { status: 500 };
+			failing.env1 = { status: 500 };
+			attempts.length = 0;
+			expect(await moderate()).toEqual([200]);
+			expect([...attempts].sort()).toEqual(["env0", "env1", "own"]);
+			expect(attempts.at(-1)).toBe("own");
+
+			// Each key once, also when the passed-over one fails too.
+			resetKeyHealth();
+			failing.own = { status: 500 };
+			attempts.length = 0;
+			expect(await moderate()).toEqual([500]);
+			expect([...attempts].sort()).toEqual(["env0", "env1", "own"]);
+		});
+
+		it("takes separate turns over the enterprise env keys", async () => {
+			await spreadOn();
+			process.env.LLM_OPENAI_API_KEY = "token-base0,token-base1";
+			process.env.LLM_OPENAI_API_KEY__ENTERPRISE = "token-ent0,token-ent1";
+			process.env.LLM_OPENAI_BASE_URL = harness.mockServerUrl;
+			const attempts = observeUpstream();
+			for (const plan of ["pro", "enterprise", "pro", "enterprise"] as const) {
+				await harness.setOrganizationPlan(plan);
+				await clearCache();
+				expect(await moderate()).toEqual([200]);
+			}
+			expect(attempts).toEqual(["base0", "ent0", "base1", "ent1"]);
 		});
 
 		it("keeps an enterprise organization on its own limited key", async () => {
