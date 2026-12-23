@@ -25,6 +25,7 @@ import {
 	redisClient,
 	replaceClaimed,
 	requeueClaimed,
+	requeueClaimedLast,
 	publishCreditChanges,
 } from "@llmgateway/cache";
 import {
@@ -41,7 +42,9 @@ import {
 	isNotNull,
 	isApiKeyPeriodLimitConfigured,
 	isPremiumModelAfterDiscounts,
+	fitLogColumns,
 	log,
+	stripRetentionSensitiveLogFields,
 	type LogInsertData,
 	type QueuedLogData,
 	lt,
@@ -126,9 +129,11 @@ import {
 	logProcessEvent,
 } from "./services/log-process-event.js";
 import {
-	fitLogColumns,
 	getRowDataErrorCode,
+	getRowsToRetry,
+	isSerializationError,
 	parseQueuedLog,
+	type RefusedLogRow,
 } from "./services/log-rows.js";
 import { checkModelErrorRateAlerts } from "./services/model-error-rate-alerts.js";
 import { deliverModelVerificationRegressions } from "./services/model-verification-regressions.js";
@@ -2519,8 +2524,15 @@ export const logInsertCircuit = {
 	nextAttemptAt: 0,
 };
 
-// Log rows Postgres refused, kept for inspection. Nothing reads this list.
-export const LOG_REFUSED_QUEUE = `${LOG_QUEUE}:refused`;
+// The latest log rows set aside on a day, without their payloads, so that they
+// can be inspected and billed by hand. Nothing reads these lists.
+export const LOG_REFUSED_MAX_ROWS = 2_000;
+// Set again on every push of that day, so no row outlives the log retention.
+const LOG_REFUSED_TTL_SECONDS = (LOG_RETENTION_DAYS - 1) * 24 * 60 * 60;
+
+export function logRefusedQueue(now = new Date()): string {
+	return `${LOG_QUEUE}:refused:${now.toISOString().slice(0, 10)}`;
+}
 
 const LOG_INSERT_BACKOFF_BASE_MS = 1000;
 const LOG_INSERT_BACKOFF_MAX_MS = 5 * 60 * 1000;
@@ -2576,6 +2588,35 @@ async function ackLogBatch(consumerId: string): Promise<void> {
 			error instanceof Error ? error : new Error(String(error)),
 		);
 	}
+}
+
+async function setRefusedLogsAside(refused: RefusedLogRow[]): Promise<void> {
+	if (refused.length === 0) {
+		return;
+	}
+	for (const { row, code } of refused) {
+		logger.error("Postgres refused a log row; setting it aside", {
+			code,
+			logId: row.id,
+			organizationId: row.organizationId,
+			cost: row.cost,
+		});
+	}
+	const queue = logRefusedQueue();
+	await redisClient
+		.multi()
+		.lpush(
+			queue,
+			...refused.map(({ row }) =>
+				// JSON columns are not needed to bill the row, and may be its fault.
+				JSON.stringify(stripRetentionSensitiveLogFields(row), (key, value) =>
+					key !== "" && typeof value === "object" ? undefined : value,
+				),
+			),
+		)
+		.ltrim(queue, 0, LOG_REFUSED_MAX_ROWS - 1)
+		.expire(queue, LOG_REFUSED_TTL_SECONDS)
+		.exec();
 }
 
 const LOG_QUEUE_RECOVERY_INTERVAL_MS = 30_000;
@@ -2704,12 +2745,15 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		const dataById = new Map(
 			logData.flatMap((data) => (data.id ? [[data.id, data] as const] : [])),
 		);
-		// Rows Postgres refuses for their values; no retry changes that.
-		let refused: LogInsertData[] = [];
+		// Rows that fail on their own.
+		let refused: RefusedLogRow[] = [];
 		// Returns the number of new rows. One refused row fails the whole
 		// statement, so the batch is halved until that row stands alone. An id
 		// that is already stored is skipped, so no row is billed twice.
-		const insertRows = async (rows: LogInsertData[]): Promise<number> => {
+		const insertRows = async (
+			rows: LogInsertData[],
+			isLastAttempt: boolean,
+		): Promise<number> => {
 			let inserted: Array<{ id: string; createdAt: Date }>;
 			try {
 				inserted = await db
@@ -2718,23 +2762,21 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 					.onConflictDoNothing({ target: log.id })
 					.returning({ id: log.id, createdAt: log.createdAt });
 			} catch (insertError) {
-				const code = getRowDataErrorCode(insertError);
+				let code = getRowDataErrorCode(insertError);
+				// Building the statement can succeed on a later attempt.
+				if (!code && isLastAttempt && isSerializationError(insertError)) {
+					code = "serialization";
+				}
 				if (!code) {
 					throw insertError;
 				}
 				if (rows.length > 1) {
 					const half = Math.ceil(rows.length / 2);
-					const first = await insertRows(rows.slice(0, half));
-					return first + (await insertRows(rows.slice(half)));
+					const first = await insertRows(rows.slice(0, half), isLastAttempt);
+					return first + (await insertRows(rows.slice(half), isLastAttempt));
 				}
 				const [row] = rows;
-				refused.push(row);
-				logger.error("Postgres refused a log row; setting it aside", {
-					code,
-					logId: row.id,
-					organizationId: row.organizationId,
-					cost: row.cost,
-				});
+				refused.push({ row, code });
 				return 0;
 			}
 			// The billing pass never sees pre-processed rows, so they emit
@@ -2788,21 +2830,38 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			refused = [];
 			try {
 				const insertStart = Date.now();
-				const insertedCount = await insertRows(logData);
+				const insertedCount = await insertRows(
+					logData,
+					attempt === MAX_RETRIES,
+				);
+				const retryRows = getRowsToRetry(refused, logData.length);
+				if (retryRows.size === logData.length) {
+					throw new Error(
+						`Postgres refused every row of a log batch (${refused[0].code})`,
+					);
+				}
+				const setAside = refused.filter(({ row }) => !retryRows.has(row));
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
 				const skipped = logData.length - refused.length - insertedCount;
 				logger.info(
-					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${refused.length > 0 ? `, ${refused.length} set aside` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
+					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${setAside.length > 0 ? `, ${setAside.length} set aside` : ""}${retryRows.size > 0 ? `, ${retryRows.size} to retry` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
-				if (refused.length > 0) {
-					await redisClient.lpush(
-						LOG_REFUSED_QUEUE,
-						...refused.map((row) => JSON.stringify(row)),
+				await setRefusedLogsAside(setAside);
+				if (retryRows.size > 0) {
+					logger.error("Postgres refused unrelated log rows; retrying them", {
+						codes: [...new Set(refused.map(({ code }) => code))],
+						count: retryRows.size,
+					});
+					await requeueClaimedLast(
+						LOG_QUEUE,
+						consumerId,
+						requeueItems.filter((_, index) => retryRows.has(logData[index])),
 					);
+				} else {
+					await ackLogBatch(consumerId);
 				}
-				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function
 			} catch (insertError) {
 				lastError =
@@ -2833,7 +2892,13 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			lastError,
 		);
 
-		await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
+		// A batch refused as a whole goes behind the others, so that it cannot be
+		// claimed over and over in their place.
+		if (refused.length === logData.length) {
+			await requeueClaimedLast(LOG_QUEUE, consumerId, requeueItems);
+		} else {
+			await requeueClaimed(LOG_QUEUE, consumerId, requeueItems);
+		}
 
 		return 0;
 	} catch (error) {

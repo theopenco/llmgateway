@@ -12,6 +12,7 @@ import {
 	recoverAbandonedClaims,
 	replaceClaimed,
 	requeueClaimed,
+	requeueClaimedLast,
 } from "./reliable-queue.js";
 
 describe("reliable queue", () => {
@@ -84,6 +85,16 @@ describe("reliable queue", () => {
 		await requeueClaimed(queue, "c1", ["a-with-id"]);
 
 		expect(await redisClient.lrange(queue, 0, -1)).toEqual(["a-with-id"]);
+		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
+	});
+
+	it("requeues items behind the others", async () => {
+		await redisClient.lpush(queue, "a", "b");
+		await claimFromQueue(queue, "c1", 1);
+
+		await requeueClaimedLast(queue, "c1", ["b"]);
+
+		expect(await claimFromQueue(queue, "c2", 1)).toEqual(["a"]);
 		expect(await redisClient.exists(queueProcessingKey(queue, "c1"))).toBe(0);
 	});
 

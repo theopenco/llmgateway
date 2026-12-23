@@ -60,10 +60,10 @@ return 1
 // KEYS: processing, queue. ARGV: items...
 // Pushes the batch back onto the queue and acks it in one step; skipped if the
 // list was already recovered.
-const REQUEUE_SCRIPT = `
+const requeueScript = (command: "LPUSH" | "RPUSH") => `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
 for i = 1, #ARGV, ${LUA_CHUNK} do
-	redis.call('LPUSH', KEYS[2], unpack(ARGV, i, math.min(i + ${LUA_CHUNK - 1}, #ARGV)))
+	redis.call('${command}', KEYS[2], unpack(ARGV, i, math.min(i + ${LUA_CHUNK - 1}, #ARGV)))
 end
 redis.call('DEL', KEYS[1])
 return #ARGV
@@ -132,8 +132,8 @@ export async function ackClaimed(
 	await redisClient.del(queueProcessingKey(queue, consumerId));
 }
 
-/** Pushes `items` back onto the queue and acknowledges the claimed batch. */
-export async function requeueClaimed(
+async function requeue(
+	command: "LPUSH" | "RPUSH",
 	queue: string,
 	consumerId: string,
 	items: string[],
@@ -143,12 +143,30 @@ export async function requeueClaimed(
 		return;
 	}
 	await redisClient.eval(
-		REQUEUE_SCRIPT,
+		requeueScript(command),
 		2,
 		queueProcessingKey(queue, consumerId),
 		queue,
 		...items,
 	);
+}
+
+/** Pushes `items` back onto the queue and acknowledges the claimed batch. */
+export async function requeueClaimed(
+	queue: string,
+	consumerId: string,
+	items: string[],
+): Promise<void> {
+	await requeue("LPUSH", queue, consumerId, items);
+}
+
+/** {@link requeueClaimed}, but claimed again only after everything queued. */
+export async function requeueClaimedLast(
+	queue: string,
+	consumerId: string,
+	items: string[],
+): Promise<void> {
+	await requeue("RPUSH", queue, consumerId, items);
 }
 
 /** Keeps the consumer alive while a batch takes longer than the TTL. */

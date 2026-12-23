@@ -5,7 +5,7 @@ import { computeImagePdq, PdqBusyError } from "@/lib/image-pdq.js";
 import { trackPendingWork } from "@/lib/pending-work.js";
 
 import { processImageUrl } from "@llmgateway/actions";
-import { db, shortid, tables } from "@llmgateway/db";
+import { db, shortid, tables, toIndexedText } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
 import { CONTENT_FILTER_CSAM_CATEGORY } from "@llmgateway/shared";
 import {
@@ -776,7 +776,7 @@ export async function storeFlaggedPayload(
 	await db.insert(tables.contentFilterFlaggedPayload).values({
 		id,
 		createdAt: now,
-		requestId: context.requestId,
+		requestId: toIndexedText(context.requestId),
 		organizationId: context.organizationId,
 		projectId: context.projectId,
 		apiKeyId: context.apiKeyId,

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 
 import { Decimal } from "decimal.js";
@@ -6289,13 +6289,17 @@ describe("videos", () => {
 			});
 		});
 
-		async function submit(fields: Record<string, unknown>) {
+		async function submit(
+			fields: Record<string, unknown>,
+			headers: Record<string, string> = {},
+		) {
 			return await app.request("/v1/videos", {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
 					Authorization: "Bearer real-token",
 					"x-debug": "true",
+					...headers,
 				},
 				body: JSON.stringify({
 					model: "google-vertex/veo-3.1-generate-preview",
@@ -6314,6 +6318,58 @@ describe("videos", () => {
 			expect(response.status).toBe(400);
 			expect(getMockVideos()).toHaveLength(0);
 			expect(await db.query.videoJob.findMany()).toHaveLength(0);
+		});
+
+		test("rejects a deeply nested body before submitting it", async () => {
+			let nested: unknown = 1;
+			for (let level = 0; level < 300; level++) {
+				nested = { "1": nested };
+			}
+			const response = await submit({ extra: nested });
+			expect(response.status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+		});
+
+		test("stores a submitted job without debug payload when the insert fails", async () => {
+			const realInsert = db.insert.bind(db);
+			let failures = 0;
+			vi.spyOn(db, "insert").mockImplementation(((
+				table: typeof tables.videoJob,
+			) => {
+				if (table === tables.videoJob && failures++ === 0) {
+					throw new RangeError("Maximum call stack size exceeded");
+				}
+				return realInsert(table);
+			}) as never);
+
+			const response = await submit({});
+
+			expect(response.status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+			const [job] = await db.query.videoJob.findMany();
+			expect(job.id).toBe((await response.json()).id);
+			expect(job.upstreamCreateResponse).not.toHaveProperty(
+				"llmgateway_raw_request",
+			);
+			expect(job.upstreamCreateResponse).toHaveProperty(
+				"llmgateway_requested_duration_seconds",
+				8,
+			);
+		});
+
+		test("logs the finished video of a request with a long id", async () => {
+			const requestId = randomBytes(6_000).toString("base64");
+			const response = await submit({}, { "x-request-id": requestId });
+			expect(response.status).toBe(200);
+			const echoed = response.headers.get("x-request-id")!;
+			expect(echoed).toHaveLength(512);
+
+			setMockVideoStatus(getMockVideos()[0].id, "completed");
+			await processPendingVideoJobs();
+
+			const logs = await db.query.log.findMany();
+			expect(logs).toMatchObject([{ requestId: echoed }]);
+			expect(logs[0].cost).toBeGreaterThan(0);
 		});
 
 		test("stores the job of a prompt with a lone surrogate", async () => {

@@ -22,28 +22,62 @@ export function jsonContainsNul(json: string): boolean {
 export const NUL_CHARACTER_MESSAGE =
 	"The request contains a NUL character (\\u0000), which is not supported. Remove it and try again.";
 
-/**
- * Whether a request carries a NUL character in its URL, JSON or URL-encoded
- * body. Multipart is left to its routes, since files may hold any byte.
- */
-export async function requestContainsNul(
-	request: { url: string; method: string; contentType: string | undefined },
-	readText: () => Promise<string>,
-): Promise<boolean> {
-	if (request.url.includes("%00")) {
-		return true;
+// Providers accept about 10 levels of objects in a JSON schema, 30 levels of
+// JSON. Serializers fail on their call stack from a few thousand levels.
+export const MAX_JSON_DEPTH = 256;
+
+export const JSON_DEPTH_MESSAGE = `The request body is nested too deeply. At most ${MAX_JSON_DEPTH} levels of objects and arrays are supported.`;
+
+/** Whether a JSON document nests objects and arrays beyond the limit. */
+export function jsonExceedsDepth(json: string): boolean {
+	let depth = 0;
+	for (let index = 0; index < json.length; index++) {
+		const character = json[index];
+		if (character === '"') {
+			// Jump to the closing quote: one after an even run of backslashes.
+			let backslashes: number;
+			do {
+				index = json.indexOf('"', index + 1);
+				if (index === -1) {
+					return false;
+				}
+				backslashes = 0;
+				while (json[index - 1 - backslashes] === "\\") {
+					backslashes++;
+				}
+			} while (backslashes % 2 === 1);
+		} else if (character === "{" || character === "[") {
+			if (++depth > MAX_JSON_DEPTH) {
+				return true;
+			}
+		} else if (character === "}" || character === "]") {
+			depth--;
+		}
 	}
+	return false;
+}
+
+/** The media type of a request body whose text can be checked, if any. */
+export function checkedBodyType(request: {
+	method: string;
+	contentType: string | undefined;
+}): "form" | "json" | undefined {
 	const mediaType = request.contentType?.split(";")[0].trim().toLowerCase();
+	// Multipart is left to its routes, since files may hold any byte.
 	if (
 		request.method === "GET" ||
 		request.method === "HEAD" ||
 		mediaType === "multipart/form-data"
 	) {
-		return false;
+		return undefined;
 	}
-	const text = await readText();
-	return mediaType === "application/x-www-form-urlencoded"
-		? text.includes("%00")
+	return mediaType === "application/x-www-form-urlencoded" ? "form" : "json";
+}
+
+/** Whether the text of a request body carries a NUL character. */
+export function bodyContainsNul(text: string, type: "form" | "json"): boolean {
+	return type === "form"
+		? text.includes("%00") || text.includes("\0")
 		: jsonContainsNul(text);
 }
 

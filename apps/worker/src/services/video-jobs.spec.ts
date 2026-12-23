@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -1376,6 +1378,19 @@ test("concurrent webhook delivery runs POST a due delivery once", async () => {
 	} finally {
 		vi.unstubAllEnvs();
 	}
+});
+
+test("logs a finished job with a long request id", async () => {
+	await createJob();
+	await db
+		.update(tables.videoJob)
+		.set({ requestId: randomBytes(6_000).toString("base64") })
+		.where(eq(tables.videoJob.id, jobId));
+	respond({ status: "succeeded", usage: { completion_tokens: 100000 } });
+	const { job, logs } = await pollAndRead();
+	expect(job).toMatchObject({ status: "completed" });
+	expect(logs).toHaveLength(1);
+	expect(logs[0].cost).toBeGreaterThan(0);
 });
 
 test("stores the result of a job whose provider answer holds NUL characters", async () => {

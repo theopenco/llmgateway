@@ -31,6 +31,7 @@ import {
 	lte,
 	or,
 	shortid,
+	fitLogColumns,
 	stripRetentionSensitiveLogFields,
 	tables,
 	UnifiedFinishReason,
@@ -1890,9 +1891,11 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 			await tx
 				.insert(tables.log)
 				.values(
-					organization?.retentionLevel === "retain"
-						? logValues
-						: stripRetentionSensitiveLogFields(logValues),
+					fitLogColumns(
+						organization?.retentionLevel === "retain"
+							? logValues
+							: stripRetentionSensitiveLogFields(logValues),
+					),
 				);
 
 			await tx

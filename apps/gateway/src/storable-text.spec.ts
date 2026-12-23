@@ -117,6 +117,37 @@ describe("NUL characters in requests", () => {
 		expect(await readError(response)).toContain("NUL character");
 	});
 
+	test.each(["/v1/chat/completions", "/v1/images/generations", "/v1/ocr"])(
+		"%s answers 400 to a deeply nested body",
+		async (path) => {
+			const response = await app.request(path, {
+				method: "POST",
+				headers,
+				body: `{"model":"m","extra":${"[".repeat(300)}${"]".repeat(300)}}`,
+			});
+			expect(response.status).toBe(400);
+			expect(await readError(response)).toContain("nested too deeply");
+		},
+	);
+
+	test("long request ids stay different and are echoed as stored", async () => {
+		const start = randomBytes(6_000).toString("base64");
+		const ids = await Promise.all(
+			["1", "2", "2"].map(async (end) => {
+				const response = await app.request("/v1/embeddings", {
+					method: "POST",
+					headers: { ...headers, "x-request-id": start + end },
+					body: "{}",
+				});
+				return response.headers.get("x-request-id");
+			}),
+		);
+		expect(ids[0]).toHaveLength(512);
+		expect(ids[1]).toHaveLength(512);
+		expect(ids[0]).not.toBe(ids[1]);
+		expect(ids[1]).toBe(ids[2]);
+	});
+
 	test.each<[string, string, RequestInit]>([
 		["an object key", "/v1/embeddings", { body: '{"a\\u0000":1}' }],
 		[

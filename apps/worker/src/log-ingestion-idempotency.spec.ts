@@ -21,18 +21,28 @@ import {
 	project,
 	tables,
 	user,
+	sql,
 } from "@llmgateway/db";
+import { LOG_RETENTION_DAYS } from "@llmgateway/shared/log-retention";
 
 import {
 	batchProcessLogs,
 	LOG_QUEUE_BATCH_SIZE,
-	LOG_REFUSED_QUEUE,
+	LOG_REFUSED_MAX_ROWS,
 	logInsertCircuit,
+	logRefusedQueue,
 	processLogQueue,
 	recoverAbandonedLogBatches,
 } from "./worker.js";
 
+import type * as Shutdown from "./shutdown.js";
 import type { QueuedLogData } from "@llmgateway/db";
+
+// Retries follow each other at once.
+vi.mock("./shutdown.js", async (importOriginal) => ({
+	...(await importOriginal<typeof Shutdown>()),
+	interruptibleSleep: async () => {},
+}));
 
 // Bypasses the per-process sweep interval: each call is far past the last.
 let sweepClock = Date.now();
@@ -270,13 +280,11 @@ describe("log ingestion idempotency", () => {
 		).toBe(0);
 	});
 
-	// Null in a required column: refused whatever the worker adjusts.
-	const refusedValues = {
-		usedModel: null,
-	} as unknown as Partial<QueuedLogData>;
+	// Beyond the range of its column, which the worker does not adjust.
+	const refusedValues: Partial<QueuedLogData> = { duration: 1e12 };
 
 	async function refusedIds(): Promise<string[]> {
-		const rows = await redisClient.lrange(LOG_REFUSED_QUEUE, 0, -1);
+		const rows = await redisClient.lrange(logRefusedQueue(), 0, -1);
 		return rows.map((row) => (JSON.parse(row) as { id: string }).id);
 	}
 
@@ -305,6 +313,105 @@ describe("log ingestion idempotency", () => {
 		await batchProcessLogs();
 		await batchProcessLogs();
 		expect(await orgCredits()).toBe("99.98");
+	});
+
+	const otherOrgId = `idem-org-other-${suffix}`;
+
+	it.each<[string, Partial<QueuedLogData>[]]>([
+		["every row of a batch", [{}, {}]],
+		["rows of different organizations", [{}, { organizationId: otherOrgId }]],
+	])("keeps trying when one error hits %s", async (name, overrides) => {
+		const healthy = queuedLog({ id: `idem-log-${randomUUID()}` });
+		const rows = overrides.map((values) =>
+			queuedLog({
+				id: `idem-log-${randomUUID()}`,
+				...refusedValues,
+				...values,
+			}),
+		);
+		const all = name.startsWith("every") ? rows : [...rows, healthy];
+		for (const row of all) {
+			await publishToQueue(LOG_QUEUE, row);
+		}
+
+		await processLogQueue();
+
+		expect(await refusedIds()).toEqual([]);
+		const queued = await redisClient.lrange(LOG_QUEUE, 0, -1);
+		expect(
+			queued.map((item) => (JSON.parse(item) as QueuedLogData).id).sort(),
+		).toEqual(rows.map((row) => row.id).sort());
+		expect(await logsFor(healthy.requestId)).toHaveLength(
+			all.length - rows.length,
+		);
+	});
+
+	it("keeps rows that violate a constraint and bills them once it is gone", async () => {
+		const rows = ["openai", "anthropic", "openai"].map((usedProvider) =>
+			queuedLog({ id: `idem-log-${randomUUID()}`, usedProvider }),
+		);
+		for (const row of rows) {
+			await publishToQueue(LOG_QUEUE, row);
+		}
+		await db.execute(
+			sql`ALTER TABLE log ADD CONSTRAINT log_spec_check CHECK (used_provider <> 'openai') NOT VALID`,
+		);
+		try {
+			await processLogQueue();
+		} finally {
+			await db.execute(sql`ALTER TABLE log DROP CONSTRAINT log_spec_check`);
+		}
+		expect(await logsFor(rows[1].requestId)).toHaveLength(1);
+		expect(await refusedIds()).toEqual([]);
+
+		expect(await processLogQueue()).toBe(2);
+		await batchProcessLogs();
+		expect(await orgCredits()).toBe("99.97");
+	});
+
+	it("sets a row aside that cannot be serialized, after the retries", async () => {
+		const rows = [0, 1].map(() =>
+			queuedLog({ id: `idem-log-${randomUUID()}` }),
+		);
+		await publishToQueue(LOG_QUEUE, rows[0]);
+		const nested = "[".repeat(100_000) + "]".repeat(100_000);
+		await redisClient.lpush(
+			LOG_QUEUE,
+			JSON.stringify(rows[1]).replace(/}$/, `,"routingMetadata":${nested}}`),
+		);
+
+		expect(await processLogQueue()).toBe(2);
+
+		expect(await logsFor(rows[0].requestId)).toHaveLength(1);
+		expect(await refusedIds()).toEqual([rows[1].id]);
+		expect(await redisClient.llen(LOG_QUEUE)).toBe(0);
+	});
+
+	it("keeps set-aside rows without payloads, for a limited time and number", async () => {
+		const row = queuedLog({
+			id: `idem-log-${randomUUID()}`,
+			...refusedValues,
+			messages: [{ role: "user", content: "a private prompt" }],
+			content: "a private answer",
+		});
+		await redisClient.lpush(
+			logRefusedQueue(),
+			...Array.from({ length: LOG_REFUSED_MAX_ROWS }, () => "{}"),
+		);
+		await publishToQueue(LOG_QUEUE, row);
+		await publishToQueue(LOG_QUEUE, queuedLog());
+
+		await processLogQueue();
+
+		const [stored] = await redisClient.lrange(logRefusedQueue(), 0, 0);
+		expect(stored).not.toContain("private");
+		expect(JSON.parse(stored)).toMatchObject({ id: row.id, cost: 0.01 });
+		expect(await redisClient.llen(logRefusedQueue())).toBe(
+			LOG_REFUSED_MAX_ROWS,
+		);
+		const ttl = await redisClient.ttl(logRefusedQueue());
+		expect(ttl).toBeGreaterThan(0);
+		expect(ttl).toBeLessThan(LOG_RETENTION_DAYS * 24 * 60 * 60);
 	});
 
 	it("stores the rest of a full batch with few statements", async () => {
@@ -418,10 +525,18 @@ describe("log ingestion idempotency", () => {
 
 		expect(await processLogQueue()).toBe(1);
 
-		const short = long.slice(0, 512);
-		expect(await logsFor(short)).toMatchObject([
-			{ id: row.id, sessionId: short, usedModel: short },
-		]);
+		const [stored] = await db
+			.select()
+			.from(log)
+			.where(eq(log.organizationId, ids.orgId));
+		const short = stored.requestId;
+		expect(short).toHaveLength(512);
+		expect(short.startsWith(long.slice(0, 400))).toBe(true);
+		expect(stored).toMatchObject({
+			id: row.id,
+			sessionId: short,
+			usedModel: short,
+		});
 		await batchProcessLogs();
 		expect(await orgCredits()).toBe("99.99");
 	});

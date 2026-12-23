@@ -30,9 +30,13 @@ export {
 } from "./csv.js";
 
 export {
+	bodyContainsNul,
+	checkedBodyType,
+	JSON_DEPTH_MESSAGE,
 	jsonContainsNul,
+	jsonExceedsDepth,
+	MAX_JSON_DEPTH,
 	NUL_CHARACTER_MESSAGE,
-	requestContainsNul,
 	toStorableJson,
 	toStorableRow,
 } from "./storable-text.js";

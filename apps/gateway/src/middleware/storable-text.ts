@@ -1,6 +1,12 @@
 import { HTTPException } from "hono/http-exception";
 
-import { NUL_CHARACTER_MESSAGE, requestContainsNul } from "@llmgateway/shared";
+import {
+	bodyContainsNul,
+	checkedBodyType,
+	JSON_DEPTH_MESSAGE,
+	jsonExceedsDepth,
+	NUL_CHARACTER_MESSAGE,
+} from "@llmgateway/shared";
 
 import type { ServerTypes } from "@/vars.js";
 import type { MiddlewareHandler } from "hono";
@@ -9,20 +15,30 @@ import type { MiddlewareHandler } from "hono";
 // takes calls the platform API signed, the second takes only multipart.
 const BODY_LIMITED_PATHS = ["/v1/internal/airside/inference", "/v1/files"];
 
-/** Rejects text that cannot be stored, before a route reads the request. */
+/**
+ * Rejects a request whose rows could not be stored, before a route reads it or
+ * sends it to a provider.
+ */
 export const storableTextMiddleware: MiddlewareHandler<ServerTypes> = async (
 	c,
 	next,
 ) => {
-	const { url, method } = c.req;
-	const contentType = c.req.header("content-type");
-	// Hono keeps the text it read, so the route's `c.req.json()` reuses it.
-	if (
-		await requestContainsNul({ url, method, contentType }, async () =>
-			BODY_LIMITED_PATHS.includes(c.req.path) ? "" : await c.req.text(),
-		)
-	) {
+	if (c.req.url.includes("%00")) {
 		throw new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
+	}
+	const type = checkedBodyType({
+		method: c.req.method,
+		contentType: c.req.header("content-type"),
+	});
+	if (type && !BODY_LIMITED_PATHS.includes(c.req.path)) {
+		// Hono keeps the text it read, so the route's `c.req.json()` reuses it.
+		const text = await c.req.text();
+		if (bodyContainsNul(text, type)) {
+			throw new HTTPException(400, { message: NUL_CHARACTER_MESSAGE });
+		}
+		if (type === "json" && jsonExceedsDepth(text)) {
+			throw new HTTPException(400, { message: JSON_DEPTH_MESSAGE });
+		}
 	}
 	return await next();
 };
