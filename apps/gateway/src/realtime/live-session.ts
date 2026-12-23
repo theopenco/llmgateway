@@ -399,8 +399,12 @@ export class LiveProxySession {
 		if (!this.startSent && type !== "session.close" && this.closeIsQueued()) {
 			return;
 		}
+		// Events that are rejected below need no check.
+		const isContent = this.startSent
+			? type !== "session.close" && FORWARDED_CLIENT_EVENTS.has(String(type))
+			: type === "session.start";
 		if (
-			(this.startSent ? type !== "session.close" : type === "session.start") &&
+			isContent &&
 			Date.now() - this.authorizedAt >= REAUTHORIZE_INTERVAL_MS &&
 			!(await this.mayForward(clientEventId))
 		) {

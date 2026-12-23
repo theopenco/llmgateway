@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 
 import { Decimal } from "decimal.js";
+import { HTTPException } from "hono/http-exception";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -1753,7 +1754,7 @@ describe("realtime ASR session update authorization", () => {
 			const { client, upstream, session, clientSends } =
 				await openSession(createSession());
 			vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-				new Error("ASR compliance denied"),
+				new HTTPException(403, { message: "ASR compliance denied" }),
 			);
 			const transcription = { model: "gpt-4o-mini-transcribe" };
 			clientSends({
@@ -1833,7 +1834,7 @@ describe("realtime ASR transition ordering", () => {
 		await flush();
 		upstream.sent.length = 0;
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("ASR compliance revoked"),
+			new HTTPException(403, { message: "ASR compliance revoked" }),
 		);
 		clientSends(enable);
 		await flush();
@@ -1913,7 +1914,7 @@ describe("realtime new-input authorization", () => {
 		const { upstream, client, session, clientSends } =
 			await openAsrInputSession();
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("ASR provider policy revoked"),
+			new HTTPException(403, { message: "ASR provider policy revoked" }),
 		);
 		clientSends({ type: "input_audio_buffer.append", audio: "AAAA" });
 		clientSends({ type: "input_audio_buffer.commit" });
@@ -1942,7 +1943,7 @@ describe("realtime new-input authorization", () => {
 		const { upstream, session, clientSends } =
 			await openSession(createSession());
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("provider policy revoked"),
+			new HTTPException(403, { message: "provider policy revoked" }),
 		);
 		clientSends(message);
 		await flush();
@@ -2020,7 +2021,7 @@ describe("realtime audio authorization boundaries", () => {
 		await flush();
 		upstream.sent.length = 0;
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("ASR policy revoked"),
+			new HTTPException(403, { message: "ASR policy revoked" }),
 		);
 		clientSends({ type: "input_audio_buffer.append", audio: "BBBB" });
 		await flush();
@@ -2061,7 +2062,7 @@ describe("realtime audio authorization boundaries", () => {
 		);
 		vi.clearAllMocks();
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("transcription policy revoked"),
+			new HTTPException(403, { message: "transcription policy revoked" }),
 		);
 		clientSends({ type: "input_audio_buffer.append", audio: "AAAA" });
 		clientSends({ type: "input_audio_buffer.commit" });
@@ -2471,7 +2472,7 @@ async function testImagesAfterRevocation() {
 	const harness = await openSession(createSession());
 	try {
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("policy revoked"),
+			new HTTPException(403, { message: "policy revoked" }),
 		);
 		const before = harness.upstream.sent.length;
 		harness.clientSends({
@@ -2528,7 +2529,7 @@ async function testMcpApprovalAfterRevocation() {
 	const harness = await openSession(createSession());
 	try {
 		vi.mocked(assertProviderCompliant).mockRejectedValueOnce(
-			new Error("policy revoked"),
+			new HTTPException(403, { message: "policy revoked" }),
 		);
 		const before = harness.upstream.sent.length;
 		harness.clientSends({

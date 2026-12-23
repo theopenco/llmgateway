@@ -7,12 +7,21 @@ import { WebSocket, WebSocketServer } from "ws";
 import { createGatewayApiTestHarness } from "@/test-utils/gateway-api-test-harness.js";
 import { clearCache } from "@/test-utils/test-helpers.js";
 
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, getEffectiveProviders, tables } from "@llmgateway/db";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
 import { attachRealtimeServer } from "./server.js";
 
+import type * as Database from "@llmgateway/db";
 import type { AddressInfo } from "node:net";
+
+vi.mock("@llmgateway/db", async (importOriginal) => {
+	const actual = await importOriginal<typeof Database>();
+	return {
+		...actual,
+		getEffectiveProviders: vi.fn(actual.getEffectiveProviders),
+	};
+});
 
 interface LiveEvent {
 	type: string;
@@ -42,6 +51,16 @@ describe("an open live session", () => {
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 	});
+
+	const setCompliancePolicy = async (
+		policy: { zeroDataRetention?: boolean } = {},
+	) => {
+		await db
+			.update(tables.organization)
+			.set({ providerCompliancePolicy: { enabled: true, ...policy } })
+			.where(eq(tables.organization.id, "org-id"));
+		await clearCache();
+	};
 
 	const disableKey = async (
 		change: Partial<typeof tables.apiKey.$inferInsert> = { status: "inactive" },
@@ -164,6 +183,35 @@ describe("an open live session", () => {
 				"session.closed",
 			]);
 			expect(events[1].error?.code).toBe("api_key_limit");
+		});
+	}, 20_000);
+
+	test("tells an unreadable provider policy from a refusal", async () => {
+		await setCompliancePolicy();
+		await connect(async ({ client, received, events, send }) => {
+			client.send(JSON.stringify({ type: "session.start" }));
+			await vi.waitFor(() => expect(events).toHaveLength(1));
+
+			const now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now + 6000);
+			vi.mocked(getEffectiveProviders).mockRejectedValueOnce(
+				new Error("db down"),
+			);
+			send("session.input_audio.append");
+			await vi.waitFor(() => expect(events).toHaveLength(2));
+			expect(events[1].error?.code).toBe("gate_unavailable");
+			expect(JSON.stringify(events[1])).not.toContain("db down");
+			send("session.input_audio.mute");
+			await vi.waitFor(() =>
+				expect(received).toEqual(["session.start", "session.input_audio.mute"]),
+			);
+
+			await setCompliancePolicy({ zeroDataRetention: true });
+			clock.mockReturnValue(now + 12_000);
+			send("session.input_audio.append");
+			await vi.waitFor(() => expect(client.readyState).toBe(WebSocket.CLOSED));
+			expect(events[2].error?.code).toBe("compliance_blocked");
+			expect(received.slice(2)).toEqual(["session.close"]);
 		});
 	}, 20_000);
 

@@ -1,3 +1,5 @@
+import { HTTPException } from "hono/http-exception";
+
 import {
 	assertApiKeyWithinUsageLimits,
 	assertMemberProjectAccess,
@@ -53,6 +55,17 @@ export interface AuthorizeAccountInput {
 	match: RealtimeMappingMatch;
 }
 
+function gateUnavailable(error: unknown): AuthorizeAccountResult {
+	logger.error("Realtime authorization lookup failed", error as Error);
+	return {
+		ok: false,
+		code: "gate_unavailable",
+		message:
+			"Unable to verify account state; generation is temporarily unavailable.",
+		severity: "transient",
+	};
+}
+
 /**
  * Account-level authorization for one billable unit of work against `match`:
  * fresh key/org/project state, per-key usage limits, IAM access to the model,
@@ -78,14 +91,7 @@ export async function authorizeAccount(
 			findProjectById(preflight.project.id),
 		]);
 	} catch (error) {
-		logger.error("Realtime authorization lookup failed", error as Error);
-		return {
-			ok: false,
-			code: "gate_unavailable",
-			message:
-				"Unable to verify account state; generation is temporarily unavailable.",
-			severity: "transient",
-		};
+		return gateUnavailable(error);
 	}
 
 	if (!freshKey || freshKey.status !== "active") {
@@ -171,13 +177,14 @@ export async function authorizeAccount(
 			freshKey,
 		);
 	} catch (error) {
+		// Only a refusal carries a status; anything else is a failed read.
+		if (!(error instanceof HTTPException)) {
+			return gateUnavailable(error);
+		}
 		return {
 			ok: false,
 			code: "compliance_blocked",
-			message:
-				error instanceof Error
-					? error.message
-					: "This provider is blocked by the organization's compliance policy.",
+			message: error.message,
 			severity: "close",
 		};
 	}

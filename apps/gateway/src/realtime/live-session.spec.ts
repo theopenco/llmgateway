@@ -720,6 +720,23 @@ describe("LiveProxySession", () => {
 		},
 	);
 
+	it.each([
+		["session.start", "session_already_started"],
+		["response.create", "unsupported_event"],
+	])("rejects %s without an account check", async (type, code) => {
+		const { clientSends, clientEvents, session } = await startedSession();
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		try {
+			clientSends({ type });
+			await flush();
+			expect(clientEvents().at(-1)).toMatchObject({ error: { code } });
+			expect(authorizeAccount).not.toHaveBeenCalled();
+		} finally {
+			now.mockRestore();
+		}
+		session.shutdown(1000, "test");
+	});
+
 	it("delivers no more model output when a close overtakes the refusal", async () => {
 		const { clientSends, upstreamSends, clientEvents } = await startedSession();
 		let refuse: () => void = () => undefined;
