@@ -140,13 +140,13 @@ describe("an unverified account without a password", () => {
 		expect(await user()).toMatchObject({ email: wrong, emailVerified: false });
 	});
 
-	test("does not publish a profile again that was taken down meanwhile", async () => {
+	test("does not write back profile fields that were changed meanwhile", async () => {
 		await db
 			.update(tables.user)
 			.set({ username: "someone", profilePublic: true })
 			.where(eq(tables.user.id, userId));
 		vi.mocked(sendTransactionalEmail).mockImplementationOnce(async () => {
-			const down = { profilePublic: false };
+			const down = { profilePublic: false, profileHidePicture: true };
 			expect((await send("PATCH", "/user/me", down, cookie)).status).toBe(200);
 			return true;
 		});
@@ -154,11 +154,30 @@ describe("an unverified account without a password", () => {
 		const response = await send(
 			"PATCH",
 			"/user/me",
-			{ email: right, username: "someone", profilePublic: true },
+			{
+				email: right,
+				username: "someone",
+				profilePublic: true,
+				profileHidePicture: false,
+			},
 			cookie,
 		);
 		expect(response.status).toBe(200);
-		expect((await user()).profilePublic).toBe(false);
+		expect(await user()).toMatchObject({
+			profilePublic: false,
+			profileHidePicture: true,
+		});
+	});
+
+	test("sends an empty name along without storing it", async () => {
+		await db
+			.update(tables.user)
+			.set({ name: null })
+			.where(eq(tables.user.id, userId));
+		const body = { email: right, name: "" };
+		const response = await send("PATCH", "/user/me", body, cookie);
+		expect(response.status).toBe(200);
+		expect((await user()).name).toBeNull();
 	});
 
 	test("is told when mail to the new address is skipped", async () => {

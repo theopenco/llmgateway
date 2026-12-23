@@ -468,6 +468,19 @@ describe("an unverified account can still stop", () => {
 			expect(await user()).toBe(false);
 		});
 
+		test("hides the profile picture, but does not show it again", async () => {
+			const hidden = async () =>
+				(await db.query.user.findFirst())!.profileHidePicture;
+			await expectOk(
+				await act("PATCH", "/user/me", { profileHidePicture: true }),
+			);
+			expect(await hidden()).toBe(true);
+			await expectRefused(
+				await act("PATCH", "/user/me", { profileHidePicture: false }),
+			);
+			expect(await hidden()).toBe(true);
+		});
+
 		test("deletes shared coding sessions and switches sharing off", async () => {
 			const config = {
 				enabled: true,

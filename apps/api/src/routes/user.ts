@@ -418,16 +418,24 @@ user.openapi(updateUser, async (c) => {
 		});
 	}
 
+	// Forms resend the other fields as they are. Those are not written, as they
+	// may have changed since.
+	const changes = Object.fromEntries(
+		Object.entries(updateData).filter(
+			([field, value]) =>
+				(value || null) !==
+				(userRecord[field as keyof typeof updateData] || null),
+		),
+	) as Partial<typeof updateData>;
+
 	// Before verification only the email itself may change, and a public profile
-	// may be taken down. Forms resend the other fields as they are, so unchanged
-	// values pass.
-	const changesProfile = Object.entries(updateData).some(
-		([field, value]) =>
-			(value || null) !==
-				(userRecord[field as keyof typeof updateData] || null) &&
-			!(field === "profilePublic" && value === false),
-	);
-	if (changesProfile) {
+	// or its picture may be taken down.
+	const { profilePublic, profileHidePicture, ...otherChanges } = changes;
+	if (
+		profilePublic ||
+		profileHidePicture === false ||
+		Object.keys(otherChanges).length > 0
+	) {
 		await assertMayAct(c, userRecord);
 	}
 
@@ -491,10 +499,7 @@ user.openapi(updateUser, async (c) => {
 	const [updatedUser] = await db
 		.update(tables.user)
 		.set({
-			...updateData,
-			// Sent back unchanged, so not written: it may have been taken down since.
-			...(userRecord.profilePublic &&
-				updateData.profilePublic && { profilePublic: undefined }),
+			...changes,
 			updatedAt: new Date(),
 		})
 		.where(eq(tables.user.id, authUser.id))
