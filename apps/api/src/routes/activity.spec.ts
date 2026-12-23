@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { app } from "@/index.js";
 import {
@@ -479,6 +479,29 @@ describe("activity endpoint", () => {
 		// Seven years with two leap days.
 		expect(new Set(dates).size).toBe(2557);
 		expect(dates).toHaveLength(2557);
+	});
+
+	test("GET /activity keeps covering the all-time range after ten years", async () => {
+		vi.useFakeTimers({
+			toFake: ["Date"],
+			now: new Date("2031-06-30T12:00:00Z"),
+		});
+		try {
+			await deleteAll();
+			const cookie = await createTestUser();
+			const res = await app.request(
+				"/activity?from=2020-01-01&to=2031-07-01&timezone=Pacific/Kiritimati",
+				{ headers: { Cookie: cookie } },
+			);
+			expect(res.status).toBe(200);
+			const tooLong = await app.request(
+				"/activity?from=2019-12-31&to=2031-07-01",
+				{ headers: { Cookie: cookie } },
+			);
+			expect(tooLong.status).toBe(400);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	test.each([

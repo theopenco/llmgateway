@@ -363,8 +363,19 @@ async function loadApiKeyBreakdownByDate({
 	return apiKeyBreakdownByDate;
 }
 
-// Ten years: the dashboard's "All time" preset starts in 2020.
 const MAX_ACTIVITY_RANGE_DAYS = 3660;
+
+/**
+ * Ten years, or more once the dashboard's "All time" preset needs it: it runs
+ * from 2020 to today, which can be tomorrow in UTC.
+ */
+function maxActivityRangeDays(): number {
+	const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+	return Math.max(
+		MAX_ACTIVITY_RANGE_DAYS,
+		rangeDaysInclusive("2020-01-01", tomorrow),
+	);
+}
 
 const activityDayField = dayKeyField.refine(
 	(day) => day >= "1970-01-01" && day <= "2999-12-31",
@@ -461,9 +472,10 @@ activity.openapi(getActivity, async (c) => {
 		}
 		startDate.setUTCMinutes(0, 0, 0);
 	} else if (from && to) {
-		if (rangeDaysInclusive(from, to) > MAX_ACTIVITY_RANGE_DAYS) {
+		const maxDays = maxActivityRangeDays();
+		if (rangeDaysInclusive(from, to) > maxDays) {
 			throw new HTTPException(400, {
-				message: `Date range too large (max ${MAX_ACTIVITY_RANGE_DAYS} days)`,
+				message: `Date range too large (max ${maxDays} days)`,
 			});
 		}
 		startDate = zonedTimeToUtc(from + "T00:00:00.000", timeZone);
