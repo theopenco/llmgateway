@@ -15,9 +15,21 @@ const sampleRate = 16_000;
  * Answers a transcription session the way a live one does, but sends each turn
  * as one recording. Recordings work in every workspace, live sessions do not.
  */
-export function recordedTurns(projectId: string): SessionDependencies {
+export function recordedTurns(projectId: string): SessionDependencies & {
+	/** Sends the last recording once more, when it could not be turned into text. */
+	resend: (model: string, signal: AbortSignal) => Promise<string>;
+} {
 	let model = "";
+	let recording: string[] = [];
+	const transcribe = (selection: string, signal: AbortSignal) =>
+		transcribeRecording(
+			projectId,
+			selection,
+			pcm16ChunksToWavBase64(recording, sampleRate),
+			signal,
+		);
 	return {
+		resend: transcribe,
 		patience: 60_000,
 		microphone: () => createMicrophone(sampleRate),
 		mint: async (selection) => {
@@ -30,15 +42,10 @@ export function recordedTurns(projectId: string): SessionDependencies {
 			let audio: string[] = [];
 			const answer = (type: string, fields: Record<string, unknown> = {}) =>
 				socket.onmessage?.({ data: JSON.stringify({ type, ...fields }) });
-			const transcribe = async (item_id: string, recording: string[]) => {
+			const finishTurn = async (item_id: string) => {
 				const event = "conversation.item.input_audio_transcription";
 				try {
-					const transcript = await transcribeRecording(
-						projectId,
-						model,
-						pcm16ChunksToWavBase64(recording, sampleRate),
-						abort.signal,
-					);
+					const transcript = await transcribe(model, abort.signal);
 					answer(`${event}.completed`, { item_id, transcript });
 				} catch (error) {
 					const message = error instanceof Error ? error.message : undefined;
@@ -60,8 +67,9 @@ export function recordedTurns(projectId: string): SessionDependencies {
 					} else if (event.type === "input_audio_buffer.commit") {
 						const id = String(++turns);
 						answer("input_audio_buffer.committed", { item_id: id });
-						void transcribe(id, audio);
+						recording = audio;
 						audio = [];
+						void finishTurn(id);
 					}
 				},
 				close: () => abort.abort(),
