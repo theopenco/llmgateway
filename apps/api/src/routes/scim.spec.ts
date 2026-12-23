@@ -475,6 +475,121 @@ describe("scim audit logging", () => {
 		});
 	});
 
+	describe("accounts with an unconfirmed email", () => {
+		const email = "erin@example.com";
+		const body = JSON.stringify({ userName: email, active: true });
+
+		async function insertAccount(options: {
+			emailVerified: boolean;
+			login?: "password" | "passkey";
+		}) {
+			await db.insert(tables.user).values({
+				id: "existing-user",
+				email,
+				name: "Erin",
+				emailVerified: options.emailVerified,
+			});
+			if (options.login === "password") {
+				await db.insert(tables.account).values({
+					accountId: "existing-user",
+					providerId: "credential",
+					userId: "existing-user",
+				});
+			}
+			if (options.login === "passkey") {
+				await db.insert(tables.passkey).values({
+					name: "key",
+					publicKey: "key",
+					userId: "existing-user",
+					credentialID: "credential",
+					counter: 0,
+				});
+			}
+		}
+
+		const send = {
+			POST: async () =>
+				await app.request("/scim/v2/Users", {
+					method: "POST",
+					headers: scimHeaders(),
+					body,
+				}),
+			PUT: async () =>
+				await app.request("/scim/v2/Users/existing-user", {
+					method: "PUT",
+					headers: scimHeaders(),
+					body,
+				}),
+			PATCH: async () =>
+				await app.request("/scim/v2/Users/existing-user", {
+					method: "PATCH",
+					headers: scimHeaders(),
+					body: JSON.stringify({
+						schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+						Operations: [{ op: "replace", value: { active: true } }],
+					}),
+				}),
+		};
+		const methods = ["POST", "PUT", "PATCH"] as const;
+		const logins = ["password", "passkey"] as const;
+
+		test.each(
+			methods.flatMap((method) =>
+				logins.map((login) => [method, login] as const),
+			),
+		)(
+			"%s /Users asks for a confirmed email first (%s login)",
+			async (method, login) => {
+				await insertAccount({ emailVerified: false, login });
+
+				const response = await send[method]();
+
+				expect(response.status).toBe(409);
+				expect(await getMembership("existing-user")).toBeUndefined();
+				const logs = await getProvisionFailures();
+				expect(logs).toHaveLength(1);
+				expect(logs[0]?.metadata).toMatchObject({
+					targetUserId: "existing-user",
+					operation: method === "POST" ? "create" : "activate",
+					reason: "email_unverified",
+				});
+
+				// The next sync succeeds once the user has confirmed the address.
+				await db
+					.update(tables.user)
+					.set({ emailVerified: true })
+					.where(eq(tables.user.id, "existing-user"));
+				expect((await send[method]()).ok).toBe(true);
+				expect((await getMembership("existing-user"))?.role).toBe("developer");
+			},
+		);
+
+		test.each(methods)(
+			"%s /Users adds an account without a sign-in method",
+			async (method) => {
+				await insertAccount({ emailVerified: false });
+
+				expect((await send[method]()).ok).toBe(true);
+				expect((await getMembership("existing-user"))?.role).toBe("developer");
+			},
+		);
+
+		test.each(["PUT", "PATCH"] as const)(
+			"%s /Users keeps an existing member",
+			async (method) => {
+				await insertAccount({ emailVerified: false, login: "password" });
+				await db.insert(tables.userOrganization).values({
+					userId: "existing-user",
+					organizationId: ORG_ID,
+					role: "developer",
+				});
+
+				expect((await send[method]()).status).toBe(200);
+				expect(await getProvisionFailures()).toHaveLength(0);
+			},
+		);
+	});
+
 	test("POST /Groups logs scim.group.create", async () => {
 		const response = await app.request("/scim/v2/Groups", {
 			method: "POST",
