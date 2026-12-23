@@ -214,6 +214,13 @@ export async function setCarrierImageLimit(
 		}
 		let imageLimitVerificationId: string | null = null;
 		if (maxChatInputImages !== null) {
+			// Deleting a draft deletes its runs, which the allowance counts. Active
+			// listings are only ever delisted, so theirs stay.
+			if (locked.status !== "active") {
+				throw new HTTPException(409, {
+					message: "An image limit can be set once the listing is active.",
+				});
+			}
 			await assertTestAllowance(tx, locked);
 			const run = await enqueueModelVerification(
 				{

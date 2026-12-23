@@ -2399,8 +2399,9 @@ export function EditModelDialog({
 							</>
 						) : null}
 					</div>
-					{(model.vision && !model.decisions) ||
-					model.imageLimit.carrier !== null ? (
+					{model.status === "active" &&
+					((model.vision && !model.decisions) ||
+						model.imageLimit.carrier !== null) ? (
 						<ImageLimitField model={model} />
 					) : null}
 					<div className="border-border space-y-2 rounded-lg border p-3">

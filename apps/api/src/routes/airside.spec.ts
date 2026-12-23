@@ -3896,6 +3896,39 @@ describe("airside provider portal", () => {
 		expect(await declared.text()).toContain("sets this limit to 30");
 	});
 
+	it("keeps the daily image limit allowance when drafts are deleted", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		await claimProvider(cookie, company.id);
+		await activateClaim();
+		const statuses: number[] = [];
+		// Deleting a draft deletes its tests, which the allowance counts.
+		for (let round = 0; round < 5; round++) {
+			const created = await createModel(cookie, company.id, { vision: true });
+			expect(created.status).toBe(201);
+			const { model } = await created.json();
+			for (let test = 0; test < 5; test++) {
+				const res = await app.request(
+					`/airside/models/${model.id}/image-limit`,
+					json(cookie, { maxChatInputImages: 100 }, "PUT"),
+				);
+				statuses.push(res.status);
+				await db
+					.update(tables.providerModelVerification)
+					.set({ status: "failed", completedAt: new Date() })
+					.where(eq(tables.providerModelVerification.draftModelId, model.id));
+			}
+			const deleted = await app.request(`/airside/models/${model.id}`, {
+				method: "DELETE",
+				headers: { Cookie: cookie },
+			});
+			expect(await deleted.json()).toEqual({ status: "deleted" });
+		}
+		const accepted = statuses.filter((status) => status === 200);
+		expect(accepted.length).toBeLessThanOrEqual(20);
+		expect(new Set(statuses)).toEqual(new Set([409]));
+	});
+
 	it("tests a carrier's image limit before it applies, below an admin's", async () => {
 		process.env.ADMIN_FULL_ACCESS_EMAILS = "ops@mistral.ai";
 		await setUserEmail("ops@mistral.ai");
