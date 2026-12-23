@@ -760,6 +760,9 @@ export default async function ContentFilterPage({
 										{sort === "failed" || sort === "shadow"
 											? SORT_DESCRIPTIONS[sort]
 											: `Ranked by violation rate among organizations with at least ${focusedOrganizations?.minSampled ?? 0} scored requests on this ${groupBy}; the others follow, ordered by violations.`}
+										{focus.usedModel
+											? null
+											: " All counts, failed checks included, are per model tried."}
 									</p>
 								</div>
 								<div className="flex flex-wrap items-center gap-1">
