@@ -1,4 +1,4 @@
-type Send = (request: Request) => Promise<Response>;
+export type Send = (request: Request) => Promise<Response>;
 
 const waits = [400, 1200, 2500];
 

@@ -1,8 +1,8 @@
 import createClient from "openapi-fetch";
 
-import { ensureGatewayKey } from "@/api/completion";
 import { assertResponseOk } from "@/api/errors";
-import { steadyFetch } from "@/api/steady-fetch";
+import { gatewayFetch } from "@/api/gateway-fetch";
+import { ensureGatewayKey } from "@/api/gateway-key";
 import { config } from "@/config";
 
 import { generatedImageMediaType } from "@llmgateway/shared/image-generation-config";
@@ -14,7 +14,7 @@ export async function gatewayClient(projectId: string, model = "auto") {
 	const token = await ensureGatewayKey(projectId);
 	const gateway = createClient<paths>({
 		baseUrl: config.gatewayUrl.replace(/\/v1\/?$/, ""),
-		fetch: steadyFetch(),
+		fetch: gatewayFetch(projectId),
 		headers: {
 			Authorization: `Bearer ${token}`,
 			"x-source": LOUNGE_SOURCE,

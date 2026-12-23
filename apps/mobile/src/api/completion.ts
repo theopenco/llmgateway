@@ -1,5 +1,5 @@
 import { assertResponseOk } from "@/api/errors";
-import { steadyFetch } from "@/api/steady-fetch";
+import { gatewayFetch } from "@/api/gateway-fetch";
 import { xhrStreamFetch } from "@/api/xhr-stream";
 import { config } from "@/config";
 
@@ -34,6 +34,7 @@ export async function streamCompletion({
 	onDelta,
 	settings,
 	options,
+	requestId,
 }: {
 	projectId: string;
 	model: string;
@@ -42,12 +43,15 @@ export async function streamCompletion({
 	onDelta: (delta: CompletionDelta) => void;
 	settings?: ChatSettings;
 	options?: TurnOptions;
+	/** Names the request in the gateway's log, so a report can find it. */
+	requestId?: string;
 }): Promise<void> {
 	const token = await ensureGatewayKey(projectId);
 	if (signal.aborted) {
 		throw new Error("Response stopped.");
 	}
-	const send = steadyFetch(
+	const send = gatewayFetch(
+		projectId,
 		xhrStreamFetch((payload) => {
 			const delta = parseDelta(payload);
 			if (delta) {
@@ -63,6 +67,7 @@ export async function streamCompletion({
 				"Content-Type": "application/json",
 				"x-source": LOUNGE_SOURCE,
 				...(model.includes("/") && { "x-no-fallback": "true" }),
+				...(requestId && { "x-request-id": requestId }),
 			},
 			signal,
 			body: JSON.stringify({
