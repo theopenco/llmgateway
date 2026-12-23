@@ -73,9 +73,19 @@ function gmailMessage(m: FakeMessage) {
 	};
 }
 
-/** A Gmail mailbox holding `messages`; sends land in it too. */
-function fakeGmail(messages: FakeMessage[]) {
+/**
+ * A Gmail mailbox holding `messages`; sends land in it too. `answerSend`
+ * replaces Gmail's answer to a send, which then stores nothing.
+ */
+function fakeGmail(
+	messages: FakeMessage[],
+	options: {
+		answerSend?: () => Response;
+		answerToken?: () => Response;
+	} = {},
+) {
 	const sent: { raw: string; threadId?: string }[] = [];
+	const sendCalls: string[] = [];
 	const matches = (q: string, m: FakeMessage) =>
 		[m.from, m.to].some(
 			(address) =>
@@ -94,9 +104,16 @@ function fakeGmail(messages: FakeMessage[]) {
 			resendCalls.push(url.pathname);
 			return Response.json({ id: `resend-${resendCalls.length}` });
 		}
+		if (url.hostname === "oauth2.googleapis.com" && options.answerToken) {
+			return options.answerToken();
+		}
 		const path = url.pathname.replace(GMAIL_PREFIX, "");
 		const q = url.searchParams.get("q") ?? "";
 		if (path === "/messages/send") {
+			sendCalls.push(path);
+			if (options.answerSend) {
+				return options.answerSend();
+			}
 			const body = JSON.parse(String(init?.body)) as {
 				raw: string;
 				threadId?: string;
@@ -155,7 +172,7 @@ function fakeGmail(messages: FakeMessage[]) {
 		}
 		throw new Error(`Unexpected fetch ${url.toString()}`);
 	});
-	return { sent, resendCalls };
+	return { sent, sendCalls, resendCalls, options };
 }
 
 const rawOf = (mail: { raw: string }) =>
@@ -1650,6 +1667,283 @@ describe("outreach send guard", () => {
 			expect(mail.sent).toHaveLength(1);
 		});
 	});
+
+	describe("a Gmail send without a clear answer", () => {
+		const unclear: { name: string; answer: () => Response }[] = [
+			{
+				name: "a 500",
+				answer: () => Response.json({ error: { code: 500 } }, { status: 500 }),
+			},
+			{
+				name: "a timeout",
+				answer: () => {
+					throw new DOMException("The operation timed out", "TimeoutError");
+				},
+			},
+			{
+				name: "a success that is not JSON",
+				answer: () => new Response("<html></html>", { status: 200 }),
+			},
+			{ name: "a success without an id", answer: () => Response.json({}) },
+		];
+		const refused = [400, 401, 403, 429];
+
+		async function seedLead() {
+			goLive();
+			await seedSharedInbox();
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: "vp@globex.dev",
+			});
+			return await prospect("vp@globex.dev", "Globex");
+		}
+
+		const ledger = async (prospectId: string) =>
+			await db.query.growthSend.findMany({ where: { prospectId } });
+
+		it.each(unclear)(
+			"keeps the Growth step taken after $name",
+			async ({ answer }) => {
+				const target = await seedLead();
+				const mail = fakeGmail([], { answerSend: answer });
+				const first = await growthSend(target.id);
+				expect(first.status).toBe(502);
+				expect(await messageOf(first)).toContain(
+					"may have gone out. Check the Sent folder of contact@llmgateway.io",
+				);
+				expect(await ledger(target.id)).toMatchObject([
+					{ mode: "gmail", step: 1, messageId: null },
+				]);
+
+				const second = await growthSend(target.id);
+				expect(second.status).toBe(428);
+				expect(await messageOf(second)).toContain(
+					"An earlier send at this step was not confirmed",
+				);
+				expect(mail.sendCalls).toHaveLength(1);
+				expect(await ledger(target.id)).toHaveLength(1);
+			},
+		);
+
+		it.each(refused)(
+			"frees the Growth step after Gmail refuses it with a %i",
+			async (status) => {
+				const target = await seedLead();
+				const mail = fakeGmail([], {
+					answerSend: () => Response.json({ error: {} }, { status }),
+				});
+				const first = await growthSend(target.id);
+				expect([409, 502]).toContain(first.status);
+				expect(await messageOf(first)).not.toContain("may have gone out");
+				expect(await ledger(target.id)).toHaveLength(0);
+
+				mail.options.answerSend = undefined;
+				expect((await growthSend(target.id)).status).toBe(200);
+				expect(mail.sendCalls).toHaveLength(2);
+				expect(mail.sent).toHaveLength(1);
+			},
+		);
+
+		it.each([
+			{
+				name: "is rejected",
+				answer: () =>
+					Response.json({ error: "invalid_grant" }, { status: 400 }),
+			},
+			{
+				name: "times out",
+				answer: () => {
+					throw new DOMException("The operation timed out", "TimeoutError");
+				},
+			},
+		])(
+			"frees the Growth step when the token refresh $name, before any send",
+			async ({ answer }) => {
+				vi.stubEnv("CRM_GOOGLE_CLIENT_ID", "client-fixture");
+				vi.stubEnv("CRM_GOOGLE_CLIENT_SECRET", "secret-fixture");
+				const target = await seedLead();
+				await db
+					.update(tables.crmIntegration)
+					.set({
+						credentials: sealCredentials("gmail-contact", {
+							accessToken: "access-fixture",
+							refreshToken: "refresh-fixture",
+							expiresAt: Date.now() - HOUR,
+						}),
+					})
+					.where(eq(tables.crmIntegration.id, "gmail-contact"));
+				const mail = fakeGmail([], { answerToken: answer });
+				// The guard cannot read the mailbox either, hence the override.
+				const override = { reason: "Checked the mailbox by hand." };
+				const first = await growthSend(target.id, { override });
+				expect(first.status).toBeGreaterThanOrEqual(400);
+				expect(mail.sendCalls).toHaveLength(0);
+				expect(await ledger(target.id)).toHaveLength(0);
+
+				mail.options.answerToken = () =>
+					Response.json({ access_token: "access-fixture", expires_in: 3600 });
+				expect((await growthSend(target.id)).status).toBe(200);
+				expect(mail.sent).toHaveLength(1);
+			},
+		);
+
+		it("does not send the step through Resend once the lead left the CRM", async () => {
+			const target = await seedLead();
+			const mail = fakeGmail([], { answerSend: unclear[0]!.answer });
+			expect((await growthSend(target.id)).status).toBe(502);
+			await db
+				.delete(tables.crmAccount)
+				.where(eq(tables.crmAccount.id, "globex.dev"));
+			expect((await panel(target.id)).sendsFrom).toBe("resend");
+
+			const second = await growthSend(target.id);
+			expect(second.status).toBe(428);
+			expect(await messageOf(second)).toContain("Sent folder");
+			expect(mail.resendCalls).toHaveLength(0);
+
+			// Checked by hand, once the attempt cannot be in flight any more.
+			vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 120_000 });
+			try {
+				const forced = await growthSend(target.id, { force: true });
+				expect(forced.status).toBe(200);
+			} finally {
+				vi.useRealTimers();
+			}
+			expect(mail.resendCalls).toHaveLength(1);
+			expect(await ledger(target.id)).toMatchObject([{ mode: "live" }]);
+		});
+
+		it.each(unclear)(
+			"tells the admin CRM mail may have gone out after $name",
+			async ({ answer }) => {
+				await seedSharedInbox();
+				await seedAccount({
+					id: "globex.dev",
+					name: "Globex",
+					stage: "lead",
+					contact: "vp@globex.dev",
+				});
+				const mail = fakeGmail([], { answerSend: answer });
+				const res = await crmMail("globex.dev", { to: ["vp@globex.dev"] });
+				expect(res.status).toBe(502);
+				expect(await messageOf(res)).toContain(
+					"may have gone out. Check the Sent folder of contact@llmgateway.io",
+				);
+				expect(mail.sendCalls).toHaveLength(1);
+			},
+		);
+
+		it.each(unclear)(
+			"tells the admin a contact-form reply may have gone out after $name",
+			async ({ answer }) => {
+				await seedSharedInbox();
+				const [lead] = await db
+					.insert(tables.enterpriseContactSubmission)
+					.values({
+						name: "Ada",
+						email: "ada@lead.example",
+						country: "DE",
+						size: "50-200",
+						message: "Pricing?",
+					})
+					.returning();
+				const mail = fakeGmail([], { answerSend: answer });
+				const detail = (await (
+					await call(cookie, `/contact-submissions/${lead!.id}`)
+				).json()) as { draftToken: string };
+				const res = await call(
+					cookie,
+					`/contact-submissions/${lead!.id}/reply`,
+					{
+						method: "POST",
+						body: {
+							subject: "Re: Pricing",
+							body: "Here you go.",
+							draftToken: detail.draftToken,
+						},
+					},
+				);
+				expect(res.status).toBe(502);
+				expect(await messageOf(res)).toContain(
+					"may have gone out. Check the Sent folder of contact@llmgateway.io",
+				);
+				expect(mail.sendCalls).toHaveLength(1);
+			},
+		);
+	});
+
+	describe("mail from the outreach domain (GROWTH_FROM_EMAIL)", () => {
+		const OUTREACH = "hello@hello.llmgateway.dev";
+
+		beforeEach(async () => {
+			goLive();
+			vi.stubEnv("GROWTH_FROM_EMAIL", `LLM Gateway <${OUTREACH}>`);
+			await seedSharedInbox();
+			await seedAccount({
+				id: "globex.dev",
+				name: "Globex",
+				stage: "lead",
+				contact: "vp@globex.dev",
+			});
+		});
+
+		// Sent from the shared inbox under its outreach alias.
+		const ours = (threadId: string): FakeMessage => ({
+			id: "ours",
+			threadId,
+			from: OUTREACH,
+			to: "vp@globex.dev",
+			subject: "One more thing",
+			date: Date.now() - DAY,
+		});
+
+		it("is not a lead's reply", async () => {
+			const target = await prospect("vp@globex.dev", "Globex");
+			const lastContactedAt = new Date(Date.now() - TWO_DAYS);
+			await db
+				.update(tables.growthProspect)
+				.set({ status: "contacted", sequenceStep: 1, lastContactedAt })
+				.where(eq(tables.growthProspect.id, target.id));
+			await db.insert(tables.growthTouch).values({
+				prospectId: target.id,
+				kind: "sent",
+				step: 1,
+				mailbox: "contact@llmgateway.io",
+				threadId: "t-globex",
+				createdAt: lastContactedAt,
+			});
+			fakeGmail([ours("t-globex")]);
+			const res = await call(cookie, "/growth/replies/sync", {
+				method: "POST",
+			});
+			expect(await res.json()).toMatchObject({ checked: 1, matched: 0 });
+			expect(
+				await db.query.growthProspect.findFirst({ where: { id: target.id } }),
+			).toMatchObject({ status: "contacted" });
+		});
+
+		it("starts the lead's waiting period", async () => {
+			const mail = fakeGmail([ours("t-globex")]);
+			const target = await prospect("vp@globex.dev", "Globex");
+			const res = await growthSend(target.id);
+			expect(res.status).toBe(409);
+			expect(await messageOf(res)).toContain("vp@globex.dev was emailed on");
+			expect(mail.sent).toHaveLength(0);
+		});
+
+		it("claims a sender's own domain only, never a free mail provider", () => {
+			const none = new Set<string>();
+			expect(isOwnAddress("anyone@hello.llmgateway.dev", none)).toBe(true);
+			expect(isOwnAddress("anyone@llmgateway.dev", none)).toBe(false);
+			vi.stubEnv("GROWTH_FROM_EMAIL", "outreach@gmail.com");
+			expect(isOwnAddress("lead@gmail.com", none)).toBe(false);
+			vi.stubEnv("GROWTH_FROM_EMAIL", "");
+			expect(isOwnAddress("lead@globex.dev", none)).toBe(false);
+		});
+	});
+
 	describe("a draft may answer someone only if its view showed their newest message", () => {
 		interface Row {
 			name: string;

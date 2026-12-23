@@ -3,6 +3,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
+import { corporateDomain } from "@llmgateway/actions/crm";
 import { db, eq, sql, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { getApiKeyHashSecret } from "@llmgateway/shared/api-key-hash";
@@ -10,6 +11,7 @@ import { mailboxKey } from "@llmgateway/shared/email-address";
 import { getGatewayApiBaseUrl } from "@llmgateway/shared/gateway-url";
 
 import { openConnector, sealConnector } from "./connectors/crypto.js";
+import { growthFromAddress } from "./growth-mail.js";
 
 export type CrmIntegrationRow = typeof tables.crmIntegration.$inferSelect;
 
@@ -277,6 +279,9 @@ async function gmailAccessToken(row: CrmIntegrationRow): Promise<string> {
 	return next.accessToken;
 }
 
+/** Gmail answered with a 4xx, so it did not do what was asked. */
+class GmailRefusedError extends HTTPException {}
+
 async function gmailRequest(
 	token: string,
 	path: string,
@@ -296,7 +301,7 @@ async function gmailRequest(
 		body: init?.body,
 	});
 	if (response.status === 401 || response.status === 403) {
-		throw new HTTPException(409, {
+		throw new GmailRefusedError(409, {
 			message: "Gmail access was revoked. Reconnect the mailbox.",
 		});
 	}
@@ -305,9 +310,10 @@ async function gmailRequest(
 			path,
 			status: response.status,
 		});
-		throw new HTTPException(502, {
-			message: `Gmail request failed (${response.status})`,
-		});
+		const message = `Gmail request failed (${response.status})`;
+		throw response.status >= 400 && response.status < 500
+			? new GmailRefusedError(502, { message })
+			: new HTTPException(502, { message });
 	}
 	return await response.json();
 }
@@ -770,8 +776,15 @@ export async function getGmailThreadHeaders(
 	return (thread.messages ?? []).map(mailHeaders);
 }
 
-// Mail from these domains is ours, whichever mailbox sent it.
+// Mail from these domains is ours, whichever mailbox sent it, and so is mail
+// from the outreach domain (GROWTH_FROM_EMAIL).
 const OWN_MAIL_DOMAINS = ["llmgateway.io", "usellmgateway.com"];
+
+function ownMailDomains(): string[] {
+	// corporateDomain: a free mail provider's domain is never ours alone.
+	const outreach = corporateDomain(growthFromAddress());
+	return outreach ? [...OWN_MAIL_DOMAINS, outreach] : OWN_MAIL_DOMAINS;
+}
 
 /**
  * Whether an address is one of our mailboxes (or another address for the
@@ -784,7 +797,7 @@ export function isOwnAddress(email: string, mailboxes: Set<string>): boolean {
 		return true;
 	}
 	const domain = lower.split("@")[1] ?? "";
-	return OWN_MAIL_DOMAINS.some(
+	return ownMailDomains().some(
 		(own) => domain === own || domain.endsWith(`.${own}`),
 	);
 }
@@ -842,19 +855,44 @@ export function buildRawMessage(mail: OutgoingMail): string {
 	return Buffer.from(lines.join("\r\n"), "utf8").toString("base64url");
 }
 
+/** Gmail got the email but gave no clear answer, so it may have gone out. */
+export class GmailSendUnconfirmedError extends HTTPException {
+	public constructor(mailbox: string) {
+		super(502, {
+			message: `Gmail did not confirm this email, so it may have gone out. Check the Sent folder of ${mailbox} before sending it again.`,
+		});
+	}
+}
+
+/**
+ * Throws GmailSendUnconfirmedError when the email may have gone out: a server
+ * error, a timeout or an unreadable answer. After any other error it did not.
+ */
 export async function sendGmail(
 	row: CrmIntegrationRow,
 	mail: OutgoingMail,
 ): Promise<{ id: string; threadId: string }> {
 	const token = await gmailAccessToken(row);
-	const sent = await gmailRequest(token, "/messages/send", {
-		method: "POST",
-		body: JSON.stringify({
-			raw: buildRawMessage(mail),
-			...(mail.threadId ? { threadId: mail.threadId } : {}),
-		}),
+	const body = JSON.stringify({
+		raw: buildRawMessage(mail),
+		...(mail.threadId ? { threadId: mail.threadId } : {}),
 	});
-	return z.object({ id: z.string(), threadId: z.string() }).parse(sent);
+	try {
+		return z
+			.object({ id: z.string(), threadId: z.string() })
+			.parse(
+				await gmailRequest(token, "/messages/send", { method: "POST", body }),
+			);
+	} catch (error) {
+		if (error instanceof GmailRefusedError) {
+			throw error;
+		}
+		logger.warn("Gmail did not confirm a send", {
+			integrationId: row.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		throw new GmailSendUnconfirmedError(row.accountEmail);
+	}
 }
 
 // --- Google Calendar --------------------------------------------------------

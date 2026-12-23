@@ -59,7 +59,11 @@ with a 409 (`Send blocked: …`) when:
 
 `override: { reason }` sends anyway; it is logged and noted on the account.
 An email that went out but could not be added to the CRM feed returns 200
-with a `warning`, never an error that invites a resend.
+with a `warning`, never an error that invites a resend. When Gmail gives no
+clear answer to a send (a 5xx, a timeout, an unreadable success), the error says
+the email may have gone out and to check the Sent folder first; a Growth step
+then stays taken, and sending it again answers 428 until an admin confirms.
+A 4xx, or a failure before the send call, sent nothing and frees the step.
 Outreach to an address whose mailbox is on the marketing suppression list is
 refused even with an override; replies and account email are not.
 
@@ -72,6 +76,8 @@ inbox. `/send-email` refuses leads and Growth prospects in either category;
 only customers' account email goes through it. The bulk scripts in
 `packages/scripts` skip anyone sales is talking to, read from the same book
 the CRM shows (`loadCrmBook` in `@llmgateway/actions/crm`).
+
+Mail from the domain of `GROWTH_FROM_EMAIL` counts as ours, never as a lead's.
 
 Outreach replies land in `GROWTH_REPLY_TO`. `POST /admin/growth/replies/sync`
 (run when the outreach page opens and before every Growth send) matches them

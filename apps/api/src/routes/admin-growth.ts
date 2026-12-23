@@ -2,7 +2,11 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 
-import { GMAIL_SENT_REF, sendGmail } from "@/lib/crm-integrations.js";
+import {
+	GMAIL_SENT_REF,
+	GmailSendUnconfirmedError,
+	sendGmail,
+} from "@/lib/crm-integrations.js";
 import {
 	canUseMailbox,
 	defaultSalesMailbox,
@@ -1482,6 +1486,19 @@ function sendKey(
 	return `growth-${prospect.id}-${prospect.campaignId ?? "none"}-step-${step}`;
 }
 
+// A Gmail send answers within its request timeout; a lock older than this
+// belongs to an attempt that ended without confirming.
+const GMAIL_LOCK_STALE_MS = 60_000;
+
+/** Only a stale lock may go, never one a concurrent send just took. */
+function refuseGmailInProgress(lock: { createdAt: Date }): void {
+	if (lock.createdAt.getTime() > Date.now() - GMAIL_LOCK_STALE_MS) {
+		throw new HTTPException(409, {
+			message: "A send at this step is in progress. Reload in a minute.",
+		});
+	}
+}
+
 interface SendReservation {
 	id: string;
 	// False when an earlier attempt for this step holds the slot.
@@ -1521,8 +1538,11 @@ async function reserveLiveSend(
 		if (existing?.messageId) {
 			return { id: existing.id, owner: false, messageId: existing.messageId };
 		}
+		// Resend's key cannot catch an attempt that went through Gmail.
+		const viaGmail = existing?.mode === "gmail";
 		if (
 			existing &&
+			!viaGmail &&
 			now.getTime() - existing.createdAt.getTime() <= REPLAY_WINDOW_MS
 		) {
 			// A retry on a later day takes a slot under that day's cap.
@@ -1538,9 +1558,13 @@ async function reserveLiveSend(
 		if (existing) {
 			if (!force) {
 				throw new HTTPException(428, {
-					message:
-						"An attempt at this step more than a day ago may have been delivered. Check the Resend logs: if it went out, use Mark as sent elsewhere; if not, send anyway.",
+					message: viaGmail
+						? "An earlier send at this step through a CRM mailbox was not confirmed. Check its Sent folder: if it went out, use Mark as sent elsewhere; if not, send anyway."
+						: "An attempt at this step more than a day ago may have been delivered. Check the Resend logs: if it went out, use Mark as sent elsewhere; if not, send anyway.",
 				});
+			}
+			if (viaGmail) {
+				refuseGmailInProgress(existing);
 			}
 			// The admin checked: the old attempt never went out.
 			await tx
@@ -1561,10 +1585,6 @@ async function reserveLiveSend(
 		return { id: row!.id, owner: true, messageId: null };
 	});
 }
-
-// A Gmail send answers within its request timeout; a lock older than this
-// belongs to an attempt that ended without confirming.
-const GMAIL_LOCK_STALE_MS = 60_000;
 
 interface Delivery {
 	mode: "live" | "dry_run" | "gmail";
@@ -1700,12 +1720,7 @@ async function deliverViaGmail(
 					message: `An earlier send at this step was not confirmed. Check ${where}: if it went out, use Mark as sent elsewhere; if not, send anyway.`,
 				});
 			}
-			// Only a stale lock goes, never one a concurrent send just took.
-			if (existing.createdAt.getTime() > Date.now() - GMAIL_LOCK_STALE_MS) {
-				throw new HTTPException(409, {
-					message: "A send at this step is in progress. Reload in a minute.",
-				});
-			}
+			refuseGmailInProgress(existing);
 			await tx
 				.delete(tables.growthSend)
 				.where(eq(tables.growthSend.id, existing.id));
@@ -1750,9 +1765,10 @@ async function deliverViaGmail(
 			threadId: sent.threadId,
 		};
 	} catch (error) {
-		// Gmail refused it, so nothing went out and the step is free again.
-		// A timeout keeps the lock: the email may have been sent.
-		if (error instanceof HTTPException) {
+		// Refused, or never handed to Gmail: nothing went out and the step is
+		// free again. Without a clear answer the lock stays: the email may have
+		// been sent.
+		if (!(error instanceof GmailSendUnconfirmedError)) {
 			await db
 				.delete(tables.growthSend)
 				.where(eq(tables.growthSend.id, reserved.id));

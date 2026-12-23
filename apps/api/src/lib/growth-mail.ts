@@ -35,8 +35,17 @@ export interface GrowthMailConfig {
 	problem: string | null;
 }
 
+function bareAddress(address: string): string {
+	return (/<([^>]+)>/.exec(address)?.[1] ?? address).trim();
+}
+
+/** The address in GROWTH_FROM_EMAIL, without its display name. */
+export function growthFromAddress(): string | null {
+	return bareAddress(process.env.GROWTH_FROM_EMAIL ?? "") || null;
+}
+
 function domainOf(address: string): string | null {
-	const match = /<([^>]+)>/.exec(address)?.[1] ?? address;
+	const match = bareAddress(address);
 	const at = match.lastIndexOf("@");
 	return at === -1
 		? null
