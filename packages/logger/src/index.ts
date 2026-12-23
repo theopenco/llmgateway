@@ -25,6 +25,20 @@ const PinoLevelToSeverityLookup: Record<string, string> = {
 	fatal: "CRITICAL",
 };
 
+const MAX_FIELD_LENGTH = 10_000;
+
+/** A field can hold a caller's text, which can be many megabytes long. */
+function shortenFields(
+	fields: Record<string, unknown>,
+): Record<string, unknown> {
+	for (const [key, value] of Object.entries(fields)) {
+		if (typeof value === "string" && value.length > MAX_FIELD_LENGTH) {
+			fields[key] = value.slice(0, MAX_FIELD_LENGTH);
+		}
+	}
+	return fields;
+}
+
 class LLMGatewayLogger {
 	private logger: Logger;
 
@@ -177,7 +191,7 @@ class LLMGatewayLogger {
 				result.err = new Error(String(arg));
 			}
 		}
-		return result;
+		return shortenFields(result);
 	}
 
 	private mergeOptionalArg(
@@ -189,7 +203,7 @@ class LLMGatewayLogger {
 		}
 
 		if (extra && typeof extra === "object") {
-			return { ...traceContext, ...extra };
+			return shortenFields({ ...traceContext, ...extra });
 		}
 
 		return { ...traceContext };

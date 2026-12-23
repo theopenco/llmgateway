@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { utils, write } from "xlsx";
 
 import { app } from "@/index.js";
+import * as fileExtract from "@/lib/file-extract.js";
 import { createTestUser, deleteAll } from "@/testing.js";
 import * as playgroundKey from "@/utils/playground-key.js";
 
@@ -105,6 +106,30 @@ describe("chat-projects", () => {
 			expect(String(upstream.mock.calls[0]?.[1]?.body)).toContain("Sample,42");
 		},
 	);
+
+	test("indexes extracted text without its NUL characters", async () => {
+		const project = await createProject(token);
+		vi.spyOn(fileExtract, "extractFileText").mockResolvedValue("a\0b");
+		vi.spyOn(playgroundKey, "resolvePlaygroundToken").mockResolvedValue(
+			"test-token",
+		);
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			Response.json({ data: [{ index: 0, embedding: [1, 0] }] }),
+		);
+		const response = await app.request(`/chat-projects/${project.id}/files`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Cookie: token },
+			body: JSON.stringify({
+				name: "report.pdf",
+				mimeType: "application/pdf",
+				contentBase64: "AA==",
+			}),
+		});
+		expect(response.status).toBe(201);
+		expect(await db.query.chatProjectFile.findMany()).toMatchObject([
+			{ content: "ab", status: "ready" },
+		]);
+	});
 
 	test.each([true, false])(
 		"file indexing respects an explicit billing key and keeps the personal fallback: %s",

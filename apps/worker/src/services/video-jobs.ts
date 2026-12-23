@@ -31,6 +31,7 @@ import {
 	lte,
 	or,
 	shortid,
+	fitLogColumns,
 	stripRetentionSensitiveLogFields,
 	tables,
 	UnifiedFinishReason,
@@ -60,6 +61,7 @@ import {
 	getVideoProxyRedisKey,
 	isContentFilterErrorText,
 	isProviderUrlGuardEnabled,
+	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
 import { getLicensedOrganizationEnvVariant } from "@llmgateway/shared/enterprise-license";
@@ -1889,9 +1891,11 @@ async function finalizeVideoJob(job: VideoJobRecord): Promise<void> {
 			await tx
 				.insert(tables.log)
 				.values(
-					organization?.retentionLevel === "retain"
-						? logValues
-						: stripRetentionSensitiveLogFields(logValues),
+					fitLogColumns(
+						organization?.retentionLevel === "retain"
+							? logValues
+							: stripRetentionSensitiveLogFields(logValues),
+					),
 				);
 
 			await tx
@@ -2721,7 +2725,7 @@ export async function processPendingVideoJobs(): Promise<void> {
 		let isUpstreamPollFailure = true;
 		let billingStatus = getVideoStatusResponse(job);
 		try {
-			const upstreamStatus = await fetchUpstreamStatus(job);
+			const upstreamStatus = toStorableRow(await fetchUpstreamStatus(job));
 			isUpstreamPollFailure = false;
 			let enrichedUpstreamStatus = upstreamStatus;
 			let status = normalizeVideoStatus(enrichedUpstreamStatus.status);
@@ -2739,7 +2743,7 @@ export async function processPendingVideoJobs(): Promise<void> {
 				}
 			}
 			enrichedUpstreamStatus = contentMetadata
-				? { ...enrichedUpstreamStatus, ...contentMetadata }
+				? { ...enrichedUpstreamStatus, ...toStorableRow(contentMetadata) }
 				: enrichedUpstreamStatus;
 			status = normalizeVideoStatus(enrichedUpstreamStatus.status);
 			progress = extractProgress(enrichedUpstreamStatus);
@@ -3097,7 +3101,9 @@ async function deliverWebhook(
 			WEBHOOK_DELIVERY_TIMEOUT_MS,
 			true,
 		);
-		const responseText = (await response.text()).slice(0, 4000);
+		const responseText = (await response.text())
+			.replaceAll("\0", "")
+			.slice(0, 4000);
 
 		if (response.ok) {
 			await db.transaction(async (tx) => {
