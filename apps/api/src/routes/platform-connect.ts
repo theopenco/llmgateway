@@ -250,6 +250,8 @@ platformConnect.openapi(createPayout, async (c) => {
 		.where(
 			and(
 				eq(tables.organization.id, org.id),
+				eq(tables.organization.status, "active"),
+				eq(tables.organization.riskFlagged, false),
 				sql`${tables.organization.endUserMarginBalance} >= ${amount}`,
 			),
 		)

@@ -123,15 +123,15 @@ export function generateDaySlots(
 	if (firstHour > lastHour) {
 		return slots;
 	}
-	const last = formatInTimeZone(lastHour, timeZone, false);
+	const last = new Date(
+		`${formatInTimeZone(lastHour, timeZone, false)}T00:00:00Z`,
+	);
 	const cur = new Date(
 		`${formatInTimeZone(firstHour, timeZone, false)}T00:00:00Z`,
 	);
-	let day = cur.toISOString().slice(0, 10);
-	while (day <= last) {
-		slots.push(day);
+	while (cur <= last) {
+		slots.push(cur.toISOString().slice(0, 10));
 		cur.setUTCDate(cur.getUTCDate() + 1);
-		day = cur.toISOString().slice(0, 10);
 	}
 	return slots;
 }

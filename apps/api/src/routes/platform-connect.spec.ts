@@ -54,6 +54,7 @@ describe("platform margin payouts", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await deleteAll();
 	});
 
@@ -85,6 +86,29 @@ describe("platform margin payouts", () => {
 
 		const res = await payout();
 		expect(res.status).toBe(403);
+		expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+		expect(await marginBalance()).toBe(30);
+	});
+
+	test("keeps the margin balance when a risk review starts during the request", async () => {
+		const update = db.update.bind(db);
+		vi.spyOn(db, "update").mockImplementationOnce(((
+			table: typeof tables.organization,
+		) => ({
+			set: (values: object) => ({
+				where: (condition: undefined) => ({
+					returning: async () => {
+						await update(table)
+							.set({ riskFlagged: true })
+							.where(eq(table.id, ORG_ID));
+						return await update(table).set(values).where(condition).returning();
+					},
+				}),
+			}),
+		})) as unknown as typeof db.update);
+
+		const res = await payout();
+		expect(res.status).toBe(409);
 		expect(stripeMock.transfers.create).not.toHaveBeenCalled();
 		expect(await marginBalance()).toBe(30);
 	});

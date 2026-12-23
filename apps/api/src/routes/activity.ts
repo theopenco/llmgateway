@@ -366,6 +366,11 @@ async function loadApiKeyBreakdownByDate({
 // Ten years: the dashboard's "All time" preset starts in 2020.
 const MAX_ACTIVITY_RANGE_DAYS = 3660;
 
+const activityDayField = dayKeyField.refine(
+	(day) => day >= "1970-01-01" && day <= "2999-12-31",
+	{ message: "Expected a date from 1970 to 2999" },
+);
+
 // Define the route for getting activity data
 const getActivity = createRoute({
 	method: "get",
@@ -377,8 +382,8 @@ const getActivity = createRoute({
 				.transform((val) => parseInt(val, 10))
 				.pipe(z.number().int().positive().max(MAX_ACTIVITY_RANGE_DAYS))
 				.optional(),
-			from: dayKeyField.optional(),
-			to: dayKeyField.optional(),
+			from: activityDayField.optional(),
+			to: activityDayField.optional(),
 			projectId: z.string().optional(),
 			apiKeyId: z.string().optional(),
 			timeRange: z.enum(["1h", "4h", "24h", "7d", "30d", "365d"]).optional(),

@@ -488,6 +488,8 @@ describe("activity endpoint", () => {
 			"a from date that is not a calendar date",
 			"from=2024-02-31&to=2024-03-01",
 		],
+		["dates before 1970", "from=0999-01-01&to=0999-01-02"],
+		["dates after 2999", "from=9999-12-30&to=9999-12-31"],
 		["a to date in another format", "from=2024-01-01&to=01/02/2024"],
 	])("GET /activity answers 400 for %s", async (_case, query) => {
 		const res = await app.request(`/activity?${query}`, {

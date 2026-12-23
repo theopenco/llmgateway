@@ -362,7 +362,7 @@ const status = await lg.connect.status(); // { onboarded, payoutsEnabled, margin
 const payout = await lg.connect.payout(); // transfer the accrued margin out
 ```
 
-Payouts, automatic ones included, are made only while the organization is active and not under review. Until then the margin stays on its balance.
+Payouts, automatic ones included, are made only while the organization is active and not under review. Until then the margin stays on its balance, and a payout already in progress waits.
 
 ## Security model
 

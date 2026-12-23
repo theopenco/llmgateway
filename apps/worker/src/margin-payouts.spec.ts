@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { db, eq, tables } from "@llmgateway/db";
+import { logger } from "@llmgateway/logger";
 
 import { processMarginPayouts } from "./worker.js";
 
@@ -20,6 +21,7 @@ vi.mock("stripe", () => ({
 process.env.STRIPE_SECRET_KEY ??= "sk_test_mock";
 
 const ORG_ID = "margin-payout-test-org";
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 async function cleanup() {
 	await db
@@ -128,6 +130,60 @@ describe("processMarginPayouts", () => {
 			.where(eq(tables.organization.id, ORG_ID));
 		await processMarginPayouts();
 		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
+	});
+
+	test.each([
+		["active", { status: "active" as const }],
+		["deleted", { status: "deleted" as const }],
+		["under risk review", { riskFlagged: true }],
+	])(
+		"reports an expired pending payout of an organization that is %s",
+		async (_state, change) => {
+			await db
+				.update(tables.organization)
+				.set(change)
+				.where(eq(tables.organization.id, ORG_ID));
+			await db.insert(tables.transaction).values({
+				id: "expired-margin-payout",
+				organizationId: ORG_ID,
+				type: "end_user_margin_payout",
+				amount: "10",
+				creditAmount: "10",
+				status: "pending",
+				createdAt: new Date(Date.now() - DAY_MS),
+			});
+			const error = vi.spyOn(logger, "error");
+
+			await processMarginPayouts();
+
+			expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+			const reports = error.mock.calls.filter(([message]) =>
+				String(message).includes("expired-margin-payout"),
+			);
+			expect(reports).toHaveLength(1);
+		},
+	);
+
+	test("reserves nothing when a risk review starts during the run", async () => {
+		const findPending = db.query.transaction.findMany.bind(
+			db.query.transaction,
+		);
+		vi.spyOn(db.query.transaction, "findMany").mockImplementationOnce(((
+			config: Parameters<typeof findPending>[0],
+		) =>
+			db
+				.update(tables.organization)
+				.set({ riskFlagged: true })
+				.where(eq(tables.organization.id, ORG_ID))
+				.then(() => findPending(config))) as unknown as typeof findPending);
+
+		await processMarginPayouts();
+
+		expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		expect(Number(org?.endUserMarginBalance)).toBe(30);
 	});
 
 	test("restores the balance when Stripe rejects the transfer", async () => {

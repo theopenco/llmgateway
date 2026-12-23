@@ -4073,6 +4073,20 @@ export async function processMarginPayouts(): Promise<void> {
 			pendingPayouts.map((payout) => [payout.organizationId, payout]),
 		);
 
+		// Reported for every organization, also those not paid out at the moment.
+		const expired = new Set(
+			pendingPayouts.filter(
+				(payout) =>
+					Date.now() - payout.createdAt.getTime() >=
+					MARGIN_PAYOUT_RETRY_WINDOW_MS,
+			),
+		);
+		for (const payout of expired) {
+			logger.error(
+				`Pending margin payout ${payout.id} for organization ${payout.organizationId} is past the Stripe idempotency window; reconcile it manually`,
+			);
+		}
+
 		for (const org of orgs) {
 			if (!org.stripeConnectAccountId) {
 				continue;
@@ -4080,13 +4094,7 @@ export async function processMarginPayouts(): Promise<void> {
 
 			const pending = pendingByOrg.get(org.id);
 			if (pending) {
-				if (
-					Date.now() - pending.createdAt.getTime() >=
-					MARGIN_PAYOUT_RETRY_WINDOW_MS
-				) {
-					logger.error(
-						`Pending margin payout ${pending.id} for organization ${org.id} is past the Stripe idempotency window; reconcile it manually`,
-					);
+				if (expired.has(pending)) {
 					continue;
 				}
 				await transferMarginPayout(
@@ -4114,6 +4122,8 @@ export async function processMarginPayouts(): Promise<void> {
 					.where(
 						and(
 							eq(organization.id, org.id),
+							eq(organization.status, "active"),
+							eq(organization.riskFlagged, false),
 							sql`${organization.endUserMarginBalance} >= ${amount.toFixed(2)}`,
 						),
 					)
