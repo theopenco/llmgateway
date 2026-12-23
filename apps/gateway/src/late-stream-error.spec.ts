@@ -581,7 +581,14 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(log.timeToFirstToken).toBeLessThan(log.duration + 1);
 	});
 
-	test("a client disconnect while the stream is held cancels the upstream call", async () => {
+	// Leaves while the last reply's stream is held, and returns the logs.
+	async function cancelHeld(
+		events: unknown[],
+		{
+			body = {},
+			failFirst,
+		}: { body?: Record<string, unknown>; failFirst?: unknown[] } = {},
+	) {
 		let held = () => {};
 		const holding = new Promise<void>((resolve) => {
 			held = resolve;
@@ -591,25 +598,267 @@ describe("provider errors late in the stream but before any output", () => {
 			closed = resolve;
 		});
 		replies = [
+			...(failFirst ? [send(failFirst)] : []),
 			async (res) => {
 				res.on("close", closed);
-				res.write(frame(lifecycle("response.created", "short")));
-				res.write(frame(reasoningItem));
-				await wait(100);
+				for (const event of events) {
+					res.write(typeof event === "string" ? event : frame(event));
+				}
+				await wait(150);
 				held();
 			},
 		];
 		const abort = new AbortController();
-		const res = await request({}, { signal: abort.signal });
-		const body = res.text().catch(() => "");
+		const res = await request(body, { signal: abort.signal });
+		const text = res.text().catch(() => "");
 		await holding;
 		abort.abort();
 		await upstreamClosed;
-		await body;
-		expect(usedKeys).toHaveLength(1);
-		const logs = await waitForLogs(1);
-		expect(logs).toHaveLength(1);
-		expect(logs[0]).toMatchObject({ canceled: true, retried: false });
+		await text;
+		const count = failFirst ? 2 : 1;
+		expect(usedKeys).toHaveLength(count);
+		const logs = await waitForLogs(count);
+		expect(logs).toHaveLength(count);
+		const canceled = logs.find((log) => log.canceled);
+		if (!canceled) {
+			throw new Error("expected a canceled log");
+		}
+		expect(canceled).toMatchObject({
+			finishReason: "canceled",
+			hasError: false,
+			retried: false,
+		});
+		return { canceled, failed: logs.find((log) => !log.canceled) };
+	}
+
+	const estimatedBill = {
+		cachedTokens: null,
+		cacheWriteTokens: null,
+		cacheWrite5mTokens: null,
+		cacheWrite1hTokens: null,
+	};
+
+	test("a client disconnect while the stream is held cancels the upstream call", async () => {
+		const { canceled } = await cancelHeld([
+			lifecycle("response.created", "short"),
+			reasoningItem,
+		]);
+		// No usage was reported, so the bill is the estimated prompt.
+		expect(canceled).toMatchObject({
+			...estimatedBill,
+			completionTokens: null,
+			totalTokens: canceled.promptTokens,
+		});
+		expect(Number(canceled.promptTokens)).toBeGreaterThan(0);
+		expect(Number(canceled.promptTokens)).toBeLessThan(50);
+		expect(canceled.cost).toBeCloseTo(Number(canceled.promptTokens) * 5e-6, 10);
+	});
+
+	test.each<[string, unknown[]]>([
+		["a reasoning item", [reasoningItem]],
+		["a queued response", [lifecycle("response.queued", "short")]],
+		[
+			"300 KB of echoed instructions",
+			[lifecycle("response.in_progress", "x".repeat(300_000))],
+		],
+		// One event still arriving, such as a large inline image.
+		["300 KB of an unfinished event", [`data: {"x":"${"x".repeat(300_000)}`]],
+	])("a disconnect after %s does not bill a search", async (_name, events) => {
+		await db
+			.update(tables.providerKey)
+			.set({ baseUrl: upstreamUrl })
+			.where(eq(tables.providerKey.id, "late-openai"));
+		const { canceled } = await cancelHeld(
+			[lifecycle("response.created", "short"), ...events],
+			{
+				body: { model: "openai/gpt-5.5", tools: [{ type: "web_search" }] },
+			},
+		);
+		expect(canceled.webSearchCost ?? 0).toBe(0);
+		expect(canceled.cost).toBeCloseTo(Number(canceled.promptTokens) * 5e-6, 10);
+	});
+
+	describe("Anthropic disconnects", () => {
+		const claude = { body: { model: "anthropic/claude-opus-4-8" } };
+		const messageStart = (usage: Record<string, unknown>) => ({
+			type: "message_start",
+			message: { id: "msg_1", usage },
+		});
+		const cachedStart = messageStart({
+			input_tokens: 5,
+			cache_read_input_tokens: 100_000,
+			cache_creation_input_tokens: 2000,
+			cache_creation: {
+				ephemeral_5m_input_tokens: 500,
+				ephemeral_1h_input_tokens: 1500,
+			},
+			output_tokens: 1,
+		});
+		const block = (type: string) => ({
+			type: "content_block_start",
+			index: 0,
+			content_block: { type, [type]: "" },
+		});
+		const reportedBill = {
+			promptTokens: "102005",
+			completionTokens: "1",
+			totalTokens: "102006",
+			cachedTokens: "100000",
+			cacheWriteTokens: "2000",
+			cacheWrite5mTokens: "500",
+			cacheWrite1hTokens: "1500",
+			estimatedCost: false,
+		};
+		// Per token: input 5e-6, cache read 5e-7, 5m write 6.25e-6, 1h write
+		// 1e-5, output 2.5e-5.
+		const expectReportedCost = (
+			log: Awaited<ReturnType<typeof waitForLogs>>[0],
+		) => {
+			expect(log).toMatchObject(reportedBill);
+			expect(log.cachedInputCost).toBeCloseTo(0.05, 10);
+			expect(log.cacheWriteInputCost).toBeCloseTo(0.018125, 10);
+			expect(log.cost).toBeCloseTo(0.068175, 10);
+			expect(Number(log.dataStorageCost)).toBeGreaterThan(0);
+		};
+		const failedFirst = [
+			messageStart({
+				input_tokens: 900_000,
+				cache_read_input_tokens: 900_000,
+				output_tokens: 1,
+			}),
+			block("thinking"),
+			{
+				type: "error",
+				error: { type: "overloaded_error", message: "Overloaded" },
+			},
+		];
+
+		beforeEach(async () => {
+			await addKey("anthropic", "anthropic", upstreamUrl);
+			await addKey("anthropic", "anthropic-2", upstreamUrl);
+		});
+
+		test.each([
+			["thinking", false],
+			["text", false],
+			["thinking", true],
+			["text", true],
+		])(
+			"bills the reported usage after a %s block opens (closed: %s)",
+			async (type, closed) => {
+				const { canceled } = await cancelHeld(
+					[
+						cachedStart,
+						block(type),
+						...(closed ? [{ type: "content_block_stop", index: 0 }] : []),
+					],
+					claude,
+				);
+				expectReportedCost(canceled);
+			},
+		);
+
+		test.each([
+			["azure-anthropic", "claude-opus-4-8"],
+			["aws-bedrock", "claude-opus-5"],
+		])("bills the usage %s reports", async (provider, model) => {
+			await addKey(provider, provider, upstreamUrl);
+			const { canceled } = await cancelHeld([cachedStart, block("thinking")], {
+				body: { model: `${provider}/${model}` },
+			});
+			expect(canceled.usedProvider).toBe(provider);
+			expectReportedCost(canceled);
+		});
+
+		test("does not bill a search the provider never reported", async () => {
+			const { canceled } = await cancelHeld([cachedStart, block("thinking")], {
+				body: { ...claude.body, tools: [{ type: "web_search" }] },
+			});
+			expect(canceled.webSearchCost ?? 0).toBe(0);
+			expectReportedCost(canceled);
+		});
+
+		test("bills the reported usage in a model chain", async () => {
+			const { canceled } = await cancelHeld([cachedStart, block("thinking")], {
+				body: { ...claude.body, models: ["gpt-4o-mini"] },
+			});
+			expectReportedCost(canceled);
+		});
+
+		test("bills the estimate before a block opens", async () => {
+			const { canceled } = await cancelHeld([cachedStart], claude);
+			expect(canceled).toMatchObject({
+				...estimatedBill,
+				completionTokens: "0",
+			});
+			expect(Number(canceled.promptTokens)).toBeLessThan(50);
+			expect(canceled.cost).toBeCloseTo(
+				Number(canceled.promptTokens) * 5e-6,
+				10,
+			);
+		});
+
+		test("bills only the second attempt's usage after a failed first", async () => {
+			const { canceled, failed } = await cancelHeld(
+				[cachedStart, block("thinking")],
+				{ ...claude, failFirst: failedFirst },
+			);
+			expectReportedCost(canceled);
+			expect(failed).toMatchObject({
+				retried: true,
+				retriedByLogId: canceled.id,
+				promptTokens: null,
+				cachedTokens: null,
+			});
+			expect(Number(failed?.cost)).toBe(0);
+		});
+
+		test.each<[string, unknown[]]>([
+			["no event", []],
+			["a block without usage", [block("thinking")]],
+		])(
+			"never bills a failed attempt's usage: second attempt with %s",
+			async (_name, events) => {
+				const { canceled } = await cancelHeld(events, {
+					...claude,
+					failFirst: failedFirst,
+				});
+				expect(canceled).toMatchObject(estimatedBill);
+				expect(Number(canceled.promptTokens)).toBeLessThan(50);
+				expect(canceled.cost).toBeCloseTo(
+					Number(canceled.promptTokens) * 5e-6,
+					10,
+				);
+			},
+		);
+	});
+
+	test("Gemini: a disconnect after the first event bills the reported usage", async () => {
+		await addKey("google-ai-studio", "google", upstreamUrl);
+		const { canceled } = await cancelHeld(
+			[
+				{
+					candidates: [
+						{
+							content: { role: "model", parts: [{ text: "", thought: true }] },
+						},
+					],
+					usageMetadata: {
+						promptTokenCount: 5000,
+						cachedContentTokenCount: 4000,
+						thoughtsTokenCount: 10,
+						totalTokenCount: 5010,
+					},
+				},
+			],
+			{ body: { model: "google-ai-studio/gemini-3.6-flash" } },
+		);
+		expect(canceled).toMatchObject({
+			promptTokens: "5000",
+			completionTokens: "10",
+			cachedTokens: "4000",
+		});
+		expect(canceled.cost).toBeCloseTo(0.002175, 10);
 	});
 
 	test("a model chain answers while reasoning and still tries the next provider", async () => {

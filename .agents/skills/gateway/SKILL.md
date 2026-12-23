@@ -99,6 +99,9 @@ type that `transformStreamingToOpenai` turns into nothing readable belongs in
 `isHiddenStreamEvent`; text, visible reasoning, refusals, tool calls and encrypted
 reasoning release the stream and make later errors final. So do an opened message
 item and a role-only chat-completions chunk, although they carry no text yet.
+When the client leaves a held stream past its opening events, the held events
+replay into the normal parser, so the cancel bills the usage they reported;
+`respondCanceledStreaming` only estimates.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests

@@ -1543,6 +1543,9 @@ const IMMEDIATE_STREAM_ERROR_PEEK_LIMIT = 4 * 1024 * 1024;
 // stream without blank-line separators, which only the stream parser can split.
 const UNSEPARATED_FRAME_LIMIT = 256 * 1024;
 
+// Past this size a held response counts as started when the client leaves.
+const OPENING_EVENTS_LIMIT = 256 * 1024;
+
 // Lifecycle events providers send before any output. An error right after them
 // (e.g. an Azure 429 at sequence_number 1) is still retryable.
 const STREAM_PREAMBLE_EVENT_TYPES = new Set([
@@ -1567,14 +1570,17 @@ function findLastStreamingToolCall<T>(
 	return null;
 }
 
-function isStreamPreambleEvent(parsedEvent: unknown): boolean {
-	return (
-		!!parsedEvent &&
+function streamEventType(parsedEvent: unknown): string | undefined {
+	return !!parsedEvent &&
 		typeof parsedEvent === "object" &&
 		"type" in parsedEvent &&
-		typeof parsedEvent.type === "string" &&
-		STREAM_PREAMBLE_EVENT_TYPES.has(parsedEvent.type)
-	);
+		typeof parsedEvent.type === "string"
+		? parsedEvent.type
+		: undefined;
+}
+
+function isStreamPreambleEvent(parsedEvent: unknown): boolean {
+	return STREAM_PREAMBLE_EVENT_TYPES.has(streamEventType(parsedEvent) ?? "");
 }
 
 const hiddenStreamEventSchema = z.object({
@@ -1728,12 +1734,20 @@ interface ProviderStreamTiming {
 	backpressured?: boolean;
 }
 
+/** What one attempt holds back, for a client that leaves in the meantime. */
+interface HeldStream {
+	chunks: Uint8Array[];
+	/** Past the opening events: a cancel bills what the stream reported so far. */
+	started: boolean;
+}
+
 export async function inspectImmediateStreamingProviderError(
 	response: Response,
 	provider: Provider,
 	timing?: ProviderStreamTiming,
 	rejectEmptyStream = false,
 	onBlockStart?: () => void,
+	held: HeldStream = { chunks: [], started: false },
 ): Promise<
 	| {
 			response: Response;
@@ -1775,7 +1789,7 @@ export async function inspectImmediateStreamingProviderError(
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
 	const normalizeChunk = createSseLineNormalizer();
-	const replayChunks: Uint8Array[] = [];
+	const replayChunks = held.chunks;
 	let heldBytes = 0;
 	// Text of the frame still being received, kept in parts so a large event is
 	// joined once instead of on every chunk.
@@ -1824,6 +1838,7 @@ export async function inspectImmediateStreamingProviderError(
 			timing?.arrivals.set(value, Date.now());
 			replayChunks.push(value);
 			heldBytes += value.byteLength;
+			held.started ||= heldBytes >= OPENING_EVENTS_LIMIT;
 			const text = normalizeChunk(decoder.decode(value, { stream: true }));
 			frameParts.push(text);
 			frameLength += text.length;
@@ -1869,6 +1884,7 @@ export async function inspectImmediateStreamingProviderError(
 					break;
 				}
 				if (isStreamPreambleEvent(parsedEvent)) {
+					held.started ||= streamEventType(parsedEvent) === "response.queued";
 					continue;
 				}
 				// Output has started; anything later is a mid-stream error.
@@ -1877,6 +1893,7 @@ export async function inspectImmediateStreamingProviderError(
 				}
 				if (!blockStarted) {
 					blockStarted = true;
+					held.started = true;
 					onBlockStart?.();
 				}
 			}
@@ -1965,6 +1982,33 @@ export async function inspectImmediateStreamingProviderError(
 		response: replayProviderResponse(response, reader, replayChunks, timing),
 		immediateError: null,
 	};
+}
+
+/** The held part of a stream whose client left, ending in the abort. */
+function replayCanceledResponse(response: Response, chunks: Uint8Array[]) {
+	const remaining = chunks.values();
+	return new Response(
+		new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					const next = remaining.next();
+					if (next.done) {
+						controller.error(
+							new DOMException("This operation was aborted", "AbortError"),
+						);
+					} else {
+						controller.enqueue(next.value);
+					}
+				},
+			},
+			{ highWaterMark: 0 },
+		),
+		{
+			status: response.status,
+			statusText: response.statusText,
+			headers: new Headers(response.headers),
+		},
+	);
 }
 
 function replayProviderResponse(
@@ -11774,6 +11818,8 @@ chat.openapi(completions, async (c) => {
 					let immediateError: Awaited<
 						ReturnType<typeof inspectImmediateStreamingProviderError>
 					>["immediateError"] = null;
+					// Per attempt, so a failed one never reaches a later bill.
+					const held: HeldStream = { chunks: [], started: false };
 					perAttemptStartTime = Date.now();
 					try {
 						// Clear any tier served by a previous attempt so a fallback
@@ -11895,15 +11941,22 @@ chat.openapi(completions, async (c) => {
 									// keepalives flow. Only this model's keys and
 									// providers can still take over.
 									() => modelChain?.commitStream?.(),
+									held,
 								),
 							);
 							res = inspected.response;
 							immediateError = inspected.immediateError;
 						}
 					} catch (error) {
+						const heldResponse = res;
 						res = undefined;
 						c.req.raw.signal.removeEventListener("abort", onAbort);
 						if (clientDisconnected()) {
+							if (heldResponse && held.started) {
+								// Parse what is held so the cancel bills reported usage.
+								res = replayCanceledResponse(heldResponse, held.chunks);
+								break;
+							}
 							await respondCanceledStreaming();
 							return;
 						}
