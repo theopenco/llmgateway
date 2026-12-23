@@ -22,6 +22,7 @@ import type {
 	RateLimitMode,
 	RateLimitSource,
 } from "@llmgateway/db";
+import type { Context } from "hono";
 
 export interface ProviderRateLimitResult {
 	allowed: boolean;
@@ -324,6 +325,29 @@ export function getExceededProviderRateLimitLabels(
 	return blockedBy
 		.map((window) => providerRateLimitWindows[window].headerSuffix)
 		.join(" and ");
+}
+
+/** Set the 429 headers for an exceeded cap and return the error message. */
+export function describeProviderRateLimitRejection(
+	c: Context,
+	result: ProviderRateLimitResult,
+): string {
+	if (result.retryAfter) {
+		c.header("Retry-After", result.retryAfter.toString());
+		c.header("RateLimit-Reset", result.retryAfter.toString());
+		c.header(
+			"X-RateLimit-Reset",
+			(Math.floor(Date.now() / 1000) + result.retryAfter).toString(),
+		);
+	}
+	c.header("RateLimit-Remaining", "0");
+	const blockedLimits = result.blockedBy
+		.map(
+			(window) =>
+				`${result.limits[window].limit} ${providerRateLimitWindows[window].label}`,
+		)
+		.join(" and ");
+	return `Rate limit exceeded: maximum ${blockedLimits} for this provider/model. Please try again later.`;
 }
 
 /**

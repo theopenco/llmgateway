@@ -69,7 +69,10 @@ import {
 } from "@llmgateway/actions";
 import { shortid } from "@llmgateway/db";
 import { models } from "@llmgateway/models";
+import { MODERATION_MODEL_ID } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
+
+import { enforceModerationRateLimit } from "./rate-limit.js";
 
 import type { ServerTypes } from "@/vars.js";
 import type { InferSelectModel, tables } from "@llmgateway/db";
@@ -82,7 +85,6 @@ import type { Context } from "hono";
  * this fixed rate regardless of input size or moderation model.
  */
 export const MODERATION_REQUEST_PRICE = 0.00001;
-const MODERATION_MODEL_ID = "openai-moderation";
 
 // Moderation runs a fixed pseudo-model outside the catalogue that no
 // allowedModels list can name (see applicableRuleTypes in lib/iam.ts), so a
@@ -619,6 +621,14 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		userAgent,
 		rawRequest: rawBody,
 		upstreamRequest: requestBody,
+	});
+
+	// Before the attempt loop, so a request that rotates keys counts once.
+	await enforceModerationRateLimit(c, {
+		organizationId: project.organizationId,
+		requestedModel,
+		logEntry: baseLogEntry,
+		retentionLevel,
 	});
 
 	const controller = new AbortController();

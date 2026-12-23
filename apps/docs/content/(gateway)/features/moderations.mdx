@@ -49,6 +49,14 @@ requests from an organization with no credits are rejected with `402`.
 When your project runs in `api-keys` mode and the request is served with your
 own OpenAI key, no credits are deducted and no balance is required.
 
+## Rate Limits
+
+Moderation requests count toward your organization's
+[endpoint limit](/resources/rate-limits#per-organization-endpoint-limits) and
+toward any [provider/model cap](/resources/rate-limits#provider-limits) that
+covers OpenAI or the `openai-moderation` model. Over a limit, the endpoint
+returns `429` with `Retry-After`.
+
 ## curl
 
 ### Single text input
