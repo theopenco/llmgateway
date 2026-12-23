@@ -1601,6 +1601,12 @@ function isHiddenStreamEvent(parsedEvent: unknown): boolean {
 			return event.item?.type === "reasoning" && !event.item.encrypted_content;
 		case "response.reasoning_summary_part.added":
 			return !event.part?.text;
+		// Text these close was sent by its own delta, which released the stream.
+		case "response.reasoning_summary_text.done":
+		case "response.reasoning_summary_part.done":
+		case "response.reasoning_text.done":
+		case "content_block_stop":
+			return true;
 		case "content_block_start":
 			return (
 				event.content_block?.type === "thinking" ||
@@ -1940,7 +1946,7 @@ export async function inspectImmediateStreamingProviderError(
 			// Ignore cancellation errors - the response body is no longer needed.
 		}
 
-		const timedOut = blockStarted && isTimeoutError(error);
+		const timedOut = isTimeoutError(error);
 		return {
 			response,
 			immediateError: {
@@ -12777,6 +12783,9 @@ chat.openapi(completions, async (c) => {
 							inferredStatusCode,
 							statusText,
 						} = immediateError;
+						// Logs and the model chain treat a timeout as a provider failure.
+						const failureReason =
+							errorType === "upstream_timeout" ? "upstream_error" : errorType;
 
 						if (hasBlockedSafetyIdentifierError(errorResponseText)) {
 							reportBlockedSafetyIdentifier({
@@ -12877,7 +12886,7 @@ chat.openapi(completions, async (c) => {
 							!(await consumeProviderRateLimit(usedProvider, false))
 								.rateLimited;
 						const chainAdvance = advancesModelChain({
-							type: errorType,
+							type: failureReason,
 							status: inferredStatusCode,
 							text: errorResponseText,
 							streamCode: errorCode,
@@ -12943,8 +12952,7 @@ chat.openapi(completions, async (c) => {
 							responseSize: errorResponseText.length,
 							content: null,
 							reasoningContent: null,
-							finishReason:
-								errorType === "upstream_timeout" ? "upstream_error" : errorType,
+							finishReason: failureReason,
 							promptTokens: null,
 							completionTokens: null,
 							totalTokens: null,

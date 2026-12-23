@@ -222,6 +222,27 @@ describe("provider errors late in the stream but before any output", () => {
 			false,
 		],
 		[
+			"an empty reasoning summary that closes",
+			failedAfter(
+				"short",
+				reasoningItem,
+				{ type: "response.reasoning_summary_text.done", text: "" },
+				{
+					type: "response.reasoning_summary_part.done",
+					part: { type: "summary_text", text: "" },
+				},
+			),
+			false,
+		],
+		[
+			"empty raw reasoning that closes",
+			failedAfter("short", reasoningItem, {
+				type: "response.reasoning_text.done",
+				text: "",
+			}),
+			false,
+		],
+		[
 			"a finished reasoning item without encrypted content",
 			failedAfter("short", reasoningItem, {
 				type: "response.output_item.done",
@@ -424,6 +445,40 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(getTrackedKeyMetrics("late-azure", "gpt-5.5").totalRequests).toBe(1);
 	});
 
+	test("a timeout on the retry before any reasoning is still a timeout", async () => {
+		vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "500");
+		await addKey("azure", "azure-2", upstreamUrl);
+		replies = [
+			(res) => {
+				res.write(frame(lifecycle("response.created", "short")));
+				res.write(frame(reasoningItem));
+			},
+			(res) => {
+				res.write(frame(lifecycle("response.created", "short")));
+			},
+		];
+		const body = await (await request({ model: "azure/gpt-5.5" })).text();
+		expect(usedKeys).toHaveLength(2);
+		expect(body).toContain('"type":"upstream_timeout"');
+		expect(body).toContain('"code":"timeout"');
+		expect(await waitForLogs(2)).toHaveLength(2);
+	});
+
+	test("a model chain still changes models on a timeout before any reasoning", async () => {
+		vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "500");
+		replies = [
+			(res) => {
+				res.write(frame(lifecycle("response.created", "short")));
+			},
+		];
+		const body = await (
+			await request({ model: "azure/gpt-5.5", models: ["openai/gpt-4o-mini"] })
+		).text();
+		expect(body).toContain("Hello! I received your message");
+		expect(usedKeys).toEqual(["test-azure"]);
+		expect(await waitForLogs(2)).toHaveLength(2);
+	});
+
 	test("own keys only never fall back to a platform credential", async () => {
 		await db
 			.delete(tables.providerKey)
@@ -577,9 +632,14 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(await waitForLogs(1)).toHaveLength(1);
 	});
 
-	test.each(["thinking", "text"])(
-		"Anthropic: tries another key when the stream fails after an empty %s block",
-		async (type) => {
+	test.each([
+		["thinking", false],
+		["text", false],
+		["thinking", true],
+		["text", true],
+	])(
+		"Anthropic: tries another key when the stream fails after an empty %s block (closed: %s)",
+		async (type, closed) => {
 			await addKey("anthropic", "anthropic", upstreamUrl);
 			await addKey("anthropic", "anthropic-2", upstreamUrl);
 			const start = {
@@ -594,6 +654,7 @@ describe("provider errors late in the stream but before any output", () => {
 						index: 0,
 						content_block: { type, [type]: "" },
 					},
+					...(closed ? [{ type: "content_block_stop", index: 0 }] : []),
 					{
 						type: "error",
 						error: { type: "overloaded_error", message: "Overloaded" },
