@@ -3859,6 +3859,50 @@ describe("fallback and error status code handling", () => {
 			);
 		});
 
+		test.each(["/v1/chat/completions", "/v1/messages", "/v1/responses"])(
+			"a pin whose provider only lacks a key is refused, not rerouted (%s)",
+			async (path) => {
+				// Two other providers could serve the model, and no cap applies.
+				await setupMultiProviderKeys();
+				await db
+					.delete(tables.providerKey)
+					.where(eq(tables.providerKey.provider, "together-ai"));
+				await db.insert(tables.providerKey).values({
+					id: "provider-key-zai",
+					...encryptProviderKeyForStorage(
+						"sk-zai-key",
+						"provider-key-zai",
+						"org-id",
+					),
+					provider: "zai",
+					organizationId: "org-id",
+					baseUrl: mockServerUrl,
+				});
+
+				const res = await app.request(path, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Authorization: "Bearer real-token",
+					},
+					body: JSON.stringify({
+						model: "together-ai/glm-4.7",
+						...(path === "/v1/responses"
+							? { input: "hello" }
+							: {
+									max_tokens: 100,
+									messages: [{ role: "user", content: "hello" }],
+								}),
+					}),
+				});
+
+				expect(res.status).toBe(400);
+				expect(await res.text()).toContain(
+					"No API key set for provider: together-ai",
+				);
+			},
+		);
+
 		test("a pin the gateway did not reroute stays on its provider", async () => {
 			await setupMultiProviderKeys();
 
