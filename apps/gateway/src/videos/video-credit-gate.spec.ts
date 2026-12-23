@@ -205,6 +205,10 @@ describe("video credit estimate gate", () => {
 	describe("end-user wallets", () => {
 		beforeEach(async () => {
 			await harness.setOrganizationCredits("100.00");
+			await db
+				.update(tables.project)
+				.set({ endUserEnabled: true })
+				.where(eq(tables.project.id, "project-id"));
 			await db.insert(tables.endCustomer).values({
 				id: "end-customer",
 				organizationId: "org-id",
@@ -283,7 +287,8 @@ describe("video credit estimate gate", () => {
 			).toBe(200);
 		});
 
-		test("accepts one of two jobs submitted together", async () => {
+		// Each may see the other's estimate, so both can be refused.
+		test("accepts at most one of two jobs submitted together", async () => {
 			await addWallet("5.00");
 
 			const responses = await Promise.all([
@@ -292,6 +297,9 @@ describe("video credit estimate gate", () => {
 			]);
 			const accepted = responses.filter((res) => res.status === 200);
 			expect(accepted.length).toBeLessThanOrEqual(1);
+			expect(responses.filter((res) => res.status === 402)).toHaveLength(
+				2 - accepted.length,
+			);
 			expect(await db.query.videoJob.findMany()).toHaveLength(accepted.length);
 		});
 	});
