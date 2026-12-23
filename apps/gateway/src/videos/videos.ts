@@ -192,6 +192,7 @@ import {
 	GATEWAY_CHILD_SAFETY_CONTENT_FILTER_MESSAGE,
 	getVideoProxyRedisKey,
 	isContentFilterErrorText,
+	toStorableRow,
 	VIDEO_PROXY_REDIS_TTL_SECONDS,
 } from "@llmgateway/shared";
 import { getClientIpFromRequest } from "@llmgateway/shared/client-ip";
@@ -3387,7 +3388,7 @@ async function getPublicVideoContentUrl(
 async function storeAcceptedVideoJob(
 	job: typeof tables.videoJob.$inferInsert & { id: string },
 ): Promise<VideoJobRecord> {
-	const insert = () => db.insert(tables.videoJob).values(job);
+	const insert = () => db.insert(tables.videoJob).values(toStorableRow(job));
 	try {
 		const [created] = await insert().returning();
 		return created;

@@ -6259,6 +6259,78 @@ describe("videos", () => {
 		}
 	});
 
+	describe("text a job row stores", () => {
+		beforeEach(async () => {
+			vi.stubEnv("LLM_GOOGLE_CLOUD_PROJECT", "provider-project");
+			vi.stubEnv("LLM_GOOGLE_VERTEX_REGION", "us-central1");
+			vi.stubEnv("LLM_GOOGLE_VERTEX_VIDEO_OUTPUT_BUCKET", "vertex-test-bucket");
+			await db
+				.update(tables.organization)
+				.set({ retentionLevel: "retain" })
+				.where(eq(tables.organization.id, "org-id"));
+			await db.insert(tables.apiKey).values({
+				id: "token-id",
+				...hashApiKeyForStorage("real-token"),
+				projectId: "project-id",
+				description: "Test API Key",
+				createdBy: "user-id",
+			});
+			await db.insert(tables.providerKey).values({
+				id: "provider-key-id",
+				...encryptProviderKeyForStorage(
+					"vertex-test-token",
+					"provider-key-id",
+					"org-id",
+				),
+				provider: "google-vertex",
+				organizationId: "org-id",
+				baseUrl: mockServerUrl,
+				options: { google_vertex_project_id: "provider-project" },
+			});
+		});
+
+		async function submit(fields: Record<string, unknown>) {
+			return await app.request("/v1/videos", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: "Bearer real-token",
+					"x-debug": "true",
+				},
+				body: JSON.stringify({
+					model: "google-vertex/veo-3.1-generate-preview",
+					prompt: "An alpine lake at sunrise",
+					seconds: 8,
+					...fields,
+				}),
+			});
+		}
+
+		test.each([
+			{ prompt: "a\0b" },
+			{ callback_url: "https://example.com/hook", callback_secret: "a\0b" },
+		])("rejects a NUL character before submitting %j", async (fields) => {
+			const response = await submit(fields);
+			expect(response.status).toBe(400);
+			expect(getMockVideos()).toHaveLength(0);
+			expect(await db.query.videoJob.findMany()).toHaveLength(0);
+		});
+
+		test("stores the job of a prompt with a lone surrogate", async () => {
+			const response = await submit({ prompt: "A lake \ud83d" });
+			expect(response.status).toBe(200);
+			expect(getMockVideos()).toHaveLength(1);
+			expect(await db.query.videoJob.findMany()).toMatchObject([
+				{
+					prompt: "A lake \ufffd",
+					upstreamCreateResponse: {
+						llmgateway_raw_request: { prompt: "A lake \ufffd" },
+					},
+				},
+			]);
+		});
+	});
+
 	test("/v1/videos accepts 10 second google-vertex jobs", async () => {
 		const originalGoogleCloudProject = process.env.LLM_GOOGLE_CLOUD_PROJECT;
 		const originalRuntimeGoogleCloudProject = process.env.GOOGLE_CLOUD_PROJECT;

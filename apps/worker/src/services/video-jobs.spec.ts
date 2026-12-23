@@ -1377,3 +1377,63 @@ test("concurrent webhook delivery runs POST a due delivery once", async () => {
 		vi.unstubAllEnvs();
 	}
 });
+
+test("stores the result of a job whose provider answer holds NUL characters", async () => {
+	await createJob();
+	respond({
+		status: "succeeded",
+		usage: { completion_tokens: 100000 },
+		note: "a\0b",
+	});
+	const { job, logs } = await pollAndRead();
+	expect(job).toMatchObject({
+		status: "completed",
+		upstreamStatusResponse: { note: "ab" },
+	});
+	expect(logs).toHaveLength(1);
+});
+
+test.each([
+	{ responseStatus: 200, status: "delivered", attempts: 1 },
+	{ responseStatus: 500, status: "retrying", attempts: 2 },
+])(
+	"records a webhook answer of $responseStatus that holds NUL characters",
+	async ({ responseStatus, status, attempts }) => {
+		await createJob();
+		const callbackUrl = "https://example.com/webhook";
+		await db
+			.update(tables.videoJob)
+			.set({
+				status: "completed",
+				callbackUrl,
+				callbackSecret: "test-secret",
+				callbackStatus: "pending",
+			})
+			.where(eq(tables.videoJob.id, jobId));
+		await db.insert(tables.webhookDeliveryLog).values({
+			videoJobId: jobId,
+			eventId: "evt_answer",
+			eventType: "video.completed",
+			targetUrl: callbackUrl,
+			attempt: 1,
+			status: "pending",
+			nextRetryAt: new Date(Date.now() - 1000),
+		});
+		fetchMock.mockImplementation(
+			async () => new Response("a\0b", { status: responseStatus }),
+		);
+
+		await processPendingWebhookDeliveries();
+
+		const deliveries = await db.query.webhookDeliveryLog.findMany({
+			where: { videoJobId: jobId },
+			orderBy: { attempt: "asc" },
+		});
+		expect(deliveries).toHaveLength(attempts);
+		expect(deliveries[0]).toMatchObject({
+			status,
+			responseStatus,
+			responseBody: "ab",
+		});
+	},
+);

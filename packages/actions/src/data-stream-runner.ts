@@ -369,7 +369,10 @@ export async function runDataStream(
 		if (error instanceof ProgressFailed) {
 			throw error.cause;
 		}
-		const message = error instanceof Error ? error.message : String(error);
+		// A destination's answer can hold NUL characters, which text columns refuse.
+		const message = (
+			error instanceof Error ? error.message : String(error)
+		).replaceAll("\0", "");
 		const rejected =
 			error instanceof DataStreamDeliveryError && error.permanent;
 		// Counted in SQL: a batch accepted earlier in this run already reset

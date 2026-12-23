@@ -14,6 +14,7 @@ import { getClientSafetyIdentifierParams } from "@/lib/safety-identifier.js";
 import { redisClient } from "@llmgateway/cache";
 import { shortid } from "@llmgateway/db";
 import { logger, toError } from "@llmgateway/logger";
+import { toStorableRow } from "@llmgateway/shared";
 
 import type { ApiOrigin, LogErrorCategory } from "@llmgateway/db";
 import type { Context } from "hono";
@@ -177,7 +178,7 @@ async function writeClientErrorLog(
 			: undefined;
 
 	await insertLog(
-		{
+		toStorableRow({
 			...createLogEntry({
 				requestId: request.requestId,
 				project: logContext.project,
@@ -241,7 +242,7 @@ async function writeClientErrorLog(
 			tools: null,
 			toolResults: null,
 			toolChoice: null,
-		},
+		}),
 		{ retentionLevel: logContext.retentionLevel },
 	);
 }

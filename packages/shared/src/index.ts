@@ -30,6 +30,14 @@ export {
 } from "./csv.js";
 
 export {
+	jsonContainsNul,
+	NUL_CHARACTER_MESSAGE,
+	requestContainsNul,
+	toStorableJson,
+	toStorableRow,
+} from "./storable-text.js";
+
+export {
 	AUTO_TOP_UP_DEFAULT_AMOUNT,
 	AUTO_TOP_UP_DEFAULT_THRESHOLD,
 	calculateFees,

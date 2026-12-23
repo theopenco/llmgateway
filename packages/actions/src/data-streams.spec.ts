@@ -73,7 +73,7 @@ describe("data streams", () => {
 					authorization: req.headers.authorization,
 				});
 				res.statusCode = status;
-				res.end(status === 200 ? "ok" : "boom");
+				res.end(status === 200 ? "ok" : "bo\0om");
 			});
 		});
 		await new Promise<void>((resolve) =>
@@ -283,7 +283,7 @@ describe("data streams", () => {
 		expect(result.paused).toBe(false);
 		const failed = await reload();
 		expect(failed.cursorId).toBe("");
-		expect(failed.lastError).toContain("500");
+		expect(failed.lastError).toContain("500: boom");
 		expect(failed.failureCount).toBe(1);
 		expect(failed.enabled).toBe(true);
 		expect((await listActiveDataStreams()).map((s) => s.id)).not.toContain(

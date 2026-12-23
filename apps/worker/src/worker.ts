@@ -22,6 +22,7 @@ import {
 	queueConsumerId,
 	recoverAbandonedClaims,
 	refreshConsumerHeartbeat,
+	redisClient,
 	replaceClaimed,
 	requeueClaimed,
 	publishCreditChanges,
@@ -124,6 +125,11 @@ import {
 	isNonBillableLog,
 	logProcessEvent,
 } from "./services/log-process-event.js";
+import {
+	fitLogColumns,
+	getRowDataErrorCode,
+	parseQueuedLog,
+} from "./services/log-rows.js";
 import { checkModelErrorRateAlerts } from "./services/model-error-rate-alerts.js";
 import { deliverModelVerificationRegressions } from "./services/model-verification-regressions.js";
 import { processNextModelVerification } from "./services/model-verifications.js";
@@ -228,7 +234,8 @@ const AUTO_TOPUP_DISABLE_AFTER_MS =
 	AUTO_TOPUP_DISABLE_AFTER_DAYS * 24 * 60 * 60 * 1000;
 
 // Configuration for batch processing
-const LOG_QUEUE_BATCH_SIZE = Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
+export const LOG_QUEUE_BATCH_SIZE =
+	Number(process.env.LOG_QUEUE_BATCH_SIZE) || 100;
 // Number of log-drain loops to run concurrently in-process. Each loop pulls an
 // independent batch into its own processing list (claims are atomic) and
 // inserts on its own pool connection, multiplying drain throughput without
@@ -2512,6 +2519,9 @@ export const logInsertCircuit = {
 	nextAttemptAt: 0,
 };
 
+// Log rows Postgres refused, kept for inspection. Nothing reads this list.
+export const LOG_REFUSED_QUEUE = `${LOG_QUEUE}:refused`;
+
 const LOG_INSERT_BACKOFF_BASE_MS = 1000;
 const LOG_INSERT_BACKOFF_MAX_MS = 5 * 60 * 1000;
 
@@ -2638,7 +2648,7 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		let rewriteClaim = false;
 		for (const item of message) {
 			try {
-				queued.push(JSON.parse(item) as QueuedLogData);
+				queued.push(parseQueuedLog(item));
 			} catch (parseError) {
 				rewriteClaim = true;
 				logger.error(
@@ -2677,17 +2687,11 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 		const enqueuedAts: number[] = [];
 		const preProcessedIds = new Set<string>();
 		const logData = queued.map((row): LogInsertData => {
-			const { enqueuedAt, ...data } = row;
+			const { enqueuedAt, ...queuedData } = row;
 			if (typeof enqueuedAt === "number") {
 				enqueuedAts.push(enqueuedAt);
 			}
-			// Failed requests can still carry fractional limits into integer columns.
-			if (typeof data.maxTokens === "number") {
-				data.maxTokens = Math.ceil(data.maxTokens);
-			}
-			if (typeof data.reasoningMaxTokens === "number") {
-				data.reasoningMaxTokens = Math.ceil(data.reasoningMaxTokens);
-			}
+			const data = fitLogColumns(queuedData);
 			// Nothing to bill: skip the billing pass, whose processed_at update
 			// is the most expensive write on `log`.
 			if (data.id && isNonBillableLog(data)) {
@@ -2697,69 +2701,106 @@ export async function processLogQueue(loopIndex = 0): Promise<number> {
 			return data;
 		});
 
+		const dataById = new Map(
+			logData.flatMap((data) => (data.id ? [[data.id, data] as const] : [])),
+		);
+		// Rows Postgres refuses for their values; no retry changes that.
+		let refused: LogInsertData[] = [];
+		// Returns the number of new rows. One refused row fails the whole
+		// statement, so the batch is halved until that row stands alone. An id
+		// that is already stored is skipped, so no row is billed twice.
+		const insertRows = async (rows: LogInsertData[]): Promise<number> => {
+			let inserted: Array<{ id: string; createdAt: Date }>;
+			try {
+				inserted = await db
+					.insert(log)
+					.values(rows)
+					.onConflictDoNothing({ target: log.id })
+					.returning({ id: log.id, createdAt: log.createdAt });
+			} catch (insertError) {
+				const code = getRowDataErrorCode(insertError);
+				if (!code) {
+					throw insertError;
+				}
+				if (rows.length > 1) {
+					const half = Math.ceil(rows.length / 2);
+					const first = await insertRows(rows.slice(0, half));
+					return first + (await insertRows(rows.slice(half)));
+				}
+				const [row] = rows;
+				refused.push(row);
+				logger.error("Postgres refused a log row; setting it aside", {
+					code,
+					logId: row.id,
+					organizationId: row.organizationId,
+					cost: row.cost,
+				});
+				return 0;
+			}
+			// The billing pass never sees pre-processed rows, so they emit
+			// their log-process line here.
+			// Duplicate ids in one batch persist once, so emit per inserted row.
+			for (const row of inserted) {
+				const data = dataById.get(row.id);
+				if (data && preProcessedIds.has(row.id)) {
+					logProcessEvent({
+						logId: row.id,
+						createdAt: row.createdAt,
+						requestId: data.requestId,
+						organizationId: data.organizationId,
+						projectId: data.projectId,
+						cost: data.cost,
+						inputCost: data.inputCost,
+						outputCost: data.outputCost,
+						cachedInputCost: data.cachedInputCost,
+						cacheWriteInputCost: data.cacheWriteInputCost,
+						estimatedCost: data.estimatedCost,
+						hasError: data.hasError,
+						cached: data.cached,
+						apiKeyId: data.apiKeyId,
+						endUserSessionId: data.endUserSessionId,
+						usedMode: data.usedMode,
+						duration: data.duration,
+						requestedModel: data.requestedModel,
+						requestedProvider: data.requestedProvider,
+						usedModel: data.usedModel,
+						usedModelMapping: data.usedModelMapping,
+						usedProvider: data.usedProvider,
+						responseSize: data.responseSize,
+						promptTokens: data.promptTokens,
+						completionTokens: data.completionTokens,
+						totalTokens: data.totalTokens,
+						reasoningTokens: data.reasoningTokens,
+						cachedTokens: data.cachedTokens,
+						cacheWriteTokens: data.cacheWriteTokens,
+						errorDetails: data.errorDetails,
+						traceId: data.traceId,
+						unifiedFinishReason: data.unifiedFinishReason,
+					});
+				}
+			}
+			return inserted.length;
+		};
+
 		// Insert logs with retry logic
 		let lastError: Error | undefined;
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+			refused = [];
 			try {
 				const insertStart = Date.now();
-				const inserted = await db
-					.insert(log)
-					.values(logData)
-					.onConflictDoNothing({ target: log.id })
-					.returning({ id: log.id, createdAt: log.createdAt });
+				const insertedCount = await insertRows(logData);
 				const persistedAt = Date.now();
 				const insertMs = persistedAt - insertStart;
 				recordLogInsertSuccess();
-				const skipped = logData.length - inserted.length;
+				const skipped = logData.length - refused.length - insertedCount;
 				logger.info(
-					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
+					`Processed log batch: ${logData.length} rows (insert ${insertMs}ms${skipped > 0 ? `, ${skipped} already persisted` : ""}${refused.length > 0 ? `, ${refused.length} set aside` : ""}${recordPersistLag(enqueuedAts, persistedAt)})`,
 				);
-				// The billing pass never sees pre-processed rows, so they emit
-				// their log-process line here.
-				// Duplicate ids in one batch persist once, so emit per inserted row.
-				const dataById = new Map(
-					logData.flatMap((data) =>
-						data.id ? [[data.id, data] as const] : [],
-					),
-				);
-				for (const row of inserted) {
-					const data = dataById.get(row.id);
-					if (data && preProcessedIds.has(row.id)) {
-						logProcessEvent({
-							logId: row.id,
-							createdAt: row.createdAt,
-							requestId: data.requestId,
-							organizationId: data.organizationId,
-							projectId: data.projectId,
-							cost: data.cost,
-							inputCost: data.inputCost,
-							outputCost: data.outputCost,
-							cachedInputCost: data.cachedInputCost,
-							cacheWriteInputCost: data.cacheWriteInputCost,
-							estimatedCost: data.estimatedCost,
-							hasError: data.hasError,
-							cached: data.cached,
-							apiKeyId: data.apiKeyId,
-							endUserSessionId: data.endUserSessionId,
-							usedMode: data.usedMode,
-							duration: data.duration,
-							requestedModel: data.requestedModel,
-							requestedProvider: data.requestedProvider,
-							usedModel: data.usedModel,
-							usedModelMapping: data.usedModelMapping,
-							usedProvider: data.usedProvider,
-							responseSize: data.responseSize,
-							promptTokens: data.promptTokens,
-							completionTokens: data.completionTokens,
-							totalTokens: data.totalTokens,
-							reasoningTokens: data.reasoningTokens,
-							cachedTokens: data.cachedTokens,
-							cacheWriteTokens: data.cacheWriteTokens,
-							errorDetails: data.errorDetails,
-							traceId: data.traceId,
-							unifiedFinishReason: data.unifiedFinishReason,
-						});
-					}
+				if (refused.length > 0) {
+					await redisClient.lpush(
+						LOG_REFUSED_QUEUE,
+						...refused.map((row) => JSON.stringify(row)),
+					);
 				}
 				await ackLogBatch(consumerId);
 				return logData.length; // Success, exit function

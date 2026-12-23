@@ -64,6 +64,7 @@ import {
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
 import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
+import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
 import { models } from "./models/route.js";
 import { moderationsRoute } from "./moderations/route.js";
@@ -166,6 +167,8 @@ app.use("*", orgRateLimitMiddleware);
 
 // Decode gzip/deflate/br/zstd request bodies before any route reads them.
 app.use("*", requestDecompressionMiddleware);
+
+app.use("*", storableTextMiddleware);
 
 // Middleware to check for application/json content type on POST requests
 // Excludes /mcp endpoint which handles its own content type validation

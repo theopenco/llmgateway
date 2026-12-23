@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +25,8 @@ import {
 
 import {
 	batchProcessLogs,
+	LOG_QUEUE_BATCH_SIZE,
+	LOG_REFUSED_QUEUE,
 	logInsertCircuit,
 	processLogQueue,
 	recoverAbandonedLogBatches,
@@ -266,6 +268,162 @@ describe("log ingestion idempotency", () => {
 				queueProcessingKey(LOG_QUEUE, queueConsumerId(0)),
 			),
 		).toBe(0);
+	});
+
+	// Null in a required column: refused whatever the worker adjusts.
+	const refusedValues = {
+		usedModel: null,
+	} as unknown as Partial<QueuedLogData>;
+
+	async function refusedIds(): Promise<string[]> {
+		const rows = await redisClient.lrange(LOG_REFUSED_QUEUE, 0, -1);
+		return rows.map((row) => (JSON.parse(row) as { id: string }).id);
+	}
+
+	it("stores and bills the other rows of a batch once and sets a refused row aside", async () => {
+		const rows = [
+			queuedLog({ id: `idem-log-${randomUUID()}` }),
+			queuedLog({ id: `idem-log-${randomUUID()}`, ...refusedValues }),
+			queuedLog({ id: `idem-log-${randomUUID()}` }),
+		];
+		for (const row of rows) {
+			await publishToQueue(LOG_QUEUE, row);
+		}
+
+		expect(await processLogQueue()).toBe(3);
+
+		expect(await logsFor(rows[0].requestId)).toHaveLength(1);
+		expect(await logsFor(rows[1].requestId)).toHaveLength(0);
+		expect(await logsFor(rows[2].requestId)).toHaveLength(1);
+		expect(await refusedIds()).toEqual([rows[1].id]);
+		expect(await redisClient.llen(LOG_QUEUE)).toBe(0);
+		expect(logInsertCircuit.consecutiveFailures).toBe(0);
+
+		// A redelivery changes nothing.
+		await publishToQueue(LOG_QUEUE, rows[0]);
+		await processLogQueue();
+		await batchProcessLogs();
+		await batchProcessLogs();
+		expect(await orgCredits()).toBe("99.98");
+	});
+
+	it("stores the rest of a full batch with few statements", async () => {
+		const rows = Array.from({ length: LOG_QUEUE_BATCH_SIZE }, (_, index) =>
+			queuedLog({
+				id: `idem-log-${randomUUID()}`,
+				...(index === 1 ? refusedValues : {}),
+			}),
+		);
+		await redisClient.lpush(
+			LOG_QUEUE,
+			...rows.map((row) => JSON.stringify(row)),
+		);
+		const insertSpy = vi.spyOn(db, "insert");
+
+		expect(await processLogQueue()).toBe(rows.length);
+
+		// One for the batch and two for each time it is halved.
+		const halvings = Math.ceil(Math.log2(rows.length));
+		expect(insertSpy.mock.calls.length).toBeLessThan(2 * (halvings + 1));
+		const stored = await db
+			.select({ id: log.id })
+			.from(log)
+			.where(eq(log.organizationId, ids.orgId));
+		expect(stored).toHaveLength(rows.length - 1);
+		expect(await refusedIds()).toEqual([rows[1].id]);
+		expect(await redisClient.llen(LOG_QUEUE)).toBe(0);
+	});
+
+	it("retries the whole batch when the connection is lost, also between single rows", async () => {
+		const rows = [
+			queuedLog({ id: `idem-log-${randomUUID()}` }),
+			queuedLog({ id: `idem-log-${randomUUID()}`, ...refusedValues }),
+			queuedLog({ id: `idem-log-${randomUUID()}` }),
+		];
+		for (const row of rows) {
+			await publishToQueue(LOG_QUEUE, row);
+		}
+		const realInsert = db.insert.bind(db);
+		let calls = 0;
+		const insertSpy = vi.spyOn(db, "insert").mockImplementation(((
+			table: typeof log,
+		) => {
+			calls++;
+			// The first insert, then one in the middle of the second attempt.
+			if (calls === 1 || calls === 5) {
+				throw new Error("Failed query", {
+					cause: Object.assign(new Error("connect ECONNREFUSED"), {
+						code: "ECONNREFUSED",
+					}),
+				});
+			}
+			return realInsert(table);
+		}) as never);
+
+		expect(await processLogQueue()).toBe(3);
+
+		expect(insertSpy).toHaveBeenCalledTimes(10);
+		expect(await logsFor(rows[0].requestId)).toHaveLength(1);
+		expect(await logsFor(rows[2].requestId)).toHaveLength(1);
+		expect(await refusedIds()).toEqual([rows[1].id]);
+		await batchProcessLogs();
+		expect(await orgCredits()).toBe("99.98");
+	});
+
+	it.each<[string, Partial<QueuedLogData>, Partial<QueuedLogData>]>([
+		[
+			"NUL characters",
+			{ requestedModel: "a\0b", rawRequest: { "k\0": ["\0c"] } },
+			{ requestedModel: "ab", rawRequest: { k: ["c"] } },
+		],
+		[
+			"lone surrogates",
+			{ rawResponse: { content: "\ud83d" } },
+			{ rawResponse: { content: "\ufffd" } },
+		],
+		[
+			"numbers outside the column's range",
+			{ temperature: 1e300, topP: 1e-300, maxTokens: 1e12 },
+			{ temperature: null, topP: 0, maxTokens: 2_147_483_647 },
+		],
+		[
+			"numbers within the column's range",
+			{ temperature: 0.7, topP: 0, maxTokens: 99.5 },
+			{ temperature: 0.7, topP: 0, maxTokens: 100 },
+		],
+	])(
+		"stores and bills a finished request with %s",
+		async (_, values, stored) => {
+			const row = queuedLog({ id: `idem-log-${randomUUID()}`, ...values });
+			await publishToQueue(LOG_QUEUE, row);
+
+			expect(await processLogQueue()).toBe(1);
+
+			expect(await logsFor(row.requestId)).toMatchObject([stored]);
+			expect(await refusedIds()).toEqual([]);
+			await batchProcessLogs();
+			expect(await orgCredits()).toBe("99.99");
+		},
+	);
+
+	it("shortens long ids and model names to what an index holds", async () => {
+		const long = randomBytes(6_000).toString("base64");
+		const row = queuedLog({
+			id: `idem-log-${randomUUID()}`,
+			requestId: long,
+			sessionId: long,
+			usedModel: long,
+		});
+		await publishToQueue(LOG_QUEUE, row);
+
+		expect(await processLogQueue()).toBe(1);
+
+		const short = long.slice(0, 512);
+		expect(await logsFor(short)).toMatchObject([
+			{ id: row.id, sessionId: short, usedModel: short },
+		]);
+		await batchProcessLogs();
+		expect(await orgCredits()).toBe("99.99");
 	});
 
 	it("leaves a live consumer's batch alone", async () => {
