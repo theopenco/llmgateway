@@ -20,6 +20,7 @@ export interface PasswordUpdateData {
 export interface UseUserOptions {
 	redirectTo?: string;
 	redirectWhen?: "authenticated" | "unauthenticated";
+	enabled?: boolean;
 }
 
 export function useUser(options?: UseUserOptions) {
@@ -37,6 +38,7 @@ export function useUser(options?: UseUserOptions) {
 			retry: 0,
 			staleTime: 5 * 60 * 1000, // 5 minutes
 			refetchOnWindowFocus: false,
+			enabled: options?.enabled ?? true,
 		},
 	);
 

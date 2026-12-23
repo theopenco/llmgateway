@@ -312,6 +312,7 @@ describe("API auth hooks functionality", () => {
 					headers: {
 						"Content-Type": "application/json",
 						"x-client-region": "de",
+						Origin: process.env.PLAYGROUND_URL ?? "http://localhost:3003",
 					},
 					body: JSON.stringify({
 						email,
@@ -339,7 +340,7 @@ describe("API auth hooks functionality", () => {
 				{
 					distinctId: user!.id,
 					event: "account_created",
-					properties: { method: "email", country: "DE" },
+					properties: { method: "email", app: "lounge", country: "DE" },
 				},
 			]);
 		} finally {
