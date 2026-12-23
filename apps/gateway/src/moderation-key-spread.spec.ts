@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encryptProviderKeyForStorage } from "@llmgateway/actions";
+import { redisClient } from "@llmgateway/cache";
 import { cdb, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { CONTENT_FILTER_SETTING_ID } from "@llmgateway/shared";
@@ -10,6 +11,8 @@ import { app } from "./app.js";
 import { resetContentFilterCredentialCooldowns } from "./chat/tools/content-filter-credential.js";
 import { checkOpenAIContentFilter } from "./chat/tools/openai-content-filter.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
+import { findManagedProviderKey } from "./lib/cached-queries.js";
+import { withManagedKeySelection } from "./lib/managed-key-selection.js";
 import { resetModerationKeySpread } from "./lib/moderation-key-spread.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { clearCache } from "./test-utils/test-helpers.js";
@@ -348,6 +351,32 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 			expect(attempts).toEqual(["limited"]);
 		});
 
+		it("stays on ordered keys for a request whose cursor failed", async () => {
+			await spreadOn();
+			for (const [index, id] of ["first", "second", "third"].entries()) {
+				await seedKey(id, index, { selectionStrategy: "round_robin" });
+			}
+			const attempts = observeUpstream({ first: { status: 500 } });
+			const originalEval = redisClient.eval.bind(redisClient);
+			let cursorReads = 0;
+			vi.spyOn(redisClient, "eval").mockImplementation(
+				async (...args: Parameters<typeof originalEval>) => {
+					if (String(args[2]).startsWith("managed-key-round-robin:")) {
+						cursorReads++;
+						// Down for the first read only; then on its second turn.
+						if (cursorReads === 1) {
+							throw new Error("cursor down");
+						}
+						return 1;
+					}
+					return await originalEval(...args);
+				},
+			);
+			expect(await moderate()).toEqual([200]);
+			expect(attempts).toEqual(["first", "second"]);
+			expect(cursorReads).toBe(1);
+		});
+
 		it("spreads env keys, and skips a rate-limited one", async () => {
 			process.env.LLM_OPENAI_API_KEY = "token-env0,token-env1,token-env2";
 			process.env.LLM_OPENAI_BASE_URL = harness.mockServerUrl;
@@ -553,6 +582,29 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 			advanceClock(11_000);
 			expect(await filter()).toEqual([true]);
 		});
+	});
+
+	it("leaves chat's round robin alone when the filter's cursor fails", async () => {
+		await spreadOn();
+		for (const [index, id] of ["first", "second"].entries()) {
+			await seedKey(id, index, { selectionStrategy: "round_robin" });
+		}
+		const select = async (traffic: "internal" | "customer") =>
+			await findManagedProviderKey("openai", {
+				traffic,
+				...(traffic === "internal" && {
+					rotateEveryCall: true,
+					spreadEvenly: true,
+				}),
+			});
+		const key = await withManagedKeySelection(async () => {
+			vi.spyOn(redisClient, "eval")
+				.mockRejectedValueOnce(new Error("cursor down"))
+				.mockResolvedValue(1);
+			expect((await select("internal"))?.id).toBe("first");
+			return await select("customer");
+		});
+		expect(key?.id).toBe("second");
 	});
 
 	it("leaves chat and embeddings on the first key", async () => {

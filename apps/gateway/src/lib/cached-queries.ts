@@ -1452,6 +1452,9 @@ async function selectManagedCandidate(
 		]),
 		advanceRoundRobin: options.advanceRoundRobin,
 		spreadEvenly: options.spreadEvenly,
+		// The content filter shares its request with chat, whose order it must
+		// not change.
+		degradeRequest: options.spreadEvenly && options.traffic !== "internal",
 	};
 	const selectOrdered = (items: ProviderKey[]) =>
 		selectProviderKeyWithFailover(items, options.selectionScope);
