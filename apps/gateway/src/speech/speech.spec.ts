@@ -1330,6 +1330,28 @@ describe("speech", () => {
 		},
 	);
 
+	test("/v1/audio/speech keeps a blocked safety identifier a client error", async () => {
+		await seedKeys(
+			"real-token-speech-deepinfra",
+			"token-id-speech-deepinfra",
+			"deepinfra",
+		);
+		const spy = mockJsonSpeech(
+			{ error: { message: "Blocked", code: "safety_identifier_blocked" } },
+			429,
+		);
+		try {
+			const res = await deepInfraSpeechRequest({
+				model: "chatterbox-multilingual",
+			});
+
+			expect(res.status).toBe(429);
+			expect((await res.json()).error.type).toBe("invalid_request_error");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	test.each([
 		{ detail: "Voice ID 'x' not found", message: "Voice ID 'x' not found" },
 		{
