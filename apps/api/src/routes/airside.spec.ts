@@ -7639,6 +7639,45 @@ describe("airside provider portal", () => {
 		},
 	);
 
+	it("adds an existing account to the crew once its email is verified", async () => {
+		await setUserEmail("ops@mistral.ai");
+		const company = await createCompany(cookie);
+		const teammateCookie = await createSecondUser("pilot@mistral.ai");
+		const setVerified = async (emailVerified: boolean) =>
+			await db
+				.update(tables.user)
+				.set({ emailVerified })
+				.where(eq(tables.user.email, "pilot@mistral.ai"));
+		const teammateCompanies = async () => {
+			const response = await app.request("/airside/companies", {
+				headers: { Cookie: teammateCookie },
+			});
+			return ((await response.json()) as { companies: unknown[] }).companies;
+		};
+		await setVerified(false);
+
+		const invited = await app.request(
+			`/airside/companies/${company.id}/members`,
+			json(cookie, { email: "pilot@mistral.ai" }),
+		);
+
+		expect(invited.status).toBe(201);
+		expect(await invited.json()).toMatchObject({
+			member: null,
+			invite: { email: "pilot@mistral.ai" },
+		});
+		expect(emailUtils.sendTransactionalEmail).toHaveBeenCalledWith(
+			expect.objectContaining({
+				to: "pilot@mistral.ai",
+				text: expect.stringMatching(/Sign in and verify your email[^]*\/login/),
+			}),
+		);
+		expect(await teammateCompanies()).toHaveLength(0);
+
+		await setVerified(true);
+		expect(await teammateCompanies()).toHaveLength(1);
+	});
+
 	it("manages the crew: invites, cap, domain rule, removal", async () => {
 		await setUserEmail("ops@mistral.ai");
 		const company = await createCompany(cookie);

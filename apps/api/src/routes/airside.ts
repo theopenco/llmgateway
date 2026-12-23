@@ -1913,7 +1913,7 @@ const inviteCrewMember = createRoute({
 				"application/json": {
 					schema: z.object({
 						// Exactly one is set: `member` when an account with that
-						// email already exists, `invite` when it has to wait.
+						// email exists and is verified, `invite` when it has to wait.
 						member: crewMemberSchema.nullable(),
 						invite: crewInviteSchema.nullable(),
 					}),
@@ -1990,6 +1990,12 @@ airside.openapi(inviteCrewMember, async (c) => {
 		existingUser ? "/login" : "/signup",
 		process.env.AIRSIDE_URL ?? "https://airside.llmgateway.io",
 	).toString();
+	// Like a new signup, an unverified account joins once its email is verified.
+	const verifiedUser = existingUser?.emailVerified ? existingUser : null;
+	let inviteAction = "Create an account and verify your email";
+	if (existingUser) {
+		inviteAction = verifiedUser ? "Sign in" : "Sign in and verify your email";
+	}
 	const sendInvite = async () => {
 		try {
 			await sendTransactionalEmail({
@@ -1997,7 +2003,7 @@ airside.openapi(inviteCrewMember, async (c) => {
 				subject: `You've been invited to ${company.name} on AirSide`,
 				text: `You've been invited to join ${company.name} on AirSide.
 
-${existingUser ? "Sign in" : "Create an account and verify your email"} with ${email} to access the crew:
+${inviteAction} with ${email} to access the crew:
 ${inviteUrl}
 
 If you weren't expecting this invitation, you can ignore this email.`,
@@ -2013,12 +2019,12 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	};
 	try {
 		return await db.transaction(async (tx) => {
-			if (existingUser) {
+			if (verifiedUser) {
 				const [member] = await tx
 					.insert(tables.providerCompanyMember)
 					.values({
 						providerCompanyId: id,
-						userId: existingUser.id,
+						userId: verifiedUser.id,
 						role: "member",
 					})
 					.returning();
@@ -2028,8 +2034,8 @@ If you weren't expecting this invitation, you can ignore this email.`,
 						member: {
 							id: member.id,
 							role: member.role,
-							email: existingUser.email,
-							name: existingUser.name ?? null,
+							email: verifiedUser.email,
+							name: verifiedUser.name ?? null,
 							createdAt: member.createdAt.toISOString(),
 						},
 						invite: null,
@@ -2057,7 +2063,7 @@ If you weren't expecting this invitation, you can ignore this email.`,
 	} catch (err) {
 		if (isUniqueViolation(err)) {
 			throw new HTTPException(409, {
-				message: existingUser
+				message: verifiedUser
 					? "That person is already a crew member."
 					: "That email has already been invited.",
 			});
