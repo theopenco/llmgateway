@@ -642,7 +642,7 @@ describe("validateProviderKey model-specific probes", () => {
 		expect(body.parameters.size).toBe("1024*1024");
 	});
 
-	it.each([undefined, "global", "eu"])(
+	it.each([undefined, "global", "eu"] as const)(
 		"probes Titan embeddings in the model's region for a key in region %s",
 		async (region) => {
 			const fetchMock = mockSuccess();
