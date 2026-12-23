@@ -82,7 +82,10 @@ import {
 	staticCarrierProfile,
 } from "@/lib/airside-profile.js";
 import { lockRelistableListing } from "@/lib/airside-relist.js";
-import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import {
 	incidentErrorTypesSchema,
 	incidentsResponseSchema,
@@ -2000,9 +2003,9 @@ airside.openapi(inviteCrewMember, async (c) => {
 		inviteAction = "Sign in";
 	} else if (existingUser) {
 		inviteAction = "Sign in and verify your email";
-		// Self-hosted, only the operator verifies the addresses that get here.
-		const resetEffect =
-			process.env.HOSTED === "true" ? ", which also verifies your email" : "";
+		const resetEffect = isConfirmedByPasswordReset(existingUser)
+			? ", which also verifies your email"
+			: "";
 		resetHint = `
 
 Don't remember this account? Reset its password${resetEffect}, then sign in:

@@ -22,7 +22,10 @@ import {
 } from "@/lib/airside-metadata.js";
 import { effectiveClaimKind } from "@/lib/airside-profile.js";
 import { relistAirsideListing } from "@/lib/airside-relist.js";
-import { isEmailConfirmed } from "@/lib/email-confirmed.js";
+import {
+	isConfirmedByPasswordReset,
+	isEmailConfirmed,
+} from "@/lib/email-confirmed.js";
 import {
 	buildErrorMessageMatchExpr,
 	buildIgnoredErrorsClause,
@@ -2878,7 +2881,7 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 	}
 	const nextOwner = await db.query.user.findFirst({
 		where: { email: { eq: email } },
-		columns: { id: true, email: true, emailVerified: true },
+		columns: { id: true, email: true, emailVerified: true, status: true },
 	});
 	if (!nextOwner) {
 		throw new HTTPException(404, {
@@ -2890,7 +2893,7 @@ adminAirside.openapi(transferCompanyOwnership, async (c) => {
 		throw new HTTPException(409, {
 			message:
 				process.env.HOSTED === "true"
-					? "The email address of that account is not verified. The person must verify it first; resetting the password does that too."
+					? `The email address of that account is not verified. The person must verify it first${isConfirmedByPasswordReset(nextOwner) ? "; resetting the password does that too" : ""}.`
 					: "The email address of that account is on an admin list and not verified. The operator must verify it first.",
 		});
 	}

@@ -112,8 +112,9 @@ from `GET /user/me` on the API, then mark that exact account verified, for
 example
 `UPDATE "user" SET email_verified = true WHERE id = '<id>' AND lower(email) = lower('<address>');`.
 If it updates no row, the account changed: check it before retrying.
-If the address already had an account, ask the owner of the address whether it is
-theirs. If so, verify it; otherwise delete it first. Installs upgraded from an
+If the address already had an account, ask the owner of the address whether they
+created it themselves. If so, verify it; otherwise delete it first, even if they
+have reset its password since. Installs upgraded from an
 earlier version should check that every verified account on these lists belongs
 to its intended owner.
 

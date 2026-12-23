@@ -155,16 +155,25 @@ async function rejectProvisioning(
 		return scimError(409, error.message, "tooMany");
 	}
 	if (reason === "email_unverified") {
-		const adminLists =
-			process.env.HOSTED === "true"
-				? ""
-				: " The operator verifies addresses on the admin lists instead.";
-		return scimError(
-			409,
-			`The email address of the existing account is not confirmed. Ask the person to reset their password, then retry.${adminLists}`,
-		);
+		return scimError(409, await unconfirmedAddressAdvice(user.id));
 	}
 	return scimError(409, "User already provisioned in this organization");
+}
+
+async function unconfirmedAddressAdvice(userId: string): Promise<string> {
+	const problem = "The email address of the existing account is not confirmed";
+	const isHosted = process.env.HOSTED === "true";
+	const user = await db.query.user.findFirst({
+		where: { id: { eq: userId } },
+		columns: { status: true },
+	});
+	if (user?.status !== "active") {
+		return `${problem}, and a password reset does not confirm it. Contact ${isHosted ? "support" : "the operator"}, then retry.`;
+	}
+	const operator = isHosted
+		? ""
+		: " If the address is on an admin list or the deployment sends no email, the operator verifies it instead.";
+	return `${problem}. Ask the person to reset their password, then retry.${operator}`;
 }
 
 // Whether someone can use an account whose email was never confirmed. Accounts

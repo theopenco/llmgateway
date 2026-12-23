@@ -574,7 +574,7 @@ describe("scim audit logging", () => {
 
 				expect(response.status).toBe(409);
 				expect(((await response.json()) as { detail: string }).detail).toBe(
-					"The email address of the existing account is not confirmed. Ask the person to reset their password, then retry. The operator verifies addresses on the admin lists instead.",
+					"The email address of the existing account is not confirmed. Ask the person to reset their password, then retry. If the address is on an admin list or the deployment sends no email, the operator verifies it instead.",
 				);
 				expect(await getMembership("existing-user")).toBeUndefined();
 				const logs = await getProvisionFailures();
@@ -594,6 +594,21 @@ describe("scim audit logging", () => {
 				expect((await getMembership("existing-user"))?.role).toBe("developer");
 			},
 		);
+
+		test("names the operator for a blocked account", async () => {
+			await insertAccount({ emailVerified: false, login: "password" });
+			await db
+				.update(tables.user)
+				.set({ status: "deactivated" })
+				.where(eq(tables.user.id, "existing-user"));
+
+			const response = await send.POST();
+
+			expect(response.status).toBe(409);
+			expect(((await response.json()) as { detail: string }).detail).toBe(
+				"The email address of the existing account is not confirmed, and a password reset does not confirm it. Contact the operator, then retry.",
+			);
+		});
 
 		test.each(methods)(
 			"%s /Users adds an account without a sign-in method",
