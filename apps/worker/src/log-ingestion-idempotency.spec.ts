@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { Socket } from "node:net";
 
 import { Decimal } from "decimal.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +8,7 @@ import {
 	claimFromQueue,
 	LOG_QUEUE,
 	publishToQueue,
+	QUEUE_CHUNK_BYTES,
 	queueConsumerId,
 	queueHeartbeatKey,
 	queueProcessingKey,
@@ -283,6 +285,13 @@ describe("log ingestion idempotency", () => {
 	// Beyond the range of its column, which the worker does not adjust.
 	const refusedValues: Partial<QueuedLogData> = { duration: 1e12 };
 
+	async function logIds(row: QueuedLogData): Promise<{ id: string }[]> {
+		return await db
+			.select({ id: log.id })
+			.from(log)
+			.where(eq(log.requestId, row.requestId));
+	}
+
 	async function refusedIds(): Promise<string[]> {
 		const rows = await redisClient.lrange(logRefusedQueue(), 0, -1);
 		return rows.map((row) => (JSON.parse(row) as { id: string }).id);
@@ -475,6 +484,143 @@ describe("log ingestion idempotency", () => {
 		expect(await refusedIds()).toEqual([rows[1].id]);
 		await batchProcessLogs();
 		expect(await orgCredits()).toBe("99.98");
+	});
+
+	it("stores rows of several organizations whose token counts are not numbers", async () => {
+		await db.insert(organization).values({
+			id: otherOrgId,
+			name: "Other Org",
+			billingEmail: ids.email,
+			credits: "0",
+		});
+		const rows = [ids.orgId, otherOrgId].map((organizationId) =>
+			queuedLog({
+				id: `idem-log-${randomUUID()}`,
+				organizationId,
+				promptTokens: "abc",
+				completionTokens: "7",
+			}),
+		);
+		await publishToQueue(LOG_QUEUE, rows[0]);
+		await publishToQueue(LOG_QUEUE, rows[1]);
+
+		try {
+			expect(await processLogQueue()).toBe(2);
+			for (const row of rows) {
+				expect(await logsFor(row.requestId)).toMatchObject([
+					{ promptTokens: null, completionTokens: "7" },
+				]);
+			}
+			expect(await redisClient.llen(LOG_QUEUE)).toBe(0);
+		} finally {
+			await db.delete(log).where(eq(log.organizationId, otherOrgId));
+			await db.delete(organization).where(eq(organization.id, otherOrgId));
+		}
+	});
+
+	// Each is over half of what one claim and one statement take.
+	function largeRow(overrides: Partial<QueuedLogData> = {}): QueuedLogData {
+		return queuedLog({
+			id: `idem-log-${randomUUID()}`,
+			content: "é".repeat(QUEUE_CHUNK_BYTES * 0.3),
+			...overrides,
+		});
+	}
+
+	async function queuedIds(): Promise<string[]> {
+		const items = await redisClient.lrange(LOG_QUEUE, 0, -1);
+		return items.map((item) => (JSON.parse(item) as { id: string }).id);
+	}
+
+	it("claims and inserts a batch in parts limited by bytes", async () => {
+		const rows = [largeRow(), largeRow(), largeRow()];
+		for (const row of rows) {
+			await publishToQueue(LOG_QUEUE, row);
+		}
+		// What reaches Postgres, encoded as it is sent.
+		const writeSpy = vi.spyOn(Socket.prototype, "write");
+		const statementBytes = () =>
+			writeSpy.mock.calls
+				.map(([data]) => data)
+				.filter((data) => Buffer.isBuffer(data))
+				.map((data) => data.length);
+
+		expect(await processLogQueue()).toBe(2);
+		expect(await processLogQueue()).toBe(1);
+
+		const large = statementBytes().filter((bytes) => bytes > 1_000_000);
+		expect(large).toHaveLength(3);
+		expect(Math.max(...large)).toBeLessThan(QUEUE_CHUNK_BYTES);
+		writeSpy.mockRestore();
+		for (const row of rows) {
+			expect(await logIds(row)).toHaveLength(1);
+		}
+		await batchProcessLogs();
+		expect(await orgCredits()).toBe("99.97");
+	});
+
+	it("loses and doubles nothing when a part fails or the worker stops after one", async () => {
+		const rows = [largeRow(), largeRow()];
+		for (const row of rows) {
+			await publishToQueue(LOG_QUEUE, row);
+		}
+		const realInsert = db.insert.bind(db);
+		let calls = 0;
+		const spy = vi.spyOn(db, "insert").mockImplementation(((
+			table: typeof log,
+		) => {
+			calls++;
+			// The second part of every attempt.
+			if (calls % 2 === 0) {
+				throw Object.assign(new Error("terminated"), { code: "57P01" });
+			}
+			return realInsert(table);
+		}) as never);
+
+		expect(await processLogQueue()).toBe(0);
+		spy.mockRestore();
+		const stored = [...(await logIds(rows[0])), ...(await logIds(rows[1]))];
+		expect(stored).toHaveLength(1);
+		expect((await queuedIds()).sort()).toEqual(rows.map(({ id }) => id).sort());
+
+		// A stop at the same point: the batch is still claimed and recovered.
+		const crashed = "crashed-host:1:0";
+		expect(await claimFromQueue(LOG_QUEUE, crashed, 100)).toHaveLength(2);
+		await redisClient.del(queueHeartbeatKey(LOG_QUEUE, crashed));
+		expect(await recoverAbandonedLogBatches(nextSweepTime())).toBe(2);
+		logInsertCircuit.nextAttemptAt = 0;
+
+		expect(await processLogQueue()).toBe(2);
+		for (const row of rows) {
+			expect(await logIds(row)).toHaveLength(1);
+		}
+		await batchProcessLogs();
+		await batchProcessLogs();
+		expect(await orgCredits()).toBe("99.98");
+	});
+
+	it("bills a row that is too large to store, without its payload", async () => {
+		const healthy = queuedLog({ id: `idem-log-${randomUUID()}` });
+		const row = queuedLog({ id: `idem-log-${randomUUID()}`, cost: 0.02 });
+		await publishToQueue(LOG_QUEUE, healthy);
+		// Postgres needs over 1 GB to build this jsonb value.
+		await redisClient.lpush(
+			LOG_QUEUE,
+			JSON.stringify(row).replace(
+				/}$/,
+				`,"content":"a","rawRequest":[${"1,".repeat(17_000_000)}1]}`,
+			),
+		);
+
+		expect(await processLogQueue()).toBe(2);
+
+		expect(await logsFor(healthy.requestId)).toHaveLength(1);
+		expect(await logsFor(row.requestId)).toMatchObject([
+			{ cost: 0.02, content: null, rawRequest: null },
+		]);
+		expect(await refusedIds()).toEqual([]);
+		await batchProcessLogs();
+		expect(await orgCredits()).toBe("99.97");
 	});
 
 	it.each<[string, Partial<QueuedLogData>, Partial<QueuedLogData>]>([

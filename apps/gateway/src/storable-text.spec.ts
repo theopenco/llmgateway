@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { batchProcessLogs, processLogQueue } from "worker";
 
 import { LOG_QUEUE, publishToQueue, redisClient } from "@llmgateway/cache";
-import { db, eq, tables } from "@llmgateway/db";
+import { db, eq, tables, toIndexedText } from "@llmgateway/db";
 import { jsonContainsNul, NUL_CHARACTER_MESSAGE } from "@llmgateway/shared";
 import { hashApiKeyForStorage } from "@llmgateway/shared/api-key-hash";
 
@@ -202,6 +202,36 @@ describe("NUL characters in requests", () => {
 		});
 		expect(response.status).toBe(400);
 		expect(await readError(response)).not.toContain("NUL character");
+	});
+
+	test.each([
+		["/v1/embeddings", { input: "Hello" }],
+		["/v1/chat/completions", { messages: [{ role: "user", content: "Hi" }] }],
+		["/v1/responses", { input: "Hello" }],
+		["/v1/moderations", { input: "Hello" }],
+		["/v1/images/generations", { prompt: "Hello" }],
+		["/v1/videos", { prompt: "Hello" }],
+	])("%s logs a rejected long model name shortened", async (path, values) => {
+		const model = "m".repeat(1_000_000);
+		const response = await app.request(path, {
+			method: "POST",
+			headers: { ...headers, "Content-Encoding": "gzip" },
+			body: gzipSync(JSON.stringify({ model, ...values })),
+		});
+		expect(response.status).toBeGreaterThanOrEqual(400);
+		expect(response.status).toBeLessThan(500);
+		await queueBilledLog("neighbour");
+
+		const messages = await redisClient.lrange(LOG_QUEUE, 0, -1);
+		expect(messages).toHaveLength(2);
+		for (const message of messages) {
+			expect(message.length).toBeLessThan(20_000);
+		}
+		expect(await processLogQueue()).toBe(2);
+		const logs = await db.query.log.findMany();
+		expect(logs.find((log) => log.hasError)?.requestedModel).toBe(
+			toIndexedText(model),
+		);
 	});
 
 	test("logs a rejected request and stores every queued row", async () => {

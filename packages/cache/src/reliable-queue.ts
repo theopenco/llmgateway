@@ -11,8 +11,7 @@ import { redisClient } from "./redis.js";
 /** How long a consumer stays alive without refreshing its heartbeat. */
 export const QUEUE_HEARTBEAT_TTL_MS = 30_000;
 
-// RPUSH/LPUSH arguments per call, below Lua's unpack() stack limit.
-const LUA_CHUNK = 1000;
+const STAGED_TTL_MS = 60 * 60 * 1000;
 
 export function queueProcessingKey(queue: string, consumerId: string): string {
 	return `${queue}:processing:${consumerId}`;
@@ -26,71 +25,117 @@ export function queueConsumersKey(queue: string): string {
 	return `${queue}:consumers`;
 }
 
+/**
+ * UTF-8 bytes after which a claim takes no further item, and that a list of
+ * items is sent in. Redis and Postgres both end the connection at 1 GB.
+ */
+export const QUEUE_CHUNK_BYTES = 64 * 1024 * 1024;
+
+/** Splits items in order. An item above `maxBytes` gets a chunk of its own. */
+export function chunkByBytes<T>(
+	items: T[],
+	byteLength: (item: T) => number,
+	maxBytes = QUEUE_CHUNK_BYTES,
+): T[][] {
+	const chunks: T[][] = [];
+	let chunkBytes = 0;
+	for (const item of items) {
+		const bytes = byteLength(item);
+		if (chunks.length === 0 || chunkBytes + bytes > maxBytes) {
+			chunks.push([]);
+			chunkBytes = 0;
+		}
+		chunks[chunks.length - 1].push(item);
+		chunkBytes += bytes;
+	}
+	return chunks;
+}
+
 /** Unique per process and loop, so each drain loop owns one processing list. */
 export function queueConsumerId(loopIndex: number): string {
 	return `${hostname()}:${process.pid}:${loopIndex}`;
 }
 
-// KEYS: queue, processing, heartbeat, consumers. ARGV: count, ttlMs, consumerId.
-// Redelivers an unacknowledged batch before taking new items.
+// KEYS: queue, processing, heartbeat, consumers.
+// ARGV: count, ttlMs, consumerId, maxBytes.
+// Redelivers an unacknowledged batch before taking new items. What exceeds
+// maxBytes in it goes back to the queue.
 const CLAIM_SCRIPT = `
 redis.call('SADD', KEYS[4], ARGV[3])
 redis.call('SET', KEYS[3], '1', 'PX', ARGV[2])
-local pending = redis.call('LRANGE', KEYS[2], 0, -1)
-if #pending > 0 then return pending end
-local items = redis.call('LPOP', KEYS[1], ARGV[1])
-if not items then return {} end
-for i = 1, #items, ${LUA_CHUNK} do
-	redis.call('RPUSH', KEYS[2], unpack(items, i, math.min(i + ${LUA_CHUNK - 1}, #items)))
+local maxBytes = tonumber(ARGV[4])
+local items, bytes = {}, 0
+local pending = redis.call('LLEN', KEYS[2])
+if pending > 0 then
+	while #items < pending and bytes < maxBytes do
+		items[#items + 1] = redis.call('LINDEX', KEYS[2], #items)
+		bytes = bytes + #items[#items]
+	end
+	for _ = #items + 1, pending do
+		redis.call('LMOVE', KEYS[2], KEYS[1], 'RIGHT', 'LEFT')
+	end
+	return items
+end
+while #items < tonumber(ARGV[1]) and bytes < maxBytes do
+	local item = redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT')
+	if not item then break end
+	items[#items + 1] = item
+	bytes = bytes + #item
 end
 return items
 `;
 
-// KEYS: processing. ARGV: items...
-// Rewrites the claimed batch in place; skipped if the list was recovered.
+// KEYS: processing, staged.
+// Swaps in the staged batch; skipped if the list was recovered.
 const REPLACE_SCRIPT = `
-if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-redis.call('DEL', KEYS[1])
-for i = 1, #ARGV, ${LUA_CHUNK} do
-	redis.call('RPUSH', KEYS[1], unpack(ARGV, i, math.min(i + ${LUA_CHUNK - 1}, #ARGV)))
+if redis.call('EXISTS', KEYS[1]) == 0 then
+	redis.call('DEL', KEYS[2])
+	return 0
 end
+redis.call('RENAME', KEYS[2], KEYS[1])
+redis.call('PERSIST', KEYS[1])
 return 1
 `;
 
-// KEYS: processing, queue. ARGV: items...
-// Pushes the batch back onto the queue and acks it in one step; skipped if the
-// list was already recovered.
-const requeueScript = (command: "LPUSH" | "RPUSH") => `
-if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-for i = 1, #ARGV, ${LUA_CHUNK} do
-	redis.call('${command}', KEYS[2], unpack(ARGV, i, math.min(i + ${LUA_CHUNK - 1}, #ARGV)))
+// KEYS: processing, queue.
+// Moves the batch back onto the queue and so acks it, in one step. The items
+// stay in Redis, so their size does not matter.
+const REQUEUE_SCRIPT = `
+while redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT') do end
+`;
+
+// KEYS: processing, queue. ARGV: indexes of the items to requeue...
+const REQUEUE_LAST_SCRIPT = `
+for i = 1, #ARGV do
+	local item = redis.call('LINDEX', KEYS[1], ARGV[i])
+	if item then redis.call('RPUSH', KEYS[2], item) end
 end
 redis.call('DEL', KEYS[1])
-return #ARGV
 `;
 
 // KEYS: heartbeat, processing, queue, consumers. ARGV: consumerId.
 // Returns -1 while the consumer is alive, else the number of items recovered.
 const RECOVER_SCRIPT = `
 if redis.call('EXISTS', KEYS[1]) == 1 then return -1 end
-local items = redis.call('LRANGE', KEYS[2], 0, -1)
-for i = 1, #items, ${LUA_CHUNK} do
-	redis.call('LPUSH', KEYS[3], unpack(items, i, math.min(i + ${LUA_CHUNK - 1}, #items)))
+local count = 0
+while redis.call('LMOVE', KEYS[2], KEYS[3], 'RIGHT', 'LEFT') do
+	count = count + 1
 end
-redis.call('DEL', KEYS[2])
 redis.call('SREM', KEYS[4], ARGV[1])
-return #items
+return count
 `;
 
 /**
- * Claims up to `count` items into the consumer's processing list and refreshes
- * its heartbeat. Returns the previous batch instead while it is unacknowledged.
+ * Claims items into the consumer's processing list, up to `count` or until they
+ * reach `maxBytes`, and refreshes its heartbeat. Returns the previous batch
+ * instead while it is unacknowledged.
  */
 export async function claimFromQueue(
 	queue: string,
 	consumerId: string,
 	count: number,
 	heartbeatTtlMs = QUEUE_HEARTBEAT_TTL_MS,
+	maxBytes = QUEUE_CHUNK_BYTES,
 ): Promise<string[]> {
 	const result = (await redisClient.eval(
 		CLAIM_SCRIPT,
@@ -102,6 +147,7 @@ export async function claimFromQueue(
 		count,
 		heartbeatTtlMs,
 		consumerId,
+		maxBytes,
 	)) as string[];
 	return result;
 }
@@ -113,13 +159,29 @@ export async function claimFromQueue(
 export async function replaceClaimed(
 	queue: string,
 	consumerId: string,
-	items: string[],
+	items: [string, ...string[]],
+	maxBytes = QUEUE_CHUNK_BYTES,
 ): Promise<boolean> {
+	const processing = queueProcessingKey(queue, consumerId);
+	const staged = `${processing}:staged`;
+	await redisClient.del(staged);
+	for (const chunk of chunkByBytes<string>(
+		items,
+		(item) => Buffer.byteLength(item),
+		maxBytes,
+	)) {
+		// Goes away by itself if the consumer stops before the swap.
+		await redisClient
+			.multi()
+			.rpush(staged, ...chunk)
+			.pexpire(staged, STAGED_TTL_MS)
+			.exec();
+	}
 	const replaced = await redisClient.eval(
 		REPLACE_SCRIPT,
-		1,
-		queueProcessingKey(queue, consumerId),
-		...items,
+		2,
+		processing,
+		staged,
 	);
 	return replaced === 1;
 }
@@ -132,41 +194,35 @@ export async function ackClaimed(
 	await redisClient.del(queueProcessingKey(queue, consumerId));
 }
 
-async function requeue(
-	command: "LPUSH" | "RPUSH",
-	queue: string,
-	consumerId: string,
-	items: string[],
-): Promise<void> {
-	if (items.length === 0) {
-		await ackClaimed(queue, consumerId);
-		return;
-	}
-	await redisClient.eval(
-		requeueScript(command),
-		2,
-		queueProcessingKey(queue, consumerId),
-		queue,
-		...items,
-	);
-}
-
-/** Pushes `items` back onto the queue and acknowledges the claimed batch. */
+/** Moves the claimed batch back onto the queue. */
 export async function requeueClaimed(
 	queue: string,
 	consumerId: string,
-	items: string[],
 ): Promise<void> {
-	await requeue("LPUSH", queue, consumerId, items);
+	await redisClient.eval(
+		REQUEUE_SCRIPT,
+		2,
+		queueProcessingKey(queue, consumerId),
+		queue,
+	);
 }
 
-/** {@link requeueClaimed}, but claimed again only after everything queued. */
+/**
+ * Puts the items at the given indexes of the claimed batch behind everything
+ * queued and acknowledges the others.
+ */
 export async function requeueClaimedLast(
 	queue: string,
 	consumerId: string,
-	items: string[],
+	indexes: number[],
 ): Promise<void> {
-	await requeue("RPUSH", queue, consumerId, items);
+	await redisClient.eval(
+		REQUEUE_LAST_SCRIPT,
+		2,
+		queueProcessingKey(queue, consumerId),
+		queue,
+		...indexes,
+	);
 }
 
 /** Keeps the consumer alive while a batch takes longer than the TTL. */
