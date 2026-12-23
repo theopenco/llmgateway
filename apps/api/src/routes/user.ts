@@ -34,7 +34,9 @@ import {
 	drizzleCache,
 	eq,
 	getTableName,
+	isNotNull,
 	tables,
+	type SQL,
 } from "@llmgateway/db";
 import { getEnterpriseLicenseStatus } from "@llmgateway/shared/enterprise-license";
 
@@ -419,12 +421,14 @@ user.openapi(updateUser, async (c) => {
 	}
 
 	// Forms resend the other fields as they are. Those are not written, as they
-	// may have changed since.
+	// may have changed since, except to take the profile or its picture down.
 	const changes = Object.fromEntries(
 		Object.entries(updateData).filter(
 			([field, value]) =>
+				(field === "profilePublic" && value === false) ||
+				(field === "profileHidePicture" && value === true) ||
 				(value || null) !==
-				(userRecord[field as keyof typeof updateData] || null),
+					(userRecord[field as keyof typeof updateData] || null),
 		),
 	) as Partial<typeof updateData>;
 
@@ -496,17 +500,21 @@ user.openapi(updateUser, async (c) => {
 		);
 	}
 
-	const clearsUsername = "username" in changes && !changes.username;
+	// A save in between must not leave a public profile without a username.
+	let publicity: { username?: string; profilePublic?: SQL | boolean } = {};
+	if (changes.profilePublic) {
+		publicity = updateData.username
+			? { username: updateData.username }
+			: { profilePublic: isNotNull(tables.user.username) };
+	} else if ("username" in changes && !changes.username) {
+		publicity = { profilePublic: false };
+	}
+
 	const [updatedUser] = await db
 		.update(tables.user)
 		.set({
 			...changes,
-			// Written as a pair, so that a save in between can't leave a public
-			// profile without a username.
-			...((changes.profilePublic || clearsUsername) && {
-				username: finalUsername,
-				profilePublic: finalProfilePublic,
-			}),
+			...publicity,
 			updatedAt: new Date(),
 		})
 		.where(eq(tables.user.id, authUser.id))

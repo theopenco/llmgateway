@@ -395,7 +395,7 @@ describe("a profile saved while the change mail is being sent", () => {
 			name: "published alone while its username is cleared",
 			body: { profilePublic: true },
 			meanwhile: { username: null },
-			expected: { username: "someone", profilePublic: true },
+			expected: { username: null, profilePublic: false },
 		},
 		{
 			name: "kept private without a username while it is published",
@@ -412,5 +412,29 @@ describe("a profile saved while the change mail is being sent", () => {
 	])("is never public without a username: $name", async (row) => {
 		await saveWith(row.body, row.meanwhile);
 		expect(await user()).toMatchObject(row.expected);
+	});
+
+	test("keeps a new username when it is published", async () => {
+		await saveWith({ profilePublic: true }, { username: "renamed" });
+		expect(await user()).toMatchObject({
+			username: "renamed",
+			profilePublic: true,
+		});
+	});
+
+	test("is taken down although it was private when that was sent", async () => {
+		await db
+			.update(tables.user)
+			.set({ profileHidePicture: true })
+			.where(eq(tables.user.id, userId));
+		await saveWith(
+			{ profilePublic: false, profileHidePicture: true },
+			{ profilePublic: true, profileHidePicture: false },
+		);
+		expect(await user()).toMatchObject({
+			username: "someone",
+			profilePublic: false,
+			profileHidePicture: true,
+		});
 	});
 });
