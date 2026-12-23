@@ -25,6 +25,7 @@ import {
 	startDailyBeacon,
 	stopDailyBeacon,
 } from "./lib/beacon.js";
+import { posthog } from "./posthog.js";
 
 import type { NodeSDK } from "@opentelemetry/sdk-node";
 import type { Server } from "node:http";
@@ -183,6 +184,12 @@ const gracefulShutdown = async (signal: string, server: ServerType) => {
 
 		logger.info("Stopping daily beacon schedule");
 		stopDailyBeacon();
+
+		// Events are sent in batches; without this a deploy drops the last one.
+		// It rejects on timeout, which must not skip the steps below.
+		await posthog.shutdown(5000).catch((error: unknown) => {
+			logger.warn("Failed to flush PostHog events", { error });
+		});
 
 		logger.info("Closing database connection");
 		await closeDatabase();
