@@ -59,10 +59,10 @@ describe("content filter coverage labels", () => {
 	it("names the most frequent error and counts it as errors", () => {
 		const failure = { source: "openai", kind: "upstream_4xx", errorCount: 3 };
 		expect(mainFailureLabel({ ...failure, status: 429 })).toBe(
-			"most errors: 429 from OpenAI moderation (3)",
+			"most errors in hours with failed checks: 429 from OpenAI moderation (3)",
 		);
 		expect(mainFailureLabel({ ...failure, kind: "timeout", status: 0 })).toBe(
-			"most errors: timeout from OpenAI moderation (3)",
+			"most errors in hours with failed checks: timeout from OpenAI moderation (3)",
 		);
 	});
 });

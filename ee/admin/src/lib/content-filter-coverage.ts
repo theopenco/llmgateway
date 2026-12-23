@@ -56,7 +56,10 @@ export function rateLabel({
 	};
 }
 
-/** The most frequent error; its count is of errors, not of failed checks. */
+/**
+ * The most frequent error where checks failed. Its count is of errors, not of
+ * failed checks, and the rollup does not tie an error to a check.
+ */
 export function mainFailureLabel(failure: NonNullable<MainFailure>): string {
 	const reason =
 		failure.status > 0
@@ -65,5 +68,5 @@ export function mainFailureLabel(failure: NonNullable<MainFailure>): string {
 					ERROR_KIND_LABELS[failure.kind as ContentFilterErrorKind] ??
 					failure.kind
 				).toLowerCase();
-	return `most errors: ${reason} from ${classifierLabel({ classifier: failure.source, internalScope: "" })} (${formatNumber(failure.errorCount)})`;
+	return `most errors in hours with failed checks: ${reason} from ${classifierLabel({ classifier: failure.source, internalScope: "" })} (${formatNumber(failure.errorCount)})`;
 }

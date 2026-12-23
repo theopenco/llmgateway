@@ -419,7 +419,8 @@ const getViolations = createRoute({
 			// "failed" lists organizations with failed checks: the never scored
 			// first, then the ones without a usable rate. "shadow" lists the ones a
 			// shadow classifier flagged, those the deciding classifier never flagged
-			// first. Both leave models and providers ranked by violations.
+			// first. Both put the models with that gap first, the others after them,
+			// and leave providers ranked by violations.
 			sort: violationsSortSchema.default("violations").optional(),
 			minSampled: z.coerce.number().int().min(0).default(0).optional(),
 		}),
@@ -497,6 +498,18 @@ adminContentFilter.openapi(getViolations, async (c) => {
 		)
 		.limit(TOP_ORGANIZATIONS);
 
+	// The failed and shadow rankings put the models with that gap first, so the
+	// cap cannot hide them; the rest follow by violations.
+	const modelGaps = gapRanking(
+		contentFilterHourlyModelStats,
+		sort,
+		gte(contentFilterHourlyModelStats.hourTimestamp, windowStart),
+		[
+			contentFilterHourlyModelStats.usedModel,
+			contentFilterHourlyModelStats.usedProvider,
+		],
+	);
+
 	// Cross-tenant model ranking, independent of the org list cap: which models
 	// the filter flags most across the whole platform.
 	const globalModelRowsQuery = db
@@ -506,6 +519,7 @@ adminContentFilter.openapi(getViolations, async (c) => {
 			...modelVerdicts,
 		})
 		.from(contentFilterHourlyModelStats)
+		.leftJoin(modelGaps.shadowRank, modelGaps.onShadowRank)
 		.where(
 			and(
 				gte(contentFilterHourlyModelStats.hourTimestamp, windowStart),
@@ -519,9 +533,13 @@ adminContentFilter.openapi(getViolations, async (c) => {
 		.groupBy(
 			contentFilterHourlyModelStats.usedModel,
 			contentFilterHourlyModelStats.usedProvider,
+			modelGaps.shadowViolations,
 		)
 		.having(minSampled > 0 ? gte(modelSampled, minSampled) : undefined)
 		.orderBy(
+			...(sort === "failed" || sort === "shadow"
+				? modelGaps[sort].orderBy
+				: []),
 			...(sort === "rate"
 				? [desc(modelViolationRate), desc(modelViolations), desc(modelSampled)]
 				: [desc(modelViolations), desc(modelSampled)]),

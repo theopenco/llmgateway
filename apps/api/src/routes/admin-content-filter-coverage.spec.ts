@@ -15,6 +15,7 @@ interface Verdicts {
 	internalScope?: string;
 	hours?: number;
 	projectId?: string;
+	usedModel?: string;
 	/** Requests checked: durationCount in the rollup. */
 	checked: number;
 	scored: number;
@@ -62,11 +63,13 @@ async function seedVerdicts(organizationId: string, verdicts: Verdicts) {
 		),
 	];
 	await db.insert(tables.contentFilterHourlyStats).values(rows);
-	await db
-		.insert(tables.contentFilterHourlyModelStats)
-		.values(
-			rows.map((r) => ({ ...r, usedModel: MODEL, usedProvider: PROVIDER })),
-		);
+	await db.insert(tables.contentFilterHourlyModelStats).values(
+		rows.map((r) => ({
+			...r,
+			usedModel: verdicts.usedModel ?? MODEL,
+			usedProvider: PROVIDER,
+		})),
+	);
 }
 
 async function seedErrors(
@@ -535,6 +538,58 @@ describe("admin content filter coverage", () => {
 			expect(ids(await ranked("failed"))).toEqual([]);
 			expect(ids(await ranked("shadow"))).toEqual([]);
 		});
+	});
+
+	test("the model list leads with the models that have the gap", async () => {
+		// More models with a violation than the list has rows.
+		for (let i = 0; i < 26; i++) {
+			await seedVerdicts("busy", {
+				projectId: `proj-${i}`,
+				usedModel: `test-provider/busy-${i}`,
+				checked: 400,
+				scored: 400,
+				violations: 10,
+			});
+		}
+		await seedVerdicts("gaps", {
+			usedModel: "test-provider/unscored",
+			checked: 5,
+			scored: 0,
+		});
+		await seedVerdicts("gaps", {
+			projectId: "proj-shadow",
+			usedModel: "test-provider/shadow-only",
+			checked: 40,
+			scored: 40,
+		});
+		await seedVerdicts("gaps", {
+			projectId: "proj-shadow",
+			usedModel: "test-provider/shadow-only",
+			classifier: "internal",
+			role: "shadow",
+			checked: 40,
+			scored: 40,
+			violations: 3,
+		});
+		const models = async (sort?: string) =>
+			(await ranked(sort)).models.map(
+				(model: { usedModel: string }) => model.usedModel,
+			);
+
+		const byDefault = await models();
+		expect(byDefault).toHaveLength(25);
+		expect(byDefault).not.toContain("test-provider/unscored");
+		expect(byDefault).not.toContain("test-provider/shadow-only");
+
+		// The others still follow: the list is where a model gets selected.
+		for (const [sort, model] of [
+			["failed", "test-provider/unscored"],
+			["shadow", "test-provider/shadow-only"],
+		]) {
+			const listed = await models(sort);
+			expect(listed).toHaveLength(25);
+			expect(listed[0]).toBe(model);
+		}
 	});
 
 	test("ranks by the strongest shadow classifier, not their sum", async () => {

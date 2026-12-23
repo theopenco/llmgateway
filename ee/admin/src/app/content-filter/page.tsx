@@ -649,7 +649,11 @@ export default async function ContentFilterPage({
 								standing out.
 								{sort === "rate"
 									? ` Ranked by violation rate among ${groupBy}s with at least ${MIN_SAMPLED_FOR_RATE} scored requests.`
-									: " Ranked by violation count."}{" "}
+									: groupBy === "model" && sort === "failed"
+										? " Models with failed checks come first, those never scored on top; the others follow by violation count."
+										: groupBy === "model" && sort === "shadow"
+											? " Models a shadow classifier flagged come first; the others follow by violation count."
+											: " Ranked by violation count."}{" "}
 								A request retried on another model counts once per model. Select
 								a {groupBy} to see which organizations drive it.
 							</CardDescription>

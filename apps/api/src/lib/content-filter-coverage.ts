@@ -25,6 +25,9 @@ export const RATE_MIN_SAMPLED = 20;
 
 type StatsTable =
 	typeof contentFilterHourlyStats | typeof contentFilterHourlyModelStats;
+type StatsKey =
+	| StatsTable["organizationId"]
+	| (typeof contentFilterHourlyModelStats)["usedModel" | "usedProvider"];
 type StatsRole = "deciding" | "shadow";
 
 export const coverageSchema = z.object({
@@ -42,9 +45,10 @@ export const coverageSchema = z.object({
 
 export type Coverage = z.infer<typeof coverageSchema>;
 
-// Most frequent moderation error behind the failed deciding checks. Counts
-// errors, not checks: one check can fail several calls, and one that had
-// nothing it could score fails without an error.
+// Most frequent moderation error in the hours with failed deciding checks.
+// Counts errors, not checks: one check can fail several calls, one that had
+// nothing it could score fails without an error, and one that was flagged from
+// a partial read is scored yet records its errors.
 export const mainFailureSchema = z.object({
 	source: z.string(),
 	kind: z.string(),
@@ -131,10 +135,16 @@ export function sumCoverage(rows: CheckCounts[]): Coverage {
 }
 
 /**
- * The "failed" and "shadow" rankings, shared by both organization tables.
- * Left join `shadowRank` on `onShadowRank` and group by `shadowViolations`.
+ * The "failed" and "shadow" rankings of whatever `keys` identify: organizations
+ * unless given. Left join `shadowRank` on `onShadowRank` and group by
+ * `shadowViolations`. Without `having`, rows lacking the gap come last, tied.
  */
-export function gapRanking(stats: StatsTable, sort: string, slice?: SQL) {
+export function gapRanking(
+	stats: StatsTable,
+	sort: string,
+	slice?: SQL,
+	keys: StatsKey[] = [stats.organizationId],
+) {
 	const deciding = verdictColumns(stats, "deciding");
 	const failed = sql`(${deciding.checkedCount} - ${deciding.sampledCount})`;
 	const perClassifier = and(
@@ -144,21 +154,31 @@ export function gapRanking(stats: StatsTable, sort: string, slice?: SQL) {
 		// Only the shadow ranking needs it; elsewhere nothing is scanned.
 		sort === "shadow" ? undefined : sql`false`,
 	);
+	const columns = sql.join(keys, sql`, `);
+	const names = sql.join(
+		keys.map((key) => sql.identifier(key.name)),
+		sql`, `,
+	);
 	// The shadow classifier that flagged most, never a sum across classifiers.
 	const shadowRank = sql`(
-		select organization_id, max(violations) as violations
+		select ${names}, max(violations) as violations
 		from (
-			select ${stats.organizationId}, sum(${stats.violationCount}) as violations
+			select ${columns}, sum(${stats.violationCount}) as violations
 			from ${stats}
 			where ${perClassifier}
-			group by ${stats.organizationId}, ${stats.classifier}, ${stats.internalScope}
+			group by ${columns}, ${stats.classifier}, ${stats.internalScope}
 		) as per_classifier
-		group by organization_id
+		group by ${names}
 	) as shadow_rank`;
 	const shadowViolations = sql`shadow_rank.violations`;
+	const flagged = sql`coalesce(${shadowViolations}, 0)`;
 	return {
 		shadowRank,
-		onShadowRank: sql`shadow_rank.organization_id = ${stats.organizationId}`,
+		onShadowRank: and(
+			...keys.map(
+				(key) => sql`shadow_rank.${sql.identifier(key.name)} = ${key}`,
+			),
+		),
 		shadowViolations,
 		// An organization the deciding classifier never scored must not fall
 		// under the row limit, so those come first, then the ones without a
@@ -168,17 +188,17 @@ export function gapRanking(stats: StatsTable, sort: string, slice?: SQL) {
 			orderBy: [
 				desc(sql`(${deciding.sampledCount} = 0)`),
 				desc(
-					sql`(${deciding.sampledCount} < ${RATE_MIN_SAMPLED} or ${failed} > ${deciding.sampledCount})`,
+					sql`(${failed} > 0 and (${deciding.sampledCount} < ${RATE_MIN_SAMPLED} or ${failed} > ${deciding.sampledCount}))`,
 				),
 				desc(failed),
 			],
 		},
 		// Same for the ones only a shadow classifier flagged.
 		shadow: {
-			having: sql`${shadowViolations} > 0`,
+			having: sql`${flagged} > 0`,
 			orderBy: [
-				desc(sql`(${deciding.violationCount} = 0)`),
-				desc(shadowViolations),
+				desc(sql`(${flagged} > 0 and ${deciding.violationCount} = 0)`),
+				desc(flagged),
 			],
 		},
 	};
@@ -305,9 +325,10 @@ export async function loadVerdictBreakdown(
 }
 
 /**
- * Main reason the deciding checks of each organization failed. The error rollup
- * has no role, so an error counts only when its classifier failed a deciding
- * check in the same project and hour and ran no shadow check there.
+ * Most frequent error where the deciding checks of each organization failed. The
+ * error rollup has no role, so an error counts only when its classifier failed a
+ * deciding check in the same project and hour and ran no shadow check there. It
+ * does not say which check an error came from either.
  */
 export async function loadMainFailures(
 	organizationIds: string[],
