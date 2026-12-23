@@ -57,8 +57,8 @@ pnpm --filter mobile test:upstream
 pnpm --filter mobile test:gateway
 ```
 
-The launcher replaces environment provider credentials with OpenAI, xAI, and Gemini mocks at
-`GATEWAY_PORT + 8`. The flows select the seeded test organization. Stop both
+The launcher replaces environment provider credentials with OpenAI, xAI, Gemini and
+Mistral mocks at `GATEWAY_PORT + 8`. The flows select the seeded test organization. Stop both
 processes after testing.
 
 For `e2e/connectors.yaml`, start the API with `pnpm --filter mobile test:api`
@@ -114,10 +114,10 @@ Audio playback uses Audio API with FFmpeg for the studio's encoded formats.
 Its controls import Reanimated and Gesture Handler. The Audio API patch updates
 two C++ calls to Worklets 0.12's `runSync` API.
 
-## Redesign validation (1.1 build 14)
+## Redesign validation (1.1 build 15)
 
-- Jest: 76 suites, 453 tests. ESLint, Prettier and TypeScript are clean.
-- Maestro: all 60 flows in `e2e/` pass on iOS 26 simulators (iPhone 17 Pro,
+- Jest: 76 suites, 460 tests. ESLint, Prettier and TypeScript are clean.
+- Maestro: all 61 flows in `e2e/` pass on iOS 26 simulators (iPhone 17 Pro,
   iPhone 17 Pro Max, iPad mini) against the isolated stack and its mocks.
 
 The flows cover:
@@ -135,8 +135,8 @@ The flows cover:
   request that was interrupted, in chats and comparisons.
 - **Studios:** pictures, vector pictures, video, speech in every format, canvas,
   decisions, comparing models, history, and saving and sharing.
-- **Voice:** calls with OpenAI and Gemini models, live transcription, and a denied
-  microphone.
+- **Voice:** calls with OpenAI and Gemini models, live transcription, dictation, a
+  denied microphone, and the personal workspace, whose calls run in a regular one.
 - **Group discussion** and **Sandbox Escape**, with replays, links and rankings.
 - **Reporting:** a group reply, a call reply and a workspace conversation reach
   the abuse queue with the right reference, and only that item is hidden.
@@ -146,6 +146,9 @@ The flows cover:
 By hand, on builds 9 to 13: live models in every studio, a stack that answered the
 first tries of each call with a plain 503, the on-screen keyboard from iPhone SE to
 iPad, a small iPad window, and TestFlight on a Mac with Apple silicon.
+
+The call and transcription code of build 15 also ran from a script against
+production, with OpenAI and Gemini voices and recorded speech.
 
 Not checked: iPhone and iPad hardware, and iOS versions before 26.
 
@@ -158,9 +161,23 @@ relaunch the app:
 xcrun simctl spawn <device-id> defaults write com.apple.Preferences AutomaticMinimizationEnabled -bool NO
 ```
 
+Turn password AutoFill off while the simulator is shut down. Otherwise iOS starts a
+Safari service at each sign-in, and Maestro's driver can hang or stop with it:
+
+```sh
+cd ~/Library/Developer/CoreSimulator/Devices/<device-id>/data
+for file in \
+  Containers/Shared/SystemGroup/systemgroup.com.apple.configurationprofiles/Library/ConfigurationProfiles/UserSettings.plist \
+  Library/UserConfigurationProfiles/EffectiveUserSettings.plist \
+  Library/UserConfigurationProfiles/PublicInfo/PublicEffectiveUserSettings.plist
+do
+  plutil -replace restrictedBool.allowPasswordAutoFill.value -bool NO "$file"
+done
+```
+
 Signing in renews the seeded member's gateway key, which ends a call or a
-transcription on another simulator. Run `voice*`, `transcription*`, `reporting`,
-`redesign` and `video-microphone` on one simulator at a time.
+transcription on another simulator. Run `voice*`, `transcription*`, `personal-voice`,
+`reporting`, `redesign` and `video-microphone` on one simulator at a time.
 
 `reporting.yaml` reads the abuse queue, so it needs `test:account-api`. The API takes
 five reports an hour from one address; between runs, delete
@@ -251,7 +268,7 @@ would need a French encryption declaration, because the listing includes France.
 ## Delivery checklist
 
 A checkbox requires observed behavior, not just a screen or passing type check.
-Checked items were seen working in the redesign, 1.1 build 14.
+Checked items were seen working in the redesign, 1.1 build 15.
 
 - [x] Sign-in, secure session restoration, sign-out, signup/reset, account deletion
 - [x] Chat: streaming, model selection/favorites, search, reasoning, attachments, web search, stop/retry/edit/fork, settings
@@ -273,8 +290,8 @@ Checked items were seen working in the redesign, 1.1 build 14.
 - [x] Production JavaScript bundle and signed simulator build
 - [x] Signed device archive
 - [x] Recorded simulator demo
-- [x] TestFlight upload and processing: 1.1 build 14, seen in TestFlight
-- [x] Export compliance: 1.1 build 13, confirmed in App Store Connect
+- [x] TestFlight upload, processing and export compliance: 1.1 build 15, confirmed in App Store Connect
+- [x] Beta App Review: 1.1 build 15, approved for the public link
 
 Production configuration lives in `src/config.ts`. Do not publish credentials or
 local test recordings containing personal accounts. Test against seeded local data.
