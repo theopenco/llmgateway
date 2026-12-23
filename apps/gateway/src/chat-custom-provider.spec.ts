@@ -34,6 +34,7 @@ const ROUTING_METRIC_MAPPING_ID = "custom-routing-openai-metric";
 
 // When set, the mock rejects requests sent with the custom provider's key.
 let customFailure: { status: number; body: unknown } | null = null;
+let customUsage: Record<string, unknown> | null = null;
 
 const mockRequests: Array<{
 	path: string;
@@ -135,7 +136,7 @@ mockServer.on(
 					finish_reason: "stop",
 				},
 			],
-			usage: {
+			usage: customUsage ?? {
 				prompt_tokens: 10,
 				completion_tokens: 5,
 				total_tokens: 15,
@@ -279,6 +280,7 @@ describe("Custom Provider", () => {
 		await cleanupDb();
 		mockRequests.length = 0;
 		customFailure = null;
+		customUsage = null;
 		resetKeyHealth();
 	});
 
@@ -452,6 +454,41 @@ describe("Custom Provider", () => {
 	});
 
 	describe("Success cases - custom provider with provider name", () => {
+		test("stores a long model name in full and leaves out unreadable token counts", async () => {
+			await setupTestData({
+				mode: "api-keys",
+				plan: "enterprise",
+				includeProviderKey: true,
+			});
+			customUsage = {
+				prompt_tokens: "abc",
+				completion_tokens: 5,
+				total_tokens: "NaN",
+			};
+			const model = `my-custom/${"m".repeat(100_000)}`;
+
+			const res = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"x-request-id": "custom-usage",
+					Authorization: `Bearer ${TEST_TOKEN}`,
+				},
+				body: JSON.stringify({
+					model,
+					messages: [{ role: "user", content: "hello" }],
+				}),
+			});
+
+			expect(res.status).toBe(200);
+			expect(await waitForLogByRequestId("custom-usage")).toMatchObject({
+				requestedModel: model,
+				promptTokens: null,
+				completionTokens: "5",
+				totalTokens: null,
+			});
+		});
+
 		test("streams weighted routes through custom and catalog mappings", async () => {
 			await setupTestData({
 				mode: "api-keys",

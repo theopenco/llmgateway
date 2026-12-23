@@ -64,6 +64,8 @@ import {
 import { orgRateLimitMiddleware } from "./middleware/org-rate-limit.js";
 import { rejectionLogMiddleware } from "./middleware/rejection-log.js";
 import { requestDecompressionMiddleware } from "./middleware/request-decompression.js";
+import { requestIdMiddleware } from "./middleware/request-id.js";
+import { storableTextMiddleware } from "./middleware/storable-text.js";
 import { tracingMiddleware } from "./middleware/tracing.js";
 import { unverifiedAccountMiddleware } from "./middleware/unverified-account.js";
 import { models } from "./models/route.js";
@@ -138,6 +140,7 @@ const requestLifecycleMiddleware = createRequestLifecycleMiddleware({
 
 // Add tracing middleware first so instrumentation stays active for downstream handlers
 app.use("*", tracingMiddleware);
+app.use("*", requestIdMiddleware);
 app.use("*", requestLifecycleMiddleware);
 app.use("*", honoRequestLogger);
 app.use("*", corsMiddleware);
@@ -197,6 +200,9 @@ app.use("*", async (c, next) => {
 	}
 	return await next();
 });
+
+// After the content-type check, which rejects without reading the body.
+app.use("*", storableTextMiddleware);
 
 app.onError((error, c) => {
 	if (error instanceof UnsupportedAudioFormatError) {
