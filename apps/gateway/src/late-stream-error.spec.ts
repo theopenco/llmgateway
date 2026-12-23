@@ -464,6 +464,20 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(await waitForLogs(2)).toHaveLength(2);
 	});
 
+	test("a timeout reads as timeout_error on /v1/messages", async () => {
+		vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "500");
+		replies = [
+			(res) => {
+				res.write(frame(lifecycle("response.created", "short")));
+			},
+		];
+		const body = await (
+			await request({ model: "azure/gpt-5.5" }, { path: "/v1/messages" })
+		).text();
+		expect(body).toContain('"type":"timeout_error"');
+		expect(await waitForLogs(1)).toHaveLength(1);
+	});
+
 	test("a model chain still changes models on a timeout before any reasoning", async () => {
 		vi.stubEnv("AI_STREAMING_TIMEOUT_MS", "500");
 		replies = [
