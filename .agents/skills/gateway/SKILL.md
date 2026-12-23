@@ -82,8 +82,16 @@ provider's text. Real client errors pass through, as does a 403 for a raw voice
 id the customer sent. `Retry-After` on the 502 means throttled: the batch worker
 requeues without counting the attempt, so keep it off other 502s.
 `x-should-retry: false` stops pointless SDK retries. New endpoints call the
-helper the same way. Not yet aligned: `/v1/videos` (`fetchUpstreamJson`), and
-chat, which still returns the provider's text on platform keys.
+helper the same way. Not yet aligned: chat, which still returns the provider's
+text on platform keys.
+
+`/v1/videos` does the same once key rotation and provider fallback are
+exhausted. `fetchUpstreamJson` throws `UpstreamVideoError` with the upstream
+headers and raw body, also for an error inside an HTTP 200; a provider with its
+own shape for those passes a reader (`readMinimaxVideoError`). The route writes
+the log row itself, because the rejection log skips 5xx answers. Fal and Kling
+preview submissions rotate only on 401, 403 or our own key cap, since any other
+failure may already be charged.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests

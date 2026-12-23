@@ -4204,7 +4204,8 @@ export function startMockServer(
 			{
 				fetch: handleRequest,
 				port,
-				hostname,
+				// Loopback only: the mock must not answer the local network.
+				hostname: hostname ?? "127.0.0.1",
 			},
 			(info) => {
 				const serverUrl = new URL("http://localhost");
