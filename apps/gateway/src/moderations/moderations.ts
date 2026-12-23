@@ -53,6 +53,7 @@ import { calculateDataStorageCost, insertLog } from "@/lib/logs.js";
 import { formatUsedModelForDisplay } from "@/lib/model-response-id.js";
 import {
 	getExcludedModerationEnvIndices,
+	isModerationKeySpreadEnabled,
 	markModerationKeyRateLimited,
 	moderationEnvKeyId,
 	resolveModerationCredential,
@@ -504,6 +505,7 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 	let usedToken: string | undefined;
 	let configIndex = 0;
 	let envVarName: string | undefined;
+	let spreadKeys = false;
 
 	if (project.mode === "api-keys") {
 		providerKey = await findProviderKey(
@@ -528,7 +530,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			"",
 		);
 
-		const platformCredential = await resolveModerationCredential({
+		spreadKeys = await isModerationKeySpreadEnabled();
+		const platformCredential = await resolveModerationCredential(spreadKeys, {
 			selectionScope: upstreamModel,
 			variant: envVariant,
 			organizationId: project.organizationId,
@@ -557,7 +560,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 				"No API key set for provider. ",
 			);
 
-			const platformCredential = await resolveModerationCredential({
+			spreadKeys = await isModerationKeySpreadEnabled();
+			const platformCredential = await resolveModerationCredential(spreadKeys, {
 				selectionScope: upstreamModel,
 				variant: envVariant,
 				organizationId: project.organizationId,
@@ -661,9 +665,10 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		};
 		if (managedKey) {
 			triedManagedKeyIds.add(managedKey.id);
-			const next = await resolveModerationCredential(managedOptions).catch(
-				() => undefined,
-			);
+			const next = await resolveModerationCredential(
+				spreadKeys,
+				managedOptions,
+			).catch(() => undefined);
 
 			// A passed-over managed key can come after the env keys: stop there.
 			if (
@@ -686,7 +691,8 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		try {
 			const envResult = getProviderEnv("openai", {
 				selectionScope: upstreamModel,
-				excludedIndices: await getExcludedModerationEnvIndices(
+				excludedIndices: getExcludedModerationEnvIndices(
+					spreadKeys,
 					envVarName,
 					upstreamModel,
 					triedEnvIndices,
@@ -698,9 +704,10 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 			envVarName = envResult.envVarName;
 			return true;
 		} catch {
-			const next = await resolvePassedOverModerationKey(managedOptions).catch(
-				() => undefined,
-			);
+			const next = await resolvePassedOverModerationKey(
+				spreadKeys,
+				managedOptions,
+			).catch(() => undefined);
 			if (!next) {
 				return false;
 			}

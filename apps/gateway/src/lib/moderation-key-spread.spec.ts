@@ -54,7 +54,7 @@ describe("isModerationKeySpreadEnabled", () => {
 		vi.mocked(getContentFilterSettings).mockReturnValue(new Promise(() => {}));
 		const settled = vi.fn();
 		void isModerationKeySpreadEnabled().then(settled);
-		await vi.advanceTimersByTimeAsync(1_000);
+		await vi.advanceTimersByTimeAsync(100);
 		expect(settled).toHaveBeenCalledExactlyOnceWith(false);
 	});
 });

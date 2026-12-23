@@ -20,7 +20,7 @@ import { getContentFilterSettings } from "./cached-queries.js";
 const MAX_SKIP_MS = 24 * 60 * 60 * 1000;
 
 /** A moderation call never waits longer than this for the setting. */
-const SETTING_TIMEOUT_MS = 1_000;
+const SETTING_TIMEOUT_MS = 100;
 const SETTING_WARNING_INTERVAL_MS = 60_000;
 
 /**
@@ -43,7 +43,8 @@ export function resetModerationKeySpread(): void {
 /**
  * The `spreadModerationKeys` admin setting. A cached value from before it
  * existed is off, and so is a setting that cannot be read in time: moderation
- * then keeps the usual key order instead of failing or waiting.
+ * then keeps the usual key order instead of failing or waiting. Read it once per
+ * moderation call and pass the answer to the helpers below, retries included.
  */
 export async function isModerationKeySpreadEnabled(): Promise<boolean> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -133,16 +134,17 @@ function freeEnvIndices(
 }
 
 /**
- * The platform credential for one `/v1/moderations` attempt. With the setting
+ * The platform credential for one `/v1/moderations` attempt. With `spreadKeys`
  * off this is `resolvePlatformCredential`. With it on, the first attempt starts
  * at the next eligible key, and every attempt passes over rate-limited keys
  * while a healthy one is free; otherwise it falls back to the usual order.
  * Which keys are eligible, and dedicated ones going first, stays the same.
  */
 export async function resolveModerationCredential(
+	spreadKeys: boolean,
 	options: ResolvePlatformCredentialOptions,
 ): Promise<PlatformCredential> {
-	if (!(await isModerationKeySpreadEnabled())) {
+	if (!spreadKeys) {
 		return await resolvePlatformCredential("openai", options);
 	}
 	const firstAttempt = !options.excludedProviderKeyIds?.size;
@@ -197,14 +199,15 @@ export async function resolveModerationCredential(
 }
 
 /**
- * With the setting on, a managed key the call has not tried, for when every env
+ * With `spreadKeys` on, a managed key the call has not tried, for when every env
  * key has failed: a rate-limited dedicated key is passed over for its env
  * fallback, and would otherwise never be tried.
  */
 export async function resolvePassedOverModerationKey(
+	spreadKeys: boolean,
 	options: ResolvePlatformCredentialOptions,
 ): Promise<PlatformCredential | undefined> {
-	if (!(await isModerationKeySpreadEnabled())) {
+	if (!spreadKeys) {
 		return undefined;
 	}
 	const credential = await resolvePlatformCredential("openai", options);
@@ -213,14 +216,15 @@ export async function resolvePassedOverModerationKey(
 
 /**
  * Env indices a `/v1/moderations` retry leaves out: the tried ones, plus, with
- * the setting on, the rate-limited ones while another is free.
+ * `spreadKeys` on, the rate-limited ones while another is free.
  */
-export async function getExcludedModerationEnvIndices(
+export function getExcludedModerationEnvIndices(
+	spreadKeys: boolean,
 	envVarName: string,
 	selectionScope: string,
 	tried: ReadonlySet<number>,
-): Promise<ReadonlySet<number>> {
-	if (!(await isModerationKeySpreadEnabled())) {
+): ReadonlySet<number> {
+	if (!spreadKeys) {
 		return tried;
 	}
 	const free = freeEnvIndices(envVarName, selectionScope, tried);

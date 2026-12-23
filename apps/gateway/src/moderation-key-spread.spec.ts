@@ -11,11 +11,24 @@ import { app } from "./app.js";
 import { resetContentFilterCredentialCooldowns } from "./chat/tools/content-filter-credential.js";
 import { checkOpenAIContentFilter } from "./chat/tools/openai-content-filter.js";
 import { resetKeyHealth } from "./lib/api-key-health.js";
-import { findManagedProviderKey } from "./lib/cached-queries.js";
+import {
+	findManagedProviderKey,
+	getContentFilterSettings,
+} from "./lib/cached-queries.js";
 import { withManagedKeySelection } from "./lib/managed-key-selection.js";
 import { resetModerationKeySpread } from "./lib/moderation-key-spread.js";
 import { createGatewayApiTestHarness } from "./test-utils/gateway-api-test-harness.js";
 import { clearCache } from "./test-utils/test-helpers.js";
+
+import type * as CachedQueries from "./lib/cached-queries.js";
+
+vi.mock("./lib/cached-queries.js", async (importOriginal) => {
+	const original = await importOriginal<typeof CachedQueries>();
+	return {
+		...original,
+		getContentFilterSettings: vi.fn(original.getContentFilterSettings),
+	};
+});
 
 interface Answer {
 	status: number;
@@ -33,6 +46,7 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 		resetKeyHealth();
 		resetContentFilterCredentialCooldowns();
 		resetModerationKeySpread();
+		vi.mocked(getContentFilterSettings).mockClear();
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		previousProviderEnv = new Map(
 			Object.entries(process.env).filter(([name]) => name.startsWith("LLM_")),
@@ -351,6 +365,34 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 			expect(attempts).toEqual(["limited"]);
 		});
 
+		it("reads the setting once per request, retries included", async () => {
+			await spreadOn();
+			for (const [index, id] of ["first", "second", "third"].entries()) {
+				await seedKey(id, index);
+			}
+			const attempts = observeUpstream({
+				first: { status: 500 },
+				second: { status: 500 },
+			});
+			expect(await moderate()).toEqual([200]);
+			expect(attempts).toEqual(["first", "second", "third"]);
+			expect(getContentFilterSettings).toHaveBeenCalledOnce();
+		});
+
+		it("reads the setting once when env keys fail over", async () => {
+			await spreadOn();
+			process.env.LLM_OPENAI_API_KEY = "token-one,token-two,token-three";
+			process.env.LLM_OPENAI_BASE_URL = harness.mockServerUrl;
+			const attempts = observeUpstream({
+				one: { status: 500 },
+				two: { status: 500 },
+				three: { status: 500 },
+			});
+			await moderate();
+			expect(attempts).toHaveLength(3);
+			expect(getContentFilterSettings).toHaveBeenCalledOnce();
+		});
+
 		it("stays on ordered keys for a request whose cursor failed", async () => {
 			await spreadOn();
 			for (const [index, id] of ["first", "second", "third"].entries()) {
@@ -513,6 +555,18 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 			expect(countOf(attempts, "first")).toBe(0);
 			expect(countOf(attempts, "second")).toBe(3);
 			expect(countOf(attempts, "third")).toBe(3);
+		});
+
+		it("reads the setting once per call, retries included", async () => {
+			await spreadOn();
+			await seedKey("first", 0);
+			await seedKey("second", 1);
+			const attempts = observeUpstream({
+				first: { status: 429, retryAfter: 60 },
+			});
+			expect(await filter()).toEqual([true]);
+			expect(attempts).toEqual(["first", "second"]);
+			expect(getContentFilterSettings).toHaveBeenCalledOnce();
 		});
 
 		it("learns a rate limit from /v1/moderations", async () => {
