@@ -106,9 +106,11 @@ the held events replay into the normal parser and bill there;
 A canceled stream bills the provider's latest output count plus an estimate of
 the output delivered after it (`canceledStreamOutputTokens`), never the larger of
 the count and an estimate of everything: some providers send a running count.
-Record a count only after the event's own output is added. A count from before
-any output, as in Anthropic's `message_start`, covers none of it, so there the
-larger of the two is billed. The reported prompt and cache tokens apply in every case.
+Record a count only after the event's own output is added. Anthropic's
+`message_start` count covers no output, so there the larger of the two is billed;
+every other early count (hidden reasoning) is real. A 0 is no count, and a count
+of reasoning alone covers no text. The reported prompt and cache tokens apply in
+every case.
 
 Generic 4xx wording such as "X is not supported for this model" or
 `unsupported_content_type` stays a client error: users sending wrong requests

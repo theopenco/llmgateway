@@ -4,7 +4,10 @@ import type { ToolCall } from "./types.js";
 
 /** The size of everything a stream delivered that is billed as output. */
 export interface StreamedOutput {
-	characters: number;
+	/** Characters of text and tool calls. */
+	text: number;
+	/** Characters of reasoning. */
+	reasoning: number;
 	imageTokens: number;
 }
 
@@ -13,49 +16,79 @@ export function measureStreamedOutput(stream: {
 	text: string;
 	reasoning: string;
 	toolCalls: readonly (Pick<ToolCall, "function"> | null | undefined)[] | null;
+	imageCount: number;
 	imageByteSize: number;
+	/** The model's fixed number; the size decides without one. */
+	tokensPerImage: number | undefined;
 }): StreamedOutput {
-	let characters = stream.text.length + stream.reasoning.length;
+	let text = stream.text.length;
 	for (const call of stream.toolCalls ?? []) {
 		if (call) {
-			characters += call.function.name.length;
-			characters += call.function.arguments?.length ?? 0;
+			text += call.function.name.length;
+			text += call.function.arguments?.length ?? 0;
 		}
 	}
-	return {
-		characters,
-		imageTokens:
-			stream.imageByteSize > 0
+	let imageTokens = 0;
+	if (stream.imageCount > 0) {
+		imageTokens =
+			stream.tokensPerImage === undefined
 				? 258 + Math.ceil(stream.imageByteSize / 750)
-				: 0,
-	};
+				: stream.imageCount * stream.tokensPerImage;
+	}
+	return { text, reasoning: stream.reasoning.length, imageTokens };
 }
 
-/** An output count of the provider and what had arrived with it. */
+/** What the provider counted so far and the delivered output it covers. */
 export interface StreamedOutputCount {
 	tokens: number;
-	delivered: StreamedOutput;
+	/** The part of `tokens` that is reasoning. */
+	reasoningTokens: number;
+	covered: StreamedOutput;
+	/** Anthropic's first event: a start value, not a count of output. */
+	isOpening: boolean;
 }
 
+const NOTHING_COUNTED: StreamedOutputCount = {
+	tokens: 0,
+	reasoningTokens: 0,
+	covered: { text: 0, reasoning: 0, imageTokens: 0 },
+	isOpening: false,
+};
+
 /**
- * The count to keep once a stream event reported `tokens`. A zero next to
- * delivered output is a placeholder, not a count of it.
+ * The count to keep once a stream event reported one. A zero counts nothing. A
+ * count of reasoning alone renews that part and covers no text or image.
  */
 export function nextStreamedOutputCount(
 	previous: StreamedOutputCount | null,
-	tokens: number,
+	event: {
+		tokens: number;
+		reasoningTokens: number | null;
+		isOpening: boolean;
+	},
 	delivered: StreamedOutput,
-): StreamedOutputCount | null {
-	const hasOutput = delivered.characters > 0 || delivered.imageTokens > 0;
-	return tokens > 0 || !hasOutput ? { tokens, delivered } : previous;
+): StreamedOutputCount {
+	const { tokens, isOpening } = event;
+	if (tokens === 0) {
+		return previous ?? NOTHING_COUNTED;
+	}
+	const reasoningTokens = event.reasoningTokens ?? 0;
+	if (isOpening || tokens !== reasoningTokens) {
+		return { tokens, reasoningTokens, covered: delivered, isOpening };
+	}
+	const base = previous && !previous.isOpening ? previous : NOTHING_COUNTED;
+	return {
+		tokens: base.tokens - base.reasoningTokens + reasoningTokens,
+		reasoningTokens,
+		covered: { ...base.covered, reasoning: delivered.reasoning },
+		isOpening: false,
+	};
 }
 
 /**
- * Output tokens billed for a stream the client canceled. The provider's last
- * count covers the output up to its event, and only what came after it is
- * estimated, so a final count is billed as reported. A count from before any
- * output (Anthropic opens with one) covers none of it: the larger of that count
- * and the estimate is billed.
+ * Output tokens billed for a stream the client canceled: the provider's last
+ * count plus an estimate of the delivered output it does not cover, so a final
+ * count is billed as reported. Anthropic's opening value is a minimum instead.
  */
 export function canceledStreamOutputTokens(stream: {
 	lastCount: StreamedOutputCount | null;
@@ -63,19 +96,16 @@ export function canceledStreamOutputTokens(stream: {
 	/** Limits the estimated part, for all choices together. */
 	maxOutput: number;
 }): number | null {
-	const counted = stream.lastCount?.delivered;
-	const tokens = stream.lastCount?.tokens ?? 0;
+	const { delivered } = stream;
+	const { tokens, covered, isOpening } = stream.lastCount ?? NOTHING_COUNTED;
 	const estimate =
 		estimateTokensFromTextLength(
-			stream.delivered.characters - (counted?.characters ?? 0),
+			delivered.text - covered.text + (delivered.reasoning - covered.reasoning),
 		) +
-		stream.delivered.imageTokens -
-		(counted?.imageTokens ?? 0);
+		(delivered.imageTokens - covered.imageTokens);
 	if (!stream.lastCount && estimate === 0) {
 		return null;
 	}
-	const isRunning =
-		counted && (counted.characters > 0 || counted.imageTokens > 0);
-	const output = isRunning ? tokens + estimate : estimate;
+	const output = isOpening ? estimate : tokens + estimate;
 	return Math.max(tokens, Math.min(output, stream.maxOutput));
 }

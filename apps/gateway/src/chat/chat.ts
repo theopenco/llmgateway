@@ -228,6 +228,7 @@ import {
 	getDynamicRouteBaselineCandidates,
 	isRoutedRequestedModel,
 	prefetchRoutingBaselineDiscounts,
+	resolveByResolution,
 	type RoutingBaselineCandidate,
 	isBilledFailureFinishReason,
 	isRefusalFinishReason,
@@ -13236,7 +13237,12 @@ chat.openapi(completions, async (c) => {
 						text: fullContent + fullRefusal,
 						reasoning: fullReasoningContent,
 						toolCalls: streamingToolCalls,
+						imageCount: outputImageCount,
 						imageByteSize,
+						tokensPerImage: resolveByResolution(
+							getUsedProviderMapping()?.imageOutputTokensByResolution,
+							image_config?.image_size,
+						),
 					});
 				let totalTokens = null;
 				let reasoningTokens: number | null = null;
@@ -14715,10 +14721,16 @@ chat.openapi(completions, async (c) => {
 								}
 								if (usage.completionTokens !== null) {
 									completionTokens = usage.completionTokens;
+								}
+								if (usage.reportedCompletionTokens !== null) {
 									// The event's own output was added above, so it is covered.
 									lastOutputCount = nextStreamedOutputCount(
 										lastOutputCount,
-										usage.completionTokens,
+										{
+											tokens: usage.reportedCompletionTokens,
+											reasoningTokens: usage.reasoningTokens,
+											isOpening: data.type === "message_start",
+										},
 										streamedOutput(),
 									);
 								}
@@ -15068,9 +15080,15 @@ chat.openapi(completions, async (c) => {
 					}
 
 					if (canceled) {
+						const delivered = streamedOutput();
+						if (imageOutputTokens !== null) {
+							imageOutputTokens +=
+								delivered.imageTokens -
+								(lastOutputCount?.covered.imageTokens ?? 0);
+						}
 						const outputTokens = canceledStreamOutputTokens({
 							lastCount: lastOutputCount,
-							delivered: streamedOutput(),
+							delivered,
 							maxOutput:
 								Math.min(
 									preparedMaxOutputTokens(requestBody) ?? Infinity,

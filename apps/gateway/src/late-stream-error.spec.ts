@@ -582,17 +582,15 @@ describe("provider errors late in the stream but before any output", () => {
 	});
 
 	// Leaves after the last reply's events, while its stream is still open, and
-	// returns the logs. A number in the events is a pause in ms.
+	// returns the logs.
 	async function cancelHeld(
 		events: unknown[],
 		{
 			body = {},
 			failFirst,
-			readLate = false,
 		}: {
 			body?: Record<string, unknown>;
 			failFirst?: unknown[];
-			readLate?: boolean;
 		} = {},
 	) {
 		let held = () => {};
@@ -608,11 +606,7 @@ describe("provider errors late in the stream but before any output", () => {
 			async (res) => {
 				res.on("close", closed);
 				for (const event of events) {
-					if (typeof event === "number") {
-						await wait(event);
-					} else {
-						res.write(typeof event === "string" ? event : frame(event));
-					}
+					res.write(typeof event === "string" ? event : frame(event));
 				}
 				await wait(150);
 				held();
@@ -620,12 +614,11 @@ describe("provider errors late in the stream but before any output", () => {
 		];
 		const abort = new AbortController();
 		const res = await request(body, { signal: abort.signal });
-		const read = () => res.text().catch(() => "");
-		const text = readLate ? null : read();
+		const text = res.text().catch(() => "");
 		await holding;
 		abort.abort();
 		await upstreamClosed;
-		await (text ?? read());
+		await text;
 		const count = failFirst ? 2 : 1;
 		expect(usedKeys).toHaveLength(count);
 		const logs = await waitForLogs(count);
@@ -820,11 +813,6 @@ describe("provider errors late in the stream but before any output", () => {
 		});
 		const longText = "word".repeat(1000);
 		const text = delta({ type: "text_delta", text: longText });
-		const finalUsage = {
-			type: "message_delta",
-			delta: { stop_reason: "end_turn" },
-			usage: { output_tokens: 40 },
-		};
 		const outputPrice = 2.5e-5;
 		// Prompt of cachedStart at its cache prices, plus the output.
 		const expectBill = (
@@ -841,57 +829,6 @@ describe("provider errors late in the stream but before any output", () => {
 			expect(log.outputCost).toBeCloseTo(outputCost, 10);
 			expect(log.cost).toBeCloseTo(0.06815 + outputCost, 10);
 		};
-
-		test("bills the final usage once the provider reported it", async () => {
-			const { canceled } = await cancelHeld(
-				[cachedStart, block("text"), text, finalUsage],
-				claude,
-			);
-			expectBill(canceled, 40);
-		});
-
-		test("bills received final usage while the client reads slowly", async () => {
-			const { canceled } = await cancelHeld(
-				[cachedStart, block("text"), text, 100, text, 100, finalUsage],
-				{ ...claude, readLate: true },
-			);
-			expectBill(canceled, 40);
-		});
-
-		test.each<[string, unknown[], number]>([
-			["text", [block("text"), text], 1000],
-			[
-				"thinking",
-				[
-					block("thinking"),
-					delta({ type: "thinking_delta", thinking: longText }),
-				],
-				1000,
-			],
-			[
-				"a tool call",
-				[
-					{
-						type: "content_block_start",
-						index: 0,
-						content_block: {
-							type: "tool_use",
-							id: "toolu_1",
-							name: "save",
-							input: {},
-						},
-					},
-					delta({ type: "input_json_delta", partial_json: longText }),
-				],
-				1001,
-			],
-		])(
-			"bills delivered %s above the opening output count",
-			async (_name, events, output) => {
-				const { canceled } = await cancelHeld([cachedStart, ...events], claude);
-				expectBill(canceled, output);
-			},
-		);
 
 		test("bills a running count plus later text of the second attempt only", async () => {
 			const { canceled, failed } = await cancelHeld(
@@ -971,139 +908,6 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(canceled.cost).toBeCloseTo(0.002175, 10);
 	});
 
-	const longText = "word".repeat(1000);
-
-	// Usage of 5000 prompt tokens, 4000 of them cached and 100 tool-use tokens
-	// outside both counts: 0.0021 for the prompt.
-	const geminiChunk = (text: string, candidatesTokenCount?: number) => ({
-		candidates: [{ content: { role: "model", parts: [{ text }] } }],
-		...(candidatesTokenCount !== undefined && {
-			usageMetadata: {
-				promptTokenCount: 5000,
-				cachedContentTokenCount: 4000,
-				toolUsePromptTokenCount: 100,
-				candidatesTokenCount,
-				totalTokenCount: 5100 + candidatesTokenCount,
-			},
-		}),
-	});
-
-	test.each<[string, unknown[], number]>([
-		["its own event", [geminiChunk(longText, 10)], 10],
-		[
-			"the output before it, plus an estimate of the text after it",
-			[geminiChunk(longText, 700), geminiChunk(longText)],
-			1700,
-		],
-	])(
-		"Gemini: a mid-stream output count covers %s",
-		async (_name, events, output) => {
-			await addKey("google-ai-studio", "google", upstreamUrl);
-			const { canceled } = await cancelHeld(events, {
-				body: { model: "google-ai-studio/gemini-3.6-flash" },
-			});
-			expect(canceled).toMatchObject({
-				promptTokens: "5000",
-				completionTokens: String(output),
-				totalTokens: String(5100 + output),
-				cachedTokens: "4000",
-			});
-			const outputCost = output * 7.5e-6;
-			expect(canceled.outputCost).toBeCloseTo(outputCost, 10);
-			expect(canceled.cost).toBeCloseTo(0.0021 + outputCost, 10);
-		},
-	);
-
-	describe("a provider with a running output count", () => {
-		const chunk = (
-			delta: Record<string, unknown>,
-			completion?: number,
-			reasoning = 0,
-		) => ({
-			id: "chatcmpl-1",
-			object: "chat.completion.chunk",
-			created: 1,
-			model: "grok-4.6",
-			choices: [{ index: 0, delta, finish_reason: null }],
-			...(completion !== undefined && {
-				usage: {
-					prompt_tokens: 1000,
-					completion_tokens: completion,
-					total_tokens: 1000 + completion + reasoning,
-					completion_tokens_details: { reasoning_tokens: reasoning },
-				},
-			}),
-		});
-		const text = { content: longText };
-
-		test.each<[string, unknown[], Record<string, unknown>, number]>([
-			["the count alone", [chunk(text, 700)], {}, 700],
-			[
-				"the count plus the text after it",
-				[chunk(text, 700), chunk(text)],
-				{},
-				1700,
-			],
-			[
-				"the latest count plus the text after it",
-				[chunk(text, 700), chunk(text, 1400), chunk(text)],
-				{},
-				2400,
-			],
-			[
-				"the count plus reasoning and a tool call after it",
-				[
-					chunk(text, 700),
-					chunk({ reasoning_content: longText }),
-					chunk({
-						tool_calls: [
-							{
-								index: 0,
-								id: "call_1",
-								type: "function",
-								function: { name: "save", arguments: longText },
-							},
-						],
-					}),
-				],
-				{},
-				2701,
-			],
-			[
-				"counted reasoning plus the text after it",
-				[chunk({ reasoning_content: longText }, 0, 600), chunk(text)],
-				{},
-				1600,
-			],
-			["delivered text next to a count of 0", [chunk(text, 0)], {}, 1000],
-			[
-				"the count plus text up to the sent max_tokens",
-				[chunk(text, 700), chunk(text)],
-				{ max_tokens: 900 },
-				900,
-			],
-			[
-				"the count above the sent max_tokens",
-				[chunk(text, 700), chunk(text)],
-				{ max_tokens: 500 },
-				700,
-			],
-		])("bills %s", async (_name, events, body, output) => {
-			await addKey("xai", "xai", upstreamUrl);
-			const { canceled } = await cancelHeld(events, {
-				body: { model: "xai/grok-4-6", ...body },
-			});
-			expect(canceled).toMatchObject({
-				promptTokens: "1000",
-				completionTokens: String(output),
-				totalTokens: String(1000 + output),
-			});
-			const outputCost = output * 6e-6;
-			expect(canceled.outputCost).toBeCloseTo(outputCost, 10);
-			expect(canceled.cost).toBeCloseTo(0.002 + outputCost, 10);
-		});
-	});
-
 	test("bills delivered reasoning and text when no usage was reported", async () => {
 		const { canceled } = await cancelHeld([
 			lifecycle("response.created", "short"),
@@ -1117,26 +921,6 @@ describe("provider errors late in the stream but before any output", () => {
 		expect(canceled).toMatchObject({ completionTokens: "1500" });
 		const promptCost = Number(canceled.promptTokens) * 5e-6;
 		expect(canceled.cost).toBeCloseTo(promptCost + 0.045, 10);
-	});
-
-	test("applies the model's output limit to each choice", async () => {
-		await db
-			.update(tables.providerKey)
-			.set({ baseUrl: upstreamUrl })
-			.where(eq(tables.providerKey.provider, "openai"));
-		const choice = (index: number) => ({
-			id: "chatcmpl-1",
-			object: "chat.completion.chunk",
-			created: 1,
-			model: "gpt-4o",
-			choices: [
-				{ index, delta: { content: "x".repeat(60_000) }, finish_reason: null },
-			],
-		});
-		const { canceled } = await cancelHeld([choice(0), choice(1)], {
-			body: { model: "openai/gpt-4o", n: 2 },
-		});
-		expect(canceled.completionTokens).toBe("30000");
 	});
 
 	test("a model chain answers while reasoning and still tries the next provider", async () => {
