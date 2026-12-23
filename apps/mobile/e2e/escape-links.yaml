@@ -5,29 +5,30 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Sandbox Escape"
+- tapOn: "Escape options"
 - tapOn: "Saved runs"
-- tapOn:
-    id: field-escape-replay-link
-- inputText: "https://example.com/escape/r/not-a-lounge-run"
-- tapOn: "Done typing"
-- tapOn: "Open replay link"
-- assertVisible: "Paste a Lounge Escape replay link."
-- launchApp
-- runFlow:
-    file: helpers/navigate.yaml
-    env:
-      DESTINATION: "Sandbox Escape"
-- tapOn: "Saved runs"
-- tapOn:
-    id: field-escape-replay-link
-- inputText: ${REPLAY_URL}
-- tapOn: "Done typing"
-- tapOn: "Open replay link"
-- assertVisible: "Escape replay"
-- assertVisible: "Hello, World · escaped"
 - scrollUntilVisible:
-    element: "Replay position"
+    element: "Open replay"
     direction: DOWN
+- tapOn:
+    id: "field-open-a-replay-someone-shared"
+- inputText: "https://example.com/escape/r/not-a-lounge-run"
+- pressKey: Enter
+- tapOn: "Open replay"
+- assertVisible: "Paste a Lounge Escape replay link."
+- tapOn:
+    id: "field-open-a-replay-someone-shared"
+- eraseText: 100
+# The first tap lands in the middle of the text.
+- tapOn:
+    id: "field-open-a-replay-someone-shared"
+- eraseText: 100
+- inputText: ${REPLAY_URL}
+- pressKey: Enter
+- tapOn: "Open replay"
+- extendedWaitUntil:
+    visible: "Escaped · Score .*"
+    timeout: 15000
 - tapOn: "Replay position"
-- assertVisible: "Replay position [78] / 15"
+- assertVisible: "[78] / 15"
 - takeScreenshot: artifacts/escape-shared-link

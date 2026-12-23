@@ -1,5 +1,20 @@
 appId: io.llmgateway.lounge
 ---
+# Dictation starts with a model the mock providers do not have.
+- extendedWaitUntil:
+    visible: "Listening…|Start recording"
+    timeout: 30000
+- runFlow:
+    when:
+      visible: "Start recording"
+    commands:
+      - runFlow:
+          file: choose-model.yaml
+          env:
+            PICKER: "Dictation model: .*"
+            SEARCH: ${output.listenId}
+            NAME: ${output.listenName}
+      - tapOn: "Start recording"
 - extendedWaitUntil:
     visible: "Listening…"
     timeout: 30000

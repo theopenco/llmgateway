@@ -6,55 +6,49 @@ appId: io.llmgateway.lounge
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Decision Studio"
-- tapOn: "Decision model 1: Choose"
+- tapOn: "Decision model: .*"
 - tapOn:
     id: "field-search-models"
 - inputText: "luna"
-- tapOn: "Done typing"
+- pressKey: Enter
 - tapOn: "Providers for .*"
 - tapOn: "Use OpenAI"
+- extendedWaitUntil:
+    notVisible: "Choose your model"
+    timeout: 10000
 - scrollUntilVisible:
     element: "Triage a support ticket"
     direction: DOWN
     centerElement: true
 - tapOn: "Triage a support ticket"
-- scrollUntilVisible:
-    element: "Run decision"
-    direction: DOWN
 - tapOn: "Run decision"
 - scrollUntilVisible:
     element: "Yes: .*"
     direction: DOWN
     centerElement: true
-    timeout: 20000
-- assertVisible: "Yes: .*"
+    timeout: 30000
 - scrollUntilVisible:
-    element: "Copy cURL for .*"
-    direction: DOWN
+    element: "Options for .*"
+    direction: UP
     centerElement: true
-- tapOn: "Copy cURL for .*"
-- assertVisible: "cURL copied"
-- tapOn: "Show JSON"
-- assertVisible: "Hide JSON"
+- tapOn: "Options for .*"
+- tapOn: "Copy as API request"
+- assertVisible: "API request copied|Copied.*"
+- scrollUntilVisible:
+    element: "Edit and run again"
+    direction: DOWN
+- tapOn: "Edit and run again"
+- assertVisible: "Run decision"
 - launchApp
 - runFlow: helpers/organization.yaml
 - runFlow:
     file: helpers/navigate.yaml
     env:
       DESTINATION: "Decision Studio"
-- scrollUntilVisible:
-    element: "View decision: .*"
-    direction: DOWN
-    centerElement: true
-    timeout: 20000
+- tapOn: "Your decisions"
 - tapOn:
-    text: "View decision: .*"
+    text: "Open .*"
     index: 0
-- scrollUntilVisible:
-    element: "Run decision"
-    direction: UP
-- scrollUntilVisible:
-    element: "Yes: .*"
-    direction: DOWN
+- extendedWaitUntil:
+    visible: "Yes: .*"
     timeout: 20000
-- assertVisible: "Yes: .*"
