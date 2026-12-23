@@ -673,39 +673,52 @@ describe("LiveProxySession", () => {
 		session.shutdown(1000, "test");
 	});
 
-	it("holds back content whose account cannot be read and checks again", async () => {
-		const { clientSends, upstreamEvents, clientEvents, client, session } =
-			await startedSession();
-		vi.mocked(authorizeAccount).mockResolvedValueOnce({
-			ok: false,
-			code: "gate_unavailable",
-			message: "try again",
-			severity: "transient",
-		});
-		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
-		const append = { type: "session.input_audio.append", audio: "AAAA" };
-		try {
-			clientSends({ ...append, event_id: "evt_held" });
-			await flush();
-			expect(upstreamEvents()).toHaveLength(1);
-			expect(clientEvents().at(-1)).toMatchObject({
-				type: "error",
-				error: { code: "gate_unavailable" },
-			});
-			expect(JSON.stringify(clientEvents().at(-1))).toContain("evt_held");
-			expect(client.closed).toEqual([]);
+	it.each([
+		{
+			state: "account",
+			fail: () =>
+				Promise.resolve({
+					ok: false as const,
+					code: "gate_unavailable",
+					message: "try again",
+					severity: "transient" as const,
+				}),
+		},
+		{
+			state: "access rules",
+			fail: () => Promise.reject(new Error("db down")),
+		},
+	])(
+		"holds back content whose $state cannot be read and checks again",
+		async ({ fail }) => {
+			const { clientSends, upstreamEvents, clientEvents, client, session } =
+				await startedSession();
+			vi.mocked(authorizeAccount).mockImplementationOnce(fail);
+			const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			const append = { type: "session.input_audio.append", audio: "AAAA" };
+			try {
+				clientSends({ ...append, event_id: "evt_held" });
+				await flush();
+				expect(upstreamEvents()).toHaveLength(1);
+				expect(clientEvents().at(-1)).toMatchObject({
+					type: "error",
+					error: { code: "gate_unavailable" },
+				});
+				expect(JSON.stringify(clientEvents().at(-1))).toContain("evt_held");
+				expect(client.closed).toEqual([]);
 
-			clientSends({ ...append, event_id: "evt_next" });
-			await flush();
-			expect(authorizeAccount).toHaveBeenCalledTimes(2);
-			expect(upstreamEvents().slice(1)).toEqual([
-				{ ...append, event_id: "evt_next" },
-			]);
-		} finally {
-			now.mockRestore();
-		}
-		session.shutdown(1000, "test");
-	});
+				clientSends({ ...append, event_id: "evt_next" });
+				await flush();
+				expect(authorizeAccount).toHaveBeenCalledTimes(2);
+				expect(upstreamEvents().slice(1)).toEqual([
+					{ ...append, event_id: "evt_next" },
+				]);
+			} finally {
+				now.mockRestore();
+			}
+			session.shutdown(1000, "test");
+		},
+	);
 
 	it("delivers no more model output when a close overtakes the refusal", async () => {
 		const { clientSends, upstreamSends, clientEvents } = await startedSession();

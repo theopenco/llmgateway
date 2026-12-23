@@ -470,6 +470,15 @@ export class LiveProxySession {
 		let authorization: AuthorizeAccountResult;
 		try {
 			authorization = await this.authorize();
+		} catch (error) {
+			// Any other read of the check failed: hold the event back as well.
+			logger.error("Live account recheck failed", error as Error);
+			authorization = {
+				ok: false,
+				code: "gate_unavailable",
+				message: "Unable to verify account state; try again.",
+				severity: "transient",
+			};
 		} finally {
 			this.authorizing = false;
 		}
