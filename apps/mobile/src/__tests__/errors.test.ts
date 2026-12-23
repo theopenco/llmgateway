@@ -93,6 +93,10 @@ test.each([
 		"This workspace has no allowance left for this model.",
 	],
 	[
+		"Your Lounge allowance is used up. Manage your membership on the website.",
+		"This workspace has no allowance left for this model.",
+	],
+	[
 		"Something new. Please upgrade your plan to go on.",
 		"This workspace has no allowance left for this model.",
 	],

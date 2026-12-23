@@ -60,7 +60,10 @@ const refusals: [RegExp, string][] = [
 		"Calls and live transcription are not part of this workspace. Switch to another one to use them.",
 	],
 	// Must stay last: any other text that asks people to pay.
-	[/\b(upgrade|top up|insufficient credits|add credits)\b/i, allowanceMessage],
+	[
+		/\b(upgrade|top up|insufficient credits|add credits|allowance is used up)\b/i,
+		allowanceMessage,
+	],
 ];
 
 export function errorMessage(payload: unknown, fallback: string): string {
