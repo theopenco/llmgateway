@@ -14,7 +14,6 @@ import { HistoryThumbnail } from "@/components/HistoryThumbnail";
 import { ImageOptionChips } from "@/components/ImageOptions";
 import { PictureResults } from "@/components/studio/PictureResults";
 import {
-	CompareChip,
 	ModelChips,
 	PromptHeading,
 	Studio,
@@ -38,6 +37,7 @@ import { inlineImage } from "@/lib/export-image";
 import { findModel, modelName, selectedMappings } from "@/lib/models";
 import { useSafety } from "@/lib/safety";
 import { readingWidth } from "@/lib/theme";
+import { takeTurns } from "@/lib/turns";
 
 import { getModelImageConfig } from "@llmgateway/shared/image-generation-config";
 import { heroSuggestionGroups } from "@llmgateway/shared/lounge-suggestions";
@@ -152,18 +152,21 @@ export function ImageStudio({
 			let live = base;
 			generation.show(live);
 			scrollRef.current?.scrollTo({ y: 0, animated: true });
+			const takeTurn = takeTurns();
 			await Promise.all(
 				settings.map(async (option, index) => {
 					const { pending: _, ...entry } = base.models[index];
 					let result: PictureResult;
 					try {
-						const drawn = await generateImages(
-							projectId,
-							words,
-							{ ...option, flex: !!shared.flex && hasFlex(option.model) },
-							references,
-							count,
-							controller.signal,
+						const drawn = await takeTurn(() =>
+							generateImages(
+								projectId,
+								words,
+								{ ...option, flex: !!shared.flex && hasFlex(option.model) },
+								references,
+								count,
+								controller.signal,
+							),
 						);
 						result = { ...entry, images: drawn.images };
 					} catch (cause) {
@@ -195,7 +198,6 @@ export function ImageStudio({
 	});
 	const attach = useAttachments({
 		room: Math.max(0, inputLimit - inputs.length),
-		pictures: {},
 		onAdd: (items) => {
 			setShared((current) => ({ ...current, format: "image" }));
 			setInputs((current) => [...current, ...items]);
@@ -274,6 +276,7 @@ export function ImageStudio({
 						<>
 							<ModelChips
 								models={models}
+								max={4}
 								output="image"
 								label="Image model"
 								disabled={busy}
@@ -296,12 +299,6 @@ export function ImageStudio({
 								hasReferences={inputs.length > 0}
 								supportsFlex={models.some(hasFlex)}
 								disabled={busy}
-							/>
-							<CompareChip
-								models={models}
-								max={4}
-								disabled={busy}
-								onChange={setModels}
 							/>
 						</>
 					}

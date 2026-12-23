@@ -130,6 +130,7 @@ test("preserves successful comparison images when another model fails", async ()
 	await user.press(
 		screen.getByRole("button", { name: "Compare another model" }),
 	);
+	await user.press(screen.getByRole("button", { name: "Auto route" }));
 	await user.type(screen.getByLabelText("Describe your picture"), "A tree");
 	await user.press(screen.getByRole("button", { name: "Create picture" }));
 	expect(await screen.findByRole("alert")).toHaveTextContent(

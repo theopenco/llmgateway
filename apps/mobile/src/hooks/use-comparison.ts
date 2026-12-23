@@ -13,12 +13,20 @@ import { continueComparison } from "@/api/comparison-tools";
 import { ApiError } from "@/api/errors";
 import { saveReply } from "@/api/reply";
 import { pendingTool, ToolClaimRejectedError } from "@/api/tool-parts";
-import { defaultChatSettings, usePreferences } from "@/lib/preferences";
+import { useModels } from "@/hooks/use-models";
+import { turnAbilities } from "@/lib/models";
+import {
+	defaultChatSettings,
+	fitChatSettings,
+	usePreferences,
+} from "@/lib/preferences";
 
+import type { ActiveSkill } from "@/api/chat-context";
 import type { Attachment, ChatMessage } from "@/api/chat-messages";
 import type { ComparisonPanel } from "@/api/comparison";
 import type { ComparisonToolAnswer } from "@/api/comparison-tools";
 import type { Reply } from "@/api/reply";
+import type { ChatSettings, TurnSettings } from "@/lib/preferences";
 
 /** One question answered by up to three models, each in its own chat. */
 export function useComparison({
@@ -38,6 +46,7 @@ export function useComparison({
 	onTurn: () => void;
 }) {
 	const preferences = usePreferences();
+	const catalog = useModels();
 	const [id, setId] = useState(chatId);
 	const [models, setModels] = useState(["auto", "auto"]);
 	const [configuring, setConfiguring] = useState(!chatId);
@@ -45,6 +54,9 @@ export function useComparison({
 	const [active, setActive] = useState(0);
 	const [prompt, setPrompt] = useState("");
 	const [attachments, setAttachments] = useState<Attachment[]>([]);
+	const [overrides, setOverrides] = useState<Partial<TurnSettings>>({});
+	const [fast, setFast] = useState(false);
+	const [skills, setSkills] = useState<ActiveSkill[]>([]);
 	const [drafts, setDrafts] = useState<Record<string, Reply>>({});
 	const [errors, setErrors] = useState<Record<string, Error>>({});
 	const [unsaved, setUnsaved] = useState<string[]>([]);
@@ -117,7 +129,35 @@ export function useComparison({
 				messages.at(-1)?.metadata?.toolContinuation === true,
 		};
 	};
-	const settings = preferences.data?.chat ?? defaultChatSettings;
+	const baseSettings = preferences.data?.chat ?? defaultChatSettings;
+	const settings: ChatSettings = {
+		...baseSettings,
+		webSearch:
+			snapshot.data?.some((item) => item.chat.webSearch) ??
+			baseSettings.webSearch,
+		...overrides,
+	};
+	const abilitiesOf = (model: string) =>
+		turnAbilities(catalog.data?.models, model);
+	/** What a model gets with the question, as far as it can use it. */
+	const turnFor = (model: string) => ({
+		settings: fitChatSettings(settings, abilitiesOf(model)),
+		options: { fast: fast && abilitiesOf(model).fast },
+		skills,
+	});
+	const each = (configuring ? models : panels.map((item) => item.model)).map(
+		abilitiesOf,
+	);
+	const abilities = {
+		// Every model gets the same files.
+		vision: each.every((item) => item.vision),
+		audio: each.every((item) => item.audio),
+		document: each.every((item) => item.document),
+		webSearch: each.some((item) => item.webSearch),
+		reasoning: each.some((item) => item.reasoning),
+		fast: each.some((item) => item.fast),
+		efforts: [...new Set(each.flatMap((item) => item.efforts))],
+	};
 	const refresh = async (rootId = id) => {
 		await queryClient.invalidateQueries({
 			queryKey: ["comparison-session", rootId],
@@ -174,6 +214,7 @@ export function useComparison({
 				: current;
 			const responses: Record<string, Reply> = {};
 			const persisted = new Set<string>();
+			const asked = new Set<string>();
 			const failures: Record<string, Error> = {};
 			setErrors((value) =>
 				retry
@@ -194,9 +235,12 @@ export function useComparison({
 						projectId,
 						prompt,
 						attachments,
-						settings,
+						...turnFor(target.model),
 						signal: controller.signal,
 						retry,
+						onAsked: () => {
+							asked.add(target.id);
+						},
 						onReply: (reply) => {
 							if (reply.replyToId) {
 								responses[target.id] = reply;
@@ -233,7 +277,7 @@ export function useComparison({
 			setDrafts(
 				Object.fromEntries(pendingSaves.map((key) => [key, responses[key]])),
 			);
-			if (!retry && persisted.size) {
+			if (!retry && asked.size) {
 				setPrompt("");
 				setAttachments([]);
 			}
@@ -253,7 +297,7 @@ export function useComparison({
 				await continueComparison({
 					chatId: rootId,
 					projectId,
-					settings,
+					...turnFor(panels[0].model),
 					answer,
 					signal: controller.signal,
 					onStored: (message) => {
@@ -431,6 +475,14 @@ export function useComparison({
 		setPrompt,
 		attachments,
 		setAttachments,
+		abilities,
+		settings,
+		changeSettings: (change: Partial<TurnSettings>) =>
+			setOverrides((current) => ({ ...current, ...change })),
+		fast: fast && abilities.fast,
+		setFast,
+		skills,
+		setSkills,
 		unsaved,
 		failed: Object.keys(errors).length > 0,
 		primaryPending,

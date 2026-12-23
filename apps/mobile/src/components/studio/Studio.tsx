@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { IdeaList } from "@/components/IdeaList";
-import { ModelPicker } from "@/components/ModelPicker";
+import { ModelPicker, ModelSheet } from "@/components/ModelPicker";
 import { Thinking } from "@/components/Thinking";
 import {
 	Button,
@@ -90,20 +90,23 @@ export function StudioIntro({
 	);
 }
 
-/** Model pills for a composer, with one extra for each model compared. */
+/** Model pills for a composer, and a way to compare up to `max` of them. */
 export function ModelChips({
 	models,
+	max,
 	output,
 	label,
 	disabled,
 	onChange,
 }: {
 	models: readonly string[];
+	max: number;
 	output: ModelOutput;
 	label: string;
 	disabled?: boolean;
 	onChange: (models: string[]) => void;
 }) {
+	const [adding, setAdding] = useState(false);
 	return (
 		<>
 			{models.map((model, index) => (
@@ -134,32 +137,24 @@ export function ModelChips({
 					)}
 				</View>
 			))}
+			{models.length > 0 && models.length < max && (
+				<Chip
+					icon="compare"
+					title="Compare"
+					accessibilityLabel="Compare another model"
+					disabled={disabled}
+					onPress={() => setAdding(true)}
+				/>
+			)}
+			<ModelSheet
+				visible={adding}
+				output={output}
+				value=""
+				onClose={() => setAdding(false)}
+				onChange={(model) => onChange([...models, model])}
+			/>
 		</>
 	);
-}
-
-/** Adds one more model to answer the same request. */
-export function CompareChip({
-	models,
-	max,
-	disabled,
-	onChange,
-}: {
-	models: readonly string[];
-	max: number;
-	disabled?: boolean;
-	onChange: (models: string[]) => void;
-}) {
-	const last = models.at(-1);
-	return last && models.length < max ? (
-		<Chip
-			icon="compare"
-			title="Compare"
-			accessibilityLabel="Compare another model"
-			disabled={disabled}
-			onPress={() => onChange([...models, last])}
-		/>
-	) : null;
 }
 
 /** Names the model behind a result. */

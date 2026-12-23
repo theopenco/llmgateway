@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+	act,
 	render,
 	screen,
 	userEvent,
@@ -9,6 +10,7 @@ import { Settings } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { client } from "@/api/client";
+import { ApiError } from "@/api/errors";
 import { createVideo } from "@/api/videos";
 import { pickAttachments } from "@/lib/chat-files";
 import { VideoStudio } from "@/screens/VideoStudio";
@@ -65,7 +67,7 @@ jest.mock("@/api/client", () => ({
 		}),
 		useMutation: () => ({ mutate: jest.fn() }),
 	},
-	client: { POST: jest.fn() },
+	client: { GET: jest.fn(), PATCH: jest.fn(), POST: jest.fn() },
 	queryClient: { invalidateQueries: jest.fn() },
 }));
 jest.mock("@/api/videos", () => ({ createVideo: jest.fn() }));
@@ -192,7 +194,6 @@ test("requires a prompt and first frame when comparing Kling with an older model
 	const { user, press } = await renderStudio();
 	await addFrame(user, "Last frame");
 	await press("Compare another model");
-	await press("Video model 2: Kling 4.5 Preview");
 	await press("Choose Kling 3.0");
 	expect(screen.getByRole("button", { name: "Create video" })).toBeDisabled();
 	await user.type(screen.getByLabelText("Describe your video"), "Slow pan");
@@ -212,7 +213,6 @@ test("compares audio-only Kling with silent Luma at 1080p for five seconds", asy
 	}));
 	const { user, press } = await renderStudio();
 	await press("Compare another model");
-	await press("Video model 2: Kling 4.5 Preview");
 	await press("Choose Luma Ray 3.2");
 	expect(screen.getByText("Sound varies")).toBeOnTheScreen();
 	await user.type(screen.getByLabelText("Describe your video"), "Slow pan");
@@ -230,6 +230,63 @@ test("compares audio-only Kling with silent Luma at 1080p for five seconds", asy
 			seconds: 5,
 		});
 	}
+});
+
+test("starts a second video when the first is done, and files it with the first", async () => {
+	const job = (model: string) => ({
+		modelId: model,
+		modelName: model,
+		jobId: `job-${model}`,
+		videoUrl: null,
+	});
+	let filming = true;
+	jest.mocked(createVideo).mockImplementation(async (_, { model }) => {
+		if (model === "kling-v3-0" && filming) {
+			throw new ApiError("Another video is still being made.", 429);
+		}
+		return job(model);
+	});
+	jest.mocked(client.GET).mockImplementation(async () => ({
+		data: { status: filming ? "in_progress" : "completed" },
+		response: new Response(),
+	}));
+	jest.mocked(client.POST).mockResolvedValue({
+		data: { item: { id: "row" } },
+		response: new Response(),
+	});
+	const { user, press } = await renderStudio();
+	await press("Compare another model");
+	await press("Choose Kling 3.0");
+	await user.type(screen.getByLabelText("Describe your video"), "Slow pan");
+	await press("Create video");
+	await waitFor(() => expect(client.POST).toHaveBeenCalledTimes(1));
+	expect(client.POST).toHaveBeenCalledWith("/playground/video-history", {
+		body: expect.objectContaining({
+			models: [
+				expect.objectContaining({ jobId: "job-kling-v4-5-preview" }),
+				expect.objectContaining({ modelId: "kling-v3-0", jobId: null }),
+			],
+		}),
+	});
+	await act(() => jest.advanceTimersByTimeAsync(60_000));
+	expect(createVideo).toHaveBeenCalledTimes(2);
+
+	filming = false;
+	await act(() => jest.advanceTimersByTimeAsync(10_000));
+	expect(createVideo).toHaveBeenCalledTimes(3);
+	expect(client.POST).toHaveBeenCalledTimes(1);
+	expect(client.PATCH).toHaveBeenCalledWith("/playground/video-history/{id}", {
+		params: { path: { id: "row" } },
+		body: {
+			models: [
+				expect.objectContaining({ jobId: "job-kling-v4-5-preview" }),
+				expect.objectContaining({
+					modelName: "Kling 3.0",
+					jobId: "job-kling-v3-0",
+				}),
+			],
+		},
+	});
 });
 
 test("lets the user edit a shot's script without creating a paid job", async () => {

@@ -3,11 +3,11 @@ import { useRef, useState } from "react";
 import { Alert, View } from "react-native";
 
 import { api, client, queryClient } from "@/api/client";
+import { startVideos } from "@/api/start-videos";
 import { createVideo } from "@/api/videos";
 import { Composer } from "@/components/Composer";
 import { ShotLibrary } from "@/components/studio/ShotLibrary";
 import {
-	CompareChip,
 	ModelChips,
 	PromptHeading,
 	ResultHeading,
@@ -123,13 +123,28 @@ export function VideoStudio({
 	const history = api.useQuery("get", historyPath, {
 		params: { query: { organizationId } },
 	});
-	const generation = useGeneration<VideoGeneration>(historyPath, (value) =>
-		client.POST(historyPath, { body: value }),
+	/** History rows by generation, for videos that start after the first. */
+	const rowsRef = useRef(new Map<string, string>());
+	const generation = useGeneration<VideoGeneration>(
+		historyPath,
+		async (value, id) => {
+			const row = rowsRef.current.get(id);
+			if (row) {
+				await client.PATCH("/playground/video-history/{id}", {
+					params: { path: { id: row } },
+					body: { models: value.models },
+				});
+				return;
+			}
+			const { data } = await client.POST(historyPath, { body: value });
+			if (data) {
+				rowsRef.current.set(id, data.item.id);
+			}
+		},
 	);
 
 	const first = useAttachments({
 		room: 1,
-		pictures: {},
 		onAdd: (items) =>
 			setInputs((current) => ({
 				...noVideoInputs,
@@ -139,7 +154,6 @@ export function VideoStudio({
 	});
 	const last = useAttachments({
 		room: 1,
-		pictures: {},
 		onAdd: (items) =>
 			setInputs((current) => ({
 				...noVideoInputs,
@@ -149,7 +163,6 @@ export function VideoStudio({
 	});
 	const reference = useAttachments({
 		room: Math.max(0, video.maxPictures - inputs.pictures.length),
-		pictures: {},
 		onAdd: (items) =>
 			setInputs((current) => ({
 				...current,
@@ -239,17 +252,26 @@ export function VideoStudio({
 			setSelectedId(undefined);
 			generation.show(value);
 			scrollRef.current?.scrollTo({ y: 0, animated: true });
-			const results = await Promise.all(
-				models.map(async (model, index) => ({
-					...(await createVideo(projectId, video.build(model, index))),
-					modelName: modelName(catalogue, model),
+			const named = (results: VideoGeneration["models"]) => ({
+				...value,
+				models: results.map((result) => ({
+					...result,
+					modelName: modelName(catalogue, result.modelId),
 				})),
+			});
+			let id: string | undefined;
+			const started = named(
+				await startVideos(projectId, models.map(video.build), (results) => {
+					if (id) {
+						generation.extend(id, named(results));
+					}
+				}),
 			);
-			if (results.some((result) => result.jobId)) {
+			if (started.models.some((result) => result.jobId)) {
 				video.clear();
-				generation.finish({ ...value, models: results });
+				id = generation.finish(started);
 			} else {
-				generation.show({ ...value, models: results });
+				generation.show(started);
 			}
 		},
 	});
@@ -340,6 +362,7 @@ export function VideoStudio({
 						<>
 							<ModelChips
 								models={models}
+								max={3}
 								output="video"
 								label="Video model"
 								disabled={busy}
@@ -413,12 +436,6 @@ export function VideoStudio({
 									)}
 								</>
 							)}
-							<CompareChip
-								models={models}
-								max={3}
-								disabled={busy}
-								onChange={setModels}
-							/>
 						</>
 					}
 					working={busy}
@@ -471,6 +488,7 @@ export function VideoStudio({
 									key={`${result.jobId ?? result.modelId}-${index}`}
 									result={result}
 									prompt={shown.prompt}
+									waiting={!selected}
 									onHidden={() => {
 										setSelectedId(undefined);
 										generation.show(undefined);

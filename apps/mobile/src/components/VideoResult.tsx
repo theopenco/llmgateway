@@ -37,12 +37,15 @@ const stages = {
 export function VideoResult({
 	result,
 	prompt,
+	waiting,
 	projectId,
 	onFinishDraft,
 	onHidden,
 }: {
 	result: Result;
 	prompt: string;
+	/** Without a job, the video still waits for another one to finish. */
+	waiting?: boolean;
 	projectId?: string;
 	onFinishDraft?: (jobId: string) => void;
 	onHidden: () => void;
@@ -116,15 +119,18 @@ export function VideoResult({
 		},
 	});
 	const progress = job.data?.progress;
+	const unstarted = !result.jobId && !result.error;
 	const problem = result.error
 		? new Error(result.error)
-		: job.data?.error
-			? new Error(job.data.error.message)
-			: playbackUnavailable
-				? new Error(
-						"The playback link is not available. Refresh the video to try again.",
-					)
-				: job.error;
+		: unstarted && !waiting
+			? new Error("This video was still waiting for another one to finish.")
+			: job.data?.error
+				? new Error(job.data.error.message)
+				: playbackUnavailable
+					? new Error(
+							"The playback link is not available. Refresh the video to try again.",
+						)
+					: job.error;
 	return (
 		<View style={{ gap: 10 }}>
 			<ResultHeading
@@ -174,6 +180,12 @@ export function VideoResult({
 					)
 				}
 			/>
+			{unstarted && waiting && (
+				<ResultPlaceholder
+					label="Starts when the other video is done"
+					aspectRatio={16 / 9}
+				/>
+			)}
 			{working && (
 				<ResultPlaceholder label="Creating your video" aspectRatio={16 / 9}>
 					{typeof progress === "number" && progress > 0 && (

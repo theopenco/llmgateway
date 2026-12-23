@@ -8,7 +8,6 @@ import { Composer } from "@/components/Composer";
 import { DecisionAnswers } from "@/components/studio/DecisionAnswers";
 import { QuestionEditor } from "@/components/studio/QuestionEditor";
 import {
-	CompareChip,
 	ModelChips,
 	PromptHeading,
 	ResultHeading,
@@ -262,7 +261,7 @@ export function DecisionStudio({
 	});
 	const attach = useAttachments({
 		room: MAX_DECISION_INPUT_IMAGES - images.length,
-		pictures: { maxEdge: 1280 },
+		maxEdge: 1280,
 		onAdd: (items) => {
 			for (const item of items) {
 				const image = inlineImage(item.url);
@@ -380,6 +379,7 @@ export function DecisionStudio({
 						<>
 							<ModelChips
 								models={models}
+								max={MAX_DECISION_MODELS}
 								output="decision"
 								label="Decision model"
 								disabled={busy}
@@ -397,12 +397,6 @@ export function DecisionStudio({
 										setEditing(0);
 									}
 								}}
-							/>
-							<CompareChip
-								models={models}
-								max={MAX_DECISION_MODELS}
-								disabled={busy}
-								onChange={setModels}
 							/>
 						</>
 					}

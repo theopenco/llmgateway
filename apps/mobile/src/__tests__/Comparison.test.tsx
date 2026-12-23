@@ -130,6 +130,53 @@ test("isolates a failed model and lets the user inspect its error", async () => 
 	expect(screen.getByRole("alert")).toHaveTextContent("Model unavailable");
 });
 
+test("gives every model the chosen skills, and web search to those that have it", async () => {
+	const skill = { id: "harbor", name: "Harbor", instructions: "Say HARBOR." };
+	const model = (id: string, webSearch: boolean) => ({
+		id,
+		mappings: [
+			{
+				providerId: "provider",
+				status: "active",
+				deactivatedAt: null,
+				webSearch,
+			},
+		],
+	});
+	(api.useQuery as jest.Mock).mockImplementation((_, path: string) => ({
+		data:
+			path === "/skills"
+				? { skills: [{ ...skill, description: "", enabled: true }] }
+				: path === "/internal/models"
+					? { models: [model("first", true), model("second", false)] }
+					: undefined,
+	}));
+	const user = await show();
+	await user.press(screen.getByRole("button", { name: "Add to message" }));
+	await user.press(screen.getByRole("menuitem", { name: "Search the web" }));
+	const message = screen.getByLabelText("Message to all models");
+	await user.type(message, " @har");
+	await user.press(screen.getByRole("button", { name: "Use skill Harbor" }));
+	expect(
+		screen.getByRole("button", { name: "Remove skill Harbor" }),
+	).toBeOnTheScreen();
+	await user.press(screen.getByRole("button", { name: "Send to all models" }));
+	await waitFor(() => expect(completeComparisonPanel).toHaveBeenCalledTimes(2));
+	for (const [id, webSearch] of [
+		["first", true],
+		["second", false],
+	] as const) {
+		expect(completeComparisonPanel).toHaveBeenCalledWith(
+			expect.objectContaining({
+				panel: { id, model: id },
+				prompt: "A question ",
+				settings: expect.objectContaining({ webSearch }),
+				skills: [skill],
+			}),
+		);
+	}
+});
+
 test("retries saving a retained reply without calling the models again", async () => {
 	jest
 		.mocked(completeComparisonPanel)

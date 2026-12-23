@@ -30,6 +30,7 @@ import { useAttachments } from "@/hooks/use-attachments";
 import { localMessage } from "@/hooks/use-chat-session";
 import { useComparison } from "@/hooks/use-comparison";
 import { useModels } from "@/hooks/use-models";
+import { useTurnOptions } from "@/hooks/use-turn-options";
 import { attachmentLimit } from "@/lib/chat-files";
 import { usePalette } from "@/lib/colors";
 import { findModel, modelName } from "@/lib/models";
@@ -326,9 +327,11 @@ export function Comparison({
 	organizationId,
 	projectId,
 	onOpenChat,
+	onManageSkills,
 	onDraftChange,
 }: {
 	onDraftChange?: (pending: boolean) => void;
+	onManageSkills?: () => void;
 	chatId?: string;
 	organizationId: string;
 	projectId: string;
@@ -359,13 +362,20 @@ export function Comparison({
 		prompt,
 		unsaved,
 	} = comparing;
+	const turn = useTurnOptions(comparing, onManageSkills);
 	const wide = width >= splitViewWidth;
 	const canChange = (panelId: string) =>
 		!busy &&
 		!unsaved.length &&
 		!(primaryPending && comparing.describe(panelId).primary);
+	const { abilities } = comparing;
 	const attach = useAttachments({
 		room: attachmentLimit - attachments.length,
+		takes: {
+			pictures: abilities.vision,
+			audio: abilities.audio,
+			documents: abilities.document,
+		},
 		onAdd: (items) =>
 			comparing.setAttachments((current) => [...current, ...items]),
 	});
@@ -472,7 +482,17 @@ export function Comparison({
 						items.filter((file) => file.id !== id),
 					)
 				}
-				menu={attach.actions}
+				options={turn.chips.length ? turn.chips : undefined}
+				menu={[
+					...attach.actions,
+					!attach.actions.length && {
+						title: "These models read text only",
+						section: "attach",
+						disabled: true,
+						onPress: () => undefined,
+					},
+					...turn.menu,
+				]}
 				menuBusy={attach.busy || busy || archived}
 				working={comparing.answering}
 				stopLabel={comparing.continuing ? "Stop response" : "Stop all models"}

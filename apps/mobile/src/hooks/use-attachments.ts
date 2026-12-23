@@ -4,7 +4,7 @@ import { pickAttachments } from "@/lib/chat-files";
 
 import type { Attachment } from "@/api/chat-messages";
 import type { MenuAction } from "@/components/ui";
-import type { AttachmentSource } from "@/lib/chat-files";
+import type { AttachmentKinds, AttachmentSource } from "@/lib/chat-files";
 
 const sources: { source: AttachmentSource; action: MenuAction }[] = [
 	{
@@ -32,20 +32,20 @@ const sources: { source: AttachmentSource; action: MenuAction }[] = [
 /** Camera, photo library, and Files, as actions for a composer's menu. */
 export function useAttachments({
 	room,
-	only,
-	pictures,
+	takes = { pictures: true },
+	maxEdge,
 	onAdd,
 }: {
 	/** How many more items fit. */
 	room: number;
-	only?: readonly AttachmentSource[];
-	/** Limits every source to pictures, scaled to fit. */
-	pictures?: { maxEdge?: number };
+	takes?: AttachmentKinds;
+	/** Scales photos down to fit. */
+	maxEdge?: number;
 	onAdd: (items: Attachment[]) => void;
 }) {
 	const pick = useMutation({
 		mutationFn: async (source: AttachmentSource) => {
-			const items = await pickAttachments(source, room, pictures);
+			const items = await pickAttachments(source, room, takes, maxEdge);
 			if (items.length) {
 				onAdd(items.slice(0, room));
 			}
@@ -55,7 +55,11 @@ export function useAttachments({
 		busy: pick.isPending,
 		error: pick.error,
 		actions: sources
-			.filter(({ source }) => !only || only.includes(source))
+			.filter(
+				({ source }) =>
+					takes.pictures ||
+					(source === "files" && (takes.audio || takes.documents)),
+			)
 			.map(({ source, action }) => ({
 				...action,
 				section: "attach",

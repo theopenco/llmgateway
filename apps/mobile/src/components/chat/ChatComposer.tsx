@@ -1,27 +1,16 @@
 import { Text } from "react-native";
 
-import { api } from "@/api/client";
 import { drawsOne } from "@/api/images";
 import { Composer } from "@/components/Composer";
 import { ImageOptionChips } from "@/components/ImageOptions";
-import {
-	Chip,
-	ChoiceChip,
-	IconButton,
-	MenuChip,
-	styles,
-} from "@/components/ui";
+import { IconButton, styles } from "@/components/ui";
 import { useAttachments } from "@/hooks/use-attachments";
+import { useTurnOptions } from "@/hooks/use-turn-options";
 import { attachmentLimit } from "@/lib/chat-files";
-import { effortLabels, reasoningEfforts } from "@/lib/preferences";
 
 import type { ChatSession } from "@/hooks/use-chat-session";
 import type { ComponentRef, ReactNode, RefObject } from "react";
 import type { TextInput } from "react-native";
-
-function skillQuery(text: string) {
-	return text.match(/(?:^|\s)@([\w-]*)$/)?.[1];
-}
 
 export function ChatComposer({
 	chat,
@@ -42,121 +31,20 @@ export function ChatComposer({
 	onHeight: (height: number) => void;
 	onFocusChange: (focused: boolean) => void;
 }) {
-	const { abilities, settings } = chat;
-	const library = api.useQuery("get", "/skills", {});
-	const available = (library.data?.skills ?? []).filter(
-		(skill) => skill.enabled,
-	);
+	const { abilities } = chat;
+	const turn = useTurnOptions(chat, onManageSkills);
 	const attach = useAttachments({
 		room: attachmentLimit - chat.attachments.length,
-		only: [
-			...(abilities.vision || abilities.draws || abilities.readsDocuments
-				? (["camera", "photos"] as const)
-				: []),
-			...(abilities.vision ||
-			abilities.audio ||
-			abilities.document ||
-			abilities.readsDocuments
-				? (["files"] as const)
-				: []),
-		],
+		takes: {
+			pictures: abilities.vision || abilities.draws || abilities.readsDocuments,
+			audio: abilities.audio,
+			documents: abilities.document || abilities.readsDocuments,
+		},
 		onAdd: (items) => chat.setAttachments((current) => [...current, ...items]),
 	});
-	const active = new Set(chat.skills.map((skill) => skill.id));
-	const toggleSkill = (skill: (typeof available)[number]) =>
-		chat.setSkills((current) =>
-			current.some((entry) => entry.id === skill.id)
-				? current.filter((entry) => entry.id !== skill.id)
-				: [
-						...current,
-						{
-							id: skill.id,
-							name: skill.name,
-							instructions: skill.instructions,
-						},
-					],
-		);
-	const mention = skillQuery(chat.prompt);
-	const matches =
-		mention === undefined
-			? []
-			: available
-					.filter(
-						(skill) =>
-							!active.has(skill.id) &&
-							skill.name.toLowerCase().includes(mention.toLowerCase()),
-					)
-					.slice(0, 6);
-	const efforts = [
-		"auto" as const,
-		...(abilities.efforts.length
-			? reasoningEfforts.filter(
-					(effort) => effort !== "auto" && abilities.efforts.includes(effort),
-				)
-			: (["low", "medium", "high"] as const)),
-	];
-	const thinks = settings.reasoningEffort !== "auto" && abilities.reasoning;
-	const searches = settings.webSearch && abilities.webSearch;
 	const writes = !abilities.draws && !abilities.readsDocuments;
 	const chips = [
-		...matches.map((skill) => (
-			<Chip
-				key={`match-${skill.id}`}
-				icon="skills"
-				title={skill.name}
-				accessibilityLabel={`Use skill ${skill.name}`}
-				onPress={() => {
-					toggleSkill(skill);
-					chat.setPrompt((current) => current.replace(/@[\w-]*$/, ""));
-				}}
-			/>
-		)),
-		writes && searches && (
-			<Chip
-				key="web"
-				icon="globe"
-				title="Web search"
-				accessibilityLabel="Turn off web search"
-				selected
-				onPress={() => chat.changeSettings({ webSearch: false })}
-			/>
-		),
-		writes && thinks && (
-			<ChoiceChip
-				key="effort"
-				label="Reasoning effort"
-				icon="brain"
-				value={settings.reasoningEffort}
-				options={efforts}
-				format={(value) => effortLabels[value]}
-				selected
-				onChange={(reasoningEffort) => chat.changeSettings({ reasoningEffort })}
-			/>
-		),
-		writes && chat.fast && (
-			<Chip
-				key="fast"
-				icon="bolt"
-				title="Fast"
-				accessibilityLabel="Turn off fast replies"
-				selected
-				onPress={() => chat.setFast(false)}
-			/>
-		),
-		...chat.skills.map((skill) => (
-			<Chip
-				key={skill.id}
-				icon="skills"
-				title={skill.name}
-				accessibilityLabel={`Remove skill ${skill.name}`}
-				selected
-				onPress={() =>
-					chat.setSkills((current) =>
-						current.filter((entry) => entry.id !== skill.id),
-					)
-				}
-			/>
-		)),
+		...(writes ? turn.chips : []),
 		abilities.draws && (
 			<ImageOptionChips
 				key="image"
@@ -210,54 +98,7 @@ export function ChatComposer({
 					disabled: true,
 					onPress: () => undefined,
 				},
-				writes &&
-					abilities.webSearch && {
-						title: "Search the web",
-						icon: "globe",
-						section: "turn",
-						checked: settings.webSearch,
-						onPress: () =>
-							chat.changeSettings({ webSearch: !settings.webSearch }),
-					},
-				writes &&
-					abilities.fast && {
-						title: "Fast replies",
-						subtitle: "Uses more of your allowance",
-						icon: "bolt",
-						section: "turn",
-						checked: chat.fast,
-						onPress: () => chat.setFast(!chat.fast),
-					},
-				...(writes && abilities.reasoning
-					? efforts.map((effort) => ({
-							title: effortLabels[effort],
-							submenu: "Reasoning",
-							submenuIcon: "brain" as const,
-							section: "turn",
-							checked: settings.reasoningEffort === effort,
-							onPress: () => chat.changeSettings({ reasoningEffort: effort }),
-						}))
-					: []),
-				...(writes
-					? available.map((skill) => ({
-							title: skill.name,
-							subtitle: skill.description,
-							submenu: "Skills",
-							submenuIcon: "skills" as const,
-							section: "turn",
-							checked: active.has(skill.id),
-							onPress: () => toggleSkill(skill),
-						}))
-					: []),
-				writes &&
-					!!onManageSkills && {
-						title: available.length ? "Manage skills…" : "Create a skill…",
-						submenu: "Skills",
-						submenuIcon: "skills",
-						section: "turn",
-						icon: "sliders",
-						onPress: onManageSkills,
-					},
+				...(writes ? turn.menu : []),
 			]}
 			accessory={
 				!abilities.readsDocuments && (
@@ -299,5 +140,3 @@ export function ChatComposer({
 		/>
 	);
 }
-
-export { MenuChip };

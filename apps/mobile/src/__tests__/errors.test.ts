@@ -41,8 +41,44 @@ test.each([
 		"This model could not answer right now. Try again, or choose another model.",
 	],
 	[
+		"Incorrect API key provided. You can obtain an API key from https://example.test.",
+		"This model could not answer right now. Try again, or choose another model.",
+	],
+	[
+		"Unauthorized: Invalid LLMGateway API token. The token could not be found.",
+		"This model could not answer right now. Try again, or choose another model.",
+	],
+	[
 		'Error from provider openai: 400 Bad Request {"error":{"message":"Your request was rejected by the safety system."}}',
 		"Your request was rejected by the safety system.",
+	],
+	[
+		"Model grok-4-7 does not support document input. Remove the file content or use a document-capable model.",
+		"This model cannot read that file. Remove it, or choose another model.",
+	],
+	[
+		"Too many concurrent image generations for this organization (limit: 1). Retry shortly, or reduce image request concurrency. Limits rise with your trust tier.",
+		"Another picture is still being made. Try again once it is done.",
+	],
+	[
+		"Too many concurrent video generations for this organization (limit: 1). Retry shortly, or reduce the number of running video jobs. Limits rise with your trust tier.",
+		"Another video is still being made. Try again once it is done.",
+	],
+	[
+		"Organization org_1 has 2 running request(s) that may cost up to $1.20, and this request may cost up to $0.80; together they exceed its $1.50 credit balance. Retry when running requests finish, lower max_tokens, or add credits.",
+		"Your other requests are using the rest of this allowance. Try again once they are done.",
+	],
+	[
+		"Organization org_1 has reached its daily spend limit of $25. Try again later or contact support to raise your limit.",
+		"This workspace has used its allowance for now. Try again later.",
+	],
+	[
+		"Rate limit exceeded for free models. Please try again later or use paid models.",
+		"Free models have had a lot to do. Try again later, or choose another model.",
+	],
+	[
+		"Rate limit exceeded for /v1/chat/completions. Please retry after 12 seconds.",
+		"That was a lot at once. Wait a moment, then try again.",
 	],
 	[
 		"Choose a model that reads pictures.",

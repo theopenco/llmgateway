@@ -242,6 +242,7 @@ function Lounge({
 								<Comparison
 									key={current.params?.id ?? "new"}
 									chatId={current.params?.id}
+									onManageSkills={() => navigation.navigate("Skills")}
 									organizationId={organizationId}
 									projectId={projectId}
 									onOpenChat={(id, exit) =>

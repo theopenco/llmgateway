@@ -30,14 +30,18 @@ import {
 import { useFreeStart } from "@/hooks/use-free-models";
 import { useModels } from "@/hooks/use-models";
 import { useChatModel } from "@/lib/chat-model";
-import { findModel, selectedMappings } from "@/lib/models";
-import { defaultChatSettings, usePreferences } from "@/lib/preferences";
+import { findModel, turnAbilities } from "@/lib/models";
+import {
+	defaultChatSettings,
+	fitChatSettings,
+	usePreferences,
+} from "@/lib/preferences";
 
 import type { ActiveSkill } from "@/api/chat-context";
 import type { Attachment, ChatMessage } from "@/api/chat-messages";
 import type { ImageSettings } from "@/api/images";
 import type { Reply } from "@/api/reply";
-import type { ChatSettings } from "@/lib/preferences";
+import type { ChatSettings, TurnSettings } from "@/lib/preferences";
 
 let localSequence = 0;
 export function localMessage(
@@ -99,9 +103,7 @@ export function useChatSession({
 	const [prompt, setPrompt] = useState("");
 	const [attachments, setAttachments] = useState<Attachment[]>([]);
 	const [selectedModel, setSelectedModel] = useState<string>();
-	const [overrides, setOverrides] = useState<
-		Partial<Pick<ChatSettings, "webSearch" | "reasoningEffort">>
-	>({});
+	const [overrides, setOverrides] = useState<Partial<TurnSettings>>({});
 	const [fast, setFast] = useState(false);
 	const [skills, setSkills] = useState<ActiveSkill[]>([]);
 	const [imageSettings, setImageSettings] = useState<ImageSettings>();
@@ -142,25 +144,7 @@ export function useChatSession({
 		chat.data?.chat.model ??
 		(id ? "auto" : preferred === "auto" ? (freeStart ?? "auto") : preferred);
 	const info = findModel(catalog.data?.models, model);
-	const mappings = selectedMappings(catalog.data?.models, model);
-	const can = (
-		key: "vision" | "audio" | "document" | "reasoning" | "webSearch",
-	) => model === "auto" || !info || mappings.some((mapping) => !!mapping[key]);
-	const abilities = {
-		vision: can("vision"),
-		audio: can("audio"),
-		document: can("document"),
-		reasoning: can("reasoning"),
-		webSearch: can("webSearch"),
-		draws: !!info?.output?.includes("image"),
-		readsDocuments: !!info?.output?.includes("ocr"),
-		fast: mappings.some((mapping) =>
-			mapping.serviceTiers?.includes("priority"),
-		),
-		efforts: [
-			...new Set(mappings.flatMap((mapping) => mapping.reasoningEfforts ?? [])),
-		],
-	};
+	const abilities = turnAbilities(catalog.data?.models, model);
 	const drawing = {
 		...(imageSettings?.model === model
 			? imageSettings
@@ -182,11 +166,7 @@ export function useChatSession({
 		webSearch: chat.data?.chat.webSearch ?? baseSettings.webSearch,
 		...overrides,
 	};
-	const turnSettings: ChatSettings = {
-		...settings,
-		webSearch: settings.webSearch && abilities.webSearch,
-		reasoningEffort: abilities.reasoning ? settings.reasoningEffort : "auto",
-	};
+	const turnSettings = fitChatSettings(settings, abilities);
 	useEffect(() => () => controllerRef.current?.abort(), []);
 
 	const refresh = async () => {
@@ -692,9 +672,7 @@ export function useChatSession({
 				preferredModel.save.mutate(value);
 			}
 		},
-		changeSettings: (
-			change: Partial<Pick<ChatSettings, "webSearch" | "reasoningEffort">>,
-		) => {
+		changeSettings: (change: Partial<TurnSettings>) => {
 			setOverrides((current) => ({ ...current, ...change }));
 			if (id && change.webSearch !== undefined) {
 				update.mutate({

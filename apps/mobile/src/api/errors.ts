@@ -17,6 +17,42 @@ export const allowanceMessage =
 const unavailableMessage =
 	"This model could not answer right now. Try again, or choose another model.";
 
+/** What the gateway refuses, in words for people instead of developers. */
+const refusals: [RegExp, string][] = [
+	[
+		/does not support image input/i,
+		"This model cannot see pictures. Remove them, or choose another model.",
+	],
+	[
+		/does not support (document|audio) input/i,
+		"This model cannot read that file. Remove it, or choose another model.",
+	],
+	[
+		/concurrent image/i,
+		"Another picture is still being made. Try again once it is done.",
+	],
+	[
+		/concurrent video/i,
+		"Another video is still being made. Try again once it is done.",
+	],
+	[
+		/request\(s\) that may cost/i,
+		"Your other requests are using the rest of this allowance. Try again once they are done.",
+	],
+	[
+		/ spend limit of /i,
+		"This workspace has used its allowance for now. Try again later.",
+	],
+	[
+		/limit exceeded for free models/i,
+		"Free models have had a lot to do. Try again later, or choose another model.",
+	],
+	[
+		/^(Too many concurrent requests|Rate limit exceeded for \/)/i,
+		"That was a lot at once. Wait a moment, then try again.",
+	],
+];
+
 export function errorMessage(payload: unknown, fallback: string): string {
 	if (!payload || typeof payload !== "object") {
 		return fallback;
@@ -45,8 +81,13 @@ export function errorMessage(payload: unknown, fallback: string): string {
  * its reason when the request itself was at fault, and stays plain otherwise.
  */
 export function readableMessage(message: string) {
-	if (message.startsWith("No API key set in environment")) {
+	// Keys are ours to fix; nobody using the app has one to change.
+	if (/\bAPI (key|token)\b/i.test(message)) {
 		return unavailableMessage;
+	}
+	const refusal = refusals.find(([pattern]) => pattern.test(message));
+	if (refusal) {
+		return refusal[1];
 	}
 	const [provider, status, detail] =
 		message.match(/^Error from provider [^:]+: (\d{3})[^{]*(\{[\s\S]*\})?/) ??

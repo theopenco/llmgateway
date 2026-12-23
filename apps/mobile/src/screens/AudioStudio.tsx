@@ -7,7 +7,6 @@ import { api, client, queryClient } from "@/api/client";
 import { AudioResult } from "@/components/AudioResult";
 import { Composer } from "@/components/Composer";
 import {
-	CompareChip,
 	ModelChips,
 	PromptHeading,
 	ResultHeading,
@@ -203,6 +202,7 @@ export function AudioStudio({
 						<>
 							<ModelChips
 								models={models}
+								max={4}
 								output="audio"
 								label="Audio model"
 								disabled={busy}
@@ -259,12 +259,6 @@ export function AudioStudio({
 									onChange={(format) => change({ format })}
 								/>
 							)}
-							<CompareChip
-								models={models}
-								max={4}
-								disabled={busy}
-								onChange={setModels}
-							/>
 						</>
 					}
 					working={busy}

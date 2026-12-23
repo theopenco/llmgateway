@@ -65,6 +65,37 @@ export function selectedMappings(
 		: live;
 }
 
+/** What a selection can do with a message; Auto can reach a model for each. */
+export function turnAbilities(
+	models: readonly CatalogModel[] | undefined,
+	selection: string,
+) {
+	const model = findModel(models, selection);
+	const mappings = selectedMappings(models, selection);
+	const can = (
+		key: "vision" | "audio" | "document" | "reasoning" | "webSearch",
+	) =>
+		selection === "auto" ||
+		!model ||
+		mappings.some((mapping) => !!mapping[key]);
+	return {
+		vision: can("vision"),
+		audio: can("audio"),
+		document: can("document"),
+		reasoning: can("reasoning"),
+		webSearch: can("webSearch"),
+		draws: !!model?.output?.includes("image"),
+		readsDocuments: !!model?.output?.includes("ocr"),
+		fast: mappings.some((mapping) =>
+			mapping.serviceTiers?.includes("priority"),
+		),
+		efforts: [
+			...new Set(mappings.flatMap((mapping) => mapping.reasoningEfforts ?? [])),
+		],
+	};
+}
+export type TurnAbilities = ReturnType<typeof turnAbilities>;
+
 export function modelName(
 	models: readonly CatalogModel[] | undefined,
 	selection: string,
