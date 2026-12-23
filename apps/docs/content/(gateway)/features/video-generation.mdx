@@ -75,8 +75,8 @@ LLMGateway currently supports a focused subset of the OpenAI video API.
 | `video_task`       | string           | no                   | LLMGateway extension: `edit` (default) or `extend` for `video`                                                                                              |
 | `draft`            | boolean          | no                   | Render a 480p draft (Kling 4.5 Preview and Seedance 2.5)                                                                                                    |
 | `draft_id`         | string           | no                   | Complete a draft at 1080p (Kling 4.5 Preview) or 1080p or 4K (Seedance 2.5)                                                                                 |
-| `callback_url`     | string           | no                   | LLMGateway extension for completion webhooks                                                                                                                |
-| `callback_secret`  | string           | no                   | LLMGateway extension used to sign webhook deliveries                                                                                                        |
+| `callback_url`     | string           | no                   | LLMGateway extension for completion webhooks, at most 8,192 characters                                                                                      |
+| `callback_secret`  | string           | no                   | LLMGateway extension used to sign webhook deliveries, at most 8,192 characters                                                                              |
 
 ### Sizes and durations by model
 

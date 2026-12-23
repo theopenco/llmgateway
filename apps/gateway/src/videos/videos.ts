@@ -648,6 +648,9 @@ const videoSourceVideoInputSchema = z
 		},
 	});
 
+const MAX_CALLBACK_FIELD_LENGTH = 8192;
+const callbackFieldTooLong = `Must be at most ${MAX_CALLBACK_FIELD_LENGTH} characters`;
+
 const createVideoRequestSchema = z
 	.object({
 		model: z.string().default("veo-3.1-generate-preview").openapi({
@@ -666,16 +669,26 @@ const createVideoRequestSchema = z
 				"Output resolution in OpenAI widthxheight format. Supported values depend on the selected model. Defaults to 1280x720 or the closest supported landscape size. Kling 4.5 Preview defaults to 1920x1080, or 848x480 for a draft.",
 			example: "1280x720",
 		}),
-		callback_url: z.string().url().optional().openapi({
-			description:
-				"LLMGateway extension. When set, a signed webhook is delivered after the job reaches a terminal state.",
-			example: "https://example.com/webhooks/video",
-		}),
-		callback_secret: z.string().min(1).optional().openapi({
-			description:
-				"LLMGateway extension. Shared secret used to sign webhook deliveries with HMAC-SHA256.",
-			example: "whsec_test_secret",
-		}),
+		callback_url: z
+			.string()
+			.max(MAX_CALLBACK_FIELD_LENGTH, callbackFieldTooLong)
+			.url()
+			.optional()
+			.openapi({
+				description:
+					"LLMGateway extension. When set, a signed webhook is delivered after the job reaches a terminal state.",
+				example: "https://example.com/webhooks/video",
+			}),
+		callback_secret: z
+			.string()
+			.min(1)
+			.max(MAX_CALLBACK_FIELD_LENGTH, callbackFieldTooLong)
+			.optional()
+			.openapi({
+				description:
+					"LLMGateway extension. Shared secret used to sign webhook deliveries with HMAC-SHA256.",
+				example: "whsec_test_secret",
+			}),
 		input_reference: z
 			.union([videoImageInputSchema, videoReferenceImagesSchema])
 			.optional()
