@@ -7,7 +7,8 @@ import { platformSecretAuth } from "@/lib/platform-secret-auth.js";
 import { getStripe } from "@/routes/payments.js";
 import { createRoute } from "@/utils/create-route.js";
 
-import { and, db, eq, shortid, sql, tables } from "@llmgateway/db";
+import { reserveMarginPayout, sendMarginPayout } from "@llmgateway/actions";
+import { db, eq, tables } from "@llmgateway/db";
 import { logger } from "@llmgateway/logger";
 import { isOrganizationAdmin } from "@llmgateway/shared/organization-roles";
 
@@ -235,84 +236,43 @@ platformConnect.openapi(createPayout, async (c) => {
 		});
 	}
 
-	// Transfer whole cents; decrement the balance by exactly what we moved.
-	const amountCents = marginBalance.mul(100).floor().toNumber();
-	const amount = new Decimal(amountCents).div(100).toFixed(2);
+	// Transfer whole cents; decrement the balance by exactly what we move. The
+	// reservation can't race the auto-payout worker or a concurrent request into
+	// an overpayment.
+	const payout = await reserveMarginPayout(
+		org.id,
+		marginBalance.mul(100).floor().div(100),
+		"End-user margin payout",
+	);
 
-	// Reserve the funds first with a conditional decrement so this can't race the
-	// auto-payout worker (or a concurrent request) into an overpayment. Only
-	// proceed if we actually claimed the amount.
-	const reserved = await db
-		.update(tables.organization)
-		.set({
-			endUserMarginBalance: sql`${tables.organization.endUserMarginBalance} - ${amount}`,
-		})
-		.where(
-			and(
-				eq(tables.organization.id, org.id),
-				eq(tables.organization.status, "active"),
-				eq(tables.organization.riskFlagged, false),
-				sql`${tables.organization.endUserMarginBalance} >= ${amount}`,
-			),
-		)
-		.returning();
-
-	if (reserved.length === 0) {
+	if (!payout) {
 		throw new HTTPException(409, {
 			message: "Margin balance changed; please retry.",
 		});
 	}
 
-	// Unique per-payout reference. The idempotency key MUST NOT be derived from
-	// the amount alone: two distinct payouts of the same cents value (here or via
-	// the auto-payout worker) within Stripe's idempotency window would collide,
-	// silently replaying the first transfer (no money moves) while we still debit
-	// the margin balance — losing the developer's funds. A fresh ref per
-	// reservation keeps single-call network retries safe (the Stripe SDK reuses
-	// this key) while letting genuinely distinct payouts through.
-	const payoutRef = shortid();
-
-	let transfer: { id: string };
-	try {
-		transfer = await getStripe().transfers.create(
-			{
-				amount: amountCents,
-				currency: "usd",
-				destination: org.stripeConnectAccountId,
-				metadata: {
-					organizationId: org.id,
-					kind: "end_user_margin_payout",
-					payoutRef,
-				},
-			},
-			{ idempotencyKey: `margin_payout_${org.id}_${payoutRef}` },
-		);
-	} catch (err) {
-		// Transfer failed — restore the reserved funds.
-		await db
-			.update(tables.organization)
-			.set({
-				endUserMarginBalance: sql`${tables.organization.endUserMarginBalance} + ${amount}`,
-			})
-			.where(eq(tables.organization.id, org.id));
-		throw err;
+	const result = await sendMarginPayout(
+		getStripe(),
+		payout,
+		org.stripeConnectAccountId,
+	);
+	if (result.status === "unknown") {
+		throw new HTTPException(502, {
+			message:
+				"The payout is not confirmed yet. Its amount stays reserved, and the payout is completed or returned to the margin balance automatically.",
+		});
+	}
+	if (result.status === "failed") {
+		throw result.error;
 	}
 
-	await db.insert(tables.transaction).values({
-		organizationId: org.id,
-		type: "end_user_margin_payout",
-		amount,
-		creditAmount: amount,
-		status: "completed",
-		description: `End-user margin payout (transfer ${transfer.id})`,
-	});
-
+	const amount = payout.amount.toFixed(2);
 	logger.info(`Paid out ${amount} end-user margin for organization ${org.id}`);
 
 	const updated = await getOrg(org.id);
 
 	return c.json({
-		transferId: transfer.id,
+		transferId: result.transferId,
 		amount,
 		marginBalance: updated.endUserMarginBalance,
 	});

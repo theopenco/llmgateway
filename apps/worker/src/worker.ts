@@ -6,11 +6,17 @@ import { z } from "zod";
 
 import {
 	checkAndReserveTopUp,
+	completeMarginPayout,
 	flushLimitHits,
 	listActiveDataStreams,
 	loadActiveDataStream,
+	type MarginPayout,
+	payableOrganization,
 	releaseTopUpReservation,
+	reserveMarginPayout,
+	returnMarginPayout,
 	runDataStream,
+	sendMarginPayout,
 } from "@llmgateway/actions";
 import {
 	ackClaimed,
@@ -3925,123 +3931,108 @@ async function runWebhookDeliveryLoop() {
 /** Minimum accrued margin (USD) before the auto-payout loop transfers it. */
 const AUTO_PAYOUT_MIN_AMOUNT = 25;
 
-/**
- * A pending payout is retried with the same idempotency key so Stripe replays
- * a transfer it already created. Stripe forgets keys after 24 hours, so older
- * pending payouts are left for manual reconciliation instead of re-sent.
- */
+/** Stripe forgets idempotency keys after 24 hours, so retries stop before that. */
 const MARGIN_PAYOUT_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
 
 /**
- * Rate limit, authentication and permission errors are raised before Stripe
- * consults the idempotency key, so they say nothing about an earlier attempt.
+ * Age at which a pending payout is looked up at Stripe. An hour after the last
+ * possible retry, so none is still in progress.
  */
-const PRE_EXECUTION_STRIPE_STATUSES = new Set([401, 403, 409, 429]);
+const MARGIN_PAYOUT_LOOKUP_AFTER_MS = 24 * 60 * 60 * 1000;
 
-/**
- * Stripe answered with a 4xx that replays or reflects the keyed request itself,
- * so the transfer definitely was not created. Pre-execution and idempotency
- * errors, timeouts, connection errors and 5xx responses leave it unknown.
- */
-function isDefinitiveStripeFailure(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) {
-		return false;
-	}
-	const statusCode = "statusCode" in error ? error.statusCode : undefined;
-	const type = "type" in error ? error.type : undefined;
-	return (
-		typeof statusCode === "number" &&
-		statusCode >= 400 &&
-		statusCode < 500 &&
-		!PRE_EXECUTION_STRIPE_STATUSES.has(statusCode) &&
-		type !== "StripeIdempotencyError"
-	);
+interface PendingMarginPayout extends MarginPayout {
+	createdAt: Date;
 }
 
-async function transferMarginPayout(
-	organizationId: string,
+/** Retries a pending payout if it is still pending and payable right now. */
+async function retryMarginPayout(payout: PendingMarginPayout): Promise<void> {
+	const [current] = await db
+		.select({ destination: organization.stripeConnectAccountId })
+		.from(tables.transaction)
+		.innerJoin(
+			organization,
+			eq(organization.id, tables.transaction.organizationId),
+		)
+		.where(
+			and(
+				eq(tables.transaction.id, payout.id),
+				eq(tables.transaction.status, "pending"),
+				payableOrganization,
+			),
+		);
+	const age = Date.now() - payout.createdAt.getTime();
+	if (!current?.destination || age >= MARGIN_PAYOUT_RETRY_WINDOW_MS) {
+		return;
+	}
+	await sendAndLogMarginPayout(payout, current.destination);
+}
+
+async function sendAndLogMarginPayout(
+	payout: MarginPayout,
 	destination: string,
-	payoutId: string,
-	amount: Decimal,
 ): Promise<void> {
-	let transfer: Stripe.Transfer;
-	try {
-		transfer = await getStripe().transfers.create(
-			{
-				amount: amount.mul(100).toNumber(),
-				currency: "usd",
-				destination,
-				metadata: {
-					organizationId,
-					kind: "end_user_margin_payout",
-					payoutRef: payoutId,
-				},
-			},
-			{ idempotencyKey: `margin_payout_${organizationId}_${payoutId}` },
+	const result = await sendMarginPayout(getStripe(), payout, destination);
+	if (result.status === "failed") {
+		logger.error(
+			`Failed to pay out margin for organization ${payout.organizationId}`,
+			result.error instanceof Error
+				? result.error
+				: new Error(String(result.error)),
 		);
-	} catch (err) {
-		if (!isDefinitiveStripeFailure(err)) {
-			logger.error(
-				`Margin payout ${payoutId} for organization ${organizationId} has an unknown outcome; retrying with the same idempotency key next tick`,
-				err instanceof Error ? err : new Error(String(err)),
-			);
-			return;
-		}
-		await db.transaction(async (tx) => {
-			const failed = await tx
-				.update(tables.transaction)
-				.set({
-					status: "failed",
-					description: `Automatic end-user margin payout failed: ${err instanceof Error ? err.message : String(err)}`,
-				})
-				.where(
-					and(
-						eq(tables.transaction.id, payoutId),
-						eq(tables.transaction.status, "pending"),
-					),
-				)
-				.returning({ id: tables.transaction.id });
-			if (failed.length === 0) {
-				return;
-			}
-			await tx
-				.update(organization)
-				.set({
-					endUserMarginBalance: sql`${organization.endUserMarginBalance} + ${amount.toFixed(2)}`,
-				})
-				.where(eq(organization.id, organizationId));
+	} else if (result.status === "completed") {
+		logger.info(
+			`Paid out ${payout.amount.toFixed(2)} end-user margin for organization ${payout.organizationId}`,
+		);
+	}
+}
+
+/**
+ * Settles a payout that is too old to retry: completed when Stripe has its
+ * transfer, returned to the balance when it does not. Anything else changes
+ * nothing. Returns whether the payout is settled.
+ */
+async function settleMarginPayout(
+	payout: PendingMarginPayout,
+): Promise<boolean> {
+	try {
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: payout.organizationId } },
+			columns: { stripeConnectAccountId: true },
 		});
-		logger.error(
-			`Failed to auto-pay-out margin for organization ${organizationId}`,
-			err instanceof Error ? err : new Error(String(err)),
+		if (!org?.stripeConnectAccountId) {
+			throw new Error("The organization has no connected account");
+		}
+		let transfer: Stripe.Transfer | undefined;
+		const createdAt = Math.floor(payout.createdAt.getTime() / 1000);
+		for await (const candidate of getStripe().transfers.list({
+			destination: org.stripeConnectAccountId,
+			created: { gte: createdAt - 3600 },
+			limit: 100,
+		})) {
+			if (candidate.metadata.payoutRef === payout.id) {
+				transfer = candidate;
+				break;
+			}
+		}
+		if (transfer && transfer.amount_reversed > 0) {
+			throw new Error(`Transfer ${transfer.id} was reversed`);
+		}
+		if (transfer) {
+			await completeMarginPayout(payout.id, transfer.id);
+		} else {
+			await returnMarginPayout(payout, "no transfer was made");
+		}
+		logger.warn(
+			`Settled margin payout ${payout.id} for organization ${payout.organizationId}: ${transfer ? `transfer ${transfer.id}` : "no transfer, returned to the balance"}`,
 		);
-		return;
-	}
-
-	try {
-		await db
-			.update(tables.transaction)
-			.set({
-				status: "completed",
-				description: `Automatic end-user margin payout (transfer ${transfer.id})`,
-			})
-			.where(
-				and(
-					eq(tables.transaction.id, payoutId),
-					eq(tables.transaction.status, "pending"),
-				),
-			);
-	} catch (err) {
+		return true;
+	} catch (error) {
 		logger.error(
-			`Failed to record margin payout ${payoutId} for organization ${organizationId} (amount ${amount.toFixed(2)}, transfer ${transfer.id}); retrying next tick`,
-			err instanceof Error ? err : new Error(String(err)),
+			`Could not settle margin payout ${payout.id} for organization ${payout.organizationId}; it stays pending and is checked again next run`,
+			error instanceof Error ? error : new Error(String(error)),
 		);
-		return;
+		return false;
 	}
-
-	logger.info(
-		`Auto-paid out ${amount.toFixed(2)} end-user margin for organization ${organizationId}`,
-	);
 }
 
 /**
@@ -4058,7 +4049,7 @@ export async function processMarginPayouts(): Promise<void> {
 		const orgs = await db.query.organization.findMany({
 			where: {
 				stripeConnectOnboarded: { eq: true },
-				status: { eq: "active" },
+				OR: [{ status: { isNull: true } }, { status: { eq: "active" } }],
 				riskFlagged: { eq: false },
 			},
 		});
@@ -4069,22 +4060,19 @@ export async function processMarginPayouts(): Promise<void> {
 				status: { eq: "pending" },
 			},
 		});
-		const pendingByOrg = new Map(
-			pendingPayouts.map((payout) => [payout.organizationId, payout]),
-		);
-
-		// Reported for every organization, also those not paid out at the moment.
-		const expired = new Set(
-			pendingPayouts.filter(
-				(payout) =>
-					Date.now() - payout.createdAt.getTime() >=
-					MARGIN_PAYOUT_RETRY_WINDOW_MS,
-			),
-		);
-		for (const payout of expired) {
-			logger.error(
-				`Pending margin payout ${payout.id} for organization ${payout.organizationId} is past the Stripe idempotency window; reconcile it manually`,
-			);
+		const pendingByOrg = new Map<string, PendingMarginPayout[]>();
+		for (const row of pendingPayouts) {
+			const payout = { ...row, amount: new Decimal(row.amount ?? "0") };
+			const age = Date.now() - payout.createdAt.getTime();
+			// Settled for every organization, also those not paid out right now.
+			if (
+				age >= MARGIN_PAYOUT_LOOKUP_AFTER_MS &&
+				(await settleMarginPayout(payout))
+			) {
+				continue;
+			}
+			const pending = pendingByOrg.get(payout.organizationId) ?? [];
+			pendingByOrg.set(payout.organizationId, [...pending, payout]);
 		}
 
 		for (const org of orgs) {
@@ -4094,15 +4082,9 @@ export async function processMarginPayouts(): Promise<void> {
 
 			const pending = pendingByOrg.get(org.id);
 			if (pending) {
-				if (expired.has(pending)) {
-					continue;
+				for (const payout of pending) {
+					await retryMarginPayout(payout);
 				}
-				await transferMarginPayout(
-					org.id,
-					org.stripeConnectAccountId,
-					pending.id,
-					new Decimal(pending.amount ?? "0"),
-				);
 				continue;
 			}
 
@@ -4111,50 +4093,14 @@ export async function processMarginPayouts(): Promise<void> {
 				continue;
 			}
 
-			const amount = balance.mul(100).floor().div(100);
-
-			const payoutId = await db.transaction(async (tx) => {
-				const reserved = await tx
-					.update(organization)
-					.set({
-						endUserMarginBalance: sql`${organization.endUserMarginBalance} - ${amount.toFixed(2)}`,
-					})
-					.where(
-						and(
-							eq(organization.id, org.id),
-							eq(organization.status, "active"),
-							eq(organization.riskFlagged, false),
-							sql`${organization.endUserMarginBalance} >= ${amount.toFixed(2)}`,
-						),
-					)
-					.returning({ id: organization.id });
-				if (reserved.length === 0) {
-					return undefined;
-				}
-				const [payout] = await tx
-					.insert(tables.transaction)
-					.values({
-						organizationId: org.id,
-						type: "end_user_margin_payout",
-						amount: amount.toFixed(2),
-						creditAmount: amount.toFixed(2),
-						status: "pending",
-						description: "Automatic end-user margin payout (pending transfer)",
-					})
-					.returning({ id: tables.transaction.id });
-				return payout.id;
-			});
-
-			if (!payoutId) {
-				continue;
-			}
-
-			await transferMarginPayout(
+			const payout = await reserveMarginPayout(
 				org.id,
-				org.stripeConnectAccountId,
-				payoutId,
-				amount,
+				balance.mul(100).floor().div(100),
+				"Automatic end-user margin payout",
 			);
+			if (payout) {
+				await sendAndLogMarginPayout(payout, org.stripeConnectAccountId);
+			}
 		}
 	} finally {
 		await releaseLock(MARGIN_PAYOUT_LOCK_KEY);

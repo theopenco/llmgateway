@@ -71,11 +71,75 @@ describe("platform margin payouts", () => {
 		return Number(org?.endUserMarginBalance);
 	};
 
+	const payoutRows = async () =>
+		await db.query.transaction.findMany({
+			where: {
+				organizationId: { eq: ORG_ID },
+				type: { eq: "end_user_margin_payout" },
+			},
+		});
+
 	test("transfers the margin balance", async () => {
 		const res = await payout();
 		expect(res.status).toBe(200);
 		expect(await res.json()).toMatchObject({ amount: "30.00" });
 		expect(await marginBalance()).toBe(0);
+		expect(await payoutRows()).toMatchObject([
+			{
+				status: "completed",
+				amount: "30.00",
+				description: "End-user margin payout (transfer tr_margin_test)",
+			},
+		]);
+	});
+
+	test.each([
+		["a timeout", { type: "StripeConnectionError" }],
+		["a server error", { type: "StripeAPIError", statusCode: 500 }],
+		["a rate limit", { type: "StripeRateLimitError", statusCode: 429 }],
+	])("keeps the amount reserved after %s", async (_case, details) => {
+		stripeMock.transfers.create.mockRejectedValueOnce(
+			Object.assign(new Error("No answer"), details),
+		);
+
+		const res = await payout();
+		expect(res.status).toBe(502);
+		expect(await marginBalance()).toBe(0);
+		const [pending] = await payoutRows();
+		expect(pending).toMatchObject({ status: "pending", amount: "30.00" });
+		// The worker retries a pending row with this same reference and key.
+		const [params, options] = stripeMock.transfers.create.mock.calls[0];
+		expect(params).toEqual({
+			amount: 3000,
+			currency: "usd",
+			destination: "acct_margin_payout_test",
+			metadata: {
+				organizationId: ORG_ID,
+				kind: "end_user_margin_payout",
+				payoutRef: pending.id,
+			},
+		});
+		expect(options.idempotencyKey).toBe(
+			`margin_payout_${ORG_ID}_${pending.id}`,
+		);
+
+		const again = await payout();
+		expect(again.status).toBe(400);
+		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
+	});
+
+	test("returns the amount to the balance when Stripe refuses the transfer", async () => {
+		stripeMock.transfers.create.mockRejectedValueOnce(
+			Object.assign(new Error("insufficient platform balance"), {
+				type: "StripeInvalidRequestError",
+				statusCode: 400,
+			}),
+		);
+
+		const res = await payout();
+		expect(res.status).toBe(500);
+		expect(await marginBalance()).toBe(30);
+		expect(await payoutRows()).toMatchObject([{ status: "failed" }]);
 	});
 
 	test("keeps the margin balance while the organization is under risk review", async () => {
@@ -91,21 +155,16 @@ describe("platform margin payouts", () => {
 	});
 
 	test("keeps the margin balance when a risk review starts during the request", async () => {
-		const update = db.update.bind(db);
-		vi.spyOn(db, "update").mockImplementationOnce(((
-			table: typeof tables.organization,
-		) => ({
-			set: (values: object) => ({
-				where: (condition: undefined) => ({
-					returning: async () => {
-						await update(table)
-							.set({ riskFlagged: true })
-							.where(eq(table.id, ORG_ID));
-						return await update(table).set(values).where(condition).returning();
-					},
-				}),
-			}),
-		})) as unknown as typeof db.update);
+		const transaction = db.transaction.bind(db);
+		vi.spyOn(db, "transaction").mockImplementationOnce((async (
+			run: Parameters<typeof transaction>[0],
+		) => {
+			await db
+				.update(tables.organization)
+				.set({ riskFlagged: true })
+				.where(eq(tables.organization.id, ORG_ID));
+			return await transaction(run);
+		}) as typeof db.transaction);
 
 		const res = await payout();
 		expect(res.status).toBe(409);

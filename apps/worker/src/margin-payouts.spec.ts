@@ -9,6 +9,7 @@ import { processMarginPayouts } from "./worker.js";
 const stripeMock = vi.hoisted(() => ({
 	transfers: {
 		create: vi.fn(),
+		list: vi.fn(),
 	},
 }));
 
@@ -37,6 +38,7 @@ describe("processMarginPayouts", () => {
 	beforeEach(async () => {
 		await cleanup();
 		stripeMock.transfers.create.mockReset();
+		stripeMock.transfers.list.mockReset();
 		await db.insert(tables.organization).values({
 			id: ORG_ID,
 			name: "Margin Payout Test",
@@ -132,37 +134,236 @@ describe("processMarginPayouts", () => {
 		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
 	});
 
-	test.each([
+	const pendingPayout = (age: number, id = "pending-margin-payout") =>
+		db.insert(tables.transaction).values({
+			id,
+			organizationId: ORG_ID,
+			type: "end_user_margin_payout",
+			amount: "10",
+			creditAmount: "10",
+			status: "pending",
+			description: "End-user margin payout (pending transfer)",
+			createdAt: new Date(Date.now() - age),
+		});
+
+	const readPayout = async (id = "pending-margin-payout") =>
+		await db.query.transaction.findFirst({ where: { id: { eq: id } } });
+
+	const readBalance = async () => {
+		const org = await db.query.organization.findFirst({
+			where: { id: { eq: ORG_ID } },
+		});
+		return Number(org?.endUserMarginBalance);
+	};
+
+	const states = [
 		["active", { status: "active" as const }],
 		["deleted", { status: "deleted" as const }],
 		["under risk review", { riskFlagged: true }],
-	])(
-		"reports an expired pending payout of an organization that is %s",
+	] as const;
+
+	test.each(states)(
+		"completes a day-old payout Stripe has a transfer for while the organization is %s",
 		async (_state, change) => {
 			await db
 				.update(tables.organization)
-				.set(change)
+				.set({ ...change, endUserMarginBalance: "5" })
 				.where(eq(tables.organization.id, ORG_ID));
-			await db.insert(tables.transaction).values({
-				id: "expired-margin-payout",
-				organizationId: ORG_ID,
-				type: "end_user_margin_payout",
-				amount: "10",
-				creditAmount: "10",
-				status: "pending",
-				createdAt: new Date(Date.now() - DAY_MS),
-			});
-			const error = vi.spyOn(logger, "error");
+			await pendingPayout(DAY_MS);
+			stripeMock.transfers.list.mockReturnValue([
+				{ id: "tr_other", metadata: { payoutRef: "x" }, amount_reversed: 0 },
+				{
+					id: "tr_found",
+					metadata: { payoutRef: "pending-margin-payout" },
+					amount_reversed: 0,
+				},
+			]);
 
 			await processMarginPayouts();
 
 			expect(stripeMock.transfers.create).not.toHaveBeenCalled();
-			const reports = error.mock.calls.filter(([message]) =>
-				String(message).includes("expired-margin-payout"),
+			const [params] = stripeMock.transfers.list.mock.calls[0];
+			expect(params.destination).toBe("acct_margin_payout_test");
+			expect(params.created.gte).toBeLessThanOrEqual(
+				(Date.now() - DAY_MS) / 1000,
 			);
-			expect(reports).toHaveLength(1);
+			expect(await readPayout()).toMatchObject({
+				status: "completed",
+				description: "End-user margin payout (transfer tr_found)",
+			});
+			expect(await readBalance()).toBe(5);
 		},
 	);
+
+	test.each(states)(
+		"returns a day-old payout without a transfer to the balance while the organization is %s",
+		async (_state, change) => {
+			await db
+				.update(tables.organization)
+				.set({ ...change, endUserMarginBalance: "5" })
+				.where(eq(tables.organization.id, ORG_ID));
+			await pendingPayout(DAY_MS);
+			stripeMock.transfers.list.mockReturnValue([
+				{ id: "tr_other", metadata: { payoutRef: "x" }, amount_reversed: 0 },
+			]);
+
+			await processMarginPayouts();
+			await processMarginPayouts();
+
+			expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+			expect(await readPayout()).toMatchObject({
+				status: "failed",
+				description: "End-user margin payout failed: no transfer was made",
+			});
+			expect(await readBalance()).toBe(15);
+		},
+	);
+
+	test("pays later margin again once a day-old payout is settled", async () => {
+		await pendingPayout(DAY_MS);
+		stripeMock.transfers.list.mockReturnValue([]);
+		stripeMock.transfers.create.mockResolvedValue({ id: "tr_margin_test" });
+
+		await processMarginPayouts();
+
+		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
+		expect(stripeMock.transfers.create.mock.calls[0][0].amount).toBe(3000);
+	});
+
+	test.each([
+		[
+			"Stripe fails while listing",
+			async function* () {
+				yield { id: "tr_other", metadata: {}, amount_reversed: 0 };
+				throw new Error("Request timed out");
+			},
+		],
+		[
+			"the transfer was reversed",
+			async function* () {
+				yield {
+					id: "tr_reversed",
+					metadata: { payoutRef: "pending-margin-payout" },
+					amount_reversed: 1000,
+				};
+			},
+		],
+	])("changes nothing and reports it when %s", async (_case, list) => {
+		await pendingPayout(DAY_MS);
+		stripeMock.transfers.list.mockImplementation(list);
+		const error = vi.spyOn(logger, "error");
+
+		await processMarginPayouts();
+
+		expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+		expect((await readPayout())?.status).toBe("pending");
+		expect(await readBalance()).toBe(30);
+		const reports = error.mock.calls.filter(([message]) =>
+			String(message).includes("pending-margin-payout"),
+		);
+		expect(reports).toHaveLength(1);
+	});
+
+	test("neither retries nor settles a payout between the last retry and the lookup", async () => {
+		await pendingPayout(23.5 * 60 * 60 * 1000);
+
+		await processMarginPayouts();
+
+		expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+		expect(stripeMock.transfers.list).not.toHaveBeenCalled();
+		expect((await readPayout())?.status).toBe("pending");
+	});
+
+	test("retries every pending payout of an organization", async () => {
+		stripeMock.transfers.create.mockResolvedValue({ id: "tr_margin_test" });
+		await pendingPayout(0, "pending-margin-payout-a");
+		await pendingPayout(0, "pending-margin-payout-b");
+
+		await processMarginPayouts();
+
+		const keys = stripeMock.transfers.create.mock.calls.map(
+			([, options]) => options.idempotencyKey,
+		);
+		expect(keys.sort()).toEqual([
+			`margin_payout_${ORG_ID}_pending-margin-payout-a`,
+			`margin_payout_${ORG_ID}_pending-margin-payout-b`,
+		]);
+	});
+
+	test.each([
+		[
+			"a risk review starts",
+			() =>
+				db
+					.update(tables.organization)
+					.set({ riskFlagged: true })
+					.where(eq(tables.organization.id, ORG_ID)),
+			"pending",
+		],
+		[
+			"the payout is settled",
+			() =>
+				db
+					.update(tables.transaction)
+					.set({ status: "failed" })
+					.where(eq(tables.transaction.organizationId, ORG_ID)),
+			"failed",
+		],
+	] as const)(
+		"does not retry a payout when %s during the run",
+		async (_case, change, status) => {
+			await pendingPayout(0);
+			const findPending = db.query.transaction.findMany.bind(
+				db.query.transaction,
+			);
+			vi.spyOn(db.query.transaction, "findMany").mockImplementationOnce(((
+				config: Parameters<typeof findPending>[0],
+			) =>
+				findPending(config).then(async (rows) => {
+					await change();
+					return rows;
+				})) as unknown as typeof findPending);
+
+			await processMarginPayouts();
+
+			expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+			expect((await readPayout())?.status).toBe(status);
+			expect(await readBalance()).toBe(30);
+		},
+	);
+
+	test("does not return a payout to the balance that was settled during the lookup", async () => {
+		stripeMock.transfers.create.mockResolvedValue({ id: "tr_margin_test" });
+		await pendingPayout(DAY_MS);
+		stripeMock.transfers.list.mockImplementation(async function* () {
+			await db
+				.update(tables.transaction)
+				.set({ status: "completed" })
+				.where(eq(tables.transaction.organizationId, ORG_ID));
+			yield { id: "tr_other", metadata: {}, amount_reversed: 0 };
+		});
+
+		await processMarginPayouts();
+
+		expect((await readPayout())?.status).toBe("completed");
+		// Only the automatic payout of the balance itself took place.
+		expect(await readBalance()).toBe(0);
+		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
+		expect(stripeMock.transfers.create.mock.calls[0][0].amount).toBe(3000);
+	});
+
+	test("pays an organization without a status", async () => {
+		stripeMock.transfers.create.mockResolvedValue({ id: "tr_margin_test" });
+		await db
+			.update(tables.organization)
+			.set({ status: null })
+			.where(eq(tables.organization.id, ORG_ID));
+
+		await processMarginPayouts();
+
+		expect(stripeMock.transfers.create).toHaveBeenCalledTimes(1);
+		expect(await readBalance()).toBe(0);
+	});
 
 	test("reserves nothing when a risk review starts during the run", async () => {
 		const findPending = db.query.transaction.findMany.bind(
