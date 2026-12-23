@@ -94,8 +94,9 @@ its CRM account, adding a cold prospect to the CRM as a lead. Auto-replies
 (by header only: `Auto-Submitted`, `X-Autoreply`, `X-Autorespond`,
 `Precedence: auto_reply` or a null `Return-Path`; a subject proves nothing)
 are noted on the prospect, not counted; a bounce marks the prospect bounced,
-unless it names another failed address (`X-Failed-Recipients`) or, naming none,
-we had mailed anyone else in that thread. Our own mail is never a reply.
+unless it names another failed address (`X-Failed-Recipients`). One that names
+none counts only when we are known to have mailed the prospect, and nobody
+else, in that thread. Our own mail is never a reply.
 An out-of-office without those headers counts as a reply on purpose: it only
 stops the sequence (and makes a cold prospect a CRM lead), and nothing is sent.
 The sync reads up to 1,000 messages per search. Past that it searches each

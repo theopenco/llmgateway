@@ -970,6 +970,7 @@ describe("outreach send guard", () => {
 			step: 1,
 			mailbox: "contact@llmgateway.io",
 			threadId: "t-bounce",
+			contactEmail: "nobody@globex.dev",
 			createdAt: lastContactedAt,
 		});
 		messages.push(
@@ -2590,11 +2591,15 @@ describe("outreach send guard", () => {
 		});
 
 		it.each([
-			{ name: "to the same mailbox", sentTo: "VP+x@globex.dev" },
-			{ name: "from before the address was kept", sentTo: null },
-		])("still records the bounce of a send $name", async ({ sentTo }) => {
+			{ name: "to the same mailbox", sentTo: "VP+x@globex.dev", mail: [] },
+			{
+				name: "from before the address was kept",
+				sentTo: null,
+				mail: [between("first", US, THEM, TWO_DAYS)],
+			},
+		])("still records the bounce of a send $name", async ({ sentTo, mail }) => {
 			const target = await contacted(THEM, sentTo);
-			fakeGmail([bounce()]);
+			fakeGmail([...mail, bounce()]);
 			expect(await sync()).toMatchObject({ bounced: 1 });
 			expect(await statusOf(target.id)).toBe("bounced");
 		});
@@ -2630,6 +2635,18 @@ describe("outreach send guard", () => {
 				expect(await statusOf(target.id)).toBe(status);
 			},
 		);
+
+		it("ignores a bounce that names nobody in a thread we are not known to have mailed", async () => {
+			const target = await contacted(THEM, THEM);
+			// The thread is known only from an auto-reply noted earlier.
+			await db
+				.update(tables.growthTouch)
+				.set({ kind: "note" })
+				.where(eq(tables.growthTouch.prospectId, target.id));
+			fakeGmail([bounce()]);
+			expect(await sync()).toMatchObject({ bounced: 0, errors: [] });
+			expect(await statusOf(target.id)).toBe("contacted");
+		});
 
 		it("never takes our own mail for a reply", async () => {
 			const target = await contacted(US, US);

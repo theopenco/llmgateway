@@ -185,7 +185,7 @@ export async function syncGrowthReplies(
 			prospectId: string;
 			mailbox: string;
 			threadId: string;
-			replacedContact: boolean;
+			sentTo: string[];
 		}
 	>();
 	for (const t of touches) {
@@ -194,50 +194,43 @@ export async function syncGrowthReplies(
 		}
 		const mailbox = t.mailbox.toLowerCase();
 		const id = `${t.prospectId}:${mailbox}:${t.threadId}`;
-		// A send to an address the prospect no longer has. Touches from before
-		// the address was kept, and replies (kept under whoever wrote), say
-		// nothing about that.
-		const replaced =
-			t.kind === "sent" &&
-			!!t.contactEmail &&
-			mailboxKey(t.contactEmail) !==
-				mailboxKey(byId.get(t.prospectId)!.contactEmail!);
-		threads.set(id, {
+		const thread = threads.get(id) ?? {
 			prospectId: t.prospectId,
 			mailbox,
 			threadId: t.threadId,
-			replacedContact: replaced || (threads.get(id)?.replacedContact ?? false),
-		});
+			sentTo: [],
+		};
+		// A reply's touch keeps whoever wrote, so only sends say whom we mailed.
+		if (t.kind === "sent" && t.contactEmail) {
+			thread.sentTo.push(t.contactEmail);
+		}
+		threads.set(id, thread);
 	}
 	const mailboxes = new Set(
 		integrations.map((row) => row.accountEmail.toLowerCase()),
 	);
-	// Whether a bounce in a send's thread is the current contact's: the address
-	// it names, else only if we had mailed nobody but them there.
+	// Whether a bounce in a thread is the current contact's: the address it
+	// names, else only if we are known to have mailed them there and nobody else.
 	const bouncedFor = (
 		bounce: CrmMailHeaders,
-		thread: { prospectId: string; replacedContact: boolean },
+		thread: { prospectId: string; sentTo: string[] },
 		messages: CrmMailHeaders[],
 	) => {
 		const contact = mailboxKey(byId.get(thread.prospectId)!.contactEmail!);
 		if (bounce.failedRecipients.length > 0) {
 			return bounce.failedRecipients.map(mailboxKey).includes(contact);
 		}
-		return (
-			!thread.replacedContact &&
-			messages
-				.filter(
-					(m) =>
-						m.date <= bounce.date &&
-						!!m.from &&
-						isOwnAddress(m.from.email, mailboxes),
-				)
-				.flatMap((m) => m.recipients)
-				.every(
-					(email) =>
-						mailboxKey(email) === contact || isOwnAddress(email, mailboxes),
-				)
-		);
+		const seen = messages
+			.filter(
+				(m) =>
+					m.date <= bounce.date &&
+					!!m.from &&
+					isOwnAddress(m.from.email, mailboxes),
+			)
+			.flatMap((m) => m.recipients)
+			.filter((email) => !isOwnAddress(email, mailboxes));
+		const mailed = [...thread.sentTo, ...seen];
+		return mailed.length > 0 && mailed.every((e) => mailboxKey(e) === contact);
 	};
 	const matches = new Map<string, ReplyMatch>();
 	const autoReplies = new Map<string, ReplyMatch>();
