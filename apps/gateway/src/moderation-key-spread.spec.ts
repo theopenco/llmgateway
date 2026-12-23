@@ -494,6 +494,40 @@ describe("spreading OpenAI moderation over the managed keys", () => {
 			expect([...attempts].sort()).toEqual(["env0", "env1", "own"]);
 		});
 
+		it("tries every passed-over dedicated key once the env keys failed", async () => {
+			await spreadOn();
+			process.env.LLM_OPENAI_API_KEY = "token-env0,token-env1";
+			process.env.LLM_OPENAI_BASE_URL = harness.mockServerUrl;
+			for (const [index, id] of ["own0", "own1"].entries()) {
+				await seedKey(id, index, {
+					dedicatedOrganizationIds: ["org-id"],
+					dedicatedFallback: true,
+				});
+			}
+			const failing: Record<string, Answer> = {
+				own0: { status: 429, retryAfter: 60 },
+				own1: { status: 429, retryAfter: 60 },
+			};
+			const attempts = observeUpstream(failing);
+			expect(await moderate()).toEqual([200]);
+
+			delete failing.own1;
+			failing.own0 = { status: 500 };
+			failing.env0 = { status: 500 };
+			failing.env1 = { status: 500 };
+			attempts.length = 0;
+			expect(await moderate()).toEqual([200]);
+			expect(attempts.slice(0, 2).sort()).toEqual(["env0", "env1"]);
+			expect(attempts.slice(2)).toEqual(["own0", "own1"]);
+
+			// Each key once, also when all of them fail.
+			resetKeyHealth();
+			failing.own1 = { status: 500 };
+			attempts.length = 0;
+			expect(await moderate()).toEqual([500]);
+			expect([...attempts].sort()).toEqual(["env0", "env1", "own0", "own1"]);
+		});
+
 		it("takes separate turns over the enterprise env keys", async () => {
 			await spreadOn();
 			process.env.LLM_OPENAI_API_KEY = "token-base0,token-base1";

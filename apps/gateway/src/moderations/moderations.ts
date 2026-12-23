@@ -665,16 +665,19 @@ moderations.openapi(createModeration, async (c): Promise<any> => {
 		};
 		if (managedKey) {
 			triedManagedKeyIds.add(managedKey.id);
-			const next = await resolveModerationCredential(
+			let next = await resolveModerationCredential(
 				spreadKeys,
 				managedOptions,
 			).catch(() => undefined);
-
-			// A passed-over managed key can come after the env keys: stop there.
-			if (
-				!next?.token ||
-				(!next.managedKey && triedEnvIndices.has(next.configIndex))
-			) {
+			// Passed-over managed keys come after the env keys: once those were
+			// tried, only another passed-over one is left.
+			if (next && !next.managedKey && triedEnvIndices.has(next.configIndex)) {
+				next = await resolvePassedOverModerationKey(
+					spreadKeys,
+					managedOptions,
+				).catch(() => undefined);
+			}
+			if (!next?.token) {
 				return false;
 			}
 			managedKey = next.managedKey;
