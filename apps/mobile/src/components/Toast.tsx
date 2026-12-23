@@ -54,11 +54,15 @@ export function ToastHost() {
 		if (!message) {
 			return;
 		}
-		const timer = setTimeout(() => {
-			if (current?.id === message.id) {
-				set(undefined);
-			}
-		}, 2400);
+		const timer = setTimeout(
+			() => {
+				if (current?.id === message.id) {
+					set(undefined);
+				}
+			},
+			// Long enough to read, however long the note is.
+			Math.max(3000, message.title.length * 80),
+		);
 		return () => clearTimeout(timer);
 	}, [message]);
 	if (!message) {

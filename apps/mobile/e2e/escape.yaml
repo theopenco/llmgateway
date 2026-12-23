@@ -46,7 +46,9 @@ appId: io.llmgateway.lounge
 - scrollUntilVisible:
     element: "Copy replay link"
     direction: DOWN
-- tapOn: "Copy replay link"
+- tapOn:
+    text: "Copy replay link"
+    waitToSettleTimeoutMs: 200
 - assertVisible: "Link copied"
 - tapOn: "Share replay"
 - extendedWaitUntil:
